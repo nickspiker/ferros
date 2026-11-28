@@ -34,6 +34,8 @@ pub struct Image {
     pub checked: usize,
     /// The zeroed bytes past the image the kernel maps at spawn (the header's tail word): memory 0's reserve beyond what the image carries.
     pub tail: u64,
+    /// Names the image calls that nothing in it defines (a DEX's library members): each bound to one `brk #1` stub until the library is linked in, listed here; empty for a WebAssembly module.
+    pub unresolved: Vec<String>,
 }
 
 /// `brk #0`: padding the checker accepts and that ends the process if ever reached.
@@ -53,14 +55,15 @@ fn sandbox_mode(m: Mask) -> ferros_sandbox::Mode {
     }
 }
 
-pub fn link(module: &Module<'_>, plan: &Plan, compiled: Vec<Compiled>, opts: &Options) -> Result<Image, String> {
+/// The header and the code: the bytes so far, and each function's place.
+fn lay_out_code(compiled: &[Compiled]) -> (Vec<u8>, Vec<Function>) {
     // The header (ferros_sys `entry!`'s layout): word 0 the branch to the entry (patched below), the flags word (0: no growing heap), "ferrosRT" at 8, the tail at 16, zeros to 56, then `brk #0` to 64. The checker steps over words 1 to 13.
     let mut bytes: Vec<u8> = vec![0; 56];
     bytes[8..16].copy_from_slice(b"ferrosRT");
     bytes.extend_from_slice(&BRK_0.to_le_bytes());
     bytes.extend_from_slice(&BRK_0.to_le_bytes());
     let mut functions = vec![];
-    for c in &compiled {
+    for c in compiled {
         while bytes.len() % 16 != 0 {
             bytes.extend_from_slice(&BRK_0.to_le_bytes());
         }
@@ -71,6 +74,66 @@ pub fn link(module: &Module<'_>, plan: &Plan, compiled: Vec<Compiled>, opts: &Op
         });
         bytes.extend_from_slice(&c.code);
     }
+    (bytes, functions)
+}
+
+/// Every function's references resolved in place, each target's offset found by `find`.
+fn resolve(bytes: &mut [u8], compiled: &[Compiled], functions: &[Function], find: impl Fn(&UserExternalName) -> Result<usize, String>) -> Result<(), String> {
+    for (c, f) in compiled.iter().zip(functions) {
+        for r in &c.relocs {
+            let p = f.offset + r.offset as usize;
+            let s = (find(&r.target)? as i64 + r.addend) as u64;
+            let mut insn = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
+            match r.kind {
+                binemit::Reloc::Arm64Call => {
+                    let d = s as i64 - p as i64;
+                    if d % 4 != 0 || d >= 1 << 27 || d < -(1 << 27) {
+                        return Err(format!("a call out of BL's reach ({d} bytes)"));
+                    }
+                    insn = (insn & 0xFC00_0000) | ((d >> 2) as u32 & 0x03FF_FFFF);
+                }
+                binemit::Reloc::Aarch64AdrPrelPgHi21 => {
+                    let pages = ((s & !0xFFF) as i64 - (p as u64 & !0xFFF) as i64) >> 12;
+                    let v = pages as u32;
+                    insn = (insn & 0x9F00_001F) | ((v & 3) << 29) | (((v >> 2) & 0x7_FFFF) << 5);
+                }
+                binemit::Reloc::Aarch64AddAbsLo12Nc => {
+                    insn = (insn & 0xFFC0_03FF) | (((s & 0xFFF) as u32) << 10);
+                }
+                other => return Err(format!("a relocation toka does not resolve: {other:?}")),
+            }
+            bytes[p..p + 4].copy_from_slice(&insn.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// The header's branch to the entry (the first function), or `brk #0` for a library; the tail word; then the checker over every function and over the whole text.
+fn finish(mut bytes: Vec<u8>, functions: Vec<Function>, text_len: usize, tail: u64, unresolved: Vec<String>, opts: &Options) -> Result<Image, String> {
+    let word0 = if opts.library { BRK_0 } else { 0x1400_0000u32 | (functions[0].offset as u32 >> 2) };
+    bytes[0..4].copy_from_slice(&word0.to_le_bytes());
+    bytes[16..24].copy_from_slice(&tail.to_le_bytes());
+    // The checker, function by function, so a refusal names its function.
+    let mode = sandbox_mode(opts.mask);
+    let mut checked = 0;
+    let mut refused = vec![];
+    for f in &functions {
+        let span = align(f.len, 4);
+        match ferros_sandbox::check_image_with(&bytes[f.offset..f.offset + span], mode, opts.bti) {
+            Ok(n) => checked += n,
+            Err(v) => refused.push(format!("{:?} at +G#{:X}: G#{:08X} {:?}", f.name, v.offset, v.insn, v.why)),
+        }
+    }
+    if !refused.is_empty() {
+        return Err(format!("the checker refused {} function(s):\n{}", refused.len(), refused.join("\n")));
+    }
+    // And the whole text as the kernel checks it at stow, the header included.
+    ferros_sandbox::check_image_with(&bytes[..text_len], mode, opts.bti).map_err(|v| format!("the checker refused the image at +G#{:X}: G#{:08X} {:?}", v.offset, v.insn, v.why))?;
+    Ok(Image { bytes, text_len, functions, checked, tail, unresolved })
+}
+
+pub fn link(module: &Module<'_>, plan: &Plan, compiled: Vec<Compiled>, opts: &Options) -> Result<Image, String> {
+    let (mut bytes, functions) = lay_out_code(&compiled);
     let text_len = bytes.len();
 
     // The data areas, from the page after the code: the kernel maps the declared text's pages read-only and executable, the rest of its last page with them (2026-11-26, the first run on the Pro: the `syscall_x1` cell 8 bytes past the code took a write permission fault), as payload.ld aligns .rodata.
@@ -154,37 +217,8 @@ pub fn link(module: &Module<'_>, plan: &Plan, compiled: Vec<Compiled>, opts: &Op
         }
     }
 
-    // The references.
-    for (c, f) in compiled.iter().zip(&functions) {
-        for r in &c.relocs {
-            let p = f.offset + r.offset as usize;
-            let s = (find(&r.target)? as i64 + r.addend) as u64;
-            let mut insn = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
-            match r.kind {
-                binemit::Reloc::Arm64Call => {
-                    let d = s as i64 - p as i64;
-                    if d % 4 != 0 || d >= 1 << 27 || d < -(1 << 27) {
-                        return Err(format!("a call out of BL's reach ({d} bytes)"));
-                    }
-                    insn = (insn & 0xFC00_0000) | ((d >> 2) as u32 & 0x03FF_FFFF);
-                }
-                binemit::Reloc::Aarch64AdrPrelPgHi21 => {
-                    let pages = ((s & !0xFFF) as i64 - (p as u64 & !0xFFF) as i64) >> 12;
-                    let v = pages as u32;
-                    insn = (insn & 0x9F00_001F) | ((v & 3) << 29) | (((v >> 2) & 0x7_FFFF) << 5);
-                }
-                binemit::Reloc::Aarch64AddAbsLo12Nc => {
-                    insn = (insn & 0xFFC0_03FF) | (((s & 0xFFF) as u32) << 10);
-                }
-                other => return Err(format!("a relocation toka does not resolve: {other:?}")),
-            }
-            bytes[p..p + 4].copy_from_slice(&insn.to_le_bytes());
-        }
-    }
+    resolve(&mut bytes, &compiled, &functions, find)?;
 
-    // The header's branch to the entry, the first function.
-    let word0 = if opts.library { BRK_0 } else { 0x1400_0000u32 | (functions[0].offset as u32 >> 2) };
-    bytes[0..4].copy_from_slice(&word0.to_le_bytes());
     // The tail: memory 0's reserve past the image's end, zeroed by the kernel at spawn.
     let tail = match own.first() {
         Some(&m) => {
@@ -197,23 +231,66 @@ pub fn link(module: &Module<'_>, plan: &Plan, compiled: Vec<Compiled>, opts: &Op
         }
         None => 0,
     };
-    bytes[16..24].copy_from_slice(&tail.to_le_bytes());
+    finish(bytes, functions, text_len, tail, vec![], opts)
+}
 
-    // The checker, function by function, so a refusal names its function.
-    let mode = sandbox_mode(opts.mask);
-    let mut checked = 0;
-    let mut refused = vec![];
-    for f in &functions {
-        let span = align(f.len, 4);
-        match ferros_sandbox::check_image_with(&bytes[f.offset..f.offset + span], mode, opts.bti) {
-            Ok(n) => checked += n,
-            Err(v) => refused.push(format!("{:?} at +G#{:X}: G#{:08X} {:?}", f.name, v.offset, v.insn, v.why)),
+/// A data area for `link_data`: its symbol (in `NS_DATA`), its alignment, its bytes.
+pub struct Blob {
+    pub sym: u32,
+    pub align: usize,
+    pub bytes: Vec<u8>,
+}
+
+/// A 32-bit cell `at` bytes into blob `blob`, filled with `target`'s offset less `base`'s once both are placed (a vtable slot: the method's offset from the class table).
+pub struct Fixup {
+    pub blob: u32,
+    pub at: usize,
+    pub target: UserExternalName,
+    pub base: UserExternalName,
+}
+
+/// What a front end other than WebAssembly's hands the linker: its data areas in order, the cells that point into the code, the heap that follows the image, and the names it imports.
+pub struct Data {
+    pub blobs: Vec<Blob>,
+    pub fixups: Vec<Fixup>,
+    /// The heap's symbol: placed on the page after the image's last byte, its reserve (2^`opts.memory_reserve_log2` bytes) the zeroed tail the kernel maps past the image.
+    pub heap: u32,
+    /// The imported names, by index in `NS_IMPORT`: each call of one lands on the function named `unresolved_stub` until a library defines it.
+    pub imports: Vec<String>,
+    pub unresolved_stub: UserExternalName,
+}
+
+/// Link a front end's functions and data (the DEX path, docs/APK.md "The runtime model"): the code as `link` lays it, the blobs from the next page, the heap on the page after them, every reference resolved, the checker over all of it.
+pub fn link_data(compiled: Vec<Compiled>, data: &Data, opts: &Options) -> Result<Image, String> {
+    let (mut bytes, functions) = lay_out_code(&compiled);
+    let text_len = bytes.len();
+    bytes.resize(align(bytes.len(), PAGE), 0);
+    let mut symbols: Vec<(UserExternalName, usize)> = functions.iter().map(|f| (f.name.clone(), f.offset)).collect();
+    for b in &data.blobs {
+        bytes.resize(align(bytes.len(), b.align), 0);
+        symbols.push((UserExternalName::new(NS_DATA, b.sym), bytes.len()));
+        bytes.extend_from_slice(&b.bytes);
+    }
+    bytes.resize(align(bytes.len(), PAGE), 0);
+    symbols.push((UserExternalName::new(NS_DATA, data.heap), bytes.len()));
+    let stub = symbols.iter().find(|(n, _)| *n == data.unresolved_stub).map(|(_, at)| *at).ok_or("the unresolved-import stub is not among the functions")?;
+    // Linear: a few dozen symbols, and each name is looked up once per reference.
+    let find = |name: &UserExternalName| -> Result<usize, String> {
+        if let Some((_, at)) = symbols.iter().find(|(n, _)| n == name) {
+            return Ok(*at);
         }
+        match name.namespace {
+            NS_IMPORT if (name.index as usize) < data.imports.len() => Ok(stub),
+            _ => Err(format!("no symbol {name:?}")),
+        }
+    };
+    for f in &data.fixups {
+        let blob = find(&UserExternalName::new(NS_DATA, f.blob))?;
+        let rel = find(&f.target)? as i64 - find(&f.base)? as i64;
+        let rel = i32::try_from(rel).map_err(|_| format!("a data cell's target {:?} is out of an i32's reach", f.target))?;
+        bytes[blob + f.at..blob + f.at + 4].copy_from_slice(&rel.to_le_bytes());
     }
-    if !refused.is_empty() {
-        return Err(format!("the checker refused {} function(s):\n{}", refused.len(), refused.join("\n")));
-    }
-    // And the whole text as the kernel checks it at stow, the header included.
-    ferros_sandbox::check_image_with(&bytes[..text_len], mode, opts.bti).map_err(|v| format!("the checker refused the image at +G#{:X}: G#{:08X} {:?}", v.offset, v.insn, v.why))?;
-    Ok(Image { bytes, text_len, functions, checked, tail })
+    resolve(&mut bytes, &compiled, &functions, find)?;
+    let tail = 1u64 << opts.memory_reserve_log2;
+    finish(bytes, functions, text_len, tail, data.imports.clone(), opts)
 }

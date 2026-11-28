@@ -2,6 +2,7 @@
 //! WebAssembly, forked and extended where ferros needs it, compiled by the Cranelift fork into aarch64 that ferros's sandbox checker accepts: every memory access masked into the arc as it is emitted.
 //! It runs on the developer's machine today and, under trust model A, on the device at stow (the device compiles everything it runs).
 
+pub mod dex;
 pub mod environ;
 pub mod link;
 pub mod module;

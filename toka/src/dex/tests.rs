@@ -1,0 +1,368 @@
+//! Host tests on the scribble pad (toka/tests/apk/pad): its classes.dex parsed, decoded, scanned and compiled.
+//! The DEX and the APK are fixtures beside the source (tests/apk/pad/pad.dex, pad.apk), copied from build/ after toka/tests/apk/pad/build.sh (the Android SDK, on the developer's machine only): the pad is ferros's own code, 12 KB in all, so the tests run on a fresh clone.
+
+use super::insn::{BinOp, Cmp, Cond, Invoke, Kind, Num, Op, UnOp, Width};
+use super::*;
+use crate::Options;
+
+fn pad_path(file: &str) -> String {
+    format!("{}/tests/apk/pad/{file}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn pad_bytes() -> Vec<u8> {
+    let path = pad_path("pad.dex");
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e} (the fixture copied from build/ after toka/tests/apk/pad/build.sh)"))
+}
+
+fn pad() -> Dex {
+    parse(&pad_bytes()).unwrap()
+}
+
+/// A method of the pad by class and name.
+fn method<'a>(dex: &'a Dex, class: &str, name: &str) -> &'a EncodedMethod {
+    let def = dex.classes.iter().find(|c| dex.type_desc(c.class) == class).unwrap();
+    dex.methods_of(def).find(|m| dex.method_name(m.method) == name).unwrap()
+}
+
+/// SURFACE.md's members, as import names: what the pad calls of the library and the one static field it reads.
+const SURFACE: [&str; 23] = [
+    "android.app.Activity.<init>()V",
+    "android.app.Activity.onCreate(Landroid/os/Bundle;)V",
+    "android.app.Activity.setContentView(Landroid/view/View;)V",
+    "android.graphics.Canvas.drawColor(I)V",
+    "android.graphics.Canvas.drawLine(FFFFLandroid/graphics/Paint;)V",
+    "android.graphics.Canvas.drawRect(FFFFLandroid/graphics/Paint;)V",
+    "android.graphics.Color.rgb(III)I",
+    "android.graphics.Paint$Cap.ROUND:Landroid/graphics/Paint$Cap;",
+    "android.graphics.Paint.<init>()V",
+    "android.graphics.Paint.setAntiAlias(Z)V",
+    "android.graphics.Paint.setColor(I)V",
+    "android.graphics.Paint.setStrokeCap(Landroid/graphics/Paint$Cap;)V",
+    "android.graphics.Paint.setStrokeWidth(F)V",
+    "android.view.MotionEvent.getActionMasked()I",
+    "android.view.MotionEvent.getX()F",
+    "android.view.MotionEvent.getY()F",
+    "android.view.View.<init>(Landroid/content/Context;)V",
+    "android.view.View.invalidate()V",
+    "java.util.ArrayList.<init>()V",
+    "java.util.ArrayList.add(Ljava/lang/Object;)Z",
+    "java.util.ArrayList.clear()V",
+    "java.util.ArrayList.get(I)Ljava/lang/Object;",
+    "java.util.ArrayList.size()I",
+];
+
+#[test]
+fn header_verifies() {
+    let bytes = pad_bytes();
+    assert_eq!(bytes.len(), 3172);
+    let dex = parse(&bytes).unwrap();
+    assert_eq!(dex.version, 38);
+    assert_eq!(dex.checksum, 0x0456_ED61);
+    assert_eq!(dex.checksum, sha1::adler32(&bytes[12..]));
+    assert_eq!(dex.signature, sha1::digest(&bytes[32..]));
+    assert_eq!((dex.strings.len(), dex.types.len(), dex.protos.len(), dex.fields.len(), dex.methods.len()), (67, 19, 18, 9, 29));
+}
+
+#[test]
+fn strings_decode() {
+    let dex = pad();
+    let has = |s: &str| dex.strings.iter().any(|x| x.text == s && x.exact);
+    // Descriptors, names, a source file, and drawLine's shorty.
+    for s in ["Lorg/ferros/pad/PadView;", "Lorg/ferros/pad/PadActivity;", "onTouchEvent", "<init>", "[F", "Landroid/graphics/Paint$Cap;", "ROUND", "PadView.java", "VFFFFL"] {
+        assert!(has(s), "{s}");
+    }
+    assert_eq!(dex.proto_desc(dex.methods[3].proto), "(FFFFLandroid/graphics/Paint;)V");
+    assert_eq!(dex.type_desc(dex.classes[1].class), "Lorg/ferros/pad/PadView;");
+    // Every string's UTF-16 units agree with its text (the pad's are all ASCII).
+    assert!(dex.strings.iter().all(|s| s.units.len() == s.text.chars().count()));
+}
+
+#[test]
+fn classes_and_methods() {
+    let dex = pad();
+    // d8 emits the two classes and nothing else: no R class (no resources), no lambdas, no synthetic accessors.
+    let names: Vec<&str> = dex.classes.iter().map(|c| dex.type_desc(c.class)).collect();
+    assert_eq!(names, ["Lorg/ferros/pad/PadActivity;", "Lorg/ferros/pad/PadView;"]);
+    assert_eq!(dex.type_desc(dex.classes[0].superclass.unwrap()), "Landroid/app/Activity;");
+    assert_eq!(dex.type_desc(dex.classes[1].superclass.unwrap()), "Landroid/view/View;");
+    assert_eq!(dex.classes[1].instance_fields.len(), 8);
+    // (class, method, registers, ins, outs, code units, instructions), as dexdump reads them.
+    let want = [
+        ("Lorg/ferros/pad/PadActivity;", "<init>", 1, 1, 1, 4, 2),
+        ("Lorg/ferros/pad/PadActivity;", "onCreate", 2, 2, 2, 12, 5),
+        ("Lorg/ferros/pad/PadView;", "<init>", 4, 2, 3, 48, 22),
+        ("Lorg/ferros/pad/PadView;", "inSquare", 6, 3, 0, 33, 20),
+        ("Lorg/ferros/pad/PadView;", "onDraw", 10, 2, 6, 71, 41),
+        ("Lorg/ferros/pad/PadView;", "onSizeChanged", 5, 5, 2, 22, 15),
+        ("Lorg/ferros/pad/PadView;", "onTouchEvent", 11, 2, 3, 89, 46),
+    ];
+    for (class, name, regs, ins, outs, units, count) in want {
+        let code = method(&dex, class, name).code.as_ref().unwrap();
+        assert_eq!((code.registers, code.ins, code.outs, code.insns.len()), (regs, ins, outs, units), "{class}.{name}");
+        let insns = insn::decode(&code.insns).unwrap();
+        assert_eq!(insns.len(), count, "{class}.{name}");
+        assert_eq!(insns.iter().map(|i| i.len as usize).sum::<usize>(), units, "{class}.{name}: every code unit decoded");
+        assert!(code.tries.is_empty());
+    }
+}
+
+#[test]
+fn on_touch_event_decodes_whole() {
+    let dex = pad();
+    let code = method(&dex, "Lorg/ferros/pad/PadView;", "onTouchEvent").code.as_ref().unwrap();
+    let got: Vec<(u32, Op)> = insn::decode(&code.insns).unwrap().into_iter().map(|i| (i.at, i.op)).collect();
+    let iv = |method: u32, args: &[u16]| Op::Invoke { kind: Invoke::Virtual, method, args: args.to_vec() };
+    let c = |dst: u16, value: i32| Op::Const { dst, value };
+    let aput = |src: u16, array: u16, index: u16| Op::ArrayPut { kind: Kind::Int, src, array, index };
+    let iput = |src: u16, field: u32| Op::InstancePut { kind: Kind::Int, src, obj: 9, field };
+    let want: Vec<(u32, Op)> = vec![
+        (0x00, iv(0x0B, &[10])),
+        (0x03, Op::MoveResult { dst: 0, width: Width::Single }),
+        (0x04, iv(0x0C, &[10])),
+        (0x07, Op::MoveResult { dst: 1, width: Width::Single }),
+        (0x08, iv(0x0D, &[10])),
+        (0x0B, Op::MoveResult { dst: 10, width: Width::Single }),
+        (0x0C, c(2, 3)),
+        (0x0D, c(3, 0)),
+        (0x0E, c(4, 4)),
+        (0x0F, c(5, 2)),
+        (0x10, c(6, 1)),
+        (0x11, Op::IfZ { cond: Cond::Ne, a: 0, target: 0x38 }),
+        (0x13, Op::Invoke { kind: Invoke::Direct, method: 0x18, args: vec![9, 1, 10] }),
+        (0x16, Op::MoveResult { dst: 0, width: Width::Single }),
+        (0x17, Op::BinaryLit { op: BinOp::Xor, dst: 7, a: 0, lit: 1 }),
+        (0x19, Op::InstancePut { kind: Kind::Boolean, src: 7, obj: 9, field: 2 }),
+        (0x1B, Op::InstanceGet { kind: Kind::Object, dst: 7, obj: 9, field: 6 }),
+        (0x1D, Op::IfZ { cond: Cond::Ne, a: 0, target: 0x2D }),
+        (0x1F, Op::NewArray { dst: 0, size: 4, ty: 0x12 }),
+        (0x21, aput(1, 0, 3)),
+        (0x23, aput(10, 0, 6)),
+        (0x25, aput(1, 0, 5)),
+        (0x27, aput(10, 0, 2)),
+        (0x29, iv(0x10, &[7, 0])),
+        (0x2C, Op::Goto { target: 0x30 }),
+        (0x2D, iv(0x11, &[7])),
+        (0x30, iput(1, 4)),
+        (0x32, iput(10, 5)),
+        (0x34, iv(0x19, &[9])),
+        (0x37, Op::Goto { target: 0x58 }),
+        (0x38, Op::If { cond: Cond::Ne, a: 0, b: 5, target: 0x58 }),
+        (0x3A, Op::InstanceGet { kind: Kind::Boolean, dst: 0, obj: 9, field: 2 }),
+        (0x3C, Op::IfZ { cond: Cond::Eq, a: 0, target: 0x58 }),
+        (0x3E, Op::InstanceGet { kind: Kind::Object, dst: 0, obj: 9, field: 6 }),
+        (0x40, Op::InstanceGet { kind: Kind::Int, dst: 7, obj: 9, field: 4 }),
+        (0x42, Op::InstanceGet { kind: Kind::Int, dst: 8, obj: 9, field: 5 }),
+        (0x44, Op::NewArray { dst: 4, size: 4, ty: 0x12 }),
+        (0x46, aput(7, 4, 3)),
+        (0x48, aput(8, 4, 6)),
+        (0x4A, aput(1, 4, 5)),
+        (0x4C, aput(10, 4, 2)),
+        (0x4E, iv(0x10, &[0, 4])),
+        (0x51, iput(1, 4)),
+        (0x53, iput(10, 5)),
+        (0x55, iv(0x19, &[9])),
+        (0x58, Op::Return { src: 6, width: Width::Single }),
+    ];
+    assert_eq!(got, want);
+    assert_eq!(dex.method_desc(0x10), "Ljava/util/ArrayList;.add(Ljava/lang/Object;)Z");
+    assert_eq!(dex.field_desc(2), "Lorg/ferros/pad/PadView;.drawing:Z");
+    assert_eq!(dex.type_desc(0x12), "[F");
+}
+
+#[test]
+fn other_methods_decode_their_formats() {
+    let dex = pad();
+    let ops = |name| insn::decode(&method(&dex, "Lorg/ferros/pad/PadView;", name).code.as_ref().unwrap().insns).unwrap();
+    let draw = ops("onDraw");
+    assert_eq!(draw[1].op, Op::Invoke { kind: Invoke::Virtual, method: 2, args: vec![9, 0] });
+    assert_eq!(draw[7].op, Op::If { cond: Cond::Ge, a: 7, b: 2, target: 0x30 });
+    assert_eq!(draw[11].op, Op::CheckCast { reg: 2, ty: 0x12 });
+    assert_eq!(draw[13].op, Op::ArrayGet { kind: Kind::Int, dst: 2, array: 3, index: 0 });
+    assert_eq!(draw[26].op, Op::Invoke { kind: Invoke::Virtual, method: 3, args: vec![1, 2, 3, 4, 5, 6] });
+    assert_eq!(draw[27].op, Op::BinaryLit { op: BinOp::Add, dst: 7, a: 7, lit: 1 });
+    assert_eq!(draw[28].op, Op::Goto { target: 7 });
+    assert_eq!(draw[30].op, Op::Const { dst: 1, value: 0x4180_0000 });
+    assert_eq!(draw[31].op, Op::Binary { op: BinOp::Div, num: Num::Float, dst: 3, a: 0, b: 1 });
+    let square = ops("inSquare");
+    assert_eq!(square[2].op, Op::Binary { op: BinOp::Div, num: Num::Float, dst: 0, a: 0, b: 1 });
+    assert_eq!(square[7].op, Op::Cmp { cmp: Cmp::LFloat, dst: 2, a: 4, b: 2 });
+    assert_eq!(square[10].op, Op::Cmp { cmp: Cmp::GFloat, dst: 3, a: 4, b: 3 });
+    assert_eq!(square[8].op, Op::IfZ { cond: Cond::Lt, a: 2, target: 0x1F });
+    let size = ops("onSizeChanged");
+    assert_eq!(size[0].op, Op::Unary { op: UnOp::IntToFloat, dst: 3, src: 1 });
+    assert_eq!(size[6].op, Op::Binary { op: BinOp::Add, num: Num::Int, dst: 1, a: 1, b: 2 });
+    let init = ops("<init>");
+    assert_eq!(init[19].op, Op::StaticGet { kind: Kind::Object, dst: 2, field: 0 });
+    assert_eq!(init[8].op, Op::Invoke { kind: Invoke::Static, method: 5, args: vec![0, 0, 0] });
+}
+
+#[test]
+fn decoder_refuses() {
+    // An unused opcode, named with its code unit.
+    let e = insn::decode(&[0x0012, 0x003E]).unwrap_err();
+    assert!(e.why.contains("G#3E") && e.why.contains("code unit 1"), "{}", e.why);
+    // A method-handle opcode, named.
+    let e = insn::decode(&[0x00FA]).unwrap_err();
+    assert!(e.why.contains("invoke-polymorphic"), "{}", e.why);
+    // An instruction cut off by the method's end.
+    assert!(insn::decode(&[0x0013]).is_err());
+    // A branch into the middle of an instruction, and one before the start.
+    assert!(insn::decode(&[0x0013, 0x0005, 0xFF28]).unwrap_err().why.contains("no instruction starts"));
+    assert!(insn::decode(&[0xFE28]).is_err());
+    // A packed-switch whose payload is not one.
+    assert!(insn::decode(&[0x002B, 0x0003, 0x0000, 0x000E]).is_err());
+    // A sparse-switch with keys out of order.
+    let sparse = [0x002C, 0x0004, 0x0000, 0x000E, 0x0200, 0x0002, 0x0005, 0x0000, 0x0001, 0x0000, 0x0003, 0x0000, 0x0003, 0x0000];
+    assert!(insn::decode(&sparse).unwrap_err().why.contains("ascending"));
+    // And a well-formed packed-switch: two keys from 7, both to the return after it.
+    let packed = [0x002B, 0x0004, 0x0000, 0x000E, 0x0100, 0x0002, 0x0007, 0x0000, 0x0003, 0x0000, 0x0003, 0x0000];
+    let ok = insn::decode(&packed).unwrap();
+    assert_eq!(ok[0].op, Op::PackedSwitch { reg: 0, first_key: 7, targets: vec![3, 3] });
+    assert_eq!(ok[2].op, Op::Payload { kind: insn::PayloadKind::PackedSwitch });
+}
+
+#[test]
+fn parser_refuses() {
+    let good = pad_bytes();
+    let mut bad = good.clone();
+    bad[2000] ^= 1;
+    assert!(parse(&bad).unwrap_err().why.contains("checksum"));
+    let mut bad = good.clone();
+    bad[6] = b'4';
+    bad[7] = b'1';
+    assert!(parse(&bad).is_err());
+    assert!(parse(&good[..1000]).unwrap_err().why.contains("file_size"));
+    assert!(parse(b"not a dex at all").is_err());
+}
+
+#[test]
+fn scan_agrees_with_surface() {
+    let dex = pad();
+    let s = scan::scan(&dex).unwrap();
+    let mut want: Vec<String> = SURFACE.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    assert_eq!(s.imports(), want);
+    let classes: Vec<&str> = s.library.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(classes, ["android.app.Activity", "android.content.Context", "android.graphics.Canvas", "android.graphics.Color", "android.graphics.Paint", "android.graphics.Paint$Cap", "android.os.Bundle", "android.view.MotionEvent", "android.view.View", "java.lang.Object", "java.util.ArrayList"]);
+    assert_eq!(s.arrays, ["[F"]);
+    let over: Vec<&str> = s.overrides.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(over, ["Lorg/ferros/pad/PadActivity;.onCreate(Landroid/os/Bundle;)V", "Lorg/ferros/pad/PadView;.onDraw(Landroid/graphics/Canvas;)V", "Lorg/ferros/pad/PadView;.onSizeChanged(IIII)V", "Lorg/ferros/pad/PadView;.onTouchEvent(Landroid/view/MotionEvent;)Z"]);
+    assert!(s.notes.is_empty());
+}
+
+#[cfg(feature = "apk")]
+#[test]
+fn apk_unpacks_to_the_dex() {
+    let apk = std::fs::read(pad_path("pad.apk")).unwrap();
+    assert_eq!(dex_bytes(apk).unwrap(), pad_bytes());
+}
+
+#[test]
+fn model_lays_out_the_pad() {
+    let dex = pad();
+    let m = classes::Model::new(&dex).unwrap();
+    let view = m.classes.iter().find(|c| c.desc == "Lorg/ferros/pad/PadView;").unwrap();
+    // The class-id word, View's opaque 8 words, then the 8 fields of 8 bytes each in class_data's order (background first, width last).
+    assert_eq!(view.size, classes::HEADER + classes::LIBRARY_AREA + 8 * classes::FIELD);
+    assert_eq!(view.fields.first().map(|f| f.1), Some(classes::HEADER + classes::LIBRARY_AREA));
+    assert_eq!(dex.field_name(view.fields[0].0), "background");
+    // Its vtable: its three virtual methods, each new (View's are the library's).
+    let slots: Vec<&str> = view.vtable.iter().map(|&v| dex.method_name(v)).collect();
+    assert_eq!(slots, ["onDraw", "onSizeChanged", "onTouchEvent"]);
+    assert_eq!(m.resolve_method(0x19).unwrap(), classes::MethodTarget::Library { class: m.class_of_type(dex.methods[0x0E].class), import: "android.view.View.invalidate()V".into() });
+}
+
+fn sorted(v: &[String]) -> Vec<String> {
+    let mut v = v.to_vec();
+    v.sort();
+    v
+}
+
+#[test]
+fn pad_compiles_checker_clean() {
+    let bytes = pad_bytes();
+    let want = sorted(&SURFACE.map(String::from));
+    for opts in [Options::default(), Options { bti: true, ..Options::default() }, Options { mask: crate::Mask::Fixed(32), ..Options::default() }] {
+        // `compile` returns an image only once the checker has passed every function and the whole text.
+        let image = compile::compile(&bytes, &opts, None).unwrap();
+        assert!(image.checked > 0);
+        assert_eq!(sorted(&image.unresolved), want, "{opts:?}");
+        // No entry: a library image, word 0 `brk #0`.
+        assert_eq!(&image.bytes[0..4], &0xD420_0000u32.to_le_bytes());
+        assert_eq!(&image.bytes[8..16], b"ferrosRT");
+        // The pad's seven methods, the runtime's four (alloc, instance_of, memmove, memset) and the unresolved stub.
+        assert_eq!(image.functions.len(), 12);
+        assert_eq!(image.tail, 1 << opts.memory_reserve_log2);
+    }
+}
+
+/// The class table in the image: PadView's entry points at its vtable, and each slot at the function compiled from that method.
+#[test]
+fn vtable_cells_point_at_the_methods() {
+    let dex = pad();
+    let m = classes::Model::new(&dex).unwrap();
+    let image = compile::compile(&pad_bytes(), &Options::default(), None).unwrap();
+    // The class table is the first data area, on the page after the text.
+    let table = image.text_len.next_multiple_of(1 << 12);
+    let word = |at: usize| u32::from_le_bytes(image.bytes[at..at + 4].try_into().unwrap());
+    let id = m.classes.iter().position(|c| c.desc == "Lorg/ferros/pad/PadView;").unwrap();
+    let entry = table + id * classes::CLASS_ENTRY as usize;
+    assert_eq!(word(entry), m.class_of_type(dex.classes[1].superclass.unwrap()));
+    assert_eq!(word(entry + 8), m.classes[id].size);
+    let vt = table + word(entry + 4) as usize;
+    for (slot, &method) in m.classes[id].vtable.iter().enumerate() {
+        let target = (table as i64 + i64::from(word(vt + 4 * slot) as i32)) as usize;
+        let f = image.functions.iter().find(|f| f.offset == target).unwrap();
+        assert_eq!(f.name, cranelift_codegen::ir::UserExternalName::new(crate::environ::NS_FUNC, method), "slot {slot}");
+    }
+    // The well-known NullPointerException's entry: its superclass RuntimeException, its size the header and a library area.
+    let npe = table + classes::NULL_POINTER as usize * classes::CLASS_ENTRY as usize;
+    assert_eq!((word(npe), word(npe + 8)), (4, classes::HEADER + classes::LIBRARY_AREA));
+}
+
+#[test]
+fn entry_must_be_static() {
+    let Err(e) = compile::compile(&pad_bytes(), &Options::default(), Some("Lorg/ferros/pad/PadView;.onDraw")) else { panic!("onDraw taken as an entry") };
+    assert!(e.contains("not a static method"), "{e}");
+    assert!(compile::compile(&pad_bytes(), &Options::default(), Some("Lorg/ferros/pad/Nope;.main")).is_err());
+}
+
+/// The pad with a static method added in memory (no SDK step): `main()V` throws null inside a try whose catch-all returns, and the image gets an entry that calls it.
+/// It reaches what the pad alone does not: the entry, a raised NullPointerException, a handler, move-exception.
+#[test]
+fn entry_and_handlers_compile() {
+    let mut dex = pad();
+    let push_string = |dex: &mut Dex, s: &str| {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        dex.strings.push(DexString { units, text: s.into(), exact: true });
+        (dex.strings.len() - 1) as u32
+    };
+    let name = push_string(&mut dex, "main");
+    let view = dex.classes[1].class;
+    // ()V is PadActivity.<init>'s proto.
+    let proto = dex.methods[0].proto;
+    assert_eq!(dex.proto_desc(proto), "()V");
+    dex.methods.push(MethodId { class: view, proto, name });
+    let method = (dex.methods.len() - 1) as u32;
+    let npe = push_string(&mut dex, "Ljava/lang/NullPointerException;");
+    dex.types.push(npe);
+    let npe_type = (dex.types.len() - 1) as u32;
+    // const/4 v0, 0; throw v0; move-exception v0; return-void; the try covers the first two, an NPE catch and a catch-all both at 2.
+    let code = Code {
+        registers: 1,
+        ins: 0,
+        outs: 0,
+        tries: vec![Try { start: 0, count: 2, handler: 0 }],
+        handlers: vec![Handler { offset: 1, catches: vec![(npe_type, 2)], catch_all: Some(2) }],
+        insns: vec![0x0012, 0x0027, 0x000D, 0x000E],
+        insns_at: 0,
+    };
+    dex.classes[1].direct_methods.push(EncodedMethod { method, access: ACC_STATIC, code: Some(code) });
+    let image = compile::compile_dex(&dex, &Options::default(), Some("Lorg/ferros/pad/PadView;.main")).unwrap();
+    // An entry: word 0 branches to the first function, the entry.
+    assert_eq!(u32::from_le_bytes(image.bytes[0..4].try_into().unwrap()) >> 26, 0b000101);
+    assert_eq!(image.functions[0].name, cranelift_codegen::ir::UserExternalName::new(crate::environ::NS_RUNTIME, crate::environ::RUNTIME_ENTRY));
+    // The pad's 12 functions, the entry, main, and the syscall stub.
+    assert_eq!(image.functions.len(), 15);
+    assert_eq!(sorted(&image.unresolved), sorted(&SURFACE.map(String::from)));
+}

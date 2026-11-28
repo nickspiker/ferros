@@ -1,6 +1,7 @@
-//! toka: compile a WebAssembly module (.wasm, or .wat text) into a masked ferros image the sandbox checker has passed (docs/TOKA.md).
+//! toka: compile a WebAssembly module (.wasm, or .wat text), or with `--dex` an app's classes.dex or APK (docs/APK.md), into a masked ferros image the sandbox checker has passed (docs/TOKA.md).
 //!
 //! Usage: toka <in.wasm|in.wat> [-o <out.bin>] [--fixed K] [--bti] [--reserve LOG2] [--lib]
+//!        toka --dex <classes.dex|app.apk> [-o <out.bin>] [--entry 'Lpkg/Class;.method'] [--fixed K] [--bti] [--reserve LOG2]
 
 use std::process::exit;
 use toka::{Mask, Options};
@@ -10,6 +11,8 @@ fn main() {
     let mut opts = Options::default();
     let mut input = None;
     let mut out = None;
+    let mut dex = false;
+    let mut entry: Option<String> = None;
     let mut k = 0;
     while k < args.len() {
         match args[k].as_str() {
@@ -23,6 +26,11 @@ fn main() {
                 opts.mask = Mask::Fixed(v);
             }
             "--bti" => opts.bti = true,
+            "--dex" => dex = true,
+            "--entry" => {
+                k += 1;
+                entry = Some(args.get(k).cloned().unwrap_or_else(|| usage("--entry needs a static method, Lpkg/Class;.method")));
+            }
             "--lib" => opts.library = true,
             "--reserve" => {
                 k += 1;
@@ -38,12 +46,16 @@ fn main() {
         eprintln!("toka: {input}: {e}");
         exit(2)
     });
-    let bytes = if input.ends_with(".wat") {
-        wat_to_wasm(&input)
+    if entry.is_some() && !dex {
+        usage("--entry names a DEX's static method: give --dex");
+    }
+    let result = if dex {
+        toka::dex::dex_bytes(raw).and_then(|bytes| toka::dex::compile::compile(&bytes, &opts, entry.as_deref()))
     } else {
-        raw
+        let bytes = if input.ends_with(".wat") { wat_to_wasm(&input) } else { raw };
+        toka::compile(&bytes, &opts)
     };
-    match toka::compile(&bytes, &opts) {
+    match result {
         Ok(image) => {
             if let Some(out) = out {
                 std::fs::write(&out, &image.bytes).unwrap_or_else(|e| {
@@ -61,6 +73,12 @@ fn main() {
                 image.text_len,
                 if opts.bti { " --bti" } else { "" }
             );
+            if !image.unresolved.is_empty() {
+                eprintln!("{} unresolved, each bound to the brk #1 stub until the library is linked in:", image.unresolved.len());
+                for name in &image.unresolved {
+                    eprintln!("  {name}");
+                }
+            }
         }
         Err(e) => {
             eprintln!("toka: {input}: {e}");
@@ -83,6 +101,6 @@ fn wat_to_wasm(path: &str) -> Vec<u8> {
 }
 
 fn usage(why: &str) -> ! {
-    eprintln!("toka: {why}\nusage: toka <in.wasm|in.wat> [-o <out.bin>] [--fixed K] [--bti] [--reserve LOG2] [--lib]");
+    eprintln!("toka: {why}\nusage: toka <in.wasm|in.wat> [-o <out.bin>] [--fixed K] [--bti] [--reserve LOG2] [--lib]\n       toka --dex <classes.dex|app.apk> [-o <out.bin>] [--entry 'Lpkg/Class;.method'] [--fixed K] [--bti] [--reserve LOG2]");
     exit(2)
 }

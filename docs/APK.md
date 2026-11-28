@@ -31,15 +31,39 @@ Building it needs the Android SDK on the developer's machine only, a build tool 
 
 ## The measure
 
-`dex-scan` (to come): lists every android.* and java.* class and method an APK's DEX references, the library's to-do list for that app, in the order to write it.
+`dex-scan <classes.dex|app.apk>` (toka/src/bin/dex-scan.rs): every method and field an app's DEX references and does not define, grouped by the library class that must provide it, with the classes it defines, the array types it names, the virtual methods it adds under a library class (the overrides the library calls), and the totals.
+Members are resolved as the compiler resolves them (an inherited member is its library class's: `PadView.invalidate` is `android.view.View.invalidate()V`), so the scan's list is the compiled image's unresolved list, name for name.
+On the pad it agrees with SURFACE.md: 11 library classes, 22 methods, 1 field, and `[F`.
 Run over the apps the owner uses, it says how far each one is from running, and which members unlock the most apps.
-Until it exists, SURFACE.md's dexdump pipeline does the same by hand.
+
+## The runtime model (decided for the first stage, 2026-11-28)
+
+- **The front end:** toka/src/dex: a DEX parser of ferros's own (035 thru 039, the Adler-32 and the SHA-1 checked, every offset and index checked as untrusted), a decoder of every Dalvik format into instructions (an unknown opcode is refused with its value and code unit), the class model, and the compiler to Cranelift IR; `toka --dex <classes.dex|app.apk> [--entry 'Lpkg/Class;.method']`.
+- **Registers:** each Dalvik register is a 64-bit variable; ints are held sign-extended, floats as their 32 bits, longs, doubles and references whole.
+- **Calls:** every method, the app's and the library's, takes the receiver and its arguments as i64 (ints, longs, references) or f64 (floats, doubles), and returns its value and then a thrown word.
+- **Objects** are heap allocations thru `ferros.alloc(bytes) -> i64`, a bump allocator in toka's runtime over a heap on the page after the image, its reserve (`--reserve`, default 2^26 bytes) the zeroed tail; nothing is freed and running out traps; the garbage collector comes later.
+- **An object** is a class-id word, then its instance fields, each 8 bytes (ints, floats and references alike for this stage), in class_data's order (d8 sorts fields by name; source order is not in the DEX).
+- **A library superclass's fields** come first, as an opaque area whose size the library will declare: 8 words per library class for now (provisional), none for java.lang.Object.
+- **Class ids** are the image's own: 0 is no class, then the runtime's well-known classes (Object, Throwable, Exception, RuntimeException, NullPointerException, IndexOutOfBoundsException, ArrayIndexOutOfBoundsException, NegativeArraySizeException, ClassCastException, ArithmeticException, String, Class), then every other reference type the DEX names.
+- **The class table** lives in the image's data area: per class its superclass id, its vtable's offset, its instance size and its array element size.
+- **Virtual calls** go thru the receiver's vtable, each slot a method's offset from the table, the slot resolved when compiling by walking the class's chain; an app override of a library method takes a new slot.
+- **Interface calls** are refused in this stage (interface tables come with invoke-interface), as are type tests against interfaces, library classes and arrays of references.
+- **Static fields** live in the data area, 8 bytes each, their initial numbers from static_values; a string or class constant there needs `<clinit>` and is refused for now; the entry runs every `<clinit>` in class_defs order before the named method (Java runs them lazily: a later stage).
+- **Strings:** a `const-string` is a reference to an object in the data area: the String class id, a length word, the UTF-16 code units.
+- **Arrays:** a class-id word (one id per array type), a length word, then the elements at their natural size (1, 2, 4 or 8 bytes); `aget` and `aput` check the index against the length and throw ArrayIndexOutOfBoundsException (the index is the app's, and Java's semantics demand the exception); `new-array` of a negative size throws NegativeArraySizeException.
+- **Exceptions:** every compiled method returns a thrown word, 0 for a normal return; each call site tests it and goes to the handler of the try range it is in (its catches matched in order by a walk of the class table, then its catch-all), else returns it upward; `throw` sets it; a null receiver, array or monitor throws a NullPointerException, a failed cast a ClassCastException, an int or long division by zero an ArithmeticException, each an object of its well-known class.
+- **Java's arithmetic, exactly:** MIN / -1 is MIN (Cranelift's trap avoided), float to int saturates with NaN to 0, shifts take the amount modulo the width; a floating remainder is refused until the runtime has an exact fmod.
+- **Monitors:** one thread per image today, so `monitor-enter` and `monitor-exit` keep only their null check.
+- **The library** is calls by name: a method of a class the DEX does not define compiles to an import named by its descriptor (`android.graphics.Canvas.drawLine(FFFFLandroid/graphics/Paint;)V`), a library static field read to a getter import (`android.graphics.Paint$Cap.ROUND:Landroid/graphics/Paint$Cap;`); a super constructor is an import like any other.
+  Until the library is linked in, each is bound to one `brk #1` stub and listed in the image's unresolved list; a virtual call of a library method that the app also overrides is refused (reaching both needs the library's dispatch), as are library instance fields and library static writes.
+- **The entry:** `--entry 'Lpkg/Class;.method'` names a static method of type `()V` or `(JJJ)V` (the grants offset, the input's offset and length); without one the image is a library image (word 0 `brk #0`), as the pad's is: an activity is launched by the library, which calls its `onCreate`.
 
 ## Status
 
 - **2026-11-28:** the pad builds on the host (classes.dex A#3172 bytes, pad.apk A#8608, signed with scheme v2 and v3), and its surface is listed.
-  Nothing runs on a device yet: no DEX front end, no library.
-- **Then:** the DEX front end compiling the pad's two classes checker-clean, the library's first classes, then the pad launched, drawn and touched on the Pro.
+- **2026-11-28, the DEX front end's first stage, on the host:** the parser, `dex-scan` and the compiler; the pad's two classes (seven methods) compile to a masked image the checker passes in ring, fixed and BTI mode (ring: 12 functions, A#3828 bytes of code, A#922 instructions, 0 refused), its 23 unresolved library members SURFACE.md's, name for name.
+  Nothing runs on a device yet: the library's classes are not written, and nothing collects garbage.
+- **Then:** the library (java.lang's core, ArrayList, then the pad's nine android.* classes) and its linking, the launch of an activity, the collector; then the pad launched, drawn and touched on the Pro.
 
 ## Open for the owner
 

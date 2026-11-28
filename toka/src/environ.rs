@@ -20,6 +20,8 @@ use std::borrow::Cow;
 pub const NS_FUNC: u32 = 0;
 pub const NS_DATA: u32 = 1;
 pub const NS_RUNTIME: u32 = 2;
+/// A DEX's library members by index into the image's import list (link.rs `Data::imports`): named calls the library will define, bound to the unresolved stub until then.
+pub const NS_IMPORT: u32 = 3;
 
 /// A data symbol's index: its kind in the high 16 bits, which one in the low.
 pub const DATA_GLOBALS: u32 = 0 << 16;
@@ -29,6 +31,14 @@ pub const DATA_MEMORY_PAGES: u32 = 3 << 16;
 pub const DATA_SEGMENT: u32 = 4 << 16;
 /// The second register (x1) the last `syscall` answered, for `syscall_x1` (one cell: toka images run one thread today).
 pub const DATA_SYSCALL_X1: u32 = 5 << 16;
+/// The DEX path's data (dex/compile.rs): the class table and its vtables, the static fields, the heap's bump cell and the heap, each string constant, each class object, each fill-array-data payload.
+pub const DATA_CLASSES: u32 = 6 << 16;
+pub const DATA_STATICS: u32 = 7 << 16;
+pub const DATA_HEAP_NEXT: u32 = 8 << 16;
+pub const DATA_HEAP: u32 = 9 << 16;
+pub const DATA_STRING: u32 = 10 << 16;
+pub const DATA_CLASS_OBJECT: u32 = 11 << 16;
+pub const DATA_ARRAY: u32 = 12 << 16;
 
 /// toka's runtime functions, compiled by toka itself (runtime.rs).
 pub const RUNTIME_MEMMOVE: u32 = 0;
@@ -40,6 +50,10 @@ pub const RUNTIME_ENTRY: u32 = 3;
 /// `now()` and `freq()`: the generic timer's count (`isb; mrs x0, cntvct_el0`) and rate (`mrs x0, cntfrq_el0`), the two system registers the checker lets EL0 read.
 pub const RUNTIME_NOW: u32 = 4;
 pub const RUNTIME_FREQ: u32 = 5;
+/// The DEX path's runtime (dex/compile.rs): `ferros.alloc(bytes) -> address`, the heap's bump allocator; `instance_of(object, class) -> 0 or 1`, a walk up the class table; the stub every unresolved library member is bound to (`brk #1`).
+pub const RUNTIME_ALLOC: u32 = 6;
+pub const RUNTIME_INSTANCE_OF: u32 = 7;
+pub const RUNTIME_UNRESOLVED: u32 = 8;
 
 /// Each global's slot in the globals area (a v128 needs 16).
 pub const GLOBAL_SLOT: u32 = 16;
