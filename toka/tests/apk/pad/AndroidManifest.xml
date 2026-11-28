@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The scribble pad: ferros's first APK, written to prove the install pipeline (docs/APK.md). -->
+<!-- No permissions, no resources, one activity. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.ferros.pad"
+    android:versionCode="1"
+    android:versionName="0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application android:label="Pad" android:hasCode="true">
+        <activity android:name=".PadActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
