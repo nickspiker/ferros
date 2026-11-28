@@ -1,0 +1,25 @@
+[package]
+name = "ferros_android"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "ferros's own Android library (docs/APK.md \"The library\"): the members an app's DEX calls, each a C-ABI function named by its descriptor's symbol (toka/src/dex/abi.rs), and the host loop that launches the app's activity on the display's app surface and the touch server, built masked once and linked by toka into every app's image."
+
+# The library's pure pieces (its objects, ArrayList, Paint, Color, the canvas's recording and its rendering thru fluor), host-tested.
+[lib]
+path = "src/lib.rs"
+
+# The masked image toka links (tools/ferros-masked-build.sh crates/android android --entry ferros_android_main): the exported members, the host loop's entry, the heap and the panic handler.
+[[bin]]
+name = "android"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+# fluor's no_std paint (its shapes, its `under`, its theme's colour conversion): the canvas draws thru it.
+fluor = { path = "../../../fluor", default-features = false }
+libm = "0.2"
+
+[target.'cfg(target_os = "none")'.dependencies]
+ferros_sys = { path = "../sys" }
+ferros_heap = { path = "../heap", features = ["process"] }

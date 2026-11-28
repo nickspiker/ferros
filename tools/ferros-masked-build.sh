@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # Build a payload as a sandboxed image (SANDBOX.md): every crate — the payload, core, alloc, compiler_builtins — compiled from source to assembly (nightly -Z build-std), assembled by ferros-as, which rewrites every instruction into the allowed forms as it assembles (SANDBOX.md "The masking assembler"), linked with the payload's own linker script (ld.lld), and refused unless the sandbox checker accepts every instruction.
 # Usage: tools/ferros-masked-build.sh <payload dir under payloads/> [bin name]   → target/masked/<bin>/<bin>.bin (flat image) and .elf
+#        tools/ferros-masked-build.sh <crate dir with a slash, e.g. crates/android> <bin name> [--entry SYM]   the same for a crate outside payloads/ (its own payload.ld beside its Cargo.toml); --entry names the image's entry symbol where it is not `_entry` (the Android library's is its host loop, docs/APK.md "The library").
 set -euo pipefail
 # FERROS_REPO: another checkout to build from (a worktree, thru a farm of links to its siblings: cargo is run with --manifest-path, so a linked path is kept as given); FERROS_MASKED_OUT: where the images go (default target/masked of the checkout); FERROS_AS: the ferros-as binary (default the checkout's target/ferros-as, built by tools/ferros-as/build.sh on first use).
 REPO=${FERROS_REPO:-/mnt/Harbor/Code/ferros}
 # --fixed K anywhere after the payload: fixed mode at arc size 2^K (SANDBOX.md, "Modes"): every address made safe by `bfi x26, xN, #0, #K`, the capsule sealed at that size; without it, ring mode.
 FIXED=""
+ENTRY=_entry
 ARGS=()
-while [ $# -gt 0 ]; do case $1 in --fixed) FIXED=$2; shift 2;; *) ARGS+=("$1"); shift;; esac; done
+while [ $# -gt 0 ]; do case $1 in --fixed) FIXED=$2; shift 2;; --entry) ENTRY=$2; shift 2;; *) ARGS+=("$1"); shift;; esac; done
 set -- "${ARGS[@]}"
 P=$1
 BIN=${2:-$1}
-CRATE=$(grep -m1 '^name' "$REPO/payloads/$P/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')
+# A name is a payload under payloads/; a path with a slash is a crate dir of the repo's own.
+case $P in */*) DIR=$REPO/$P;; *) DIR=$REPO/payloads/$P;; esac
+CRATE=$(grep -m1 '^name' "$DIR/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')
 OUT=${FERROS_MASKED_OUT:-$REPO/target/masked}/$BIN
 TD=$OUT/build
 mkdir -p "$OUT/s"
@@ -39,8 +43,8 @@ for s in $SRCS; do
 done
 # Position-independent, as the payloads' build.rs links them: every absolute address in data becomes an R_AARCH64_RELATIVE entry for ferros_sys::relocate() (a static link baked link-time offsets into vtables and slice pointers, and the first masked process that formatted a number branched to an arc offset, 2026-11-03).
 # The data on its own pages: the sandbox makes the text pages read-only and executable, and a small image whose .rodata shared the last text page faulted on its first relocation write (touch, 2026-11-03).
-sed 's/^\( *\)\.rodata : /\1. = ALIGN(4096);\n\1.rodata : /' "$REPO/payloads/$P/payload.ld" > "$OUT/payload.ld"
-ld.lld -T "$OUT/payload.ld" --gc-sections -e _entry -pie --no-dynamic-linker -z norelro -z notext -o "$OUT/$BIN.elf" "${OBJS[@]}"
+sed 's/^\( *\)\.rodata : /\1. = ALIGN(4096);\n\1.rodata : /' "$DIR/payload.ld" > "$OUT/payload.ld"
+ld.lld -T "$OUT/payload.ld" --gc-sections -e "$ENTRY" -pie --no-dynamic-linker -z norelro -z notext -o "$OUT/$BIN.elf" "${OBJS[@]}"
 aarch64-linux-gnu-objcopy -O binary "$OUT/$BIN.elf" "$OUT/$BIN.bin"
 aarch64-linux-gnu-objcopy -O binary -j .text "$OUT/$BIN.elf" "$OUT/$BIN.text"
 # The capsule declares how much of the image is instructions (the kernel's checker covers exactly that; .text comes first, payload.ld).

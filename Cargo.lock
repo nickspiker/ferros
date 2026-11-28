@@ -1606,6 +1606,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros_android"
+version = "0.1.0"
+dependencies = [
+ "ferros_heap",
+ "ferros_sys",
+ "fluor",
+ "libm",
+]
+
+[[package]]
 name = "ferros_cam"
 version = "0.1.0"
 dependencies = [

@@ -3,6 +3,7 @@
 //! It runs on the developer's machine today and, under trust model A, on the device at stow (the device compiles everything it runs).
 
 pub mod dex;
+pub mod elf;
 pub mod environ;
 pub mod link;
 pub mod module;

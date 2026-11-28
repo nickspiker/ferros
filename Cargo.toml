@@ -118,6 +118,7 @@ members = [
     "crates/weather",
     "crates/faces",
     "crates/photon_core",
+    "crates/android",
     "payloads/ip",
     "payloads/modem",
     "payloads/sensors",

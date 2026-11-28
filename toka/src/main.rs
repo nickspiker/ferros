@@ -2,6 +2,8 @@
 //!
 //! Usage: toka <in.wasm|in.wat> [-o <out.bin>] [--fixed K] [--bti] [--reserve LOG2] [--lib]
 //!        toka --dex <classes.dex|app.apk> [-o <out.bin>] [--entry 'Lpkg/Class;.method'] [--fixed K] [--bti] [--reserve LOG2]
+//!        toka --dex <classes.dex|app.apk> --with <library.elf> [--activity 'Lpkg/Class;'] [-o <out.bin>] [--text-len-out <file>] [--reserve LOG2]
+//! `--with` links the app against a masked library (crates/android's ELF, docs/APK.md "The library"): its members bound by symbol, its host loop the entry. `--text-len-out` writes the image's instruction bytes as decimal digits, for `ferros-bridge capsule --text-len`.
 
 use std::process::exit;
 use toka::{Mask, Options};
@@ -13,6 +15,9 @@ fn main() {
     let mut out = None;
     let mut dex = false;
     let mut entry: Option<String> = None;
+    let mut with: Option<String> = None;
+    let mut activity: Option<String> = None;
+    let mut text_len_out: Option<String> = None;
     let mut k = 0;
     while k < args.len() {
         match args[k].as_str() {
@@ -32,6 +37,18 @@ fn main() {
                 entry = Some(args.get(k).cloned().unwrap_or_else(|| usage("--entry needs a static method, Lpkg/Class;.method")));
             }
             "--lib" => opts.library = true,
+            "--with" => {
+                k += 1;
+                with = Some(args.get(k).cloned().unwrap_or_else(|| usage("--with needs the library's ELF")));
+            }
+            "--activity" => {
+                k += 1;
+                activity = Some(args.get(k).cloned().unwrap_or_else(|| usage("--activity needs a class, Lpkg/Class;")));
+            }
+            "--text-len-out" => {
+                k += 1;
+                text_len_out = Some(args.get(k).cloned().unwrap_or_else(|| usage("--text-len-out needs a file")));
+            }
             "--reserve" => {
                 k += 1;
                 opts.memory_reserve_log2 = args.get(k).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage("--reserve needs a power of two"));
@@ -49,7 +66,22 @@ fn main() {
     if entry.is_some() && !dex {
         usage("--entry names a DEX's static method: give --dex");
     }
-    let result = if dex {
+    if with.is_some() && (!dex || entry.is_some()) {
+        usage("--with links a DEX's app against its library, whose host loop is the entry: give --dex, and no --entry");
+    }
+    let library = with.as_ref().map(|path| {
+        let elf = std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("toka: {path}: {e}");
+            exit(2)
+        });
+        toka::elf::read(&elf).unwrap_or_else(|e| {
+            eprintln!("toka: {path}: {e}");
+            exit(1)
+        })
+    });
+    let result = if let Some(lib) = &library {
+        toka::dex::dex_bytes(raw).and_then(|bytes| toka::dex::compile::compile_app(&bytes, &opts, lib, activity.as_deref()))
+    } else if dex {
         toka::dex::dex_bytes(raw).and_then(|bytes| toka::dex::compile::compile(&bytes, &opts, entry.as_deref()))
     } else {
         let bytes = if input.ends_with(".wat") { wat_to_wasm(&input) } else { raw };
@@ -63,6 +95,15 @@ fn main() {
                     exit(2)
                 });
             }
+            if let Some(path) = &text_len_out {
+                std::fs::write(path, image.text_len.to_string()).unwrap_or_else(|e| {
+                    eprintln!("toka: {path}: {e}");
+                    exit(2)
+                });
+            }
+            if image.library.1 != 0 {
+                eprintln!("the library: {} bytes of text at +G#{:X}, its host loop the entry", image.library.1, image.library.0);
+            }
             eprintln!(
                 "{input}: {} functions, {} bytes of code, {} instructions, 0 refused; image {} bytes, tail {} bytes; capsule with --masked --text-len {}{}",
                 image.functions.len(),
@@ -74,7 +115,7 @@ fn main() {
                 if opts.bti { " --bti" } else { "" }
             );
             if !image.unresolved.is_empty() {
-                eprintln!("{} unresolved, each bound to the brk #1 stub until the library is linked in:", image.unresolved.len());
+                eprintln!("{} unresolved, each bound to the brk #1 stub until a library defines it:", image.unresolved.len());
                 for name in &image.unresolved {
                     eprintln!("  {name}");
                 }
@@ -101,6 +142,6 @@ fn wat_to_wasm(path: &str) -> Vec<u8> {
 }
 
 fn usage(why: &str) -> ! {
-    eprintln!("toka: {why}\nusage: toka <in.wasm|in.wat> [-o <out.bin>] [--fixed K] [--bti] [--reserve LOG2] [--lib]\n       toka --dex <classes.dex|app.apk> [-o <out.bin>] [--entry 'Lpkg/Class;.method'] [--fixed K] [--bti] [--reserve LOG2]");
+    eprintln!("toka: {why}\nusage: toka <in.wasm|in.wat> [-o <out.bin>] [--fixed K] [--bti] [--reserve LOG2] [--lib]\n       toka --dex <classes.dex|app.apk> [-o <out.bin>] [--entry 'Lpkg/Class;.method'] [--fixed K] [--bti] [--reserve LOG2]\n       toka --dex <classes.dex|app.apk> --with <library.elf> [--activity 'Lpkg/Class;'] [-o <out.bin>] [--text-len-out <file>] [--reserve LOG2]");
     exit(2)
 }

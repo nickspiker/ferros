@@ -22,6 +22,10 @@ pub const NS_DATA: u32 = 1;
 pub const NS_RUNTIME: u32 = 2;
 /// A DEX's library members by index into the image's import list (link.rs `Data::imports`): named calls the library will define, bound to the unresolved stub until then.
 pub const NS_IMPORT: u32 = 3;
+/// A linked library's own symbols (docs/APK.md "The library"), by index: `LIB_MAIN` its host loop, `LIB_TEXT` its text as one span in the image's function list.
+pub const NS_LIBRARY: u32 = 4;
+pub const LIB_MAIN: u32 = 0;
+pub const LIB_TEXT: u32 = 1;
 
 /// A data symbol's index: its kind in the high 16 bits, which one in the low.
 pub const DATA_GLOBALS: u32 = 0 << 16;
@@ -39,6 +43,8 @@ pub const DATA_HEAP: u32 = 9 << 16;
 pub const DATA_STRING: u32 = 10 << 16;
 pub const DATA_CLASS_OBJECT: u32 = 11 << 16;
 pub const DATA_ARRAY: u32 = 12 << 16;
+/// The app table a linked library reads (dex/abi.rs `APP_*`): the launcher activity, the class table, the heap, the trampolines, each class's callback slots.
+pub const DATA_APP: u32 = 13 << 16;
 
 /// toka's runtime functions, compiled by toka itself (runtime.rs).
 pub const RUNTIME_MEMMOVE: u32 = 0;
@@ -54,6 +60,9 @@ pub const RUNTIME_FREQ: u32 = 5;
 pub const RUNTIME_ALLOC: u32 = 6;
 pub const RUNTIME_INSTANCE_OF: u32 = 7;
 pub const RUNTIME_UNRESOLVED: u32 = 8;
+/// The trampolines a linked library calls an app thru (AAPCS64 in, toka's tail convention out; dex/abi.rs `APP_NEW_ACTIVITY`, `APP_CALLS`): a new launcher activity, and one per callback at `RUNTIME_CALLBACK` plus its index.
+pub const RUNTIME_NEW_ACTIVITY: u32 = 9;
+pub const RUNTIME_CALLBACK: u32 = 1 << 4;
 
 /// Each global's slot in the globals area (a v128 needs 16).
 pub const GLOBAL_SLOT: u32 = 16;

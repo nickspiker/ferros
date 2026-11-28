@@ -8,7 +8,8 @@
 
 use super::classes::{self, FieldTarget, Kind as ClassKind, MethodTarget, Model};
 use super::insn::{self, BinOp, Cmp, Cond, Insn, Invoke, Kind, Num, Op, UnOp, Width};
-use super::{ACC_STATIC, Code, Dex, EncodedMethod};
+use super::{ACC_STATIC, Code, Dex, EncodedMethod, abi};
+use crate::elf::Library;
 use crate::environ::*;
 use crate::link::{Blob, Data, Fixup, Image};
 use crate::{Compiled, Options, compile_function, runtime};
@@ -73,6 +74,23 @@ fn signature(dex: &Dex, proto: u32, is_static: bool) -> ir::Signature {
     }
     if let Some(r) = abi(ty_of(dex.type_desc(p.ret))) {
         sig.returns.push(AbiParam::new(r));
+    }
+    sig.returns.push(AbiParam::new(I64));
+    sig
+}
+
+/// A library member's signature (docs/APK.md "The library"): AAPCS64, so the library is plain Rust `extern "C"`; the receiver unless static and each parameter as `signature` passes them (i64, or f64 for a float or double), and back the thrown word alone for a void member, else the value's 64 bits and then the thrown word, in x0 and x1 (a Rust `#[repr(C)]` pair of two words; a float or double comes back as its f64's bits, which a pair of an f64 and an i64 returns in x0 by AAPCS64's rule for a mixed 16-byte struct).
+fn library_signature(dex: &Dex, proto: u32, is_static: bool) -> ir::Signature {
+    let p = &dex.protos[proto as usize];
+    let mut sig = ir::Signature::new(CallConv::SystemV);
+    if !is_static {
+        sig.params.push(AbiParam::new(I64));
+    }
+    for &t in &p.params {
+        sig.params.push(AbiParam::new(abi(ty_of(dex.type_desc(t))).unwrap()));
+    }
+    if abi(ty_of(dex.type_desc(p.ret))).is_some() {
+        sig.returns.push(AbiParam::new(I64));
     }
     sig.returns.push(AbiParam::new(I64));
     sig
@@ -211,6 +229,13 @@ impl<'a, 'f> Tr<'a, 'f> {
             }
             Ty::Double => self.b.ins().bitcast(F64, MemFlagsData::new(), r),
             _ => r,
+        }
+    }
+    /// A library member's value as it crosses (`library_signature`: always the 64 bits of an x register) to the type `signature` gives it: a float's or a double's f64 from its bits.
+    fn from_library(&mut self, t: Ty, v: Value) -> Value {
+        match t {
+            Ty::Float | Ty::Double => self.b.ins().bitcast(F64, MemFlagsData::new(), v),
+            _ => v,
         }
     }
     /// A value from a call (a parameter, a result), to its register form.
@@ -660,12 +685,13 @@ impl<'a, 'f> Tr<'a, 'f> {
                     FieldTarget::Library { import, .. } => {
                         // A field's type is never void (the parser refuses one), so it has an ABI type.
                         let t = ty_of(self.dex().type_desc(self.dex().fields[*field as usize].ty));
-                        let mut sig = ir::Signature::new(CallConv::Tail);
-                        sig.returns.extend([AbiParam::new(abi(t).unwrap()), AbiParam::new(I64)]);
+                        let mut sig = ir::Signature::new(CallConv::SystemV);
+                        sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
                         let name = self.import(import);
                         let r = self.call_named(name, sig, &[]);
                         self.check_thrown(pc, r[1]);
-                        self.from_abi(t, r[0])
+                        let v = self.from_library(t, r[0]);
+                        self.from_abi(t, v)
                     }
                     FieldTarget::Instance(_) => unreachable!(),
                 };
@@ -789,6 +815,7 @@ impl<'a, 'f> Tr<'a, 'f> {
             self.null_check(pc, vals[0]);
         }
         let sig = signature(dex, id.proto, is_static);
+        let ret = ty_of(dex.type_desc(dex.protos[id.proto as usize].ret));
         let target = self.m.resolve_method(method).map_err(|e| err(dex, self.method, pc, e))?;
         let results = match target {
             MethodTarget::App { method: m, is_static: s, slot } => {
@@ -822,12 +849,16 @@ impl<'a, 'f> Tr<'a, 'f> {
                     }
                 }
                 let name = self.import(import);
-                self.call_named(name, sig, &vals)
+                let sig = library_signature(dex, id.proto, is_static);
+                let mut r = self.call_named(name, sig, &vals);
+                if ret != Ty::Void {
+                    r[0] = self.from_library(ret, r[0]);
+                }
+                r
             }
         };
         let thrown = *results.last().unwrap();
         self.check_thrown(pc, thrown);
-        let ret = ty_of(dex.type_desc(dex.protos[id.proto as usize].ret));
         if ret != Ty::Void {
             let v = self.from_abi(ret, results[0]);
             self.b.def_var(self.result, v);
@@ -1270,8 +1301,15 @@ fn instance_of_function(config: TargetFrontendConfig) -> ir::Function {
     func
 }
 
-/// The image's entry (AAPCS64, from the header's branch with the kernel's x0 to x2): every class's `<clinit>` in class_defs order, then the named static method (`()V`, or `(JJJ)V` taking the grants offset, the input's offset and its length), then exit (syscall 0); an exception reaching here ends the process.
-fn entry_function(m: &Model, entry: u32, config: TargetFrontendConfig) -> ir::Function {
+/// What the image's entry runs after the `<clinit>`s: a static method of the DEX, or a linked library's host loop.
+#[derive(Clone, Copy)]
+enum Start {
+    Method(u32),
+    Library,
+}
+
+/// The image's entry (AAPCS64, from the header's branch with the kernel's x0 to x2): every class's `<clinit>` in class_defs order, then the named static method (`()V`, or `(JJJ)V` taking the grants offset, the input's offset and its length), or a linked library's host loop (dex/abi.rs `MAIN`: the kernel's three words and the app table's address), then exit (syscall 0); an exception reaching here ends the process.
+fn entry_function(m: &Model, start: Start, config: TargetFrontendConfig) -> ir::Function {
     let dex = m.dex;
     let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY);
     let mut sig = ir::Signature::new(CallConv::SystemV);
@@ -1298,8 +1336,23 @@ fn entry_function(m: &Model, entry: u32, config: TargetFrontendConfig) -> ir::Fu
             }
         }
     }
-    let takes = dex.protos[dex.methods[entry as usize].proto as usize].params.len();
-    call(&mut b, entry, if takes == 0 { &[] } else { &p });
+    match start {
+        Start::Method(entry) => {
+            let takes = dex.protos[dex.methods[entry as usize].proto as usize].params.len();
+            call(&mut b, entry, if takes == 0 { &[] } else { &p });
+        }
+        Start::Library => {
+            let mut sig = ir::Signature::new(CallConv::SystemV);
+            sig.params.extend((0..4).map(|_| AbiParam::new(I64)));
+            let sig = b.func.import_signature(sig);
+            let fname = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_LIBRARY, LIB_MAIN));
+            let f = b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: sig, colocated: true, patchable: false });
+            let name = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, DATA_APP));
+            let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(name), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
+            let app = b.ins().symbol_value(I64, gv);
+            b.ins().call(f, &[p[0], p[1], p[2], app]);
+        }
+    }
     let mut ssig = ir::Signature::new(CallConv::SystemV);
     ssig.params.extend((0..7).map(|_| AbiParam::new(I64)));
     ssig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
@@ -1360,16 +1413,38 @@ pub fn compile(bytes: &[u8], opts: &Options, entry: Option<&str>) -> Result<Imag
 }
 
 pub fn compile_dex(dex: &Dex, opts: &Options, entry: Option<&str>) -> Result<Image, String> {
+    build(dex, opts, entry, None)
+}
+
+/// An app linked with the library (docs/APK.md "The library"): the DEX compiled as `compile_dex` compiles it, its imports bound to the library's members by their symbols (dex/abi.rs `symbol`), the library's host loop as the entry, and the app table it reads; `activity` names the launcher activity (`Lpkg/Class;`) where the DEX has more than one.
+pub fn compile_app(bytes: &[u8], opts: &Options, library: &Library, activity: Option<&str>) -> Result<Image, String> {
+    let dex = super::parse(bytes).map_err(|e| e.to_string())?;
+    build(&dex, opts, None, Some((library, activity)))
+}
+
+fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, Option<&str>)>) -> Result<Image, String> {
     let model = Model::new(dex)?;
     let isa = crate::isa(opts)?;
     let config = isa.frontend_config();
     let mut sh = Shared::default();
     let mut compiled = vec![];
     let mut opts = opts.clone();
+    let mut launch = None;
     if let Some(e) = entry {
         let method = find_entry(dex, e)?;
-        let f = entry_function(&model, method, config);
+        let f = entry_function(&model, Start::Method(method), config);
         compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY))?);
+    } else if let Some((_, named)) = app {
+        let f = entry_function(&model, Start::Library, config);
+        compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY))?);
+        let (class, init) = launcher(&model, named)?;
+        compiled.push(compile_function(&*isa, new_activity_function(&model, class, init, config)?, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_ACTIVITY))?);
+        for (k, cb) in abi::CALLBACKS.iter().enumerate() {
+            let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_CALLBACK + k as u32);
+            compiled.push(compile_function(&*isa, callback_function(cb, name.clone(), config)?, name)?);
+        }
+        launch = Some(class);
+        opts.library = false;
     } else {
         opts.library = true;
     }
@@ -1392,7 +1467,7 @@ pub fn compile_dex(dex: &Dex, opts: &Options, entry: Option<&str>) -> Result<Ima
         };
         compiled.push(compile_function(&*isa, f, name)?);
     }
-    if entry.is_some() {
+    if entry.is_some() || app.is_some() {
         compiled.push(Compiled { name: ir::UserExternalName::new(NS_RUNTIME, RUNTIME_SYSCALL), code: runtime::syscall_stub(opts.bti), relocs: vec![] });
     }
     let unresolved = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_UNRESOLVED);
@@ -1436,6 +1511,172 @@ pub fn compile_dex(dex: &Dex, opts: &Options, entry: Option<&str>) -> Result<Ima
     for (k, a) in sh.arrays.iter().enumerate() {
         blobs.push(Blob { sym: DATA_ARRAY | k as u32, align: 8, bytes: a.clone() });
     }
-    let data = Data { blobs, fixups, heap: DATA_HEAP, imports: sh.imports, unresolved_stub: unresolved };
+    if let Some(class) = launch {
+        let (bytes, more) = app_table(&model, class, opts.memory_reserve_log2);
+        blobs.push(Blob { sym: DATA_APP, align: 8, bytes });
+        fixups.extend(more);
+    }
+    let data = Data { blobs, fixups, heap: DATA_HEAP, imports: sh.imports, unresolved_stub: unresolved, library: app.map(|(l, _)| l) };
     crate::link::link_data(compiled, &data, &opts)
+}
+
+/// The launcher activity: the class `named` (`Lpkg/Class;`), or the one class of the DEX whose chain reaches `android.app.Activity` (the manifest's MAIN/LAUNCHER is not read yet); its class id and its `<init>()V`.
+pub(crate) fn launcher(m: &Model, named: Option<&str>) -> Result<(u32, u32), String> {
+    let activity = |id: usize| {
+        let mut c = id;
+        while let ClassKind::Defined(_) = m.classes[c].kind {
+            c = m.classes[c].superclass as usize;
+        }
+        m.classes[c].desc == "Landroid/app/Activity;"
+    };
+    let found: Vec<usize> = (0..m.classes.len()).filter(|&id| matches!(m.classes[id].kind, ClassKind::Defined(_)) && activity(id)).collect();
+    let id = match named {
+        Some(n) => *found.iter().find(|&&id| m.classes[id].desc == n).ok_or_else(|| format!("--activity {n}: not a class of the DEX that extends android.app.Activity"))?,
+        None => match found.as_slice() {
+            [one] => *one,
+            [] => return Err("no class of the DEX extends android.app.Activity: nothing to launch".into()),
+            more => return Err(format!("{} activities ({}): name the launcher with --activity", more.len(), more.iter().map(|&id| m.classes[id].desc.as_str()).collect::<Vec<_>>().join(", "))),
+        },
+    };
+    let ClassKind::Defined(k) = m.classes[id].kind else { unreachable!() };
+    let def = &m.dex.classes[k];
+    let init = def
+        .direct_methods
+        .iter()
+        .find(|em| m.dex.method_name(em.method) == "<init>" && m.dex.proto_desc(m.dex.methods[em.method as usize].proto) == "()V" && em.code.is_some())
+        .ok_or_else(|| format!("{}: no constructor taking nothing (the library makes the activity as Android does)", m.classes[id].desc))?;
+    Ok((id as u32, init.method))
+}
+
+/// `new_activity() -> (object, thrown)` as AAPCS64 (dex/abi.rs `APP_NEW_ACTIVITY`): the launcher activity allocated, its class id stored, its constructor run.
+fn new_activity_function(m: &Model, class: u32, init: u32, config: TargetFrontendConfig) -> Result<ir::Function, String> {
+    let size = m.instance_size(class)?;
+    let mut sig = ir::Signature::new(CallConv::SystemV);
+    sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_ACTIVITY)), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let block = b.create_block();
+    b.switch_to_block(block);
+    let named = |b: &mut FunctionBuilder, name: ir::UserExternalName, sig: ir::Signature| {
+        let sig = b.func.import_signature(sig);
+        let fname = b.func.declare_imported_user_function(name);
+        b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: sig, colocated: true, patchable: false })
+    };
+    let mut asig = ir::Signature::new(CallConv::Tail);
+    asig.params.push(AbiParam::new(I64));
+    asig.returns.push(AbiParam::new(I64));
+    let alloc = named(&mut b, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ALLOC), asig);
+    let n = b.ins().iconst(I64, i64::from(size));
+    let c = b.ins().call(alloc, &[n]);
+    let obj = b.inst_results(c)[0];
+    let id = b.ins().iconst(I64, i64::from(class));
+    b.ins().store(MemFlagsData::trusted(), id, obj, Offset32::new(0));
+    let ctor = named(&mut b, ir::UserExternalName::new(NS_FUNC, init), signature(m.dex, m.dex.methods[init as usize].proto, false));
+    let c = b.ins().call(ctor, &[obj]);
+    let thrown = b.inst_results(c)[0];
+    b.ins().return_(&[obj, thrown]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    Ok(func)
+}
+
+/// The trampoline for callback `cb` (`name(params)ret`, dex/abi.rs `CALLBACKS`) as AAPCS64: `(method, receiver, a, b, c, d) -> (value, thrown)`, the method called in toka's tail convention with the receiver and the words its proto takes (an int narrowed to its 32 bits and sign-extended, as `to_abi` passes one), its value (0 for void) and thrown word returned.
+fn callback_function(cb: &str, name: ir::UserExternalName, config: TargetFrontendConfig) -> Result<ir::Function, String> {
+    let proto = cb.find('(').map(|k| &cb[k..]).ok_or_else(|| format!("callback {cb}: no proto"))?;
+    let (params, ret) = proto[1..].split_once(')').ok_or_else(|| format!("callback {cb}: no end to its parameters"))?;
+    let mut kinds = vec![];
+    let mut rest = params;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            'I' | 'Z' | 'B' | 'S' | 'C' => {
+                kinds.push(Ty::Int);
+                rest = &rest[1..];
+            }
+            'L' => {
+                kinds.push(Ty::Ref);
+                rest = &rest[rest.find(';').ok_or_else(|| format!("callback {cb}: a class name with no end"))? + 1..];
+            }
+            _ => return Err(format!("callback {cb}: a parameter of type {c}, which the trampolines do not pass (ints and references only)")),
+        }
+    }
+    // WHY the bound: the trampoline carries four words after the receiver; a callback taking more is a change to dex/abi.rs that must widen it first.
+    if kinds.len() > 4 {
+        return Err(format!("callback {cb}: more than four parameters"));
+    }
+    let returns = match ret {
+        "V" => false,
+        "I" | "Z" => true,
+        _ => return Err(format!("callback {cb}: a return of {ret}, which the trampolines do not carry")),
+    };
+    let mut sig = ir::Signature::new(CallConv::SystemV);
+    sig.params.extend((0..6).map(|_| AbiParam::new(I64)));
+    sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let p: Vec<Value> = b.block_params(block).to_vec();
+    let mut tsig = ir::Signature::new(CallConv::Tail);
+    tsig.params.push(AbiParam::new(I64));
+    let mut args = vec![p[1]];
+    for (k, t) in kinds.iter().enumerate() {
+        tsig.params.push(AbiParam::new(I64));
+        args.push(match t {
+            Ty::Int => {
+                let v = b.ins().ireduce(I32, p[2 + k]);
+                b.ins().sextend(I64, v)
+            }
+            _ => p[2 + k],
+        });
+    }
+    if returns {
+        tsig.returns.push(AbiParam::new(I64));
+    }
+    tsig.returns.push(AbiParam::new(I64));
+    let tsig = b.func.import_signature(tsig);
+    let call = b.ins().call_indirect(tsig, p[0], &args);
+    let r = b.inst_results(call).to_vec();
+    let (value, thrown) = if returns { (r[0], r[1]) } else { (b.ins().iconst(I64, 0), r[0]) };
+    b.ins().return_(&[value, thrown]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    Ok(func)
+}
+
+/// The app table (dex/abi.rs `APP_*`): its bytes, and the cells the linker fills with offsets from the table (the class table, the heap, the trampolines).
+pub(crate) fn app_table(m: &Model, activity: u32, reserve_log2: u32) -> (Vec<u8>, Vec<Fixup>) {
+    let n = m.classes.len();
+    let mut t = vec![0u8; abi::APP_SLOTS + 4 * n * abi::CALLBACKS.len()];
+    let put32 = |t: &mut Vec<u8>, at: usize, v: u32| t[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put32(&mut t, abi::APP_ACTIVITY, activity);
+    put32(&mut t, abi::APP_CLASS_COUNT, n as u32);
+    t[abi::APP_RESERVE..abi::APP_RESERVE + 8].copy_from_slice(&(1u64 << reserve_log2).to_le_bytes());
+    let base = ir::UserExternalName::new(NS_DATA, DATA_APP);
+    let cell = |at: usize, target: ir::UserExternalName| Fixup { blob: DATA_APP, at, target, base: base.clone() };
+    let mut fixups = vec![
+        cell(abi::APP_CLASSES, ir::UserExternalName::new(NS_DATA, DATA_CLASSES)),
+        cell(abi::APP_HEAP, ir::UserExternalName::new(NS_DATA, DATA_HEAP)),
+        cell(abi::APP_NEW_ACTIVITY, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_ACTIVITY)),
+    ];
+    for k in 0..abi::CALLBACKS.len() {
+        fixups.push(cell(abi::APP_CALLS + 4 * k, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_CALLBACK + k as u32)));
+    }
+    for (k, desc) in abi::LIBRARY_CLASSES.iter().enumerate() {
+        let id = m.classes.iter().position(|c| c.desc == *desc && c.kind == ClassKind::Library).unwrap_or(0);
+        put32(&mut t, abi::APP_LIBRARY_IDS + 4 * k, id as u32);
+    }
+    for (id, c) in m.classes.iter().enumerate() {
+        for (k, cb) in abi::CALLBACKS.iter().enumerate() {
+            let slot = c.vtable.iter().position(|&v| {
+                let mid = m.dex.methods[v as usize];
+                format!("{}{}", m.dex.string(mid.name), m.dex.proto_desc(mid.proto)) == *cb
+            });
+            let v = slot.map_or(-1i32, |s| s as i32);
+            t[abi::APP_SLOTS + 4 * (id * abi::CALLBACKS.len() + k)..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    (t, fixups)
 }

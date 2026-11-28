@@ -366,3 +366,138 @@ fn entry_and_handlers_compile() {
     assert_eq!(image.functions.len(), 15);
     assert_eq!(sorted(&image.unresolved), sorted(&SURFACE.map(String::from)));
 }
+
+// ---- the library (docs/APK.md "The library"): the symbols, the app table, and the link ----
+
+#[test]
+fn symbols_round_trip() {
+    for d in SURFACE.iter().chain(&["java.lang.Object.<init>()V", "a_b", "\u{e9}t\u{e9}"]) {
+        let s = abi::symbol(d);
+        assert!(s.starts_with(abi::PREFIX));
+        assert!(s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "{s}");
+        assert_eq!(abi::descriptor(&s).as_deref(), Some(*d));
+    }
+    assert_eq!(abi::symbol("android.graphics.Color.rgb(III)I"), "ferros_java_android_2Egraphics_2EColor_2Ergb_28III_29I");
+    // Names `symbol` never makes: no prefix, a stray byte, an escape cut short or not hex, bytes that are not UTF-8.
+    for bad in ["android_2Eview", "ferros_java_a.b", "ferros_java_ab_2", "ferros_java_ab_G0", "ferros_java__FF"] {
+        assert_eq!(abi::descriptor(bad), None, "{bad}");
+    }
+}
+
+/// abi.rs restates what the library needs of classes.rs; the two must agree.
+#[test]
+fn abi_agrees_with_the_class_model() {
+    assert_eq!(abi::HEADER, classes::HEADER);
+    assert_eq!(abi::AREA_WORDS as u32 * classes::FIELD, classes::LIBRARY_AREA);
+    assert_eq!(abi::CLASS_ENTRY as u32, classes::CLASS_ENTRY);
+    assert_eq!(abi::NULL_POINTER, classes::NULL_POINTER);
+    assert_eq!(classes::WELL_KNOWN[abi::NULL_POINTER as usize].0, "Ljava/lang/NullPointerException;");
+    assert_eq!(classes::WELL_KNOWN[abi::INDEX_OUT_OF_BOUNDS as usize].0, "Ljava/lang/IndexOutOfBoundsException;");
+}
+
+/// The pad's app table: PadActivity launches, its onCreate and PadView's three callbacks have slots, every other class keeps the library's, and the library classes the library makes objects of have their ids.
+#[test]
+fn the_pad_has_its_app_table() {
+    let dex = pad();
+    let m = classes::Model::new(&dex).unwrap();
+    let (activity, init) = compile::launcher(&m, None).unwrap();
+    assert_eq!(m.classes[activity as usize].desc, "Lorg/ferros/pad/PadActivity;");
+    assert_eq!(dex.method_name(init), "<init>");
+    let (t, fixups) = compile::app_table(&m, activity, 26);
+    let u32_at = |at: usize| u32::from_le_bytes(t[at..at + 4].try_into().unwrap());
+    assert_eq!(u32_at(abi::APP_ACTIVITY), activity);
+    assert_eq!(u32_at(abi::APP_CLASS_COUNT) as usize, m.classes.len());
+    assert_eq!(u64::from_le_bytes(t[abi::APP_RESERVE..abi::APP_RESERVE + 8].try_into().unwrap()), 1 << 26);
+    // The class table, the heap, the activity's maker and one trampoline per callback.
+    assert_eq!(fixups.len(), 3 + abi::CALLBACKS.len());
+    for (k, desc) in abi::LIBRARY_CLASSES.iter().enumerate() {
+        let id = u32_at(abi::APP_LIBRARY_IDS + 4 * k) as usize;
+        assert_eq!(&m.classes[id].desc, desc);
+    }
+    let slot = |class: &str, cb: usize| {
+        let id = m.classes.iter().position(|c| c.desc == class).unwrap();
+        u32_at(abi::APP_SLOTS + 4 * (id * abi::CALLBACKS.len() + cb)) as i32
+    };
+    let view = m.classes.iter().find(|c| c.desc == "Lorg/ferros/pad/PadView;").unwrap();
+    let at = |name: &str| view.vtable.iter().position(|&v| dex.method_name(v) == name).unwrap() as i32;
+    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_DRAW), at("onDraw"));
+    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_SIZE_CHANGED), at("onSizeChanged"));
+    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_TOUCH_EVENT), at("onTouchEvent"));
+    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_CREATE), -1);
+    assert_eq!(slot("Lorg/ferros/pad/PadActivity;", abi::ON_CREATE), 0);
+    assert_eq!(slot("Lorg/ferros/pad/PadActivity;", abi::ON_DRAW), -1);
+    assert_eq!(slot("Ljava/util/ArrayList;", abi::ON_DRAW), -1);
+}
+
+/// Every `bl` in toka's own functions (not the library's text), as (from, to) image offsets.
+fn calls(image: &crate::link::Image) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    for f in image.functions.iter().filter(|f| f.name.namespace != crate::environ::NS_LIBRARY) {
+        for at in (f.offset..f.offset + f.len).step_by(4) {
+            let w = u32::from_le_bytes(image.bytes[at..at + 4].try_into().unwrap());
+            if w & 0xFC00_0000 == 0x9400_0000 {
+                let d = ((w << 6) as i32 >> 6) as isize * 4;
+                out.push((at, (at as isize + d) as usize));
+            }
+        }
+    }
+    out
+}
+
+/// What every link of the pad with a library must show: no member unresolved, the header's branch and growing heap, the library's text inside the checked span, and each member's call landing on its symbol.
+fn assert_linked(image: &crate::link::Image, lib: &crate::elf::Library) {
+    assert!(image.unresolved.is_empty(), "{:?}", image.unresolved);
+    assert!(image.checked > 0);
+    assert_eq!(u32::from_le_bytes(image.bytes[0..4].try_into().unwrap()) >> 26, 0b000101);
+    assert_eq!(u32::from_le_bytes(image.bytes[4..8].try_into().unwrap()) & 1, 1);
+    assert_eq!(u64::from_le_bytes(image.bytes[48..56].try_into().unwrap()), crate::link::HEAP_DEVICE);
+    let (place, text) = image.library;
+    assert_eq!(place % (1 << 12), 0);
+    assert_eq!(text, lib.text_len);
+    assert_eq!(image.text_len, place + text);
+    assert_eq!(&image.bytes[place..place + text], &lib.image[..text]);
+    let targets: Vec<usize> = calls(image).into_iter().map(|(_, to)| to).collect();
+    let stub = image.functions.iter().find(|f| f.name == cranelift_codegen::ir::UserExternalName::new(crate::environ::NS_RUNTIME, crate::environ::RUNTIME_UNRESOLVED)).unwrap().offset;
+    assert!(!targets.contains(&stub), "a call still lands on the unresolved stub");
+    for d in SURFACE.iter() {
+        let at = place + lib.symbol(&abi::symbol(d)).unwrap() as usize;
+        assert!(targets.contains(&at), "no call lands on {d}'s symbol");
+    }
+    assert!(targets.contains(&(place + lib.symbol(abi::MAIN).unwrap() as usize)), "the entry does not call the host loop");
+}
+
+/// A library made in memory: a text of `brk #0` (which the checker accepts), the host loop at 0 and each member the pad calls at a word of its own.
+#[test]
+fn pad_links_with_a_library_in_memory() {
+    let mut symbols = vec![(abi::MAIN.to_string(), 0u64)];
+    for (k, d) in SURFACE.iter().enumerate() {
+        symbols.push((abi::symbol(d), 4 * (k as u64 + 1)));
+    }
+    let text_len = 4 * (SURFACE.len() + 1);
+    let mut image: Vec<u8> = (0..text_len / 4).flat_map(|_| 0xD420_0000u32.to_le_bytes()).collect();
+    image.resize(1 << 12, 0);
+    image.extend_from_slice(b"data");
+    let lib = crate::elf::Library { image, text_len, symbols };
+    let out = compile::compile_app(&pad_bytes(), &Options::default(), &lib, None).unwrap();
+    assert_linked(&out, &lib);
+    // The library's data at the same distance from its text as its own link put it.
+    assert_eq!(&out.bytes[out.library.0 + (1 << 12)..][..4], b"data");
+    // A member the library lacks stays unresolved, named.
+    let mut short = crate::elf::Library { image: lib.image.clone(), text_len, symbols: lib.symbols.clone() };
+    short.symbols.retain(|(n, _)| *n != abi::symbol("android.view.View.invalidate()V"));
+    let out = compile::compile_app(&pad_bytes(), &Options::default(), &short, None).unwrap();
+    assert_eq!(out.unresolved, ["android.view.View.invalidate()V"]);
+}
+
+/// The real library (crates/android, built masked): `TOKA_ANDROID_LIB`, or the masked build's default place (`tools/ferros-masked-build.sh crates/android android --entry ferros_android_main` → target/masked/android/android.elf).
+/// Ignored by default: it needs the masked build (nightly, ferros-as); `cargo test -- --ignored` runs it.
+#[test]
+#[ignore = "needs crates/android built masked (TOKA_ANDROID_LIB or target/masked/android/android.elf)"]
+fn pad_links_with_the_android_library() {
+    let path = std::env::var("TOKA_ANDROID_LIB").unwrap_or_else(|_| format!("{}/../target/masked/android/android.elf", env!("CARGO_MANIFEST_DIR")));
+    let elf = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let lib = crate::elf::read(&elf).unwrap();
+    // `compile_app` returns an image only once the checker passed every function and the whole text, the library's included.
+    let image = compile::compile_app(&pad_bytes(), &Options::default(), &lib, None).unwrap();
+    assert_linked(&image, &lib);
+}

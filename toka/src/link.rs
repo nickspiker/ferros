@@ -6,6 +6,7 @@
 
 use crate::environ::*;
 use crate::module::Module;
+use crate::elf::Library;
 use crate::{Compiled, Mask, Options};
 use cranelift_codegen::binemit;
 use cranelift_codegen::ir::UserExternalName;
@@ -34,8 +35,10 @@ pub struct Image {
     pub checked: usize,
     /// The zeroed bytes past the image the kernel maps at spawn (the header's tail word): memory 0's reserve beyond what the image carries.
     pub tail: u64,
-    /// Names the image calls that nothing in it defines (a DEX's library members): each bound to one `brk #1` stub until the library is linked in, listed here; empty for a WebAssembly module.
+    /// Names the image calls that nothing in it defines (a DEX's library members): each bound to one `brk #1` stub until the library is linked in, listed here; empty for a WebAssembly module, and for an app whose library defines every member it calls.
     pub unresolved: Vec<String>,
+    /// A linked library's place: its first byte's offset in the image and its text's length (0, 0 without one).
+    pub library: (usize, usize),
 }
 
 /// `brk #0`: padding the checker accepts and that ends the process if ever reached.
@@ -108,11 +111,18 @@ fn resolve(bytes: &mut [u8], compiled: &[Compiled], functions: &[Function], find
     Ok(())
 }
 
-/// The header's branch to the entry (the first function), or `brk #0` for a library; the tail word; then the checker over every function and over the whole text.
-fn finish(mut bytes: Vec<u8>, functions: Vec<Function>, text_len: usize, tail: u64, unresolved: Vec<String>, opts: &Options) -> Result<Image, String> {
+/// A growing heap's ceiling in the header (ferros_sys `HEAP_DEVICE`, docs/NO-CEILINGS.md step 3): 2^47, more than any device holds; the kernel takes the least of it and its pool, and refuses each grow past the free frames as it comes.
+pub const HEAP_DEVICE: u64 = 1 << 47;
+
+/// The header's branch to the entry (the first function), or `brk #0` for a library; the tail word; with `grows` the growing heap's flag and ceiling (ferros_sys `entry!`'s `grows` form: bit 0 of the word at 4, the ceiling at 48); then the checker over every function and over the whole text.
+fn finish(mut bytes: Vec<u8>, functions: Vec<Function>, text_len: usize, tail: u64, unresolved: Vec<String>, library: (usize, usize), grows: bool, opts: &Options) -> Result<Image, String> {
     let word0 = if opts.library { BRK_0 } else { 0x1400_0000u32 | (functions[0].offset as u32 >> 2) };
     bytes[0..4].copy_from_slice(&word0.to_le_bytes());
     bytes[16..24].copy_from_slice(&tail.to_le_bytes());
+    if grows {
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[48..56].copy_from_slice(&HEAP_DEVICE.to_le_bytes());
+    }
     // The checker, function by function, so a refusal names its function.
     let mode = sandbox_mode(opts.mask);
     let mut checked = 0;
@@ -129,7 +139,7 @@ fn finish(mut bytes: Vec<u8>, functions: Vec<Function>, text_len: usize, tail: u
     }
     // And the whole text as the kernel checks it at stow, the header included.
     ferros_sandbox::check_image_with(&bytes[..text_len], mode, opts.bti).map_err(|v| format!("the checker refused the image at +G#{:X}: G#{:08X} {:?}", v.offset, v.insn, v.why))?;
-    Ok(Image { bytes, text_len, functions, checked, tail, unresolved })
+    Ok(Image { bytes, text_len, functions, checked, tail, unresolved, library })
 }
 
 pub fn link(module: &Module<'_>, plan: &Plan, compiled: Vec<Compiled>, opts: &Options) -> Result<Image, String> {
@@ -231,7 +241,7 @@ pub fn link(module: &Module<'_>, plan: &Plan, compiled: Vec<Compiled>, opts: &Op
         }
         None => 0,
     };
-    finish(bytes, functions, text_len, tail, vec![], opts)
+    finish(bytes, functions, text_len, tail, vec![], (0, 0), false, opts)
 }
 
 /// A data area for `link_data`: its symbol (in `NS_DATA`), its alignment, its bytes.
@@ -249,23 +259,51 @@ pub struct Fixup {
     pub base: UserExternalName,
 }
 
-/// What a front end other than WebAssembly's hands the linker: its data areas in order, the cells that point into the code, the heap that follows the image, and the names it imports.
-pub struct Data {
+/// What a front end other than WebAssembly's hands the linker: its data areas in order, the cells that point into the code, the heap that follows the image, the names it imports, and the library that defines them.
+pub struct Data<'a> {
     pub blobs: Vec<Blob>,
     pub fixups: Vec<Fixup>,
     /// The heap's symbol: placed on the page after the image's last byte, its reserve (2^`opts.memory_reserve_log2` bytes) the zeroed tail the kernel maps past the image.
     pub heap: u32,
-    /// The imported names, by index in `NS_IMPORT`: each call of one lands on the function named `unresolved_stub` until a library defines it.
+    /// The imported names, by index in `NS_IMPORT`: each call of one lands on the library's member of that name (dex/abi.rs `symbol`), or on the function named `unresolved_stub` where no library defines it.
     pub imports: Vec<String>,
     pub unresolved_stub: UserExternalName,
+    /// A masked library (crate/android's ELF, elf.rs) whose text joins the image's and whose data follows it, and whose symbols the imports and `NS_LIBRARY` names bind to.
+    pub library: Option<&'a Library>,
 }
 
-/// Link a front end's functions and data (the DEX path, docs/APK.md "The runtime model"): the code as `link` lays it, the blobs from the next page, the heap on the page after them, every reference resolved, the checker over all of it.
+/// Link a front end's functions and data (the DEX path, docs/APK.md "The runtime model"): the code as `link` lays it, a library's text after it on its own page and the library's data at the same distance past it as its own link put it, the blobs from the next page, the heap on the page after them, every reference resolved, the checker over all of it.
+/// The library is placed whole: its text and data keep the distances its own link gave them, and it starts on a page, so every ADRP in it lands as it did; it runs its own relocations at its start (ferros_sys `relocate`, from its `__image_start`).
 pub fn link_data(compiled: Vec<Compiled>, data: &Data, opts: &Options) -> Result<Image, String> {
-    let (mut bytes, functions) = lay_out_code(&compiled);
+    let (mut bytes, mut functions) = lay_out_code(&compiled);
+    let mut place = (0, 0);
+    if let Some(lib) = data.library {
+        while bytes.len() % PAGE != 0 {
+            bytes.extend_from_slice(&BRK_0.to_le_bytes());
+        }
+        place = (bytes.len(), lib.text_len);
+        functions.push(Function { name: UserExternalName::new(NS_LIBRARY, LIB_TEXT), offset: bytes.len(), len: lib.text_len });
+        bytes.extend_from_slice(&lib.image[..lib.text_len]);
+    }
     let text_len = bytes.len();
+    if let Some(lib) = data.library {
+        bytes.extend_from_slice(&lib.image[lib.text_len..]);
+    }
     bytes.resize(align(bytes.len(), PAGE), 0);
     let mut symbols: Vec<(UserExternalName, usize)> = functions.iter().map(|f| (f.name.clone(), f.offset)).collect();
+    // Each import's place: the library's member of its symbol, or the stub (listed as unresolved).
+    let mut unresolved = vec![];
+    for (k, name) in data.imports.iter().enumerate() {
+        match data.library.and_then(|l| l.symbol(&crate::dex::abi::symbol(name))) {
+            Some(at) => symbols.push((UserExternalName::new(NS_IMPORT, k as u32), place.0 + at as usize)),
+            None => unresolved.push(name.clone()),
+        }
+    }
+    if let Some(lib) = data.library {
+        let main = crate::dex::abi::MAIN;
+        let at = lib.symbol(main).ok_or_else(|| format!("the library defines no {main}, its host loop"))?;
+        symbols.push((UserExternalName::new(NS_LIBRARY, LIB_MAIN), place.0 + at as usize));
+    }
     for b in &data.blobs {
         bytes.resize(align(bytes.len(), b.align), 0);
         symbols.push((UserExternalName::new(NS_DATA, b.sym), bytes.len()));
@@ -292,5 +330,6 @@ pub fn link_data(compiled: Vec<Compiled>, data: &Data, opts: &Options) -> Result
     }
     resolve(&mut bytes, &compiled, &functions, find)?;
     let tail = 1u64 << opts.memory_reserve_log2;
-    finish(bytes, functions, text_len, tail, data.imports.clone(), opts)
+    // A library's own allocations (Rust's, past the Java heap) grow the arc as they need: the header says the heap grows.
+    finish(bytes, functions, text_len, tail, unresolved, place, data.library.is_some(), opts)
 }

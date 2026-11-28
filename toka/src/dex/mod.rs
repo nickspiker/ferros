@@ -4,6 +4,7 @@
 //! Every offset, size, count and index a DEX carries is untrusted input: each is checked before it is used (a `.get()` or an explicit test on the reader, which refuses with the byte it stopped at), never trusted to land inside the file.
 //! A DEX that breaks the format is refused with the reason, never patched over.
 
+pub mod abi;
 pub mod classes;
 pub mod compile;
 pub mod insn;
