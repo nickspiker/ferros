@@ -10,4 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
+# The streams' rings, each as its opener asks (docs/AUDIO.md "The ring and the doorbell").
+ferros_heap = { path = "../../crates/heap", features = ["process"] }
 ferros_spi = { path = "../../crates/spi" }

@@ -1020,11 +1020,12 @@ pub mod helm {
 
 /// Sound out (docs/AUDIO.md): the system's audio service, which owns the AoC's playback entry point and the speaker amplifiers and mixes every stream into one. A kist reaches it thru the `audio` right (ferros_kist::RIGHTS), a send right on the `audio` endpoint; the service is started by the kernel at the first call (process.rs `ON_DEMAND`) and ends once every stream has closed and played out, so silence holds no arc and the amplifiers sit in reset.
 ///
-/// One format for every stream, the one the AoC's entry point is set up for: 48 kHz, two channels interleaved (left, then right), signed 16-bit little-endian. A stream's ring holds `RING` frames; a write is answered once all its frames are in the ring, so a writer that has more to say waits there, clocked by the hardware (the AoC's playback interrupt frees a period at a time): the reply is the doorbell, no poll and no timer on either side.
+/// One format for every stream, the one the AoC's entry point is set up for: 48 kHz, two channels interleaved (left, then right), signed 16-bit little-endian. A stream's ring holds the frames its opener asked for (`RING_DEFAULT` when it named none); a write is answered once all its frames are in the ring, so a writer that has more to say waits there, clocked by the hardware (the AoC's playback interrupt frees a period at a time): the reply is the doorbell, no poll and no timer on either side.
 ///
 /// The endpoint's calls, first byte the op, integers little-endian:
-/// - `OPEN` + class (`MEDIA` or `ALERT`) → [0][handle, 8 bytes][rate u32][period frames u16][ring frames u32], or [1] refused (no AoC yet, every stream taken, or the amplifiers would not start).
-/// - `WRITE` + handle + frames (at most `WRITE_MAX`, 4 bytes each) → [0][room u32, the frames the ring can take now] once every frame is in; [1] for a handle the service does not know (closed, or a service started since).
+/// - `OPEN` + class (`MEDIA` or `ALERT`) [+ the ring's frames as a log2, u8] → [0][handle, 8 bytes][rate u32][period frames u16][ring frames u32, the ring given], or [1] refused (no AoC yet, every stream taken, the amplifiers would not start, a ring under a `PERIOD` or of 2^32 frames or more, or the service's heap would not give the ring: the console says which).
+///   Without the third byte the ring is `RING_DEFAULT` (2^10 frames, 21.3 ms), the latency-sensitive default for voice and alerts; a writer whose writes come further apart asks for more (Aemulus, a frame's sound at a time, asks 2^11). Any ask is taken that the service's heap can give: there is no ceiling past the reply's u32.
+/// - `WRITE` + handle + frames (at most `WRITE_MAX`, and at most the stream's ring, 4 bytes each) → [0][room u32, the frames the ring can take now] once every frame is in; [1] for a handle the service does not know (closed, or a service started since), or a write longer than the stream's ring (it could never fit).
 /// - `CLOSE` + handle → [0]; what the ring holds still plays.
 /// - `GAIN` + handle + gain (u16, 32768 unity) → [0]: the stream's own level, under the device's volume.
 /// - `STATE` → [AoC online u8][playing u8][streams u8][0][periods played u64][underruns u32][interrupts u32][starved u32, the AoC's ring found empty]: for the console and the verification (docs/AUDIO.md).
@@ -1082,8 +1083,9 @@ pub mod audio {
     pub const FRAME_BYTES: usize = 4;
     /// The service's period, the unit the hardware frees: 256 frames, 5.3 ms.
     pub const PERIOD: usize = 1 << 8;
-    /// A stream's ring: four periods, 21.3 ms.
-    pub const RING: usize = PERIOD << 2;
+    /// A stream's ring when its `OPEN` names none: four periods, 2^10 frames, 21.3 ms, the latency-sensitive default for voice and alerts. An opener asks for its own as a log2 (`OPEN`'s third byte, `open_ring`).
+    pub const RING_DEFAULT_LOG2: u8 = 10;
+    pub const RING_DEFAULT: usize = 1 << RING_DEFAULT_LOG2;
     /// The most frames one write carries: a call's message is at most 4096 bytes (the kernel's copy), less the op and the handle.
     pub const WRITE_MAX: usize = (4096 - 9) / FRAME_BYTES;
 
@@ -1116,10 +1118,19 @@ pub mod audio {
         pub ring: u32,
     }
 
-    /// Open a stream of `class` on the `audio` endpoint `cap`; None when refused.
+    /// Open a stream of `class` on the `audio` endpoint `cap`, its ring the service's default (`RING_DEFAULT`); None when refused.
     pub fn open(cap: u64, class: u8) -> Option<Stream> {
+        open_with(cap, &[OPEN, class])
+    }
+
+    /// Open a stream of `class` whose ring holds 2^`ring_log2` frames (at least a `PERIOD`, under 2^32); None when refused. The ring given is the reply's (`Stream::ring`).
+    pub fn open_ring(cap: u64, class: u8, ring_log2: u8) -> Option<Stream> {
+        open_with(cap, &[OPEN, class, ring_log2])
+    }
+
+    fn open_with(cap: u64, m: &[u8]) -> Option<Stream> {
         let mut r = [0u8; 19];
-        let n = call(cap, &[OPEN, class], &mut r);
+        let n = call(cap, m, &mut r);
         if n != 19 || r[0] != 0 {
             return None;
         }
@@ -1129,7 +1140,7 @@ pub mod audio {
     }
 
     impl Stream {
-        /// Frames out (left, right, left, right …; at most `WRITE_MAX` frames, so `2 * WRITE_MAX` samples): returns once all are in the ring, with the room left; None for a handle the service no longer knows (open again).
+        /// Frames out (left, right, left, right …; at most `WRITE_MAX` frames, so `2 * WRITE_MAX` samples, and at most the stream's `ring`): returns once all are in the ring, with the room left; None for a handle the service no longer knows (open again) or a write longer than the ring.
         pub fn write(&self, cap: u64, samples: &[i16]) -> Option<u32> {
             let mut m = [0u8; 4096];
             m[0] = WRITE;
@@ -3844,13 +3855,14 @@ impl<const SLOT: u64> Handle<SLOT> {
 }
 
 #[cfg(target_arch = "aarch64")]
+// Every access names x21, x22 and x23 as written: the checker's form loads the pair into x23 and x22 and masks into x21, and on a target that does not reserve them (aarch64-unknown-ferros, the std kists, reserves only x24 to x28) the compiler otherwise keeps live values there and the first handle read corrupts them (2026-11-28: Photon v159 died at launch, Ring::open's closure parked in x21 to x23 and overwritten by the view's base; Photon 44de9755 found it in its own copy). On the masked targets the three are reserved and the clobbers cost nothing.
 impl<const SLOT: u64> Handle<SLOT> {
     /// The region's base and mask as the table holds them.
     #[inline(always)]
     pub fn pair() -> (u64, u64) {
         let (b, m): (u64, u64);
         // Through the pair registers, the only destination the checker allows the table's load.
-        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "mov {b}, x23", "mov {m}, x22", b = out(reg) b, m = out(reg) m, t = const 16 * SLOT, options(nostack, readonly, preserves_flags)) };
+        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "mov {b}, x23", "mov {m}, x22", b = out(reg) b, m = out(reg) m, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack, readonly, preserves_flags)) };
         (b, m)
     }
     /// The region's size in bytes (0 for a grant with no region).
@@ -3862,32 +3874,32 @@ impl<const SLOT: u64> Handle<SLOT> {
     #[inline(always)]
     pub fn read8(off: u64) -> u8 {
         let v: u32;
-        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "ldrb {v:w}, [x23, x21]", o = in(reg) off, v = out(reg) v, t = const 16 * SLOT, options(nostack, readonly, preserves_flags)) };
+        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "ldrb {v:w}, [x23, x21]", o = in(reg) off, v = out(reg) v, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack, readonly, preserves_flags)) };
         v as u8
     }
     #[inline(always)]
     pub fn read32(off: u64) -> u32 {
         let v: u32;
-        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "ldr {v:w}, [x23, x21]", o = in(reg) off, v = out(reg) v, t = const 16 * SLOT, options(nostack, readonly, preserves_flags)) };
+        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "ldr {v:w}, [x23, x21]", o = in(reg) off, v = out(reg) v, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack, readonly, preserves_flags)) };
         v
     }
     #[inline(always)]
     pub fn read64(off: u64) -> u64 {
         let v: u64;
-        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "ldr {v}, [x23, x21]", o = in(reg) off, v = out(reg) v, t = const 16 * SLOT, options(nostack, readonly, preserves_flags)) };
+        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "ldr {v}, [x23, x21]", o = in(reg) off, v = out(reg) v, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack, readonly, preserves_flags)) };
         v
     }
     #[inline(always)]
     pub fn write8(off: u64, v: u8) {
-        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "strb {v:w}, [x23, x21]", o = in(reg) off, v = in(reg) v as u32, t = const 16 * SLOT, options(nostack, preserves_flags)) };
+        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "strb {v:w}, [x23, x21]", o = in(reg) off, v = in(reg) v as u32, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack, preserves_flags)) };
     }
     #[inline(always)]
     pub fn write32(off: u64, v: u32) {
-        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "str {v:w}, [x23, x21]", o = in(reg) off, v = in(reg) v, t = const 16 * SLOT, options(nostack, preserves_flags)) };
+        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "str {v:w}, [x23, x21]", o = in(reg) off, v = in(reg) v, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack, preserves_flags)) };
     }
     #[inline(always)]
     pub fn write64(off: u64, v: u64) {
-        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "str {v}, [x23, x21]", o = in(reg) off, v = in(reg) v, t = const 16 * SLOT, options(nostack, preserves_flags)) };
+        unsafe { asm!("ldp x23, x22, [x28, #{t}]", "and x21, {o}, x22", "str {v}, [x23, x21]", o = in(reg) off, v = in(reg) v, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack, preserves_flags)) };
     }
     /// `n` words of `v` from `off`, the pair selected once.
     #[inline(always)]
@@ -3903,7 +3915,7 @@ impl<const SLOT: u64> Handle<SLOT> {
                 "subs {n}, {n}, #1",
                 "b.ne 1b",
                 "2:",
-                o = inout(reg) off => _, n = inout(reg) n => _, v = in(reg) v, t = const 16 * SLOT, options(nostack)
+                o = inout(reg) off => _, n = inout(reg) n => _, v = in(reg) v, t = const 16 * SLOT, out("x21") _, out("x22") _, out("x23") _, options(nostack)
             )
         };
     }

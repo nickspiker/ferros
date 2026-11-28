@@ -2,7 +2,8 @@
 //!
 //! A frame is one word, the left sample in its low half and the right in its high half (S16_LE interleaved, as kists write and the AoC reads), so a frame moves as one load and one store.
 
-use ferros_sys::audio::{gain_q15, ALERT, LEFT, PERIOD, RECORD_FRAMES, RIGHT, RING, WRITE_MAX};
+use alloc::vec::Vec;
+use ferros_sys::audio::{gain_q15, ALERT, LEFT, PERIOD, RECORD_FRAMES, RIGHT, WRITE_MAX};
 use ferros_sys::{dnd, pref, PREF_SOUND, SOUND};
 
 /// Streams at once: a power of two, more than a device plays together (a game, a call, a notification).
@@ -16,7 +17,9 @@ pub struct Stream {
     pub class: u8,
     /// The stream's own gain, 32768 unity, at most 65535 (+6 dB).
     pub gain: u16,
-    ring: [u32; RING],
+    /// The stream's ring, as many frames as its opener asked (a power of two, at least a `PERIOD`: main.rs `OPEN` checks both), from the heap; empty until opened.
+    /// Kept after the stream ends until its slot opens again (then freed by the opener, outside the lock), or until the process ends with its last stream.
+    ring: Vec<u32>,
     head: usize,
     pub fill: usize,
     /// A write that did not fit yet: its reply token and its frames, answered when a period played makes room (the doorbell).
@@ -31,18 +34,26 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub const EMPTY: Stream = Stream { live: false, handle: [0; 8], class: 0, gain: 1 << 15, ring: [0; RING], head: 0, fill: 0, held: false, token: [0; 32], pending: [0; WRITE_MAX], pending_n: 0, dry: 0, closing: false };
+    pub const EMPTY: Stream = Stream { live: false, handle: [0; 8], class: 0, gain: 1 << 15, ring: Vec::new(), head: 0, fill: 0, held: false, token: [0; 32], pending: [0; WRITE_MAX], pending_n: 0, dry: 0, closing: false };
 
-    pub fn open(&mut self, handle: [u8; 8], class: u8) {
-        *self = Stream::EMPTY;
+    /// Opened with `ring` (its frames a power of two, at least a `PERIOD`): the ring it held before handed back, so its caller frees it outside the state's lock.
+    pub fn open(&mut self, handle: [u8; 8], class: u8, ring: Vec<u32>) -> Vec<u32> {
+        let old = core::mem::replace(self, Stream::EMPTY).ring;
         self.live = true;
         self.handle = handle;
         self.class = class;
+        self.ring = ring;
+        old
+    }
+
+    /// The ring's frames, as its opener asked.
+    pub fn frames(&self) -> usize {
+        self.ring.len()
     }
 
     /// The frames the ring can take now.
     pub fn room(&self) -> usize {
-        RING - self.fill
+        self.ring.len() - self.fill
     }
 
     /// `frames` (little-endian bytes, four a frame) into the ring if they all fit: true when taken.
@@ -51,10 +62,11 @@ impl Stream {
         if n > self.room() {
             return false;
         }
-        let mut at = (self.head + self.fill) & (RING - 1);
+        let mask = self.ring.len() - 1;
+        let mut at = (self.head + self.fill) & mask;
         for f in frames.chunks_exact(4) {
             self.ring[at] = u32::from_le_bytes([f[0], f[1], f[2], f[3]]);
-            at = (at + 1) & (RING - 1);
+            at = (at + 1) & mask;
         }
         self.fill += n;
         self.dry = 0;
@@ -78,10 +90,11 @@ impl Stream {
         if !self.held || self.pending_n > self.room() {
             return None;
         }
-        let mut at = (self.head + self.fill) & (RING - 1);
+        let mask = self.ring.len() - 1;
+        let mut at = (self.head + self.fill) & mask;
         for k in 0..self.pending_n {
             self.ring[at] = self.pending[k];
-            at = (at + 1) & (RING - 1);
+            at = (at + 1) & mask;
         }
         self.fill += self.pending_n;
         self.held = false;
@@ -226,12 +239,13 @@ pub fn period(streams: &mut [Stream; STREAMS], tone: &mut Tone, clip: &mut Clip,
         let g = if s.class == ALERT && !alerts { 0 } else { (s.gain as u32 * volume) >> 15 } as i32;
         // A stream short of a period plays what it has: the count of frames to take, the smaller of two counts, not a value held to a range.
         let take = if s.fill < per { s.fill } else { per };
+        let mask = s.ring.len() - 1;
         for (k, a) in acc[..take].iter_mut().enumerate() {
-            let f = s.ring[(s.head + k) & (RING - 1)];
+            let f = s.ring[(s.head + k) & mask];
             a[0] += (f as u16 as i16 as i32 * g) >> 15;
             a[1] += ((f >> 16) as u16 as i16 as i32 * g) >> 15;
         }
-        s.head = (s.head + take) & (RING - 1);
+        s.head = (s.head + take) & mask;
         s.fill -= take;
         m.sound |= take != 0;
         if take < per {
@@ -340,4 +354,52 @@ pub fn period(streams: &mut [Stream; STREAMS], tone: &mut Tone, clip: &mut Clip,
         *o = rail(a[0]) | rail(a[1]) << 16;
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of Aemulus's sound: 801 frames of four bytes (48000 / 59.92).
+    const FRAME: [u8; 801 << 2] = [0; 801 << 2];
+
+    /// Aemulus's ring (2026-11-28): 2^11 frames take two frames' writes in a row, the second without being held.
+    #[test]
+    fn a_2_11_ring_takes_two_frames() {
+        let mut s = Stream::EMPTY;
+        let _ = s.open([0; 8], 0, alloc::vec![0; 1 << 11]);
+        assert!(s.put(&FRAME));
+        assert!(s.put(&FRAME));
+        assert!(!s.held);
+        assert_eq!(s.room(), (1 << 11) - 2 * 801);
+    }
+
+    /// The default ring, the chatter's cause: 2^10 frames cannot take the second frame until a period has played.
+    #[test]
+    fn the_default_ring_holds_the_second_frame() {
+        let mut s = Stream::EMPTY;
+        let _ = s.open([0; 8], 0, alloc::vec![0; ferros_sys::audio::RING_DEFAULT]);
+        assert!(s.put(&FRAME));
+        assert!(!s.put(&FRAME));
+    }
+
+    /// A ring opened over a stream's old one hands the old back, and the frames written wrap at the new one's length.
+    #[test]
+    fn open_hands_back_the_old_ring_and_wraps_at_the_new() {
+        let mut s = Stream::EMPTY;
+        let _ = s.open([0; 8], 0, alloc::vec![0; 1 << 10]);
+        let old = s.open([1; 8], 0, alloc::vec![0; PERIOD]);
+        assert_eq!(old.len(), 1 << 10);
+        assert_eq!(s.frames(), PERIOD);
+        let mut f = [0u8; PERIOD << 2];
+        for (k, w) in f.chunks_exact_mut(4).enumerate() {
+            w.copy_from_slice(&(k as u32).to_le_bytes());
+        }
+        s.head = PERIOD - 1;
+        assert!(s.put(&f));
+        assert_eq!(s.room(), 0);
+        assert_eq!(s.ring[PERIOD - 1], 0);
+        assert_eq!(s.ring[0], 1);
+        assert_eq!(s.ring[PERIOD - 2], (PERIOD - 1) as u32);
+    }
 }

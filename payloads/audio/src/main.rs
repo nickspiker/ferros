@@ -13,6 +13,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod amp;
 mod aoc;
 mod mic;
@@ -20,7 +22,7 @@ mod mix;
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
-use ferros_sys::audio::{self, ERRORS, LEFT, PERIOD, RATE, REPORT, RIGHT, RING, TONE_MAX, WRITE_MAX};
+use ferros_sys::audio::{self, ERRORS, LEFT, PERIOD, RATE, REPORT, RIGHT, TONE_MAX, WRITE_MAX};
 use ferros_sys::{cap, entropy, irq_ack, irq_wait, recv, reply, ERR};
 
 pub const S_AUDIO: u64 = 1;
@@ -109,7 +111,7 @@ macro_rules! say {
 }
 
 /// How the sound is played: periods kept queued in the AoC's ring ahead of what it plays (`lead`), periods the AoC is told its buffer holds (`buf`, EP_SETUP2), and the period in frames (`per`, a power of two up to `PERIOD`).
-/// The default is the shape built on 2026-11-11: two periods of 256 frames queued, 10.7 ms; with a stream's ring (`RING`, 21.3 ms at most) that is the latency's budget under the 40 ms a game wants (AUDIO.md "Latency"). The bench (`BENCH`, 2026-11-24) asks for others, to find the AoC's floor.
+/// The default is the shape built on 2026-11-11: two periods of 256 frames queued, 10.7 ms; with a stream's default ring (`audio::RING_DEFAULT`, 21.3 ms at most) that is the latency's budget under the 40 ms a game wants (AUDIO.md "Latency"). The bench (`BENCH`, 2026-11-24) asks for others, to find the AoC's floor.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Play {
     pub lead: u32,
@@ -635,6 +637,19 @@ static mut MSG: [u8; 4096] = [0; 4096];
 static mut MIC_STACK: [u8; 1 << 13] = [0; 1 << 13];
 static mut MIC_MSG: [u8; 1 << 6] = [0; 1 << 6];
 
+/// The heap the streams' rings come from (each as its opener asked, `OPEN`): its ceiling in the image header what the device holds (ferros_sys::HEAP_DEVICE, docs/NO-CEILINGS.md step 3; the kernel takes the least of it and its pool), so a ring is refused only when the device is out. Addresses only: the kernel maps the start at spawn and the rest as the heap grows (SYS_ARC, ferros_heap::ArcHeap).
+const HEAP_CEILING: usize = ferros_sys::HEAP_DEVICE;
+/// The heap the kernel maps at spawn, as a log2 (the header's start-size word, process.rs `image_start`): 2^16, every stream's default ring (4 KiB each) with room beside; a larger ask grows it.
+const HEAP_START_LOG2: usize = 16;
+
+unsafe extern "C" {
+    /// The end of .bss (payload.ld): the heap starts there, in the zeroed tail the kernel maps after it.
+    static __bss_end: u8;
+}
+
+#[global_allocator]
+static ALLOC: ferros_heap::ArcHeap<ferros_heap::Kernel> = ferros_heap::ArcHeap::new(ferros_heap::Kernel);
+
 /// Bring the sound up if it is not: true when playing. Called without the lock (the AoC and the amplifiers take tens of milliseconds); one start at a time (`starting`), from the receiving thread, or from the clock thread for a recording's playback (mic.rs `recorded`): a second caller meanwhile is refused, as one is while the sound is brought down.
 pub fn ensure_up(p: Play) -> bool {
     {
@@ -682,6 +697,8 @@ fn find(st: &State, h: &[u8]) -> Option<usize> {
 #[unsafe(no_mangle)]
 pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
+    // SAFETY: once, before any allocation (the threads are spawned after it), with this image's own .bss end.
+    unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     GRANTS.store(grants, Ordering::Relaxed);
     INPUT[0].store(ferros_sys::arc_base() + _input, Ordering::Relaxed);
     INPUT[1].store(_input_len, Ordering::Relaxed);
@@ -720,7 +737,25 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             taken = true;
         }
         match m[0] {
-            audio::OPEN if n == 2 => {
+            audio::OPEN if n == 2 || n == 3 => {
+                // The ring's frames as a log2: the opener's third byte, else the default (ferros_sys audio `OPEN`).
+                let k = if n == 3 { m[2] } else { audio::RING_DEFAULT_LOG2 };
+                // WHY the floor (rule 0): the mix takes a period at a time (mix.rs `period`, up to `PERIOD` frames), so a ring under a period could never hold one and its stream would run short every period, an underrun each, never a clean sound.
+                // WHY the top: the reply carries the ring's frames as a u32, so 2^32 could not be said; and 2^32 frames are 16 GiB, more than any device holds (husky's 12 GiB), so the heap would refuse it first and the bound never binds. It also keeps the shift under the word's width (a shift of 64 or more is no number at all).
+                if (k as u32) < PERIOD.trailing_zeros() || k >= 32 {
+                    say!("audio: a ring of 2^A#{k} frames refused: at least a period (2^A#{}) and under 2^32", PERIOD.trailing_zeros());
+                    reply(&token, &[1]);
+                    continue;
+                }
+                let frames = 1usize << k;
+                // From the heap, as large as asked: no ceiling but what the device gives, refused aloud when it gives none. Taken before the lock (a grow is a call to the kernel).
+                let mut ring = alloc::vec::Vec::new();
+                if ring.try_reserve_exact(frames).is_err() {
+                    say!("audio: a ring of 2^A#{k} frames refused: the heap would not give A#{} bytes", frames << 2);
+                    reply(&token, &[1]);
+                    continue;
+                }
+                ring.resize(frames, 0u32);
                 if !ensure_up(Play::DEFAULT) {
                     reply(&token, &[1]);
                     continue;
@@ -736,14 +771,17 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 st.generation[k] = st.generation[k].wrapping_add(1);
                 h[1] = st.generation[k];
                 entropy(cap(grants, S_ENTROPY), &mut h[2..]);
-                st.streams[k].open(h, m[1]);
+                let old = st.streams[k].open(h, m[1], ring);
                 let per = st.play.per;
                 unlock();
+                // The ring of the stream this slot last held, freed outside the lock (a free can give the heap's top back, a call to the kernel).
+                drop(old);
                 let mut r = [0u8; 19];
                 r[1..9].copy_from_slice(&h);
                 r[9..13].copy_from_slice(&RATE.to_le_bytes());
                 r[13..15].copy_from_slice(&(per as u16).to_le_bytes());
-                r[15..19].copy_from_slice(&(RING as u32).to_le_bytes());
+                // The ring given: under 2^32 frames (the check above), so the cast keeps it whole.
+                r[15..19].copy_from_slice(&(frames as u32).to_le_bytes());
                 reply(&token, &r);
             }
             // WHY the length checks here and below: a message is the caller's, any length up to 4096; a frame is four bytes, and a write past `WRITE_MAX` frames would not fit the held buffer.
@@ -755,6 +793,12 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                     continue;
                 };
                 let s = &mut st.streams[k];
+                // WHY (rule 0): the frames are the caller's, and a write longer than its stream's ring could never fit, so held it would wait forever and its writer with it; refused instead. Only an asked ring under `WRITE_MAX` frames (2^8 or 2^9) can meet it.
+                if (n - 9) >> 2 > s.frames() {
+                    unlock();
+                    reply(&token, &[1]);
+                    continue;
+                }
                 if s.put(&m[9..]) {
                     let room = s.room() as u32;
                     unlock();
@@ -1390,4 +1434,5 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     ferros_sys::panic_report(env!("CARGO_BIN_NAME"), info)
 }
 
-ferros_sys::entry!(audio_main);
+// The entry and its image header (ferros_sys::entry!: the kernel sizes the arc from the image and its .bss, the heap growing from its start).
+ferros_sys::entry!(audio_main, grows HEAP_CEILING, starts HEAP_START_LOG2);

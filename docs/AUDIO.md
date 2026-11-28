@@ -65,13 +65,17 @@ kist ── call `audio` (the right) ──▶ audio service (payloads/audio)
   The kernel makes it a send right on the `audio` endpoint (process.rs `kist_object`).
 - **The format:** one for everything, the one the AoC's entry point is set up for: 48 kHz, two channels interleaved, signed 16-bit little-endian.
   Integer, not float: it is what the AoC's ring carries (Android's back end for TDM0 is `S16_LE`, aoc_alsa_card.c:245), so nothing is converted twice, and a kist converts once at the edge (the Genesis core's f64 by a `1 << 15` scale and the cast).
-- **The calls** (ferros_sys `audio`, the protocol's one copy): `OPEN` a class (media or alert) → a handle and the shape; `WRITE` the handle and up to 1021 frames → answered once all are in the stream's ring; `CLOSE`; `GAIN` the stream's own level; `STATE`, `TONE`, `SIGGEN` for the bring-up.
-- **The ring and the doorbell:** each stream has a ring of 1024 frames (21.3 ms) in the service.
+- **The calls** (ferros_sys `audio`, the protocol's one copy): `OPEN` a class (media or alert), and optionally the ring's frames as a log2 → a handle and the shape (the ring given among it); `WRITE` the handle and up to 1021 frames (and no more than its ring) → answered once all are in the stream's ring; `CLOSE`; `GAIN` the stream's own level; `STATE`, `TONE`, `SIGGEN` for the bring-up.
+- **The ring and the doorbell:** each stream has a ring in the service, as long as its opener asks (`OPEN`'s third byte, the frames as a log2, since 2026-11-28): the default, when it names none, 2^10 frames (21.3 ms), for the latency-sensitive classes (a call's voice, an alert); Aemulus asks 2^11 (42.7 ms).
+  The ask is the stream's own, not a size the service fixes: a power of two of at least a period (the mix takes a period at a time, so a smaller ring would run short every period) and under 2^32 (the reply's u32, 16 GiB, past any device's memory), from the service's heap, which grows as asked (ferros_heap's `ArcHeap`); an ask of 2^16 frames or more is taken if memory allows, and one the heap cannot give is refused, the reason on the console.
+  The reason (measured 2026-11-28, the owner: "The audio chatters a bit in Aemulus"): Aemulus writes each frame's 801 frames in one write, held until they fit, so in 2^10 a write landed with the ring 801 to 1024 frames full (16.7 to 21.3 ms), and the next came a whole frame's work later; its longest frames, 13.7 to 16.1 ms of emulation on the A715s plus the picture, ran the ring dry, an underrun heard.
+  In 2^11 a held write lands within a period of full (1793 to 2048 frames), so the next may come up to 37 ms later.
+  A write longer than its stream's ring could never fit, so it is refused, not held (only a ring asked under 1021 frames can meet it).
   A write that does not fit is held: the service keeps the reply and answers it when a period played makes room, so the writer's own thread waits on the hardware's clock.
   The reply is the doorbell: no poll and no timer on either side.
   A call carries its frames (the kernel copies at most 4096 bytes arc to arc); there is no shared memory between a kist and a server in ferros yet, and at 48 kHz a write of about 800 frames a 60th of a second is a few dozen calls a second.
   A ring shared like the surfaces (a region the kernel hands out) would drop the copy; the API (`Stream::write`) does not change if it comes.
-- **A stream that goes quiet:** a ring empty for 256 periods (1.4 s) with no write waiting is closed, counted in periods played, never on a timer.
+- **A stream that goes quiet:** a ring empty for 2^16 frames played (1.4 s) with no write waiting is closed, counted in periods played, never on a timer.
   That covers a paused game and a kist that ended (an ending process tells its servers nothing).
   A write on a closed handle answers "unknown", and the kist opens again.
 
@@ -89,8 +93,9 @@ kist ── call `audio` (the right) ──▶ audio service (payloads/audio)
 ### Latency
 
 The budget is under the 40 ms a game wants.
-A stream's ring holds at most 1024 frames (21.3 ms), and the service keeps two periods (10.7 ms) queued at the AoC: 32 ms from a write's last frame to the AoC's ring at worst, the AoC's own pipeline to the speaker on top, to be measured (below).
+A stream's default ring holds at most 1024 frames (21.3 ms), and the service keeps two periods (10.7 ms) queued at the AoC: 32 ms from a write's last frame to the AoC's ring at worst, the AoC's own pipeline to the speaker on top, to be measured (below).
 A kist that writes a 60th of a second at a time sits between 4.7 and 21.3 ms of its ring.
+A stream that asks for a longer ring buys slack with latency: Aemulus's 2^11 is 42.7 ms plus the AoC's 10.7, past the 40 ms budget at worst, the price of never running dry on its longest frames (above, "The ring and the doorbell").
 
 ### Clocked by the hardware
 
