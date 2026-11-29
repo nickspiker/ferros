@@ -677,11 +677,16 @@ struct Bump {
     end: UnsafeCell<usize>,
     /// The most it ever held (`next − base`), for the heap's log lines.
     peak: UnsafeCell<usize>,
-    /// Whether it may grow the arc (`ALLOC` only, and only on a kernel with SYS_ARC).
+    /// Whether it may grow the arc (`ALLOC` and `RECV_HEAP`, on a kernel with SYS_ARC).
     grows: UnsafeCell<bool>,
+    /// Where `reset()` takes `next` back to: the mark, or the start of the run the bump last grew into when that run does not go on from the one before (`more`).
+    /// Until 2026-11-29 `reset()` went back to the mark always, and after a run of its own the frame's scratch ran from the mark's run thru every grow made for others in between (the ring's rooms, the render thread's copy of the request it runs, the offer) up to the new run: the Pro that day, a sync op's bytes written over while it ran, its reply never made, and every caller after it queued on a receive thread waiting for it.
+    floor: UnsafeCell<usize>,
+    /// The least one grow asks for (`more`).
+    least: UnsafeCell<usize>,
 }
 /// A bump not yet set up (non-zero initialisers keep it in `.data`, see `ALLOC`).
-const BUMP_NONE: Bump = Bump { base: UnsafeCell::new(1), next: UnsafeCell::new(1), mark: UnsafeCell::new(1), end: UnsafeCell::new(1), peak: UnsafeCell::new(1), grows: UnsafeCell::new(false) };
+const BUMP_NONE: Bump = Bump { base: UnsafeCell::new(1), next: UnsafeCell::new(1), mark: UnsafeCell::new(1), end: UnsafeCell::new(1), peak: UnsafeCell::new(1), grows: UnsafeCell::new(false), floor: UnsafeCell::new(1), least: UnsafeCell::new(HEAP_GROW_MIN) };
 unsafe impl Sync for Bump {}
 
 unsafe impl GlobalAlloc for Bump {
@@ -696,6 +701,11 @@ unsafe impl GlobalAlloc for Bump {
         if sp.wrapping_sub(LOAD_STACK_LO) < LOAD_STACK_LEN {
             return LOAD_HEAP.bump(l);
         }
+        // The receive thread likewise (`RECV_HEAP`): the hit list (op 89) and the app ids' table it sweeps, and the console lines it formats.
+        // Until 2026-11-29 it took from this bump, the render thread's: two threads moving one `next` with no lock, and the render thread's reset at every pass handing the list's tree to the pass's scratch while the list still walked it (the Pro that day, the display's fault in the tree's drop at the end of `hit::list`, its node's pointer a pixel's channels).
+        if sp.wrapping_sub((&raw const RECV_STACK) as usize) < RECV_STACK_LEN {
+            return RECV_HEAP.bump(l);
+        }
         self.bump(l)
     }
     unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
@@ -706,6 +716,10 @@ static mut CON_STACK_LO: usize = usize::MAX;
 static mut CON_STACK_LEN: usize = 1;
 static mut CON_STACK: [u8; 1 << 18] = [0; 1 << 18];
 static CON_HEAP: Bump = BUMP_NONE;
+/// The receive thread's heap (`receive`): grown from the arc as it needs, never shared, and reset after every request, so nothing on it outlives the request that made it (the app ids' table lives in an arc run of its own, hit.rs `Table`).
+static RECV_HEAP: Bump = BUMP_NONE;
+/// The least the receive thread's heap grows by: a list's walk of the glass holds a few KiB.
+const RECV_HEAP_GROW_MIN: usize = 1 << 16;
 
 impl Bump {
     /// The bump itself: the next aligned bytes of this arena, null when it is full (and cannot grow) or not yet set up.
@@ -735,7 +749,7 @@ impl Bump {
         unsafe {
             let held = *self.end.get() - *self.base.get();
             // WHY the sizes: the least a grow asks for, a quarter of what the heap holds when that is more (a heap that keeps growing asks a few times), and only what is short when that much would pass the ceiling (the kernel refuses the lot, and `short` alone may fit).
-            let want = short.max(HEAP_GROW_MIN).max(held / 4);
+            let want = short.max(*self.least.get()).max(held / 4);
             let r = match ferros_sys::arc::grow(want) {
                 Err(_) if want > short => ferros_sys::arc::grow(short),
                 r => r,
@@ -743,8 +757,10 @@ impl Bump {
             let Ok((top, was)) = r else { return false };
             let arc = ferros_sys::arc_base() as usize;
             // Not where this run ends (something else grew the arc): the new frames start a run of their own, the old one's tail left unused.
+            // A reset comes back to this run's start, never to the mark's run, whose end is not where this one begins (`floor`); what lies before the mark stays where it is.
             if arc + was != *self.end.get() {
                 *self.next.get() = arc + was;
+                *self.floor.get() = arc + was;
             }
             *self.end.get() = arc + top;
             true
@@ -760,13 +776,18 @@ impl Bump {
             *self.mark.get() = base;
             *self.end.get() = base + len;
             *self.peak.get() = 0;
+            *self.floor.get() = base;
         }
     }
     fn mark(&self) {
-        unsafe { *self.mark.get() = *self.next.get() };
+        unsafe {
+            *self.mark.get() = *self.next.get();
+            *self.floor.get() = *self.next.get();
+        }
     }
+    /// The scratch thrown away: `next` back to the floor, the mark or the start of the run grown since (`floor`).
     fn reset(&self) {
-        unsafe { *self.next.get() = *self.mark.get() };
+        unsafe { *self.next.get() = *self.floor.get() };
     }
     fn used(&self) -> usize {
         unsafe { *self.next.get() - *self.base.get() }
@@ -8171,7 +8192,9 @@ fn ring_bell() {
 static RING_DONE: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static mut SCREEN_WH: (u16, u16) = (0, 0);
-static mut RECV_STACK: [u8; 32768] = [0; 32768];
+static mut RECV_STACK: [u8; RECV_STACK_LEN] = [0; RECV_STACK_LEN];
+/// The receive thread's stack's bytes: its allocations are told by it (`RECV_HEAP`).
+const RECV_STACK_LEN: usize = 1 << 15;
 
 /// The facts' doorbell word (SYS_BELL `BELL_FACTS`; 2026-11-26, the privacy indicators): the kernel writes its count here and wakes the waiter when a fact the pages show changes, the rights in use (fact 90) among them.
 static FACTS_WORD: AtomicU64 = AtomicU64::new(0);
@@ -8198,7 +8221,16 @@ extern "C" fn receive(grants: u64) -> ! {
     let mut tok = [0u8; 32];
     // A message longer than `msg` (a page of many rows, docs/NO-CEILINGS.md decision 5): told "too long" with its length, and taken whole into this run, grown by the arc as needed.
     let mut rx = NO_ROOM;
+    // This thread's heap (`RECV_HEAP`): empty at the arc's top as it stands now, grown at its first allocation.
+    let (top, _) = ferros_sys::arc::size();
+    RECV_HEAP.init_at(ferros_sys::arc_base() as usize + top, 0);
+    unsafe {
+        *RECV_HEAP.least.get() = RECV_HEAP_GROW_MIN;
+        *RECV_HEAP.grows.get() = true;
+    }
     loop {
+        // What the last request allocated went with its reply.
+        RECV_HEAP.reset();
         let r = ferros_sys::recv_long(ep, &mut msg, &mut tok, false);
         let (long, n) = match ferros_sys::too_long(r) {
             Some(len) if rx.fit(len) => (true, ferros_sys::recv_long(ep, rx.get_mut(len), &mut tok, false)),

@@ -600,31 +600,56 @@ fn plane_row(p: *const u16, y: usize, width: usize) -> &'static [u16] {
 /// The table of app ids (owner, 2026-11-27: "a u16 and just do our own bookkeeping ... a teency hash map with collision ness"): an app's (surface, its id, the holder generation) to the id the list names it by, from `APP_IDS` up, open addressing with linear probing, doubled when half full. Its entries go when their surface changes hands (`sweep`). The receive thread's alone.
 struct Table {
     /// Each slot: 0 free, else bit 63, the generation (bits 32-39), the key (bits 0-23), the global id (bits 40-55).
-    slots: alloc::vec::Vec<u64>,
+    /// `len` u64s in an arc run of the table's own (`Room`), never the heap: the receive thread's heap is reset after every request (main.rs `RECV_HEAP`), and the table lives across requests.
+    room: Room,
+    len: usize,
     used: usize,
     next: u32,
 }
-static mut TABLE: Table = Table { slots: alloc::vec::Vec::new(), used: 0, next: APP_IDS as u32 };
+static mut TABLE: Table = Table { room: NO_ROOM, len: 0, used: 0, next: APP_IDS as u32 };
 
 impl Table {
     fn hash(key: u32) -> usize {
         (key.wrapping_mul(0x9E37_79B9) >> 7) as usize
     }
 
-    /// The global id of `key` (the surface in bits 16-23, the app's id in bits 0-15) under holder generation `g`, handed out when first seen; None when every u16 past `APP_IDS` is in use (a refusal, said in the reply).
-    fn id(&mut self, key: u32, g: u8) -> Option<u16> {
-        if self.slots.is_empty() || 2 * (self.used + 1) > self.slots.len() {
-            let n = (self.slots.len() * 2).max(1 << 8);
-            let old = core::mem::replace(&mut self.slots, alloc::vec![0; n]);
-            self.used = 0;
-            for e in old.into_iter().filter(|&e| e != 0) {
+    /// The slots, `len` of them.
+    fn slots(&mut self) -> &mut [u64] {
+        // SAFETY: any eight bytes are a u64, and the room's run starts on a page (an arc grow), so its `len` u64s are all in the aligned middle.
+        unsafe { self.room.get_mut(self.len << 3).align_to_mut::<u64>().1 }
+    }
+
+    /// Room for `n` slots (a power of two) in a run of its own, every entry put again; false when the arc refused the run, the table left as it was.
+    /// The old run is left to the arc as the ring's rooms leave theirs: the runs double, so all of them together are under twice the last.
+    fn grow(&mut self, n: usize) -> bool {
+        let old = core::mem::replace(&mut self.room, NO_ROOM);
+        if !self.room.fit(n << 3) {
+            self.room = old;
+            return false;
+        }
+        // The new run is the arc's fresh bytes, zeroed (ferros_sys::arc::grow): every slot free.
+        let old_len = core::mem::replace(&mut self.len, n);
+        self.used = 0;
+        // SAFETY: as `slots`, of the old run.
+        for &e in unsafe { old.get(old_len << 3).align_to::<u64>().1 } {
+            if e != 0 {
                 self.put(e);
             }
         }
-        let mask = self.slots.len() - 1;
+        true
+    }
+
+    /// The global id of `key` (the surface in bits 16-23, the app's id in bits 0-15) under holder generation `g`, handed out when first seen; None when every u16 past `APP_IDS` is in use, or the arc refused the table room to grow (a refusal, said in the reply).
+    fn id(&mut self, key: u32, g: u8) -> Option<u16> {
+        if self.len == 0 || 2 * (self.used + 1) > self.len {
+            if !self.grow((self.len * 2).max(1 << 8)) {
+                return None;
+            }
+        }
+        let mask = self.len - 1;
         let mut i = Self::hash(key) & mask;
         loop {
-            let e = self.slots[i];
+            let e = self.slots()[i];
             if e == 0 {
                 break;
             }
@@ -644,19 +669,21 @@ impl Table {
     }
 
     fn put(&mut self, e: u64) {
-        let mask = self.slots.len() - 1;
+        let mask = self.len - 1;
         let mut i = Self::hash(e as u32 & 0xFF_FFFF) & mask;
-        while self.slots[i] != 0 {
+        let slots = self.slots();
+        while slots[i] != 0 {
             i = (i + 1) & mask;
         }
-        self.slots[i] = e;
+        slots[i] = e;
         self.used += 1;
     }
 
-    /// The entries of surfaces whose holder has changed since they were made: gone, the table rebuilt from the rest; with none left at all, the ids start again from `APP_IDS`.
+    /// The entries of surfaces whose holder has changed since they were made: gone, the table rebuilt from the rest in its own run; with none left at all, the ids start again from `APP_IDS`.
+    /// The kept entries are this request's alone (the receive thread's heap), the table's run cleared and filled again in place.
     fn sweep(&mut self) {
-        let keep: alloc::vec::Vec<u64> = self.slots.iter().copied().filter(|&e| e != 0 && (e >> 32) as u8 == live_gen(((e >> 16) & 0xFF) as usize) && live_gen(((e >> 16) & 0xFF) as usize) != 0).collect();
-        self.slots = alloc::vec![0; self.slots.len().max(1 << 8)];
+        let keep: alloc::vec::Vec<u64> = self.slots().iter().copied().filter(|&e| e != 0 && (e >> 32) as u8 == live_gen(((e >> 16) & 0xFF) as usize) && live_gen(((e >> 16) & 0xFF) as usize) != 0).collect();
+        self.slots().fill(0);
         self.used = 0;
         if keep.is_empty() {
             self.next = APP_IDS as u32;

@@ -126,10 +126,15 @@ pub fn parse(m: &[u8], width: usize, height: usize) -> Option<Stack> {
 static mut NOISE_BUF: usize = 0;
 
 /// The noise's canvas made, before any row needs it. The render thread's.
+/// Its frames are the arc's, grown for it at the first layered show as the offer's are (main.rs `offer_keep`), never the render thread's heap: made there after the mark, it was the frame's scratch, and the next pass's reset handed it to that pass while the publish workers wrote noise rows into it (until 2026-11-29).
 pub fn scratch_for(width: usize, height: usize) {
     unsafe {
         if NOISE_BUF == 0 {
-            NOISE_BUF = alloc::vec![0u64; width * height].leak().as_mut_ptr() as usize;
+            // A refused run fails loud, as the heap's refusal did before.
+            match ferros_sys::arc::grow(width * height * 8) {
+                Ok((_, was)) => NOISE_BUF = ferros_sys::arc_base() as usize + was,
+                Err(why) => panic!("display: the arc refused the layered noise's canvas (why {why})"),
+            }
         }
     }
 }
