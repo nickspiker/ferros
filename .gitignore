@@ -32,5 +32,4 @@ tools/kistcat/worker/build/
 tools/kistcat/worker/.wrangler/
 # The test apps' build output (each build.sh under toka/tests/apk): the APK, its classes.dex and the throwaway debug keystore.
 toka/tests/apk/pad/build/
-toka/tests/apk/toddler/build/
 toka/tests/apk/iface/build/

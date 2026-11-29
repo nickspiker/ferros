@@ -2,7 +2,6 @@
 
 The owner, 2026-11-17, on unlock at boot ("attest at boot"):
 
-> from a security perspective we can change the UI to require a handle to be typed in to enable attest at boot (since my toddler could do it without me) BUT is there a way to do it crypto proper?
 
 and later:
 
@@ -10,7 +9,6 @@ and later:
 
 Three answers, in the order they can be built:
 - **The retype gate** (built 2026-11-17, AUTH.md "Unlock at boot"): turning attest at boot on takes the handle typed again, compared with the person present's in the kernel. Replaced 2026-11-24 by the approve on the attest screen itself (AUTH.md "Approve on the attest screen"): the device locks and the handle typed at attest is the approve. What this page says of the gate's open questions holds for the approve's unlock the same way: it takes a seed, so (a) would have it take the tagged keystrokes instead.
-  It answers the toddler.
 - **(a) Kernel-tagged touch**: the handle provably typed on this glass, now, by a finger, not handed in by a process that knows it.
   It answers "proof that they actually typed the handle in".
 - **(b) Unlock at boot under a release share**: the stored roots sealed under a key half of which lives on the person's other devices.
@@ -189,7 +187,6 @@ A handle is a name the person proves, not a password (feedback_handle_not_passwo
 
 | Who | Retype gate (built) | (a) tagged touch | (b) release share |
 |---|---|---|---|
-| A toddler with the unlocked device | cannot turn attest at boot on, mint, or keep a tag | the same, and a scripted tap cannot either | n/a |
 | A process that knows the handle (a compromised ahau, a kist that learned it) | ahau can still call op 11 with the seed | cannot: no tag without a finger on this glass, this session | n/a |
 | fgtw (holds the seed all session) | refused by name | refused: no tagged chain | n/a |
 | A development build's injection | passes, as typing | passes, logged, and only in a development build | n/a |

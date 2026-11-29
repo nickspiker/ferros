@@ -197,7 +197,7 @@ unsafe fn pointers<'a>(event: i64) -> &'a [Pointer] {
 
 /// The pointer at `index`, or an IllegalArgumentException as Android's `pointerIndex out of range`.
 /// WHY the bounds test: the index is the app's int, and past the count the read would land past the host's pointers.
-/// PROOF it is needed: an app may pass any int, and Toddler draw passes `findPointerIndex`'s answer after testing it, which a slip in its test would not.
+/// PROOF it is needed: an app may pass any int, and an app passes `findPointerIndex`'s answer after testing it, which a slip in its test would not.
 ///
 /// # Safety
 /// As `pointers`.

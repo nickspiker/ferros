@@ -131,14 +131,10 @@ The present line says the box: `android: present N: replay A# us, write A# us, o
 - **The call:** `itable_find(receiver, interface)`, a runtime function of toka's, walks the pairs; no pair raises IncompatibleClassChangeError (a well-known class now, under Throwable), else the slot's method is called in toka's convention.
 - **Type tests** against an interface are `itable_find` found or not.
 - **Miranda slots:** an abstract class that implements an interface gets a vtable slot for each of the interface's methods it neither defines nor inherits, so its own virtual call of one is a vtable call and its subclasses fill the slot.
-- **Tested** on toka/tests/apk/iface (plain Java, built by its build.sh with the SDK, the DEX a fixture): two interfaces, a class implementing both, one implementing one thru an abstract base, a List used thru its interface; checker-clean, each table's cells on the right functions (`interface_tables_point_at_the_methods`). Toddler draw needs none.
 
-## The second app: Toddler draw (stage 5, 2026-11-29)
 
-toka/tests/apk/toddler: a plain-Activity Java port of the owner's toddlerdraw (Kotlin on AppCompat, /mnt/Harbor/Code/toddlerdraw), what a toddler sees and does: a black screen every finger paints soft dots into, each finger its own random colour and opacity, the dots kept in a picture; the colour control a quarter disc in the top-left corner (drag from it: the whole screen a picker, hue across and light down, a second finger's height the saturation, the colour taken on lifting), the size control in the top-right (drag: the brush's size), the opacity control in the bottom-left (drag: a checkerboard under a grey ramp, the opacity by height).
 Not ported: the stylus (its tilt, button, palm rejection), a dot deepening while a finger holds still (a stamp every frame: the host has no frame clock it may wait on, and no timers), and a key clearing the picture (the host has no keys yet).
 Its sizes are the span's fractions (the original's pixels on its tablet), its colours the original's three-phase hues, their codes the original's square roots taken as sRGB; a fast finger's dots are filled in half a radius apart (the original has the touch history and its per-frame stamps for that).
-Built like the pad (build.sh, the SDK), its surface listed (SURFACE.md: 14 library classes, 41 methods, 3 fields), its kist signed by kist.sh: option blake3("ferros apk toddlerdraw") bf5854bb4f105b47c20320f692df8eafe5893673a35aa246c498a237869f3699, version 0, "Toddler draw".
 What the library grew for it (crates/android): bitmaps (bitmap.rs: `createBitmap`, `setPixel`, fluor's 16-bit premultiplied pixels in a buffer the collector frees with the bitmap, its bytes counted toward the trigger); a canvas on a bitmap that draws each call at once in front of what the bitmap holds (canvas.rs `draw_into`: the call alone into its box, the bitmap's pixels under it by `flatten_premult`); circles filled and stroked (a ring), stroked rects, a bitmap drawn at a point and stretched (nearest, or bilinear on the premultiplied fields with a filtering paint, clamped to the source's edge); `Paint(int)` and `Paint.Style`; `Color.argb`; every finger in a `MotionEvent` (the host gives each the lowest free pointer id, POINTER_DOWN and POINTER_UP with their index, the controller's pressure byte over 255); `Math`'s sqrt, cos, sin, atan2, min and max; `java.util.Random`, Java's generator bit for bit, seeded from the timer.
 No text was needed, so no String, StringBuilder or Integer parsing yet.
 
@@ -152,7 +148,6 @@ The owner's next target: Google Keep as it is, no port (com.google.android.keep 
 - **The report's summary** after the per-class listing: the surface by package (android.view, android.widget, the rest of android, java.lang.reflect, the rest of java.lang, java.util.concurrent, the rest of java.util, java.io, javax, org, dalvik, other, and other by its first two names), the app's own classes and methods (interfaces, annotation types, abstract classes, methods with code and their code units, native methods), the members called on arrays (the runtime's, kept out of the platform's surface), the deferred statics, the overrides (under java.lang.Object only its own equals, hashCode, toString, finalize and clone), and the launch path.
 
 Measured (toka/tests/apk/keep-surface.md has the tables): A#22482 classes of its own (A#2288 interfaces, A#50 annotation types, A#897 abstract), A#101000 methods (A#93968 with code, A#6102457 code units, A#85 native); a platform surface of A#1477 classes, A#9893 methods and A#619 fields, the most in android.* (A#988 classes, A#7091 methods, A#494 fields with android.view and android.widget) and java.* (A#289 classes in java.lang, java.util and java.io with their subpackages, A#2052 methods); A#61 deferred statics; A#10094 overrides; launched as com.google.android.apps.keep.app.BoundKeepApplication, its launcher the alias com.google.android.keep.activities.BrowseActivity of com.google.android.apps.keep.ui.activities.BrowseActivity.
-Against the pad's 27 methods and Toddler draw's 41, Keep's 9893 are the measure of the library's road: the views and widgets (A#3351 methods) and the framework's rest (A#3740) first.
 
 ## The pad as a kist
 
@@ -175,8 +170,6 @@ toka runs on the developer's machine today: compiling the APK at stow, on the de
   - **Colour:** Android's ints converted from sRGB at the paint ("The library").
   - **The collector** ("The collector"): toka's refs.rs, the frames and safepoints, the class table's reference maps, the app table's statics and shadow stack; crates/android/src/gc.rs, host-tested with hand-built objects in toka's class-table format (the shadow stack's frames and the statics as roots, exact scanning, library areas traced, lists and bitmaps finalised, cycles, empty pages given back; a run of 2^16 allocations keeping one in four: 12 collections, the last finding A#511808 bytes in A#15994 objects live and freeing A#340160 bytes, the heap A#851968 bytes at the end, under twice what stays live and a page).
   - **Interfaces** ("Interfaces"), on the iface fixture.
-  - **Toddler draw** ("The second app"): 53 functions, A#124268 bytes of code (A#79212 of them the library's), 0 refused in ring, fixed and BTI mode, nothing unresolved, a 156 KiB image; its capsule signed. The pad with the library and collector: 21 functions, A#87404 bytes of code, 0 refused, a 120 KiB image.
-- **Then:** keys (Toddler draw's clear), a frame clock the host may wait on without a timer (the original's stamp every frame), being put behind and brought back, text (String, StringBuilder, a font thru the display), stow-time compiling on the device.
 
 ## Open for the owner
 
@@ -184,3 +177,7 @@ toka runs on the developer's machine today: compiling the APK at stow, on the de
 - Where the library lives: decided for now (2026-11-28), a copy in each app's image; one shared copy in an executable mirror (TOKA.md "shared code", not built yet) later.
 - How a View draws: thru fluor into the app's own surface (stage 1); still open, a window that is not the whole panel, and the display's events (behind, the keyboard, the safe area) in a masked no_std process.
 - Garbage collection: decided and built as the owner set it (2026-11-28, a stop-the-world mark-sweep in the app's arc; "The collector"); open, whether it should ever move objects (it never does: a page with one live object stays), and whether the shadow stack should become stack maps in the Cranelift fork.
+
+## No ports (owner, 2026-11-29)
+
+The owner: "not a fan of 'porting'" and "I don't want a toddler app buddy". The target is an APK as it ships, Google Keep first; the scribble pad stays as the compiler's fixture, and nothing else is written to stand in for an app.

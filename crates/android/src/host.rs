@@ -301,7 +301,7 @@ pub fn run(grants: u64, table: u64) -> ! {
             let pressure = rec[3] as f32 / 255.;
             let at = contacts.iter().position(|&c| c == id);
             let action = match (phase, at) {
-                // WHY the 32: Android's pointer ids are 0 to 31 by its contract, and apps index arrays by them (Toddler draw's are 32 long); a contact past 32 at once is not passed.
+                // WHY the 32: Android's pointer ids are 0 to 31 by its contract, and apps index arrays by them (an app's are 32 long); a contact past 32 at once is not passed.
                 (ENTER, None) if pointers.len() < 32 && mine(display, base, x as u16, y as u16) => {
                     // The lowest id no finger down holds, as Android gives them.
                     let pid = (0..32).find(|k| !pointers.iter().any(|p| p.id == *k)).unwrap();

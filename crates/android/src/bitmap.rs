@@ -84,7 +84,7 @@ pub unsafe fn get_height(this: i64) -> Ret {
 
 /// `android.graphics.Bitmap.setPixel(III)V`: the pixel replaced by the colour (an unpremultiplied ARGB int, converted as every colour is, `graphics::colour_of`), premultiplied as the bitmap holds it.
 /// WHY the bounds test: (x, y) are the app's ints; outside the bitmap the write would land past its buffer. Android throws IllegalArgumentException there.
-/// PROOF it is needed: Java code may pass any int, and Toddler draw's loops pass every pixel of its pictures, so an off-by-one there would write past them.
+/// PROOF it is needed: Java code may pass any int, and an app's loops may pass every pixel of a picture, so an off-by-one there would write past them.
 ///
 /// # Safety
 /// As `get_width`.

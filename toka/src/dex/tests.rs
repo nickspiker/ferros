@@ -676,32 +676,6 @@ fn interface_tables_point_at_the_methods() {
     }
 }
 
-// ---- the second app (docs/APK.md "The second app"): tests/apk/toddler, its DEX a fixture copied from build/ after its build.sh ----
-
-/// Toddler draw compiles checker-clean in ring, fixed and BTI mode, and its library members are exactly SURFACE.md's: linked against a library in memory that defines them all, nothing is left unresolved.
-#[test]
-fn toddler_compiles_and_links() {
-    let path = format!("{}/tests/apk/toddler/toddler.dex", env!("CARGO_MANIFEST_DIR"));
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let dex = parse(&bytes).unwrap();
-    let s = scan::scan(&dex).unwrap();
-    let imports = s.imports();
-    assert_eq!(imports.len(), 44, "{imports:?}");
-    for opts in [Options::default(), Options { bti: true, ..Options::default() }, Options { mask: crate::Mask::Fixed(32), ..Options::default() }] {
-        let image = compile::compile(&bytes, &opts, None).unwrap();
-        assert_eq!(sorted(&image.unresolved), imports, "{opts:?}");
-    }
-    let mut symbols = vec![(abi::MAIN.to_string(), 0u64), (abi::ALLOC.to_string(), 4), (abi::ALLOC_QUIET.to_string(), 8)];
-    for (k, d) in imports.iter().enumerate() {
-        symbols.push((abi::symbol(d), 4 * (k as u64 + 3)));
-    }
-    let text_len = 4 * (imports.len() + 3);
-    let mut image: Vec<u8> = (0..text_len / 4).flat_map(|_| 0xD420_0000u32.to_le_bytes()).collect();
-    image.resize(1 << 12, 0);
-    let lib = crate::elf::Library { image, text_len, symbols };
-    let out = compile::compile_app(&bytes, &Options::default(), &lib, None).unwrap();
-    assert!(out.unresolved.is_empty(), "{:?}", out.unresolved);
-}
 
 // ---- the scan of a whole program (docs/APK.md "Keep"): multidex, deferred statics, the manifest, the summary ----
 

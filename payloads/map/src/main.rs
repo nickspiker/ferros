@@ -2344,7 +2344,6 @@ impl Map {
         self.send_scene();
     }
 
-    /// A circle without a kept place takes the median radius of those with one (2026-11-29): its seed, `radius_of`, is a fixed count of world units, and the world is rescaled at every tare (`renormalise`), so a kist stowed after a few pinches came out at 26 units beside circles of 400 to 870 (Toddler draw, a dot on the deck) and then capped every other's size thru `radius_limits`. A kept circle under the ratio's floor of that median is raised to it the same way, at every load: it was placed by the same seed once.
     fn size_unkept(&mut self, held: u32) {
         let n = self.deck.n();
         let mut rs: Vec<i64> = (0..n).filter(|&i| held >> i & 1 != 0).map(|i| self.deck.circles[i].r).collect();
@@ -4325,7 +4324,6 @@ impl Map {
                     }
                 }
                 split(b, &mut y);
-                // Unlock at boot: off by default. Turning it on asks for the person's handle again (the retype gate, AUTH.md "Unlock at boot": a stolen device then holds the identity, and a tap alone is a toddler's); off is one tap.
                 let on = ferros_sys::pref(ferros_sys::PREF_UNLOCK_AT_BOOT) == 1;
                 // A checkbox; its words say attest, as the attest screen does (owner, 2026-11-10: "always attest").
                 mark(self, b, &mut y, 50, tr(Msg::AttestAtBoot), on, Some(Choice::UnlockAtBoot));
