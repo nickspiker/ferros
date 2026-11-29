@@ -57,6 +57,15 @@ The global id is what the debug view colours, what the accessibility and test op
 - The owners stay written only when the layout changes; an app's ids are copied into the map's low half at each present of its window, over the rows that present composed, so a finger down, the debug phase and the list op each read the map alone.
 - The GPU compose writes no ids on the GPU (GPU-COMPOSE.md decision 10): its rows' ids are written on the CPU after the kernel, as the NEON compose writes them.
 
+### The plane is the map, written at rest (owner, 2026-11-28)
+
+The owner: "no memcopy. also, no hitmap needs drawn whilst a finger is down, AFAIK so that should save us some speed upon scrolling. Same with glide to stop, tap stops the glide so no need to update that part of the hitmap as they may tap on the helm or dash."
+
+- **No copy.** fluor's `claim_hit` writes into the plane's back half directly, with the panel's stride and the frame's offset, and the present flips the head word; the per-present copy in the ferros host (`HitPlane::write`, stage 1 as built) goes. The hit map becomes a borrowed slice with a base, a stride and an offset, pointed at the plane when there is one and at fluor's own map when not (the desktop hosts).
+- **Ids are written at rest only.** While a finger is down the widget that took the down owns the gesture until the lift, so no new down can land anywhere else; during a glide a tap stops it, and the display can answer that down with the gliding region's id (every row of a scrolling pane is the pane, for the purpose of stopping it) without a current map. So the hit channel is a no-op during motion and is written the frame after the lift when nothing glides, or the frame the glide stops; the helm and the dash never move and stay right. The display's own `ids_row` copy at present follows the same rule.
+- **A second finger is drawn on demand.** The owner: "Second touch does need to have a hitmap in some cases. I think the best strategy is to draw it on demand. Physiologically when the second finger goes down if whatever you're doing lags 1 frame because we need to figure out if the same puck owns it or another does to determine either scale vs orient, etc." When a second finger lands while the map is stale (motion since the last write), the display asks the window for its ids now (a bell to the app, the plane written in that frame) and routes the second down one frame late: the same owner as the first finger means a pinch or a turn on it, another owner means a second gesture.
+- **The touch routing reads the shown plane,** never the one being written, which the head word already gives.
+
 ## Stages
 
 0. **The design** (this file), for the owner to mark up.
@@ -69,4 +78,5 @@ The global id is what the debug view colours, what the accessibility and test op
 ## Open
 
 - A plane in the slot (once slots grow on demand) or a view: the view first, since it is built.
+- The handle's per-word select: `Handle::write64` runs `ldp` (the select), `and`, `str` for every word, and `write_words` is that per word, so a masked app's present is three instructions a word thru the slowest path (the owner, 2026-11-28, of the pad's 32 MB frame: "the ldp base mask step in the present sucks. Yeah, that needs to go"). The pair lives in its registers until the next select (SANDBOX.md "The forms"), and the access form takes any width, SIMD included: a run selects once and stores a q register a step. Then damage: a present carries only the rows that changed.
 - Whether the deck's circles take the app path too (the map writing its own plane) or keep the display's `CIRCLE` ids.

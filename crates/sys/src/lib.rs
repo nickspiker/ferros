@@ -3922,13 +3922,51 @@ impl<const SLOT: u64> Handle<SLOT> {
 }
 
 impl<const SLOT: u64> Handle<SLOT> {
-    /// `words` into the region from `off`: a frame's rows from a buffer in the arc to a surface, the pair selected once per word (the load from the arc is ordinary masked code).
+    /// `words` into the region from `off`: a frame's rows from a buffer in the arc to a surface. The pair is selected once for the run (it lives in its registers until the next select, SANDBOX.md "The forms"), then a q register a step, two words an `and` and a store, where both sides are 16-byte aligned; else a word a step with the select still hoisted. The owner, 2026-11-28, of a select a word: "the ldp base mask step in the present sucks. Yeah, that needs to go".
     #[inline(always)]
     pub fn write_words(off: u64, words: &[u64]) {
-        let mut o = off;
-        for &w in words {
-            Self::write64(o, w);
-            o += 8;
+        let n = words.len() as u64;
+        let src = words.as_ptr() as u64;
+        // WHY the alignment test (rule 0): the masked targets build with +strict-align, so a q load or store at an address not a multiple of 16 faults; a Vec<u64> is only 8-aligned, and a row's offset is any multiple of 8. The test picks the form, it guards nothing else.
+        if (src | off) & 15 == 0 {
+            let pairs = n >> 1;
+            let tail = n & 1;
+            unsafe {
+                asm!(
+                    "ldp x23, x22, [x28, #{t}]",
+                    "cbz {p}, 2f",
+                    "1:",
+                    "and x21, {o}, x22",
+                    "ldr q0, [{s}], #16",
+                    "str q0, [x23, x21]",
+                    "add {o}, {o}, #16",
+                    "subs {p}, {p}, #1",
+                    "b.ne 1b",
+                    "2:",
+                    "cbz {l}, 3f",
+                    "and x21, {o}, x22",
+                    "ldr x9, [{s}]",
+                    "str x9, [x23, x21]",
+                    "3:",
+                    o = inout(reg) off => _, s = inout(reg) src => _, p = inout(reg) pairs => _, l = in(reg) tail, t = const 16 * SLOT, out("x9") _, out("q0") _, out("x21") _, out("x22") _, out("x23") _, options(nostack, readonly)
+                )
+            };
+        } else {
+            unsafe {
+                asm!(
+                    "ldp x23, x22, [x28, #{t}]",
+                    "cbz {n}, 2f",
+                    "1:",
+                    "and x21, {o}, x22",
+                    "ldr x9, [{s}], #8",
+                    "str x9, [x23, x21]",
+                    "add {o}, {o}, #8",
+                    "subs {n}, {n}, #1",
+                    "b.ne 1b",
+                    "2:",
+                    o = inout(reg) off => _, s = inout(reg) src => _, n = inout(reg) n => _, t = const 16 * SLOT, out("x9") _, out("x21") _, out("x22") _, out("x23") _, options(nostack, readonly)
+                )
+            };
         }
     }
     /// `words` out of the region from `off`.

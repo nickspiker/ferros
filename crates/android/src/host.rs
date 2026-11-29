@@ -188,14 +188,42 @@ pub fn run(grants: u64, table: u64) -> ! {
     let mut primary: Option<u8> = None;
     let mut first = true;
     let mut failed = false;
+    let mut invalidates: u64 = 0;
     loop {
         // The first frame, and the view again after an `invalidate` (onCreate's, or a touch's below), before the next call waits.
         if first || unsafe { view::take_invalidated(view) } {
             first = false;
             unsafe { (*ops).clear() };
             uncaught(grants, app.call(abi::ON_DRAW, view, [canvas, 0, 0, 0]).thrown, b"onDraw");
+            let t0 = ferros_sys::now();
             graphics::render(unsafe { &*ops }, &mut frame, w, h);
+            let t1 = ferros_sys::now();
             Surface::write_words(window::PORCH, &frame);
+            let t2 = ferros_sys::now();
+            // The present's cost, said for the first eight frames and then every 64th (the owner, 2026-11-28: "Talk to me on the 32MB frame"): the replay of every recorded draw into the frame, then the frame thru the handle to the surface.
+            if invalidates < 8 || invalidates & 63 == 0 {
+                let us = |ticks: u64| ticks * 1_000_000 / ferros_sys::freq();
+                let mut line = [0u8; 1 << 7];
+                let head = b"android: present ";
+                line[..head.len()].copy_from_slice(head);
+                let mut at = head.len();
+                decimal(&mut line, &mut at, invalidates);
+                let a = b": replay ";
+                line[at..at + a.len()].copy_from_slice(a);
+                at += a.len();
+                decimal(&mut line, &mut at, us(t1 - t0));
+                let b = b" us, write ";
+                line[at..at + b.len()].copy_from_slice(b);
+                at += b.len();
+                decimal(&mut line, &mut at, us(t2 - t1));
+                let c = b" us, ops ";
+                line[at..at + c.len()].copy_from_slice(c);
+                at += c.len();
+                decimal(&mut line, &mut at, unsafe { (*ops).len() } as u64);
+                line[at] = b'\n';
+                console(grants, &line[..at + 1]);
+            }
+            invalidates += 1;
             if !window::show_full(display, base, 0, 0, w as u16, h as u16, window::APP, window::G2T16, (0, 0, w as u16, h as u16), window::OPAQUE) {
                 console(grants, b"android: the display refused the window\n");
                 exit(6);
