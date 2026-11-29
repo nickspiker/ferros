@@ -318,6 +318,17 @@ struct Flight {
     t: i32,
 }
 
+/// A kist's launch flight (COMPOSITOR.md "The flight on the plane"; owner, 2026-11-28: "when I click on Photon, there's almost a 1 second lag until I get any visual indication of anything ... it's like it's skipping the zoom/rotate to place"): the kist launched, the camera flies from the deck as it stood (`from`) to its circle filling the glass (`to`, `Map::launch_cam`) while the kist loads, and its window wins the glass the moment it shows.
+/// `back` once it turns round to the deck (the kist did not start or stopped before its window, or Deck was pressed with no window yet); `t` the tap's counter time, for the console's timings.
+#[derive(Clone, Copy)]
+struct Launching {
+    capsule: [u8; 32],
+    from: Cam,
+    to: Cam,
+    back: bool,
+    t: u64,
+}
+
 /// The deck's circles on their way to a pack into the screen or back to the scatter they came from (`Map::pack_deck`, `Map::scatter_back`), a shown frame a step (`Map::step_travel`).
 /// On the glass each circle rides the settings strip's spring (`spring`: the halving's rate, ln 2 a shown frame, eased from the speed it had) from where it shows to where it lands, while the camera flies to the camera it lands under on the same spring, so its size eases at the same rate; its world place each frame is whatever the camera then shows at its glass place.
 /// Should another flight or a pan take the camera, the rest of the way is in the world, from where each stands at the speed it has.
@@ -1721,6 +1732,8 @@ struct Map {
     fast_scenes: bool,
     /// The camera of the last whole plane frame sent (`draw`), which the display's canvas then holds: a flight between two scenes starts from it, and a flight's frames leave it as it was (op 46 draws nothing into the canvas).
     plane_drawn: Option<Cam>,
+    /// A kist's launch flight under way or landed and waiting for its window (`launch_flight`).
+    launching: Option<Launching>,
     page_cam: Option<Cam>,
     /// A finger is down (the touch session), for the camera op's moving flag.
     touching: bool,
@@ -2495,6 +2508,10 @@ impl Map {
             if self.asked.is_some_and(|(c, bell)| c == capsule && at > bell) {
                 self.asked = None;
                 self.fault = Some((capsule, why, false));
+                // Flying into its circle: back to the deck, where its circle then opens on why once the plane is at rest (`show_fault`).
+                if self.launching.is_some_and(|l| l.capsule == capsule) {
+                    self.launch_back(if ferros_kist::launch::why::stopped(why) { "it stopped before its window" } else { "it did not start" });
+                }
                 let _ = write!(l, "map: the kist asked last {} (reason {why})\n", if ferros_kist::launch::why::stopped(why) { "stopped" } else { "did not start" });
             } else if ferros_kist::launch::why::stopped(why) {
                 self.stopped.retain(|s| s.0 != capsule);
@@ -3042,6 +3059,10 @@ impl Map {
     fn state(&self, i: usize) -> (ferros_glow::Glow, u16) {
         use ferros_glow::Glow;
         let Some(k) = self.kist(i) else { return (Glow::System, 0) };
+        // Launched from its circle and flying in (`launching`): running from the tap, before the kernel has its process (the kist is starting; its load can take most of a second), so the circle the flight lands on glows 500 nm.
+        if self.launching.is_some_and(|l| l.capsule == k.capsule && !l.back) {
+            return (Glow::Running, 0);
+        }
         if let Some(w) = self.waiting.iter().find(|w| w.0 == k.capsule).filter(|w| w.1 > 0) {
             return (Glow::ForYou, w.1);
         }
@@ -3273,6 +3294,58 @@ impl Map {
         cam
     }
 
+    /// The camera a kist's launch flight lands at (`launch_flight`): circle i centred on the panel and level as `centred` has it, grown until its diameter is the panel's diagonal, so the circle covers every corner of the glass and its icon fills it.
+    fn launch_cam(&self, i: usize) -> Cam {
+        let c = &self.deck.circles[i];
+        let diag = libm::sqrt((self.w * self.w + self.h * self.h) as f64);
+        // WHY the floor of 1, as in `centred`: a radius of 0 is a legal circle a tap can land on, and the division would panic.
+        Cam { x: c.at.x, y: c.at.y, z: libm::round(diag * (1u64 << 15) as f64 / c.r.max(1) as f64) as i64, c: c.turn.c, s: -c.turn.s }
+    }
+
+    /// A kist launched from circle i (`launch` answered STARTED): its glow running from the tap, and the camera flying from the deck as it stands to the circle filling the glass (`launch_cam`), from the display's two images (`prerender_scenes`), while the kist loads; its window wins the glass the moment it shows, landed or not (`launch_arrived`).
+    fn launch_flight(&mut self, i: usize, capsule: [u8; 32], t: u64) {
+        let to = self.launch_cam(i);
+        let from = self.target.unwrap_or(self.cam);
+        self.launching = Some(Launching { capsule, from, to, back: false, t });
+        let t_s = now();
+        let _ = self.send_states(false);
+        self.fly(to);
+        self.draw();
+        let us = |a: u64| a * 1_000_000 / freq();
+        let mut l = Line::new();
+        let _ = write!(l, "map: launch flight: {}, the first frame sent A#{} us after the tap (the launch answered in A#{} us, the landing image and the first frame A#{} us)\n", if self.fast { "prerendered" } else { "drawn whole" }, us(now() - t), us(t_s - t), us(now() - t_s));
+        console(self.grants, l.as_str().as_bytes());
+    }
+
+    /// The launched kist's window came to the front (display op 5): its window has the glass, whatever the flight was doing, and the flight ends where it is; the camera goes back to the deck as it stood before the tap, so Deck from the kist brings the deck back as it was (a cut, as before).
+    fn launch_arrived(&mut self) {
+        let Some(l) = self.launching.take() else { return };
+        let mut m = Line::new();
+        let _ = write!(m, "map: launch flight: the window in front, seen A#{} ms after the tap ({}; the map asks eight times a second, the display's own line says when it came)\n", (now() - l.t) * 1000 / freq(), if l.back { "the flight had turned back" } else if self.target.is_some() { "mid-flight" } else { "landed" });
+        console(self.grants, m.as_str().as_bytes());
+        self.cam = l.from;
+        self.target = None;
+        self.flight = None;
+        self.fast = false;
+        self.fast_scenes = false;
+        self.fade = 0.;
+        self.settling = false;
+        let _ = self.send_states(false);
+    }
+
+    /// The launch flight turns round to the deck as it stood (the kist did not start, or stopped, before its window; Deck pressed with no window yet): its glow back to the kernel's word, and the flight back from where the camera is, on the same images path (`prerender_scenes` draws one whole frame first, the canvas holding where the flight began).
+    fn launch_back(&mut self, why: &str) {
+        let Some(l) = self.launching.as_mut().filter(|l| !l.back) else { return };
+        l.back = true;
+        let from = l.from;
+        let _ = self.send_states(false);
+        self.fly(from);
+        self.draw();
+        let mut m = Line::new();
+        let _ = write!(m, "map: launch flight: back to the deck ({why})\n");
+        console(self.grants, m.as_str().as_bytes());
+    }
+
     /// The camera that centres circle i on the panel, tangent to its left and right edges, its face upright (a tapped puck; owner, 2026-11-28: "tap to center and rotate in frame so it's tangent left/right, unlike the full zoom in on a kist").
     /// The centre is the circle's, the zoom puts its radius at half the panel's width (`at` with the active circle's radius made the half width, and no offset), and the turn is the circle's own undone: the display turns the face by the camera's turn times the circle's (display `puck::seen`), so the conjugate leaves it level.
     fn centred(&self, i: usize) -> Cam {
@@ -3398,7 +3471,8 @@ impl Map {
 
     /// Whether a flight on the plane to `to` is one between two scenes the display can fly from two images (COMPOSITOR.md "The flight on the plane"): into or out of a circle shown centred (the tap that centres a puck, spinning and growing it to the glass's width; Deck back to the view before it), with nothing else moving on the plane (no circles travelling, no drop targets up, no finger down), so both ends are still pictures.
     fn scene_flight(&self, to: Cam) -> bool {
-        self.view == View::Map && self.travel.is_none() && !self.drop_up() && !self.touching && (0..self.deck.n()).any(|i| self.shows_centred(to, i) || self.shows_centred(self.cam, i))
+        let launch = self.launching.is_some_and(|l| to == l.to || to == l.from);
+        self.view == View::Map && self.travel.is_none() && !self.drop_up() && !self.touching && (launch || (0..self.deck.n()).any(|i| self.shows_centred(to, i) || self.shows_centred(self.cam, i)))
     }
 
     /// A flight between two scenes starts (`scene_flight`; COMPOSITOR.md "The flight on the plane"; owner, 2026-11-28: "There's a pretty nasty lag from the 500nm glow and the spin/zoom into the really big icon"): the display is asked (op 45's form 2) to take its canvas as where the flight starts and to draw the scene where it lands once, and each frame then sends only the camera and the fade (op 46, byte 21 of 2), no scene drawn.
@@ -3467,6 +3541,10 @@ impl Map {
             self.flight = None;
             self.fade = f.fade_to;
             self.fast = false;
+            // A launch flight turned round is over once it is back on the deck.
+            if self.launching.is_some_and(|l| l.back) {
+                self.launching = None;
+            }
             if self.leaving {
                 self.leaving = false;
                 self.view = View::Map;
@@ -6498,6 +6576,11 @@ impl Map {
                 self.draw();
                 return "map: deck: the open circle closed";
             }
+            // A launch flight with no window yet (the kist still loading, or alive with none): back to the deck as it stood.
+            if self.launching.is_some_and(|l| !l.back) {
+                self.launch_back("Deck pressed before its window");
+                return "map: deck: the launch flight turned back";
+            }
             // A puck centred by a tap (`centred`): back to the deck's view before it. After an open circle, one level at a time: a circle opened from the centred view closes to it first (its `back`), and the next Deck goes on out to the view before the puck.
             if let Some(to) = self.puck_view.take() {
                 self.fly(to);
@@ -6664,7 +6747,11 @@ impl Map {
                             if !k.unanswered() {
                                 // A circle glowing for you opens its kist at its latest note (docs/NOTIFY.md "A tap").
                                 self.opening = self.latest_note(&capsule);
-                                self.launch(i);
+                                // Launched first, so the kist's load starts at once; started, the flight into its circle shows the tap took while it loads (`launch_flight`). Running already, its window comes to the front (a cut); refused, nothing flies.
+                                let t = now();
+                                if self.launch(i) == ferros_kist::launch::STARTED && !self.app_front {
+                                    self.launch_flight(i, capsule, t);
+                                }
                                 return;
                             }
                             // Each unanswered switch starts at the person's default for its right.
@@ -7320,6 +7407,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         fast: false,
         fast_scenes: false,
         plane_drawn: None,
+        launching: None,
         page_cam: None,
         touching: false,
         picker: false,
@@ -8047,6 +8135,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let mut q = [0u8; 16];
             if call(map.display, &[5], &mut q) >= 13 && q[12] == 1 {
                 map.app_front = true;
+                map.launch_arrived();
             }
         }
         // A kist started from a tap on a note: told which note once its window is in front (display op 67).
@@ -8517,7 +8606,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
             // Fingers up: the world back to zoom one, then whatever moved (or everything, after a rescale) into the vault, and the view if it changed. The same picture is drawn once more in the rescaled world, so the display holds a frame that matches its scene (its clock redraws replay it).
             // Not while a circle is open or the camera flies: the rescale would move the world under the page and the flight's target.
-            if map.view == View::Map && map.target.is_none() {
+            if map.view == View::Map && map.target.is_none() && map.launching.is_none() {
                 map.renormalise();
             }
             map.draw();

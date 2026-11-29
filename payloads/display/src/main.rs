@@ -2877,6 +2877,8 @@ static mut FLIGHT_PRE: u8 = 0;
 /// The camera op whose plane frame the canvas holds whole (byte 13, the flags, zeroed), None when it holds anything else (a page, a region's clean window, a frame begun and not finished, the test card): the image a flight between two scenes starts from, taken only when the map's start camera is this one.
 /// Set by a whole camera op into the canvas with no region; cleared by what else writes the canvas (a `begin`, a page op drawn into it, a region op, the test card, a page image made); a box redrawn between frames is drawn at this same camera and keeps it.
 static mut CANVAS_CAM: Option<[u8; 18]> = None;
+/// When the last flight between two scenes was taken (op 45's form 2 answered 0), counter ticks: a window that comes to the front under it says how long after (a kist's launch flight: the map's tap is a launch call and that op 45 before it).
+static mut FLIGHT_T0: u64 = 0;
 /// One image's map from a screen pixel to its own, 16.16: the pixel (0, 0)'s centre, and the steps a pixel right and a row down.
 #[derive(Clone, Copy)]
 struct FlightMap {
@@ -9856,6 +9858,7 @@ fn server(grants: u64) -> ! {
                                 let made = matches!(*(&raw const FLIGHT), Some(f) if f.land == Some(to) && f.plane == Some(to) && f.theme == theme && f.scene == scene);
                                 FLIGHT = Some(FlightImages { plane: Some(to), page: from, theme, scene, land: Some(to) });
                                 FLIGHT_PRE = if made { 3 } else { 2 };
+                                FLIGHT_T0 = t45;
                             } else {
                                 out[0] = 3;
                             }
@@ -10158,6 +10161,17 @@ fn server(grants: u64) -> ! {
                                 }
                                 if OP22_US[4] == 0 {
                                     OP22_US[0] = t_chrome - t22;
+                                }
+                                // A window in front while a flight's images are up (a kist's launch flight, COMPOSITOR.md "The flight on the plane"): the window wins at once, landed or not, and the flight ends here, said with its frames, so the console marks the window's arrival.
+                                if (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() {
+                                    log.s(b"display: a window came to the front: the flight under it ends");
+                                    if (*(&raw const FLIGHT)).is_some_and(|f| f.land.is_some()) {
+                                        log.s(b", A#");
+                                        log.dec(ferros_sys::us_since(FLIGHT_T0) / 1000);
+                                        log.s(b" ms after it was taken (op 45)");
+                                    }
+                                    log.s(b"\n");
+                                    flight_end(width, height, &mut log);
                                 }
                                 APP = Some(full);
                                 for k in 0..PHASES {
@@ -11096,6 +11110,10 @@ fn server(grants: u64) -> ! {
                 }
                 unsafe { FLIGHT_PRE = 0 };
                 len
+            } else if m.first() == Some(&46) && m.get(21) == Some(&2) && m.len() >= 22 && !flight_free() {
+                // A frame of a flight between two scenes with a window in front (a kist's launch flight whose window came before the map heard of it): nothing made, nothing drawn; the glass is the window's.
+                out[0] = 3;
+                1
             } else if m.first() == Some(&46) && m.get(21) == Some(&2) && m.len() >= 22 {
                 // A frame of a flight between two scenes: the image it lands on made again first if the scene or the theme moved since (a glow turned, a circle stowed, a capture took `PLANE`), so a kist starting mid-flight costs one scene, not every frame.
                 let theme = ferros_sys::theme::index() as u8;
