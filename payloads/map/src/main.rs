@@ -2771,20 +2771,21 @@ impl Map {
         (z_out.min(z_in), z_in.max(z_out))
     }
 
-    /// The radius circle `i` may take, given the others: within RADIUS_RATIO of the smallest and the largest of them.
+    /// The radius circle `i` may take, given the others: within RADIUS_RATIO of the median of them (owner, 2026-11-29: "it won't let me make pucks bigger than a certain random size": one circle at 26 units beside fourteen at 400 to 870 capped every other at 16 × 26 while the limits were the smallest and the largest of the rest; a median is moved by no single outlier, and the outlier itself may grow back to the median's ratio).
     fn radius_limits(&self, i: usize) -> (i64, i64) {
         // Alone, a circle has nothing to be within a ratio of (the search below would leave lo at i64::MAX and lo × RADIUS_RATIO would overflow), so the screen bounds it instead, at the zoom it is held at: from a 64th of the screen's width across to the width itself (past three quarters of the width it is a place, and the fingers move the plane anyway). Two fingers on a kist circle size it, the only one too (owner, 2026-11-07: until then a lone circle kept its size and only turned).
         if self.deck.n() == 1 {
             return (((self.w >> 7) << 16) / self.cam.z, ((self.w >> 1) << 16) / self.cam.z);
         }
-        let (mut lo, mut hi) = (i64::MAX, 1i64);
-        for j in 0..self.deck.n() {
-            if j != i {
-                lo = lo.min(self.deck.circles[j].r.max(1));
-                hi = hi.max(self.deck.circles[j].r);
-            }
-        }
-        ((hi / RADIUS_RATIO).max(1), (lo * RADIUS_RATIO).max(1))
+        let m = self.median_radius(i);
+        ((m / RADIUS_RATIO).max(1), (m * RADIUS_RATIO).max(1))
+    }
+
+    /// The median radius of the circles but `i` (the deck holds at most MAX circles, a sort of that many is nothing): the upper middle one of an even count.
+    fn median_radius(&self, i: usize) -> i64 {
+        let mut rs: Vec<i64> = (0..self.deck.n()).filter(|&j| j != i).map(|j| self.deck.circles[j].r.max(1)).collect();
+        rs.sort_unstable();
+        rs[rs.len() / 2]
     }
 
     /// The circles may not leave the screen entirely: their joint bounding box on the panel must still touch it (owner, 2026-10-23: "at least one edge has to be touching so we don't lose the circles"). Called after every camera change; the camera is pulled back by the overshoot.
@@ -8926,7 +8927,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.deck.circles[i].at.y += dy;
                     if d0 > 8 * 16 && d1 > 8 * 16 {
                         let (lo, hi) = map.radius_limits(i);
-                        map.deck.circles[i].r = (map.deck.circles[i].r * d1 / d0).clamp(lo, hi.max(lo));
+                        // Rounded to the nearest unit: truncated, every pass shrank a small circle by up to a unit however the fingers moved (2026-11-29, the owner: the scale "jumps ... mostly for the smaller").
+                        map.deck.circles[i].r = ((map.deck.circles[i].r * d1 + (d0 >> 1)) / d0).clamp(lo, hi.max(lo));
                         // And turns with their twist, as the plane does.
                         let (ax, ay, bx, by) = (pb.0 - pa.0, pb.1 - pa.1, cb.0 - ca.0, cb.1 - ca.1);
                         let (dot, cross) = (ax * bx + ay * by, ax * by - ay * bx);
