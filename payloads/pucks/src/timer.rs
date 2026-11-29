@@ -220,12 +220,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     armed = None;
                     st.toggle(now);
                 }
-                Hit::Preset(minutes) => {
-                    armed = None;
-                    st.stopwatch = false;
-                    st.set = (minutes * 60) as f64;
-                    st.run = Run::Idle;
-                }
                 Hit::Mode(stopwatch) => {
                     armed = None;
                     st.stopwatch = stopwatch;

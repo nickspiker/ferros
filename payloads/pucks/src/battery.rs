@@ -74,6 +74,7 @@ fn draw(w: &mut ferros_puck::Writer, b: &Battery, focus: bool) -> Result<(), fer
     }
     let charging = b.ma.is_some_and(|m| m > 0.);
     let r = Rotary {
+        track: ferros_faces::rotary::TRACK,
         value: b.pct.map(|p| p as f32),
         lo: 0.,
         hi: 100.,

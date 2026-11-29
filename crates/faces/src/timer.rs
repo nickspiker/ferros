@@ -2,7 +2,7 @@
 //!
 //! - **The log dial**: the time is set by turning a finger about the circle's centre, T = 1 s · 60^θ with θ in turns, so one turn is a minute, two an hour, three 60 hours. The turn is relative: each step of the finger's angle multiplies the time by 60^Δθ from wherever it is (`turned`), clockwise up and counterclockwise down; nothing snaps, nothing is bounded.
 //! - **The decades**: one thin ring inside the track per turn of the dial reached (seconds to a minute, to an hour, to 60 hours, ...), each filling clockwise over its turn along a C∞ step (`ring_fill`), so the person sees which scale a drag is on.
-//! - **In focus**: the presets (1, 3, 5, 10, 15 and 30 minutes, each a number of minutes in the person's base) along the bottom inside the track, and the mode marks at the top (the timer's a dial with a quarter left, the stopwatch's a dial with its crown), the one shown lit.
+//! - **In focus**: the mode marks at the top (the timer's a dial with a quarter left, the stopwatch's a dial with its crown), the one shown lit. No presets (owner, 2026-11-28: "no quick timers on the timer, just the spin dial and tap to start stop. that's it."): the dial sets the time.
 //! - **The digits** are written by the puck in the person's base (ferros_puck::fmt `duration`) and drawn as the face's label: digits and colons, no words.
 
 use crate::rotary::{self, Rotary};
@@ -57,21 +57,13 @@ pub fn ring_fill(x: f64) -> f64 {
     a / (a + c)
 }
 
-/// The decades' rings: the first's radius, the step inward between them, their width, and the least radius one is drawn at (the presets' numbers sit just inside it in focus), as fractions of the radius.
-/// WHY the least radius: six rings fit between the needle's inner end (0.7) and the presets; the sixth is 60^6 s, about 1500 years, so a dial turned past it draws no more rings and loses nothing a timer reads.
+/// The decades' rings: the first's radius, the step inward between them, their width, and the least radius one is drawn at, as fractions of the radius.
+/// WHY the least radius: six rings fit between the needle's inner end (0.7) and the track's inside; the sixth is 60^6 s, about 1500 years, so a dial turned past it draws no more rings and loses nothing a timer reads.
 const RING0: f32 = 0.68;
 const RING_STEP: f32 = 1. / (1 << 6) as f32;
 const RING_W: f32 = 1. / (1 << 7) as f32;
 const RING_LOW: f32 = 0.6;
 
-/// The presets in minutes, along the bottom inside the track in focus.
-pub const PRESETS: [u32; 6] = [1, 3, 5, 10, 15, 30];
-/// Their radius, the turn between two, their numbers' height and how near a tap must land to take one, as fractions of the radius and of a turn.
-const PRESET_R: f32 = 0.56;
-const PRESET_STEP: f32 = 1. / 20.;
-const PRESET_SIZE: f32 = 1. / (1 << 4) as f32 + 1. / (1 << 6) as f32;
-// The hit's radius under half the presets' spacing (2 · 0.56 · sin(π / 20) = 0.175), so no point is near two.
-const PRESET_HIT: f32 = 0.085;
 /// The mode marks: their centres' radius and turn either side of the top, their size and how near a tap must land.
 const MODE_R: f32 = 0.52;
 const MODE_TURN: f32 = 0.06;
@@ -86,11 +78,6 @@ fn at(a: f32, r: f32) -> (f32, f32) {
     (r * libm::sinf(th), -r * libm::cosf(th))
 }
 
-/// Preset k's centre: evenly along the bottom, the shortest on the left.
-fn preset_at(k: usize) -> (f32, f32) {
-    at(0.5 + (k as f32 - (PRESETS.len() - 1) as f32 * 0.5) * -PRESET_STEP, PRESET_R)
-}
-
 /// The mode mark's centre: the timer's left of the top, the stopwatch's right.
 fn mode_at(stopwatch: bool) -> (f32, f32) {
     at(if stopwatch { MODE_TURN } else { -MODE_TURN }, MODE_R)
@@ -101,8 +88,6 @@ fn mode_at(stopwatch: bool) -> (f32, f32) {
 pub enum Hit {
     /// The middle: start or pause.
     Centre,
-    /// A preset, in minutes (in focus only).
-    Preset(u32),
     /// A mode mark: the stopwatch (true) or the timer (in focus only).
     Mode(bool),
     /// Anywhere else on the circle: two such taps near each other clear.
@@ -114,9 +99,6 @@ pub fn hit(x: i16, y: i16, focus: bool) -> Hit {
     let (x, y) = (x as f32 / (1 << 14) as f32, y as f32 / (1 << 14) as f32);
     let near = |(px, py): (f32, f32), r: f32| (x - px) * (x - px) + (y - py) * (y - py) < r * r;
     if focus {
-        if let Some(k) = (0..PRESETS.len()).find(|&k| near(preset_at(k), PRESET_HIT)) {
-            return Hit::Preset(PRESETS[k]);
-        }
         for sw in [false, true] {
             if near(mode_at(sw), MODE_HIT) {
                 return Hit::Mode(sw);
@@ -181,16 +163,12 @@ fn rings(w: &mut Writer, theta: f64) -> Result<(), Full> {
 
 pub fn face(w: &mut Writer, t: &Timer, focus: bool) -> Result<(), Full> {
     if focus {
-        for (k, &m) in PRESETS.iter().enumerate() {
-            let (x, y) = preset_at(k);
-            w.number(q14(x), q14(y), u(PRESET_SIZE), TEXT2, (m as i64) << 16, 0, unit::NONE)?;
-        }
         timer_mark(w, !t.stopwatch)?;
         stopwatch_mark(w, t.stopwatch)?;
     }
     if let Some(th) = t.theta {
         rings(w, th)?;
     }
-    let r = Rotary { value: Some(t.share), lo: 0., hi: 1., second: None, clockwise: false, unit: unit::NONE, places: 0, colour: if t.running { TEXT } else { TEXT2 }, notes: &[], label: Some(t.label) };
+    let r = Rotary { value: Some(t.share), lo: 0., hi: 1., second: None, clockwise: false, track: 1., unit: unit::NONE, places: 0, colour: if t.running { TEXT } else { TEXT2 }, notes: &[], label: Some(t.label) };
     rotary::face(w, &r, focus)
 }

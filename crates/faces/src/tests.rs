@@ -168,7 +168,7 @@ fn rotary() {
     use ferros_puck::fmt::unit;
     use ferros_puck::LIST_MAX;
     let notes = [rotary::Note { value: -412.5, places: 0, unit: unit::NONE }, rotary::Note { value: 31.25, places: 1, unit: unit::CELSIUS }];
-    let at = |v: Option<f32>, clockwise: bool, second: Option<f32>| rotary::Rotary { value: v, lo: 0., hi: 100., second, clockwise, unit: unit::PERCENT, places: 0, colour: TEXT, notes: &notes, label: None };
+    let at = |v: Option<f32>, clockwise: bool, second: Option<f32>| rotary::Rotary { track: rotary::TRACK, value: v, lo: 0., hi: 100., second, clockwise, unit: unit::PERCENT, places: 0, colour: TEXT, notes: &notes, label: None };
     // The face fits a list and draws whole at the range's ends, inside, past both ends, and before any reading, either way round, with and without a second value.
     for v in [None, Some(-40.), Some(0.), Some(0.5), Some(37.), Some(100.), Some(160.), Some(1e9)] {
         for clockwise in [true, false] {
@@ -304,20 +304,14 @@ fn timer_face() {
         let t = timer::Timer { stopwatch, share, running, label, theta };
         let words = both("timer", 0, |w, focus| timer::face(w, &t, focus));
         assert_eq!(words[0], [label]);
-        // In focus the presets as numbers of minutes too, in front of the rest.
-        assert_eq!(words[1], ["1", "3", "5", "10", "15", "30", label]);
+        // In focus the same words: the mode marks are drawn, not written.
+        assert_eq!(words[1], [label]);
     }
-    // A tap lands where the face draws: the middle, each preset and mode mark in focus (not at rest), the rim.
+    // A tap lands where the face draws: the middle, each mode mark in focus (not at rest), the rim.
     let q = |v: f32| (v * (1 << 14) as f32) as i16;
     assert_eq!(timer::hit(0, 0, true), timer::Hit::Centre);
     assert_eq!(timer::hit(q(0.9), 0, true), timer::Hit::Rim);
     let at = |a: f32, r: f32| (q(r * libm::sinf(a * core::f32::consts::TAU)), q(-r * libm::cosf(a * core::f32::consts::TAU)));
-    // The presets run along the bottom from the shortest on the left (a twentieth of a turn apart, none at the very bottom) to the longest on the right.
-    for (k, m) in [1, 3, 5, 10, 15, 30].into_iter().enumerate() {
-        let (x, y) = at(0.5 + (2.5 - k as f32) / 20., 0.56);
-        assert_eq!(timer::hit(x, y, true), timer::Hit::Preset(m));
-        assert_eq!(timer::hit(x, y, false), timer::Hit::Rim);
-    }
     let (x, y) = at(0.06, 0.52);
     assert_eq!(timer::hit(x, y, true), timer::Hit::Mode(true));
     let (x, y) = at(-0.06, 0.52);
