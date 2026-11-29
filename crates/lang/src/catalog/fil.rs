@@ -596,7 +596,6 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ChargeCapCycles { share, mv } => write!(o, "mga {share} ng charge cycle sa {mv}"),
         Say::Throttled(t) => write!(o, "{t}  pinabagal"),
         Say::NotAskedYet(what) => write!(o, "{what} (hindi pa naitatanong)"),
-        Say::UsingNow(what) => write!(o, "{what} (ginagamit ngayon)"),
         Say::CouldNotStart(name) => write!(o, "Hindi makapagsimula ang {name}"),
         Say::Stopped(name) => write!(o, "Huminto ang {name}"),
         Say::ByDeveloper(name) => write!(o, "gawa ni {name}"),

@@ -30,7 +30,6 @@ fn every_say() -> Vec<(Say<'static>, usize)> {
         (Say::ChargeCapCycles { share: H, mv: H }, 2),
         (Say::Throttled(H), 1),
         (Say::NotAskedYet(H), 1),
-        (Say::UsingNow(H), 1),
         (Say::CouldNotStart(H), 1),
         (Say::Stopped(H), 1),
         (Say::ByDeveloper(H), 1),

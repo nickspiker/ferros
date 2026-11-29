@@ -607,7 +607,6 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ChargeCapCycles { share, mv } => write!(o, "około {share} cykli ładowania przy {mv}"),
         Say::Throttled(t) => write!(o, "{t}  spowolniony"),
         Say::NotAskedYet(what) => write!(o, "{what} (jeszcze nie pytano)"),
-        Say::UsingNow(what) => write!(o, "{what} (używa teraz)"),
         Say::CouldNotStart(name) => write!(o, "Nie udało się uruchomić {name}"),
         Say::Stopped(name) => write!(o, "Zatrzymano {name}"),
         Say::ByDeveloper(name) => write!(o, "od {name}"),

@@ -597,7 +597,6 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ChargeCapCycles { share, mv } => write!(o, "{mv} पर लगभग {share} चार्ज चक्र"),
         Say::Throttled(t) => write!(o, "{t}  धीमा किया गया"),
         Say::NotAskedYet(what) => write!(o, "{what} (अभी पूछा नहीं)"),
-        Say::UsingNow(what) => write!(o, "{what} (अभी इस्तेमाल में)"),
         Say::CouldNotStart(name) => write!(o, "{name} शुरू नहीं हो सका"),
         Say::Stopped(name) => write!(o, "{name} रुक गया"),
         Say::ByDeveloper(name) => write!(o, "{name} का"),

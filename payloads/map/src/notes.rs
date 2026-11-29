@@ -296,7 +296,7 @@ impl Map {
             }
         }
         if !region {
-            b.disc(cx, cy, r, fill());
+            b.disc(cx, cy, r, self.ground_now());
         }
         true
     }

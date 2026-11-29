@@ -602,7 +602,6 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ChargeCapCycles { share, mv } => write!(o, "tata ki te {share} o ngā huringa whakakī i {mv}"),
         Say::Throttled(t) => write!(o, "{t}  kua whakapōturihia"),
         Say::NotAskedYet(what) => write!(o, "{what} (kāore anō kia pātaitia)"),
-        Say::UsingNow(what) => write!(o, "{what} (e whakamahi ana ināianei)"),
         Say::CouldNotStart(name) => write!(o, "Kāore i taea e {name} te tīmata"),
         Say::Stopped(name) => write!(o, "I tū a {name}"),
         Say::ByDeveloper(name) => write!(o, "nā {name}"),

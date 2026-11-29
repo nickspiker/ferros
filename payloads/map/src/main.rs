@@ -40,6 +40,9 @@ mod jam;
 mod pair;
 // The Sound page's speaker, microphone and buzz tests (owner, 2026-11-22; on Developer until 2026-11-24).
 mod devtest;
+// The settings' colour by wavelength and their pages as cards (owner, 2026-11-28; COMPOSITOR.md "Cards").
+mod look;
+mod sheet;
 
 use alloc::vec::Vec;
 use camera::spring_at;
@@ -252,17 +255,14 @@ fn hairline() -> u32 {
     let code = (libm::sqrtf(light * 0.5) * 255.) as u32;
     code << 16 | code << 8 | code
 }
-/// A mark's stroke width (Q8 pixels) and colours (stroke, fill, ink unused here, tick) and whether a checked box carries its tick, for the label size `px`, by `MARK_LOOK`.
-fn mark_look(px: i64) -> (i64, [u32; 4], bool) {
+/// A mark's stroke width (Q8 pixels) and colours (stroke, fill, ink unused here, tick) and whether a checked box carries its tick, for the label size `px`, by `MARK_LOOK`; filled with `accent`, the page family's hue (look.rs; owner, 2026-11-28: "straight grey is difficult to read"), never white.
+fn mark_look(px: i64, accent: u32) -> (i64, [u32; 4], bool) {
     // The stroke the buttons carry (an em over 32, plus a pixel: fluor's widgets), never under 2 pixels (owner, 2026-11-09: "2px ... min, follow the same button stroke so if they get big we want to have more than 2px"; a pixel's stroke was too thin and its anti-aliasing jittered).
     let sw = (((px >> 5) + 1).max(2)) << 8;
     match MARK_LOOK {
-        0 => {
-            let m = ferros_sys::theme::current().mark;
-            (sw, [m, m, 0, fill()], false)
-        }
-        1 => (sw, [hairline(), white(), 0, fill()], true),
-        _ => (sw, [grey(), ferros_sys::theme::current().lit, 0, fill()], true),
+        0 => (sw, [ferros_sys::theme::current().mark, accent, 0, fill()], false),
+        1 => (sw, [hairline(), accent, 0, fill()], true),
+        _ => (sw, [grey(), accent, 0, fill()], true),
     }
 }
 
@@ -877,6 +877,15 @@ impl Batch {
         m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
         m[5..7].copy_from_slice(&(r.clamp(0, 65535) as u16).to_le_bytes());
         m[7..11].copy_from_slice(&ground.to_le_bytes());
+        self.op(&m);
+    }
+    /// The rows the page ops after this are drawn in (display op 20): the open page's band under its titles, so the list scrolled up goes under the title band and is never drawn thru it (owner, 2026-11-28).
+    fn band(&mut self, y0: i64, y1: i64) {
+        let mut m = [0u8; 5];
+        m[0] = 20;
+        // The clamps are the fields' own ranges, as for every op the display reads.
+        m[1..3].copy_from_slice(&(y0.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[3..5].copy_from_slice(&(y1.clamp(-32768, 32767) as i16).to_le_bytes());
         self.op(&m);
     }
     fn disc(&mut self, x: i64, y: i64, r: i64, colour: u32) {
@@ -1991,16 +2000,15 @@ impl Map {
         }
     }
 
-    /// A kist's want as its switch's label on the permissions and GPS pages: its name, "not asked yet" while unanswered, "using now" while it holds a claim on the right (`users`).
-    fn want_label(&self, k: &ferros_kist::Kist, j: usize, using: &[Option<[u8; 32]>]) -> Line {
+    /// A kist's want as its switch's label on the permissions and GPS pages: its name, "not asked yet" while unanswered; and whether it holds a claim on the right now (`users`), which the row shows as the for-you bead's 400 nm mark (owner, 2026-11-28: in place of the words "using now").
+    fn want_label(&self, k: &ferros_kist::Kist, j: usize, using: &[Option<[u8; 32]>]) -> (Line, bool) {
+        let used = k.wants[j].answer.is_some() && using.iter().any(|u| u.as_ref() == Some(&k.capsule));
         if k.wants[j].answer.is_none() {
-            say(Say::NotAskedYet(&k.name))
-        } else if using.iter().any(|u| u.as_ref() == Some(&k.capsule)) {
-            say(Say::UsingNow(&k.name))
+            (say(Say::NotAskedYet(&k.name)), used)
         } else {
             let mut l = Line::new();
             l.s(&k.name);
-            l
+            (l, used)
         }
     }
 
@@ -3447,7 +3455,7 @@ impl Map {
             let target = self.target.take();
             let mut pb = Batch::new();
             let (cx, cy, r, _) = self.page_frame();
-            pb.region(cx, cy, r, fill());
+            pb.region(cx, cy, r, self.ground_now());
             match self.view {
                 View::Open(i) if i > 0 => self.ask_page(&mut pb, i, true),
                 _ => self.settings(&mut pb, true),
@@ -3590,7 +3598,7 @@ impl Map {
         if region {
             let (cx, cy, r, _) = self.page_frame();
             self.page_cam = Some(self.cam);
-            b.region(cx, cy, r, fill());
+            b.region(cx, cy, r, self.ground_now());
         } else {
             b.op(&[1]);
         }
@@ -3670,6 +3678,24 @@ impl Map {
             _ => (ax, ay, ar, unit(ar) as i64),
         }
     }
+    /// The open circle's ground now (look.rs): the page's family's deep tint; while the strip turns between pages of two families, the two mixed in light by how far it has turned, sin²(π/2 · its offset in screens), so the ground passes from one to the other with no step and no kink (the weight's slope is the same either side of the half screen where the page changes). A kist's question and its notes are the device's.
+    fn ground_now(&self) -> u32 {
+        if self.view != View::Open(0) {
+            return look::look(look::Family::Device).ground;
+        }
+        let fa = look::family(PAGES[self.page]);
+        let a = look::look(fa).ground;
+        if self.page_dx == 0 || self.picker {
+            return a;
+        }
+        // The neighbour the strip shows: the page before on the left while it is pulled right, else the page after.
+        let fb = look::family(PAGES[self.wrap(self.page as isize + if self.page_dx > 0 { -1 } else { 1 })]);
+        if fb == fa {
+            return a;
+        }
+        let s = libm::sinf(core::f32::consts::FRAC_PI_2 * self.page_dx.abs() as f32 / self.w as f32);
+        look::blend(a, look::look(fb).ground, s * s)
+    }
     /// The settings' layout unit in 256ths of a pixel, as the page stands now (`page_frame`).
     fn unit(&self) -> i64 {
         self.page_frame().3
@@ -3722,6 +3748,10 @@ impl Map {
         }
         // The title itself: a tap brings up the page picker (owner, 2026-11-08: "a vertical scrolling settings picker that comes up with just titles when you click on the title"), a tap again puts it away.
         self.push_row(cx - span / 2, cx + span / 2, title_y - uu(2, 1), title_y + uu(1, 1), Choice::Picker);
+        // The title band is the page's ground, opaque (owner, 2026-11-28: the permissions page's scrolled rows drew thru the title): the page's rows were laid out from its band's top less the scroll and sent whole wherever that put them, the titles' text the only thing over them and nothing between, so a row scrolled up drew in the title's rows and, past the circle's top, over the wallpaper. The display now draws what follows only from the band's top to the circle's foot (op 20), and a row's tap counts only there.
+        let (_, band_top, _) = self.bands();
+        b.band(band_top, cy + r);
+        let taps = self.rows.len();
         if self.picker {
             self.draw_picker(b, cx);
         } else {
@@ -3740,9 +3770,22 @@ impl Map {
                 self.draw_page(b, p, cx + self.page_dx + self.w, false);
             }
         }
-        // The page out to the circle itself, which the display's hairline draws over; a region's ground is its region op's, made once.
+        // A row scrolled under the title band is not drawn there, nor tapped: its tap is cut to the band (the titles' own taps are above, kept).
+        let mut k = taps;
+        while k < self.rows.len() {
+            let t = &mut self.rows[k];
+            if t.3 <= band_top {
+                self.rows.remove(k);
+            } else {
+                // WHY the max: a row straddling the band's top is drawn only below it (op 20), so only that part takes its tap; above it the title's taps and the band are the person's to touch.
+                t.2 = t.2.max(band_top);
+                k += 1;
+            }
+        }
+        // The page out to the circle itself, which the display's hairline draws over; a region's ground is its region op's, made once. Under the title band too: the band op before it set back to the whole screen.
         if !region {
-            b.disc(cx, cy, r, fill());
+            b.band(-32768, 32767);
+            b.disc(cx, cy, r, self.ground_now());
         }
     }
 
@@ -3766,7 +3809,7 @@ impl Map {
             b.text(cx, y - uu(1, 1), uu(5, 4) as u16, white(), 1, head.as_str());
             b.text(cx, y + uu(1, 1), uu(1, 1) as u16, grey(), 1, tr(reason));
             if !region {
-                b.disc(cx, cy, r, fill());
+                b.disc(cx, cy, r, self.ground_now());
             }
             return;
         }
@@ -3774,7 +3817,7 @@ impl Map {
         // Nothing left to ask (the question just answered, its circle flying back to the deck; or a page that went while the circle stayed open): its name alone, never the question with no switch and a start button, which reads as the person's answers lost.
         if open.is_empty() {
             if !region {
-                b.disc(cx, cy, r, fill());
+                b.disc(cx, cy, r, self.ground_now());
             }
             return;
         }
@@ -3789,7 +3832,7 @@ impl Map {
             let w = &k.wants[j];
             let on = self.ask >> j & 1 == 1;
             // Its checkbox (COMPOSITOR.md "Controls"), the label white when on.
-            let (sw, colours, tick) = mark_look(uu(5, 4));
+            let (sw, colours, tick) = mark_look(uu(5, 4), look::look(look::Family::Device).accent);
             b.mark(50, cx, y - uu(1, 2), uu(5, 4), uu(1, 1), sw, on as u8 | ((on && tick) as u8) << 1, [colours[0], colours[1], if on { white() } else { grey() }, colours[3]], right_name(w.right as usize));
             b.text(cx, y + uu(3, 2), uu(7, 8) as u16, dim(), 1, &w.reason);
             if live {
@@ -3799,13 +3842,15 @@ impl Map {
         }
         y += uu(1, 1);
         // The button that starts it: fluor's, held while a finger is on it.
-        let [bf, bh, tl, br] = ferros_sys::theme::current().button;
-        b.button(cx, y - uu(1, 2), uu(16, 1), uu(2, 1), uu(3, 2), [if self.pressed == Some(Choice::AskGo) { bh } else { bf }, tl, br, white()], tr(Msg::Start));
+        // The device family's control colour (look.rs), the theme's plain fill under the finger, as every page's buttons.
+        let lk = look::look(look::Family::Device);
+        let plain = ferros_sys::theme::current().button[0];
+        b.button(cx, y - uu(1, 2), uu(16, 1), uu(2, 1), uu(3, 2), [if self.pressed == Some(Choice::AskGo) { plain } else { lk.control }, lk.rim, lk.ground, white()], tr(Msg::Start));
         if live {
             self.push_row(cx - half, cx + half, y - uu(2, 1), y + uu(1, 1), Choice::AskGo);
         }
         if !region {
-            b.disc(cx, cy, r, fill());
+            b.disc(cx, cy, r, self.ground_now());
         }
     }
 
@@ -3814,27 +3859,79 @@ impl Map {
         let uq = self.unit();
         let (_, top, bottom) = self.bands();
         let pitch = 3 * uq >> 8;
-        let size = 7 * uq / (4 << 8);
+        let size = 3 * uq / (2 << 8);
         // WHY the floor: a list shorter than the band does not scroll at all.
-        (pitch, size, (self.pages() as i64 * pitch - (bottom - top)).max(0))
+        (pitch, size, (self.picker_layout().2 - (bottom - top)).max(0))
     }
 
-    /// The page picker (owner, 2026-11-08): every page's title, one a row down the page's band, the open page's white and the rest grey, the list scrolled by `pick_scroll`; a tap on a title opens that page. Only the rows inside the band are sent; the text moves, nothing is laid out again.
+    /// The root list's layout (the page picker; owner, 2026-11-28: grouped row cards with chevrons): each family's pages in `PAGES`' order one card (look.rs `FAMILIES`: the device, people, connections, developer), a section label over each but the device's (the catalogs have no word for it), a unit between cards. As each page's row top from the list's top (by page), each label's family and baseline from the list's top, and the list's height.
+    fn picker_layout(&self) -> (Vec<i64>, Vec<(look::Family, i64)>, i64) {
+        let uq = self.unit();
+        let uu = |n: i64, d: i64| n * uq / (d << 8);
+        let pitch = 3 * uq >> 8;
+        let mut tops = alloc::vec![0i64; self.pages()];
+        let mut labels = Vec::new();
+        let mut y = 0;
+        for f in look::FAMILIES {
+            let mut first = true;
+            for p in (0..self.pages()).filter(|&p| look::family(PAGES[p]) == f) {
+                if first {
+                    first = false;
+                    if y > 0 {
+                        y += uu(1, 1);
+                    }
+                    if f != look::Family::Device {
+                        labels.push((f, y + uu(2, 1)));
+                        y += uu(3, 1);
+                    }
+                }
+                tops[p] = y;
+                y += pitch;
+            }
+        }
+        (tops, labels, y)
+    }
+
+    /// The page picker (owner, 2026-11-08; grouped 2026-11-28): every page's title, a row each on its family's card in that family's colours (look.rs), a hairline between rows, a chevron at each row's edge, the open page's title white and the rest in the family's note colour, the list scrolled by `pick_scroll`; a tap on a row opens that page. Only the rows meeting the band are sent (the band op cuts the rest at the title); the text moves, nothing is laid out again.
     fn draw_picker(&mut self, b: &mut Batch, cx: i64) {
         let (_, top, bottom) = self.bands();
         let (pitch, size, _) = self.picker_metrics();
-        let half = self.w / 2;
-        for p in 0..self.pages() {
-            // The row's band and its baseline, about two thirds down it.
-            let row_top = top + p as i64 * pitch - self.pick_scroll;
-            let base = row_top + pitch * 2 / 3;
-            // Wholly inside the band only: a title cut by the band's edge would be clipped by nothing (the circle's edge is further out).
-            if row_top < top || row_top + pitch > bottom {
-                continue;
+        let (tops, labels, _) = self.picker_layout();
+        let uq = self.unit();
+        let live = self.page_dx == 0;
+        let seen = |t: i64, h: i64| t + h > top && t < bottom;
+        for f in look::FAMILIES {
+            let sh = sheet::Sheet::new(cx, self.w / 2, uq, self.w, self.h, live, look::look(f));
+            let ps: Vec<usize> = (0..self.pages()).filter(|&p| look::family(PAGES[p]) == f).collect();
+            let (Some(&p0), Some(&pn)) = (ps.first(), ps.last()) else { continue };
+            for (j, &p) in ps.iter().enumerate() {
+                // The row's band and its baseline, about two thirds down it.
+                let row_top = top + tops[p] - self.pick_scroll;
+                if !seen(row_top, pitch) {
+                    continue;
+                }
+                let base = row_top + pitch * 2 / 3;
+                if j > 0 {
+                    sh.rect(b, sh.gutter(), row_top, sh.edge(), row_top + sh.uu(1, 16), sh.look.ground);
+                }
+                b.text(sh.gutter(), base, size as u16, if p == self.page { white() } else { sh.look.note }, 0, page_title(PAGES[p]));
+                sh.chevron(b, base);
+                sh.tap(self, row_top, row_top + pitch, Choice::Pick(p as u8));
             }
-            b.text(cx, base, size as u16, if p == self.page { white() } else { grey() }, 1, page_title(PAGES[p]));
-            if self.page_dx == 0 {
-                self.push_row(cx - half, cx + half, row_top, row_top + pitch, Choice::Pick(p as u8));
+            let (y0, y1) = (top + tops[p0] - self.pick_scroll, top + tops[pn] + pitch - self.pick_scroll);
+            if seen(y0, y1 - y0) {
+                sh.ground(b, y0, y1, false, None);
+            }
+        }
+        for (f, ly) in labels {
+            let y = top + ly - self.pick_scroll;
+            if seen(y - uq / 256, uq / 256) {
+                let words = match f {
+                    look::Family::People => Msg::PagePeople,
+                    look::Family::Connections => Msg::PageConnections,
+                    _ => Msg::PageDeveloper,
+                };
+                b.text(cx - self.w / 2 + 3 * uq / (2 << 8), y, (uq >> 8) as u16, grey(), 0, tr(words));
             }
         }
     }
@@ -3855,6 +3952,7 @@ impl Map {
     }
 
     /// Page `p` centred on x = `cx`: centred in its band when it fits, else from the band's top less the scroll. `live`: the page on show, whose rows a tap reaches (only once the strip has settled on it).
+    /// Laid out as cards on the page's ground in its family's hue (sheet.rs, look.rs; owner, 2026-11-28: "most UI elements blend together too much"; COMPOSITOR.md "Cards"): every helper below draws a row on the open card, a section label or a split closes it, and the page's end closes the last.
     fn draw_page(&mut self, b: &mut Batch, p: usize, cx: i64, live: bool) {
         let uq = self.unit();
         let uu = |n: i64, d: i64| n * uq / (d << 8);
@@ -3863,12 +3961,29 @@ impl Map {
         let y0 = if fits { (top + bottom - self.page_h[p]) / 2 } else { top - if live { self.scroll } else { 0 } };
         let hit = live && self.page_dx == 0;
         let half = self.w / 2;
+        let sh = &sheet::Sheet::new(cx, half, uq, self.w, self.h, hit, look::look(look::family(PAGES[p])));
+        let (gut, edge) = (sh.gutter(), sh.edge());
+        // The first card's top at the page's top.
         let mut y = y0 + uu(2, 1);
-        // One row of text, centred, tappable when `what` is given.
-        // A row of text, centred, wrapped at spaces to the page's width (owner, 2026-11-10: "this device is asking your fleet for its rela" ran off the screen with room below): as many words as fit a line by the typeface's average advance (five eighths of its size, as `fact_wrap` judges it), the lines a row and a half apart, the whole of it one tap target.
+        // A row of words, left from the gutter, wrapped at spaces to the card's width (owner, 2026-11-10: "this device is asking your fleet for its rela" ran off the screen with room below): as many words as fit a line by the typeface's average advance (five eighths of its size, as `fact` judges it), the lines a row and a half apart, the whole of it one tap target as wide as the card.
+        // A heading (a unit and a half or larger: a kist's name over its card) stands alone on the page's ground, centred, closing the card above; a note's size continues the row above it (the reason under a switch); anything else is a row of its own. A row that opens something (a kist's card, a link's page) carries a chevron at its edge.
         let row = |m: &mut Map, b: &mut Batch, y: &mut i64, px: i64, colour: u32, t: &str, what: Option<Choice>| {
-            let fits = ((2 * half - uu(2, 1)) * 8 / (px * 5)) as usize;
+            let heading = px >= uu(3, 2);
+            if heading {
+                sh.close(b, y);
+            } else if px < uu(5, 4) {
+                sh.more(b, *y);
+            } else {
+                sh.row(b, *y);
+            }
+            let opens = !heading && matches!(what, Some(Choice::Card(_) | Choice::Link(_)));
+            let (x, align, width) = if heading { (cx, 1, 2 * half - uu(2, 1)) } else { (gut, 0, edge - gut - if opens { uu(2, 1) } else { 0 }) };
+            let fits = (width * 8 / (px * 5)) as usize;
+            let colour = if heading { colour } else { sh.ink(colour) };
             let y0 = *y;
+            if opens {
+                sh.chevron(b, y0);
+            }
             // A `\n` is a forced line break (the shared fleet text's contract, fgtw text.rs); each line between is wrapped at spaces.
             for (k, para) in t.split('\n').enumerate() {
                 if k > 0 {
@@ -3888,7 +4003,7 @@ impl Map {
                     };
                     // WHY: a line that takes nothing (fewer than one character fits: a page narrower than a glyph, or a first character wider in bytes than the line) would leave `rest` as it was and never end the loop. PROOF: every other case cuts at least one byte (rfind's k + 1, or f past a boundary). A line takes at least its first character.
                     let cut = if cut == 0 { rest.chars().next().map_or(rest.len(), char::len_utf8) } else { cut };
-                    b.text(cx, *y, px as u16, colour, 1, rest[..cut].trim_end());
+                    b.text(x, *y, px as u16, colour, align, rest[..cut].trim_end());
                     rest = rest[cut..].trim_start();
                     if rest.is_empty() {
                         break;
@@ -3896,96 +4011,113 @@ impl Map {
                     *y += uu(3, 2);
                 }
             }
-            if let (true, Some(c)) = (hit, what) {
-                m.push_row(cx - half, cx + half, y0 - uu(2, 1), *y + uu(1, 1), c);
+            if !heading {
+                sh.at(*y);
+            }
+            if let (false, Some(c)) = (heading, what) {
+                sh.tap(m, y0 - uu(2, 1), *y + uu(1, 1), c);
             }
             *y += uu(3, 1);
         };
-        // The controls (COMPOSITOR.md "Controls"), each in a row's place and pitch, tappable across the row as a row is. A button: fluor's pill, sixteen units wide (a longer label grows it), two high, centred on the text's middle, held while a finger is down on it, and in its held fill while `armed` (the first tap of two).
+        // The open card closed (a group of rows ends; the next row starts a card of its own), and a section label over the next card.
+        let split = |b: &mut Batch, y: &mut i64| sh.close(b, y);
+        let label = |b: &mut Batch, y: &mut i64, t: &str| sh.label(b, y, t);
+        // The controls (COMPOSITOR.md "Controls"), each a row of its card, tappable across the card. A button: fluor's pill, sixteen units wide (a longer label grows it), two high, centred on the text's middle, in the family's control colour inside its rim, and in the theme's plain fill while a finger is down on it or while `armed` (the first tap of two).
         let button = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, armed: bool, what: Option<Choice>| {
-            let [fill, held, tl, br] = ferros_sys::theme::current().button;
+            sh.row(b, *y);
+            let plain = ferros_sys::theme::current().button[0];
             let down = armed || what.is_some() && m.pressed == what;
-            b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), [if down { held } else { fill }, tl, br, white()], t);
-            if let (true, Some(c)) = (hit, what) {
-                m.push_row(cx - half, cx + half, *y - uu(2, 1), *y + uu(1, 1), c);
+            b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), [if down { plain } else { sh.look.control }, sh.look.rim, sh.look.ground, white()], t);
+            if let Some(c) = what {
+                sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), c);
             }
             *y += uu(3, 1);
         };
-        // A checkbox (op 50) or a radio button (op 49) with its label, the mark a unit across: filled when on (`MARK_LOOK`), the label white when on and grey when off.
-        let mark = |m: &mut Map, b: &mut Batch, y: &mut i64, op: u8, t: &str, on: bool, what: Option<Choice>| {
-            let (sw, colours, tick) = mark_look(uu(5, 4));
-            let state = on as u8 | ((on && tick) as u8) << 1;
-            b.mark(op, cx, *y - uu(1, 2), uu(5, 4), uu(1, 1), sw, state, [colours[0], colours[1], if on { white() } else { grey() }, colours[3]], t);
-            if let (true, Some(c)) = (hit, what) {
-                m.push_row(cx - half, cx + half, *y - uu(2, 1), *y + uu(1, 1), c);
+        // A checkbox (op 50) or a radio button (op 49) at the gutter with its label after it, the mark a unit across: filled with the family's hue when on (`mark_look`), the label white when on and in the note colour when off. `using`: a right in use now, the for-you bead's 400 nm mark at the row's edge (owner, 2026-11-28: in place of the words "using now").
+        let mark_used = |m: &mut Map, b: &mut Batch, y: &mut i64, op: u8, t: &str, on: bool, what: Option<Choice>, using: bool| {
+            sh.row(b, *y);
+            let (sw, colours, tick) = mark_look(uu(5, 4), sh.look.accent);
+            let state = on as u8 | ((on && tick) as u8) << 1 | 4;
+            b.mark(op, gut, *y - uu(1, 2), uu(5, 4), uu(1, 1), sw, state, [colours[0], colours[1], if on { white() } else { sh.look.note }, colours[3]], t);
+            if using {
+                sh.bead(b, *y);
+            }
+            if let Some(c) = what {
+                sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), c);
             }
             *y += uu(3, 1);
         };
-        // A radio group (op 49, state bit 2): one choice of several, its marks in one column, the group centred on the page by its widest label (the display measures it, op 28); `now` the one chosen, `what` each one's choice.
+        let mark = |m: &mut Map, b: &mut Batch, y: &mut i64, op: u8, t: &str, on: bool, what: Option<Choice>| mark_used(m, b, y, op, t, on, what, false);
+        // A radio group (op 49, state bit 2): one choice of several, each a row with its mark at the gutter; `now` the one chosen, `what` each one's choice.
         let radios = |m: &mut Map, b: &mut Batch, y: &mut i64, names: &[&str], now: usize, what: &dyn Fn(usize) -> Choice| {
             let (px, mk) = (uu(5, 4), uu(1, 1));
-            let wide = names.iter().filter_map(|n| ferros_sys::window::width(m.display, px as u16, n.as_bytes())).max().unwrap_or(0) as i64 / 4;
-            let left = cx - (mk + mk / 2 + wide) / 2;
-            let (sw, colours, _) = mark_look(px);
+            let (sw, colours, _) = mark_look(px, sh.look.accent);
             for (v, n) in names.iter().enumerate() {
+                sh.row(b, *y);
                 let on = v == now;
-                b.mark(49, left, *y - uu(1, 2), px, mk, sw, on as u8 | 4, [colours[0], colours[1], if on { white() } else { grey() }, colours[3]], n);
-                if hit {
-                    m.push_row(cx - half, cx + half, *y - uu(2, 1), *y + uu(1, 1), what(v));
-                }
+                b.mark(49, gut, *y - uu(1, 2), px, mk, sw, on as u8 | 4, [colours[0], colours[1], if on { white() } else { sh.look.note }, colours[3]], n);
+                sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), what(v));
                 *y += uu(3, 1);
             }
         };
-        // A slider (op 48): fluor's, the theme's text colour up to the knob and on it, black past it; its knob a unit across and its track a quarter of that thick (fluor's proportions); the row it is in reaches a unit and a half either side.
+        // A slider (op 48): fluor's, the family's hue up to the knob, black past it, the knob the theme's text colour; its knob a unit across and its track a quarter of that thick (fluor's proportions); on the row above's card (its name), its tap a unit and a half either side.
         let slider = |m: &mut Map, b: &mut Batch, y: &mut i64, what: Choice| {
+            sh.more(b, *y);
             let (a, z) = m.track(cx);
             let kr = uq >> 1;
-            b.slider(a, z, *y, kr >> 2, kr, m.slider_t(what, cx), white(), 0, white());
-            if hit {
-                m.push_row(cx - half, cx + half, *y - uu(3, 2), *y + uu(3, 2), what);
-            }
+            b.slider(a, z, *y, kr >> 2, kr, m.slider_t(what, cx), sh.look.accent, 0, white());
+            sh.tap(m, *y - uu(3, 2), *y + uu(3, 2), what);
+            sh.at(*y + uu(1, 2));
             *y += uu(4, 1);
         };
-        // A fact: its name right of the centre's left, its value left of the centre's right.
-        let fact = |b: &mut Batch, y: &mut i64, name: &str, value: &str| {
-            b.text(cx - uu(1, 1), *y, (uu(5, 4)) as u16, grey(), 2, name);
-            b.text(cx + uu(1, 1), *y, (uu(5, 4)) as u16, white(), 0, value);
-            *y += uu(2, 1) + uu(1, 4);
-        };
-        // A fact whose value can run past the page's edge (an IPv6 address; owner, 2026-11-10: "should wrap when it hits the edge of the screen"): broken after its own separators (a colon, a space, a dot) onto further lines under it, each as long as fits. The map has no font metrics (the display has them): a character is taken as five eighths of the size, wider than the face's digits, so a line errs short. Half the page wide less a unit either side is always tens of characters, so a line is never empty.
-        let fact_wrap = |b: &mut Batch, y: &mut i64, name: &str, value: &str| {
+        // A fact: its name at the gutter in the family's note colour, its value at the edge in white. A value too long for the room beside its name (an IPv6 address; owner, 2026-11-10: "should wrap when it hits the edge of the screen") goes under it, broken after its own separators (`seps`) onto as many lines as it needs, each ending at the edge. The map has no font metrics (the display has them): a character is taken as five eighths of the size, wider than the face's digits, so a line errs short.
+        let fact_at = |b: &mut Batch, y: &mut i64, name: &str, value: &str, seps: &[char]| {
+            sh.row(b, *y);
             let px = uu(5, 4);
-            let fits = ((half - uu(2, 1)) * 8 / (px * 5)) as usize;
-            b.text(cx - uu(1, 1), *y, px as u16, grey(), 2, name);
-            let mut rest = value;
-            loop {
-                let cut = if rest.len() <= fits {
-                    rest.len()
-                } else {
-                    let mut f = fits;
-                    while !rest.is_char_boundary(f) {
-                        f -= 1;
+            let est = |t: &str| t.chars().count() as i64 * px * 5 / 8;
+            b.text(gut, *y, px as u16, sh.look.note, 0, name);
+            if est(value) <= edge - gut - est(name) - uu(1, 1) {
+                b.text(edge, *y, px as u16, white(), 2, value);
+            } else {
+                // The card's width less a unit either side is always tens of characters, so a line is never empty.
+                let fits = ((edge - gut - uu(2, 1)) * 8 / (px * 5)) as usize;
+                let mut rest = value;
+                loop {
+                    *y += uu(3, 2);
+                    let cut = if rest.len() <= fits {
+                        rest.len()
+                    } else {
+                        let mut f = fits;
+                        while !rest.is_char_boundary(f) {
+                            f -= 1;
+                        }
+                        rest[..f].rfind(seps).map_or(f, |k| k + 1)
+                    };
+                    b.text(edge, *y, px as u16, white(), 2, &rest[..cut]);
+                    rest = &rest[cut..];
+                    if rest.is_empty() {
+                        break;
                     }
-                    rest[..f].rfind([':', ' ', '.']).map_or(f, |k| k + 1)
-                };
-                b.text(cx + uu(1, 1), *y, px as u16, white(), 0, &rest[..cut]);
-                rest = &rest[cut..];
-                if rest.is_empty() {
-                    break;
                 }
-                *y += uu(3, 2);
             }
+            sh.at(*y);
             *y += uu(2, 1) + uu(1, 4);
         };
+        let fact = |b: &mut Batch, y: &mut i64, name: &str, value: &str| fact_at(b, y, name, value, &[' ']);
+        let fact_wrap = |b: &mut Batch, y: &mut i64, name: &str, value: &str| fact_at(b, y, name, value, &[':', ' ', '.']);
         let small = uu(5, 4);
         let note = uu(7, 8);
-        // A note under the control above it, small and dim: a message's lines ('\n' between them), the first a unit over `y` and each next a unit and a half lower, `y` then past them all (where the two-line notes always left it).
+        // A note under the control above it, small, in the family's note colour on its card: a message's lines ('\n' between them, each wrapped to the card), the first a unit over `y` and each next a unit and a half lower, `y` then past them all (where the two-line notes always left it).
         let notes = |b: &mut Batch, y: &mut i64, t: &str| {
+            sh.more(b, *y - uu(1, 1));
             let mut n = 0;
-            for (k, line) in t.split('\n').enumerate() {
-                b.text(cx, *y - uu(1, 1) + k as i64 * uu(3, 2), note as u16, dim(), 1, line);
-                n = k as i64 + 1;
+            for line in t.split('\n') {
+                for l in wrap_lines(line, edge - gut, note) {
+                    b.text(gut, *y - uu(1, 1) + n * uu(3, 2), note as u16, sh.ink(dim()), 0, l);
+                    n += 1;
+                }
             }
+            sh.at(*y - uu(1, 1) + (n - 1) * uu(3, 2));
             *y += n * uu(3, 2);
         };
         // Rows for a message of several lines ('\n' a forced break; each line still wrapped at its spaces by `row`).
@@ -3994,7 +4126,7 @@ impl Map {
                 row(m, b, y, px, colour, line, None);
             }
         };
-        // A typed setting (typed.rs, its index in `typed::ALL`): its name with its value in words (a level's name alone, its slider says it), its slider under it, the value under a finger as it moves.
+        // A typed setting (typed.rs, its index in `typed::ALL`): its name with its value in words (a level's name alone, its slider says it), its slider under it on the same row, the value under a finger as it moves.
         let typed_row = |m: &mut Map, b: &mut Batch, y: &mut i64, i: usize| {
             let s = typed::ALL[i];
             let what = Choice::Typed(i as u8);
@@ -4005,7 +4137,8 @@ impl Map {
             let mut words = Line::new();
             s.words(v, &mut words);
             if words.as_str().is_empty() {
-                b.text(cx, *y, small as u16, grey(), 1, tr(s.name));
+                sh.row(b, *y);
+                b.text(gut, *y, small as u16, sh.look.note, 0, tr(s.name));
                 *y += uu(2, 1);
             } else {
                 fact(b, y, tr(s.name), words.as_str());
@@ -4014,8 +4147,9 @@ impl Map {
         };
         match PAGES[p] {
             "appearance" => {
-                // The themes as swatches: each its ground with its ring around it, the one in use with its mark colour at the centre, its name beneath.
+                // The themes as swatches, a card of their own: each its ground with its ring around it, the one in use with its mark colour at the centre, its name beneath.
                 let now_t = ferros_sys::theme::index();
+                sh.row(b, y - uu(1, 1));
                 for (i, t) in ferros_sys::theme::THEMES.iter().enumerate() {
                     let x = cx + (2 * i as i64 - 3) * uu(3, 1);
                     if i == now_t {
@@ -4024,18 +4158,21 @@ impl Map {
                     }
                     b.disc(x, y, uu(2, 1) - uu(1, 4), t.plane);
                     b.disc(x, y, uu(2, 1), t.ring);
-                    b.text(x, y + uu(3, 1) + uu(1, 2), note as u16, if i == now_t { white() } else { grey() }, 1, theme_name(i));
+                    b.text(x, y + uu(3, 1) + uu(1, 2), note as u16, if i == now_t { white() } else { sh.look.note }, 1, theme_name(i));
                     if hit {
                         self.push_row(x - uu(3, 1), x + uu(3, 1), y - uu(2, 1) - uu(1, 2), y + uu(4, 1), Choice::Theme(i as u8));
                     }
                 }
+                sh.at(y + uu(7, 2));
                 y += uu(7, 1);
+                split(b, &mut y);
                 // Brightness: a typed setting (typed.rs), continuous, dimmest on the left, dragged or tapped (owner, 2026-11-08: "sliders (for brightness)", "why's brightness not continuous?"); the brightness ring's tap opens this page, and its drag down sets the same preference (QUICK.md "Quick pages").
                 typed_row(self, b, &mut y, typed::BRIGHTNESS);
                 // The UI scale, half to twice, as a pinch on the page sets it.
-                b.text(cx, y, small as u16, grey(), 1, tr(Msg::Scale));
-                y += uu(2, 1);
+                row(self, b, &mut y, small, grey(), tr(Msg::Scale), None);
+                y -= uu(1, 1);
                 slider(self, b, &mut y, Choice::Scale);
+                split(b, &mut y);
                 let labels = ferros_sys::pref(ferros_sys::PREF_LABELS) == 1;
                 mark(self, b, &mut y, 50, tr(Msg::NamesUnderCircles), labels, Some(Choice::Labels));
                 // The temporal dither, from Developer (owner, 2026-11-12: the brightness page is where "brightness, theme, other look related items" go): checked, the four phases flip at rest; unchecked, spatial alone and the panel rests (DISPLAY-POWER.md: the flips cost nothing measurable with the 10 Hz floor).
@@ -4051,11 +4188,11 @@ impl Map {
                         (true, None) => Msg::BaseIdentityNone,
                         (true, Some(_)) => Msg::SetHereAllFollow,
                     };
-                    b.text(cx, y - uu(1, 1), note as u16, dim(), 1, tr(says));
-                    y += uu(2, 1);
+                    notes(b, &mut y, tr(says));
                 }
-                // The number base is chosen by seeing: each row is two seconds and a mebibyte (2^23 bits, a whole number of doublings) written in that base, its name small beneath. The one shown chosen is the base in effect.
+                // The number base is chosen by seeing: each row is two seconds and a mebibyte (2^23 bits, a whole number of doublings) written in that base, its name small beneath, its radio at the gutter; the bases a card of their own. The one shown chosen is the base in effect.
                 let now_base = ferros_sys::device_base();
+                split(b, &mut y);
                 for code in BASES {
                     let f = tatau::Fmt::new(tatau::Base::from_code(code).unwrap_or(tatau::Base::Dms), Style::Glyphs);
                     let mut v = Line::new();
@@ -4063,14 +4200,14 @@ impl Map {
                     v.s("   ");
                     let _ = tatau::size_bits(&mut v, f, 1 << 23, 1);
                     let current = code == now_base;
-                    b.text(cx, y, (uu(3, 2)) as u16, if current { white() } else { grey() }, 1, v.as_str());
-                    b.text(cx, y + uu(11, 8), note as u16, if current { grey() } else { dim() }, 1, base_name(code));
+                    sh.row(b, y);
+                    b.text(gut + uu(2, 1), y, (uu(3, 2)) as u16, if current { white() } else { sh.look.note }, 0, v.as_str());
+                    b.text(gut + uu(2, 1), y + uu(11, 8), note as u16, sh.look.note, 0, base_name(code));
                     // Its radio button left of it, chosen for the base in use (one of a group: a choice, not a switch).
-                    let (sw, colours, _) = mark_look(small);
-                    b.mark(49, cx - uu(14, 1), y - uu(1, 2), small, uu(1, 1), sw, current as u8, [colours[0], colours[1], 0, 0], "");
-                    if hit {
-                        self.push_row(cx - half, cx + half, y - uu(2, 1), y + uu(15, 8), Choice::Base(code));
-                    }
+                    let (sw, colours, _) = mark_look(small, sh.look.accent);
+                    b.mark(49, gut, y - uu(1, 2), small, uu(1, 1), sw, current as u8 | 4, [colours[0], colours[1], 0, 0], "");
+                    sh.tap(self, y - uu(2, 1), y + uu(15, 8), Choice::Base(code));
+                    sh.at(y + uu(11, 8));
                     y += uu(4, 1);
                 }
                 if let Some(t) = self.zone_note {
@@ -4089,16 +4226,14 @@ impl Map {
                     (Msg::HelmDeckSwipeDeck, DECK_SWIPE_DECK_PACK, [Msg::HelmFit, Msg::HelmPack]),
                 ];
                 for (title, bit, choices) in rows {
-                    b.text(cx, y, note as u16, dim(), 1, tr(title));
-                    y += uu(2, 1);
+                    label(b, &mut y, tr(title));
                     let names = [tr(choices[0]), tr(choices[1])];
                     radios(self, b, &mut y, &names, (helm & bit != 0) as usize, &|v| Choice::Helm(bit, v == 1));
-                    y += uu(1, 1);
+                    split(b, &mut y);
                 }
             }
             "keyboard" => {
-                b.text(cx, y, note as u16, dim(), 1, tr(Msg::Layout));
-                y += uu(2, 1);
+                label(b, &mut y, tr(Msg::Layout));
                 let now_l = ferros_sys::pref(ferros_sys::PREF_LAYOUT);
                 radios(self, b, &mut y, &["Dvorak", "QWERTY"], now_l as usize, &|i| Choice::Layout(i as u8));
             }
@@ -4107,7 +4242,8 @@ impl Map {
                 let (facts_others, n) = self.sec_others();
                 let facts = self.sec_facts(&facts_others[..n]);
                 rows(self, b, &mut y, note, dim(), fleet(fgtw::security::intro(&facts)).as_str());
-                y += uu(1, 2);
+                // Each of the shared rows a card: its lead, its line, its button, its note and its warning.
+                split(b, &mut y);
                 for r in fgtw::security::rows(&facts) {
                     if let Some(l) = r.lead {
                         rows(self, b, &mut y, note, dim(), fleet(l).as_str());
@@ -4138,7 +4274,7 @@ impl Map {
                     if let Some(t) = r.warn {
                         rows(self, b, &mut y, note, white(), fleet(t).as_str());
                     }
-                    y += uu(1, 2);
+                    split(b, &mut y);
                 }
                 // The identity service's line for a revoke, a reinstatement or a shred it carried out (op 41).
                 if let Some((st, name)) = self.sec_status() {
@@ -4146,7 +4282,7 @@ impl Map {
                         rows(self, b, &mut y, small, white(), fleet(m).as_str());
                     }
                 }
-                y += uu(1, 1);
+                split(b, &mut y);
                 // Unlock at boot: off by default. Turning it on asks for the person's handle again (the retype gate, AUTH.md "Unlock at boot": a stolen device then holds the identity, and a tap alone is a toddler's); off is one tap.
                 let on = ferros_sys::pref(ferros_sys::PREF_UNLOCK_AT_BOOT) == 1;
                 // A checkbox; its words say attest, as the attest screen does (owner, 2026-11-10: "always attest").
@@ -4174,11 +4310,10 @@ impl Map {
                     button(self, b, &mut y, tr(Msg::RecoveryNo), false, Some(Choice::RecoveryRefuse));
                     y += uu(1, 1);
                     notes(b, &mut y, tr(Msg::RecoveryNote));
-                    y += uu(2, 1);
+                    split(b, &mut y);
                 }
                 if allowed {
-                    b.text(cx, y, note as u16, dim(), 1, tr(Msg::StartInto));
-                    y += uu(2, 1);
+                    label(b, &mut y, tr(Msg::StartInto));
                     let now_s = (st >> 2 & 1) as usize;
                     radios(self, b, &mut y, &["ferros", "Android"], now_s, &|i| Choice::StartInto(i as u8));
                     // Its "require attest" guard beside it (owner, 2026-11-24): on, what it starts into changes only by an approve on the attest screen.
@@ -4186,7 +4321,7 @@ impl Map {
                     mark(self, b, &mut y, 50, tr(Msg::RequireAttest), guarded, Some(Choice::Guard(ahau_core::approve::guard::START_INTO)));
                     y += uu(1, 1);
                     notes(b, &mut y, tr(Msg::StartIntoNote));
-                    y += uu(1, 1);
+                    split(b, &mut y);
                     // Two taps: the first arms it, the second restarts into Android (a stray tap must not end the session).
                     let armed = self.android_armed;
                     button(self, b, &mut y, tr(if armed { Msg::TapAgainStartAndroid } else { Msg::StartAndroidNow }), armed, Some(Choice::AndroidNow));
@@ -4214,8 +4349,10 @@ impl Map {
                     y -= uu(1, 2);
                     let armed = self.person_armed == Some(i as u32);
                     button(self, b, &mut y, tr(if armed { Msg::TapAgainRemove } else { Msg::TagRemove }), armed, Some(Choice::PersonRemove(i as u32)));
+                    // Each person a card: their name and their remove.
+                    split(b, &mut y);
                 }
-                y += uu(1, 2);
+                split(b, &mut y);
                 button(self, b, &mut y, tr(Msg::AddPerson), false, Some(Choice::PersonAdd));
                 let said = match ps.state {
                     1 => Some(Msg::LookingThemUp),
@@ -4326,7 +4463,8 @@ impl Map {
                     };
                     row(self, b, &mut y, small, if f.me[i] { white() } else { grey() }, l.as_str(), None);
                 }
-                // Adding a device, and approving a sibling's departure (fgtw::sponsor, through payloads/fgtw ops 8-15): a member of the fleet only.
+                // Adding a device, and approving a sibling's departure (fgtw::sponsor, through payloads/fgtw ops 8-15): a member of the fleet only, a card under the members'.
+                split(b, &mut y);
                 if f.state == Some(3) {
                     // The deck across the person's devices (owner, 2026-11-08: "on all my ferros devices the homescreen layout should sync, unless of course I go into settings and uncheck that"): its kists and answers always follow them; its arrangement does unless switched off here.
                     if let Some((on, settled)) = f.deck {
@@ -4361,8 +4499,7 @@ impl Map {
                         row(self, b, &mut y, small, white(), fleet(phase).as_str(), None);
                         // The identity service's own note on the flow, in its words (payloads/fgtw add.rs, op 9).
                         if f.add_note_n > 0 {
-                            b.text(cx, y - uu(1, 1), note as u16, dim(), 1, core::str::from_utf8(&f.add_note[..f.add_note_n]).unwrap_or(""));
-                            y += uu(2, 1);
+                            notes(b, &mut y, core::str::from_utf8(&f.add_note[..f.add_note_n]).unwrap_or(""));
                         }
                         for i in 0..f.cands {
                             // A device the add machine offers as a pick (flag bit 3: heard nearby, and over Bluetooth only while more than one device asks) is a tap to pick; one only the registry knows is matched by its words.
@@ -4396,6 +4533,7 @@ impl Map {
                             for w in words.split(' ').filter(|w| !w.is_empty()) {
                                 if k == 4 {
                                     b.text(cx, y - uu(1, 1), note as u16, grey(), 1, line.as_str());
+                                    sh.at(y - uu(1, 1));
                                     y += uu(3, 2);
                                     line = Line::new();
                                     k = 0;
@@ -4408,19 +4546,21 @@ impl Map {
                             }
                             if k > 0 {
                                 b.text(cx, y - uu(1, 1), note as u16, grey(), 1, line.as_str());
+                                sh.at(y - uu(1, 1));
                                 y += uu(2, 1);
                             }
                             // The question and its two answers side by side (owner, 2026-11-10: "Is your new device bright green? and that should have a yes and no, no does the same as back"): Yes in VSF RGB green adds it; No goes back to the list, nothing to undo.
                             rows(self, b, &mut y, small, white(), fleet(FleetMsg::IsNewDeviceGreen).as_str());
                             let (bw, off) = (uu(7, 1), uu(4, 1));
+                            sh.row(b, y);
                             let yes_down = self.pressed == Some(Choice::FleetConfirm);
                             b.button(cx - off, y - uu(1, 2), bw, uu(2, 1), uu(5, 4), [if yes_down { GREEN_HELD } else { GREEN }, GREEN_EDGE, GREEN_EDGE, 0x000000], fleet(FleetMsg::YesPill).as_str());
-                            let [fill, held, tl, br] = ferros_sys::theme::current().button;
+                            let plain = ferros_sys::theme::current().button[0];
                             let no_down = self.pressed == Some(Choice::FleetAdd);
-                            b.button(cx + off, y - uu(1, 2), bw, uu(2, 1), uu(5, 4), [if no_down { held } else { fill }, tl, br, white()], fleet(FleetMsg::NoPill).as_str());
+                            b.button(cx + off, y - uu(1, 2), bw, uu(2, 1), uu(5, 4), [if no_down { plain } else { sh.look.control }, sh.look.rim, sh.look.ground, white()], fleet(FleetMsg::NoPill).as_str());
                             if hit {
-                                self.push_row(cx - half, cx, y - uu(2, 1), y + uu(1, 1), Choice::FleetConfirm);
-                                self.push_row(cx, cx + half, y - uu(2, 1), y + uu(1, 1), Choice::FleetAdd);
+                                self.push_row(sh.cl, cx, y - uu(2, 1), y + uu(1, 1), Choice::FleetConfirm);
+                                self.push_row(cx, sh.cr, y - uu(2, 1), y + uu(1, 1), Choice::FleetAdd);
                             }
                             y += uu(3, 1);
                         }
@@ -4428,6 +4568,7 @@ impl Map {
                     }
                 }
                 if matches!(f.state, Some(2) | Some(3)) {
+                    split(b, &mut y);
                     // "unbind" (owner, 2026-11-24: "1 device, 1 identity ... I need to unbind first, then she needs to bind it to her fleet"): ferros's own words, not the fleet's shared "remove this device".
                     button(self, b, &mut y, tr(Msg::UnbindPill), false, Some(Choice::FleetRemove));
                     notes(b, &mut y, tr(Msg::RemoveNote));
@@ -4450,26 +4591,24 @@ impl Map {
                 let facts = ferros_sys::facts();
                 for (k, name) in LINKS.iter().enumerate() {
                     let state = facts.0[33 + 8 * k..41 + 8 * k].iter().filter_map(|&m| ferros_sys::measure_of(m)).find(|m| m.0 == ferros_sys::measure::STATE).map(|m| m.1);
-                    let y_row = y;
                     // Switched off by its status circle (preference 15; USB, the sixth, has no switch): the driver's last word outlives it, so the switch is read first.
-                    fact(b, &mut y, page_title(name), link_state(k, state));
-                    if hit {
-                        self.push_row(cx - half, cx + half, y_row - uu(2, 1), y, Choice::Link(k as u8));
-                    }
+                    // A row of the links' card: its name at the gutter, its state before the chevron that says it opens its page.
+                    sh.row(b, y);
+                    b.text(gut, y, small as u16, white(), 0, page_title(name));
+                    b.text(edge - uu(2, 1), y, small as u16, sh.look.note, 2, link_state(k, state));
+                    sh.chevron(b, y);
+                    sh.tap(self, y - uu(2, 1), y + uu(1, 1), Choice::Link(k as u8));
+                    y += uu(3, 1);
                 }
                 // The network's knobs (ferros_sys::control `NETWORK`, the ip process their driver; owner, 2026-11-27: "this needs to be in network settings. they may prefer ipv6 all the time or cellular first"): each a radio group in its values' order, unset reading as the default (WiFi first, IPv6 first on the same link).
                 use ferros_sys::control as ctl;
                 let c = ferros_sys::controls(ctl::NETWORK);
-                y += uu(1, 2);
-                b.text(cx, y, note as u16, dim(), 1, tr(Msg::Settings));
-                y += uu(2, 1);
                 let links = [tr(Msg::NetWifiFirst), tr(Msg::NetCellFirst), tr(Msg::NetWifiOnly), tr(Msg::NetCellOnly)];
                 let family = [tr(Msg::NetV6SameLink), tr(Msg::NetV6First), tr(Msg::NetV4First)];
                 for (slot, title, names) in [(ctl::NET_LINK, tr(Msg::NetLinks), &links[..]), (ctl::NET_FAMILY, tr(Msg::NetFamily), &family[..])] {
                     let v = c[slot as usize];
                     let now = if (v as usize) < names.len() { v as usize } else { 0 };
-                    b.text(cx, y, note as u16, dim(), 1, title);
-                    y += uu(2, 1);
+                    label(b, &mut y, title);
                     radios(self, b, &mut y, names, now, &|v| Choice::KnobSet(ctl::NETWORK as u8, slot as u8, v as u8));
                 }
                 notes(b, &mut y, tr(Msg::NetNote));
@@ -4487,7 +4626,7 @@ impl Map {
                 fact(b, &mut y, tr(Msg::State), link_state(k, state));
                 // WiFi: the networks, to pick and join or forget (wifi.rs), first under the switch.
                 if k == 1 {
-                    self.wifi_rows(b, &mut y, cx, hit);
+                    self.wifi_rows(b, &mut y, sh);
                 }
                 let f = ferros_sys::numbers(Style::Glyphs);
                 // Everything the driver publishes (docs/RADIO-CONTROLS.md): its eight slots, then its tracks, grouped (signal, channel, link, counters, motion); tracked satellites listed on their own; then its names and addresses (the detail, read with the Settings capability), then its knobs.
@@ -4495,11 +4634,8 @@ impl Map {
                 words[..8].copy_from_slice(slots);
                 let nt = ferros_sys::tracks(k as u64, &mut words[8..]);
                 let all = &words[..8 + nt];
-                let header = |b: &mut Batch, y: &mut i64, t: &str| {
-                    *y += uu(1, 2);
-                    b.text(cx, *y, note as u16, dim(), 1, t);
-                    *y += uu(2, 1);
-                };
+                // Each group under its section label, a card of its own.
+                let header = |b: &mut Batch, y: &mut i64, t: &str| label(b, y, t);
                 // GPS: where you are, once the driver this page started (its claim) has a fix (owner, 2026-11-10: "bring up GPS and have the dymaxion words, lat/lon decimal and dms all for display"); then who is using GPS now, this page among them. On the screen only: none of it is logged or kept.
                 if k == 4 {
                     header(b, &mut y, tr(Msg::RightGps));
@@ -4551,8 +4687,8 @@ impl Map {
                     }
                     for (ki, kk) in ks.iter().enumerate() {
                         if let Some(j) = kk.wants.iter().position(|w| w.right == gps) {
-                            let l = self.want_label(kk, j, &users);
-                            mark(self, b, &mut y, 50, l.as_str(), kk.wants[j].answer.is_some_and(|a| a.0), Some(Choice::Answer(ki as u8, j as u8)));
+                            let (l, used) = self.want_label(kk, j, &users);
+                            mark_used(self, b, &mut y, 50, l.as_str(), kk.wants[j].answer.is_some_and(|a| a.0), Some(Choice::Answer(ki as u8, j as u8)), used);
                         }
                     }
                 }
@@ -4664,15 +4800,14 @@ impl Map {
                     }
                     notes(b, &mut y, tr(Msg::TagNote));
                 }
-                // The knobs (ferros_sys::control): a value goes round its choices at each tap, an action happens at its tap.
-                header(b, &mut y, tr(Msg::Settings));
+                // The knobs (ferros_sys::control): a value goes round its choices at each tap, an action happens at its tap. Under "settings", but WiFi's two radio groups, each under its own label.
                 let c = ferros_sys::controls(k as u64);
                 use ferros_sys::control as ctl;
                 match k as u64 {
                     ctl::CELLULAR => {
+                        header(b, &mut y, tr(Msg::Settings));
                         button(self, b, &mut y, tr(Msg::ReRegisterNow), false, Some(Choice::Knob(k as u8, ctl::CELL_REREGISTER as u8)));
-                        b.text(cx, y - uu(1, 1), note as u16, dim(), 1, tr(Msg::ReRegisterNote));
-                        y += uu(2, 1);
+                        notes(b, &mut y, tr(Msg::ReRegisterNote));
                     }
                     ctl::WIFI => {
                         // Each value knob a radio group, its choices in its own order (unset reads as `unset`'s: power save follows the screen, the band is any).
@@ -4680,15 +4815,14 @@ impl Map {
                         let band = [tr(Msg::BandAny), tr(Msg::Band5Only), tr(Msg::Band24Only)];
                         for (slot, title, names, unset) in [(ctl::WIFI_POWER_SAVE, tr(Msg::PowerSave), &save[..], 3), (ctl::WIFI_BAND, tr(Msg::Band), &band[..], 0)] {
                             let now = if c[slot as usize] == ctl::UNSET { unset } else { c[slot as usize] };
-                            b.text(cx, y, note as u16, dim(), 1, title);
-                            y += uu(2, 1);
+                            label(b, &mut y, title);
                             radios(self, b, &mut y, names, now as usize, &|v| Choice::KnobSet(k as u8, slot as u8, v as u8));
                         }
                         notes(b, &mut y, tr(Msg::BandNote));
                     }
                     _ => {
-                        b.text(cx, y, note as u16, dim(), 1, tr(Msg::NothingToSetYet));
-                        y += uu(2, 1);
+                        header(b, &mut y, tr(Msg::Settings));
+                        row(self, b, &mut y, small, grey(), tr(Msg::NothingToSetYet), None);
                     }
                 }
             }
@@ -4730,12 +4864,16 @@ impl Map {
                     }, None);
                     button(self, b, &mut y, tr(Msg::Back), false, Some(Choice::ZoneBack));
                     // A row of the list: drawn and tappable only on the page's band (a region holds over a hundred places, past the batch's room and the page's 64 tappable rows), its place on the page kept either way.
+                    // The list one card: a row out of the band keeps its place on it (the card opened at the list's first row, its hairlines after its last) and sends nothing.
+                    split(b, &mut y);
                     let item = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, on: bool, what: Choice| {
                         if *y + uu(2, 1) > top && *y - uu(2, 1) < bottom {
-                            b.text(cx, *y, small as u16, if on { white() } else { grey() }, 1, t);
-                            if hit {
-                                m.push_row(cx - half, cx + half, *y - uu(2, 1), *y + uu(1, 1), what);
-                            }
+                            sh.row(b, *y);
+                            b.text(gut, *y, small as u16, if on { white() } else { sh.look.note }, 0, t);
+                            sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), what);
+                        } else {
+                            sh.more(b, *y);
+                            sh.at(*y);
                         }
                         *y += uu(3, 1);
                     };
@@ -4787,7 +4925,7 @@ impl Map {
                             if st.from == ferros_sys::zone::FROM_POSITION {
                                 notes(b, &mut y, tr(Msg::NearestPlaceNote));
                             }
-                            y += uu(1, 2);
+                            split(b, &mut y);
                             // Whose choice rules (owner, 2026-11-10: "it's per identity, you can uncheck and set per device tho"): the identity's, the same on all the person's devices that follow it, or this device's own.
                             mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), st.follow, Some(Choice::ZoneFollow));
                             let says = match (st.follow, st.identity) {
@@ -4795,8 +4933,7 @@ impl Map {
                                 (true, ferros_sys::zone::IDENTITY_NONE) => Msg::ZoneIdentityNone,
                                 (true, _) => Msg::SetHereAllFollow,
                             };
-                            b.text(cx, y - uu(1, 1), note as u16, dim(), 1, tr(says));
-                            y += uu(2, 1);
+                            notes(b, &mut y, tr(says));
                             let (auto, id) = st.ruling();
                             radios(self, b, &mut y, &[tr(Msg::Automatic), tr(Msg::ByHand)], if auto { 0 } else { 1 }, &|v| Choice::ZoneAuto(v == 0));
                             if auto {
@@ -4819,9 +4956,7 @@ impl Map {
                     if let Some(t) = self.zone_note {
                         row(self, b, &mut y, note, white(), tr(t), None);
                     }
-                    y += uu(1, 2);
-                    b.text(cx, y, note as u16, dim(), 1, tr(Msg::Sources));
-                    y += uu(2, 1);
+                    label(b, &mut y, tr(Msg::Sources));
                     fact(b, &mut y, tr(Msg::From), tr(Msg::ThePmicClock));
                     fact(b, &mut y, tr(Msg::Read), tr(Msg::AtStartThenHourly));
                     // The network's word on the zone (NITZ and its country), as the kernel heard it; its time is not used yet.
@@ -4855,13 +4990,13 @@ impl Map {
                     (true, None) => Msg::LangIdentityNone,
                     (true, Some(_)) => Msg::SetHereAllFollow,
                 };
-                b.text(cx, y - uu(1, 1), note as u16, dim(), 1, tr(says));
-                y += uu(2, 1);
+                notes(b, &mut y, tr(says));
                 // The one shown chosen is the language in effect (English while none is, or one the display cannot draw is).
                 let now = ferros_lang::current();
                 let langs: Vec<Lang> = languages().collect();
                 let names: Vec<&str> = langs.iter().map(|l| l.autonym()).collect();
                 let at = langs.iter().position(|&l| l == now).unwrap_or(usize::MAX);
+                split(b, &mut y);
                 radios(self, b, &mut y, &names, at, &|v| Choice::Lang(langs[v].index()));
                 notes(b, &mut y, tr(Msg::MoreLanguagesNeedFace));
                 if let Some(t) = self.zone_note {
@@ -4912,8 +5047,8 @@ impl Map {
                 };
                 fact(b, &mut y, tr(Msg::PowerDraw), power.as_str());
                 fact(b, &mut y, tr(Msg::Temperature), facts.battery_temp_cc().map_or_else(not_read, |c| num(c / 100, " °C")).as_str());
-                // The charge voltage cap (charge.rs; owner, 2026-11-24: "for daily use, I'd set it to 4.2 v by default and allow the user to set it above"): the voltage with its rough share of a full charge, the slider (the value under a finger as it moves), what it does, why the default, and above the default what wear costs.
-                y += uu(1, 1);
+                // The charge voltage cap (charge.rs; owner, 2026-11-24: "for daily use, I'd set it to 4.2 v by default and allow the user to set it above"): the voltage with its rough share of a full charge, the slider (the value under a finger as it moves), what it does, why the default, and above the default what wear costs; a card under the gauge's.
+                split(b, &mut y);
                 let mv = match self.slide {
                     Some((Choice::ChargeCap, t)) => charge::mv_at(t),
                     _ => charge::now_mv(),
@@ -4950,8 +5085,7 @@ impl Map {
                 };
                 row(self, b, &mut y, small, grey(), say(Say::UnderFullScale(devtest::level_under(vol))).as_str(), None);
                 y += uu(1, 1);
-                b.text(cx, y, note as u16, dim(), 1, tr(Msg::SpeakerTest));
-                y += uu(2, 1);
+                label(b, &mut y, tr(Msg::SpeakerTest));
                 rows(self, b, &mut y, note, grey(), tr(Msg::NoSpeakerProtection));
                 let lv = match self.slide {
                     Some((Choice::TestLevel, t)) => devtest::level_of(t),
@@ -4987,8 +5121,7 @@ impl Map {
                 }
                 y += uu(1, 1);
                 // The microphone test (devtest.rs): a live level per microphone while "listen" is checked (the audio service answers as the microphones send), each as decibels under full scale and on a meter (the slider's track, not touchable); then a recording of the chosen microphone, played back on the speaker at the level above.
-                b.text(cx, y, note as u16, dim(), 1, tr(Msg::MicTest));
-                y += uu(2, 1);
+                label(b, &mut y, tr(Msg::MicTest));
                 mark(self, b, &mut y, 50, tr(Msg::Listen), self.tests.listening, Some(Choice::MicListen));
                 match self.tests.listen_why {
                     1 => row(self, b, &mut y, note, grey(), tr(Msg::AudioNotAnswering), None),
@@ -5010,7 +5143,8 @@ impl Map {
                         row(self, b, &mut y, note, grey(), l.as_str(), None);
                         // The meter: 0 at silence, then the 16-bit range's 96 dB across the track. A peak of 1 is 90 dB under (t about 0.06) and full scale 0 (t 1), so t stays inside the track for every peak a sample can have, with nothing held to it.
                         let t = under.map_or(0., |d| 1. - d as f64 / 96.);
-                        b.slider(a, z, y, kr >> 2, kr, t, white(), 0, white());
+                        b.slider(a, z, y, kr >> 2, kr, t, sh.look.accent, 0, white());
+                        sh.at(y + uu(1, 2));
                         y += uu(3, 1);
                     }
                 }
@@ -5038,8 +5172,7 @@ impl Map {
                 }
                 y += uu(1, 1);
                 // The buzz test (owner: "sound and buzz, why not"; devtest.rs): one ROM waveform of the vibration motor, by number (the ROM's are unnamed; 1 is the notes' tap).
-                b.text(cx, y, note as u16, dim(), 1, tr(Msg::BuzzTest));
-                y += uu(2, 1);
+                label(b, &mut y, tr(Msg::BuzzTest));
                 let wv = match self.slide {
                     Some((Choice::BuzzWave, t)) => devtest::wave_of(t),
                     _ => self.tests.wave,
@@ -5067,8 +5200,7 @@ impl Map {
                 // The system processes the kernel started again (or stopped starting), as their notes said: seen here (notes.rs `notices_take`), each a line under the name.
                 self.notices_take();
                 for w in self.notices_shown.clone() {
-                    b.text(cx, y, note as u16, white(), 1, &w);
-                    y += uu(2, 1);
+                    row(self, b, &mut y, note, white(), &w, None);
                 }
                 row(self, b, &mut y, small, grey(), tr(if DEV { Msg::VersionDev } else { Msg::Version }), Some(Choice::Version));
                 // Developer mode's "require attest" guard (owner, 2026-11-24), on a release build while it is not on yet: on, the version line's twelfth tap asks for an approve on the attest screen. A development build is in developer mode from the start, so it has none.
@@ -5085,10 +5217,9 @@ impl Map {
                     } else {
                         say(Say::TapsToDeveloper((DEV_TAPS - self.taps) as u64))
                     };
-                    b.text(cx, y - uu(1, 1), note as u16, white(), 1, l.as_str());
-                    y += uu(2, 1);
+                    row(self, b, &mut y, note, white(), l.as_str(), None);
                 }
-                y += uu(1, 1);
+                split(b, &mut y);
                 let v = match facts.battery_pct() {
                     Some(p) => {
                         let mut pct = Line::new();
@@ -5147,7 +5278,7 @@ impl Map {
                 }
                 fact(b, &mut y, tr(Msg::Chip), v.as_str());
                 // The bootloader's lock state as ABL told this boot (fact 87; FLASHER.md step 7; owner, 2026-11-13: leaving it unlocked is a known choice, shown, never a nag). Unlocked, the device class is anyone's who holds the device (its ira has no papers), and with attest at boot on that includes the kept seed, so the sentence says so.
-                y += uu(1, 1);
+                split(b, &mut y);
                 let lock = match facts.boot_lock() {
                     Some(ferros_sys::BootLock::Unlocked) if ferros_sys::pref(ferros_sys::PREF_UNLOCK_AT_BOOT) == 1 => Msg::BootloaderUnlockedAttest,
                     Some(ferros_sys::BootLock::Unlocked) => Msg::BootloaderUnlocked,
@@ -5166,9 +5297,11 @@ impl Map {
                 // A job's bar (fluor's slider track, op 48, its knob no wider than the track) and its stage in words under it; a finished job's words alone.
                 let progress = |m: &mut Map, b: &mut Batch, y: &mut i64, j: &stower::Job| {
                     if j.stage < stower::DONE {
+                        sh.more(b, *y);
                         let (a, z) = m.track(cx);
                         let tr = uq >> 3;
-                        b.slider(a, z, *y, tr, tr, stower::share(j), white(), dim(), white());
+                        b.slider(a, z, *y, tr, tr, stower::share(j), sh.look.accent, dim(), white());
+                        sh.at(*y);
                         *y += uu(3, 2);
                     }
                     let l = stower::words(j, f);
@@ -5181,23 +5314,23 @@ impl Map {
                 let (cl, cr) = (cx - half + u, cx + half - u);
                 let card_h = uu(13, 2);
                 let gap = uu(1, 2);
-                let [bfill, bheld, btl, bbr] = ferros_sys::theme::current().button;
+                let plain = ferros_sys::theme::current().button[0];
                 let shows = |y0: i64, h: i64| y0 + h + u > top && y0 - u < bottom;
-                // A card's ground: fluor's pill with no label in the theme's button fill and two-tone edge (on the Pro, the page's own ground inside the edge read as no card at all), held while a finger is down on it; sent after what is on it (what is sent first is in front), its tap after theirs (the first place holding a point wins).
-                let card = |m: &mut Map, b: &mut Batch, y0: i64, h: i64, what: Option<Choice>| {
+                // A card's ground (sheet.rs `ground`, the generic pages' own): fluor's pill with no label in the family's card colour and two-tone edge (on the Pro, the page's own ground inside the edge read as no card at all), in the control colour while a finger is down on it, its light edge the running glow's 500 nm while the thing runs (`light`, as its circle carries it); sent after what is on it (what is sent first is in front), its tap after theirs (the first place holding a point wins).
+                let card = |m: &mut Map, b: &mut Batch, y0: i64, h: i64, what: Option<Choice>, light: Option<u32>| {
                     let down = what.is_some() && m.pressed == what;
-                    b.button((cl + cr) / 2, y0 + h / 2, cr - cl, h, note, [if down { bheld } else { bfill }, btl, bbr, white()], "");
+                    sh.ground(b, y0, y0 + h, down, light);
                     if let (true, Some(c)) = (hit, what) {
                         m.push_row(cl, cr, y0, y0 + h, c);
                     }
                 };
-                // A pill from x0 to x1 centred on y, on its card: 0 the action (the theme's held fill, the brightest it has; its plain fill while pressed), 1 a quiet one (the page's ground inside the edge, held while pressed), 2 disabled (the card's own fill, a dim edge and label, no tap).
+                // A pill from x0 to x1 centred on y, on its card: 0 the action (the family's control colour; the theme's plain fill while pressed), 1 a quiet one (the page's ground inside the edge, the control colour while pressed), 2 disabled (the card's own fill, a dim edge and label, no tap).
                 let pill = |m: &mut Map, b: &mut Batch, x0: i64, x1: i64, y: i64, t: &str, style: u8, what: Option<Choice>| {
                     let down = style != 2 && what.is_some() && m.pressed == what;
                     let look = match style {
-                        0 => [if down { bfill } else { bheld }, btl, bbr, white()],
-                        1 => [if down { bheld } else { fill() }, btl, bbr, white()],
-                        _ => [bfill, dim(), dim(), dim()],
+                        0 => [if down { plain } else { sh.look.control }, sh.look.rim, sh.look.ground, white()],
+                        1 => [if down { sh.look.control } else { sh.look.ground }, sh.look.control, sh.look.card, white()],
+                        _ => [sh.look.card, dim(), dim(), dim()],
                     };
                     let h = uu(7, 4);
                     b.button((x0 + x1) / 2, y, x1 - x0, h, note, look, t);
@@ -5256,15 +5389,18 @@ impl Map {
                 let face = |b: &mut Batch, y0: i64, index: u8, glow: (ferros_glow::Glow, u16), pie: ferros_glow::pie::Shares, name: &str, under: &str, under_colour: u32, opens: bool| {
                     picture(b, cl + uu(2, 1), y0 + uu(2, 1), uu(3, 2), index, glow, pie);
                     b.text(cl + uu(4, 1), y0 + uu(7, 4), small as u16, white(), 0, cut(name, column, small).as_str());
+                    // The faint colour on the card is the family's note colour, as on every page's cards.
+                    let under_colour = if under_colour == dim() { sh.look.note } else { under_colour };
                     for (k, line) in wrap_lines(under, column, note).iter().enumerate() {
                         b.text(cl + uu(4, 1), y0 + uu(25, 8) + k as i64 * step, note as u16, under_colour, 0, line);
                     }
                     if opens {
-                        b.text(cr - u, y0 + uu(9, 4), uu(3, 2) as u16, dim(), 2, "\u{203A}");
+                        b.text(cr - u, y0 + uu(9, 4), uu(3, 2) as u16, sh.look.note, 2, "\u{203A}");
                     }
                 };
-                // A section's heading: its words and how many under it, grey, at the cards' left, two units above.
+                // A section's heading: its words and how many under it, grey, at the cards' left, two units above; a card of the generic rows open over it closed first (the cards below are this page's own, laid out by hand).
                 let heading = |b: &mut Batch, y: &mut i64, t: &str, count: Option<usize>| {
+                    sh.close(b, y);
                     *y += uu(2, 1);
                     let mut l = Line::new();
                     l.s(t);
@@ -5280,6 +5416,7 @@ impl Map {
                 // Once stowed it is a card in the kists below, so a finished offer is not shown here (until 2026-11-24 each one stayed at the top as its name and "stowed", sixteen of them on the Pro pushing the list off the screen); one that failed shows how, while it is the newest offer.
                 let last_offer = inst.jobs.iter().rev().find(|j| j.kind == stower::KIND_OFFER).map(|j| j.capsule);
                 for j in inst.jobs.iter().filter(|j| j.kind == stower::KIND_OFFER) {
+                    sh.close(b, &mut y);
                     match (j.stage, inst.offer.as_ref().filter(|o| o.capsule == j.capsule)) {
                         (stower::ASKING, Some(o)) => {
                             let y0 = y;
@@ -5326,7 +5463,7 @@ impl Map {
                             // Stow and Cancel on the card's last tier.
                             let h = yy - y0 + uu(5, 2);
                             pills(self, b, yy - uu(9, 2), &[(tr(Msg::Stow), 0, Some(Choice::Stow(true))), (tr(Msg::Cancel), 1, Some(Choice::Stow(false)))]);
-                            card(self, b, y0, h, None);
+                            card(self, b, y0, h, None, None);
                             y += h + gap;
                         }
                         // Under way: its pie on a plain picture (G#FF, the stower's shares), its stage under its name.
@@ -5335,7 +5472,7 @@ impl Map {
                                 let pie = if s < stower::DONE { stower::pie(j).unwrap_or(ferros_glow::pie::Shares::DONE) } else { ferros_glow::pie::Shares::DONE };
                                 let words = stower::words(j, f);
                                 face(b, y, 0xFF, (ferros_glow::Glow::None, 0), pie, if j.name.is_empty() { tr(Msg::OfferedOverUsb) } else { &j.name }, words.as_str(), if s == stower::FAILED { white() } else { grey() }, false);
-                                card(self, b, y, uu(4, 1), None);
+                                card(self, b, y, uu(4, 1), None, None);
                             }
                             y += uu(4, 1) + gap;
                         }
@@ -5405,13 +5542,16 @@ impl Map {
                     row(self, b, &mut y, note, dim(), tr(Msg::GoneMeansGone), None);
                     button(self, b, &mut y, tr(Msg::Unstow), false, Some(Choice::UnstowGo));
                     button(self, b, &mut y, tr(Msg::Cancel), false, Some(Choice::UnstowCancel));
-                    self.page_h[p] = y - y0;
+                    split(b, &mut y);
+                    self.page_h[p] = y - uu(2, 1) - y0;
                     return;
                 }
                 if let Some(ki) = open {
                     let k = &ks[ki];
                     let puck = puck_icon(&ks, ki);
                     button(self, b, &mut y, tr(Msg::Back), false, Some(Choice::CardBack));
+                    // Back a card of its own; its picture and name on the page's ground under it.
+                    split(b, &mut y);
                     // Its picture over its name, larger, with its state's glow and its loading pie, as on its card in the list.
                     let i = ki + 1;
                     picture(b, cx, y + u, uu(2, 1), i as u8, self.state(i), self.pie_of(i));
@@ -5473,8 +5613,7 @@ impl Map {
                     }
                     // Its rights, each a switch (asked once, ever, per person, per kist, per right: the person's answer, kept for all their devices; switched off, the right is taken back, the kist killed and started again without it), the developer's reason under each, "using now" while it holds a claim on it (only GPS is claimed today). Only the asked ones: the implicit set (ferros_kist::IMPLICIT) is every kist's and has no switch (owner, 2026-11-12, "Yes on the implicit set").
                     y += uu(1, 2);
-                    b.text(cx, y, note as u16, dim(), 1, tr(Msg::PagePermissions));
-                    y += uu(2, 1);
+                    label(b, &mut y, tr(Msg::PagePermissions));
                     if !k.wants.iter().any(|w| w.asked()) {
                         row(self, b, &mut y, note, dim(), tr(Msg::AsksForNothing), None);
                     }
@@ -5482,16 +5621,16 @@ impl Map {
                     let using = if k.wants.iter().any(|w| w.right as u64 == gps) { self.users(gps) } else { Vec::new() };
                     for (j, w) in k.wants.iter().enumerate().filter(|(_, w)| w.asked()) {
                         let right = right_name(w.right as usize);
+                        // In use now: the for-you bead's 400 nm mark at the row's edge (owner, 2026-11-28: in place of the words "using now").
+                        let used = w.answer.is_some() && w.right as u64 == gps && using.iter().any(|u| u.as_ref() == Some(&k.capsule));
                         let l = if w.answer.is_none() {
                             say(Say::NotAskedYet(right))
-                        } else if w.right as u64 == gps && using.iter().any(|u| u.as_ref() == Some(&k.capsule)) {
-                            say(Say::UsingNow(right))
                         } else {
                             let mut l = Line::new();
                             l.s(right);
                             l
                         };
-                        mark(self, b, &mut y, 50, l.as_str(), w.answer.is_some_and(|a| a.0), Some(Choice::Answer(ki as u8, j as u8)));
+                        mark_used(self, b, &mut y, 50, l.as_str(), w.answer.is_some_and(|a| a.0), Some(Choice::Answer(ki as u8, j as u8)), used);
                         y -= uu(3, 4);
                         row(self, b, &mut y, note, dim(), &w.reason, None);
                         // Its people, once granted (docs/FACETS.md "People": "all, or the ones you choose"): all of them, or the chosen, each of the person's people a checkbox; kept in the person's space, so every device knows the same choice. As the identity service last said (`people_thread`, asked when the card opened).
@@ -5510,8 +5649,8 @@ impl Map {
                             }
                         }
                     }
-                    y += uu(1, 2);
-                    // Its actions. A restore or an unstow of it under way, or one that failed, first; while one is under way, no unstow.
+                    split(b, &mut y);
+                    // Its actions, a card of their own. A restore or an unstow of it under way, or one that failed, first; while one is under way, no unstow.
                     let job = inst.job_for(&k.capsule).filter(|j| j.stage != stower::DONE);
                     if let Some(j) = job {
                         progress(self, b, &mut y, j);
@@ -5555,7 +5694,8 @@ impl Map {
                         }
                     }
                     // The rest of the page is the list's; the card is all of it while open.
-                    self.page_h[p] = y - y0;
+                    split(b, &mut y);
+                    self.page_h[p] = y - uu(2, 1) - y0;
                     return;
                 }
                 // Everything on the deck as a circle, by kind (owner, 2026-11-12: "make sure the settings/items page lists kists and pucks. we may add more stuff to the home screen like contacts"): the kists first, then the pucks (a puck: a live circle never opened, docs/PUCKS.md), each kind a section under its heading, room for more kinds (contacts) as more sections.
@@ -5621,7 +5761,7 @@ impl Map {
                                 pills(self, b, y0 + lift, &ps);
                             }
                         }
-                        card(self, b, y0, h, what);
+                        card(self, b, y0, h, what, running.then(|| look::glow(ferros_glow::Glow::Running)));
                     }
                 }
                 // The pandok (the directory, kists.fgtw.org; owner, 2026-11-11: "pandok is the place with the things"), under the deck: each kist it lists that is not on the deck, or is at an older version there, a card with Stow or Update and its size.
@@ -5652,6 +5792,7 @@ impl Map {
                             folded |= mine.is_some_and(|ki| e.channel == ferros_kist::channel::RELEASE || self.follows(&ks[ki]));
                             continue;
                         }
+                        sh.close(b, &mut y);
                         let y0 = y;
                         let mut t = Line::new();
                         let _ = write!(t, "{} ", e.name);
@@ -5696,7 +5837,7 @@ impl Map {
                                 pills(self, b, y0 + lift, &[(l.as_str(), 0, Some(Choice::StowListed(di as u8)))]);
                             }
                         }
-                        card(self, b, y0, h, mine.map(|ki| Choice::Card(ki as u8)));
+                        card(self, b, y0, h, mine.map(|ki| Choice::Card(ki as u8)), None);
                     }
                     if folded {
                         row(self, b, &mut y, note, dim(), tr(Msg::PandokRestOnDeck), None);
@@ -5725,34 +5866,41 @@ impl Map {
                     if recs.is_empty() {
                         continue;
                     }
-                    row(self, b, &mut y, uu(3, 2), white(), tr(heading), None);
+                    // Each list a card under its label, a row a holder and its right (a kist's opening its card, its chevron saying so).
+                    label(b, &mut y, tr(heading));
                     for r in recs {
                         let who = holder(r);
                         let mut l = Line::new();
                         self.user_name(&who, &mut l);
                         let _ = write!(l, " \u{B7} {}", right_name(r[0] as usize));
                         let card = who.and_then(|c| self.kists.kists.iter().position(|k| k.capsule == c)).map(|ki| Choice::Card(ki as u8));
-                        row(self, b, &mut y, uu(5, 4), grey(), l.as_str(), card);
+                        row(self, b, &mut y, uu(5, 4), white(), l.as_str(), card);
                     }
-                    y += uu(1, 1);
+                    split(b, &mut y);
                 }
                 // Then each right the other way round (owner, 2026-11-08: "who has GPS", "who has the network"), with the person's default for every new kist first: what its switch starts at in a first-launch question (out of the box, off).
                 let ks = self.kists.kists.clone();
                 // And who is using each right now (owner, 2026-11-10: "we need to be able to see what kists are using each permission"): a kist holding a claim on it says so by its name (`users`). GPS is claimed, and since 2026-11-26 the kernel marks the cameras, the microphones and Bluetooth's scans itself; a right nothing marks the use of lists no one as using it.
                 // Only the asked rights: the implicit set (ferros_kist::IMPLICIT) is every kist's, with no default and no answer to turn (owner, 2026-11-12, "Yes on the implicit set").
+                // Each right a card (owner, 2026-11-28): its name the card's head, the for-you bead's 400 nm mark at its edge while anything uses it; its rule, "new kists start on"; then each kist that wants it, a switch with the mark while that kist uses it.
                 for r in (0..ferros_kist::RIGHTS.len()).filter(|&r| ferros_kist::asked_right(r as u8)) {
-                    row(self, b, &mut y, uu(3, 2), white(), right_name(r), None);
+                    // Every right the kernel marks or a process claims: the mark beside the kist (since 2026-11-26 the cameras, the microphones and Bluetooth's scans as well as GPS).
+                    let using = self.users(r as u64);
+                    sh.row(b, y);
+                    b.text(gut, y, uu(11, 8) as u16, white(), 0, right_name(r));
+                    if !using.is_empty() {
+                        sh.bead(b, y);
+                    }
+                    y += uu(3, 1);
                     let on = self.kists.defaults >> r & 1 == 1;
                     mark(self, b, &mut y, 50, tr(Msg::NewKistsStartOn), on, Some(Choice::Default(r as u8)));
-                    // Every right the kernel marks or a process claims: "using it now" beside the kist (since 2026-11-26 the cameras, the microphones and Bluetooth's scans as well as GPS).
-                    let using = self.users(r as u64);
                     for (ki, k) in ks.iter().enumerate() {
                         if let Some(j) = k.wants.iter().position(|w| w.right as usize == r) {
-                            let l = self.want_label(k, j, &using);
-                            mark(self, b, &mut y, 50, l.as_str(), k.wants[j].answer.is_some_and(|a| a.0), Some(Choice::Answer(ki as u8, j as u8)));
+                            let (l, used) = self.want_label(k, j, &using);
+                            mark_used(self, b, &mut y, 50, l.as_str(), k.wants[j].answer.is_some_and(|a| a.0), Some(Choice::Answer(ki as u8, j as u8)), used);
                         }
                     }
-                    y += uu(1, 1);
+                    split(b, &mut y);
                 }
             }
             _ => {
@@ -5762,19 +5910,17 @@ impl Map {
                 mark(self, b, &mut y, 50, tr(Msg::HitMap), on, Some(Choice::HitMap));
                 if DEV {
                     // The panel's channels (owner, 2026-11-11: "a channel picker in debug that enables/disables red/green/blue of the panel output so I can look at channels"): a checkbox each, all on until a reboot unless changed here; an off channel is code 0 on every pixel the panel gets (display op 63).
-                    b.text(cx, y, note as u16, dim(), 1, tr(Msg::PanelChannels));
-                    y += uu(2, 1);
+                    label(b, &mut y, tr(Msg::PanelChannels));
                     for (c, name) in [Msg::ScopeRed, Msg::ScopeGreen, Msg::ScopeBlue].into_iter().enumerate() {
                         let on = self.channels >> c & 1 == 1;
                         mark(self, b, &mut y, 50, tr(name), on, Some(Choice::Channel(c as u8)));
                     }
                     // The release look (owner, same day: "a good spot for the release look, we can have it always be off and show orange, upon tap in UI it goes black and stays until a reboot"): off in the development look, its box and its label in the development orange; one tap and the display (and this map's hairlines) take the release look until a reboot (display op 64), the box checked from then on and taking no more taps. Never stored.
                     if DEV_LOOK && LOOK.load(Ordering::Relaxed) {
-                        let (sw, colours, _) = mark_look(uu(5, 4));
-                        b.mark(50, cx, y - uu(1, 2), uu(5, 4), uu(1, 1), sw, 0, [DEV_ORANGE, colours[1], DEV_ORANGE, colours[3]], tr(Msg::ReleaseLook));
-                        if hit {
-                            self.push_row(cx - half, cx + half, y - uu(2, 1), y + uu(1, 1), Choice::ReleaseLook);
-                        }
+                        sh.row(b, y);
+                        let (sw, colours, _) = mark_look(uu(5, 4), sh.look.accent);
+                        b.mark(50, gut, y - uu(1, 2), uu(5, 4), uu(1, 1), sw, 4, [DEV_ORANGE, colours[1], DEV_ORANGE, colours[3]], tr(Msg::ReleaseLook));
+                        sh.tap(self, y - uu(2, 1), y + uu(1, 1), Choice::ReleaseLook);
                         y += uu(3, 1);
                     } else {
                         mark(self, b, &mut y, 50, tr(Msg::ReleaseLook), true, None);
@@ -5783,16 +5929,17 @@ impl Map {
                 }
                 // The frame counter (owner, 2026-11-13: "can we get a fps counter?"): the display's frames a second for what is in front and its time a frame, in the console's USB circle while checked (display op 72).
                 // On every build that has this page, off at every start, never stored, as the development views above.
+                split(b, &mut y);
                 let on = self.frames_on;
                 mark(self, b, &mut y, 50, tr(Msg::FrameCounter), on, Some(Choice::FrameCounter));
                 let sc = ferros_sys::pref(ferros_sys::PREF_SCOPE);
-                b.text(cx, y, note as u16, dim(), 1, tr(Msg::LightScope));
-                y += uu(2, 1);
+                label(b, &mut y, tr(Msg::LightScope));
                 radios(self, b, &mut y, &[tr(Msg::Off), tr(Msg::ScopeRed), tr(Msg::ScopeVisible), tr(Msg::ScopeBlue), tr(Msg::ScopeGreen), "IR", tr(Msg::ScopeClear)], sc as usize, &|v| Choice::ScopeSet(v as u8));
-                y += uu(1, 1);
             }
         }
-        self.page_h[p] = y - y0;
+        // The last card closed; the page's height to a unit under it.
+        split(b, &mut y);
+        self.page_h[p] = y - uu(2, 1) - y0;
     }
 
     /// A slider's track on a page centred on x = `cx`: its ends. Three quarters of the screen's width at the circle's arrived size, growing and shrinking with it through a flight, and not with the UI scale: the scale's own slider keeps its ends under the finger while the page grows round it.
@@ -7087,7 +7234,7 @@ impl Map {
                             let (pitch, _, max) = self.picker_metrics();
                             let (_, top, bottom) = self.bands();
                             // WHY the bounds: the list scrolls only from its first title to its last; past them there is nothing to show.
-                            self.pick_scroll = (self.page as i64 * pitch - (bottom - top - pitch) / 2).clamp(0, max);
+                            self.pick_scroll = (self.picker_layout().0[self.page] - (bottom - top - pitch) / 2).clamp(0, max);
                         }
                     }
                     // An answer turned over on a kist's card or the Permissions page (never answered reads as off: one tap turns it on): kept in the person's list, and the kist, if running, killed and launched again with it.

@@ -597,7 +597,6 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ChargeCapCycles { share, mv } => write!(o, "khoảng {share} số chu kỳ sạc ở {mv}"),
         Say::Throttled(t) => write!(o, "{t}  bị hạ xung"),
         Say::NotAskedYet(what) => write!(o, "{what} (chưa hỏi)"),
-        Say::UsingNow(what) => write!(o, "{what} (đang dùng)"),
         Say::CouldNotStart(name) => write!(o, "{name} không thể khởi động"),
         Say::Stopped(name) => write!(o, "{name} đã dừng"),
         Say::ByDeveloper(name) => write!(o, "của {name}"),

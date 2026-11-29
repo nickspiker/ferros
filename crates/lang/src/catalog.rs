@@ -962,8 +962,6 @@ pub enum Say<'a> {
     // ---- Kists, Permissions ----
     /// A right (or a kist's name) whose question was never asked: "the screen (not asked yet)".
     NotAskedYet(&'a str),
-    /// A kist using a right now (it holds a claim on it, ferros_sys::claim): "Mahere (using now)".
-    UsingNow(&'a str),
     /// A kist the person tapped that did not start (its name): "Mahere could not start", the reason under it (`Msg::NotEnoughMemory` and its neighbours).
     CouldNotStart(&'a str),
     /// A kist that started and then stopped abnormally (its name): "Mahere stopped", the reason under it (`Msg::ItCrashed`, `Msg::ClosedFromOutside`).

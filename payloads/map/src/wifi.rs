@@ -420,29 +420,34 @@ impl Map {
     }
 
     /// The picker's rows on the WiFi page, from `y` on: the networks in range, each a row (its name, and its signal or "connected"), the one picked with its measures and buttons under it; then the networks remembered and not in range; what the page says of the last thing done at the top. In the page's own look (`draw_page`'s rows, facts, buttons and headings).
-    pub(super) fn wifi_rows(&mut self, b: &mut Batch, y: &mut i64, cx: i64, hit: bool) {
+    pub(super) fn wifi_rows(&mut self, b: &mut Batch, y: &mut i64, sh: &super::sheet::Sheet) {
         // Switched off: the switch and the state above say so, and there is nothing to pick from.
         if switched_off() {
             return;
         }
-        let uq = self.unit();
+        let (cx, hit, uq) = (sh.cx, sh.hit, sh.uq);
         let uu = |n: i64, d: i64| n * uq / (d << 8);
-        let half = self.w / 2;
-        let (small, note) = (uu(5, 4), uu(7, 8));
+        let (gut, edge) = (sh.gutter(), sh.edge());
+        let small = uu(5, 4);
         let f = ferros_sys::numbers(Style::Glyphs);
-        // Only the rows in the page's band (and a row past either edge) are sent: a frame's ops go in one call of at most 4 KiB (the display's batch, `Batch`), whose ops past it are dropped, the camera's among them, and sixteen networks with one's measures open would take most of it. A row out of the band is laid out (its height counts, as the page scrolls) and never drawn or tapped.
+        // Only the rows in the page's band (and a row past either edge) are sent: sixteen networks with one's measures open would be most of a frame's ops. A row out of the band is laid out (its height counts, as the page scrolls, and its place on its card is kept) and never drawn or tapped.
         let (_, band_top, band_bottom) = self.bands();
         let seen = move |y: i64| y > band_top - uu(3, 1) && y < band_bottom + uu(3, 1);
-        let header = |b: &mut Batch, y: &mut i64, t: &str| {
-            *y += uu(1, 2);
-            if seen(*y) {
-                b.text(cx, *y, note as u16, dim(), 1, t);
+        // A row on the open card (the page's cards, sheet.rs), or only its place on it when it is out of the band.
+        let place = move |b: &mut Batch, y: i64| {
+            if seen(y) {
+                sh.row(b, y);
+            } else {
+                sh.more(b, y);
+                sh.at(y);
             }
-            *y += uu(2, 1);
         };
-        // A line of words, centred, wrapped at spaces to the page's width by the typeface's average advance (five eighths of its size), as `draw_page`'s rows are.
+        // Each list under its section label, a card of its own.
+        let header = |b: &mut Batch, y: &mut i64, t: &str| sh.label(b, y, t);
+        // A line of words, left from the gutter, wrapped at spaces to the card's width by the typeface's average advance (five eighths of its size), as `draw_page`'s rows are.
         let words = |b: &mut Batch, y: &mut i64, colour: u32, t: &str| {
-            let fits = ((2 * half - uu(2, 1)) * 8 / (small * 5)) as usize;
+            place(b, *y);
+            let fits = ((edge - gut) * 8 / (small * 5)) as usize;
             let mut rest = t;
             loop {
                 let cut = if rest.len() <= fits {
@@ -457,7 +462,7 @@ impl Map {
                 // WHY: a line that takes nothing (fewer than one character fits) would leave `rest` as it was and never end the loop. PROOF: every other case cuts at least one byte. A line takes at least its first character.
                 let cut = if cut == 0 { rest.chars().next().map_or(rest.len(), char::len_utf8) } else { cut };
                 if seen(*y) {
-                    b.text(cx, *y, small as u16, colour, 1, rest[..cut].trim_end());
+                    b.text(gut, *y, small as u16, sh.ink(colour), 0, rest[..cut].trim_end());
                 }
                 rest = rest[cut..].trim_start();
                 if rest.is_empty() {
@@ -465,31 +470,35 @@ impl Map {
                 }
                 *y += uu(3, 2);
             }
+            sh.at(*y);
             *y += uu(3, 1);
         };
-        // A fact: its name right of the centre's left (white when it is the network picked), its value left of the centre's right; tappable across the page when `what` is given.
+        // A fact: its name at the gutter (white when it is the network picked, else the family's note colour), its value at the edge; tappable across the card when `what` is given.
         let fact = |m: &mut Map, b: &mut Batch, y: &mut i64, name: &str, lit: bool, value: &str, what: Option<Act>| {
             let y0 = *y;
+            place(b, y0);
             *y += uu(2, 1) + uu(1, 4);
             if !seen(y0) {
                 return;
             }
-            b.text(cx - uu(1, 1), y0, small as u16, if lit { white() } else { grey() }, 2, name);
-            b.text(cx + uu(1, 1), y0, small as u16, white(), 0, value);
-            if let (true, Some(a)) = (hit, what) {
-                m.push_row(cx - half, cx + half, y0 - uu(2, 1), *y - uu(1, 4), Choice::Wifi(a));
+            b.text(gut, y0, small as u16, if lit { white() } else { sh.look.note }, 0, name);
+            b.text(edge, y0, small as u16, white(), 2, value);
+            if let Some(a) = what {
+                sh.tap(m, y0 - uu(2, 1), *y - uu(1, 4), Choice::Wifi(a));
             }
         };
+        // A button: the page's (sheet.rs colours): the family's control colour, the theme's plain fill while a finger is down on it or while armed.
         let button = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, armed: bool, a: Act| {
+            place(b, *y);
             if !seen(*y) {
                 *y += uu(3, 1);
                 return;
             }
-            let [fill, held, tl, br] = ferros_sys::theme::current().button;
+            let plain = ferros_sys::theme::current().button[0];
             let down = armed || m.pressed == Some(Choice::Wifi(a));
-            b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), [if down { held } else { fill }, tl, br, white()], t);
+            b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), [if down { plain } else { sh.look.control }, sh.look.rim, sh.look.ground, white()], t);
             if hit {
-                m.push_row(cx - half, cx + half, *y - uu(2, 1), *y + uu(1, 1), Choice::Wifi(a));
+                sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), Choice::Wifi(a));
             }
             *y += uu(3, 1);
         };

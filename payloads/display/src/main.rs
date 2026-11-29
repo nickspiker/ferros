@@ -27,6 +27,7 @@
 //! - 57 `scene state [count u8][count x (index u8, glow u8, count u16)]`: circles' states as the colour of their glow (ferros_glow; owner, 2026-11-11: "black-none, running, 500nm, stopped, 600 and for you 400"): `glow` 0 none (the theme's glow by `ring`), 1 not running (no light: a ring of darkness, half of what is behind at the rim), 2 running, 3 stopped, 4 for you (`count` things waiting widen its reach), 5 system (the settings circle, 703 nm, VSF red; owner, 2026-11-11: "For the ferros settings specifically, I think 703nm"). The map sends its kist circles' states and the settings circle's on every scene and at every change of a kist's state. Cleared with the scene (op 12); kept by `scene move`.
 //! - 18 `region [cx i16][cy i16][r u16][ground]`: in place of `begin`, the open circle, landed, as an app's region (COMPOSITOR.md): the page's ops up to the camera op are its front layer, drawn only where they changed; the camera op makes the clean window (the ground, the scene under it) once and then draws no scene. A camera op with no region op before it ends the region.
 //! - 19 `text turned [cx i16][cy i16][px u16][colour][alpha u8][cos i16][sin i16][utf8…]`: text centred on (cx, cy), turned about it (Q14, positive sin clockwise), at opacity alpha (255 opaque): the settings' titles riding the circle.
+//! - 20 `band [y0 i16][y1 i16]`: the page ops after it in the frame are drawn only in rows y0 to y1 (until the next band op, or the frame's end): the settings' list scrolled under its title band (owner, 2026-11-28; COMPOSITOR.md "Cards"), what is above the band never drawn thru the title.
 //! - 47 `button [cx i16][cy i16][w u16][h u16][px u16][fill][edge top-left][edge bottom-right][ink][utf8 label]` and 48 `slider [x0 i16][x1 i16][cy i16][track r u16 Q8][knob r u16 Q8][at u16 Q16][left][right][knob]`: fluor's button and slider as a page's elements (COMPOSITOR.md "Controls"), drawn like the page's text, in the front layer while a region is up.
 //! - 49 `radio` and 50 `check [cx i16][cy i16][px u16][mark u16][stroke u16 Q8][state u8][stroke colour][fill][ink][tick][utf8 label]`: a radio button or a checkbox with its label, centred together (COMPOSITOR.md "Controls").
 //! - 22 `app [x u16][y u16][w u16][h u16]`: the app in front's frame, its 16-bit pixels in the `app-surface` region (R, G, B in bits 0-15, 16-31, 32-47; bit 48 = no dither), by the optional format byte: 0 working values (gamma 2, white = Q14), 1 fluor's G2T16, both baked by the display every frame; 2 `BAKED`, already the panel's codes (bake.rs), presented as they are; 23 `app done`: the screen is the map's again. Op 5's reply carries whether an app is in front (byte 12) and the forms this display reads (byte 14, `FEATURES`: bit 0, the 50-byte form's ring; byte 13 is the Escapes the apps did not use, op 76).
@@ -2296,6 +2297,14 @@ impl FrontOps {
         true
     }
 }
+/// The band the page ops being received are drawn in (op 20), the whole screen until a band op; set back to the whole screen by each `begin` and region op, so a frame's band never outlives it.
+static mut PAGE_BAND: draw::Rect = draw::Rect { x0: i32::MIN, y0: i32::MIN, x1: i32::MAX, y1: i32::MAX };
+/// The whole screen as a band: no band op seen.
+const NO_BAND: draw::Rect = draw::Rect { x0: i32::MIN, y0: i32::MIN, x1: i32::MAX, y1: i32::MAX };
+/// A band op's rows as a rectangle across the screen.
+fn band_of(m: &[u8], width: usize) -> draw::Rect {
+    draw::Rect { x0: 0, y0: i16::from_le_bytes([m[1], m[2]]) as i32, x1: width as i32, y1: i16::from_le_bytes([m[3], m[4]]) as i32 }
+}
 /// Last frame's front ops (what the front layer holds) and this frame's (being received).
 static mut FRONT_OLD: FrontOps = FrontOps::EMPTY;
 static mut FRONT_NEW: FrontOps = FrontOps::EMPTY;
@@ -2309,7 +2318,7 @@ fn front_layer(width: usize, height: usize) -> Option<&'static mut [Px]> {
     unsafe { if ARENA_WORDS >= width * height { Some(core::slice::from_raw_parts_mut(ARENA as *mut Px, width * height)) } else { None } }
 }
 
-/// A page's drawing op (2 text, 3 rect, 16 disc, 19 turned text, 47 button, 48 slider, 49 radio, 50 checkbox): the rectangle it may touch, and, given pixels, the op drawn into them under what is there, inside `draw::CLIP`. None for an op that is not one of these or is malformed.
+/// A page's drawing op (2 text, 3 rect, 16 disc, 19 turned text, 20 band, 47 button, 48 slider, 49 radio, 50 checkbox): the rectangle it may touch (a band op its band, drawing nothing), and, given pixels, the op drawn into them under what is there, inside `draw::CLIP`. None for an op that is not one of these or is malformed.
 fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Option<draw::Rect> {
     let i16le = |i: usize| i16::from_le_bytes([m[i], m[i + 1]]) as i64;
     let u16le = |i: usize| u16::from_le_bytes([m[i], m[i + 1]]) as i64;
@@ -2331,6 +2340,7 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             }
             Some(draw::Rect { x0: left as i32 - 2, y0: (y - size) as i32 - 2, x1: (left + tw) as i32 + 3, y1: (y + size * 0.4) as i32 + 3 })
         }
+        Some(20) if m.len() >= 5 => Some(band_of(m, width)),
         Some(3) if m.len() >= 13 => {
             let (x, y, w, h) = (u16le(1) as isize, u16le(3) as isize, u16le(5) as isize, u16le(7) as isize);
             if let Some(px) = px {
@@ -2595,9 +2605,22 @@ fn front_frame(front: &mut [Px], width: usize, height: usize) -> draw::Rect {
     if !mroom.fit(old.k) || !droom.fit((old.k + new.k) * rect) {
         let all = draw::Rect::full(width, height);
         draw::clear(front, width, all);
+        // Each op inside the band the last band op before it set (op 20), the whole screen before any.
+        let mut band = NO_BAND;
         for i in 0..new.k {
+            if new.op(i)[0] == 20 {
+                band = new.ops()[i].r;
+                continue;
+            }
+            let c = all.intersect(band);
+            // Nothing of a band that misses the screen is drawn: the op is skipped, its scratch (a pill's, a checkbox's) never made.
+            if c.is_empty() {
+                continue;
+            }
+            unsafe { draw::CLIP = c };
             page_op(new.op(i), Some(&mut *front), width, height);
         }
+        unsafe { draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX } };
         core::mem::swap(old, new);
         return all;
     }
@@ -2644,9 +2667,15 @@ fn front_frame(front: &mut [Px], width: usize, height: usize) -> draw::Rect {
     let mut all = draw::Rect::EMPTY;
     for d in dmg[..nd].iter().map(|d| d.clip(width, height)).filter(|d| !d.is_empty()) {
         draw::clear(front, width, d);
-        unsafe { draw::CLIP = d };
+        let mut band = NO_BAND;
         for i in 0..new.k {
-            if !new.ops()[i].r.intersect(d).is_empty() {
+            if new.op(i)[0] == 20 {
+                band = new.ops()[i].r;
+                continue;
+            }
+            let c = d.intersect(band);
+            if !new.ops()[i].r.intersect(c).is_empty() {
+                unsafe { draw::CLIP = c };
                 page_op(new.op(i), Some(&mut *front), width, height);
             }
         }
@@ -9077,6 +9106,7 @@ fn server(grants: u64) -> ! {
                     unsafe {
                         REGION_REQ = None;
                         CLEAN_KEY = None;
+                        PAGE_BAND = NO_BAND;
                     }
                     // Only what the last frame drew needs clearing; the rest of the back buffer is still empty. Between frames (the clock's redraw), only the clip.
                     unsafe {
@@ -9092,11 +9122,23 @@ fn server(grants: u64) -> ! {
                     }
                 }
                 // The page's drawing ops (2 text, 3 rect, 16 disc, 19 turned text, 47 button, 48 slider, 49 radio, 50 checkbox; `page_op`): after a region op, kept for the front layer and drawn at the camera op, only where they changed (`front_frame`); otherwise drawn into the canvas now.
+                // A band op (20) sets the rows the ops after it are drawn in: kept in the front list in its place (its rectangle the band, so a band that moved redraws it), and the ops after it kept with their rectangles cut to it, one wholly outside it not kept at all.
+                Some(20) if m.len() >= 5 => {
+                    let band = band_of(m, width);
+                    unsafe { PAGE_BAND = band };
+                    let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
+                    if collect && !unsafe { &mut *(&raw mut FRONT_NEW) }.push(m, band) {
+                        out[0] = 2;
+                    }
+                }
                 Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77) => {
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
+                    let band = unsafe { PAGE_BAND };
                     if collect {
                         let f = unsafe { &mut *(&raw mut FRONT_NEW) };
-                        match page_op(m, None, width, height) {
+                        match page_op(m, None, width, height).map(|r| r.intersect(band)) {
+                            // Wholly outside the band: nothing of it is ever drawn.
+                            Some(r) if r.is_empty() => {}
                             Some(r) if f.push(m, r) => {}
                             // The arc gave no room to keep it (the device out of memory): refused, status 2.
                             Some(_) => out[0] = 2,
@@ -9113,9 +9155,17 @@ fn server(grants: u64) -> ! {
                                 CLEAR_PENDING = false;
                             }
                         }
-                        match page_op(m, Some(&mut *pixels), width, height) {
-                            Some(r) => unsafe { CUR_DMG = CUR_DMG.union(r.clip(width, height)) },
-                            None => out[0] = 1,
+                        // Inside the band as well as whatever clip holds (a puck's box between frames), the clip as it was after.
+                        let held = unsafe { draw::CLIP };
+                        let c = held.intersect(band);
+                        // An op wholly outside the band (or the clip) is skipped, as the front path does not keep it.
+                        if !c.is_empty() {
+                            unsafe { draw::CLIP = c };
+                            match page_op(m, Some(&mut *pixels), width, height) {
+                                Some(r) => unsafe { CUR_DMG = CUR_DMG.union(r.intersect(band).clip(width, height)) },
+                                None => out[0] = 1,
+                            }
+                            unsafe { draw::CLIP = held };
                         }
                     }
                 }
@@ -9130,6 +9180,7 @@ fn server(grants: u64) -> ! {
                         FRONT_NEW.k = 0;
                         FRONT_NEW.n = 0;
                         CANVAS_CAM = None;
+                        PAGE_BAND = NO_BAND;
                     }
                     // No room for a front layer: the frame as before, the page into the canvas from a clear frame (the ground goes under it at the camera op).
                     if front_layer(width, height).is_none() {
