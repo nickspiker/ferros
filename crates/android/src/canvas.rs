@@ -201,7 +201,7 @@ unsafe fn draw(canvas: i64, op: Op) {
 unsafe fn draw_into(bitmap: i64, op: Op) {
     let (w, h, px) = unsafe { bitmap::pixels(bitmap) };
     let (x0, y0, x1, y1) = bounds(&op);
-    // The op's box cut to the bitmap (a fill's is the whole bitmap): WHY, the op's coordinates are the app's floats, and a box outside the bitmap would index past its buffer; PROOF, Toddler draw stamps a dot wherever a finger is, and one at an edge reaches past it.
+    // The op's box cut to the bitmap (a fill's is the whole bitmap): WHY, the op's coordinates are the app's floats, and a box outside the bitmap would index past its buffer; PROOF, an app stamps a dot wherever a finger is, and one at an edge reaches past it.
     let (l, t) = (libm::floorf(x0).max(0.) as usize, libm::floorf(y0).max(0.) as usize);
     let (r, b) = (libm::ceilf(x1).min(w as f32).max(0.) as usize, libm::ceilf(y1).min(h as f32).max(0.) as usize);
     if r <= l || b <= t {

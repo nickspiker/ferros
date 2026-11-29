@@ -745,11 +745,11 @@ fn a_string_static_is_scanned_and_refused_by_the_compiler() {
     assert!(e.contains("strings and class objects in static_values come in a later stage"), "{e}");
 }
 
-/// The pad's and Toddler draw's manifests: their packages and launcher activities, no application class of their own.
+/// The pad's manifest: its package and launcher activity, no application class of its own.
 #[cfg(feature = "apk")]
 #[test]
 fn manifests_give_the_launch_path() {
-    for (apk, package, launcher) in [("pad/pad.apk", "org.ferros.pad", "org.ferros.pad.PadActivity"), ("toddler/toddler.apk", "org.ferros.toddler", "org.ferros.toddler.DrawActivity")] {
+    for (apk, package, launcher) in [("pad/pad.apk", "org.ferros.pad", "org.ferros.pad.PadActivity")] {
         let (dexes, manifest) = program_files(fixture(apk)).unwrap();
         assert_eq!(dexes.len(), 1);
         let l = axml::launch(&manifest.unwrap()).unwrap();
