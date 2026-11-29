@@ -1,7 +1,7 @@
 # The pad's library surface
 
 Every android.* and java.* class and member the scribble pad's classes.dex references: the first part of ferros's own Android library to write (docs/APK.md).
-Made from build-tools 37.0.0's dexdump over the build of 2026-11-28 (classes.dex A#3172 bytes, pad.apk A#8608):
+Made from build-tools 37.0.0's dexdump over the build of 2026-11-29 (classes.dex A#3472 bytes, pad.apk A#8608), the pad that invalidates each stroke's box (the stage-0 build of 2026-11-28, A#3172 bytes, is kept as pad-0.dex for the decoder's tests):
 
 ```bash
 dexdump -d build/classes.dex | grep -oE 'L[A-Za-z0-9/$]+;\.[^ ]+ // (method|field)@' | sed 's| // .*||' | sort -u
@@ -13,7 +13,9 @@ dexdump -d build/classes.dex | grep -E "Superclass|^ +name +: '(on|<init>)"
 | Class | Members |
 |---|---|
 | `android.app.Activity` | `<init>()`, `onCreate(Bundle)` (the super call), `setContentView(View)` (inherited, referenced thru `PadActivity`) |
-| `android.view.View` | `<init>(Context)`, `invalidate()` (inherited, referenced thru `PadView`) |
+| `android.view.View` | `<init>(Context)`, `invalidate()` (a clear), `invalidate(Rect)` (each stroke's box; both inherited, referenced thru `PadView`) |
+| `android.graphics.Rect` | `<init>()`, `set(int, int, int, int)`: the one box the view reuses for its strokes |
+| `java.lang.Math` | `min(float, float) float`, `max(float, float) float` (static): the stroke's box |
 | `android.view.MotionEvent` | `getActionMasked() int`, `getX() float`, `getY() float`; the constants `ACTION_DOWN` (0) and `ACTION_MOVE` (2) are folded in by javac, no reference |
 | `android.graphics.Canvas` | `drawColor(int)`, `drawLine(float, float, float, float, Paint)`, `drawRect(float, float, float, float, Paint)` |
 | `android.graphics.Paint` | `<init>()`, `setColor(int)`, `setAntiAlias(boolean)`, `setStrokeWidth(float)`, `setStrokeCap(Paint.Cap)` |

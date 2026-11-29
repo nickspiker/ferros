@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.view.MotionEvent;
 import android.view.View;
 
@@ -15,6 +16,8 @@ public class PadView extends View {
     private final ArrayList<float[]> segments = new ArrayList<float[]>();
     private final Paint ink = new Paint();
     private final int background = Color.rgb(8, 8, 8);
+    // The box a move changed, handed to invalidate so only it is drawn again.
+    private final Rect dirty = new Rect();
     private float lastX;
     private float lastY;
     private boolean drawing;
@@ -67,9 +70,12 @@ public class PadView extends View {
             invalidate();
         } else if (action == MotionEvent.ACTION_MOVE && drawing) {
             segments.add(new float[] { lastX, lastY, x, y });
+            // The new segment's box, out by its half width and a pixel for the edge's soft fringe.
+            int reach = (int) (span / (1 << 8)) + 2;
+            dirty.set((int) Math.min(lastX, x) - reach, (int) Math.min(lastY, y) - reach, (int) Math.max(lastX, x) + reach, (int) Math.max(lastY, y) + reach);
             lastX = x;
             lastY = y;
-            invalidate();
+            invalidate(dirty);
         }
         return true;
     }

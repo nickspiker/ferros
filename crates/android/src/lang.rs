@@ -1,8 +1,8 @@
-//! java.lang and java.util: `Object`'s constructor and `ArrayList` over a Rust `Vec`.
-//! An ArrayList's opaque word 0 holds a pointer to its `Vec<i64>` (each element a reference), made by its constructor and leaked: nothing frees it until the collector comes (docs/APK.md), and the pad makes one.
+//! java.lang and java.util: `Object`'s constructor, `Math`'s members, `Random` (Java's own generator, bit for bit), and `ArrayList` over a Rust `Vec`.
+//! An ArrayList's opaque word 0 holds a pointer to its `Vec<i64>` (each element a reference), made by its constructor; the collector traces its elements (`elements`) and frees it with the list (`free_list`).
 
 use crate::object::{self, set_word, word};
-use crate::{Ret, abi};
+use crate::{Ret, RetF, abi};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -14,12 +14,147 @@ pub fn object_init(_this: i64) -> i64 {
     0
 }
 
+/// `java.lang.Math.min(FF)F`, as Java defines it: a NaN if either is, -0 below +0, else the lesser (toka passes a float promoted to an f64, exactly).
+pub fn math_min_f(a: f64, b: f64) -> RetF {
+    let (a, b) = (a as f32, b as f32);
+    let v = if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == 0. && b == 0. {
+        // The two zeros compare equal; Java's answer is the negative one if either is.
+        f32::from_bits(a.to_bits() | b.to_bits())
+    } else if a <= b {
+        a
+    } else {
+        b
+    };
+    RetF { value: f64::from(v), thrown: 0 }
+}
+
+/// `java.lang.Math.max(FF)F`, as Java defines it: a NaN if either is, +0 above -0, else the greater.
+pub fn math_max_f(a: f64, b: f64) -> RetF {
+    let (a, b) = (a as f32, b as f32);
+    let v = if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == 0. && b == 0. {
+        // The positive zero if either is.
+        f32::from_bits(a.to_bits() & b.to_bits())
+    } else if a >= b {
+        a
+    } else {
+        b
+    };
+    RetF { value: f64::from(v), thrown: 0 }
+}
+
+/// `java.lang.Math.min(II)I`.
+pub fn math_min_i(a: i64, b: i64) -> Ret {
+    Ret::of(if a <= b { a } else { b })
+}
+
+/// `java.lang.Math.sqrt(D)D`: IEEE's square root, correctly rounded, as Java's.
+pub fn math_sqrt(a: f64) -> RetF {
+    RetF { value: libm::sqrt(a), thrown: 0 }
+}
+
+/// `java.lang.Math.cos(D)D`: libm's (fdlibm's line, as Java's StrictMath), within Java's one ulp.
+pub fn math_cos(a: f64) -> RetF {
+    RetF { value: libm::cos(a), thrown: 0 }
+}
+
+/// `java.lang.Math.sin(D)D`.
+pub fn math_sin(a: f64) -> RetF {
+    RetF { value: libm::sin(a), thrown: 0 }
+}
+
+/// `java.lang.Math.atan2(DD)D`.
+pub fn math_atan2(y: f64, x: f64) -> RetF {
+    RetF { value: libm::atan2(y, x), thrown: 0 }
+}
+
+/// `java.util.Random`'s area: word 0 its 48-bit seed.
+const SEED: usize = 0;
+/// Java's linear congruential generator (java.util.Random's own constants, so a seeded sequence is Java's): seed × MULTIPLIER + ADDEND, modulo 2^48.
+const MULTIPLIER: i64 = 0x5_DEEC_E66D;
+const ADDEND: i64 = 0xB;
+const MASK: i64 = (1 << 48) - 1;
+
+/// `java.util.Random.<init>()V`: seeded from the generic timer's count, which differs at every start (Java seeds from its clock the same way); a generator for an app's play, never for keys.
+///
+/// # Safety
+/// `this` is a Random object (all these: their receiver is one).
+pub unsafe fn random_init(this: i64) -> i64 {
+    #[cfg(target_os = "none")]
+    let t = ferros_sys::now() as i64;
+    // The host's builds (the tests) have no device timer: a fixed seed.
+    #[cfg(not(target_os = "none"))]
+    let t = 42;
+    unsafe { random_init_seed(this, t) }
+}
+
+/// `java.util.Random.<init>(J)V`: Java's scramble of the seed.
+///
+/// # Safety
+/// As `random_init`.
+pub unsafe fn random_init_seed(this: i64, seed: i64) -> i64 {
+    unsafe { set_word(this, SEED, (seed ^ MULTIPLIER) & MASK) };
+    0
+}
+
+/// The generator's next `bits` bits, as Java's `next(int)`.
+///
+/// # Safety
+/// As `random_init`.
+unsafe fn next(this: i64, bits: u32) -> i32 {
+    // Java's arithmetic: the product wraps in 64 bits and is kept to 48, so the wrapping multiply is the algorithm, not a guard.
+    let s = unsafe { word(this, SEED) }.wrapping_mul(MULTIPLIER).wrapping_add(ADDEND) & MASK;
+    unsafe { set_word(this, SEED, s) };
+    (s >> (48 - bits)) as i32
+}
+
+/// `java.util.Random.nextFloat()F`: 24 bits over 2^24, in [0, 1).
+///
+/// # Safety
+/// As `random_init`.
+pub unsafe fn random_next_float(this: i64) -> RetF {
+    let v = unsafe { next(this, 24) } as f32 / (1u32 << 24) as f32;
+    RetF { value: f64::from(v), thrown: 0 }
+}
+
+/// `java.util.Random.nextInt()I`: 32 bits.
+///
+/// # Safety
+/// As `random_init`.
+pub unsafe fn random_next_int(this: i64) -> Ret {
+    Ret::of(i64::from(unsafe { next(this, 32) }))
+}
+
 /// The list's elements.
 ///
 /// # Safety
 /// `this` is an ArrayList whose constructor ran (Java runs a constructor before any other member).
 unsafe fn list<'a>(this: i64) -> &'a mut Vec<i64> {
     unsafe { &mut *(word(this, LIST) as *mut Vec<i64>) }
+}
+
+/// The list's elements, for the collector: none before its constructor ran (the object made, `<init>` not yet called, when a collection came between).
+///
+/// # Safety
+/// `this` is an ArrayList object (or an app subclass's).
+pub unsafe fn elements<'a>(this: i64) -> &'a [i64] {
+    let v = unsafe { word(this, LIST) } as *const Vec<i64>;
+    if v.is_null() { &[] } else { unsafe { (*v).as_slice() } }
+}
+
+/// The list's `Vec` freed, as the collector sweeps a dead list (nothing to free before its constructor ran).
+///
+/// # Safety
+/// As `elements`; the list is dead, never reached again.
+pub unsafe fn free_list(this: i64) {
+    let v = unsafe { word(this, LIST) } as *mut Vec<i64>;
+    if !v.is_null() {
+        drop(unsafe { Box::from_raw(v) });
+        unsafe { set_word(this, LIST, 0) };
+    }
 }
 
 /// `java.util.ArrayList.<init>()V`: an empty list.
@@ -91,6 +226,32 @@ mod tests {
             assert_eq!(array_list_clear(l), 0);
             assert_eq!(array_list_size(l), Ret::of(0));
         }
+    }
+
+    #[test]
+    fn min_and_max_are_javas() {
+        let v = |r: RetF| r.value as f32;
+        assert_eq!(v(math_min_f(1., 2.)), 1.);
+        assert_eq!(v(math_max_f(1., 2.)), 2.);
+        assert!(v(math_min_f(f64::NAN, 2.)).is_nan());
+        assert!(v(math_max_f(2., f64::NAN)).is_nan());
+        assert_eq!(v(math_min_f(0., -0.)).to_bits(), (-0f32).to_bits());
+        assert_eq!(v(math_max_f(-0., 0.)).to_bits(), 0f32.to_bits());
+    }
+
+    /// Java's sequence for seed 42, as a JDK 21 printed it: `new Random(42).nextInt()` is -1170105035, the nextFloat after it 0.054665208.
+    #[test]
+    fn random_is_javas() {
+        let r = object::new(0);
+        unsafe {
+            random_init_seed(r, 42);
+            assert_eq!(random_next_int(r), Ret::of(-1170105035));
+            let f = random_next_float(r).value as f32;
+            assert_eq!(f, 0.054665208);
+        }
+        assert_eq!(math_min_i(-3, 2), Ret::of(-3));
+        assert_eq!(math_sqrt(2.).value, core::f64::consts::SQRT_2);
+        assert_eq!(math_atan2(1., 1.).value, core::f64::consts::FRAC_PI_4);
     }
 
     #[test]

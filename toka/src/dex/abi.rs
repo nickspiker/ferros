@@ -53,13 +53,17 @@ pub fn descriptor(symbol: &str) -> Option<String> {
 
 // ---- objects as toka lays them (dex/classes.rs) ----
 
-/// The class-id word every object starts with.
+/// The class-id word every object starts with: the class id in its low 32 bits, the collector's mark bit at `MARK` (set only while a collection runs).
 pub const HEADER: u32 = 8;
+/// The mark bit in an object's header word (docs/APK.md "The collector").
+pub const MARK: u64 = 1 << 32;
 /// A library class's opaque area, right after the header: 8 words for every library class in this stage (classes.rs `LIBRARY_AREA`), the library's to lay out.
 pub const AREA_WORDS: usize = 1 << 3;
-/// The well-known class ids the library throws (classes.rs `WELL_KNOWN`, which a toka test holds to these).
+/// The well-known class ids the library uses (classes.rs `WELL_KNOWN`, which a toka test holds to these): Object's, and the exceptions it throws.
+pub const OBJECT: u32 = 1;
 pub const NULL_POINTER: u32 = 5;
 pub const INDEX_OUT_OF_BOUNDS: u32 = 6;
+pub const ILLEGAL_ARGUMENT: u32 = 14;
 
 // ---- the calls the library makes into the app ----
 
@@ -70,11 +74,38 @@ pub const ON_SIZE_CHANGED: usize = 1;
 pub const ON_DRAW: usize = 2;
 pub const ON_TOUCH_EVENT: usize = 3;
 
-/// The library classes whose objects the library makes itself (a canvas, a motion event, the cap constants): their class ids in this image, in this order, in the app table, so the objects carry the id the app's code expects.
-pub const LIBRARY_CLASSES: [&str; 3] = ["Landroid/graphics/Canvas;", "Landroid/view/MotionEvent;", "Landroid/graphics/Paint$Cap;"];
+/// The library classes the library must know by id: those whose objects it makes itself (a canvas, a motion event, the cap constants), so the objects carry the id the app's code expects, and those whose opaque areas hold references the collector traces (a view, an activity, a list): their class ids in this image, in this order, in the app table.
+pub const LIBRARY_CLASSES: [&str; 9] = [
+    "Landroid/graphics/Canvas;",
+    "Landroid/view/MotionEvent;",
+    "Landroid/graphics/Paint$Cap;",
+    "Landroid/view/View;",
+    "Landroid/app/Activity;",
+    "Ljava/util/ArrayList;",
+    "Landroid/graphics/Bitmap;",
+    "Landroid/graphics/Paint$Style;",
+    "Landroid/graphics/Bitmap$Config;",
+];
 pub const CANVAS: usize = 0;
 pub const MOTION_EVENT: usize = 1;
 pub const PAINT_CAP: usize = 2;
+pub const VIEW: usize = 3;
+pub const ACTIVITY: usize = 4;
+pub const ARRAY_LIST: usize = 5;
+pub const BITMAP: usize = 6;
+pub const PAINT_STYLE: usize = 7;
+pub const BITMAP_CONFIG: usize = 8;
+
+/// The interfaces the library's own classes implement, each with every interface above it (Java's `implements`, flattened): what toka cannot read from a DEX, since the library's classes are not in it; an interface call or an interface type test on such a class finds its interfaces here.
+pub const LIBRARY_INTERFACES: [(&str, &[&str]); 3] = [
+    ("Ljava/util/ArrayList;", &["Ljava/util/List;", "Ljava/util/Collection;", "Ljava/lang/Iterable;", "Ljava/util/RandomAccess;"]),
+    ("Ljava/util/List;", &["Ljava/util/Collection;", "Ljava/lang/Iterable;"]),
+    ("Ljava/util/Collection;", &["Ljava/lang/Iterable;"]),
+];
+
+/// The library's allocators (docs/APK.md "The collector"), `extern "C" fn(bytes) -> address`, an object's bytes zeroed: `ALLOC` may collect first (called only from a safepoint), `ALLOC_QUIET` never does.
+pub const ALLOC: &str = "ferros_android_alloc";
+pub const ALLOC_QUIET: &str = "ferros_android_alloc_quiet";
 
 // ---- the app table (toka's DATA_APP, little-endian, every offset from the table's own start) ----
 
@@ -90,11 +121,27 @@ pub const APP_HEAP: usize = 12;
 pub const APP_RESERVE: usize = 16;
 /// i32: `extern "C" fn() -> Ret`, a new launcher activity, its constructor run: (the object, the thrown word).
 pub const APP_NEW_ACTIVITY: usize = 24;
+/// i32: the shadow stack's top cell (an i64: the innermost compiled frame's address, 0 for none; each frame [the previous frame][its slot count][its slots]).
+pub const APP_SHADOW: usize = 28;
+/// i32: the statics area (8 bytes a slot).
+pub const APP_STATICS: usize = 32;
+/// u32: where in this table the reference-typed statics' list starts (a u32 count, then each slot's index as a u32).
+pub const APP_STATIC_REFS: usize = 36;
 /// i32 per callback (`CALLBACKS`' order): `extern "C" fn(method, receiver, a, b, c, d) -> Ret`, the method (an address from the receiver's vtable) called with the receiver and as many of a to d as its proto takes: (its value or 0, the thrown word).
-pub const APP_CALLS: usize = 28;
+pub const APP_CALLS: usize = 40;
 /// u32 per `LIBRARY_CLASSES` entry: its class id here, 0 where the DEX names it not.
 pub const APP_LIBRARY_IDS: usize = APP_CALLS + 4 * CALLBACKS.len();
 /// i32 per class id, per callback: the vtable slot of the class's override, -1 where it has none (the library's own behaviour runs).
 pub const APP_SLOTS: usize = APP_LIBRARY_IDS + 4 * LIBRARY_CLASSES.len();
-/// The class table's bytes per class id (classes.rs `CLASS_ENTRY`).
-pub const CLASS_ENTRY: usize = 16;
+/// The class table's bytes per class id (classes.rs `CLASS_ENTRY`), and each field's offset in an entry: the superclass id (u32), the vtable (i32 from the class table, 0 for none), the instance size (u32), the array element size (u32, 0 for a non-array), the reference map (i32 from the class table to one bit per 8-byte word past the header, set where the word holds a reference, in u64 words; 0 for none), the flags (u32), the interface table (i32 from the class table, 0 for none).
+pub const CLASS_ENTRY: usize = 32;
+pub const CLASS_SUPER: usize = 0;
+pub const CLASS_VTABLE: usize = 4;
+pub const CLASS_SIZE: usize = 8;
+pub const CLASS_ELEMENT: usize = 12;
+pub const CLASS_REFS: usize = 16;
+pub const CLASS_FLAGS: usize = 20;
+pub const CLASS_ITABLE: usize = 24;
+/// A class's flags: an array whose elements are references; a library class (its opaque area the library's to lay out and trace).
+pub const FLAG_REF_ARRAY: u32 = 1 << 0;
+pub const FLAG_LIBRARY: u32 = 1 << 1;

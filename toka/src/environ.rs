@@ -22,10 +22,12 @@ pub const NS_DATA: u32 = 1;
 pub const NS_RUNTIME: u32 = 2;
 /// A DEX's library members by index into the image's import list (link.rs `Data::imports`): named calls the library will define, bound to the unresolved stub until then.
 pub const NS_IMPORT: u32 = 3;
-/// A linked library's own symbols (docs/APK.md "The library"), by index: `LIB_MAIN` its host loop, `LIB_TEXT` its text as one span in the image's function list.
+/// A linked library's own symbols (docs/APK.md "The library"), by index: `LIB_MAIN` its host loop, `LIB_TEXT` its text as one span in the image's function list, `LIB_ALLOC` and `LIB_ALLOC_QUIET` its collector's allocators (dex/abi.rs `ALLOC`, `ALLOC_QUIET`).
 pub const NS_LIBRARY: u32 = 4;
 pub const LIB_MAIN: u32 = 0;
 pub const LIB_TEXT: u32 = 1;
+pub const LIB_ALLOC: u32 = 2;
+pub const LIB_ALLOC_QUIET: u32 = 3;
 
 /// A data symbol's index: its kind in the high 16 bits, which one in the low.
 pub const DATA_GLOBALS: u32 = 0 << 16;
@@ -45,6 +47,8 @@ pub const DATA_CLASS_OBJECT: u32 = 11 << 16;
 pub const DATA_ARRAY: u32 = 12 << 16;
 /// The app table a linked library reads (dex/abi.rs `APP_*`): the launcher activity, the class table, the heap, the trampolines, each class's callback slots.
 pub const DATA_APP: u32 = 13 << 16;
+/// The shadow stack's top cell (docs/APK.md "The collector"): the innermost compiled frame's address, 0 for none.
+pub const DATA_SHADOW_TOP: u32 = 14 << 16;
 
 /// toka's runtime functions, compiled by toka itself (runtime.rs).
 pub const RUNTIME_MEMMOVE: u32 = 0;
@@ -63,6 +67,9 @@ pub const RUNTIME_UNRESOLVED: u32 = 8;
 /// The trampolines a linked library calls an app thru (AAPCS64 in, toka's tail convention out; dex/abi.rs `APP_NEW_ACTIVITY`, `APP_CALLS`): a new launcher activity, and one per callback at `RUNTIME_CALLBACK` plus its index.
 pub const RUNTIME_NEW_ACTIVITY: u32 = 9;
 pub const RUNTIME_CALLBACK: u32 = 1 << 4;
+/// The DEX path's interface dispatch (dex/compile.rs): `itable_find(object, interface) -> the class's (interface, table) pair, or 0`; and the thunks that let an interface table's slot reach a library member (toka's tail convention in, AAPCS64 out), at `RUNTIME_THUNK` plus each one's index.
+pub const RUNTIME_ITABLE: u32 = 10;
+pub const RUNTIME_THUNK: u32 = 1 << 8;
 
 /// Each global's slot in the globals area (a v128 needs 16).
 pub const GLOBAL_SLOT: u32 = 16;

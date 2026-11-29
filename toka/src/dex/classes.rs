@@ -3,7 +3,7 @@
 //! Class ids are the image's own: 0 is no class, the runtime's well-known classes come next (Object, the throwables the runtime itself raises, String, Class), then every other reference type the DEX names, in type_ids order.
 //! A library class's superclass is the library's to say: the model records none (0), and a walk up from an app class stops at the first library class.
 
-use super::{ACC_ABSTRACT, ACC_INTERFACE, ACC_NATIVE, ACC_STATIC, Dex, Value, dotted};
+use super::{ACC_ABSTRACT, ACC_INTERFACE, ACC_NATIVE, ACC_STATIC, Dex, Value, abi, dotted};
 
 /// The class-id word every object starts with.
 pub const HEADER: u32 = 8;
@@ -15,11 +15,11 @@ pub const LIBRARY_AREA: u32 = (1 << 3) * FIELD;
 pub const ARRAY_HEADER: u32 = 16;
 /// A string: the class-id word, the length word, then its UTF-16 code units.
 pub const STRING_HEADER: u32 = 16;
-/// The class table's entry per class id: superclass id (u32), the vtable's offset from the table (i32, 0 for none), instance size (u32), array element size (u32, 0 for a non-array).
-pub const CLASS_ENTRY: u32 = 16;
+/// The class table's entry per class id (dex/abi.rs `CLASS_*` names each field): superclass id, vtable, instance size, array element size, reference map, flags, interface table.
+pub const CLASS_ENTRY: u32 = 32;
 
 /// The runtime's well-known classes, at fixed ids, each with its superclass's id: what the runtime itself allocates (the exceptions it raises, strings, class objects), and the throwable chain a catch of them walks.
-pub const WELL_KNOWN: [(&str, u32); 13] = [
+pub const WELL_KNOWN: [(&str, u32); 15] = [
     ("", 0),
     ("Ljava/lang/Object;", 0),
     ("Ljava/lang/Throwable;", 1),
@@ -33,6 +33,10 @@ pub const WELL_KNOWN: [(&str, u32); 13] = [
     ("Ljava/lang/ArithmeticException;", 4),
     ("Ljava/lang/String;", 1),
     ("Ljava/lang/Class;", 1),
+    // An Error, under Throwable here (LinkageError and Error are not the runtime's to make): an interface call on an object whose class does not implement the interface.
+    ("Ljava/lang/IncompatibleClassChangeError;", 2),
+    // What the library throws for an argument out of range (a bitmap's size, a pixel past its edge).
+    ("Ljava/lang/IllegalArgumentException;", 4),
 ];
 pub const OBJECT: u32 = 1;
 pub const THROWABLE: u32 = 2;
@@ -43,6 +47,8 @@ pub const CLASS_CAST: u32 = 9;
 pub const ARITHMETIC: u32 = 10;
 pub const STRING: u32 = 11;
 pub const CLASS: u32 = 12;
+pub const INCOMPATIBLE_CLASS_CHANGE: u32 = 13;
+pub const ILLEGAL_ARGUMENT: u32 = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -102,6 +108,20 @@ pub struct Model<'d> {
     pub type_class: Vec<u32>,
     /// Every static field's initial 8 bytes, by slot.
     pub statics: Vec<u64>,
+    /// Per class id, whether it is an interface: an app interface, or a library type the DEX uses as one (an `invoke-interface` names a method of it, an app class implements it, or abi.rs `LIBRARY_INTERFACES` lists it).
+    pub iface: Vec<bool>,
+    /// Per interface id, its selectors: each method called thru it or declared by it (its name and proto, and a proto index of the DEX for its signature), whose position is its slot in every class's table for the interface.
+    pub selectors: Vec<Vec<(String, u32)>>,
+    /// Per class id (not an interface), every interface it implements, its superclasses' and the interfaces above them included, in id order.
+    pub implements: Vec<Vec<u32>>,
+}
+
+/// Where an interface table's slot lands: an app method, a library member (thru a thunk from toka's convention to the library's), or nothing (the unresolved stub, Java's AbstractMethodError).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Slot {
+    App(u32),
+    Library { import: String, proto: u32 },
+    None,
 }
 
 /// An array element's size from its array descriptor (`[F` is 4): the parser checked every descriptor's form, so an array's has a second byte.
@@ -171,7 +191,7 @@ impl<'d> Model<'d> {
                 None => return Err(format!("{} has no superclass (only java.lang.Object may, and it is the runtime's)", classes[id as usize].desc)),
             };
         }
-        let mut model = Model { dex, classes, type_class, statics: vec![] };
+        let mut model = Model { dex, classes, type_class, statics: vec![], iface: vec![], selectors: vec![], implements: vec![] };
         // Layouts and vtables, each class after its superclass (a cycle in the chain is refused).
         let mut state = vec![0u8; model.classes.len()];
         for id in 0..model.classes.len() {
@@ -195,7 +215,125 @@ impl<'d> Model<'d> {
                 model.classes[id as usize].statics.push((f.field, slot));
             }
         }
+        model.interfaces();
         Ok(model)
+    }
+
+    /// The class id of a descriptor the DEX names, if it names it.
+    pub fn id_of(&self, desc: &str) -> Option<u32> {
+        self.classes.iter().position(|c| c.desc == desc).map(|k| k as u32)
+    }
+
+    /// The interfaces: which ids are interfaces, each interface's selectors, and each class's interfaces (docs/APK.md "Interfaces").
+    fn interfaces(&mut self) {
+        let dex = self.dex;
+        let n = self.classes.len();
+        let mut iface: Vec<bool> = self.classes.iter().map(|c| c.interface).collect();
+        // Each class's interfaces as its definition or the library's table gives them, before flattening.
+        let mut direct: Vec<Vec<u32>> = vec![vec![]; n];
+        for def in &dex.classes {
+            let id = self.type_class[def.class as usize] as usize;
+            for &t in &def.interfaces {
+                let i = self.type_class[t as usize];
+                if i != 0 {
+                    iface[i as usize] = true;
+                    direct[id].push(i);
+                }
+            }
+        }
+        for (class, ifaces) in abi::LIBRARY_INTERFACES {
+            let Some(c) = self.id_of(class) else { continue };
+            for i in ifaces.iter().filter_map(|d| self.id_of(d)) {
+                iface[i as usize] = true;
+                direct[c as usize].push(i);
+            }
+        }
+        // A library type a method reference names thru invoke-interface is one; the instructions say so, the DEX's tables do not.
+        for def in &dex.classes {
+            for em in dex.methods_of(def) {
+                let Some(code) = &em.code else { continue };
+                let Ok(insns) = super::insn::decode(&code.insns) else { continue };
+                for i in insns {
+                    if let super::insn::Op::Invoke { kind: super::insn::Invoke::Interface, method, .. } = i.op {
+                        if let Some(m) = dex.methods.get(method as usize) {
+                            let c = self.type_class[m.class as usize];
+                            if c != 0 {
+                                iface[c as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Selectors: every method reference whose class is an interface, and an app interface's own methods.
+        let mut selectors: Vec<Vec<(String, u32)>> = vec![vec![]; n];
+        let key = |m: u32| format!("{}{}", dex.string(dex.methods[m as usize].name), dex.proto_desc(dex.methods[m as usize].proto));
+        for (k, m) in dex.methods.iter().enumerate() {
+            let c = self.type_class[m.class as usize] as usize;
+            if c != 0 && iface[c] {
+                let s = key(k as u32);
+                if !selectors[c].iter().any(|(x, _)| *x == s) {
+                    selectors[c].push((s, m.proto));
+                }
+            }
+        }
+        // Flattened: a class's interfaces, each interface's own above it, and its superclass's.
+        let mut implements: Vec<Vec<u32>> = vec![vec![]; n];
+        for id in 0..n {
+            let mut out: Vec<u32> = vec![];
+            let mut c = id as u32;
+            // Up the superclass chain (toka refused a cycle in it), each class's interfaces and theirs.
+            loop {
+                let mut todo: Vec<u32> = direct[c as usize].clone();
+                while let Some(i) = todo.pop() {
+                    if !out.contains(&i) {
+                        out.push(i);
+                        todo.extend_from_slice(&direct[i as usize]);
+                    }
+                }
+                if c == 0 || self.classes[c as usize].superclass == 0 {
+                    break;
+                }
+                c = self.classes[c as usize].superclass;
+            }
+            out.sort_unstable();
+            implements[id] = out;
+        }
+        self.iface = iface;
+        self.selectors = selectors;
+        self.implements = implements;
+    }
+
+    /// The slot of interface `iface`'s selector `sel` for class `class`: up the class's chain, the first app class that defines the method, else the first library class's member of that name, else an app interface's default method, else nothing.
+    pub fn itable_slot(&self, class: u32, iface: u32, sel: usize) -> Slot {
+        let (key, proto) = &self.selectors[iface as usize][sel];
+        let dex = self.dex;
+        let mut c = class;
+        while c != 0 {
+            let k = &self.classes[c as usize];
+            match k.kind {
+                Kind::Defined(d) => {
+                    if let Some(m) = dex.classes[d].virtual_methods.iter().find(|m| m.code.is_some() && format!("{}{}", dex.string(dex.methods[m.method as usize].name), dex.proto_desc(dex.methods[m.method as usize].proto)) == *key) {
+                        return Slot::App(m.method);
+                    }
+                    c = k.superclass;
+                }
+                Kind::Library => {
+                    let name = &key[..key.find('(').unwrap()];
+                    return Slot::Library { import: format!("{}.{}{}", super::dotted(&k.desc), name, &key[name.len()..]), proto: *proto };
+                }
+                _ => break,
+            }
+        }
+        // A default method: an app interface the class implements that defines the selector with code.
+        for &i in &self.implements[class as usize] {
+            if let Kind::Defined(d) = self.classes[i as usize].kind {
+                if let Some(m) = dex.classes[d].virtual_methods.iter().find(|m| m.code.is_some() && format!("{}{}", dex.string(dex.methods[m.method as usize].name), dex.proto_desc(dex.methods[m.method as usize].proto)) == *key) {
+                    return Slot::App(m.method);
+                }
+            }
+        }
+        Slot::None
     }
 
     /// A defined class's layout and vtable, its superclass's first; `state` 1 while on the walk (a second visit is a cycle), 2 when done.
@@ -226,12 +364,72 @@ impl<'d> Model<'d> {
                 None => vtable.push(m.method),
             }
         }
+        // An app interface's methods the class neither defines nor inherits take slots of their own (Java's miranda methods): an abstract class that implements an interface can call them virtually, and its subclasses fill the slots.
+        let mut todo: Vec<u32> = def.interfaces.clone();
+        let mut seen: Vec<u32> = vec![];
+        while let Some(t) = todo.pop() {
+            let i = self.type_class[t as usize];
+            if seen.contains(&i) {
+                continue;
+            }
+            seen.push(i);
+            if let Kind::Defined(k) = self.classes[i as usize].kind {
+                let idef = &self.dex.classes[k];
+                for m in &idef.virtual_methods {
+                    if !vtable.iter().any(|&v| self.same_method(v, m.method)) {
+                        vtable.push(m.method);
+                    }
+                }
+                todo.extend_from_slice(&idef.interfaces);
+            }
+        }
         let c = &mut self.classes[id as usize];
         c.fields = fields;
         c.size = size;
         c.vtable = vtable;
         state[id as usize] = 2;
         Ok(())
+    }
+
+    /// Whether a type descriptor names a reference (a class or an array), the kind a register or slot holding it has.
+    pub fn is_ref_desc(desc: &str) -> bool {
+        desc.starts_with('L') || desc.starts_with('[')
+    }
+
+    /// A class's reference map (docs/APK.md "The collector"): one bit per 8-byte word of an instance past its header, set where the word is an app field of reference type, its own or a superclass's, in u64 words; empty where no word holds one.
+    /// A library superclass's opaque area is the library's to trace, so its words are never set here.
+    pub fn ref_map(&self, id: u32) -> Vec<u64> {
+        let c = &self.classes[id as usize];
+        if !matches!(c.kind, Kind::Defined(_)) {
+            return vec![];
+        }
+        let words = ((c.size - HEADER) / FIELD) as usize;
+        let mut map = vec![0u64; words.div_ceil(64)];
+        let mut at = id;
+        while let Kind::Defined(_) = self.classes[at as usize].kind {
+            for &(f, off) in &self.classes[at as usize].fields {
+                if Model::is_ref_desc(self.dex.type_desc(self.dex.fields[f as usize].ty)) {
+                    let w = ((off - HEADER) / FIELD) as usize;
+                    map[w >> 6] |= 1 << (w & 63);
+                }
+            }
+            at = self.classes[at as usize].superclass;
+        }
+        if map.iter().all(|&m| m == 0) { vec![] } else { map }
+    }
+
+    /// The statics slots whose fields are of reference type: roots of the collector.
+    pub fn static_refs(&self) -> Vec<u32> {
+        let mut out = vec![];
+        for c in &self.classes {
+            for &(f, slot) in &c.statics {
+                if Model::is_ref_desc(self.dex.type_desc(self.dex.fields[f as usize].ty)) {
+                    out.push(slot);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// Whether two method references have the same name and proto (the identity an override matches on).
@@ -263,6 +461,10 @@ impl<'d> Model<'d> {
                         let is_static = m.access & ACC_STATIC != 0;
                         let slot = if def.virtual_methods.iter().any(|v| v.method == m.method) { class.vtable.iter().position(|&v| self.same_method(v, m.method)).map(|s| s as u32) } else { None };
                         return Ok(MethodTarget::App { method: m.method, is_static, slot });
+                    }
+                    // A method the class does not define but has a slot for (an interface's, its miranda slot): a virtual call thru the slot.
+                    if let Some(slot) = class.vtable.iter().position(|&v| self.same_method(v, mref)) {
+                        return Ok(MethodTarget::App { method: class.vtable[slot], is_static: false, slot: Some(slot as u32) });
                     }
                     c = class.superclass;
                 }
@@ -334,11 +536,11 @@ impl<'d> Model<'d> {
         }
     }
 
-    /// Whether `instance-of`, `check-cast` and a catch can test against this class in this stage, by walking superclass ids: an app class (not an interface), a well-known class, or an array of primitives.
+    /// Whether `instance-of`, `check-cast` and a catch can test against this class in this stage: an interface (by the object's class's interface table), an app class or a well-known class (by walking superclass ids), or an array of primitives.
     pub fn testable(&self, id: u32) -> Result<(), String> {
         let c = &self.classes[id as usize];
         match c.kind {
-            Kind::Defined(_) if c.interface => Err(format!("a type test against {}, an interface (interface tables come with invoke-interface, a later stage)", c.desc)),
+            _ if self.iface[id as usize] => Ok(()),
             Kind::Defined(_) | Kind::Runtime => Ok(()),
             Kind::Array(_) if !c.desc[1..].starts_with(['L', '[']) => Ok(()),
             Kind::Array(_) => Err(format!("a type test against {}, an array of references (covariant array tests come in a later stage)", c.desc)),

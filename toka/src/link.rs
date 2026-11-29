@@ -270,6 +270,8 @@ pub struct Data<'a> {
     pub unresolved_stub: UserExternalName,
     /// A masked library (crate/android's ELF, elf.rs) whose text joins the image's and whose data follows it, and whose symbols the imports and `NS_LIBRARY` names bind to.
     pub library: Option<&'a Library>,
+    /// The zeroed bytes the kernel maps past the image: the bump heap's reserve, or 0 where the library's collector holds the heap.
+    pub tail: u64,
 }
 
 /// Link a front end's functions and data (the DEX path, docs/APK.md "The runtime model"): the code as `link` lays it, a library's text after it on its own page and the library's data at the same distance past it as its own link put it, the blobs from the next page, the heap on the page after them, every reference resolved, the checker over all of it.
@@ -300,9 +302,11 @@ pub fn link_data(compiled: Vec<Compiled>, data: &Data, opts: &Options) -> Result
         }
     }
     if let Some(lib) = data.library {
-        let main = crate::dex::abi::MAIN;
-        let at = lib.symbol(main).ok_or_else(|| format!("the library defines no {main}, its host loop"))?;
-        symbols.push((UserExternalName::new(NS_LIBRARY, LIB_MAIN), place.0 + at as usize));
+        use crate::dex::abi::{ALLOC, ALLOC_QUIET, MAIN};
+        for (name, index, what) in [(MAIN, LIB_MAIN, "its host loop"), (ALLOC, LIB_ALLOC, "its collector's allocator"), (ALLOC_QUIET, LIB_ALLOC_QUIET, "its allocator that never collects")] {
+            let at = lib.symbol(name).ok_or_else(|| format!("the library defines no {name}, {what}"))?;
+            symbols.push((UserExternalName::new(NS_LIBRARY, index), place.0 + at as usize));
+        }
     }
     for b in &data.blobs {
         bytes.resize(align(bytes.len(), b.align), 0);
@@ -329,7 +333,6 @@ pub fn link_data(compiled: Vec<Compiled>, data: &Data, opts: &Options) -> Result
         bytes[blob + f.at..blob + f.at + 4].copy_from_slice(&rel.to_le_bytes());
     }
     resolve(&mut bytes, &compiled, &functions, find)?;
-    let tail = 1u64 << opts.memory_reserve_log2;
-    // A library's own allocations (Rust's, past the Java heap) grow the arc as they need: the header says the heap grows.
-    finish(bytes, functions, text_len, tail, unresolved, place, data.library.is_some(), opts)
+    // A library's own allocations (Rust's, the Java heap's pages among them) grow the arc as they need: the header says the heap grows.
+    finish(bytes, functions, text_len, data.tail, unresolved, place, data.library.is_some(), opts)
 }

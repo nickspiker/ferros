@@ -5,8 +5,10 @@
 //! Every call site tests the thrown word: inside a try range it goes to that range's handler, which matches the catches in order; outside one it returns it to the caller.
 //! The runtime raises Java's own exceptions as objects of well-known classes (classes.rs `WELL_KNOWN`): a null receiver or array, an index out of bounds, a negative array size, a failed cast, an integer division by zero.
 //! Every register an instruction names and every index it carries (a type, string, field or method) is the bytecode's, untrusted: each is checked against its table before use, and one past it refuses the method (the WHY of every such test below).
+//! The collector's roots (docs/APK.md "The collector"): a method whose registers ever hold a reference keeps a shadow-stack frame on its machine stack, linked into the app's top cell on entry and unlinked before every return, and stores its references into it at every call that can allocate (refs.rs says which registers hold references where).
 
 use super::classes::{self, FieldTarget, Kind as ClassKind, MethodTarget, Model};
+use super::refs::{self, Kinds};
 use super::insn::{self, BinOp, Cmp, Cond, Insn, Invoke, Kind, Num, Op, UnOp, Width};
 use super::{ACC_STATIC, Code, Dex, EncodedMethod, abi};
 use crate::elf::Library;
@@ -141,7 +143,16 @@ struct Tr<'a, 'f> {
     /// The blocks that raise a well-known exception, one per (handler or none, class id).
     raises: Vec<(Option<usize>, u32, Block)>,
     symbols: Vec<(u32, ir::GlobalValue)>,
+    /// Every register's kind on entry to each instruction (refs.rs).
+    kinds: Kinds,
+    /// The shadow-stack frame, where the method has registers that ever hold a reference: [the previous frame][the slot count][a slot per `kinds.slotted` register].
+    frame: Option<ir::StackSlot>,
+    /// Objects come from the linked library's collector (`LIB_ALLOC`), else from toka's bump allocator.
+    gc: bool,
 }
+
+/// A shadow-stack frame's words before its slots: the previous frame, the slot count.
+const FRAME_HEAD: i32 = 16;
 
 fn err(dex: &Dex, method: u32, pc: u32, why: impl core::fmt::Display) -> String {
     format!("{} at code unit {pc}: {why}", dex.method_desc(method))
@@ -276,11 +287,59 @@ impl<'a, 'f> Tr<'a, 'f> {
         let call = self.b.ins().call(f, args);
         self.b.inst_results(call).to_vec()
     }
-    fn alloc(&mut self, bytes: Value) -> Value {
+    /// An object's `bytes`, zeroed: from the library's collector where the app is linked with it (`quiet` never collects, for the raise blocks, which are no safepoint), else toka's bump.
+    fn alloc(&mut self, bytes: Value, quiet: bool) -> Value {
+        if self.gc {
+            let mut sig = ir::Signature::new(CallConv::SystemV);
+            sig.params.push(AbiParam::new(I64));
+            sig.returns.push(AbiParam::new(I64));
+            let which = if quiet { LIB_ALLOC_QUIET } else { LIB_ALLOC };
+            return self.call_named(ir::UserExternalName::new(NS_LIBRARY, which), sig, &[bytes])[0];
+        }
         let mut sig = ir::Signature::new(CallConv::Tail);
         sig.params.push(AbiParam::new(I64));
         sig.returns.push(AbiParam::new(I64));
         self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ALLOC), sig, &[bytes])[0]
+    }
+
+    // ---- the shadow stack ----
+
+    /// The frame linked in at the method's entry: the previous frame and the slot count stored, every slot zeroed, the frame's address in the top cell.
+    fn push_frame(&mut self) {
+        let Some(ss) = self.frame else { return };
+        let top = self.data_address(DATA_SHADOW_TOP);
+        let f = MemFlagsData::trusted();
+        let prev = self.b.ins().load(I64, f, top, Offset32::new(0));
+        self.b.ins().stack_store(I64, prev, ss, 0);
+        let k = self.b.ins().iconst(I64, self.kinds.slotted.len() as i64);
+        self.b.ins().stack_store(I64, k, ss, 8);
+        let zero = self.b.ins().iconst(I64, 0);
+        for s in 0..self.kinds.slotted.len() {
+            self.b.ins().stack_store(I64, zero, ss, FRAME_HEAD + 8 * s as i32);
+        }
+        let at = self.b.ins().stack_addr(I64, ss, 0);
+        self.b.ins().store(f, at, top, Offset32::new(0));
+    }
+
+    /// The frame unlinked before a return: the previous frame back in the top cell.
+    fn pop_frame(&mut self) {
+        let Some(ss) = self.frame else { return };
+        let top = self.data_address(DATA_SHADOW_TOP);
+        let prev = self.b.ins().stack_load(I64, I64, ss, 0);
+        self.b.ins().store(MemFlagsData::trusted(), prev, top, Offset32::new(0));
+    }
+
+    /// A safepoint at instruction `pc`, before a call that can allocate (and so collect): each slotted register's value stored where it holds a reference (or the null constant) on entry to the instruction, 0 where it does not.
+    /// Why this covers every live reference of the method: a collection runs only inside the library's `alloc`, which is called only after a safepoint; between a safepoint and its call no register changes (an instruction writes its result after its call); every reference the method holds is in a Dalvik register at the call (a move-result or a caught exception is moved into one before any call follows, the verifier's rule); and refs.rs gives a register a slot wherever it may hold a reference, so each one is in the frame, and every other slot is 0, a root of nothing.
+    fn safepoint(&mut self, pc: u32) {
+        let Some(ss) = self.frame else { return };
+        // Code no path reaches never runs: its safepoint stores nothing.
+        let Some(state) = self.kinds.at[pc as usize].clone() else { return };
+        for s in 0..self.kinds.slotted.len() {
+            let r = self.kinds.slotted[s];
+            let v = if refs::holds_ref(state[r as usize]) { self.b.use_var(self.regs[r as usize]) } else { self.b.ins().iconst(I64, 0) };
+            self.b.ins().stack_store(I64, v, ss, FRAME_HEAD + 8 * s as i32);
+        }
     }
     fn instance_of(&mut self, obj: Value, class: u32) -> Value {
         let mut sig = ir::Signature::new(CallConv::Tail);
@@ -288,6 +347,24 @@ impl<'a, 'f> Tr<'a, 'f> {
         sig.returns.push(AbiParam::new(I64));
         let c = self.b.ins().iconst(I64, i64::from(class));
         self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_INSTANCE_OF), sig, &[obj, c])[0]
+    }
+    /// The object's class's (interface, table) pair for `iface`, or 0 where its class does not implement it.
+    fn itable_find(&mut self, obj: Value, iface: u32) -> Value {
+        let mut sig = ir::Signature::new(CallConv::Tail);
+        sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+        sig.returns.push(AbiParam::new(I64));
+        let c = self.b.ins().iconst(I64, i64::from(iface));
+        self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ITABLE), sig, &[obj, c])[0]
+    }
+    /// Whether a non-null object's class is `class` or below it: an interface by its class's interface table, a class by its chain.
+    fn is_a(&mut self, obj: Value, class: u32) -> Value {
+        if self.m.iface[class as usize] {
+            let pair = self.itable_find(obj, class);
+            let found = self.b.ins().icmp_imm_s(IntCC::NotEqual, pair, 0);
+            self.b.ins().uextend(I64, found)
+        } else {
+            self.instance_of(obj, class)
+        }
     }
     fn import(&mut self, name: String) -> ir::UserExternalName {
         ir::UserExternalName::new(NS_IMPORT, Shared::intern(&mut self.sh.imports, name))
@@ -417,6 +494,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                 if self.ret != Ty::Void {
                     return self.refuse(pc, "return-void in a method that returns a value");
                 }
+                self.pop_frame();
                 let zero = self.b.ins().iconst(I64, 0);
                 self.b.ins().return_(&[zero]);
                 return Ok(true);
@@ -427,6 +505,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                     return self.refuse(pc, format!("a {width:?} return in a method returning {:?}", self.ret));
                 }
                 let v = self.to_abi(self.ret, v);
+                self.pop_frame();
                 let zero = self.b.ins().iconst(I64, 0);
                 self.b.ins().return_(&[v, zero]);
                 return Ok(true);
@@ -467,7 +546,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                     let done = self.b.create_block();
                     self.b.ins().brif(v, test, &[], done, &[]);
                     self.b.switch_to_block(test);
-                    let is = self.instance_of(v, c);
+                    let is = self.is_a(v, c);
                     let not = self.b.ins().icmp_imm_s(IntCC::Equal, is, 0);
                     self.raise_if(pc, not, classes::CLASS_CAST);
                     self.b.ins().jump(done, &[]);
@@ -488,7 +567,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                     let zero = self.b.ins().iconst(I64, 0);
                     self.b.ins().brif(v, test, &[], done, &[zero.into()]);
                     self.b.switch_to_block(test);
-                    let is = self.instance_of(v, c);
+                    let is = self.is_a(v, c);
                     self.b.ins().jump(done, &[is.into()]);
                     self.b.switch_to_block(done);
                     r
@@ -504,7 +583,8 @@ impl<'a, 'f> Tr<'a, 'f> {
             Op::NewInstance { dst, ty } => {
                 let c = self.class_of(pc, *ty)?;
                 let size = self.m.instance_size(c).map_err(|e| err(self.dex(), self.method, pc, e))?;
-                let obj = self.new_object(c, size);
+                self.safepoint(pc);
+                let obj = self.new_object(c, size, false);
                 self.set64(pc, *dst, obj)?;
             }
             Op::NewArray { dst, size, ty } => {
@@ -688,6 +768,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                         let mut sig = ir::Signature::new(CallConv::SystemV);
                         sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
                         let name = self.import(import);
+                        self.safepoint(pc);
                         let r = self.call_named(name, sig, &[]);
                         self.check_thrown(pc, r[1]);
                         let v = self.from_library(t, r[0]);
@@ -727,9 +808,10 @@ impl<'a, 'f> Tr<'a, 'f> {
             _ => self.refuse(pc, format!("{} is not an array type", self.m.classes[c as usize].desc)),
         }
     }
-    fn new_object(&mut self, class: u32, size: u32) -> Value {
+    /// A new object of `class`: allocated (`quiet` from a raise block, never collecting; else after the caller's safepoint), its class id stored.
+    fn new_object(&mut self, class: u32, size: u32, quiet: bool) -> Value {
         let n = self.b.ins().iconst(I64, i64::from(size));
-        let obj = self.alloc(n);
+        let obj = self.alloc(n, quiet);
         let id = self.b.ins().iconst(I64, i64::from(class));
         self.b.ins().store(MemFlagsData::trusted(), id, obj, Offset32::new(0));
         obj
@@ -745,7 +827,8 @@ impl<'a, 'f> Tr<'a, 'f> {
         let n64 = self.b.ins().sextend(I64, n);
         let body = self.b.ins().imul_imm_s(n64, i64::from(size));
         let bytes = self.b.ins().iadd_imm_s(body, i64::from(classes::ARRAY_HEADER));
-        let a = self.alloc(bytes);
+        self.safepoint(pc);
+        let a = self.alloc(bytes, false);
         let id = self.b.ins().iconst(I64, i64::from(class));
         self.b.ins().store(MemFlagsData::trusted(), id, a, Offset32::new(0));
         self.b.ins().store(MemFlagsData::trusted(), n64, a, Offset32::new(8));
@@ -788,9 +871,6 @@ impl<'a, 'f> Tr<'a, 'f> {
         if method as usize >= self.dex().methods.len() {
             return self.refuse(pc, format!("method {method}, past the table"));
         }
-        if kind == Invoke::Interface {
-            return self.refuse(pc, format!("invoke-interface of {} (interface dispatch comes in a later stage)", self.dex().method_desc(method)));
-        }
         let dex = self.dex();
         let id = dex.methods[method as usize];
         let is_static = kind == Invoke::Static;
@@ -814,8 +894,19 @@ impl<'a, 'f> Tr<'a, 'f> {
         if !is_static {
             self.null_check(pc, vals[0]);
         }
+        self.safepoint(pc);
         let sig = signature(dex, id.proto, is_static);
         let ret = ty_of(dex.type_desc(dex.protos[id.proto as usize].ret));
+        if kind == Invoke::Interface {
+            let results = self.invoke_interface(pc, method, sig, &vals)?;
+            let thrown = *results.last().unwrap();
+            self.check_thrown(pc, thrown);
+            if ret != Ty::Void {
+                let v = self.from_abi(ret, results[0]);
+                self.b.def_var(self.result, v);
+            }
+            return Ok(());
+        }
         let target = self.m.resolve_method(method).map_err(|e| err(dex, self.method, pc, e))?;
         let results = match target {
             MethodTarget::App { method: m, is_static: s, slot } => {
@@ -827,7 +918,8 @@ impl<'a, 'f> Tr<'a, 'f> {
                         // The receiver's class id, its class table entry, its vtable, the slot: an offset from the class table to the method.
                         let table = self.data_address(DATA_CLASSES);
                         let f = MemFlagsData::trusted();
-                        let id = self.b.ins().load(I64, f, vals[0], Offset32::new(0));
+                        // The class id is the header's low 32 bits (its bit 32 the collector's mark, set only while a collection runs).
+                        let id = self.b.ins().uload32(f, vals[0], Offset32::new(0));
                         let at = self.b.ins().imul_imm_s(id, i64::from(classes::CLASS_ENTRY));
                         let entry = self.b.ins().iadd(table, at);
                         let vt = self.b.ins().sload32(f, entry, Offset32::new(4));
@@ -864,6 +956,31 @@ impl<'a, 'f> Tr<'a, 'f> {
             self.b.def_var(self.result, v);
         }
         Ok(())
+    }
+
+    /// An interface call: the receiver's class's table for the interface (its (interface, table) pair, found by `itable_find`), the selector's slot in it, an offset from the class table to the method (an app method, or a thunk to a library member); a class that does not implement the interface raises IncompatibleClassChangeError, as Java's does.
+    fn invoke_interface(&mut self, pc: u32, method: u32, sig: ir::Signature, vals: &[Value]) -> Result<Vec<Value>, String> {
+        let dex = self.dex();
+        let id = dex.methods[method as usize];
+        let i = self.m.class_of_type(id.class);
+        if i == 0 || !self.m.iface[i as usize] {
+            return self.refuse(pc, format!("invoke-interface of {}, whose class is no interface", dex.method_desc(method)));
+        }
+        let key = format!("{}{}", dex.string(id.name), dex.proto_desc(id.proto));
+        // Every method reference of an interface is one of its selectors (classes.rs `interfaces`).
+        let sel = self.m.selectors[i as usize].iter().position(|(k, _)| *k == key).unwrap();
+        let pair = self.itable_find(vals[0], i);
+        let none = self.b.ins().icmp_imm_s(IntCC::Equal, pair, 0);
+        self.raise_if(pc, none, classes::INCOMPATIBLE_CLASS_CHANGE);
+        let f = MemFlagsData::trusted();
+        let table = self.data_address(DATA_CLASSES);
+        let at = self.b.ins().sload32(f, pair, Offset32::new(4));
+        let methods = self.b.ins().iadd(table, at);
+        let rel = self.b.ins().sload32(f, methods, Offset32::new(4 * sel as i32));
+        let callee = self.b.ins().iadd(table, rel);
+        let sig = self.b.func.import_signature(sig);
+        let call = self.b.ins().call_indirect(sig, callee, vals);
+        Ok(self.b.inst_results(call).to_vec())
     }
 
     fn unary(&mut self, pc: u32, op: UnOp, dst: u16, src: u16) -> Result<(), String> {
@@ -1040,7 +1157,7 @@ impl<'a, 'f> Tr<'a, 'f> {
             let (h, class, block) = self.raises[k];
             self.b.switch_to_block(block);
             let size = self.m.classes[class as usize].size;
-            let obj = self.new_object(class, size);
+            let obj = self.new_object(class, size, true);
             let to = match h {
                 Some(h) => self.handlers[h],
                 None => self.propagate,
@@ -1094,6 +1211,7 @@ impl<'a, 'f> Tr<'a, 'f> {
             rets.push(z);
         }
         rets.push(exc);
+        self.pop_frame();
         self.b.ins().return_(&rets);
         Ok(())
     }
@@ -1118,7 +1236,7 @@ fn int_cc(c: Cond) -> IntCC {
 }
 
 /// One method with code to a Cranelift function named `NS_FUNC` and its method_ids index.
-fn translate_method(m: &Model, sh: &mut Shared, em: &EncodedMethod, config: TargetFrontendConfig) -> Result<ir::Function, String> {
+fn translate_method(m: &Model, sh: &mut Shared, em: &EncodedMethod, gc: bool, config: TargetFrontendConfig) -> Result<ir::Function, String> {
     let dex = m.dex;
     let code = em.code.as_ref().unwrap();
     let id = dex.methods[em.method as usize];
@@ -1183,7 +1301,15 @@ fn translate_method(m: &Model, sh: &mut Shared, em: &EncodedMethod, config: Targ
     let propagate = b.create_block();
     b.append_block_param(propagate, I64);
     let ret = ty_of(dex.type_desc(dex.protos[id.proto as usize].ret));
-    let mut t = Tr { m, sh, b, code, method: em.method, ret, regs, result, exc, blocks, handlers, propagate, raises: vec![], symbols: vec![] };
+    let kinds = refs::analyse(m, code, &insns, id.proto, is_static, &dex.method_desc(em.method))?;
+    let frame = if kinds.slotted.is_empty() {
+        None
+    } else {
+        let bytes = FRAME_HEAD as u32 + 8 * kinds.slotted.len() as u32;
+        Some(b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, bytes, 3)))
+    };
+    let mut t = Tr { m, sh, b, code, method: em.method, ret, regs, result, exc, blocks, handlers, propagate, raises: vec![], symbols: vec![], kinds, frame, gc };
+    t.push_frame();
 
     // The ins are the last registers: the receiver, then each parameter (a wide one takes two).
     let params: Vec<Value> = t.b.block_params(entry).to_vec();
@@ -1274,7 +1400,8 @@ fn instance_of_function(config: TargetFrontendConfig) -> ir::Function {
     let id = b.append_block_param(head, I64);
     b.switch_to_block(entry);
     let (obj, want) = (b.block_params(entry)[0], b.block_params(entry)[1]);
-    let first = b.ins().load(I64, f, obj, Offset32::new(0));
+    // The header's low 32 bits: the class id, without the collector's mark.
+    let first = b.ins().uload32(f, obj, Offset32::new(0));
     b.ins().jump(head, &[first.into()]);
     b.switch_to_block(head);
     let hit = b.ins().icmp(IntCC::Equal, id, want);
@@ -1296,6 +1423,86 @@ fn instance_of_function(config: TargetFrontendConfig) -> ir::Function {
     b.switch_to_block(no);
     let zero = b.ins().iconst(I64, 0);
     b.ins().return_(&[zero]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    func
+}
+
+/// `itable_find(object, interface) -> pair or 0`: the object's class's interface table ([count u32][0 u32] then each (interface u32, table i32 from the class table) pair), searched for the interface; 0 where the class has no table or the interface is not in it.
+fn itable_find_function(config: TargetFrontendConfig) -> ir::Function {
+    let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ITABLE);
+    let mut sig = ir::Signature::new(CallConv::Tail);
+    sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    sig.returns.push(AbiParam::new(I64));
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let f = MemFlagsData::trusted();
+    let entry = b.create_block();
+    let has = b.create_block();
+    let head = b.create_block();
+    let check = b.create_block();
+    let hit = b.create_block();
+    let no = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    let p = b.append_block_param(head, I64);
+    b.switch_to_block(entry);
+    let (obj, want) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+    let tname = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, DATA_CLASSES));
+    let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(tname), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
+    let table = b.ins().symbol_value(I64, gv);
+    // The header's low 32 bits: the class id, without the collector's mark.
+    let id = b.ins().uload32(f, obj, Offset32::new(0));
+    let at = b.ins().imul_imm_s(id, i64::from(classes::CLASS_ENTRY));
+    let e = b.ins().iadd(table, at);
+    let it = b.ins().sload32(f, e, Offset32::new(abi::CLASS_ITABLE as i32));
+    b.ins().brif(it, has, &[], no, &[]);
+    b.switch_to_block(has);
+    let base = b.ins().iadd(table, it);
+    let n = b.ins().uload32(f, base, Offset32::new(0));
+    let first = b.ins().iadd_imm_s(base, 8);
+    let span = b.ins().ishl_imm_u(n, 3);
+    let end = b.ins().iadd(first, span);
+    b.ins().jump(head, &[first.into()]);
+    b.switch_to_block(head);
+    let done = b.ins().icmp(IntCC::Equal, p, end);
+    b.ins().brif(done, no, &[], check, &[]);
+    b.switch_to_block(check);
+    let i = b.ins().uload32(f, p, Offset32::new(0));
+    let same = b.ins().icmp(IntCC::Equal, i, want);
+    let next = b.ins().iadd_imm_s(p, 8);
+    b.ins().brif(same, hit, &[], head, &[next.into()]);
+    b.switch_to_block(hit);
+    b.ins().return_(&[p]);
+    b.switch_to_block(no);
+    let zero = b.ins().iconst(I64, 0);
+    b.ins().return_(&[zero]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    func
+}
+
+/// A thunk (`RUNTIME_THUNK` + its index) from toka's tail convention to a library member, for an interface table's slot: the receiver and arguments passed as they come (both conventions take them as i64 or f64), the member's value taken back from its x0 bits to the type `signature` returns, and the thrown word.
+fn thunk_function(dex: &Dex, k: u32, import: u32, proto: u32, config: TargetFrontendConfig) -> ir::Function {
+    let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_THUNK + k);
+    let sig = signature(dex, proto, false);
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let args: Vec<Value> = b.block_params(block).to_vec();
+    let lsig = b.func.import_signature(library_signature(dex, proto, false));
+    let fname = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_IMPORT, import));
+    let callee = b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: lsig, colocated: true, patchable: false });
+    let call = b.ins().call(callee, &args);
+    let mut r = b.inst_results(call).to_vec();
+    let ret = ty_of(dex.type_desc(dex.protos[proto as usize].ret));
+    if matches!(ret, Ty::Float | Ty::Double) {
+        r[0] = b.ins().bitcast(F64, MemFlagsData::new(), r[0]);
+    }
+    b.ins().return_(&r);
     b.seal_all_blocks();
     b.finalize(config);
     func
@@ -1456,11 +1663,11 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
             if em.code.is_none() {
                 continue;
             }
-            let f = translate_method(&model, &mut sh, em, config)?;
+            let f = translate_method(&model, &mut sh, em, app.is_some(), config)?;
             compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_FUNC, em.method)).map_err(|e| format!("{}: {e}", dex.method_desc(em.method)))?);
         }
     }
-    for f in [alloc_function(opts.memory_reserve_log2, config), instance_of_function(config)].into_iter().chain(runtime::functions(config)) {
+    for f in [alloc_function(opts.memory_reserve_log2, config), instance_of_function(config), itable_find_function(config)].into_iter().chain(runtime::functions(config)) {
         let name = match &f.name {
             ir::UserFuncName::User(n) => n.clone(),
             _ => unreachable!(),
@@ -1473,16 +1680,18 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
     let unresolved = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_UNRESOLVED);
     compiled.push(Compiled { name: unresolved.clone(), code: BRK_1.to_le_bytes().to_vec(), relocs: vec![] });
 
-    // The class table: per class id its entry, then each defined class's vtable, each slot a method's offset from the table (an abstract method's slot is the unresolved stub).
+    // The class table: per class id its entry (dex/abi.rs `CLASS_*`), then each defined class's vtable, each slot a method's offset from the table (an abstract method's slot is the unresolved stub), then each reference map (u64 words, 8-aligned).
     let n = model.classes.len();
-    let mut table = vec![0u8; n * classes::CLASS_ENTRY as usize];
+    let entry = classes::CLASS_ENTRY as usize;
+    let mut table = vec![0u8; n * entry];
     let mut fixups = vec![];
+    let put = |t: &mut Vec<u8>, at: usize, v: u32| t[at..at + 4].copy_from_slice(&v.to_le_bytes());
     for (id, c) in model.classes.iter().enumerate() {
-        let e = id * classes::CLASS_ENTRY as usize;
-        table[e..e + 4].copy_from_slice(&c.superclass.to_le_bytes());
+        let e = id * entry;
+        put(&mut table, e + abi::CLASS_SUPER, c.superclass);
         if !c.vtable.is_empty() {
             let vt = table.len() as u32;
-            table[e + 4..e + 8].copy_from_slice(&vt.to_le_bytes());
+            put(&mut table, e + abi::CLASS_VTABLE, vt);
             for &method in &c.vtable {
                 let has_code = model.dex.classes.iter().flat_map(|d| d.virtual_methods.iter()).any(|v| v.method == method && v.code.is_some());
                 let target = if has_code { ir::UserExternalName::new(NS_FUNC, method) } else { unresolved.clone() };
@@ -1490,14 +1699,73 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
                 table.extend_from_slice(&[0u8; 4]);
             }
         }
-        table[e + 8..e + 12].copy_from_slice(&c.size.to_le_bytes());
+        put(&mut table, e + abi::CLASS_SIZE, c.size);
         let elem = match c.kind {
             ClassKind::Array(s) => s,
             _ => 0,
         };
-        table[e + 12..e + 16].copy_from_slice(&elem.to_le_bytes());
+        put(&mut table, e + abi::CLASS_ELEMENT, elem);
+        let mut flags = 0;
+        if matches!(c.kind, ClassKind::Array(_)) && c.desc[1..].starts_with(['L', '[']) {
+            flags |= abi::FLAG_REF_ARRAY;
+        }
+        if c.kind == ClassKind::Library {
+            flags |= abi::FLAG_LIBRARY;
+        }
+        put(&mut table, e + abi::CLASS_FLAGS, flags);
+        let map = model.ref_map(id as u32);
+        if !map.is_empty() {
+            table.resize(table.len().next_multiple_of(8), 0);
+            let at = table.len() as u32;
+            put(&mut table, e + abi::CLASS_REFS, at);
+            for w in map {
+                table.extend_from_slice(&w.to_le_bytes());
+            }
+        }
     }
-    let mut blobs = vec![Blob { sym: DATA_CLASSES, align: 16, bytes: table }];
+    // Each class's interface table (docs/APK.md "Interfaces"): [count u32][0 u32], each (interface u32, table i32 from the class table) pair, then each pair's methods, one cell per selector of the interface, an offset from the class table like a vtable's.
+    let mut thunks: Vec<(u32, u32)> = vec![];
+    for (id, c) in model.classes.iter().enumerate() {
+        let ifaces = &model.implements[id];
+        if ifaces.is_empty() || model.iface[id] || !matches!(c.kind, ClassKind::Defined(_) | ClassKind::Library) {
+            continue;
+        }
+        table.resize(table.len().next_multiple_of(8), 0);
+        let it = table.len();
+        put(&mut table, id * entry + abi::CLASS_ITABLE, it as u32);
+        table.extend_from_slice(&(ifaces.len() as u32).to_le_bytes());
+        table.extend_from_slice(&[0u8; 4]);
+        table.resize(it + 8 + 8 * ifaces.len(), 0);
+        for (k, &i) in ifaces.iter().enumerate() {
+            let methods = table.len() as u32;
+            put(&mut table, it + 8 + 8 * k, i);
+            put(&mut table, it + 12 + 8 * k, methods);
+            for sel in 0..model.selectors[i as usize].len() {
+                let target = match model.itable_slot(id as u32, i, sel) {
+                    classes::Slot::App(m) => ir::UserExternalName::new(NS_FUNC, m),
+                    classes::Slot::Library { import, proto } => {
+                        let imp = Shared::intern(&mut sh.imports, import);
+                        let k = match thunks.iter().position(|&(x, _)| x == imp) {
+                            Some(k) => k,
+                            None => {
+                                thunks.push((imp, proto));
+                                thunks.len() - 1
+                            }
+                        };
+                        ir::UserExternalName::new(NS_RUNTIME, RUNTIME_THUNK + k as u32)
+                    }
+                    classes::Slot::None => unresolved.clone(),
+                };
+                fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target, base: ir::UserExternalName::new(NS_DATA, DATA_CLASSES) });
+                table.extend_from_slice(&[0u8; 4]);
+            }
+        }
+    }
+    for (k, &(imp, proto)) in thunks.iter().enumerate() {
+        let f = thunk_function(dex, k as u32, imp, proto, config);
+        compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_THUNK + k as u32))?);
+    }
+    let mut blobs = vec![Blob { sym: DATA_CLASSES, align: 16, bytes: table }, Blob { sym: DATA_SHADOW_TOP, align: 8, bytes: vec![0; 8] }];
     blobs.push(Blob { sym: DATA_STATICS, align: 8, bytes: model.statics.iter().flat_map(|v| v.to_le_bytes()).collect() });
     blobs.push(Blob { sym: DATA_HEAP_NEXT, align: 8, bytes: vec![0; 8] });
     for (k, &s) in sh.strings.iter().enumerate() {
@@ -1512,11 +1780,13 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
         blobs.push(Blob { sym: DATA_ARRAY | k as u32, align: 8, bytes: a.clone() });
     }
     if let Some(class) = launch {
-        let (bytes, more) = app_table(&model, class, opts.memory_reserve_log2);
+        let (bytes, more) = app_table(&model, class);
         blobs.push(Blob { sym: DATA_APP, align: 8, bytes });
         fixups.extend(more);
     }
-    let data = Data { blobs, fixups, heap: DATA_HEAP, imports: sh.imports, unresolved_stub: unresolved, library: app.map(|(l, _)| l) };
+    // An app linked with the library takes its objects from the library's collector, whose heap grows past the image: no zeroed tail; a DEX image alone keeps toka's bump allocator over its reserve.
+    let tail = if app.is_some() { 0 } else { 1u64 << opts.memory_reserve_log2 };
+    let data = Data { blobs, fixups, heap: DATA_HEAP, imports: sh.imports, unresolved_stub: unresolved, library: app.map(|(l, _)| l), tail };
     crate::link::link_data(compiled, &data, &opts)
 }
 
@@ -1563,18 +1833,36 @@ fn new_activity_function(m: &Model, class: u32, init: u32, config: TargetFronten
         let fname = b.func.declare_imported_user_function(name);
         b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: sig, colocated: true, patchable: false })
     };
-    let mut asig = ir::Signature::new(CallConv::Tail);
+    // The library's collector's allocator: no compiled frame holds anything yet, so a collection here has no roots of the app's to miss.
+    let mut asig = ir::Signature::new(CallConv::SystemV);
     asig.params.push(AbiParam::new(I64));
     asig.returns.push(AbiParam::new(I64));
-    let alloc = named(&mut b, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ALLOC), asig);
+    let alloc = named(&mut b, ir::UserExternalName::new(NS_LIBRARY, LIB_ALLOC), asig);
     let n = b.ins().iconst(I64, i64::from(size));
     let c = b.ins().call(alloc, &[n]);
     let obj = b.inst_results(c)[0];
     let id = b.ins().iconst(I64, i64::from(class));
-    b.ins().store(MemFlagsData::trusted(), id, obj, Offset32::new(0));
+    let f = MemFlagsData::trusted();
+    b.ins().store(f, id, obj, Offset32::new(0));
+    // The new activity is in no Dalvik register of any frame until its constructor runs, and the constructor may drop `this` from its registers before it allocates: a frame of one slot holds it while the constructor runs.
+    let ss = b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, FRAME_HEAD as u32 + 8, 3));
+    let top = {
+        let name = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, DATA_SHADOW_TOP));
+        let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(name), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
+        b.ins().symbol_value(I64, gv)
+    };
+    let prev = b.ins().load(I64, f, top, Offset32::new(0));
+    b.ins().stack_store(I64, prev, ss, 0);
+    let one = b.ins().iconst(I64, 1);
+    b.ins().stack_store(I64, one, ss, 8);
+    b.ins().stack_store(I64, obj, ss, FRAME_HEAD);
+    let at = b.ins().stack_addr(I64, ss, 0);
+    b.ins().store(f, at, top, Offset32::new(0));
     let ctor = named(&mut b, ir::UserExternalName::new(NS_FUNC, init), signature(m.dex, m.dex.methods[init as usize].proto, false));
     let c = b.ins().call(ctor, &[obj]);
     let thrown = b.inst_results(c)[0];
+    let prev = b.ins().stack_load(I64, I64, ss, 0);
+    b.ins().store(f, prev, top, Offset32::new(0));
     b.ins().return_(&[obj, thrown]);
     b.seal_all_blocks();
     b.finalize(config);
@@ -1646,20 +1934,24 @@ fn callback_function(cb: &str, name: ir::UserExternalName, config: TargetFronten
     Ok(func)
 }
 
-/// The app table (dex/abi.rs `APP_*`): its bytes, and the cells the linker fills with offsets from the table (the class table, the heap, the trampolines).
-pub(crate) fn app_table(m: &Model, activity: u32, reserve_log2: u32) -> (Vec<u8>, Vec<Fixup>) {
+/// The app table (dex/abi.rs `APP_*`): its bytes, and the cells the linker fills with offsets from the table (the class table, the heap, the trampolines, the shadow stack's top, the statics).
+/// The Java heap is the library's collector's (docs/APK.md "The collector"), so the table's reserve is 0 and the library's heap starts where the image ends.
+pub(crate) fn app_table(m: &Model, activity: u32) -> (Vec<u8>, Vec<Fixup>) {
     let n = m.classes.len();
-    let mut t = vec![0u8; abi::APP_SLOTS + 4 * n * abi::CALLBACKS.len()];
+    let refs = m.static_refs();
+    let list = abi::APP_SLOTS + 4 * n * abi::CALLBACKS.len();
+    let mut t = vec![0u8; list + 4 + 4 * refs.len()];
     let put32 = |t: &mut Vec<u8>, at: usize, v: u32| t[at..at + 4].copy_from_slice(&v.to_le_bytes());
     put32(&mut t, abi::APP_ACTIVITY, activity);
     put32(&mut t, abi::APP_CLASS_COUNT, n as u32);
-    t[abi::APP_RESERVE..abi::APP_RESERVE + 8].copy_from_slice(&(1u64 << reserve_log2).to_le_bytes());
     let base = ir::UserExternalName::new(NS_DATA, DATA_APP);
     let cell = |at: usize, target: ir::UserExternalName| Fixup { blob: DATA_APP, at, target, base: base.clone() };
     let mut fixups = vec![
         cell(abi::APP_CLASSES, ir::UserExternalName::new(NS_DATA, DATA_CLASSES)),
         cell(abi::APP_HEAP, ir::UserExternalName::new(NS_DATA, DATA_HEAP)),
         cell(abi::APP_NEW_ACTIVITY, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_ACTIVITY)),
+        cell(abi::APP_SHADOW, ir::UserExternalName::new(NS_DATA, DATA_SHADOW_TOP)),
+        cell(abi::APP_STATICS, ir::UserExternalName::new(NS_DATA, DATA_STATICS)),
     ];
     for k in 0..abi::CALLBACKS.len() {
         fixups.push(cell(abi::APP_CALLS + 4 * k, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_CALLBACK + k as u32)));
@@ -1677,6 +1969,11 @@ pub(crate) fn app_table(m: &Model, activity: u32, reserve_log2: u32) -> (Vec<u8>
             let v = slot.map_or(-1i32, |s| s as i32);
             t[abi::APP_SLOTS + 4 * (id * abi::CALLBACKS.len() + k)..][..4].copy_from_slice(&v.to_le_bytes());
         }
+    }
+    put32(&mut t, abi::APP_STATIC_REFS, list as u32);
+    put32(&mut t, list, refs.len() as u32);
+    for (k, &slot) in refs.iter().enumerate() {
+        put32(&mut t, list + 4 + 4 * k, slot);
     }
     (t, fixups)
 }

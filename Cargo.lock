@@ -1610,10 +1610,12 @@ dependencies = [
 name = "ferros_android"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ferros_heap",
  "ferros_sys",
  "fluor",
  "libm",
+ "vsf 0.11.0",
 ]
 
 [[package]]

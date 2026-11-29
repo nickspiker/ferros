@@ -6,6 +6,7 @@ SECTIONS {
     .text : {
         KEEP(*(.text.ferros_android_main))
         KEEP(*(.text.ferros_java_*))
+        KEEP(*(.text.ferros_android_alloc*))
         *(.text*)
     }
     .rodata : { *(.rodata*) }

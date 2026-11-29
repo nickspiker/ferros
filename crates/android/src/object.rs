@@ -1,8 +1,9 @@
 //! Objects as toka lays them (toka/src/dex/abi.rs, dex/classes.rs): a class-id word, then a library class's opaque area of `AREA_WORDS` words, which each class of this library lays out for itself, then an app subclass's fields.
-//! The library makes a few objects itself (a canvas, a motion event, the cap constants, the exceptions it throws), with the class ids the app table gives (`set_ids`), so each carries the id the app's code expects.
-//! They live in the library's own heap, leaked: nothing is collected yet (the collector, docs/APK.md, is a later stage), and the pad makes them once.
+//! The library makes a few objects itself (a canvas, a motion event, the exceptions it throws), with the class ids the app table gives (`set_ids`), so each carries the id the app's code expects; the cap constants are statics of the library, outside the Java heap.
+//! They live in the Java heap (gc.rs), allocated without collecting (a library member's arguments are in its caller's frame, but the library's own locals are in none), so the host roots the ones it keeps; in the host tests, where there is no app, each is a leaked box.
 
 use crate::abi;
+#[cfg(test)]
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -48,11 +49,36 @@ pub unsafe fn class_of(obj: i64) -> u32 {
     unsafe { (obj as *const u64).read() as u32 }
 }
 
-/// A new object of class `class`, its area zeroed, kept for good (no collector yet).
+/// A new object of class `class`, its area zeroed: a class the app names not (id 0) is made as java.lang.Object's, so no object of the heap has the header a free slot has.
 pub fn new(class: u32) -> i64 {
-    let mut o = Box::new([0i64; WORDS]);
-    o[0] = i64::from(class);
-    Box::leak(o).as_mut_ptr() as i64
+    let class = if class == 0 { abi::OBJECT } else { class };
+    #[cfg(not(test))]
+    {
+        let p = crate::gc::global().alloc(8 * WORDS, true);
+        unsafe { (p as *mut u64).write(u64::from(class)) };
+        p as i64
+    }
+    #[cfg(test)]
+    {
+        let mut o = Box::new([0i64; WORDS]);
+        o[0] = i64::from(class);
+        Box::leak(o).as_mut_ptr() as i64
+    }
+}
+
+/// A new object of class `class` from the collector, which may collect first: for a library member that makes an object its caller keeps (`Bitmap.createBitmap`), whose own arguments are in its caller's frame and which holds no other object of the heap across the call.
+pub fn new_collected(class: u32) -> i64 {
+    let class = if class == 0 { abi::OBJECT } else { class };
+    #[cfg(not(test))]
+    {
+        let p = crate::gc::global().alloc(8 * WORDS, false);
+        unsafe { (p as *mut u64).write(u64::from(class)) };
+        p as i64
+    }
+    #[cfg(test)]
+    {
+        new(class)
+    }
 }
 
 /// A new exception of a well-known class (abi.rs `NULL_POINTER`, `INDEX_OUT_OF_BOUNDS`), as the thrown word.

@@ -8,6 +8,7 @@ pub mod abi;
 pub mod classes;
 pub mod compile;
 pub mod insn;
+pub mod refs;
 pub mod scan;
 pub mod sha1;
 #[cfg(test)]

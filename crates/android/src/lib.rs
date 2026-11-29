@@ -18,6 +18,9 @@ pub mod abi {
 }
 
 pub mod app;
+pub mod bitmap;
+pub mod canvas;
+pub mod gc;
 pub mod graphics;
 pub mod lang;
 pub mod object;

@@ -26,6 +26,18 @@ mod device {
         ferros_android::host::run(grants, app)
     }
 
+    /// The collector's allocator (abi.rs `ALLOC`): an object's `bytes`, zeroed, after a collection where its class has no free slot and the heap holds its trigger; toka calls it only from a safepoint (docs/APK.md "The collector").
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ferros_android_alloc(bytes: u64) -> u64 {
+        ferros_android::gc::global().alloc(bytes as usize, false) as u64
+    }
+
+    /// The allocator that never collects (abi.rs `ALLOC_QUIET`): the exceptions toka's code raises itself, from blocks that are no safepoint.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ferros_android_alloc_quiet(bytes: u64) -> u64 {
+        ferros_android::gc::global().alloc(bytes as usize, true) as u64
+    }
+
     #[panic_handler]
     fn panic(info: &core::panic::PanicInfo) -> ! {
         ferros_sys::panic_report("android", info)
