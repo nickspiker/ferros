@@ -5,7 +5,7 @@
 //! - **The layers, front to back:**
 //!   - the system's places (`SYS` + op 41's code), as the console's worker leaves them at its own compose step (`bars_row`, from `bar_decode`): outside the app's circle every pixel (at the top the doorway by the camera 10 and else the nearest console circle's zone: the radios 0-4, USB 5, the clock 13, the battery 14, with 11 where none reaches; back 9 on the left of the bottom and deck 8 on the right), and inside it the quick row's circles while the row stands open (32 + k). In full screen (`FULL`; owner, 2026-11-11, on the Pro: "helm should be functional but not visible in full screen, whilist console should be gone gone") only the helm's: back and deck stay the system's, undrawn (so deck's swipe over a full-screen app shows the controls again; WINDOWS.md "The helm"), and the console's rows are not read at all (`row`, one test a row), their pixels the app's;
 //!   - behind the quick row while any of it shows on the glass (`SYS` + 12): everything inside the app's circle (never in full screen, where the row does not show);
-//!   - with an app in front, its windows by the layer stack (`WINDOW` + surface): a window owns every pixel where it is not see-through, as fluor tags a widget by its shape, the low half from its plane at the same pixel (a widening copy a run); where no window is, nobody's. A window's own ids are written again at every present of it, over the rows that present composed (`ids_row`, `Write::Ids`): its plane changed with its frame. The owners stay as the layout left them until it changes (`HITS_STALE`);
+//!   - with an app in front, its windows by the layer stack (`WINDOW` + surface): a window owns every pixel where it is not see-through, as fluor tags a widget by its shape, the low half from its plane at the same pixel (a widening copy a run); where no window is, nobody's. A window's own ids are written again at every present of it whose frame wrote them (op 22's mode bit `IDS`; the app writes ids at rest only, never while a finger is down or a glide runs, docs/HITMAP.md "The plane is the map, written at rest"), over the rows that present composed (`ids_row`, `Write::Ids`): its plane changed with its frame. The owners stay as the layout left them until it changes (`HITS_STALE`);
 //!   - on the deck: the open circle's page (`REGION`), the map's circles front first (`CIRCLE` + their index in the scene, the crowd's included), each its disc; the plane under them all (`PLANE`).
 //!   - the helm's wedges are the system's, frontmost everywhere, on the deck as over an app: the compose draws the bars in front of the scene (`bars_front`), so the map claims them first in the same walk, and a circle lying under deck or back is behind the button on the glass and to a touch alike (owner, 2026-11-17: "when a kist is under the back or home button the back or home button do not work when we're on deck"; then "as long as the topmost item gets drawn first and under is honored than any filled pixel will skip the hitmap completely"). From 2026-11-12 to 2026-11-17 the deck claimed the wedges behind the map's circles (owner, 2026-11-12, on the 8a: a tap on the settings circle in the bottom right was taken as deck's), a walk in another order than the pixels': the circle took a tap on a button drawn in front of it.
 //! - **Read by one lookup.** Op 27 ("is this point my window's") and op 41 ("what of the system's is here") read the pixel's owner half (`owner`); the geometry they kept of their own (the windows' rectangles and clear bits, the console's circles, the quick row's, the doorway, the helm's halves) went with them; it lives on only where it also draws.
@@ -340,11 +340,11 @@ fn windows(y: usize, free: &mut Free, out: &mut [u32], width: usize) {
 /// What an app publish writes into the map with the rows it composes (`publish_app_rows`, the GPU compose's rows after its kernel).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Write {
-    /// Nothing: a capture, which composes no glass.
+    /// Nothing: a capture, which composes no glass; or a window's show whose frame wrote no ids (op 22 without `IDS`: a finger down, a glide), its plane as the last show with them left it.
     Nothing,
     /// Every row composed written whole (`row`): the layout changed since the map was written (`HITS_STALE`), or a publish not tied to one window's present.
     Rows,
-    /// Surface k's own ids alone in the rows composed (`ids_row`): its window presented, and its plane changed with its frame; every owner as the layout left it.
+    /// Surface k's own ids alone in the rows composed (`ids_row`): its window presented with op 22's `IDS` bit, its plane written with its frame; every owner as the layout left it.
     Ids(usize),
 }
 
@@ -360,7 +360,7 @@ impl Write {
     }
 }
 
-/// Surface k's own ids over columns [xa, xb) of row y, at a present of its window: where the owner half is its window, the local half from its plane shown now, so the ids follow its frame; every other pixel as the layout left it (front to back already: the owner half says the window won the pixel). A window without a plane has no ids to follow.
+/// Surface k's own ids over columns [xa, xb) of row y, at a present of its window that wrote them (`IDS`): where the owner half is its window, the local half from its plane shown now (the head names it after the app's release fence, so these are whole), so the ids follow its frame; every other pixel as the layout left it (front to back already: the owner half says the window won the pixel). A window without a plane has no ids to follow.
 pub fn ids_row(k: usize, y: usize, xa: usize, xb: usize, width: usize) {
     let Some(p) = plane(k) else { return };
     let ids = plane_row(p, y, width);

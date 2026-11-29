@@ -3607,8 +3607,17 @@ static mut NBANDS: usize = 0;
 /// The layout's layers, frontmost first, as its chains index them: (surface, format, mode).
 static mut ORDER: [(u8, u8, u8); SURFACES] = [(0, 0, 0); SURFACES];
 /// A window's mode byte (op 22, `ferros_sys::window`): bits 0-2 the blend mode in fluor's order (0 Normal, 1 Multiply, 2 Screen, 3 Add, 4 Subtract, 5 Overlay, 6 Darken, 7 Lighten), bit 3 opaque (no see-through pixel anywhere: the chain stops at it).
+/// Bit 4 (`IDS`) is the show's, not the window's: the frame's hit ids were written into its plane this frame, and is taken off before the byte is kept (`ids_bit`).
 const MODE_MASK: u8 = 7;
 const OPAQUE: u8 = 8;
+/// Op 22's mode byte, bit 4: this show's frame wrote its hit ids into the window's plane (docs/HITMAP.md "The plane is the map, written at rest"), so its present copies them into the map's low half over the rows it composes (hit.rs `Write::Ids`); a show without it leaves the map's ids as the last show with it did. The app writes ids at rest only (no finger down, no glide), so the bit is clear through a scroll or a drag and set the frame after.
+const IDS: u8 = 1 << 4;
+
+/// A show's mode byte split (op 22's byte 27, 0 for a shorter form): the window's own mode, kept and compared from show to show, and whether this show's frame wrote its ids (`IDS`). Kept with the mode, the bit would differ from one show to the next and every show would raise the window and lay the stack out again.
+fn ids_bit(m: &[u8]) -> (u8, bool) {
+    let b = if m.len() > 27 { m[27] } else { 0 };
+    (b & !IDS, b & IDS != 0)
+}
 fn layout_build(width: usize, height: usize) {
     unsafe { HITS_STALE = true };
     let (ord, n) = front_order();
@@ -10031,7 +10040,7 @@ fn server(grants: u64) -> ! {
                                 w.rect = rect;
                                 w.level = m[17];
                                 w.format = fmt;
-                                w.mode = if m.len() > 27 { m[27] } else { 0 };
+                                w.mode = ids_bit(m).0;
                             }
                             RINGS[sk] = ring_of(m, width, height);
                             layered::STACKS[sk] = stack;
@@ -10041,7 +10050,7 @@ fn server(grants: u64) -> ! {
                         Some((sk, generation)) if ten && unsafe { TEMPORAL } && generation != 0 => {
                             let full = draw::Rect::full(width, height);
                             // What changed (ferros_sys `show_changed`: [x u16][y u16][w u16][h u16] after the format byte): only that part is published and owed by the other phases — when the window is already up as it was (same generation, place and level) and the screen composed. Otherwise, and for a plain show, the whole screen.
-                            let mode = if m.len() > 27 { m[27] } else { 0 };
+                            let (mode, ids) = ids_bit(m);
                             // The mailbox's buffer (the 36-byte form, [buf u64] after the mode byte): a live surface the window's pixels come from from this show on, else the window's own. The receive thread answers the call once this show is taken, so the buffer shown before it is no longer read and its owner may draw there again.
                             let pixels = if m.len() >= 36 { surface_of(u64::from_le_bytes(m[28..36].try_into().unwrap())).filter(|&b| live_gen(b) != 0).unwrap_or(sk) } else { sk };
                             unsafe { PIXELS[sk] = pixels as u8 };
@@ -10086,9 +10095,9 @@ fn server(grants: u64) -> ! {
                             let t_pub = now();
                             // Everything phase k owes, which now holds `changed`: it is about to be shown, and its dirty region is cleared below. Publishing `changed` alone dropped what it still owed from earlier shows, and stale strips of older frames flashed as the phases rotated (2026-11-01).
                             // The hit map's rows whole with it only when the windows' layout changed since they were last written whole (`HITS_STALE`): a window shown again where it was owns the same pixels, and its rows were 1.5 us each of every frame, 4.4 ms of a full screen's (2026-11-11, Mahere's map from the GPU every frame).
-                            // Otherwise this window's own ids in the rows composed (owner, 2026-11-28: the ids follow the pixels): its plane changed with its frame, the owners did not.
+                            // Otherwise this window's own ids in the rows composed (owner, 2026-11-28: the ids follow the pixels), on a show whose frame wrote them (`IDS`): its plane changed with its frame, the owners did not. A show without the bit (a finger down, a glide) writes nothing into the map: its plane was not written (docs/HITMAP.md "The plane is the map, written at rest").
                             let dirty = unsafe { PHASE_DIRTY[k] };
-                            let hits = if unsafe { HITS_STALE } { hit::Write::Rows } else { hit::Write::Ids(sk) };
+                            let hits = if unsafe { HITS_STALE } { hit::Write::Rows } else if ids { hit::Write::Ids(sk) } else { hit::Write::Nothing };
                             publish_app(dirty, &tabs, k, width, height, hits);
                             unsafe {
                                 READ_END[sk] = now();

@@ -3261,6 +3261,8 @@ pub mod window {
     pub const DARKEN: u8 = 6;
     pub const LIGHTEN: u8 = 7;
     pub const OPAQUE: u8 = 8;
+    /// The mode byte's bit 4, the show's and not the window's: this frame's hit ids were written into the window's plane (display op 88), so the display reads them into its map with the show's rows (docs/HITMAP.md "The plane is the map, written at rest"). An app writes ids at rest only (no finger down, no glide), and shows without the bit in between.
+    pub const IDS: u8 = 1 << 4;
 
     /// As `show_changed`, with the window's mode byte (a blend mode, `OPAQUE`, or both); `changed` is the whole window when nothing narrower is known.
     #[allow(clippy::too_many_arguments)]
@@ -3390,6 +3392,8 @@ pub mod window {
     pub const SAFE_TOP: u8 = 1;
     /// `EV_SAFE`'s byte: the glass outside the circle below its centre is the system's (the helm's wedges, Back and Deck: touched there even in full screen, where they are not drawn).
     pub const SAFE_BOTTOM: u8 = 2;
+    /// The display asks the window for its hit ids now (docs/HITMAP.md "A second finger is drawn on demand"): its next frame writes them whatever is moving and shows with `IDS`. A payload kind with no bytes, so a reader that does not know it steps over it. fluor's ferros host answers it; the display posts it once it routes touches itself (HITMAP.md Stages, 4), the one place it learns of a second finger.
+    pub const EV_IDS: u8 = 9;
     /// Kinds from this one up carry a payload: the low byte is its length, and the payloads follow the reply's events, in the events' order. A kind a reader does not know is stepped over by its length.
     pub const PAYLOAD_KINDS: u8 = 6;
     /// The most bytes one event's payload holds (a typed word, a key's text); longer text is sent in pieces.

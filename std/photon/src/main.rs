@@ -422,6 +422,9 @@ impl FluorApp<Px> for Ferros {
     fn hit_test_map(&mut self) -> Option<(&mut [fluor::paint::HitId], usize, usize)> {
         self.app.hit_test_map()
     }
+    fn hit_map(&mut self) -> Option<&mut fluor::paint::HitMap> {
+        self.app.hit_map()
+    }
     fn builtin_zoom_chords(&self) -> bool {
         self.app.builtin_zoom_chords()
     }

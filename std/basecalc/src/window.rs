@@ -12,7 +12,7 @@ use fluor::event::{CursorIcon, ElementState, Event, ModifiersState, MouseButton}
 use fluor::host::app::{Context, FluorApp};
 use fluor::host::EventResponse;
 use fluor::paint::squircle::{asymmetric_radii, draw_squircle_rrect, CornerRadii, SHAPE_POWER};
-use fluor::paint::{self, HitId, HIT_NONE};
+use fluor::paint::{self, HitId};
 use fluor::pixel::G2t16;
 use fluor::text::{TextRenderer, TextStyle};
 use fluor::theme::{dark, fmt, vsf};
@@ -218,7 +218,8 @@ pub(crate) struct Pad {
     pub(crate) drawn: Vec<Placed>,
     /// Each placed key's label size, measured once a layout (0: not yet).
     pub(crate) sizes: Vec<f32>,
-    pub(crate) hits: Vec<HitId>,
+    /// The keys' hit map, a fluor `HitMap` so the host can lend it the display's hit plane (fluor's ferros host, ferros docs/HITMAP.md "The plane is the map"): the claims land where the display reads them, with no copy.
+    pub(crate) hits: paint::HitMap,
     pub(crate) size: (usize, usize),
     pub(crate) shown: paint::Shown,
     /// The vault's writer thread, when the vault opened.
@@ -228,15 +229,15 @@ pub(crate) struct Pad {
 impl Pad {
     /// A pad with nothing placed yet (the first frame's size places it), its vault's writer when the vault opened.
     pub(crate) fn new(calc: Calc, vault: Option<Sender<Vec<u8>>>) -> Pad {
-        Pad { calc, circle: None, layout: None, placed: Vec::new(), drawn: Vec::new(), sizes: Vec::new(), hits: Vec::new(), size: (0, 0), shown: paint::Shown::default(), vault }
+        Pad { calc, circle: None, layout: None, placed: Vec::new(), drawn: Vec::new(), sizes: Vec::new(), hits: paint::HitMap::default(), size: (0, 0), shown: paint::Shown::default(), vault }
     }
 
     /// The keys placed for the frame's size, the base, the layer and the picker.
     /// The hit map is sized with the frame here, so the host's look-up (fluor ferros `hit_under_cursor`, which takes the map's width and height as given) always indexes a map of the frame's size, even for a touch before the first frame is drawn.
     pub(crate) fn place(&mut self) {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        if self.hits.len() != self.size.0 * self.size.1 {
-            self.hits = vec![HIT_NONE; self.size.0 * self.size.1];
+        if self.hits.size() != self.size {
+            self.hits = paint::HitMap::new(self.size.0, self.size.1);
         }
         // No frame yet (the size comes with the first resize): nothing to place.
         if w == 0. {
@@ -404,7 +405,11 @@ impl FluorApp<G2t16> for Pad {
     }
 
     fn hit_test_map(&mut self) -> Option<(&mut [HitId], usize, usize)> {
-        Some((&mut self.hits, self.size.0, self.size.1))
+        Some((&mut *self.hits, self.size.0, self.size.1))
+    }
+
+    fn hit_map(&mut self) -> Option<&mut paint::HitMap> {
+        Some(&mut self.hits)
     }
 
     fn opaque(&self) -> bool {
