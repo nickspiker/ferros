@@ -28,6 +28,7 @@
 //! - 18 `region [cx i16][cy i16][r u16][ground]`: in place of `begin`, the open circle, landed, as an app's region (COMPOSITOR.md): the page's ops up to the camera op are its front layer, drawn only where they changed; the camera op makes the clean window (the ground, the scene under it) once and then draws no scene. A camera op with no region op before it ends the region.
 //! - 19 `text turned [cx i16][cy i16][px u16][colour][alpha u8][cos i16][sin i16][utf8…]`: text centred on (cx, cy), turned about it (Q14, positive sin clockwise), at opacity alpha (255 opaque): the settings' titles riding the circle.
 //! - 20 `band [y0 i16][y1 i16]`: the page ops after it in the frame are drawn only in rows y0 to y1 (until the next band op, or the frame's end): the settings' list scrolled under its title band (owner, 2026-11-28; COMPOSITOR.md "Cards"), what is above the band never drawn thru the title.
+//! - 91 `logo [cx i16][cy i16][r u16]`: a page op, the ferros logo upright in a circle at the point (the settings picker's head; owner, 2026-11-28).
 //! - 47 `button [cx i16][cy i16][w u16][h u16][px u16][fill][edge top-left][edge bottom-right][ink][utf8 label]` and 48 `slider [x0 i16][x1 i16][cy i16][track r u16 Q8][knob r u16 Q8][at u16 Q16][left][right][knob]`: fluor's button and slider as a page's elements (COMPOSITOR.md "Controls"), drawn like the page's text, in the front layer while a region is up.
 //! - 49 `radio` and 50 `check [cx i16][cy i16][px u16][mark u16][stroke u16 Q8][state u8][stroke colour][fill][ink][tick][utf8 label]`: a radio button or a checkbox with its label, centred together (COMPOSITOR.md "Controls").
 //! - 22 `app [x u16][y u16][w u16][h u16]`: the app in front's frame, its 16-bit pixels in the `app-surface` region (R, G, B in bits 0-15, 16-31, 32-47; bit 48 = no dither), by the optional format byte: 0 working values (gamma 2, white = Q14), 1 fluor's G2T16, both baked by the display every frame; 2 `BAKED`, already the panel's codes (bake.rs), presented as they are; 23 `app done`: the screen is the map's again. Op 5's reply carries whether an app is in front (byte 12) and the forms this display reads (byte 14, `FEATURES`: bit 0, the 50-byte form's ring; byte 13 is the Escapes the apps did not use, op 76).
@@ -2406,8 +2407,8 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             }
             Some(draw::Rect { x0: (x - r - 2) as i32, y0: (y - r - 2) as i32, x1: (x + r + 3) as i32, y1: (y + r + 3) as i32 })
         }
-        // 78 `logo [cx i16][cy i16][r u16]`: the ferros logo upright in a circle of radius r at (cx, cy), antialiased (the page picker's head; owner, 2026-11-28: "just put the ferros logo up top, no words").
-        Some(78) if m.len() >= 7 => {
+        // 91 `logo [cx i16][cy i16][r u16]`: the ferros logo upright in a circle of radius r at (cx, cy), antialiased (the page picker's head; owner, 2026-11-28: "just put the ferros logo up top, no words").
+        Some(91) if m.len() >= 7 => {
             let (x, y, r) = (i16le(1), i16le(3), u16le(5));
             if let Some(px) = px {
                 draw::logo(px, width, height, (x << 8) + 128, (y << 8) + 128, r << 8, 1 << 14, 0, true);
@@ -9139,7 +9140,7 @@ fn server(grants: u64) -> ! {
                         out[0] = 2;
                     }
                 }
-                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 78) => {
+                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91) => {
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     let band = unsafe { PAGE_BAND };
                     if collect {

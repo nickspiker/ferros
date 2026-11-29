@@ -888,10 +888,10 @@ impl Batch {
         m[3..5].copy_from_slice(&(y1.clamp(-32768, 32767) as i16).to_le_bytes());
         self.op(&m);
     }
-    /// The ferros logo (display op 78), upright, in a circle of radius `r` at (x, y): the page picker's head (owner, 2026-11-28: "at the top of the settings trunk/root/menu, whatever, just put the ferros logo up top, no words").
+    /// The ferros logo (display op 91), upright, in a circle of radius `r` at (x, y): the page picker's head (owner, 2026-11-28: "at the top of the settings trunk/root/menu, whatever, just put the ferros logo up top, no words").
     fn logo(&mut self, x: i64, y: i64, r: i64) {
         let mut m = [0u8; 7];
-        m[0] = 78;
+        m[0] = 91;
         m[1..3].copy_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
         m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
         m[5..7].copy_from_slice(&(r.clamp(0, 65535) as u16).to_le_bytes());
