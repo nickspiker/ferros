@@ -28,10 +28,8 @@ const NONCE: usize = 24;
 const TAG: usize = 16;
 /// Pieces handed to the engine in one commit while a large value is written.
 const BATCH: usize = 1 << 4;
-/// The most furrow blocks a read gathers before it reads them (512 KiB, about seven pieces): large enough that a value laid in one stretch is read in commands of that size, small enough that the opener's helpers start on the first pieces while the rest are read.
+/// The most furrow blocks a read gathers before it reads them in one scattered read (512 KiB, about seven pieces): large enough that the commands of a gathering are many in flight together, small enough that the opener's helpers start on the first pieces while the rest are read.
 const RUN_BLOCKS: usize = 1 << 7;
-/// The widest gap between two wanted furrows that one read still covers (2026-11-17, the Pro, b923: Photon's 47 MB capsule read in 2509 commands of about 23 KB, each piece's 17 furrows one run and its leaf the gap before the next piece's).
-const GAP_BLOCKS: u64 = 1 << 2;
 
 /// Furrows gathered for one read (`Store::read_gathered`): their tract positions in the order the pieces want them, and each piece's slot and how many of them are its.
 struct Gathered {
@@ -341,43 +339,14 @@ impl<A: BlockDev, B: BlockDev, N: Nonces> Store<A, B, N> {
         Ok(Some((at, h)))
     }
 
-    /// A piece located for opening: the engine's index walk to it (`locate`, every node and the leaf checked), and the tract positions of its furrows, read later as they lie, unchecked (`read_gathered`); their checks are `open_piece`'s, on whichever thread opens it. A lone piece (one that fit its leaf) comes whole, with no furrows. Absent: the value is not whole (`Format`).
-    fn locate_piece(&mut self, addr: &[u8; 32]) -> Result<(Sealed, Vec<u64>)> {
-        let t = self.tick();
-        let at = self.vault.locate(addr);
-        self.ticks.walk += self.tick() - t;
-        match at? {
-            manifestus::Located::Absent => Err(Error::Format),
-            manifestus::Located::Lone(bytes) => Ok((Sealed { addr: *addr, bytes, ..Sealed::empty() }, Vec::new())),
-            manifestus::Located::Furrows { size, furrows } => Ok((Sealed { addr: *addr, size, ..Sealed::empty() }, furrows)),
-        }
-    }
-
-    /// The gathered furrows read, each run of consecutive positions one read (across pieces), each piece given its blocks and handed to the opener in order; `gathered` left empty. A failed read leaves the pieces it should have filled empty (they fail to open) and is kept in `fetched`; they are handed over all the same, as `read_with` hands over every slot.
+    /// The gathered furrows read in one scattered read (manifestus `read_tract_many`: the vault process makes each run of consecutive positions one command, the commands in flight together), each piece given its blocks and handed to the opener in order; `gathered` left empty.
+    /// A failed read leaves the pieces it should have filled empty (they fail to open) and is kept in `fetched`; they are handed over all the same, as `read_with` hands over every slot.
     fn read_gathered(&mut self, gathered: &mut Gathered, base: *mut Sealed, opener: &mut dyn Opener, fetched: &mut Result<()>) {
         let n = gathered.pos.len();
         let mut buf: Vec<manifestus::Block> = alloc::vec![manifestus::ZERO_BLOCK; n];
-        let mut start = 0;
-        for i in 1..=n {
-            // A run goes on over a forward gap of up to GAP_BLOCKS: the blocks between (a piece's leaf, mostly) are read with it and dropped, one command where there were two.
-            let next_in_run = i < n && gathered.pos[i] > gathered.pos[i - 1] && gathered.pos[i] - gathered.pos[i - 1] <= GAP_BLOCKS + 1;
-            if fetched.is_ok() && !next_in_run {
-                let first = gathered.pos[start];
-                let span = (gathered.pos[i - 1] - first + 1) as usize;
-                let r = if span == i - start {
-                    self.vault.read_tract_run(first, &mut buf[start..i])
-                } else {
-                    let mut all: Vec<manifestus::Block> = alloc::vec![manifestus::ZERO_BLOCK; span];
-                    let r = self.vault.read_tract_run(first, &mut all);
-                    for j in start..i {
-                        buf[j] = all[(gathered.pos[j] - first) as usize];
-                    }
-                    r
-                };
-                if let Err(e) = r {
-                    *fetched = Err(e.into());
-                }
-                start = i;
+        if fetched.is_ok() && n > 0 {
+            if let Err(e) = self.vault.read_tract_many(&gathered.pos, &mut buf) {
+                *fetched = Err(e.into());
             }
         }
         let mut at = 0;
@@ -443,23 +412,37 @@ impl<A: BlockDev, B: BlockDev, N: Nonces> Store<A, B, N> {
         if n > 0 {
             // SAFETY: `sealed` is neither moved nor resized, and `d` outlives the batch, until `finish` returns below; each slot is written thru `base` before its `ready` and not touched from it until then.
             unsafe { opener.start(&d.seal, base, n) };
-            // Each piece located in turn (the index walk), its furrows gathered, and read in runs of up to RUN_BLOCKS once that many wait (`read_gathered`): consecutive positions across pieces are one read, so a value laid in one stretch is read in large commands and nothing it does not hold is read (2026-11-17: Photon's 92 MB capsule read 197 MB of blocks in 2248 commands through the read-ahead's windows). Pieces are handed to the opener in order as their furrows come, so the helpers open the first while the later ones are read.
+            // Every piece located at once (manifestus `locate_many`: the walks a level of the index at a time, each level's blocks the index cache lacks read together, at the device's queue depth in the vault process), then their furrows gathered and read in runs of up to RUN_BLOCKS once that many wait (`read_gathered`: every run of a gathering in one scattered read).
+            // Pieces are handed to the opener in order as their furrows come, so the helpers open the first while the later ones are read.
+            // 2026-11-28, the Pro: a kist's 49 MB capsule read in 526 ms, 11 ms a MiB, most of it its pieces' walks one after another, a single-block read each for a leaf and a node or two (one 1 MiB get: about fifty commands at queue depth one, 7 ms of block reads).
+            let t = self.tick();
+            let located = self.vault.locate_many(&want);
+            self.ticks.walk += self.tick() - t;
             let mut gathered = Gathered { pos: Vec::new(), pieces: Vec::new() };
+            let mut located = match located {
+                Ok(l) => l,
+                Err(e) => {
+                    fetched = Err(e.into());
+                    Vec::new()
+                }
+            }
+            .into_iter();
             for (i, addr) in want.iter().enumerate() {
                 // After a failed fetch the rest stay empty (they fail to open, at once) and are handed over all the same, so `finish` still waits for whatever was already being opened.
-                let furrows = if fetched.is_ok() {
-                    match self.locate_piece(addr) {
-                        Ok((p, furrows)) => {
-                            unsafe { *base.add(i) = p };
-                            furrows
-                        }
-                        Err(e) => {
-                            fetched = Err(e);
-                            Vec::new()
-                        }
+                let furrows = match (fetched.is_ok(), located.next()) {
+                    (true, Some(manifestus::Located::Lone(bytes))) => {
+                        unsafe { *base.add(i) = Sealed { addr: *addr, bytes, ..Sealed::empty() } };
+                        Vec::new()
                     }
-                } else {
-                    Vec::new()
+                    (true, Some(manifestus::Located::Furrows { size, furrows })) => {
+                        unsafe { *base.add(i) = Sealed { addr: *addr, size, ..Sealed::empty() } };
+                        furrows
+                    }
+                    (true, _) => {
+                        fetched = Err(Error::Format);
+                        Vec::new()
+                    }
+                    (false, _) => Vec::new(),
                 };
                 if !gathered.pos.is_empty() && gathered.pos.len() + furrows.len() > RUN_BLOCKS {
                     self.read_gathered(&mut gathered, base, opener, &mut fetched);
@@ -824,24 +807,30 @@ mod tests {
     use manifestus::{Block, DeletePolicy, Mirror};
 
     struct Mem(Vec<Block>);
-    /// Runs of more than one block read, for `gathered_reads_are_few_and_large` (each test thread its own count).
+    /// Single-block reads and scattered reads (`read_many` calls), for `gathered_reads_are_few_and_large` (each test thread its own count).
     std::thread_local! {
-        static RUNS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+        static SINGLES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+        static MANY: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     }
     impl BlockDev for Mem {
         fn block_count(&self) -> u64 {
             self.0.len() as u64
         }
         fn read(&mut self, lba: u64, buf: &mut Block) -> manifestus::Result<()> {
+            SINGLES.with(|r| r.set(r.get() + 1));
             *buf = self.0[lba as usize];
             Ok(())
         }
         fn read_run(&mut self, lba: u64, out: &mut [Block]) -> manifestus::Result<()> {
-            if out.len() > 1 {
-                RUNS.with(|r| r.set(r.get() + 1));
-            }
             for (k, b) in out.iter_mut().enumerate() {
                 *b = self.0[lba as usize + k];
+            }
+            Ok(())
+        }
+        fn read_many(&mut self, lbas: &[u64], out: &mut [Block]) -> manifestus::Result<()> {
+            MANY.with(|r| r.set(r.get() + 1));
+            for (&lba, b) in lbas.iter().zip(out.iter_mut()) {
+                *b = self.0[lba as usize];
             }
             Ok(())
         }
@@ -879,7 +868,7 @@ mod tests {
         assert!(s.sweep(&d).unwrap() > 0);
     }
 
-    /// A value written in one stretch reads back right in runs of about RUN_BLOCKS, the leaves between pieces read over (2026-11-17: one run a piece before the gaps were bridged).
+    /// A large value reads back right in a few scattered reads a get (2026-11-28: a piece's walk then its furrows, a device round trip each, about fifty single-block commands a MiB): the pieces' walks a level of the index a read, their furrows a gathering a read, and no single-block read but the head's walk at the value's first get.
     #[test]
     fn gathered_reads_are_few_and_large() {
         let mut s = store(1 << 14);
@@ -887,15 +876,18 @@ mod tests {
         let v = bytes(48 * PIECE + 123, 9);
         s.put(&d, b"big", &v).unwrap();
         s.forget();
-        let before = RUNS.with(|r| r.get());
+        let before = (SINGLES.with(|r| r.get()), MANY.with(|r| r.get()));
         let mut out = std::vec![0u8; v.len()];
+        let gets = out.chunks(1 << 20).count();
         for (k, chunk) in out.chunks_mut(1 << 20).enumerate() {
             s.read(&d, b"big", (k << 20) as u64, chunk).unwrap();
         }
-        let runs = RUNS.with(|r| r.get()) - before;
+        let (singles, many) = (SINGLES.with(|r| r.get()) - before.0, MANY.with(|r| r.get()) - before.1);
         assert!(out == v, "the value reads back whole");
-        // 49 pieces of 17 furrows: at most one run per RUN_BLOCKS wanted blocks, plus one where each 1 MiB get begins.
-        assert!(runs <= ((49 * 17) / RUN_BLOCKS + 1 + 4) as u64, "{runs} runs");
+        // The head's walk, once: the index of this store is a few levels deep.
+        assert!(singles <= 8, "{singles} single-block reads");
+        // Each get: a scattered read a level of the index (a few) and one a gathering of RUN_BLOCKS furrows (16 pieces of 17 furrows: three).
+        assert!(many <= (gets * (4 + (16 * 17) / RUN_BLOCKS + 1)) as u64, "{many} scattered reads in {gets} gets");
     }
 
     struct Counter(u64);
@@ -928,7 +920,8 @@ mod tests {
         s.put(&d, b"v", &v).unwrap();
         let (_, h) = s.head(&d, b"v").unwrap().unwrap();
         let addr = Store::<Mem, Mem, Counter>::piece_addr(&d, &h.id, 1);
-        let (mut p, furrows) = s.locate_piece(&addr).unwrap();
+        let Some(manifestus::Located::Furrows { size, furrows }) = s.vault.locate_many(&[addr]).unwrap().pop() else { panic!("not furrows") };
+        let mut p = Sealed { addr, size, ..Sealed::empty() };
         struct Hold;
         impl Opener for Hold {
             fn open_all(&mut self, _: &[u8; 32], _: &mut [Sealed]) {}

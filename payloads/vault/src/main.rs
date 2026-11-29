@@ -169,6 +169,17 @@ impl BlockDev for Half {
         }
         Ok(())
     }
+    /// Scattered blocks, `out[i]` from `lbas[i]` (a level of the index walks, a gathering of furrow runs, a step of the open's walk): every run of consecutive positions one command, the commands sent together at the flash's queue depth (`list_read`).
+    fn read_many(&mut self, lbas: &[u64], out: &mut [Block]) -> manifestus::Result<()> {
+        for &lba in lbas {
+            self.io(lba, 1)?;
+        }
+        if list_read(self.base, lbas, out) {
+            Ok(())
+        } else {
+            Err(manifestus::Error::Corrupt(alloc::format!("a scattered read of {} blocks failed", lbas.len())))
+        }
+    }
     fn write_run(&mut self, lba: u64, blocks: &[&Block]) -> manifestus::Result<()> {
         self.io(lba, blocks.len() as u64)?;
         ahead_drop();
@@ -360,6 +371,98 @@ fn blocks_read(at: u64, buf: &mut [u8], spent: &AtomicU64) -> bool {
     spent.fetch_add(now() - t, Relaxed);
     IO_BLOCKS.fetch_add(n as u64, Relaxed);
     true
+}
+
+/// Scattered reads go as lists (SYS_BLOCK op bit 7, `ferros_sys::block_read_list`) until a kernel from before refuses one: then run by run for the rest of the process's life.
+static LIST_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Commands in one list call at most: 2^6 single-block commands at the depth of 8 are eight rounds of the flash's latency, about one 1 MiB command's hold of the UFS lock, which the kernel's own loop waits on with interrupts masked (docs/RAW-VIDEO.md: a hold of some 120 ms reset the Pro).
+/// A longer list is several calls.
+const LIST_CMDS: usize = 1 << 6;
+/// Read run by run (a kernel from before), the widest gap between two runs that one command still covers, its blocks read and dropped: a piece's leaf between its furrows and the next piece's (2026-11-17, the Pro, b923: Photon's 47 MB capsule read in 2509 commands of about 23 KB).
+/// ferros_store bridged it until 2026-11-28.
+const GAP_BLOCKS: u64 = 1 << 2;
+
+/// `out[i]` from window block `base + lbas[i]`: the positions cut into runs of consecutive blocks (each at most a call's blocks, `RUN_NOW`), the runs sent LIST_CMDS a call at the flash's queue depth; a kernel from before refuses the first list, and every run is read as one call (`blocks_read`, runs within GAP_BLOCKS of each other as one).
+/// Whether every block came.
+fn list_read(base: u64, lbas: &[u64], out: &mut [Block]) -> bool {
+    let most = RUN_NOW.load(Relaxed);
+    // The runs: (first index into lbas, blocks).
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..lbas.len() {
+        // WHY the bound on n: a run is one command, and a command moves at most a call's blocks (the kernel's run bounce); a longer stretch is cut into several.
+        match runs.last_mut() {
+            Some((_, n)) if lbas[i] == lbas[i - 1] + 1 && *n < most => *n += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    let mut r = 0;
+    while LIST_ON.load(Relaxed) && r < runs.len() {
+        // A call's runs: up to LIST_CMDS of them and `most` blocks, contiguous in `out` (runs follow each other in `lbas`).
+        // WHY the bounds: the kernel refuses a list past its run bounce (`most` blocks), and LIST_CMDS keeps the UFS lock's hold short; every run alone fits (cut above), so each call takes at least one.
+        let mut list: Vec<[u64; 2]> = Vec::new();
+        let (from, mut blocks) = (runs[r].0, 0);
+        while r + list.len() < runs.len() && list.len() < LIST_CMDS && blocks + runs[r + list.len()].1 <= most {
+            let (i, n) = runs[r + list.len()];
+            list.push([base + lbas[i], n as u64]);
+            blocks += n;
+        }
+        let t = now();
+        let (got, split) = ferros_sys::block_read_list(cap(grants(), S_BLOCKS), &list, block_bytes(out, from, blocks));
+        IO_CALL_TICKS.fetch_add(now() - t, Relaxed);
+        IO_CALLS.fetch_add(1, Relaxed);
+        if let Some((cmd, copy)) = split {
+            IO_CMD.fetch_add(cmd, Relaxed);
+            IO_COPY.fetch_add(copy, Relaxed);
+        }
+        if got != 0 {
+            if split.is_some() {
+                // The kernel took the list and the flash failed it.
+                return false;
+            }
+            LIST_ON.store(false, Relaxed);
+            say!("vault: this kernel reads no lists (SYS_BLOCK op bit 7); scattered reads go run by run");
+            break;
+        }
+        IO_TICKS.fetch_add(now() - t, Relaxed);
+        IO_BLOCKS.fetch_add(blocks as u64, Relaxed);
+        r += list.len();
+    }
+    // Run by run what is left: runs within GAP_BLOCKS of each other read as one span, the blocks between dropped.
+    while r < runs.len() {
+        let (i, n) = runs[r];
+        let mut k = r + 1;
+        let mut end = lbas[i] + n as u64;
+        // A run that starts at or past the span's end, within the gap, and keeps the span inside a call.
+        // WHY the compares: a run behind the span (positions out of order) is not bridged, a gap past GAP_BLOCKS costs more to read than a command, and a span past `most` blocks is more than one call reads into one buffer.
+        while k < runs.len() && lbas[runs[k].0] >= end && lbas[runs[k].0] - end <= GAP_BLOCKS && lbas[runs[k].0] + runs[k].1 as u64 - lbas[i] <= most as u64 {
+            end = lbas[runs[k].0] + runs[k].1 as u64;
+            k += 1;
+        }
+        if k == r + 1 {
+            if !blocks_read(base + lbas[i], block_bytes(out, i, n), &IO_TICKS) {
+                return false;
+            }
+        } else {
+            let span = (end - lbas[i]) as usize;
+            let mut whole: Vec<Block> = alloc::vec![[0u8; 4096]; span];
+            if !blocks_read(base + lbas[i], block_bytes(&mut whole, 0, span), &IO_TICKS) {
+                return false;
+            }
+            for &(j, m) in &runs[r..k] {
+                let at = (lbas[j] - lbas[i]) as usize;
+                out[j..j + m].copy_from_slice(&whole[at..at + m]);
+            }
+        }
+        r = k;
+    }
+    true
+}
+
+/// Blocks `from..from + n` of `out` as their bytes.
+fn block_bytes(out: &mut [Block], from: usize, n: usize) -> &mut [u8] {
+    let blocks = &mut out[from..from + n];
+    // SAFETY: a slice of 4 KiB arrays is contiguous, n << 12 bytes.
+    unsafe { core::slice::from_raw_parts_mut(blocks.as_mut_ptr() as *mut u8, n << 12) }
 }
 
 /// Block writes, measured for the write report (`WMeter`): the serving thread's time in the kernel's write calls, the calls, the blocks.

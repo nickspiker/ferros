@@ -2141,6 +2141,25 @@ pub fn block_read_timed(cap: u64, at: u64, buf: &mut [u8]) -> (u64, Option<(u64,
     (r, (r == 0 && (cmd, copy) != (op, at)).then_some((cmd, copy)))
 }
 
+/// Several runs of the window read in one call at the flash's queue depth (SYS_BLOCK op bit 7, 2026-11-28): `runs` as [block, blocks] pairs, their blocks landing one run after another in `buf` (its length their sum, 4 KiB each), timed as `block_read_timed` but on a failed read too (the kernel timed the commands, so it knows the op: the flash failed).
+/// ERR with no timing from a kernel from before (the call carries no plain count, so it is refused rather than read as one run), or when any run is outside the window or the runs pass the kernel's run bounce.
+pub fn block_read_list(cap: u64, runs: &[[u64; 2]], buf: &mut [u8]) -> (u64, Option<(u64, u64)>) {
+    let op = 2u64 | 128;
+    let list = runs.as_ptr() as *const u8;
+    let (r, cmd, copy): (u64, u64, u64);
+    compiler_fence(Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    unsafe { asm!("svc #0", inlateout("x0") cap => r, inlateout("x1") op => cmd, inlateout("x2") off(list) => copy, in("x3") off(buf.as_mut_ptr()), in("x4") runs.len() as u64, in("x8") nr::BLOCK, options(nostack)) };
+    #[cfg(target_arch = "wasm32")]
+    unsafe {
+        r = toka::syscall(nr::BLOCK, cap, op, off(list), off(buf.as_mut_ptr()), runs.len() as u64, 0);
+        cmd = op;
+        copy = off(list);
+    }
+    compiler_fence(Ordering::SeqCst);
+    (r, ((cmd, copy) != (op, off(list))).then_some((cmd, copy)))
+}
+
 /// The device's write cache to the medium (SYS_BLOCK op bit 6, 2026-11-22: SYNCHRONIZE CACHE of the unit the window lies on): Some((0 or ERR, the ticks it took)), or None from a kernel that does not know the op (it leaves x1 as it went in).
 pub fn block_flush(cap: u64) -> Option<(u64, u64)> {
     let op = 64u64;

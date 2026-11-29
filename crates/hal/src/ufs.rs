@@ -1074,6 +1074,126 @@ impl UfsController {
         }
     }
 
+    /// Reads at a queue deeper than one, each command its own place (2026-11-28, the vault process's index walks and furrow runs: a kist's 49 MB capsule read in 526 ms, most of it some two thousand single-block commands one at a time).
+    /// `runs` are READ(10) commands of `lun`, each (lba, n) with n from 1 to RUN_MAX blocks and every n together at most RUN_MAX; run k lands right after run k - 1 in `buf` (device DMA memory, identity-mapped), up to `depth` (1 to QUEUE_MOST) commands in flight at once in transfer slots 1 to `depth`.
+    /// Whether every command completed with OCS 0 and SCSI status 0.
+    /// A command of more than one block needs the PRDT's stride (`PRDT_STRIDE` 16 or 128) and runs on (`RUNS_ON`); without them every command goes as `read_run_lun` sends it, one after another.
+    pub fn read_list_lun(&self, lun: u8, runs: &[(u32, usize)], depth: usize, buf: usize) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        let stride = PRDT_STRIDE.load(Relaxed) as usize;
+        let multi = runs.iter().any(|r| r.1 > 1);
+        if multi && !(RUNS_ON.load(Relaxed) && (stride == 16 || stride == 128)) {
+            let mut at = buf;
+            for &(lba, n) in runs {
+                if !self.run(lun, lba, n, at, false) {
+                    return false;
+                }
+                at += n << 12;
+            }
+            return true;
+        }
+        // A single-entry command's one entry lies at offset 0 under either stride (`PRDT_STRIDE`), so single blocks go queued before the stride is known.
+        let stride = if stride == 16 || stride == 128 { stride } else { 16 };
+        let total: usize = runs.iter().map(|r| r.1).sum();
+        self.h8_wake();
+        let t0 = ticks();
+        unsafe {
+            let list = &raw mut UFS_BUF.utrd as *mut u32;
+            let q = &raw mut QUEUE;
+            // Slot s's command descriptor: a READ(10) UPIU of run k, its tag the slot, the PRDT the run's blocks at their place in buf.
+            let fill = |s: usize, lba: u32, n: usize, at: usize| {
+                let u = &raw mut (*q)[s - 1];
+                core::ptr::write_bytes(u as *mut u8, 0, 1024);
+                let c = &raw mut (*u).cmd_upiu as *mut u8;
+                let cdb = rw10(scsi::READ_10, lba, n as u16);
+                for (k, b) in [upiu::COMMAND, upiu::FLAG_READ, lun, s as u8, 0].iter().enumerate() {
+                    c.add(k).write(*b);
+                }
+                for (k, b) in ((n << 12) as u32).to_be_bytes().iter().enumerate() {
+                    c.add(12 + k).write(*b);
+                }
+                for (k, b) in cdb.iter().enumerate() {
+                    c.add(16 + k).write(*b);
+                }
+                let p = &raw mut (*u).prdt as *mut u8;
+                core::ptr::write_bytes(p, 0, n * stride);
+                for i in 0..n {
+                    prdt_at(p, i * stride, at + (i << 12));
+                }
+                let ucd = u as usize as u64;
+                let d = list.add(s * 8);
+                d.write_volatile((1 << 24) | (2 << 25));
+                d.add(1).write_volatile(0);
+                d.add(2).write_volatile(0xF);
+                d.add(3).write_volatile(0);
+                d.add(4).write_volatile(ucd as u32);
+                d.add(5).write_volatile((ucd >> 32) as u32);
+                d.add(6).write_volatile((0x0080 << 16) | 0x0080);
+                d.add(7).write_volatile((0x0100 << 16) | n as u32);
+                crate::mmio::cache_clean(u as usize, 1024 + n * stride);
+                crate::mmio::cache_clean(d as usize, 32);
+            };
+            crate::mmio::cache_clean(buf, total << 12);
+            core::arch::asm!("dsb sy");
+            let nexus_before = self.hci(vs::UTRL_NEXUS_TYPE);
+            let mask = ((1u32 << depth) - 1) << 1;
+            self.hci_w(vs::UTRL_NEXUS_TYPE, nexus_before | mask);
+            let t1 = ticks();
+            let (mut issued, mut done, mut ok, mut at) = (0usize, 0usize, 0usize, buf);
+            let mut busy = 0u32;
+            while done < runs.len() {
+                // Every free slot given the next command, one doorbell write for all of them.
+                let mut ring = 0u32;
+                for s in 1..=depth {
+                    if issued < runs.len() && busy & 1 << s == 0 {
+                        let (lba, n) = runs[issued];
+                        fill(s, lba, n, at);
+                        at += n << 12;
+                        busy |= 1 << s;
+                        ring |= 1 << s;
+                        issued += 1;
+                    }
+                }
+                if ring != 0 {
+                    core::arch::asm!("dsb sy");
+                    self.write_reg(regs::UTRLDBR, ring);
+                }
+                // Any slot of ours finished (its doorbell bit cleared), at most a second.
+                let since = ticks();
+                let mut fin;
+                loop {
+                    fin = busy & !self.read_reg(regs::UTRLDBR);
+                    if fin != 0 || ticks().wrapping_sub(since) > tick_hz() {
+                        break;
+                    }
+                }
+                if fin == 0 {
+                    UFS_LOST.fetch_add(1, Relaxed);
+                    break;
+                }
+                for s in 1..=depth {
+                    if fin & 1 << s != 0 {
+                        let d = list.add(s * 8);
+                        crate::mmio::cache_invalidate(d as usize, 32);
+                        let u = &raw const (*q)[s - 1];
+                        crate::mmio::cache_invalidate(&raw const (*u).rsp_upiu as usize, 512);
+                        ok += (d.add(2).read_volatile() & 0xFF == 0 && (*u).rsp_upiu[7] == 0) as usize;
+                        done += 1;
+                    }
+                }
+                busy &= !fin;
+            }
+            let t2 = ticks();
+            self.write_reg(regs::IS, regs::IS_UTRCS);
+            self.hci_w(vs::UTRL_NEXUS_TYPE, nexus_before);
+            crate::mmio::cache_invalidate(buf, total << 12);
+            H8_LAST_USE.store(ticks(), Relaxed);
+            CMD_TICKS[0].fetch_add(t1 - t0 + ticks() - t2, Relaxed);
+            CMD_TICKS[1].fetch_add(t2 - t1, Relaxed);
+            ok == runs.len()
+        }
+    }
+
     /// Learn the PRDT entry stride (`PRDT_STRIDE`) from blocks `lba` and `lba + 1` of `lun`, with `scratch` as six blocks of device-DMA memory: the two blocks are read a command each for reference, then together by one READ(10) whose second entry is written both at the standard offset (16) and at the inline-encryption one (128), each to its own block of `scratch` filled with a pattern; whichever receives the second block is the stride. Under either reading of the table every entry the controller takes points into `scratch`. The second block equal to the pattern: nothing learned (0), the next run asks again; the run command failing or landing anywhere else: multi-entry commands refused (1). Returns the stride as it now stands.
     pub fn probe_prdt_stride(&self, lun: u8, lba: u32, scratch: usize) -> u32 {
         use core::sync::atomic::Ordering::Relaxed;

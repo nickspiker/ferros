@@ -728,10 +728,11 @@ fn kist_step(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
                 Err(e) => Some(Err(e)),
             };
         }
-        let (value, bytes) = match crate::process::vault_answer()? {
+        let (value, reply) = match crate::process::vault_answer_whole()? {
             Ok(a) => a,
             Err(()) => return Some(Err((why::READ, "the vault process ended while the capsule was read"))),
         };
+        let bytes = &reply[8..];
         match value {
             NOTHING => return Some(Err((why::NOT_HERE, "no such capsule in the vault (stow it first)"))),
             ERR => return Some(Err((why::READ, "the vault process could not read the capsule"))),
@@ -749,7 +750,7 @@ fn kist_step(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
         let before = job.got;
         match job.arc {
             None => {
-                job.head.extend_from_slice(&bytes);
+                job.head.extend_from_slice(bytes);
                 job.got += bytes.len();
                 if job.head.len() >= job.total.min(1 << 16) {
                     // A stow's native code is known from its first bytes: refused there (never stowed from the network, SANDBOX.md), or for a stow on a development build taken unchecked (`native_ok`), with nothing more read and no arc asked for. A production build refuses it either way.
