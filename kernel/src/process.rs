@@ -2345,6 +2345,7 @@ const SYS_ARC: u64 = 40;
 const SYS_OFFER: u64 = 41;
 /// caller(reply): what the process behind a call holds that its server decides by (2026-11-12, the display's isolation: until then any app could show, draw into, raise or read the events of another app's surface by naming it). x0 the offset of a reply token the caller holds (SYS_RECV's, not yet replied) → bits 32 to 47 the surface slots that process holds (slot k as its own, or inside a region holding it whole: the display server's and the GPU service's `surfaces`; bits 0 to 3 for four surfaces until 2026-11-12), bit 8 the Settings capability (the map, the attest screen: the system's window management), bit 9 a kist (`CALLER_*`); NOTHING for a token that is no reply this process holds, or one for the kernel's own call. No capability: the token is the proof, and only the server the call came to holds it. A kernel from before answers ERR (no such syscall), which a server takes as a refusal.
 /// x1, since 2026-11-18 (docs/CAMERA.md "Serving while a frame waits"; the Pro that day: the camera driver sat 14 years in a frame's wait for a holder already gone): a word in the server's arc, 8-aligned as SYS_WAIT takes one (0 none, as before): the end of the process behind the call watched (`end_watch`). When that process ends, any way (`end_process`, `kill_locked`), the kernel sets bit 63 of the word (an atomic or, so a count the server keeps in the low bits stays whole) and wakes the server's threads waiting on it (`end_watch_ring`), so a server learns its holder is gone in the wait it already makes, with no poll and no call to fail first. The answer then carries `CALLER_WATCHED`; a kernel from before ignores x1 and never sets it. One watch a process: a second moves it.
+/// x2 = 1, since 2026-11-28 (payloads/touch, a cursor per reader): which process is behind the call, as `CALLER_PROCESS` | its epoch, a number no other process ever gets (`EPOCH`, counted up at every spawn, never reused) and the same for every call it makes; x1 is not read then. The reply token itself names nothing (a keyed hash with a fresh nonce, `mint`), and the holds `caller` answers are not one process's. A kernel from before ignores x2 and answers the holds, which never carry bit 63.
 const SYS_CALLER: u64 = 42;
 /// notify(op, …): notes, what kists have waiting on the person (notify.rs, docs/NOTIFY.md; owner, 2026-11-12: "I think we try it with the in view, it can notify me, out of view, silent"). No capability for a kist: the kernel knows it by its capsule. Op 0 post: x1/x2 a note (ferros_kist::note, at most note::MAX bytes), a kist's own; or, from a Settings holder that is not a kist, x3 its Settings token and x4 a 32-byte source, the system's note on a kist's behalf → the note's number (0-15) | the kind the kernel decided << 8; NOTHING nobody present, or the kist at a count (WAITING waiting, or POSTS since the person last looked); ERR not a note. Op 1 withdraw: x1 the number (G#FF all) of the caller's own, or the system's with x2 a Settings token and x3 the source → how many went. Op 2, a kist: the note the person opened (x1 its number, x2/x3 a buffer) → the document's length (written whole if it fits), NOTHING when that is not the one opened. Ops 3-6 for a Settings holder that is not a kist (the deck): 3 the list (x1 the token, x2/x3 a buffer) → how many, each `notify::REC` bytes; 4 the doorbell (x1 a word, x2 the token; `BELL_NOTES`); 5 seen (x1 the token, x2 a 32-byte source, x3 a number or G#FF, x4 1 the person opened that note) → how many went; 6 one note's document (x1 the token, x2 [source 32][number u8], x3/x4 a buffer) → its length, NOTHING none. ERR for anything else.
 const SYS_NOTIFY: u64 = 43;
@@ -2371,6 +2372,8 @@ pub const CALLER_SETTINGS: u64 = 1 << 8;
 pub const CALLER_KIST: u64 = 1 << 9;
 /// SYS_CALLER's answer when its x1 word now watches the caller's end (`end_watch`).
 pub const CALLER_WATCHED: u64 = 1 << 62;
+/// SYS_CALLER x2 = 1's mark on the caller's epoch.
+pub const CALLER_PROCESS: u64 = 1 << 63;
 pub const ARC_GROW: u64 = 0;
 pub const ARC_SHRINK: u64 = 1;
 pub const ARC_SIZE: u64 = 2;
@@ -7991,6 +7994,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             };
             f.x[0] = match behind {
                 None => NOTHING,
+                // x2 = 1: which process it is.
+                Some((_, epoch)) if f.x[2] == 1 => CALLER_PROCESS | epoch,
                 // x1: its end watched, when the word is the server's (`end_watch`); a word outside its arc resolves or traps (`bad_buf`), and the answer is ERR.
                 Some((holds, epoch)) if f.x[1] != 0 => match end_watch(p, pi, f.x[1], epoch) {
                     true => holds | CALLER_WATCHED,

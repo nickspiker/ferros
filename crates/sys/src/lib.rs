@@ -2883,6 +2883,18 @@ pub fn caller(token: &[u8; 32]) -> Option<u64> {
     }
 }
 
+/// `caller_process`'s mark from the kernel (SYS_CALLER x2 = 1, 2026-11-28).
+pub const CALLER_PROCESS: u64 = 1 << 63;
+
+/// Which process is behind a call this process holds (kernel SYS_CALLER x2 = 1): its epoch, a number no other process ever gets and the same for every call it makes while it lives, so a server can keep state per caller (payloads/touch, a cursor per reader). The reply token names nothing (fresh for every call), and `caller`'s holds are not one process's. None for a token that is no call of this process's, or on a kernel from before 2026-11-28 (it answers the holds, which never carry `CALLER_PROCESS`).
+pub fn caller_process(token: &[u8; 32]) -> Option<u64> {
+    match svc(nr::CALLER, off(token.as_ptr()), 0, 1, 0, 0) {
+        ERR | NOTHING => None,
+        h if h & CALLER_PROCESS != 0 => Some(h & !CALLER_PROCESS),
+        _ => None,
+    }
+}
+
 /// `caller_watch`'s answer when the kernel now watches the caller's end (kernel SYS_CALLER x1, 2026-11-18).
 pub const CALLER_WATCHED: u64 = 1 << 62;
 /// The bit the kernel sets in a `caller_watch` word when the process behind the call ends.
