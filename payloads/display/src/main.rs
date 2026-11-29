@@ -9139,7 +9139,7 @@ fn server(grants: u64) -> ! {
                         out[0] = 2;
                     }
                 }
-                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77) => {
+                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 78) => {
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     let band = unsafe { PAGE_BAND };
                     if collect {
