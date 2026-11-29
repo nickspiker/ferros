@@ -197,6 +197,11 @@ pub async fn cmd(args: &[String]) {
     let r = match (sub.as_str(), args.len()) {
         ("list", 1) => list(&link).await,
         ("dump", 3) => dump(&link, &args[1], &args[2]).await,
+        // read <lu> <first> <last> <out>: blocks first..=last of LU lu, the way dump reads a named partition, for a region inside one (the logical partitions of `super`, 2026-11-29).
+        ("read", 5) => match (args[1].parse::<u8>(), args[2].parse::<u64>(), args[3].parse::<u64>()) {
+            (Ok(lu), Ok(first), Ok(last)) if lu < LUS && first <= last => read(&link, lu, first, last, &args[4]).await,
+            _ => Err(format!("read takes an LU of 0-7 and first <= last, not {} {} {}", args[1], args[2], args[3])),
+        },
         ("gpt", 4) => match args[1].parse::<u8>() {
             Ok(lu) if lu < LUS => gpt(&link, lu, &args[2], &args[3]).await,
             _ => Err(format!("LU {} is not one of 0-7", args[1])),
@@ -229,6 +234,14 @@ async fn dump(link: &UsbLink, name: &str, out: &str) -> Result<(), String> {
     let n = range(link, e.lu, e.first, e.last, &mut f).await?;
     f.flush().map_err(|e| format!("{out}: {e}"))?;
     println!("{name} LU A#{} LBA A#{}..=A#{} A#{n} bytes", e.lu, e.first, e.last);
+    Ok(())
+}
+
+async fn read(link: &UsbLink, lu: u8, first: u64, last: u64, out: &str) -> Result<(), String> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?);
+    let n = range(link, lu, first, last, &mut f).await?;
+    f.flush().map_err(|e| format!("{out}: {e}"))?;
+    println!("LU A#{lu} LBA A#{first}..=A#{last} A#{n} bytes");
     Ok(())
 }
 
