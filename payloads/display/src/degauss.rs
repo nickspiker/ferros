@@ -1,12 +1,15 @@
 //! The screenshot's degauss (owner, 2026-11-22: "a degauss effect, first frame, values *2, then /1.5 then *1.25 then /1.125, etc."): the sign that the helm's two-finger slide took a screenshot.
-//! Shown frame k after the capture shows the captured frame with every pixel's light times 1 + 2^-k on even k and over it on odd k, each relative to the true image (never cumulative): ×2, ÷1.5, ×1.25, ÷1.125, ×1.0625, ÷1.03125 …
+//! Shown frame k after the capture shows the captured frame with every pixel's light times 2^(1 / DECAY^k) on even k and over it on odd k, each relative to the true image (never cumulative): a proper degauss, the swing's log amplitude shrinking by DECAY (1.25) a frame since 2026-11-29 (until then 1 + 2^-k: ×2, ÷1.5, ×1.25, ÷1.125 …, which the owner found too brief).
 //! The light is the working value's (VSF RGB, gamma 2, so a light factor f is √f on the value), thru the bake's own roll-off: light past white goes into the panel's headroom as every pixel's does, tanh in root space, never a clamp.
 //! It ends at the first step whose largest move of any baked code is under one 8-bit code step (`end`); that frame and every one after is the true image.
 //! Pure maths, no NEON: tools/degauss tests it on the host. main.rs `degauss_step` runs it, one step per shown frame.
 
-/// The light factor at step k: 1 + 2^-k, multiplied on even k, divided on odd k.
+/// How much the swing shrinks a step: the amplitude in stops is divided by this each shown frame (owner, 2026-11-29: "keep it proper log decay so could we do a base of 1.25 instead", the series of 1 + 2^-k being "too brief"). Not a power of two: the owner's own number, to be looked at on a capture.
+pub const DECAY: f32 = 1.25;
+
+/// The light factor at step k, a proper degauss (owner, 2026-11-29): an alternating swing whose amplitude in stops is exactly 1 / DECAY^k, so 2^(1 / DECAY^k) on even k and its inverse on odd k; the first swing a stop (×2), since anything past it pins white thru the roll-off.
 pub fn factor(k: u32) -> f32 {
-    let f = 1. + 1. / (1u64 << k) as f32;
+    let f = libm::exp2f(libm::powf(1. / DECAY, k as f32));
     if k & 1 == 0 { f } else { 1. / f }
 }
 
@@ -21,8 +24,8 @@ const FIELD_TOP: u32 = 1 << 2;
 const SAMPLES_PER_UNIT: u32 = 1 << 8;
 /// One 8-bit panel code in the bake's Q16 (`b >> 8` the code the link takes).
 pub const CODE_STEP: f32 = (1 << 8) as f32;
-/// Steps past this one are not looked at: by then a step moves nothing on any panel (2^-24 of a light).
-const STEPS_MAX: u32 = 1 << 5;
+/// Steps past this one are not looked at: by then the swing is under 2^-9 of a stop at DECAY 1.25 (1.25^-64), under a code step on any panel.
+const STEPS_MAX: u32 = 1 << 6;
 
 /// A grey working value `v` (white 1) baked, as bake.rs does it with the E gain at 1 (the largest a channel has): the roll-off tanh²(kb·v) as a share of the peak, the panel's 1/γ, as a code of `top` (bake.rs `TOP`, Q16).
 pub fn code(kb: f32, gamma: f32, top: f32, v: f32) -> f32 {

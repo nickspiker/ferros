@@ -41,17 +41,17 @@ mod tests {
 
     #[test]
     fn the_owners_sequence() {
-        // "first frame, values *2, then /1.5 then *1.25 then /1.125, etc.": each relative to the true image.
-        let want = [2., 1. / 1.5, 1.25, 1. / 1.125, 1.0625, 1. / 1.03125, 1.015625, 1. / 1.0078125];
+        // A proper degauss (owner, 2026-11-29: "keep it proper log decay ... a base of 1.25"): the first swing a stop (×2), then ÷2^0.8, ×2^0.64, ÷2^0.512, each relative to the true image.
+        let want = [2., 1. / libm::exp2f(0.8), libm::exp2f(0.64), 1. / libm::exp2f(0.512)];
         for (k, &w) in want.iter().enumerate() {
             let f = factor(k as u32);
-            assert!((f - w).abs() <= w * f32::EPSILON, "step {k}: {f} against {w}");
+            assert!((f - w).abs() <= w * f32::EPSILON * 4., "step {k}: {f} against {w}");
         }
-        // Alternating about 1, each step's distance from 1 (as a light factor, 1 + 2^-k) half the one before.
-        for k in 0..20u32 {
+        // Alternating about 1, each step's amplitude in stops exactly the one before over DECAY.
+        for k in 0..40u32 {
             let f = factor(k);
-            let up = if k & 1 == 0 { f } else { 1. / f };
-            assert!((up - 1. - libm::exp2f(-(k as f32))).abs() <= f32::EPSILON * 4., "step {k}");
+            let stops = libm::log2f(if k & 1 == 0 { f } else { 1. / f });
+            assert!((stops - libm::powf(1. / DECAY, k as f32)).abs() <= 1e-5, "step {k}: {stops} stops");
             assert_eq!(f > 1., k & 1 == 0, "step {k} on the wrong side of 1");
         }
         // The working value's scale is the light factor's root (gamma 2).
@@ -72,8 +72,8 @@ mod tests {
                     assert!(largest_move(k, g, TOP, j) >= CODE_STEP, "γ {g} white {wp}: step {j} moves under a code");
                 }
                 assert!(largest_move(k, g, TOP, e) < CODE_STEP);
-                // Six steps on both panels at every brightness: ×2, ÷1.5, ×1.25, ÷1.125, ×1.0625, ÷1.03125, then the true image.
-                assert_eq!(e, 6, "γ {g} white {wp}");
+                // Seventeen steps on both panels at every brightness with DECAY 1.25 (2026-11-29): the swing from one stop down by 1.25 a frame until a step moves no code, then the true image.
+                assert_eq!(e, 17, "γ {g} white {wp}");
             }
         }
         // The moves, in 8-bit codes, at the Pro's brightest.
