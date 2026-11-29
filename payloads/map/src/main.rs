@@ -2814,10 +2814,12 @@ impl Map {
         if z == Z_ONE {
             return;
         }
+        // To the nearest unit, not toward zero (owner, 2026-11-29: "How often do we reorient and tare the deck so it doesn't eventually go into infinity land or 0 land?"): a truncation each release shrank every place and radius by up to a unit a gesture, always the same way, so a deck pinched hundreds of times crept toward the centre and the floor; rounded, the drift is a random walk of half a unit with no bias.
+        let near = |v: i64| (v * z + (Z_ONE >> 1)).div_euclid(Z_ONE);
         for i in 0..self.deck.n() {
-            self.deck.circles[i].at.x = self.deck.circles[i].at.x * z / Z_ONE;
-            self.deck.circles[i].at.y = self.deck.circles[i].at.y * z / Z_ONE;
-            self.deck.circles[i].r = (self.deck.circles[i].r * z / Z_ONE).max(1);
+            self.deck.circles[i].at.x = near(self.deck.circles[i].at.x);
+            self.deck.circles[i].at.y = near(self.deck.circles[i].at.y);
+            self.deck.circles[i].r = near(self.deck.circles[i].r).max(1);
             self.deck.circles[i].arranged = true;
         }
         // What else is kept in world units goes with it, so it shows as before: the scatter Back's tap goes to (until 2026-11-21 it kept the old scale, and a Back after a pan put the circles back at the wrong size for their places), and a travel's places and the camera it lands under (its glass offsets are the glass's, unchanged).
