@@ -244,17 +244,17 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let mut deadline = None;
         if v.shown {
             let base = ferros_sys::device_base() & 0x7F;
-            let (secs, up, share, running, theta, rate) = if st.stopwatch {
+            let (secs, up, share, running, rate) = if st.stopwatch {
                 let e = st.elapsed(now);
                 // The fill is the current minute's share, sweeping and starting again each minute as the clock's seconds ring does.
-                (e, false, (e % 60. / 60.) as f32, matches!(st.watch, Watch::Running { .. }), None, 1. / 60.)
+                (e, false, (e % 60. / 60.) as f32, matches!(st.watch, Watch::Running { .. }), 1. / 60.)
             } else {
                 let l = st.left(now);
-                (l, true, timer::drain(l, st.set), matches!(st.run, Run::Running { .. }) && !st.done(now), Some(timer::theta(st.set)), 1. / st.set)
+                (l, true, timer::drain(l, st.set), matches!(st.run, Run::Running { .. }) && !st.done(now), 1. / st.set)
             };
             let mut b = [0u8; fmt::OUT];
             let label = fmt::duration(secs, base, up, &mut b);
-            let t = Timer { stopwatch: st.stopwatch, share, running, label, theta };
+            let t = Timer { stopwatch: st.stopwatch, share, running, label };
             common::show(link, |w, focus| timer::face(w, &t, focus));
             if running {
                 // The earlier of the two moments the face changes: the fill's end half a pixel on, the digits' next reading (not a bound: both are deadlines, and the first to come is the one to wake for).

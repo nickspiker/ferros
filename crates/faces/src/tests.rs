@@ -300,8 +300,8 @@ fn timer_drain() {
 #[test]
 fn timer_face() {
     // Every state's face fits a list and draws, at rest and in focus: set, running, done, the stopwatch, a dial past six turns.
-    for (label, share, running, stopwatch, theta) in [("5:00", 1., false, false, Some(timer::theta(300.))), ("2:31", 0.5, true, false, Some(timer::theta(300.))), ("0.0", 0., true, false, Some(timer::theta(300.))), ("1:02:03", 0.05, true, true, None), ("60:00:00", 1., false, false, Some(9.))] {
-        let t = timer::Timer { stopwatch, share, running, label, theta };
+    for (label, share, running, stopwatch, _theta) in [("5:00", 1., false, false, Some(timer::theta(300.))), ("2:31", 0.5, true, false, Some(timer::theta(300.))), ("0.0", 0., true, false, Some(timer::theta(300.))), ("1:02:03", 0.05, true, true, None), ("60:00:00", 1., false, false, Some(9.))] {
+        let t = timer::Timer { stopwatch, share, running, label };
         let words = both("timer", 0, |w, focus| timer::face(w, &t, focus));
         assert_eq!(words[0], [label]);
         // In focus the same words: the mode marks are drawn, not written.

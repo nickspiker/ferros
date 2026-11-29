@@ -5,10 +5,10 @@
 //! - **In focus**: the mode marks at the top (the timer's a dial with a quarter left, the stopwatch's a dial with its crown), the one shown lit. No presets (owner, 2026-11-28: "no quick timers on the timer, just the spin dial and tap to start stop. that's it."): the dial sets the time.
 //! - **The digits** are written by the puck in the person's base (ferros_puck::fmt `duration`) and drawn as the face's label: digits and colons, no words.
 
-use crate::rotary::{self, Rotary};
+use crate::rotary::{self};
 use crate::{u, TEXT, TEXT2};
 use core::f64::consts::TAU;
-use ferros_puck::{fmt::unit, q14, turn_q16, Colour, Full, Writer};
+use ferros_puck::{q14, turn_q16, Colour, Full, Writer};
 
 /// The dial's factor a turn: one turn of the finger multiplies the time by 60.
 pub const PER_TURN: f64 = 60.;
@@ -57,12 +57,6 @@ pub fn ring_fill(x: f64) -> f64 {
     a / (a + c)
 }
 
-/// The decades' rings: the first's radius, the step inward between them, their width, and the least radius one is drawn at, as fractions of the radius.
-/// WHY the least radius: six rings fit between the needle's inner end (0.7) and the track's inside; the sixth is 60^6 s, about 1500 years, so a dial turned past it draws no more rings and loses nothing a timer reads.
-const RING0: f32 = 0.68;
-const RING_STEP: f32 = 1. / (1 << 6) as f32;
-const RING_W: f32 = 1. / (1 << 7) as f32;
-const RING_LOW: f32 = 0.6;
 
 /// The mode marks: their centres' radius and turn either side of the top, their size and how near a tap must land.
 const MODE_R: f32 = 0.52;
@@ -119,8 +113,6 @@ pub struct Timer<'a> {
     pub running: bool,
     /// The time in the middle, as the puck wrote it in the person's base.
     pub label: &'a str,
-    /// The time set in turns of the dial (`theta`), drawn as the decades' rings; None draws none (the stopwatch, which no finger sets).
-    pub theta: Option<f64>,
 }
 
 fn quiet(on: bool) -> Colour {
@@ -146,29 +138,24 @@ fn stopwatch_mark(w: &mut Writer, on: bool) -> Result<(), Full> {
     Ok(())
 }
 
-/// The decades' rings for a dial at θ turns: ring k fills clockwise from the top as θ goes from k to k + 1 (`ring_fill`), its opacity with it, so it comes out of nothing; full once the dial has passed that turn.
-fn rings(w: &mut Writer, theta: f64) -> Result<(), Full> {
-    let mut k = 0;
-    loop {
-        let r = RING0 - k as f32 * RING_STEP;
-        // A ring for each turn the dial has started (θ past k), while one fits (`RING_LOW`).
-        if theta <= k as f64 || r < RING_LOW {
-            return Ok(());
-        }
-        let f = ring_fill(theta - k as f64);
-        w.arc(0, 0, u(r), u(RING_W), 0, (f * 65535.) as u16, TEXT2.alpha((f * 255.) as u8))?;
-        k += 1;
-    }
-}
+/// The pie's radius, as a fraction of the square's: inside the circle's edge, the mode marks' ring outside it in focus.
+const PIE_R: f32 = 0.84;
+/// The digits' height, a fraction of the radius: the widest reading (h:mm:ss, eight glyphs) inside the pie.
+const DIGITS: f32 = 0.2;
 
+/// The timer as a pie (owner, 2026-11-28: "think pie chart. remember the logo?"): the time left a solid sector from the top, counterclockwise, draining as it runs out (the stopwatch's filling the same way with each minute), the digits over it in the middle; no track, no needle, no rings.
 pub fn face(w: &mut Writer, t: &Timer, focus: bool) -> Result<(), Full> {
     if focus {
         timer_mark(w, !t.stopwatch)?;
         stopwatch_mark(w, t.stopwatch)?;
     }
-    if let Some(th) = t.theta {
-        rings(w, th)?;
-    }
-    let r = Rotary { value: Some(t.share), lo: 0., hi: 1., second: None, clockwise: false, track: 1., unit: unit::NONE, places: 0, colour: if t.running { TEXT } else { TEXT2 }, notes: &[], label: Some(t.label) };
-    rotary::face(w, &r, focus)
+    // The sector: the arc op runs clockwise from `from` for `sweep`, so a sector that ends at the top and reaches `share` of a turn back from it starts at 1 - share; its band as wide as its radius, so it is filled to the centre. WHY the bound: a whole turn is 65536 in Q16, one past the u16, so the full pie (the time set, nothing run) is 65535, short by a 65536th of a turn, under a pixel.
+    let share = t.share;
+    let from = ((1. - share) * 65536.) as u16;
+    let sweep = (share * 65536.).min(65535.) as u16;
+    let colour = if t.running { TEXT } else { TEXT2 };
+    w.arc(0, 0, u(PIE_R * 0.5), u(PIE_R), from, sweep, colour.alpha(3 << 5))?;
+    w.text(0, q14(0.02), u(DIGITS), TEXT, t.label)?;
+    crate::sky(w)?;
+    Ok(())
 }
