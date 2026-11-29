@@ -2338,14 +2338,32 @@ impl Map {
                 }
             }
         }
+        self.size_unkept(held);
         self.with_settings(held);
         self.push_apart(MAX);
         self.send_scene();
     }
 
+    /// A circle without a kept place takes the median radius of those with one (2026-11-29): its seed, `radius_of`, is a fixed count of world units, and the world is rescaled at every tare (`renormalise`), so a kist stowed after a few pinches came out at 26 units beside circles of 400 to 870 (Toddler draw, a dot on the deck) and then capped every other's size thru `radius_limits`. A kept circle under the ratio's floor of that median is raised to it the same way, at every load: it was placed by the same seed once.
+    fn size_unkept(&mut self, held: u32) {
+        let n = self.deck.n();
+        let mut rs: Vec<i64> = (0..n).filter(|&i| held >> i & 1 != 0).map(|i| self.deck.circles[i].r).collect();
+        if rs.is_empty() {
+            return;
+        }
+        rs.sort_unstable();
+        let m = rs[rs.len() / 2];
+        for i in 0..n {
+            if held >> i & 1 == 0 || self.deck.circles[i].r * RADIUS_RATIO < m {
+                self.deck.circles[i].r = m;
+            }
+        }
+    }
+
     /// The places kept by hand (`load_places`), then every circle still at its seeded place moved with the settings circle: the seeded fit is about the settings circle at the origin, and a kist circle stowed after the person moved settings would otherwise land far from it, off the view they keep.
     fn load_places_near(&mut self) -> usize {
         let kept = self.load_places();
+        self.size_unkept(kept);
         self.with_settings(kept);
         kept.count_ones() as usize
     }
