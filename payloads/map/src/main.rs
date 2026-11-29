@@ -6916,11 +6916,13 @@ impl Map {
                         } else {
                             let Some(k) = self.kist(i) else { return };
                             if !k.unanswered() {
+                                // A puck has no window to wait for (docs/PUCKS.md: it is up or not, never in front), so it starts with no flight (2026-11-29: the Tide puck tapped flew the camera into its circle and the deck stayed there, zoomed all the way in, waiting for a window that never comes).
+                                let puck = k.is_puck();
                                 // A circle glowing for you opens its kist at its latest note (docs/NOTIFY.md "A tap").
                                 self.opening = self.latest_note(&capsule);
                                 // Launched first, so the kist's load starts at once; started, the flight into its circle shows the tap took while it loads (`launch_flight`). Running already, its window comes to the front (a cut); refused, nothing flies.
                                 let t = now();
-                                if self.launch(i) == ferros_kist::launch::STARTED && !self.app_front {
+                                if self.launch(i) == ferros_kist::launch::STARTED && !self.app_front && !puck {
                                     self.launch_flight(i, capsule, t);
                                 }
                                 return;
