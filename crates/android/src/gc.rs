@@ -49,7 +49,8 @@ impl Types {
         let u32_at = |off: usize| unsafe { ((app + off) as *const u32).read() };
         let addr = |off: usize| app.wrapping_add(u32_at(off) as i32 as isize as usize);
         let count = u32_at(abi::APP_CLASS_COUNT) as usize;
-        let ids: Vec<u32> = (0..abi::LIBRARY_CLASSES.len()).map(|k| u32_at(abi::APP_LIBRARY_IDS + 4 * k)).collect();
+        // The library classes' ids, then the library's own classes' (abi.rs `OWN_CLASSES`), whose kinds follow `LIBRARY_CLASSES`' in the same numbering.
+        let ids: Vec<u32> = (0..abi::LIBRARY_CLASSES.len()).map(|k| u32_at(abi::APP_LIBRARY_IDS + 4 * k)).chain((0..abi::OWN_CLASSES.len()).map(|k| u32_at(abi::APP_OWN_IDS + 4 * k))).collect();
         let list = app + u32_at(abi::APP_STATIC_REFS) as usize;
         let n = unsafe { (list as *const u32).read() } as usize;
         let static_refs = (0..n).map(|k| unsafe { ((list + 4 + 4 * k) as *const u32).read() }).collect();
@@ -58,6 +59,36 @@ impl Types {
         Types { table, lib, shadow: addr(abi::APP_SHADOW), statics: addr(abi::APP_STATICS), static_refs }
     }
 }
+
+/// The method class `class` runs for library dispatch index `d` (docs/APK.md "Library dispatch", toka's class table `CLASS_OVERRIDES`): its address, or None where the class has no override for it.
+/// The list is sorted by index (toka emits it so), searched by halving.
+///
+/// # Safety
+/// `table` is the class table toka emitted, `class` one of its class ids.
+pub unsafe fn override_of(table: usize, class: usize, d: u32) -> Option<usize> {
+    let e = table + class * abi::CLASS_ENTRY;
+    let off = unsafe { ((e + abi::CLASS_OVERRIDES) as *const i32).read() };
+    if off == 0 {
+        return None;
+    }
+    let list = table.wrapping_add(off as isize as usize);
+    let n = unsafe { (list as *const u32).read() } as usize;
+    let pair = |k: usize| unsafe { ((list + 8 + 8 * k) as *const u32).read() };
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        let at = pair(mid);
+        if at == d {
+            let rel = unsafe { ((list + 12 + 8 * mid) as *const i32).read() };
+            return Some(table.wrapping_add(rel as isize as usize));
+        }
+        if at < d { lo = mid + 1 } else { hi = mid }
+    }
+    None
+}
+
+/// The library's own classes' kinds, after `LIBRARY_CLASSES`' (abi.rs `OWN_CLASSES`).
+const OWN: usize = abi::LIBRARY_CLASSES.len();
 
 /// Each class id's library class: up its chain in the class table to the first id the app table names for a library class (a library class's own superclass is 0 there, so the walk ends at it or at Object's 0).
 ///
@@ -290,15 +321,78 @@ impl Heap {
                 }
             }
         }
+        // The area's words that hold references, by the library class the object is one of.
+        let mask: u8 = match kind {
+            abi::ACTIVITY => crate::app::ACTIVITY_REFS,
+            abi::CONTEXT_WRAPPER | abi::APPLICATION => crate::app::WRAPPER_REFS,
+            abi::THROWABLE => (1 << crate::jlang::MESSAGE) | (1 << crate::jlang::CAUSE),
+            abi::ENUM => crate::util::ENUM_REFS,
+            abi::ATOMIC_REFERENCE | abi::THREAD_LOCAL | abi::REFERENCE => crate::util::VALUE_REFS,
+            abi::LOCALE => crate::util::LOCALE_REFS,
+            // A handler's looper and callback (words 0 and 1); a TypedArray's theme (word 1).
+            abi::HANDLER => 0b11,
+            abi::TYPED_ARRAY => 0b10,
+            abi::DRAWABLE => crate::drawable::REFS,
+            abi::WINDOW => crate::widget::WINDOW_REFS,
+            abi::LAYOUT_INFLATER => crate::inflate::REFS,
+            abi::PACKAGE_INFO => crate::services::PACKAGE_INFO_REFS,
+            abi::INTENT => crate::intent::INTENT_REFS,
+            abi::COMPONENT_NAME => crate::intent::COMPONENT_REFS,
+            abi::PROVIDER_INFO => crate::providers::INFO_REFS,
+            abi::CONTENT_PROVIDER => crate::providers::PROVIDER_REFS,
+            abi::THREAD => crate::concurrent::THREAD_REFS,
+            abi::THREAD_POOL_EXECUTOR | abi::SCHEDULED_POOL | abi::ABSTRACT_EXECUTOR => crate::concurrent::EXECUTOR_REFS,
+            abi::FUTURE_TASK => crate::concurrent::TASK_REFS,
+            abi::SIMPLE_DATE_FORMAT => crate::jtime::FORMAT_REFS,
+            k if k == OWN + abi::OWN_TASK => crate::concurrent::TASK_REFS,
+            k if k == OWN + abi::OWN_EXECUTOR => crate::concurrent::EXECUTOR_REFS,
+            // A logger's name (word 0); a log record's level, message, logger name and thrown (words 0 to 3).
+            abi::LOGGER => 0b1,
+            abi::LOG_RECORD => 0b1111,
+            k if k == OWN + abi::OWN_ITER || k == OWN + abi::OWN_VIEW => 1,
+            k if k == OWN + abi::OWN_ENTRY => 0b111,
+            // An editor's preferences (word 0).
+            k if k == OWN + abi::OWN_PREFS_EDITOR => 1,
+            _ => 0,
+        };
+        for w in 0..abi::AREA_WORDS {
+            if mask >> w & 1 != 0 {
+                self.mark(unsafe { word(p, 1 + w) } as i64);
+            }
+        }
         match kind {
-            abi::VIEW => self.mark(unsafe { crate::view::context(p as i64) }),
-            abi::ACTIVITY => self.mark(unsafe { crate::app::content_view(p as i64) }),
+            k if crate::widget::is_view_kind(k) => {
+                self.mark(unsafe { crate::view::context(p as i64) });
+                if let Some(s) = unsafe { crate::widget::state_if(p as i64) } {
+                    let mut refs = Vec::new();
+                    s.refs(|r| refs.push(r));
+                    for r in refs {
+                        self.mark(r);
+                    }
+                }
+            }
+            abi::TYPED_ARRAY => {
+                for &r in unsafe { crate::resources::typed_strings(p as i64) } {
+                    self.mark(r);
+                }
+            }
             abi::ARRAY_LIST => {
                 for &r in unsafe { crate::lang::elements(p as i64) } {
                     self.mark(r);
                 }
             }
             abi::CANVAS => self.mark(unsafe { crate::canvas::target(p as i64) }),
+            abi::ATOMIC_REFERENCE_ARRAY => {
+                for &r in unsafe { crate::jutil::cells(p as i64) }.iter() {
+                    self.mark(r);
+                }
+            }
+            abi::HASH_MAP | abi::HASH_SET | abi::ENUM_MAP | abi::ENUM_SET | abi::WEAK_HASH_MAP | abi::BUNDLE => {
+                for &(_, k, v) in unsafe { crate::collections::table(p as i64) }.iter() {
+                    self.mark(k);
+                    self.mark(v);
+                }
+            }
             _ => {}
         }
     }
@@ -308,6 +402,16 @@ impl Heap {
         let Some(t) = &self.types else { return };
         match t.lib[header as u32 as usize] as usize {
             abi::ARRAY_LIST => unsafe { crate::lang::free_list(p as i64) },
+            abi::STRING_BUILDER => unsafe { crate::jstring::free_builder(p as i64) },
+            abi::HASH_MAP | abi::HASH_SET | abi::ENUM_MAP | abi::ENUM_SET | abi::WEAK_HASH_MAP | abi::BUNDLE => unsafe { crate::collections::free_table(p as i64) },
+            abi::BIT_SET => unsafe { crate::jutil::free_bits(p as i64) },
+            abi::ATOMIC_REFERENCE_ARRAY => unsafe { crate::jutil::free_cells(p as i64) },
+            abi::THEME => unsafe { crate::resources::free_theme(p as i64) },
+            abi::CANVAS => unsafe { crate::canvas::free_saves(p as i64) },
+            k if crate::widget::is_view_kind(k) => unsafe { crate::widget::free_state(p as i64) },
+            k if k == OWN + abi::OWN_ATTRS => unsafe { crate::inflate::free_attrs(p as i64) },
+            k if k == OWN + abi::OWN_PREFS_EDITOR => unsafe { crate::prefs::free_editor(p as i64) },
+            abi::TYPED_ARRAY => unsafe { crate::resources::free_typed_array(p as i64) },
             abi::BITMAP => {
                 let n = unsafe { crate::bitmap::free(p as i64) };
                 self.external -= n;
@@ -324,7 +428,8 @@ impl Heap {
         // The shadow stack, innermost frame first: [the previous frame][its slot count][its slots].
         let mut frame = unsafe { (shadow as *const usize).read() };
         while frame != 0 {
-            let n = unsafe { word(frame, 1) } as usize;
+            // The count's low 32 bits; the method's index above them (abi.rs `FRAME_METHOD_SHIFT`).
+            let n = unsafe { word(frame, 1) } as u32 as usize;
             for k in 0..n {
                 self.mark(unsafe { word(frame, 2 + k) } as i64);
             }
@@ -705,6 +810,29 @@ mod tests {
         for (k, &n) in kept.iter().enumerate() {
             assert!(alive(h, n));
             assert_eq!(unsafe { word(n, 2) }, 4 * k as u64);
+        }
+    }
+
+    /// A class's override list as toka lays it ([count][0] then sorted (index, method from the table) pairs): each index found by halving, a missing one none, a class with no list none.
+    #[test]
+    fn overrides_are_found_by_index() {
+        let entry = abi::CLASS_ENTRY;
+        let mut t = vec![0u8; 2 * entry];
+        let list = t.len();
+        t.extend_from_slice(&3u32.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        for (d, rel) in [(1u32, 100i32), (4, 200), (9, -300)] {
+            t.extend_from_slice(&d.to_le_bytes());
+            t.extend_from_slice(&rel.to_le_bytes());
+        }
+        t[entry + abi::CLASS_OVERRIDES..][..4].copy_from_slice(&(list as u32).to_le_bytes());
+        let base = t.as_ptr() as usize;
+        unsafe {
+            assert_eq!(override_of(base, 1, 4), Some(base + 200));
+            assert_eq!(override_of(base, 1, 1), Some(base + 100));
+            assert_eq!(override_of(base, 1, 9), Some(base.wrapping_sub(300)));
+            assert_eq!(override_of(base, 1, 5), None);
+            assert_eq!(override_of(base, 0, 4), None);
         }
     }
 }

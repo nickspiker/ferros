@@ -28,27 +28,48 @@ pub const LIB_MAIN: u32 = 0;
 pub const LIB_TEXT: u32 = 1;
 pub const LIB_ALLOC: u32 = 2;
 pub const LIB_ALLOC_QUIET: u32 = 3;
+/// The library's `fmod` (dex/abi.rs `FMOD`), for Java's floating remainder.
+pub const LIB_FMOD: u32 = 4;
+/// The library's word for a member it lacks (dex/abi.rs `MISSING`).
+pub const LIB_MISSING: u32 = 6;
+/// A DEX class's initializer (dex/compile.rs `init_function`, docs/APK.md "Class initialisation"), by class id.
+pub const NS_CLINIT: u32 = 5;
 
-/// A data symbol's index: its kind in the high 16 bits, which one in the low.
-pub const DATA_GLOBALS: u32 = 0 << 16;
-pub const DATA_TABLE: u32 = 1 << 16;
-pub const DATA_MEMORY: u32 = 2 << 16;
-pub const DATA_MEMORY_PAGES: u32 = 3 << 16;
-pub const DATA_SEGMENT: u32 = 4 << 16;
+/// A data symbol's index: its kind in the high 8 bits, which one in the low 24 (a program of 2^16 string constants and more, as Google Keep's A#83251, needs more than 16).
+pub const DATA_GLOBALS: u32 = 0 << 24;
+pub const DATA_TABLE: u32 = 1 << 24;
+pub const DATA_MEMORY: u32 = 2 << 24;
+pub const DATA_MEMORY_PAGES: u32 = 3 << 24;
+pub const DATA_SEGMENT: u32 = 4 << 24;
 /// The second register (x1) the last `syscall` answered, for `syscall_x1` (one cell: toka images run one thread today).
-pub const DATA_SYSCALL_X1: u32 = 5 << 16;
-/// The DEX path's data (dex/compile.rs): the class table and its vtables, the static fields, the heap's bump cell and the heap, each string constant, each class object, each fill-array-data payload.
-pub const DATA_CLASSES: u32 = 6 << 16;
-pub const DATA_STATICS: u32 = 7 << 16;
-pub const DATA_HEAP_NEXT: u32 = 8 << 16;
-pub const DATA_HEAP: u32 = 9 << 16;
-pub const DATA_STRING: u32 = 10 << 16;
-pub const DATA_CLASS_OBJECT: u32 = 11 << 16;
-pub const DATA_ARRAY: u32 = 12 << 16;
+pub const DATA_SYSCALL_X1: u32 = 5 << 24;
+/// The DEX path's data (dex/compile.rs): the class table and its vtables, the static fields, the heap's bump cell and the heap, each string constant, each class's class object (by class id), each fill-array-data payload.
+pub const DATA_CLASSES: u32 = 6 << 24;
+pub const DATA_STATICS: u32 = 7 << 24;
+pub const DATA_HEAP_NEXT: u32 = 8 << 24;
+pub const DATA_HEAP: u32 = 9 << 24;
+pub const DATA_STRING: u32 = 10 << 24;
+pub const DATA_CLASS_OBJECT: u32 = 11 << 24;
+pub const DATA_ARRAY: u32 = 12 << 24;
 /// The app table a linked library reads (dex/abi.rs `APP_*`): the launcher activity, the class table, the heap, the trampolines, each class's callback slots.
-pub const DATA_APP: u32 = 13 << 16;
+pub const DATA_APP: u32 = 13 << 24;
 /// The shadow stack's top cell (docs/APK.md "The collector"): the innermost compiled frame's address, 0 for none.
-pub const DATA_SHADOW_TOP: u32 = 14 << 16;
+pub const DATA_SHADOW_TOP: u32 = 14 << 24;
+/// Each class's initialisation state, a byte per class id (0 not yet, 1 begun or done).
+pub const DATA_INIT: u32 = 15 << 24;
+/// A platform member's name the library lacks, for its stub (dex/compile.rs `missing_function`), by import index.
+pub const DATA_NAME: u32 = 16 << 24;
+/// Each class id's name as a string of the image (`Class.getName`), by class id.
+pub const DATA_CLASS_NAME: u32 = 17 << 24;
+/// The manifest's package as a string object (dex/abi.rs `APP_PACKAGE`).
+pub const DATA_PACKAGE: u32 = 18 << 24;
+/// A field's name and a type's or a proto's descriptor as string objects, for reflection (by field index, by type index, by proto index).
+pub const DATA_FIELD_NAME: u32 = 19 << 24;
+pub const DATA_TYPE_DESC: u32 = 20 << 24;
+pub const DATA_PROTO_DESC: u32 = 21 << 24;
+/// The APK's files carried in the image (dex/abi.rs `APP_FILES`), by place in the sorted list: each path's bytes and each file's bytes.
+pub const DATA_FILE_PATH: u32 = 22 << 24;
+pub const DATA_FILE: u32 = 23 << 24;
 
 /// toka's runtime functions, compiled by toka itself (runtime.rs).
 pub const RUNTIME_MEMMOVE: u32 = 0;
@@ -60,7 +81,7 @@ pub const RUNTIME_ENTRY: u32 = 3;
 /// `now()` and `freq()`: the generic timer's count (`isb; mrs x0, cntvct_el0`) and rate (`mrs x0, cntfrq_el0`), the two system registers the checker lets EL0 read.
 pub const RUNTIME_NOW: u32 = 4;
 pub const RUNTIME_FREQ: u32 = 5;
-/// The DEX path's runtime (dex/compile.rs): `ferros.alloc(bytes) -> address`, the heap's bump allocator; `instance_of(object, class) -> 0 or 1`, a walk up the class table; the stub every unresolved library member is bound to (`brk #1`).
+/// The DEX path's runtime (dex/compile.rs): `ferros.alloc(bytes) -> address`, the heap's bump allocator; `instance_of(class id, class) -> 0 or 1`, whether a class is a class, an interface or an array type (`class_is_a`); the stub every unresolved library member is bound to (`brk #1`).
 pub const RUNTIME_ALLOC: u32 = 6;
 pub const RUNTIME_INSTANCE_OF: u32 = 7;
 pub const RUNTIME_UNRESOLVED: u32 = 8;
@@ -69,6 +90,13 @@ pub const RUNTIME_NEW_ACTIVITY: u32 = 9;
 pub const RUNTIME_CALLBACK: u32 = 1 << 4;
 /// The DEX path's interface dispatch (dex/compile.rs): `itable_find(object, interface) -> the class's (interface, table) pair, or 0`; and the thunks that let an interface table's slot reach a library member (toka's tail convention in, AAPCS64 out), at `RUNTIME_THUNK` plus each one's index.
 pub const RUNTIME_ITABLE: u32 = 10;
+/// `override_find(object, dispatch index) -> the method's offset from the class table, or 0` (docs/APK.md "Library dispatch").
+pub const RUNTIME_OVERRIDE: u32 = 11;
+/// A new application object (dex/abi.rs `APP_NEW_APPLICATION`), as `RUNTIME_NEW_ACTIVITY` makes the activity.
+pub const RUNTIME_NEW_APPLICATION: u32 = 12;
+/// The library's generic calls into the app (dex/abi.rs `APP_INVOKE`, `APP_INVOKE_VOID`).
+pub const RUNTIME_INVOKE: u32 = 13;
+pub const RUNTIME_INVOKE_VOID: u32 = 14;
 pub const RUNTIME_THUNK: u32 = 1 << 8;
 
 /// Each global's slot in the globals area (a v128 needs 16).

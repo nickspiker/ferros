@@ -102,7 +102,7 @@ pub struct Surface {
     pub notes: Vec<String>,
     /// Members called on array types (an array's `clone()`, Object's methods thru an array): the runtime's own, not a platform class's; their count.
     pub array_members: usize,
-    /// Static fields whose initial values are strings or class objects (classes.rs `deferred`): read by the scan, refused by the compiler until its later stage.
+    /// Static fields whose initial values are strings or class objects (classes.rs `deferred`): the image's entry sets each before anything runs.
     pub deferred: Vec<String>,
 }
 
@@ -295,7 +295,7 @@ pub fn summary(dex: &Dex, s: &Surface, launch: Option<&Launch>) -> String {
     let w = own(dex);
     let _ = writeln!(o, "\nThe app's own code ({files} DEX file(s), one program): {} classes ({} interfaces, {} of them annotation types; {} abstract classes), {} methods ({} with code, A#{} code units; {} native), {} array types named", w.classes, w.interfaces, w.annotations, w.abstract_classes, w.methods, w.with_code, w.code_units, w.native, s.arrays.len());
     let _ = writeln!(o, "Members called on array types (the runtime's own: an array's clone): {}", s.array_members);
-    let _ = writeln!(o, "Static fields with a string or a class object for their initial value (read here, refused by the compiler until its later stage): {}", s.deferred.len());
+    let _ = writeln!(o, "Static fields with a string or a class object for their initial value (set by the image's entry before anything runs): {}", s.deferred.len());
     let _ = writeln!(o, "Overrides of library methods (virtual methods new under a library class): {}", s.overrides.len());
     let _ = writeln!(o, "References the compiler would refuse: {}", s.notes.len());
     match launch {

@@ -9,8 +9,9 @@
 
 use super::classes::{self, FieldTarget, Kind as ClassKind, MethodTarget, Model};
 use super::refs::{self, Kinds};
-use super::insn::{self, BinOp, Cmp, Cond, Insn, Invoke, Kind, Num, Op, UnOp, Width};
-use super::{ACC_STATIC, Code, Dex, EncodedMethod, abi};
+use super::insn::{BinOp, Cmp, Cond, Insn, Invoke, Kind, Num, Op, UnOp, Width};
+use super::{ACC_NATIVE, ACC_STATIC, Code, Dex, EncodedMethod, Value as Init, abi, dotted};
+use std::collections::BTreeMap;
 use crate::elf::Library;
 use crate::environ::*;
 use crate::link::{Blob, Data, Fixup, Image};
@@ -98,26 +99,37 @@ fn library_signature(dex: &Dex, proto: u32, is_static: bool) -> ir::Signature {
     sig
 }
 
+/// A list whose entries are each kept once, with an ordered index beside it (a program as big as Keep names A#83251 strings and thousands of library members: a linear search per use would be quadratic).
+struct Interned<T: Ord + Clone> {
+    list: Vec<T>,
+    at: BTreeMap<T, u32>,
+}
+
+impl<T: Ord + Clone> Default for Interned<T> {
+    fn default() -> Self {
+        Interned { list: vec![], at: BTreeMap::new() }
+    }
+}
+
+impl<T: Ord + Clone> Interned<T> {
+    /// An entry's index, appended if new.
+    fn intern(&mut self, x: T) -> u32 {
+        if let Some(&k) = self.at.get(&x) {
+            return k;
+        }
+        let k = self.list.len() as u32;
+        self.at.insert(x.clone(), k);
+        self.list.push(x);
+        k
+    }
+}
+
 /// What every method's translation adds to the image: the library names it calls, the string constants, class objects and array payloads it reaches.
 #[derive(Default)]
 struct Shared {
-    imports: Vec<String>,
-    strings: Vec<u32>,
-    class_objects: Vec<u32>,
-    arrays: Vec<Vec<u8>>,
-}
-
-impl Shared {
-    /// An entry's index in a list, appended if new (linear: a method names a handful, an app a few hundred).
-    fn intern<T: PartialEq>(list: &mut Vec<T>, x: T) -> u32 {
-        match list.iter().position(|y| *y == x) {
-            Some(k) => k as u32,
-            None => {
-                list.push(x);
-                (list.len() - 1) as u32
-            }
-        }
-    }
+    imports: Interned<String>,
+    strings: Interned<u32>,
+    arrays: Interned<Vec<u8>>,
 }
 
 /// One method's translation.
@@ -140,6 +152,8 @@ struct Tr<'a, 'f> {
     handlers: Vec<Block>,
     /// The block that returns a thrown object to the caller.
     propagate: Block,
+    /// The method's one exit, its parameters its returns (the value if any, the thrown word).
+    exit: Block,
     /// The blocks that raise a well-known exception, one per (handler or none, class id).
     raises: Vec<(Option<usize>, u32, Block)>,
     symbols: Vec<(u32, ir::GlobalValue)>,
@@ -149,9 +163,11 @@ struct Tr<'a, 'f> {
     frame: Option<ir::StackSlot>,
     /// Objects come from the linked library's collector (`LIB_ALLOC`), else from toka's bump allocator.
     gc: bool,
+    /// The running method's class id, whose own initialisation needs no check.
+    class: u32,
 }
 
-/// A shadow-stack frame's words before its slots: the previous frame, the slot count.
+/// A shadow-stack frame's words before its slots: the previous frame, the slot count (with the method's index above it, abi.rs `FRAME_METHOD_SHIFT`).
 const FRAME_HEAD: i32 = 16;
 
 fn err(dex: &Dex, method: u32, pc: u32, why: impl core::fmt::Display) -> String {
@@ -311,7 +327,8 @@ impl<'a, 'f> Tr<'a, 'f> {
         let f = MemFlagsData::trusted();
         let prev = self.b.ins().load(I64, f, top, Offset32::new(0));
         self.b.ins().stack_store(I64, prev, ss, 0);
-        let k = self.b.ins().iconst(I64, self.kinds.slotted.len() as i64);
+        // The count in the low 32 bits, the method's index in the high (abi.rs `FRAME_METHOD_SHIFT`: the library's Java stack when an app dies).
+        let k = self.b.ins().iconst(I64, self.kinds.slotted.len() as i64 | (i64::from(self.method) << abi::FRAME_METHOD_SHIFT));
         self.b.ins().stack_store(I64, k, ss, 8);
         let zero = self.b.ins().iconst(I64, 0);
         for s in 0..self.kinds.slotted.len() {
@@ -329,24 +346,73 @@ impl<'a, 'f> Tr<'a, 'f> {
         self.b.ins().store(MemFlagsData::trusted(), prev, top, Offset32::new(0));
     }
 
-    /// A safepoint at instruction `pc`, before a call that can allocate (and so collect): each slotted register's value stored where it holds a reference (or the null constant) on entry to the instruction, 0 where it does not.
-    /// Why this covers every live reference of the method: a collection runs only inside the library's `alloc`, which is called only after a safepoint; between a safepoint and its call no register changes (an instruction writes its result after its call); every reference the method holds is in a Dalvik register at the call (a move-result or a caught exception is moved into one before any call follows, the verifier's rule); and refs.rs gives a register a slot wherever it may hold a reference, so each one is in the frame, and every other slot is 0, a root of nothing.
-    fn safepoint(&mut self, pc: u32) {
-        let Some(ss) = self.frame else { return };
-        // Code no path reaches never runs: its safepoint stores nothing.
-        let Some(state) = self.kinds.at[pc as usize].clone() else { return };
-        for s in 0..self.kinds.slotted.len() {
-            let r = self.kinds.slotted[s];
-            let v = if refs::holds_ref(state[r as usize]) { self.b.use_var(self.regs[r as usize]) } else { self.b.ins().iconst(I64, 0) };
-            self.b.ins().stack_store(I64, v, ss, FRAME_HEAD + 8 * s as i32);
+    /// A safepoint at instruction `pc`, before a call that can allocate (and so collect): the frame already holds every slotted register as the register holds it (its value where it holds a reference or the null constant, else 0), since each write of a slotted register writes its slot too (`write_through`), so nothing is stored here.
+    /// Why this covers every live reference of the method: a collection runs only inside the library's `alloc`, which is called only from a safepoint; every reference the method holds at a call is in a Dalvik register (a move-result or a caught exception is moved into one before any call follows, the verifier's rule); refs.rs gives a register a slot wherever it may hold a reference; the frame's slots start at 0, the entry stores the parameters, and every later write of a slotted register stores the reference it wrote or 0 for a number, so at every safepoint each slot is its register's reference or 0, on whichever path reached it.
+    fn safepoint(&mut self, _pc: u32) {}
+
+    /// The frame's slot of register `r`, if it has one.
+    fn slot_of(&self, r: u16) -> Option<usize> {
+        self.kinds.slotted.binary_search(&r).ok()
+    }
+
+    /// Register `r`'s slot written as the instruction left the register: its value where `is_ref` (a reference, the null constant, or a `new String` mark), else 0, a root of nothing.
+    fn store_slot(&mut self, r: u16, is_ref: bool) {
+        let (Some(ss), Some(s)) = (self.frame, self.slot_of(r)) else { return };
+        let v = if is_ref { self.b.use_var(self.regs[r as usize]) } else { self.b.ins().iconst(I64, 0) };
+        self.b.ins().stack_store(I64, v, ss, FRAME_HEAD + 8 * s as i32);
+    }
+
+    /// Every slotted register's slot written from its register (at the entry, after the parameters, and after `new String`'s constructor, which may rewrite several): its value where it holds a reference at `pc`'s kinds, else 0.
+    fn store_all(&mut self, kinds: &[u8]) {
+        for k in 0..self.kinds.slotted.len() {
+            let r = self.kinds.slotted[k];
+            self.store_slot(r, refs::holds_ref(kinds[r as usize]));
         }
     }
-    fn instance_of(&mut self, obj: Value, class: u32) -> Value {
+
+    /// The slots of the registers instruction `i` wrote, after it (the shadow stack written thru, `safepoint`): a reference result its value, a number 0 (both registers of a wide one).
+    fn write_through(&mut self, i: &Insn) {
+        if self.frame.is_none() {
+            return;
+        }
+        let pc = i.at;
+        let state = self.kinds.at[pc as usize].clone();
+        let src_ref = |r: u16| state.as_ref().is_some_and(|s| s.get(r as usize).is_some_and(|&k| refs::holds_ref(k)));
+        let (dst, is_ref, pair) = match &i.op {
+            Op::Move { dst, src, width } => (*dst, *width == Width::Object && src_ref(*src), *width == Width::Wide),
+            Op::MoveResult { dst, width } => (*dst, *width == Width::Object, *width == Width::Wide),
+            Op::MoveException { dst } => (*dst, true, false),
+            Op::Const { dst, value } => (*dst, *value == 0, false),
+            Op::ConstWide { dst, .. } => (*dst, false, true),
+            Op::ConstString { dst, .. } | Op::ConstClass { dst, .. } | Op::NewInstance { dst, .. } | Op::NewArray { dst, .. } => (*dst, true, false),
+            Op::ArrayGet { kind, dst, .. } | Op::InstanceGet { kind, dst, .. } | Op::StaticGet { kind, dst, .. } => (*dst, *kind == Kind::Object, *kind == Kind::Wide),
+            Op::InstanceOf { dst, .. } | Op::ArrayLength { dst, .. } | Op::Cmp { dst, .. } | Op::BinaryLit { dst, .. } => (*dst, false, false),
+            Op::Unary { op, dst, .. } => (*dst, false, refs::wide_result(*op)),
+            Op::Binary { num, dst, .. } => (*dst, false, matches!(num, Num::Long | Num::Double)),
+            // `new String`'s constructor puts the string in every register that held its mark.
+            Op::Invoke { kind: Invoke::Direct, method, .. } if self.m.class_of_type(self.dex().methods[*method as usize].class) == classes::STRING && self.dex().method_name(*method) == "<init>" => {
+                if let Some(s) = state {
+                    self.store_all(&s);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.store_slot(dst, is_ref);
+        if pair {
+            self.store_slot(dst + 1, false);
+        }
+    }
+
+    /// Whether a non-null object's class is `class` or below it (`class_is_a`: a class by its chain, an interface by its class's interface table, an array of references by its element's class).
+    fn is_a(&mut self, obj: Value, class: u32) -> Value {
         let mut sig = ir::Signature::new(CallConv::Tail);
         sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
         sig.returns.push(AbiParam::new(I64));
+        // The header's low 32 bits: the class id, without the collector's mark.
+        let id = self.b.ins().uload32(MemFlagsData::trusted(), obj, Offset32::new(0));
         let c = self.b.ins().iconst(I64, i64::from(class));
-        self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_INSTANCE_OF), sig, &[obj, c])[0]
+        self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_INSTANCE_OF), sig, &[id, c])[0]
     }
     /// The object's class's (interface, table) pair for `iface`, or 0 where its class does not implement it.
     fn itable_find(&mut self, obj: Value, iface: u32) -> Value {
@@ -356,18 +422,37 @@ impl<'a, 'f> Tr<'a, 'f> {
         let c = self.b.ins().iconst(I64, i64::from(iface));
         self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ITABLE), sig, &[obj, c])[0]
     }
-    /// Whether a non-null object's class is `class` or below it: an interface by its class's interface table, a class by its chain.
-    fn is_a(&mut self, obj: Value, class: u32) -> Value {
-        if self.m.iface[class as usize] {
-            let pair = self.itable_find(obj, class);
-            let found = self.b.ins().icmp_imm_s(IntCC::NotEqual, pair, 0);
-            self.b.ins().uextend(I64, found)
-        } else {
-            self.instance_of(obj, class)
-        }
-    }
     fn import(&mut self, name: String) -> ir::UserExternalName {
-        ir::UserExternalName::new(NS_IMPORT, Shared::intern(&mut self.sh.imports, name))
+        ir::UserExternalName::new(NS_IMPORT, self.sh.imports.intern(name))
+    }
+
+    /// Class `class` initialised before `pc` uses it (docs/APK.md "Class initialisation"): where it needs it and the running method's class is not it or below it (whose own initialisation began after its superclasses'), its state byte read and, while 0, its initializer called after a safepoint, the thrown word checked.
+    fn ensure_init(&mut self, pc: u32, class: u32) {
+        if !self.m.needs_init[class as usize] || self.m.extends(self.class, class) {
+            return;
+        }
+        let state = self.data_address(DATA_INIT);
+        let done = self.b.ins().uload8(I64, MemFlagsData::trusted(), state, Offset32::new(class as i32));
+        let call = self.b.create_block();
+        let after = self.b.create_block();
+        self.b.ins().brif(done, after, &[], call, &[]);
+        self.b.switch_to_block(call);
+        self.safepoint(pc);
+        let mut sig = ir::Signature::new(CallConv::Tail);
+        sig.returns.push(AbiParam::new(I64));
+        let thrown = self.call_named(ir::UserExternalName::new(NS_CLINIT, class), sig, &[])[0];
+        self.check_thrown(pc, thrown);
+        self.b.ins().jump(after, &[]);
+        self.b.switch_to_block(after);
+    }
+
+    /// The method an object's class runs for library dispatch index `d` (docs/APK.md "Library dispatch"): its address, or 0 where its class keeps the library's member.
+    fn override_find(&mut self, obj: Value, d: u32) -> Value {
+        let mut sig = ir::Signature::new(CallConv::Tail);
+        sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+        sig.returns.push(AbiParam::new(I64));
+        let k = self.b.ins().iconst(I64, i64::from(d));
+        self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_OVERRIDE), sig, &[obj, k])[0]
     }
 
     // ---- exceptions ----
@@ -443,6 +528,10 @@ impl<'a, 'f> Tr<'a, 'f> {
                 }
                 continue;
             }
+            // A nop no branch reaches after a block ended (d8's padding that puts a payload on 4 bytes) is no code.
+            if matches!(i.op, Op::Nop) && filled && self.blocks[pc as usize].is_none() {
+                continue;
+            }
             match self.blocks[pc as usize] {
                 Some(b) => {
                     if !filled {
@@ -458,6 +547,9 @@ impl<'a, 'f> Tr<'a, 'f> {
                 None => {}
             }
             filled = self.op(i)?;
+            if !filled {
+                self.write_through(i);
+            }
         }
         if !filled {
             // The verifier forbids falling off a method's end; were it reached, the process ends here.
@@ -494,9 +586,8 @@ impl<'a, 'f> Tr<'a, 'f> {
                 if self.ret != Ty::Void {
                     return self.refuse(pc, "return-void in a method that returns a value");
                 }
-                self.pop_frame();
                 let zero = self.b.ins().iconst(I64, 0);
-                self.b.ins().return_(&[zero]);
+                self.b.ins().jump(self.exit, &[zero.into()]);
                 return Ok(true);
             }
             Op::Return { src, width } => {
@@ -505,9 +596,8 @@ impl<'a, 'f> Tr<'a, 'f> {
                     return self.refuse(pc, format!("a {width:?} return in a method returning {:?}", self.ret));
                 }
                 let v = self.to_abi(self.ret, v);
-                self.pop_frame();
                 let zero = self.b.ins().iconst(I64, 0);
-                self.b.ins().return_(&[v, zero]);
+                self.b.ins().jump(self.exit, &[v.into(), zero.into()]);
                 return Ok(true);
             }
             Op::Const { dst, value } => {
@@ -522,14 +612,18 @@ impl<'a, 'f> Tr<'a, 'f> {
                 if *string as usize >= self.dex().strings.len() {
                     return self.refuse(pc, format!("const-string of string {string}, past the table"));
                 }
-                let k = Shared::intern(&mut self.sh.strings, *string);
+                let k = self.sh.strings.intern(*string);
                 let v = self.data_address(DATA_STRING | k);
                 self.set64(pc, *dst, v)?;
             }
             Op::ConstClass { dst, ty } => {
-                let c = self.class_of(pc, *ty)?;
-                let k = Shared::intern(&mut self.sh.class_objects, c);
-                let v = self.data_address(DATA_CLASS_OBJECT | k);
+                // A primitive type's class literal (`int.class`) is its class of the primitives' (abi.rs `PRIMITIVES`); WHY the index test: the type is the bytecode's.
+                let c = match self.dex().types.get(*ty as usize) {
+                    Some(_) if self.m.class_object_id(*ty) != 0 => self.m.class_object_id(*ty),
+                    _ => self.class_of(pc, *ty)?,
+                };
+                // Every class id has its one class object (`DATA_CLASS_OBJECT` and the id), so `Foo.class == foo.getClass()` as Java has it.
+                let v = self.data_address(DATA_CLASS_OBJECT | c);
                 self.set64(pc, *dst, v)?;
             }
             // One thread per image today (TOKA.md): a monitor has nothing to exclude, and only its null check is Java's to keep.
@@ -580,9 +674,15 @@ impl<'a, 'f> Tr<'a, 'f> {
                 let n = self.b.ins().load(I64, MemFlagsData::trusted(), a, Offset32::new(8));
                 self.set64(pc, *dst, n)?;
             }
+            // A string has no fixed size, so `new String(...)` makes nothing here: the register holds a mark (odd, so never an object's address, which the collector passes over), and the constructor's call makes the string and puts it in every register holding the mark (`string_init`), as ART's own compiler does.
+            Op::NewInstance { dst, ty } if self.class_of(pc, *ty)? == classes::STRING => {
+                let mark = self.b.ins().iconst(I64, (i64::from(pc) << 1) | 1);
+                self.set64(pc, *dst, mark)?;
+            }
             Op::NewInstance { dst, ty } => {
                 let c = self.class_of(pc, *ty)?;
                 let size = self.m.instance_size(c).map_err(|e| err(self.dex(), self.method, pc, e))?;
+                self.ensure_init(pc, c);
                 self.safepoint(pc);
                 let obj = self.new_object(c, size, false);
                 self.set64(pc, *dst, obj)?;
@@ -621,7 +721,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                 let len = self.b.ins().load(I64, MemFlagsData::trusted(), a, Offset32::new(8));
                 let short = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, len, i64::from(*count));
                 self.raise_if(pc, short, classes::ARRAY_INDEX);
-                let k = Shared::intern(&mut self.sh.arrays, data.clone());
+                let k = self.sh.arrays.intern(data.clone());
                 let src = self.data_address(DATA_ARRAY | k);
                 let dst = self.b.ins().iadd_imm_s(a, i64::from(classes::ARRAY_HEADER));
                 let n = self.b.ins().iconst(I64, i64::from(*width) * i64::from(*count));
@@ -742,51 +842,61 @@ impl<'a, 'f> Tr<'a, 'f> {
                 };
             }
             Op::InstanceGet { kind, dst, obj, field } => {
-                let off = self.instance_field(pc, *field)?;
                 let o = self.get64(pc, *obj)?;
-                self.null_check(pc, o);
-                let v = self.b.ins().load(I64, MemFlagsData::trusted(), o, Offset32::new(off as i32));
+                let v = match self.instance_field(pc, *field)? {
+                    Ok(off) => {
+                        self.null_check(pc, o);
+                        self.b.ins().load(I64, MemFlagsData::trusted(), o, Offset32::new(off as i32))
+                    }
+                    // A library class's field: its getter, the library's to lay out (docs/APK.md "Library fields").
+                    Err(import) => {
+                        self.null_check(pc, o);
+                        self.field_call(pc, *field, import, Some(o), None)?.unwrap()
+                    }
+                };
                 if *kind == Kind::Wide { self.set_wide(pc, *dst, v)? } else { self.set64(pc, *dst, v)? }
             }
             Op::InstancePut { kind, src, obj, field } => {
-                let off = self.instance_field(pc, *field)?;
                 let v = if *kind == Kind::Wide { self.get_wide(pc, *src)? } else { self.get64(pc, *src)? };
                 let o = self.get64(pc, *obj)?;
                 self.null_check(pc, o);
-                self.b.ins().store(MemFlagsData::trusted(), v, o, Offset32::new(off as i32));
+                match self.instance_field(pc, *field)? {
+                    Ok(off) => {
+                        self.b.ins().store(MemFlagsData::trusted(), v, o, Offset32::new(off as i32));
+                    }
+                    Err(import) => {
+                        self.field_call(pc, *field, format!("{import}="), Some(o), Some(v))?;
+                    }
+                }
             }
             Op::StaticGet { kind, dst, field } => {
-                let v = match self.m.resolve_field(*field, true).map_err(|e| err(self.dex(), self.method, pc, e))? {
-                    FieldTarget::Static(slot) => {
+                let v = match self.static_field(pc, *field)? {
+                    FieldTarget::Static(slot, owner) => {
+                        self.ensure_init(pc, owner);
                         let area = self.data_address(DATA_STATICS);
                         self.b.ins().load(I64, MemFlagsData::trusted(), area, Offset32::new((classes::FIELD * slot) as i32))
                     }
                     // A library static: a getter the library provides (its class may need initialising first), returning the value and the thrown word.
-                    FieldTarget::Library { import, .. } => {
-                        // A field's type is never void (the parser refuses one), so it has an ABI type.
-                        let t = ty_of(self.dex().type_desc(self.dex().fields[*field as usize].ty));
-                        let mut sig = ir::Signature::new(CallConv::SystemV);
-                        sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
-                        let name = self.import(import);
-                        self.safepoint(pc);
-                        let r = self.call_named(name, sig, &[]);
-                        self.check_thrown(pc, r[1]);
-                        let v = self.from_library(t, r[0]);
-                        self.from_abi(t, v)
-                    }
+                    FieldTarget::Library { import, .. } => self.field_call(pc, *field, import, None, None)?.unwrap(),
                     FieldTarget::Instance(_) => unreachable!(),
                 };
                 if *kind == Kind::Wide { self.set_wide(pc, *dst, v)? } else { self.set64(pc, *dst, v)? }
             }
-            Op::StaticPut { kind, src, field } => match self.m.resolve_field(*field, true).map_err(|e| err(self.dex(), self.method, pc, e))? {
-                FieldTarget::Static(slot) => {
-                    let v = if *kind == Kind::Wide { self.get_wide(pc, *src)? } else { self.get64(pc, *src)? };
-                    let area = self.data_address(DATA_STATICS);
-                    self.b.ins().store(MemFlagsData::trusted(), v, area, Offset32::new((classes::FIELD * slot) as i32));
+            Op::StaticPut { kind, src, field } => {
+                let v = if *kind == Kind::Wide { self.get_wide(pc, *src)? } else { self.get64(pc, *src)? };
+                match self.static_field(pc, *field)? {
+                    FieldTarget::Static(slot, owner) => {
+                        self.ensure_init(pc, owner);
+                        let area = self.data_address(DATA_STATICS);
+                        self.b.ins().store(MemFlagsData::trusted(), v, area, Offset32::new((classes::FIELD * slot) as i32));
+                    }
+                    // A library static written: its setter (`name:Type=`), the library's to keep.
+                    FieldTarget::Library { import, .. } => {
+                        self.field_call(pc, *field, format!("{import}="), None, Some(v))?;
+                    }
+                    FieldTarget::Instance(_) => unreachable!(),
                 }
-                FieldTarget::Library { import, .. } => return self.refuse(pc, format!("sput to {import}, a library static (setters come with the library)")),
-                FieldTarget::Instance(_) => unreachable!(),
-            },
+            }
             Op::Invoke { kind, method, args } => self.invoke(pc, *kind, *method, args)?,
             Op::Unary { op, dst, src } => self.unary(pc, *op, *dst, *src)?,
             Op::Binary { op, num, dst, a, b } => self.binary(pc, *op, *num, *dst, *a, Operand::Reg(*b))?,
@@ -856,15 +966,50 @@ impl<'a, 'f> Tr<'a, 'f> {
         let base = self.b.ins().iadd(a, scaled);
         Ok(self.b.ins().iadd_imm_s(base, i64::from(classes::ARRAY_HEADER)))
     }
-    fn instance_field(&self, pc: u32, field: u32) -> Result<u32, String> {
+    /// An instance field: an app field's offset, or a library field's getter import name (WHY the index test: the index is the bytecode's, untrusted).
+    fn instance_field(&self, pc: u32, field: u32) -> Result<Result<u32, String>, String> {
         if field as usize >= self.dex().fields.len() {
             return self.refuse(pc, format!("field {field}, past the table"));
         }
         match self.m.resolve_field(field, false).map_err(|e| err(self.dex(), self.method, pc, e))? {
-            FieldTarget::Instance(off) => Ok(off),
-            FieldTarget::Library { import, .. } => self.refuse(pc, format!("{import}: a library class's instance field (its layout is the library's, a later stage)")),
-            FieldTarget::Static(_) => unreachable!(),
+            FieldTarget::Instance(off) => Ok(Ok(off)),
+            FieldTarget::Library { import, .. } => Ok(Err(import)),
+            FieldTarget::Static(..) => unreachable!(),
         }
+    }
+    /// A static field resolved (WHY the index test: as `instance_field`'s).
+    fn static_field(&self, pc: u32, field: u32) -> Result<FieldTarget, String> {
+        if field as usize >= self.dex().fields.len() {
+            return self.refuse(pc, format!("field {field}, past the table"));
+        }
+        self.m.resolve_field(field, true).map_err(|e| err(self.dex(), self.method, pc, e))
+    }
+    /// A library field's accessor called (docs/APK.md "Library fields"): a getter (`name:Type`) takes the receiver if any and returns the value and the thrown word; a setter (`name:Type=`) takes the receiver if any and the value and returns the thrown word; the value in its register form.
+    fn field_call(&mut self, pc: u32, field: u32, import: String, receiver: Option<Value>, value: Option<Value>) -> Result<Option<Value>, String> {
+        // A field's type is never void (the parser refuses one), so it has an ABI type.
+        let t = ty_of(self.dex().type_desc(self.dex().fields[field as usize].ty));
+        let mut sig = ir::Signature::new(CallConv::SystemV);
+        let mut args = vec![];
+        if let Some(o) = receiver {
+            sig.params.push(AbiParam::new(I64));
+            args.push(o);
+        }
+        if let Some(v) = value {
+            sig.params.push(AbiParam::new(abi(t).unwrap()));
+            args.push(self.to_abi(t, v));
+        } else {
+            sig.returns.push(AbiParam::new(I64));
+        }
+        sig.returns.push(AbiParam::new(I64));
+        let name = self.import(import);
+        self.safepoint(pc);
+        let r = self.call_named(name, sig, &args);
+        self.check_thrown(pc, *r.last().unwrap());
+        if value.is_some() {
+            return Ok(None);
+        }
+        let v = self.from_library(t, r[0]);
+        Ok(Some(self.from_abi(t, v)))
     }
 
     fn invoke(&mut self, pc: u32, kind: Invoke, method: u32, args: &[u16]) -> Result<(), String> {
@@ -894,10 +1039,10 @@ impl<'a, 'f> Tr<'a, 'f> {
         if !is_static {
             self.null_check(pc, vals[0]);
         }
-        self.safepoint(pc);
         let sig = signature(dex, id.proto, is_static);
         let ret = ty_of(dex.type_desc(dex.protos[id.proto as usize].ret));
         if kind == Invoke::Interface {
+            self.safepoint(pc);
             let results = self.invoke_interface(pc, method, sig, &vals)?;
             let thrown = *results.last().unwrap();
             self.check_thrown(pc, thrown);
@@ -907,12 +1052,20 @@ impl<'a, 'f> Tr<'a, 'f> {
             }
             return Ok(());
         }
+        if kind == Invoke::Direct && self.m.class_of_type(id.class) == classes::STRING && dex.string(id.name) == "<init>" {
+            return self.string_init(pc, method, &vals);
+        }
         let target = self.m.resolve_method(method).map_err(|e| err(dex, self.method, pc, e))?;
         let results = match target {
             MethodTarget::App { method: m, is_static: s, slot } => {
                 if s != is_static {
                     return self.refuse(pc, format!("{kind:?} call of {}, which is {}static", dex.method_desc(m), if s { "" } else { "not " }));
                 }
+                if is_static {
+                    let owner = self.m.class_of_type(dex.methods[m as usize].class);
+                    self.ensure_init(pc, owner);
+                }
+                self.safepoint(pc);
                 match (kind, slot) {
                     (Invoke::Virtual, Some(slot)) => {
                         // The receiver's class id, its class table entry, its vtable, the slot: an offset from the class table to the method.
@@ -922,7 +1075,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                         let id = self.b.ins().uload32(f, vals[0], Offset32::new(0));
                         let at = self.b.ins().imul_imm_s(id, i64::from(classes::CLASS_ENTRY));
                         let entry = self.b.ins().iadd(table, at);
-                        let vt = self.b.ins().sload32(f, entry, Offset32::new(4));
+                        let vt = self.b.ins().sload32(f, entry, Offset32::new(abi::CLASS_VTABLE as i32));
                         let vt = self.b.ins().iadd(table, vt);
                         let rel = self.b.ins().sload32(f, vt, Offset32::new(4 * slot as i32));
                         let callee = self.b.ins().iadd(table, rel);
@@ -930,23 +1083,55 @@ impl<'a, 'f> Tr<'a, 'f> {
                         let call = self.b.ins().call_indirect(sig, callee, &vals);
                         self.b.inst_results(call).to_vec()
                     }
+                    // A method with neither code nor a native stub (an abstract one named directly) is the unresolved stub, Java's AbstractMethodError.
+                    _ if !self.m.has_code[m as usize] && !self.m.native[m as usize] => self.call_named(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_UNRESOLVED), sig, &vals),
                     _ => self.call_named(ir::UserExternalName::new(NS_FUNC, m), sig, &vals),
                 }
             }
             MethodTarget::Library { import, .. } => {
-                if kind == Invoke::Virtual {
-                    let over = self.m.app_overrides(method);
-                    if !over.is_empty() {
-                        return self.refuse(pc, format!("a virtual call of {import}, which the app overrides ({}): reaching both needs the library's dispatch, a later stage", over.join(", ")));
+                self.safepoint(pc);
+                let dispatch = if kind == Invoke::Virtual { self.m.dispatch_of(self.m.method_sel[method as usize]) } else { None };
+                let name = self.import(import);
+                let lsig = library_signature(dex, id.proto, is_static);
+                match dispatch {
+                    None => {
+                        let mut r = self.call_named(name, lsig, &vals);
+                        if ret != Ty::Void {
+                            r[0] = self.from_library(ret, r[0]);
+                        }
+                        r
+                    }
+                    // An app class may override it (docs/APK.md "Library dispatch"): the receiver's class's override if it has one, else the library's member.
+                    Some(d) => {
+                        let f = self.override_find(vals[0], d);
+                        let app = self.b.create_block();
+                        let lib = self.b.create_block();
+                        let join = self.b.create_block();
+                        let mut types = vec![];
+                        if let Some(t) = abi(ret) {
+                            types.push(t);
+                        }
+                        types.push(I64);
+                        let params: Vec<Value> = types.iter().map(|&t| self.b.append_block_param(join, t)).collect();
+                        self.b.ins().brif(f, app, &[], lib, &[]);
+                        self.b.switch_to_block(app);
+                        let table = self.data_address(DATA_CLASSES);
+                        let callee = self.b.ins().iadd(table, f);
+                        let sref = self.b.func.import_signature(sig);
+                        let call = self.b.ins().call_indirect(sref, callee, &vals);
+                        let r: Vec<ir::BlockArg> = self.b.inst_results(call).iter().map(|&v| v.into()).collect();
+                        self.b.ins().jump(join, &r);
+                        self.b.switch_to_block(lib);
+                        let mut r = self.call_named(name, lsig, &vals);
+                        if ret != Ty::Void {
+                            r[0] = self.from_library(ret, r[0]);
+                        }
+                        let r: Vec<ir::BlockArg> = r.iter().map(|&v| v.into()).collect();
+                        self.b.ins().jump(join, &r);
+                        self.b.switch_to_block(join);
+                        params
                     }
                 }
-                let name = self.import(import);
-                let sig = library_signature(dex, id.proto, is_static);
-                let mut r = self.call_named(name, sig, &vals);
-                if ret != Ty::Void {
-                    r[0] = self.from_library(ret, r[0]);
-                }
-                r
             }
         };
         let thrown = *results.last().unwrap();
@@ -954,6 +1139,33 @@ impl<'a, 'f> Tr<'a, 'f> {
         if ret != Ty::Void {
             let v = self.from_abi(ret, results[0]);
             self.b.def_var(self.result, v);
+        }
+        Ok(())
+    }
+
+    /// `String.<init>(...)` on a `new-instance` mark: the library's factory `java.lang.String.<init>(...)Ljava/lang/String;` (static, the constructor's parameters, a new string back), its string put in every register that holds the mark here (the verifier lets the uninitialised reference be copied before its constructor runs; each copy becomes the string).
+    fn string_init(&mut self, pc: u32, method: u32, vals: &[Value]) -> Result<(), String> {
+        let dex = self.dex();
+        let id = dex.methods[method as usize];
+        let p = &dex.protos[id.proto as usize];
+        let params: String = p.params.iter().map(|&t| dex.type_desc(t)).collect();
+        let name = self.import(format!("java.lang.String.<init>({params})Ljava/lang/String;"));
+        let mut sig = ir::Signature::new(CallConv::SystemV);
+        for &t in &p.params {
+            sig.params.push(AbiParam::new(abi(ty_of(dex.type_desc(t))).unwrap()));
+        }
+        sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+        self.safepoint(pc);
+        let r = self.call_named(name, sig, &vals[1..]);
+        self.check_thrown(pc, r[1]);
+        let Some(state) = self.kinds.at[pc as usize].clone() else { return Ok(()) };
+        for (k, &kind) in state.iter().enumerate() {
+            if refs::holds_ref(kind) {
+                let v = self.b.use_var(self.regs[k]);
+                let same = self.b.ins().icmp(IntCC::Equal, v, vals[0]);
+                let nv = self.b.ins().select(same, r[0], v);
+                self.b.def_var(self.regs[k], nv);
+            }
         }
         Ok(())
     }
@@ -966,9 +1178,9 @@ impl<'a, 'f> Tr<'a, 'f> {
         if i == 0 || !self.m.iface[i as usize] {
             return self.refuse(pc, format!("invoke-interface of {}, whose class is no interface", dex.method_desc(method)));
         }
-        let key = format!("{}{}", dex.string(id.name), dex.proto_desc(id.proto));
         // Every method reference of an interface is one of its selectors (classes.rs `interfaces`).
-        let sel = self.m.selectors[i as usize].iter().position(|(k, _)| *k == key).unwrap();
+        let s = self.m.method_sel[method as usize];
+        let sel = self.m.iface_sels[i as usize].iter().position(|&k| k == s).unwrap();
         let pair = self.itable_find(vals[0], i);
         let none = self.b.ins().icmp_imm_s(IntCC::Equal, pair, 0);
         self.raise_if(pc, none, classes::INCOMPATIBLE_CLASS_CHANGE);
@@ -1143,7 +1355,17 @@ impl<'a, 'f> Tr<'a, 'f> {
                     BinOp::Sub => self.b.ins().fsub(x, y),
                     BinOp::Mul => self.b.ins().fmul(x, y),
                     BinOp::Div => self.b.ins().fdiv(x, y),
-                    _ => return self.refuse(pc, format!("{op:?} on a {num:?} (Java's floating remainder is an exact fmod, which the runtime does not have yet)")),
+                    // Java's floating remainder is C's fmod (truncating, exact): the library's, so a DEX image alone has none.
+                    BinOp::Rem if self.gc => {
+                        let (x, y) = if single { (self.b.ins().fpromote(F64, x), self.b.ins().fpromote(F64, y)) } else { (x, y) };
+                        let mut sig = ir::Signature::new(CallConv::SystemV);
+                        sig.params.extend([AbiParam::new(F64), AbiParam::new(F64)]);
+                        sig.returns.push(AbiParam::new(F64));
+                        let r = self.call_named(ir::UserExternalName::new(NS_LIBRARY, LIB_FMOD), sig, &[x, y])[0];
+                        // The remainder of two floats is a float exactly, so the demotion rounds nothing.
+                        if single { self.b.ins().fdemote(F32, r) } else { r }
+                    }
+                    _ => return self.refuse(pc, format!("{op:?} on a {num:?} (Java's floating remainder is the library's fmod: link the app with its library)")),
                 };
                 if single { self.set_f32(pc, dst, v) } else { self.set_f64(pc, dst, v) }
             }
@@ -1182,7 +1404,7 @@ impl<'a, 'f> Tr<'a, 'f> {
                     break;
                 }
                 self.m.testable(c).map_err(|e| err(self.dex(), self.method, pc, e))?;
-                let is = self.instance_of(exc, c);
+                let is = self.is_a(exc, c);
                 let hit = self.b.create_block();
                 let miss = self.b.create_block();
                 self.b.ins().brif(is, hit, &[], miss, &[]);
@@ -1211,8 +1433,13 @@ impl<'a, 'f> Tr<'a, 'f> {
             rets.push(z);
         }
         rets.push(exc);
+        let rets: Vec<ir::BlockArg> = rets.iter().map(|&v| v.into()).collect();
+        self.b.ins().jump(self.exit, &rets);
+        // The one way out (each return and the thrown word's jump here): the frame unlinked, then one epilogue for the whole method.
+        self.b.switch_to_block(self.exit);
+        let out: Vec<Value> = self.b.block_params(self.exit).to_vec();
         self.pop_frame();
-        self.b.ins().return_(&rets);
+        self.b.ins().return_(&out);
         Ok(())
     }
 }
@@ -1241,7 +1468,7 @@ fn translate_method(m: &Model, sh: &mut Shared, em: &EncodedMethod, gc: bool, co
     let code = em.code.as_ref().unwrap();
     let id = dex.methods[em.method as usize];
     let is_static = em.access & ACC_STATIC != 0;
-    let insns = insn::decode(&code.insns).map_err(|e| format!("{}: {}", dex.method_desc(em.method), e.why))?;
+    let insns = dex.decode_code(code).map_err(|e| format!("{}: {e}", dex.method_desc(em.method)))?;
     let name = ir::UserExternalName::new(NS_FUNC, em.method);
     let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), signature(dex, id.proto, is_static));
     let mut ctx = FunctionBuilderContext::new();
@@ -1299,6 +1526,7 @@ fn translate_method(m: &Model, sh: &mut Shared, em: &EncodedMethod, gc: bool, co
         })
         .collect();
     let propagate = b.create_block();
+    let exit = b.create_block();
     b.append_block_param(propagate, I64);
     let ret = ty_of(dex.type_desc(dex.protos[id.proto as usize].ret));
     let kinds = refs::analyse(m, code, &insns, id.proto, is_static, &dex.method_desc(em.method))?;
@@ -1308,7 +1536,12 @@ fn translate_method(m: &Model, sh: &mut Shared, em: &EncodedMethod, gc: bool, co
         let bytes = FRAME_HEAD as u32 + 8 * kinds.slotted.len() as u32;
         Some(b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, bytes, 3)))
     };
-    let mut t = Tr { m, sh, b, code, method: em.method, ret, regs, result, exc, blocks, handlers, propagate, raises: vec![], symbols: vec![], kinds, frame, gc };
+    let class = m.class_of_type(id.class);
+    if let Some(r) = abi(ret) {
+        b.append_block_param(exit, r);
+    }
+    b.append_block_param(exit, I64);
+    let mut t = Tr { m, sh, b, code, method: em.method, ret, regs, result, exc, blocks, handlers, propagate, exit, raises: vec![], symbols: vec![], kinds, frame, gc, class };
     t.push_frame();
 
     // The ins are the last registers: the receiver, then each parameter (a wide one takes two).
@@ -1333,6 +1566,10 @@ fn translate_method(m: &Model, sh: &mut Shared, em: &EncodedMethod, gc: bool, co
     }
     if r != code.registers {
         return Err(err(dex, em.method, 0, format!("{} ins for parameters of {} words", code.ins, code.ins - (code.registers - r))));
+    }
+    // The parameters' slots, from the entry's kinds (each slot of another register is 0, as push_frame left it).
+    if let Some(state) = t.kinds.at[0].clone() {
+        t.store_all(&state);
     }
     let first = t.blocks[0].unwrap();
     t.b.ins().jump(first, &[]);
@@ -1380,7 +1617,15 @@ fn alloc_function(reserve_log2: u32, config: TargetFrontendConfig) -> ir::Functi
     func
 }
 
-/// `instance_of(object, class) -> 0 or 1`: up the object's superclass chain in the class table until the class, or 0 (no superclass, or a library class's unknown one).
+/// The class table's address, in a runtime function's builder.
+fn class_table(b: &mut FunctionBuilder) -> Value {
+    let name = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, DATA_CLASSES));
+    let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(name), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
+    b.ins().symbol_value(I64, gv)
+}
+
+/// `instance_of(class id, wanted) -> 0 or 1` (`RUNTIME_INSTANCE_OF`): whether a class is the wanted class or type: up its superclass chain to the wanted class; for a wanted interface, the class's interface table searched; for a wanted array of references, the class an array of references and its element class is the wanted element (Java's covariant arrays, JLS 4.10.3), walked the same way.
+/// Every chain ends at 0 (Object's superclass), each step a class id of the table, so the walk ends.
 fn instance_of_function(config: TargetFrontendConfig) -> ir::Function {
     let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_INSTANCE_OF);
     let mut sig = ir::Signature::new(CallConv::Tail);
@@ -1393,36 +1638,231 @@ fn instance_of_function(config: TargetFrontendConfig) -> ir::Function {
     let entry = b.create_block();
     let head = b.create_block();
     let check = b.create_block();
+    let kind = b.create_block();
+    let not_iface = b.create_block();
+    let arrays = b.create_block();
     let up = b.create_block();
+    let iface = b.create_block();
+    let scan = b.create_block();
+    let probe = b.create_block();
     let yes = b.create_block();
     let no = b.create_block();
     b.append_block_params_for_function_params(entry);
-    let id = b.append_block_param(head, I64);
+    let c = b.append_block_param(head, I64);
+    let w = b.append_block_param(head, I64);
+    let p = b.append_block_param(scan, I64);
+    let end = b.append_block_param(scan, I64);
     b.switch_to_block(entry);
-    let (obj, want) = (b.block_params(entry)[0], b.block_params(entry)[1]);
-    // The header's low 32 bits: the class id, without the collector's mark.
-    let first = b.ins().uload32(f, obj, Offset32::new(0));
-    b.ins().jump(head, &[first.into()]);
+    let (first, want) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+    let table = class_table(&mut b);
+    b.ins().jump(head, &[first.into(), want.into()]);
     b.switch_to_block(head);
-    let hit = b.ins().icmp(IntCC::Equal, id, want);
+    let hit = b.ins().icmp(IntCC::Equal, c, w);
     b.ins().brif(hit, yes, &[], check, &[]);
     b.switch_to_block(check);
-    let end = b.ins().icmp_imm_s(IntCC::Equal, id, 0);
-    b.ins().brif(end, no, &[], up, &[]);
+    let gone = b.ins().icmp_imm_s(IntCC::Equal, c, 0);
+    b.ins().brif(gone, no, &[], kind, &[]);
+    b.switch_to_block(kind);
+    let entry_of = |b: &mut FunctionBuilder, id: Value| {
+        let at = b.ins().imul_imm_s(id, i64::from(classes::CLASS_ENTRY));
+        b.ins().iadd(table, at)
+    };
+    let we = entry_of(&mut b, w);
+    let wf = b.ins().uload32(f, we, Offset32::new(abi::CLASS_FLAGS as i32));
+    let ce = entry_of(&mut b, c);
+    let is_iface = b.ins().band_imm_s(wf, i64::from(abi::FLAG_INTERFACE));
+    b.ins().brif(is_iface, iface, &[], not_iface, &[]);
+    b.switch_to_block(not_iface);
+    let w_arr = b.ins().band_imm_s(wf, i64::from(abi::FLAG_REF_ARRAY));
+    b.ins().brif(w_arr, arrays, &[], up, &[]);
+    // Both arrays of references: their elements compared; a wanted array of references and a class that is none: no.
+    b.switch_to_block(arrays);
+    let cf = b.ins().uload32(f, ce, Offset32::new(abi::CLASS_FLAGS as i32));
+    let c_arr = b.ins().band_imm_s(cf, i64::from(abi::FLAG_REF_ARRAY));
+    let ccomp = b.ins().uload32(f, ce, Offset32::new(abi::CLASS_COMPONENT as i32));
+    let wcomp = b.ins().uload32(f, we, Offset32::new(abi::CLASS_COMPONENT as i32));
+    b.ins().brif(c_arr, head, &[ccomp.into(), wcomp.into()], no, &[]);
     b.switch_to_block(up);
-    let name = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, DATA_CLASSES));
-    let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(name), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
-    let table = b.ins().symbol_value(I64, gv);
-    let at = b.ins().imul_imm_s(id, i64::from(classes::CLASS_ENTRY));
-    let entry_at = b.ins().iadd(table, at);
-    let sup = b.ins().uload32(f, entry_at, Offset32::new(0));
-    b.ins().jump(head, &[sup.into()]);
+    let sup = b.ins().uload32(f, ce, Offset32::new(abi::CLASS_SUPER as i32));
+    b.ins().jump(head, &[sup.into(), w.into()]);
+    // The class's interface table: [count u32][0 u32] then (interface u32, table i32) pairs.
+    b.switch_to_block(iface);
+    let it = b.ins().sload32(f, ce, Offset32::new(abi::CLASS_ITABLE as i32));
+    let has = b.create_block();
+    b.ins().brif(it, has, &[], no, &[]);
+    b.switch_to_block(has);
+    let base = b.ins().iadd(table, it);
+    let n = b.ins().uload32(f, base, Offset32::new(0));
+    let start = b.ins().iadd_imm_s(base, 8);
+    let span = b.ins().ishl_imm_u(n, 3);
+    let stop = b.ins().iadd(start, span);
+    b.ins().jump(scan, &[start.into(), stop.into()]);
+    b.switch_to_block(scan);
+    let done = b.ins().icmp(IntCC::Equal, p, end);
+    b.ins().brif(done, no, &[], probe, &[]);
+    b.switch_to_block(probe);
+    let i = b.ins().uload32(f, p, Offset32::new(0));
+    let same = b.ins().icmp(IntCC::Equal, i, w);
+    let next = b.ins().iadd_imm_s(p, 8);
+    b.ins().brif(same, yes, &[], scan, &[next.into(), end.into()]);
     b.switch_to_block(yes);
     let one = b.ins().iconst(I64, 1);
     b.ins().return_(&[one]);
     b.switch_to_block(no);
     let zero = b.ins().iconst(I64, 0);
     b.ins().return_(&[zero]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    func
+}
+
+/// `override_find(object, dispatch index) -> offset or 0` (`RUNTIME_OVERRIDE`, docs/APK.md "Library dispatch"): the object's class's overrides ([count u32][0 u32] then (index u32, method i32 from the class table) pairs, sorted by index) searched by halving; the method's offset from the class table, or 0 where the class has none for the index.
+fn override_find_function(config: TargetFrontendConfig) -> ir::Function {
+    let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_OVERRIDE);
+    let mut sig = ir::Signature::new(CallConv::Tail);
+    sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    sig.returns.push(AbiParam::new(I64));
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let f = MemFlagsData::trusted();
+    let entry = b.create_block();
+    let has = b.create_block();
+    let head = b.create_block();
+    let probe = b.create_block();
+    let found = b.create_block();
+    let no = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    // The half-open range [lo, hi) of pairs still to search.
+    let lo = b.append_block_param(head, I64);
+    let hi = b.append_block_param(head, I64);
+    let at = b.append_block_param(found, I64);
+    b.switch_to_block(entry);
+    let (obj, want) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+    let table = class_table(&mut b);
+    let id = b.ins().uload32(f, obj, Offset32::new(0));
+    let off = b.ins().imul_imm_s(id, i64::from(classes::CLASS_ENTRY));
+    let e = b.ins().iadd(table, off);
+    let list = b.ins().sload32(f, e, Offset32::new(abi::CLASS_OVERRIDES as i32));
+    b.ins().brif(list, has, &[], no, &[]);
+    b.switch_to_block(has);
+    let base = b.ins().iadd(table, list);
+    let n = b.ins().uload32(f, base, Offset32::new(0));
+    let pairs = b.ins().iadd_imm_s(base, 8);
+    let zero = b.ins().iconst(I64, 0);
+    b.ins().jump(head, &[zero.into(), n.into()]);
+    b.switch_to_block(head);
+    let empty = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, lo, hi);
+    b.ins().brif(empty, no, &[], probe, &[]);
+    b.switch_to_block(probe);
+    let sum = b.ins().iadd(lo, hi);
+    let mid = b.ins().ushr_imm_u(sum, 1);
+    let mo = b.ins().ishl_imm_u(mid, 3);
+    let pair = b.ins().iadd(pairs, mo);
+    let k = b.ins().uload32(f, pair, Offset32::new(0));
+    let eq = b.ins().icmp(IntCC::Equal, k, want);
+    let less = b.ins().icmp(IntCC::UnsignedLessThan, k, want);
+    let mid1 = b.ins().iadd_imm_s(mid, 1);
+    let new_lo = b.ins().select(less, mid1, lo);
+    let new_hi = b.ins().select(less, hi, mid);
+    b.ins().brif(eq, found, &[pair.into()], head, &[new_lo.into(), new_hi.into()]);
+    b.switch_to_block(found);
+    let rel = b.ins().sload32(f, at, Offset32::new(4));
+    b.ins().return_(&[rel]);
+    b.switch_to_block(no);
+    let z = b.ins().iconst(I64, 0);
+    b.ins().return_(&[z]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    func
+}
+
+/// Class `id`'s initializer (`NS_CLINIT`, docs/APK.md "Class initialisation"), toka's convention, returning the thrown word: its state byte read, and while 0 set to 1, its superclass's initializer run where that needs one, then its `<clinit>`.
+/// The byte is set before the `<clinit>` runs, so a use of the class from inside its own initialisation (or a cycle of classes) sees it begun, as Java's recursive request does on one thread; a `<clinit>` that throws leaves it set and passes its exception up (Java would wrap it in an ExceptionInInitializerError and refuse every later use).
+fn init_function(m: &Model, id: u32, config: TargetFrontendConfig) -> ir::Function {
+    let dex = m.dex;
+    let name = ir::UserExternalName::new(NS_CLINIT, id);
+    let mut sig = ir::Signature::new(CallConv::Tail);
+    sig.returns.push(AbiParam::new(I64));
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig.clone());
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let f = MemFlagsData::trusted();
+    let entry = b.create_block();
+    let run = b.create_block();
+    let done = b.create_block();
+    b.switch_to_block(entry);
+    let sname = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, DATA_INIT));
+    let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(sname), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
+    let state = b.ins().symbol_value(I64, gv);
+    let st = b.ins().uload8(I64, f, state, Offset32::new(id as i32));
+    b.ins().brif(st, done, &[], run, &[]);
+    b.switch_to_block(run);
+    let one = b.ins().iconst(I64, 1);
+    b.ins().istore8(f, one, state, Offset32::new(id as i32));
+    let call = |b: &mut FunctionBuilder, target: ir::UserExternalName| {
+        let s = b.func.import_signature(sig.clone());
+        let fname = b.func.declare_imported_user_function(target);
+        let callee = b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: s, colocated: true, patchable: false });
+        let c = b.ins().call(callee, &[]);
+        let thrown = b.inst_results(c)[0];
+        let ok = b.create_block();
+        let fail = b.create_block();
+        b.ins().brif(thrown, fail, &[], ok, &[]);
+        b.switch_to_block(fail);
+        b.ins().return_(&[thrown]);
+        b.switch_to_block(ok);
+    };
+    let sup = m.classes[id as usize].superclass;
+    if !m.classes[id as usize].interface && sup != 0 && m.needs_init[sup as usize] {
+        call(&mut b, ir::UserExternalName::new(NS_CLINIT, sup));
+    }
+    if let Some(cl) = m.clinit[id as usize] {
+        let p = &dex.protos[dex.methods[cl as usize].proto as usize];
+        // The verifier's rule: `<clinit>` is static and takes nothing; one that returns a value is no initializer, and is not called as one.
+        if p.params.is_empty() && dex.type_desc(p.ret) == "V" {
+            call(&mut b, ir::UserExternalName::new(NS_FUNC, cl));
+        }
+    }
+    b.ins().jump(done, &[]);
+    b.switch_to_block(done);
+    let zero = b.ins().iconst(I64, 0);
+    b.ins().return_(&[zero]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    func
+}
+
+/// A native method's code (`NS_FUNC` and its index): an UnsatisfiedLinkError thrown, as Android throws one for a native method no loaded library defines (ferros runs no .so yet, docs/APK.md "Keep").
+fn native_function(dex: &Dex, method: u32, is_static: bool, gc: bool, config: TargetFrontendConfig) -> ir::Function {
+    let id = dex.methods[method as usize];
+    let name = ir::UserExternalName::new(NS_FUNC, method);
+    let sig = signature(dex, id.proto, is_static);
+    let rets: Vec<ir::Type> = sig.returns.iter().map(|r| r.value_type).collect();
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let mut asig = ir::Signature::new(if gc { CallConv::SystemV } else { CallConv::Tail });
+    asig.params.push(AbiParam::new(I64));
+    asig.returns.push(AbiParam::new(I64));
+    let asig = b.func.import_signature(asig);
+    let target = if gc { ir::UserExternalName::new(NS_LIBRARY, LIB_ALLOC_QUIET) } else { ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ALLOC) };
+    let fname = b.func.declare_imported_user_function(target);
+    let alloc = b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: asig, colocated: true, patchable: false });
+    let size = b.ins().iconst(I64, i64::from(classes::HEADER + classes::LIBRARY_AREA));
+    let c = b.ins().call(alloc, &[size]);
+    let exc = b.inst_results(c)[0];
+    let cid = b.ins().iconst(I64, i64::from(classes::UNSATISFIED_LINK));
+    b.ins().store(MemFlagsData::trusted(), cid, exc, Offset32::new(0));
+    let mut out = vec![];
+    if rets.len() == 2 {
+        out.push(if rets[0] == F64 { b.ins().f64const(ir::immediates::Ieee64::with_bits(0)) } else { b.ins().iconst(I64, 0) });
+    }
+    out.push(exc);
+    b.ins().return_(&out);
     b.seal_all_blocks();
     b.finalize(config);
     func
@@ -1515,8 +1955,9 @@ enum Start {
     Library,
 }
 
-/// The image's entry (AAPCS64, from the header's branch with the kernel's x0 to x2): every class's `<clinit>` in class_defs order, then the named static method (`()V`, or `(JJJ)V` taking the grants offset, the input's offset and its length), or a linked library's host loop (dex/abi.rs `MAIN`: the kernel's three words and the app table's address), then exit (syscall 0); an exception reaching here ends the process.
-fn entry_function(m: &Model, start: Start, config: TargetFrontendConfig) -> ir::Function {
+/// The image's entry (AAPCS64, from the header's branch with the kernel's x0 to x2): every static whose initial value is a string or a class object set (an object of the image's, its address known only here), then the named static method (`()V`, or `(JJJ)V` taking the grants offset, the input's offset and its length) after its class's initializer, or a linked library's host loop (dex/abi.rs `MAIN`: the kernel's three words and the app table's address), then exit (syscall 0); an exception reaching here ends the process.
+/// Every `<clinit>` runs at its class's first use (docs/APK.md "Class initialisation"), none here.
+fn entry_function(m: &Model, sh: &mut Shared, start: Start, config: TargetFrontendConfig) -> ir::Function {
     let dex = m.dex;
     let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY);
     let mut sig = ir::Signature::new(CallConv::SystemV);
@@ -1528,25 +1969,49 @@ fn entry_function(m: &Model, start: Start, config: TargetFrontendConfig) -> ir::
     b.append_block_params_for_function_params(block);
     b.switch_to_block(block);
     let p: Vec<Value> = b.block_params(block).to_vec();
-    let call = |b: &mut FunctionBuilder, method: u32, args: &[Value]| {
-        let sig = b.func.import_signature(signature(dex, dex.methods[method as usize].proto, true));
-        let fname = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_FUNC, method));
+    let symbol = |b: &mut FunctionBuilder, index: u32| {
+        let name = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, index));
+        let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(name), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
+        b.ins().symbol_value(I64, gv)
+    };
+    if !m.static_inits.is_empty() {
+        let area = symbol(&mut b, DATA_STATICS);
+        for &(slot, v) in &m.static_inits {
+            let sym = match v {
+                Init::String(s) => DATA_STRING | sh.strings.intern(s),
+                // classes.rs refused a class object of a primitive type, so the class id is a class's.
+                Init::Type(t) => DATA_CLASS_OBJECT | m.class_object_id(t),
+                _ => unreachable!(),
+            };
+            let at = symbol(&mut b, sym);
+            b.ins().store(MemFlagsData::trusted(), at, area, Offset32::new((classes::FIELD * slot) as i32));
+        }
+    }
+    let call = |b: &mut FunctionBuilder, target: ir::UserExternalName, proto: Option<u32>, args: &[Value]| {
+        let sig = match proto {
+            Some(p) => signature(dex, p, true),
+            None => {
+                let mut s = ir::Signature::new(CallConv::Tail);
+                s.returns.push(AbiParam::new(I64));
+                s
+            }
+        };
+        let sig = b.func.import_signature(sig);
+        let fname = b.func.declare_imported_user_function(target);
         let f = b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: sig, colocated: true, patchable: false });
         let c = b.ins().call(f, args);
         let thrown = *b.inst_results(c).last().unwrap();
         b.ins().trapnz(thrown, TRAP_UNCAUGHT);
     };
-    for def in &dex.classes {
-        for em in &def.direct_methods {
-            if dex.method_name(em.method) == "<clinit>" && em.code.is_some() {
-                call(&mut b, em.method, &[]);
-            }
-        }
-    }
     match start {
         Start::Method(entry) => {
-            let takes = dex.protos[dex.methods[entry as usize].proto as usize].params.len();
-            call(&mut b, entry, if takes == 0 { &[] } else { &p });
+            let class = m.class_of_type(dex.methods[entry as usize].class);
+            if m.needs_init[class as usize] {
+                call(&mut b, ir::UserExternalName::new(NS_CLINIT, class), None, &[]);
+            }
+            let proto = dex.methods[entry as usize].proto;
+            let takes = dex.protos[proto as usize].params.len();
+            call(&mut b, ir::UserExternalName::new(NS_FUNC, entry), Some(proto), if takes == 0 { &[] } else { &p });
         }
         Start::Library => {
             let mut sig = ir::Signature::new(CallConv::SystemV);
@@ -1601,6 +2066,14 @@ fn find_entry(dex: &Dex, named: &str) -> Result<u32, String> {
     Err(format!("entry {named}: the DEX does not define {class}"))
 }
 
+/// A class's name as `Class.getName()` says it (`com.example.Foo`, `[Ljava.lang.String;`, `[I`, `int`); id 0's is empty.
+fn java_name(desc: &str) -> String {
+    if let Some(&(_, name)) = abi::PRIMITIVES.iter().find(|(d, _)| *d == desc) {
+        return name.to_string();
+    }
+    if desc.starts_with('[') { desc.replace('/', ".") } else { dotted(desc) }
+}
+
 /// A string constant as an object: the String class id, its length in UTF-16 units, the units, to 8 bytes.
 fn string_object(units: &[u16]) -> Vec<u8> {
     let mut v = Vec::with_capacity(classes::STRING_HEADER as usize + 2 * units.len());
@@ -1615,9 +2088,19 @@ fn string_object(units: &[u16]) -> Vec<u8> {
 
 /// Compile a DEX into a masked image: every method with code, the DEX runtime (alloc, instance_of, memmove), the unresolved stub, and with `entry` (`Lpkg/Class;.method`) an entry that calls it; without one the image is a library (`opts.library`'s brk at word 0).
 pub fn compile(bytes: &[u8], opts: &Options, entry: Option<&str>) -> Result<Image, String> {
-    let dex = super::parse(bytes).map_err(|e| e.to_string())?;
+    let dex = program(bytes)?;
     compile_dex(&dex, opts, entry)
 }
+
+/// The program in what was given: a DEX as it stands, or an APK's classes.dex, classes2.dex, ... each parsed and checked, merged into one (merge.rs).
+pub fn program(bytes: &[u8]) -> Result<Dex, String> {
+    let (files, _) = super::program_files(bytes.to_vec())?;
+    let dexes = files.iter().map(|f| super::parse(f)).collect::<super::Result<Vec<_>>>().map_err(|e| e.to_string())?;
+    super::merge::merge(dexes)
+}
+
+/// The app to link (`compile_app`): the library, the launcher activity, the application class, each named where the manifest or the command line named it, and the manifest's package.
+type App<'a> = (&'a Library, Option<&'a str>, Option<&'a str>, &'a str, &'a [(String, Vec<u8>)]);
 
 pub fn compile_dex(dex: &Dex, opts: &Options, entry: Option<&str>) -> Result<Image, String> {
     build(dex, opts, entry, None)
@@ -1625,61 +2108,253 @@ pub fn compile_dex(dex: &Dex, opts: &Options, entry: Option<&str>) -> Result<Ima
 
 /// An app linked with the library (docs/APK.md "The library"): the DEX compiled as `compile_dex` compiles it, its imports bound to the library's members by their symbols (dex/abi.rs `symbol`), the library's host loop as the entry, and the app table it reads; `activity` names the launcher activity (`Lpkg/Class;`) where the DEX has more than one.
 pub fn compile_app(bytes: &[u8], opts: &Options, library: &Library, activity: Option<&str>) -> Result<Image, String> {
-    let dex = super::parse(bytes).map_err(|e| e.to_string())?;
-    build(&dex, opts, None, Some((library, activity)))
+    let dex = program(bytes)?;
+    // An APK's manifest names the application class and the launcher (an activity-alias's target where the launcher is one); `activity` overrides the launcher.
+    let (_, manifest) = super::program_files(bytes.to_vec())?;
+    let launch = manifest.map(|m| super::axml::launch(&m)).transpose()?;
+    let desc = |dotted: &str| format!("L{};", dotted.replace('.', "/"));
+    let named = activity.map(String::from).or_else(|| launch.as_ref().and_then(|l| l.launchers.first()).map(|(a, t)| desc(t.as_deref().unwrap_or(a))));
+    let application = launch.as_ref().and_then(|l| l.application.as_deref()).map(desc);
+    let package = launch.as_ref().map_or("", |l| l.package.as_str());
+    let files = super::app_files(bytes)?;
+    build(&dex, opts, None, Some((library, named.as_deref(), application.as_deref(), package, &files)))
 }
 
-fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, Option<&str>)>) -> Result<Image, String> {
-    // The scan reads a program of several DEX files (merge.rs); compiling one is a later stage, as compiling a static's string or class object is.
-    if !dex.pools.is_empty() {
-        return Err(format!("a program of {} DEX files: multidex compiling comes in a later stage (dex-scan reads it)", dex.pools.len()));
+/// A refusal's kind, for the count by kind: its words after the method and code unit, with every number and every name in a descriptor taken out.
+fn refusal_kind(e: &str) -> String {
+    let why = match e.find(": ") {
+        Some(k) if e[..k].contains(" at code unit ") => &e[k + 2..],
+        _ => e,
+    };
+    let mut out = String::new();
+    let mut skip = false;
+    for ch in why.chars() {
+        match ch {
+            'L' if !skip && out.ends_with(' ') => skip = true,
+            ';' if skip => {
+                skip = false;
+                out.push('T');
+            }
+            _ if skip => {}
+            '0'..='9' => {
+                if !out.ends_with('N') {
+                    out.push('N');
+                }
+            }
+            _ => out.push(ch),
+        }
     }
+    out.chars().take(1 << 7).collect()
+}
+
+/// A platform member the library does not define (`NS_IMPORT` and its index, AAPCS64 in, never returning): the library's `MISSING` told its name (a blob of its UTF-8, `DATA_NAME` and the index), which says it on the console with the Java stack and ends the process, as an UnsatisfiedLinkError no handler catches would.
+fn missing_function(k: u32, len: usize, config: TargetFrontendConfig) -> ir::Function {
+    let name = ir::UserExternalName::new(NS_IMPORT, k);
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), ir::Signature::new(CallConv::SystemV));
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let block = b.create_block();
+    b.switch_to_block(block);
+    let sname = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_DATA, DATA_NAME | k));
+    let gv = b.func.create_global_value(ir::GlobalValueData::Symbol { name: ir::ExternalName::user(sname), offset: ir::immediates::Imm64::new(0), colocated: true, tls: false });
+    let at = b.ins().symbol_value(I64, gv);
+    let n = b.ins().iconst(I64, len as i64);
+    let mut sig = ir::Signature::new(CallConv::SystemV);
+    sig.params.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    let sig = b.func.import_signature(sig);
+    let fname = b.func.declare_imported_user_function(ir::UserExternalName::new(NS_LIBRARY, LIB_MISSING));
+    let f = b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: sig, colocated: true, patchable: false });
+    b.ins().call(f, &[at, n]);
+    b.ins().trap(TRAP_UNREACHABLE);
+    b.seal_all_blocks();
+    b.finalize(config);
+    func
+}
+
+/// One function compiled, its calls near (`bl`, BL's ±2^27 bytes) or, with `far`, each thru its address (ADRP and ADD, ±2^32 bytes, then `blr`): a program whose text passes BL's reach (Keep's is A#160 MB) takes far calls (`build`).
+fn compile_one(isa: &dyn cranelift_codegen::isa::TargetIsa, mut f: ir::Function, name: ir::UserExternalName, far: bool) -> Result<Compiled, String> {
+    if far {
+        for e in f.dfg.ext_funcs.values_mut() {
+            e.colocated = false;
+        }
+    }
+    compile_function(isa, f, name)
+}
+
+/// One worker's share of the methods (`build`): their compiled functions, the shared tables they named, and the refusals.
+struct Share {
+    sh: Shared,
+    compiled: Vec<Compiled>,
+    refused: Vec<String>,
+}
+
+/// Compile every method with code and every native method's stub, on as many threads as the machine has, each method on one: each thread its own ISA and its own shared tables, which are merged after (`merge_share`).
+fn compile_methods(model: &Model, opts: &Options, gc: bool, far: bool) -> Result<Vec<Share>, String> {
+    let dex = model.dex;
+    let jobs: Vec<(&EncodedMethod, bool)> = dex.classes.iter().flat_map(|d| d.direct_methods.iter().map(|m| (m, true)).chain(d.virtual_methods.iter().map(|m| (m, false)))).filter(|(m, _)| m.code.is_some() || m.access & ACC_NATIVE != 0).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let jobs = &jobs;
+                scope.spawn(move || -> Result<Share, String> {
+                    let isa = crate::isa(opts)?;
+                    let config = isa.frontend_config();
+                    let mut share = Share { sh: Shared::default(), compiled: vec![], refused: vec![] };
+                    // Every thread-th method from t: the big and small are spread evenly.
+                    for &(em, _) in jobs.iter().skip(t).step_by(threads) {
+                        let f = if em.code.is_some() {
+                            match translate_method(model, &mut share.sh, em, gc, config) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    share.refused.push(e);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            native_function(dex, em.method, em.access & ACC_STATIC != 0, gc, config)
+                        };
+                        match compile_one(&*isa, f, ir::UserExternalName::new(NS_FUNC, em.method), far) {
+                            Ok(c) => share.compiled.push(c),
+                            Err(e) => share.refused.push(format!("{}: {e}", dex.method_desc(em.method))),
+                        }
+                    }
+                    Ok(share)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().map_err(|_| "a compiling thread panicked".to_string()).and_then(|r| r)).collect()
+    })
+}
+
+/// A worker's tables merged into the image's: each import, string, class object and array payload given its index there, and every reference its functions make to one renamed to it.
+fn merge_share(sh: &mut Shared, share: Share, compiled: &mut Vec<Compiled>) {
+    let imports: Vec<u32> = share.sh.imports.list.into_iter().map(|x| sh.imports.intern(x)).collect();
+    let strings: Vec<u32> = share.sh.strings.list.into_iter().map(|x| sh.strings.intern(x)).collect();
+    let arrays: Vec<u32> = share.sh.arrays.list.into_iter().map(|x| sh.arrays.intern(x)).collect();
+    const KIND: u32 = 0xFF << 24;
+    for mut c in share.compiled {
+        for r in &mut c.relocs {
+            let t = &mut r.target;
+            match t.namespace {
+                NS_IMPORT => t.index = imports[t.index as usize],
+                NS_DATA => {
+                    let (kind, k) = (t.index & KIND, (t.index & !KIND) as usize);
+                    t.index = match kind {
+                        DATA_STRING => DATA_STRING | strings[k],
+                        DATA_ARRAY => DATA_ARRAY | arrays[k],
+                        _ => t.index,
+                    };
+                }
+                _ => {}
+            }
+        }
+        compiled.push(c);
+    }
+}
+
+/// Each import named by the library's member of the nearest platform class above its own that defines it (`android.widget.FrameLayout.setVisibility(I)V` is bound to View's, which the library defines once), where its own class's is not defined; an import no class of the chain defines stays as it is, unresolved.
+fn bind_inherited(model: &Model, library: &Library, imports: &mut [String]) {
+    for name in imports.iter_mut() {
+        if library.symbol(&abi::symbol(name)).is_some() {
+            continue;
+        }
+        // The member starts after the class's last dot before its proto or its type.
+        let head = &name[..name.find(['(', ':']).unwrap_or(name.len())];
+        let Some(dot) = head.rfind('.') else { continue };
+        let (class, member) = (&name[..dot], &name[dot..]);
+        // A member called on an array type (`[Ljava/lang/Object;.clone()`) is Object's: an array's members are its, `clone` an array's own copy, which the library's Object.clone gives an array.
+        if class.starts_with('[') {
+            *name = format!("java.lang.Object{member}");
+            continue;
+        }
+        let desc = format!("L{};", class.replace('.', "/"));
+        for sup in model.platform_supers(&desc) {
+            let candidate = format!("{}{member}", dotted(sup));
+            if library.symbol(&abi::symbol(&candidate)).is_some() {
+                *name = candidate;
+                break;
+            }
+        }
+    }
+}
+
+fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<App>) -> Result<Image, String> {
     let model = Model::new(dex)?;
-    if let Some(d) = model.deferred.first() {
-        return Err(d.clone());
-    }
     let isa = crate::isa(opts)?;
     let config = isa.frontend_config();
     let mut sh = Shared::default();
     let mut compiled = vec![];
     let mut opts = opts.clone();
+    opts.library = entry.is_none() && app.is_none();
+    // The methods first, near; a text past BL's reach (the methods' code and the library's text, measured) is compiled again with far calls.
+    let mut far = false;
+    let mut shares = compile_methods(&model, &opts, app.is_some(), far)?;
+    let text: usize = shares.iter().flat_map(|s| s.compiled.iter().map(|c| c.code.len().next_multiple_of(16))).sum::<usize>() + app.map_or(0, |(l, _, _, _, _)| l.text_len);
+    if text >= 1 << 27 {
+        far = true;
+        shares = compile_methods(&model, &opts, app.is_some(), far)?;
+    }
+    let mut refused: Vec<String> = vec![];
+    let mut methods = vec![];
+    for share in shares {
+        refused.extend(share.refused.iter().cloned());
+        merge_share(&mut sh, Share { refused: vec![], ..share }, &mut methods);
+    }
+    if !refused.is_empty() {
+        refused.sort();
+        let mut kinds: Vec<String> = refused.iter().map(|e| refusal_kind(e)).collect();
+        kinds.sort();
+        let mut counted: Vec<(usize, String)> = vec![];
+        for k in kinds {
+            match counted.last_mut() {
+                Some((n, last)) if *last == k => *n += 1,
+                _ => counted.push((1, k)),
+            }
+        }
+        counted.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let by_kind: Vec<String> = counted.iter().map(|(n, k)| format!("  A#{n} {k}")).collect();
+        return Err(format!("A#{} method(s) refused, by kind:\n{}\nEach:\n{}", refused.len(), by_kind.join("\n"), refused.join("\n")));
+    }
+    // The entry first (the header's branch lands on the first function), then what the library calls into the app thru, then the methods.
     let mut launch = None;
+    let mut app_class = None;
     if let Some(e) = entry {
         let method = find_entry(dex, e)?;
-        let f = entry_function(&model, Start::Method(method), config);
-        compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY))?);
-    } else if let Some((_, named)) = app {
-        let f = entry_function(&model, Start::Library, config);
-        compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY))?);
+        let f = entry_function(&model, &mut sh, Start::Method(method), config);
+        compiled.push(compile_one(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY), far)?);
+    } else if let Some((_, named, application, _, _)) = app {
+        let f = entry_function(&model, &mut sh, Start::Library, config);
+        compiled.push(compile_one(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_ENTRY), far)?);
         let (class, init) = launcher(&model, named)?;
-        compiled.push(compile_function(&*isa, new_activity_function(&model, class, init, config)?, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_ACTIVITY))?);
+        compiled.push(compile_one(&*isa, new_object_function(&model, RUNTIME_NEW_ACTIVITY, class, init, config)?, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_ACTIVITY), far)?);
+        if let Some(a) = application {
+            let (aclass, ainit) = constructed(&model, a, "Landroid/app/Application;")?;
+            compiled.push(compile_one(&*isa, new_object_function(&model, RUNTIME_NEW_APPLICATION, aclass, ainit, config)?, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_APPLICATION), far)?);
+            app_class = Some(aclass);
+        }
         for (k, cb) in abi::CALLBACKS.iter().enumerate() {
             let name = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_CALLBACK + k as u32);
-            compiled.push(compile_function(&*isa, callback_function(cb, name.clone(), config)?, name)?);
+            compiled.push(compile_one(&*isa, callback_function(cb, name.clone(), config)?, name, far)?);
+        }
+        for void in [false, true] {
+            let name = ir::UserExternalName::new(NS_RUNTIME, if void { RUNTIME_INVOKE_VOID } else { RUNTIME_INVOKE });
+            compiled.push(compile_one(&*isa, invoke_function(void, config), name, far)?);
         }
         launch = Some(class);
-        opts.library = false;
-    } else {
-        opts.library = true;
     }
-    for def in &dex.classes {
-        for em in dex.methods_of(def) {
-            if em.access & super::ACC_NATIVE != 0 {
-                return Err(format!("{}: a native method (native code comes with the .so stage)", dex.method_desc(em.method)));
-            }
-            if em.code.is_none() {
-                continue;
-            }
-            let f = translate_method(&model, &mut sh, em, app.is_some(), config)?;
-            compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_FUNC, em.method)).map_err(|e| format!("{}: {e}", dex.method_desc(em.method)))?);
+    compiled.extend(methods);
+    for k in 0..model.classes.len() as u32 {
+        if model.needs_init[k as usize] {
+            compiled.push(compile_one(&*isa, init_function(&model, k, config), ir::UserExternalName::new(NS_CLINIT, k), far)?);
         }
     }
-    for f in [alloc_function(opts.memory_reserve_log2, config), instance_of_function(config), itable_find_function(config)].into_iter().chain(runtime::functions(config)) {
+    for f in [alloc_function(opts.memory_reserve_log2, config), instance_of_function(config), itable_find_function(config), override_find_function(config)].into_iter().chain(runtime::functions(config)) {
         let name = match &f.name {
             ir::UserFuncName::User(n) => n.clone(),
             _ => unreachable!(),
         };
-        compiled.push(compile_function(&*isa, f, name)?);
+        compiled.push(compile_one(&*isa, f, name, far)?);
     }
     if entry.is_some() || app.is_some() {
         compiled.push(Compiled { name: ir::UserExternalName::new(NS_RUNTIME, RUNTIME_SYSCALL), code: runtime::syscall_stub(opts.bti), relocs: vec![] });
@@ -1687,12 +2362,16 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
     let unresolved = ir::UserExternalName::new(NS_RUNTIME, RUNTIME_UNRESOLVED);
     compiled.push(Compiled { name: unresolved.clone(), code: BRK_1.to_le_bytes().to_vec(), relocs: vec![] });
 
-    // The class table: per class id its entry (dex/abi.rs `CLASS_*`), then each defined class's vtable, each slot a method's offset from the table (an abstract method's slot is the unresolved stub), then each reference map (u64 words, 8-aligned).
+    // The class table: per class id its entry (dex/abi.rs `CLASS_*`), then each defined class's vtable, each slot a method's offset from the table (an abstract method's slot is the unresolved stub), then each reference map (u64 words, 8-aligned), each override list.
     let n = model.classes.len();
     let entry = classes::CLASS_ENTRY as usize;
     let mut table = vec![0u8; n * entry];
     let mut fixups = vec![];
+    let base = ir::UserExternalName::new(NS_DATA, DATA_CLASSES);
     let put = |t: &mut Vec<u8>, at: usize, v: u32| t[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    // The strings reflection names (a field's name, its type's descriptor, a constructor's proto), each made once below.
+    let (mut reflected_fields, mut reflected_types, mut reflected_protos): (Vec<u32>, Vec<u32>, Vec<u32>) = (vec![], vec![], vec![]);
+    let method_target = |m: u32| if model.has_code[m as usize] || model.native[m as usize] { ir::UserExternalName::new(NS_FUNC, m) } else { unresolved.clone() };
     for (id, c) in model.classes.iter().enumerate() {
         let e = id * entry;
         put(&mut table, e + abi::CLASS_SUPER, c.superclass);
@@ -1700,13 +2379,13 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
             let vt = table.len() as u32;
             put(&mut table, e + abi::CLASS_VTABLE, vt);
             for &method in &c.vtable {
-                let has_code = model.dex.classes.iter().flat_map(|d| d.virtual_methods.iter()).any(|v| v.method == method && v.code.is_some());
-                let target = if has_code { ir::UserExternalName::new(NS_FUNC, method) } else { unresolved.clone() };
-                fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target, base: ir::UserExternalName::new(NS_DATA, DATA_CLASSES) });
+                fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target: method_target(method), base: base.clone() });
                 table.extend_from_slice(&[0u8; 4]);
             }
         }
         put(&mut table, e + abi::CLASS_SIZE, c.size);
+        fixups.push(Fixup { blob: DATA_CLASSES, at: e + abi::CLASS_NAME, target: ir::UserExternalName::new(NS_DATA, DATA_CLASS_NAME | id as u32), base: base.clone() });
+        fixups.push(Fixup { blob: DATA_CLASSES, at: e + abi::CLASS_OBJECT, target: ir::UserExternalName::new(NS_DATA, DATA_CLASS_OBJECT | id as u32), base: base.clone() });
         let elem = match c.kind {
             ClassKind::Array(s) => s,
             _ => 0,
@@ -1715,9 +2394,14 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
         let mut flags = 0;
         if matches!(c.kind, ClassKind::Array(_)) && c.desc[1..].starts_with(['L', '[']) {
             flags |= abi::FLAG_REF_ARRAY;
+            // classes.rs gave every array of references' element type a class.
+            put(&mut table, e + abi::CLASS_COMPONENT, model.id_of(&c.desc[1..]).unwrap());
         }
         if c.kind == ClassKind::Library {
             flags |= abi::FLAG_LIBRARY;
+        }
+        if model.iface[id] {
+            flags |= abi::FLAG_INTERFACE;
         }
         put(&mut table, e + abi::CLASS_FLAGS, flags);
         let map = model.ref_map(id as u32);
@@ -1729,12 +2413,77 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
                 table.extend_from_slice(&w.to_le_bytes());
             }
         }
+        if model.needs_init[id] {
+            fixups.push(Fixup { blob: DATA_CLASSES, at: e + abi::CLASS_INIT, target: ir::UserExternalName::new(NS_CLINIT, id as u32), base: base.clone() });
+        }
+        // Reflection's view of an app class (abi.rs `CLASS_FIELDS`, `CLASS_CTORS`): its fields, its constructors.
+        if let ClassKind::Defined(d) = c.kind {
+            let def = &dex.classes[d];
+            let mut fields: Vec<(u32, u32, u32)> = vec![];
+            for f in &def.instance_fields {
+                if let Some(&(_, off)) = c.fields.iter().find(|(x, _)| *x == f.field) {
+                    fields.push((f.field, off, f.access));
+                }
+            }
+            for f in &def.static_fields {
+                if let Some(&(_, slot)) = c.statics.iter().find(|(x, _)| *x == f.field) {
+                    fields.push((f.field, slot | abi::FIELD_STATIC, f.access));
+                }
+            }
+            if !fields.is_empty() {
+                table.resize(table.len().next_multiple_of(8), 0);
+                let at = table.len();
+                put(&mut table, e + abi::CLASS_FIELDS, at as u32);
+                table.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+                table.extend_from_slice(&[0u8; 4]);
+                for (f, place, access) in fields {
+                    fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target: ir::UserExternalName::new(NS_DATA, DATA_FIELD_NAME | f), base: base.clone() });
+                    table.extend_from_slice(&[0u8; 4]);
+                    fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target: ir::UserExternalName::new(NS_DATA, DATA_TYPE_DESC | dex.fields[f as usize].ty), base: base.clone() });
+                    table.extend_from_slice(&[0u8; 4]);
+                    table.extend_from_slice(&place.to_le_bytes());
+                    table.extend_from_slice(&access.to_le_bytes());
+                    reflected_fields.push(f);
+                    reflected_types.push(dex.fields[f as usize].ty);
+                }
+            }
+            let ctors: Vec<u32> = def.direct_methods.iter().filter(|m| m.code.is_some() && dex.method_name(m.method) == "<init>").map(|m| m.method).collect();
+            if !ctors.is_empty() {
+                table.resize(table.len().next_multiple_of(8), 0);
+                let at = table.len();
+                put(&mut table, e + abi::CLASS_CTORS, at as u32);
+                table.extend_from_slice(&(ctors.len() as u32).to_le_bytes());
+                table.extend_from_slice(&[0u8; 4]);
+                for m in ctors {
+                    let proto = dex.methods[m as usize].proto;
+                    fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target: ir::UserExternalName::new(NS_DATA, DATA_PROTO_DESC | proto), base: base.clone() });
+                    table.extend_from_slice(&[0u8; 4]);
+                    fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target: method_target(m), base: base.clone() });
+                    table.extend_from_slice(&[0u8; 4]);
+                    reflected_protos.push(proto);
+                }
+            }
+        }
+        let overrides = model.overrides(id as u32);
+        if !overrides.is_empty() {
+            table.resize(table.len().next_multiple_of(8), 0);
+            let at = table.len();
+            put(&mut table, e + abi::CLASS_OVERRIDES, at as u32);
+            table.extend_from_slice(&(overrides.len() as u32).to_le_bytes());
+            table.extend_from_slice(&[0u8; 4]);
+            for (d, m) in overrides {
+                table.extend_from_slice(&d.to_le_bytes());
+                fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target: method_target(m), base: base.clone() });
+                table.extend_from_slice(&[0u8; 4]);
+            }
+        }
     }
     // Each class's interface table (docs/APK.md "Interfaces"): [count u32][0 u32], each (interface u32, table i32 from the class table) pair, then each pair's methods, one cell per selector of the interface, an offset from the class table like a vtable's.
-    let mut thunks: Vec<(u32, u32)> = vec![];
+    let mut thunks: Interned<u32> = Interned::default();
+    let mut thunk_proto: Vec<u32> = vec![];
     for (id, c) in model.classes.iter().enumerate() {
         let ifaces = &model.implements[id];
-        if ifaces.is_empty() || model.iface[id] || !matches!(c.kind, ClassKind::Defined(_) | ClassKind::Library) {
+        if ifaces.is_empty() || model.iface[id] || c.kind == ClassKind::None {
             continue;
         }
         table.resize(table.len().next_multiple_of(8), 0);
@@ -1749,88 +2498,124 @@ fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, 
             put(&mut table, it + 12 + 8 * k, methods);
             for sel in 0..model.selectors[i as usize].len() {
                 let target = match model.itable_slot(id as u32, i, sel) {
-                    classes::Slot::App(m) => ir::UserExternalName::new(NS_FUNC, m),
+                    classes::Slot::App(m) => method_target(m),
                     classes::Slot::Library { import, proto } => {
-                        let imp = Shared::intern(&mut sh.imports, import);
-                        let k = match thunks.iter().position(|&(x, _)| x == imp) {
-                            Some(k) => k,
-                            None => {
-                                thunks.push((imp, proto));
-                                thunks.len() - 1
-                            }
-                        };
-                        ir::UserExternalName::new(NS_RUNTIME, RUNTIME_THUNK + k as u32)
+                        let imp = sh.imports.intern(import);
+                        let k = thunks.intern(imp);
+                        if k as usize == thunk_proto.len() {
+                            thunk_proto.push(proto);
+                        }
+                        ir::UserExternalName::new(NS_RUNTIME, RUNTIME_THUNK + k)
                     }
                     classes::Slot::None => unresolved.clone(),
                 };
-                fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target, base: ir::UserExternalName::new(NS_DATA, DATA_CLASSES) });
+                fixups.push(Fixup { blob: DATA_CLASSES, at: table.len(), target, base: base.clone() });
                 table.extend_from_slice(&[0u8; 4]);
             }
         }
     }
-    for (k, &(imp, proto)) in thunks.iter().enumerate() {
+    for (k, (&imp, &proto)) in thunks.list.iter().zip(&thunk_proto).enumerate() {
         let f = thunk_function(dex, k as u32, imp, proto, config);
-        compiled.push(compile_function(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_THUNK + k as u32))?);
+        compiled.push(compile_one(&*isa, f, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_THUNK + k as u32), far)?);
     }
     let mut blobs = vec![Blob { sym: DATA_CLASSES, align: 16, bytes: table }, Blob { sym: DATA_SHADOW_TOP, align: 8, bytes: vec![0; 8] }];
     blobs.push(Blob { sym: DATA_STATICS, align: 8, bytes: model.statics.iter().flat_map(|v| v.to_le_bytes()).collect() });
     blobs.push(Blob { sym: DATA_HEAP_NEXT, align: 8, bytes: vec![0; 8] });
-    for (k, &s) in sh.strings.iter().enumerate() {
+    blobs.push(Blob { sym: DATA_INIT, align: 8, bytes: vec![0; n.next_multiple_of(8)] });
+    for (k, &s) in sh.strings.list.iter().enumerate() {
         blobs.push(Blob { sym: DATA_STRING | k as u32, align: 8, bytes: string_object(&dex.strings[s as usize].units) });
     }
-    for (k, &c) in sh.class_objects.iter().enumerate() {
-        let mut v = u64::from(classes::CLASS).to_le_bytes().to_vec();
-        v.extend_from_slice(&u64::from(c).to_le_bytes());
-        blobs.push(Blob { sym: DATA_CLASS_OBJECT | k as u32, align: 8, bytes: v });
+    for list in [&mut reflected_fields, &mut reflected_types, &mut reflected_protos] {
+        list.sort_unstable();
+        list.dedup();
     }
-    for (k, a) in sh.arrays.iter().enumerate() {
+    for &f in &reflected_fields {
+        blobs.push(Blob { sym: DATA_FIELD_NAME | f, align: 8, bytes: string_object(&dex.strings[dex.fields[f as usize].name as usize].units) });
+    }
+    for &t in &reflected_types {
+        blobs.push(Blob { sym: DATA_TYPE_DESC | t, align: 8, bytes: string_object(&dex.strings[dex.types[t as usize] as usize].units) });
+    }
+    for &p in &reflected_protos {
+        let units: Vec<u16> = dex.proto_desc(p).encode_utf16().collect();
+        blobs.push(Blob { sym: DATA_PROTO_DESC | p, align: 8, bytes: string_object(&units) });
+    }
+    // Each class id's class object ([the Class id][the class's id]) and its name as Class.getName says it, a string of the image.
+    for (id, c) in model.classes.iter().enumerate() {
+        let mut v = u64::from(classes::CLASS).to_le_bytes().to_vec();
+        v.extend_from_slice(&(id as u64).to_le_bytes());
+        blobs.push(Blob { sym: DATA_CLASS_OBJECT | id as u32, align: 8, bytes: v });
+        let units: Vec<u16> = java_name(&c.desc).encode_utf16().collect();
+        blobs.push(Blob { sym: DATA_CLASS_NAME | id as u32, align: 8, bytes: string_object(&units) });
+    }
+    for (k, a) in sh.arrays.list.iter().enumerate() {
         blobs.push(Blob { sym: DATA_ARRAY | k as u32, align: 8, bytes: a.clone() });
     }
     if let Some(class) = launch {
-        let (bytes, more) = app_table(&model, class);
+        let files: Vec<(usize, usize)> = app.map_or(&[][..], |a| a.4).iter().map(|(p, b)| (p.len(), b.len())).collect();
+        let (bytes, more) = app_table(&model, class, app_class, &files);
         blobs.push(Blob { sym: DATA_APP, align: 8, bytes });
         fixups.extend(more);
+        let package: Vec<u16> = app.map_or("", |a| a.3).encode_utf16().collect();
+        blobs.push(Blob { sym: DATA_PACKAGE, align: 8, bytes: string_object(&package) });
+        for (k, (path, bytes)) in app.map_or(&[][..], |a| a.4).iter().enumerate() {
+            blobs.push(Blob { sym: DATA_FILE_PATH | k as u32, align: 8, bytes: path.as_bytes().to_vec() });
+            blobs.push(Blob { sym: DATA_FILE | k as u32, align: 8, bytes: bytes.clone() });
+        }
+    }
+    let mut imports = sh.imports.list;
+    if let Some((lib, _, _, _, _)) = app {
+        bind_inherited(&model, lib, &mut imports);
+        // Each member the library lacks: a stub that names it (`missing_function`), its name a blob.
+        for (k, name) in imports.iter().enumerate() {
+            if lib.symbol(&abi::symbol(name)).is_none() {
+                compiled.push(compile_one(&*isa, missing_function(k as u32, name.len(), config), ir::UserExternalName::new(NS_IMPORT, k as u32), far)?);
+                blobs.push(Blob { sym: DATA_NAME | k as u32, align: 8, bytes: name.as_bytes().to_vec() });
+            }
+        }
     }
     // An app linked with the library takes its objects from the library's collector, whose heap grows past the image: no zeroed tail; a DEX image alone keeps toka's bump allocator over its reserve.
     let tail = if app.is_some() { 0 } else { 1u64 << opts.memory_reserve_log2 };
-    let data = Data { blobs, fixups, heap: DATA_HEAP, imports: sh.imports, unresolved_stub: unresolved, library: app.map(|(l, _)| l), tail };
+    let data = Data { blobs, fixups, heap: DATA_HEAP, imports, unresolved_stub: unresolved, library: app.map(|(l, _, _, _, _)| l), tail };
     crate::link::link_data(compiled, &data, &opts)
 }
 
-/// The launcher activity: the class `named` (`Lpkg/Class;`), or the one class of the DEX whose chain reaches `android.app.Activity` (the manifest's MAIN/LAUNCHER is not read yet); its class id and its `<init>()V`.
-pub(crate) fn launcher(m: &Model, named: Option<&str>) -> Result<(u32, u32), String> {
-    let activity = |id: usize| {
-        let mut c = id;
-        while let ClassKind::Defined(_) = m.classes[c].kind {
-            c = m.classes[c].superclass as usize;
-        }
-        m.classes[c].desc == "Landroid/app/Activity;"
-    };
-    let found: Vec<usize> = (0..m.classes.len()).filter(|&id| matches!(m.classes[id].kind, ClassKind::Defined(_)) && activity(id)).collect();
-    let id = match named {
-        Some(n) => *found.iter().find(|&&id| m.classes[id].desc == n).ok_or_else(|| format!("--activity {n}: not a class of the DEX that extends android.app.Activity"))?,
-        None => match found.as_slice() {
-            [one] => *one,
-            [] => return Err("no class of the DEX extends android.app.Activity: nothing to launch".into()),
-            more => return Err(format!("{} activities ({}): name the launcher with --activity", more.len(), more.iter().map(|&id| m.classes[id].desc.as_str()).collect::<Vec<_>>().join(", "))),
-        },
-    };
-    let ClassKind::Defined(k) = m.classes[id].kind else { unreachable!() };
+/// A class the platform makes (`named`, `Lpkg/Class;`): a class of the DEX whose chain reaches `base`, not abstract, with a constructor taking nothing; its class id and that constructor.
+fn constructed(m: &Model, named: &str, base: &str) -> Result<(u32, u32), String> {
+    let id = m.id_of(named).filter(|&c| matches!(m.classes[c as usize].kind, ClassKind::Defined(_))).ok_or_else(|| format!("{named}: not a class of the DEX"))?;
+    let b = m.id_of(base).ok_or_else(|| format!("{named}: the DEX never names {base}"))?;
+    if !m.extends(id, b) {
+        return Err(format!("{named}: not a {base}"));
+    }
+    let ClassKind::Defined(k) = m.classes[id as usize].kind else { unreachable!() };
     let def = &m.dex.classes[k];
     let init = def
         .direct_methods
         .iter()
         .find(|em| m.dex.method_name(em.method) == "<init>" && m.dex.proto_desc(m.dex.methods[em.method as usize].proto) == "()V" && em.code.is_some())
-        .ok_or_else(|| format!("{}: no constructor taking nothing (the library makes the activity as Android does)", m.classes[id].desc))?;
-    Ok((id as u32, init.method))
+        .ok_or_else(|| format!("{named}: no constructor taking nothing (the platform makes it as Android does)"))?;
+    Ok((id, init.method))
 }
 
-/// `new_activity() -> (object, thrown)` as AAPCS64 (dex/abi.rs `APP_NEW_ACTIVITY`): the launcher activity allocated, its class id stored, its constructor run.
-fn new_activity_function(m: &Model, class: u32, init: u32, config: TargetFrontendConfig) -> Result<ir::Function, String> {
+/// The launcher activity: the class `named` (`Lpkg/Class;`, the manifest's launcher or the command line's), or the one class of the DEX whose chain reaches `android.app.Activity`; its class id and its `<init>()V`.
+pub(crate) fn launcher(m: &Model, named: Option<&str>) -> Result<(u32, u32), String> {
+    if let Some(n) = named {
+        return constructed(m, n, "Landroid/app/Activity;");
+    }
+    let base = m.id_of("Landroid/app/Activity;").ok_or("no class of the DEX extends android.app.Activity: nothing to launch")?;
+    let found: Vec<usize> = (0..m.classes.len()).filter(|&id| matches!(m.classes[id].kind, ClassKind::Defined(_)) && m.extends(id as u32, base)).collect();
+    match found.as_slice() {
+        [one] => constructed(m, &m.classes[*one].desc, "Landroid/app/Activity;"),
+        [] => Err("no class of the DEX extends android.app.Activity: nothing to launch".into()),
+        more => Err(format!("{} activities ({}): name the launcher with --activity", more.len(), more.iter().take(8).map(|&id| m.classes[id].desc.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// `new() -> (object, thrown)` as AAPCS64 (dex/abi.rs `APP_NEW_ACTIVITY`, `APP_NEW_APPLICATION`): an object of `class` allocated after its class is initialised, its class id stored, its constructor `init` run.
+fn new_object_function(m: &Model, which: u32, class: u32, init: u32, config: TargetFrontendConfig) -> Result<ir::Function, String> {
     let size = m.instance_size(class)?;
     let mut sig = ir::Signature::new(CallConv::SystemV);
     sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
-    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_ACTIVITY)), sig);
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(ir::UserExternalName::new(NS_RUNTIME, which)), sig);
     let mut ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut func, &mut ctx);
     let block = b.create_block();
@@ -1840,6 +2625,21 @@ fn new_activity_function(m: &Model, class: u32, init: u32, config: TargetFronten
         let fname = b.func.declare_imported_user_function(name);
         b.func.import_function(ir::ExtFuncData { name: ir::ExternalName::user(fname), signature: sig, colocated: true, patchable: false })
     };
+    // The class initialised first, as Java's `new` does; an exception from its initializer is the answer.
+    if m.needs_init[class as usize] {
+        let mut isig = ir::Signature::new(CallConv::Tail);
+        isig.returns.push(AbiParam::new(I64));
+        let init_f = named(&mut b, ir::UserExternalName::new(NS_CLINIT, class), isig);
+        let c = b.ins().call(init_f, &[]);
+        let thrown = b.inst_results(c)[0];
+        let fail = b.create_block();
+        let ok = b.create_block();
+        b.ins().brif(thrown, fail, &[], ok, &[]);
+        b.switch_to_block(fail);
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().return_(&[zero, thrown]);
+        b.switch_to_block(ok);
+    }
     // The library's collector's allocator: no compiled frame holds anything yet, so a collection here has no roots of the app's to miss.
     let mut asig = ir::Signature::new(CallConv::SystemV);
     asig.params.push(AbiParam::new(I64));
@@ -1860,7 +2660,7 @@ fn new_activity_function(m: &Model, class: u32, init: u32, config: TargetFronten
     };
     let prev = b.ins().load(I64, f, top, Offset32::new(0));
     b.ins().stack_store(I64, prev, ss, 0);
-    let one = b.ins().iconst(I64, 1);
+    let one = b.ins().iconst(I64, 1 | (i64::from(init) << abi::FRAME_METHOD_SHIFT));
     b.ins().stack_store(I64, one, ss, 8);
     b.ins().stack_store(I64, obj, ss, FRAME_HEAD);
     let at = b.ins().stack_addr(I64, ss, 0);
@@ -1876,7 +2676,7 @@ fn new_activity_function(m: &Model, class: u32, init: u32, config: TargetFronten
     Ok(func)
 }
 
-/// The trampoline for callback `cb` (`name(params)ret`, dex/abi.rs `CALLBACKS`) as AAPCS64: `(method, receiver, a, b, c, d) -> (value, thrown)`, the method called in toka's tail convention with the receiver and the words its proto takes (an int narrowed to its 32 bits and sign-extended, as `to_abi` passes one), its value (0 for void) and thrown word returned.
+/// The trampoline for callback `cb` (`name(params)ret`, dex/abi.rs `CALLBACKS`) as AAPCS64: `(method, receiver, a, b, c, d, e, f) -> (value, thrown)`, the method called in toka's tail convention with the receiver and the words its proto takes (an int narrowed to its 32 bits and sign-extended, as `to_abi` passes one), its value (0 for void) and thrown word returned.
 fn callback_function(cb: &str, name: ir::UserExternalName, config: TargetFrontendConfig) -> Result<ir::Function, String> {
     let proto = cb.find('(').map(|k| &cb[k..]).ok_or_else(|| format!("callback {cb}: no proto"))?;
     let (params, ret) = proto[1..].split_once(')').ok_or_else(|| format!("callback {cb}: no end to its parameters"))?;
@@ -1895,17 +2695,17 @@ fn callback_function(cb: &str, name: ir::UserExternalName, config: TargetFronten
             _ => return Err(format!("callback {cb}: a parameter of type {c}, which the trampolines do not pass (ints and references only)")),
         }
     }
-    // WHY the bound: the trampoline carries four words after the receiver; a callback taking more is a change to dex/abi.rs that must widen it first.
-    if kinds.len() > 4 {
-        return Err(format!("callback {cb}: more than four parameters"));
+    // WHY the bound: the trampoline carries six words after the receiver; a callback taking more is a change to dex/abi.rs that must widen it first.
+    if kinds.len() > 6 {
+        return Err(format!("callback {cb}: more than six parameters"));
     }
-    let returns = match ret {
-        "V" => false,
-        "I" | "Z" => true,
-        _ => return Err(format!("callback {cb}: a return of {ret}, which the trampolines do not carry")),
+    let returns = match ret.as_bytes()[0] {
+        b'V' => false,
+        b'I' | b'Z' | b'B' | b'S' | b'C' | b'J' | b'L' | b'[' => true,
+        _ => return Err(format!("callback {cb}: a return of {ret}, which the trampolines do not carry (an int, a long or a reference in x0)")),
     };
     let mut sig = ir::Signature::new(CallConv::SystemV);
-    sig.params.extend((0..6).map(|_| AbiParam::new(I64)));
+    sig.params.extend((0..8).map(|_| AbiParam::new(I64)));
     sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
     let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig);
     let mut ctx = FunctionBuilderContext::new();
@@ -1941,12 +2741,41 @@ fn callback_function(cb: &str, name: ir::UserExternalName, config: TargetFronten
     Ok(func)
 }
 
-/// The app table (dex/abi.rs `APP_*`): its bytes, and the cells the linker fills with offsets from the table (the class table, the heap, the trampolines, the shadow stack's top, the statics).
+/// The library's generic call into the app (`RUNTIME_INVOKE`, `RUNTIME_INVOKE_VOID`): AAPCS64 `(method, a..f) -> (value, thrown)`, the method called in toka's convention with the six words (a method taking fewer reads only its own registers: all six are register arguments in both conventions, so the rest are never read), its value (0 for void) and thrown word back.
+fn invoke_function(void: bool, config: TargetFrontendConfig) -> ir::Function {
+    let name = ir::UserExternalName::new(NS_RUNTIME, if void { RUNTIME_INVOKE_VOID } else { RUNTIME_INVOKE });
+    let mut sig = ir::Signature::new(CallConv::SystemV);
+    sig.params.extend((0..7).map(|_| AbiParam::new(I64)));
+    sig.returns.extend([AbiParam::new(I64), AbiParam::new(I64)]);
+    let mut func = ir::Function::with_name_signature(ir::UserFuncName::User(name), sig);
+    let mut ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut ctx);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let p: Vec<Value> = b.block_params(block).to_vec();
+    let mut tsig = ir::Signature::new(CallConv::Tail);
+    tsig.params.extend((0..6).map(|_| AbiParam::new(I64)));
+    if !void {
+        tsig.returns.push(AbiParam::new(I64));
+    }
+    tsig.returns.push(AbiParam::new(I64));
+    let tsig = b.func.import_signature(tsig);
+    let call = b.ins().call_indirect(tsig, p[0], &p[1..7]);
+    let r = b.inst_results(call).to_vec();
+    let (value, thrown) = if void { (b.ins().iconst(I64, 0), r[0]) } else { (r[0], r[1]) };
+    b.ins().return_(&[value, thrown]);
+    b.seal_all_blocks();
+    b.finalize(config);
+    func
+}
+
+/// The app table (dex/abi.rs `APP_*`): its bytes, and the cells the linker fills with offsets from the table (the class table, the heap, the trampolines, the shadow stack's top, the statics); a class's callbacks are its overrides in the class table (docs/APK.md "Library dispatch").
 /// The Java heap is the library's collector's (docs/APK.md "The collector"), so the table's reserve is 0 and the library's heap starts where the image ends.
-pub(crate) fn app_table(m: &Model, activity: u32) -> (Vec<u8>, Vec<Fixup>) {
+pub(crate) fn app_table(m: &Model, activity: u32, application: Option<u32>, files: &[(usize, usize)]) -> (Vec<u8>, Vec<Fixup>) {
     let n = m.classes.len();
     let refs = m.static_refs();
-    let list = abi::APP_SLOTS + 4 * n * abi::CALLBACKS.len();
+    let list = abi::APP_END;
     let mut t = vec![0u8; list + 4 + 4 * refs.len()];
     let put32 = |t: &mut Vec<u8>, at: usize, v: u32| t[at..at + 4].copy_from_slice(&v.to_le_bytes());
     put32(&mut t, abi::APP_ACTIVITY, activity);
@@ -1963,24 +2792,46 @@ pub(crate) fn app_table(m: &Model, activity: u32) -> (Vec<u8>, Vec<Fixup>) {
     for k in 0..abi::CALLBACKS.len() {
         fixups.push(cell(abi::APP_CALLS + 4 * k, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_CALLBACK + k as u32)));
     }
-    for (k, desc) in abi::LIBRARY_CLASSES.iter().enumerate() {
-        let id = m.classes.iter().position(|c| c.desc == *desc && c.kind == ClassKind::Library).unwrap_or(0);
-        put32(&mut t, abi::APP_LIBRARY_IDS + 4 * k, id as u32);
+    fixups.push(cell(abi::APP_PACKAGE, ir::UserExternalName::new(NS_DATA, DATA_PACKAGE)));
+    for (k, (desc, _)) in abi::OWN_CLASSES.iter().enumerate() {
+        put32(&mut t, abi::APP_OWN_IDS + 4 * k, m.id_of(desc).unwrap_or(0));
     }
-    for (id, c) in m.classes.iter().enumerate() {
-        for (k, cb) in abi::CALLBACKS.iter().enumerate() {
-            let slot = c.vtable.iter().position(|&v| {
-                let mid = m.dex.methods[v as usize];
-                format!("{}{}", m.dex.string(mid.name), m.dex.proto_desc(mid.proto)) == *cb
-            });
-            let v = slot.map_or(-1i32, |s| s as i32);
-            t[abi::APP_SLOTS + 4 * (id * abi::CALLBACKS.len() + k)..][..4].copy_from_slice(&v.to_le_bytes());
-        }
+    fixups.push(cell(abi::APP_INVOKE, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_INVOKE)));
+    fixups.push(cell(abi::APP_INVOKE_VOID, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_INVOKE_VOID)));
+    if let Some(a) = application {
+        put32(&mut t, abi::APP_APPLICATION, a);
+        fixups.push(cell(abi::APP_NEW_APPLICATION, ir::UserExternalName::new(NS_RUNTIME, RUNTIME_NEW_APPLICATION)));
+    }
+    for (k, desc) in abi::LIBRARY_CLASSES.iter().enumerate() {
+        let id = m.id_of(desc).filter(|&c| matches!(m.classes[c as usize].kind, ClassKind::Library | ClassKind::Runtime)).unwrap_or(0);
+        put32(&mut t, abi::APP_LIBRARY_IDS + 4 * k, id);
     }
     put32(&mut t, abi::APP_STATIC_REFS, list as u32);
     put32(&mut t, list, refs.len() as u32);
     for (k, &slot) in refs.iter().enumerate() {
         put32(&mut t, list + 4 + 4 * k, slot);
+    }
+    // The APK's files: their paths' and bytes' places (cells the linker fills) and lengths.
+    let at = t.len();
+    put32(&mut t, abi::APP_FILES, at as u32);
+    t.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (k, &(plen, blen)) in files.iter().enumerate() {
+        let row = t.len();
+        t.extend_from_slice(&[0u8; 16]);
+        t[row + 4..row + 8].copy_from_slice(&(plen as u32).to_le_bytes());
+        t[row + 12..row + 16].copy_from_slice(&(blen as u32).to_le_bytes());
+        fixups.push(cell(row, ir::UserExternalName::new(NS_DATA, DATA_FILE_PATH | k as u32)));
+        fixups.push(cell(row + 8, ir::UserExternalName::new(NS_DATA, DATA_FILE | k as u32)));
+    }
+    // Every class id but 0, sorted by its name as Class.getName says it: the library's `Class.forName` and its own lookups by name.
+    let mut by_name: Vec<u32> = (1..n as u32).collect();
+    let names: Vec<String> = m.classes.iter().map(|c| java_name(&c.desc)).collect();
+    by_name.sort_by(|&a, &b| names[a as usize].cmp(&names[b as usize]));
+    let at = t.len();
+    put32(&mut t, abi::APP_BY_NAME, at as u32);
+    t.extend_from_slice(&(by_name.len() as u32).to_le_bytes());
+    for id in by_name {
+        t.extend_from_slice(&id.to_le_bytes());
     }
     (t, fixups)
 }

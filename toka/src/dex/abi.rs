@@ -64,18 +64,122 @@ pub const OBJECT: u32 = 1;
 pub const NULL_POINTER: u32 = 5;
 pub const INDEX_OUT_OF_BOUNDS: u32 = 6;
 pub const ILLEGAL_ARGUMENT: u32 = 14;
+pub const UNSATISFIED_LINK: u32 = 15;
+pub const THROWABLE_ID: u32 = 2;
+pub const CLASS_CAST: u32 = 9;
+pub const STRING: u32 = 11;
+pub const CLASS: u32 = 12;
 
 // ---- the calls the library makes into the app ----
 
-/// The app's overrides the library calls, each by name and proto, in this order (the app table's slots and its trampolines follow it).
-pub const CALLBACKS: [&str; 4] = ["onCreate(Landroid/os/Bundle;)V", "onSizeChanged(IIII)V", "onDraw(Landroid/graphics/Canvas;)V", "onTouchEvent(Landroid/view/MotionEvent;)Z"];
+/// The app's overrides the library calls, each by name and proto, in this order (each one's dispatch index, docs/APK.md "Library dispatch", and its trampoline in the app table): a view's drawing and touches, and the lifecycle of an Application and an Activity as Android's ActivityThread runs it.
+pub const CALLBACKS: [&str; 51] = [
+    "onCreate(Landroid/os/Bundle;)V",
+    "onSizeChanged(IIII)V",
+    "onDraw(Landroid/graphics/Canvas;)V",
+    "onTouchEvent(Landroid/view/MotionEvent;)Z",
+    "attachBaseContext(Landroid/content/Context;)V",
+    "onCreate()V",
+    "onStart()V",
+    "onPostCreate(Landroid/os/Bundle;)V",
+    "onResume()V",
+    "onPostResume()V",
+    "toString()Ljava/lang/String;",
+    "hashCode()I",
+    "equals(Ljava/lang/Object;)Z",
+    "run()V",
+    "onActivityCreated(Landroid/app/Activity;Landroid/os/Bundle;)V",
+    "onActivityStarted(Landroid/app/Activity;)V",
+    "onActivityResumed(Landroid/app/Activity;)V",
+    "onSharedPreferenceChanged(Landroid/content/SharedPreferences;Ljava/lang/String;)V",
+    "compare(Ljava/lang/Object;Ljava/lang/Object;)I",
+    "compareTo(Ljava/lang/Object;)I",
+    "run()Ljava/lang/Object;",
+    "onMeasure(II)V",
+    "onLayout(ZIIII)V",
+    "dispatchDraw(Landroid/graphics/Canvas;)V",
+    "onAttachedToWindow()V",
+    "onDetachedFromWindow()V",
+    "onFinishInflate()V",
+    "generateDefaultLayoutParams()Landroid/view/ViewGroup$LayoutParams;",
+    "generateLayoutParams(Landroid/util/AttributeSet;)Landroid/view/ViewGroup$LayoutParams;",
+    "onClick(Landroid/view/View;)V",
+    "onPreDraw()Z",
+    "onGlobalLayout()V",
+    "draw(Landroid/graphics/Canvas;)V",
+    "onCreateView(Landroid/view/View;Ljava/lang/String;Landroid/content/Context;Landroid/util/AttributeSet;)Landroid/view/View;",
+    "onCreateView(Ljava/lang/String;Landroid/content/Context;Landroid/util/AttributeSet;)Landroid/view/View;",
+    "onTouch(Landroid/view/View;Landroid/view/MotionEvent;)Z",
+    "onCreate()Z",
+    "attachInfo(Landroid/content/Context;Landroid/content/pm/ProviderInfo;)V",
+    "call()Ljava/lang/Object;",
+    "done()V",
+    "beforeExecute(Ljava/lang/Thread;Ljava/lang/Runnable;)V",
+    "afterExecute(Ljava/lang/Runnable;Ljava/lang/Throwable;)V",
+    "execute(Ljava/lang/Runnable;)V",
+    "size()I",
+    "iterator()Ljava/util/Iterator;",
+    "hasNext()Z",
+    "next()Ljava/lang/Object;",
+    "get(I)Ljava/lang/Object;",
+    "add(Ljava/lang/Object;)Z",
+    "add(ILjava/lang/Object;)V",
+    "remove(I)Ljava/lang/Object;",
+];
 pub const ON_CREATE: usize = 0;
 pub const ON_SIZE_CHANGED: usize = 1;
 pub const ON_DRAW: usize = 2;
 pub const ON_TOUCH_EVENT: usize = 3;
+pub const ATTACH_BASE_CONTEXT: usize = 4;
+pub const ON_CREATE_APPLICATION: usize = 5;
+pub const ON_START: usize = 6;
+pub const ON_POST_CREATE: usize = 7;
+pub const ON_RESUME: usize = 8;
+pub const ON_POST_RESUME: usize = 9;
+pub const TO_STRING: usize = 10;
+pub const HASH_CODE: usize = 11;
+pub const EQUALS: usize = 12;
+pub const RUN: usize = 13;
+pub const ON_ACTIVITY_CREATED: usize = 14;
+pub const ON_ACTIVITY_STARTED: usize = 15;
+pub const ON_ACTIVITY_RESUMED: usize = 16;
+pub const ON_SHARED_PREFERENCE_CHANGED: usize = 17;
+pub const COMPARE: usize = 18;
+pub const COMPARE_TO: usize = 19;
+pub const RUN_VALUE: usize = 20;
+pub const ON_MEASURE: usize = 21;
+pub const ON_LAYOUT: usize = 22;
+pub const DISPATCH_DRAW: usize = 23;
+pub const ON_ATTACHED_TO_WINDOW: usize = 24;
+pub const ON_DETACHED_FROM_WINDOW: usize = 25;
+pub const ON_FINISH_INFLATE: usize = 26;
+pub const GENERATE_DEFAULT_LAYOUT_PARAMS: usize = 27;
+pub const GENERATE_LAYOUT_PARAMS: usize = 28;
+pub const ON_CLICK: usize = 29;
+pub const ON_PRE_DRAW: usize = 30;
+pub const ON_GLOBAL_LAYOUT: usize = 31;
+pub const DRAW: usize = 32;
+pub const ON_CREATE_VIEW_PARENT: usize = 33;
+pub const ON_CREATE_VIEW: usize = 34;
+pub const ON_TOUCH: usize = 35;
+pub const ON_CREATE_PROVIDER: usize = 36;
+pub const ATTACH_INFO: usize = 37;
+pub const CALL: usize = 38;
+pub const DONE: usize = 39;
+pub const BEFORE_EXECUTE: usize = 40;
+pub const AFTER_EXECUTE: usize = 41;
+pub const EXECUTE: usize = 42;
+pub const SIZE: usize = 43;
+pub const ITERATOR: usize = 44;
+pub const HAS_NEXT: usize = 45;
+pub const NEXT: usize = 46;
+pub const GET: usize = 47;
+pub const ADD: usize = 48;
+pub const ADD_AT: usize = 49;
+pub const REMOVE_AT: usize = 50;
 
 /// The library classes the library must know by id: those whose objects it makes itself (a canvas, a motion event, the cap constants), so the objects carry the id the app's code expects, and those whose opaque areas hold references the collector traces (a view, an activity, a list): their class ids in this image, in this order, in the app table.
-pub const LIBRARY_CLASSES: [&str; 9] = [
+pub const LIBRARY_CLASSES: [&str; 55] = [
     "Landroid/graphics/Canvas;",
     "Landroid/view/MotionEvent;",
     "Landroid/graphics/Paint$Cap;",
@@ -85,6 +189,52 @@ pub const LIBRARY_CLASSES: [&str; 9] = [
     "Landroid/graphics/Bitmap;",
     "Landroid/graphics/Paint$Style;",
     "Landroid/graphics/Bitmap$Config;",
+    "Ljava/lang/Throwable;",
+    "Landroid/content/ContextWrapper;",
+    "Ljava/lang/StringBuilder;",
+    "Landroid/content/Context;",
+    "Ljava/lang/Integer;",
+    "Ljava/lang/Long;",
+    "Ljava/lang/Boolean;",
+    "Landroid/app/Application;",
+    "Ljava/lang/Enum;",
+    "Ljava/util/concurrent/atomic/AtomicReference;",
+    "Ljava/lang/ThreadLocal;",
+    "Ljava/lang/ref/Reference;",
+    "Ljava/util/Locale;",
+    "Landroid/os/Handler;",
+    "Ljava/util/HashMap;",
+    "Ljava/util/HashSet;",
+    "Landroid/content/res/Resources$Theme;",
+    "Landroid/content/res/TypedArray;",
+    "Ljava/util/EnumMap;",
+    "Ljava/util/EnumSet;",
+    "Ljava/util/WeakHashMap;",
+    "Ljava/util/BitSet;",
+    "Ljava/util/concurrent/atomic/AtomicReferenceArray;",
+    "Ljava/util/logging/Logger;",
+    "Ljava/util/logging/LogRecord;",
+    "Landroid/view/ViewGroup;",
+    "Landroid/widget/FrameLayout;",
+    "Landroid/widget/LinearLayout;",
+    "Landroid/view/ViewGroup$LayoutParams;",
+    "Landroid/view/ViewTreeObserver;",
+    "Landroid/view/Window;",
+    "Landroid/graphics/drawable/Drawable;",
+    "Landroid/view/LayoutInflater;",
+    "Landroid/widget/TextView;",
+    "Landroid/content/pm/PackageInfo;",
+    "Landroid/os/Bundle;",
+    "Landroid/content/Intent;",
+    "Landroid/content/ComponentName;",
+    "Landroid/content/pm/ProviderInfo;",
+    "Landroid/content/ContentProvider;",
+    "Ljava/lang/Thread;",
+    "Ljava/util/concurrent/ThreadPoolExecutor;",
+    "Ljava/util/concurrent/ScheduledThreadPoolExecutor;",
+    "Ljava/util/concurrent/AbstractExecutorService;",
+    "Ljava/util/concurrent/FutureTask;",
+    "Ljava/text/SimpleDateFormat;",
 ];
 pub const CANVAS: usize = 0;
 pub const MOTION_EVENT: usize = 1;
@@ -95,17 +245,106 @@ pub const ARRAY_LIST: usize = 5;
 pub const BITMAP: usize = 6;
 pub const PAINT_STYLE: usize = 7;
 pub const BITMAP_CONFIG: usize = 8;
+pub const THROWABLE: usize = 9;
+pub const CONTEXT_WRAPPER: usize = 10;
+pub const STRING_BUILDER: usize = 11;
+pub const CONTEXT: usize = 12;
+pub const INTEGER: usize = 13;
+pub const LONG: usize = 14;
+pub const BOOLEAN: usize = 15;
+pub const APPLICATION: usize = 16;
+pub const ENUM: usize = 17;
+pub const ATOMIC_REFERENCE: usize = 18;
+pub const THREAD_LOCAL: usize = 19;
+pub const REFERENCE: usize = 20;
+pub const LOCALE: usize = 21;
+pub const HANDLER: usize = 22;
+pub const HASH_MAP: usize = 23;
+pub const HASH_SET: usize = 24;
+pub const THEME: usize = 25;
+pub const TYPED_ARRAY: usize = 26;
+pub const ENUM_MAP: usize = 27;
+pub const ENUM_SET: usize = 28;
+pub const WEAK_HASH_MAP: usize = 29;
+pub const BIT_SET: usize = 30;
+pub const ATOMIC_REFERENCE_ARRAY: usize = 31;
+pub const LOGGER: usize = 32;
+pub const LOG_RECORD: usize = 33;
+pub const VIEW_GROUP: usize = 34;
+pub const FRAME_LAYOUT: usize = 35;
+pub const LINEAR_LAYOUT: usize = 36;
+pub const LAYOUT_PARAMS: usize = 37;
+pub const VIEW_TREE_OBSERVER: usize = 38;
+pub const WINDOW: usize = 39;
+pub const DRAWABLE: usize = 40;
+pub const LAYOUT_INFLATER: usize = 41;
+pub const TEXT_VIEW: usize = 42;
+pub const PACKAGE_INFO: usize = 43;
+pub const BUNDLE: usize = 44;
+pub const INTENT: usize = 45;
+pub const COMPONENT_NAME: usize = 46;
+pub const PROVIDER_INFO: usize = 47;
+pub const CONTENT_PROVIDER: usize = 48;
+pub const THREAD: usize = 49;
+pub const THREAD_POOL_EXECUTOR: usize = 50;
+pub const SCHEDULED_POOL: usize = 51;
+pub const ABSTRACT_EXECUTOR: usize = 52;
+pub const FUTURE_TASK: usize = 53;
+pub const SIMPLE_DATE_FORMAT: usize = 54;
 
-/// The interfaces the library's own classes implement, each with every interface above it (Java's `implements`, flattened): what toka cannot read from a DEX, since the library's classes are not in it; an interface call or an interface type test on such a class finds its interfaces here.
-pub const LIBRARY_INTERFACES: [(&str, &[&str]); 3] = [
-    ("Ljava/util/ArrayList;", &["Ljava/util/List;", "Ljava/util/Collection;", "Ljava/lang/Iterable;", "Ljava/util/RandomAccess;"]),
-    ("Ljava/util/List;", &["Ljava/util/Collection;", "Ljava/lang/Iterable;"]),
-    ("Ljava/util/Collection;", &["Ljava/lang/Iterable;"]),
+/// The library's own classes (none of the platform's public API): the objects its members hand out behind an interface (a collection's iterator, a map's entry, a map's view of its keys), each with the interfaces it implements, the platform's above them found by toka; toka gives each a class id, an interface table, and its place in `LIBRARY_CLASSES`-like order here, so an interface call on one lands on the library's member named for it (`ferros.android.Iter.hasNext()Z`).
+pub const OWN_CLASSES: [(&str, &[&str]); 9] = [
+    ("Lferros/android/Iter;", &["Ljava/util/ListIterator;", "Ljava/util/Iterator;", "Ljava/util/Enumeration;"]),
+    ("Lferros/android/Entry;", &["Ljava/util/Map$Entry;"]),
+    ("Lferros/android/View;", &["Ljava/util/Set;", "Ljava/util/List;", "Ljava/util/Collection;", "Ljava/lang/Iterable;"]),
+    ("Lferros/android/Prefs;", &["Landroid/content/SharedPreferences;"]),
+    ("Lferros/android/PrefsEditor;", &["Landroid/content/SharedPreferences$Editor;"]),
+    ("Lferros/android/Attrs;", &["Landroid/util/AttributeSet;"]),
+    ("Lferros/android/Executor;", &["Ljava/util/concurrent/ScheduledExecutorService;", "Ljava/util/concurrent/ExecutorService;", "Ljava/util/concurrent/Executor;"]),
+    (
+        "Lferros/android/Task;",
+        &[
+            "Ljava/util/concurrent/RunnableScheduledFuture;",
+            "Ljava/util/concurrent/ScheduledFuture;",
+            "Ljava/util/concurrent/RunnableFuture;",
+            "Ljava/util/concurrent/Future;",
+            "Ljava/util/concurrent/Delayed;",
+            "Ljava/lang/Comparable;",
+            "Ljava/lang/Runnable;",
+            "Ljava/util/concurrent/Callable;",
+        ],
+    ),
+    ("Lferros/android/ThreadMaker;", &["Ljava/util/concurrent/ThreadFactory;"]),
 ];
+pub const OWN_ITER: usize = 0;
+pub const OWN_ENTRY: usize = 1;
+pub const OWN_VIEW: usize = 2;
+pub const OWN_PREFS: usize = 3;
+pub const OWN_PREFS_EDITOR: usize = 4;
+pub const OWN_ATTRS: usize = 5;
+pub const OWN_EXECUTOR: usize = 6;
+pub const OWN_TASK: usize = 7;
+pub const OWN_THREAD_MAKER: usize = 8;
+
+/// The primitive types' classes (`int.class`, `Integer.TYPE`), each a class id of its own named as Java names it (`int`): their descriptors, in Java's order.
+pub const PRIMITIVES: [(&str, &str); 9] = [("Z", "boolean"), ("B", "byte"), ("C", "char"), ("S", "short"), ("I", "int"), ("J", "long"), ("F", "float"), ("D", "double"), ("V", "void")];
+
+/// u32 per `OWN_CLASSES` entry: its class id here (the app table's `APP_OWN_IDS`).
+pub const APP_OWN_IDS: usize = APP_PACKAGE + 4;
+
+/// i32: `extern "C" fn(method, a, b, c, d, e, f) -> Ret`, a method of the app called in toka's convention with up to six words after it (a receiver first for an instance method; ints and references only), its value and thrown word back: for a method returning a value; `APP_INVOKE_VOID` for one returning nothing (its value 0). The library's reflection and its class initialisation thru `CLASS_INIT` (with no words).
+pub const APP_INVOKE: usize = APP_OWN_IDS + 4 * OWN_CLASSES.len();
+pub const APP_INVOKE_VOID: usize = APP_INVOKE + 4;
 
 /// The library's allocators (docs/APK.md "The collector"), `extern "C" fn(bytes) -> address`, an object's bytes zeroed: `ALLOC` may collect first (called only from a safepoint), `ALLOC_QUIET` never does.
 pub const ALLOC: &str = "ferros_android_alloc";
 pub const ALLOC_QUIET: &str = "ferros_android_alloc_quiet";
+/// Java's floating remainder (`rem-float`, `rem-double`): `extern "C" fn(f64, f64) -> f64`, C's fmod, exact (the remainder of two floats is a float, so a float's is the double's rounded without loss).
+pub const FMOD: &str = "ferros_android_fmod";
+/// A platform member the library does not define was called: `extern "C" fn(name, len) -> !`, its name's UTF-8 at `name` (toka's stub for it, dex/compile.rs `missing_function`); the library says it and the Java stack on the console and ends the process.
+pub const MISSING: &str = "ferros_android_missing";
+/// A shadow-stack frame ([the previous frame][the slot count][its slots], docs/APK.md "The collector"): its count word holds the method's index (the program's method_ids) above this bit, the slot count below it.
+pub const FRAME_METHOD_SHIFT: u32 = 32;
 
 // ---- the app table (toka's DATA_APP, little-endian, every offset from the table's own start) ----
 
@@ -127,14 +366,25 @@ pub const APP_SHADOW: usize = 28;
 pub const APP_STATICS: usize = 32;
 /// u32: where in this table the reference-typed statics' list starts (a u32 count, then each slot's index as a u32).
 pub const APP_STATIC_REFS: usize = 36;
-/// i32 per callback (`CALLBACKS`' order): `extern "C" fn(method, receiver, a, b, c, d) -> Ret`, the method (an address from the receiver's vtable) called with the receiver and as many of a to d as its proto takes: (its value or 0, the thrown word).
-pub const APP_CALLS: usize = 40;
+/// u32: the application class's id (the manifest's `android:name` on `application`), 0 for none (the platform's own Application).
+pub const APP_APPLICATION: usize = 40;
+/// i32: `extern "C" fn() -> Ret`, a new application object, its class initialised and its constructor run: (the object, the thrown word); 0 for none.
+pub const APP_NEW_APPLICATION: usize = 44;
+/// i32 per callback (`CALLBACKS`' order): `extern "C" fn(method, receiver, a, b, c, d, e, f) -> Ret`, the method (the receiver's class's override) called with the receiver and as many of a to f as its proto takes (ints and references): (its value or 0, the thrown word).
+pub const APP_CALLS: usize = 48;
 /// u32 per `LIBRARY_CLASSES` entry: its class id here, 0 where the DEX names it not.
 pub const APP_LIBRARY_IDS: usize = APP_CALLS + 4 * CALLBACKS.len();
-/// i32 per class id, per callback: the vtable slot of the class's override, -1 where it has none (the library's own behaviour runs).
-pub const APP_SLOTS: usize = APP_LIBRARY_IDS + 4 * LIBRARY_CLASSES.len();
-/// The class table's bytes per class id (classes.rs `CLASS_ENTRY`), and each field's offset in an entry: the superclass id (u32), the vtable (i32 from the class table, 0 for none), the instance size (u32), the array element size (u32, 0 for a non-array), the reference map (i32 from the class table to one bit per 8-byte word past the header, set where the word holds a reference, in u64 words; 0 for none), the flags (u32), the interface table (i32 from the class table, 0 for none).
-pub const CLASS_ENTRY: usize = 32;
+/// u32: where in this table the class ids sorted by name start (a u32 count, then each id): the library's lookups by name.
+pub const APP_BY_NAME: usize = APP_LIBRARY_IDS + 4 * LIBRARY_CLASSES.len();
+/// i32: the manifest's package, a string object of the image (`Context.getPackageName`).
+pub const APP_PACKAGE: usize = APP_BY_NAME + 4;
+/// The end of the fixed cells.
+/// u32: where in this table the APK's files start (`toka::dex::app_files`: the resource table, res/, assets/, the manifest, META-INF/services): a u32 count, then per file, sorted by path, (its path as UTF-8: i32 from this table, its length u32; its bytes: i32 from this table, its length u32).
+pub const APP_FILES: usize = APP_INVOKE_VOID + 4;
+/// The end of the fixed cells.
+pub const APP_END: usize = APP_FILES + 4;
+/// The class table's bytes per class id, and each field's offset in an entry: the superclass id (u32), the vtable (i32 from the class table, 0 for none), the instance size (u32), the array element size (u32, 0 for a non-array), the reference map (i32 from the class table to one bit per 8-byte word past the header, set where the word holds a reference, in u64 words; 0 for none), the flags (u32), the interface table (i32 from the class table, 0 for none), the overrides (i32 from the class table, 0 for none: [count u32][0 u32], then per override (dispatch index u32, the method i32 from the class table), sorted by index; docs/APK.md "Library dispatch"), an array of references' element class id (u32, 0 otherwise), its name as `Class.getName` says it (i32 from the class table to a string object), its class object (i32 from the class table to [the Class id][this class's id]); the rest zero.
+pub const CLASS_ENTRY: usize = 1 << 6;
 pub const CLASS_SUPER: usize = 0;
 pub const CLASS_VTABLE: usize = 4;
 pub const CLASS_SIZE: usize = 8;
@@ -142,6 +392,19 @@ pub const CLASS_ELEMENT: usize = 12;
 pub const CLASS_REFS: usize = 16;
 pub const CLASS_FLAGS: usize = 20;
 pub const CLASS_ITABLE: usize = 24;
-/// A class's flags: an array whose elements are references; a library class (its opaque area the library's to lay out and trace).
+pub const CLASS_OVERRIDES: usize = 28;
+pub const CLASS_COMPONENT: usize = 32;
+pub const CLASS_NAME: usize = 36;
+pub const CLASS_OBJECT: usize = 40;
+/// i32 from the class table to the class's fields for reflection (0 for none): [count u32][0 u32], then per field (its name, a string object, i32 from the class table; its type's descriptor, the same; its place u32: an instance field's offset in the object, or a static's slot in the statics area with `FIELD_STATIC` set; its access flags u32).
+pub const CLASS_FIELDS: usize = 44;
+/// i32 from the class table to the class's constructors (0 for none): [count u32][0 u32], then per constructor (its proto's descriptor, a string object, i32 from the class table; the method, i32 from the class table).
+pub const CLASS_CTORS: usize = 48;
+/// i32 from the class table to the class's initializer (toka's convention, `() -> thrown`; 0 where it needs none).
+pub const CLASS_INIT: usize = 52;
+/// A field's place is a static's slot.
+pub const FIELD_STATIC: u32 = 1 << 31;
+/// A class's flags: an array whose elements are references; a library class (its opaque area the library's to lay out and trace); an interface.
 pub const FLAG_REF_ARRAY: u32 = 1 << 0;
 pub const FLAG_LIBRARY: u32 = 1 << 1;
+pub const FLAG_INTERFACE: u32 = 1 << 2;

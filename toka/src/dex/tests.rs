@@ -333,8 +333,8 @@ fn pad_compiles_checker_clean() {
         // No entry: a library image, word 0 `brk #0`.
         assert_eq!(&image.bytes[0..4], &0xD420_0000u32.to_le_bytes());
         assert_eq!(&image.bytes[8..16], b"ferrosRT");
-        // The pad's seven methods, the runtime's five (alloc, instance_of, itable_find, memmove, memset) and the unresolved stub.
-        assert_eq!(image.functions.len(), 13);
+        // The pad's seven methods, the runtime's six (alloc, instance_of, itable_find, override_find, memmove, memset) and the unresolved stub.
+        assert_eq!(image.functions.len(), 14);
         assert_eq!(image.tail, 1 << opts.memory_reserve_log2);
     }
 }
@@ -406,8 +406,8 @@ fn entry_and_handlers_compile() {
     // An entry: word 0 branches to the first function, the entry.
     assert_eq!(u32::from_le_bytes(image.bytes[0..4].try_into().unwrap()) >> 26, 0b000101);
     assert_eq!(image.functions[0].name, cranelift_codegen::ir::UserExternalName::new(crate::environ::NS_RUNTIME, crate::environ::RUNTIME_ENTRY));
-    // The pad's 13 functions, the entry, main, and the syscall stub.
-    assert_eq!(image.functions.len(), 16);
+    // The pad's 14 functions, the entry, main, and the syscall stub.
+    assert_eq!(image.functions.len(), 17);
     assert_eq!(sorted(&image.unresolved), sorted(&SURFACE0.map(String::from)));
 }
 
@@ -496,39 +496,35 @@ fn the_pad_has_its_app_table() {
     let (activity, init) = compile::launcher(&m, None).unwrap();
     assert_eq!(m.classes[activity as usize].desc, "Lorg/ferros/pad/PadActivity;");
     assert_eq!(dex.method_name(init), "<init>");
-    let (t, fixups) = compile::app_table(&m, activity);
+    let (t, fixups) = compile::app_table(&m, activity, None, &[]);
     let u32_at = |at: usize| u32::from_le_bytes(t[at..at + 4].try_into().unwrap());
     assert_eq!(u32_at(abi::APP_ACTIVITY), activity);
     assert_eq!(u32_at(abi::APP_CLASS_COUNT) as usize, m.classes.len());
     // The Java heap is the library's collector's: no reserve.
     assert_eq!(u64::from_le_bytes(t[abi::APP_RESERVE..abi::APP_RESERVE + 8].try_into().unwrap()), 0);
-    // The class table, the heap, the activity's maker, the shadow stack's top, the statics and one trampoline per callback.
-    assert_eq!(fixups.len(), 5 + abi::CALLBACKS.len());
+    // The class table, the heap, the activity's maker, the shadow stack's top, the statics, one trampoline per callback, the package, the two generic calls.
+    assert_eq!(fixups.len(), 8 + abi::CALLBACKS.len());
     // The pad's statics hold no reference: the list is empty.
     let list = u32_at(abi::APP_STATIC_REFS) as usize;
     assert_eq!(u32_at(list), 0);
-    // Each library class the pad names has its id; the rest (a bitmap's, a paint style's) 0.
+    // Each library class the pad names has its id (Throwable, a well-known class, in every program; Context, View's constructor's parameter; Bundle, onCreate's); the rest (a bitmap's, a paint style's) 0.
     for (k, desc) in abi::LIBRARY_CLASSES.iter().enumerate() {
         let id = u32_at(abi::APP_LIBRARY_IDS + 4 * k) as usize;
-        if k <= abi::ARRAY_LIST {
+        if k <= abi::ARRAY_LIST || k == abi::THROWABLE || k == abi::CONTEXT || k == abi::BUNDLE {
             assert_eq!(&m.classes[id].desc, desc);
         } else {
             assert_eq!(id, 0, "{desc}");
         }
     }
-    let slot = |class: &str, cb: usize| {
-        let id = m.classes.iter().position(|c| c.desc == class).unwrap();
-        u32_at(abi::APP_SLOTS + 4 * (id * abi::CALLBACKS.len() + cb)) as i32
-    };
-    let view = m.classes.iter().find(|c| c.desc == "Lorg/ferros/pad/PadView;").unwrap();
-    let at = |name: &str| view.vtable.iter().position(|&v| dex.method_name(v) == name).unwrap() as i32;
-    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_DRAW), at("onDraw"));
-    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_SIZE_CHANGED), at("onSizeChanged"));
-    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_TOUCH_EVENT), at("onTouchEvent"));
-    assert_eq!(slot("Lorg/ferros/pad/PadView;", abi::ON_CREATE), -1);
-    assert_eq!(slot("Lorg/ferros/pad/PadActivity;", abi::ON_CREATE), 0);
-    assert_eq!(slot("Lorg/ferros/pad/PadActivity;", abi::ON_DRAW), -1);
-    assert_eq!(slot("Ljava/util/ArrayList;", abi::ON_DRAW), -1);
+    // The callbacks are each class's overrides (docs/APK.md "Library dispatch"): a callback's dispatch index is its place in CALLBACKS.
+    let over = |class: &str, cb: usize| m.overrides(m.id_of(class).unwrap()).iter().find(|(d, _)| *d == cb as u32).map(|&(_, meth)| dex.method_name(meth).to_string());
+    assert_eq!(over("Lorg/ferros/pad/PadView;", abi::ON_DRAW).as_deref(), Some("onDraw"));
+    assert_eq!(over("Lorg/ferros/pad/PadView;", abi::ON_SIZE_CHANGED).as_deref(), Some("onSizeChanged"));
+    assert_eq!(over("Lorg/ferros/pad/PadView;", abi::ON_TOUCH_EVENT).as_deref(), Some("onTouchEvent"));
+    assert_eq!(over("Lorg/ferros/pad/PadView;", abi::ON_CREATE), None);
+    assert_eq!(over("Lorg/ferros/pad/PadActivity;", abi::ON_CREATE).as_deref(), Some("onCreate"));
+    assert_eq!(over("Lorg/ferros/pad/PadActivity;", abi::ON_DRAW), None);
+    assert_eq!(over("Ljava/util/ArrayList;", abi::ON_DRAW), None);
 }
 
 /// Every `bl` in toka's own functions (not the library's text), as (from, to) image offsets.
@@ -571,11 +567,11 @@ fn assert_linked(image: &crate::link::Image, lib: &crate::elf::Library) {
 /// A library made in memory: a text of `brk #0` (which the checker accepts), the host loop at 0 and each member the pad calls at a word of its own.
 #[test]
 fn pad_links_with_a_library_in_memory() {
-    let mut symbols = vec![(abi::MAIN.to_string(), 0u64), (abi::ALLOC.to_string(), 4), (abi::ALLOC_QUIET.to_string(), 8)];
+    let mut symbols = vec![(abi::MAIN.to_string(), 0u64), (abi::ALLOC.to_string(), 4), (abi::ALLOC_QUIET.to_string(), 8), (abi::FMOD.to_string(), 12), (abi::MISSING.to_string(), 16)];
     for (k, d) in SURFACE.iter().enumerate() {
-        symbols.push((abi::symbol(d), 4 * (k as u64 + 3)));
+        symbols.push((abi::symbol(d), 4 * (k as u64 + 5)));
     }
-    let text_len = 4 * (SURFACE.len() + 3);
+    let text_len = 4 * (SURFACE.len() + 5);
     let mut image: Vec<u8> = (0..text_len / 4).flat_map(|_| 0xD420_0000u32.to_le_bytes()).collect();
     image.resize(1 << 12, 0);
     image.extend_from_slice(b"data");
@@ -719,17 +715,18 @@ fn two_dex_files_scan_as_one_program() {
         _ => None,
     }).collect();
     assert!(news.contains(&"Lorg/ferros/iface/Square;".to_string()), "{news:?}");
-    // The compiler keeps its refusal of a program of several files.
-    let e = compile::compile_dex(&merged, &Options::default(), Some("Lorg/ferros/iface/Main;.main")).err().unwrap();
-    assert!(e.contains("multidex"), "{e}");
+    // The compiler takes the program of several files as one, checker-clean, as it takes the one file.
+    let image = compile::compile_dex(&merged, &Options::default(), Some("Lorg/ferros/iface/Main;.main")).unwrap();
+    let alone = compile::compile_dex(&one, &Options::default(), Some("Lorg/ferros/iface/Main;.main")).unwrap();
+    assert_eq!(image.functions.len(), alone.functions.len());
     // A class two files both define is refused.
     let e = merge::merge(vec![pad(), pad()]).err().unwrap();
     assert!(e.contains("defined in two DEX files"), "{e}");
 }
 
-/// A static field whose initial value is a string is read by the scan and counted, and refused by the compiler, its reason as before.
+/// A static field whose initial value is a string is read by the scan and counted, and set by the image's entry (docs/APK.md "Class initialisation"): the string's object stored in its slot before the entry method runs.
 #[test]
-fn a_string_static_is_scanned_and_refused_by_the_compiler() {
+fn a_string_static_is_set_by_the_entry() {
     let mut dex = pad0();
     let view = dex.classes[1].class;
     // A new static field of PadView's, named as a method name the pool already has.
@@ -740,9 +737,10 @@ fn a_string_static_is_scanned_and_refused_by_the_compiler() {
     dex.classes[1].static_values.push(Value::String(0));
     let s = scan::scan(&dex).unwrap();
     assert_eq!(s.deferred.len(), 1);
-    assert!(scan::summary(&dex, &s, None).contains("initial value (read here, refused by the compiler until its later stage): 1"));
-    let e = compile::compile_dex(&dex, &Options::default(), None).err().unwrap();
-    assert!(e.contains("strings and class objects in static_values come in a later stage"), "{e}");
+    assert!(scan::summary(&dex, &s, None).contains("initial value (set by the image's entry before anything runs): 1"));
+    let m = classes::Model::new(&dex).unwrap();
+    assert_eq!(m.static_inits.len(), 1);
+    assert!(compile::compile_dex(&dex, &Options::default(), None).is_ok());
 }
 
 /// The pad's manifest: its package and launcher activity, no application class of its own.
@@ -753,7 +751,7 @@ fn manifests_give_the_launch_path() {
         let (dexes, manifest) = program_files(fixture(apk)).unwrap();
         assert_eq!(dexes.len(), 1);
         let l = axml::launch(&manifest.unwrap()).unwrap();
-        assert_eq!(l, axml::Launch { package: package.into(), application: None, launchers: vec![(launcher.into(), None)] });
+        assert_eq!(l, axml::Launch { package: package.into(), application: None, launchers: vec![(launcher.into(), None)], providers: vec![] });
     }
     // A DEX alone has no manifest; a file that is not binary XML is refused.
     assert!(program_files(pad_bytes()).unwrap().1.is_none());

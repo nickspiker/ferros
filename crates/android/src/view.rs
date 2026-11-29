@@ -57,6 +57,7 @@ pub unsafe fn view_init(this: i64, context: i64) -> i64 {
     unsafe {
         set_word(this, CONTEXT, context);
         set_word(this, DIRTY, CLEAN);
+        crate::widget::state(this);
     }
     0
 }
@@ -74,8 +75,29 @@ pub unsafe fn context(view: i64) -> i64 {
 /// # Safety
 /// As `view_init`.
 pub unsafe fn view_invalidate(this: i64) -> i64 {
-    unsafe { set_word(this, DIRTY, WHOLE) };
+    // In a tree, the view's whole frame at its place in the root (the root is what the host draws); a view alone (the root itself, or one in no tree) its whole self.
+    let (root, dx, dy) = unsafe { placed(this) };
+    if root == this {
+        unsafe { set_word(this, DIRTY, WHOLE) };
+        return 0;
+    }
+    let f = unsafe { crate::widget::state(this) }.frame;
+    unsafe { dirty_join_here(root, dx, dy, dx + i64::from(f[2] - f[0]), dy + i64::from(f[3] - f[1])) };
     0
+}
+
+/// A view's root and its place in the root's coordinates: the sum of the frames' corners up its parents.
+unsafe fn placed(view: i64) -> (i64, i64, i64) {
+    let (mut v, mut x, mut y) = (view, 0i64, 0i64);
+    loop {
+        let s = unsafe { crate::widget::state(v) };
+        if s.parent == 0 {
+            return (v, x, y);
+        }
+        x += i64::from(s.frame[0]) + s.translation[0] as i64;
+        y += i64::from(s.frame[1]) + s.translation[1] as i64;
+        v = s.parent;
+    }
 }
 
 /// The box (l, t, r, b) joined to the view's dirty area: the union of the boxes since the last draw, or the whole view where that was asked.
@@ -84,6 +106,12 @@ pub unsafe fn view_invalidate(this: i64) -> i64 {
 /// # Safety
 /// As `view_init`.
 unsafe fn dirty_join(view: i64, l: i64, t: i64, r: i64, b: i64) {
+    let (root, dx, dy) = unsafe { placed(view) };
+    unsafe { dirty_join_here(root, l + dx, t + dy, r + dx, b + dy) };
+}
+
+/// The box joined to `view`'s own dirty area (the root's, in its coordinates).
+unsafe fn dirty_join_here(view: i64, l: i64, t: i64, r: i64, b: i64) {
     if r <= l || b <= t {
         return;
     }

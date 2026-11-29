@@ -16,6 +16,12 @@ path = "src/main.rs"
 name = "dex-scan"
 path = "src/bin/dex-scan.rs"
 
+# The platform's class shapes from the SDK's android.jar (a developer's tool): toka/src/dex/platform.txt.
+[[bin]]
+name = "platform-gen"
+path = "src/bin/platform-gen.rs"
+required-features = ["apk"]
+
 [features]
 # An APK is a zip: `apk` reads one for `toka --dex` and dex-scan (a classes.dex needs nothing more).
 default = ["apk"]

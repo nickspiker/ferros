@@ -104,7 +104,7 @@ pub unsafe fn random_init_seed(this: i64, seed: i64) -> i64 {
 ///
 /// # Safety
 /// As `random_init`.
-unsafe fn next(this: i64, bits: u32) -> i32 {
+pub unsafe fn random_next_bits(this: i64, bits: u32) -> i32 {
     // Java's arithmetic: the product wraps in 64 bits and is kept to 48, so the wrapping multiply is the algorithm, not a guard.
     let s = unsafe { word(this, SEED) }.wrapping_mul(MULTIPLIER).wrapping_add(ADDEND) & MASK;
     unsafe { set_word(this, SEED, s) };
@@ -116,7 +116,7 @@ unsafe fn next(this: i64, bits: u32) -> i32 {
 /// # Safety
 /// As `random_init`.
 pub unsafe fn random_next_float(this: i64) -> RetF {
-    let v = unsafe { next(this, 24) } as f32 / (1u32 << 24) as f32;
+    let v = unsafe { random_next_bits(this, 24) } as f32 / (1u32 << 24) as f32;
     RetF { value: f64::from(v), thrown: 0 }
 }
 
@@ -125,14 +125,14 @@ pub unsafe fn random_next_float(this: i64) -> RetF {
 /// # Safety
 /// As `random_init`.
 pub unsafe fn random_next_int(this: i64) -> Ret {
-    Ret::of(i64::from(unsafe { next(this, 32) }))
+    Ret::of(i64::from(unsafe { random_next_bits(this, 32) }))
 }
 
 /// The list's elements.
 ///
 /// # Safety
 /// `this` is an ArrayList whose constructor ran (Java runs a constructor before any other member).
-unsafe fn list<'a>(this: i64) -> &'a mut Vec<i64> {
+pub unsafe fn list<'a>(this: i64) -> &'a mut Vec<i64> {
     unsafe { &mut *(word(this, LIST) as *mut Vec<i64>) }
 }
 

@@ -52,13 +52,15 @@ fn can_throw(op: &Op) -> bool {
     match op {
         Op::MonitorEnter { .. } | Op::MonitorExit { .. } | Op::CheckCast { .. } | Op::ArrayLength { .. } | Op::NewArray { .. } | Op::FilledNewArray { .. } | Op::FillArrayData { .. } | Op::Throw { .. } => true,
         Op::ArrayGet { .. } | Op::ArrayPut { .. } | Op::InstanceGet { .. } | Op::InstancePut { .. } | Op::StaticGet { .. } | Op::Invoke { .. } => true,
+        // A class's initializer may throw before the object or the field is reached (docs/APK.md "Class initialisation"), and a library field's setter returns a thrown word.
+        Op::NewInstance { .. } | Op::StaticPut { .. } => true,
         Op::Binary { op: BinOp::Div | BinOp::Rem, num: Num::Int | Num::Long, .. } | Op::BinaryLit { op: BinOp::Div | BinOp::Rem, .. } => true,
         _ => false,
     }
 }
 
 /// Whether a unary operation's result is a register pair.
-fn wide_result(op: UnOp) -> bool {
+pub fn wide_result(op: UnOp) -> bool {
     use UnOp::*;
     matches!(op, NegLong | NotLong | NegDouble | IntToLong | IntToDouble | LongToDouble | FloatToLong | FloatToDouble | DoubleToLong)
 }

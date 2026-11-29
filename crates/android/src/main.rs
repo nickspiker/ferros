@@ -38,6 +38,19 @@ mod device {
         ferros_android::gc::global().alloc(bytes as usize, true) as u64
     }
 
+    /// Java's floating remainder (abi.rs `FMOD`): C's fmod, exact.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ferros_android_fmod(x: f64, y: f64) -> f64 {
+        libm::fmod(x, y)
+    }
+
+    /// A platform member the library lacks (abi.rs `MISSING`): toka's stub for it passes its name.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn ferros_android_missing(name: u64, len: u64) -> ! {
+        let bytes = unsafe { core::slice::from_raw_parts(name as *const u8, len as usize) };
+        ferros_android::host::missing(core::str::from_utf8(bytes).unwrap_or("?"))
+    }
+
     #[panic_handler]
     fn panic(info: &core::panic::PanicInfo) -> ! {
         ferros_sys::panic_report("android", info)

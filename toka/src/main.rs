@@ -80,9 +80,9 @@ fn main() {
         })
     });
     let result = if let Some(lib) = &library {
-        toka::dex::dex_bytes(raw).and_then(|bytes| toka::dex::compile::compile_app(&bytes, &opts, lib, activity.as_deref()))
+        toka::dex::compile::compile_app(&raw, &opts, lib, activity.as_deref())
     } else if dex {
-        toka::dex::dex_bytes(raw).and_then(|bytes| toka::dex::compile::compile(&bytes, &opts, entry.as_deref()))
+        toka::dex::compile::compile(&raw, &opts, entry.as_deref())
     } else {
         let bytes = if input.ends_with(".wat") { wat_to_wasm(&input) } else { raw };
         toka::compile(&bytes, &opts)
@@ -115,7 +115,11 @@ fn main() {
                 if opts.bti { " --bti" } else { "" }
             );
             if !image.unresolved.is_empty() {
-                eprintln!("{} unresolved, each bound to the brk #1 stub until a library defines it:", image.unresolved.len());
+                if image.library.1 != 0 {
+                    eprintln!("{} unresolved, each a stub that names it on the console (the library lacks it):", image.unresolved.len());
+                } else {
+                    eprintln!("{} unresolved, each bound to the brk #1 stub until a library defines it:", image.unresolved.len());
+                }
                 for name in &image.unresolved {
                     eprintln!("  {name}");
                 }

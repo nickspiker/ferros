@@ -34,9 +34,6 @@ const LEAVE: u8 = 2;
 /// Op 0's second byte: held while nothing is new, answered when the next contact event lands (payloads/touch).
 const WAIT: u8 = 1;
 
-/// A trampoline into the app (abi.rs `APP_CALLS`): (method, receiver, a, b, c, d) to (value, thrown).
-type Call = extern "C" fn(i64, i64, i64, i64, i64, i64) -> Ret;
-
 /// The app table toka emitted, at its address.
 struct App {
     at: u64,
@@ -54,30 +51,9 @@ impl App {
         self.at.wrapping_add(self.i32_at(off) as i64 as u64)
     }
 
-    /// The method that runs for callback `cb` on `obj`: its class's override from its vtable, or None where the class keeps the library's.
-    /// Every object's first word is a class id of this image (toka writes it at every allocation, and so does `object::new`), so its row of slots is the table's.
-    fn method(&self, obj: i64, cb: usize) -> Option<i64> {
-        let class = unsafe { object::class_of(obj) } as usize;
-        let slot = self.i32_at(abi::APP_SLOTS + 4 * (class * abi::CALLBACKS.len() + cb));
-        if slot < 0 {
-            return None;
-        }
-        let classes = self.addr(abi::APP_CLASSES);
-        let entry = classes as usize + class * abi::CLASS_ENTRY;
-        let vtable = classes.wrapping_add(unsafe { ((entry + 4) as *const i32).read() } as i64 as u64);
-        let rel = unsafe { ((vtable as usize + 4 * slot as usize) as *const i32).read() };
-        Some(classes.wrapping_add(rel as i64 as u64) as i64)
-    }
-
     /// Callback `cb` on `obj` with up to four words: its value and thrown word, or (0, 0) where the class keeps the library's (each of these does nothing).
     fn call(&self, cb: usize, obj: i64, args: [i64; 4]) -> Ret {
-        match self.method(obj, cb) {
-            Some(f) => {
-                let t: Call = unsafe { core::mem::transmute(self.addr(abi::APP_CALLS + 4 * cb) as usize) };
-                t(f, obj, args[0], args[1], args[2], args[3])
-            }
-            None => Ret::of(0),
-        }
+        unsafe { object::call(cb, obj, args) }.unwrap_or(Ret::of(0))
     }
 }
 
@@ -128,23 +104,17 @@ fn report_gc(s: &gc::Stats) {
     say(GRANTS.load(Ordering::Relaxed), &[(b"android: gc ", Some(n)), (b": live ", Some(s.live_bytes as u64)), (b" bytes in ", Some(s.live_objects as u64)), (b" objects, freed ", Some(s.freed_bytes as u64)), (b" bytes in ", Some(s.freed_objects as u64)), (b", heap ", Some(s.heap_bytes as u64)), (b" bytes, ", Some(us)), (b" us", None)]);
 }
 
-/// An exception no handler caught, from `what`: said, and the process ends.
+/// An exception no handler caught, from `what`: said with its class's name and its message, and the process ends.
 fn uncaught(grants: u64, thrown: i64, what: &[u8]) {
     if thrown == 0 {
         return;
     }
-    let mut line = [0u8; 1 << 7];
-    let head = b"android: an uncaught exception of class ";
-    line[..head.len()].copy_from_slice(head);
-    let mut at = head.len();
-    decimal(&mut line, &mut at, u64::from(unsafe { object::class_of(thrown) }));
-    let from = b" from ";
-    line[at..at + from.len()].copy_from_slice(from);
-    at += from.len();
-    line[at..at + what.len()].copy_from_slice(what);
-    at += what.len();
-    line[at] = b'\n';
-    console(grants, &line[..at + 1]);
+    let class = unsafe { object::class_of(thrown) };
+    let name = unsafe { crate::jstring::to_rust(object::class_name(class)) };
+    let message = if object::extends(class, abi::THROWABLE_ID) { unsafe { object::word(thrown, crate::jlang::MESSAGE) } } else { 0 };
+    let text = if message == 0 { alloc::string::String::new() } else { unsafe { crate::jstring::to_rust(message) } };
+    let _ = grants;
+    say_text(&alloc::format!("android: an uncaught {name} (class A#{class}) from {}: {text}", core::str::from_utf8(what).unwrap_or("?")));
     exit(5)
 }
 
@@ -175,10 +145,61 @@ fn present_box(dirty: view::Dirty, w: usize, h: usize) -> Option<(usize, usize, 
     Some((l as usize, t as usize, (r - l) as usize, (b - t) as usize))
 }
 
+/// `attachBaseContext(base)` on a context: its class's override (which calls the library's own thru `super`), or the library's own.
+fn attach_base(grants: u64, app: &App, context: i64, base: i64, what: &[u8]) {
+    let thrown = match unsafe { object::call(abi::ATTACH_BASE_CONTEXT, context, [base, 0, 0, 0]) } {
+        Some(r) => r.thrown,
+        None => unsafe { app::attach_base_context(context, base) },
+    };
+    let _ = app;
+    uncaught(grants, thrown, what);
+}
+
+/// The grants the kernel gave the process (0 before launch).
+pub fn grants() -> u64 {
+    GRANTS.load(Ordering::Relaxed)
+}
+
+/// A line on the console from the library (`crate::say_line`), cut at the line's room.
+pub fn say_text(text: &str) {
+    let grants = GRANTS.load(Ordering::Relaxed);
+    let b = text.as_bytes();
+    let mut line = [0u8; 1 << 8];
+    let n = b.len().min(line.len() - 1);
+    line[..n].copy_from_slice(&b[..n]);
+    line[n] = b'\n';
+    console(grants, &line[..n + 1]);
+}
+
+/// The Java stack, innermost first, as the shadow stack's frames name their methods (abi.rs `FRAME_METHOD_SHIFT`; `dex-scan --methods` lists the indices): up to 32 frames, said on the console.
+pub fn say_stack() {
+    let table = object::table();
+    if table == 0 {
+        return;
+    }
+    let top = table.wrapping_add(unsafe { ((table + abi::APP_SHADOW) as *const i32).read() } as isize as usize);
+    let mut frame = unsafe { (top as *const usize).read() };
+    let mut k = 0;
+    while frame != 0 && k < 32 {
+        let count = unsafe { (frame as *const u64).add(1).read() };
+        say_text(&alloc::format!("android:   at method A#{}", count >> abi::FRAME_METHOD_SHIFT));
+        frame = unsafe { (frame as *const usize).read() };
+        k += 1;
+    }
+}
+
+/// A platform member the library lacks was called (abi.rs `MISSING`): its name and the Java stack said, and the process ends.
+pub fn missing(name: &str) -> ! {
+    say_text(&alloc::format!("android: not in the library: {name}"));
+    say_stack();
+    exit(8)
+}
+
 /// Launch the app the table describes and run it until it ends.
 pub fn run(grants: u64, table: u64) -> ! {
     ferros_sys::panic_grants(grants);
     let app = App { at: table };
+    object::set_table(table);
     let mut ids = [0u32; abi::LIBRARY_CLASSES.len()];
     for (k, id) in ids.iter_mut().enumerate() {
         *id = app.u32_at(abi::APP_LIBRARY_IDS + 4 * k);
@@ -219,21 +240,54 @@ pub fn run(grants: u64, table: u64) -> ! {
         (1., 1.)
     };
 
-    // The activity: made, created (a null Bundle: nothing saved), its view taken and sized once, as Android's first layout does.
+    // The launch as Android's ActivityThread runs it: the base context, the application (made, its base attached, created), then the activity (made, given its application, its base attached, created with a null Bundle: nothing saved, started, resumed); each callback runs the class's override, or the library's own part where it has none.
+    crate::os::set_start();
+    crate::resources::set_panel(w as u32, h as u32);
+    let new_base = object::new(object::id(abi::CONTEXT));
+    gc::global().root(new_base);
+    let application = if app.i32_at(abi::APP_NEW_APPLICATION) != 0 {
+        let new: extern "C" fn() -> Ret = unsafe { core::mem::transmute(app.addr(abi::APP_NEW_APPLICATION) as usize) };
+        let Ret { value, thrown } = new();
+        uncaught(grants, thrown, b"the application's constructor");
+        value
+    } else {
+        let a = object::new(object::id(abi::APPLICATION));
+        unsafe { app::application_init(a) };
+        a
+    };
+    gc::global().root(application);
+    app::set_launch(new_base, application);
+    attach_base(grants, &app, application, new_base, b"the application's attachBaseContext");
+    // The manifest's content providers, made and attached before the application's onCreate, as Android's.
+    uncaught(grants, crate::providers::launch(application), b"a content provider");
+    uncaught(grants, app.call(abi::ON_CREATE_APPLICATION, application, [0; 4]).thrown, b"the application's onCreate");
+    say(grants, &[(b"android: the application is created", None)]);
+    uncaught(grants, crate::os::pump(), b"a posted runnable");
     let new: extern "C" fn() -> Ret = unsafe { core::mem::transmute(app.addr(abi::APP_NEW_ACTIVITY) as usize) };
     let Ret { value: activity, thrown } = new();
     uncaught(grants, thrown, b"the activity's constructor");
     // The host's handles are the collector's roots: the activity (its content view traced from it), the canvas and the motion event below.
     gc::global().root(activity);
+    unsafe { app::attach(activity, application) };
+    attach_base(grants, &app, activity, new_base, b"the activity's attachBaseContext");
+    // Each step as Android's: the activity's own, then the application's registered callbacks (`Application.ActivityLifecycleCallbacks`), then what the steps posted, run before the next.
     uncaught(grants, app.call(abi::ON_CREATE, activity, [0; 4]).thrown, b"onCreate");
+    uncaught(grants, crate::os::lifecycle_each(abi::ON_ACTIVITY_CREATED, activity, 0), b"onActivityCreated");
+    uncaught(grants, app.call(abi::ON_START, activity, [0; 4]).thrown, b"onStart");
+    uncaught(grants, crate::os::lifecycle_each(abi::ON_ACTIVITY_STARTED, activity, 0), b"onActivityStarted");
+    uncaught(grants, app.call(abi::ON_POST_CREATE, activity, [0; 4]).thrown, b"onPostCreate");
+    uncaught(grants, app.call(abi::ON_RESUME, activity, [0; 4]).thrown, b"onResume");
+    uncaught(grants, crate::os::lifecycle_each(abi::ON_ACTIVITY_RESUMED, activity, 0), b"onActivityResumed");
+    uncaught(grants, app.call(abi::ON_POST_RESUME, activity, [0; 4]).thrown, b"onPostResume");
+    say(grants, &[(b"android: the activity is resumed", None)]);
+    uncaught(grants, crate::os::pump(), b"a posted runnable");
     let view = unsafe { app::content_view(activity) };
     if view == 0 {
         console(grants, b"android: the activity set no content view; nothing to show\n");
         exit(4);
     }
-    // Traced from the activity too; rooted for itself, as the host keeps it.
+    // The window's decor, the tree's root: traced from the activity too; rooted for itself, as the host keeps it. Its size comes with its first layout (`onSizeChanged` in each view whose size changes).
     gc::global().root(view);
-    uncaught(grants, app.call(abi::ON_SIZE_CHANGED, view, [w as i64, h as i64, 0, 0]).thrown, b"onSizeChanged");
 
     // The canvas the view draws on, its record the frame's calls (reached only thru its pointer: the canvas holds it while the app draws); the motion event each touch fills; the box's pixels (no frame of the whole panel: the surface keeps every pixel it was given, so only a box that changed is drawn and written).
     let ops: *mut Vec<Op> = Box::into_raw(Box::new(Vec::new()));
@@ -249,13 +303,33 @@ pub fn run(grants: u64, table: u64) -> ! {
     let mut first = true;
     let mut failed = false;
     let mut invalidates: u64 = 0;
+    // The view the fingers down are dispatched to (the one the first finger landed on), and its place in the root.
+    let mut target: (i64, f32, f32) = (0, 0., 0.);
     loop {
+        // A layout asked for (the first, a `requestLayout`, a view added or changed): the tree measured to the panel and laid out over it, the observers told, the whole drawn.
+        let mut whole = first;
+        if crate::widget::take_layout_needed() {
+            let spec = |n: usize| (n as i64) | (1 << 30);
+            uncaught(grants, unsafe { crate::widget::measure(view, spec(w), spec(h)) }, b"measure");
+            uncaught(grants, unsafe { crate::widget::layout(view, 0, 0, w as i64, h as i64) }, b"layout");
+            uncaught(grants, unsafe { crate::widget::dispatch_observer(view, true) }.0, b"a global layout listener");
+            whole = true;
+        }
         // The first frame (the whole view, the ground painted once), and the view's dirty box after an `invalidate` (onCreate's, or a touch's below), before the next call waits.
-        let dirty = if first { view::Dirty::Whole } else { unsafe { view::take_dirty(view) } };
+        let taken = unsafe { view::take_dirty(view) };
+        let dirty = if whole { view::Dirty::Whole } else { taken };
         first = false;
         if let Some((bx, by, bw, bh)) = present_box(dirty, w, h) {
+            let (t, proceed) = unsafe { crate::widget::dispatch_observer(view, false) };
+            uncaught(grants, t, b"a pre-draw listener");
+            if !proceed {
+                unsafe { view::view_invalidate(view) };
+                continue;
+            }
             unsafe { (*ops).clear() };
-            uncaught(grants, app.call(abi::ON_DRAW, view, [canvas, 0, 0, 0]).thrown, b"onDraw");
+            canvas::clear_texts();
+            unsafe { canvas::reset(canvas) };
+            uncaught(grants, unsafe { crate::widget::draw(view, canvas) }, b"draw");
             let t0 = ferros_sys::now();
             // The box's rows at a 16-byte boundary of the scratch (a Vec<u64> is only 8-aligned), so with the box's even left edge and even width every row is written by `write_words`' q-register run.
             scratch.resize(bw * bh + 1, 0);
@@ -279,8 +353,22 @@ pub fn run(grants: u64, table: u64) -> ! {
                 exit(6);
             }
         }
+        // What the touches posted, run before the next wait.
+        uncaught(grants, crate::os::pump(), b"a posted runnable");
         // A touch server from before the doorbell (op 2's features byte without bit 0) answers this at once and the loop would spin: that pairing is wrong, and the fix is the stow order (the touch server first on every device), not a poll here.
-        let n = call(touch, &[0, WAIT], &mut r);
+        // A delayed runnable's deadline: the touches read without waiting, and with none the process parked until the deadline, then the loop pumps what came due.
+        let n = match crate::os::next_deadline() {
+            Some(at) => {
+                let n = call(touch, &[0, 0], &mut r);
+                if n != ERR && n > 0 && r[0] == 0 {
+                    let ticks = (at as u128 * ferros_sys::freq() as u128 / 1_000_000_000) as u64;
+                    ferros_sys::sleep_until(ticks);
+                    continue;
+                }
+                n
+            }
+            None => call(touch, &[0, WAIT], &mut r),
+        };
         // A touch server that ended holding the call fails it once, and the next call waits for the one after it; two failures in a row, or a reply with no count byte, is no touch server behind the grant, and nothing more will ever reach the view.
         if n == ERR || n == 0 {
             if failed {
@@ -319,8 +407,15 @@ pub fn run(grants: u64, table: u64) -> ! {
                 }
                 _ => continue,
             };
-            unsafe { view::set_event(event, action, &pointers) };
-            uncaught(grants, app.call(abi::ON_TOUCH_EVENT, view, [event, 0, 0, 0]).thrown, b"onTouchEvent");
+            // The first finger picks the view the gesture goes to (the deepest under it that takes touches); every event of the gesture goes to it, in its own coordinates.
+            if action == view::ACTION_DOWN {
+                target = unsafe { crate::widget::touch_target(view, x, y) };
+            }
+            let local: Vec<view::Pointer> = pointers.iter().map(|p| view::Pointer { id: p.id, x: p.x - target.1, y: p.y - target.2, pressure: p.pressure }).collect();
+            unsafe { view::set_event(event, action, &local) };
+            if target.0 != 0 {
+                uncaught(grants, unsafe { crate::widget::dispatch_touch(target.0, event, action) }, b"onTouchEvent");
+            }
             // A finger that left is gone once the app has seen its last event.
             if phase == LEAVE && let Some(k) = at {
                 pointers.remove(k);

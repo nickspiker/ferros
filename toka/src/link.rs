@@ -91,7 +91,7 @@ fn resolve(bytes: &mut [u8], compiled: &[Compiled], functions: &[Function], find
                 binemit::Reloc::Arm64Call => {
                     let d = s as i64 - p as i64;
                     if d % 4 != 0 || d >= 1 << 27 || d < -(1 << 27) {
-                        return Err(format!("a call out of BL's reach ({d} bytes)"));
+                        return Err(format!("a call out of BL's reach ({d} bytes; the text is {} bytes, BL reaches 2^27 either way)", bytes.len()));
                     }
                     insn = (insn & 0xFC00_0000) | ((d >> 2) as u32 & 0x03FF_FFFF);
                 }
@@ -302,8 +302,8 @@ pub fn link_data(compiled: Vec<Compiled>, data: &Data, opts: &Options) -> Result
         }
     }
     if let Some(lib) = data.library {
-        use crate::dex::abi::{ALLOC, ALLOC_QUIET, MAIN};
-        for (name, index, what) in [(MAIN, LIB_MAIN, "its host loop"), (ALLOC, LIB_ALLOC, "its collector's allocator"), (ALLOC_QUIET, LIB_ALLOC_QUIET, "its allocator that never collects")] {
+        use crate::dex::abi::{ALLOC, ALLOC_QUIET, FMOD, MAIN, MISSING};
+        for (name, index, what) in [(MAIN, LIB_MAIN, "its host loop"), (ALLOC, LIB_ALLOC, "its collector's allocator"), (ALLOC_QUIET, LIB_ALLOC_QUIET, "its allocator that never collects"), (FMOD, LIB_FMOD, "Java's floating remainder"), (MISSING, LIB_MISSING, "its word for a member it lacks")] {
             let at = lib.symbol(name).ok_or_else(|| format!("the library defines no {name}, {what}"))?;
             symbols.push((UserExternalName::new(NS_LIBRARY, index), place.0 + at as usize));
         }
@@ -315,11 +315,14 @@ pub fn link_data(compiled: Vec<Compiled>, data: &Data, opts: &Options) -> Result
     }
     bytes.resize(align(bytes.len(), PAGE), 0);
     symbols.push((UserExternalName::new(NS_DATA, data.heap), bytes.len()));
-    let stub = symbols.iter().find(|(n, _)| *n == data.unresolved_stub).map(|(_, at)| *at).ok_or("the unresolved-import stub is not among the functions")?;
-    // Linear: a few dozen symbols, and each name is looked up once per reference.
+    // Sorted by (namespace, index) and searched by halving: a program as big as Keep has a hundred thousand functions and millions of references.
+    let mut symbols: Vec<((u32, u32), usize)> = symbols.into_iter().map(|(n, at)| ((n.namespace, n.index), at)).collect();
+    symbols.sort_unstable_by_key(|x| x.0);
+    let lookup = |name: &UserExternalName| symbols.binary_search_by_key(&(name.namespace, name.index), |x| x.0).ok().map(|k| symbols[k].1);
+    let stub = lookup(&data.unresolved_stub).ok_or("the unresolved-import stub is not among the functions")?;
     let find = |name: &UserExternalName| -> Result<usize, String> {
-        if let Some((_, at)) = symbols.iter().find(|(n, _)| n == name) {
-            return Ok(*at);
+        if let Some(at) = lookup(name) {
+            return Ok(at);
         }
         match name.namespace {
             NS_IMPORT if (name.index as usize) < data.imports.len() => Ok(stub),

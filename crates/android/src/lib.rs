@@ -20,11 +20,32 @@ pub mod abi {
 pub mod app;
 pub mod bitmap;
 pub mod canvas;
+pub mod collections;
+pub mod concurrent;
+pub mod drawable;
 pub mod gc;
 pub mod graphics;
+pub mod inflate;
+pub mod intent;
+pub mod jabstract;
+pub mod jlang;
+pub mod jstring;
+pub mod jtime;
+pub mod jutil;
 pub mod lang;
 pub mod object;
+pub mod os;
+pub mod prefs;
+pub mod providers;
+pub mod reflect;
+pub mod res;
+pub mod text;
+pub mod resources;
+pub mod services;
+pub mod util;
 pub mod view;
+pub mod widget;
+pub mod xml;
 
 #[cfg(target_os = "none")]
 pub mod host;
@@ -52,4 +73,12 @@ impl Ret {
     pub const fn throw(thrown: i64) -> Ret {
         Ret { value: 0, thrown }
     }
+}
+
+/// A line on the console (the host's grants), for what the library says itself (a stack, an exception's printStackTrace); nothing on the host, where there is no console.
+pub fn say_line(text: &str) {
+    #[cfg(target_os = "none")]
+    host::say_text(text);
+    #[cfg(not(target_os = "none"))]
+    let _ = text;
 }

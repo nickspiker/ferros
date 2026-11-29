@@ -46,6 +46,12 @@ impl Glyphs {
         Some(Glyphs { font, table: alloc::vec![EMPTY; SLOTS].leak(), arena: alloc::vec![0u16; arena].leak(), used: 0, misses: 0 })
     }
 
+    /// The typeface's ascent and descent at `px` pixels (both positive, the descent below the baseline): a line's height is their sum, its baseline the ascent below its top.
+    pub fn line_metrics(&self, px: f32) -> (f32, f32) {
+        let m = self.font.metrics(&[]).scale(px);
+        (m.ascent, m.descent)
+    }
+
     /// The width of `s` at `px` pixels, along its own baseline.
     pub fn width(&self, s: &str, px: f32) -> f32 {
         let (cm, gm) = (self.font.charmap(), self.font.glyph_metrics(&[]).scale(px));

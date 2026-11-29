@@ -1,4 +1,4 @@
-//! An APK's AndroidManifest.xml, which aapt compiles to Android's binary XML (AOSP's ResourceTypes.h: chunks of a type, a header size and a size; a string pool; a resource map; start and end elements with their attributes), read for the launch path alone: the package, the application class and the launcher activities (docs/APK.md "Keep").
+//! An APK's AndroidManifest.xml, which aapt compiles to Android's binary XML (AOSP's ResourceTypes.h: chunks of a type, a header size and a size; a string pool; a resource map; start and end elements with their attributes), read for the launch path alone: the package, the application class, the content providers and the launcher activities (docs/APK.md "Keep").
 //! Every offset, size, count and index is the file's claim, untrusted: each is checked against the bytes before it is read, and a malformed file is refused with the reason, never patched over.
 
 const XML: u16 = 0x0003;
@@ -23,6 +23,8 @@ pub struct Launch {
     pub application: Option<String>,
     /// (the activity or alias, the alias's target activity).
     pub launchers: Vec<(String, Option<String>)>,
+    /// The content providers' classes in the manifest's order, which the platform makes between the application's `attachBaseContext` and its `onCreate`.
+    pub providers: Vec<String>,
 }
 
 /// A bounds-checked little-endian reader: every read past the end is a refusal naming where it stopped.
@@ -165,6 +167,11 @@ pub fn launch(bytes: &[u8]) -> Result<Launch, String> {
                         let t = if name == "activity-alias" { attr("targetActivity", ATTR_TARGET_ACTIVITY)?.map(|t| full(&out.package, &t)) } else { None };
                         activity = Some((n, t));
                         (main, launcher) = (false, false);
+                    }
+                    "provider" => {
+                        if let Some(n) = attr("name", ATTR_NAME)? {
+                            out.providers.push(full(&out.package, &n));
+                        }
                     }
                     "intent-filter" => (main, launcher) = (false, false),
                     "action" if attr("name", ATTR_NAME)?.as_deref() == Some("android.intent.action.MAIN") => main = true,

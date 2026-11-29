@@ -10,6 +10,7 @@ pub mod compile;
 pub mod axml;
 pub mod insn;
 pub mod merge;
+pub mod reach;
 pub mod refs;
 pub mod scan;
 pub mod sha1;
@@ -449,6 +450,25 @@ impl Dex {
         };
         t.get(idx as usize).copied()
     }
+    /// A method's instructions decoded (insn.rs `decode`) with every table index they carry taken to this program's tables (`insn_index`), so everything after reads one program's indices; an index past its own file's table is refused with the code unit it is at.
+    pub fn decode_code(&self, code: &Code) -> core::result::Result<Vec<insn::Insn>, String> {
+        let mut insns = insn::decode(&code.insns).map_err(|e| e.why)?;
+        if self.pools.is_empty() {
+            return Ok(insns);
+        }
+        for i in &mut insns {
+            let at = i.at;
+            let (table, idx) = match &mut i.op {
+                insn::Op::ConstString { string, .. } => (Table::String, string),
+                insn::Op::ConstClass { ty, .. } | insn::Op::CheckCast { ty, .. } | insn::Op::InstanceOf { ty, .. } | insn::Op::NewInstance { ty, .. } | insn::Op::NewArray { ty, .. } | insn::Op::FilledNewArray { ty, .. } => (Table::Type, ty),
+                insn::Op::InstanceGet { field, .. } | insn::Op::InstancePut { field, .. } | insn::Op::StaticGet { field, .. } | insn::Op::StaticPut { field, .. } => (Table::Field, field),
+                insn::Op::Invoke { method, .. } => (Table::Method, method),
+                _ => continue,
+            };
+            *idx = self.insn_index(code, table, *idx).ok_or_else(|| format!("code unit {at}: index {idx} is past its DEX file's {table:?} table"))?;
+        }
+        Ok(insns)
+    }
     /// Every method a class defines, direct first.
     pub fn methods_of<'a>(&'a self, c: &'a ClassDef) -> impl Iterator<Item = &'a EncodedMethod> {
         c.direct_methods.iter().chain(&c.virtual_methods)
@@ -797,6 +817,39 @@ fn apk_program(raw: &[u8]) -> core::result::Result<(Vec<Vec<u8>>, Option<Vec<u8>
         }
     }
     Ok((dexes, read("AndroidManifest.xml")?))
+}
+
+/// An APK's files the app reads at run time (docs/APK.md "Resources"): the resource table, every file under res/ and assets/, the manifest, and META-INF/services (Java's ServiceLoader lists), each (its path, its bytes), sorted by path; a DEX alone has none.
+pub fn app_files(raw: &[u8]) -> core::result::Result<Vec<(String, Vec<u8>)>, String> {
+    if !raw.starts_with(b"PK\x03\x04") {
+        return Ok(vec![]);
+    }
+    apk_files(raw)
+}
+
+#[cfg(feature = "apk")]
+fn apk_files(raw: &[u8]) -> core::result::Result<Vec<(String, Vec<u8>)>, String> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw)).map_err(|e| format!("the APK is not a readable zip: {e}"))?;
+    let mut out = vec![];
+    for k in 0..zip.len() {
+        let mut f = zip.by_index(k).map_err(|e| format!("the APK's entry {k}: {e}"))?;
+        let name = f.name().map(String::from).map_err(|e| format!("the APK's entry {k}: {e}"))?;
+        let wanted = name == "resources.arsc" || name == "AndroidManifest.xml" || name.starts_with("res/") || name.starts_with("assets/") || name.starts_with("META-INF/services/");
+        if !wanted || name.ends_with('/') {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(f.size() as usize);
+        f.read_to_end(&mut bytes).map_err(|e| format!("{name} in the APK: {e}"))?;
+        out.push((name, bytes));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+#[cfg(not(feature = "apk"))]
+fn apk_files(_: &[u8]) -> core::result::Result<Vec<(String, Vec<u8>)>, String> {
+    Err("an APK: this toka was built without the `apk` feature (give it the classes.dex)".into())
 }
 
 #[cfg(not(feature = "apk"))]

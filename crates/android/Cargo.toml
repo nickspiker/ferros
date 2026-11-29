@@ -20,9 +20,13 @@ test = false
 fluor = { path = "../../../fluor", default-features = false }
 libm = "0.2"
 # vsf's colorimetric sRGB to VSF RGB path (the icon tools' and ferros_kept::icon's): an Android colour int is sRGB, converted once at the paint.
-vsf = { path = "../../../vsf", default-features = false }
+# x-full: a preference's key and text are `x`, any script (prefs.rs).
+vsf = { path = "../../../vsf", default-features = false, features = ["x-full"] }
 # vsf hashes with blake3: pure Rust, as ferros_kept has it, since blake3's C and assembly do not build for the bare target.
 blake3 = { version = "1", default-features = false, features = ["pure"] }
+
+# ferros's one typeface and its glyph engine (the display's): a TextView's words, drawn as coverage under the frame.
+ferros_glyphs = { path = "../glyphs" }
 
 [target.'cfg(target_os = "none")'.dependencies]
 ferros_sys = { path = "../sys" }

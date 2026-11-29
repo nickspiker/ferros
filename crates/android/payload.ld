@@ -7,6 +7,8 @@ SECTIONS {
         KEEP(*(.text.ferros_android_main))
         KEEP(*(.text.ferros_java_*))
         KEEP(*(.text.ferros_android_alloc*))
+        KEEP(*(.text.ferros_android_fmod))
+        KEEP(*(.text.ferros_android_missing))
         *(.text*)
     }
     .rodata : { *(.rodata*) }

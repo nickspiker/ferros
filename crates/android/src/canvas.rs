@@ -15,9 +15,89 @@ use fluor::paint::{flatten_premult, shape};
 use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
 use fluor::theme;
 
-/// `Canvas`'s area: word 0 the record its draws go into (a `*mut Vec<Op>` the host sets), word 1 the bitmap it draws into (a reference, which the collector traces), one of the two.
+/// `Canvas`'s area: word 0 the record its draws go into (a `*mut Vec<Op>` the host sets), word 1 the bitmap it draws into (a reference, which the collector traces), one of the two; word 2 its saved translations (a `*mut Vec<(f32, f32)>`, the current one last; none for a canvas that never translated).
 pub const RECORD: usize = 0;
 pub const BITMAP: usize = 1;
+const SAVES: usize = 2;
+
+/// A canvas's saved translations, made at first use (the current translation the last; the first (0, 0) is the canvas's own and never restored past).
+unsafe fn saves<'a>(canvas: i64) -> &'a mut Vec<(f32, f32)> {
+    let p = unsafe { word(canvas, SAVES) } as *mut Vec<(f32, f32)>;
+    if p.is_null() {
+        let v = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(vec![(0f32, 0f32)]));
+        unsafe { set_word(canvas, SAVES, v as i64) };
+        return unsafe { &mut *v };
+    }
+    unsafe { &mut *p }
+}
+
+/// The current translation, (0, 0) for a canvas that never translated.
+unsafe fn offset(canvas: i64) -> (f32, f32) {
+    let p = unsafe { word(canvas, SAVES) } as *const Vec<(f32, f32)>;
+    if p.is_null() { (0., 0.) } else { *unsafe { &*p }.last().unwrap() }
+}
+
+/// An op moved by (dx, dy).
+fn shifted(op: Op, dx: f32, dy: f32) -> Op {
+    let (ix, iy) = (libm::roundf(dx) as i32, libm::roundf(dy) as i32);
+    match op {
+        Op::Fill { .. } => op,
+        Op::Rect { cx, cy, w, h, colour } => Op::Rect { cx: cx + dx, cy: cy + dy, w, h, colour },
+        Op::Frame { l, t, r, b, stroke, colour } => Op::Frame { l: l + dx, t: t + dy, r: r + dx, b: b + dy, stroke, colour },
+        Op::Line { x0, y0, x1, y1, width, cap, colour } => Op::Line { x0: x0 + dx, y0: y0 + dy, x1: x1 + dx, y1: y1 + dy, width, cap, colour },
+        Op::Circle { cx, cy, r, colour } => Op::Circle { cx: cx + dx, cy: cy + dy, r, colour },
+        Op::Ring { cx, cy, r, stroke, colour } => Op::Ring { cx: cx + dx, cy: cy + dy, r, stroke, colour },
+        Op::Bitmap { pixels, bw, bh, x, y } => Op::Bitmap { pixels, bw, bh, x: x + ix, y: y + iy },
+        Op::Scaled { pixels, bw, bh, src, dst, filter } => Op::Scaled { pixels, bw, bh, src, dst: [dst[0] + ix, dst[1] + iy, dst[2] + ix, dst[3] + iy], filter },
+        Op::Text { slot, x, y, px, width, colour } => Op::Text { slot, x: x + dx, y: y + dy, px, width, colour },
+    }
+}
+
+/// `Canvas.translate(FF)V`: every later call moved by (dx, dy), until the save it was made after is restored.
+pub unsafe fn translate(this: i64, dx: f64, dy: f64) -> i64 {
+    let v = unsafe { saves(this) };
+    let (x, y) = *v.last().unwrap();
+    *v.last_mut().unwrap() = (x + dx as f32, y + dy as f32);
+    0
+}
+/// `Canvas.save()I`: the translation saved; the count of saves before it (Android's).
+pub unsafe fn save(this: i64) -> crate::Ret {
+    let v = unsafe { saves(this) };
+    let top = *v.last().unwrap();
+    v.push(top);
+    crate::Ret::of(v.len() as i64 - 1)
+}
+/// `Canvas.restore()V`: the last save's translation back; IllegalStateException past the canvas's own, as Android's.
+pub unsafe fn restore(this: i64) -> i64 {
+    let v = unsafe { saves(this) };
+    if v.len() <= 1 {
+        return object::throw_named("java.lang.IllegalStateException", crate::jstring::from_str("Underflow in restore"));
+    }
+    v.pop();
+    0
+}
+/// `Canvas.restoreToCount(I)V`, `getSaveCount()I`.
+pub unsafe fn restore_to_count(this: i64, count: i64) -> i64 {
+    let v = unsafe { saves(this) };
+    if count < 1 {
+        return object::throw_named("java.lang.IllegalArgumentException", 0);
+    }
+    v.truncate((count as usize).max(1));
+    0
+}
+pub unsafe fn get_save_count(this: i64) -> crate::Ret {
+    crate::Ret::of(unsafe { saves(this) }.len() as i64)
+}
+/// `Canvas.clipRect(IIII)Z`, `clipRect(FFFF)Z`, `clipRect(Landroid/graphics/Rect;)Z`: not kept yet (every later call draws whole: said here), true (the clip not empty) as Android answers for a non-empty one.
+pub fn clip_rect(_this: i64, _l: i64, _t: i64, _r: i64, _b: i64) -> crate::Ret {
+    crate::Ret::of(1)
+}
+pub fn clip_rect_f(_this: i64, _l: f64, _t: f64, _r: f64, _b: f64) -> crate::Ret {
+    crate::Ret::of(1)
+}
+pub fn clip_rect_r(_this: i64, _rect: i64) -> crate::Ret {
+    crate::Ret::of(1)
+}
 
 /// One recorded call, each colour already fluor's α + darkness; a bitmap by its pixels (alive while the record is: the record is replayed before any Java code runs again).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,6 +114,36 @@ pub enum Op {
     Bitmap { pixels: *const u64, bw: u32, bh: u32, x: i32, y: i32 },
     /// The bitmap's `src` box (left, top, right, bottom) stretched over `dst`, sampled bilinearly where `filter`, else by the nearest pixel.
     Scaled { pixels: *const u64, bw: u32, bh: u32, src: [i32; 4], dst: [i32; 4], filter: bool },
+    /// Words in ferros's typeface: the text's place among the frame's texts (`TEXTS`), its baseline's start, its size in pixels, its width (for its box), its colour.
+    Text { slot: u32, x: f32, y: f32, px: f32, width: f32, colour: u32 },
+}
+
+/// The words the frame's text ops draw, by slot (cleared with the record, `clear_texts`).
+static mut TEXTS: Vec<alloc::string::String> = Vec::new();
+
+/// The glyph engine, made at first use (its cache kept for the process).
+static mut GLYPHS: Option<ferros_glyphs::Glyphs> = None;
+
+/// The glyph engine.
+pub fn glyphs() -> &'static mut ferros_glyphs::Glyphs {
+    let g = unsafe { &mut *core::ptr::addr_of_mut!(GLYPHS) };
+    g.get_or_insert_with(|| ferros_glyphs::Glyphs::new(ferros_glyphs::FONT).expect("ferros's typeface reads"))
+}
+
+/// The frame's texts let go (the host, as it clears the record).
+pub fn clear_texts() {
+    unsafe { (*core::ptr::addr_of_mut!(TEXTS)).clear() };
+}
+
+/// Words drawn on a canvas at (x, baseline y), `px` pixels high, in an Android colour.
+///
+/// # Safety
+/// `canvas` is a Canvas.
+pub unsafe fn draw_text_at(canvas: i64, text: &str, x: f32, y: f32, px: f32, argb: u32) {
+    let texts = unsafe { &mut *core::ptr::addr_of_mut!(TEXTS) };
+    let width = glyphs().width(text, px);
+    texts.push(alloc::string::String::from(text));
+    unsafe { draw(canvas, Op::Text { slot: (texts.len() - 1) as u32, x, y, px, width, colour: graphics::colour_of(i64::from(argb as i32)) }) };
 }
 
 /// An op's box in the plane's pixels (x0, y0, x1, y1): every pixel it can touch lies inside, its anti-aliased fringe included; a whole-canvas fill is the whole plane.
@@ -57,6 +167,8 @@ fn bounds(op: &Op) -> (f32, f32, f32, f32) {
         }
         Op::Bitmap { bw, bh, x, y, .. } => (x as f32, y as f32, (x + bw as i32) as f32, (y + bh as i32) as f32),
         Op::Scaled { dst, .. } => (dst[0] as f32, dst[1] as f32, dst[2] as f32, dst[3] as f32),
+        // A line of text reaches the size above its baseline and half of it below (every glyph of the face within), a pixel of fringe each side.
+        Op::Text { x, y, px, width, .. } => (x - fringe, y - px - fringe, x + width + fringe, y + px * 0.5 + fringe),
     }
 }
 
@@ -112,6 +224,21 @@ pub fn render_box(ops: &[Op], pixels: &mut [G2t16], bx: usize, by: usize, bw: us
                     let n = (x1 - x0) as usize;
                     flatten_premult(&mut c.pixels[d..d + n], &src[s..s + n]);
                 }
+            }
+            Op::Text { slot, x, y, px, colour, .. } => {
+                // Each covered pixel inside the box: the colour at its α times the coverage, under what is already there (front to back).
+                let text = unsafe { &*core::ptr::addr_of!(TEXTS) }.get(slot as usize).cloned().unwrap_or_default();
+                let p = G2t16::from_g2t8(colour);
+                let a = u64::from(p.alpha());
+                let pixels = &mut *c.pixels;
+                glyphs().cover(&text, x - ox, y - oy, px, (1., 0.), |gx, gy, cov| {
+                    // WHY the bounds: the glyphs' pixels are wherever the app's coordinates put them; one outside the box is not this box's.
+                    if gx >= 0 && gy >= 0 && (gx as usize) < bw && (gy as usize) < bh {
+                        let at = gy as usize * bw + gx as usize;
+                        let layer = p.with_alpha((a * u64::from(cov) / 0xFFFF) as u32);
+                        pixels[at] = pixels[at].under(layer, BlendMode::Normal);
+                    }
+                });
             }
             Op::Scaled { pixels: src, bw: sw, bh: sh, src: sr, dst, filter } => {
                 let src = unsafe { core::slice::from_raw_parts(src, sw as usize * sh as usize) };
@@ -183,6 +310,8 @@ pub unsafe fn target(canvas: i64) -> i64 {
 /// # Safety
 /// `canvas` is a Canvas object: the host's (its record set) or one made on a bitmap.
 unsafe fn draw(canvas: i64, op: Op) {
+    let (dx, dy) = unsafe { offset(canvas) };
+    let op = if dx == 0. && dy == 0. { op } else { shifted(op, dx, dy) };
     let record = unsafe { word(canvas, RECORD) } as *mut Vec<Op>;
     if !record.is_null() {
         unsafe { (*record).push(op) };
@@ -472,4 +601,35 @@ mod tests {
         assert!(soft[3] != a && soft[3] != b);
         assert_eq!(&soft[..8], &soft[8..]);
     }
+}
+
+/// A dead canvas's saved translations freed (the collector's finaliser).
+///
+/// # Safety
+/// `canvas` is a dead Canvas.
+pub unsafe fn free_saves(canvas: i64) {
+    let p = unsafe { word(canvas, SAVES) } as *mut Vec<(f32, f32)>;
+    if !p.is_null() {
+        drop(unsafe { alloc::boxed::Box::from_raw(p) });
+        unsafe { set_word(canvas, SAVES, 0) };
+    }
+}
+
+/// The host's canvas back at its own translation before a frame's draw (a draw that threw may have left saves).
+///
+/// # Safety
+/// `canvas` is a Canvas.
+pub unsafe fn reset(canvas: i64) {
+    unsafe { saves(canvas) }.truncate(1);
+    *unsafe { saves(canvas) }.last_mut().unwrap() = (0., 0.);
+}
+
+/// A rect filled with an Android colour (`ColorDrawable`'s, a view's background colour), as `drawRect` with a filling paint.
+///
+/// # Safety
+/// `canvas` is a Canvas.
+pub unsafe fn fill_rect(canvas: i64, l: f64, t: f64, r: f64, b: f64, argb: u32) {
+    let (l, r) = ((l as f32).min(r as f32), (l as f32).max(r as f32));
+    let (t, b) = ((t as f32).min(b as f32), (t as f32).max(b as f32));
+    unsafe { draw(canvas, Op::Rect { cx: (l + r) * 0.5, cy: (t + b) * 0.5, w: r - l, h: b - t, colour: graphics::colour_of(i64::from(argb as i32)) }) };
 }
