@@ -399,6 +399,7 @@ fn entry_and_handlers_compile() {
         handlers: vec![Handler { offset: 1, catches: vec![(npe_type, 2)], catch_all: Some(2) }],
         insns: vec![0x0012, 0x0027, 0x000D, 0x000E],
         insns_at: 0,
+        pool: 0,
     };
     dex.classes[1].direct_methods.push(EncodedMethod { method, access: ACC_STATIC, code: Some(code) });
     let image = compile::compile_dex(&dex, &Options::default(), Some("Lorg/ferros/pad/PadView;.main")).unwrap();
@@ -445,12 +446,12 @@ fn a_number_used_as_a_reference_is_refused() {
     dex.methods.push(MethodId { class: dex.classes[1].class, proto, name });
     let method = (dex.methods.len() - 1) as u32;
     // const/4 v0, 1; throw v0.
-    let code = Code { registers: 1, ins: 0, outs: 0, tries: vec![], handlers: vec![], insns: vec![0x1012, 0x0027], insns_at: 0 };
+    let code = Code { registers: 1, ins: 0, outs: 0, tries: vec![], handlers: vec![], insns: vec![0x1012, 0x0027], insns_at: 0, pool: 0 };
     dex.classes[1].direct_methods.push(EncodedMethod { method, access: ACC_STATIC, code: Some(code) });
     let Err(e) = compile::compile_dex(&dex, &Options::default(), None) else { panic!("a number thrown was compiled") };
     assert!(e.contains("v0, the thrown object, holds a number"), "{e}");
     // And a register a number on one path and a reference on the other: const/4 v1, 0; if-eqz v1 to 5; const/4 v0, 1; goto 7; (5) const-string v0, string 0; (7) throw v0.
-    let code = Code { registers: 2, ins: 0, outs: 0, tries: vec![], handlers: vec![], insns: vec![0x0112, 0x0138, 0x0004, 0x1012, 0x0328, 0x001A, 0x0000, 0x0027], insns_at: 0 };
+    let code = Code { registers: 2, ins: 0, outs: 0, tries: vec![], handlers: vec![], insns: vec![0x0112, 0x0138, 0x0004, 0x1012, 0x0328, 0x001A, 0x0000, 0x0027], insns_at: 0, pool: 0 };
     dex.classes[1].direct_methods.last_mut().unwrap().code = Some(code);
     let Err(e) = compile::compile_dex(&dex, &Options::default(), None) else { panic!("a conflict thrown was compiled") };
     assert!(e.contains("v0, the thrown object, holds a number on one path and a reference on another"), "{e}");
@@ -700,4 +701,103 @@ fn toddler_compiles_and_links() {
     let lib = crate::elf::Library { image, text_len, symbols };
     let out = compile::compile_app(&bytes, &Options::default(), &lib, None).unwrap();
     assert!(out.unresolved.is_empty(), "{:?}", out.unresolved);
+}
+
+// ---- the scan of a whole program (docs/APK.md "Keep"): multidex, deferred statics, the manifest, the summary ----
+
+fn fixture(path: &str) -> Vec<u8> {
+    let p = format!("{}/tests/apk/{path}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
+}
+
+/// The interface fixture split in two DEX files (Circle in iface-b.dex extends Round in iface-a.dex) reads as one program: the merged scan is the single file's, member for member, and no app class is taken for the platform's.
+#[test]
+fn two_dex_files_scan_as_one_program() {
+    let one = parse(&iface_bytes()).unwrap();
+    let whole = scan::scan(&one).unwrap();
+    let (a, b) = (parse(&fixture("iface/iface-a.dex")).unwrap(), parse(&fixture("iface/iface-b.dex")).unwrap());
+    // Each file alone takes the other's classes for the library's.
+    let alone = scan::scan(&b).unwrap();
+    assert!(alone.library.iter().any(|c| c.name == "org.ferros.iface.Round"));
+    let merged = merge::merge(vec![a, b]).unwrap();
+    assert_eq!(merged.pools.len(), 2);
+    let s = scan::scan(&merged).unwrap();
+    assert_eq!(s.imports(), whole.imports());
+    assert!(!s.library.iter().any(|c| c.name.starts_with("org.ferros")));
+    let mut defined: Vec<&String> = s.defined.iter().map(|(c, _)| c).collect();
+    defined.sort();
+    let mut want: Vec<&String> = whole.defined.iter().map(|(c, _)| c).collect();
+    want.sort();
+    assert_eq!(defined, want);
+    assert_eq!(s.arrays, whole.arrays);
+    // Circle's chain crosses the files: its superclass is the app's Round, and Shape's selectors and Circle's table are as in one file.
+    let m = classes::Model::new(&merged).unwrap();
+    let circle = m.id_of("Lorg/ferros/iface/Circle;").unwrap();
+    let round = m.id_of("Lorg/ferros/iface/Round;").unwrap();
+    assert_eq!(m.classes[circle as usize].superclass, round);
+    assert_eq!(m.implements[circle as usize], [m.id_of("Lorg/ferros/iface/Shape;").unwrap()]);
+    // Every instruction's index of iface-b reaches the merged tables thru its pool: a type it names by its own index is the merged type of the same descriptor.
+    let main = merged.classes.iter().find(|c| merged.type_desc(c.class) == "Lorg/ferros/iface/Main;").unwrap();
+    let code = merged.methods_of(main).find(|em| merged.method_name(em.method) == "main").unwrap().code.as_ref().unwrap();
+    assert_eq!(code.pool, 1);
+    let news: Vec<String> = insn::decode(&code.insns).unwrap().into_iter().filter_map(|i| match i.op {
+        Op::NewInstance { ty, .. } => merged.insn_index(code, Table::Type, ty).map(|t| merged.type_desc(t).to_string()),
+        _ => None,
+    }).collect();
+    assert!(news.contains(&"Lorg/ferros/iface/Square;".to_string()), "{news:?}");
+    // The compiler keeps its refusal of a program of several files.
+    let e = compile::compile_dex(&merged, &Options::default(), Some("Lorg/ferros/iface/Main;.main")).err().unwrap();
+    assert!(e.contains("multidex"), "{e}");
+    // A class two files both define is refused.
+    let e = merge::merge(vec![pad(), pad()]).err().unwrap();
+    assert!(e.contains("defined in two DEX files"), "{e}");
+}
+
+/// A static field whose initial value is a string is read by the scan and counted, and refused by the compiler, its reason as before.
+#[test]
+fn a_string_static_is_scanned_and_refused_by_the_compiler() {
+    let mut dex = pad0();
+    let view = dex.classes[1].class;
+    // A new static field of PadView's, named as a method name the pool already has.
+    let ty = dex.fields[0].ty;
+    dex.fields.push(FieldId { class: view, ty, name: dex.methods[0].name });
+    let field = (dex.fields.len() - 1) as u32;
+    dex.classes[1].static_fields.push(EncodedField { field, access: ACC_STATIC });
+    dex.classes[1].static_values.push(Value::String(0));
+    let s = scan::scan(&dex).unwrap();
+    assert_eq!(s.deferred.len(), 1);
+    assert!(scan::summary(&dex, &s, None).contains("initial value (read here, refused by the compiler until its later stage): 1"));
+    let e = compile::compile_dex(&dex, &Options::default(), None).err().unwrap();
+    assert!(e.contains("strings and class objects in static_values come in a later stage"), "{e}");
+}
+
+/// The pad's and Toddler draw's manifests: their packages and launcher activities, no application class of their own.
+#[cfg(feature = "apk")]
+#[test]
+fn manifests_give_the_launch_path() {
+    for (apk, package, launcher) in [("pad/pad.apk", "org.ferros.pad", "org.ferros.pad.PadActivity"), ("toddler/toddler.apk", "org.ferros.toddler", "org.ferros.toddler.DrawActivity")] {
+        let (dexes, manifest) = program_files(fixture(apk)).unwrap();
+        assert_eq!(dexes.len(), 1);
+        let l = axml::launch(&manifest.unwrap()).unwrap();
+        assert_eq!(l, axml::Launch { package: package.into(), application: None, launchers: vec![(launcher.into(), None)] });
+    }
+    // A DEX alone has no manifest; a file that is not binary XML is refused.
+    assert!(program_files(pad_bytes()).unwrap().1.is_none());
+    assert!(axml::launch(b"<manifest/>").is_err());
+}
+
+/// The summary's numbers on the pad: its surface by package, its own classes and methods.
+#[test]
+fn the_summary_counts_the_pad() {
+    let dex = pad();
+    let s = scan::scan(&dex).unwrap();
+    let rows = scan::by_package(&s);
+    let row = |p: &str| *rows.iter().find(|r| r.0 == p).unwrap();
+    assert_eq!(row("android.view."), ("android.view.", 2, 6, 0));
+    assert_eq!(row("android."), ("android.", 8, 14, 1));
+    assert_eq!(row("java.util."), ("java.util.", 1, 5, 0));
+    let (c, m, f) = rows.iter().fold((0, 0, 0), |a, r| (a.0 + r.1, a.1 + r.2, a.2 + r.3));
+    assert_eq!((c, m + f), (s.library.len(), SURFACE.len()));
+    let own = scan::own(&dex);
+    assert_eq!((own.classes, own.methods, own.with_code, own.native, own.interfaces, own.annotations), (2, 7, 7, 0, 0, 0));
 }

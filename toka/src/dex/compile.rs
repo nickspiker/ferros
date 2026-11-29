@@ -1630,7 +1630,14 @@ pub fn compile_app(bytes: &[u8], opts: &Options, library: &Library, activity: Op
 }
 
 fn build(dex: &Dex, opts: &Options, entry: Option<&str>, app: Option<(&Library, Option<&str>)>) -> Result<Image, String> {
+    // The scan reads a program of several DEX files (merge.rs); compiling one is a later stage, as compiling a static's string or class object is.
+    if !dex.pools.is_empty() {
+        return Err(format!("a program of {} DEX files: multidex compiling comes in a later stage (dex-scan reads it)", dex.pools.len()));
+    }
     let model = Model::new(dex)?;
+    if let Some(d) = model.deferred.first() {
+        return Err(d.clone());
+    }
     let isa = crate::isa(opts)?;
     let config = isa.frontend_config();
     let mut sh = Shared::default();

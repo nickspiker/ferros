@@ -7,7 +7,9 @@
 pub mod abi;
 pub mod classes;
 pub mod compile;
+pub mod axml;
 pub mod insn;
+pub mod merge;
 pub mod refs;
 pub mod scan;
 pub mod sha1;
@@ -116,6 +118,8 @@ pub struct Code {
     pub insns: Vec<u16>,
     /// Where the instructions start in the file, for refusals that name a byte.
     pub insns_at: usize,
+    /// The DEX file the instructions came from, whose tables their indices name (`Dex::pools`): 0 for a program of one file.
+    pub pool: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +175,27 @@ pub struct Dex {
     pub fields: Vec<FieldId>,
     pub methods: Vec<MethodId>,
     pub classes: Vec<ClassDef>,
+    /// A program of several DEX files merged (merge.rs): per file, each of its own table indices' place in the merged tables, which the indices inside its instructions still name; empty for one file, whose instructions name these tables as they stand.
+    pub pools: Vec<Pool>,
+}
+
+/// One file's indices in a merged program's tables: its string, type, proto, field and method indices, each to the merged table's.
+#[derive(Clone, Debug, Default)]
+pub struct Pool {
+    pub strings: Vec<u32>,
+    pub types: Vec<u32>,
+    pub protos: Vec<u32>,
+    pub fields: Vec<u32>,
+    pub methods: Vec<u32>,
+}
+
+/// Which table an index an instruction carries names.
+#[derive(Clone, Copy, Debug)]
+pub enum Table {
+    String,
+    Type,
+    Field,
+    Method,
 }
 
 /// A bounds-checked little-endian reader over the file: every read past the end is a refusal naming where it stopped.
@@ -413,6 +438,17 @@ impl Dex {
     pub fn class_def(&self, ty: u32) -> Option<&ClassDef> {
         self.classes.iter().find(|c| c.class == ty)
     }
+    /// An index an instruction of `code` carries, in this program's tables: as it stands for one file, thru its file's pool for a merged program; None for one past its file's table (the instruction's own refusal names it).
+    pub fn insn_index(&self, code: &Code, table: Table, idx: u32) -> Option<u32> {
+        let Some(p) = self.pools.get(code.pool as usize) else { return Some(idx) };
+        let t = match table {
+            Table::String => &p.strings,
+            Table::Type => &p.types,
+            Table::Field => &p.fields,
+            Table::Method => &p.methods,
+        };
+        t.get(idx as usize).copied()
+    }
     /// Every method a class defines, direct first.
     pub fn methods_of<'a>(&'a self, c: &'a ClassDef) -> impl Iterator<Item = &'a EncodedMethod> {
         c.direct_methods.iter().chain(&c.virtual_methods)
@@ -648,7 +684,7 @@ pub fn parse(bytes: &[u8]) -> Result<Dex> {
         }
         classes.push(def);
     }
-    Ok(Dex { version, checksum, signature, strings, types, protos, fields, methods, classes })
+    Ok(Dex { version, checksum, signature, strings, types, protos, fields, methods, classes, pools: vec![] })
 }
 
 /// A code_item at `off`: its sizes, instructions, tries and handlers, each checked.
@@ -670,7 +706,7 @@ fn code_item(r: &Reader, off: usize, n_types: usize) -> Result<Code> {
     if n_tries != 0 && n_insns % 2 == 1 {
         tries_at += 2;
     }
-    let mut code = Code { registers, ins, outs, tries: vec![], handlers: vec![], insns, insns_at };
+    let mut code = Code { registers, ins, outs, tries: vec![], handlers: vec![], insns, insns_at, pool: 0 };
     if n_tries == 0 {
         return Ok(code);
     }
@@ -732,5 +768,38 @@ fn apk_classes(raw: &[u8]) -> core::result::Result<Vec<u8>, String> {
 
 #[cfg(not(feature = "apk"))]
 fn apk_classes(_: &[u8]) -> core::result::Result<Vec<u8>, String> {
+    Err("an APK: this toka was built without the `apk` feature (give it the classes.dex)".into())
+}
+
+/// What a scan reads from what was given: every DEX of the program (a `.dex` alone, or an APK's classes.dex, classes2.dex, ... in that order, the run ending at the first number missing, as Android reads them), and an APK's AndroidManifest.xml (binary XML) if it has one.
+pub fn program_files(raw: Vec<u8>) -> core::result::Result<(Vec<Vec<u8>>, Option<Vec<u8>>), String> {
+    if !raw.starts_with(b"PK\x03\x04") {
+        return Ok((vec![raw], None));
+    }
+    apk_program(&raw)
+}
+
+#[cfg(feature = "apk")]
+fn apk_program(raw: &[u8]) -> core::result::Result<(Vec<Vec<u8>>, Option<Vec<u8>>), String> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw)).map_err(|e| format!("the APK is not a readable zip: {e}"))?;
+    let mut read = |name: &str| -> core::result::Result<Option<Vec<u8>>, String> {
+        let Ok(mut f) = zip.by_name(name) else { return Ok(None) };
+        let mut out = Vec::with_capacity(f.size() as usize);
+        f.read_to_end(&mut out).map_err(|e| format!("{name} in the APK: {e}"))?;
+        Ok(Some(out))
+    };
+    let mut dexes = vec![read("classes.dex")?.ok_or("the APK has no classes.dex")?];
+    for n in 2.. {
+        match read(&format!("classes{n}.dex"))? {
+            Some(d) => dexes.push(d),
+            None => break,
+        }
+    }
+    Ok((dexes, read("AndroidManifest.xml")?))
+}
+
+#[cfg(not(feature = "apk"))]
+fn apk_program(_: &[u8]) -> core::result::Result<(Vec<Vec<u8>>, Option<Vec<u8>>), String> {
     Err("an APK: this toka was built without the `apk` feature (give it the classes.dex)".into())
 }

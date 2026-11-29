@@ -114,6 +114,8 @@ pub struct Model<'d> {
     pub selectors: Vec<Vec<(String, u32)>>,
     /// Per class id (not an interface), every interface it implements, its superclasses' and the interfaces above them included, in id order.
     pub implements: Vec<Vec<u32>>,
+    /// The static fields whose initial values (a string, a class object) the compiler cannot set yet, each said: a scan counts them, the compiler refuses the first.
+    pub deferred: Vec<String>,
 }
 
 /// Where an interface table's slot lands: an app method, a library member (thru a thunk from toka's convention to the library's), or nothing (the unresolved stub, Java's AbstractMethodError).
@@ -156,14 +158,25 @@ impl<'d> Model<'d> {
             })
             .collect();
         let mut type_class = vec![0u32; dex.types.len()];
-        for (t, slot) in type_class.iter_mut().enumerate() {
+        // Each type's first type of the same descriptor (a well-formed DEX names each once; a malformed one may twice, and both get one class): by a sort of the descriptors, so a program of tens of thousands of types is not a quadratic search.
+        let mut by_desc: Vec<u32> = (0..dex.types.len() as u32).collect();
+        by_desc.sort_by(|&a, &b| dex.type_desc(a).cmp(dex.type_desc(b)).then(a.cmp(&b)));
+        let mut first = vec![0u32; dex.types.len()];
+        for (k, &t) in by_desc.iter().enumerate() {
+            first[t as usize] = if k > 0 && dex.type_desc(by_desc[k - 1]) == dex.type_desc(t) { first[by_desc[k - 1] as usize] } else { t };
+        }
+        for t in 0..dex.types.len() {
             let desc = dex.type_desc(t as u32);
             let reference = desc.starts_with('L') || desc.starts_with('[');
             if !reference {
                 continue;
             }
-            // Linear: a DEX names a few hundred types at most per class it needs, and ids are assigned once per compile.
-            *slot = match classes.iter().position(|c| c.desc == desc) {
+            if first[t] as usize != t {
+                type_class[t] = type_class[first[t] as usize];
+                continue;
+            }
+            // Linear over the runtime's few well-known classes only.
+            type_class[t] = match WELL_KNOWN.iter().position(|(d, _)| *d == desc) {
                 Some(id) => id as u32,
                 None => {
                     let kind = if desc.starts_with('[') { Kind::Array(element_size(desc)) } else { Kind::Library };
@@ -191,7 +204,7 @@ impl<'d> Model<'d> {
                 None => return Err(format!("{} has no superclass (only java.lang.Object may, and it is the runtime's)", classes[id as usize].desc)),
             };
         }
-        let mut model = Model { dex, classes, type_class, statics: vec![], iface: vec![], selectors: vec![], implements: vec![] };
+        let mut model = Model { dex, classes, type_class, statics: vec![], iface: vec![], selectors: vec![], implements: vec![], deferred: vec![] };
         // Layouts and vtables, each class after its superclass (a cycle in the chain is refused).
         let mut state = vec![0u8; model.classes.len()];
         for id in 0..model.classes.len() {
@@ -208,6 +221,11 @@ impl<'d> Model<'d> {
                     Some(Value::Float(bits)) => u64::from(*bits),
                     Some(Value::Double(bits)) => *bits,
                     Some(Value::Boolean(b)) => u64::from(*b),
+                    // A string or a class object needs the runtime to make it: kept as 0 here and listed, so a scan reads the program and the compiler refuses it (`deferred`).
+                    Some(v @ (Value::String(_) | Value::Type(_))) => {
+                        model.deferred.push(format!("static field {}: an initial value {v:?} needs its class's initializer to set it (strings and class objects in static_values come in a later stage)", dex.field_desc(f.field)));
+                        0
+                    }
                     Some(v) => return Err(format!("static field {}: an initial value {v:?} needs its class's initializer to set it (strings and class objects in static_values come in a later stage)", dex.field_desc(f.field))),
                 };
                 let slot = model.statics.len() as u32;
@@ -255,7 +273,7 @@ impl<'d> Model<'d> {
                 let Ok(insns) = super::insn::decode(&code.insns) else { continue };
                 for i in insns {
                     if let super::insn::Op::Invoke { kind: super::insn::Invoke::Interface, method, .. } = i.op {
-                        if let Some(m) = dex.methods.get(method as usize) {
+                        if let Some(m) = dex.insn_index(code, super::Table::Method, method).and_then(|m| dex.methods.get(m as usize)) {
                             let c = self.type_class[m.class as usize];
                             if c != 0 {
                                 iface[c as usize] = true;

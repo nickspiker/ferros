@@ -13,3 +13,12 @@ javac --release 11 -classpath "$jar" -d "$out/classes" $(find "$here/src" -name 
 "$bt/d8" --release --min-api 26 --lib "$jar" --output "$out/dex" $(find "$out/classes" -name '*.class')
 cp "$out/dex/classes.dex" "$here/iface.dex"
 ls -l "$here/iface.dex"
+# The same classes as a program of two DEX files, for the multidex tests: iface-a.dex the interfaces and the abstract base, iface-b.dex the classes built on them (Circle in b extends Round in a).
+mkdir -p "$out/a" "$out/b"
+c="$out/classes/org/ferros/iface"
+"$bt/d8" --release --min-api 26 --lib "$jar" --output "$out/a" "$c/Shape.class" "$c/Named.class" "$c/Round.class"
+(cd "$out/classes" && jar cf "$out/all.jar" .)
+"$bt/d8" --release --min-api 26 --lib "$jar" --classpath "$out/all.jar" --output "$out/b" "$c/Square.class" "$c/Circle.class" "$c/Main.class"
+cp "$out/a/classes.dex" "$here/iface-a.dex"
+cp "$out/b/classes.dex" "$here/iface-b.dex"
+ls -l "$here/iface-a.dex" "$here/iface-b.dex"
