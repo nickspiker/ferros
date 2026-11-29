@@ -2830,6 +2830,11 @@ impl Map {
         }
         // The view before a puck was centred, which the helm's Deck flies back to, likewise.
         self.puck_view = self.puck_view.map(rez);
+        // A launch flight's two cameras likewise (2026-11-29: the flight landed at its zoom, the world was rescaled to it, and the window's arrival put the camera back to the deck's at the old scale, so the deck came up eight times its size with one circle filling the glass).
+        if let Some(l) = self.launching.as_mut() {
+            l.from = rez(l.from);
+            l.to = rez(l.to);
+        }
         let was = self.cam;
         self.cam.x = self.cam.x * z / Z_ONE;
         self.cam.y = self.cam.y * z / Z_ONE;
