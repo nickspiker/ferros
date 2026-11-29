@@ -461,6 +461,7 @@ A server's endpoint must be answerable in microseconds whatever its hardware is 
 - **Workers** do the slow things: wait for a frame to go out, for an I2C transaction, for a DMA to land. They `wait` on a word when idle.
 - **The display server**: a receive thread (scene ops, camera ops, an app's publish, into a double-buffered scene), a render thread (draws whatever scene is newest into the canvas, publishes into the ring's next phase, arms the frame), a panel thread (DCS writes, brightness, screen off/on, which take milliseconds the others must not wait for). A client's call then costs microseconds with a frame in flight.
 - **The touch server**: an interrupt thread feeds the contact table; the receive thread answers reads from it. No polling cadence anywhere.
+  Built as one thread (payloads/touch): its wait on the controller's line also ends at a call (`irq_wait` on a thread that polls an endpoint, `wake_server`), and a reader's CHANGES call with `WAIT` (op 0, `[0, 1]`) is held there, its reply token kept, until the next contact event lands (2026-11-28): the readers' side has no cadence. The loop's own tick (a 128th of a second) stays, for the screen-off preference: no bell rings on a preference, and a bell would be a word, while a thread waits on a word or on a line, not both.
 
 ### Interrupts to user space
 

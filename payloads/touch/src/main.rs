@@ -9,8 +9,12 @@
 //! `id u8`, `phase u8` (0 enter, 1 move, 2 leave), `kind u8` (the controller's touch type — finger, glove, stylus, palm), `pressure u8` (A#0-255, the controller's own scale, passed through unscaled), `x u16 LE`, `y u16 LE`, `major u16 LE`, `minor u16 LE`. Coordinates are panel pixels, the same space the `display` endpoint takes and fluor hit-tests in, so nothing converts anywhere.
 //!
 //! - `0` CHANGES: every contact event seen since the last CHANGES call — a count byte, then that many records (at most 16), oldest first. This is what an event loop wants. A reader that keeps up gets every event; one slower than the controller (more waiting than a reply carries, or than the 64 the server holds) loses moves that a later record of the same contact supersedes, oldest first, never an enter, a leave or a contact's latest move (`Table::squash`).
+//!   `[0]` alone answers at once, with a count of 0 when nothing is new (every client before 2026-11-28 polled it so).
+//!   `[0, 1]` (`WAIT`) is the doorbell (owner, 2026-11-28: "Touch, ideally doorbelled or event related of course"): with nothing new the call is held, its reply token kept, and answered when the next contact event lands (the controller's, or an injector's), so an idle reader sits in its call and costs nothing. With events waiting it answers in the same pass, as `[0]` does.
+//!   Every call held when events land gets the same records, and they leave the queue once: readers that hold see the same events, and a reader not holding then sees them no more, as two readers of `[0]` always split them.
+//!   A call held by a process that ends is dropped by the kernel with it (its token leaves this process's cspace); the table here keeps no more than the readers alive (`Waiting::hold`).
 //! - `1` HELD: the contacts on the glass *now* — a count byte, then that many records, phase always move. This is what "how hard is this control being pressed" wants, and it exists because the controller reports a contact entering, then only when something about it changes, then leaving: **a finger held perfectly still produces no events at all**. A delta-only endpoint would make every client rebuild this table, and get it wrong the same way the decay screen did before the owner caught it.
-//! - `2` INFO: `x_max u16 LE`, `y_max u16 LE`, `slots u8` — the panel's largest coordinates and how many contacts the table holds.
+//! - `2` INFO: `x_max u16 LE`, `y_max u16 LE`, `slots u8`, `features u8`: the panel's largest coordinates, how many contacts the table holds, and what this server does past the ops above: bit 0 (`INFO_WAITS`), op 0's `WAIT` is held. A server from before answers the first five bytes, and treats `[0, 1]` as `[0]`.
 //! - `3` INJECT, development builds only (docs/INPUT-INJECT.md, payloads/inject): `count u8`, then that many records as above with the id a finger number (below `ferros_inject::FINGERS`) → `status u8` (0 taken, 1 refused), `injected u16 LE`. The records go into the table in order exactly as the controller's events do, so CHANGES and HELD serve them to every consumer alike; finger f takes the slot 15 − f. A batch is taken whole or not at all: refused when a finger enters while its slot is held (by a real finger or itself) or moves or leaves while it is not an injected contact. A real contact landing on an injected slot takes it over, and the injector's next record for it is refused.
 //! - `4` INJECTED, development builds only: `injected u16 LE` (bit s: the contact in slot s is injected), `taken u32 LE` (injected records taken since this process started): the one place an injected contact differs from a real one, for diagnostics.
 //! A production build (FERROS_PRODUCTION set at build time, as the kernel's and the display's) has neither op: they answer as unknown ops do.
@@ -18,6 +22,9 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use ferros_sys::{cap, console, delay_us, freq, mmio_read, mmio_write, now, recv, reply, NOTHING};
 
 const S_CONSOLE: u64 = 0;
@@ -74,6 +81,22 @@ const REC: usize = 12;
 const DEV: bool = option_env!("FERROS_PRODUCTION").is_none();
 /// Fingers an injector may hold (ferros_inject::FINGERS): finger f is slot 15 − f.
 const INJECT_FINGERS: usize = 1 << 3;
+/// Op 0's second byte: hold the call while nothing is new (the module's op list).
+const WAIT: u8 = 1;
+/// Op 2's sixth byte, bit 0: op 0's `WAIT` is held here.
+const INFO_WAITS: u8 = 1;
+
+/// The heap the held calls' table grows in (`Waiting`): as many as there are readers, no ceiling but what the device holds (ferros_sys::HEAP_DEVICE, docs/NO-CEILINGS.md step 3), the start one page, a few hundred holders' worth.
+const HEAP_CEILING: usize = ferros_sys::HEAP_DEVICE;
+const HEAP_START_LOG2: usize = 12;
+
+unsafe extern "C" {
+    /// The end of .bss (payload.ld): the heap starts there, in the zeroed tail the kernel maps after it.
+    static __bss_end: u8;
+}
+
+#[global_allocator]
+static ALLOC: ferros_heap::ArcHeap<ferros_heap::Kernel> = ferros_heap::ArcHeap::new(ferros_heap::Kernel);
 
 struct Port {
     grants: u64,
@@ -262,11 +285,71 @@ impl Table {
             }
         }
     }
+    /// The oldest waiting records that one reply carries, written into `out` as op 0's reply (the count byte, then the records), left in the queue: its length and how many. More waiting than a reply carries: the superseded moves go first, so the reply holds every enter and leave and each contact's latest place, not the oldest moves.
+    fn batch(&mut self, out: &mut [u8]) -> (usize, usize) {
+        self.squash(SLOTS);
+        let k = self.count.min(SLOTS);
+        out[0] = k as u8;
+        for i in 0..k {
+            self.changes[i].write(&mut out[1 + i * REC..1 + (i + 1) * REC]);
+        }
+        (1 + k * REC, k)
+    }
+    /// The first `k` waiting records, answered, out of the queue.
+    fn taken(&mut self, k: usize) {
+        self.changes.copy_within(k..self.count, 0);
+        self.count -= k;
+    }
     /// The contact `id` has left, where it was last seen.
     fn leave(&mut self, id: usize) {
         let mut c = self.held[id];
         c.phase = 2;
         self.push(c);
+    }
+}
+
+/// One CHANGES call held (op 0 with `WAIT`): its reply token, and whether its caller is a kist, which reads nothing while nobody is present (the `blind` rule in the loop).
+struct Held {
+    token: [u8; 32],
+    kist: bool,
+}
+
+/// The CHANGES calls held until a contact event lands, oldest first.
+struct Waiting(Vec<Held>);
+
+impl Waiting {
+    /// Hold the call `token` answers. False when it could not be held (the device has no memory for its entry: said), and the caller answers it at once instead.
+    fn hold(&mut self, grants: u64, token: &[u8; 32]) -> bool {
+        let kist = ferros_sys::caller(token).is_some_and(|h| h & ferros_sys::CALLER_KIST != 0);
+        // WHY: the table grows by one entry a reader, and a reader that ended with its call held is gone from the kernel (its token left this process's cspace) but not from here; before the table takes more memory, those are dropped (`caller_alive` asked now, at the moment the answer is needed, never on a clock), so it holds no more than the readers alive. PROOF it is needed: a reader that starts, calls and ends again and again with no touch between would otherwise grow the table without end, since only an event empties it.
+        if self.0.len() == self.0.capacity() {
+            self.0.retain(|h| ferros_sys::caller_alive(&h.token) != Some(false));
+        }
+        if self.0.try_reserve(1).is_err() {
+            console(grants, b"touch: no memory to hold a CHANGES call; answered at once\n");
+            return false;
+        }
+        self.0.push(Held { token: *token, kist });
+        true
+    }
+    /// The events waiting, answered to every call held, the same records to each, and out of the queue once one took them. A kist's call is not answered while nobody is present (the loop's `blind`): it stays held, never answered empty (an empty answer would only bring its call straight back), and the records stay for the rest. A reply to a caller that has ended fails in the kernel and is dropped with the rest.
+    fn answer(&mut self, t: &mut Table, out: &mut [u8]) {
+        if t.count == 0 || self.0.is_empty() {
+            return;
+        }
+        let present = ferros_sys::facts().0[83] == 2;
+        let (len, k) = t.batch(out);
+        let before = self.0.len();
+        self.0.retain(|h| {
+            if h.kist && !present {
+                return true;
+            }
+            reply(&h.token, &out[..len]);
+            false
+        });
+        if self.0.len() != before {
+            t.taken(k);
+        }
     }
 }
 
@@ -338,6 +421,8 @@ fn bring_up(p: &Port, grants: u64) -> bool {
 pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     // The bring-up's console lines format through tables of absolute addresses: apply the payload's relocations first.
     unsafe { ferros_sys::relocate() };
+    // The heap (the held calls' table), before anything allocates.
+    unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     let p = Port::new(grants);
     // akita carries a Goodix where husky has the FTM5 (fact 84; goodix.rs): the same port, reset and rails, its own protocol.
     let akita = ferros_sys::facts().board() == Some(2);
@@ -365,6 +450,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     let mut msg = [0u8; 2 + REC * INJECT_FINGERS];
     let mut out = [0u8; 1 + REC * SLOTS];
     let mut token = [0u8; 32];
+    let mut waiting = Waiting(Vec::new());
     let tick = freq() / 128;
     p.irq_setup(akita);
     let mut screen_off = false;
@@ -399,26 +485,26 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 t.push(decode(e, phase));
             }
         }
+        // The events that landed, to the calls held for them, before a call of `[0]` below could take them from those readers.
+        waiting.answer(&mut t, &mut out);
         // Then any client waiting. `recv` polls, so the loop never blocks and the table keeps moving.
         let n = recv(cap(grants, S_TOUCH), &mut msg, &mut token, true);
+        // A CHANGES call that waits (`WAIT`) is held, whatever is waiting: one with events already waiting is answered with the other held calls at the end of this pass, the same records to each.
+        // WHY the length: a one-byte `[0]` leaves the buffer's second byte as the last message wrote it, which is no word of this caller's.
+        let held = n != NOTHING && n >= 2 && msg[0] == 0 && msg[1] & WAIT != 0 && waiting.hold(grants, &token);
         // A kist reads no contacts while nobody is present (the audit of 2026-11-24): an approve locks the device with the kists still running under the attest screen, and every kist holds this endpoint (the implicit set), so one could otherwise read where the handle is typed on the attest screen's keyboard. Answered as an empty glass, the changes left for the system's readers; asked of the kernel only for a kist's call (SYS_CALLER, then fact 83). A call the kernel cannot name (no SYS_CALLER) is served as before: the attest screen itself must never go blind.
-        let blind = n != NOTHING && n != 0 && matches!(msg[0], 0 | 1) && ferros_sys::caller(&token).is_some_and(|h| h & ferros_sys::CALLER_KIST != 0) && ferros_sys::facts().0[83] != 2;
-        if blind {
+        let blind = !held && n != NOTHING && n != 0 && matches!(msg[0], 0 | 1) && ferros_sys::caller(&token).is_some_and(|h| h & ferros_sys::CALLER_KIST != 0) && ferros_sys::facts().0[83] != 2;
+        if held {
+            // Held: answered by `waiting.answer`, at the end of this pass when events are waiting, else when the next lands.
+        } else if blind {
             out[0] = 0;
             reply(&token, &out[..1]);
         } else if n != NOTHING && n != 0 {
             let len = match msg[0] {
                 0 => {
-                    // More waiting than a reply carries: the superseded moves go first, so the reply holds every enter and leave and each contact's latest place, not the oldest moves.
-                    t.squash(SLOTS);
-                    let k = t.count.min(SLOTS);
-                    out[0] = k as u8;
-                    for i in 0..k {
-                        t.changes[i].write(&mut out[1 + i * REC..1 + (i + 1) * REC]);
-                    }
-                    t.changes.copy_within(k..t.count, 0);
-                    t.count -= k;
-                    1 + k * REC
+                    let (len, k) = t.batch(&mut out);
+                    t.taken(k);
+                    len
                 }
                 1 => {
                     let mut k = 0;
@@ -439,7 +525,8 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                     out[0..2].copy_from_slice(&xm.to_le_bytes());
                     out[2..4].copy_from_slice(&ym.to_le_bytes());
                     out[4] = SLOTS as u8;
-                    5
+                    out[5] = INFO_WAITS;
+                    6
                 }
                 3 if DEV => {
                     let count = msg[1] as usize;
@@ -461,6 +548,8 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             };
             reply(&token, &out[..len]);
         }
+        // An injector's batch (op 3) lands here, and a call held this pass may have found events waiting: both answered now.
+        waiting.answer(&mut t, &mut out);
         // Until the controller raises its line, a client calls (the kernel ends the wait early for the endpoint's poller), or the tick — whichever first. The line is masked from firing to `irq_done`; the drain above has emptied the FIFO by then, so INT is high again.
         // A finger is the world: the watchdog's clock paused while waiting for one (ferros_sys::irq_wait_world).
         fired = ferros_sys::irq_wait_world(cap(grants, S_IRQ), now() + tick) == 0;
@@ -474,4 +563,4 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 // The entry and its image header (ferros_sys::entry!: the kernel sizes the arc from the image and its .bss).
-ferros_sys::entry!(payload_main);
+ferros_sys::entry!(payload_main, grows HEAP_CEILING, starts HEAP_START_LOG2);

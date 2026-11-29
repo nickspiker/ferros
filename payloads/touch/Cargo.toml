@@ -11,3 +11,5 @@ path = "src/main.rs"
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
 ferros_spi = { path = "../../crates/spi" }
+# The held CHANGES calls' table, one entry a reader (op 0 `WAIT`).
+ferros_heap = { path = "../../crates/heap", features = ["process"] }

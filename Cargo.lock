@@ -1461,6 +1461,7 @@ dependencies = [
 name = "ferros-payload-touch"
 version = "0.1.0"
 dependencies = [
+ "ferros_heap",
  "ferros_spi",
  "ferros_sys",
 ]

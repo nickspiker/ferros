@@ -1,6 +1,7 @@
 //! The host loop (docs/APK.md "The library"): the app's launcher activity made and created, its content view sized, drawn after each `invalidate` and handed each touch, on the display's app surface and the touch server.
 //!
 //! It is ferros_fluor's run loop in what a masked no_std process can reach (ferros_fluor is a std crate, and fluor's ferros host writes the surface by pointer, which the mask forbids, SANDBOX.md "Handles"): the display's op 5 for the panel, the surface reached thru its handle, a full-panel window shown with op 22 (`window::show_full`, fluor's G2T16 pixels, opaque), the touch server's op 2 for its range and op 0 for its contacts, display op 27 for whether a contact that enters is this window's.
+//! The loop is the touch server's doorbell (owner, 2026-11-28: "Touch, ideally doorbelled or event related of course"): op 0 with its `WAIT` byte is held by the server until a contact event lands, so between touches the pad sits in that call and costs nothing; each answer's records go to the view, and an `invalidate` among them is drawn before the next call.
 //! The kist's grant slots are the implicit set's (KISTS.md "The implicit set"): 1 the display, 2 the touch server, 3 the surface.
 //! Calls into the app go thru the app table toka emits (toka/src/dex/abi.rs): the override's address from the receiver's vtable at the slot the table names for its class, called thru that callback's trampoline; a class that does not override a callback gets the library's own (for these four, nothing to do).
 //! One pointer is followed, the first finger down (`primary`): a second finger is not passed to the app yet (MotionEvent's pointer indices are a later stage).
@@ -13,7 +14,7 @@ use crate::{Ret, abi, app, view};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use ferros_sys::{ERR, Handle, call, cap, console, dma, exit, freq, now, sleep_until, window};
+use ferros_sys::{ERR, Handle, call, cap, console, dma, exit, window};
 
 const S_DISPLAY: u64 = 1;
 const S_TOUCH: u64 = 2;
@@ -25,6 +26,8 @@ const RECORD: usize = 12;
 const ENTER: u8 = 0;
 const MOVE: u8 = 1;
 const LEAVE: u8 = 2;
+/// Op 0's second byte: held while nothing is new, answered when the next contact event lands (payloads/touch).
+const WAIT: u8 = 1;
 
 /// A trampoline into the app (abi.rs `APP_CALLS`): (method, receiver, a, b, c, d) to (value, thrown).
 type Call = extern "C" fn(i64, i64, i64, i64, i64, i64) -> Ret;
@@ -184,34 +187,9 @@ pub fn run(grants: u64, table: u64) -> ! {
     let mut frame = vec![0u64; w * h];
     let mut primary: Option<u8> = None;
     let mut first = true;
-    // The pass's period: fluor's ferros host's frame (a 120th of a second), as a power of two of the counter's rate.
-    let period = freq() >> 7;
+    let mut failed = false;
     loop {
-        let t = now();
-        let n = call(touch, &[0], &mut r);
-        if n >= 1 && n != ERR {
-            // The touch server says how many records it sent; a reply shorter than its count is a bug there, and the slice panics on it.
-            for k in 0..r[0] as usize {
-                let rec = &r[1 + k * RECORD..1 + (k + 1) * RECORD];
-                let (id, phase) = (rec[0], rec[1]);
-                let x = u16::from_le_bytes([rec[4], rec[5]]) as f32 * sx;
-                let y = u16::from_le_bytes([rec[6], rec[7]]) as f32 * sy;
-                let action = match (phase, primary) {
-                    (ENTER, None) if mine(display, base, x as u16, y as u16) => {
-                        primary = Some(id);
-                        view::ACTION_DOWN
-                    }
-                    (MOVE, Some(p)) if p == id => view::ACTION_MOVE,
-                    (LEAVE, Some(p)) if p == id => {
-                        primary = None;
-                        view::ACTION_UP
-                    }
-                    _ => continue,
-                };
-                unsafe { view::set_event(event, action, x, y) };
-                uncaught(grants, app.call(abi::ON_TOUCH_EVENT, view, [event, 0, 0, 0]).thrown, b"onTouchEvent");
-            }
-        }
+        // The first frame, and the view again after an `invalidate` (onCreate's, or a touch's below), before the next call waits.
         if first || unsafe { view::take_invalidated(view) } {
             first = false;
             unsafe { (*ops).clear() };
@@ -223,6 +201,38 @@ pub fn run(grants: u64, table: u64) -> ! {
                 exit(6);
             }
         }
-        sleep_until(t + period);
+        // A touch server from before the doorbell (op 2's features byte without bit 0) answers this at once and the loop would spin: that pairing is wrong, and the fix is the stow order (the touch server first on every device), not a poll here.
+        let n = call(touch, &[0, WAIT], &mut r);
+        // A touch server that ended holding the call fails it once, and the next call waits for the one after it; two failures in a row, or a reply with no count byte, is no touch server behind the grant, and nothing more will ever reach the view.
+        if n == ERR || n == 0 {
+            if failed {
+                console(grants, b"android: no touch server answers; the app ends\n");
+                exit(7);
+            }
+            failed = true;
+            continue;
+        }
+        failed = false;
+        // The touch server says how many records it sent; a reply shorter than its count is a bug there, and the slice panics on it.
+        for k in 0..r[0] as usize {
+            let rec = &r[1 + k * RECORD..1 + (k + 1) * RECORD];
+            let (id, phase) = (rec[0], rec[1]);
+            let x = u16::from_le_bytes([rec[4], rec[5]]) as f32 * sx;
+            let y = u16::from_le_bytes([rec[6], rec[7]]) as f32 * sy;
+            let action = match (phase, primary) {
+                (ENTER, None) if mine(display, base, x as u16, y as u16) => {
+                    primary = Some(id);
+                    view::ACTION_DOWN
+                }
+                (MOVE, Some(p)) if p == id => view::ACTION_MOVE,
+                (LEAVE, Some(p)) if p == id => {
+                    primary = None;
+                    view::ACTION_UP
+                }
+                _ => continue,
+            };
+            unsafe { view::set_event(event, action, x, y) };
+            uncaught(grants, app.call(abi::ON_TOUCH_EVENT, view, [event, 0, 0, 0]).thrown, b"onTouchEvent");
+        }
     }
 }
