@@ -364,6 +364,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::FactVersion => "bersyon",
         Msg::Size => "laki",
         Msg::Identity => "pagkakakilanlan",
+        Msg::FollowDevelopment => "sundan ang mga development build",
+        Msg::DevelopmentBuild => "development build",
         Msg::Running => "tumatakbo",
         Msg::Stopped => "huminto",
         Msg::NotRunning => "hindi tumatakbo",

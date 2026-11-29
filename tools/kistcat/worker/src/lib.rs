@@ -73,7 +73,7 @@ async fn put(bucket: &Bucket, key: &str, bytes: Vec<u8>, cache: &str) -> Result<
     Ok(())
 }
 
-/// One entry appended (KIST-DISTRIBUTION.md 1.6), its checks cheapest first so junk costs least: the shape, then every egg against the bundle it carries, then the same bundle as this developer key's first entry here, then newest only per (developer, option). Ok(the words) taken, Err(the words) refused. Hand-off and revocation records are not built yet (1.5), so only entries are taken.
+/// One entry appended (KIST-DISTRIBUTION.md 1.6), its checks cheapest first so junk costs least: the shape, then every egg against the bundle it carries, then the same bundle as this developer key's first entry here, then newest only per (developer, option, channel): a development entry is held beside the release, never in its place (docs/KISTS.md "The development channel"; its channel is the developer's signed word, the capsule's own). Ok(the words) taken, Err(the words) refused. Hand-off and revocation records are not built yet (1.5), so only entries are taken.
 async fn append(env: &Env, body: &[u8]) -> std::result::Result<String, String> {
     let fail = |e: Error| format!("the bucket: {e}");
     // WHY the bound: the body is anyone's; past an entry's size it is not one, and nothing more of it is read.
@@ -97,8 +97,11 @@ async fn append(env: &Env, body: &[u8]) -> std::result::Result<String, String> {
         }
         None => put(&bucket, &first_key, body.to_vec(), "no-cache").await.map_err(fail)?,
     }
-    // 4: newest only, per developer and option, by the stage rule.
-    let kist_key = format!("entries/{dev}/{}.entry.vsf", entry::hex(&e.option));
+    // 4: newest only, per developer, option and channel, by the stage rule: a release at entries/<developer>/<option>.entry.vsf (where it has always been held), a development build beside it at <option>.development.entry.vsf.
+    let kist_key = match e.channel {
+        ferros_kist::channel::DEVELOPMENT => format!("entries/{dev}/{}.development.entry.vsf", entry::hex(&e.option)),
+        _ => format!("entries/{dev}/{}.entry.vsf", entry::hex(&e.option)),
+    };
     if let Some(held) = get(&bucket, &kist_key).await.map_err(fail)? {
         let h = entry::read(&held).map_err(|w| format!("the entry held does not read: {w}"))?;
         if e.version == h.version {
@@ -131,5 +134,5 @@ async fn append(env: &Env, body: &[u8]) -> std::result::Result<String, String> {
     }
     let dir = ferros_kist::directory::build_held(&docs, eagle_now()).map_err(|w| format!("the directory: {w}"))?;
     put(&bucket, "kists.vsf", dir, "no-cache").await.map_err(fail)?;
-    Ok(format!("taken: {} version {} is listed", e.name, e.version.0.iter().map(|p| format!("A#{p}")).collect::<Vec<_>>().join(".")))
+    Ok(format!("taken: {} version {}{} is listed", e.name, e.version.0.iter().map(|p| format!("A#{p}")).collect::<Vec<_>>().join("."), if e.channel == ferros_kist::channel::DEVELOPMENT { " (development)" } else { "" }))
 }

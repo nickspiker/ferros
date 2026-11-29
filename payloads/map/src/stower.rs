@@ -69,6 +69,8 @@ pub struct Row {
     pub size: u64,
     /// As its capsule's signed declaration writes it (leading zeros and all): shown and compared by its significant parts (ferros_kist `Version`, `write_version`).
     pub version: ferros_kist::Version,
+    /// Its channel (`ferros_kist::channel`: release or development), as its developer signed it; which of a kist's two is offered is ferros_kist `update_of`'s.
+    pub channel: u8,
     pub name: String,
     pub about: String,
 }
@@ -225,6 +227,7 @@ fn read_directory(svc: u64) -> Option<Vec<Row>> {
         let b = &out[..(n as usize).min(out.len())];
         let (all, got) = (b[0] as usize, b[1] as usize);
         let mut p = 2;
+        let first = rows.len();
         for _ in 0..got {
             // WHY (each length check here): the bytes are the stower's; a record cut short ends the read rather than indexing past the reply.
             // The fixed head: capsule, developer, option, size, the version's part count.
@@ -253,15 +256,28 @@ fn read_directory(svc: u64) -> Option<Vec<Row>> {
                 option: r[64..96].try_into().unwrap(),
                 size: u64_at(r, 96),
                 version,
+                channel: ferros_kist::channel::RELEASE,
                 name: String::from(core::str::from_utf8(&r[v_end + 1..v_end + 1 + nl]).unwrap_or("")),
                 about: String::from(core::str::from_utf8(&r[v_end + 2 + nl..v_end + 2 + nl + al]).unwrap_or("")),
             });
             p += v_end + 2 + nl + al;
         }
+        // The rows' channels after them (the stower's op 2 trailer, since 2026-11-28).
+        // WHY the length check: the bytes are the stower's, and one from before sends none, its rows all releases.
+        if b.len() >= p + got {
+            for (row, &c) in rows[first..].iter_mut().zip(&b[p..p + got]) {
+                row.channel = c;
+            }
+        }
         if got == 0 || rows.len() >= all {
             return Some(rows);
         }
     }
+}
+
+/// The directory's row to offer as a stowed kist's update (docs/KISTS.md "The development channel"): of its rows, the releases, and its development builds while this device follows them (`follow`), by ferros_kist `update_of` (the newer by the signed version; the release again when a development build is stowed and no longer followed).
+pub fn update_for(dir: &[Row], k: &ferros_kist::Kist, follow: bool) -> Option<usize> {
+    ferros_kist::update_of(dir.iter().enumerate().filter(|(_, e)| e.developer == k.developer && e.option == k.option).map(|(i, e)| (i, &e.version, e.channel, &e.capsule)), k, follow)
 }
 
 /// An offer waiting on the person, as the stower's op 6 gives it; None when that capsule is no longer one (answered meanwhile) or the reply does not parse.

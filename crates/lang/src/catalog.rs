@@ -618,6 +618,10 @@ messages! {
     Size,
     /// A card's fact: its identity, the developer's key and its option, shortened.
     Identity,
+    /// A kist's card, while Developer mode is on: its switch to be offered its development builds as well, whichever of the two is newer (docs/KISTS.md "The development channel").
+    FollowDevelopment,
+    /// Beside a version that is a development build (its capsule's signed channel).
+    DevelopmentBuild,
     /// A kist's state on its row and card: a process of it alive.
     Running,
     /// Its last process ended by a fault, a panic or a kill from outside, or its last launch did not start (the reason under it).

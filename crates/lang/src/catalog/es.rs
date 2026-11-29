@@ -364,6 +364,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::FactVersion => "versión",
         Msg::Size => "tamaño",
         Msg::Identity => "identidad",
+        Msg::FollowDevelopment => "seguir las versiones de desarrollo",
+        Msg::DevelopmentBuild => "versión de desarrollo",
         Msg::Running => "en marcha",
         Msg::Stopped => "detenido",
         Msg::NotRunning => "no está en marcha",

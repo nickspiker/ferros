@@ -274,9 +274,9 @@ async fn main() {
             println!("sponsor document: {} bytes", doc.len());
         }
         "capsule" => {
-            // capsule <code.bin> <out.vsf>: write a signed capsule (e.g. for `store put init @out.vsf`, which the cold boot spawns as its first process).
+            // capsule <code.bin> <out.vsf>: write a signed capsule (e.g. for `store put init @out.vsf`, which the cold boot spawns as its first process); a kist's with `--kist NAME --option HEX64` and its declaration's options, `--development` among them (a development build, docs/KISTS.md "The development channel").
             if args.len() < 4 {
-                eprintln!("Usage: ferros-bridge capsule <code.bin> <out.vsf>");
+                eprintln!("Usage: ferros-bridge capsule <code.bin> <out.vsf> [--kist NAME --option HEX64 [--version V] [--want RIGHT REASON]... [--development] ...]");
                 std::process::exit(1);
             }
             let code = std::fs::read(&args[2]).unwrap_or_else(|e| {
@@ -584,7 +584,9 @@ fn signed_capsule(code: &[u8], masked: bool, text_len: Option<usize>) -> Vec<u8>
                 std::process::exit(1);
             })
         });
-        let unsigned = ferros_kist::capsule::unsigned_with_items(&d, &items_arg(), option, version.as_ref(), developer.as_deref(), icon.as_ref(), &signer.public(), &c, vsf::eagle_time_oscillations()).unwrap_or_else(|e| {
+        // `--development`: a development build, said in its signed declaration (`channel`, docs/KISTS.md "The development channel"), so the directory lists it apart from the release and only a device following the kist's development builds is offered it; without it, a release.
+        let chan = if std::env::args().any(|a| a == "--development") { ferros_kist::channel::DEVELOPMENT } else { ferros_kist::channel::RELEASE };
+        let unsigned = ferros_kist::capsule::unsigned_with_items(&d, &items_arg(), option, version.as_ref(), chan, developer.as_deref(), icon.as_ref(), &signer.public(), &c, vsf::eagle_time_oscillations()).unwrap_or_else(|e| {
             eprintln!("Capsule build failed: {e}");
             std::process::exit(1);
         });
@@ -594,6 +596,10 @@ fn signed_capsule(code: &[u8], masked: bool, text_len: Option<usize>) -> Vec<u8>
         });
     }
     seed.fill(0);
+    if std::env::args().any(|a| a == "--development") {
+        eprintln!("--development is a kist's channel, in its declaration: it needs --kist");
+        std::process::exit(1);
+    }
     plain_capsule(code, masked, text_len)
 }
 

@@ -1,9 +1,9 @@
 //! A kist's entry (docs/KIST-DISTRIBUTION.md 1.0; owner, 2026-11-24: "One entry format, yes."): one kist version as its developer states it, signed by the developer with every egg, so it verifies alone whoever passed it.
 //!
 //! - **The file**: a complete VSF document, its header naming the developer's Ed25519 key (`ke`) with an egg slot per scheme (`fgtw::release::release_slots`, as a capsule's), stamped with Eagle time, its provenance `hp`. One section `kist_entry`:
-//!   `option` (`hR`), `name` (`a`), `developer_name` (`a`, optional), `version` (a `z` per part, as written), `capsule` (`hb`, the capsule's BLAKE3), `size` (`u`), `kb` (the developer's public bundle: `ke`, `kvf`, `kvs`, read by type marker), `about` (`a`), `web` (`nu`, one or more: plain-http URLs where the developer hosts the capsule).
+//!   `option` (`hR`), `name` (`a`), `developer_name` (`a`, optional), `version` (a `z` per part, as written), `channel` (`u`, 1 for a development build; absent for a release, docs/KISTS.md "The development channel"), `capsule` (`hb`, the capsule's BLAKE3), `size` (`u`), `kb` (the developer's public bundle: `ke`, `kvf`, `kvs`, read by type marker), `about` (`a`), `web` (`nu`, one or more: plain-http URLs where the developer hosts the capsule).
 //! - **Where it lives**: beside its capsule on its developer's host and on fgtw.org's phonebook, both at `capsules/<blake3>.entry.vsf` ([`path`]), the capsule at `capsules/<blake3>.vsf`.
-//! - **At stow** the capsule's own signed declaration must agree with the entry ([`agrees`]): developer, option, name, version and the bundle it carries. One that does not is refused and the entry dropped.
+//! - **At stow** the capsule's own signed declaration must agree with the entry ([`agrees`]): developer, option, name, version, channel and the bundle it carries. One that does not is refused and the entry dropped.
 //! - **Text is ASCII** (`a`): the device's stower is no_std, as the capsule's declaration has it.
 
 use super::*;
@@ -23,6 +23,8 @@ pub struct Entry {
     pub name: String,
     pub developer_name: Option<String>,
     pub version: Version,
+    /// Its channel ([`crate::channel`]): the capsule's own, as its signed declaration gives it (kistcat reads it from there).
+    pub channel: u8,
     /// The capsule's BLAKE3: its name everywhere (the vault, the person's list, every host).
     pub capsule: [u8; 32],
     pub size: u64,
@@ -72,6 +74,11 @@ pub fn unsigned(e: &Entry, made: i64) -> Result<Vec<u8>, String> {
         s.add_field("developer_name", text("the developer's name", n)?);
     }
     s.add_field_multi(VERSION, e.version.values());
+    match e.channel {
+        channel::RELEASE => {}
+        channel::DEVELOPMENT => s.add_field(CHANNEL, VsfType::u(e.channel as usize, false)),
+        c => return Err(alloc::format!("channel A#{c}: a kist is a release (0) or a development build (1)")),
+    }
     s.add_field("capsule", VsfType::hb(e.capsule.to_vec()));
     s.add_field("size", VsfType::u(e.size as usize, false));
     s.add_field_multi(BUNDLE, bundle_values(&e.bundle).map_err(String::from)?);
@@ -121,6 +128,10 @@ pub fn read(doc: &[u8]) -> Result<Entry, &'static str> {
         name: ascii(&s, "name").ok_or("an entry without its name")?,
         developer_name: ascii(&s, "developer_name"),
         version: Version::from_values(&s.get_field(VERSION).ok_or("an entry without its version")?.values)?,
+        channel: match s.get_field(CHANNEL) {
+            Some(f) => channel_value(&f.values)?,
+            None => channel::RELEASE,
+        },
         // WHY: as `option`.
         capsule: value(&s, "capsule", |v| if let VsfType::hb(h) = v { h[..].try_into().ok() } else { None }).ok_or("an entry without its capsule's blake3")?,
         size: value(&s, "size", |v| v.as_u64()).ok_or("an entry without its size")?,
@@ -140,7 +151,7 @@ pub fn verify(doc: &[u8]) -> Result<Entry, String> {
     Ok(e)
 }
 
-/// Whether a capsule's own signed declaration (its first bytes, `first`) agrees with the entry: its developer and option, its name, its version, and the bundle it carries (none for a capsule of Photon's release key from before bundles). Its BLAKE3 and size are the fetch's to check. Err names what differs.
+/// Whether a capsule's own signed declaration (its first bytes, `first`) agrees with the entry: its developer and option, its name, its version, its channel (so no entry lists a development build as a release, or the other way), and the bundle it carries (none for a capsule of Photon's release key from before bundles). Its BLAKE3 and size are the fetch's to check. Err names what differs.
 pub fn agrees(e: &Entry, first: &[u8]) -> Result<(), &'static str> {
     let (developer, option) = identity(first)?;
     if developer != e.developer || option != e.option {
@@ -151,6 +162,9 @@ pub fn agrees(e: &Entry, first: &[u8]) -> Result<(), &'static str> {
     }
     if version_of(first)?.is_some_and(|v| v != e.version) {
         return Err("the capsule's version is not its entry's");
+    }
+    if channel_of(first)? != e.channel {
+        return Err("the capsule's channel is not its entry's");
     }
     match crate::capsule::bundle_of(first)? {
         Some(b) if b != e.bundle => Err("the capsule carries another bundle than its entry"),
@@ -179,6 +193,7 @@ mod tests {
             name: String::from("Clock"),
             developer_name: Some(String::from("Test Developer")),
             version: version_of(c).unwrap().unwrap(),
+            channel: channel_of(c).unwrap(),
             capsule: *blake3::hash(c).as_bytes(),
             size: c.len() as u64,
             bundle: key.public(),
@@ -249,6 +264,21 @@ mod tests {
         let mut e = entry_of(&key, &c);
         e.bundle = twin.public();
         assert_eq!(agrees(&e, &c), Err("the capsule carries another bundle than its entry"));
+        // A release capsule listed as a development build, and a development build listed as a release: refused both ways.
+        let mut e = entry_of(&key, &c);
+        e.channel = channel::DEVELOPMENT;
+        assert_eq!(agrees(&e, &c), Err("the capsule's channel is not its entry's"));
+        let d = Decl { name: String::from("Clock"), wants: alloc::vec![(PUCK, String::from("its circle on the deck"))] };
+        let code = Code { image: &[7u8; 256], masked: true, text: Some(128), fixed: None, bti: false };
+        let dev = fgtw::release::sign_release(crate::capsule::unsigned_with_items(&d, &ItemsDecl::default(), [5; 32], Some(&Version(alloc::vec![0, 1, 0])), channel::DEVELOPMENT, Some("Test Developer"), None, &key.public(), &code, 9).unwrap(), &key).unwrap();
+        let mut e = entry_of(&key, &dev);
+        assert_eq!(e.channel, channel::DEVELOPMENT);
+        assert_eq!(verify(&signed(&e, &key)).unwrap(), e, "the channel rides the signed entry");
+        assert_eq!(agrees(&e, &dev), Ok(()));
+        e.channel = channel::RELEASE;
+        assert_eq!(agrees(&e, &dev), Err("the capsule's channel is not its entry's"));
+        e.channel = 2;
+        assert!(unsigned(&e, 1).is_err());
     }
 
     #[test]

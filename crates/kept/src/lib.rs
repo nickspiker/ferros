@@ -10,6 +10,7 @@
 //! | `kists.icons` | `icon`, one per kist with an icon | `thing` `ht`, `icon` `hp` |
 //! | `kists.` at an icon's `hp` (an address) | `decoded` | `icon` `hp`, `rgba` `t_u3` (256 × 256 × 4), `grey` `t_u3` (256 × 256) |
 //! | `map.dev` | `developer` | `unlocked` `u0` |
+//! | `map.follow` | `follow`, one per kist whose development builds this device follows | `thing` `ht` |
 //! | `ahau.proof`, `fgtw.handle_proof` | `handle_proof` | `handle_proof` `hP` |
 //! | `fgtw.identity_seed` | `identity_seed` | `identity_seed` `hI` |
 //! | `fgtw.fleet_key` | `fleet_key` | `fleet_key` `kc` |

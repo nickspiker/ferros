@@ -1156,6 +1156,8 @@ enum Choice {
     CardBack,
     /// A kist's card: its running process stopped (init's `OP_STOP`).
     Stop(u8),
+    /// A kist's card, in Developer mode: its "follow development builds" switch turned over (the kist by its place in the person's list).
+    Follow(u8),
     /// A kist offered over USB, on the Deck page: Stow (true) or Cancel (false), the person's answer to the stower (docs/KISTS.md "Stowing").
     Stow(bool),
     /// A right's default for new kists (Permissions).
@@ -1689,6 +1691,8 @@ struct Map {
     taps: u8,
     /// Developer made a page by the twelve taps (the vault, `map.dev`).
     dev: bool,
+    /// The kists whose development builds this device follows (the vault, `map.follow`, ferros_kept::map `follow`; docs/KISTS.md "The development channel"): each kist's switch on its card, shown while Developer mode is on.
+    follow: Vec<ferros_thing::Ht>,
     /// Whether the display shows its hit map in every fourth frame (display op 58): the Developer page's switch alone switches it (since 2026-11-18; the two-finger slide on the helm is the screenshot), and the display's answer is kept here.
     hit_view: bool,
     /// The permissions page's "since you last looked", as the kernel's log stood when the page opened (SYS_CLAIM op 6), kept for the visit: opening the page tells the kernel the person looked (op 7), which clears its log, so the page shows what it found. None while the page is not open.
@@ -5309,6 +5313,10 @@ impl Map {
                                 v.s("-");
                             }
                         }
+                        // A development build says so beside its version (its capsule's signed channel, docs/KISTS.md "The development channel").
+                        if k.channel == ferros_kist::channel::DEVELOPMENT {
+                            let _ = write!(v, " \u{B7} {}", tr(Msg::DevelopmentBuild));
+                        }
                         fact(b, &mut y, tr(Msg::FactVersion), v.as_str());
                         // Its capsule's size where it is known: the pandok listing this very capsule, else the job that brought it while the stower still holds it. The person's list keeps no size, and the map holds no right to `capsules.`.
                         let size = inst.dir.iter().find(|e| e.capsule == k.capsule).map(|e| e.size).or_else(|| inst.job_for(&k.capsule).map(|j| j.total).filter(|&t| t != 0));
@@ -5386,8 +5394,13 @@ impl Map {
                     if st.is_some_and(|s| s.0 == Msg::Running) && puck.is_none() {
                         button(self, b, &mut y, tr(Msg::Stop), false, Some(Choice::Stop(ki as u8)));
                     }
-                    // Update, when the pandok lists a newer version of the same kist (its identity; the pandok's own rule, `Version`'s order; one stowed before versions takes any listed one), its update's bar while it runs.
-                    let newer = inst.dir.iter().position(|e| e.developer == k.developer && e.option == k.option && e.capsule != k.capsule && k.version.as_ref().is_none_or(|v| e.version > *v));
+                    // Follow development builds (docs/KISTS.md "The development channel"), a kist's own switch shown while Developer mode is on: on, the newer of its release and its development build is offered; off, its release, the way back from a development build even when older.
+                    if (DEV || self.dev) && puck.is_none() {
+                        let on = self.follows(k);
+                        mark(self, b, &mut y, 50, tr(Msg::FollowDevelopment), on, Some(Choice::Follow(ki as u8)));
+                    }
+                    // Update, when the pandok lists a newer version of the same kist in the channel this device takes for it (its identity; stower.rs `update_for`, ferros_kist `update_of`; one stowed before versions takes any listed one), its update's bar while it runs.
+                    let newer = self.update_for(k);
                     if let Some(di) = newer {
                         let e = &inst.dir[di];
                         let up = inst.job_for(&e.capsule).filter(|j| j.stage != stower::DONE);
@@ -5447,8 +5460,8 @@ impl Map {
                             l.s(" \u{B7} ");
                             let _ = ferros_kist::write_version(&mut l, f, &v.0);
                         }
-                        // A restore or an unstow of it under way, or an update of it (the newer capsule's job), or one that failed (its words in white in place of the line under its name).
-                        let newer = inst.dir.iter().position(|e| e.developer == k.developer && e.option == k.option && e.capsule != k.capsule && k.version.as_ref().is_none_or(|v| e.version > *v));
+                        // A restore or an unstow of it under way, or an update of it (the newer capsule's job, in the channel this device takes for it), or one that failed (its words in white in place of the line under its name).
+                        let newer = self.update_for(k);
                         let job = inst.job_for(&k.capsule).or_else(|| newer.and_then(|di| inst.job_for(&inst.dir[di].capsule))).filter(|j| j.stage != stower::DONE);
                         let failed = job.filter(|j| j.stage == stower::FAILED).map(|j| stower::words(j, f));
                         let under = failed.as_ref().map_or(l.as_str(), |w| w.as_str());
@@ -5501,11 +5514,15 @@ impl Map {
                     let mut folded = false;
                     for (di, e) in inst.dir.iter().enumerate() {
                         let mine = ks.iter().position(|k| k.developer == e.developer && k.option == e.option);
-                        // Current on the deck: its capsule the listed one, or its version not older (ferros_kist `Version`'s order; one stowed before versions takes any listed one).
-                        let current = mine.is_some_and(|ki| ks[ki].capsule == e.capsule || ks[ki].version.as_ref().is_some_and(|v| e.version <= *v));
+                        // Listed here: for a kist on the deck, the row its update would be (stower.rs `update_for`: its channel as this device follows it, newer than what is stowed, or the release again when a development build is stowed and not followed); for any other, its release (a development build is offered only to a device following it, from the kist's card).
+                        let offered = match mine {
+                            Some(ki) => self.update_for(&ks[ki]) == Some(di),
+                            None => e.channel == ferros_kist::channel::RELEASE,
+                        };
                         let job = inst.job_for(&e.capsule).filter(|j| j.stage != stower::DONE);
-                        if current && job.is_none() {
-                            folded = true;
+                        if !offered && job.is_none() {
+                            // Current on the deck, in a channel this device takes for it: folded into the line below. A development build not followed is simply not this device's.
+                            folded |= mine.is_some_and(|ki| e.channel == ferros_kist::channel::RELEASE || self.follows(&ks[ki]));
                             continue;
                         }
                         let y0 = y;
@@ -5515,6 +5532,11 @@ impl Map {
                         let mut a = Line::new();
                         if inst.dir.iter().any(|o| o.name == e.name && o.developer != e.developer) {
                             short_key(&mut a, &e.developer);
+                            a.s(" \u{B7} ");
+                        }
+                        // A development build says so first (its signed channel).
+                        if e.channel == ferros_kist::channel::DEVELOPMENT {
+                            a.s(tr(Msg::DevelopmentBuild));
                             a.s(" \u{B7} ");
                         }
                         a.s(&e.about);
@@ -5914,6 +5936,38 @@ impl Map {
         }
         stower::DEVELOPER.store(true, core::sync::atomic::Ordering::Release);
         let _ = stower::tell_developer(self.grants);
+    }
+
+    /// Whether this device follows a kist's development builds (docs/KISTS.md "The development channel"): its card's switch, which holds only while Developer mode is on (a development build, or the twelve taps).
+    fn follows(&self, k: &ferros_kist::Kist) -> bool {
+        (DEV || self.dev) && self.follow.contains(&k.thing())
+    }
+
+    /// The directory's row to offer as a stowed kist's update, as this device follows it (stower.rs `update_for`).
+    fn update_for(&self, k: &ferros_kist::Kist) -> Option<usize> {
+        stower::update_for(&self.stower.dir, k, self.follows(k))
+    }
+
+    /// The kists followed, from the vault's `map.follow` (ferros_kept::map `read_follow`), read whole whatever its length: none when absent, and none (said on the console) when it is no document this build reads.
+    fn read_follow(&self) -> Vec<ferros_thing::Ht> {
+        let c = cap(self.grants, S_STORE);
+        let mut b = alloc::vec![0u8; 1 << 8];
+        let n = ferros_sys::store_read_at(c, ferros_kept::map::FOLLOW_KEY, 0, &mut b);
+        if n == ferros_sys::NOTHING || n == ferros_sys::ERR {
+            return Vec::new();
+        }
+        // WHY: the vault says the whole length and copies at most the buffer; a longer value is read again whole.
+        if n as usize > b.len() {
+            b = alloc::vec![0u8; n as usize];
+            if ferros_sys::store_read_at(c, ferros_kept::map::FOLLOW_KEY, 0, &mut b) != n {
+                return Vec::new();
+            }
+        }
+        b.truncate(n as usize);
+        ferros_kept::map::read_follow(&b).unwrap_or_else(|| {
+            console(self.grants, b"map: map.follow is no document this build reads: no kist's development builds followed\n");
+            Vec::new()
+        })
     }
     /// A typed setting as its slider left it, kept in the vault (the drag applied it live); anything else, nothing.
     fn typed_kept(&self, what: Choice) {
@@ -7035,6 +7089,21 @@ impl Map {
                         console(self.grants, said.as_bytes());
                         console(self.grants, b"\n");
                     }
+                    // A kist's "follow development builds" turned over, kept in the vault at once (`map.follow`): the card's Update and the pandok follow it from the next frame.
+                    Some(Choice::Follow(k)) => {
+                        // WHY `get`: the place is the last frame's; the list may have moved since (another device's unstow thru the space).
+                        if let Some(t) = self.kists.kists.get(k as usize).map(|k| k.thing()) {
+                            match self.follow.iter().position(|x| *x == t) {
+                                Some(i) => {
+                                    self.follow.remove(i);
+                                }
+                                None => self.follow.push(t),
+                            }
+                            if !ferros_kept::map::follow(&self.follow, ferros_sys::eagle_now()).is_some_and(|doc| ferros_sys::store_set(cap(self.grants, S_STORE), ferros_kept::map::FOLLOW_KEY, &doc)) {
+                                console(self.grants, b"map: the vault did not take map.follow\n");
+                            }
+                        }
+                    }
                     // Stow or update the directory's kist: the stower fetches, checks and seals it, and the page shows each stage as its doorbell rings.
                     Some(Choice::StowListed(d)) => {
                         if let Some(row) = self.stower.dir.get(d as usize) {
@@ -7187,6 +7256,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         cam_said: None,
         taps: 0,
         dev: false,
+        follow: Vec::new(),
         hit_view: false,
         perm_snap: None,
         frames_on: false,
@@ -7323,6 +7393,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     map.dev = map.read_small(b"dev").ok().flatten().and_then(|d| ferros_kept::map::read_developer(&d)) == Some(true);
     // Developer mode for the stower (docs/KISTS.md "Stowing", auto-stow): its watcher says it at the stower's first answer.
     stower::DEVELOPER.store(DEV || map.dev, core::sync::atomic::Ordering::Release);
+    map.follow = map.read_follow();
     let mut saved_view = map.cam;
     // The deck's resting view starts as the view it was left at.
     map.rest = map.cam;

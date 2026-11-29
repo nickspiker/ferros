@@ -364,6 +364,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::FactVersion => "संस्करण",
         Msg::Size => "आकार",
         Msg::Identity => "पहचान",
+        Msg::FollowDevelopment => "डेवलपमेंट बिल्ड फ़ॉलो करें",
+        Msg::DevelopmentBuild => "डेवलपमेंट बिल्ड",
         Msg::Running => "चल रहा है",
         Msg::Stopped => "रुका हुआ",
         Msg::NotRunning => "नहीं चल रहा",

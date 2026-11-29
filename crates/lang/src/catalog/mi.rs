@@ -364,6 +364,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::FactVersion => "putanga",
         Msg::Size => "rahi",
         Msg::Identity => "tuakiri",
+        Msg::FollowDevelopment => "whai i ngā hanga whakawhanake",
+        Msg::DevelopmentBuild => "hanga whakawhanake",
         Msg::Running => "e rere ana",
         Msg::Stopped => "kua tū",
         Msg::NotRunning => "kāore e rere ana",

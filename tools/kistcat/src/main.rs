@@ -1,6 +1,6 @@
 //! kistcat: kists' signed entries and the kist directory (docs/KISTS.md "The directory"; docs/KIST-DISTRIBUTION.md section 1).
 //!
-//! - `kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <base URL>... --out <entry.vsf>`: the developer's signed entry for a capsule (KIST-DISTRIBUTION.md 1.0; owner, 2026-11-24: "One entry format, yes."), its `web` the capsule's path under each host (`<base>/capsules/<blake3>.vsf`). The capsule is checked first as the device's stower checks it (every egg against the bundle it carries, or Photon's release bundle), the key must be the capsule's own developer's, and the entry is verified and checked against the capsule's declaration before it is written. Prints the wrangler commands that publish both. Uploads nothing.
+//! - `kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <base URL>... --out <entry.vsf>`: the developer's signed entry for a capsule (KIST-DISTRIBUTION.md 1.0; owner, 2026-11-24: "One entry format, yes."), its `web` the capsule's path under each host (`<base>/capsules/<blake3>.vsf`), its channel the capsule's own (its signed declaration's `channel`, docs/KISTS.md "The development channel": no flag here can say otherwise). The capsule is checked first as the device's stower checks it (every egg against the bundle it carries, or Photon's release bundle), the key must be the capsule's own developer's, and the entry is verified and checked against the capsule's declaration before it is written. Prints the wrangler commands that publish both. Uploads nothing.
 //! - `kistcat kist ... --entry <out> --about TEXT --host <base URL>...`: the entry written beside the capsule, in the same run, with the same key.
 //! - `kistcat build --unsigned --out <dir> [--web <web/index.html>] --entry <entry.vsf>...`: `<dir>/kists.vsf` (each kist's entry carried byte for byte, KIST-DISTRIBUTION.md 1.1), `<dir>/index.html` (the page for kists.fgtw.org) and, with `--web`, the list on ferros.org between its markers, then the wrangler commands that publish them. `--key <secret>` in place of `--unsigned` signs the whole with the project key (open question 14 recommends dropping that signature). An entry that does not verify stops the build.
 //! - `kistcat publish <entry.vsf>... [--to <http URL>]`: each entry appended to fgtw.org's list as its developer signed it (KIST-DISTRIBUTION.md 1.6: `POST http://kists.fgtw.org/append`), checked here first as the device checks it; the answer (taken, or refused and why) printed per entry. No account, no approval: the record's own signatures are the whole of it.
@@ -25,7 +25,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
+    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] [--development] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
     exit(2)
 }
 
@@ -140,6 +140,8 @@ fn make_entry(key: &SigningBundle, c: &[u8], about: &str, hosts: &[String]) -> R
         name: ferros_kist::declaration(c)?.name,
         developer_name: ferros_kist::developer_name_of(c)?,
         version: ferros_kist::version_of(c)?.ok_or("its declaration has no version; re-sign it with a version")?,
+        // The channel is the signer's, read from the capsule's signed declaration (owner, 2026-11-28): nothing here can relist a development build as a release.
+        channel: ferros_kist::channel_of(c)?,
         capsule,
         size: c.len() as u64,
         bundle,
@@ -162,7 +164,7 @@ fn write_entry(e: &Entry, doc: &[u8], out: &Path, capsule_file: &Path) {
         std::fs::create_dir_all(dir).unwrap_or_else(|err| fail(format!("{}: {err}", dir.display())));
     }
     std::fs::write(out, doc).unwrap_or_else(|err| fail(format!("{}: {err}", out.display())));
-    println!("entry {} {} by {}: capsule {} (G#{:X} bytes), G#{:X} bytes -> {}", e.name, version_text(&e.version), developer_text(e), hex(&e.capsule), e.size, doc.len(), out.display());
+    println!("entry {} {}{} by {}: capsule {} (G#{:X} bytes), G#{:X} bytes -> {}", e.name, version_text(&e.version), channel_text(e.channel), developer_text(e), hex(&e.capsule), e.size, doc.len(), out.display());
     for w in &e.web {
         println!("  web: {w}");
     }
@@ -222,7 +224,7 @@ fn publish(args: &[String]) {
             Err(err) => (false, err),
         };
         refused += !taken as usize;
-        println!("{} {} {}: {why}", if taken { "taken" } else { "REFUSED" }, e.name, version_text(&e.version));
+        println!("{} {} {}{}: {why}", if taken { "taken" } else { "REFUSED" }, e.name, version_text(&e.version), channel_text(e.channel));
     }
     if refused != 0 {
         exit(1);
@@ -297,7 +299,7 @@ fn verify(args: &[String]) {
         Ok((d, how)) => {
             println!("{}: {how}{}, made {}, G#{:X} kists, G#{:X} entries that do not verify left out", doc_path.display(), d.signer.as_ref().map(|s| format!(" (the whole names {})", short(s))).unwrap_or_default(), day(d.made), d.kists.len(), d.skipped);
             for e in &d.kists {
-                println!("  {} {} by {}: G#{:X} bytes, blake3 {}, at {}", e.name, version_text(&e.version), developer_text(e), e.size, hex(&e.capsule), e.web.join(" "));
+                println!("  {} {}{} by {}: G#{:X} bytes, blake3 {}, at {}", e.name, version_text(&e.version), channel_text(e.channel), developer_text(e), e.size, hex(&e.capsule), e.web.join(" "));
             }
         }
         Err(e) => fail(format!("{}: {e}", doc_path.display())),
@@ -314,6 +316,11 @@ fn version_text(v: &Version) -> String {
     let hex = ferros_kist::tatau::Fmt::new(ferros_kist::tatau::Base::Hex, ferros_kist::tatau::Style::Words);
     ferros_kist::write_version(&mut s, hex, &v.0).expect("a String takes any text");
     s
+}
+
+/// A channel as the outputs say it: nothing for a release, a word for a development build (docs/KISTS.md "The development channel").
+fn channel_text(c: u8) -> &'static str {
+    if c == ferros_kist::channel::DEVELOPMENT { " (development)" } else { "" }
 }
 
 fn developer_text(e: &Entry) -> String {
@@ -352,11 +359,12 @@ fn table(d: &Directory) -> String {
     let mut t = String::from("<table class=\"kists\" id=\"list\">\n<thead><tr><th>Name</th><th>Developer</th><th>Version</th><th>What it is</th></tr></thead>\n<tbody>\n");
     for e in &d.kists {
         t.push_str(&format!(
-            "<tr><td>{}</td><td class=\"mono\" title=\"G#{}\">{}</td><td class=\"mono\">{}</td><td>{}</td></tr>\n",
+            "<tr><td>{}</td><td class=\"mono\" title=\"G#{}\">{}</td><td class=\"mono\">{}{}</td><td>{}</td></tr>\n",
             esc(&e.name),
             hex(&e.developer).to_uppercase(),
             esc(&developer_text(e)),
             version_text(&e.version),
+            channel_text(e.channel),
             esc(&e.about)
         ));
     }
@@ -682,6 +690,23 @@ mod tests {
         assert!(parse_args(&["--manifest".into(), "http://x".into()]).is_err());
         assert_eq!(parse_version("0.1.0.7").unwrap().0, vec![0, 1, 0, 7]);
     }
+
+    /// A development build's entry is a development entry, from its capsule's declaration alone; it lists beside the release, never over it.
+    #[test]
+    fn the_channel_comes_from_the_capsule() {
+        let key = developer();
+        let release = capsule(&key, Some(Version(vec![2])));
+        let d = ferros_kist::Decl { name: "Clock".into(), wants: vec![] };
+        let image = [7u8; 64];
+        let code = ferros_kist::capsule::Code { image: &image, masked: true, text: Some(64), fixed: None, bti: false };
+        let dev = fgtw::release::sign_release(ferros_kist::capsule::unsigned_with_items(&d, &ferros_kist::ItemsDecl::default(), [5; 32], Some(&Version(vec![3])), ferros_kist::channel::DEVELOPMENT, Some("Test Developer"), None, &key.public(), &code, 3).unwrap(), &key).unwrap();
+        let (r, rdoc) = make_entry(&key, &release, "the time", &["http://example.org".into()]).unwrap();
+        let (e, edoc) = make_entry(&key, &dev, "the time", &["http://example.org".into()]).unwrap();
+        assert_eq!((r.channel, e.channel), (ferros_kist::channel::RELEASE, ferros_kist::channel::DEVELOPMENT));
+        let dir = directory::parse_directory(&directory::build_open(&[rdoc, edoc], 7).unwrap()).unwrap();
+        assert_eq!(dir.kists, vec![r, e]);
+        assert!(table(&dir).contains("(development)"));
+    }
 }
 
 
@@ -691,6 +716,7 @@ mod tests {
 /// - `--record`: the developer's public record (`devkey new --record`), checked with every egg and that it names this key; its name goes into the declaration as `developer`, which the directory lists and the person's pin keeps.
 /// - The capsule is built by ferros_kist::capsule (the bridge's builder too): the declaration, the developer's whole public bundle (`kb`), the code, an egg per scheme; then checked as the device's stower checks it before it is written.
 /// - `--entry <out> --about TEXT --host <base URL>...`: the developer's signed entry for this capsule (KIST-DISTRIBUTION.md 1.0), written beside it with the same key (`make_entry`).
+/// - `--development`: a development build, said in the signed declaration (`channel`, docs/KISTS.md "The development channel"), as the bridge's `capsule --development` says it.
 fn kist(args: &[String]) {
     let mut key: Option<PathBuf> = None;
     let mut image: Option<PathBuf> = None;
@@ -703,6 +729,7 @@ fn kist(args: &[String]) {
     let mut out: Option<PathBuf> = None;
     let mut fixed: Option<u32> = None;
     let mut bti = false;
+    let mut chan = ferros_kist::channel::RELEASE;
     let mut wants: Vec<(u8, String)> = Vec::new();
     // `--entry <out> --about TEXT --host <base>...`: the developer's signed entry written beside the capsule, with the same key, in the same run (KIST-DISTRIBUTION.md 1.0).
     let (mut entry_out, mut about, mut hosts) = (None::<PathBuf>, None::<String>, Vec::<String>::new());
@@ -721,6 +748,7 @@ fn kist(args: &[String]) {
             "--out" => out = Some(val().into()),
             "--fixed" => fixed = Some(val().parse().unwrap_or_else(|_| fail("--fixed takes K, the arc's size 2^K"))),
             "--bti" => bti = true,
+            "--development" => chan = ferros_kist::channel::DEVELOPMENT,
             "--want" => {
                 let right = val();
                 let reason = val();
@@ -775,7 +803,7 @@ fn kist(args: &[String]) {
     });
     let decl = ferros_kist::Decl { name, wants };
     let c = ferros_kist::capsule::Code { image: &code, masked: true, text: Some(text), fixed, bti };
-    let unsigned = ferros_kist::capsule::unsigned(&decl, option, Some(&version), developer.as_deref(), icon.as_ref(), &public, &c, vsf::eagle_time_oscillations()).unwrap_or_else(|e| fail(e));
+    let unsigned = ferros_kist::capsule::unsigned_with_items(&decl, &ferros_kist::ItemsDecl::default(), option, Some(&version), chan, developer.as_deref(), icon.as_ref(), &public, &c, vsf::eagle_time_oscillations()).unwrap_or_else(|e| fail(e));
     let capsule = fgtw::release::sign_release(unsigned, &signer).unwrap_or_else(|e| fail(e));
     // The entry with the same key, before it is dropped; checked against the capsule just built.
     let entry = entry_out.as_ref().map(|_| {
@@ -789,7 +817,7 @@ fn kist(args: &[String]) {
     // Checked as the device checks it, before it is written: every egg against the bundle it carries, with nothing pinned yet.
     let (s, eggs, file_hash) = vsf::verification::header_eggs(&capsule).unwrap_or_else(|e| fail(format!("the capsule just signed does not read: {e}")));
     let admitted = ferros_kist::capsule::admit(&capsule, &s, &eggs, &file_hash, &ferros_kist::Kists::default()).unwrap_or_else(|r| fail(format!("the capsule just signed is refused: {}", ferros_kist::capsule::refusal_words(&r))));
-    if admitted.bundle != Some(public.commit()) || ferros_kist::declaration(&capsule).map(|d| d != decl).unwrap_or(true) || ferros_kist::version_of(&capsule).ok().flatten().map(|v| v.0) != Some(version.0.clone()) {
+    if admitted.bundle != Some(public.commit()) || ferros_kist::declaration(&capsule).map(|d| d != decl).unwrap_or(true) || ferros_kist::version_of(&capsule).ok().flatten().map(|v| v.0) != Some(version.0.clone()) || ferros_kist::channel_of(&capsule) != Ok(chan) {
         fail("the capsule just signed does not read back as built");
     }
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {

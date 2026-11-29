@@ -2,6 +2,7 @@
 //! - `map.place.<label>`: section `place`, `x`, `y` (`i`, world units ×256), `radius` (`u`, world units), `cos`, `sin` (`i`, the circle's turn in Q14).
 //! - `map.view`: section `view`, `x`, `y`, `cos`, `sin` (`i`): where the camera is and how the plane is turned.
 //! - `map.dev`: section `developer`, `unlocked` (`u0`): the twelve taps made Developer a page on a release build.
+//! - `map.follow`: a section `follow` per kist whose development builds this device follows (docs/KISTS.md "The development channel"), `thing` (`ht`, the kist's thing identity, ferros_thing `kist`); no section, not followed. This device's own choice, never synced: the identity service leaves it alone.
 //!
 //! This is the one definition: the map writes and reads these, and ferros_space reads and writes the same device copies while it syncs.
 
@@ -16,6 +17,9 @@ pub const ONE: i64 = 1 << 14;
 pub const PLACE: &str = "place";
 pub const VIEW: &str = "view";
 pub const DEVELOPER: &str = "developer";
+pub const FOLLOW: &str = "follow";
+/// The follow document's name in the map's scope.
+pub const FOLLOW_KEY: &[u8] = b"follow";
 
 /// A circle's old vault name in the map's scope (until 2026-11-20, read only to migrate to the deck document, ferros_kept::deck): `place.` and its label, a space as an underscore, cut at 26 bytes (a name in the map's scope held 32).
 pub fn place_key(label: &str) -> Vec<u8> {
@@ -96,6 +100,40 @@ pub fn read_developer(doc: &[u8]) -> Option<bool> {
     }
 }
 
+fn follow_schema() -> SectionSchema {
+    SectionSchema::new(FOLLOW).field("thing", TypeConstraint::Thing)
+}
+
+/// The document naming the kists whose development builds this device follows, a section each; stamped at `eagle`. None when the builder refuses it.
+pub fn follow(kists: &[ferros_thing::Ht], eagle: i64) -> Option<Vec<u8>> {
+    let mut b = vsf::VsfBuilder::new().creation_time_oscillations(eagle).provenance_only();
+    for t in kists {
+        let s = follow_schema().build().set("thing", VsfType::from(*t)).ok()?;
+        b = b.add_unboxed(FOLLOW, s.encode().ok()?);
+    }
+    b.build().ok()
+}
+
+/// The follow document read back, verified whole first: the kists followed. None for anything that is not one: a section of another name, a field missing or of another type, or a kist named twice. A document read in part is none, as a deck is (a caller that took part for the whole would drop the rest at its next write).
+pub fn read_follow(doc: &[u8]) -> Option<Vec<ferros_thing::Ht>> {
+    let (header, _) = vsf::verification::read_verified(doc, None).ok()?;
+    let mut out: Vec<ferros_thing::Ht> = Vec::with_capacity(header.fields.len());
+    for f in &header.fields {
+        if f.name != FOLLOW {
+            return None;
+        }
+        // WHY checked and `get`: the offsets are the document's own; a section past its end is no follow document, not a panic.
+        let bytes = doc.get(f.offset_bytes..f.offset_bytes.checked_add(f.size_bytes)?)?;
+        let s = SectionBuilder::parse(follow_schema(), bytes).ok()?;
+        let t = ferros_thing::Ht::from_vsf(&s.get_fields("thing").first().and_then(|f| f.values.first()).cloned()?).ok()?;
+        if out.contains(&t) {
+            return None;
+        }
+        out.push(t);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -126,6 +164,16 @@ mod tests {
         assert_eq!(read_place(&doc), None, "a view is not a place");
         assert_eq!(read_view(&place(&[1, 2, 3, 4, 5], 7).unwrap()), None, "nor a place a view");
         std::println!("the view: {} bytes", doc.len());
+    }
+
+    #[test]
+    fn follow_round_trips() {
+        let (a, b) = (ferros_thing::kist(&[1; 32], &[2; 32]), ferros_thing::kist(&[1; 32], &[3; 32]));
+        assert_eq!(read_follow(&follow(&[a, b], 9).unwrap()), Some(alloc::vec![a, b]));
+        assert_eq!(read_follow(&follow(&[], 9).unwrap()), Some(Vec::new()));
+        assert_eq!(read_follow(&follow(&[a, a], 9).unwrap()), None, "a kist twice is no follow document");
+        assert_eq!(read_follow(&developer(true, 9).unwrap()), None);
+        assert_eq!(read_follow(&[1]), None);
     }
 
     #[test]

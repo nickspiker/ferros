@@ -364,6 +364,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::FactVersion => "toleo",
         Msg::Size => "ukubwa",
         Msg::Identity => "utambulisho",
+        Msg::FollowDevelopment => "fuata matoleo ya uundaji",
+        Msg::DevelopmentBuild => "toleo la uundaji",
         Msg::Running => "inaendeshwa",
         Msg::Stopped => "imesimama",
         Msg::NotRunning => "haiendeshwi",

@@ -19,7 +19,7 @@
 //! `kists` ops (the map's, first byte):
 //! - 0 [count u32 LE]: the doorbell. Answered at once with the status when its count is not the caller's, else held until it changes: [count u32 LE][directory: 0 not read, 1 fetching, 2 read, 3 not reachable][1 the directory's signature checked, 0 not (the project key not pinned yet)][jobs n][per job: kind (0 stow, 1 unstow, 2 restore, 3 an offer to stow), stage (`STAGE_*`; 8 an offer waiting on the person), why (`WHY_*`), the capsule 32, bytes so far u64 LE, bytes in all u64 LE, name length, name], then per job again: [who length, who] (the developer whose other kists a refused key differs from, `WHY_OTHER_KEY`; empty for any other job), then the directory's generation u32 LE (moved each time a directory is read: the page reads the rows again).
 //! - 1: fetch the directory again and look for missing capsules again (the page opened) → [0].
-//! - 2 [from]: the directory's entries from `from` → [entries in all][n][per entry: capsule 32, developer 32, option 32, size u64 LE, the version's part count u8 then each part u64 LE (as its capsule's signed declaration writes it, leading zeros and all; at most 255 parts), name length, name, about length, about], as many as fit one reply (4000 bytes: an entry is at most A#2275, so one always fits). Until 2026-11-10 the version was three u16 (major, minor, patch).
+//! - 2 [from]: the directory's entries from `from` → [entries in all][n][per entry: capsule 32, developer 32, option 32, size u64 LE, the version's part count u8 then each part u64 LE (as its capsule's signed declaration writes it, leading zeros and all; at most 255 parts), name length, name, about length, about], as many as fit one reply (4000 bytes: an entry is at most A#2275, so one always fits), then per entry again its channel (`ferros_kist::channel`: 0 release, 1 development; a reader from before 2026-11-28 reads its n entries and leaves these, and a reply without them is all releases). The directory lists a kist's release and its development build each as an entry of its own; which one the person is offered is the map's (ferros_kist `update_of`). Until 2026-11-10 the version was three u16 (major, minor, patch).
 //! - 3 [capsule 32]: stow (or update to) the directory's entry with that capsule → [0 queued, 1 not in the directory, 2 already under way, 3 too many under way].
 //! - 4 [developer 32][option 32][flags, optional]: unstow that kist, with its sheet's choices (`UNSTOW_*`: bit 0 clear what it kept for itself, bit 1 forget its answers, bit 2 this device only; none sent is none of them) → [0 queued, 1 not stowed, 2 already under way, 3 too many under way].
 //! - 7 [developer 32][option 32]: what that kist kept for itself, its own vault domain (`ferros_sys::kist_domain_size`) → [0][bytes u64 LE][values u64 LE], or [1] refused (nobody present, no vault process).
@@ -193,6 +193,8 @@ const UNSTOW_HERE_ONLY: u8 = 1 << 2;
 struct Offered {
     decl: ferros_kist::Decl,
     version: ferros_kist::Version,
+    /// Its channel as its signed declaration gives it (`ferros_kist::channel_of`), kept in the person's list at Stow.
+    channel: u8,
     admitted: ferros_kist::capsule::Admitted,
     /// Native, unchecked machine code, taken on a development build only (the kernel's `stow::NATIVE`).
     native: bool,
@@ -595,14 +597,17 @@ fn directory_reply(s: &State, from: u8) -> Vec<u8> {
     let all = d.kists.len().min(255);
     let mut r = alloc::vec![all as u8, 0];
     let mut n = 0u8;
+    // Each entry's channel, after the entries (op 2's trailer).
+    let mut channels = Vec::new();
     for e in d.kists.iter().take(all).skip(from as usize) {
         // WHY: the page's rows; longer text is cut, never sent past one reply (4 KiB).
         let name = &e.name.as_bytes()[..e.name.len().min(32)];
         let about = &e.about.as_bytes()[..e.about.len().min(96)];
         // WHY: the part count is one byte. The version is sent as written (the page drops its leading zero parts itself, ferros_kist::significant); one past 255 parts is sent to its first 255, and an entry is then at most 32 * 3 + 8 + 1 + 255 * 8 + 2 + 32 + 96 = A#2275 bytes, so the first always fits the reply.
         let parts = &e.version.0[..e.version.0.len().min(255)];
-        let need = 32 * 3 + 8 + 1 + (parts.len() << 3) + 2 + name.len() + about.len();
-        if r.len() + need > 4000 {
+        // With its channel byte and the ones before it in the trailer.
+        let need = 32 * 3 + 8 + 1 + (parts.len() << 3) + 2 + name.len() + about.len() + 1;
+        if r.len() + channels.len() + need > 4000 {
             break;
         }
         r.extend_from_slice(&e.capsule);
@@ -617,9 +622,11 @@ fn directory_reply(s: &State, from: u8) -> Vec<u8> {
         r.extend_from_slice(name);
         r.push(about.len() as u8);
         r.extend_from_slice(about);
+        channels.push(e.channel);
         n += 1;
     }
     r[1] = n;
+    r.extend_from_slice(&channels);
     r
 }
 
@@ -825,6 +832,8 @@ fn stow(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     let decl = ferros_kist::declaration(&taken.first).map_err(|_| WHY_NOT_KIST)?;
     // Its version as its signed declaration gives it (what the page compares a listed one against); a capsule without one (a manifest's artefact) takes the entry's, which its developer's signed manifest gave. A version field that does not read is no kist's.
     let version = ferros_kist::version_of(&taken.first).map_err(|_| WHY_NOT_KIST)?.unwrap_or_else(|| e.version.clone());
+    // Its channel as its signed declaration gives it (the entry agreed with it, `entry::agrees`): what the hop back knows a development build by (ferros_kist `update_of`).
+    let channel = ferros_kist::channel_of(&taken.first).map_err(|_| WHY_NOT_KIST)?;
     let list_cap = cap(grants, S_KISTS);
     let Some(mut list) = ferros_kist::store::read(list_cap) else {
         drop_capsule(grants, &e.capsule);
@@ -841,6 +850,7 @@ fn stow(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     list.kists[k].source = Some(url);
     list.kists[k].stowed = at;
     list.kists[k].version = Some(version);
+    list.kists[k].channel = channel;
     if !ferros_kist::store::write(list_cap, &list, at) {
         drop_capsule(grants, &e.capsule);
         return Err(WHY_VAULT);
@@ -989,7 +999,7 @@ fn restore(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     if asked {
         if let Some(first) = probe_take(&job.capsule) {
             match bring(grants, i, Origin::Fleet(Some(&first)), &job.capsule, None, &k.developer, &k.option, None, true) {
-                Ok((_, admitted)) => return restored(grants, i, job, &k, &admitted, "a fleet device", began),
+                Ok((taken, admitted)) => return restored(grants, i, job, &k, &taken, &admitted, "a fleet device", began),
                 // The next source only for a capsule this one did not have; a capsule that failed its checks fails the same anywhere.
                 Err(w @ (WHY_NETWORK | WHY_MISSING | WHY_BROKEN)) => why = w,
                 Err(w) => return Err(w),
@@ -1020,7 +1030,7 @@ fn restore(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     add(&alloc::format!("http://{}{}", ferros_kist::directory::HOST, ferros_kist::directory::capsule_path(&job.capsule)), None);
     for (u, e) in &sources {
         match bring(grants, i, Origin::Url(u), &job.capsule, e.as_ref().map(|e| e.size), &k.developer, &k.option, e.as_ref(), true) {
-            Ok((_, admitted)) => return restored(grants, i, job, &k, &admitted, u, began),
+            Ok((taken, admitted)) => return restored(grants, i, job, &k, &taken, &admitted, u, began),
             // A capsule that disagrees with its entry: that entry is dropped and the sources without one are tried.
             Err(w @ (WHY_NETWORK | WHY_MISSING | WHY_BROKEN | WHY_ENTRY)) => why = w,
             Err(w) => return Err(w),
@@ -1029,14 +1039,23 @@ fn restore(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     Err(why)
 }
 
-/// A restored capsule kept: its developer's bundle pinned when the person's list had no pin for them yet (a list from before pins, or one whose pin has not arrived from the space), its icon indexed, and the line that says where it came from and how long it took.
-fn restored(grants: u64, i: usize, job: &Job, k: &ferros_kist::Kist, admitted: &ferros_kist::capsule::Admitted, from: &str, began: u64) -> Result<(), u8> {
+/// A restored capsule kept: its developer's bundle pinned when the person's list had no pin for them yet (a list from before pins, or one whose pin has not arrived from the space), its channel set from its own declaration (the space does not carry it: every device reads it from the capsule), its icon indexed, and the line that says where it came from and how long it took.
+#[allow(clippy::too_many_arguments)]
+fn restored(grants: u64, i: usize, job: &Job, k: &ferros_kist::Kist, taken: &Taken, admitted: &ferros_kist::capsule::Admitted, from: &str, began: u64) -> Result<(), u8> {
     stage(i, STAGE_STORING, job.total, job.total);
     let list_cap = cap(grants, S_KISTS);
+    // `bring` refused a channel that does not read, so this reads.
+    let channel = ferros_kist::channel_of(&taken.first).expect("bring checks the channel reads");
     if let Some(mut list) = ferros_kist::store::read(list_cap) {
         let at = ferros_detail::eagle_now();
+        // Its channel where the list names this capsule (an update on another device came thru the space without it).
+        let mut moved = false;
+        for e in list.kists.iter_mut().filter(|e| e.capsule == job.capsule && e.channel != channel) {
+            e.channel = channel;
+            moved = true;
+        }
         match pin(i, &mut list, &k.developer, admitted, at) {
-            Ok(true) if !ferros_kist::store::write(list_cap, &list, at) => return Err(WHY_VAULT),
+            Ok(pinned) if (pinned || moved) && !ferros_kist::store::write(list_cap, &list, at) => return Err(WHY_VAULT),
             Ok(_) => {}
             Err(w) => {
                 drop_capsule(grants, &job.capsule);
@@ -1344,6 +1363,8 @@ fn offer_check(grants: u64, i: usize, job: &Job) -> Result<(u8, u8), u8> {
     say(&l);
     // Its version as its signed declaration gives it; one without (a capsule from before versions) is shown as 0.
     let version = ferros_kist::version_of(&taken.first).map_err(|_| WHY_NOT_KIST)?.unwrap_or_default();
+    // Its channel: a channel this build does not know is no kist it takes.
+    let channel = ferros_kist::channel_of(&taken.first).map_err(|_| WHY_NOT_KIST)?;
     with(|s| {
         if let Some(j) = s.jobs.iter_mut().find(|j| j.kind == KIND_OFFER && j.capsule == job.capsule) {
             j.developer = developer;
@@ -1371,7 +1392,7 @@ fn offer_check(grants: u64, i: usize, job: &Job) -> Result<(u8, u8), u8> {
     say(&l);
     with(|s| {
         if let Some(j) = s.jobs.iter_mut().find(|j| j.kind == KIND_OFFER && j.capsule == job.capsule) {
-            j.offered = Some(Offered { decl, version, admitted, native });
+            j.offered = Some(Offered { decl, version, channel, admitted, native });
             j.got = j.total;
             j.stage = STAGE_ASKING;
             if auto {
@@ -1412,6 +1433,7 @@ fn offer_answer(grants: u64, i: usize, job: &Job, stow: bool) -> Result<(u8, u8)
     list.kists[k].source = None;
     list.kists[k].stowed = at;
     list.kists[k].version = Some(o.version.clone());
+    list.kists[k].channel = o.channel;
     if !ferros_kist::store::write(list_cap, &list, at) {
         return Err(WHY_VAULT);
     }
@@ -1687,7 +1709,11 @@ fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<
         Ok((d, o)) if d == *developer && o == *option => {}
         _ => return failed(WHY_NOT_KIST),
     }
-    // The capsule's own signed word against its developer's entry (docs/KIST-DISTRIBUTION.md 1.0): developer, option, name, version and the bundle it carries.
+    // Its channel (docs/KISTS.md "The development channel"): one this build does not know is no kist it takes, from any source, so every caller reads it back from `taken` knowing it reads.
+    if ferros_kist::channel_of(&taken.first).is_err() {
+        return failed(WHY_NOT_KIST);
+    }
+    // The capsule's own signed word against its developer's entry (docs/KIST-DISTRIBUTION.md 1.0): developer, option, name, version, channel and the bundle it carries.
     if let Some(e) = entry {
         if let Err(w) = ferros_kist::entry::agrees(e, &taken.first) {
             say(alloc::format!("kists: refused against its entry: {w}\n").as_bytes());

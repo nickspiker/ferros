@@ -364,6 +364,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::FactVersion => "phiên bản",
         Msg::Size => "kích thước",
         Msg::Identity => "danh tính",
+        Msg::FollowDevelopment => "theo dõi bản dựng phát triển",
+        Msg::DevelopmentBuild => "bản dựng phát triển",
         Msg::Running => "đang chạy",
         Msg::Stopped => "đã dừng",
         Msg::NotRunning => "không chạy",

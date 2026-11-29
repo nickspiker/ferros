@@ -524,6 +524,57 @@ pub fn version_of(capsule: &[u8]) -> Result<Option<Version>, &'static str> {
     }
 }
 
+/// The field of the capsule's `kist` section, and of a kist's entry, that carries its channel ([`channel`]).
+pub const CHANNEL: &str = "channel";
+
+/// A kist build's channel (owner, 2026-11-28: "approve! dev channel needs built and tested anyway"; docs/KISTS.md "The development channel"): a typed unsigned field `channel` in the capsule's signed declaration, so the signer says what a build is and nothing that only lists it can relist a development build as a release.
+/// A capsule or an entry without the field is a release. The same signatures and checks hold for both: only the directory's listing (the newest per kist per channel) and the device's offer differ.
+pub mod channel {
+    /// A release build: what every device is offered.
+    pub const RELEASE: u8 = 0;
+    /// A development build: offered only to a device that follows that kist's development builds.
+    pub const DEVELOPMENT: u8 = 1;
+}
+
+/// A `channel` field's value, by its type marker: an unsigned, and one of the channels this build knows ([`channel`]). Anything else refuses it: a build this one cannot place is never taken for a release.
+pub fn channel_value(values: &[VsfType]) -> Result<u8, &'static str> {
+    match values.first().and_then(|v| v.as_u64()) {
+        Some(c) if c == channel::RELEASE as u64 || c == channel::DEVELOPMENT as u64 => Ok(c as u8),
+        Some(_) => Err("a channel this build does not know"),
+        None => Err("a channel that is not an unsigned number"),
+    }
+}
+
+/// The channel a capsule's signed declaration gives it (`kist`'s `channel`): [`channel::RELEASE`] for a capsule without the field.
+pub fn channel_of(capsule: &[u8]) -> Result<u8, &'static str> {
+    match section(capsule, "kist")?.and_then(|s| s.get_field(CHANNEL).cloned()) {
+        Some(f) => channel_value(&f.values),
+        None => Ok(channel::RELEASE),
+    }
+}
+
+/// Which listed version of a stowed kist to offer as its update (docs/KISTS.md "The development channel"), from the directory's entries of that kist (`listed`: each its index, version, channel and capsule; any channel) and whether this device follows its development builds (`follow`).
+/// - **Weighed**: the releases, and the development builds only while following; of those the newest by its signed version ([`Version`]'s order), a release where a development build has the same version.
+/// - **Offered** when it is not the capsule stowed and it is newer than the stowed version (one stowed before versions takes any).
+/// - **The hop back**: a development build stowed on a device that no longer follows is offered the release even when the release is older, the person's own choice to go back.
+pub fn update_of<'a>(listed: impl IntoIterator<Item = (usize, &'a Version, u8, &'a [u8; 32])>, stowed: &Kist, follow: bool) -> Option<usize> {
+    let mut best: Option<(usize, &Version, u8, &[u8; 32])> = None;
+    for l in listed {
+        if l.2 != channel::RELEASE && !(follow && l.2 == channel::DEVELOPMENT) {
+            continue;
+        }
+        if best.is_none_or(|b| l.1 > b.1 || (l.1 == b.1 && l.2 == channel::RELEASE)) {
+            best = Some(l);
+        }
+    }
+    let (at, version, _, capsule) = best?;
+    if *capsule == stowed.capsule {
+        return None;
+    }
+    let back = stowed.channel == channel::DEVELOPMENT && !follow;
+    (back || stowed.version.as_ref().is_none_or(|v| version > v)).then_some(at)
+}
+
 /// One stowed kist in the person's list.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Kist {
@@ -538,6 +589,8 @@ pub struct Kist {
     pub stowed: i64,
     /// The stowed capsule's version as its signed declaration gives it (`version`, a `z` per part, kept as written; since 2026-11-10): what the Kists page compares a listed version against, so it offers an update only when the listed one is newer. None for a kist stowed before versions, or from a capsule without one: any listed version is newer.
     pub version: Option<Version>,
+    /// The stowed capsule's channel as its signed declaration gives it (`channel`, an unsigned; [`channel`], since 2026-11-28): [`channel::RELEASE`] for a kist stowed before channels or from a capsule without one. Written only for a development build. Set by the stower from the capsule on this device at a stow and a restore, never carried by the person's space: it is the capsule's, which every device reads for itself. What the hop back ([`update_of`]) knows a development build by.
+    pub channel: u8,
     /// The entry's fields this build does not read ([`Unread`]), each placed by how many of its wants came before it: a want of a right named after this build keeps its place in the slot order, its reason and the person's answer untouched.
     pub unread: Vec<Unread>,
 }
@@ -561,7 +614,7 @@ pub struct UnreadSection {
 }
 
 /// The fields of a `kist` entry this build reads besides its wants (each a right of [`RIGHTS`]): any other name is a field of a later build, carried as [`Unread`].
-const KIST_FIELDS: [&str; 7] = ["capsule", "developer", "option", "name", "source", "installed", VERSION];
+const KIST_FIELDS: [&str; 8] = ["capsule", "developer", "option", "name", "source", "installed", VERSION, CHANNEL];
 
 /// The fields of a section as this build writes them (`known`, in order), with the ones it did not read put back where they were: each after as many of `known` as came before it when read, and the rest at the end.
 fn interleave(s: &mut VsfSection, known: Vec<vsf::VsfField>, unread: &[Unread]) {
@@ -870,7 +923,13 @@ impl Kists {
                         Some(f) => Some(Version::from_values(&f.values)?),
                         None => None,
                     };
-                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, unread });
+                    // Any channel number a later build wrote is kept as it is (the update rule takes only development for one).
+                    // WHY `try_from`: the value is the document's; one that is no unsigned or past a byte refuses the list, as a version that does not read does.
+                    let channel = match s.get_field(CHANNEL) {
+                        Some(f) => f.values.first().and_then(|v| v.as_u64()).and_then(|c| u8::try_from(c).ok()).ok_or("a kist's channel that is not a channel number")?,
+                        None => channel::RELEASE,
+                    };
+                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, channel, unread });
                 }
                 "kept" => {
                     let (Some(developer), Some(option)) = (s.bytes32("developer"), s.bytes32("option")) else {
@@ -955,6 +1014,9 @@ impl Kists {
             }
             if let Some(v) = k.version.as_ref().filter(|v| !v.0.is_empty()) {
                 s.add_field_multi(VERSION, v.values());
+            }
+            if k.channel != channel::RELEASE {
+                s.add_field(CHANNEL, VsfType::u(k.channel as usize, false));
             }
             let wants = k
                 .wants
@@ -1059,7 +1121,9 @@ impl Kists {
         // What this build cannot read of the entry stays while the capsule is the same (a restow, the space's copy of it): its wants are the same, so each unread field keeps its place among them.
         // A new capsule's entry is its declaration's, which this build reads whole; an answer the old one had to a right this build cannot name stays in the person's space, which leaves such answers alone (ferros_space `managed`), as it does an answer to any right the new capsule no longer wants.
         let unread = same.map(|i| self.kists[i].unread.clone()).unwrap_or_default();
-        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, unread };
+        // The channel, as the version: the new capsule's, which the stower sets from its declaration (`channel_of`).
+        let channel = same.map_or(channel::RELEASE, |i| self.kists[i].channel);
+        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, channel, unread };
         match old {
             Some(i) => {
                 self.kists[i] = k;
@@ -1267,7 +1331,7 @@ mod tests {
     /// Removing a device names every kist's own domain once: the stowed ones with their names, the kept ones (unstowed, answers kept) after them, a kist both stowed and kept once.
     #[test]
     fn domain_owners_names_each_kist_once() {
-        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, unread: Vec::new() };
+        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, channel: channel::RELEASE, unread: Vec::new() };
         let kept = |d: u8, o: u8| Kept { developer: [d; 32], option: [o; 32], answers: alloc::vec![(0, true, 1)], unread: Vec::new() };
         let list = Kists { kists: alloc::vec![k(1, 1, "Photon"), k(2, 1, "Lumis")], kept: alloc::vec![kept(2, 1), kept(3, 4)], ..Kists::default() };
         let owners = list.domain_owners();
@@ -1634,6 +1698,48 @@ mod tests {
         Version::parse(s).unwrap()
     }
 
+    /// The update rule for the two channels (docs/KISTS.md "The development channel"): a device that does not follow is offered releases only; one that follows the newer of the two; one that stops following a development build is offered the release, older or not.
+    #[test]
+    fn the_update_follows_the_channel_asked() {
+        use channel::{DEVELOPMENT as D, RELEASE as R};
+        let (rel, dev) = ([1u8; 32], [2u8; 32]);
+        let kist = |capsule: [u8; 32], version: &str, channel: u8| Kist { capsule, developer: [9; 32], option: [8; 32], name: String::from("Photon"), wants: Vec::new(), source: None, stowed: 0, version: Some(v(version)), channel, unread: Vec::new() };
+        let (v1, v2, v3) = (v("0.159.0"), v("0.160.0"), v("0.161.0"));
+        // The directory: the release at 0.160.0 (index 0), a development build at 0.161.0 (index 1).
+        let listed = [(0, &v2, R, &rel), (1, &v3, D, &dev)];
+        let old = kist([7; 32], "0.159.0", R);
+        assert_eq!(update_of(listed, &old, false), Some(0), "not following: the release");
+        assert_eq!(update_of(listed, &old, true), Some(1), "following: the newer, the development build");
+        let on_rel = kist(rel, "0.160.0", R);
+        assert_eq!(update_of(listed, &on_rel, false), None, "on the release, not following: nothing");
+        assert_eq!(update_of(listed, &on_rel, true), Some(1));
+        let on_dev = kist(dev, "0.161.0", D);
+        assert_eq!(update_of(listed, &on_dev, true), None, "on the newest, following: nothing");
+        assert_eq!(update_of(listed, &on_dev, false), Some(0), "the hop back: the release, though older");
+        // Following, and the release is the newer: the release.
+        let ahead = [(0, &v3, R, &rel), (1, &v2, D, &dev)];
+        assert_eq!(update_of(ahead, &kist([7; 32], "0.159.0", D), true), Some(0));
+        // The same version on both: the release.
+        let even = [(0, &v2, D, &dev), (1, &v2, R, &rel)];
+        assert_eq!(update_of(even, &old, true), Some(1));
+        // Only a development build listed: nothing offered to a device that does not follow; and a channel this build does not know is never offered.
+        assert_eq!(update_of([(0, &v3, D, &dev)], &old, false), None);
+        assert_eq!(update_of([(0, &v3, 2, &dev)], &old, true), None);
+        // A release older than the stowed release is no update.
+        assert_eq!(update_of([(0, &v1, R, &rel)], &kist([7; 32], "0.160.0", R), true), None);
+        // The person's list keeps the channel (written only for a development build).
+        let list = Kists { kists: alloc::vec![on_dev.clone(), on_rel.clone()], ..Kists::default() };
+        let back = Kists::parse(&list.build(5).unwrap()).unwrap();
+        assert_eq!((back.kists[0].channel, back.kists[1].channel), (D, R));
+        assert_eq!(back, list);
+        // A restow of the same capsule keeps it; a new capsule's is the caller's to set (the release until then).
+        let mut l = list.clone();
+        let i = l.stow(dev, [9; 32], [8; 32], &Decl { name: String::from("Photon"), wants: Vec::new() });
+        assert_eq!(l.kists[i].channel, D);
+        let i = l.stow([3; 32], [9; 32], [8; 32], &Decl { name: String::from("Photon"), wants: Vec::new() });
+        assert_eq!(l.kists[i].channel, R);
+    }
+
     #[test]
     fn versions_order_by_stage_then_parts() {
         // The owner's example: alpha 12, beta 1.0, beta 45.0, mainstream 1.0.0.
@@ -1878,18 +1984,23 @@ pub mod capsule {
 
     /// A kist's capsule, unsigned: stamped `made` (Eagle oscillations), its header naming the bundle's Ed25519 key with an empty egg slot per scheme (`fgtw::release::release_slots`); then the `kist` section (name, option, the version when given, the developer's name when given, `kb`), the `wants` section, the code, and the `icon` section when given ([`crate::Icon`]). Sign it with `fgtw::release::sign_release` and the developer's `SigningBundle`.
     pub fn unsigned(d: &Decl, option: [u8; 32], version: Option<&Version>, developer_name: Option<&str>, icon: Option<&crate::Icon>, bundle: &KeyBundle, code: &Code, made: i64) -> Result<Vec<u8>, String> {
-        unsigned_with_items(d, &ItemsDecl::default(), option, version, developer_name, icon, bundle, code, made)
+        unsigned_with_items(d, &ItemsDecl::default(), option, version, channel::RELEASE, developer_name, icon, bundle, code, made)
     }
 
-    /// `unsigned` with the kinds of the hold the kist makes and opens (its `items` section, after `wants`; docs/STORE.md part 1): what a kist asking for the `items` right declares.
+    /// `unsigned` with the kinds of the hold the kist makes and opens (its `items` section, after `wants`; docs/STORE.md part 1): what a kist asking for the `items` right declares; and its channel ([`channel`]: `channel` after the version, written only for a development build, so a release capsule's bytes are what they were).
     #[allow(clippy::too_many_arguments)]
-    pub fn unsigned_with_items(d: &Decl, items: &ItemsDecl, option: [u8; 32], version: Option<&Version>, developer_name: Option<&str>, icon: Option<&crate::Icon>, bundle: &KeyBundle, code: &Code, made: i64) -> Result<Vec<u8>, String> {
+    pub fn unsigned_with_items(d: &Decl, items: &ItemsDecl, option: [u8; 32], version: Option<&Version>, chan: u8, developer_name: Option<&str>, icon: Option<&crate::Icon>, bundle: &KeyBundle, code: &Code, made: i64) -> Result<Vec<u8>, String> {
         let (mut k, w) = declaration_sections(d, Some(option));
         if let Some(v) = version {
             if v.0.is_empty() {
                 return Err(String::from("a version with no parts"));
             }
             k.add_field_multi(VERSION, v.values());
+        }
+        match chan {
+            channel::RELEASE => {}
+            channel::DEVELOPMENT => k.add_field(CHANNEL, VsfType::u(chan as usize, false)),
+            _ => return Err(alloc::format!("channel A#{chan}: a kist is a release (0) or a development build (1)")),
         }
         if let Some(n) = developer_name {
             k.add_field("developer", VsfType::a(vsf::Ascii::new(n).map_err(|e| alloc::format!("the developer's name {n:?}: {e} (a kist's text is ASCII, read by a no_std stower)"))?));
@@ -2076,7 +2187,7 @@ pub mod capsule {
             let code = Code { image: &[7u8; 256], masked: true, text: Some(128), fixed: None, bti: false };
             let d = Decl { name: String::from("Lumis"), wants: alloc::vec![(ITEMS, String::from("to keep what you shoot"))] };
             let items = ItemsDecl { makes: alloc::vec![([1; 32], String::from("the stills and clips you take"))], opens: alloc::vec![([2; 32], String::from("your scans"))] };
-            let c = fgtw::release::sign_release(unsigned_with_items(&d, &items, [5; 32], None, None, None, &key.public(), &code, 9).unwrap(), &key).unwrap();
+            let c = fgtw::release::sign_release(unsigned_with_items(&d, &items, [5; 32], None, channel::RELEASE, None, None, &key.public(), &code, 9).unwrap(), &key).unwrap();
             fgtw::release::verify_signed_by(&c, &key.public().ed25519(), &key.public()).unwrap();
             assert_eq!(items_of(&c).unwrap(), items);
             assert_eq!(want_codes(&c).unwrap(), alloc::vec![ITEMS]);
@@ -2186,6 +2297,27 @@ pub mod capsule {
             assert_ne!(other_hash, first_hash);
             let mixed: Vec<vsf::eggs::Egg> = eggs.iter().filter(|e| e.scheme == scheme::ED25519).cloned().chain(other_eggs.into_iter().filter(|e| e.scheme != scheme::ED25519)).collect();
             assert_eq!(admit(&first, &signer, &mixed, &first_hash, &Kists::default()), Err(Refused::Eggs));
+        }
+
+        /// A development build says so in its signed declaration, and is checked exactly as a release is: the same eggs, the same admit; a channel this build does not know is never signed, nor read as a release.
+        #[test]
+        fn a_development_build_is_signed_and_checked_as_a_release() {
+            let key = SigningBundle::developer(&[3; 32], "TEST_DEVELOPER");
+            let code = Code { image: &[7u8; 256], masked: true, text: Some(128), fixed: None, bti: false };
+            let build = |chan: u8| unsigned_with_items(&decl(), &ItemsDecl::default(), [5; 32], Some(&Version(alloc::vec![0, 2])), chan, None, None, &key.public(), &code, 9);
+            let dev = fgtw::release::sign_release(build(channel::DEVELOPMENT).unwrap(), &key).unwrap();
+            assert_eq!(channel_of(&dev), Ok(channel::DEVELOPMENT));
+            let (signer, eggs, file_hash) = vsf::verification::header_eggs(&dev).unwrap();
+            assert_eq!(admit(&dev, &signer, &eggs, &file_hash, &Kists::default()).unwrap().bundle, Some(key.public().commit()));
+            // A release writes no field at all: its bytes are what a release's were before channels.
+            let rel = build(channel::RELEASE).unwrap();
+            assert_eq!(channel_of(&rel), Ok(channel::RELEASE));
+            assert_eq!(rel, unsigned(&decl(), [5; 32], Some(&Version(alloc::vec![0, 2])), None, None, &key.public(), &code, 9).unwrap());
+            assert!(build(2).is_err());
+            // A channel past the two, or not an unsigned: refused when read.
+            assert!(channel_value(&[VsfType::u(2, false)]).is_err());
+            assert!(channel_value(&[VsfType::a(vsf::Ascii::checked("x", String::from("development")))]).is_err());
+            assert!(channel_value(&[]).is_err());
         }
 
         #[test]
@@ -2318,7 +2450,7 @@ pub mod directory {
         b.build()
     }
 
-    /// The directory's entries, each verified alone (`entry::verify`: every egg against the bundle it carries); one that does not verify is left out and counted. Two entries of one kist (developer and option): the newer version is kept (KIST-DISTRIBUTION.md 1.3). A section of another name is skipped. Whether the directory as a whole was signed is [`verify_directory`]'s.
+    /// The directory's entries, each verified alone (`entry::verify`: every egg against the bundle it carries); one that does not verify is left out and counted. Two entries of one kist (developer and option) in one channel: the newer version is kept (KIST-DISTRIBUTION.md 1.3); a development entry never replaces the release one, nor the other way (docs/KISTS.md "The development channel"), so a kist lists at most one of each. A section of another name is skipped. Whether the directory as a whole was signed is [`verify_directory`]'s.
     pub fn parse_directory(doc: &[u8]) -> Result<Directory, &'static str> {
         let (header, end) = VsfHeader::decode(doc).map_err(|_| "not a VSF file")?;
         let signer = match &header.signer_pubkey {
@@ -2337,7 +2469,7 @@ pub mod directory {
                 skipped += 1;
                 continue;
             };
-            match kists.iter_mut().find(|k| k.developer == e.developer && k.option == e.option) {
+            match kists.iter_mut().find(|k| k.developer == e.developer && k.option == e.option && k.channel == e.channel) {
                 Some(k) if e.version > k.version => *k = e,
                 Some(_) => {}
                 None => kists.push(e),
@@ -2359,13 +2491,18 @@ pub mod directory {
         use fgtw::pq::{FleetSigner, SigningBundle};
 
         fn entry(key: &SigningBundle, option: u8, version: &[u64]) -> Vec<u8> {
+            entry_in(key, option, version, crate::channel::RELEASE)
+        }
+
+        fn entry_in(key: &SigningBundle, option: u8, version: &[u64], channel: u8) -> Vec<u8> {
             let e = Entry {
                 developer: key.public().ed25519(),
                 option: [option; 32],
                 name: String::from("Clock"),
                 developer_name: None,
                 version: Version(version.to_vec()),
-                capsule: [option ^ 2; 32],
+                channel,
+                capsule: [option ^ 2 ^ channel ^ version[0] as u8; 32],
                 size: 700,
                 bundle: key.public(),
                 about: String::from("the time, drawn as rings"),
@@ -2415,6 +2552,18 @@ pub mod directory {
             let d = parse_directory(&doc).unwrap();
             assert_eq!(d.kists.len(), 1);
             assert_eq!(d.kists[0].version.0, alloc::vec![1, 0, 0]);
+        }
+
+        /// Per kist per channel: a newer development entry sits beside the release, never in its place, and an older one beside a newer release is kept too.
+        #[test]
+        fn each_channel_keeps_its_own_newest() {
+            let dev = SigningBundle::developer(&[3; 32], "TEST_DEVELOPER");
+            let with = |version: &[u64], chan: u8| entry_in(&dev, 1, version, chan);
+            let doc = build_open(&[with(&[2], crate::channel::RELEASE), with(&[3], crate::channel::DEVELOPMENT), with(&[4], crate::channel::DEVELOPMENT), with(&[1], crate::channel::RELEASE)], 5).unwrap();
+            let d = parse_directory(&doc).unwrap();
+            assert_eq!(d.kists.len(), 2);
+            assert_eq!((d.kists[0].channel, d.kists[0].version.0.clone()), (crate::channel::RELEASE, alloc::vec![2]));
+            assert_eq!((d.kists[1].channel, d.kists[1].version.0.clone()), (crate::channel::DEVELOPMENT, alloc::vec![4]));
         }
     }
 }
