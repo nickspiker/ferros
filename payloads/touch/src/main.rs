@@ -281,10 +281,10 @@ impl Readers {
         if let Some(i) = self.list.iter().position(|r| r.id == id) {
             return Some(i);
         }
-        // WHY: the table grows by one entry a reader, and a reader that ended is not known here (no token of a polling reader is kept to ask about); before it takes more memory, the entries that lose nothing by going are dropped: a reader that has read everything (added again, it starts at the newest, where it is), and one behind the oldest kept record (it has lost what lay between already; added again, it starts at the newest, not at the oldest kept). Never one with a call held. PROOF it is needed: readers that start, read and end again and again would otherwise grow the table without end.
+        // WHY: the table grows by one entry a reader, and a reader that ended is not known here (no token of a polling reader is kept to ask about); before it takes more memory, the entries already behind the base are dropped: those lost records anyway and start again at the newest like a new reader. A caught-up reader is never dropped (2026-11-29: it was, whenever a new reader came while it stood at the newest, and made again at the newest on its next call, so the map lost every tap that landed between, each time a capture or an injection spawned a helper process).
         if self.list.len() == self.list.capacity() {
-            let (newest, base, held) = (ring.newest(), ring.base(), &self.held);
-            self.list.retain(|r| held.iter().any(|h| h.reader == r.id) || (r.cursor != newest && r.cursor >= base));
+            let (base, held) = (ring.base(), &self.held);
+            self.list.retain(|r| held.iter().any(|h| h.reader == r.id) || r.cursor >= base);
         }
         if self.list.try_reserve(1).is_err() {
             console(grants, b"touch: no memory for a reader's cursor; its CHANGES answered empty\n");
