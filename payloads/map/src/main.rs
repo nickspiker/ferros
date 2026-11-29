@@ -1715,8 +1715,12 @@ struct Map {
     /// Kept across taps on other pucks, so Deck goes back to where the person started; dropped once the camera is taken elsewhere (a pan or pinch of the plane, Deck's swipe, Back's zoom out, a pack, the view read again).
     puck_view: Option<Cam>,
     /// The fade from the plane (0) to the open page (1), on the flight's spring; and whether the display flies this flight from its two prerendered images (op 45 took it), and the page image's camera (the open circle landed).
+    /// On the plane, a flight between two scenes (`prerender_scenes`) fades from where it starts (0) to where it lands (1), and `fast_scenes` says the display took it in that form.
     fade: f64,
     fast: bool,
+    fast_scenes: bool,
+    /// The camera of the last whole plane frame sent (`draw`), which the display's canvas then holds: a flight between two scenes starts from it, and a flight's frames leave it as it was (op 46 draws nothing into the canvas).
+    plane_drawn: Option<Cam>,
     page_cam: Option<Cam>,
     /// A finger is down (the touch session), for the camera op's moving flag.
     touching: bool,
@@ -3320,14 +3324,14 @@ impl Map {
         };
         let (c, s) = (self.cam.c as f64, self.cam.s as f64);
         let (tc, ts) = (to.c as f64, to.s as f64);
-        // The fade's end: the open page when flying to it, the plane when leaving it; on the plane there is no page, the fade at rest at 0.
+        // The fade's end: the open page when flying to it, the plane when leaving it; on the plane there is no page, the fade at rest at 0, but for a flight between two scenes (`scene_flight`), which fades from 0 where it starts to 1 where it lands, from 0 again if it turns round (its images are made again from where the camera is then).
         let fade_to = match (self.view, self.leaving) {
             (View::Open(_), false) => 1.,
             (View::Open(_), true) => 0.,
             _ => {
                 self.fade = 0.;
                 vel[4] = 0.;
-                0.
+                if self.scene_flight(to) { 1. } else { 0. }
             }
         };
         let mut off = [(self.cam.x - to.x) as f64, (self.cam.y - to.y) as f64, libm::log(self.cam.z as f64 / to.z as f64), libm::atan2(tc * s - ts * c, tc * c + ts * s), self.fade - fade_to];
@@ -3343,6 +3347,11 @@ impl Map {
 
     /// A flight to or from the open circle starts (COMPOSITOR.md "The flight, prerendered"): the display is asked to make what it lacks of the flight's two images (op 45), the plane at its camera and the page landed, and the flight then sends only the camera and the fade a frame (op 46). Refused (no free surface, an app in front), the flight draws every frame as before.
     fn prerender(&mut self) {
+        self.fast_scenes = false;
+        if let (View::Map, Some(to)) = (self.view, self.target) {
+            self.prerender_scenes(to);
+            return;
+        }
         let (View::Open(i), Some(to)) = (self.view, self.target) else {
             self.fast = false;
             return;
@@ -3384,6 +3393,36 @@ impl Map {
         self.fast = got >= 1 && got != ferros_sys::ERR && r[0] == 0;
         let mut l = Line::new();
         let _ = write!(l, "map: flight {}: {}\n", if opening { "in" } else { "out" }, if self.fast { "prerendered" } else { "drawn whole (the display has no room)" });
+        console(self.grants, l.as_str().as_bytes());
+    }
+
+    /// Whether a flight on the plane to `to` is one between two scenes the display can fly from two images (COMPOSITOR.md "The flight on the plane"): into or out of a circle shown centred (the tap that centres a puck, spinning and growing it to the glass's width; Deck back to the view before it), with nothing else moving on the plane (no circles travelling, no drop targets up, no finger down), so both ends are still pictures.
+    fn scene_flight(&self, to: Cam) -> bool {
+        self.view == View::Map && self.travel.is_none() && !self.drop_up() && !self.touching && (0..self.deck.n()).any(|i| self.shows_centred(to, i) || self.shows_centred(self.cam, i))
+    }
+
+    /// A flight between two scenes starts (`scene_flight`; COMPOSITOR.md "The flight on the plane"; owner, 2026-11-28: "There's a pretty nasty lag from the 500nm glow and the spin/zoom into the really big icon"): the display is asked (op 45's form 2) to take its canvas as where the flight starts and to draw the scene where it lands once, and each frame then sends only the camera and the fade (op 46, byte 21 of 2), no scene drawn.
+    /// The canvas must hold the frame at the camera now: when the last whole frame sent was elsewhere (a flight turned round mid-way, whose frames drew nothing into the canvas), one whole frame here first.
+    /// Refused (an app in front, no temporal phases, the canvas not at the camera now), the flight draws every frame whole as before, and the console says so.
+    fn prerender_scenes(&mut self, to: Cam) {
+        self.fast = false;
+        if !self.scene_flight(to) {
+            return;
+        }
+        if self.plane_drawn != Some(self.cam) {
+            self.draw();
+        }
+        let mut m = [0u8; 38];
+        m[0] = 45;
+        m[1] = 2;
+        m[2..20].copy_from_slice(&self.cam.op(true));
+        m[20..38].copy_from_slice(&to.op(true));
+        let mut r = [0u8; 4];
+        let got = call(self.display, &m, &mut r);
+        self.fast = got >= 1 && got != ferros_sys::ERR && r[0] == 0;
+        self.fast_scenes = self.fast;
+        let mut l = Line::new();
+        let _ = write!(l, "map: flight on the plane: {}\n", if self.fast { "prerendered" } else { "drawn whole (the display has no room, or its canvas is not at the camera)" });
         console(self.grants, l.as_str().as_bytes());
     }
 
@@ -3449,15 +3488,23 @@ impl Map {
         if !(matches!(self.view, View::Open(0)) && PAGES[self.page] == "permissions") {
             self.perm_snap = None;
         }
-        // Flying to or from the open circle on the display's prerendered images: the camera now and the fade, nothing drawn (op 46).
-        if self.fast && self.target.is_some() && matches!(self.view, View::Open(_)) {
+        // Flying to or from the open circle on the display's prerendered images, or between two scenes on the plane: the camera now and the fade, nothing drawn (op 46; byte 21 of 2 for the plane's form).
+        let scenes = self.fast_scenes && self.view == View::Map;
+        if self.fast && self.target.is_some() && (scenes || (!self.fast_scenes && matches!(self.view, View::Open(_)))) {
             self.rows.clear();
-            let mut m = [0u8; 21];
+            let mut m = [0u8; 22];
             m[0] = 46;
             m[1..19].copy_from_slice(&self.cam.op(true));
             // The fade as 16-bit coverage; it stays within 0 to 1 (`step_cam`), and the cast saturates.
             m[19..21].copy_from_slice(&(libm::round(self.fade * 65535.) as u16).to_le_bytes());
-            b.op(&m);
+            // The plane's form goes alone, not in a batch: the display's batch runner makes its landing image again or draws it whole from the op as it comes (display main.rs, op 46).
+            if scenes {
+                m[21] = 2;
+                let mut r = [0u8; 4];
+                call(self.display, &m, &mut r);
+                return;
+            }
+            b.op(&m[..21]);
             b.send(self.display);
             return;
         }
@@ -3480,6 +3527,8 @@ impl Map {
         cam[13] |= ((self.touching || self.settling) as u8) << 1;
         b.op(&cam);
         b.send(self.display);
+        // What the display's canvas holds now: this plane frame, or on an open circle no plane frame at all.
+        self.plane_drawn = (self.view == View::Map).then_some(self.cam);
         // Development builds: the deck at rest under a camera not said before, said with the screen it is for and the circles' extent on it, so a deck that comes back in the wrong place says where it is (2026-11-22, the Pro's deck half a screen high after a jump).
         if DEV && self.view == View::Map && !self.touching && !self.settling && self.cam_said != Some(self.cam) {
             self.cam_said = Some(self.cam);
@@ -7269,6 +7318,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         puck_view: None,
         fade: 0.,
         fast: false,
+        fast_scenes: false,
+        plane_drawn: None,
         page_cam: None,
         touching: false,
         picker: false,
@@ -8146,6 +8197,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.panned = false;
             map.pan = None;
             map.settling = map.target.is_some();
+            // A finger down during a flight between two scenes on the plane: the rest of it is drawn whole, so a pan or a circle moved under the finger shows as it happens (the display's images hold neither); its next whole frame ends the display's flight.
+            if map.view == View::Map {
+                map.fast = false;
+                map.fast_scenes = false;
+            }
             // Where the first finger landed: on the deck or back circle, the session is the corner's.
             let f = cur[ids[0]];
             let mut q = [0u8; 8];

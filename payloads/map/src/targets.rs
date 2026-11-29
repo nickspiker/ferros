@@ -250,6 +250,11 @@ impl Map {
         n != ferros_sys::ERR && n >= 1 && (r[0] == ferros_kist::launch::STOPPED || r[0] == ferros_kist::launch::NOT_RUNNING)
     }
 
+    /// Whether any target shows (grown past nothing, held or on its way out): a frame then draws them over the deck.
+    pub fn drop_up(&self) -> bool {
+        self.drop.level > 0.
+    }
+
     /// The targets into the deck's frame, front to back: each one's word, then its disc, then its edge; nothing at rest.
     pub fn drop_draw(&self, b: &mut Batch) {
         if self.drop.level <= 0. {

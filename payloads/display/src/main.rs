@@ -2860,18 +2860,23 @@ fn stripes(kind: u8, base: usize, width: usize, height: usize, r: draw::Rect) {
 // COMPOSITOR.md "The flight, prerendered": opening or closing the open circle, two images made once — the page image (the clean window in the canvas and the text in the front layer, the region as landing shows it) and the plane image (the display's own buffer, `PLANE`) — and each frame of the flight samples them through the camera, nearest, inside the publish. No scene is drawn while it flies.
 
 /// The flight's images: the camera op the plane image (in `PLANE`) was made at (None until made), the page image's camera op (the region's clean window must be current for it), and the theme and scene generation the plane image was made in.
+/// A flight between two scenes (op 45's form 2, COMPOSITOR.md "The flight on the plane"): `land` is Some, the camera it lands at; the image it starts from is the canvas itself, a plane frame at `page`, and the one it lands on is the scene at `land` drawn into `PLANE` (`plane` is Some(land) while `PLANE` holds it, None once a capture took the buffer).
 #[derive(Clone, Copy)]
 struct FlightImages {
     plane: Option<[u8; 18]>,
     page: [u8; 18],
     theme: u8,
     scene: u32,
+    land: Option<[u8; 18]>,
 }
 static mut FLIGHT: Option<FlightImages> = None;
 /// The plane image's buffer (and the capture's, op 30, which leaves the flight none): a full screen of 64-bit pixels of the display's own heap, allocated at start (2026-11-12; until then a free app surface, which made a flight wait for one, and with surfaces given out on demand a free one has no memory behind it).
 static mut PLANE: usize = 1;
 /// What the camera op inside an op 45 does: 0 nothing (not inside one), 1 the page image (the region path, no publish), 2 the plane image (the scene into the flight's surface), 3 nothing to make (both images current).
 static mut FLIGHT_PRE: u8 = 0;
+/// The camera op whose plane frame the canvas holds whole (byte 13, the flags, zeroed), None when it holds anything else (a page, a region's clean window, a frame begun and not finished, the test card): the image a flight between two scenes starts from, taken only when the map's start camera is this one.
+/// Set by a whole camera op into the canvas with no region; cleared by what else writes the canvas (a `begin`, a page op drawn into it, a region op, the test card, a page image made); a box redrawn between frames is drawn at this same camera and keeps it.
+static mut CANVAS_CAM: Option<[u8; 18]> = None;
 /// One image's map from a screen pixel to its own, 16.16: the pixel (0, 0)'s centre, and the steps a pixel right and a row down.
 #[derive(Clone, Copy)]
 struct FlightMap {
@@ -2883,12 +2888,14 @@ struct FlightMap {
     vy: i64,
 }
 /// The flight frame on the screen: the page image's map and the plane image's, the page's opacity (16-bit coverage, 65535 whole) and the plane's surface base. Some while flight frames are what the phases hold; the publish then samples instead of reading the canvas.
+/// A flight between two scenes: the "page" is the image it lands on (`page_px`, `PLANE`), the "plane" the one it starts from (`plane_px`, the canvas); `page_px` is 0 for the open circle's flight, whose page image is the region's text and ground.
 #[derive(Clone, Copy)]
 struct FlightFrame {
     page: FlightMap,
     plane: FlightMap,
     alpha: u16,
     plane_px: usize,
+    page_px: usize,
     /// The page image's clean window is its ground alone (a disc of one colour): worked out per sample, not read — its centre and the square of its radius in the page image's pixels, and its colour as an opaque working pixel.
     ground: (i64, i64, i64, u64),
 }
@@ -2967,7 +2974,7 @@ fn flight_span(m: &FlightMap, y: usize, width: usize, height: usize) -> FlightSp
     FlightSpan { u, du: m.ux, v, dv: m.vx, lo: lo as usize, hi: hi as usize }
 }
 
-/// A flight frame's sixteen columns from x on row y at half resolution (COMPOSITOR.md "The flight, prerendered"): eight samples, one each two columns, each pixel the image pixel its centre lands in (nearest), into `out`: the page image (the text in front of the clean window) over the wallpaper (or black), so opaque, at the flight's α, in front; the plane image over the wallpaper under it. Both opaque, that is α·page + (1 − α)·plane by `under` alone. Returns whether either image had anything there (none: only the wallpaper shows, which the phase may already hold).
+/// A flight frame's sixteen columns from x on row y at half resolution (COMPOSITOR.md "The flight, prerendered"): eight samples, one each two columns, each pixel the image pixel its centre lands in (nearest), into `out`: the page image (the text in front of the clean window, or for a flight between two scenes the scene it lands on) over the wallpaper (or black), so opaque, at the flight's α, in front; the plane image over the wallpaper under it. Both opaque, that is α·page + (1 − α)·plane by `under` alone. Returns whether either image had anything there (none: only the wallpaper shows, which the phase may already hold).
 #[inline(never)]
 unsafe fn flight_half(f: &FlightFrame, ps: &FlightSpan, ls: &FlightSpan, _canvas: *const u64, x: usize, y: usize, width: usize, wall: usize, out: &mut [u64; 8]) -> u64 {
     unsafe {
@@ -2978,23 +2985,41 @@ unsafe fn flight_half(f: &FlightFrame, ps: &FlightSpan, ls: &FlightSpan, _canvas
         let rows = FLIGHT_TEXT as *const u32;
         let plane = f.plane_px as *const u64;
         let (gx, gy, gr2, gc) = f.ground;
+        let land = f.page_px as *const u64;
         let mut any = 0u64;
+        // The page side: the scene it lands on, read as the plane image is (a flight between two scenes), or the region's text and ground; one test a call, the same for the whole frame.
+        if f.alpha != 0 && f.page_px != 0 {
+            for j in 0..8 {
+                let xx = x + 2 * j;
+                // WHY the test: the columns outside the image's span land off it (`flight_span`); they hold nothing of it.
+                if xx >= ps.lo && xx < ps.hi {
+                    let (u, v) = (ps.u + xx as i64 * ps.du, ps.v + xx as i64 * ps.dv);
+                    pg[j] = *land.add((v >> 16) as usize * width + (u >> 16) as usize);
+                    any |= pg[j];
+                }
+            }
+        } else if f.alpha != 0 {
+            for j in 0..8 {
+                let xx = x + 2 * j;
+                // WHY the test: the columns outside the image's span land off it (`flight_span`); they hold nothing of it.
+                if xx >= ps.lo && xx < ps.hi {
+                    let (iu, iv) = ((ps.u + xx as i64 * ps.du) >> 16, (ps.v + xx as i64 * ps.dv) >> 16);
+                    // The text only where the row has any (a read of the front layer elsewhere is a cache miss for nothing), the ground by its circle, nearest: inside where the pixel's centre is.
+                    let e = *rows.add(iv as usize) as i64;
+                    if iu >= e & 0xFFFF && iu < e >> 16 {
+                        pg[j] = *text.add(iv as usize * width + iu as usize);
+                    }
+                    let (dx, dy) = (iu - gx, iv - gy);
+                    if dx * dx + dy * dy <= gr2 {
+                        cw[j] = gc;
+                    }
+                    any |= pg[j] | cw[j];
+                }
+            }
+        }
         for j in 0..8 {
             let xx = x + 2 * j;
-            // WHY the tests: the columns outside an image's span land off it (`flight_span`); they hold nothing of it.
-            if f.alpha != 0 && xx >= ps.lo && xx < ps.hi {
-                let (iu, iv) = ((ps.u + xx as i64 * ps.du) >> 16, (ps.v + xx as i64 * ps.dv) >> 16);
-                // The text only where the row has any (a read of the front layer elsewhere is a cache miss for nothing), the ground by its circle, nearest: inside where the pixel's centre is.
-                let e = *rows.add(iv as usize) as i64;
-                if iu >= e & 0xFFFF && iu < e >> 16 {
-                    pg[j] = *text.add(iv as usize * width + iu as usize);
-                }
-                let (dx, dy) = (iu - gx, iv - gy);
-                if dx * dx + dy * dy <= gr2 {
-                    cw[j] = gc;
-                }
-                any |= pg[j] | cw[j];
-            }
+            // WHY the test: the columns outside the image's span land off it (`flight_span`); they hold nothing of it.
             if f.alpha != 0xFFFF && xx >= ls.lo && xx < ls.hi {
                 let (u, v) = (ls.u + xx as i64 * ls.du, ls.v + xx as i64 * ls.dv);
                 pl[j] = *plane.add((v >> 16) as usize * width + (u >> 16) as usize);
@@ -8447,9 +8472,10 @@ extern "C" fn receive(grants: u64) -> ! {
             ferros_sys::wait(&RING_HEAD, head, 0);
             head = RING_HEAD.load(Ordering::Acquire);
         }
-        let frame = matches!(op, 14 | 15);
+        // A flight frame sent alone (op 46, the plane's form) is a frame as a camera op or a batch is: the map paces it by the panel's frames, and when the render thread falls behind the newest replaces the one waiting instead of a queue of them building up behind it (inside a batch, the open circle's op 46 always was).
+        let frame = matches!(op, 14 | 15 | 46);
         // A frame behind another unconsumed frame replaces it (the slot being overwritten is never the one the render thread is copying: at least two are queued, and it works on the oldest).
-        let (slot, append) = if frame && tail - head >= 2 && matches!(unsafe { RING_ROOM[((tail - 1) % RING as u64) as usize].get(1)[0] }, 14 | 15) { (((tail - 1) % RING as u64) as usize, false) } else { ((tail % RING as u64) as usize, true) };
+        let (slot, append) = if frame && tail - head >= 2 && matches!(unsafe { RING_ROOM[((tail - 1) % RING as u64) as usize].get(1)[0] }, 14 | 15 | 46) { (((tail - 1) % RING as u64) as usize, false) } else { ((tail % RING as u64) as usize, true) };
         unsafe {
             // WHY: the slot grows to hold the message; refused by the arc, the request is dropped with an empty reply below (said on the console).
             if !RING_ROOM[slot].fit(n) {
@@ -9055,6 +9081,8 @@ fn server(grants: u64) -> ! {
                         if { CLIP_PHASE }.is_some() {
                             draw::clear(pixels, width, draw::CLIP.clip(width, height));
                         } else {
+                            // A frame begun: the canvas holds no finished plane frame until its camera op.
+                            CANVAS_CAM = None;
                             // Held until the frame shows whether it is a pan from the last (`PAN`, the camera op) or whole: a pan keeps what the canvas holds.
                             CLEAR_PENDING = true;
                             CUR_DMG = draw::Rect::EMPTY;
@@ -9075,6 +9103,9 @@ fn server(grants: u64) -> ! {
                     } else {
                         // The frame's held clear first: something is drawn into the canvas, so the frame is whole.
                         unsafe {
+                            if { CLIP_PHASE }.is_none() {
+                                CANVAS_CAM = None;
+                            }
                             if CLEAR_PENDING {
                                 draw::clear(pixels, width, PREV_DMG.clip(width, height));
                                 CLEAR_PENDING = false;
@@ -9096,6 +9127,7 @@ fn server(grants: u64) -> ! {
                         REGION_REQ = Some(q);
                         FRONT_NEW.k = 0;
                         FRONT_NEW.n = 0;
+                        CANVAS_CAM = None;
                     }
                     // No room for a front layer: the frame as before, the page into the canvas from a clear frame (the ground goes under it at the camera op).
                     if front_layer(width, height).is_none() {
@@ -9420,7 +9452,9 @@ fn server(grants: u64) -> ! {
                     arena_turn();
                     // The hit map's circles (hit.rs): every circle this frame shows, where it shows it, front first, by the same transform the loop below draws with (a shifted frame's circles all at the anchor's camera moved by the shift, as its canvas holds them); and the open circle's ground in front of them while a region is up. A redraw between frames (a clip) moves nothing.
                     // What each puck's circle shows of itself this frame (puck.rs `scene_end`: a held WATCH answered when it changes), gathered in the same pass.
-                    if clip_k.is_none() {
+                    // Not for the image a flight between two scenes lands on: nothing on the glass stands where it draws until the flight lands, so the pucks keep their sizes and the hits keep the canvas's circles until the landing frame tells them.
+                    let landing_image = pre == 2 && unsafe { (*(&raw const FLIGHT)).is_some_and(|f| f.land.is_some()) };
+                    if clip_k.is_none() && !landing_image {
                         // A whole frame: the canvas holds again only what this frame draws of each puck (`canvas_drew` below).
                         puck::canvas_forget();
                         puck::scene_start();
@@ -9701,8 +9735,16 @@ fn server(grants: u64) -> ! {
                             if pre == 2 {
                                 (PREV_DMG, CUR_DMG) = saved_dmg;
                             }
+                            // The page image went into the canvas: it holds no plane frame now.
+                            if pre == 1 {
+                                CANVAS_CAM = None;
+                            }
                         }
                         return len;
+                    }
+                    // What the canvas now holds (`CANVAS_CAM`): a whole plane frame at this camera, or with a region (the clean window, or a page drawn into it for want of a front layer) no plane frame; a box between frames leaves it as it was.
+                    if clip_k.is_none() {
+                        unsafe { CANVAS_CAM = if region.is_none() && !REGION_ON { Some(cam_key) } else { None } };
                     }
                     let changed = if flight_ended { draw::Rect::full(width, height) } else { changed };
                     // The finished frame out. Temporal: into the next phase, armed without waiting for it to go out (only for the previous frame to have started); the layer flips to it at the next TE.
@@ -9792,6 +9834,7 @@ fn server(grants: u64) -> ! {
                     }
                 }
                 // 45 `flight [way u8: 1 opening, 0 closing][the plane image's camera op, 18 bytes][the page image's camera op, 18 bytes]`, then the ops that make a missing image (COMPOSITOR.md "The flight, prerendered"): this header decides what they make (`FLIGHT_PRE`); the batch runner runs them after it. Status 3: no flight here (an app in front, no front layer, no temporal phases, or the page image not on the screen to close from); the map flies the old way.
+                // Form 2, `flight [2][the camera op it starts at, 18 bytes][the camera op it lands at, 18 bytes]` and nothing after (COMPOSITOR.md "The flight on the plane"): a flight between two scenes. The image it starts from is the canvas as it stands, taken only when it holds a whole plane frame at the start camera (`CANVAS_CAM`); the image it lands on is the scene at the landing camera, drawn by the batch runner into `PLANE` with this header's own landing camera op. Status 3 as above, or the canvas not at the start camera.
                 Some(45) if m.len() >= 38 => {
                     let t45 = now();
                     let (mut plane, mut page) = ([0u8; 18], [0u8; 18]);
@@ -9799,6 +9842,27 @@ fn server(grants: u64) -> ! {
                     page.copy_from_slice(&m[20..38]);
                     let theme = ferros_sys::theme::index() as u8;
                     let scene = unsafe { SCENE_GEN };
+                    if m[1] == 2 {
+                        let (mut from, to) = (plane, page);
+                        from[13] = 0;
+                        let ok = flight_free() && ten && unsafe { TEMPORAL && !REGION_ON && CANVAS_CAM == Some(from) };
+                        unsafe {
+                            FLIGHT_PRE = 0;
+                            if ok {
+                                // A flight still on the screen (the map turned it round without a frame between): it ends here, said and its compose-once bits forgotten, and the new one starts from the canvas, which no flight frame wrote.
+                                if (*(&raw const FLIGHT_FRAME)).is_some() {
+                                    flight_end(width, height, &mut log);
+                                }
+                                let made = matches!(*(&raw const FLIGHT), Some(f) if f.land == Some(to) && f.plane == Some(to) && f.theme == theme && f.scene == scene);
+                                FLIGHT = Some(FlightImages { plane: Some(to), page: from, theme, scene, land: Some(to) });
+                                FLIGHT_PRE = if made { 3 } else { 2 };
+                            } else {
+                                out[0] = 3;
+                            }
+                            FLIGHT_US[3] += ferros_sys::us_since(t45);
+                        }
+                        return len;
+                    }
                     // The plane image's buffer is the display's own (`PLANE`): the flight waits on no app's surface, only on no app being in front.
                     let surf = flight_free().then_some(());
                     let ok = surf.is_some() && front_layer(width, height).is_some() && ten && unsafe { TEMPORAL };
@@ -9807,9 +9871,11 @@ fn server(grants: u64) -> ! {
                         Some(()) if ok => unsafe {
                             let mut f = match *(&raw const FLIGHT) {
                                 Some(f) if f.theme == theme && f.scene == scene => f,
-                                _ => FlightImages { plane: None, page, theme, scene },
+                                _ => FlightImages { plane: None, page, theme, scene, land: None },
                             };
                             f.page = page;
+                            // The open circle's flight: its page image is the region's, whatever a flight between two scenes left (`PLANE` still holds a plane image at the camera `plane` names).
+                            f.land = None;
                             let page_up = REGION_ON && CLEAN_KEY.is_some_and(|c| c.1 == page);
                             if m[1] == 1 {
                                 // Opening: the plane image is the canvas as the plane's last frame left it (not while a region holds the canvas); the page image is made by the ops that follow, unless it is already up.
@@ -9842,6 +9908,7 @@ fn server(grants: u64) -> ! {
                     unsafe { FLIGHT_US[3] += ferros_sys::us_since(t45) };
                 }
                 // 46 `flight frame [camera op, 18 bytes][α u16]`: one frame of the flight, the camera now and the page image's opacity (65535 whole). Nothing is drawn: the publish samples the two images (`flight_publish_row`). Without both images it does nothing (status 3).
+                // An optional byte 21 of 2 marks a frame of a flight between two scenes (op 45's form 2): the batch runner makes its landing image again first when the scene or the theme moved since it was made, and draws the frame whole the old way from its camera op when it still has no images (status 3 here).
                 Some(46) if m.len() >= 21 => {
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
@@ -9850,34 +9917,42 @@ fn server(grants: u64) -> ! {
                     let mut cam = [0u8; 18];
                     cam.copy_from_slice(&m[1..19]);
                     let alpha = u16::from_le_bytes([m[19], m[20]]);
-                    match unsafe { *(&raw const FLIGHT) } {
-                        Some(FlightImages { plane: Some(plane), page, .. }) if flight_free() && unsafe { REGION_ON && CLEAN_KEY.is_some_and(|c| c.1 == page) } => {
-                            unsafe {
-                                // The clean window's ground, from its region op (`[cx i16][cy i16][r u16][ground]`), and the text's rows from the front layer's kept ops.
-                                let q = (*(&raw const CLEAN_KEY)).map(|c| c.0).unwrap_or([0; 10]);
-                                let i16q = |i: usize| i16::from_le_bytes([q[i], q[i + 1]]) as i64;
-                                let gr = u16::from_le_bytes([q[4], q[5]]) as i64;
-                                let ground = (i16q(0), i16q(2), gr * gr, draw::opaque(u32::from_le_bytes([q[6], q[7], q[8], q[9]]) & 0x00FF_FFFF));
-                                let text_rows = core::slice::from_raw_parts_mut(FLIGHT_TEXT as *mut u32, height);
-                                text_rows.fill(0);
-                                let old = &*(&raw const FRONT_OLD);
-                                for i in 0..old.k {
-                                    let r = old.ops()[i].r.clip(width, height);
-                                    if r.is_empty() {
-                                        continue;
-                                    }
-                                    for y in r.y0 as usize..r.y1 as usize {
-                                        let e = text_rows[y];
-                                        let (lo, hi) = if e == 0 { (r.x0 as u32, r.x1 as u32) } else { ((e & 0xFFFF).min(r.x0 as u32), (e >> 16).max(r.x1 as u32)) };
-                                        text_rows[y] = lo | hi << 16;
-                                    }
+                    // The frame's two images: a flight between two scenes samples the canvas (where it starts, still the plane frame it was taken as) and `PLANE` (the scene it lands on); the open circle's flight the region's page and the plane image.
+                    let frame = match unsafe { *(&raw const FLIGHT) } {
+                        Some(FlightImages { plane: Some(to), page: from, land: Some(_), .. }) if flight_free() && unsafe { !REGION_ON && CANVAS_CAM == Some(from) } => Some(FlightFrame { page: flight_map(&cam, &to, width, height), plane: flight_map(&cam, &from, width, height), alpha, plane_px: pixels.as_ptr() as usize, page_px: unsafe { PLANE }, ground: (0, 0, 0, 0) }),
+                        Some(FlightImages { plane: Some(plane), page, land: None, .. }) if flight_free() && unsafe { REGION_ON && CLEAN_KEY.is_some_and(|c| c.1 == page) } => unsafe {
+                            // The clean window's ground, from its region op (`[cx i16][cy i16][r u16][ground]`), and the text's rows from the front layer's kept ops.
+                            let q = (*(&raw const CLEAN_KEY)).map(|c| c.0).unwrap_or([0; 10]);
+                            let i16q = |i: usize| i16::from_le_bytes([q[i], q[i + 1]]) as i64;
+                            let gr = u16::from_le_bytes([q[4], q[5]]) as i64;
+                            let ground = (i16q(0), i16q(2), gr * gr, draw::opaque(u32::from_le_bytes([q[6], q[7], q[8], q[9]]) & 0x00FF_FFFF));
+                            let text_rows = core::slice::from_raw_parts_mut(FLIGHT_TEXT as *mut u32, height);
+                            text_rows.fill(0);
+                            let old = &*(&raw const FRONT_OLD);
+                            for i in 0..old.k {
+                                let r = old.ops()[i].r.clip(width, height);
+                                if r.is_empty() {
+                                    continue;
                                 }
+                                for y in r.y0 as usize..r.y1 as usize {
+                                    let e = text_rows[y];
+                                    let (lo, hi) = if e == 0 { (r.x0 as u32, r.x1 as u32) } else { ((e & 0xFFFF).min(r.x0 as u32), (e >> 16).max(r.x1 as u32)) };
+                                    text_rows[y] = lo | hi << 16;
+                                }
+                            }
+                            Some(FlightFrame { page: flight_map(&cam, &page, width, height), plane: flight_map(&cam, &plane, width, height), alpha, plane_px: PLANE, page_px: 0, ground })
+                        },
+                        _ => None,
+                    };
+                    match frame {
+                        Some(fr) => {
+                            unsafe {
                                 // The first flight frame: the compose-once bits said what the phases held before it (closing, "this phase holds the clean window here", the region's meaning), not the wallpaper alone the flight's skip asks; trusted, the blocks the shrinking page left kept the ground (the owner's "16x16 squares everywhere" zooming out, 2026-11-08). They start again.
                                 if (*(&raw const FLIGHT_FRAME)).is_none() {
                                     clean_reset();
                                 }
                                 FLIGHT_SEQ += 1;
-                                FLIGHT_FRAME = Some(FlightFrame { page: flight_map(&cam, &page, width, height), plane: flight_map(&cam, &plane, width, height), alpha, plane_px: PLANE, ground });
+                                FLIGHT_FRAME = Some(fr);
                                 PUB_TICKS = [0; 3];
                                 PUB_BLOCKS = [0; 3];
                             }
@@ -10657,6 +10732,7 @@ fn server(grants: u64) -> ! {
                     log.s(b"\n");
                     log.flush();
                     testcard(pixels, width, height);
+                    unsafe { CANVAS_CAM = None };
                     // The finished frame to the framebuffer: reads from cache, writes combined.
                     if ten && unsafe { TEMPORAL } { publish_next(pixels, width, height, &tabs, draw::Rect::full(width, height)) } else if ten { publish10(pixels, screen, width, &tabs) } else { publish(pixels, screen) }
                     ferros_sys::dma_barrier();
@@ -10743,8 +10819,10 @@ fn server(grants: u64) -> ! {
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;
         let puck_due = puck::due(!flips);
+        // A flight's images up (op 45 took one, COMPOSITOR.md "The flight, prerendered"): its frames hold every phase until a frame that is not one ends it, and that frame draws every puck's newest square whole; a replay now would end the flight under the map (a whole frame) or publish into its phases what it does not show (a box), so neither runs.
+        let flying = unsafe { (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() };
         // The last frame, or when the glows or the scene have come since and emptied it, the last plain deck frame (`LAST_DECK`), drawn with the scene and glows as they are now.
-        if puck_due && !screen_off && !app_up {
+        if puck_due && !screen_off && !app_up && !flying {
             if unsafe { LAST_FRAME.1 == 0 && LAST_DECK.1 > 0 } {
                 unsafe { keep_frame(&mut *(&raw mut LAST_FRAME), { LAST_DECK.0 }.get(LAST_DECK.1)) };
             }
@@ -10758,7 +10836,7 @@ fn server(grants: u64) -> ! {
         // A flip due this pass: the phase it will show is published and its time has come.
         let flip_due = unsafe { CLIENT_DREW && TEMPORAL } && !screen_off && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0 && unsafe { PHASE_DIRTY[(CUR_PHASE + 1) % PHASES].is_empty() } && now() >= next_flip;
         // The pucks between frames (puck.rs): when this pass will flip, each puck whose newest square the phase about to show does not hold yet is drawn again there, its box alone (`draw::CLIP`, `CLIP_PHASE`), so a square costs its own circle's pixels, not the deck's (the 8a, 2026-11-18: a whole redraw per square was 35 to 46 ms of scene and 34 to 41 ms of publish at about ten squares a second).
-        if flip_due && !screen_off && unsafe { (*(&raw const APP)).is_none() } {
+        if flip_due && !screen_off && !flying && unsafe { (*(&raw const APP)).is_none() } {
             if unsafe { LAST_FRAME.1 == 0 && LAST_DECK.1 > 0 } {
                 unsafe { keep_frame(&mut *(&raw mut LAST_FRAME), { LAST_DECK.0 }.get(LAST_DECK.1)) };
             }
@@ -11007,7 +11085,54 @@ fn server(grants: u64) -> ! {
             if dsi_op {
                 dsi_lock();
             }
-            let len = if m.first() == Some(&45) {
+            let len = if m.first() == Some(&45) && m.get(1) == Some(&2) && m.len() >= 38 {
+                // A flight between two scenes (op 45's form 2): its header takes the canvas as where it starts, and the image it lands on is the scene at its landing camera, drawn into `PLANE` by that camera op (`FLIGHT_PRE` 2); nothing after the header runs.
+                let mut len = handle(&m[..38], &mut out);
+                if out[0] == 0 && unsafe { FLIGHT_PRE } == 2 {
+                    let t_pre = now();
+                    let mut o = [0u8; 16];
+                    len = handle(&m[20..38], &mut o);
+                    unsafe { FLIGHT_US[3] += ferros_sys::us_since(t_pre) };
+                }
+                unsafe { FLIGHT_PRE = 0 };
+                len
+            } else if m.first() == Some(&46) && m.get(21) == Some(&2) && m.len() >= 22 {
+                // A frame of a flight between two scenes: the image it lands on made again first if the scene or the theme moved since (a glow turned, a circle stowed, a capture took `PLANE`), so a kist starting mid-flight costs one scene, not every frame.
+                let theme = ferros_sys::theme::index() as u8;
+                let stale = unsafe { (*(&raw const FLIGHT)).and_then(|f| f.land.filter(|_| f.plane.is_none() || f.scene != SCENE_GEN || f.theme != theme)) };
+                if let Some(to) = stale {
+                    let t_pre = now();
+                    unsafe {
+                        if let Some(f) = (*(&raw mut FLIGHT)).as_mut() {
+                            (f.plane, f.scene, f.theme) = (Some(to), SCENE_GEN, theme);
+                        }
+                        FLIGHT_PRE = 2;
+                    }
+                    let mut o = [0u8; 16];
+                    handle(&to, &mut o);
+                    unsafe {
+                        FLIGHT_PRE = 0;
+                        FLIGHT_US[3] += ferros_sys::us_since(t_pre);
+                    }
+                }
+                let len = handle(m, &mut out);
+                // Still no images (the flight ended under it: a brightness change's replay, an app in front, the canvas written): the frame drawn whole from its camera op, as the map would have drawn it, so the glass never stands still under a flight the display let go.
+                if out[0] == 3 {
+                    // Its camera op without the keep flag, so it clears what the last frame drew as a frame of its own does; kept as the last frame (and the last deck frame), so a replay between frames draws where the glass now is, not where the flight began.
+                    let mut c = [0u8; 18];
+                    c.copy_from_slice(&m[1..19]);
+                    c[13] = 0;
+                    out = [0u8; 16];
+                    let len = handle(&c, &mut out);
+                    unsafe {
+                        keep_frame(&mut *(&raw mut LAST_FRAME), &c);
+                        keep_frame(&mut *(&raw mut LAST_DECK), &c);
+                    }
+                    len
+                } else {
+                    len
+                }
+            } else if m.first() == Some(&45) {
                 // A flight's start (op 45): its header decides what the ops after it make, and they run as a batch's do; refused, they do not run.
                 let mut len = handle(&m[..m.len().min(38)], &mut out);
                 if out[0] == 0 {
