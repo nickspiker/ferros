@@ -888,6 +888,15 @@ impl Batch {
         m[3..5].copy_from_slice(&(y1.clamp(-32768, 32767) as i16).to_le_bytes());
         self.op(&m);
     }
+    /// The ferros logo (display op 78), upright, in a circle of radius `r` at (x, y): the page picker's head (owner, 2026-11-28: "at the top of the settings trunk/root/menu, whatever, just put the ferros logo up top, no words").
+    fn logo(&mut self, x: i64, y: i64, r: i64) {
+        let mut m = [0u8; 7];
+        m[0] = 78;
+        m[1..3].copy_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[5..7].copy_from_slice(&(r.clamp(0, 65535) as u16).to_le_bytes());
+        self.op(&m);
+    }
     fn disc(&mut self, x: i64, y: i64, r: i64, colour: u32) {
         let mut m = [0u8; 11];
         m[0] = 16;
@@ -3726,7 +3735,14 @@ impl Map {
         let arc = cyf - ink_y;
         let per_page = self.w as f64 / arc;
         let t = self.page_dx as f64 / self.w as f64;
+        // The page picker's head is the ferros logo, no words (owner, 2026-11-28): the titles are the pages', and the root is ferros itself.
+        if self.picker {
+            b.logo(cx, libm::round(ink_y) as i64, size);
+        }
         for k in -1isize..=1 {
+            if self.picker {
+                break;
+            }
             let d = k as f64 + t;
             let v = libm::cos(core::f64::consts::PI * d);
             let alpha = libm::round(v * v * 255.) as i64;

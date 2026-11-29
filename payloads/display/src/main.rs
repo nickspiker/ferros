@@ -2406,6 +2406,14 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             }
             Some(draw::Rect { x0: (x - r - 2) as i32, y0: (y - r - 2) as i32, x1: (x + r + 3) as i32, y1: (y + r + 3) as i32 })
         }
+        // 78 `logo [cx i16][cy i16][r u16]`: the ferros logo upright in a circle of radius r at (cx, cy), antialiased (the page picker's head; owner, 2026-11-28: "just put the ferros logo up top, no words").
+        Some(78) if m.len() >= 7 => {
+            let (x, y, r) = (i16le(1), i16le(3), u16le(5));
+            if let Some(px) = px {
+                draw::logo(px, width, height, (x << 8) + 128, (y << 8) + 128, r << 8, 1 << 14, 0, true);
+            }
+            Some(draw::Rect { x0: (x - r - 2) as i32, y0: (y - r - 2) as i32, x1: (x + r + 3) as i32, y1: (y + r + 3) as i32 })
+        }
         // 19 `text turned [cx i16][cy i16][px u16][colour][alpha u8, 255 opaque][cos i16][sin i16, Q14][utf8…]`: text centred on (cx, cy) and turned about that centre, at the opacity asked (the titles turning in, COMPOSITOR.md).
         Some(19) if m.len() >= 16 => {
             let (cx, cy, size) = (i16le(1) as f32, i16le(3) as f32, u16le(5) as f32);
