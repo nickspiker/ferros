@@ -307,7 +307,7 @@ impl App {
     fn place_buttons(&mut self) {
         let l = Layout::of(self.viewport);
         let bh = l.body * 2.4;
-        // Present from the start and live once a phone is seen (owner, 2026-11-30: the page says what it is for before they plug in; a missing button left them wondering).
+        // Present from the start and live once a device is seen (owner, 2026-11-30: the page says what it is for before they plug in; a missing button left them wondering).
         self.ui.install = (self.screen == Screen::Welcome).then(|| {
             let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.845), l.body * 10., bh, l.body * 1.1, "Install ferros");
             b.set_fill(Some(BUTTON));
@@ -434,9 +434,10 @@ fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: 
     // Each edge placed from the centre in floats and cast once, so the ring is the same width on both sides (an inset of a cast width was a pixel thicker on the right).
     let (x0, x1, y0, y1) = ((cx - w * 0.5) as isize, (cx + w * 0.5) as isize, (cy - h * 0.5) as isize, (cy + h * 0.5) as isize);
     let (ix0, ix1, iy0, iy1) = ((cx - w * 0.5 + stroke) as isize, (cx + w * 0.5 - stroke) as isize, (cy - h * 0.5 + stroke) as isize, (cy + h * 0.5 - stroke) as isize);
-    let r = w * 0.22;
-    draw_squircle_rrect(canvas, ix0, iy0, ix1 - ix0, iy1 - iy0, BG, [r - stroke; 4], paint::WINDOW_SHAPE_POWER);
-    draw_squircle_rrect(canvas, x0, y0, x1 - x0, y1 - y0, colour, [r; 4], paint::WINDOW_SHAPE_POWER);
+    // The corners asymmetric, the top ones a twelfth of the width and the bottom ones a twenty-fourth (owner, 2026-11-30: "for funzies, 1/12 and 1/24th"), clockwise from the top left as the rrect takes them.
+    let (top, bottom) = (w / 12., w / 24.);
+    draw_squircle_rrect(canvas, ix0, iy0, ix1 - ix0, iy1 - iy0, BG, [top - stroke, top - stroke, bottom - stroke, bottom - stroke], paint::WINDOW_SHAPE_POWER);
+    draw_squircle_rrect(canvas, x0, y0, x1 - x0, y1 - y0, colour, [top, top, bottom, bottom], paint::WINDOW_SHAPE_POWER);
 }
 
 impl FluorApp<G2t16> for App {
@@ -652,7 +653,7 @@ impl FluorApp<G2t16> for App {
         };
         match self.screen {
             Screen::Welcome => {
-                // The front page, lean (owner, 2026-11-30: "they're already running the installer so obviously they get what's going on"): the mark, the phone as it is seen, one sentence, the button, the log line. The thesis stays on ferros.org, where they came from; the consent that counts is "Erase and install" at the step that erases.
+                // The front page, lean (owner, 2026-11-30: "they're already running the installer so obviously they get what's going on"): the mark, the device as it is seen, one sentence, the button, the log line. The thesis stays on ferros.org, where they came from; the consent that counts is "Erase and install" at the step that erases.
                 let q = l.quiet;
                 let body = TextStyle::new(l.body, BODY);
                 let (side, gap) = (q * 1.1, q * 0.6);
@@ -665,7 +666,7 @@ impl FluorApp<G2t16> for App {
                 let unfolded = u * (q * 1.9 + q * 1.6 + fact_lines.len() as f32 * q * 0.85 * 1.45);
                 let box_y = l.y(0.775) - unfolded;
                 let sentence_y = box_y - q * 2.2;
-                text.draw_text_center(&mut canvas, "This replaces Android and erases the phone.", l.cx(), sentence_y, &body, None, None);
+                text.draw_text_center(&mut canvas, "This replaces all things Android and erases the device.", l.cx(), sentence_y, &body, None, None);
 
                 let x0 = l.cx() - (side + gap + text.measure_text(CONSENT_WORDS, &style)) * 0.5;
                 consent.draw(&mut canvas, text, x0, box_y, side, gap, CONSENT_WORDS, &style, 1., Some(&mut hit_map[..]));
@@ -690,7 +691,7 @@ impl FluorApp<G2t16> for App {
                         glow(&mut canvas, b.center_x, b.center_y, b.width * 0.5, b.height * 0.9, 1. / (1 << 3) as f32, GLOW);
                     }
                 }
-                // The phone, as the cable shows it, filling the room between the mark and the sentence.
+                // The device, as the cable shows it, filling the room between the mark and the sentence.
                 let top = l.y(0.17);
                 let sh = soft_height(sentence_y - l.body * 1.6 - top, l.body * 2.);
                 silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * 1.3 * sh / (l.hh * 0.3));
