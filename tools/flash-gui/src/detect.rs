@@ -26,7 +26,7 @@ impl Device {
     /// The word inside the silhouette.
     pub fn word(&self) -> &str {
         match self {
-            Device::None => "?",
+            Device::None => "plug in",
             Device::NoAccess { .. } => "no access",
             Device::Android { model } | Device::Bootloader { model } => model,
             Device::Ferros => "ferros",
@@ -42,6 +42,7 @@ impl Device {
             Device::Android { .. } => "in Android",
             Device::Bootloader { .. } => "in its bootloader",
             Device::Ferros => "already running ferros",
+            Device::None => "your Pixel 8a or 8 Pro",
             _ => "",
         }
     }

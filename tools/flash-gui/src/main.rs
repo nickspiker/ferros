@@ -117,7 +117,7 @@ enum Answer {
 }
 
 /// The words the box says next to it, on screen 0.
-const CONSENT_WORDS: &str = "Send this run's log to help fix things";
+const CONSENT_WORDS: &str = "Send this run's log if something breaks";
 /// The plain facts under the two choices, one short dim line each (docs/BRAND.md "The voice": what it holds and where it goes, said in full).
 const FACTS: [&str; 5] = [
     "It goes to fgtw.org/report: one document of what this tool did and what the device answered.",
@@ -307,9 +307,11 @@ impl App {
     fn place_buttons(&mut self) {
         let l = Layout::of(self.viewport);
         let bh = l.body * 2.4;
-        self.ui.install = (self.screen == Screen::Welcome && self.device.seen()).then(|| {
+        // Present from the start and live once a phone is seen (owner, 2026-11-30: the page says what it is for before they plug in; a missing button left them wondering).
+        self.ui.install = (self.screen == Screen::Welcome).then(|| {
             let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.845), l.body * 10., bh, l.body * 1.1, "Install ferros");
             b.set_fill(Some(BUTTON));
+            b.set_enabled(self.device.seen());
             b
         });
     }
@@ -511,7 +513,7 @@ impl FluorApp<G2t16> for App {
 
     fn on_activate(&mut self, hit: HitId, x: Coord, y: Coord, mods: ModifiersState, _ctx: &mut Context) -> EventResponse {
         let r = dispatch_release(&mut self.ui, hit, x, y, mods);
-        if self.ui.install.as_mut().is_some_and(|b| b.take_click()) {
+        if self.ui.install.as_mut().is_some_and(|b| b.take_click()) && self.device.seen() {
             note(&self.log, Ev::info("screen", "Install ferros: the steps screen").id("device", self.device.word()));
             self.screen = Screen::Steps;
             self.place_buttons();
@@ -650,27 +652,23 @@ impl FluorApp<G2t16> for App {
         };
         match self.screen {
             Screen::Welcome => {
-                text.draw_text_center(&mut canvas, "Consent.", l.cx(), title_cy, &TextStyle::new(title_size, TITLE).weight(600), None, None);
-                let body = TextStyle::new(l.body, BODY);
-                let mut y = l.y(0.36) - lift;
-                // The three lines as the owner wrote them; a window too narrow for one folds it, nothing else.
-                for words in ["Nothing happens on this device unless you say so.", "Nobody's buying your data. If you ever choose to sell it, that's yours to decide too.", "And when something breaks, the only person to call is you."] {
-                    for line in wrap(text, words, &body, l.w - 2. * l.margin) {
-                        text.draw_text_center(&mut canvas, &line, l.cx(), y, &body, None, None);
-                        y += l.body * 1.7;
-                    }
-                }
-
-                // The box, centred as one with its words, a line under the three.
+                // The front page, lean (owner, 2026-11-30: "they're already running the installer so obviously they get what's going on"): the mark, the phone as it is seen, one sentence, the button, the log line. The thesis stays on ferros.org, where they came from; the consent that counts is "Erase and install" at the step that erases.
                 let q = l.quiet;
+                let body = TextStyle::new(l.body, BODY);
                 let (side, gap) = (q * 1.1, q * 0.6);
-                let box_y = y + q * 0.3;
                 let style = TextStyle::new(q, BODY);
+                let radio = TextStyle::new(q * 0.95, fade(BODY, u));
+                let fact = TextStyle::new(q * 0.85, fade(QUIET, u));
+                let max = l.w - 2. * l.margin;
+                // The choices and the facts under the box rise out of it as it unfolds, lifting the sentence and the box by their height, linear in the unfold; the silhouette gives way above them.
+                let fact_lines: Vec<String> = FACTS.iter().flat_map(|words| wrap(text, words, &fact, max)).collect();
+                let unfolded = u * (q * 1.9 + q * 1.6 + fact_lines.len() as f32 * q * 0.85 * 1.45);
+                let box_y = l.y(0.775) - unfolded;
+                let sentence_y = box_y - q * 2.2;
+                text.draw_text_center(&mut canvas, "This replaces Android and erases the phone.", l.cx(), sentence_y, &body, None, None);
+
                 let x0 = l.cx() - (side + gap + text.measure_text(CONSENT_WORDS, &style)) * 0.5;
                 consent.draw(&mut canvas, text, x0, box_y, side, gap, CONSENT_WORDS, &style, 1., Some(&mut hit_map[..]));
-
-                // The two choices on one row and the facts under them, spreading out from under the box and fading in with the unfold; the choices take hits only while the box is ticked.
-                let radio = TextStyle::new(q * 0.95, fade(BODY, u));
                 let (fw, ww) = (text.measure_text(When::Fails.words(), &radio), text.measure_text(When::Whole.words(), &radio));
                 let between = q * 2.;
                 let rx0 = l.cx() - (2. * (side + gap) + fw + between + ww) * 0.5;
@@ -678,26 +676,24 @@ impl FluorApp<G2t16> for App {
                 let ticked = consent.on;
                 fails.draw(&mut canvas, text, rx0, radio_y, side, gap, When::Fails.words(), &radio, u, ticked.then_some(&mut hit_map[..]));
                 whole.draw(&mut canvas, text, rx0 + side + gap + fw + between, radio_y, side, gap, When::Whole.words(), &radio, u, ticked.then_some(&mut hit_map[..]));
-                let fact = TextStyle::new(q * 0.85, fade(QUIET, u));
                 let mut fy = radio_y + u * q * 1.6;
-                for words in FACTS {
-                    for line in wrap(text, words, &fact, l.w - 2. * l.margin) {
-                        text.draw_text_center(&mut canvas, &line, l.cx(), fy, &fact, None, None);
-                        fy += u * q * 0.85 * 1.45;
-                    }
+                for line in &fact_lines {
+                    text.draw_text_center(&mut canvas, line, l.cx(), fy, &fact, None, None);
+                    fy += u * q * 0.85 * 1.45;
                 }
 
                 if let Some(b) = install {
                     let id = b.hit_id();
                     b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
-                    // The button's own glow, under it: the same warm light as the title's, small and steady.
-                    glow(&mut canvas, b.center_x, b.center_y, b.width * 0.5, b.height * 0.9, 1. / (1 << 3) as f32, GLOW);
+                    // The button's own glow, under it, only while it is live: the same warm light, small and steady.
+                    if self.device.seen() {
+                        glow(&mut canvas, b.center_x, b.center_y, b.width * 0.5, b.height * 0.9, 1. / (1 << 3) as f32, GLOW);
+                    }
                 }
-                // The silhouette fills what is left between the box's facts and three quarters of the way down, so it gives way as they unfold.
-                let top = fy + q * 1.2;
-                let sh = soft_height(l.y(0.76) - top, l.body * 2.);
-                silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * 1.3 * sh / (l.hh * 0.25));
-                text.draw_text_center(&mut canvas, "This replaces Android and erases the device. You're choosing that.", l.cx(), l.y(0.935), &TextStyle::new(l.quiet, QUIET), None, None);
+                // The phone, as the cable shows it, filling the room between the mark and the sentence.
+                let top = l.y(0.17);
+                let sh = soft_height(sentence_y - l.body * 1.6 - top, l.body * 2.);
+                silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * 1.3 * sh / (l.hh * 0.3));
             }
             Screen::Steps => {
                 text.draw_text_center(&mut canvas, "Welcome!", l.cx(), title_cy, &TextStyle::new(title_size, TITLE).weight(600), None, None);
@@ -750,9 +746,11 @@ impl FluorApp<G2t16> for App {
         }
 
         // The one warm glow behind the title, breathing with the shown frames: its peak swings between 1/8 and 1/4 on a sine of the frame count, C∞ in time as in space.
-        let phase = self.frame as f32 * (core::f32::consts::TAU / BREATH_FRAMES as f32);
-        let peak = (1. / (1 << 3) as f32) * (1.5 + 0.5 * phase.sin());
-        glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW);
+        if self.screen == Screen::Steps {
+            let phase = self.frame as f32 * (core::f32::consts::TAU / BREATH_FRAMES as f32);
+            let peak = (1. / (1 << 3) as f32) * (1.5 + 0.5 * phase.sin());
+            glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW);
+        }
 
         // The canvas itself, last: opaque, so every pixel is finished.
         fill_rect(&mut canvas, 0, 0, w as isize, h as isize, BG, None, None);
