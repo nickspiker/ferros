@@ -365,3 +365,22 @@ What a session leaves, measured on the Pro:
 - b1122, by hand on that jumped session: ABL's PLL words with ABL's CON1 (G#1000_0001), then CON3: neither PLL locked in 1 ms (no stall).
 - b1123, the same session: ABL's words, then Linux's CON1 (G#3800_0003), then CON3: both PLLs locked at once, PLL_G3D's and PLL_G3D_L2's muxes switched and read not busy (CON0 G#10). The first core clock mux (COREGROUP_USER, G#1EE0_0630) then stayed busy (G#1_0010) for 1 ms: stopped there, no stall. Its consumer is the embedded domain, still off. Next to try: EMBEDDED_G3D_OUT and the embedded part's CONFIGURATION first, then the four core clock muxes.
 
+**The next steps, as built (2026-11-29, unproven on the device).** The owner, 2026-11-29: after a jump "some shit is down ... GPU"; most jumps find the GPU down (b879, b1121), and a RAM reload always does (b1180), so the GPU stays off until a cold boot. The crowbar now goes on from b1123 (pd.rs `g3d_on`, every step a `gpu fresh:` line, each mux's word before and after):
+1. As before: pd_g3d's CONFIGURATION on and STATUS, the secure restore (the G3D CMU not read before it, b1111), `G3D_RESTORE`, both PLLs' words as ABL leaves them, Linux's CON1, CON3, the lock (bit 29) waited for, 2^10 us.
+2. PLL_G3D's mux, then PLL_G3D_L2's, each with its busy bit (16) waited for, 2^10 us, before any other CMU access (`mux`; b1116's stall).
+3. The embedded part, before the core clock muxes: EMBEDDED_G3D_OUT bit 1 thru the PMU's atomic set alias (G#1546_DCA0), Linux's 280 us, the embedded part's CONFIGURATION on thru EL3, its STATUS waited for, 2^13 us. One that never reads on ends it, the core muxes untouched.
+4. A line of what the core muxes switch to, read only: DIV_CLK_G3D_ADD_CH_CLK (G#1EE0_1800), DIV_CLK_G3D_L2_GLB (G#1804, behind COREGROUP_USER), DIV_CLK_G3D_STACKS (G#1810, behind STACKS_USER), both PLLs' CON8 (G#120, G#1A0), each core mux's CON1 (its automatic clock gating, bit 28).
+5. The four core clock muxes, COREGROUP_USER (G#630), STACKS_USER (G#640), TOP_USER (G#650), TRACE_USER (G#660), each to its PLL side with its busy bit waited for, 2^10 us; one that stays busy ends it there with no further CMU access.
+6. Then `gpu_fresh`'s tail: G3D's S2MPU denied all, the hard reset (RESET_COMPLETED, 2^16 us), the fence to gpu-mem, and now the GPU service from its capsule (`restart_once`, `GPU_FRESH` set), as the boot starts it.
+
+The order of 3 before 5 is ferros's, from b1123 alone. Linux's `embedded_g3d_on` writes the four core muxes first, then EMBEDDED_G3D_OUT, 280 us, the CONFIGURATION and STATUS, and never waits on a busy bit: its mux writes land while busy and the domain's power-on completes them. The guards the trail met stay: no CMU read between the power-on and the secure restore (`CMU_OPEN`, b1111), every mux waited for alone (b1116), an SError taken and named before each firmware call.
+
+Found on the way: Linux's `g3d_save` (flexpmu_cal_local_zuma.h) holds both PLLs' CON2 and CON4 to CON8, DIV_CLK_G3D_ADD_CH_CLK, the shortstop and the bus's DRCG and MEMCLK, not only PLL_G3D's CON2, CON4 and CON5 as said above. ferros writes CON6 and CON7 from ABL's values and neither CON8 nor that divider (never read at ABL); step 4's line gives their values after a power-on. And `embedded_g3d_off` now waits for EMBEDDED_G3D_STATUS off as Linux's sequence does (bounded, 2^13 us), where it waited a flat millisecond: one still on is a power-down the APM holds, and pd_g3d is not asked after it.
+
+The verbs (each refused while a GPU service runs; `diag kill gpu` first):
+- `diag pd on g3d`: the power-on above when a domain is down (a GPU found on is kept), then 6: reset, fence, service.
+- `diag pd fresh gpu`: the crowbar, beginning with its own power-down as the modem's and WiFi's bring-ups do: a GPU with both domains on is denied and hard reset first (its MCU and cores stopped, so the APM powers down an idle block: b894's lesson), then Linux's off (`embedded_g3d_off`, then pd_g3d's), then the power-on above and 6. On a cold or reloaded session with the GPU on, this tries the power-on without a jump.
+- `diag pd on g3d-top`: pd_g3d alone, as before.
+The boot still leaves a GPU found down as it is (`Power::Leave`) until the power-on is proven.
+
+

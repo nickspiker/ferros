@@ -2101,6 +2101,8 @@ fn sensor_step(st: SensorBoot, now: u64, get: &mut dyn FnMut(&str) -> Option<all
     let f = cntfrq();
     let mut out = alloc::vec::Vec::new();
     let next = match st {
+        // After the AoC's crowbar (aoc.rs `aoc_fresh`) the sensors' rails stay off `RAILS_OFF_MS` before this turns them on, as Linux's restart holds them (a deadline the pass checks, no spin).
+        SensorBoot::Wait if crate::aoc::rails_settling(now) => SensorBoot::Wait,
         SensorBoot::Wait => {
             crate::aoc::rails(&mut out);
             match crate::aoc::gsa_state() {
@@ -2126,10 +2128,17 @@ fn sensor_step(st: SensorBoot, now: u64, get: &mut dyn FnMut(&str) -> Option<all
         },
         SensorBoot::Online(t0) if crate::aoc::online() => {
             out.extend_from_slice(alloc::format!("AoC online after A#{} ms\n", now.wrapping_sub(t0) * 1000 / f).as_bytes());
+            // A fenced AoC's start (after a jump's crowbar): what its fence refused, if anything, said with it.
+            if crate::s2mpu::aoc_fenced() {
+                out.extend_from_slice(alloc::format!("AoC {}\n", crate::s2mpu::aoc_words()).as_bytes());
+            }
             SensorBoot::Done
         }
         SensorBoot::Online(t0) if now.wrapping_sub(t0) > 4 * f => {
             out.extend_from_slice(b"AoC not online after 4 s\n");
+            if crate::s2mpu::aoc_fenced() {
+                out.extend_from_slice(alloc::format!("AoC {} (a fault here names what the fence refused: `diag pd fresh aoc open` tries again with it open)\n", crate::s2mpu::aoc_words()).as_bytes());
+            }
             SensorBoot::Done
         }
         other => other,
@@ -3369,7 +3378,7 @@ pub fn run(mut b: Boot) -> ! {
     }
     // The GPU at every boot from its reset, then held to its own memory (gpu-mem) before any process can program it (its page tables are a process's): hard reset and fenced (pd.rs `gpu_fresh`; a GPU found with a domain down stays down and denied until its power-on is proven, b879 found g3d off after a jump), the GPU service then starting below and loading the MCU's firmware afresh. After a jump this is the crowbar (owner, 2026-11-21: "if we can bring up GPU and all hardware after a jump, that would be excellent"; the jump is a killswitch: nothing of Android's GPU adopted); after a reload or a restart it ends the last session's MCU and page tables; on a cold boot ABL's GPU is at reset already and the reset costs nothing. A GPU that does not come to reset stays denied and no service starts: a call on `gpu` is then answered ERR (process.rs `gpu_absent`).
     let mut out = alloc::vec::Vec::new();
-    let fresh = crate::pd::gpu_fresh(&mut out, false);
+    let fresh = crate::pd::gpu_fresh(&mut out, crate::pd::Power::Leave);
     for l in out.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
         crate::flashlog::line(&alloc::format!("gpu fresh: {}", core::str::from_utf8(l).unwrap_or("?")));
     }
@@ -3970,6 +3979,12 @@ pub fn run(mut b: Boot) -> ! {
                 crate::flashlog::line(&line);
                 crate::process::push_console(alloc::format!("{line}\n").as_bytes());
             }
+            // A volume key alone (2026-11-29, docs/AUDIO.md "The rocker"): the alarm's level while one sounds, a call's voice's during a call, else the volume, a step, kept in the device's settings.
+            crate::chord::Act::Volume { up } => {
+                let line = crate::process::rocker(up);
+                let kept = keep_settings_now();
+                crate::flashlog::line(&alloc::format!("{line}{}", if kept { "" } else { " (not kept: the vault refused the write)" }));
+            }
             crate::chord::Act::None => {}
         }
         let now = cntpct();
@@ -4086,9 +4101,9 @@ pub fn run(mut b: Boot) -> ! {
         }
         // The AoC's start, when the `sensors` switch has asked for it and the boot's first seconds are past (the deck first).
         if matches!(sensor_boot, SensorBoot::Done) && now.wrapping_sub(t_boot) > SENSORS_AFTER_S * freq && crate::sensorlink::START.swap(false, core::sync::atomic::Ordering::Relaxed) {
-            // After the jump from a running Android (gate answer 6) the AoC, GSA and Trusty are still in Android's session, and this start knows only the cold path: the fourth jump's service loop stopped feeding the watchdog once sensors asked (APC watchdog, 2026-11-01). Left alone until a restart path exists; the sensors process gives up after its wait.
-            if crate::platform::jumped() {
-                crate::process::push_console(b"sensors: started by the jump from Android; the AoC is Android's, left alone (no restart path yet)\n");
+            // After the jump from a running Android (gate answer 6) the AoC, GSA and Trusty are still in Android's session, and this start knows only the cold path: the fourth jump's service loop stopped feeding the watchdog once sensors asked (APC watchdog, 2026-11-01). Left alone unless the AoC's crowbar has taken Android's AoC down first (`diag pd fresh aoc`, aoc.rs `aoc_fresh`, unproven on the device); otherwise the sensors process gives up after its wait.
+            if crate::platform::jumped() && !crate::aoc::fresh_armed() {
+                crate::process::push_console(b"sensors: started by the jump from Android; the AoC is Android's, left alone (`diag pd fresh aoc` takes it down and starts ferros's)\n");
             } else {
                 sensor_boot = SensorBoot::Wait;
             }
@@ -4098,6 +4113,12 @@ pub fn run(mut b: Boot) -> ! {
             // The vault's lock alone (`vault`): a piece of the AoC's firmware is 2 MiB, 43 to 130 ms of reads that held the kernel lock until 2026-11-18, every 64 s on a reloaded kernel where the AoC never comes online (`diag lock`, the camera's 96 a second dying behind them).
             let mut get = |k: &str| vault(|| unsafe { (*st).as_mut().and_then(|s| s.get_by_key(k).ok().flatten()) });
             sensor_boot = sensor_step(core::mem::replace(&mut sensor_boot, SensorBoot::Done), now, &mut get);
+            // The AoC's crowbar's start came online: the sensors process, which init does not start after a jump, started now (the crowbar refused to run while one was alive).
+            if matches!(sensor_boot, SensorBoot::Done) && crate::aoc::fresh_take_online() {
+                let mut rep = alloc::vec::Vec::new();
+                restart_once(&mut store, b"sensors", &mut rep);
+                crate::flashlog::line(&alloc::format!("aoc fresh: online; the sensors process: {}", core::str::from_utf8(&rep).unwrap_or("").trim_end()));
+            }
         }
         // Give one runnable process a time slice (it comes back at the latest when the slice timer fires), unless a command from the USB process waits: that runs first. `ran` is false when no process could run (all asleep or blocked): then the core sleeps below until the next event-stream tick instead of spinning the pass. With the shell up, processes are always alive, so "alive == 0" never let it sleep: the X3 spun at 2.9 GHz the whole time (owner, 2026-10-23: "the phone is a smidge warm").
         platform::crumb(0xD1);
@@ -5680,8 +5701,15 @@ pub fn run(mut b: Boot) -> ! {
                     continue;
                 }
                 if cmd.params == b"pd" || cmd.params.starts_with(b"pd ") {
-                    // `diag pd [off <name>|all]`: the unused SoC power domains (pd.rs).
-                    crate::pd::diag(core::str::from_utf8(&cmd.params[2..]).unwrap_or(""), &mut resp);
+                    // `diag pd [off <name>|all]`: the unused SoC power domains (pd.rs); `diag pd on g3d` and `diag pd fresh gpu|aoc`: the GPU's power-on and the crowbars.
+                    // A GPU brought to its reset and fenced by hand gets its service here, from its capsule, as the boot starts it (`GPU_FRESH`).
+                    if crate::pd::diag(core::str::from_utf8(&cmd.params[2..]).unwrap_or(""), &mut resp) == crate::pd::Follow::GpuService {
+                        GPU_FRESH.store(true, core::sync::atomic::Ordering::Relaxed);
+                        let mut rep = alloc::vec::Vec::new();
+                        restart_once(&mut store, b"gpu", &mut rep);
+                        crate::flashlog::line(&alloc::format!("gpu fresh: the GPU service: {}", core::str::from_utf8(&rep).unwrap_or("").trim_end()));
+                        resp.extend_from_slice(&rep);
+                    }
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }

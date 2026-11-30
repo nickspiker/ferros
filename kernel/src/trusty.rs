@@ -10,6 +10,8 @@ use ferros_hal::mmio::{cache_clean, cache_invalidate};
 // ── SMC call numbers (smcall.h) ──
 const SMC_SC_VIRTIO_GET_DESCR: u64 = 0x3200_0014;
 const SMC_SC_VIRTIO_START: u64 = 0x3200_0015;
+/// SMC_STDCALL_NR(SMC_ENTITY_TRUSTED_OS, 22) (trusty-lk lib/sm/include/lib/sm/smcall.h): every device of the client's virtio bus reset and the bus removed (trusty_virtio.c `virtio_stop`), so a new GET_DESCR makes a fresh one.
+const SMC_SC_VIRTIO_STOP: u64 = 0x3200_0016;
 const SMC_SC_VDEV_RESET: u64 = 0x3200_0017;
 const SMC_SC_VDEV_KICK_VQ: u64 = 0x3200_0018;
 const SMC_NC_VDEV_KICK_VQ: u64 = 0x3200_0019;
@@ -39,18 +41,27 @@ const CTRL_CONN_REQ: u32 = 3;
 const CTRL_CONN_RSP: u32 = 4;
 
 /// One yielding (std) SMC with the interrupt/busy/idle resume loop every std call to Trusty needs (trusty.c `trusty_std_call_helper`): on interrupted/idle, re-enter with RESTART_LAST; on busy, retry the same args. Returns w0 as i64.
+/// Each loop bounded at `STD_CALL_TRIES` (2026-11-29, the AoC's crowbar: every wait in it bounded): a secure world that answers busy or interrupted for ever then gives that answer back instead of holding the service loop's core until the watchdog. Linux's helper retries without a bound, as this did.
 fn std_call(func: u64, a1: u64, a2: u64, a3: u64) -> i64 {
-    loop {
-        let mut r = crate::ffa::smc8([func, a1, a2, a3, 0, 0, 0, 0])[0] as i64;
-        while r == SM_ERR_INTERRUPTED || r == SM_ERR_CPU_IDLE {
+    let mut r = SM_ERR_BUSY;
+    for _ in 0..STD_CALL_TRIES {
+        r = crate::ffa::smc8([func, a1, a2, a3, 0, 0, 0, 0])[0] as i64;
+        let mut n = 0;
+        while (r == SM_ERR_INTERRUPTED || r == SM_ERR_CPU_IDLE) && n < STD_CALL_TRIES {
+            // Petted between re-entries: the bound, not the watchdog's 1 s, ends a secure world that keeps the call.
+            crate::platform::pet_watchdogs();
             r = crate::ffa::smc8([SMC_SC_RESTART_LAST, 0, 0, 0, 0, 0, 0, 0])[0] as i64;
+            n += 1;
         }
-        if r == SM_ERR_BUSY {
-            continue;
+        if r != SM_ERR_BUSY {
+            return r;
         }
-        return r;
+        crate::platform::pet_watchdogs();
     }
+    r
 }
+/// The most re-entries a std call makes for busy, and for interrupted or idle: far past any the AoC's start has needed, a bound only.
+const STD_CALL_TRIES: u32 = 1 << 16;
 
 /// Give Trusty CPU time to make progress (deliver a ctrl message, consume a tx buffer, produce a reply). With no interrupts this is how work advances; repeat NOP while it reports more to do.
 fn nop() {
@@ -401,38 +412,89 @@ fn connect(port: &str, out: &mut alloc::vec::Vec<u8>) -> Result<u32, &'static st
     Err("no CONN_RSP")
 }
 
-/// `diag trusty aoc`: the whole path — FF-A up, virtio up, connect to GSA's AoC hwmgr port, send START, read the state back.
-/// `wait_ms`: how long to wait for the firmware to come online after GSA starts it (0: return at once, the caller polls aoc::online).
-pub fn aoc_start(out: &mut alloc::vec::Vec<u8>, wait_ms: u64) -> bool {
+/// ferros's own Trusty session this boot: FF-A, the API version, the scheduler share, the tipc device, and the channel to GSA's AoC port (`REMOTE`), made once and kept. A second bring-up in the same boot would share the same buffers again, which the secure world refuses (SENSORS.md: a reload's MEM_SHARE answered -2).
+static SESSION: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The session (`SESSION`), made now if this boot has none; the channel's remote address.
+/// `stop_first`: the client's virtio bus that another session left started is stopped before the bring-up (SMC_SC_VIRTIO_STOP), since Trusty gives a client GET_DESCR once per bus (trusty-lk trusty_virtio.c `virtio_get_description`: ERR_NOT_ALLOWED) and starts only an idle one (`virtio_start`: ERR_BAD_STATE). That bus is Android's after a jump (its tipc channels, keymint's and gatekeeper's among them, all reset with it), the last ferros session's after a reload. On a boot with no bus the stop answers an error and changes nothing. Guessed from Trusty's source alone: Linux stops its bus only at its own removal (trusty-virtio.c), never one another kernel left.
+fn session(out: &mut alloc::vec::Vec<u8>, stop_first: bool) -> Result<u32, &'static str> {
+    if SESSION.load(core::sync::atomic::Ordering::Relaxed) {
+        return Ok(unsafe { REMOTE });
+    }
     if let Err(e) = crate::ffa::init() {
         out.extend_from_slice(alloc::format!("FF-A init failed: A#{e}\n").as_bytes());
-        return false;
+        return Err("FF-A init failed");
     }
     // Select the Trusty API version first, as Linux's probe does; without it Trusty does not run the modern virtio path.
     let api = crate::ffa::smc8([SMC_FC_API_VERSION, TRUSTY_API_VERSION_CURRENT, 0, 0, 0, 0, 0, 0])[0];
     out.extend_from_slice(alloc::format!("Trusty API version selected: A#{}\n", api as i64).as_bytes());
-    sched_share(out);
-    if let Err(e) = virtio_bringup(out) {
-        out.extend_from_slice(alloc::format!("virtio bring-up failed: {e}\n").as_bytes());
-        return false;
+    if stop_first {
+        let r = std_call(SMC_SC_VIRTIO_STOP, 0, 0, 0);
+        out.extend_from_slice(alloc::format!("VIRTIO_STOP of the bus another session left: A#{r} (0 = stopped; an error = no bus started)\n").as_bytes());
     }
-    let remote = match connect("com.android.trusty.gsa.hwmgr.aoc", out) {
+    // After a jump Android's scheduler share stays registered (Trusty keeps one, trusty_sched_share.c: a second register is refused, and its unregister needs Android's handle), so this one is refused there and Trusty goes on reading and writing Android's page, now ferros's memory: a few words a core. Said, not yet fixed.
+    sched_share(out);
+    virtio_bringup(out)?;
+    let remote = connect("com.android.trusty.gsa.hwmgr.aoc", out)?;
+    unsafe { REMOTE = remote };
+    SESSION.store(true, core::sync::atomic::Ordering::Relaxed);
+    Ok(remote)
+}
+
+/// One request to GSA's AoC port (hwmgr-ipc.h: a `hwmgr_req_hdr` and its body) and its reply: (cmd, err, the state when the reply carries one). A header-only reply is GSA's refusal or an answer with no state (`HWMGR_CMD_UNLOAD_IMG`).
+fn hwmgr(remote: u32, req: &[u32]) -> Result<(u32, i32, Option<u32>), &'static str> {
+    let mut b = alloc::vec::Vec::new();
+    for w in req {
+        b.extend_from_slice(&w.to_le_bytes());
+    }
+    send(remote, &b);
+    let mut buf = [0u8; 64];
+    match recv(&mut buf) {
+        Some((_, _, n)) if n >= 8 => {
+            let cmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+            let err = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as i32;
+            let state = if n >= 12 { Some(u32::from_le_bytes(buf[8..12].try_into().unwrap())) } else { None };
+            Ok((cmd, err, state))
+        }
+        Some(_) => Err("short GSA reply"),
+        None => Err("no GSA reply"),
+    }
+}
+
+/// HWMGR_CMD_STATE_CMD (1) with a `gsa_aoc_cmd` (gsa_aoc.h: 0 get state, 1 start, 4 shutdown, 5 release reset, 6 reset) on the session (`session`, made with `stop_first` if this boot has none): GSA's reply, said in `out`.
+pub fn aoc_state_cmd(cmd: u32, stop_first: bool, out: &mut alloc::vec::Vec<u8>) -> Result<(u32, i32, Option<u32>), &'static str> {
+    let remote = session(out, stop_first)?;
+    let r = hwmgr(remote, &[1, cmd]);
+    out.extend_from_slice(alloc::format!("GSA AoC command A#{cmd}: {r:?} (cmd, err, state: 0 inactive, 1 loaded, 2 running)\n").as_bytes());
+    r
+}
+
+/// HWMGR_CMD_UNLOAD_IMG (2): GSA unlocks the AoC's carve-out and forgets its image (gsa_aoc.h `gsa_unload_aoc_fw_image`), as Linux's take-down ends (aoc.c `aoc_take_offline`).
+pub fn aoc_unload(stop_first: bool, out: &mut alloc::vec::Vec<u8>) -> Result<(u32, i32, Option<u32>), &'static str> {
+    let remote = session(out, stop_first)?;
+    let r = hwmgr(remote, &[2]);
+    out.extend_from_slice(alloc::format!("GSA AoC unload: {r:?} (cmd, err)\n").as_bytes());
+    r
+}
+
+/// Whether this boot holds its own Trusty session already.
+pub fn has_session() -> bool {
+    SESSION.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The AoC's start over Trusty: the session (`session`: FF-A up, virtio up, connected to GSA's AoC hwmgr port), START sent, the state read back.
+/// `wait_ms`: how long to wait for the firmware to come online after GSA starts it (0: return at once, the caller polls aoc::online).
+pub fn aoc_start(out: &mut alloc::vec::Vec<u8>, wait_ms: u64) -> bool {
+    let remote = match session(out, false) {
         Ok(r) => r,
         Err(e) => {
-            out.extend_from_slice(alloc::format!("connect failed: {e}\n").as_bytes());
+            out.extend_from_slice(alloc::format!("Trusty session failed: {e}\n").as_bytes());
             return false;
         }
     };
-    unsafe { REMOTE = remote };
     // GSA request: hwmgr_req_hdr.cmd = HWMGR_CMD_STATE_CMD (1), hwmgr_state_cmd_req.cmd = GSA_AOC_START (1).
-    let req = [1u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
-    send(remote, &req);
-    let mut buf = [0u8; 64];
-    match recv(&mut buf) {
-        Some((_, _, n)) if n >= 12 => {
-            let cmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-            let err = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-            let state = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    match hwmgr(remote, &[1, 1]) {
+        Ok((cmd, err, Some(state))) => {
             out.extend_from_slice(alloc::format!("GSA reply: cmd G#{cmd:X} err A#{err} state A#{state} (2 = running)\n").as_bytes());
             if err == 0 && wait_ms > 0 {
                 let (up, w) = crate::aoc::wait_online(wait_ms);
@@ -440,22 +502,14 @@ pub fn aoc_start(out: &mut alloc::vec::Vec<u8>, wait_ms: u64) -> bool {
             }
             err == 0
         }
-        Some((_, _, n)) if n >= 8 => {
+        Ok((cmd, err, None)) => {
             // Header only: hwmgr_rsp_hdr {cmd, err} with no state — GSA refused the command.
-            let cmd = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-            let err = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as i32;
             out.extend_from_slice(alloc::format!("GSA refused: cmd G#{cmd:X} err A#{err}\n").as_bytes());
             false
         }
-        Some((_, _, n)) => {
-            out.extend_from_slice(alloc::format!("short GSA reply: A#{n} bytes\n").as_bytes());
-            false
-        }
-        None => {
-            out.extend_from_slice(b"no GSA reply\n");
+        Err(e) => {
+            out.extend_from_slice(alloc::format!("{e}\n").as_bytes());
             false
         }
     }
 }
-
-

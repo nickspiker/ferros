@@ -38,7 +38,9 @@ pub fn call(cmd: u32, args: &[u32], ms: u64) -> Result<(u32, u32, alloc::vec::Ve
     wr(INTGR1, 1);
     let f = crate::platform::cntfrq();
     let t0 = crate::platform::cntpct();
+    // The watchdogs petted while it waits: bounds here run to seconds (the AoC's load 8192 ms, its crowbar's commands 2048 ms), past the watchdog's 1 s window, and the bound ends a GSA that never answers.
     while rd(INTSR0) & 1 == 0 {
+        crate::platform::pet_watchdogs();
         if crate::platform::cntpct() - t0 > f / 1000 * ms {
             wr(INTMR0, rd(INTMR0) | 1);
             return Err("timeout");

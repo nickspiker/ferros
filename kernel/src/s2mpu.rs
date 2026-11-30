@@ -210,7 +210,55 @@ pub fn fence_aoc() -> u32 {
     if t0 >> 30 != a >> 30 || (t1 - 1) >> 30 != a >> 30 {
         return 0xE3;
     }
-    fence_at(AOC_S2MPU, &raw mut AOC_TABLE, a >> 30, 0xC, 0xFF, &|pa| (pa >= a && pa < b) || (pa >= t0 && pa < t1))
+    let r = fence_at(AOC_S2MPU, &raw mut AOC_TABLE, a >> 30, 0xC, 0xFF, &|pa| (pa >= a && pa < b) || (pa >= t0 && pa < t1));
+    AOC_FENCED.store(r == 1, core::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// Whether the AoC's S2MPU stands fenced this boot (`fence_aoc`, `fence_aoc_map`): a ferros AoC start then refits it to the firmware's own map (aoc.rs `Loader::finish`). A cold boot never fences it, so its start leaves it open as ABL does.
+static AOC_FENCED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn aoc_fenced() -> bool {
+    AOC_FENCED.load(core::sync::atomic::Ordering::Relaxed)
+}
+/// The tables of the AoC fence's refit: one frame of the pool, taken at the first refit and the kernel's for good (as the camera's, `CAM_TABLES_FRAME`), a 128 KiB table for each of GiBs 0 to 3 in its first 512 KiB.
+static mut AOC_TABLES_FRAME: usize = 0;
+
+/// The AoC's fence refitted to what a ferros AoC start lets it reach: read and write to every range of the firmware's own IOMMU table (`ranges`, physical [start, end): the carve-out, the window beside it, ACPM's SRAM, the mailboxes and the other register windows its SysMMU maps, aoc.rs `fw_iommu_entries`) and to ferros's first-level table the SysMMU walks (aoc.rs `AOC_L1`), every VID, nothing else. The SysMMU is ferros's then (aoc.rs `mmu`, the same entries), so this admits what the SysMMU translates to and no more; the jump's fence (`fence_aoc`) admits the carve-out alone, and a firmware whose register windows it shut would fault at its first doorbell.
+/// GiBs 0 to 3 only: 4 to 33 are no-access in hardware, and a range past GiB 3 (none in husky's aoc.bin) is left out and named in the answer: G#E5. 1 fenced, G#E1 not a v9, G#E2 a sync that never completed.
+/// Unproven on the device: whether this S2MPU checks the register windows at all (the fences before this one only ever named DRAM); the faults the start latches say (`aoc_words`).
+pub fn fence_aoc_map(ranges: &[(usize, usize)]) -> u32 {
+    let (t0, t1) = crate::aoc::mmu_table_range();
+    let mut all: alloc::vec::Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| b > a && (b - 1) >> 30 < 4).collect();
+    let past = ranges.iter().any(|&(a, b)| b > a && (b - 1) >> 30 >= 4);
+    all.push((t0, t1));
+    if unsafe { AOC_TABLES_FRAME } == 0 {
+        // A frame of the pool, zeroed, the kernel's for good. None free this early in a session is a pool too full to run: a bug, loud.
+        let f = crate::process::with_lock(crate::frames::take).expect("s2mpu: no frame for the AoC fence's tables");
+        unsafe { AOC_TABLES_FRAME = crate::frames::pa(f) };
+    }
+    let t = unsafe { AOC_TABLES_FRAME };
+    let mut gbs: alloc::vec::Vec<(usize, *mut Smpt)> = alloc::vec::Vec::new();
+    for g in 0..4 {
+        if all.iter().any(|&(a, b)| a >> 30 <= g && (b - 1) >> 30 >= g) {
+            gbs.push((g, (t + g * core::mem::size_of::<Smpt>()) as *mut Smpt));
+        }
+    }
+    let r = fence_gbs(AOC_S2MPU, &gbs, 0xC, 0xFF, &|pa| all.iter().any(|&(a, b)| pa >= a && pa < b));
+    AOC_FENCED.store(r == 1, core::sync::atomic::Ordering::Relaxed);
+    if r == 1 && past { 0xE5 } else { r }
+}
+
+/// The AoC's S2MPU opened, as a cold boot has it (ABL leaves its protection off): protection off for every VID (REG_NS_V9_CTRL_PROT_EN_PER_VID_CLR, pkvm-s2mpu kvm_s2mpu.h). Only for `diag pd fresh aoc open`, a second try after a fenced start faulted: the AoC's walls are then its SysMMU's alone, ferros's table from the firmware's own entries. The protection word after (0: open).
+pub fn open_aoc() -> u32 {
+    wr(AOC_S2MPU, 0x54, 0xFF);
+    unsafe { core::arch::asm!("dsb sy") };
+    AOC_FENCED.store(false, core::sync::atomic::Ordering::Relaxed);
+    rd(AOC_S2MPU, 0x58)
+}
+
+/// The AoC's S2MPU as it stands, for the crowbar's lines: its protection word (a bit a VID), the faults latched (a bit a VID), and VID 0's fault address and information.
+pub fn aoc_words() -> alloc::string::String {
+    alloc::format!("S2MPU protection G#{:X} faults G#{:X} (VID 0 at G#{:X}, info G#{:X})", rd(AOC_S2MPU, 0x58), rd(AOC_S2MPU, FAULT_STATUS), rd(AOC_S2MPU, fault_pa_low(0)), rd(AOC_S2MPU, fault_info(0)))
 }
 
 /// The ISP front end's three S2MPUs (zuma-s2mpu.dtsi s2mpu_s0/s1/s2_ispfe, inside pd_ispfe), in front of its SYSMMUs and so of every write the camera's front end makes: the image, its phase-detect rows and its statistics, and the PDMA engine's reads of its job. ABL leaves them as the domain's reset does; the kernel's camera tools turned their protection off for every VID (camera.rs `ispfe_dma_open`), which let the front end write anywhere at an address a program named.

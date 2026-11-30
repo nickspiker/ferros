@@ -56,17 +56,23 @@ fn tz_save(addr: usize) -> i64 {
     r
 }
 
-/// The GPU's embedded part (`embedded_g3d_off`): its Q-channel held, its PMU domain off, the Q-channel released, the core clock muxes to their inputs, both GPU PLLs stopped and parked.
-fn embedded_g3d_off(out: &mut alloc::vec::Vec<u8>) {
+/// The GPU's embedded part (`embedded_g3d_off`): its Q-channel held, its PMU domain off and its STATUS waited for, the Q-channel released, the core clock muxes to their inputs, both GPU PLLs stopped and parked.
+/// Whether it reads off: a STATUS that never falls ends it there, the Q-channel held and the clocks untouched, as Linux's sequence stops at its failed wait (pmucal_rae.c PMUCAL_WAIT returns and the rest of the sequence is not run).
+fn embedded_g3d_off(out: &mut alloc::vec::Vec<u8>) -> bool {
     const CMU: usize = 0x1EE0_0000;
     let before = conf(0x1C80);
     if before & 1 == 0 {
         out.extend_from_slice(b"embedded_g3d: already off\n");
-        return;
+        return true;
     }
     wr(CMU + 0x3044, (rd(CMU + 0x3044) & !7) | 6);
     let w = priv_reg(PMU + 0x1C80, true, before & !1);
-    ms(1);
+    // Linux waits for EMBEDDED_G3D_STATUS off here (flexpmu_cal_local_zuma.h `embedded_g3d_off`, PMUCAL_WAIT); until 2026-11-29 this waited a flat millisecond and never looked.
+    let (done, us) = wait_off(0x1C80);
+    if !done {
+        out.extend_from_slice(alloc::format!("embedded_g3d: configuration G#{before:X} -> write {w:X} -> G#{:X}, status G#{:X} still on after A#{us} us: its Q-channel left held, the clocks untouched\n", conf(0x1C80), status(0x1C80)).as_bytes());
+        return false;
+    }
     wr(CMU + 0x3044, (rd(CMU + 0x3044) & !7) | 2);
     for m in [0x0630, 0x0640, 0x0650, 0x0660] {
         wr(CMU + m, rd(CMU + m) & !(1 << 4));
@@ -75,7 +81,8 @@ fn embedded_g3d_off(out: &mut alloc::vec::Vec<u8>) {
     wr(CMU + 0x0104, 0x1800_0001);
     wr(CMU + 0x0180, rd(CMU + 0x0180) & !(1 << 4));
     wr(CMU + 0x0184, 0x1800_0001);
-    out.extend_from_slice(alloc::format!("embedded_g3d: configuration G#{before:X} -> write {w:X} -> G#{:X}\n", conf(0x1C80)).as_bytes());
+    out.extend_from_slice(alloc::format!("embedded_g3d: configuration G#{before:X} -> write {w:X} -> G#{:X}, status off after A#{us} us\n", conf(0x1C80)).as_bytes());
+    true
 }
 
 /// After a jump, a line on the flash log before each step of a domain's switch: the power cycle that ends a jumped session keeps nothing else, and a step that hangs is then the last one named (2026-11-15, b883: the jump's kernel froze after "pd: gating g2d after the jump", with five steps inside that line).
@@ -176,8 +183,9 @@ fn cmu_err(what: &str) -> alloc::string::String {
 /// Each CMU access is checked for an error answer (an SError, taken at EL2): after a jump the block is as Android left it, and the chord freezes Android in the middle of a domain's job (G2D's driver holds its clock and EL3's protection for each job and gives both back only in its completion), a state Linux's own off never meets. A CMU that answered with an error leaves the domain on, fenced at its S2MPUs (`left_on`).
 /// After a jump every step says itself in the flash log first, so a step that hangs is the last one named (b883 froze after "pd: gating g2d after the jump", five steps inside that line).
 fn off(name: &str, cmu: usize, pmu_off: u64, out: &mut alloc::vec::Vec<u8>) -> Off {
-    if name == "g3d" {
-        embedded_g3d_off(out);
+    // The embedded part first, its STATUS waited for: one still on is a power-down the APM holds, and pd_g3d is not asked after it.
+    if name == "g3d" && !embedded_g3d_off(out) {
+        return Off::Pending;
     }
     serror_before(name, "its configuration read", out);
     let before = conf(pmu_off);
@@ -273,7 +281,7 @@ const G3D_RESTORE: [(usize, u32); 10] = [
     (0x1EE2_0108, 0),
 ];
 
-/// pd_g3d and its embedded part on, as Linux brings them up (pmucal_local.c `pmucal_local_enable`: the `on` sequence, the secure restore, the saved words; then flexpmu_cal_local_zuma.h `embedded_g3d_on`): CONFIGURATION through EL3 and STATUS waited for, the secure restore of need_smc G#1EE1_0204, `G3D_RESTORE`; then both GPU PLLs' CON1 to G#3800_0003 and their muxes to the PLL, the four core clock muxes to their inputs, EMBEDDED_G3D_OUT bit 1 set thru the PMU's atomic set alias (+G#C000), 280 us, the embedded part's CONFIGURATION and STATUS.
+/// pd_g3d and its embedded part on, after Linux (pmucal_local.c `pmucal_local_enable`: the `on` sequence, the secure restore, the saved words; then flexpmu_cal_local_zuma.h `embedded_g3d_on`): CONFIGURATION through EL3 and STATUS waited for, the secure restore of need_smc G#1EE1_0204, `G3D_RESTORE`; then both GPU PLLs' words, CON1 to G#3800_0003, CON3, their lock, their muxes to the PLL; then EMBEDDED_G3D_OUT bit 1 set thru the PMU's atomic set alias (+G#C000), 280 us, the embedded part's CONFIGURATION and STATUS; then the four core clock muxes to their PLL side, each waited for (`mux`). The embedded part before the core muxes is ferros's order from b1123 (GPU.md), Linux's is the other way.
 /// Each part only when it reads off (with `top_only` pd_g3d alone); whether both read on at the end. A step whose STATUS never comes, or a CMU access answered with an error, ends it there, said in `out`.
 pub fn g3d_on(out: &mut alloc::vec::Vec<u8>, top_only: bool) -> bool {
     const CMU: usize = 0x1EE0_0000;
@@ -308,7 +316,7 @@ pub fn g3d_on(out: &mut alloc::vec::Vec<u8>, top_only: bool) -> bool {
     }
     if !top_only && (conf(EMB) & 1 == 0 || status(EMB) & 1 == 0) {
         let before = conf(EMB);
-        // Both PLLs' words as ABL leaves them, before anything is muxed to them: after pd_g3d's power-on they read their reset values (CON1 2, CON3 0, L2's CON2 G#FF, CON6 G#80_0000, CON7 0; b1115-b1118, 2026-11-22), and Linux's saved words hold only PLL_G3D's CON2, CON4 and CON5. With CON3 0 the core clock muxes switched to a stopped PLL and the bus stalled (b1113, the APC watchdog); with CON1 at 2 a PLL given its PMS never locked (b1115); with Linux's CON1 (G#3800_0003) and L2's other words at reset, muxing PLL_G3D_L2 stalled (b1116). So: each PLL's words but CON0 and CON3 (`G3D_PLL_WORDS`), then CON3 (the PMS and enable: G3D M 122 P 5 S 2, L2 M 130 P 5 S 2, both about 150 MHz, the floor; the GPU service's clock switch then asks ACPM for the rate it wants), their lock waited for (bit 29, STABLE), then the muxes.
+        // Both PLLs' words as ABL leaves them, before anything is muxed to them: after pd_g3d's power-on they read their reset values (CON1 2, CON3 0, L2's CON2 G#FF, CON6 G#80_0000, CON7 0; b1115-b1118, 2026-11-22), and `G3D_RESTORE` holds only PLL_G3D's CON2, CON4 and CON5 of them (Linux's `g3d_save` holds both PLLs' CON2 and CON4 to CON8 and DIV_CLK_G3D_ADD_CH_CLK too; their ABL values were not read, b1108). With CON3 0 the core clock muxes switched to a stopped PLL and the bus stalled (b1113, the APC watchdog); with CON1 at 2 a PLL given its PMS never locked (b1115); with Linux's CON1 (G#3800_0003) and L2's other words at reset, muxing PLL_G3D_L2 stalled (b1116). So: each PLL's words but CON0 and CON3 (`G3D_PLL_WORDS`), then CON3 (the PMS and enable: G3D M 122 P 5 S 2, L2 M 130 P 5 S 2, both about 150 MHz, the floor; the GPU service's clock switch then asks ACPM for the rate it wants), their lock waited for (bit 29, STABLE), then the muxes.
         trail("the PLLs' words as ABL leaves them (CON1, CON2, CON4-CON7)");
         for &(o, v) in G3D_PLL_WORDS.iter() {
             wr(CMU + o, v);
@@ -332,42 +340,74 @@ pub fn g3d_on(out: &mut alloc::vec::Vec<u8>, top_only: bool) -> bool {
             out.extend_from_slice(b"embedded_g3d: the GPU's PLLs never locked: left off\n");
             return false;
         }
-        trail(&alloc::format!("the PLLs locked after A#{us} us; PLL_G3D muxed"));
-        // Each mux switched alone, its busy bit (16) waited for before the next access to the CMU: on b1116 PLL_G3D's mux read G#1_0010 (busy) after its switch and the next CMU write stalled the bus. A mux that stays busy ends the power-on there, the GPU left off with no service, instead of the watchdog.
-        for (o, what) in [(0x0100, "PLL_G3D_L2 muxed"), (0x0180, "the core clock muxes"), (0x0630, "STACKS"), (0x0640, "TOP"), (0x0650, "TRACE"), (0x0660, "the muxes switched")] {
-            wr(CMU + o, rd(CMU + o) | 1 << 4);
-            let (f, t0) = (crate::platform::cntfrq(), crate::platform::cntpct());
-            let mut us = 0;
-            while rd(CMU + o) & 1 << 16 != 0 && us <= PLL_LOCK_US {
-                us = crate::platform::cntpct().wrapping_sub(t0) * 1_000_000 / f;
-                core::hint::spin_loop();
-            }
-            if rd(CMU + o) & 1 << 16 != 0 {
-                trail(&alloc::format!("the mux at G#{:X} still busy after A#{us} us (G#{:X}): stopped here", CMU + o, rd(CMU + o)));
-                out.extend_from_slice(alloc::format!("embedded_g3d: the mux at G#{:X} stayed busy: left off\n", CMU + o).as_bytes());
+        trail(&alloc::format!("the PLLs locked after A#{us} us"));
+        // The PLLs' own muxes, each alone, its busy bit waited for (`mux`): both switched and read not busy on b1123.
+        for (o, what) in [(0x0100, "PLL_G3D's mux"), (0x0180, "PLL_G3D_L2's mux")] {
+            if !mux(CMU + o, what, out) {
                 return false;
             }
-            trail(&alloc::format!("not busy after A#{us} us; next {what}"));
         }
         if crate::platform::take_serror() {
-            out.extend_from_slice(b"embedded_g3d: an error answered its PLLs or muxes: left off\n");
+            trail("an error answered the PLLs or their muxes: stopped here");
+            out.extend_from_slice(b"embedded_g3d: an error answered its PLLs or their muxes: left off\n");
             return false;
         }
-        trail("EMBEDDED_G3D_OUT bit 1, the embedded part's configuration");
+        // The embedded part before the core clock muxes (2026-11-29, from b1123): there the PLLs locked and their muxes switched, and the first core clock mux (COREGROUP_USER) then stayed busy for the whole bound with the embedded part still off, which is that mux's consumer (cmucal-node.c: COREGROUP_USER clocks the GPU's coregroup, its SSMTs, PPMUs, bus bridges and SysMMU's APB), and no CMU access was made after it.
+        // Linux's order is the other way (flexpmu_cal_local_zuma.h `embedded_g3d_on`: the four core muxes, then EMBEDDED_G3D_OUT, 280 us, the CONFIGURATION, STATUS) with no wait on any busy bit: its mux writes land while the muxes are still busy and the domain's power-on completes them. Here a CMU access after a busy mux stalled the bus once (b1116), so each mux is waited for, and to have a mux that can settle the domain comes first. Unproven on the device: the next try says whether the embedded part comes up on the oscillator's clock and whether the core muxes then settle.
+        trail("EMBEDDED_G3D_OUT bit 1 thru the PMU's atomic set alias, then Linux's 280 us");
         let o = priv_reg(PMU + (0x1CA0 | 0xC000), true, 2);
         let t0 = crate::platform::cntpct();
         while crate::platform::cntpct().wrapping_sub(t0) < crate::platform::cntfrq() * 0x118 / 1_000_000 {
             core::hint::spin_loop();
         }
-        trail("EMBEDDED_G3D_OUT set; the embedded configuration on");
+        trail(&alloc::format!("EMBEDDED_G3D_OUT set ({o:X}); the embedded configuration on thru EL3"));
         let w = priv_reg(PMU + EMB, true, before | 1);
         let (done, us) = wait_on(EMB);
-        trail("the embedded part's status waited for");
+        trail(&alloc::format!("the embedded part's status {} after A#{us} us", if done { "on" } else { "NOT on" }));
         out.extend_from_slice(alloc::format!("embedded_g3d: out set {o:X}, configuration G#{before:X} -> write {w:X} -> G#{:X}, status G#{:X} after A#{us} us\n", conf(EMB), status(EMB)).as_bytes());
         if !done {
+            trail("the embedded part's status never read on: stopped here, the core muxes not switched");
+            out.extend_from_slice(b"embedded_g3d: its status never read on: left as it is, the core clock muxes not switched\n");
             return false;
         }
+        // What the core muxes switch to, read before they switch (each for the record: their values at ABL and after a power-on were never read): the dividers behind COREGROUP_USER (DIV_CLK_G3D_L2_GLB, G#1804) and STACKS_USER (DIV_CLK_G3D_STACKS, G#1810), DIV_CLK_G3D_ADD_CH_CLK (G#1800) and both PLLs' CON8 (G#120, G#1A0), which Linux's `g3d_save` holds and ferros does not write, and each core mux's CON1 (its automatic clock gating, bit 28).
+        trail(&alloc::format!(
+            "before the core muxes: DIV G#1800 G#{:X} G#1804 G#{:X} G#1810 G#{:X}; CON8 G#{:X} L2 G#{:X}; mux CON1 G#{:X} G#{:X} G#{:X} G#{:X}",
+            rd(CMU + 0x1800), rd(CMU + 0x1804), rd(CMU + 0x1810), rd(CMU + 0x0120), rd(CMU + 0x01A0), rd(CMU + 0x0634), rd(CMU + 0x0644), rd(CMU + 0x0654), rd(CMU + 0x0664)
+        ));
+        for (o, what) in [(0x0630, "COREGROUP_USER"), (0x0640, "STACKS_USER"), (0x0650, "TOP_USER"), (0x0660, "TRACE_USER")] {
+            if !mux(CMU + o, what, out) {
+                return false;
+            }
+        }
+        if crate::platform::take_serror() {
+            trail("an error answered the core clock muxes: stopped here");
+            out.extend_from_slice(b"embedded_g3d: an error answered its core clock muxes: left as it is\n");
+            return false;
+        }
+        trail("embedded_g3d on, its four core clock muxes on their PLLs");
     }
+    true
+}
+
+/// One G3D clock mux switched to its PLL side (CON0 bit 4) and its busy bit (16) waited for, at most `PLL_LOCK_US`, before any other access to the CMU: on b1116 PLL_G3D's mux read G#1_0010 (busy) after its switch and the next CMU write stalled the bus. A mux that stays busy ends the power-on there (no further CMU access, the GPU left with no service) instead of the watchdog. On the trail before and after, with the word.
+fn mux(a: usize, what: &str, out: &mut alloc::vec::Vec<u8>) -> bool {
+    let w0 = rd(a);
+    trail(&alloc::format!("{what} (G#{a:X}, G#{w0:X}) to its PLL side"));
+    wr(a, w0 | 1 << 4);
+    let (f, t0) = (crate::platform::cntfrq(), crate::platform::cntpct());
+    let mut us = 0;
+    while rd(a) & 1 << 16 != 0 && us <= PLL_LOCK_US {
+        us = crate::platform::cntpct().wrapping_sub(t0) * 1_000_000 / f;
+        core::hint::spin_loop();
+    }
+    let w1 = rd(a);
+    if w1 & 1 << 16 != 0 {
+        trail(&alloc::format!("{what} still busy after A#{us} us (G#{w1:X}): stopped here"));
+        out.extend_from_slice(alloc::format!("embedded_g3d: {what} (G#{a:X}) stayed busy (G#{w1:X}): left as it is\n").as_bytes());
+        return false;
+    }
+    trail(&alloc::format!("{what} switched, not busy after A#{us} us (G#{w1:X})"));
     true
 }
 
@@ -384,16 +424,40 @@ const GPU: usize = 0x1F00_0000;
 
 /// The GPU taken from whatever state it is in to its reset, the cold boot's starting point, with nothing of what ran on it adopted (the jump is a killswitch: feedback, "never adopt what Android started"; owner, 2026-11-21: "if we can bring up GPU and all hardware after a jump, that would be excellent"): powered on if a domain is down (`g3d_on`), its S2MPU denied all (the domain's power-on leaves it in an unknown state, and until the reset the MCU and every address space may still hold the last system's page tables), then a hard reset (GPU_COMMAND G#201, kbase's GPU_COMMAND_HARD_RESET: the MCU, the shader cores, the L2 and every address space back to reset; RESET_COMPLETED waited for, bounded). The GPU service then loads the MCU's firmware afresh as on a cold boot.
 /// What it found and did goes into `out`, a line a step. Whether the GPU is at reset and powered: then the caller fences it to gpu-mem (s2mpu.rs `fence_gpu`) and the GPU service may start; else it stays denied and no service starts.
-/// `power_on`: whether a domain found down is powered on (`g3d_on`); the boot passes false until that sequence is proven on the device (2026-11-22: three tries by hand stalled the bus at the PLLs and muxes, each an APC watchdog reset; `diag pd fresh gpu` passes true), and a GPU found down then stays down and denied, with no service.
-pub fn gpu_fresh(out: &mut alloc::vec::Vec<u8>, power_on: bool) -> bool {
+/// `power`: what is done with the domains (`Power`). The boot passes `Leave` until the power-on is proven on the device (2026-11-22: three tries by hand stalled the bus at the PLLs and muxes, each an APC watchdog reset), and a GPU found down then stays down and denied, with no service.
+pub fn gpu_fresh(out: &mut alloc::vec::Vec<u8>, power: Power) -> bool {
     let found = alloc::format!("found: g3d configuration G#{:X} status G#{:X}, embedded G#{:X} status G#{:X}", conf(0x1A80), status(0x1A80), conf(0x1C80), status(0x1C80));
     out.extend_from_slice(found.as_bytes());
-    let on_already = status(0x1A80) & 1 == 1 && status(0x1C80) & 1 == 1;
+    let mut on_already = status(0x1A80) & 1 == 1 && status(0x1C80) & 1 == 1;
     if on_already {
         out.extend_from_slice(alloc::format!("; MCU_CONTROL G#{:X} MCU_STATUS G#{:X} GPU_STATUS G#{:X} AS0 TRANSTAB G#{:X}_{:08X} SHADER_READY G#{:X} L2_READY G#{:X}\n", rd(GPU + 0x700), rd(GPU + 0x704), rd(GPU + 0x34), rd(GPU + 0x2404), rd(GPU + 0x2400), rd(GPU + 0x140), rd(GPU + 0x160)).as_bytes());
     } else {
         out.push(b'\n');
-        if !power_on {
+    }
+    // The crowbar's own power-down, as the modem's and WiFi's bring-ups begin with theirs (owner, 2026-11-29): whatever is on goes down by Linux's off, so the power-on below starts from a domain at its reset as a block Android powered down would be.
+    // A GPU with both domains on is reset first, its S2MPU denied all: the hard reset stops its MCU and its cores, so the APM's power-down meets an idle block (b894: the APM's power-down of AUR, a block with cores still running, never finished and wedged the APM).
+    if power == Power::Cycle && status(0x1A80) & 1 == 1 {
+        if on_already {
+            trail("the crowbar's power-down: denying the GPU's S2MPU");
+            let d = crate::s2mpu::deny_all(crate::s2mpu::GPU_S2MPU);
+            trail(&alloc::format!("the crowbar's power-down: denied G#{d:X}; the hard reset first, so the APM powers down an idle GPU"));
+            if !hard_reset(out) {
+                trail("the crowbar's power-down: the hard reset did not complete; stopped here, the GPU left on and denied");
+                out.extend_from_slice(b"the hard reset before the power-down did not complete: left on and denied, no power-down asked of the APM\n");
+                return false;
+            }
+        }
+        trail("the crowbar's power-down: Linux's off, embedded_g3d first, then pd_g3d");
+        if off("g3d", 0x1EE0_0000, 0x1A80, out) == Off::Pending || status(0x1A80) & 1 == 1 {
+            trail("the crowbar's power-down did not finish: stopped here, the GPU left denied");
+            out.extend_from_slice(b"the power-down did not finish: left as it is, denied, no power-on\n");
+            return false;
+        }
+        trail("the crowbar's power-down: both domains off");
+        on_already = false;
+    }
+    if !on_already {
+        if power == Power::Leave {
             out.extend_from_slice(b"a domain down: left down and denied, no GPU service (its power-on is not yet proven on the device)\n");
             return false;
         }
@@ -406,6 +470,23 @@ pub fn gpu_fresh(out: &mut alloc::vec::Vec<u8>, power_on: bool) -> bool {
     trail("denying the GPU's S2MPU");
     let d = crate::s2mpu::deny_all(crate::s2mpu::GPU_S2MPU);
     trail("the GPU's hard reset");
+    out.extend_from_slice(alloc::format!("S2MPU denied all G#{d:X}; ").as_bytes());
+    hard_reset(out)
+}
+
+/// What `gpu_fresh` does with the GPU's domains.
+#[derive(PartialEq, Clone, Copy)]
+pub enum Power {
+    /// A domain found down stays down (the boot's, until the power-on is proven).
+    Leave,
+    /// A domain found down is powered on (`g3d_on`); one found on is kept (`diag pd on g3d`).
+    On,
+    /// The crowbar: anything on is reset and powered down first, then powered on afresh (`diag pd fresh gpu`).
+    Cycle,
+}
+
+/// The GPU's hard reset (GPU_COMMAND G#201, kbase's GPU_COMMAND_HARD_RESET: the MCU, the shader cores, the L2 and every address space back to reset), RESET_COMPLETED waited for, bounded at `RESET_WAIT_US`; a line into `out`. Whether it completed with no error answered. Both domains must be on (the GPU's registers lie in the embedded part).
+fn hard_reset(out: &mut alloc::vec::Vec<u8>) -> bool {
     wr(GPU + 0x24, 1 << 8);
     wr(GPU + 0x30, 0x201);
     let f = crate::platform::cntfrq();
@@ -421,7 +502,7 @@ pub fn gpu_fresh(out: &mut alloc::vec::Vec<u8>, power_on: bool) -> bool {
     }
     wr(GPU + 0x24, 1 << 8);
     let err = crate::platform::take_serror();
-    out.extend_from_slice(alloc::format!("S2MPU denied all G#{d:X}; hard reset {} after A#{us} us{}: MCU_STATUS G#{:X} GPU_STATUS G#{:X} AS0 TRANSTAB G#{:X} SHADER_READY G#{:X} L2_READY G#{:X}\n", if done { "completed" } else { "NOT completed" }, if err { " (an error answered)" } else { "" }, rd(GPU + 0x704), rd(GPU + 0x34), rd(GPU + 0x2400), rd(GPU + 0x140), rd(GPU + 0x160)).as_bytes());
+    out.extend_from_slice(alloc::format!("hard reset {} after A#{us} us{}: MCU_STATUS G#{:X} GPU_STATUS G#{:X} AS0 TRANSTAB G#{:X} SHADER_READY G#{:X} L2_READY G#{:X}\n", if done { "completed" } else { "NOT completed" }, if err { " (an error answered)" } else { "" }, rd(GPU + 0x704), rd(GPU + 0x34), rd(GPU + 0x2400), rd(GPU + 0x140), rd(GPU + 0x160)).as_bytes());
     done && !err
 }
 
@@ -507,11 +588,48 @@ pub fn gate_at_boot(booted_for: u64, after: u64) {
     }
 }
 
+/// What the service loop does after a `diag pd` (it holds the vault the capsules come from).
+#[derive(PartialEq)]
+pub enum Follow {
+    Nothing,
+    /// The GPU came to its reset and was fenced to gpu-mem: the GPU service is started from its capsule, as the boot starts it.
+    GpuService,
+}
+
+/// The GPU brought to its reset by `gpu_fresh` and fenced to gpu-mem, refused while a GPU service runs; `Follow::GpuService` when fenced, for the service start.
+fn gpu_by_hand(power: Power, out: &mut alloc::vec::Vec<u8>) -> Follow {
+    if crate::process::running(b"gpu") {
+        out.extend_from_slice(b"gpu: the GPU service is running: refused (diag kill gpu first)\n");
+        return Follow::Nothing;
+    }
+    if !gpu_fresh(out, power) {
+        trail("not at its reset: no fence to gpu-mem, no service");
+        return Follow::Nothing;
+    }
+    trail("at its reset; fencing the GPU's S2MPU to gpu-mem");
+    let r = crate::s2mpu::fence_gpu();
+    trail(&alloc::format!("fenced to gpu-mem G#{r:X} (1 = fenced){}", if r == 1 { "; the GPU service next" } else { "; no service" }));
+    out.extend_from_slice(alloc::format!("gpu: fenced to gpu-mem G#{r:X} (1 = fenced)\n").as_bytes());
+    if r == 1 { Follow::GpuService } else { Follow::Nothing }
+}
+
 /// `diag pd`: every domain's CONFIGURATION through EL3. `diag pd off|on <name>|all`: the off sequence, or a simple domain back on. `diag pd poison <name>`: the EL3 poison made and cured, on a domain that is down.
-pub fn diag(args: &str, out: &mut alloc::vec::Vec<u8>) {
+/// `diag pd on g3d`: the GPU's power-on (`g3d_on`) when a domain is down, then its reset, the fence and the GPU service (`gpu_fresh` with `Power::On`). `diag pd fresh gpu`: the GPU's crowbar, its own power-down first (`Power::Cycle`), then the same. `diag pd fresh aoc [open]`: the AoC's crowbar (aoc.rs `aoc_fresh`), its cold start then run by the service loop.
+pub fn diag(args: &str, out: &mut alloc::vec::Vec<u8>) -> Follow {
     let mut w = args.split_whitespace();
     match (w.next(), w.next()) {
         (Some("on"), Some("g3d-top")) => on("g3d-top", out),
+        (Some("on"), Some("g3d")) => return gpu_by_hand(Power::On, out),
+        // `diag pd fresh aoc`: refused while a process speaks to the AoC (the sensors process, the audio service): each would go on talking to a firmware being taken down. `open` leaves the AoC's S2MPU open for the start, as a cold boot has it, instead of refitting the fence to the firmware's own map.
+        (Some("fresh"), Some("aoc")) => {
+            for p in [&b"sensors"[..], b"audio"] {
+                if crate::process::running(p) {
+                    out.extend_from_slice(alloc::format!("aoc: the {} process is running: refused (diag kill {} first)\n", core::str::from_utf8(p).unwrap_or("?"), core::str::from_utf8(p).unwrap_or("?")).as_bytes());
+                    return Follow::Nothing;
+                }
+            }
+            crate::aoc::aoc_fresh(out, w.next() == Some("open"));
+        }
         (Some("on"), Some(which)) => {
             for &(name, _, _) in DOMAINS.iter().filter(|d| which == "all" || d.0 == which) {
                 on(name, out);
@@ -525,16 +643,8 @@ pub fn diag(args: &str, out: &mut alloc::vec::Vec<u8>) {
                 }
             }
         }
-        // `diag pd fresh gpu`: the jump's GPU crowbar by hand (`gpu_fresh`, then the fence to gpu-mem), refused while a GPU service runs; `diag restart gpu` after it starts one as the jump does.
-        (Some("fresh"), Some("gpu")) => {
-            if crate::process::running(b"gpu") {
-                out.extend_from_slice(b"gpu: the GPU service is running: refused (diag kill gpu first)\n");
-                return;
-            }
-            if gpu_fresh(out, true) {
-                out.extend_from_slice(alloc::format!("gpu: fenced to gpu-mem G#{:X} (1 = fenced)\n", crate::s2mpu::fence_gpu()).as_bytes());
-            }
-        }
+        // `diag pd fresh gpu`: the GPU's crowbar by hand (`gpu_fresh` with its own power-down first, then the fence to gpu-mem and the GPU service), refused while a GPU service runs.
+        (Some("fresh"), Some("gpu")) => return gpu_by_hand(Power::Cycle, out),
         (Some("poison"), Some(which)) => {
             // The EL3 poison and its cure, on purpose: one read of a domain's CMU (its controller option, a word Linux reads before every off) with the domain down, which is answered with an error; whether an SError then waits on this core; taken at EL2; then a firmware call. Refused unless the domain reads down, so it is never a live block's register.
             for &(name, cmu, pmu_off) in DOMAINS.iter().filter(|d| d.0 == which) {
@@ -556,4 +666,5 @@ pub fn diag(args: &str, out: &mut alloc::vec::Vec<u8>) {
             out.extend_from_slice(alloc::format!("embedded_g3d G#{:X}\n", conf(0x1C80)).as_bytes());
         }
     }
+    Follow::Nothing
 }

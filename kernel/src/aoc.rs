@@ -52,11 +52,13 @@ pub fn req() -> (u32, u32) {
 }
 
 /// Ask for (or release) the AoC block and wait up to `ms` for the acknowledge to follow; returns the acknowledge seen and the microseconds it took.
+/// The watchdogs are petted while it waits: the crowbar's bound is Linux's 2 s (`aoc_fresh`), past the watchdog's 1 s window, and the bound, not the watchdog, ends a wait that never comes.
 pub fn request(on: bool, ms: u64) -> (u32, u64) {
     let f = crate::platform::cntfrq();
     let t0 = crate::platform::cntpct();
     unsafe { write_volatile(AOC_REQ as *mut u32, on as u32) };
     loop {
+        crate::platform::pet_watchdogs();
         let ack = unsafe { read_volatile((AOC_REQ + 0x40) as *const u32) };
         let dt = crate::platform::cntpct() - t0;
         if (ack & 1 != 0) == on || dt > f / 1000 * ms {
@@ -233,6 +235,12 @@ impl Loader {
         unsafe { core::arch::asm!("dsb sy") };
         out.extend_from_slice(alloc::format!("copied A#{} bytes (image size G#{:X})\n", self.off, self.image_size).as_bytes());
         mmu(out);
+        // A fenced AoC (after a jump, or a crowbar: s2mpu.rs `fence_aoc`) gets its fence refitted to the map its SysMMU now has: the firmware's own windows and this table. A cold boot's stays open, as ABL leaves it.
+        if crate::s2mpu::aoc_fenced() {
+            let ranges: alloc::vec::Vec<(usize, usize)> = fw_iommu_entries().iter().map(|&(_, pa, size)| (pa, pa + size)).collect();
+            let r = crate::s2mpu::fence_aoc_map(&ranges);
+            out.extend_from_slice(alloc::format!("AoC S2MPU refitted to the firmware's own map ({} ranges and the table): G#{r:X} (1 = fenced, E5 = a range past GiB 3 left out)\n", ranges.len()).as_bytes());
+        }
         let (ack, _) = request(true, 256);
         out.extend_from_slice(alloc::format!("aoc_req ack G#{ack:X}\n").as_bytes());
         let t1 = crate::platform::cntpct();
@@ -467,3 +475,196 @@ pub fn rails(out: &mut alloc::vec::Vec<u8>) {
         out.extend_from_slice(alloc::format!("{name} on: {:?}\n", r.map(|c| alloc::format!("G#{c:02X}"))).as_bytes());
     }
 }
+
+// ── The AoC after a jump: the crowbar (HV.md "The AoC after a jump", owner 2026-11-29) ──
+// Android's running AoC taken down the way Linux takes its own down before every reboot and every restart (aoc.c `aoc_take_offline`, called from `aoc_platform_shutdown` and the watchdog's restart), the rest of the block brought to what a cold boot finds, then ferros's own cold start, unchanged, run by the service loop (service.rs `SensorBoot`). Nothing of Android's AoC is adopted: its firmware, its rings, its mailbox bits, its SysMMU table, its sensors' state.
+
+/// The AoC's PMU domain's STATUS (pd_aoc, zuma-pm-domains.dtsi G#1546_2280, +4), read plainly. Linux's device tree has pd_aoc `status = "disabled"`: Linux never powers it down or up, and the AoC's power is the APM's, asked for thru `aoc_req`. So the crowbar reads it and never cuts it: a domain cut thru the PMU alone wedged the APM (b885, HV.md).
+const PD_AOC_STATUS: usize = 0x1546_2284;
+/// The AoC's three mailbox blocks (zuma-aoc.dtsi `mbox_aoc_a32`, `_f1`, `_p6`) and the words of the AP's side (mailbox-wc.c): group 0 rings the AoC (its pending INTSR0, its mask INTMR0, the AoC's to clear), group 1 rings the AP (INTCR1 clears, INTMR1 masks, INTSR1 reads).
+const MBOXES: [(&str, usize); 3] = [("a32", 0x1520_0000), ("f1", 0x1522_0000), ("p6", 0x1524_0000)];
+const MB_INTMR0: usize = 0x28;
+const MB_INTSR0: usize = 0x2C;
+const MB_INTCR1: usize = 0x44;
+const MB_INTMR1: usize = 0x48;
+const MB_INTSR1: usize = 0x4C;
+/// The AoC SysMMU's VM0 words (samsung-iommu-v9.c): its control (bit 0 on), its first-level table's page, its fault status.
+const SYSMMU_VM0_CTRL: usize = 0x1909_8000;
+const SYSMMU_VM0_FLPT: usize = 0x1909_8404;
+const SYSMMU_VM0_FAULT: usize = 0x1909_8060;
+/// The bound on the AoC's acknowledge: Linux waits 2 s (aoc_v1.c `wait_for_aoc_status`), 2^11 ms here.
+const ACK_MS: u64 = 1 << 11;
+/// The bound on each GSA command over its mailbox: its load answered in 30 ms (SENSORS.md), 2^11 ms here.
+const GSA_MS: u64 = 1 << 11;
+/// The sensors' rails held off at least this long before the start turns them on again: Linux's restart holds them off 150 ms (aoc.c `reset_sensor_power`: off, msleep(150), on), 2^8 ms here, the power of two above it.
+pub const RAILS_OFF_MS: u64 = 1 << 8;
+
+/// Where the crowbar stands: `FRESH_NONE` never run this boot, `FRESH_ARMED` the AoC taken down and the cold start armed, `FRESH_ONLINE` that start came online and the sensors process was started.
+static FRESH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(FRESH_NONE);
+const FRESH_NONE: u8 = 0;
+const FRESH_ARMED: u8 = 1;
+const FRESH_ONLINE: u8 = 2;
+/// The counter when the crowbar switched the sensors' rails off (0: never).
+static RAILS_OFF_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Whether a crowbar has taken Android's AoC down this boot, so ferros's cold start may run after a jump (service.rs: a jumped session leaves the AoC alone otherwise).
+pub fn fresh_armed() -> bool {
+    FRESH.load(core::sync::atomic::Ordering::Relaxed) != FRESH_NONE
+}
+
+/// Whether the cold start must still wait for the sensors' rails to have been off `RAILS_OFF_MS` (at the counter `now`).
+pub fn rails_settling(now: u64) -> bool {
+    let t = RAILS_OFF_AT.load(core::sync::atomic::Ordering::Relaxed);
+    t != 0 && now.wrapping_sub(t) < crate::platform::cntfrq() / 1000 * RAILS_OFF_MS
+}
+
+/// Once, when a crowbar's cold start has brought the AoC online: true, for the service loop to start the sensors process.
+pub fn fresh_take_online() -> bool {
+    FRESH.load(core::sync::atomic::Ordering::Relaxed) == FRESH_ARMED && online() && FRESH.compare_exchange(FRESH_ARMED, FRESH_ONLINE, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok()
+}
+
+/// A crowbar line: into the flash log at once (a step that hangs is then the last one named) and into `out`.
+fn say(out: &mut alloc::vec::Vec<u8>, t: &str) {
+    crate::flashlog::line(&alloc::format!("aoc fresh: {t}"));
+    out.extend_from_slice(t.as_bytes());
+    out.push(b'\n');
+}
+
+/// Each line a call into the secure world wrote, into the flash log and `out` under the step's name.
+fn say_all(out: &mut alloc::vec::Vec<u8>, step: &str, said: &[u8]) {
+    for l in said.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+        say(out, &alloc::format!("{step}: {}", core::str::from_utf8(l).unwrap_or("?")));
+    }
+}
+
+/// The AoC's words a crowbar step reads before and after itself: the power request and its acknowledge, the control block's magic, the SysMMU's VM0, the S2MPU, pd_aoc's STATUS. Every one a register the cold boot's AoC tools read, or a plain PMU STATUS.
+fn words() -> alloc::string::String {
+    let (r, a) = req();
+    alloc::format!(
+        "aoc_req G#{r:X} ack G#{a:X}, control block G#{:X}, SysMMU VM0 G#{:X} table G#{:X} fault G#{:X}, {}, pd_aoc status G#{:X}",
+        rd32(IPC), rd32(SYSMMU_VM0_CTRL), rd32(SYSMMU_VM0_FLPT), rd32(SYSMMU_VM0_FAULT), crate::s2mpu::aoc_words(), rd32(PD_AOC_STATUS)
+    )
+}
+
+/// The AoC taken from whatever state it is in (Android's running firmware after a jump, the last session's after a reload, ferros's own) to the state a cold boot finds, then ferros's cold start armed: `diag pd fresh aoc [open]`. Each step a flash-log line (`aoc fresh: ...`) before it and with its registers after; every wait bounded; a step that does not come ends it there, the AoC left down as far as it got (fenced, in reset where GSA answered) and no start armed.
+/// 0 its words as found. 1 its S2MPU fenced to the carve-out and ferros's table (`fence_aoc`, as the jump fences it). 2 the control block's magic cleared (Linux: `aoc_control->magic = 0`): the audio service refuses an open on it. 3 the AoC's power request on and its acknowledge waited for, bounded (Linux wakes the AoC before every GSA command). 4 GSA's shutdown (GSA_AOC_SHUTDOWN, 4: the AoC into reset, its image loaded) and its unload (HWMGR_CMD_UNLOAD_IMG: the carve-out unlocked, the image forgotten) over ferros's own Trusty session, Android's virtio bus stopped first (trusty.rs `session`); GSA's state read back over its mailbox, 0 wanted. 5 the mailboxes' AP side masked and cleared. 6 the sensors' rails off (Linux's restart power-cycles them). 7 the power request released, its acknowledge waited for (a cold boot finds it never asked), pd_aoc's STATUS read and never cut. 8 the cold start armed: the `sensors` switch's own path (service.rs `SensorBoot`: the rails on once off `RAILS_OFF_MS`, the firmware from the vault, the SysMMU from the firmware's own table, GSA's load, the parameter block, Trusty's start, the control block waited for), after which the service loop starts the sensors process.
+/// Steps 1-3 and 4's commands are Linux's take-down in Linux's order (aoc.c `aoc_take_offline`); the virtio stop, the mailbox clear (5) and the release (7) are ferros's, from Trusty's source and the cold boot's state, Linux never needing them. `open`: the S2MPU opened for the start (`s2mpu::open_aoc`) instead of refitted to the firmware's map. Whether the cold start was armed.
+pub fn aoc_fresh(out: &mut alloc::vec::Vec<u8>, open: bool) -> bool {
+    say(out, &alloc::format!("0 found: {}", words()));
+    let gsa0 = gsa_state();
+    say(out, &alloc::format!("0 found: GSA's AoC state {gsa0:?} over its mailbox (0 inactive, 1 loaded, 2 running), the sensors' rails {:?}", RAILS.map(|(_, reg)| crate::acpm::read(crate::acpm::SUB, crate::acpm::T_PMIC, reg).map(|c| c & 0x80 != 0))));
+    say(out, &alloc::format!("0 found: Trusty session this boot {}", crate::trusty::has_session()));
+    // 1. The fence, as the jump sets it: whatever the AoC does while it is taken down reaches the carve-out and ferros's table alone.
+    say(out, "1 the S2MPU fenced to the carve-out and ferros's table");
+    let fenced = crate::s2mpu::fence_aoc();
+    say(out, &alloc::format!("1 fenced G#{fenced:X} (1 = fenced): {}", words()));
+    // 2. The control block's magic cleared, as Linux's take-down clears it: the audio service and the sensors process read the AoC as offline from here.
+    let m = rd32(IPC);
+    if m == AOC_MAGIC {
+        wr32(IPC, 0);
+        unsafe { core::arch::asm!("dsb sy") };
+    }
+    say(out, &alloc::format!("2 the control block's magic G#{m:X} -> G#{:X}", rd32(IPC)));
+    // 3. The AoC woken for GSA (aoc_take_offline: request_aoc_on, wait_for_aoc_status, and no GSA command at all when it never acknowledges).
+    say(out, "3 the power request on, its acknowledge waited for");
+    let (ack, us) = request(true, ACK_MS);
+    say(out, &alloc::format!("3 acknowledge G#{ack:X} after A#{us} us: {}", words()));
+    if ack & 1 == 0 {
+        say(out, "3 stopped: the AoC never acknowledged its power request, and Linux sends GSA nothing then; the AoC left as found, fenced, no start armed");
+        return false;
+    }
+    // 4. GSA's shutdown and unload.
+    if !gsa_down(out, gsa0) {
+        return false;
+    }
+    // 5. The mailboxes: what the AoC rang the AP with (Android's last doorbells) cleared and masked, so no stale bit wakes a ferros process that unmasks its channel; each process unmasks what it serves (the sensors process a32's channel 1, the audio service f1's 4). Group 0, the AP's doorbells to the AoC, is the AoC's own to clear (Linux never writes it) and is read only.
+    for (name, b) in MBOXES {
+        let before = (rd32(b + MB_INTSR0), rd32(b + MB_INTMR0), rd32(b + MB_INTSR1), rd32(b + MB_INTMR1));
+        say(out, &alloc::format!("5 mailbox {name} (G#{b:X}): masking and clearing the AP's side"));
+        wr32(b + MB_INTMR1, 0xFFFF);
+        wr32(b + MB_INTCR1, 0xFFFF);
+        unsafe { core::arch::asm!("dsb sy") };
+        say(out, &alloc::format!("5 mailbox {name}: to the AoC pending G#{:X} masked G#{:X} (left); to the AP pending G#{:X} -> G#{:X}, masked G#{:X} -> G#{:X}", before.0, before.1, before.2, rd32(b + MB_INTSR1), before.3, rd32(b + MB_INTMR1)));
+    }
+    // 6. The sensors' rails off: the sensors hold Android's configuration (rates, FIFOs, interrupts) as long as they are powered. Linux's restart cycles them (off, 150 ms, on); the cold start turns them on, not before `RAILS_OFF_MS`.
+    for (name, reg) in RAILS {
+        say(out, &alloc::format!("6 {name} off"));
+        let r = crate::acpm::update(crate::acpm::SUB, crate::acpm::T_PMIC, reg, 0, 0x80).and_then(|_| crate::acpm::read(crate::acpm::SUB, crate::acpm::T_PMIC, reg));
+        say(out, &alloc::format!("6 {name}: control {:?}", r.map(|c| alloc::format!("G#{c:02X}"))));
+    }
+    RAILS_OFF_AT.store(crate::platform::cntpct() | 1, core::sync::atomic::Ordering::Relaxed);
+    // 7. The power request released, as a cold boot finds it (ABL never asks; the cold start asks again before GSA's load). A measure, not a gate: Linux's take-down leaves it asked, and an acknowledge that stays up (the APM keeping the block on for its own reasons) is said and the start goes on.
+    let st0 = rd32(PD_AOC_STATUS);
+    say(out, "7 the power request released, its acknowledge waited for");
+    let (ack, us) = request(false, ACK_MS);
+    say(out, &alloc::format!("7 acknowledge G#{ack:X} after A#{us} us{}; pd_aoc status G#{st0:X} -> G#{:X} (read only, never cut): {}", if ack & 1 == 0 { "" } else { " (still up: said, the start asks it again)" }, rd32(PD_AOC_STATUS), words()));
+    // 8. The cold start armed, its S2MPU fenced or opened for it.
+    if open {
+        let p = crate::s2mpu::open_aoc();
+        say(out, &alloc::format!("8 the S2MPU opened for the start, as a cold boot has it: protection G#{p:X}"));
+    } else if fenced != 1 {
+        say(out, &alloc::format!("8 stopped: the S2MPU did not fence (G#{fenced:X}) and `open` was not asked; the AoC left down, no start armed"));
+        return false;
+    }
+    FRESH.store(FRESH_ARMED, core::sync::atomic::Ordering::Relaxed);
+    crate::sensorlink::START.store(true, core::sync::atomic::Ordering::Relaxed);
+    say(out, "8 armed: the cold start runs in the service loop from its next pass (lines `sensors: ...`), and the sensors process starts once the AoC is online");
+    true
+}
+
+/// Step 4: the AoC into reset and its image unloaded, GSA's state then 0. Over Trusty as Linux sends both (gsa_core.c: `gsa_send_aoc_cmd`, `gsa_unload_aoc_fw_image`, both thru the hwmgr port), on ferros's own session, Android's virtio bus stopped first when this boot has none. If no session can be had, GSA's mailbox instead: command 91 with GSA_AOC_SHUTDOWN, then 92 (GSA_MB_CMD_UNLOAD_AOC_FW_IMG, gsa_mbox.h). The mailbox's shutdown was measured only on an AoC its own start had moved (SENSORS.md: 4 to 1), its unload never; guessed from GSA's command list, a take-down only, since the start needs Trusty anyway.
+fn gsa_down(out: &mut alloc::vec::Vec<u8>, found: Option<u32>) -> bool {
+    let stop_first = !crate::trusty::has_session();
+    let mut said = alloc::vec::Vec::new();
+    say(out, &alloc::format!("4 GSA's AoC state over Trusty{}", if stop_first { ", the virtio bus another session left stopped first" } else { " (this boot's session)" }));
+    let st = crate::trusty::aoc_state_cmd(0, stop_first, &mut said);
+    say_all(out, "4", &said);
+    let state = match st {
+        Ok((_, 0, Some(s))) => Some(s),
+        _ => None,
+    };
+    if state.is_none() {
+        // No Trusty: GSA's mailbox.
+        say(out, &alloc::format!("4 no answer over Trusty; GSA's mailbox instead (found state {found:?})"));
+        if found == Some(2) {
+            say(out, "4 mailbox: GSA_AOC_SHUTDOWN");
+            let r = crate::gsa::call(crate::gsa::CMD_AOC, &[4], GSA_MS);
+            say(out, &alloc::format!("4 mailbox shutdown: {r:?}; state now {:?}", gsa_state()));
+        }
+        if matches!(gsa_state(), Some(1)) {
+            say(out, "4 mailbox: unloading the image");
+            let r = crate::gsa::call(GSA_CMD_UNLOAD_AOC, &[], GSA_MS);
+            say(out, &alloc::format!("4 mailbox unload: {r:?}"));
+        }
+    } else {
+        if state == Some(2) {
+            say(out, "4 GSA_AOC_SHUTDOWN over Trusty: the AoC into reset");
+            said.clear();
+            let r = crate::trusty::aoc_state_cmd(4, false, &mut said);
+            say_all(out, "4", &said);
+            if !matches!(r, Ok((_, 0, Some(1)))) {
+                say(out, &alloc::format!("4 stopped: GSA's shutdown answered {r:?}, not loaded (1); the AoC left as GSA holds it, fenced, no start armed: {}", words()));
+                return false;
+            }
+        }
+        if matches!(state, Some(1) | Some(2)) {
+            say(out, "4 the image unloaded over Trusty");
+            said.clear();
+            let r = crate::trusty::aoc_unload(false, &mut said);
+            say_all(out, "4", &said);
+            if !matches!(r, Ok((_, 0, _))) {
+                say(out, &alloc::format!("4 GSA's unload answered {r:?}"));
+            }
+        }
+    }
+    let now = gsa_state();
+    say(out, &alloc::format!("4 GSA's AoC state over its mailbox: {now:?} (0 wanted): {}", words()));
+    if now != Some(0) {
+        say(out, "4 stopped: GSA does not read inactive; the AoC left as GSA holds it (in reset when it reads 1), fenced, no start armed");
+        return false;
+    }
+    true
+}
+
+/// GSA_MB_CMD_UNLOAD_AOC_FW_IMG (gsa_mbox.h): the mailbox's form of the unload, for `gsa_down` when no Trusty session can be had.
+const GSA_CMD_UNLOAD_AOC: u32 = 92;
