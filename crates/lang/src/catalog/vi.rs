@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "người của bạn",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "micrô",
+        Msg::RightAlert => "âm báo",
+        Msg::RightAlarm => "báo thức, kể cả khi không làm phiền",
+        Msg::RightVoice => "giọng nói cuộc gọi",
         Msg::PagePeople => "mọi người",
         Msg::AddPerson => "thêm một người",
         Msg::NoPeopleYet => "chưa có ai",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "kiểm tra rung",
         Msg::Buzz => "rung",
         Msg::MotorDidNotPlay => "động cơ không rung (NFC đã tắt, hoặc trình điều khiển chưa chạy)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "từng loại âm thanh, dưới âm lượng",
+        Msg::ClassMedia => "đa phương tiện",
+        Msg::ClassVoice => "giọng nói cuộc gọi",
+        Msg::ClassAlert => "thông báo",
+        Msg::ClassAlarm => "báo thức",
+        Msg::PlaysOn => "phát trên",
+        Msg::OnSpeakers => "phát trên loa của thiết bị này",
+        Msg::Earpiece => "loa thoại",
+        Msg::Speakers => "loa ngoài",
+        Msg::WhenSilent => "phát khi im lặng",
+        Msg::InDnd => "phát khi không làm phiền",
+        Msg::AlertsFollow => "thông báo theo nhạc",
+        Msg::AlertsFollowNote => "khi nhạc lớn, thông báo to lên để nghe được, trong phòng yên tĩnh thì vẫn nhỏ; không bao giờ vượt mức của chính nó, và không có gì bị vặn nhỏ vì nó",
+        Msg::KistsPlayed => "các kist đã phát âm thanh",
+        Msg::NoKistPlayed => "chưa có kist nào phát âm thanh",
+        Msg::Muted => "đã tắt tiếng",
+        Msg::KistLevelsNeedKernel => "mức theo từng kist cần nhân mới hơn",
         // ---- the attest screen ----
         Msg::Attest => "chứng thực",
         Msg::Mint => "đúc",
@@ -660,6 +681,17 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("đã ghi âm, đỉnh thấp hơn mức tối đa ")?;
             num(o, f, d)?;
             o.write_str(" dB: đang phát lại")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            o.write_str("thấp hơn âm lượng ")?;
+            num(o, f, n)?;
+            o.write_str(" dB")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

@@ -30,10 +30,10 @@ use vsf::file_format::{VsfHeader, VsfSection};
 use vsf::types::EtType;
 use vsf::VsfType;
 
-/// The rights, by code (the index): the screen (`use display`), touch (`use touch`), a surface of its own, a key derived from the device's ira, its own vault domain, randomness, the GPS fix (`use gps`), the network (`use udp`), sound out (`use audio`, docs/AUDIO.md; 2026-11-11, appended so every code before it keeps its meaning), the cameras (`use camera`, docs/CAMERA.md: frames from the camera driver, asked; 2026-11-12 for Lumis, appended the same way), be you and the person's people (`use facets`, the identity service's endpoint, docs/FACETS.md "Be you" and "People": a binding of the kist's alias to the person's identity, and their people, all or chosen; 2026-11-13, appended the same way), Bluetooth (`use bt`, docs/BT.md "The client ops": scans, connections and credit-based channels as an LE central; 2026-11-24 for Lumis's accessories, appended the same way), the microphones (`use mic`, the audio service's second endpoint, docs/AUDIO.md "The mic right": the microphone mailbox and the capture ops, asked, and a privacy indicator while held; the owner, 2026-11-26: "mic will need wired up with a permission grant and an indication when being used", appended the same way).
-pub const RIGHTS: [&str; 16] = ["display", "touch", "surface", "ira", "domain", "entropy", "gps", "udp", "audio", "camera", "be_you", "people", "puck", "items", "bluetooth", "mic"];
+/// The rights, by code (the index): the screen (`use display`), touch (`use touch`), a surface of its own, a key derived from the device's ira, its own vault domain, randomness, the GPS fix (`use gps`), the network (`use udp`), sound out (`use audio`, docs/AUDIO.md; 2026-11-11, appended so every code before it keeps its meaning), the cameras (`use camera`, docs/CAMERA.md: frames from the camera driver, asked; 2026-11-12 for Lumis, appended the same way), be you and the person's people (`use facets`, the identity service's endpoint, docs/FACETS.md "Be you" and "People": a binding of the kist's alias to the person's identity, and their people, all or chosen; 2026-11-13, appended the same way), Bluetooth (`use bt`, docs/BT.md "The client ops": scans, connections and credit-based channels as an LE central; 2026-11-24 for Lumis's accessories, appended the same way), the microphones (`use mic`, the audio service's second endpoint, docs/AUDIO.md "The mic right": the microphone mailbox and the capture ops, asked, and a privacy indicator while held; the owner, 2026-11-26: "mic will need wired up with a permission grant and an indication when being used", appended the same way), and the sound classes past media (docs/AUDIO.md "The level tree"; the owner, 2026-11-29, building the four classes): `alert` (a notification's or a ring's sound, silenced by do not disturb), `alarm` (a sound that plays thru silent and do not disturb) and `voice` (a call's far end, the earpiece by default), each a send right on `audio` like the implicit one, the class its grant, which the kernel answers the service with (SYS_CALLER), all three asked and appended the same way.
+pub const RIGHTS: [&str; 19] = ["display", "touch", "surface", "ira", "domain", "entropy", "gps", "udp", "audio", "camera", "be_you", "people", "puck", "items", "bluetooth", "mic", "alert", "alarm", "voice"];
 /// What each right is, in a person's words, for the settings pages and the first-launch question.
-pub const MEANS: [&str; 16] = ["the screen", "touch", "a window of its own", "a key of this device", "its own storage", "randomness", "where you are", "the network", "sound", "the cameras", "be you", "your people", "a circle on the deck", "your things", "Bluetooth", "the microphones"];
+pub const MEANS: [&str; 19] = ["the screen", "touch", "a window of its own", "a key of this device", "its own storage", "randomness", "where you are", "the network", "sound", "the cameras", "be you", "your people", "a circle on the deck", "your things", "Bluetooth", "the microphones", "alert sounds", "alarms, even in do not disturb", "a call's voice"];
 /// A want the person said no to: an empty slot in the launch (process.rs `Object::Empty`).
 pub const EMPTY: u8 = 0xFF;
 /// Be you (docs/FACETS.md "Be you"): its code in [`RIGHTS`].
@@ -68,8 +68,10 @@ pub mod indicator {
     pub const MOTION: u32 = 4;
     /// A kist seeing the screen, once that is a right.
     pub const SCREEN: u32 = 5;
+    /// A kist making sound now (2026-11-29, docs/AUDIO.md "Per-kist dials"): marked by the kernel at its first stream's OPEN on `audio`, ended by the audio service once its last stream has played out (SYS_SOUND op 3), or with either's end.
+    pub const SOUND: u32 = 6;
     /// How many there are.
-    pub const COUNT: u32 = 6;
+    pub const COUNT: u32 = 7;
 
     /// The indicator a use of right `right` lights, if any: a Bluetooth use is one only while it scans (the kernel marks no other).
     pub fn of_right(right: u8) -> Option<u32> {
@@ -78,6 +80,7 @@ pub mod indicator {
             super::MIC => Some(MIC),
             super::GPS => Some(LOCATION),
             super::BLUETOOTH => Some(NEARBY),
+            super::AUDIO => Some(SOUND),
             _ => None,
         }
     }
@@ -85,6 +88,14 @@ pub mod indicator {
 
 /// The microphones (2026-11-26): a send right on the audio service's `mic` endpoint, the proof that opens the microphone mailbox and the only door to the capture ops; asked, never implicit, as `audio` (sound out) is. The kernel marks it in use for as long as the kist holds the mailbox's view (docs/KERNEL.md "Rights in use").
 pub const MIC: u8 = 15;
+/// Sound out: the implicit right (a send right on the audio service's `audio` endpoint), the class `media` with it (docs/AUDIO.md "The level tree").
+pub const AUDIO: u8 = 8;
+/// The alert class (2026-11-29, docs/AUDIO.md "The level tree"): a notification's or a ring's sound, silenced by do not disturb and by silent. Asked, never implicit: a send right on `audio` as the implicit one, the class its grant (the kernel's `Process::sound`, answered to the service by SYS_CALLER).
+pub const ALERT: u8 = 16;
+/// The alarm class: a sound that plays thru silent and do not disturb (the timer's end, an alarm), so asked apart from alerts.
+pub const ALARM: u8 = 17;
+/// The voice class: a call's far end, on the earpiece unless the speaker is picked; declared now, the call path to come.
+pub const VOICE: u8 = 18;
 
 /// A capsule's `items` section (STORE.md "Kinds, and the question asked"): each kind it makes and each it opens, with the developer's reason, signed with the rest of the capsule. A field `make` or `open` per kind: the kind (an idea, `hi`) and its reason (`a`), told apart by their types.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -1632,6 +1643,19 @@ mod tests {
         let (kist, wants) = declaration_sections(&Decl { name: String::from("Lumis"), wants: alloc::vec![(BLUETOOTH, String::from("to drive your camera mount"))] }, Some([5; 32]));
         let file = vsf::VsfBuilder::new().provenance_only().add_section_direct(kist).add_section_direct(wants.unwrap()).build().unwrap();
         assert_eq!(want_codes(&file).unwrap(), alloc::vec![BLUETOOTH]);
+    }
+
+    /// The sound classes past media (2026-11-29) are rights a capsule declares by name (codes 16 to 18, after the microphones), each asked; sound out itself stays implicit and lights the sound bead.
+    #[test]
+    fn the_sound_classes_are_asked_rights_by_name() {
+        assert_eq!((RIGHTS[ALERT as usize], RIGHTS[ALARM as usize], RIGHTS[VOICE as usize]), ("alert", "alarm", "voice"));
+        assert!(asked_right(ALERT) && asked_right(ALARM) && asked_right(VOICE) && !asked_right(AUDIO));
+        assert_eq!(RIGHTS.len(), MEANS.len());
+        let (kist, wants) = declaration_sections(&Decl { name: String::from("Timer"), wants: alloc::vec![(ALARM, String::from("to ring when the time is up")), (ALERT, String::from("a chime at each lap"))] }, Some([5; 32]));
+        let file = vsf::VsfBuilder::new().provenance_only().add_section_direct(kist).add_section_direct(wants.unwrap()).build().unwrap();
+        assert_eq!(want_codes(&file).unwrap(), alloc::vec![ALARM, ALERT]);
+        assert_eq!(indicator::of_right(AUDIO), Some(indicator::SOUND));
+        assert!(indicator::SOUND < indicator::COUNT && indicator::COUNT <= 8);
     }
 
     /// The `items` section reads back as written, with the capsule's other sections; a capsule without one declares no kinds; a field neither make nor open refuses it.

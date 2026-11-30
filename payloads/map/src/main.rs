@@ -40,6 +40,8 @@ mod jam;
 mod pair;
 // The Sound page's speaker, microphone and buzz tests (owner, 2026-11-22; on Developer until 2026-11-24).
 mod devtest;
+// The Sound page's level tree (2026-11-29, docs/AUDIO.md "The level tree"): the classes' levels, rules and sinks, and a dial and a mute a kist.
+mod sound;
 // The settings' colour by wavelength and their pages as cards (owner, 2026-11-28; COMPOSITOR.md "Cards").
 mod look;
 mod sheet;
@@ -897,6 +899,17 @@ impl Batch {
         m[5..7].copy_from_slice(&(r.clamp(0, 65535) as u16).to_le_bytes());
         self.op(&m);
     }
+    /// A face as a ferros_puck list (display op 92, 2026-11-29): the Sound page's kist dials (ferros_faces::rotary, the pucks' gauge), in a circle of radius `r` at (x, y).
+    fn dial(&mut self, x: i64, y: i64, r: i64, list: &[u8]) {
+        let mut m = Vec::with_capacity(7 + list.len());
+        m.push(92);
+        // The clamps are the fields' own ranges, as for every op the display reads.
+        m.extend_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
+        m.extend_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
+        m.extend_from_slice(&(r.clamp(0, 65535) as u16).to_le_bytes());
+        m.extend_from_slice(list);
+        self.op(&m);
+    }
     fn disc(&mut self, x: i64, y: i64, r: i64, colour: u32) {
         let mut m = [0u8; 11];
         m[0] = 16;
@@ -1085,6 +1098,14 @@ enum Choice {
     MicListen,
     MicPick(u8),
     RecordPlay,
+    /// The Sound page's level tree (sound.rs, 2026-11-29): a class's level under the volume (its slider, audio's class code); whether a class plays in silent or in do not disturb (the knob's slot, `control::SOUND_SILENT` or `SOUND_SLEEP`, and the class); the alert that follows the music; a kist's dial and its mute (by its place in `sound_nodes`).
+    ClassLevel(u8),
+    SoundRule(u8, u8),
+    SoundFollow,
+    KistLevel(u8),
+    KistMute(u8),
+    /// A sound row on the permissions page: the Sound page opened at that kist's dial (its place in the person's list).
+    SoundAt(u8),
     /// One of the theme swatches.
     Theme(u8),
     /// The UI scale slider (preference 14), half to twice: the scale decided by x.
@@ -1307,6 +1328,13 @@ fn right_name(r: usize) -> &'static str {
     }
     if r == ferros_kist::MIC as usize {
         return tr(Msg::RightMic);
+    }
+    // The sound classes past media (2026-11-29): alert sounds, alarms, a call's voice.
+    match r as u8 {
+        ferros_kist::ALERT => return tr(Msg::RightAlert),
+        ferros_kist::ALARM => return tr(Msg::RightAlarm),
+        ferros_kist::VOICE => return tr(Msg::RightVoice),
+        _ => {}
     }
     NAMES.get(r).map_or(ferros_kist::MEANS[r], |m| tr(*m))
 }
@@ -1824,6 +1852,12 @@ struct Map {
     wifi: wifi::Picker,
     /// The Sound page's tests (devtest.rs), never stored.
     tests: devtest::Tests,
+    /// The Sound page's kists (sound.rs), as the kernel listed them when the page was last drawn: a dial's `Choice::KistLevel` and a mute's `Choice::KistMute` carry their place here. Empty on a kernel that keeps none.
+    sound_nodes: Vec<ferros_sys::Node>,
+    /// The kist whose dial the Sound page opens scrolled to (a sound row tapped on the permissions page; owner, 2026-11-28: the sound bead's tap "opens that kist's dial"), until the page has been drawn with it in view.
+    sound_focus: Option<[u8; 32]>,
+    /// The page drawn again at the main loop's next pass (the Sound page scrolled to a dial while it was being drawn).
+    again: bool,
     /// How many adds this map has started (`TAG_ADD`'s values).
     tag_adds: u64,
     /// The kist this map last asked init to launch and was told "started" (ferros_kist::launch::STARTED), with the kists' bell count as it stood then (KISTS_WORD): a launch the kernel did not start after all comes back with a later count (ferros_sys::not_started), and only that one is said. Dropped once it is said.
@@ -4017,7 +4051,7 @@ impl Map {
             } else {
                 sh.row(b, *y);
             }
-            let opens = !heading && matches!(what, Some(Choice::Card(_) | Choice::Link(_)));
+            let opens = !heading && matches!(what, Some(Choice::Card(_) | Choice::Link(_) | Choice::SoundAt(_)));
             let (x, align, width) = if heading { (cx, 1, 2 * half - uu(2, 1)) } else { (gut, 0, edge - gut - if opens { uu(2, 1) } else { 0 }) };
             let fits = (width * 8 / (px * 5)) as usize;
             let colour = if heading { colour } else { sh.ink(colour) };
@@ -5124,6 +5158,81 @@ impl Map {
                     _ => typed::ALL[typed::VOLUME].now(),
                 };
                 row(self, b, &mut y, small, grey(), say(Say::UnderFullScale(devtest::level_under(vol))).as_str(), None);
+                // The level tree (2026-11-29, docs/AUDIO.md "The level tree"; sound.rs): each class a card, its level under the volume (a slider, live under the finger, kept at the lift), where it plays, and whether it plays in silent and in do not disturb (the rule per class); then the alert that follows the music; then every kist that has played, its dial and its mute.
+                let k = sound::knobs();
+                label(b, &mut y, tr(Msg::SoundLevels));
+                for (class, name) in [(ferros_sys::audio::MEDIA, Msg::ClassMedia), (ferros_sys::audio::ALERT, Msg::ClassAlert), (ferros_sys::audio::ALARM, Msg::ClassAlarm), (ferros_sys::audio::VOICE, Msg::ClassVoice)] {
+                    let what = Choice::ClassLevel(class);
+                    let down = match self.slide {
+                        Some((c, t)) if c == what => sound::down_at(t),
+                        _ => k.down[class as usize],
+                    };
+                    fact(b, &mut y, tr(name), say(Say::UnderVolume(sound::db(down))).as_str());
+                    slider(self, b, &mut y, what);
+                    // Where it plays (owner: "if my device rings, it should ring ... my Tesla should keep playing music"): media on the sink chosen (this device's speakers, the one there is), alerts and alarms always on this device's speakers, a call's voice on the earpiece or the speakers.
+                    if class == ferros_sys::audio::VOICE {
+                        row(self, b, &mut y, note, grey(), tr(Msg::PlaysOn), None);
+                        let names = [tr(Msg::Earpiece), tr(Msg::Speakers)];
+                        let now = (k.voice_sink == ferros_sys::audio::SINK_SPEAKERS) as usize;
+                        radios(self, b, &mut y, &names, now, &|v| Choice::KnobSet(ferros_sys::control::SOUND as u8, ferros_sys::control::SOUND_VOICE_SINK as u8, v as u8));
+                    } else {
+                        row(self, b, &mut y, note, grey(), tr(Msg::OnSpeakers), None);
+                    }
+                    let bit = ferros_sys::audio::class_bit(class);
+                    mark(self, b, &mut y, 50, tr(Msg::WhenSilent), k.silent & bit != 0, Some(Choice::SoundRule(ferros_sys::control::SOUND_SILENT as u8, class)));
+                    mark(self, b, &mut y, 50, tr(Msg::InDnd), k.sleep & bit != 0, Some(Choice::SoundRule(ferros_sys::control::SOUND_SLEEP as u8, class)));
+                    split(b, &mut y);
+                }
+                mark(self, b, &mut y, 50, tr(Msg::AlertsFollow), k.follow, Some(Choice::SoundFollow));
+                notes(b, &mut y, tr(Msg::AlertsFollowNote));
+                // The kists that have played (the kernel's nodes), each a rotary dial on its row (a drag across the row turns it, live, kept at the lift) with its name beside it, and a mute under it; a live one's dial carries what it is playing at now as its inner arc.
+                label(b, &mut y, tr(Msg::KistsPlayed));
+                match sound::nodes(cap(self.grants, S_SETTINGS)) {
+                    None => {
+                        self.sound_nodes.clear();
+                        row(self, b, &mut y, small, grey(), tr(Msg::KistLevelsNeedKernel), None);
+                    }
+                    Some(ns) if ns.is_empty() => {
+                        self.sound_nodes.clear();
+                        row(self, b, &mut y, small, grey(), tr(Msg::NoKistPlayed), None);
+                    }
+                    Some(ns) => {
+                        self.sound_nodes = ns;
+                        let rd = uu(2, 1);
+                        let mut list = [0u8; ferros_puck::LIST_MAX];
+                        for i in 0..self.sound_nodes.len() {
+                            let mut n = self.sound_nodes[i];
+                            let what = Choice::KistLevel(i as u8);
+                            // A dial under a finger shows where the finger has it (the kernel has the same, set live).
+                            if let Some((c, t)) = self.slide {
+                                if c == what {
+                                    n.down = sound::down_at(t);
+                                }
+                            }
+                            // The page asked to open at this kist's dial: the scroll that puts it a third of the way down the band, once.
+                            if self.sound_focus == Some(n.thing) && live {
+                                self.sound_focus = None;
+                                let (_, top, bottom) = self.bands();
+                                let want = y - y0 - (bottom - top) / 3;
+                                // WHY the bounds: the dial may sit near the page's top (no scroll needed) or its end (no further than the page scrolls).
+                                if want > 0 {
+                                    self.scroll = want.min(self.scroll_max(p));
+                                    self.again = true;
+                                }
+                            }
+                            sh.row(b, y);
+                            let words = if n.muted { devtest::line(tr(Msg::Muted)) } else { say(Say::Decibels(sound::db(n.down))) };
+                            let len = sound::dial(&n, sound::level(&n.thing), words.as_str(), &mut list);
+                            b.dial(gut + rd, y - uu(1, 2), rd, &list[..len]);
+                            let name = sound::name(&self.kists, &n.thing);
+                            b.text(gut + 2 * rd + uu(1, 1), y, small as u16, white(), 0, name.as_str());
+                            sh.tap(self, y - rd - uu(1, 1), y + rd, what);
+                            sh.at(y + rd - uu(1, 2));
+                            y += rd + uu(2, 1);
+                            mark(self, b, &mut y, 50, tr(Msg::Muted), n.muted, Some(Choice::KistMute(i as u8)));
+                        }
+                    }
+                }
                 y += uu(1, 1);
                 label(b, &mut y, tr(Msg::SpeakerTest));
                 rows(self, b, &mut y, note, grey(), tr(Msg::NoSpeakerProtection));
@@ -5913,7 +6022,9 @@ impl Map {
                         let mut l = Line::new();
                         self.user_name(&who, &mut l);
                         let _ = write!(l, " \u{B7} {}", right_name(r[0] as usize));
-                        let card = who.and_then(|c| self.kists.kists.iter().position(|k| k.capsule == c)).map(|ki| Choice::Card(ki as u8));
+                        // A kist making sound opens the Sound page at its dial (owner, 2026-11-28: the sound bead's tap "opens that kist's dial"); any other row its card.
+                        let at = who.and_then(|c| self.kists.kists.iter().position(|k| k.capsule == c));
+                        let card = at.map(|ki| if r[0] == ferros_kist::AUDIO { Choice::SoundAt(ki as u8) } else { Choice::Card(ki as u8) });
                         row(self, b, &mut y, uu(5, 4), white(), l.as_str(), card);
                     }
                     split(b, &mut y);
@@ -6000,6 +6111,9 @@ impl Map {
                 s.place(s.now())
             }
             Choice::ChargeCap => charge::place(charge::now_mv()),
+            Choice::ClassLevel(c) => sound::place(sound::knobs().down[c as usize]),
+            // WHY `get`: the place is the last draw's list, and a list taken since may be shorter (the kernel's document stored from the bridge).
+            Choice::KistLevel(i) => self.sound_nodes.get(i as usize).map_or(1., |n| sound::place(n.down)),
             _ => 0.,
         }
     }
@@ -6034,6 +6148,23 @@ impl Map {
             Choice::TestLevel => self.tests.level = devtest::level_of(t),
             Choice::BuzzWave => self.tests.wave = devtest::wave_of(t),
             // A typed setting: its byte applied live as it changes (`set_pref_live`), kept at the lift (`slide_done`; owner, 2026-11-08, of brightness: written into the vault at every 32nd of a stop, a commit under the kernel lock each, the settings ran at 20 fps). A kernel from before refuses the live call: then kept at once. The torch's: its level asked of it while it is lit (dark, the level waits for the next light), the rest read again by it (`torch_apply`, only while lit).
+            // A class's level (2026-11-29, sound.rs): in effect as it changes, kept at the lift (`typed_kept`).
+            Choice::ClassLevel(c) => {
+                let d = sound::down_at(t);
+                if d != sound::knobs().down[c as usize] {
+                    ferros_sys::control_live(cap(self.grants, S_SETTINGS), ferros_sys::control::SOUND, ferros_sys::control::SOUND_DOWN + c as u64, d as u64);
+                }
+            }
+            // A kist's dial: the kernel's node set live and the audio service told for the streams it plays (the worker), kept at the lift.
+            // WHY `get_mut`: as `slider_rest`'s.
+            Choice::KistLevel(i) => {
+                let d = sound::down_at(t);
+                if let Some(n) = self.sound_nodes.get_mut(i as usize).filter(|n| n.down != d) {
+                    n.down = d;
+                    ferros_sys::sound::set_live(cap(self.grants, S_SETTINGS), n);
+                    sound::push();
+                }
+            }
             Choice::Typed(i) => {
                 let s = typed::ALL[i as usize];
                 let v = s.value(t);
@@ -6285,9 +6416,23 @@ impl Map {
     }
     /// A typed setting as its slider left it, kept in the vault (the drag applied it live); anything else, nothing.
     fn typed_kept(&self, what: Choice) {
-        if let Choice::Typed(i) = what {
-            let p = typed::ALL[i as usize].pref;
-            ferros_sys::set_pref(cap(self.grants, S_SETTINGS), p, ferros_sys::pref(p));
+        let settings = cap(self.grants, S_SETTINGS);
+        match what {
+            Choice::Typed(i) => {
+                let p = typed::ALL[i as usize].pref;
+                ferros_sys::set_pref(settings, p, ferros_sys::pref(p));
+            }
+            // The sound's sliders (2026-11-29): what the drag left in effect, kept.
+            Choice::ClassLevel(c) => {
+                ferros_sys::control(settings, ferros_sys::control::SOUND, ferros_sys::control::SOUND_DOWN + c as u64, sound::knobs().down[c as usize] as u64);
+            }
+            Choice::KistLevel(i) => {
+                // WHY `get`: as `slider_rest`'s.
+                if let Some(n) = self.sound_nodes.get(i as usize) {
+                    ferros_sys::sound::set(settings, n);
+                }
+            }
+            _ => {}
         }
     }
     /// The settings' row under a panel point, as the last frame laid them out.
@@ -6305,7 +6450,7 @@ impl Map {
         if self.swipe == 0 {
             self.swipe = if dx.abs() >= dy.abs() { 1 } else { 2 };
             // Across, from a slider: the drag is the slider's (3), not the strip's; up and down still scrolls the page.
-            if self.swipe == 1 && matches!(self.row_at(start.1, start.2), Some(Choice::Scale | Choice::Typed(_) | Choice::TestLevel | Choice::BuzzWave | Choice::ChargeCap)) {
+            if self.swipe == 1 && matches!(self.row_at(start.1, start.2), Some(Choice::Scale | Choice::Typed(_) | Choice::TestLevel | Choice::BuzzWave | Choice::ChargeCap | Choice::ClassLevel(_) | Choice::KistLevel(_))) {
                 self.swipe = 3;
             }
         }
@@ -7007,7 +7152,7 @@ impl Map {
                         }
                     }
                     // A slider tapped: its knob and its value there at once, as a drag would leave them; the scale is kept now (the lift that wrote a drag's has passed).
-                    Some(c @ (Choice::Scale | Choice::Typed(_) | Choice::TestLevel | Choice::BuzzWave | Choice::ChargeCap)) => {
+                    Some(c @ (Choice::Scale | Choice::Typed(_) | Choice::TestLevel | Choice::BuzzWave | Choice::ChargeCap | Choice::ClassLevel(_))) => {
                         self.slide_to(c, sx);
                         let t = self.slide.map(|s| s.1);
                         self.slide = None;
@@ -7026,6 +7171,38 @@ impl Map {
                         }
                     }
                     Some(Choice::ScopeSet(v)) => set(self, ferros_sys::PREF_SCOPE, v),
+                    // The sound's rule per class (2026-11-29): a class in or out of silent's or do not disturb's rule, kept.
+                    Some(Choice::SoundRule(slot, class)) => {
+                        let k = sound::knobs();
+                        let mask = if slot as u64 == ferros_sys::control::SOUND_SILENT { k.silent } else { k.sleep };
+                        if !ferros_sys::control(cap(self.grants, S_SETTINGS), ferros_sys::control::SOUND, slot as u64, (mask ^ ferros_sys::audio::class_bit(class)) as u64) {
+                            console(self.grants, b"map: the kernel did not take the sound's rule\n");
+                        }
+                    }
+                    Some(Choice::SoundFollow) => {
+                        let on = sound::knobs().follow;
+                        if !ferros_sys::control(cap(self.grants, S_SETTINGS), ferros_sys::control::SOUND, ferros_sys::control::SOUND_FOLLOW, !on as u64) {
+                            console(self.grants, b"map: the kernel did not take the alerts' follow\n");
+                        }
+                    }
+                    // A kist's mute, kept by the kernel and heard by the audio service at once (the worker).
+                    // WHY `get_mut`: as `slider_rest`'s.
+                    Some(Choice::KistMute(i)) => {
+                        if let Some(n) = self.sound_nodes.get_mut(i as usize) {
+                            n.muted = !n.muted;
+                            ferros_sys::sound::set(cap(self.grants, S_SETTINGS), n);
+                            sound::push();
+                        }
+                    }
+                    // A sound row on the permissions page: the Sound page at that kist's dial.
+                    // WHY `get`: the row's place is the last draw's list of the person's kists.
+                    Some(Choice::SoundAt(ki)) => {
+                        if let Some(k) = self.kists.kists.get(ki as usize) {
+                            self.sound_focus = Some(*k.thing().as_bytes());
+                            self.show_page("sound");
+                            return;
+                        }
+                    }
                     // The torch on at its level (and its strobe and timeout, which it reads itself) or off (its quick circle's tap until 2026-11-12, which opens this page now); one not heard from yet is asked to light (its first call starts it).
                     Some(Choice::LiveAnswer) => {
                         self.live_answer(true);
@@ -7044,6 +7221,8 @@ impl Map {
                     Some(Choice::ReleaseLook) => self.release_look(),
                     // The tests (devtest.rs): the speaker's buttons act while held (`devtest::pass`), so their tap does nothing more.
                     Some(Choice::SpeakerHold(_)) => {}
+                    // A kist's dial turns under a drag across its row; a tap leaves it as it is.
+                    Some(Choice::KistLevel(_)) => {}
                     Some(Choice::Buzz) => devtest::buzz(self.tests.wave),
                     Some(Choice::MicListen) => {
                         self.tests.listening = !self.tests.listening;
@@ -7629,6 +7808,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         tag_said: 0,
         wifi: wifi::Picker::new(),
         tests: devtest::Tests::new(),
+        sound_nodes: Vec::new(),
+        sound_focus: None,
+        again: false,
         tag_adds: 0,
         unstow_armed: None,
         person_armed: None,
@@ -7905,6 +8087,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut size_seen = 0u32;
     // GPS's claims as the permissions and GPS pages were last drawn with them (CLAIMS_WORD, the kernel's doorbell): a change draws them again.
     let mut claims_seen = 0u64;
+    // The Sound page's live levels as last drawn (sound.rs `pass`).
+    let mut sound_seen = 0u64;
     // `gps_watch`'s copy last taken (its sequence count).
     let mut gps_seen = 0u32;
     // Whether the GPS page showed (with GPS on and the screen on) at the last pass: its claim follows it.
@@ -7954,6 +8138,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     ferros_sys::thread_spawn(devtest::worker, unsafe { &mut *(&raw mut TEST_STACK) }, grants);
     static mut METER_STACK: [u8; 1 << 13] = [0; 1 << 13];
     ferros_sys::thread_spawn(devtest::meter, unsafe { &mut *(&raw mut METER_STACK) }, grants);
+    // The Sound page's live dials and the kists' levels told to the audio service (sound.rs), on a thread of its own.
+    static mut SOUND_STACK: [u8; 1 << 14] = [0; 1 << 14];
+    ferros_sys::thread_spawn(sound::worker, unsafe { &mut *(&raw mut SOUND_STACK) }, grants);
     // The claims' doorbell (SYS_CLAIM op 4): the kernel writes GPS's claims into CLAIMS_WORD at every change. A kernel from before refuses it, and "using now" is then read only as a page draws.
     if !ferros_sys::claim::doorbell(cap(grants, S_SETTINGS), &CLAIMS_WORD) {
         console(grants, b"map: the kernel has no claims doorbell\n");
@@ -8197,6 +8384,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         page_dirty |= wifi::pass(&mut map, open && page == "WiFi") && open && page == "WiFi";
         // The Sound page's tests (devtest.rs): the speaker's button followed as it is held and let go, the meter while it listens; an answer draws the page again.
         page_dirty |= devtest::pass(&mut map, open && page == "sound");
+        // The Sound page's live dials (sound.rs): the worker's levels moved while it shows.
+        page_dirty |= sound::pass(open && page == "sound", &mut sound_seen);
         // The driver rang (`gps_watch` published what it read): taken in, and the GPS page drawn again while it holds its claim.
         if let Some((seq, v)) = gps_take(gps_seen) {
             gps_seen = seq;
@@ -8209,7 +8398,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let c = CLAIMS_WORD.load(core::sync::atomic::Ordering::Acquire);
         if c != claims_seen {
             claims_seen = c;
-            page_dirty |= open && matches!(page, "permissions" | "GPS");
+            // A kist's sound mark began or ended (2026-11-29): the Sound page's list and its live dials too.
+            sound::rang();
+            page_dirty |= open && matches!(page, "permissions" | "GPS" | "sound");
         }
         // A link's bell (its measures, tracks or detail moved; SYS_BELL): its page and Connections drawn again while they show, the GPS page among them, since its driver publishes the satellites and the accuracy after the fix messages its own doorbell answers to. The facts' bell (the battery, the processes, the vault's keys, the chip's heat): About.
         for (s, w) in BELLS.iter().enumerate() {
@@ -8257,6 +8448,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
             t + hz - past
         });
+        page_dirty |= core::mem::take(&mut map.again);
         if page_dirty && !map.settling {
             map.draw();
         }

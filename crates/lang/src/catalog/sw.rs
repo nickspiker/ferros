@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "watu wako",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "maikrofoni",
+        Msg::RightAlert => "sauti za tahadhari",
+        Msg::RightAlarm => "kengele, hata wakati wa usinisumbue",
+        Msg::RightVoice => "sauti ya simu",
         Msg::PagePeople => "watu",
         Msg::AddPerson => "ongeza mtu",
         Msg::NoPeopleYet => "hakuna bado",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "jaribio la mtetemo",
         Msg::Buzz => "tetema",
         Msg::MotorDidNotPlay => "mota haikutetema (NFC imezimwa, au kiendeshi chake hakijawaka)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "kila aina ya sauti, chini ya kiwango cha sauti",
+        Msg::ClassMedia => "midia",
+        Msg::ClassVoice => "sauti ya simu",
+        Msg::ClassAlert => "tahadhari",
+        Msg::ClassAlarm => "kengele",
+        Msg::PlaysOn => "inacheza kwenye",
+        Msg::OnSpeakers => "inacheza kwenye spika za kifaa hiki",
+        Msg::Earpiece => "spika ya sikio",
+        Msg::Speakers => "spika",
+        Msg::WhenSilent => "inacheza wakati wa kimya",
+        Msg::InDnd => "inacheza wakati wa usinisumbue",
+        Msg::AlertsFollow => "tahadhari zinafuata muziki",
+        Msg::AlertsFollowNote => "juu ya muziki mkubwa tahadhari hupanda ili isikike, katika chumba kimya hubaki ndogo; haizidi kiwango chake yenyewe, na hakuna kinachopunguzwa kwa ajili yake",
+        Msg::KistsPlayed => "kist zilizowahi kucheza",
+        Msg::NoKistPlayed => "hakuna kist iliyocheza sauti bado",
+        Msg::Muted => "imenyamazishwa",
+        Msg::KistLevelsNeedKernel => "viwango kwa kila kist vinahitaji kiini kipya zaidi",
         // ---- the attest screen ----
         Msg::Attest => "thibitisha",
         Msg::Mint => "zalisha",
@@ -660,6 +681,17 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("imerekodiwa, kilele chake dB ")?;
             num(o, f, d)?;
             o.write_str(" chini ya kiwango kamili: inachezwa tena")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            o.write_str("dB ")?;
+            num(o, f, n)?;
+            o.write_str(" chini ya kiwango cha sauti")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            o.write_str("dB ")?;
+            num(o, f, n)?;
             Ok(())
         }
         Say::RomWaveform(n) => {

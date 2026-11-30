@@ -65,7 +65,7 @@ kist ── call `audio` (the right) ──▶ audio service (payloads/audio)
   The kernel makes it a send right on the `audio` endpoint (process.rs `kist_object`).
 - **The format:** one for everything, the one the AoC's entry point is set up for: 48 kHz, two channels interleaved, signed 16-bit little-endian.
   Integer, not float: it is what the AoC's ring carries (Android's back end for TDM0 is `S16_LE`, aoc_alsa_card.c:245), so nothing is converted twice, and a kist converts once at the edge (the Genesis core's f64 by a `1 << 15` scale and the cast).
-- **The calls** (ferros_sys `audio`, the protocol's one copy): `OPEN` a class (media or alert), and optionally the ring's frames as a log2 → a handle and the shape (the ring given among it); `WRITE` the handle and up to 1021 frames (and no more than its ring) → answered once all are in the stream's ring; `CLOSE`; `GAIN` the stream's own level; `STATE`, `TONE`, `SIGGEN` for the bring-up.
+- **The calls** (ferros_sys `audio`, the protocol's one copy, crates/sys/src/audio.rs since 2026-11-29): `OPEN` a class (media, alert, voice or alarm: "The level tree" below; a kist opens media with the implicit right and each other class only with that class's right), and optionally the ring's frames as a log2 → a handle and the shape (the ring given among it); `WRITE` the handle and up to 1021 frames (and no more than its ring) → answered once all are in the stream's ring; `CLOSE`; `GAIN` the stream's own level, at most unity; `STATE`, `TONE`, `SIGGEN` for the bring-up; `KIST` and `LEVELS` for the Sound page alone.
 - **The ring and the doorbell:** each stream has a ring in the service, as long as its opener asks (`OPEN`'s third byte, the frames as a log2, since 2026-11-28): the default, when it names none, 2^10 frames (21.3 ms), for the latency-sensitive classes (a call's voice, an alert); Aemulus asks 2^11 (42.7 ms).
   The ask is the stream's own, not a size the service fixes: a power of two of at least a period (the mix takes a period at a time, so a smaller ring would run short every period) and under 2^32 (the reply's u32, 16 GiB, past any device's memory), from the service's heap, which grows as asked (ferros_heap's `ArcHeap`); an ask of 2^16 frames or more is taken if memory allows, and one the heap cannot give is refused, the reason on the console.
   The reason (measured 2026-11-28, the owner: "The audio chatters a bit in Aemulus"): Aemulus writes each frame's 801 frames in one write, held until they fit, so in 2^10 a write landed with the ring 801 to 1024 frames full (16.7 to 21.3 ms), and the next came a whole frame's work later; its longest frames, 13.7 to 16.1 ms of emulation on the A715s plus the picture, ran the ring dry, an underrun heard.
@@ -81,12 +81,11 @@ kist ── call `audio` (the right) ──▶ audio service (payloads/audio)
 
 ### Mixing
 
-- Each period (256 frames, 5.3 ms) every live stream is mixed in i32: its sample times its gain times the device's volume, the gains in Q15.
-- **Volume** (preference 46, `volume`, a device setting, SETTINGS.md): 1-255, each step a 16th of an octave of amplitude, 255 full scale; 0, never set, is two octaves down.
-  A level is a gain by shifts and a 16-entry table (ferros_sys `audio::gain_q15`), so equal steps of a ring sound like equal steps.
-  Nothing sets it yet: the quick row's sound circle has no page (QUICK.md), and the audio page is where its ring goes.
-- **The sound mode and do not disturb** (preferences 39 and 40): a stream is media (games, music, a call's voice) or an alert (a notification, a ring).
-  Media plays in every mode; an alert plays only in sound and not while do not disturb is on, its frames still taken so its writer keeps time.
+- Each period (256 frames, 5.3 ms) every live stream is mixed in i32: its sample times its level tree's one gain ("The level tree" below), the gains in Q15.
+- **Volume** (preference 46, `volume`, a device setting, SETTINGS.md): 1-255, each step a 16th of an octave of amplitude, 255 full scale; 0, never set, is two octaves down; the tree's root.
+  A level is a gain by shifts and a 16-entry table (ferros_sys `audio::gain_q15`, `gain_down`), so equal steps of a slider sound like equal steps.
+  Set on the Sound page (its slider) and by the volume keys ("The rocker" below).
+- **The sound mode and do not disturb** (preferences 39 and 40) are a rule per class since 2026-11-29 ("The level tree"): a class the rule silences has its frames still taken, so its writer keeps time.
   Vibrate's buzz is the haptics driver's, not this service's.
 - **The rails:** the sum is the one place a sample can leave i16's range; it is held to the rails there, the reason in mix.rs `rail` (a sample that wrapped would jump full scale the wrong way, a crack the unprotected speaker must never get).
 
@@ -120,11 +119,11 @@ In bypass the right amplifier takes the second slot (DAC_PCM1_SRC = ASPRX2) itse
 
 - The rails: a hard hold now; a smooth knee near full scale would distort less when streams sum loud.
 - The volume's page and the sound circle's ring.
-- Whether a kist with `audio` may also open an alert stream, or alerts are a separate right.
+- Answered 2026-11-29 (the owner: "Yup. I'd get on that"): alerts, alarms and a call's voice are rights of their own ("The level tree").
 - Bluetooth and USB sinks: the same service, later. (The microphones are built: "Microphones" below.)
 - The microphones' gain: ferros sets none but the DC blocker, so the AoC's own defaults apply, and the first capture on the Pro (2026-11-22, a quiet room at night) peaked about 78 dB under full scale. Android sets a record soft gain of -40 dB at boot and raises it per use (5 dB unprocessed, 22 dB handset: mixer_paths.xml:240, :757-758, :847-848), by INPUT_SET_PARAMETER block 136, component 30, key 16 (hw.c:2236-2255; whole dB or float bits unknown, hw.c:2245), and the hardware gain by SET_MIC_HIGH_POWER_HW_GAIN (254, centibels, -720 to 240). Which gain a use wants (a call, a recording, a level meter) and who sets it is a decision still to make; the recording's playback is scaled from its own peak meanwhile, so the level heard does not depend on it.
 
-## The level tree (the owner's direction, 2026-11-28; a design, nothing of it built)
+## The level tree (the owner's direction, 2026-11-28; built 2026-11-29, "Built" at its end)
 
 The owner, 2026-11-28, on classes: "Four on audio sounds good but don't build it yet"; on the shape below: "Yup, that's the direction".
 
@@ -141,6 +140,48 @@ There is no state where a child's dial is "over" the master, so nothing clamps a
 - **Loudness per class:** an alarm at the same setting is louder than media by a ratio set once (the class offset), and the rocker moves the class that is playing: the alarm while an alarm sounds, voice during a call, media otherwise.
 - **The sink is a class property, and the owner's hard rule:** "if my device rings, it should ring, same with alerts, the device should make the noise and my Tesla should keep playing music without my Facebook dinging going on". Media goes to the chosen sink (the car over Bluetooth, a USB device, the speakers); alerts and rings go to the device's own speakers, never to the media sink, by default; voice goes to the hands-free path when one is up, else the earpiece. The Sound page gets, per class, where it plays: the device, the media's sink, or both, with those defaults.
 - **Nothing new on the wire:** the class byte is already on `OPEN`, and the kist node is the stream's owner, which the kernel knows from the call.
+
+### Built (2026-11-29; the owner: "Yup. I'd get on that ... building out the audio as discussed. I'll leave your ducking idea in and I'll let you know if it irritates me")
+
+Host-tested; the audio service, the map and the display stored on the Pro; the kernel's part built and waiting for the owner's reload, so on the Pro's kernel today a kist opens media alone, every class is at its default, and no kist has a node (each piece below says what an older kernel gives).
+
+**1. Four classes on `OPEN`, each a right.**
+- `MEDIA` 0 (the implicit right's, the default: Aemulus's `[OPEN, 0, 11]` unchanged), `ALERT` 1, `VOICE` 2, `ALARM` 3 (ferros_sys `audio`).
+- `alert`, `alarm` and `voice` are rights 16, 17 and 18 (ferros_kist `ALERT`, `ALARM`, `VOICE`; their words in every language, `Msg::RightAlert` and on), asked once like every right; each a send right on `audio` like the implicit one, the class being the grant itself.
+- The kernel keeps the classes a kist was granted at its launch (`Process::sound`) and answers them with the caller's holds (SYS_CALLER: `CALLER_ALERT`, `CALLER_ALARM`, `CALLER_VOICE`, bits 10 to 12); the service opens a class only for a kist that holds it (`audio::may_open`), a process that is no kist (the system's own: the map's tests) any class. Refused: `[1]`, said on the console ("a stream of class A#3 refused: the kist was not granted it").
+- On the Pro (the new service on the old kernel): an OPEN of no class (`0009` from epcall) refused at once and silently, the service ending after it; `STATE` answered with the classes playing in its fourth byte.
+
+**2. The level as a tree.**
+- A stream's gain is `gain_down(255 - volume + class + kist) × its own`, the three distances summed in sixteenths of an octave (a u32, at most 764) and turned into one gain by one table read and one shift (ferros_sys `audio::gain_down`: a shift past the word is silence, never a wrap, its WHY there), times the stream's own (`GAIN`, refused past unity since 2026-11-29). Computed once a stream a turn (mix.rs `Rule::gain`).
+- Every node only takes away, so the volume is the one ceiling: tested over levels, class and kist offsets and stream gains (`the_volume_is_the_one_ceiling`).
+- A gain that changes (a dial, a volume step, a mute, a stream's start) is reached along a smoothstep across the turn (mix.rs `ramp`: 3t² - 2t³, its slope 0 at both ends, so turns joined have no step and no kink); a new stream fades in over its first turn. Tested: first frame within 2^-10 of the old gain, last at the new, the end steps under a sixteenth of the middle's.
+- The class nodes are the kernel's sound knobs (ferros_sys control `SOUND`, link 9; settings `sound_down_media`, `sound_down_alert`, `sound_down_voice`, `sound_down_alarm`), read by the clock thread once a turn (main.rs `rule_now`); a kernel from before answers no block and every class is at its default.
+- The kist node is the stream's owner as the kernel knows it from the call (SYS_CALLER x2 = 2 at each OPEN: the kist's thing, ferros_thing `kist`, the same across its versions; its level under its class; muted). The kernel makes a kist a node at its first OPEN ever and keeps every node in the settings document (`kist_sound`, one field a kist). The service holds each stream's node and the Sound page tells it a change for the streams it is playing (`KIST`).
+- The stream node is the existing `GAIN`.
+
+**3. Do not disturb is a rule per class** (`audio::Knobs::playing`): the sound mode (preference 39) picks a rule (sound: every class; vibrate: every class but the alert, which buzzes; silent: `sound_silent`, unset voice and alarm), and do not disturb (preference 40, the identity's) is the sleep rule on top (`sound_sleep`, unset the alarm alone), a class playing only where both let it. No other state. Tested (`the_rules_per_class`); a muted kist and a silenced class still have their frames taken (`muted_and_silenced_take_frames_and_play_nothing`).
+
+**4. Loudness per class, and the rocker.**
+- The class offset is the ratio set once: unset, media plays half an octave (3 dB) under the volume and alerts, alarms and a call's voice at it, so an alarm at the same setting is 3 dB louder than the music (tested: media's peak over the alarm's 0.7071).
+- **The rocker** (kernel chord.rs `Act::Volume`, process.rs `rocker`): a volume key pressed alone (power up, the other key up; never a key held from before the loop, never both keys, which are the kill switch) steps the class that is playing by half an octave (`ROCKER_STEP`, 2^3 sixteenths): the alarm's level while an alarm sounds, a call's voice's during a call, else the volume itself; kept in the settings at once. The audio service tells the kernel the classes it is playing (SYS_SOUND op 2) as they change; nothing plays once it ends. A class's level never goes over the volume (the press at 0 does nothing) and the volume never past 255 or under 1 (WHY at the code: a wrap would go from the quietest to full scale on a speaker with no protection firmware). Host-tested (tools/chords: a press steps once, a hold once, power down is a chord's, both keys nothing, a key held at the start nothing until it has been seen up).
+- The volume keys did nothing alone before: they were only the chords (restart, stop, the kill switch).
+
+**5. The sink per class.** `SINK_SPEAKERS` (both amplifiers) and `SINK_EARPIECE` (the top speaker alone: the left amplifier, cs35l41@0, "The microphones' places, measured"; a stereo far end summed to it at half each). Media plays on `sound_media_sink` (a typed field with one value today, this device's speakers; a car and a USB device later), alerts and alarms always on the speakers, a call's voice on `sound_voice_sink` (unset the earpiece, 1 the speakers). Tested (`voice_on_the_earpiece_is_the_left_alone`). The Sound page says where each class plays.
+
+**6. The alert follows the music** (mix.rs `Follow`, `follow_share`; `sound_follow`, unset on): media is never turned down. Media is mixed first each turn and its mix as heard is folded into a running mean square with a time constant of 2^9 frames (10.7 ms, two periods: a turn of n frames moves it n / 2^9 of the way, counted in frames played). An alert's gain is its tree's times FLOOR + (1 - FLOOR) r / (r + k): r the media's RMS, k an eighth of the volume's full scale (18 dB under it), FLOOR a quarter (12 dB under the alert's level). C∞ in r, rising from FLOOR and never reaching 1, so an alert stays under its own level with nothing held to it (the + 1 in k keeps 0 / 0 away at a volume 15 octaves down). Measured on the host: an alert at its level 16384 plays at 4096 over silence and 12698 over media at half scale (13176 the formula's value with the media held; the media muted for the measuring turns lets the average fall); media's frames are the same with an alert beside them.
+
+**7. Per-kist dials.**
+- **The sound bead**: fact 90's bit 6 (`uses::SOUND`), the left top bead that was the spare (cyan, 500 nm), lit by the kernel from a kist's stream OPEN to the audio service's word that its last stream has ended (SYS_SOUND op 3, sent when a stream closes and plays out, goes quiet for 2^16 frames, is refused at its OPEN, or every stream on a fault), or either's end; drawn in the permissions circle's pattern too. The permissions page's "in use now" names each kist making sound, and its row opens the Sound page at that kist's dial (map `Choice::SoundAt`, scrolled so the dial sits a third of the way down).
+- **The Sound page** (map sound.rs): the volume; each class a card (its level under the volume, live under the finger and kept at the lift, SYS_CONTROL's new live form; where it plays; plays when silent; plays in do not disturb); the alerts' follow; then every kist that has ever played (SYS_SOUND op 0), each a rotary dial, the pucks' own face (ferros_faces::rotary, drawn by the display's new op 92 straight from the ferros_puck list onto the page: the fill its level under its class, the inner arc what it plays at now, its decibels or "muted" in the middle), turned by a drag across its row (live in the kernel and the service, kept at the lift), and a mute that persists. The live dials move from the service's `LEVELS`, held until 2^12 frames (85 ms) have played and asked again at once while the page shows and the sound bead is lit; with nothing playing the page's worker waits for the rights' doorbell.
+
+**What is on the Pro** (stored 2026-11-29, capsules and their read-backs in keys/husky/images/audiotree-2026-11-29/): `audio` (stored; the next OPEN starts it), `map` (stored, restarted), `display` (stored, not restarted: the next start of the display takes it). The kernel's part (the class grants, SYS_CALLER x2 = 2, SYS_SOUND, the sound knobs and nodes in the settings, the sound mark, the rocker, SYS_CONTROL's live form) waits for the owner's reload; until then the page shows the classes at their defaults (their sliders and boxes take nothing) and says levels per kist need a newer kernel.
+
+**Open:**
+- Run on the device with the new kernel: a kist's media and an alert together, the rocker during an alarm, a dial turned while Aemulus plays (the owner, listening).
+- The sound mark follows the streams, not the samples: a kist with a stream open and nothing written stays lit until the service closes the stream as quiet (2^16 frames, 1.4 s), and one that writes zeros stays lit while it writes them.
+- The quick row's own sound circle still cycles the mode; the bead's tap is the permissions circle's (its page lists who), one tap more than "tapping it opens that kist's dial".
+- A call's voice in do not disturb: the sleep rule's default is the alarm alone, as written ("everything off but the alarm"); a person who wants calls through checks voice's "plays in do not disturb".
+- No sink but this device's speakers and earpiece until Bluetooth and USB audio exist; the earpiece is the top speaker in bypass at the voice class's level, with no receiver tuning.
 
 ## Microphones (built 2026-11-22, research from source; captured on the Pro that night, see "The rings' windows")
 

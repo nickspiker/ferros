@@ -511,6 +511,10 @@ messages! {
     RightBluetooth,
     /// The microphones (2026-11-26, the mic right: KISTS.md, the asked rights; AUDIO.md "The mic right"): a wave's voice, the capture a kist may read while the person allowed it, its privacy indicator lit all the while.
     RightMic,
+    /// The sound classes past media (2026-11-29, docs/AUDIO.md "The level tree"): a notification's or a ring's sound, silenced by do not disturb; an alarm, which plays thru silent and do not disturb; a call's far end.
+    RightAlert,
+    RightAlarm,
+    RightVoice,
     // ---- People (docs/FACETS.md "People"): the system's page, its add-a-person sheet, a kist's card's chooser ----
     /// The People page's title, a settings page.
     PagePeople,
@@ -723,6 +727,24 @@ messages! {
     BuzzTest,
     Buzz,
     MotorDidNotPlay,
+    // The Sound page's level tree (docs/AUDIO.md "The level tree", 2026-11-29): the classes' heading, each class's name, where it plays (the speakers or, for a call's voice, the earpiece), whether it plays in silent and in do not disturb, the alert that follows the music and its note, the kists that have played with their dials and mutes, and a kernel too old to keep them.
+    SoundLevels,
+    ClassMedia,
+    ClassVoice,
+    ClassAlert,
+    ClassAlarm,
+    PlaysOn,
+    OnSpeakers,
+    Earpiece,
+    Speakers,
+    WhenSilent,
+    InDnd,
+    AlertsFollow,
+    AlertsFollowNote,
+    KistsPlayed,
+    NoKistPlayed,
+    Muted,
+    KistLevelsNeedKernel,
 
     // ---- the attest screen (payloads/ahau): its button ----
     /// The button that attests the typed handle (owner, 2026-11-10: "needs to say attest, not unlock. always attest").
@@ -1006,6 +1028,10 @@ pub enum Say<'a> {
     MicName(u64),
     /// A recording made and being played back, its peak as decibels under full scale.
     PlayingBack(u64),
+    /// A class's or a kist's level as decibels under the volume (the Sound page's level tree, a count in the person's base).
+    UnderVolume(u64),
+    /// Decibels, a count in the person's base: a kist's dial's middle.
+    Decibels(u64),
     /// The vibration motor's ROM waveform by number.
     RomWaveform(u64),
 }

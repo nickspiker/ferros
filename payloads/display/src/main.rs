@@ -2341,6 +2341,42 @@ fn front_layer(width: usize, height: usize) -> Option<&'static mut [Px]> {
 }
 
 /// A page's drawing op (2 text, 3 rect, 16 disc, 19 turned text, 20 band, 47 button, 48 slider, 49 radio, 50 checkbox): the rectangle it may touch (a band op its band, drawing nothing), and, given pixels, the op drawn into them under what is there, inside `draw::CLIP`. None for an op that is not one of these or is malformed.
+/// The page's pixels as a ferros_puck drawing target (op 92, a dial): each covered pixel takes the op's colour under what is there, the theme's slots named by a list read from the theme now, its words in the display's own face.
+struct PageFace<'a> {
+    px: &'a mut [Px],
+    width: usize,
+    height: usize,
+    /// The theme's colours a list may name, by `ferros_puck::theme` slot: text, text2, plane, ring, lit.
+    theme: [u32; ferros_puck::theme::END as usize],
+}
+
+impl PageFace<'_> {
+    /// A list's colour as G#RRGGBB and its opacity.
+    fn rgb(&self, c: ferros_puck::Colour) -> u32 {
+        match c {
+            ferros_puck::Colour::Rgb { r, g, b, .. } => (r as u32) << 16 | (g as u32) << 8 | b as u32,
+            // WHY `get`: the slot is the client's list's; a slot past the theme's is no colour, drawn as the text's.
+            ferros_puck::Colour::Theme { slot, .. } => self.theme.get(slot as usize).copied().unwrap_or(self.theme[0]) & 0x00FF_FFFF,
+        }
+    }
+}
+
+impl ferros_puck::draw::Target for PageFace<'_> {
+    fn clip(&self) -> (i32, i32, i32, i32) {
+        let (x0, y0, x1, y1) = draw::bounds(self.width, self.height);
+        (x0 as i32, y0 as i32, x1 as i32, y1 as i32)
+    }
+    fn under(&mut self, x: i32, y: i32, cov: f32, c: ferros_puck::Colour) {
+        // Inside the clip by `shade`'s own box (it never hands a pixel past `clip`), so the index is the page's.
+        let i = y as usize * self.width + x as usize;
+        self.px[i] = draw::under(self.px[i], draw::cover(draw::opaque(self.rgb(c)), (cov * 65535.) as u32));
+    }
+    fn text(&mut self, cx: f32, cy: f32, px: f32, turn: (f32, f32), c: ferros_puck::Colour, s: &str) {
+        let rgb = self.rgb(c);
+        text_turned_centre(self.px, self.width, self.height, s, cx, cy, px, turn, rgb);
+    }
+}
+
 fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Option<draw::Rect> {
     let i16le = |i: usize| i16::from_le_bytes([m[i], m[i + 1]]) as i64;
     let u16le = |i: usize| u16::from_le_bytes([m[i], m[i + 1]]) as i64;
@@ -2425,6 +2461,23 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             let (x, y, r) = (i16le(1), i16le(3), u16le(5));
             if let Some(px) = px {
                 draw::disc(px, width, height, (x << 8) + 128, (y << 8) + 128, r << 8, colour(7));
+            }
+            Some(draw::Rect { x0: (x - r - 2) as i32, y0: (y - r - 2) as i32, x1: (x + r + 3) as i32, y1: (y + r + 3) as i32 })
+        }
+        // 92 `dial [cx i16][cy i16][r u16][a ferros_puck list]` (2026-11-29, the Sound page's per-kist dials; owner: "each a rotary dial"): a face as a puck writes one (ferros_faces::rotary, the pucks' gauge), drawn by ferros_puck's own drawing straight onto the page in a circle of radius r at (cx, cy), front to back, the theme's plane under it, trimmed to the circle by the list's drawing itself.
+        Some(92) if m.len() >= 9 => {
+            let (x, y, r) = (i16le(1), i16le(3), u16le(5));
+            let list = &m[7..];
+            // WHY the check: the list is the client's; one ferros_puck does not take (a bad header, an op past its length, too many ops) draws nothing, as a puck's square would be refused.
+            ferros_puck::check(list).ok()?;
+            if let Some(px) = px {
+                let g = ferros_puck::draw::Geom { cx: x as f32 + 0.5, cy: y as f32 + 0.5, r: r as f32, cos: 1., sin: 0. };
+                let ctx = ferros_puck::draw::Ctx { now: 0, zone: 0, base: tatau::base().code() };
+                let th = ferros_sys::theme::current();
+                let mut t = PageFace { px, width, height, theme: [th.text, th.text2, th.plane, th.ring, th.lit] };
+                ferros_puck::draw::draw(list, &g, &ctx, &mut t);
+                // The plane last, under everything the list drew.
+                draw::disc(t.px, width, height, (x << 8) + 128, (y << 8) + 128, r << 8, th.plane & 0x00FF_FFFF);
             }
             Some(draw::Rect { x0: (x - r - 2) as i32, y0: (y - r - 2) as i32, x1: (x + r + 3) as i32, y1: (y + r + 3) as i32 })
         }

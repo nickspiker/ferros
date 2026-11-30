@@ -1418,6 +1418,8 @@ struct Process {
     gate: Option<([u8; 32], [u8; 32])>,
     /// A kist's facets as the person granted them at launch (docs/FACETS.md): bit 0 be you, bit 1 people. Stamped on its every call on `facets` (`facets_stamp`); 0 for anything not launched by the kist job.
     facets: u8,
+    /// The sound classes past media the person granted a kist at launch (2026-11-29, docs/AUDIO.md "The level tree"): bit 0 alert, bit 1 alarm, bit 2 voice (ferros_kist `ALERT`, `ALARM`, `VOICE`, each asked). Answered to the audio service with the caller's holds (`caller_holds`, `CALLER_ALERT` and on), which opens a stream of a class only for a kist that holds it; 0 for anything not launched by the kist job.
+    sound: u8,
     /// A kist's capsule address (its vault address, the blake3 of the signed capsule), as launched: what names it in the person's list, for the rights it is using (`CLAIMS`). None for a system process.
     capsule: Option<[u8; 32]>,
     /// The hold's right (`Object::Items`): the kinds it makes and opens, stamped on its every items call (`items_forward`). None without the right.
@@ -2363,6 +2365,8 @@ const SYS_MAILBOX: u64 = 47;
 const SYS_BASE: u64 = 48;
 /// share(op, …) (2026-11-24, docs/KERNEL.md "Shared regions", share.rs): a server's pool of memory and the runs of it it gives to the processes it answers, a stream's ring between them with no call per item. Op 0 POOL: x1 log2 of the bytes, x2 the handle slot, x3 an arc offset of the server's bell word (0 none) → the pool's address; a holder's wake on its run counts the bell up and rings it. Op 1 GIVE: x1 a reply token's arc offset, x2 the run's offset in the pool, x3 log2 of its bytes → the view's id. Op 2 TAKE: x1 the id → 0. Op 3 VIEW (the holder): x1 the id, x2 an arc offset for [bytes u64][handle slot u64] → the run's address. Op 4 ALIVE (the server): x1 the id → 1 held, 0 ended. ERR for anything refused. SYS_WAIT and SYS_WAKE on a word of a run either side holds are the doorbell.
 const SYS_SHARE: u64 = 49;
+/// sound(op, …) (2026-11-29, docs/AUDIO.md "The level tree"; ferros_sys `sound`): the sound's level tree's kist nodes, kept in the device's settings (settings.rs `SOUND_NODES`), and the audio service's word on what plays. Op 0, a Settings holder (x1 its token): every kist that has played into x2/x3, `NODE` bytes each ([thing 32][down u8][muted u8]), in the order they first played → how many (whole records past the buffer are not written). Op 1, a Settings holder (x1): the node at x2 ([thing 32][down u8][muted u8]) set and kept (x3 = 1: set and not yet kept, a dial under a finger, kept by the call at the lift) → 0; ERR for a thing that has never played. Op 2, the audio service (by its name, a system process): x1 the classes playing now, a bit each (ferros_sys audio `class_bit`), which the volume keys move by (`rocker`) → 0. Op 3, the audio service: the process of epoch x1 has no stream left, so the sound mark it received for that process ends (the bead and the permissions page; `use_end`) → 0, also with none. ERR for anything else. SYS_CALLER x2 = 2 answers the audio service a caller's node at each OPEN (`sound_node_of`).
+const SYS_SOUND: u64 = 50;
 #[path = "share.rs"]
 mod share;
 #[path = "notify.rs"]
@@ -2370,6 +2374,12 @@ mod notify;
 pub use notify::{clear as notes_clear, kind_name as note_kind_name, kist_named as note_kist_named, post_notice as note_post_notice, post_system as note_post_system, report as notes_report};
 pub const CALLER_SETTINGS: u64 = 1 << 8;
 pub const CALLER_KIST: u64 = 1 << 9;
+/// The sound classes a kist was granted (`Process::sound`, bits 0 to 2 here as bits 10 to 12: alert, alarm, voice; ferros_sys `CALLER_ALERT` and on).
+pub const CALLER_ALERT: u64 = 1 << 10;
+/// SYS_CALLER x2 = 2's mark: the caller's node in the sound's level tree was written (`sound_node_of`).
+pub const CALLER_NODE: u64 = 1 << 61;
+/// SYS_CALLER x2 = 2's bytes: the kist's thing (32), its level under its class (u8), muted (u8) (ferros_sys `NODE`).
+const NODE: usize = 34;
 /// SYS_CALLER's answer when its x1 word now watches the caller's end (`end_watch`).
 pub const CALLER_WATCHED: u64 = 1 << 62;
 /// SYS_CALLER x2 = 1's mark on the caller's epoch.
@@ -2399,8 +2409,11 @@ const LIVE_REC: usize = 42;
 const LOG_REC: usize = 50;
 /// Each link's control block: words 1 to CONTROLS - 1 (word 0 is the generation, `CONTROL_GEN`), all ones until set.
 pub const CONTROLS: usize = 1 << 4;
-/// The links with a control block: the six of the facts, the clock, the battery and the network (8, the `ip` process its driver: which link and family a connection takes).
-pub const CONTROL_LINKS: usize = 9;
+/// The links with a control block: the six of the facts, the clock, the battery, the network (8, the `ip` process its driver: which link and family a connection takes) and the sound (9, 2026-11-29: the level tree's class levels, its rules, its sinks; the audio service reads it, ferros_sys control `SOUND`).
+pub const CONTROL_LINKS: usize = 10;
+/// The sound's link, and its slots (ferros_sys control `SOUND_DOWN` + a class, `SOUND_SILENT` and on).
+pub const CONTROL_SOUND: usize = 9;
+pub const CONTROL_SOUND_DOWN: usize = 1;
 /// The clock's link, and its zone's slot.
 pub const CONTROL_CLOCK: usize = 6;
 pub const CONTROL_ZONE: usize = 1;
@@ -4810,11 +4823,11 @@ fn gpu_drained() {
 /// SYS_CALLER's bit for surface slot k: bit `CALLER_SURFACE0 + k` (bits 32 to 47 since 2026-11-12, sixteen slots; until then bits 0 to 3).
 pub const CALLER_SURFACE0: u32 = 32;
 
-/// What process `p` holds that a server decides by (SYS_CALLER): bit `CALLER_SURFACE0 + k` for surface slot k (and bit k for slots 0 to 3, the old layout), held as its own or inside a region that holds it whole (the display's and the GPU service's whole window); `CALLER_SETTINGS` for the Settings capability; `CALLER_KIST` for a kist. From its capability table, so a surface passed on at a spawn counts for both holders, and one freed at an end for neither (the table goes with the process).
+/// What process `p` holds that a server decides by (SYS_CALLER): bit `CALLER_SURFACE0 + k` for surface slot k (and bit k for slots 0 to 3, the old layout), held as its own or inside a region that holds it whole (the display's and the GPU service's whole window); `CALLER_SETTINGS` for the Settings capability; `CALLER_KIST` for a kist; the sound classes it was granted (`CALLER_ALERT` and the two above it, 2026-11-29). From its capability table, so a surface passed on at a spawn counts for both holders, and one freed at an end for neither (the table goes with the process).
 fn caller_holds(p: &Process) -> u64 {
     let s0 = crate::cachemap::SURF_VA.0;
     let size = crate::cachemap::SURFACE_SIZE;
-    let mut bits = (p.kist as u64) * CALLER_KIST;
+    let mut bits = (p.kist as u64) * CALLER_KIST | (p.sound as u64 & 7) * CALLER_ALERT;
     for c in &p.cspace {
         match c.object {
             Object::Dma(i) => {
@@ -5170,6 +5183,11 @@ fn call_endpoint(f: &mut Frame, cur: usize, ep: usize, msg: Vec<u8>, roff: u64, 
         }
         (b"bt", Some(&8)) => use_begin(p, ferros_kist::BLUETOOTH),
         (b"bt", Some(&9) | Some(&15)) => use_end(p.epoch, ferros_kist::BLUETOOTH),
+        // A kist's stream OPEN on `audio` (2026-11-29, docs/AUDIO.md "Per-kist dials"): the sound marked in use (the bead and the permissions page) until the audio service says the kist's last stream has played out (SYS_SOUND op 3), the kist's end or the service's end; and the kist a node of the level tree from its first stream ever (`sound_node_seen`, kept in the settings).
+        (b"audio", Some(&0)) if p.kist => {
+            use_begin(p, ferros_kist::AUDIO);
+            sound_node_seen(p);
+        }
         (b"gps", _) if p.kist && !unsafe { (*(&raw const CLAIMS)).iter() }.any(|c| c.epoch == p.epoch && c.right == ferros_kist::GPS) => {
             if use_logged(ferros_kist::GPS, p.capsule, crate::settings::eagle_now()) {
                 claims_publish();
@@ -7703,7 +7721,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 ERR
             } else {
                 let was = CONTROL[link][slot].swap(word, Relaxed);
-                let kept = crate::settings::KNOBS.iter().any(|k| k.1 == link && k.2 == slot);
+                // x4 = 1 (2026-11-29, a slider under a finger: the Sound page's class levels): set and in effect, kept only by the call at the lift, so a drag is not a vault commit a step (owner, 2026-11-08, of brightness: "the settings ran at 20 fps"). A kernel from before ignores x4 and keeps every step.
+                let kept = f.x[4] != 1 && crate::settings::KNOBS.iter().any(|k| k.1 == link && k.2 == slot);
                 if kept && !keep_settings() {
                     CONTROL[link][slot].store(was, Relaxed);
                     ERR
@@ -8048,6 +8067,49 @@ fn el0_trap(f: &mut Frame) -> u64 {
             share::syscall(f, p);
             0
         }
+        SYS_SOUND => {
+            let settings = |at: u64| {
+                let token = p.read(at, 32);
+                matches!(p.lookup(&token).map(|i| (p.cspace[i].object, p.cspace[i].rights)), Some((Object::Settings, r)) if r & RIGHT_SEND != 0)
+            };
+            let audio = !p.kist && p.name.as_slice() == b"audio";
+            f.x[0] = match f.x[0] {
+                0 if settings(f.x[1]) => {
+                    let nodes = unsafe { &*(&raw const crate::settings::SOUND_NODES) };
+                    // Whole records only, as many as the buffer holds; the answer says how many there are.
+                    let fit = f.x[3] as usize / NODE;
+                    let mut b = Vec::with_capacity(fit.min(nodes.len()) * NODE);
+                    for n in nodes.iter().take(fit) {
+                        b.extend_from_slice(&n.bytes());
+                    }
+                    p.write(f.x[2], &b);
+                    nodes.len() as u64
+                }
+                1 if settings(f.x[1]) => {
+                    let b = p.read(f.x[2], NODE);
+                    let nodes = unsafe { &mut *(&raw mut crate::settings::SOUND_NODES) };
+                    match nodes.iter_mut().find(|n| n.thing[..] == b[..32]) {
+                        Some(n) => {
+                            (n.down, n.muted) = (b[32], b[33] != 0);
+                            // x3 = 1: a dial under a finger, kept by the call at its lift (as SYS_CONTROL's x4).
+                            if f.x[3] == 1 || keep_settings() { 0 } else { ERR }
+                        }
+                        None => ERR,
+                    }
+                }
+                // WHY the mask: the word is the service's, a class a bit; past the four classes there is no class.
+                2 if audio => {
+                    SOUND_PLAYING.store(f.x[1] as u8 & 15, core::sync::atomic::Ordering::Relaxed);
+                    0
+                }
+                3 if audio => {
+                    sound_mark_end(f.x[1], p.epoch);
+                    0
+                }
+                _ => ERR,
+            };
+            0
+        }
         SYS_MAILBOX => {
             f.x[0] = match f.x[0] {
                 0 => mbox_open(p, f.x[1], f.x[2], f.x[3]),
@@ -8062,20 +8124,26 @@ fn el0_trap(f: &mut Frame) -> u64 {
         }
         SYS_CALLER => {
             let token = p.read(f.x[0], 32);
+            let node = f.x[2] == 2;
             let behind = match p.lookup(&token).map(|i| p.cspace[i].object) {
-                Some(Object::Reply(caller)) if caller != KERNEL_CALLER => proc_of(caller).map(|q| (caller_holds(q), q.epoch)),
+                Some(Object::Reply(caller)) if caller != KERNEL_CALLER => proc_of(caller).map(|q| (caller_holds(q), q.epoch, if node { sound_node_of(q) } else { [0; NODE] })),
                 _ => None,
             };
             f.x[0] = match behind {
                 None => NOTHING,
                 // x2 = 1: which process it is.
-                Some((_, epoch)) if f.x[2] == 1 => CALLER_PROCESS | epoch,
+                Some((_, epoch, _)) if f.x[2] == 1 => CALLER_PROCESS | epoch,
+                // x2 = 2 (2026-11-29, the audio service's OPEN; docs/AUDIO.md "The level tree"): its node in the sound's level tree written at x3 (a kist's thing, its level under its class, muted; zeros for a process that is no kist), and its holds with `CALLER_NODE`. A buffer outside the server's arc resolves or traps (`bad_buf`), as x1's word does.
+                Some((holds, _, n)) if node => {
+                    p.write(f.x[3], &n);
+                    holds | CALLER_NODE
+                }
                 // x1: its end watched, when the word is the server's (`end_watch`); a word outside its arc resolves or traps (`bad_buf`), and the answer is ERR.
-                Some((holds, epoch)) if f.x[1] != 0 => match end_watch(p, pi, f.x[1], epoch) {
+                Some((holds, epoch, _)) if f.x[1] != 0 => match end_watch(p, pi, f.x[1], epoch) {
                     true => holds | CALLER_WATCHED,
                     false => ERR,
                 },
-                Some((holds, _)) => holds,
+                Some((holds, _, _)) => holds,
             };
             0
         }
@@ -9580,7 +9648,7 @@ pub fn uses_report(s: &mut alloc::string::String) {
     let short = |c: &Option<[u8; 32]>| c.map(|c| alloc::format!(" kist G#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])).unwrap_or_default();
     let w = USES.load(core::sync::atomic::Ordering::Acquire);
     let bits = |b: u64| (0..8).filter(|k| b >> k & 1 == 1).map(|k| alloc::format!(" {k}")).collect::<alloc::string::String>();
-    let _ = writeln!(s, "uses (fact 90) G#{w:X}: live indicator bits{}, missed since you looked{}, change A#{} (ferros_kist::indicator: 0 camera, 1 mic, 2 location, 3 nearby, 4 motion, 5 screen)", bits(w & 255), bits(w >> 8 & 255), w >> 16);
+    let _ = writeln!(s, "uses (fact 90) G#{w:X}: live indicator bits{}, missed since you looked{}, change A#{} (ferros_kist::indicator: 0 camera, 1 mic, 2 location, 3 nearby, 4 motion, 5 screen, 6 sound)", bits(w & 255), bits(w >> 8 & 255), w >> 16);
     for c in unsafe { (*(&raw const CLAIMS)).iter() } {
         let srv = if c.server != 0 { alloc::format!(", received by {}", proc_name(c.server)) } else if c.by_kernel { alloc::string::String::from(", not yet received") } else { alloc::string::String::new() };
         let _ = writeln!(s, "  in use: {} by {}{} since eagle A#{}{}{}", name(c.right), proc_name(c.epoch), short(&c.capsule), c.since, if c.by_kernel { " (the kernel's mark)" } else { " (claimed)" }, srv);
@@ -9621,6 +9689,7 @@ fn use_served(caller: usize, msg: &[u8], ep: usize, server_epoch: u64) {
     let right = match (k().endpoints[ep].name.as_slice(), msg.first()) {
         (b"camera", Some(&1)) => ferros_kist::CAMERA,
         (b"bt", Some(&8)) => ferros_kist::BLUETOOTH,
+        (b"audio", Some(&0)) => ferros_kist::AUDIO,
         _ => return,
     };
     let Some(epoch) = proc_of(caller).map(|q| q.epoch) else { return };
@@ -9640,10 +9709,84 @@ fn use_end(epoch: u64, right: u8) {
     }
 }
 
+/// The classes the audio service says play now (SYS_SOUND op 2, ferros_sys audio `class_bit`): the volume keys move the alarm's level while one sounds, a call's voice's during a call, else the volume itself (`rocker`). 0 when the service is not running (`claims_orphaned`).
+pub static SOUND_PLAYING: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The audio service (epoch `server`) says the process of `epoch` has no stream left (SYS_SOUND op 3): the sound mark it received for that process ends and is logged. Only a mark this instance received: one on its way to a later instance stays.
+fn sound_mark_end(epoch: u64, server: u64) {
+    let claims = unsafe { &mut *(&raw mut CLAIMS) };
+    if let Some(i) = claims.iter().position(|c| c.epoch == epoch && c.right == ferros_kist::AUDIO && c.by_kernel && c.server == server) {
+        let c = claims.remove(i);
+        use_logged(c.right, c.capsule, c.since);
+        claims_publish();
+    }
+}
+
+/// A kist's thing (ferros_thing `kist`, from its gate: the same across its versions), or None for a process that is no kist.
+fn kist_thing(p: &Process) -> Option<[u8; 32]> {
+    p.gate.filter(|_| p.kist).map(|(d, o)| *ferros_thing::kist(&d, &o).as_bytes())
+}
+
+/// A kist's first stream ever (its OPEN on `audio`): a node of the sound's level tree from now, at its class's level and not muted, kept in the device's settings (`keep_settings`) so the Sound page lists it after a reboot. Nothing for one already there. Under the lock.
+fn sound_node_seen(p: &Process) {
+    let Some(thing) = kist_thing(p) else { return };
+    let nodes = unsafe { &mut *(&raw mut crate::settings::SOUND_NODES) };
+    if nodes.iter().any(|n| n.thing == thing) {
+        return;
+    }
+    nodes.push(crate::settings::SoundNode { thing, down: 0, muted: false });
+    keep_settings();
+}
+
+/// Process `p`'s node as SYS_CALLER x2 = 2 answers it: a kist's thing with its kept level and mute (at its class's level and not muted before its first stream is seen), zeros for a process that is no kist.
+fn sound_node_of(p: &Process) -> [u8; NODE] {
+    let Some(thing) = kist_thing(p) else { return [0; NODE] };
+    let nodes = unsafe { &*(&raw const crate::settings::SOUND_NODES) };
+    nodes.iter().find(|n| n.thing == thing).map_or_else(|| crate::settings::SoundNode { thing, down: 0, muted: false }.bytes(), |n| n.bytes())
+}
+
+/// A step of a volume key pressed alone (2026-11-29, docs/AUDIO.md "The rocker"; the service loop, chord.rs `Act::Volume`): the alarm's level while one sounds, a call's voice's during a call, else the volume itself (preference 46), `ROCKER_STEP` sixteenths of an octave up or down, kept in the device's settings by the caller. A line for the flash log.
+pub fn rocker(up: bool) -> alloc::string::String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let playing = SOUND_PLAYING.load(Relaxed);
+    // ferros_sys audio's classes: ALERT 1, VOICE 2, ALARM 3.
+    let class = if playing & 1 << 3 != 0 { Some((3usize, "alarm")) } else if playing & 1 << 2 != 0 { Some((2usize, "voice")) } else { None };
+    match class {
+        Some((c, name)) => {
+            let slot = CONTROL_SOUND_DOWN + c;
+            let w = CONTROL[CONTROL_SOUND][slot].load(Relaxed);
+            // Unset (or no level, from a document stored by hand): the class at the volume itself, its default (ferros_sys audio `DOWN_DEFAULT` for voice and alarm).
+            let down = if w <= 255 { w } else { 0 };
+            // WHY the saturation (rule 0): a class's level is 0 (the volume itself, the ceiling: a node never boosts) to 255 sixteenths under it; a step past either end would wrap, 0 - 8 to a huge word that reads as unset, or 255 + 8 past the range, so the press at the end does nothing instead.
+            let new = if up { down.saturating_sub(ROCKER_STEP) } else { (down + ROCKER_STEP).min(255) };
+            CONTROL[CONTROL_SOUND][slot].store(new, Relaxed);
+            CONTROL_GEN[CONTROL_SOUND].fetch_add(1, Relaxed);
+            alloc::format!("volume key: {name} A#{new} sixteenths under the volume")
+        }
+        None => {
+            // Never set: the audio service's default, two octaves down (ferros_sys audio `DEFAULT_LEVEL`).
+            let level = match pref(PREF_VOLUME) {
+                0 => 255 - (2 << 4),
+                l => l as u64,
+            };
+            // WHY the saturation (rule 0): the volume is 1 to 255 (0 is never set); a step up past 255 would wrap to the quietest, and a step down past 1 to 0, the default, or past it to the top: full scale on a speaker with no protection firmware (docs/AUDIO.md "Speaker protection") from a press meant to turn it down. At either end the press does nothing.
+            let new = if up { (level + ROCKER_STEP).min(255) } else { level.saturating_sub(ROCKER_STEP).max(1) };
+            set_pref(PREF_VOLUME, new as u8);
+            alloc::format!("volume key: volume A#{new}")
+        }
+    }
+}
+/// A volume key's step: 2^3 sixteenths, half an octave of amplitude (3 dB), 31 presses across the volume's range.
+const ROCKER_STEP: u64 = 1 << 3;
+
 /// A process ended (exit, fault, kill): its claims go with it, each use logged. A driver that ends takes the marks on its hardware it received with it (`ENDS_WITH`, `Claim::server`): a camera OPEN the driver refused, or a scan of a Bluetooth driver that died, lights nothing; an OPEN still on its way to the driver's next instance stays.
 fn claims_orphaned(epoch: u64) {
     let c = unsafe { &mut *(&raw mut CLAIMS) };
     let driver = k().procs.iter().flatten().find(|q| q.epoch == epoch).and_then(|q| ENDS_WITH.iter().find(|(n, _)| q.name == *n)).map(|(_, r)| *r);
+    // The audio service ended: nothing plays (the volume keys move the volume itself again, `rocker`).
+    if driver == Some(ferros_kist::AUDIO) {
+        SOUND_PLAYING.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
     let before = c.len();
     let mut ended = Vec::new();
     c.retain(|x| {
@@ -9662,7 +9805,7 @@ fn claims_orphaned(epoch: u64) {
 }
 
 /// The drivers whose end ends the kernel's marks on their hardware: the camera driver's (`camera`, the cameras' code) and the Bluetooth driver's (`bt`, Bluetooth's).
-const ENDS_WITH: [(&[u8], u8); 2] = [(b"camera", ferros_kist::CAMERA), (b"bt", ferros_kist::BLUETOOTH)];
+const ENDS_WITH: [(&[u8], u8); 3] = [(b"camera", ferros_kist::CAMERA), (b"bt", ferros_kist::BLUETOOTH), (b"audio", ferros_kist::AUDIO)];
 
 /// Every GPS claim dropped (the switch turned off, or nobody present: the service loop, under the lock). → how many there were.
 pub fn gps_claims_drop() -> usize {
@@ -10626,6 +10769,8 @@ fn kist_object(code: u8) -> Option<(Object, u32)> {
         "bluetooth" => (Object::Endpoint(endpoint(b"bt")), RIGHT_SEND),
         // The microphones (2026-11-26): a send right on the audio service's `mic` endpoint, asked of the person, the proof that opens the microphone mailbox and the only door to the capture ops; the kernel marks it in use while the kist holds the mailbox's view (`mbox_open`, `mbox_close`).
         "mic" => (Object::Endpoint(endpoint(b"mic")), RIGHT_SEND),
+        // The sound classes past media (2026-11-29, docs/AUDIO.md "The level tree"): a send right on `audio` like the implicit one; the class is the grant itself (`Process::sound`, answered to the service with the caller's holds), so either slot opens it.
+        "alert" | "alarm" | "voice" => (Object::Endpoint(endpoint(b"audio")), RIGHT_SEND),
         _ => return None,
     })
 }
@@ -10903,6 +11048,9 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
         // Every slot's object made here, laid out from the capsule's own wants (`ferros_kist::slots`; KISTS.md "The implicit set"): an implicit right's object always, whatever init sent for it (owner, 2026-11-12: "Yes on the implicit set"), an asked want's as init sent it (its right or an empty slot, checked against the declaration above), the GPU's (`kist_gpu`). Every code is in the vocabulary (checked at the request), so `kist_object` makes each.
         // Which facets the person granted (an asked want answered yes, sent as its own code): stamped on the kist's calls on `facets`.
         let facets = wants.iter().zip(l.codes.iter()).fold(0u8, |m, (&w, &c)| m | ((w == c && c == ferros_kist::BE_YOU) as u8) | (((w == c && c == ferros_kist::PEOPLE) as u8) << 1));
+        // Which sound classes past media the person granted (2026-11-29): answered to the audio service with the kist's holds (`caller_holds`).
+        let granted = |code: u8| wants.iter().zip(l.codes.iter()).any(|(&w, &c)| w == c && c == code);
+        let sound = granted(ferros_kist::ALERT) as u8 | (granted(ferros_kist::ALARM) as u8) << 1 | (granted(ferros_kist::VOICE) as u8) << 2;
         let gpu = kist_gpu();
         // A puck (its capsule declares `puck`; docs/PUCKS.md) draws its square and never shows a window: in its surface's place a square of the pucks' window (`NewPuck`, frames only as it asks), and its GPU slots empty, so a puck holds no surface slot of the sixteen, none of a surface's 32 MiB, and no GPU block.
         let puck = wants.contains(&ferros_kist::PUCK);
@@ -10923,6 +11071,7 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
                     q.capsule = Some(l.capsule);
                     q.gate = Some(gate);
                     q.facets = facets;
+                    q.sound = sound;
                     // The hold's kinds as its capsule declares them, where the person granted `items` (its slot holds the right, not an empty one); none otherwise.
                     let granted = wants.iter().zip(l.codes.iter()).any(|(&w, &c)| w == c && c == ferros_kist::ITEMS);
                     q.items = granted.then(|| alloc::boxed::Box::new(ItemRight { any: false, makes: items.makes.iter().map(|k| k.0).collect(), opens: items.opens.iter().map(|k| k.0).collect() }));
@@ -11505,7 +11654,7 @@ fn build_from(name: &[u8], mut arc: Arc, code_len: usize, input: &[u8], objects:
     let fast = alloc::boxed::Box::new(Grants { hw, tokens, ended: core::sync::atomic::AtomicBool::new(false) });
     // The hold's right as a development spawn has it (`--items`: any kind); a kist's is set from its capsule's declaration once it is built (`spawn_kist`).
     let items = cspace.iter().any(|c| c.object == Object::Items).then(|| alloc::boxed::Box::new(ItemRight { any: true, makes: Vec::new(), opens: Vec::new() }));
-    let p = Process { arc, cspace, epoch, dying: false, name: name.to_vec(), line_start: true, con: ferros_console::KERNEL, words: Vec::with_capacity(WORDS_MAX), input: kept_input, born: crate::platform::cntpct(), pets: 0, last_pet: 0, gap_max: 0, gap_at: 0, start: 0, pet_thread: usize::MAX, paused_at: 0, paused: 0, domain, kist: false, gate: None, facets: 0, capsule: None, items, floor: arc.top() - arc.base, grows: 0, shrinks: 0, hold: None, moves: 0, holes: Vec::new(), guards: Vec::new(), fast, text_end: code_at + exec_len, code_at, panicked: None, copying: 0 };
+    let p = Process { arc, cspace, epoch, dying: false, name: name.to_vec(), line_start: true, con: ferros_console::KERNEL, words: Vec::with_capacity(WORDS_MAX), input: kept_input, born: crate::platform::cntpct(), pets: 0, last_pet: 0, gap_max: 0, gap_at: 0, start: 0, pet_thread: usize::MAX, paused_at: 0, paused: 0, domain, kist: false, gate: None, facets: 0, sound: 0, capsule: None, items, floor: arc.top() - arc.base, grows: 0, shrinks: 0, hold: None, moves: 0, holes: Vec::new(), guards: Vec::new(), fast, text_end: code_at + exec_len, code_at, panicked: None, copying: 0 };
     PROCS_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     vault_spawned(objects);
     // Grants page: the handle table, the count, then the tokens in slot order (or the count and the tokens on the pages after it, `tokens`). Then the code, then the input.

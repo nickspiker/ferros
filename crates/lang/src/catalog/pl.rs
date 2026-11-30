@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "twoi ludzie",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "mikrofony",
+        Msg::RightAlert => "dźwięki powiadomień",
+        Msg::RightAlarm => "alarmy, nawet w trybie nie przeszkadzać",
+        Msg::RightVoice => "głos połączenia",
         Msg::PagePeople => "ludzie",
         Msg::AddPerson => "dodaj osobę",
         Msg::NoPeopleYet => "jeszcze nikogo",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "test wibracji",
         Msg::Buzz => "wibruj",
         Msg::MotorDidNotPlay => "silnik nie zawibrował (NFC wyłączone albo jego sterownik nie działa)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "każdy rodzaj dźwięku, poniżej głośności",
+        Msg::ClassMedia => "multimedia",
+        Msg::ClassVoice => "głos połączenia",
+        Msg::ClassAlert => "powiadomienia",
+        Msg::ClassAlarm => "alarmy",
+        Msg::PlaysOn => "gra na",
+        Msg::OnSpeakers => "gra na głośnikach tego urządzenia",
+        Msg::Earpiece => "słuchawka",
+        Msg::Speakers => "głośniki",
+        Msg::WhenSilent => "gra w trybie cichym",
+        Msg::InDnd => "gra w trybie nie przeszkadzać",
+        Msg::AlertsFollow => "powiadomienia podążają za muzyką",
+        Msg::AlertsFollowNote => "przy głośnej muzyce powiadomienie rośnie, by je usłyszeć, w cichym pokoju zostaje ciche; nigdy ponad własny poziom, i nic nie jest dla niego ściszane",
+        Msg::KistsPlayed => "kisty, które grały dźwięk",
+        Msg::NoKistPlayed => "żaden kist jeszcze nie grał dźwięku",
+        Msg::Muted => "wyciszony",
+        Msg::KistLevelsNeedKernel => "poziomy dla każdego kista wymagają nowszego jądra",
         // ---- the attest screen ----
         Msg::Attest => "poświadcz",
         Msg::Mint => "powołaj",
@@ -670,6 +691,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("nagrano, szczyt ")?;
             num(o, f, d)?;
             o.write_str(" dB poniżej pełnej skali: odtwarzanie")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB poniżej głośności")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

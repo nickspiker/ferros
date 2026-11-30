@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "tes proches",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "les microphones",
+        Msg::RightAlert => "les sons d'alerte",
+        Msg::RightAlarm => "les alarmes, même en ne pas déranger",
+        Msg::RightVoice => "la voix d'un appel",
         Msg::PagePeople => "personnes",
         Msg::AddPerson => "ajouter quelqu'un",
         Msg::NoPeopleYet => "personne pour l'instant",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "test de vibration",
         Msg::Buzz => "vibrer",
         Msg::MotorDidNotPlay => "le moteur n’a pas vibré (NFC éteint, ou son pilote pas démarré)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "chaque type de son, sous le volume",
+        Msg::ClassMedia => "médias",
+        Msg::ClassVoice => "la voix d'un appel",
+        Msg::ClassAlert => "alertes",
+        Msg::ClassAlarm => "alarmes",
+        Msg::PlaysOn => "joue sur",
+        Msg::OnSpeakers => "joue sur les haut-parleurs de cet appareil",
+        Msg::Earpiece => "l'écouteur",
+        Msg::Speakers => "les haut-parleurs",
+        Msg::WhenSilent => "joue en silence",
+        Msg::InDnd => "joue en ne pas déranger",
+        Msg::AlertsFollow => "les alertes suivent la musique",
+        Msg::AlertsFollowNote => "sur une musique forte une alerte monte pour être entendue, dans une pièce calme elle reste discrète ; jamais au-delà de son propre niveau, et rien n'est baissé pour elle",
+        Msg::KistsPlayed => "kists qui ont joué",
+        Msg::NoKistPlayed => "aucun kist n'a encore joué de son",
+        Msg::Muted => "coupé",
+        Msg::KistLevelsNeedKernel => "les niveaux par kist demandent un noyau plus récent",
         // ---- the attest screen ----
         Msg::Attest => "attester",
         Msg::Mint => "frapper",
@@ -658,6 +679,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("enregistré, crête à ")?;
             num(o, f, d)?;
             o.write_str(" dB sous le niveau maximal : lecture")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB sous le volume")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

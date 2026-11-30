@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "mga tao mo",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "ang mga mikropono",
+        Msg::RightAlert => "mga tunog ng abiso",
+        Msg::RightAlarm => "mga alarma, kahit nasa huwag istorbohin",
+        Msg::RightVoice => "ang boses ng tawag",
         Msg::PagePeople => "mga tao",
         Msg::AddPerson => "magdagdag ng tao",
         Msg::NoPeopleYet => "wala pa",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "pagsubok ng pag-vibrate",
         Msg::Buzz => "pa-vibrate",
         Msg::MotorDidNotPlay => "hindi nag-vibrate ang motor (naka-off ang NFC, o hindi pa tumatakbo ang driver nito)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "bawat uri ng tunog, sa ilalim ng lakas ng tunog",
+        Msg::ClassMedia => "media",
+        Msg::ClassVoice => "ang boses ng tawag",
+        Msg::ClassAlert => "mga abiso",
+        Msg::ClassAlarm => "mga alarma",
+        Msg::PlaysOn => "tumutugtog sa",
+        Msg::OnSpeakers => "tumutugtog sa mga speaker ng device na ito",
+        Msg::Earpiece => "ang earpiece",
+        Msg::Speakers => "ang mga speaker",
+        Msg::WhenSilent => "tumutugtog kahit tahimik",
+        Msg::InDnd => "tumutugtog sa huwag istorbohin",
+        Msg::AlertsFollow => "sumusunod ang mga abiso sa musika",
+        Msg::AlertsFollowNote => "sa malakas na musika, lumalakas ang abiso para marinig, sa tahimik na silid nananatiling mahina; hindi lalampas sa sarili nitong antas, at walang hinihinaan para rito",
+        Msg::KistsPlayed => "mga kist na tumugtog na",
+        Msg::NoKistPlayed => "wala pang kist na tumugtog ng tunog",
+        Msg::Muted => "naka-mute",
+        Msg::KistLevelsNeedKernel => "ang antas bawat kist ay nangangailangan ng mas bagong kernel",
         // ---- the attest screen ----
         Msg::Attest => "patotohanan",
         Msg::Mint => "buuin",
@@ -658,6 +679,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("na-record, ang rurok ay ")?;
             num(o, f, d)?;
             o.write_str(" dB sa ilalim ng buong lakas: pinapatugtog")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB sa ilalim ng lakas ng tunog")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

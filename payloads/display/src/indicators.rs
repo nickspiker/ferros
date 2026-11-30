@@ -1,6 +1,6 @@
 //! The privacy indicators beside the camera hole (docs/QUICK.md "The privacy indicators"; owner, 2026-11-26: "be classy about it").
 //!
-//! - **What.** The camera a ring round the lens (a solid disc behind the hole, the knockout in front making it a stroke), and the other rights as beads threaded round it (beads.rs, the geometry): left toward GPS motion low and fine location level with the lens, the spare above them never drawn; right toward Bluetooth nearby scanning low, the microphones level, screen above.
+//! - **What.** The camera a ring round the lens (a solid disc behind the hole, the knockout in front making it a stroke), and the other rights as beads threaded round it (beads.rs, the geometry): left toward GPS motion low, fine location level with the lens and sound above them (a kist making sound now, since 2026-11-29: the spare until then, docs/AUDIO.md "Per-kist dials"); right toward Bluetooth nearby scanning low, the microphones level, screen above.
 //! - **Lit, missed, nothing.** An indicator lit now is solid in its colour; one used since the person last looked and not lit now is the same shape at a quarter of the opacity; any other draws nothing, the lens bare.
 //! - **The source.** Kernel fact 90 (ferros_sys `uses`, docs/KERNEL.md "Rights in use"), written by the kernel from what it sees, never by a kist: read with the console's facts each pass of the console's worker (`console_draw`). An unknown word (all ones: a kernel from before) draws nothing.
 //! - **How it draws.** A layer of its own over the hole's rows, drawn once in fluor's α + darkness and baked in place, as a quick circle's sprite is (quick.rs), again only when what is lit changes (or the bake); composed into the bars' decoded rows under the console's pixels and in front of the quick row (`bar_decode`), its rows owed a compose as the quick row's are, so the render publishes just them.
@@ -14,6 +14,8 @@ pub const MIC_NM: f32 = 590.;
 pub const LOCATION_NM: f32 = 550.;
 pub const MOTION_NM: f32 = 470.;
 pub const SCREEN_NM: f32 = 640.;
+/// Sound (2026-11-29): cyan, between location's green and motion's blue, so the left column reads as three colours.
+pub const SOUND_NM: f32 = 500.;
 /// The camera's colour: white, equal codes at the lit grey's light (the console's and the quick row's `LIT_GREY`), a lens lit like a flash.
 const CAMERA_WHITE: f32 = 9000.;
 /// A missed indicator (used since the person last looked, not lit now): the lit shape at its opacity shifted down by this, a quarter.
@@ -21,8 +23,8 @@ const MISSED_LOG2: u32 = 2;
 /// How far a disc's drawing reaches past its radius: its antialiased edge, the C∞ step across a pixel from half a pixel inside to half outside, and half a pixel of slack.
 const REACH: f32 = 1.;
 
-/// Each slot's indicator (ferros_sys `uses` bit), `[side][slot]` as beads.rs numbers them (side 0 left, slot 0 the lowest); None the spare, never drawn.
-pub const SLOT_BITS: [[Option<u32>; beads::SLOTS]; 2] = [[Some(uses::MOTION), Some(uses::LOCATION), None], [Some(uses::NEARBY), Some(uses::MIC), Some(uses::SCREEN)]];
+/// Each slot's indicator (ferros_sys `uses` bit), `[side][slot]` as beads.rs numbers them (side 0 left, slot 0 the lowest); None a spare, never drawn (none since the sound took the left's top, 2026-11-29).
+pub const SLOT_BITS: [[Option<u32>; beads::SLOTS]; 2] = [[Some(uses::MOTION), Some(uses::LOCATION), Some(uses::SOUND)], [Some(uses::NEARBY), Some(uses::MIC), Some(uses::SCREEN)]];
 
 /// Fact 90's word as the console's worker last read it (`console_draw`); all ones, unknown, until then.
 pub static WORD: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -33,7 +35,7 @@ pub fn bits() -> (u8, u8) {
     if w == u64::MAX { (0, 0) } else { (uses::live(w), uses::missed(w) & !uses::live(w)) }
 }
 
-/// An indicator's colour, working values (gamma 2, white at Q14): the camera white, the microphones, fine location (GPS's own 550 nm), motion and screen by their wavelengths, nearby scanning Bluetooth's flavour.
+/// An indicator's colour, working values (gamma 2, white at Q14): the camera white, the microphones, fine location (GPS's own 550 nm), motion, screen and sound by their wavelengths, nearby scanning Bluetooth's flavour.
 pub fn colour(bit: u32) -> (f32, f32, f32) {
     match bit {
         uses::CAMERA => (CAMERA_WHITE, CAMERA_WHITE, CAMERA_WHITE),
@@ -41,6 +43,7 @@ pub fn colour(bit: u32) -> (f32, f32, f32) {
         uses::LOCATION => spectral_flavour(LOCATION_NM),
         uses::NEARBY => flavour(Corner::Bluetooth).0,
         uses::MOTION => spectral_flavour(MOTION_NM),
+        uses::SOUND => spectral_flavour(SOUND_NM),
         _ => spectral_flavour(SCREEN_NM),
     }
 }

@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "deine Leute",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "die Mikrofone",
+        Msg::RightAlert => "Hinweistöne",
+        Msg::RightAlarm => "Wecker, auch bei nicht stören",
+        Msg::RightVoice => "die Stimme eines Anrufs",
         Msg::PagePeople => "Leute",
         Msg::AddPerson => "jemanden hinzufügen",
         Msg::NoPeopleYet => "noch niemand",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "Vibrationstest",
         Msg::Buzz => "vibrieren",
         Msg::MotorDidNotPlay => "der Motor vibrierte nicht (NFC ausgeschaltet oder sein Treiber nicht aktiv)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "jede Art von Ton, unter der Lautstärke",
+        Msg::ClassMedia => "Medien",
+        Msg::ClassVoice => "die Stimme eines Anrufs",
+        Msg::ClassAlert => "Hinweise",
+        Msg::ClassAlarm => "Wecker",
+        Msg::PlaysOn => "spielt auf",
+        Msg::OnSpeakers => "spielt auf den Lautsprechern dieses Geräts",
+        Msg::Earpiece => "die Hörmuschel",
+        Msg::Speakers => "die Lautsprecher",
+        Msg::WhenSilent => "spielt bei lautlos",
+        Msg::InDnd => "spielt bei nicht stören",
+        Msg::AlertsFollow => "Hinweise folgen der Musik",
+        Msg::AlertsFollowNote => "bei lauter Musik wird ein Hinweis lauter, damit man ihn hört, in einem stillen Raum bleibt er leise; nie über seinem eigenen Pegel, und nichts wird dafür leiser gestellt",
+        Msg::KistsPlayed => "Kists, die Ton gespielt haben",
+        Msg::NoKistPlayed => "noch kein Kist hat Ton gespielt",
+        Msg::Muted => "stumm",
+        Msg::KistLevelsNeedKernel => "Pegel pro Kist brauchen einen neueren Kernel",
         // ---- the attest screen ----
         Msg::Attest => "bezeugen",
         Msg::Mint => "prägen",
@@ -658,6 +679,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("aufgenommen, Spitze ")?;
             num(o, f, d)?;
             o.write_str(" dB unter Vollaussteuerung: wird abgespielt")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB unter der Lautstärke")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

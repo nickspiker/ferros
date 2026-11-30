@@ -26,7 +26,8 @@ mod tests {
     #[test]
     fn stop_fires_once_a_hold() {
         let mut c = Chords::new();
-        assert_eq!(run(&mut c, &[NONE, DOWN, STOP, STOP, STOP, DOWN, NONE]), vec![Act::Stop { screen_back: None }]);
+        // Volume down pressed alone first is a step of the sound (2026-11-29, the rocker); power joining it is the stop.
+        assert_eq!(run(&mut c, &[NONE, DOWN, STOP, STOP, STOP, DOWN, NONE]), vec![Act::Volume { up: false }, Act::Stop { screen_back: None }]);
         // Let go and pressed again: a second stop.
         assert_eq!(run(&mut c, &[STOP, STOP, NONE]), vec![Act::Stop { screen_back: None }]);
     }
@@ -55,6 +56,27 @@ mod tests {
         assert!(!run(&mut c, &[NONE, ALL, ALL]).iter().any(|a| matches!(a, Act::Stop { .. })));
     }
 
+    const UP: Keys = Keys { power: false, vol_up: true, vol_down: false };
+    const BOTH: Keys = Keys { power: false, vol_up: true, vol_down: true };
+
+    /// A volume key alone steps the sound once a press (2026-11-29, docs/AUDIO.md "The rocker"): on the press, never while held, never with power down, never with both keys down (the kill switch), never for a key held from before the loop.
+    #[test]
+    fn a_volume_key_alone_steps_once_a_press() {
+        let mut c = Chords::new();
+        assert_eq!(run(&mut c, &[NONE, UP, UP, UP, NONE, UP, NONE, DOWN, DOWN, NONE]), vec![Act::Volume { up: true }, Act::Volume { up: true }, Act::Volume { up: false }]);
+        // Power held first: the volume key is the chord's.
+        assert_eq!(run(&mut c, &[POWER, RESTART]), vec![Act::Restart]);
+        // Both keys at once, from nothing: the kill switch's, no step.
+        let mut c = Chords::new();
+        assert_eq!(run(&mut c, &[NONE, BOTH, NONE]), vec![]);
+        // Held as the loop starts: nothing until it has been seen up.
+        let mut c = Chords::new();
+        assert_eq!(run(&mut c, &[UP, UP, NONE, UP]), vec![Act::Volume { up: true }]);
+        // One key held, the other pressed: the second press is no lone press (both are down).
+        let mut c = Chords::new();
+        assert_eq!(run(&mut c, &[NONE, UP, BOTH, UP]), vec![Act::Volume { up: true }]);
+    }
+
     #[test]
     fn press_with_a_volume_key_is_a_chords() {
         assert!(Chords::press_is_screens(POWER));
@@ -80,7 +102,7 @@ mod tests {
         c.toggled(0);
         c.step(POWER);
         c.step(NONE);
-        assert_eq!(run(&mut c, &[DOWN, STOP]), vec![Act::Stop { screen_back: None }]);
+        assert_eq!(run(&mut c, &[DOWN, STOP]), vec![Act::Volume { up: false }, Act::Stop { screen_back: None }]);
     }
 
     /// The 8a's and the Pro's screens.

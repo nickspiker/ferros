@@ -30,3 +30,6 @@ ferros_glow = { path = "../../crates/glow" }
 ahau_core = { path = "../../crates/ahau_core" }
 # The Security page as one model with Photon (fgtw::security; owner, 2026-11-24: "so ferros and Photon render the same"): its rows, their order, confirmations and words.
 fgtw = { path = "../../../fgtw", default-features = false, features = ["security"] }
+# The Sound page's kist dials (2026-11-29): the pucks' rotary face, written as a ferros_puck list the display draws (op 92).
+ferros_puck = { path = "../../crates/puck" }
+ferros_faces = { path = "../../crates/faces" }

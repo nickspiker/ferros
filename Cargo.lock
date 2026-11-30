@@ -683,7 +683,7 @@ dependencies = [
  "asn1-rs",
  "displaydoc",
  "nom",
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-traits",
  "rusticata-macros",
 ]
@@ -803,6 +803,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
 
 [[package]]
+name = "fancy-regex"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "ferros-bridge"
 version = "0.1.0"
 dependencies = [
@@ -828,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "ferros-flash"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -1239,11 +1250,13 @@ version = "0.1.0"
 dependencies = [
  "ahau_core",
  "ferros_detail",
+ "ferros_faces",
  "ferros_glow",
  "ferros_heap",
  "ferros_kept",
  "ferros_kist",
  "ferros_lang",
+ "ferros_puck",
  "ferros_sys",
  "ferros_thing",
  "fgtw",
@@ -1611,11 +1624,14 @@ name = "ferros_android"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "fancy-regex",
  "ferros_glyphs",
  "ferros_heap",
  "ferros_sys",
  "fluor",
  "libm",
+ "num-bigint 0.5.1",
+ "num-traits",
  "vsf 0.11.0",
 ]
 
@@ -1821,6 +1837,7 @@ dependencies = [
  "ferros_sandbox",
  "ferros_shell",
  "ferros_spi",
+ "ferros_thing",
  "ferros_tz",
  "ferros_vault",
  "fontdue",
@@ -2003,7 +2020,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
- "num-bigint",
+ "num-bigint 0.4.6",
  "rand",
  "voca 0.0.0",
  "vsf 0.4.2",
@@ -2028,7 +2045,7 @@ dependencies = [
  "fips205",
  "fn-dsa",
  "fn-dsa-vrfy",
- "num-bigint",
+ "num-bigint 0.4.6",
  "rand",
  "rand_chacha",
  "voca 0.0.1",
@@ -2892,6 +2909,16 @@ name = "num-bigint"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -4209,7 +4236,7 @@ version = "0.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e8d8f24210692b23219676beb53b7a9a24062db6b1e0e5d1795919d861be0e8"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-integer",
  "num-traits",
 ]
@@ -4218,7 +4245,7 @@ dependencies = [
 name = "voca"
 version = "0.0.1"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.6",
  "num-integer",
  "num-traits",
 ]

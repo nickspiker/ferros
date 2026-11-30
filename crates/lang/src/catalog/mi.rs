@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "ō tāngata",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "ngā hopuoro",
+        Msg::RightAlert => "ngā oro whakamōhio",
+        Msg::RightAlarm => "ngā whakaoho, ahakoa i kaua e whakararu",
+        Msg::RightVoice => "te reo o te waea",
         Msg::PagePeople => "tāngata",
         Msg::AddPerson => "tāpiri tangata",
         Msg::NoPeopleYet => "kāore anō he tangata",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "whakamātautau wiri",
         Msg::Buzz => "wiri",
         Msg::MotorDidNotPlay => "kāore te pūkaha i wiri (kua whakawetohia te NFC, kāore rānei tōna atekōkiri i te mahi)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "ia momo oro, i raro i te kaha oro",
+        Msg::ClassMedia => "pāpāho",
+        Msg::ClassVoice => "te reo o te waea",
+        Msg::ClassAlert => "ngā whakamōhio",
+        Msg::ClassAlarm => "ngā whakaoho",
+        Msg::PlaysOn => "ka pāho ki",
+        Msg::OnSpeakers => "ka pāho ki ngā tukuoro o tēnei pūrere",
+        Msg::Earpiece => "te tukuoro taringa",
+        Msg::Speakers => "ngā tukuoro",
+        Msg::WhenSilent => "ka pāho ahakoa wahangū",
+        Msg::InDnd => "ka pāho i kaua e whakararu",
+        Msg::AlertsFollow => "ka whai ngā whakamōhio i te waiata",
+        Msg::AlertsFollowNote => "i runga i te waiata kaha ka piki te whakamōhio kia rangona, i tētahi rūma mū ka iti tonu; kāore e neke ake i tōna ake taumata, ā, kāore he mea e whakaitia mōna",
+        Msg::KistsPlayed => "ngā kist kua pāho",
+        Msg::NoKistPlayed => "kāore anō tētahi kist kia pāho oro",
+        Msg::Muted => "kua wahangūtia",
+        Msg::KistLevelsNeedKernel => "me whai kākano hou ake mō ngā taumata ā-kist",
         // ---- the attest screen ----
         Msg::Attest => "whakaū",
         Msg::Mint => "whakawhānau",
@@ -664,6 +685,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("kua hopukina, ko tōna teitei ")?;
             num(o, f, d)?;
             o.write_str(" dB i raro i te taumata katoa: e whakatangi anō ana")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB i raro i te kaha oro")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

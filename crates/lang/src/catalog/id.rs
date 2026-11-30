@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "orang-orangmu",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "mikrofon",
+        Msg::RightAlert => "suara peringatan",
+        Msg::RightAlarm => "alarm, bahkan saat jangan ganggu",
+        Msg::RightVoice => "suara panggilan",
         Msg::PagePeople => "orang",
         Msg::AddPerson => "tambah orang",
         Msg::NoPeopleYet => "belum ada",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "uji getar",
         Msg::Buzz => "getar",
         Msg::MotorDidNotPlay => "motor tidak bergetar (NFC dimatikan, atau drivernya belum aktif)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "setiap jenis suara, di bawah volume",
+        Msg::ClassMedia => "media",
+        Msg::ClassVoice => "suara panggilan",
+        Msg::ClassAlert => "peringatan",
+        Msg::ClassAlarm => "alarm",
+        Msg::PlaysOn => "diputar di",
+        Msg::OnSpeakers => "diputar di speaker perangkat ini",
+        Msg::Earpiece => "speaker telinga",
+        Msg::Speakers => "speaker",
+        Msg::WhenSilent => "diputar saat senyap",
+        Msg::InDnd => "diputar saat jangan ganggu",
+        Msg::AlertsFollow => "peringatan mengikuti musik",
+        Msg::AlertsFollowNote => "di atas musik keras peringatan naik agar terdengar, di ruangan sunyi tetap pelan; tidak pernah melebihi levelnya sendiri, dan tidak ada yang dikecilkan untuknya",
+        Msg::KistsPlayed => "kist yang pernah berbunyi",
+        Msg::NoKistPlayed => "belum ada kist yang memutar suara",
+        Msg::Muted => "dibisukan",
+        Msg::KistLevelsNeedKernel => "level per kist memerlukan kernel yang lebih baru",
         // ---- the attest screen ----
         Msg::Attest => "sahkan",
         Msg::Mint => "cetak",
@@ -658,6 +679,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("terekam, puncaknya ")?;
             num(o, f, d)?;
             o.write_str(" dB di bawah skala penuh: memutar ulang")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB di bawah volume")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

@@ -74,7 +74,47 @@ fn language_of(code: u16) -> Option<vsf::Language> {
 
 /// The knobs kept as device settings (docs/RADIO-CONTROLS.md): field name, link (the control blocks' order: 0 cellular, 1 WiFi, …, 7 the battery, 8 the network), slot. Value knobs only: actions are counters and are never kept.
 /// `charge_cv` is the battery's charge voltage cap in mV (docs/CHARGING.md, owner 2026-11-24): this device's battery, so a device setting, never the identity's.
-pub const KNOBS: [(&str, usize, usize); 5] = [("wifi_power_save", 1, 1), ("wifi_band", 1, 2), ("charge_cv", crate::process::CONTROL_BATTERY, crate::process::CONTROL_CHARGE_CV), ("net_family", 8, 1), ("net_link", 8, 2)];
+/// The sound's (2026-11-29, docs/AUDIO.md "The level tree"; ferros_sys control `SOUND`): each class's level under the volume (media, alert, voice, alarm, sixteenths of an octave), the classes that play in silent and in do not disturb, where media and a call's voice play, and whether an alert follows the music.
+pub const KNOBS: [(&str, usize, usize); 14] = [
+    ("wifi_power_save", 1, 1),
+    ("wifi_band", 1, 2),
+    ("charge_cv", crate::process::CONTROL_BATTERY, crate::process::CONTROL_CHARGE_CV),
+    ("net_family", 8, 1),
+    ("net_link", 8, 2),
+    ("sound_down_media", crate::process::CONTROL_SOUND, 1),
+    ("sound_down_alert", crate::process::CONTROL_SOUND, 2),
+    ("sound_down_voice", crate::process::CONTROL_SOUND, 3),
+    ("sound_down_alarm", crate::process::CONTROL_SOUND, 4),
+    ("sound_silent", crate::process::CONTROL_SOUND, 5),
+    ("sound_sleep", crate::process::CONTROL_SOUND, 6),
+    ("sound_media_sink", crate::process::CONTROL_SOUND, 7),
+    ("sound_voice_sink", crate::process::CONTROL_SOUND, 8),
+    ("sound_follow", crate::process::CONTROL_SOUND, 9),
+];
+
+/// A kist's node in the sound's level tree (2026-11-29, docs/AUDIO.md "The level tree"; SYS_SOUND): the kist by its thing (ferros_thing `kist`), how far under its class it plays (sixteenths of an octave) and whether the person muted it.
+#[derive(Clone, Copy)]
+pub struct SoundNode {
+    pub thing: [u8; 32],
+    pub down: u8,
+    pub muted: bool,
+}
+
+impl SoundNode {
+    /// As SYS_SOUND and SYS_CALLER write it (ferros_sys `NODE`): [thing 32][down u8][muted u8].
+    pub fn bytes(&self) -> [u8; 34] {
+        let mut b = [0u8; 34];
+        b[..32].copy_from_slice(&self.thing);
+        b[32] = self.down;
+        b[33] = self.muted as u8;
+        b
+    }
+}
+
+/// Every kist that has ever opened a stream, in the order it first did (process.rs `sound_node_seen`), kept in the document as one `kist_sound` field a kist: its thing (`ht`), its level under its class and muted (`u` each). As many as have played: a list, no table. Touched under the kernel lock.
+pub static mut SOUND_NODES: Vec<SoundNode> = Vec::new();
+/// The field a node is kept as.
+const KIST_SOUND: &str = "kist_sound";
 
 fn schema() -> SectionSchema {
     let mut s = SectionSchema::new(SECTION);
@@ -84,6 +124,8 @@ fn schema() -> SectionSchema {
     for (name, _, _) in KNOBS {
         s = s.field(name, TypeConstraint::AnyUnsigned);
     }
+    // A node's thing and its two numbers, in one field a kist.
+    s = s.field(KIST_SOUND, TypeConstraint::OneOf(alloc::vec![TypeConstraint::Thing, TypeConstraint::AnyUnsigned]));
     s = s.field(TZ, TypeConstraint::AnySigned).field(START_INTO, TypeConstraint::AnyUnsigned).field(GUARDS_FIELD, TypeConstraint::AnyUnsigned);
     for name in [ZONE, ZONE_IDENTITY, ZONE_FOUND] {
         s = s.field(name, TypeConstraint::AsciiText);
@@ -160,6 +202,9 @@ pub fn document(change: Option<(usize, u8)>) -> Option<Vec<u8>> {
             b = b.set(name, VsfType::u(v as usize, false)).ok()?;
         }
     }
+    for n in unsafe { (*(&raw const SOUND_NODES)).iter() } {
+        b = b.append_multi(KIST_SOUND, alloc::vec![VsfType::ht(n.thing.to_vec()), VsfType::u(n.down as usize, false), VsfType::u(n.muted as usize, false)]).ok()?;
+    }
     let section = b.encode().ok()?;
     vsf::VsfBuilder::new().creation_time_oscillations(eagle_now()).provenance_only().add_unboxed(SECTION, section).build().ok()
 }
@@ -198,6 +243,25 @@ pub fn apply(doc: &[u8], held: bool) -> Option<usize> {
             n += 1;
         }
     }
+    // The sound's nodes, each a thing and its level under its class and its mute; one that is not three such values, or names a thing twice, is no node (the document can be stored from the bridge).
+    let mut read: Vec<SoundNode> = Vec::new();
+    for f in section.get_fields(KIST_SOUND) {
+        if let [VsfType::ht(t), d, m] = &f.values[..] {
+            // WHY the checks: the values are the document's; a thing is 32 bytes and a level a byte, and anything else is no node.
+            let (Ok(thing), Some(down), Some(muted)) = (<[u8; 32]>::try_from(&t[..]), d.as_u64().filter(|&v| v <= u8::MAX as u64), m.as_u64()) else { continue };
+            if !read.iter().any(|n| n.thing == thing) {
+                read.push(SoundNode { thing, down: down as u8, muted: muted != 0 });
+            }
+        }
+    }
+    // The table is the kernel lock's (SYS_SOUND, the audio OPEN's mark): swapped in under it.
+    let swap = move || unsafe { *(&raw mut SOUND_NODES) = read };
+    if held {
+        swap();
+    } else {
+        crate::process::with_lock(swap);
+    }
+    n += 1;
     // The zone's choices, each absent one at its default (automatic, following the identity, nothing from the identity or found yet); an id that is not one is none.
     let id = |name: &str| match first(name) {
         Some(VsfType::a(z)) => crate::zone::Id::new(z.as_bytes()).unwrap_or(crate::zone::Id::NONE),

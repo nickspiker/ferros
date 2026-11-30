@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "le tue persone",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "i microfoni",
+        Msg::RightAlert => "suoni di avviso",
+        Msg::RightAlarm => "sveglie, anche in non disturbare",
+        Msg::RightVoice => "la voce di una chiamata",
         Msg::PagePeople => "persone",
         Msg::AddPerson => "aggiungi una persona",
         Msg::NoPeopleYet => "ancora nessuno",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "test della vibrazione",
         Msg::Buzz => "vibra",
         Msg::MotorDidNotPlay => "il motore non ha vibrato (NFC spento, o il suo driver non è attivo)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "ogni tipo di suono, sotto il volume",
+        Msg::ClassMedia => "contenuti multimediali",
+        Msg::ClassVoice => "la voce di una chiamata",
+        Msg::ClassAlert => "avvisi",
+        Msg::ClassAlarm => "sveglie",
+        Msg::PlaysOn => "suona su",
+        Msg::OnSpeakers => "suona sugli altoparlanti di questo dispositivo",
+        Msg::Earpiece => "la capsula auricolare",
+        Msg::Speakers => "gli altoparlanti",
+        Msg::WhenSilent => "suona in silenzioso",
+        Msg::InDnd => "suona in non disturbare",
+        Msg::AlertsFollow => "gli avvisi seguono la musica",
+        Msg::AlertsFollowNote => "con musica forte un avviso sale per farsi sentire, in una stanza silenziosa resta piccolo; mai oltre il proprio livello, e nulla viene abbassato per lui",
+        Msg::KistsPlayed => "kist che hanno suonato",
+        Msg::NoKistPlayed => "nessun kist ha ancora suonato",
+        Msg::Muted => "muto",
+        Msg::KistLevelsNeedKernel => "i livelli per kist richiedono un kernel più recente",
         // ---- the attest screen ----
         Msg::Attest => "attesta",
         Msg::Mint => "conia",
@@ -657,6 +678,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("registrato, picco a ")?;
             num(o, f, d)?;
             o.write_str(" dB sotto il fondo scala: in riproduzione")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB sotto il volume")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

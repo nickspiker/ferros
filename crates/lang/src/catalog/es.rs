@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "tu gente",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "los micrófonos",
+        Msg::RightAlert => "sonidos de aviso",
+        Msg::RightAlarm => "alarmas, incluso en no molestar",
+        Msg::RightVoice => "la voz de una llamada",
         Msg::PagePeople => "personas",
         Msg::AddPerson => "añadir a alguien",
         Msg::NoPeopleYet => "nadie todavía",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "prueba de vibración",
         Msg::Buzz => "vibrar",
         Msg::MotorDidNotPlay => "el motor no vibró (NFC apagado, o su controlador no está activo)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "cada tipo de sonido, bajo el volumen",
+        Msg::ClassMedia => "multimedia",
+        Msg::ClassVoice => "la voz de una llamada",
+        Msg::ClassAlert => "avisos",
+        Msg::ClassAlarm => "alarmas",
+        Msg::PlaysOn => "suena en",
+        Msg::OnSpeakers => "suena en los altavoces de este dispositivo",
+        Msg::Earpiece => "el auricular",
+        Msg::Speakers => "los altavoces",
+        Msg::WhenSilent => "suena en silencio",
+        Msg::InDnd => "suena en no molestar",
+        Msg::AlertsFollow => "los avisos siguen a la música",
+        Msg::AlertsFollowNote => "con música fuerte un aviso sube para oírse, en una sala en silencio se queda bajo; nunca pasa de su propio nivel, y nada se baja por él",
+        Msg::KistsPlayed => "kists que han sonado",
+        Msg::NoKistPlayed => "ningún kist ha sonado todavía",
+        Msg::Muted => "silenciado",
+        Msg::KistLevelsNeedKernel => "los niveles por kist necesitan un núcleo más nuevo",
         // ---- the attest screen ----
         Msg::Attest => "atestar",
         Msg::Mint => "acuñar",
@@ -657,6 +678,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("grabado, con pico a ")?;
             num(o, f, d)?;
             o.write_str(" dB bajo el máximo: reproduciendo")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB bajo el volumen")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

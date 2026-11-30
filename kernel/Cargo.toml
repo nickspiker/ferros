@@ -46,6 +46,8 @@ ahau_core = { path = "../crates/ahau_core" }
 vsf = { path = "../../vsf", default-features = false, features = ["crypto-verify"] }
 # A kist's declared wants (KISTS.md), checked at every launch from the vault.
 ferros_kist = { path = "../crates/kist" }
+# A kist's thing (2026-11-29): the sound's level tree keys a kist's node by it (process.rs `kist_thing`), as the map names it.
+ferros_thing = { path = "../crates/thing" }
 # Mailboxes (process.rs `mbox_*`): the names, the header and the kernel's end of a writer.
 ferros_mailbox = { path = "../crates/mailbox" }
 ferros_shell = { path = "../crates/shell" }

@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "your people",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "the microphones",
+        Msg::RightAlert => "alert sounds",
+        Msg::RightAlarm => "alarms, even in do not disturb",
+        Msg::RightVoice => "a call's voice",
         Msg::PagePeople => "people",
         Msg::AddPerson => "add a person",
         Msg::NoPeopleYet => "nobody yet",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "buzz test",
         Msg::Buzz => "buzz",
         Msg::MotorDidNotPlay => "the motor did not play (NFC switched off, or its driver not up)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "each kind of sound, under the volume",
+        Msg::ClassMedia => "media",
+        Msg::ClassVoice => "a call's voice",
+        Msg::ClassAlert => "alerts",
+        Msg::ClassAlarm => "alarms",
+        Msg::PlaysOn => "plays on",
+        Msg::OnSpeakers => "plays on this device's speakers",
+        Msg::Earpiece => "the earpiece",
+        Msg::Speakers => "the speakers",
+        Msg::WhenSilent => "plays when silent",
+        Msg::InDnd => "plays in do not disturb",
+        Msg::AlertsFollow => "alerts follow the music",
+        Msg::AlertsFollowNote => "over loud music an alert comes up to be heard, over a quiet room it stays small; never past its own level, and nothing is turned down for it",
+        Msg::KistsPlayed => "kists that have played",
+        Msg::NoKistPlayed => "no kist has played sound yet",
+        Msg::Muted => "muted",
+        Msg::KistLevelsNeedKernel => "levels per kist need a newer kernel",
         // ---- the attest screen ----
         Msg::Attest => "attest",
         Msg::Mint => "mint",
@@ -657,6 +678,16 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("recorded, its peak ")?;
             num(o, f, d)?;
             o.write_str(" dB under full scale: playing it back")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB under the volume")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

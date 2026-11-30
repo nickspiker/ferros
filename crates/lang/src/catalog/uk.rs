@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "твої люди",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "мікрофони",
+        Msg::RightAlert => "звуки сповіщень",
+        Msg::RightAlarm => "будильники, навіть у режимі не турбувати",
+        Msg::RightVoice => "голос дзвінка",
         Msg::PagePeople => "люди",
         Msg::AddPerson => "додати людину",
         Msg::NoPeopleYet => "поки нікого",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "перевірка вібрації",
         Msg::Buzz => "вібрація",
         Msg::MotorDidNotPlay => "мотор не спрацював (NFC вимкнено або його драйвер не запущено)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "кожен вид звуку, нижче гучності",
+        Msg::ClassMedia => "медіа",
+        Msg::ClassVoice => "голос дзвінка",
+        Msg::ClassAlert => "сповіщення",
+        Msg::ClassAlarm => "будильники",
+        Msg::PlaysOn => "грає через",
+        Msg::OnSpeakers => "грає через динаміки цього пристрою",
+        Msg::Earpiece => "розмовний динамік",
+        Msg::Speakers => "динаміки",
+        Msg::WhenSilent => "грає в режимі без звуку",
+        Msg::InDnd => "грає в режимі не турбувати",
+        Msg::AlertsFollow => "сповіщення йдуть за музикою",
+        Msg::AlertsFollowNote => "при гучній музиці сповіщення звучить гучніше, щоб його почули, у тихій кімнаті лишається тихим; ніколи не вище свого рівня, і нічого заради нього не приглушується",
+        Msg::KistsPlayed => "kist, що грали звук",
+        Msg::NoKistPlayed => "жоден kist ще не грав звук",
+        Msg::Muted => "без звуку",
+        Msg::KistLevelsNeedKernel => "рівні для кожного kist потребують новішого ядра",
         // ---- the attest screen ----
         Msg::Attest => "засвідчити",
         Msg::Mint => "викарбувати",
@@ -671,6 +692,17 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("записано, пік на ")?;
             num(o, f, d)?;
             o.write_str(" dB нижче повної шкали: відтворення")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            o.write_str("на ")?;
+            num(o, f, n)?;
+            o.write_str(" dB нижче гучності")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

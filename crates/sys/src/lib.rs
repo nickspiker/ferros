@@ -112,6 +112,7 @@ pub mod nr {
     pub const MAILBOX: u64 = 47;
     pub const BASE: u64 = 48;
     pub const SHARE: u64 = 49;
+    pub const SOUND: u64 = 50;
 }
 
 /// Notes: what a kist has waiting on the person (kernel SYS_NOTIFY, docs/NOTIFY.md; owner, 2026-11-12: "I think we try it with the in view, it can notify me, out of view, silent"). A note is a VSF document (ferros_kist::note). A kist posts and withdraws its own, with no capability (the kernel knows it by its capsule); the deck (a Settings holder that is not a kist) lists them, rings on them and clears them as the person looks.
@@ -1023,12 +1024,13 @@ pub mod helm {
 /// One format for every stream, the one the AoC's entry point is set up for: 48 kHz, two channels interleaved (left, then right), signed 16-bit little-endian. A stream's ring holds the frames its opener asked for (`RING_DEFAULT` when it named none); a write is answered once all its frames are in the ring, so a writer that has more to say waits there, clocked by the hardware (the AoC's playback interrupt frees a period at a time): the reply is the doorbell, no poll and no timer on either side.
 ///
 /// The endpoint's calls, first byte the op, integers little-endian:
-/// - `OPEN` + class (`MEDIA` or `ALERT`) [+ the ring's frames as a log2, u8] → [0][handle, 8 bytes][rate u32][period frames u16][ring frames u32, the ring given], or [1] refused (no AoC yet, every stream taken, the amplifiers would not start, a ring under a `PERIOD` or of 2^32 frames or more, or the service's heap would not give the ring: the console says which).
+/// - `OPEN` + class (`MEDIA`, `ALERT`, `VOICE` or `ALARM`, docs/AUDIO.md "The level tree") [+ the ring's frames as a log2, u8] → [0][handle, 8 bytes][rate u32][period frames u16][ring frames u32, the ring given], or [1] refused (no AoC yet, every stream taken, the amplifiers would not start, a ring under a `PERIOD` or of 2^32 frames or more, the service's heap would not give the ring, or a class the caller was not granted: a kist opens media with the implicit right and each other class only with its own right, `may_open`; the console says which).
 ///   Without the third byte the ring is `RING_DEFAULT` (2^10 frames, 21.3 ms), the latency-sensitive default for voice and alerts; a writer whose writes come further apart asks for more (Aemulus, a frame's sound at a time, asks 2^11). Any ask is taken that the service's heap can give: there is no ceiling past the reply's u32.
 /// - `WRITE` + handle + frames (at most `WRITE_MAX`, and at most the stream's ring, 4 bytes each) → [0][room u32, the frames the ring can take now] once every frame is in; [1] for a handle the service does not know (closed, or a service started since), or a write longer than the stream's ring (it could never fit).
 /// - `CLOSE` + handle → [0]; what the ring holds still plays.
-/// - `GAIN` + handle + gain (u16, 32768 unity) → [0]: the stream's own level, under the device's volume.
-/// - `STATE` → [AoC online u8][playing u8][streams u8][0][periods played u64][underruns u32][interrupts u32][starved u32, the AoC's ring found empty]: for the console and the verification (docs/AUDIO.md).
+/// - `GAIN` + handle + gain (u16, at most 32768, unity) → [0]: the stream's own level, the level tree's last node under the device's volume, its class's and its kist's; [1] past unity (since 2026-11-29: a node only takes away, so the volume is the one ceiling) or an unknown handle.
+/// - `STATE` → [AoC online u8][playing u8][streams u8][the classes playing now, a bit each (`class_bit`)][periods played u64][underruns u32][interrupts u32][starved u32, the AoC's ring found empty]: for the console and the verification (docs/AUDIO.md).
+/// - `KIST` and `LEVELS`, a Settings holder's alone (the Sound page's per-kist dials): a live kist's node set, and the live kists' levels, held (their consts say how).
 /// - `TONE` + level (u8, the volume's scale, at most `TONE_MAX`) + periods (u16) [+ channels u8, `LEFT` | `RIGHT`, both when absent]: a 1 kHz sine of the service's own for that many periods, mixed like any stream, faded in and out over a period: the first sound's safe test, and the Developer page's speaker test (held while the finger is down). Periods 0 stops it (faded over the next period) and starts nothing. → [0][the amplifiers' `REPORT`], or [1] refused (a level over `TONE_MAX`, no channel, the sound would not start).
 /// - `SIGGEN` + wave type (u8) + period (u16) + amplitude (u32): the AoC's own signal generator on the speaker's entry point, no PCM at all (AUDIO.md "The AoC side, shortest"), for the bring-up; [0] sent, [1] refused.
 /// - `PROBE`: the bring-up's silent check (docs/AUDIO.md "Verification" step 0): the AoC's two services found and described, one control command answered (the entry point's sample count), both amplifiers brought from reset to ready (their trims, the port, the PLL set; never GLOBAL_EN, so nothing can sound), every line on the console. → [0][left DEVID u32][right DEVID u32][the control command answered u8], or [1] with the console saying where it stopped. The amplifiers go back to reset as the process ends.
@@ -1037,143 +1039,8 @@ pub mod helm {
 /// - `RECORD` + microphone (0 to `MICS` - 1) + level (as `TONE`'s, at most `TONE_MAX`): held while `RECORD_FRAMES` of that microphone are captured, then the recording played back once on both speakers, scaled so its loudest sample comes out at the level (whatever the microphone picked up, never louder than the speaker test can be) → [0][its peak u16][played u8, 0 when the sound would not start][the amplifiers' `REPORT`]. [1] refused (a recording under way, a level or microphone out of range), [2] the capture would not start, [3] the microphone gave silence (peak 0: nothing to play).
 ///
 /// `REPORT`, the amplifiers as the service last read them (it reads both each period while it plays, and stops everything at the first error bit): [left IRQ1_STATUS1 u32][left IRQ1_STATUS3 u32][right IRQ1_STATUS1 u32][right IRQ1_STATUS3 u32][stopped by an error u8]; `PUP_DONE`, `ERRORS` and `PLL_LOCK` pick the bits out. All zero before the amplifiers were first on.
-pub mod audio {
-    use super::{call, pref, ERR, PREF_VOLUME};
-
-    pub const OPEN: u8 = 0;
-    pub const WRITE: u8 = 1;
-    pub const CLOSE: u8 = 2;
-    pub const GAIN: u8 = 3;
-    pub const STATE: u8 = 4;
-    pub const TONE: u8 = 5;
-    pub const SIGGEN: u8 = 6;
-    pub const PROBE: u8 = 7;
-    pub const MIC_LEVELS: u8 = 8;
-    pub const RECORD: u8 = 9;
-    /// The bench (2026-11-24, docs/AUDIO.md "The bench"): the sound in a shape of the caller's, a quiet click train or tone, every interrupt measured and, with the capture on, each click found in the microphones. [BENCH, lead, buffer, period's log2, level, count (u16), spacing's log2, flags (bit 0 clicks, bit 1 capture), capture ms, capture width]; held until it ends, the measures on the console.
-    pub const BENCH: u8 = 10;
-    /// [MIC_STREAM] on `mic` (2026-11-26): the capture published into the microphone mailbox (ferros_mailbox `mic`, its 1 ms periods at 32 bits) for the holders of its view → [0] streaming, [1] refused (no view held, the microphones would not start, or they run in another shape for the meter). Ask it after opening the view; it stops by itself once no process holds a view (the kernel's mark, fact 90), so giving the view back is the stop, and a reader that ends takes its share with it.
-    pub const MIC_STREAM: u8 = 11;
-
-    /// The built-in microphones the service captures (husky's three, ids 0-2), and the recording's length: 2^17 frames, 2.7 s, one microphone, kept in the service's memory only and gone once played.
-    pub const MICS: usize = 3;
-    pub const RECORD_FRAMES: usize = 1 << 17;
-
-    /// `TONE`'s channels: the left amplifier (cs35l41@0, the frame's first sample), the right (cs35l41@1, the second).
-    pub const LEFT: u8 = 1 << 0;
-    pub const RIGHT: u8 = 1 << 1;
-    /// WHY a ceiling on the test tone (AGENT.md rule 0): the amplifiers run in bypass, without their speaker protection firmware (docs/AUDIO.md "Speaker protection"), so nothing between a sample and the cone limits its excursion or its coil's heat but the level. The first session's limit is four octaves (24 dB) under full scale, 191 (AUDIO.md "Verification" step 2: "Never above 191 in the first session"); a full scale sine held on an unprotected micro speaker is the one way this test could damage the device. The service refuses a level past it (never cuts it down), so a caller's mistake is said, not played.
-    pub const TONE_MAX: u8 = 191;
-    /// The tone's own bound in periods when a caller holds it (the Developer page: while the finger is down): 1024 periods, 5.5 s, counted by the hardware. WHY a bound: a caller that dies between its start and its stop never sends the stop, and an unprotected speaker must not play on for it.
-    pub const TONE_HOLD: u16 = 1 << 10;
-    /// `REPORT`'s length, and its bits (cs35l41.h:667-698): IRQ1_STATUS1's power-up done and its errors (the amplifier or the boost shorted, over temperature, the boost's over and under voltage), IRQ1_STATUS3's PLL lock.
-    pub const REPORT: usize = 17;
-    pub const PUP_DONE: u32 = 1 << 24;
-    pub const ERRORS: u32 = 1 << 31 | 1 << 8 | 1 << 17 | 1 << 6 | 1 << 7;
-    pub const PLL_LOCK: u32 = 1 << 1;
-
-    /// Music, games, a call's voice: plays in every sound mode, at the device's volume.
-    pub const MEDIA: u8 = 0;
-    /// A notification or a ring: plays only in the sound mode `SOUND`, and not while do not disturb is on (preferences 39 and 40).
-    pub const ALERT: u8 = 1;
-
-    /// Frames a second, channels, and bytes a frame.
-    pub const RATE: u32 = 48_000;
-    pub const CHANNELS: usize = 2;
-    pub const FRAME_BYTES: usize = 4;
-    /// The service's period, the unit the hardware frees: 256 frames, 5.3 ms.
-    pub const PERIOD: usize = 1 << 8;
-    /// A stream's ring when its `OPEN` names none: four periods, 2^10 frames, 21.3 ms, the latency-sensitive default for voice and alerts. An opener asks for its own as a log2 (`OPEN`'s third byte, `open_ring`).
-    pub const RING_DEFAULT_LOG2: u8 = 10;
-    pub const RING_DEFAULT: usize = 1 << RING_DEFAULT_LOG2;
-    /// The most frames one write carries: a call's message is at most 4096 bytes (the kernel's copy), less the op and the handle.
-    pub const WRITE_MAX: usize = (4096 - 9) / FRAME_BYTES;
-
-    /// The volume's level when the preference was never set: two octaves under full scale.
-    pub const DEFAULT_LEVEL: u8 = 255 - (2 << 4);
-
-    /// round(2^15 · 2^(-k/16)), k = 0..15: the fraction of an octave below full scale, for `gain_q15`.
-    const OCTAVE_16THS: [u32; 16] = [32768, 31379, 30048, 28774, 27554, 26386, 25268, 24196, 23170, 22188, 21247, 20347, 19484, 18658, 17867, 17109];
-
-    /// A level (1-255; 0 stands for `DEFAULT_LEVEL`) as a gain, 2^15 for full scale: (255 - level) 16ths of an octave down, the whole octaves a shift and the rest from the table.
-    pub fn gain_q15(level: u8) -> u32 {
-        let l = if level == 0 { DEFAULT_LEVEL } else { level };
-        let down = (255 - l) as u32;
-        OCTAVE_16THS[(down & 15) as usize] >> (down >> 4)
-    }
-
-    /// The device's volume as set (preference 46).
-    pub fn level() -> u8 {
-        match pref(PREF_VOLUME) {
-            0 => DEFAULT_LEVEL,
-            l => l,
-        }
-    }
-
-    /// An open stream: its handle, and the shape the service gave it.
-    pub struct Stream {
-        pub handle: [u8; 8],
-        pub rate: u32,
-        pub period: u16,
-        pub ring: u32,
-    }
-
-    /// Open a stream of `class` on the `audio` endpoint `cap`, its ring the service's default (`RING_DEFAULT`); None when refused.
-    pub fn open(cap: u64, class: u8) -> Option<Stream> {
-        open_with(cap, &[OPEN, class])
-    }
-
-    /// Open a stream of `class` whose ring holds 2^`ring_log2` frames (at least a `PERIOD`, under 2^32); None when refused. The ring given is the reply's (`Stream::ring`).
-    pub fn open_ring(cap: u64, class: u8, ring_log2: u8) -> Option<Stream> {
-        open_with(cap, &[OPEN, class, ring_log2])
-    }
-
-    fn open_with(cap: u64, m: &[u8]) -> Option<Stream> {
-        let mut r = [0u8; 19];
-        let n = call(cap, m, &mut r);
-        if n != 19 || r[0] != 0 {
-            return None;
-        }
-        let mut handle = [0u8; 8];
-        handle.copy_from_slice(&r[1..9]);
-        Some(Stream { handle, rate: u32::from_le_bytes([r[9], r[10], r[11], r[12]]), period: u16::from_le_bytes([r[13], r[14]]), ring: u32::from_le_bytes([r[15], r[16], r[17], r[18]]) })
-    }
-
-    impl Stream {
-        /// Frames out (left, right, left, right …; at most `WRITE_MAX` frames, so `2 * WRITE_MAX` samples, and at most the stream's `ring`): returns once all are in the ring, with the room left; None for a handle the service no longer knows (open again) or a write longer than the ring.
-        pub fn write(&self, cap: u64, samples: &[i16]) -> Option<u32> {
-            let mut m = [0u8; 4096];
-            m[0] = WRITE;
-            m[1..9].copy_from_slice(&self.handle);
-            let n = samples.len() & !1;
-            for (k, s) in samples[..n].iter().enumerate() {
-                m[9 + 2 * k..11 + 2 * k].copy_from_slice(&s.to_le_bytes());
-            }
-            let mut r = [0u8; 5];
-            let got = call(cap, &m[..9 + 2 * n], &mut r);
-            (got == 5 && r[0] == 0).then(|| u32::from_le_bytes([r[1], r[2], r[3], r[4]]))
-        }
-
-        /// The stream's own gain (32768 unity).
-        pub fn gain(&self, cap: u64, gain: u16) -> bool {
-            let mut m = [0u8; 11];
-            m[0] = GAIN;
-            m[1..9].copy_from_slice(&self.handle);
-            m[9..11].copy_from_slice(&gain.to_le_bytes());
-            let mut r = [0u8; 1];
-            call(cap, &m, &mut r) == 1 && r[0] == 0
-        }
-
-        /// Closed: what the ring holds still plays.
-        pub fn close(self, cap: u64) -> bool {
-            let mut m = [0u8; 9];
-            m[0] = CLOSE;
-            m[1..9].copy_from_slice(&self.handle);
-            let mut r = [0u8; 1];
-            call(cap, &m, &mut r) != ERR && r[0] == 0
-        }
-    }
-}
+#[path = "audio.rs"]
+pub mod audio;
 
 /// A preference byte as this process's copy holds it now.
 pub fn pref(index: u64) -> u8 {
@@ -1455,11 +1322,30 @@ pub mod control {
     pub const CHARGE_CV_DEFAULT: u64 = 4200;
     /// The CV's step, mV.
     pub const CHARGE_CV_STEP: u64 = 10;
+    /// Sound (2026-11-29, docs/AUDIO.md "The level tree"): the audio service reads its block at every turn of its clock; the Sound page sets it, the volume keys move a class's level in it while that class sounds.
+    pub const SOUND: u64 = 9;
+    /// Sound, kept: each class's level under the volume, in sixteenths of an octave (0 the volume itself, `audio::DOWN_MOST` as good as off): slot `SOUND_DOWN` + the class (`audio::MEDIA` 0, `ALERT` 1, `VOICE` 2, `ALARM` 3); unset, `audio::DOWN_DEFAULT`.
+    pub const SOUND_DOWN: u64 = 1;
+    /// Sound, kept: the classes that play in silent, a bit each (`audio::class_bit`); unset, a call's voice and alarms.
+    pub const SOUND_SILENT: u64 = 5;
+    /// Sound, kept: the classes that play while do not disturb is on (the sleep rule); unset, alarms alone.
+    pub const SOUND_SLEEP: u64 = 6;
+    /// Sound, kept: where media plays, 0 this device's speakers (the one sink there is; a car over Bluetooth and a USB device later).
+    pub const SOUND_MEDIA_SINK: u64 = 7;
+    /// Sound, kept: where a call's voice plays, 0 the earpiece (unset), 1 the speakers.
+    pub const SOUND_VOICE_SINK: u64 = 8;
+    /// Sound, kept: whether an alert follows the media's loudness (docs/AUDIO.md "The alert follows the music"), 0 off, else on (unset, on).
+    pub const SOUND_FOLLOW: u64 = 9;
 }
 
 /// Set knob `slot` of link `link` (`control`) to `word`, given the Settings capability. Returns true when the kernel took it (and kept it, for a kept knob).
 pub fn control(cap: u64, link: u64, slot: u64, word: u64) -> bool {
     svc(nr::CONTROL, cap, link, slot, word, 0) == 0
+}
+
+/// `control` in effect but not yet kept (2026-11-29): a slider under a finger, kept by a `control` at its lift. A kernel from before keeps it anyway.
+pub fn control_live(cap: u64, link: u64, slot: u64, word: u64) -> bool {
+    svc(nr::CONTROL, cap, link, slot, word, 1) == 0
 }
 
 /// Link `link`'s control block now: the generation, then slots 1-15 (`control::UNSET` where unset). All zero for no such link.
@@ -1559,8 +1445,10 @@ pub mod uses {
     pub const NEARBY: u32 = 3;
     pub const MOTION: u32 = 4;
     pub const SCREEN: u32 = 5;
+    /// A kist making sound now (2026-11-29): the bead in the left top slot, the spare until then.
+    pub const SOUND: u32 = 6;
     /// How many indicators there are.
-    pub const COUNT: u32 = 6;
+    pub const COUNT: u32 = 7;
     /// The indicators lit now, a bit each.
     pub fn live(word: u64) -> u8 {
         word as u8
@@ -2885,6 +2773,10 @@ pub fn reply(token: &[u8; 32], msg: &[u8]) -> u64 {
 pub const CALLER_SETTINGS: u64 = 1 << 8;
 /// `caller`'s answer: the caller is a kist.
 pub const CALLER_KIST: u64 = 1 << 9;
+/// `caller`'s answer: a kist granted the alert, the alarm or the voice class (2026-11-29, ferros_kist `ALERT`, `ALARM`, `VOICE`; docs/AUDIO.md "The level tree"): the audio service opens a stream of that class only for a kist that holds it (`audio::may_open`). A kernel from before sets none, so a kist there opens media alone.
+pub const CALLER_ALERT: u64 = 1 << 10;
+pub const CALLER_ALARM: u64 = 1 << 11;
+pub const CALLER_VOICE: u64 = 1 << 12;
 /// `caller`'s answer: bit `CALLER_SURFACE0 + k` for surface slot k (bits 32 to 47 since 2026-11-12, sixteen slots; bits 0 to 3 for four surfaces before, which the kernel still sets for slots 0 to 3).
 pub const CALLER_SURFACE0: u32 = 32;
 
@@ -2911,6 +2803,87 @@ pub fn caller_process(token: &[u8; 32]) -> Option<u64> {
         ERR | NOTHING => None,
         h if h & CALLER_PROCESS != 0 => Some(h & !CALLER_PROCESS),
         _ => None,
+    }
+}
+
+/// `caller_node`'s mark from the kernel (SYS_CALLER x2 = 2, 2026-11-29): the node was written.
+pub const CALLER_NODE: u64 = 1 << 61;
+/// `caller_node`'s bytes: the kist's thing (32, zeros for a process that is no kist), its node's level under its class's (sixteenths of an octave, u8) and whether it is muted (u8).
+pub const NODE: usize = 34;
+
+/// A kist's node in the sound's level tree (docs/AUDIO.md "The level tree"), as the kernel keeps it in the device's settings (`sound`): the kist by its thing (ferros_thing `kist`, the same across its versions), how far under its class it plays, and whether the person muted it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Node {
+    pub thing: [u8; 32],
+    pub down: u8,
+    pub muted: bool,
+}
+
+impl Node {
+    /// The system's own node (a process that is no kist): no thing, never under its class, never muted.
+    pub const SYSTEM: Node = Node { thing: [0; 32], down: 0, muted: false };
+    pub fn of(b: &[u8; NODE]) -> Node {
+        Node { thing: b[..32].try_into().unwrap(), down: b[32], muted: b[33] != 0 }
+    }
+}
+
+/// What the process behind a call holds (`caller`'s holds) and its node in the sound's level tree (kernel SYS_CALLER x2 = 2, 2026-11-29), asked with the call's reply token before replying: the audio service's at each OPEN. Some((holds, Some(node))) on a kernel that keeps the nodes, Some((holds, None)) on one from before (it ignores x2 and answers the holds, never `CALLER_NODE`), None for a token that is no call of this process's.
+pub fn caller_node(token: &[u8; 32]) -> Option<(u64, Option<Node>)> {
+    let mut b = [0u8; NODE];
+    match svc(nr::CALLER, off(token.as_ptr()), 0, 2, off(b.as_mut_ptr()), 0) {
+        ERR | NOTHING => None,
+        h if h & CALLER_NODE != 0 => Some((h & !CALLER_NODE, Some(Node::of(&b)))),
+        h => Some((h, None)),
+    }
+}
+
+/// The sound's level tree in the kernel (SYS_SOUND, 2026-11-29; docs/AUDIO.md "The level tree"): the kists that have ever played and their nodes, kept in the device's settings, and the audio service's word on what plays.
+/// - Op 0, a Settings holder: every kist that has played, each `NODE` bytes ([thing 32][down u8][muted u8]), in the order they first played → how many (all of them; whole records past the buffer are not written).
+/// - Op 1, a Settings holder: a kist's node set ([thing 32][down u8][muted u8] at x2) and kept, or with x3 = 1 set and not yet kept (a dial under a finger, `set_live`) → 0; ERR for a thing that has never played, or without Settings.
+/// - Op 2, the audio service: the classes playing now, a bit each (`audio::class_bit`), which the volume keys move by (the alarm's while one sounds, a call's voice during a call, else the volume itself) → 0.
+/// - Op 3, the audio service: the process of epoch x1 has no stream left (closed and played out, or gone quiet), so its sound mark ends (the bead and the permissions page) → 0, also with no mark.
+pub mod sound {
+    use super::{nr, off, svc, Node, ERR, NODE};
+
+    /// Every kist that has played, into `buf` (`NODE` bytes each): how many there are, None without Settings or on a kernel from before.
+    pub fn list(settings: u64, buf: &mut [u8]) -> Option<usize> {
+        match svc(nr::SOUND, 0, settings, off(buf.as_mut_ptr()), buf.len() as u64, 0) {
+            ERR => None,
+            n => Some(n as usize),
+        }
+    }
+
+    /// The nodes in `buf` as `list` wrote them (`n` of them, whole ones only).
+    pub fn nodes(buf: &[u8], n: usize) -> impl Iterator<Item = Node> + '_ {
+        buf.chunks_exact(NODE).take(n).map(|r| Node::of(r.try_into().unwrap()))
+    }
+
+    /// A kist's node set and kept: true when the kernel took it.
+    pub fn set(settings: u64, node: &Node) -> bool {
+        set_as(settings, node, 0)
+    }
+
+    /// A kist's node set and not yet kept: a dial under a finger, kept by a `set` at its lift.
+    pub fn set_live(settings: u64, node: &Node) -> bool {
+        set_as(settings, node, 1)
+    }
+
+    fn set_as(settings: u64, node: &Node, live: u64) -> bool {
+        let mut b = [0u8; NODE];
+        b[..32].copy_from_slice(&node.thing);
+        b[32] = node.down;
+        b[33] = node.muted as u8;
+        svc(nr::SOUND, 1, settings, off(b.as_ptr()), live, 0) == 0
+    }
+
+    /// The audio service's: the classes playing now (a bit each).
+    pub fn playing(classes: u8) -> bool {
+        svc(nr::SOUND, 2, classes as u64, 0, 0, 0) == 0
+    }
+
+    /// The audio service's: the process of `epoch` has no stream left, its sound mark ended.
+    pub fn ended(epoch: u64) -> bool {
+        svc(nr::SOUND, 3, epoch, 0, 0, 0) == 0
     }
 }
 

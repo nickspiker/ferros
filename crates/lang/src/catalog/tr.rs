@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "kişilerin",
         Msg::RightBluetooth => "Bluetooth",
         Msg::RightMic => "mikrofonlar",
+        Msg::RightAlert => "uyarı sesleri",
+        Msg::RightAlarm => "alarmlar, rahatsız etmeyin modunda bile",
+        Msg::RightVoice => "bir aramanın sesi",
         Msg::PagePeople => "kişiler",
         Msg::AddPerson => "birini ekle",
         Msg::NoPeopleYet => "henüz kimse yok",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "titreşim testi",
         Msg::Buzz => "titret",
         Msg::MotorDidNotPlay => "motor titreşmedi (NFC kapalı ya da sürücüsü çalışmıyor)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "her ses türü, ses seviyesinin altında",
+        Msg::ClassMedia => "medya",
+        Msg::ClassVoice => "bir aramanın sesi",
+        Msg::ClassAlert => "uyarılar",
+        Msg::ClassAlarm => "alarmlar",
+        Msg::PlaysOn => "çaldığı yer",
+        Msg::OnSpeakers => "bu cihazın hoparlörlerinde çalar",
+        Msg::Earpiece => "ahize",
+        Msg::Speakers => "hoparlörler",
+        Msg::WhenSilent => "sessizdeyken çalar",
+        Msg::InDnd => "rahatsız etmeyin modunda çalar",
+        Msg::AlertsFollow => "uyarılar müziği izler",
+        Msg::AlertsFollowNote => "yüksek müzikte uyarı duyulmak için yükselir, sessiz bir odada küçük kalır; asla kendi seviyesini aşmaz ve onun için hiçbir şey kısılmaz",
+        Msg::KistsPlayed => "ses çalmış kist'ler",
+        Msg::NoKistPlayed => "henüz hiçbir kist ses çalmadı",
+        Msg::Muted => "sessize alındı",
+        Msg::KistLevelsNeedKernel => "kist başına seviyeler daha yeni bir çekirdek gerektirir",
         // ---- the attest screen ----
         Msg::Attest => "tasdikle",
         Msg::Mint => "bas",
@@ -661,6 +682,17 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("kaydedildi, tepe değeri tam ölçeğin ")?;
             num(o, f, d)?;
             o.write_str(" dB altında: çalınıyor")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            o.write_str("ses seviyesinin ")?;
+            num(o, f, n)?;
+            o.write_str(" dB altında")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

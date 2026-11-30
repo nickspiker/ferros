@@ -311,6 +311,9 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RightPeople => "तुम्हारे लोग",
         Msg::RightBluetooth => "ब्लूटूथ",
         Msg::RightMic => "माइक्रोफ़ोन",
+        Msg::RightAlert => "सूचना ध्वनियाँ",
+        Msg::RightAlarm => "अलार्म, परेशान न करें में भी",
+        Msg::RightVoice => "कॉल की आवाज़",
         Msg::PagePeople => "लोग",
         Msg::AddPerson => "किसी को जोड़ो",
         Msg::NoPeopleYet => "अभी कोई नहीं",
@@ -432,6 +435,24 @@ pub fn text(m: Msg) -> &'static str {
         Msg::BuzzTest => "कंपन परीक्षण",
         Msg::Buzz => "कंपन",
         Msg::MotorDidNotPlay => "मोटर नहीं चली (NFC बंद है, या उसका ड्राइवर चालू नहीं)",
+        // ---- the Sound page's level tree (docs/AUDIO.md "The level tree") ----
+        Msg::SoundLevels => "हर प्रकार की ध्वनि, आवाज़ से नीचे",
+        Msg::ClassMedia => "मीडिया",
+        Msg::ClassVoice => "कॉल की आवाज़",
+        Msg::ClassAlert => "सूचनाएँ",
+        Msg::ClassAlarm => "अलार्म",
+        Msg::PlaysOn => "यहाँ बजता है",
+        Msg::OnSpeakers => "इस डिवाइस के स्पीकरों पर बजता है",
+        Msg::Earpiece => "ईयरपीस",
+        Msg::Speakers => "स्पीकर",
+        Msg::WhenSilent => "मौन में बजता है",
+        Msg::InDnd => "परेशान न करें में बजता है",
+        Msg::AlertsFollow => "सूचनाएँ संगीत के साथ चलती हैं",
+        Msg::AlertsFollowNote => "तेज़ संगीत पर सूचना सुनाई देने के लिए ऊँची होती है, शांत कमरे में धीमी रहती है; कभी अपने स्तर से ऊपर नहीं, और उसके लिए कुछ भी धीमा नहीं किया जाता",
+        Msg::KistsPlayed => "ध्वनि बजा चुके kist",
+        Msg::NoKistPlayed => "अभी तक किसी kist ने ध्वनि नहीं बजाई",
+        Msg::Muted => "मौन किया गया",
+        Msg::KistLevelsNeedKernel => "हर kist के स्तर के लिए नया कर्नेल चाहिए",
         // ---- the attest screen ----
         Msg::Attest => "अटेस्ट",
         Msg::Mint => "बनाओ",
@@ -660,6 +681,17 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
             o.write_str("रिकॉर्ड हुआ, शिखर पूर्ण स्तर से ")?;
             num(o, f, d)?;
             o.write_str(" dB नीचे: वापस चल रहा है")?;
+            Ok(())
+        }
+        Say::UnderVolume(n) => {
+            o.write_str("आवाज़ से ")?;
+            num(o, f, n)?;
+            o.write_str(" dB नीचे")?;
+            Ok(())
+        }
+        Say::Decibels(n) => {
+            num(o, f, n)?;
+            o.write_str(" dB")?;
             Ok(())
         }
         Say::RomWaveform(n) => {

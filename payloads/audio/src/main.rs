@@ -9,6 +9,8 @@
 //!
 //! The microphones are this service's too (mic.rs, since 2026-11-22): a capture thru the AoC's input queue and ring for the Developer page's level meter and its record-then-play-back, started by the first call that wants it and stopped once nobody asks.
 //!
+//! The level tree (2026-11-29, docs/AUDIO.md "The level tree"): four classes on OPEN, each but media a right of its own the kernel answers with the caller's holds; each stream plays at the volume less its class's level less its kist's (the kernel's node for the caller) times its own gain, its class's rule in silent and do not disturb, on its class's sink, an alert following the media's loudness up to its own level (mix.rs). The service tells the kernel the classes it plays (the volume keys' choice) and when a process's last stream has ended (its sound mark).
+//!
 //! Two threads. This one receives and answers; the clock thread waits on the AoC's interrupt, mixes, writes the AoC's ring and answers held writes. Both work on one state under one lock (a futex word: `lock`), held for a copy or a period's mix, never across a call to the AoC.
 #![no_std]
 #![no_main]
@@ -183,9 +185,16 @@ pub struct State {
     fault: bool,
     /// The watch's reads failing (said once, at the first).
     watch_failed: u32,
+    /// The alert's follow: the media's running loudness (mix.rs `Follow`).
+    follow: mix::Follow,
+    /// The classes playing as last told to the kernel (`ferros_sys::sound::playing`, the volume keys' choice).
+    playing: u8,
+    /// The Sound page's held `LEVELS` call, and the frames played since it came (answered at `audio::LEVELS_FRAMES`).
+    levels: Option<[u8; 32]>,
+    levels_frames: u32,
 }
 
-static mut STATE: State = State { cursor: 0, last_rx: 0, dump_held: false, receiving: 0, up: false, siggen: false, closing: false, starting: false, stopping: false, services: None, play: Play::DEFAULT, clicks: mix::Clicks::NONE, feed: mix::Feed::NONE, bench: Bench::NONE, streams: [const { mix::Stream::EMPTY }; mix::STREAMS], tone: mix::Tone::NONE, clip: mix::Clip::NONE, mic: mic::Mic::NONE, generation: [0; mix::STREAMS], periods: 0, underruns: 0, starved: 0, irqs: 0, quiet: 0, amps: [(0, 0); 2], fault: false, watch_failed: 0 };
+static mut STATE: State = State { cursor: 0, last_rx: 0, dump_held: false, receiving: 0, up: false, siggen: false, closing: false, starting: false, stopping: false, services: None, play: Play::DEFAULT, clicks: mix::Clicks::NONE, feed: mix::Feed::NONE, bench: Bench::NONE, streams: [const { mix::Stream::EMPTY }; mix::STREAMS], tone: mix::Tone::NONE, clip: mix::Clip::NONE, mic: mic::Mic::NONE, generation: [0; mix::STREAMS], periods: 0, underruns: 0, starved: 0, irqs: 0, quiet: 0, amps: [(0, 0); 2], fault: false, watch_failed: 0, follow: mix::Follow::QUIET, playing: 0, levels: None, levels_frames: 0 };
 
 /// The amplifiers' port (spi_19): since the watch has a thread of its own (2026-11-24), it and the clock thread's bring-up and power-down both drive the port, one at a time under this lock (0 free, 1 held, 2 held with a waiter).
 static AMP_LOCK: AtomicU64 = AtomicU64::new(0);
@@ -351,9 +360,94 @@ extern "C" fn clock(_: u64) -> ! {
     }
 }
 
+/// The level tree's root and rules for this turn (mix.rs `Rule`): the volume (preference 46), the sound's knobs from the kernel's control block (a kernel from before has none: every default), and the classes the sound mode (preference 39) and do not disturb (preference 40) let play. Read once a turn, before the lock: the knobs are a syscall.
+fn rule_now() -> mix::Rule {
+    let knobs = audio::Knobs::of(&ferros_sys::controls(ferros_sys::control::SOUND));
+    mix::Rule { level: audio::level(), knobs, on: knobs.playing(ferros_sys::pref(ferros_sys::PREF_SOUND), ferros_sys::dnd::on()) }
+}
+
+/// The processes whose streams ended in a turn (mix.rs `Mixed::ended`) and that have none left: their sound marks end (the bead, the permissions page), told to the kernel once the lock is let go (`marks_end`). At most a stream a slot.
+pub struct Ends {
+    epochs: [u64; mix::STREAMS],
+    n: usize,
+}
+
+impl Ends {
+    pub const NONE: Ends = Ends { epochs: [0; mix::STREAMS], n: 0 };
+    /// The slots in `ended` looked at: each one's process, unless another of its streams still plays or it is already listed. Called with the lock held.
+    pub fn take(&mut self, st: &State, ended: u8) {
+        for slot in (0..mix::STREAMS).filter(|k| ended >> k & 1 == 1) {
+            let e = st.streams[slot].epoch;
+            if e != 0 && !st.streams.iter().any(|x| x.live && x.epoch == e) && !self.epochs[..self.n].contains(&e) {
+                self.epochs[self.n] = e;
+                self.n += 1;
+            }
+        }
+    }
+    /// Told to the kernel (SYS_SOUND op 3): a kernel from before answers ERR, and there is nothing to end there.
+    pub fn tell(&self) {
+        for &e in &self.epochs[..self.n] {
+            ferros_sys::sound::ended(e);
+        }
+    }
+}
+
+/// The classes with a live stream now, a bit each (`STATE`'s fourth byte, the kernel's word for the volume keys).
+fn classes_live(st: &State) -> u8 {
+    st.streams.iter().filter(|x| x.live).fold(0, |m, x| m | audio::class_bit(x.class))
+}
+
+/// After a turn's mixing (the lock held): the classes playing told to the kernel when they changed (`sound::playing`), and the Sound page's held `LEVELS` answered once `LEVELS_FRAMES` have played, or at once when nothing is left playing.
+fn after_turn(st: &mut State, frames: usize) {
+    let live = classes_live(st);
+    if live != st.playing {
+        st.playing = live;
+        ferros_sys::sound::playing(live);
+    }
+    if st.levels.is_some() {
+        // A turn is at most a period, and the count goes back to 0 at each answer, so it stays within a period of `LEVELS_FRAMES`.
+        st.levels_frames += frames as u32;
+        if st.levels_frames >= audio::LEVELS_FRAMES || live == 0 {
+            levels_answer(st);
+        }
+    }
+}
+
+/// The held `LEVELS` answered (the lock held): [0][n][n × ([thing 32][level u16])], a record a kist with a stream live, its streams' running mean squares summed (their powers add) and its RMS as a u16.
+fn levels_answer(st: &mut State) {
+    let Some(token) = st.levels.take() else { return };
+    st.levels_frames = 0;
+    let mut r = [0u8; 2 + audio::LEVELS_REC * mix::STREAMS];
+    let mut n = 0usize;
+    for (k, x) in st.streams.iter().enumerate().filter(|(_, x)| x.live) {
+        // A kist's streams together: the first of its live streams writes its record, the rest add to it.
+        if st.streams[..k].iter().any(|y| y.live && y.node.thing == x.node.thing) {
+            continue;
+        }
+        let ms: u64 = st.streams.iter().filter(|y| y.live && y.node.thing == x.node.thing).map(|y| y.ms).sum();
+        // WHY the min (rule 0): a kist's streams summed can pass full scale before the rails, and the record's field is a u16; past it the dial is at its full anyway.
+        let level = ms.isqrt().min(u16::MAX as u64) as u16;
+        let at = 2 + audio::LEVELS_REC * n;
+        r[at..at + 32].copy_from_slice(&x.node.thing);
+        r[at + 32..at + 34].copy_from_slice(&level.to_le_bytes());
+        n += 1;
+    }
+    r[1] = n as u8;
+    reply(&token, &r[..2 + audio::LEVELS_REC * n]);
+}
+
 /// The playback's turn at an interrupt.
 fn play_turn(rang: u16) {
     let mut ended: Option<(Bench, [u8; 32], aoc::Services)> = None;
+    // The rule is a syscall (the kernel's knobs): read only when the sound is up, not at every ring of the microphones' capture (the line they share).
+    let up = {
+        let st = lock();
+        let up = st.up;
+        unlock();
+        up
+    };
+    let rule = if up && rang != 0 { rule_now() } else { mix::Rule { level: 1, knobs: audio::Knobs::DEFAULT, on: 0 } };
+    let mut ends = Ends::NONE;
     {
         let st = lock();
         st.irqs = st.irqs.wrapping_add((rang != 0) as u32);
@@ -371,12 +465,14 @@ fn play_turn(rang: u16) {
         let p = st.play;
         let pb = p.period_bytes();
         if p.mmap() {
-            mmap_turn(st, &s, p);
+            mmap_turn(st, &s, p, &rule, &mut ends);
             if st.quiet as usize * p.per >= (TAIL as usize) << 8 && !st.bench.on {
                 stop_after_tail(st);
+                ends.tell();
                 return;
             }
             unlock();
+            ends.tell();
             ring_watch();
             return;
         }
@@ -396,7 +492,9 @@ fn play_turn(rang: u16) {
             // The frames this turn: the room to the lead or a period, the smaller of two counts.
             let room = ((target - ahead) as usize) >> 2;
             let o = &mut out[..if room < p.per { room } else { p.per }];
-            let m = mix::period(&mut st.streams, &mut st.tone, &mut st.clip, &mut st.clicks, &mut st.feed, o, p.per);
+            let m = mix::period(&mut st.streams, &rule, &mut st.follow, &mut st.tone, &mut st.clip, &mut st.clicks, &mut st.feed, o, p.per);
+            ends.take(st, m.ended);
+            after_turn(st, o.len());
             s.write(o);
             WATCH_DUE.fetch_add(o.len() as u64, Ordering::Relaxed);
             st.periods += 1;
@@ -422,10 +520,12 @@ fn play_turn(rang: u16) {
         // The tail in frames (`TAIL` periods of the default's 256), so a short period does not cut the sound's end short.
         if st.quiet as usize * p.per >= (TAIL as usize) << 8 && !st.bench.on && ended.is_none() {
             stop_after_tail(st);
+            ends.tell();
             return;
         }
         unlock();
     }
+    ends.tell();
     if let Some((b, token, s)) = ended {
         b.report(&token, &s);
     }
@@ -448,7 +548,7 @@ fn stop_after_tail(st: &mut State) {
 }
 
 /// The MMAP entry point's turn (the lock held): the frames the AoC played since the last turn zeroed, the mix written from the writer's count up to the lead past the AoC's rx (a writer found behind rx starts at rx, an underrun), the ring marked full again. The bench's measures as the plain ring's, with "queued" the frames written ahead of the AoC.
-fn mmap_turn(st: &mut State, s: &aoc::Services, p: Play) {
+fn mmap_turn(st: &mut State, s: &aoc::Services, p: Play, rule: &mix::Rule, ends: &mut Ends) {
     let pb = p.period_bytes();
     let rx = s.taken();
     if st.periods == 0 {
@@ -471,7 +571,9 @@ fn mmap_turn(st: &mut State, s: &aoc::Services, p: Play) {
         let room = target.wrapping_sub(st.cursor) as usize / p.frame_bytes();
         let o = &mut out[..if room < p.per { room } else { p.per }];
         let ahead = st.cursor.wrapping_sub(rx);
-        let m = mix::period(&mut st.streams, &mut st.tone, &mut st.clip, &mut st.clicks, &mut st.feed, o, p.per);
+        let m = mix::period(&mut st.streams, rule, &mut st.follow, &mut st.tone, &mut st.clip, &mut st.clicks, &mut st.feed, o, p.per);
+        ends.take(st, m.ended);
+        after_turn(st, o.len());
         s.put_at_f32(st.cursor, o);
         st.cursor = st.cursor.wrapping_add((o.len() * p.frame_bytes()) as u32);
         WATCH_DUE.fetch_add(o.len() as u64, Ordering::Relaxed);
@@ -598,16 +700,24 @@ fn fault(st: &mut State) {
     st.up = false;
     st.tone = mix::Tone::NONE;
     st.clip = mix::Clip::NONE;
-    for x in st.streams.iter_mut().filter(|x| x.live) {
+    let mut gone = 0u8;
+    for (k, x) in st.streams.iter_mut().enumerate().filter(|(_, x)| x.live) {
         if x.held {
             reply(&x.token, &[1]);
             x.held = false;
         }
         x.live = false;
+        gone |= 1 << k;
     }
+    let mut ends = Ends::NONE;
+    ends.take(st, gone);
+    st.playing = 0;
+    ferros_sys::sound::playing(0);
+    levels_answer(st);
     let w = st.amps;
     let s = st.services.take();
     unlock();
+    ends.tell();
     for (k, name) in amp::NAMES.iter().enumerate() {
         say!("audio: {name} amplifier: IRQ1_STATUS1 G#{:X}, errors G#{:X} (AMP_SHORT G#80000000, TEMP G#20000, BST_SHORT G#100, BST_DCM_UVP G#80, BST_OVP G#40)", w[k].0, w[k].0 & ERRORS);
     }
@@ -689,6 +799,16 @@ pub fn ensure_up(p: Play) -> bool {
     why.is_none()
 }
 
+/// An OPEN refused (a class not granted, no ring, no slot, the sound would not start): the kernel marked the kist's sound in use at the call, so when it has no other stream here the mark ends now (SYS_SOUND op 3), not at the service's end.
+fn open_refused(epoch: u64) {
+    let st = lock();
+    let others = st.streams.iter().any(|x| x.live && x.epoch == epoch);
+    unlock();
+    if !others && epoch != 0 {
+        ferros_sys::sound::ended(epoch);
+    }
+}
+
 /// The stream a handle names, if it is live.
 fn find(st: &State, h: &[u8]) -> Option<usize> {
     st.streams.iter().position(|x| x.live && x.handle == h[..8])
@@ -738,6 +858,20 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         }
         match m[0] {
             audio::OPEN if n == 2 || n == 3 => {
+                // Who opens (2026-11-29, docs/AUDIO.md "The level tree"): its holds and its node in the level tree from the kernel (SYS_CALLER), never from its word. A kist opens media with the implicit right and each other class only with that class's right; a kernel from before answers no node and no class bits, so a kist there opens media alone and plays at its class's level.
+                let class = m[1];
+                let Some((holds, node)) = ferros_sys::caller_node(&token) else {
+                    reply(&token, &[1]);
+                    continue;
+                };
+                let epoch = ferros_sys::caller_process(&token).unwrap_or(0);
+                if !audio::may_open(holds, class) {
+                    say!("audio: a stream of class A#{class} refused: {}", if class as usize >= audio::CLASSES { "no such class" } else { "the kist was not granted it" });
+                    reply(&token, &[1]);
+                    open_refused(epoch);
+                    continue;
+                }
+                let node = node.unwrap_or(ferros_sys::Node::SYSTEM);
                 // The ring's frames as a log2: the opener's third byte, else the default (ferros_sys audio `OPEN`).
                 let k = if n == 3 { m[2] } else { audio::RING_DEFAULT_LOG2 };
                 // WHY the floor (rule 0): the mix takes a period at a time (mix.rs `period`, up to `PERIOD` frames), so a ring under a period could never hold one and its stream would run short every period, an underrun each, never a clean sound.
@@ -745,6 +879,7 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 if (k as u32) < PERIOD.trailing_zeros() || k >= 32 {
                     say!("audio: a ring of 2^A#{k} frames refused: at least a period (2^A#{}) and under 2^32", PERIOD.trailing_zeros());
                     reply(&token, &[1]);
+                    open_refused(epoch);
                     continue;
                 }
                 let frames = 1usize << k;
@@ -753,17 +888,20 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 if ring.try_reserve_exact(frames).is_err() {
                     say!("audio: a ring of 2^A#{k} frames refused: the heap would not give A#{} bytes", frames << 2);
                     reply(&token, &[1]);
+                    open_refused(epoch);
                     continue;
                 }
                 ring.resize(frames, 0u32);
                 if !ensure_up(Play::DEFAULT) {
                     reply(&token, &[1]);
+                    open_refused(epoch);
                     continue;
                 }
                 let st = lock();
                 let Some(k) = st.streams.iter().position(|x| !x.live) else {
                     unlock();
                     reply(&token, &[1]);
+                    open_refused(epoch);
                     continue;
                 };
                 let mut h = [0u8; 8];
@@ -771,7 +909,7 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 st.generation[k] = st.generation[k].wrapping_add(1);
                 h[1] = st.generation[k];
                 entropy(cap(grants, S_ENTROPY), &mut h[2..]);
-                let old = st.streams[k].open(h, m[1], ring);
+                let old = st.streams[k].open(h, class, ring, epoch, node);
                 let per = st.play.per;
                 unlock();
                 // The ring of the stream this slot last held, freed outside the lock (a free can give the heap's top back, a call to the kernel).
@@ -820,10 +958,40 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 reply(&token, &[0]);
             }
             audio::GAIN if n == 11 => {
+                let g = u16::from_le_bytes([m[9], m[10]]);
+                // WHY the bound (rule 0): the stream's gain is the level tree's last node, and a node only takes away (docs/AUDIO.md "The level tree"): past unity it would lift a stream over its kist's, its class's and the volume's level, the one ceiling the person sets. Refused, never cut down.
                 let st = lock();
-                let found = find(st, &m[1..9]).map(|k| st.streams[k].gain = u16::from_le_bytes([m[9], m[10]])).is_some();
+                let found = g <= 1 << 15 && find(st, &m[1..9]).map(|k| st.streams[k].gain = g).is_some();
                 unlock();
                 reply(&token, &[!found as u8]);
+            }
+            // A live kist's node changed on the Sound page (2026-11-29): its streams take it at their next turn, ramped (mix.rs `ramp`). The kernel keeps the node (the map's SYS_SOUND op 1, first), so a stream opened later reads it at its OPEN.
+            audio::KIST if n == 35 => {
+                let settings = ferros_sys::caller(&token).is_some_and(|h| h & ferros_sys::CALLER_SETTINGS != 0);
+                if settings {
+                    let st = lock();
+                    for x in st.streams.iter_mut().filter(|x| x.live && x.node.thing[..] == m[1..33]) {
+                        (x.node.down, x.node.muted) = (m[33], m[34] != 0);
+                    }
+                    unlock();
+                }
+                reply(&token, &[!settings as u8]);
+            }
+            // The Sound page's live dials (2026-11-29): held until `LEVELS_FRAMES` have played (`after_turn`); at once with none when nothing plays. A second asker replaces the first.
+            audio::LEVELS if n == 1 => {
+                if !ferros_sys::caller(&token).is_some_and(|h| h & ferros_sys::CALLER_SETTINGS != 0) {
+                    reply(&token, &[1]);
+                    continue;
+                }
+                let st = lock();
+                if let Some(t) = st.levels.replace(token) {
+                    reply(&t, &[1]);
+                }
+                st.levels_frames = 0;
+                if classes_live(st) == 0 {
+                    levels_answer(st);
+                }
+                unlock();
             }
             audio::STATE => {
                 let st = lock();
@@ -831,6 +999,7 @@ pub extern "C" fn audio_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 r[0] = aoc::online() as u8;
                 r[1] = st.up as u8;
                 r[2] = st.streams.iter().filter(|x| x.live).count() as u8;
+                r[3] = classes_live(st);
                 r[4..12].copy_from_slice(&st.periods.to_le_bytes());
                 r[12..16].copy_from_slice(&st.underruns.to_le_bytes());
                 r[16..20].copy_from_slice(&st.irqs.to_le_bytes());
