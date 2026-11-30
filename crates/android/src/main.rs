@@ -35,7 +35,10 @@ mod device {
     /// The allocator that never collects (abi.rs `ALLOC_QUIET`): the exceptions toka's code raises itself, from blocks that are no safepoint.
     #[unsafe(no_mangle)]
     pub extern "C" fn ferros_android_alloc_quiet(bytes: u64) -> u64 {
-        ferros_android::gc::global().alloc(bytes as usize, true) as u64
+        let e = ferros_android::gc::global().alloc(bytes as usize, true) as u64;
+        // toka calls this only from its raise blocks (a null receiver's NullPointerException and the other well-known raises), each a Throwable with its area: the Java stack kept in it, as Java's fillInStackTrace.
+        ferros_android::jlang::fill(e as i64);
+        e
     }
 
     /// Java's floating remainder (abi.rs `FMOD`): C's fmod, exact.

@@ -272,6 +272,12 @@ impl<'d> Model<'d> {
         for (desc, _) in abi::OWN_CLASSES {
             classes.push(Class { desc: desc.to_string(), kind: Kind::Library, superclass: OBJECT, size: HEADER + LIBRARY_AREA, fields: vec![], statics: vec![], vtable: vec![], interface: false });
         }
+        // The library classes the library makes objects of (abi.rs `LIBRARY_CLASSES`: a canvas, an event, the decor's FrameLayout, an executor's task) get a class where the DEX names them not, so each object the library makes carries its class (2026-11-29, the Pro: the pad names no FrameLayout, its decor was made an Object, never laid out, and every touch landed on it).
+        for desc in abi::LIBRARY_CLASSES {
+            if !classes.iter().any(|c| c.desc == desc) {
+                classes.push(Class { desc: desc.to_string(), kind: Kind::Library, superclass: 0, size: HEADER + LIBRARY_AREA, fields: vec![], statics: vec![], vtable: vec![], interface: false });
+            }
+        }
         // An array of references' element type, which a covariant type test walks, gets a class of its own where the DEX names it not.
         let mut k = 0;
         while k < classes.len() {

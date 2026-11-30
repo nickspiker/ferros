@@ -1,5 +1,5 @@
 //! java.lang.reflect as far as Keep's launch path reaches it, over toka's class table (its names, its fields and constructors, docs/APK.md "Reflection"): `Class.forName`, a constructor found by its parameters and run, a field found by its name, and the atomic field updaters that work on a field by its offset.
-//! `sun.misc.Unsafe` is refused as Java refuses it to an app's code (`getUnsafe` throws SecurityException), and the libraries that try it fall back to the updaters.
+//! `sun.misc.Unsafe.getUnsafe` is refused as Android refuses it to an app's code (SecurityException); its `theUnsafe` field read by reflection gives it, as Android's does (junsafe.rs).
 
 use crate::object::{self, set_word, word};
 use crate::{Ret, abi, jlang, jstring};
@@ -182,6 +182,14 @@ fn new_field(class: u32, name: i64, ty: i64, place: u32, access: u32) -> i64 {
     }
     f
 }
+/// A Field's place (an instance field's offset, a static's slot with `FIELD_STATIC`), for Unsafe.
+pub unsafe fn field_place(f: i64) -> u32 {
+    unsafe { word(f, F_PLACE) as u32 }
+}
+/// A new Field, for the library's own fields (Unsafe's `theUnsafe`).
+pub fn new_field_pub(class: u32, name: i64, ty: i64, place: u32, access: u32) -> i64 {
+    new_field(class, name, ty, place, access)
+}
 /// A class's own field named `name`.
 unsafe fn field_named(class: u32, name: i64) -> Option<(i64, i64, u32, u32)> {
     let want = unsafe { jstring::units(name) };
@@ -193,6 +201,9 @@ pub unsafe fn class_get_declared_field(this: i64, name: i64) -> Ret {
         return Ret::throw(object::throw(abi::NULL_POINTER));
     }
     let class = unsafe { object::class_of_object(this) };
+    if crate::junsafe::is_unsafe_class(class) && unsafe { jstring::to_rust(name) } == "theUnsafe" {
+        return Ret::of(crate::junsafe::the_unsafe_field(class));
+    }
     match unsafe { field_named(class, name) } {
         Some((n, t, p, a)) => Ret::of(new_field(class, n, t, p, a)),
         None => fail("java.lang.NoSuchFieldException", &unsafe { jstring::to_rust(name) }),
@@ -201,6 +212,11 @@ pub unsafe fn class_get_declared_field(this: i64, name: i64) -> Ret {
 /// `Class.getDeclaredFields()[Ljava/lang/reflect/Field;`.
 pub unsafe fn class_get_declared_fields(this: i64) -> Ret {
     let class = unsafe { object::class_of_object(this) };
+    if crate::junsafe::is_unsafe_class(class) {
+        let a = object::new_array(object::id_named("[Ljava.lang.reflect.Field;"), 1, 8);
+        unsafe { set_word(a, 1, crate::junsafe::the_unsafe_field(class)) };
+        return Ret::of(a);
+    }
     let fs = object::fields_of(class);
     let a = object::new_array(object::id_named("[Ljava.lang.reflect.Field;"), fs.len(), 8);
     for (k, (n, t, p, ac)) in fs.into_iter().enumerate() {
@@ -383,6 +399,9 @@ pub unsafe fn field_get_type(this: i64) -> Ret {
 /// `Field.get(Ljava/lang/Object;)Ljava/lang/Object;`: a reference field's value, a primitive one boxed (an int as Integer, a long as Long, a boolean as Boolean); a static's from the statics area.
 pub unsafe fn field_get(this: i64, obj: i64) -> Ret {
     let (place, ty) = unsafe { (word(this, F_PLACE) as u32, jstring::to_rust(word(this, F_TYPE))) };
+    if place == crate::junsafe::THE_UNSAFE {
+        return Ret::of(crate::junsafe::the_unsafe());
+    }
     let raw = if place & abi::FIELD_STATIC != 0 {
         unsafe { object::static_slot(place & !abi::FIELD_STATIC) }
     } else {

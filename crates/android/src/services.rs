@@ -17,6 +17,7 @@ unsafe fn service(this: i64, n: &str) -> Ret {
     match n {
         "layout_inflater" => crate::inflate::from(this),
         "account" => Ret::of(singleton("android.accounts.AccountManager", 0)),
+        "user" => Ret::of(singleton("android.os.UserManager", 0)),
         _ => {
             crate::say_line(&alloc::format!("android: no {n} service on ferros (null)"));
             Ret::of(0)
@@ -235,3 +236,52 @@ pub fn unregister_observer(_this: i64, _o: i64) -> i64 {
 
 /// A PackageInfo's words that hold references of the heap (its version name, its application info), for the collector.
 pub const PACKAGE_INFO_REFS: u8 = (1 << 2) | (1 << 3);
+
+/// The UserManager (service "user"): ferros has one person on the device at a time, the one attested, and a kist runs in their unlocked vault, so the user is the system user, unlocked and running, restricted in nothing an app can ask, with no application restrictions (an empty Bundle) and serial number 0.
+pub fn user_unlocked(_this: i64) -> Ret {
+    Ret::of(1)
+}
+pub fn user_unlocked_of(_this: i64, _user: i64) -> Ret {
+    Ret::of(1)
+}
+pub fn user_no_restriction(_this: i64, _name: i64) -> Ret {
+    Ret::of(0)
+}
+pub fn user_restrictions(_this: i64, _package: i64) -> Ret {
+    Ret::of(crate::intent::new_bundle())
+}
+pub fn user_serial(_this: i64, _user: i64) -> Ret {
+    Ret::of(0)
+}
+/// `Process.myUserHandle()Landroid/os/UserHandle;`: the one user's handle (user 0), made once.
+pub fn my_user_handle() -> Ret {
+    Ret::of(singleton("android.os.UserHandle", 0))
+}
+
+/// `Context.getAttributionSource()…`: the app's own attribution (its uid and package, no tag: the default context has none), one object made once; `AttributionSource.getAttributionTag()…` null, `getPackageName()…`, `getUid()I`.
+pub fn attribution_source(_this: i64) -> Ret {
+    Ret::of(singleton("android.content.AttributionSource", 0))
+}
+pub fn attribution_tag(_this: i64) -> Ret {
+    Ret::of(0)
+}
+pub fn attribution_package(_this: i64) -> Ret {
+    Ret::of(object::package_name())
+}
+
+/// `ContentObserver.<init>(Landroid/os/Handler;)V`: its handler kept (word 0) for the changes it would be told of; `onChange(Z)V`: the platform's own does nothing (a subclass's `super` call lands here). No provider on ferros changes anything another process watches, so none is told yet (ContentResolver's `notifyChange` above).
+pub unsafe fn content_observer_init(this: i64, handler: i64) -> i64 {
+    unsafe { set_word(this, 0, handler) };
+    0
+}
+pub fn content_observer_on_change(_this: i64, _self_change: i64) -> i64 {
+    0
+}
+
+/// `BackupManager.<init>(Landroid/content/Context;)V`, `dataChanged()V`: ferros has no backup transport for an app's data (the kist's vault domain is the device's, its copies the vault's own mirror), so a change is noted to nobody: nothing is scheduled, as Android schedules nothing with backup off.
+pub fn backup_manager_init(_this: i64, _context: i64) -> i64 {
+    0
+}
+pub fn backup_data_changed(_this: i64) -> i64 {
+    0
+}

@@ -437,3 +437,33 @@ mod tests {
         assert_eq!(decode(&encode(&[], 9).unwrap()), Some(Vec::new()));
     }
 }
+
+/// `SharedPreferences.getAll()Ljava/util/Map;`: a new map of every key to its value as Java boxes it (String, Integer, Long, Float, Boolean, a Set of Strings), in the order the keys were first put.
+pub unsafe fn get_all(this: i64) -> Ret {
+    let m = object::new(object::id(abi::HASH_MAP));
+    unsafe { crate::collections::table_init(m) };
+    for (k, v) in unsafe { file_of(this) }.entries.clone() {
+        let boxed = match v {
+            Pref::Str(x) => jstring::from_str(&x),
+            Pref::Int(x) => crate::jlang::integer_value_of(i64::from(x)).value,
+            Pref::Long(x) => crate::jlang::long_value_of(x).value,
+            Pref::Float(x) => crate::jlang::float_value_of(f64::from(x)).value,
+            Pref::Bool(x) => crate::jlang::boolean_value_of(x as i64).value,
+            Pref::Set(xs) => {
+                let s = crate::collections::empty_set().value;
+                for x in xs {
+                    let r = unsafe { crate::collections::set_add(s, jstring::from_str(&x)) };
+                    if r.thrown != 0 {
+                        return r;
+                    }
+                }
+                s
+            }
+        };
+        let r = unsafe { crate::collections::map_put(m, jstring::from_str(&k), boxed) };
+        if r.thrown != 0 {
+            return r;
+        }
+    }
+    Ret::of(m)
+}

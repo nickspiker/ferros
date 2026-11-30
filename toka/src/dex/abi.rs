@@ -73,7 +73,7 @@ pub const CLASS: u32 = 12;
 // ---- the calls the library makes into the app ----
 
 /// The app's overrides the library calls, each by name and proto, in this order (each one's dispatch index, docs/APK.md "Library dispatch", and its trampoline in the app table): a view's drawing and touches, and the lifecycle of an Application and an Activity as Android's ActivityThread runs it.
-pub const CALLBACKS: [&str; 51] = [
+pub const CALLBACKS: [&str; 62] = [
     "onCreate(Landroid/os/Bundle;)V",
     "onSizeChanged(IIII)V",
     "onDraw(Landroid/graphics/Canvas;)V",
@@ -125,6 +125,17 @@ pub const CALLBACKS: [&str; 51] = [
     "add(Ljava/lang/Object;)Z",
     "add(ILjava/lang/Object;)V",
     "remove(I)Ljava/lang/Object;",
+    "onAccountsUpdated([Landroid/accounts/Account;)V",
+    "write(I)V",
+    "write([BII)V",
+    "read()I",
+    "read([BII)I",
+    "handleMessage(Landroid/os/Message;)V",
+    "handleMessage(Landroid/os/Message;)Z",
+    "onLooperPrepared()V",
+    "entrySet()Ljava/util/Set;",
+    "getKey()Ljava/lang/Object;",
+    "getValue()Ljava/lang/Object;",
 ];
 pub const ON_CREATE: usize = 0;
 pub const ON_SIZE_CHANGED: usize = 1;
@@ -177,9 +188,20 @@ pub const GET: usize = 47;
 pub const ADD: usize = 48;
 pub const ADD_AT: usize = 49;
 pub const REMOVE_AT: usize = 50;
+pub const ON_ACCOUNTS_UPDATED: usize = 51;
+pub const WRITE_BYTE: usize = 52;
+pub const WRITE_RANGE: usize = 53;
+pub const READ_BYTE: usize = 54;
+pub const READ_RANGE: usize = 55;
+pub const HANDLE_MESSAGE: usize = 56;
+pub const HANDLE_MESSAGE_CB: usize = 57;
+pub const ON_LOOPER_PREPARED: usize = 58;
+pub const ENTRY_SET: usize = 59;
+pub const GET_KEY: usize = 60;
+pub const GET_VALUE: usize = 61;
 
 /// The library classes the library must know by id: those whose objects it makes itself (a canvas, a motion event, the cap constants), so the objects carry the id the app's code expects, and those whose opaque areas hold references the collector traces (a view, an activity, a list): their class ids in this image, in this order, in the app table.
-pub const LIBRARY_CLASSES: [&str; 55] = [
+pub const LIBRARY_CLASSES: [&str; 76] = [
     "Landroid/graphics/Canvas;",
     "Landroid/view/MotionEvent;",
     "Landroid/graphics/Paint$Cap;",
@@ -235,6 +257,27 @@ pub const LIBRARY_CLASSES: [&str; 55] = [
     "Ljava/util/concurrent/AbstractExecutorService;",
     "Ljava/util/concurrent/FutureTask;",
     "Ljava/text/SimpleDateFormat;",
+    "Ljava/util/regex/Pattern;",
+    "Ljava/util/regex/Matcher;",
+    "Landroid/content/pm/ServiceInfo;",
+    "Landroid/content/pm/ActivityInfo;",
+    "Ljava/util/concurrent/CopyOnWriteArrayList;",
+    "Ljava/util/concurrent/CopyOnWriteArraySet;",
+    "Ljava/io/File;",
+    "Ljava/io/FileOutputStream;",
+    "Ljava/io/FileInputStream;",
+    "Landroid/os/Message;",
+    "Landroid/os/Messenger;",
+    "Ljava/util/ArrayDeque;",
+    "Ljava/util/LinkedList;",
+    "Ljava/util/PriorityQueue;",
+    "Landroid/net/Uri;",
+    "Landroid/net/Uri$Builder;",
+    "Landroid/content/UriMatcher;",
+    "Ljava/util/AbstractMap$SimpleEntry;",
+    "Ljava/util/AbstractMap$SimpleImmutableEntry;",
+    "Ljava/math/BigInteger;",
+    "Ljava/nio/ByteBuffer;",
 ];
 pub const CANVAS: usize = 0;
 pub const MOTION_EVENT: usize = 1;
@@ -291,6 +334,27 @@ pub const SCHEDULED_POOL: usize = 51;
 pub const ABSTRACT_EXECUTOR: usize = 52;
 pub const FUTURE_TASK: usize = 53;
 pub const SIMPLE_DATE_FORMAT: usize = 54;
+pub const PATTERN: usize = 55;
+pub const MATCHER: usize = 56;
+pub const SERVICE_INFO: usize = 57;
+pub const ACTIVITY_INFO: usize = 58;
+pub const COW_LIST: usize = 59;
+pub const COW_SET: usize = 60;
+pub const FILE: usize = 61;
+pub const FILE_OUTPUT: usize = 62;
+pub const FILE_INPUT: usize = 63;
+pub const MESSAGE: usize = 64;
+pub const MESSENGER: usize = 65;
+pub const ARRAY_DEQUE: usize = 66;
+pub const LINKED_LIST: usize = 67;
+pub const PRIORITY_QUEUE: usize = 68;
+pub const URI: usize = 69;
+pub const URI_BUILDER: usize = 70;
+pub const URI_MATCHER: usize = 71;
+pub const SIMPLE_ENTRY: usize = 72;
+pub const SIMPLE_IMMUTABLE_ENTRY: usize = 73;
+pub const BIG_INTEGER: usize = 74;
+pub const BYTE_BUFFER: usize = 75;
 
 /// The library's own classes (none of the platform's public API): the objects its members hand out behind an interface (a collection's iterator, a map's entry, a map's view of its keys), each with the interfaces it implements, the platform's above them found by toka; toka gives each a class id, an interface table, and its place in `LIBRARY_CLASSES`-like order here, so an interface call on one lands on the library's member named for it (`ferros.android.Iter.hasNext()Z`).
 pub const OWN_CLASSES: [(&str, &[&str]); 9] = [

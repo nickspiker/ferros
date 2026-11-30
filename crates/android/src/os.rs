@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 struct Posted {
     at: i64,
     runnable: i64,
+    /// The Handler it was posted thru (kept while it waits, so a removal by handler never meets a reused address), or 0 for the library's own posts (an executor's task, a started thread).
+    handler: i64,
 }
 
 /// The main looper's queue, in the order the runnables run (a front post goes first; the rest by deadline, then by post).
@@ -22,14 +24,52 @@ fn queue() -> &'static mut VecDeque<Posted> {
 
 /// `runnable` queued to run at `at` (an executor's task, a started thread: concurrent.rs).
 pub fn post_at(at: i64, runnable: i64) {
-    enqueue(at, runnable);
+    enqueue(at, runnable, 0);
+}
+/// `runnable` (a Runnable or a Message) queued thru `handler` at `at`.
+pub fn post_for(at: i64, runnable: i64, handler: i64) {
+    enqueue(at, runnable, handler);
+}
+/// A Message or Runnable queued thru `handler` at the front.
+pub fn post_front_for(runnable: i64, handler: i64) {
+    object::keep(runnable);
+    if handler != 0 {
+        object::keep(handler);
+    }
+    queue().push_front(Posted { at: i64::MIN, runnable, handler });
+}
+/// Every post thru `handler` that `f` picks taken off and let go: how many.
+pub fn remove_for(handler: i64, f: impl Fn(i64) -> bool) -> usize {
+    let q = queue();
+    let mut n = 0;
+    let mut k = 0;
+    while k < q.len() {
+        if q[k].handler == handler && f(q[k].runnable) {
+            let p = q.remove(k).unwrap();
+            object::let_go(p.runnable);
+            if p.handler != 0 {
+                object::let_go(p.handler);
+            }
+            n += 1;
+        } else {
+            k += 1;
+        }
+    }
+    n
+}
+/// Whether any post thru `handler` is one `f` picks.
+pub fn any_for(handler: i64, f: impl Fn(i64) -> bool) -> bool {
+    queue().iter().any(|p| p.handler == handler && f(p.runnable))
 }
 /// `runnable`'s first post taken off the queue, still kept by the library (the caller lets it go): whether it was there.
 pub fn take(runnable: i64) -> bool {
     let q = queue();
     match q.iter().position(|p| p.runnable == runnable) {
         Some(k) => {
-            q.remove(k);
+            let p = q.remove(k).unwrap();
+            if p.handler != 0 {
+                object::let_go(p.handler);
+            }
             true
         }
         None => false,
@@ -42,7 +82,11 @@ pub fn take_where(f: impl Fn(i64) -> bool) -> Vec<i64> {
     let mut k = 0;
     while k < q.len() {
         if f(q[k].runnable) {
-            out.push(q.remove(k).unwrap().runnable);
+            let p = q.remove(k).unwrap();
+            if p.handler != 0 {
+                object::let_go(p.handler);
+            }
+            out.push(p.runnable);
         } else {
             k += 1;
         }
@@ -55,11 +99,14 @@ pub fn any(f: impl Fn(i64) -> bool) -> bool {
 }
 
 /// `runnable` queued to run at `at`, after every runnable whose deadline is at or before it.
-fn enqueue(at: i64, runnable: i64) {
+fn enqueue(at: i64, runnable: i64, handler: i64) {
     object::keep(runnable);
+    if handler != 0 {
+        object::keep(handler);
+    }
     let q = queue();
     let k = q.iter().position(|p| p.at > at).unwrap_or(q.len());
-    q.insert(k, Posted { at, runnable });
+    q.insert(k, Posted { at, runnable, handler });
 }
 
 /// Every runnable whose deadline has come, run in order, each as concurrent.rs `run` runs one (its class's `run()`, an executor's task, a started thread); one that throws ends the pump with its exception (the host says it and the app ends, as an uncaught exception on any of Android's threads does).
@@ -71,6 +118,9 @@ pub fn pump() -> i64 {
         let p = q.remove(k).unwrap();
         let thrown = crate::concurrent::run(p.runnable);
         object::let_go(p.runnable);
+        if p.handler != 0 {
+            object::let_go(p.handler);
+        }
         if thrown != 0 {
             return thrown;
         }
@@ -106,6 +156,10 @@ pub fn looper_is_current_thread(_this: i64) -> Ret {
 /// `Handler`'s area: word 0 its looper, word 1 its callback.
 const LOOPER: usize = 0;
 const CALLBACK: usize = 1;
+/// A Handler's Callback (messages.rs's dispatch asks).
+pub unsafe fn handler_callback(h: i64) -> i64 {
+    unsafe { word(h, CALLBACK) }
+}
 
 /// `Handler.<init>()V`, `<init>(Landroid/os/Looper;)V`, `<init>(Landroid/os/Looper;Landroid/os/Handler$Callback;)V`.
 pub unsafe fn handler_init(this: i64) -> i64 {
@@ -140,7 +194,7 @@ pub fn handler_post(_this: i64, r: i64) -> Ret {
     if r == 0 {
         return Ret::throw(object::throw(abi::NULL_POINTER));
     }
-    enqueue(jlang::elapsed_realtime_nanos().value, r);
+    enqueue(jlang::elapsed_realtime_nanos().value, r, _this);
     Ret::of(1)
 }
 /// `Handler.postDelayed(Ljava/lang/Runnable;J)Z`: queued to run once `ms` milliseconds have passed (at the first pump after, see the module's note).
@@ -148,7 +202,7 @@ pub fn handler_post_delayed(_this: i64, r: i64, ms: i64) -> Ret {
     if r == 0 {
         return Ret::throw(object::throw(abi::NULL_POINTER));
     }
-    enqueue(jlang::elapsed_realtime_nanos().value + ms.max(0) * 1_000_000, r);
+    enqueue(jlang::elapsed_realtime_nanos().value + ms.max(0) * 1_000_000, r, _this);
     Ret::of(1)
 }
 /// `Handler.postAtFrontOfQueue(Ljava/lang/Runnable;)Z`.
@@ -156,22 +210,12 @@ pub fn handler_post_at_front(_this: i64, r: i64) -> Ret {
     if r == 0 {
         return Ret::throw(object::throw(abi::NULL_POINTER));
     }
-    object::keep(r);
-    queue().push_front(Posted { at: i64::MIN, runnable: r });
+    post_front_for(r, _this);
     Ret::of(1)
 }
 /// `Handler.removeCallbacks(Ljava/lang/Runnable;)V`: every queued post of it taken out.
-pub fn handler_remove_callbacks(_this: i64, r: i64) -> i64 {
-    let q = queue();
-    let mut k = 0;
-    while k < q.len() {
-        if q[k].runnable == r {
-            object::let_go(r);
-            q.remove(k);
-        } else {
-            k += 1;
-        }
-    }
+pub fn handler_remove_callbacks(this: i64, r: i64) -> i64 {
+    remove_for(this, |x| x == r);
     0
 }
 
@@ -266,4 +310,47 @@ pub fn application_get_process_name() -> Ret {
 /// `Process.myPid()I`, `myTid()I`: the kist's one process, whose main thread is the only thread Java code runs on, so both are the same id; ferros names a process by its handle, which Java cannot hold, so the id is a fixed one, 1 (no other process of the app exists to tell it from).
 pub fn process_my_pid() -> Ret {
     Ret::of(1)
+}
+
+/// The ComponentCallbacks the app registered (kept): ferros changes no configuration under a running app and has no memory pressure to report yet, so none is called; kept so an unregister finds its own.
+static mut COMPONENT: Vec<i64> = Vec::new();
+/// `Context.registerComponentCallbacks(Landroid/content/ComponentCallbacks;)V` (and Application's), `unregisterComponentCallbacks(…)V`.
+pub fn register_component(_this: i64, cb: i64) -> i64 {
+    if cb == 0 {
+        return 0;
+    }
+    object::keep(cb);
+    unsafe { (*core::ptr::addr_of_mut!(COMPONENT)).push(cb) };
+    0
+}
+pub fn unregister_component(_this: i64, cb: i64) -> i64 {
+    let l = unsafe { &mut *core::ptr::addr_of_mut!(COMPONENT) };
+    if let Some(k) = l.iter().position(|&x| x == cb) {
+        l.remove(k);
+        object::let_go(cb);
+    }
+    0
+}
+/// `HandlerThread.onLooperPrepared()V`: the platform's own does nothing (a subclass's `super` call lands here).
+pub fn looper_prepare_member(_this: i64) -> i64 {
+    0
+}
+
+/// The queue's first post taken and run now, whatever its deadline (a blocking wait on the one thread, concurrent.rs's latch: what it waits for can only be work already queued): None where nothing is queued, else the thrown word that left it.
+pub fn run_next() -> Option<i64> {
+    let p = queue().pop_front()?;
+    let thrown = crate::concurrent::run(p.runnable);
+    object::let_go(p.runnable);
+    if p.handler != 0 {
+        object::let_go(p.handler);
+    }
+    Some(thrown)
+}
+/// `Context.getMainLooper()Landroid/os/Looper;`: the one looper.
+pub fn context_main_looper(_this: i64) -> Ret {
+    looper_get_main()
+}
+/// `Context.getMainExecutor()Ljava/util/concurrent/Executor;`: an executor whose work runs on the main queue, as every executor here does (concurrent.rs).
+pub fn context_main_executor(_this: i64) -> Ret {
+    crate::concurrent::executors_new()
 }

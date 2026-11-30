@@ -255,6 +255,9 @@ struct TypeChunk {
 /// One package: its id, its key strings, and per type id (from 1) its chunks.
 struct Package<'a> {
     id: u8,
+    /// Its name (the package's UTF-16 name in its header) and its type names' pool.
+    name: String,
+    type_names: Pool<'a>,
     keys: Pool<'a>,
     types: Vec<Vec<TypeChunk>>,
 }
@@ -312,6 +315,11 @@ impl<'a> Table<'a> {
 
     fn package(r: Reader<'a>, at: usize, header: usize, size: usize) -> Result<Package<'a>, String> {
         let id = r.u32(at + 8)? as u8;
+        // The name: up to 128 UTF-16 units after the id, ended by a zero.
+        let units: Vec<u16> = (0..128).map(|k| r.u16(at + 12 + 2 * k)).collect::<Result<_, _>>()?;
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let name = String::from_utf16_lossy(&units[..end]);
+        let type_names = Pool::at(r, at + r.u32(at + 8 + 4 + 256)? as usize)?;
         let keys = Pool::at(r, at + r.u32(at + 8 + 4 + 256 + 8)? as usize)?;
         let mut types: Vec<Vec<TypeChunk>> = Vec::new();
         let mut p = at + header;
@@ -337,7 +345,7 @@ impl<'a> Table<'a> {
             // A type spec, the type and key pools, a library or overlay chunk: nothing this reader needs from them.
             p += sz;
         }
-        Ok(Package { id, keys, types })
+        Ok(Package { id, name, type_names, keys, types })
     }
 
     /// Entry `e`'s offset in chunk `t`, or None where the configuration has none.
@@ -428,6 +436,33 @@ impl<'a> Table<'a> {
         Ok(best.map(|(_, e)| e))
     }
 
+    /// Resource `id`'s package name and type name (the package's type pool, by the type's number), or None for an id the table has no type for.
+    pub fn package_name(&self, id: u32) -> Option<String> {
+        self.chunks(id).map(|(p, _, _)| p.name.clone())
+    }
+    pub fn type_name(&self, id: u32) -> Result<Option<String>, String> {
+        let Some((p, _, _)) = self.chunks(id) else { return Ok(None) };
+        p.type_names.text(((id >> 16) & 0xFF) as usize - 1).map(Some)
+    }
+    /// The id of the resource named `entry` of type `ty` in package `package` (`Resources.getIdentifier`), or None: each type's entries searched by their key names (linear: an app asks for a handful of names).
+    pub fn identifier(&self, package: &str, ty: &str, entry: &str) -> Result<Option<u32>, String> {
+        for p in self.packages.iter().filter(|p| p.name == package) {
+            for (t, list) in p.types.iter().enumerate() {
+                if list.is_empty() || p.type_names.text(t)? != ty {
+                    continue;
+                }
+                let count = list.iter().map(|c| c.count).max().unwrap_or(0);
+                for e in 0..count {
+                    let id = (u32::from(p.id) << 24) | (((t + 1) as u32) << 16) | e as u32;
+                    if self.name(id)?.as_deref() == Some(entry) {
+                        return Ok(Some(id));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Resource `id`'s entry name (its key string), for messages and `getResourceEntryName`.
     pub fn name(&self, id: u32) -> Result<Option<String>, String> {
         let Some((p, list, e)) = self.chunks(id) else { return Ok(None) };
@@ -492,6 +527,11 @@ mod tests {
         let Some(Entry::Simple(v)) = t.resolve(0x7f06_0003, &old).unwrap() else { panic!("a reference") };
         assert_eq!(v.ty, TYPE_REFERENCE);
         assert_eq!(t.name(v.data).unwrap().as_deref(), Some("gm3_default_color_primary"));
+        // Names both ways: the package's and the type's names, and getIdentifier's search.
+        assert_eq!(t.package_name(0x7f01_0000).as_deref(), Some("com.google.android.keep"));
+        assert_eq!(t.type_name(0x7f01_0000).unwrap().as_deref(), Some("anim"));
+        assert_eq!(t.identifier("com.google.android.keep", "anim", "abc_fade_in").unwrap(), Some(0x7f01_0000));
+        assert_eq!(t.identifier("com.google.android.keep", "anim", "no_such_name").unwrap(), None);
     }
 
     /// A dimension's units: 16dp at density 480 is 48 pixels; 12px is 12.

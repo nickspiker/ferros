@@ -212,23 +212,38 @@ pub unsafe fn map_put_all(this: i64, other: i64) -> i64 {
     if other == 0 {
         return object::throw(abi::NULL_POINTER);
     }
-    if !is_table(other) {
-        return object::throw_named("java.lang.UnsupportedOperationException", crate::jstring::from_str("putAll of a map that is not the platform's"));
+    if is_table(other) {
+        let src: Vec<(i32, i64, i64)> = unsafe { table(other) }.clone();
+        for (_, k, v) in src {
+            let r = unsafe { map_put(this, k, v) };
+            if r.thrown != 0 {
+                return r.thrown;
+            }
+        }
+        return 0;
     }
-    let src: Vec<(i32, i64, i64)> = unsafe { table(other) }.clone();
-    for (_, k, v) in src {
+    // An app's own map (Guava's, an AbstractMap subclass): its pairs thru its `entrySet()`, each held while in hand.
+    let src = match unsafe { crate::jabstract::map_pairs(other) } {
+        Ok(v) => v,
+        Err(t) => return t,
+    };
+    let mut thrown = 0;
+    for &(k, v) in &src {
         let r = unsafe { map_put(this, k, v) };
         if r.thrown != 0 {
-            return r.thrown;
+            thrown = r.thrown;
+            break;
         }
     }
-    0
+    let held: Vec<i64> = src.iter().flat_map(|&(k, v)| [k, v]).collect();
+    crate::jabstract::release(&held);
+    thrown
 }
 
 /// Whether an object is one of the library's HashMaps or HashSets (or below them).
 fn is_table(obj: i64) -> bool {
     let c = unsafe { object::class_of(obj) };
-    [abi::HASH_MAP, abi::HASH_SET, abi::ENUM_MAP, abi::ENUM_SET, abi::WEAK_HASH_MAP, abi::BUNDLE].iter().any(|&k| object::extends(c, object::id(k)))
+    [abi::HASH_MAP, abi::HASH_SET, abi::ENUM_MAP, abi::ENUM_SET, abi::WEAK_HASH_MAP, abi::BUNDLE, abi::COW_SET].iter().any(|&k| object::extends(c, object::id(k)))
 }
 
 /// `HashSet.add(Ljava/lang/Object;)Z`: true when it was not there.
@@ -261,10 +276,10 @@ pub unsafe fn set_remove(this: i64, key: i64) -> Ret {
 /// The elements of one of the library's collections (an ArrayList, a set's keys, a view's), for a member that takes a Collection; None for a collection of the app's own.
 pub unsafe fn elements_of(c: i64) -> Option<Vec<i64>> {
     let class = unsafe { object::class_of(c) };
-    if object::extends(class, object::id(abi::ARRAY_LIST)) {
+    if crate::lang::is_list_class(class) {
         return Some(unsafe { crate::lang::list(c) }.clone());
     }
-    if object::extends(class, object::id(abi::HASH_SET)) || object::extends(class, object::id(abi::ENUM_SET)) {
+    if is_set_class(class) || object::extends(class, object::id(abi::ENUM_SET)) {
         return Some(unsafe { table(c) }.iter().map(|e| e.1).collect());
     }
     if class == object::own_id(abi::OWN_VIEW) {
@@ -273,12 +288,17 @@ pub unsafe fn elements_of(c: i64) -> Option<Vec<i64>> {
     None
 }
 
-/// An argument collection's elements, or the thrown word: NullPointerException for null, UnsupportedOperationException for an app's own collection (its members thru callbacks come later).
+/// An argument collection's elements, or the thrown word: NullPointerException for null; an app's own collection's thru its `iterator()` (jabstract.rs), let go once gathered: the collection itself holds them while the caller uses them.
 unsafe fn elements_arg(c: i64) -> Result<Vec<i64>, i64> {
     if c == 0 {
         return Err(object::throw(abi::NULL_POINTER));
     }
-    unsafe { elements_of(c) }.ok_or_else(|| object::throw_named("java.lang.UnsupportedOperationException", crate::jstring::from_str("a collection that is not the platform's")))
+    if let Some(v) = unsafe { elements_of(c) } {
+        return Ok(v);
+    }
+    let v = unsafe { crate::jabstract::gather(c) }?;
+    crate::jabstract::release(&v);
+    Ok(v)
 }
 
 /// `HashSet.<init>(Ljava/util/Collection;)V`, `HashSet.addAll(Ljava/util/Collection;)Z`.
@@ -401,6 +421,8 @@ const OF_VALUES: i64 = 2;
 const OF_ENTRIES: i64 = 3;
 /// An app's list (an AbstractList subclass), read thru its `size()` and `get(int)` (jabstract.rs).
 const OF_APP_LIST: i64 = 4;
+/// A copy-on-write collection's snapshot (a private ArrayList), read as a list, its `remove` refused.
+const OF_SNAPSHOT: i64 = 5;
 
 /// A new iterator over `source` of `kind`.
 fn new_iter(source: i64, kind: i64) -> Ret {
@@ -426,7 +448,7 @@ pub fn app_list_iterator(this: i64) -> Ret {
 }
 /// How many elements the source has now.
 unsafe fn source_len(src: i64, kind: i64) -> usize {
-    if kind == OF_LIST { unsafe { crate::lang::list(src) }.len() } else { unsafe { table(src) }.len() }
+    if kind == OF_LIST || kind == OF_SNAPSHOT { unsafe { crate::lang::list(src) }.len() } else { unsafe { table(src) }.len() }
 }
 /// `ferros.android.Iter.hasNext()Z` (and `Enumeration.hasMoreElements()Z`).
 pub unsafe fn iter_has_next(this: i64) -> Ret {
@@ -469,7 +491,7 @@ pub unsafe fn iter_next(this: i64) -> Ret {
         set_word(this, LAST, next as i64);
     }
     let v = match kind {
-        OF_LIST => (unsafe { crate::lang::list(src) })[next],
+        OF_LIST | OF_SNAPSHOT => (unsafe { crate::lang::list(src) })[next],
         OF_KEYS => (unsafe { table(src) })[next].1,
         OF_VALUES => (unsafe { table(src) })[next].2,
         _ => {
@@ -490,6 +512,9 @@ pub unsafe fn iter_remove(this: i64) -> i64 {
     let (src, kind, last) = unsafe { (word(this, SOURCE), word(this, KIND), word(this, LAST)) };
     if last < 0 {
         return object::throw_named("java.lang.IllegalStateException", 0);
+    }
+    if kind == OF_SNAPSHOT {
+        return object::throw_named("java.lang.UnsupportedOperationException", 0);
     }
     if kind == OF_APP_LIST {
         match unsafe { object::call(abi::REMOVE_AT, src, [last, 0, 0, 0]) } {
@@ -566,8 +591,161 @@ pub unsafe fn view_contains(this: i64, x: i64) -> Ret {
     let (map, kind) = unsafe { (word(this, 0), word(this, 1)) };
     match kind {
         OF_KEYS => unsafe { map_contains_key(map, x) },
-        OF_VALUES => Ret::of(unsafe { table(map) }.iter().any(|e| e.2 == x) as i64),
-        _ => Ret::of(0),
+        // A value by `equals`, an entry by its key's lookup and its value's `equals` (Java's).
+        OF_VALUES => {
+            for (_, _, v) in unsafe { table(map) }.clone() {
+                match unsafe { same(x, v) } {
+                    Ok(true) => return Ret::of(1),
+                    Ok(false) => {}
+                    Err(t) => return Ret::throw(t),
+                }
+            }
+            Ret::of(0)
+        }
+        _ => {
+            if x == 0 || unsafe { object::class_of(x) } != object::own_id(abi::OWN_ENTRY) {
+                return Ret::of(0);
+            }
+            let (k, v) = unsafe { (word(x, 0), word(x, 1)) };
+            if unsafe { map_contains_key(map, k) }.value == 0 {
+                return Ret::of(0);
+            }
+            let have = unsafe { map_get(map, k) };
+            if have.thrown != 0 {
+                return have;
+            }
+            match unsafe { same(v, have.value) } {
+                Ok(b) => Ret::of(b as i64),
+                Err(t) => Ret::throw(t),
+            }
+        }
+    }
+}
+/// Whether `a` equals `b` (null equal to null alone), as Java's collections compare.
+unsafe fn same(a: i64, b: i64) -> Result<bool, i64> {
+    if a == 0 {
+        return Ok(b == 0);
+    }
+    let r = unsafe { jlang::object_equals_dispatch(a, b) };
+    if r.thrown != 0 { Err(r.thrown) } else { Ok(r.value != 0) }
+}
+/// `ferros.android.View.remove(Ljava/lang/Object;)Z`, `clear()V`, `removeAll(…)Z`, `retainAll(…)Z`: thru the map, as Java's views write thru (a key's mapping removed, a value's first mapping, an entry's mapping where its value matches); `add` and `addAll` are Java's UnsupportedOperationException.
+pub unsafe fn view_remove(this: i64, x: i64) -> Ret {
+    let (map, kind) = unsafe { (word(this, 0), word(this, 1)) };
+    let has = unsafe { view_contains(this, x) };
+    if has.thrown != 0 || has.value == 0 {
+        return has;
+    }
+    let key = match kind {
+        OF_KEYS => x,
+        OF_VALUES => {
+            let mut k = 0;
+            for (_, kk, v) in unsafe { table(map) }.clone() {
+                if unsafe { same(x, v) } == Ok(true) {
+                    k = kk;
+                    break;
+                }
+            }
+            k
+        }
+        _ => unsafe { word(x, 0) },
+    };
+    let r = unsafe { map_remove(map, key) };
+    if r.thrown != 0 { r } else { Ret::of(1) }
+}
+pub unsafe fn view_clear(this: i64) -> i64 {
+    unsafe { table_clear(word(this, 0)) }
+}
+unsafe fn view_filter(this: i64, c: i64, drop_held: bool) -> Ret {
+    let held = match unsafe { elements_arg(c) } {
+        Ok(v) => v,
+        Err(t) => return Ret::throw(t),
+    };
+    let mut changed = 0;
+    for x in unsafe { view_elements(this) } {
+        let mut is_held = false;
+        for &h in &held {
+            match unsafe { same(h, x) } {
+                Ok(true) => {
+                    is_held = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(t) => return Ret::throw(t),
+            }
+        }
+        if is_held == drop_held {
+            let r = unsafe { view_remove(this, x) };
+            if r.thrown != 0 {
+                return r;
+            }
+            changed |= r.value;
+        }
+    }
+    Ret::of(changed)
+}
+pub unsafe fn view_remove_all(this: i64, c: i64) -> Ret {
+    unsafe { view_filter(this, c, true) }
+}
+pub unsafe fn view_retain_all(this: i64, c: i64) -> Ret {
+    unsafe { view_filter(this, c, false) }
+}
+pub fn view_add(_this: i64, _x: i64) -> Ret {
+    Ret::throw(object::throw_named("java.lang.UnsupportedOperationException", 0))
+}
+/// `ferros.android.View.equals(Ljava/lang/Object;)Z` (a set's: the same size and every element of the other held), `hashCode()I` (a set's: the sum of its elements' hashes).
+pub unsafe fn view_equals(this: i64, other: i64) -> Ret {
+    if this == other {
+        return Ret::of(1);
+    }
+    let Some(theirs) = (if other == 0 { None } else { unsafe { elements_of(other) } }) else { return Ret::of(0) };
+    if theirs.len() as i64 != unsafe { view_size(this) }.value {
+        return Ret::of(0);
+    }
+    for x in theirs {
+        let r = unsafe { view_contains(this, x) };
+        if r.thrown != 0 || r.value == 0 {
+            return r;
+        }
+    }
+    Ret::of(1)
+}
+pub unsafe fn view_hash_code(this: i64) -> Ret {
+    let mut h: i32 = 0;
+    for x in unsafe { view_elements(this) } {
+        if x != 0 {
+            let r = unsafe { jlang::object_hash_dispatch(x) };
+            if r.thrown != 0 {
+                return r;
+            }
+            // Java's int sum wraps: the hash is defined modulo 2^32.
+            h = h.wrapping_add(r.value as i32);
+        }
+    }
+    Ret::of(i64::from(h))
+}
+/// `ferros.android.Entry.equals(Ljava/lang/Object;)Z`, `hashCode()I`: Map.Entry's (key and value equal; the key's hash xor the value's).
+pub unsafe fn entry_equals(this: i64, other: i64) -> Ret {
+    if other == 0 || unsafe { object::class_of(other) } != unsafe { object::class_of(this) } {
+        return Ret::of(0);
+    }
+    let r = unsafe { same(word(this, 0), word(other, 0)).and_then(|k| if k { same(word(this, 1), word(other, 1)) } else { Ok(false) }) };
+    match r {
+        Ok(b) => Ret::of(b as i64),
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn entry_hash_code(this: i64) -> Ret {
+    let h = |x: i64| -> Result<i32, i64> {
+        if x == 0 {
+            return Ok(0);
+        }
+        let r = unsafe { jlang::object_hash_dispatch(x) };
+        if r.thrown != 0 { Err(r.thrown) } else { Ok(r.value as i32) }
+    };
+    match (h(unsafe { word(this, 0) }), h(unsafe { word(this, 1) })) {
+        (Ok(a), Ok(b)) => Ret::of(i64::from(a ^ b)),
+        (Err(t), _) | (_, Err(t)) => Ret::throw(t),
     }
 }
 
@@ -686,4 +864,28 @@ pub unsafe fn list_to_array_typed(this: i64, a: i64) -> Ret {
         unsafe { set_word(a, 1 + v.len(), 0) };
     }
     Ret::of(out)
+}
+
+/// Whether a class keeps its elements as the library's set (a HashSet, a CopyOnWriteArraySet, or an app class below either).
+pub fn is_set_class(class: u32) -> bool {
+    object::extends(class, object::id(abi::HASH_SET)) || object::extends(class, object::id(abi::COW_SET))
+}
+/// A copy-on-write collection's iterator (`CopyOnWriteArrayList.iterator()`, `listIterator()`, `CopyOnWriteArraySet.iterator()`): over a snapshot of its elements as they are now, which later changes do not touch, and whose `remove` is Java's UnsupportedOperationException.
+pub unsafe fn snapshot_iterator(this: i64) -> Ret {
+    let Some(v) = (unsafe { elements_of(this) }) else { return Ret::throw(object::throw(abi::NULL_POINTER)) };
+    let copy = object::new(object::id(abi::ARRAY_LIST));
+    unsafe {
+        crate::lang::array_list_init(copy);
+        *crate::lang::list(copy) = v;
+    }
+    new_iter(copy, OF_SNAPSHOT)
+}
+/// `CopyOnWriteArrayList.addIfAbsent(Ljava/lang/Object;)Z`: added where no element equals it.
+pub unsafe fn list_add_if_absent(this: i64, x: i64) -> Ret {
+    let has = unsafe { list_contains(this, x) };
+    if has.thrown != 0 || has.value != 0 {
+        return Ret { value: 0, thrown: has.thrown };
+    }
+    unsafe { crate::lang::array_list_add(this, x) };
+    Ret::of(1)
 }

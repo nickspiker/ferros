@@ -9,8 +9,52 @@ use alloc::vec::Vec;
 pub const MESSAGE: usize = 0;
 pub const CAUSE: usize = 1;
 
+/// Words 2 to 7 of a Throwable's area: the Java stack where it was made (Java's `fillInStackTrace`), the innermost 12 frames' method indices (the program's method_ids, `dex-scan --methods` names them), two to a word, each stored as its index plus 1 so 0 is no frame; the console says them for an uncaught one.
+pub const TRACE: usize = 2;
+const TRACE_WORDS: usize = 6;
+/// The current Java stack kept in a Throwable's area (see `TRACE`): the shadow stack's frames from the innermost, as the host's `say_stack` walks them.
+pub fn fill(e: i64) {
+    #[cfg(not(test))]
+    {
+        let table = object::table();
+        if table == 0 || e == 0 {
+            return;
+        }
+        let top = table.wrapping_add(unsafe { ((table + abi::APP_SHADOW) as *const i32).read() } as isize as usize);
+        let mut frame = unsafe { (top as *const usize).read() };
+        let mut words = [0i64; TRACE_WORDS];
+        let mut k = 0;
+        while frame != 0 && k < 2 * TRACE_WORDS {
+            let count = unsafe { (frame as *const u64).add(1).read() };
+            let m = (count >> abi::FRAME_METHOD_SHIFT) + 1;
+            words[k >> 1] |= (m as i64) << (32 * (k & 1));
+            frame = unsafe { (frame as *const usize).read() };
+            k += 1;
+        }
+        for (j, w) in words.iter().enumerate() {
+            unsafe { set_word(e, TRACE + j, *w) };
+        }
+    }
+    #[cfg(test)]
+    let _ = e;
+}
+/// The method indices a Throwable keeps (`fill`), innermost first.
+pub unsafe fn trace(e: i64) -> Vec<u32> {
+    let mut out = Vec::new();
+    for j in 0..TRACE_WORDS {
+        let w = unsafe { word(e, TRACE + j) } as u64;
+        for half in [w as u32, (w >> 32) as u32] {
+            if half != 0 {
+                out.push(half - 1);
+            }
+        }
+    }
+    out
+}
+
 /// `Throwable.<init>()V`.
 pub unsafe fn throwable_init(this: i64) -> i64 {
+    fill(this);
     unsafe {
         set_word(this, MESSAGE, 0);
         set_word(this, CAUSE, 0);
@@ -19,6 +63,7 @@ pub unsafe fn throwable_init(this: i64) -> i64 {
 }
 /// `Throwable.<init>(Ljava/lang/String;)V`.
 pub unsafe fn throwable_init_message(this: i64, message: i64) -> i64 {
+    fill(this);
     unsafe {
         set_word(this, MESSAGE, message);
         set_word(this, CAUSE, 0);
@@ -27,6 +72,7 @@ pub unsafe fn throwable_init_message(this: i64, message: i64) -> i64 {
 }
 /// `Throwable.<init>(Ljava/lang/String;Ljava/lang/Throwable;)V`.
 pub unsafe fn throwable_init_message_cause(this: i64, message: i64, cause: i64) -> i64 {
+    fill(this);
     unsafe {
         set_word(this, MESSAGE, message);
         set_word(this, CAUSE, cause);
@@ -35,6 +81,7 @@ pub unsafe fn throwable_init_message_cause(this: i64, message: i64, cause: i64) 
 }
 /// `Throwable.<init>(Ljava/lang/Throwable;)V`: the message the cause's `toString`, as Java's (null for a null cause).
 pub unsafe fn throwable_init_cause(this: i64, cause: i64) -> i64 {
+    fill(this);
     let message = if cause == 0 {
         0
     } else {
@@ -798,6 +845,14 @@ pub fn strict_builder_build_thread(_this: i64) -> Ret {
 }
 pub fn strict_builder_build_vm(_this: i64) -> Ret {
     strict_vm_policy()
+}
+/// A builder's member taking words it keeps none of (`penaltyListener(Executor, listener)`, `setClassInstanceLimit(Class, int)`): the builder.
+pub fn strict_builder_self_two(this: i64, _a: i64, _b: i64) -> Ret {
+    Ret::of(this)
+}
+/// `StrictMode.allowThreadDiskReads()…`, `allowThreadDiskWrites()…`: the policy before, as Java's (ferros keeps none, so a policy of nothing).
+pub fn strict_allow() -> Ret {
+    strict_policy()
 }
 
 #[cfg(test)]

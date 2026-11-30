@@ -84,7 +84,9 @@ pub fn new_collected(class: u32) -> i64 {
 
 /// A new exception of a well-known class (abi.rs `NULL_POINTER`, `INDEX_OUT_OF_BOUNDS`), as the thrown word.
 pub fn throw(class: u32) -> i64 {
-    new(class)
+    let e = new(class);
+    crate::jlang::fill(e);
+    e
 }
 
 /// The app table's address (0 until the host reads it, and in the host tests), for what the library reads of the app's classes: their names, their class objects, their overrides.
@@ -232,6 +234,7 @@ pub fn throw_named(name: &str, message: i64) -> i64 {
     }
     let e = new(id);
     unsafe { set_word(e, crate::jlang::MESSAGE, message) };
+    crate::jlang::fill(e);
     e
 }
 

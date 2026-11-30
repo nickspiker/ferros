@@ -338,12 +338,22 @@ impl Heap {
             abi::PACKAGE_INFO => crate::services::PACKAGE_INFO_REFS,
             abi::INTENT => crate::intent::INTENT_REFS,
             abi::COMPONENT_NAME => crate::intent::COMPONENT_REFS,
-            abi::PROVIDER_INFO => crate::providers::INFO_REFS,
+            abi::PROVIDER_INFO | abi::SERVICE_INFO | abi::ACTIVITY_INFO => crate::providers::INFO_REFS,
             abi::CONTENT_PROVIDER => crate::providers::PROVIDER_REFS,
             abi::THREAD => crate::concurrent::THREAD_REFS,
             abi::THREAD_POOL_EXECUTOR | abi::SCHEDULED_POOL | abi::ABSTRACT_EXECUTOR => crate::concurrent::EXECUTOR_REFS,
             abi::FUTURE_TASK => crate::concurrent::TASK_REFS,
             abi::SIMPLE_DATE_FORMAT => crate::jtime::FORMAT_REFS,
+            abi::PATTERN => crate::jregex::PATTERN_REFS,
+            abi::FILE => crate::jfile::FILE_REFS,
+            abi::MESSAGE => crate::messages::MESSAGE_REFS,
+            abi::PRIORITY_QUEUE => crate::deque::PRIORITY_REFS,
+            abi::URI => crate::juri::URI_REFS,
+            abi::BYTE_BUFFER => crate::jnio::BUFFER_REFS,
+            abi::SIMPLE_ENTRY | abi::SIMPLE_IMMUTABLE_ENTRY => crate::jabstract::ENTRY_REFS,
+            abi::URI_BUILDER => crate::juri::BUILDER_REFS,
+            abi::MESSENGER => crate::messages::MESSENGER_REFS,
+            abi::MATCHER => crate::jregex::MATCHER_REFS,
             k if k == OWN + abi::OWN_TASK => crate::concurrent::TASK_REFS,
             k if k == OWN + abi::OWN_EXECUTOR => crate::concurrent::EXECUTOR_REFS,
             // A logger's name (word 0); a log record's level, message, logger name and thrown (words 0 to 3).
@@ -376,7 +386,7 @@ impl Heap {
                     self.mark(r);
                 }
             }
-            abi::ARRAY_LIST => {
+            abi::ARRAY_LIST | abi::COW_LIST | abi::ARRAY_DEQUE | abi::LINKED_LIST | abi::PRIORITY_QUEUE => {
                 for &r in unsafe { crate::lang::elements(p as i64) } {
                     self.mark(r);
                 }
@@ -387,7 +397,7 @@ impl Heap {
                     self.mark(r);
                 }
             }
-            abi::HASH_MAP | abi::HASH_SET | abi::ENUM_MAP | abi::ENUM_SET | abi::WEAK_HASH_MAP | abi::BUNDLE => {
+            abi::HASH_MAP | abi::HASH_SET | abi::ENUM_MAP | abi::ENUM_SET | abi::WEAK_HASH_MAP | abi::BUNDLE | abi::COW_SET => {
                 for &(_, k, v) in unsafe { crate::collections::table(p as i64) }.iter() {
                     self.mark(k);
                     self.mark(v);
@@ -401,10 +411,15 @@ impl Heap {
     fn finalize(&mut self, p: usize, header: u64) {
         let Some(t) = &self.types else { return };
         match t.lib[header as u32 as usize] as usize {
-            abi::ARRAY_LIST => unsafe { crate::lang::free_list(p as i64) },
+            abi::ARRAY_LIST | abi::COW_LIST | abi::ARRAY_DEQUE | abi::LINKED_LIST | abi::PRIORITY_QUEUE => unsafe { crate::lang::free_list(p as i64) },
             abi::STRING_BUILDER => unsafe { crate::jstring::free_builder(p as i64) },
-            abi::HASH_MAP | abi::HASH_SET | abi::ENUM_MAP | abi::ENUM_SET | abi::WEAK_HASH_MAP | abi::BUNDLE => unsafe { crate::collections::free_table(p as i64) },
+            abi::HASH_MAP | abi::HASH_SET | abi::ENUM_MAP | abi::ENUM_SET | abi::WEAK_HASH_MAP | abi::BUNDLE | abi::COW_SET => unsafe { crate::collections::free_table(p as i64) },
             abi::BIT_SET => unsafe { crate::jutil::free_bits(p as i64) },
+            abi::PATTERN => unsafe { crate::jregex::free_pattern(p as i64) },
+            abi::FILE_OUTPUT | abi::FILE_INPUT => unsafe { crate::jfile::free_stream(p as i64) },
+            abi::URI_MATCHER => unsafe { crate::juri::free_matcher(p as i64) },
+            abi::BIG_INTEGER => unsafe { crate::jbig::free(p as i64) },
+            abi::MATCHER => unsafe { crate::jregex::free_matcher(p as i64) },
             abi::ATOMIC_REFERENCE_ARRAY => unsafe { crate::jutil::free_cells(p as i64) },
             abi::THEME => unsafe { crate::resources::free_theme(p as i64) },
             abi::CANVAS => unsafe { crate::canvas::free_saves(p as i64) },

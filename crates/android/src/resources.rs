@@ -525,3 +525,59 @@ mod tests {
         assert_eq!(theme_attr(theme, 0x7f04_ffff), None);
     }
 }
+
+/// `Resources.getResourcePackageName(I)Ljava/lang/String;`, `getResourceTypeName(I)…`, `getResourceEntryName(I)…`, `getResourceName(I)…` (`package:type/entry`): the table's names; NotFoundException for an id it has not (the platform's own, package 1, among them: ferros has no framework table).
+unsafe fn names(id: i64) -> Result<(alloc::string::String, alloc::string::String, alloc::string::String), i64> {
+    let Some(r) = res() else { return Err(not_found(id)) };
+    let id32 = id as u32;
+    let pkg = r.table.package_name(id32);
+    let ty = r.table.type_name(id32).ok().flatten();
+    let entry = r.table.name(id32).ok().flatten();
+    match (pkg, ty, entry) {
+        (Some(p), Some(t), Some(e)) => Ok((p, t, e)),
+        _ => Err(not_found(id)),
+    }
+}
+pub unsafe fn get_resource_package_name(_this: i64, id: i64) -> Ret {
+    match unsafe { names(id) } {
+        Ok((p, _, _)) => Ret::of(jstring::from_str(&p)),
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn get_resource_type_name(_this: i64, id: i64) -> Ret {
+    match unsafe { names(id) } {
+        Ok((_, t, _)) => Ret::of(jstring::from_str(&t)),
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn get_resource_entry_name(_this: i64, id: i64) -> Ret {
+    match unsafe { names(id) } {
+        Ok((_, _, e)) => Ret::of(jstring::from_str(&e)),
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn get_resource_name(_this: i64, id: i64) -> Ret {
+    match unsafe { names(id) } {
+        Ok((p, t, e)) => Ret::of(jstring::from_str(&alloc::format!("{p}:{t}/{e}"))),
+        Err(t) => Ret::throw(t),
+    }
+}
+/// `Resources.getIdentifier(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I`: the id of that name, 0 where none (Android's); the name may carry its package and type (`pkg:type/entry`), as Android's parses it.
+pub unsafe fn get_identifier(_this: i64, name: i64, ty: i64, package: i64) -> Ret {
+    if name == 0 {
+        return Ret::throw(object::throw(abi::NULL_POINTER));
+    }
+    let text = unsafe { jstring::to_rust(name) };
+    let (mut pkg, mut t) = (if package == 0 { alloc::string::String::new() } else { unsafe { jstring::to_rust(package) } }, if ty == 0 { alloc::string::String::new() } else { unsafe { jstring::to_rust(ty) } });
+    let mut entry = text.as_str();
+    if let Some((p, rest)) = entry.split_once(':') {
+        pkg = alloc::string::String::from(p);
+        entry = rest;
+    }
+    if let Some((tt, e)) = entry.split_once('/') {
+        t = alloc::string::String::from(tt);
+        entry = e;
+    }
+    let Some(r) = res() else { return Ret::of(0) };
+    Ret::of(r.table.identifier(&pkg, &t, entry).ok().flatten().map_or(0, i64::from))
+}

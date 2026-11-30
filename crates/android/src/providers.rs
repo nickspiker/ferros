@@ -13,66 +13,92 @@ pub struct Provider {
     pub authority: String,
     pub meta: Vec<(String, Result<String, u32>)>,
     pub enabled: bool,
+    /// android:exported and android:grantUriPermissions (false where the manifest says nothing: Android's default for a component with no intent filter).
+    pub exported: bool,
+    pub grant: bool,
 }
 
 /// The manifest's providers, read once.
 pub fn providers() -> &'static [Provider] {
     static mut LIST: Option<Vec<Provider>> = None;
     let l = unsafe { &mut *core::ptr::addr_of_mut!(LIST) };
+    l.get_or_insert_with(|| components("provider"))
+}
+/// The manifest's services and activities (activity-alias included, by its own name), read once each: their classes and meta-data, for `getServiceInfo` and `getActivityInfo`.
+pub fn services() -> &'static [Provider] {
+    static mut LIST: Option<Vec<Provider>> = None;
+    let l = unsafe { &mut *core::ptr::addr_of_mut!(LIST) };
+    l.get_or_insert_with(|| components("service"))
+}
+pub fn activities() -> &'static [Provider] {
+    static mut LIST: Option<Vec<Provider>> = None;
+    let l = unsafe { &mut *core::ptr::addr_of_mut!(LIST) };
     l.get_or_insert_with(|| {
-        let mut out: Vec<Provider> = Vec::new();
-        let Some(doc) = object::file("AndroidManifest.xml").and_then(|b| Doc::read(b).ok()) else { return out };
-        let package = unsafe { jstring::to_rust(object::package_name()) };
-        // The provider whose elements are open: meta-data inside it belongs to it.
-        let mut depth_in: Option<usize> = None;
-        let mut depth = 0usize;
-        for e in &doc.events {
-            match e {
-                Event::Start { name, attrs } => {
-                    depth += 1;
-                    let tag = doc.text(*name);
-                    let text = |id: u32| attrs.iter().find(|a| a.id == id).and_then(|a| a.raw).map(|k| doc.text(k));
-                    if tag == "provider" {
-                        // android:name (0x01010003), android:authorities (0x01010018), android:enabled (0x0101000e).
-                        let class = text(0x0101_0003).unwrap_or_default();
-                        // A name as the manifest gives it, made full as toka's axml.rs makes it: `.Foo` and `Foo` under the package, `a.b.Foo` as it stands.
-                        let class = if class.starts_with('.') {
-                            alloc::format!("{package}{class}")
-                        } else if class.contains('.') {
-                            class
-                        } else {
-                            alloc::format!("{package}.{class}")
-                        };
-                        let enabled = attrs.iter().find(|a| a.id == 0x0101_000e).is_none_or(|a| a.value.ty != crate::res::TYPE_INT_BOOLEAN || a.value.data != 0);
-                        out.push(Provider { class, authority: text(0x0101_0018).unwrap_or_default(), meta: Vec::new(), enabled });
-                        depth_in = Some(depth);
-                    } else if tag == "meta-data" && depth_in.is_some() {
-                        let n = text(0x0101_0003).unwrap_or_default();
-                        // android:value (0x01010024) as text, else android:resource (0x01010025) as an id.
-                        let v = match text(0x0101_0024) {
-                            Some(t) => Ok(t),
-                            None => Err(attrs.iter().find(|a| a.id == 0x0101_0025).map_or(0, |a| a.value.data)),
-                        };
-                        if let Some(p) = out.last_mut() {
-                            p.meta.push((n, v));
-                        }
-                    }
-                }
-                Event::End { .. } => {
-                    if depth_in == Some(depth) {
-                        depth_in = None;
-                    }
-                    depth -= 1;
-                }
-            }
-        }
-        out
+        let mut v = components("activity");
+        v.extend(components("activity-alias"));
+        v
     })
 }
+/// The manifest's elements of one tag (a provider, a service, an activity), each with its class, its authorities, its meta-data and whether it is enabled.
+fn components(want: &str) -> Vec<Provider> {
+    let mut out: Vec<Provider> = Vec::new();
+    let Some(doc) = object::file("AndroidManifest.xml").and_then(|b| Doc::read(b).ok()) else { return out };
+    let package = unsafe { jstring::to_rust(object::package_name()) };
+    // The component whose elements are open: meta-data inside it belongs to it.
+    let mut depth_in: Option<usize> = None;
+    let mut depth = 0usize;
+    for e in &doc.events {
+        match e {
+            Event::Start { name, attrs } => {
+                depth += 1;
+                let tag = doc.text(*name);
+                let text = |id: u32| attrs.iter().find(|a| a.id == id).and_then(|a| a.raw).map(|k| doc.text(k));
+                if tag == want {
+                    // android:name (0x01010003), android:authorities (0x01010018), android:enabled (0x0101000e).
+                    let class = text(0x0101_0003).unwrap_or_default();
+                    // A name as the manifest gives it, made full as toka's axml.rs makes it: `.Foo` and `Foo` under the package, `a.b.Foo` as it stands.
+                    let class = if class.starts_with('.') {
+                        alloc::format!("{package}{class}")
+                    } else if class.contains('.') {
+                        class
+                    } else {
+                        alloc::format!("{package}.{class}")
+                    };
+                    let enabled = attrs.iter().find(|a| a.id == 0x0101_000e).is_none_or(|a| a.value.ty != crate::res::TYPE_INT_BOOLEAN || a.value.data != 0);
+                    // android:exported (0x01010010), android:grantUriPermissions (0x0101001b): booleans.
+                    let flag = |id: u32| attrs.iter().find(|a| a.id == id).is_some_and(|a| a.value.ty == crate::res::TYPE_INT_BOOLEAN && a.value.data != 0);
+                    out.push(Provider { class, authority: text(0x0101_0018).unwrap_or_default(), meta: Vec::new(), enabled, exported: flag(0x0101_0010), grant: flag(0x0101_001b) });
+                    depth_in = Some(depth);
+                } else if tag == "meta-data" && depth_in.is_some() {
+                    let n = text(0x0101_0003).unwrap_or_default();
+                    // android:value (0x01010024) as text, else android:resource (0x01010025) as an id.
+                    let v = match text(0x0101_0024) {
+                        Some(t) => Ok(t),
+                        None => Err(attrs.iter().find(|a| a.id == 0x0101_0025).map_or(0, |a| a.value.data)),
+                    };
+                    if let Some(p) = out.last_mut() {
+                        p.meta.push((n, v));
+                    }
+                }
+            }
+            Event::End { .. } => {
+                if depth_in == Some(depth) {
+                    depth_in = None;
+                }
+                depth -= 1;
+            }
+        }
+    }
+    out
+}
 
-/// A provider's ProviderInfo: word 0 its class name, 1 its authority, 2 its meta-data (a Bundle), 3 the package.
+/// A provider's ProviderInfo: word 0 its class name, 1 its authority, 2 its meta-data (a Bundle), 3 the package, 4 exported, 5 grantUriPermissions, 6 enabled.
 pub fn info_of(p: &Provider) -> i64 {
-    let i = object::new(object::id_named("android.content.pm.ProviderInfo"));
+    info_of_class(p, "android.content.pm.ProviderInfo")
+}
+/// A component's info object of class `class` (a ProviderInfo, ServiceInfo or ActivityInfo), laid out as `info_of` says.
+fn info_of_class(p: &Provider, class: &str) -> i64 {
+    let i = object::new(object::id_named(class));
     let meta = intent::new_bundle();
     for (n, v) in &p.meta {
         let key = jstring::from_str(n);
@@ -86,6 +112,9 @@ pub fn info_of(p: &Provider) -> i64 {
         set_word(i, 1, jstring::from_str(&p.authority));
         set_word(i, 2, meta);
         set_word(i, 3, object::package_name());
+        set_word(i, 4, p.exported as i64);
+        set_word(i, 5, p.grant as i64);
+        set_word(i, 6, p.enabled as i64);
     }
     i
 }
@@ -105,6 +134,16 @@ pub unsafe fn info_meta_data(this: i64) -> Ret {
 pub unsafe fn info_package_name(this: i64) -> Ret {
     Ret::of(unsafe { word(this, 3) })
 }
+/// `ComponentInfo.exported:Z`, `enabled:Z`, `ProviderInfo.grantUriPermissions:Z`.
+pub unsafe fn info_exported(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 4) })
+}
+pub unsafe fn info_grant(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 5) })
+}
+pub unsafe fn info_enabled(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 6) })
+}
 
 /// `PackageManager.getProviderInfo(Landroid/content/ComponentName;I)…`: the manifest's provider of that class; NameNotFoundException for one it has not.
 pub unsafe fn get_provider_info(_this: i64, component: i64, _flags: i64) -> Ret {
@@ -112,6 +151,21 @@ pub unsafe fn get_provider_info(_this: i64, component: i64, _flags: i64) -> Ret 
     match providers().iter().find(|p| p.class == class) {
         Some(p) => Ret::of(info_of(p)),
         None => Ret::throw(object::throw_named("android.content.pm.PackageManager$NameNotFoundException", jstring::from_str(&class))),
+    }
+}
+
+/// `PackageManager.getServiceInfo(Landroid/content/ComponentName;I)…`, `getActivityInfo(…)…`: the manifest's service or activity of that class (its name and meta-data); NameNotFoundException for one it has not.
+pub unsafe fn get_service_info(_this: i64, component: i64, _flags: i64) -> Ret {
+    unsafe { component_info(component, services(), "android.content.pm.ServiceInfo") }
+}
+pub unsafe fn get_activity_info(_this: i64, component: i64, _flags: i64) -> Ret {
+    unsafe { component_info(component, activities(), "android.content.pm.ActivityInfo") }
+}
+unsafe fn component_info(component: i64, list: &[Provider], class: &str) -> Ret {
+    let name = if component == 0 { String::new() } else { unsafe { jstring::to_rust(word(component, 1)) } };
+    match list.iter().find(|p| p.class == name) {
+        Some(p) => Ret::of(info_of_class(p, class)),
+        None => Ret::throw(object::throw_named("android.content.pm.PackageManager$NameNotFoundException", jstring::from_str(&name))),
     }
 }
 

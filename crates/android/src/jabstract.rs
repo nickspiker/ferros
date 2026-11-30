@@ -241,11 +241,11 @@ pub unsafe fn collection_to_string(this: i64) -> Ret {
             } else if x == 0 {
                 s.push_str("null");
             } else {
-                let t = unsafe { jlang::object_to_string(x) };
+                let t = jlang::object_to_string(x);
                 if t.thrown != 0 {
                     return Err(t.thrown);
                 }
-                s.push_str(&unsafe { jstring::to_rust(t.value) });
+                s.push_str(&jstring::to_rust(t.value));
             }
             Ok(())
         })
@@ -266,12 +266,38 @@ pub unsafe fn list_set_mod_count(this: i64, v: i64) -> i64 {
     unsafe { set_word(this, MOD_COUNT, v as i32 as i64) };
     0
 }
-/// The app list's size and element thru its `size()` and `get(int)`.
+/// Whether the list is one of the library's own (an ArrayList, a CopyOnWriteArrayList), whose members the library reads directly: a skeleton member bound for one of them (`lastIndexOf` thru AbstractList's) must not ask it for callbacks it has not.
+fn library_list(this: i64) -> bool {
+    crate::lang::is_list_class(unsafe { object::class_of(this) })
+}
+/// The list's size and element thru its `size()` and `get(int)` (the library's own read directly).
 pub unsafe fn size(this: i64) -> Result<i64, i64> {
+    if library_list(this) {
+        return Ok(unsafe { crate::lang::list(this) }.len() as i64);
+    }
     unsafe { call(abi::SIZE, this, [0; 4], || abstract_method("size()")) }
 }
 pub unsafe fn get(this: i64, k: i64) -> Result<i64, i64> {
+    if library_list(this) {
+        let r = unsafe { crate::lang::array_list_get(this, k) };
+        return if r.thrown != 0 { Err(r.thrown) } else { Ok(r.value) };
+    }
     unsafe { call(abi::GET, this, [k, 0, 0, 0], || abstract_method("get(int)")) }
+}
+/// `add(int, E)` and `remove(int)` on the list (the library's own directly, an app's thru its overrides, Java's refusal without one).
+unsafe fn add_at(this: i64, k: i64, x: i64) -> Result<i64, i64> {
+    if library_list(this) {
+        let t = unsafe { collections::list_add_at(this, k, x) };
+        return if t != 0 { Err(t) } else { Ok(0) };
+    }
+    unsafe { call(abi::ADD_AT, this, [k, x, 0, 0], unsupported) }
+}
+unsafe fn remove_at(this: i64, k: i64) -> Result<i64, i64> {
+    if library_list(this) {
+        let r = unsafe { collections::list_remove_at(this, k) };
+        return if r.thrown != 0 { Err(r.thrown) } else { Ok(r.value) };
+    }
+    unsafe { call(abi::REMOVE_AT, this, [k, 0, 0, 0], unsupported) }
 }
 /// `AbstractList.add(Ljava/lang/Object;)Z`: `add(size(), e)`, the class's; Java's refusal without one.
 pub unsafe fn list_add(this: i64, x: i64) -> Ret {
@@ -279,7 +305,7 @@ pub unsafe fn list_add(this: i64, x: i64) -> Ret {
         Ok(n) => n,
         Err(t) => return Ret::throw(t),
     };
-    ret(unsafe { call(abi::ADD_AT, this, [n, x, 0, 0], unsupported) }.map(|_| 1))
+    ret(unsafe { add_at(this, n, x) }.map(|_| 1))
 }
 /// `AbstractList.add(ILjava/lang/Object;)V`, `set(ILjava/lang/Object;)Ljava/lang/Object;`, `remove(I)Ljava/lang/Object;`: Java's skeleton refuses them.
 pub fn list_add_at(_this: i64, _k: i64, _x: i64) -> i64 {
@@ -299,7 +325,7 @@ pub unsafe fn list_add_all_at(this: i64, k: i64, c: i64) -> Ret {
     };
     let mut at = k;
     for &x in &v {
-        if let Err(t) = unsafe { call(abi::ADD_AT, this, [at, x, 0, 0], unsupported) } {
+        if let Err(t) = unsafe { add_at(this, at, x) } {
             release(&v);
             return Ret::throw(t);
         }
@@ -315,7 +341,7 @@ pub unsafe fn list_clear(this: i64) -> i64 {
         Err(t) => return t,
     };
     for k in (0..n).rev() {
-        if let Err(t) = unsafe { call(abi::REMOVE_AT, this, [k, 0, 0, 0], unsupported) } {
+        if let Err(t) = unsafe { remove_at(this, k) } {
             return t;
         }
     }
@@ -401,7 +427,7 @@ unsafe fn filter(this: i64, c: i64, drop_held: bool) -> Ret {
             }
         }
         if is_held == drop_held {
-            if let Err(t) = unsafe { call(abi::REMOVE_AT, this, [k, 0, 0, 0], unsupported) } {
+            if let Err(t) = unsafe { remove_at(this, k) } {
                 release(&held);
                 return Ret::throw(t);
             }
@@ -461,7 +487,7 @@ pub unsafe fn list_hash_code(this: i64) -> Ret {
     let r = unsafe {
         each(this, |x| {
             let e = if x == 0 { 0 } else {
-                let r = unsafe { jlang::object_hash_dispatch(x) };
+                let r = jlang::object_hash_dispatch(x);
                 if r.thrown != 0 {
                     return Err(r.thrown);
                 }
@@ -473,4 +499,73 @@ pub unsafe fn list_hash_code(this: i64) -> Ret {
         })
     };
     ret(r.map(|_| i64::from(h)))
+}
+
+// ---- an app's maps ----
+
+/// An entry's key and value: the library's own Entry and AbstractMap's entries read directly, an app's thru its `getKey()` and `getValue()`.
+unsafe fn entry_pair(e: i64) -> Result<(i64, i64), i64> {
+    let c = unsafe { object::class_of(e) };
+    if c == object::own_id(abi::OWN_ENTRY) || object::extends(c, object::id(abi::SIMPLE_ENTRY)) || object::extends(c, object::id(abi::SIMPLE_IMMUTABLE_ENTRY)) {
+        return Ok(unsafe { (word(e, 0), word(e, 1)) });
+    }
+    let k = unsafe { call(abi::GET_KEY, e, [0; 4], || abstract_method("getKey()")) }?;
+    object::keep(k);
+    let v = unsafe { call(abi::GET_VALUE, e, [0; 4], || abstract_method("getValue()")) };
+    object::let_go(k);
+    Ok((k, v?))
+}
+/// Every (key, value) of a map that is the app's own, thru its `entrySet()`, each key and value held by the library until the caller releases them (`release` over both).
+pub unsafe fn map_pairs(m: i64) -> Result<Vec<(i64, i64)>, i64> {
+    let set = unsafe { call(abi::ENTRY_SET, m, [0; 4], || abstract_method("entrySet()")) }?;
+    object::keep(set);
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    let r = unsafe {
+        each(set, |e| {
+            let (k, v) = entry_pair(e)?;
+            object::keep(k);
+            object::keep(v);
+            out.push((k, v));
+            Ok(())
+        })
+    };
+    object::let_go(set);
+    if let Err(t) = r {
+        for &(k, v) in &out {
+            object::let_go(k);
+            object::let_go(v);
+        }
+        return Err(t);
+    }
+    Ok(out)
+}
+
+// ---- AbstractMap's entries ----
+
+/// `AbstractMap$SimpleEntry` and `$SimpleImmutableEntry`'s area: word 0 the key, word 1 the value.
+const E_KEY: usize = 0;
+const E_VALUE: usize = 1;
+/// The words of an entry's area that hold references, for the collector.
+pub const ENTRY_REFS: u8 = (1 << E_KEY) | (1 << E_VALUE);
+/// `<init>(Ljava/lang/Object;Ljava/lang/Object;)V`, `getKey()…`, `getValue()…`, `setValue(…)…` (the old value; the immutable one's Java's UnsupportedOperationException).
+pub unsafe fn entry_init(this: i64, k: i64, v: i64) -> i64 {
+    unsafe {
+        crate::object::set_word(this, E_KEY, k);
+        crate::object::set_word(this, E_VALUE, v);
+    }
+    0
+}
+pub unsafe fn entry_key(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, E_KEY) })
+}
+pub unsafe fn entry_value(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, E_VALUE) })
+}
+pub unsafe fn entry_set_value(this: i64, v: i64) -> Ret {
+    let old = unsafe { word(this, E_VALUE) };
+    unsafe { crate::object::set_word(this, E_VALUE, v) };
+    Ret::of(old)
+}
+pub fn entry_set_value_immutable(_this: i64, _v: i64) -> Ret {
+    Ret::throw(unsupported())
 }

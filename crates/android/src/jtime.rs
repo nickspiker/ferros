@@ -1,5 +1,6 @@
 //! java.util's Date, TimeZone and Calendar and java.text's SimpleDateFormat and DateFormat as Keep's launch reaches them (docs/APK.md "Dates"): Java's API counts milliseconds from 1970 (System.currentTimeMillis's), handed to the app and never stored by ferros.
-//! ferros keeps no time zone for the person yet, so every zone is UTC's rules: `TimeZone.getDefault` is UTC, `getTimeZone` answers a zone of the ID asked for ("GMT" for one Java would not know), each with offset 0; a zone of the person's place is open (it needs a setting ferros does not have).
+//! The default zone is the device's (its clock page's: the zone the cellular network or the person set): ferros hands a process its standard and legal offsets (ferros_sys `zone_offsets`), not the zone's name or rules, so `TimeZone.getDefault` is a zone named as Java names an offset-only one (`GMT-08:00`, the standard offset) whose offset now is the legal one; an instant in the other half of a daylight year is told today's offset, which differs by the daylight hour (open: the zone's rule to the kist).
+//! `getTimeZone` answers UTC and GMT, the custom `GMT±hh:mm` form, and GMT for any other ID (Java's answer for an ID it does not know).
 //! The calendar is the proleptic Gregorian one, so a date before 1582-10-15 is not Java's Julian one; the names are English (the library's one locale for text, docs/APK.md "Resources").
 
 use crate::object::{self, set_word, word};
@@ -118,12 +119,47 @@ fn new_date(ms: i64) -> i64 {
 
 // ---- TimeZone ----
 
-/// `TimeZone`'s area: word 0 its ID (a string object, kept by the library: every zone is made once and rooted).
+/// `TimeZone`'s area: word 0 its ID (a string object, kept by the library: every zone is made once and rooted), word 1 its standard offset and word 2 its offset now (milliseconds east of UTC).
 const ZONE_ID: usize = 0;
+const ZONE_RAW: usize = 1;
+const ZONE_NOW: usize = 2;
+/// The device's zone offsets, standard and legal (milliseconds east of UTC).
+#[cfg(target_os = "none")]
+fn device_offsets() -> (i64, i64) {
+    let (standard, legal) = ferros_sys::zone_offsets();
+    (standard * SECOND, legal * SECOND)
+}
+#[cfg(not(target_os = "none"))]
+fn device_offsets() -> (i64, i64) {
+    (0, 0)
+}
+/// Java's name for a zone known by its offset alone: `GMT`, or `GMT+hh:mm`.
+fn offset_id(ms: i64) -> String {
+    if ms == 0 {
+        return String::from("GMT");
+    }
+    let m = ms.abs() / MINUTE;
+    alloc::format!("GMT{}{:02}:{:02}", if ms < 0 { '-' } else { '+' }, m / 60, m % 60)
+}
+/// A custom ID's offset (`GMT+hh:mm`, `GMT+hhmm`, `GMT+h`), as Java reads one.
+fn parse_offset_id(id: &str) -> Option<i64> {
+    let rest = id.strip_prefix("GMT")?;
+    let (sign, digits) = match rest.as_bytes().first()? {
+        b'+' => (1, &rest[1..]),
+        b'-' => (-1, &rest[1..]),
+        _ => return None,
+    };
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+        None if digits.len() > 2 => (digits[..digits.len() - 2].parse().ok()?, digits[digits.len() - 2..].parse().ok()?),
+        None => (digits.parse().ok()?, 0),
+    };
+    (h <= 23 && m <= 59).then_some(sign * (h * HOUR + m * MINUTE))
+}
 /// The zones made, by ID, each kept for the process.
 static mut ZONES: Vec<(String, i64)> = Vec::new();
-/// The zone of ID `id`, made once.
-fn zone(id: &str) -> i64 {
+/// The zone of ID `id` with offsets `raw` and `now`, made once.
+fn zone(id: &str, raw: i64, now: i64) -> i64 {
     let list = unsafe { &mut *core::ptr::addr_of_mut!(ZONES) };
     if let Some(&(_, z)) = list.iter().find(|(x, _)| x == id) {
         return z;
@@ -131,29 +167,38 @@ fn zone(id: &str) -> i64 {
     let z = object::new(object::id_named("java.util.TimeZone"));
     let s = jstring::from_str(id);
     object::keep(s);
-    unsafe { set_word(z, ZONE_ID, s) };
+    unsafe {
+        set_word(z, ZONE_ID, s);
+        set_word(z, ZONE_RAW, raw);
+        set_word(z, ZONE_NOW, now);
+    }
     object::keep(z);
     list.push((String::from(id), z));
     z
 }
-/// Whether Java knows a zone ID: the IDs ferros can give rules for (UTC's) and the custom "GMT+hh:mm" form are kept; any other ID is answered as Java answers an unknown one, GMT.
-fn known_id(id: &str) -> &str {
-    match id {
-        "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" | "Universal" | "Zulu" => id,
-        _ => "GMT",
-    }
+/// The device's zone (see the module's note).
+fn default_zone() -> i64 {
+    let (raw, now) = device_offsets();
+    zone(&offset_id(raw), raw, now)
 }
-/// `TimeZone.getDefault()…`: UTC (ferros keeps no zone for the person yet).
+/// `TimeZone.getDefault()…`: the device's.
 pub fn zone_get_default() -> Ret {
-    Ret::of(zone("UTC"))
+    Ret::of(default_zone())
 }
-/// `TimeZone.getTimeZone(Ljava/lang/String;)…`: the zone of that ID, GMT for one ferros has no rules for (Java's answer for an unknown ID).
+/// `TimeZone.getTimeZone(Ljava/lang/String;)…`: UTC's and GMT's names, a custom offset, and GMT for any other (Java's answer for an ID it does not know).
 pub unsafe fn zone_get_time_zone(id: i64) -> Ret {
     if id == 0 {
         return Ret::throw(object::throw(abi::NULL_POINTER));
     }
     let s = unsafe { jstring::to_rust(id) };
-    Ret::of(zone(known_id(&s)))
+    let z = match s.as_str() {
+        "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" | "Universal" | "Zulu" => zone(&s, 0, 0),
+        _ => match parse_offset_id(&s) {
+            Some(off) => zone(&offset_id(off), off, off),
+            None => zone("GMT", 0, 0),
+        },
+    };
+    Ret::of(z)
 }
 /// `TimeZone.getAvailableIDs()[Ljava/lang/String;`: the IDs ferros has rules for.
 pub fn zone_get_available_ids() -> Ret {
@@ -164,24 +209,24 @@ pub fn zone_get_available_ids() -> Ret {
     }
     Ret::of(a)
 }
-/// `TimeZone.getID()Ljava/lang/String;`, `getRawOffset()I`, `getOffset(J)I` (0 for every zone ferros has), `hasSameRules(…)Z` (every zone's rules are UTC's), `useDaylightTime()Z`, `inDaylightTime(Ljava/util/Date;)Z` (none).
+/// `TimeZone.getID()Ljava/lang/String;`, `getRawOffset()I`, `getOffset(J)I` (the offset now, see the module's note), `hasSameRules(…)Z` (the same offsets), `useDaylightTime()Z` and `inDaylightTime(Ljava/util/Date;)Z` (whether the offset now is not the standard one).
 pub unsafe fn zone_get_id(this: i64) -> Ret {
     Ret::of(unsafe { word(this, ZONE_ID) })
 }
-pub fn zone_offset(_this: i64) -> Ret {
-    Ret::of(0)
+pub unsafe fn zone_offset(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, ZONE_RAW) })
 }
-pub fn zone_offset_at(_this: i64, _ms: i64) -> Ret {
-    Ret::of(0)
+pub unsafe fn zone_offset_at(this: i64, _ms: i64) -> Ret {
+    Ret::of(unsafe { word(this, ZONE_NOW) })
 }
-pub fn zone_has_same_rules(_this: i64, other: i64) -> Ret {
-    Ret::of((other != 0) as i64)
+pub unsafe fn zone_has_same_rules(this: i64, other: i64) -> Ret {
+    Ret::of((other != 0 && unsafe { word(this, ZONE_RAW) == word(other, ZONE_RAW) && word(this, ZONE_NOW) == word(other, ZONE_NOW) }) as i64)
 }
-pub fn zone_no_daylight(_this: i64) -> Ret {
-    Ret::of(0)
+pub unsafe fn zone_no_daylight(this: i64) -> Ret {
+    Ret::of((unsafe { word(this, ZONE_RAW) != word(this, ZONE_NOW) }) as i64)
 }
-pub fn zone_in_daylight(_this: i64, _date: i64) -> Ret {
-    Ret::of(0)
+pub unsafe fn zone_in_daylight(this: i64, _date: i64) -> Ret {
+    unsafe { zone_no_daylight(this) }
 }
 
 // ---- Calendar ----
@@ -190,6 +235,20 @@ pub fn zone_in_daylight(_this: i64, _date: i64) -> Ret {
 const C_MILLIS: usize = 0;
 const C_CLEARED: usize = 1;
 const C_FIRST_DAY: usize = 2;
+/// Word 3 its zone (a TimeZone of the library's, kept for the process), whose offset now turns its milliseconds into local time.
+const C_ZONE: usize = 3;
+/// A calendar's local time (its milliseconds plus its zone's offset), and its milliseconds set from a local time.
+unsafe fn offset_of(c: i64) -> i64 {
+    let z = unsafe { word(c, C_ZONE) };
+    let z = if z == 0 { default_zone() } else { z };
+    unsafe { word(z, ZONE_NOW) }
+}
+unsafe fn local(c: i64) -> i64 {
+    unsafe { word(c, C_MILLIS) + offset_of(c) }
+}
+unsafe fn set_local(c: i64, l: i64) -> i64 {
+    unsafe { calendar_set_millis(c, l - offset_of(c)) }
+}
 
 /// Java's Calendar field numbers.
 const ERA: i64 = 0;
@@ -230,28 +289,28 @@ fn new_calendar(ms: i64) -> i64 {
 pub fn calendar_get_instance() -> Ret {
     Ret::of(new_calendar(crate::jlang::current_time_millis().value))
 }
-pub fn calendar_get_instance_with(_zone_or_locale: i64) -> Ret {
-    calendar_get_instance()
+pub fn calendar_get_instance_with(zone_or_locale: i64) -> Ret {
+    let c = calendar_get_instance().value;
+    unsafe { calendar_set_zone(c, zone_or_locale) };
+    Ret::of(c)
 }
 /// `GregorianCalendar.<init>()V`, `<init>(Ljava/util/TimeZone;)V`, `<init>(Ljava/util/Locale;)V`, `<init>(III)V`, `<init>(IIIII)V`, `<init>(IIIIII)V` (month from 0, as Java's).
 pub unsafe fn gregorian_init(this: i64) -> i64 {
     unsafe { set_word(this, C_MILLIS, crate::jlang::current_time_millis().value) };
     0
 }
-pub unsafe fn gregorian_init_with(this: i64, _zone_or_locale: i64) -> i64 {
-    unsafe { gregorian_init(this) }
+pub unsafe fn gregorian_init_with(this: i64, zone_or_locale: i64) -> i64 {
+    unsafe { gregorian_init(this) };
+    unsafe { calendar_set_zone(this, zone_or_locale) }
 }
 pub unsafe fn gregorian_init_date(this: i64, y: i64, m: i64, d: i64) -> i64 {
-    unsafe { set_word(this, C_MILLIS, moment(y, m + 1, d, 0, 0, 0, 0)) };
-    0
+    unsafe { set_local(this, moment(y, m + 1, d, 0, 0, 0, 0)) }
 }
 pub unsafe fn gregorian_init_minute(this: i64, y: i64, m: i64, d: i64, h: i64, mi: i64) -> i64 {
-    unsafe { set_word(this, C_MILLIS, moment(y, m + 1, d, h, mi, 0, 0)) };
-    0
+    unsafe { set_local(this, moment(y, m + 1, d, h, mi, 0, 0)) }
 }
 pub unsafe fn gregorian_init_second(this: i64, y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
-    unsafe { set_word(this, C_MILLIS, moment(y, m + 1, d, h, mi, s, 0)) };
-    0
+    unsafe { set_local(this, moment(y, m + 1, d, h, mi, s, 0)) }
 }
 /// `GregorianCalendar.setGregorianChange(Ljava/util/Date;)V`: the calendar is proleptic Gregorian already (see the module's note), the change date not kept.
 pub fn gregorian_set_change(_this: i64, _date: i64) -> i64 {
@@ -277,17 +336,25 @@ pub unsafe fn calendar_set_time(this: i64, date: i64) -> i64 {
     }
     unsafe { calendar_set_millis(this, word(date, MILLIS)) }
 }
-/// `Calendar.setTimeZone(Ljava/util/TimeZone;)V`, `getTimeZone()…`, `setLenient(Z)V`: every zone's rules are UTC's, and the calendar is always lenient (Java's default).
-pub fn calendar_set_zone(_this: i64, _zone: i64) -> i64 {
+/// `Calendar.setTimeZone(Ljava/util/TimeZone;)V` (a Locale given where a zone may be, as `getInstance(Locale)` passes one, leaves the zone), `getTimeZone()…`; `setLenient(Z)V`: the calendar is always lenient (Java's default).
+pub unsafe fn calendar_set_zone(this: i64, z: i64) -> i64 {
+    if z != 0 && unsafe { object::class_of(z) } == unsafe { object::class_of(default_zone()) } {
+        unsafe { set_word(this, C_ZONE, z) };
+    }
     0
 }
-pub fn calendar_get_zone(_this: i64) -> Ret {
-    zone_get_default()
+pub unsafe fn calendar_get_zone(this: i64) -> Ret {
+    let z = unsafe { word(this, C_ZONE) };
+    Ret::of(if z == 0 { default_zone() } else { z })
+}
+pub fn calendar_set_lenient(_this: i64, _v: i64) -> i64 {
+    0
 }
 /// `Calendar.clear()V`: every field unset, the moment 1970-01-01 00:00 (Java's for a cleared calendar).
 pub unsafe fn calendar_clear(this: i64) -> i64 {
+    // Java's cleared calendar is 1970-01-01 00:00 in its own zone.
     unsafe {
-        set_word(this, C_MILLIS, 0);
+        set_word(this, C_MILLIS, -offset_of(this));
         set_word(this, C_CLEARED, 1);
     }
     0
@@ -354,7 +421,7 @@ pub unsafe fn calendar_get(this: i64, field: i64) -> Ret {
     if !(0..FIELD_COUNT).contains(&field) {
         return bad_field();
     }
-    Ret::of(field_of(unsafe { word(this, C_MILLIS) }, field, unsafe { first_day(this) }))
+    Ret::of(field_of(unsafe { local(this) }, field, unsafe { first_day(this) }))
 }
 /// The moment with one field set leniently, the other fields kept (Java's lenient set and recompute, for the fields an app sets: the date's, the time's, and the day of the week within its week).
 fn with_field(ms: i64, field: i64, v: i64, first: i64) -> i64 {
@@ -385,27 +452,27 @@ pub unsafe fn calendar_set(this: i64, field: i64, v: i64) -> i64 {
     if !(0..FIELD_COUNT).contains(&field) {
         return bad_field().thrown;
     }
-    let ms = with_field(unsafe { word(this, C_MILLIS) }, field, v, unsafe { first_day(this) });
-    unsafe { calendar_set_millis(this, ms) }
+    let l = with_field(unsafe { local(this) }, field, v, unsafe { first_day(this) });
+    unsafe { set_local(this, l) }
 }
 pub unsafe fn calendar_set_date(this: i64, y: i64, m: i64, d: i64) -> i64 {
-    let c = civil(unsafe { word(this, C_MILLIS) });
-    unsafe { calendar_set_millis(this, moment(y, m + 1, d, c.h, c.mi, c.s, c.ms)) }
+    let c = civil(unsafe { local(this) });
+    unsafe { set_local(this, moment(y, m + 1, d, c.h, c.mi, c.s, c.ms)) }
 }
 pub unsafe fn calendar_set_minute(this: i64, y: i64, m: i64, d: i64, h: i64, mi: i64) -> i64 {
-    let c = civil(unsafe { word(this, C_MILLIS) });
-    unsafe { calendar_set_millis(this, moment(y, m + 1, d, h, mi, c.s, c.ms)) }
+    let c = civil(unsafe { local(this) });
+    unsafe { set_local(this, moment(y, m + 1, d, h, mi, c.s, c.ms)) }
 }
 pub unsafe fn calendar_set_second(this: i64, y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
-    let c = civil(unsafe { word(this, C_MILLIS) });
-    unsafe { calendar_set_millis(this, moment(y, m + 1, d, h, mi, s, c.ms)) }
+    let c = civil(unsafe { local(this) });
+    unsafe { set_local(this, moment(y, m + 1, d, h, mi, s, c.ms)) }
 }
 /// `Calendar.add(II)V`: Java's add: a year or month added keeps the day, pinned to the new month's last where it has fewer (Java's rule, not a guard), the rest added as time.
 pub unsafe fn calendar_add(this: i64, field: i64, n: i64) -> i64 {
     if !(0..FIELD_COUNT).contains(&field) {
         return bad_field().thrown;
     }
-    let ms = unsafe { word(this, C_MILLIS) };
+    let ms = unsafe { local(this) };
     let c = civil(ms);
     let next = match field {
         YEAR | MONTH => {
@@ -423,7 +490,7 @@ pub unsafe fn calendar_add(this: i64, field: i64, n: i64) -> i64 {
         MILLISECOND => ms + n,
         _ => ms,
     };
-    unsafe { calendar_set_millis(this, next) }
+    unsafe { set_local(this, next) }
 }
 /// `Calendar.getMaximum(I)I`, `getActualMaximum(I)I` (the latter the month's or year's own length), Java's GregorianCalendar values.
 fn maximum(field: i64) -> i64 {
@@ -457,7 +524,7 @@ pub unsafe fn calendar_get_actual_maximum(this: i64, field: i64) -> Ret {
     if !(0..FIELD_COUNT).contains(&field) {
         return bad_field();
     }
-    let c = civil(unsafe { word(this, C_MILLIS) });
+    let c = civil(unsafe { local(this) });
     Ret::of(match field {
         DATE => month_length(c.y, c.mo),
         DAY_OF_YEAR => 365 + is_leap(c.y) as i64,
@@ -490,7 +557,7 @@ fn short(name: &str) -> &str {
 }
 /// `Calendar.getDisplayName(IILjava/util/Locale;)Ljava/lang/String;`: the English name of the month, the day of the week or the half of the day at the calendar's moment, short (style 1) or long (2); null for a field without names.
 pub unsafe fn calendar_get_display_name(this: i64, field: i64, style: i64, _locale: i64) -> Ret {
-    let ms = unsafe { word(this, C_MILLIS) };
+    let ms = unsafe { local(this) };
     let name = match field {
         MONTH => MONTHS[(field_of(ms, MONTH, 1)) as usize],
         DAY_OF_WEEK => DAYS[(field_of(ms, DAY_OF_WEEK, 1) - 1) as usize],
@@ -503,8 +570,9 @@ pub unsafe fn calendar_get_display_name(this: i64, field: i64, style: i64, _loca
 
 // ---- SimpleDateFormat and DateFormat ----
 
-/// `SimpleDateFormat`'s area: word 0 its pattern (a string object), traced by the collector.
+/// `SimpleDateFormat`'s area: word 0 its pattern (a string object), traced by the collector; word 1 its zone (a TimeZone of the library's, kept for the process; 0 the device's).
 const PATTERN: usize = 0;
+const F_ZONE: usize = 1;
 /// The words of a SimpleDateFormat's area that hold references, for the collector.
 pub const FORMAT_REFS: u8 = 1 << PATTERN;
 
@@ -522,9 +590,19 @@ pub unsafe fn format_init_locale(this: i64, pattern: i64, _locale: i64) -> i64 {
 pub unsafe fn format_to_pattern(this: i64) -> Ret {
     Ret::of(unsafe { word(this, PATTERN) })
 }
-/// `DateFormat.setTimeZone(…)V`, `setLenient(Z)V`, `setCalendar(…)V`: every zone's rules are UTC's and the calendar is the one Gregorian, so nothing to set.
+/// `DateFormat.setTimeZone(…)V`; `setLenient(Z)V`, `setCalendar(…)V`: the calendar is the one Gregorian, nothing to set; `getTimeZone()…`.
+pub unsafe fn format_set_zone(this: i64, z: i64) -> i64 {
+    if z != 0 {
+        unsafe { set_word(this, F_ZONE, z) };
+    }
+    0
+}
 pub fn format_set_word(_this: i64, _v: i64) -> i64 {
     0
+}
+pub unsafe fn format_get_zone(this: i64) -> Ret {
+    let z = unsafe { word(this, F_ZONE) };
+    Ret::of(if z == 0 { default_zone() } else { z })
 }
 /// A new SimpleDateFormat of a pattern.
 fn new_format(pattern: &str) -> i64 {
@@ -577,8 +655,9 @@ fn digits(out: &mut String, v: i64, width: usize) {
     }
     out.push_str(&s);
 }
-/// The text of `ms` in `pattern` as SimpleDateFormat writes it (UTC, English): the letters G y Y M L d D E F u a H k K h m s S w W z Z X, a quoted run literal, `''` one quote, every other character as it is.
-pub fn format_text(pattern: &[u16], ms: i64) -> String {
+/// The text of `ms` in `pattern` as SimpleDateFormat writes it (English, in a zone `off` milliseconds east of UTC): the letters G y Y M L d D E F u a H k K h m s S w W z Z X, a quoted run literal, `''` one quote, every other character as it is.
+pub fn format_text(pattern: &[u16], ms: i64, off: i64) -> String {
+    let ms = ms + off;
     let c = civil(ms);
     let p: Vec<char> = char::decode_utf16(pattern.iter().copied()).map(|r| r.unwrap_or('\u{fffd}')).collect();
     let mut out = String::new();
@@ -647,9 +726,11 @@ pub fn format_text(pattern: &[u16], ms: i64) -> String {
             'S' => digits(&mut out, c.ms, n),
             'w' => digits(&mut out, field_of(ms, WEEK_OF_YEAR, 1), n),
             'W' => digits(&mut out, field_of(ms, WEEK_OF_MONTH, 1), n),
-            'z' => out.push_str(if n >= 4 { "Coordinated Universal Time" } else { "UTC" }),
-            'Z' => out.push_str(if n >= 4 { "GMT" } else { "+0000" }),
-            'X' => out.push('Z'),
+            'z' => out.push_str(&if off == 0 && n >= 4 { String::from("Coordinated Universal Time") } else if off == 0 { String::from("UTC") } else { offset_id(off) }),
+            'Z' if n >= 4 => out.push_str(&offset_id(off)),
+            'Z' => out.push_str(&rfc_offset(off, false)),
+            'X' if off == 0 => out.push('Z'),
+            'X' => out.push_str(&if n == 1 { String::from(&rfc_offset(off, false)[..3]) } else { rfc_offset(off, n >= 3) }),
             // A letter Java reserves and does not define is an IllegalArgumentException at the pattern's application; here it is written as it stands.
             _ => {
                 for _ in 0..n {
@@ -660,13 +741,21 @@ pub fn format_text(pattern: &[u16], ms: i64) -> String {
     }
     out
 }
+/// An offset as `+hhmm` (or `+hh:mm` with the colon).
+fn rfc_offset(off: i64, colon: bool) -> String {
+    let m = off.abs() / MINUTE;
+    let sign = if off < 0 { '-' } else { '+' };
+    if colon { alloc::format!("{sign}{:02}:{:02}", m / 60, m % 60) } else { alloc::format!("{sign}{:02}{:02}", m / 60, m % 60) }
+}
 /// `DateFormat.format(Ljava/util/Date;)Ljava/lang/String;`, `SimpleDateFormat.format(Ljava/lang/Object;)…` (a Date, or a Number of milliseconds as Java's Format takes one).
 pub unsafe fn format_date(this: i64, date: i64) -> Ret {
     if date == 0 {
         return Ret::throw(object::throw(abi::NULL_POINTER));
     }
     let pattern = unsafe { jstring::units(word(this, PATTERN)) };
-    Ret::of(jstring::from_str(&format_text(pattern, unsafe { word(date, MILLIS) })))
+    let z = unsafe { word(this, F_ZONE) };
+    let off = unsafe { word(if z == 0 { default_zone() } else { z }, ZONE_NOW) };
+    Ret::of(jstring::from_str(&format_text(pattern, unsafe { word(date, MILLIS) }, off)))
 }
 
 #[cfg(test)]
@@ -675,7 +764,7 @@ mod tests {
 
     fn text(p: &str, ms: i64) -> String {
         let u: Vec<u16> = p.encode_utf16().collect();
-        format_text(&u, ms)
+        format_text(&u, ms, 0)
     }
 
     /// The civil conversion round-trips and agrees with known dates; patterns write as Java's do; a month added pins the day; the week fields count from Sunday.
@@ -695,6 +784,12 @@ mod tests {
         assert_eq!(text("EEE, d MMM yy h:mm a", ms), "Sun, 29 Nov 26 3:04 PM");
         assert_eq!(text("EEEE, MMMM d, y 'o''clock' ''", ms), "Sunday, November 29, 2026 o'clock '");
         assert_eq!(text("Z z", ms), "+0000 UTC");
+        // In a zone eight hours west: the local time, and the offset written each way.
+        let west = |p: &str| format_text(&p.encode_utf16().collect::<Vec<u16>>(), ms, -8 * HOUR);
+        assert_eq!(west("HH:mm Z z XXX X"), "07:04 -0800 GMT-08:00 -08:00 -08");
+        assert_eq!(parse_offset_id("GMT-08:00"), Some(-8 * HOUR));
+        assert_eq!(parse_offset_id("GMT+0530"), Some(5 * HOUR + 30 * MINUTE));
+        assert_eq!(parse_offset_id("America/Los_Angeles"), None);
         let c = civil(ms);
         assert_eq!((c.dow, c.doy), (1, 333));
         assert_eq!(field_of(ms, WEEK_OF_YEAR, 1), 49);

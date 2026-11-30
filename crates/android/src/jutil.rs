@@ -495,6 +495,12 @@ pub unsafe fn arrays_to_string(a: i64) -> Ret {
     Ret::of(jstring::from_str(&out))
 }
 
+/// Two objects' order by a comparator or their natural order, as a sign (deque.rs's PriorityQueue): Err the thrown word.
+pub unsafe fn compare_with(cmp: i64, a: i64, b: i64) -> Result<i32, i64> {
+    let mut thrown = 0;
+    let o = unsafe { order(cmp, a, b, &mut thrown) };
+    if thrown != 0 { Err(thrown) } else { Ok(o as i32) }
+}
 /// Two objects' order by a comparator (its class's `compare`) or by their own `compareTo` (a string's, a box's, an app class's): the first exception kept and every later answer equal, so the sort ends and the exception is thrown.
 unsafe fn order(cmp: i64, a: i64, b: i64, thrown: &mut i64) -> core::cmp::Ordering {
     if *thrown != 0 {
@@ -540,7 +546,7 @@ pub unsafe fn sort_list(list: i64, cmp: i64) -> i64 {
     if list == 0 {
         return object::throw(abi::NULL_POINTER);
     }
-    if !object::extends(unsafe { object::class_of(list) }, object::id(abi::ARRAY_LIST)) {
+    if !crate::lang::is_list_class(unsafe { object::class_of(list) }) {
         return object::throw_named("java.lang.UnsupportedOperationException", jstring::from_str("sorting a list that is not the platform's"));
     }
     let v = unsafe { crate::lang::list(list) };
@@ -746,8 +752,8 @@ pub unsafe fn ara_length(this: i64) -> Ret {
 }
 
 /// java.util.logging's levels (Java's values), made at first use and kept: (name, value).
-const LEVELS: [(&str, i64); 7] = [("SEVERE", 1000), ("WARNING", 900), ("INFO", 800), ("CONFIG", 700), ("FINE", 500), ("FINER", 400), ("FINEST", 300)];
-static mut LEVEL_OBJECTS: [i64; 7] = [0; 7];
+const LEVELS: [(&str, i64); 9] = [("SEVERE", 1000), ("WARNING", 900), ("INFO", 800), ("CONFIG", 700), ("FINE", 500), ("FINER", 400), ("FINEST", 300), ("OFF", i32::MAX as i64), ("ALL", i32::MIN as i64)];
+static mut LEVEL_OBJECTS: [i64; 9] = [0; 9];
 fn level(k: usize) -> Ret {
     let slots = unsafe { &mut *core::ptr::addr_of_mut!(LEVEL_OBJECTS) };
     if slots[k] == 0 {
@@ -891,12 +897,12 @@ pub unsafe fn text_join(sep: i64, items: i64) -> Ret {
 
 /// Randomness from the entropy grant (the implicit slot 6: the session's wairua), up to 4096 bytes a call.
 #[cfg(target_os = "none")]
-fn entropy(buf: &mut [u8]) -> bool {
+pub fn entropy(buf: &mut [u8]) -> bool {
     let cap = ferros_sys::cap(crate::host::grants(), 6);
     buf.chunks_mut(1 << 12).all(|c| ferros_sys::entropy(cap, c) == c.len() as u64)
 }
 #[cfg(not(target_os = "none"))]
-fn entropy(buf: &mut [u8]) -> bool {
+pub fn entropy(buf: &mut [u8]) -> bool {
     buf.fill(0x5A);
     true
 }
@@ -1158,11 +1164,14 @@ pub unsafe fn binary_search_objects_natural(a: i64, key: i64) -> Ret {
 /// One element added to any Collection: the library's ArrayList and HashSet directly, an app's thru its `add` (jabstract.rs).
 pub unsafe fn collection_add_any(c: i64, x: i64) -> Ret {
     let class = unsafe { object::class_of(c) };
-    if object::extends(class, object::id(abi::ARRAY_LIST)) {
+    if object::extends(class, object::id(abi::PRIORITY_QUEUE)) {
+        return unsafe { crate::deque::pq_offer(c, x) };
+    }
+    if crate::lang::is_list_class(class) {
         unsafe { crate::lang::array_list_add(c, x) };
         return Ret::of(1);
     }
-    if object::extends(class, object::id(abi::HASH_SET)) {
+    if crate::collections::is_set_class(class) {
         return unsafe { crate::collections::set_add(c, x) };
     }
     if let Some(r) = unsafe { object::call(abi::ADD, c, [x, 0, 0, 0]) } {
@@ -1224,4 +1233,231 @@ pub fn context_device_protected(this: i64) -> Ret {
 /// `Context.getAttributionTag()Ljava/lang/String;`: no attribution tag (the default context has none).
 pub fn context_attribution_tag(_this: i64) -> Ret {
     Ret::of(0)
+}
+
+/// A primitive array's element letter (`I`, `J`, `F`, `D`, `Z`, `C`, `S`, `B`), from its class's name.
+unsafe fn letter(a: i64) -> u8 {
+    // Every caller's descriptor names a primitive array, whose class's name is `[` and its letter.
+    let name = unsafe { jstring::units(object::class_name(object::class_of(a))) };
+    name[1] as u8
+}
+/// A primitive array's elements as Java reads them: each its bits, sign-extended for the signed kinds (a char unsigned).
+unsafe fn typed(a: i64) -> Vec<i64> {
+    let l = unsafe { letter(a) };
+    let size = object::element_size(unsafe { object::class_of(a) }) as usize;
+    let raw = unsafe { prim(a, size) };
+    match l {
+        b'S' => raw.into_iter().map(|v| i64::from(v as u16 as i16)).collect(),
+        b'Z' => raw.into_iter().map(|v| (v as u8 != 0) as i64).collect(),
+        _ => raw,
+    }
+}
+/// `Arrays.hashCode` of every primitive kind, as Java defines each: a float by `floatToIntBits`, a double and a long by their 64 bits folded, a boolean as 1231 or 1237.
+pub unsafe fn arrays_hash_code_typed(a: i64) -> Ret {
+    if a == 0 {
+        return Ret::of(0);
+    }
+    let l = unsafe { letter(a) };
+    let mut h: i32 = 1;
+    for v in unsafe { typed(a) } {
+        let e = match l {
+            b'F' => jlang::float_to_int_bits(f64::from(f32::from_bits(v as u32))).value as i32,
+            b'D' => {
+                let b = jlang::double_to_long_bits(f64::from_bits(v as u64)).value;
+                (b ^ ((b as u64) >> 32) as i64) as i32
+            }
+            b'J' => (v ^ ((v as u64) >> 32) as i64) as i32,
+            b'Z' => if v != 0 { 1231 } else { 1237 },
+            _ => v as i32,
+        };
+        // Java's int arithmetic wraps: the hash is defined modulo 2^32.
+        h = h.wrapping_mul(31).wrapping_add(e);
+    }
+    Ret::of(i64::from(h))
+}
+/// `Arrays.toString` of every primitive kind: "[a, b]" with each written as Java writes it (a char itself, a boolean `true`/`false`, a float or double in Java's notation).
+pub unsafe fn arrays_to_string_typed(a: i64) -> Ret {
+    if a == 0 {
+        return Ret::of(jstring::from_str("null"));
+    }
+    let l = unsafe { letter(a) };
+    let mut out = String::from("[");
+    for (k, v) in unsafe { typed(a) }.into_iter().enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        match l {
+            b'C' => out.push(char::from_u32(v as u32).unwrap_or('\u{FFFD}')),
+            b'Z' => out.push_str(if v != 0 { "true" } else { "false" }),
+            b'F' => out.push_str(&jstring::java_double(f64::from(f32::from_bits(v as u32)), true)),
+            b'D' => out.push_str(&jstring::java_double(f64::from_bits(v as u64), false)),
+            _ => out.push_str(&alloc::format!("{v}")),
+        }
+    }
+    out.push(']');
+    Ret::of(jstring::from_str(&out))
+}
+/// The range check of a range member: Java's IllegalArgumentException for `from` past `to`, ArrayIndexOutOfBoundsException for an end outside the array.
+/// WHY: both ends are the app's.
+unsafe fn range_check(a: i64, from: i64, to: i64) -> i64 {
+    if a == 0 {
+        return object::throw(abi::NULL_POINTER);
+    }
+    if from > to {
+        return object::throw(abi::ILLEGAL_ARGUMENT);
+    }
+    if from < 0 || to > unsafe { word(a, 0) } {
+        return object::throw_named("java.lang.ArrayIndexOutOfBoundsException", 0);
+    }
+    0
+}
+/// `Arrays.fill([IIII)V`, `fill([JIIJ)V`, `fill([BIIB)V`, `fill([ZIIZ)V` (and short, char): elements `from` to `to` set.
+pub unsafe fn fill_range(a: i64, from: i64, to: i64, v: i64) -> i64 {
+    let t = unsafe { range_check(a, from, to) };
+    if t != 0 {
+        return t;
+    }
+    let size = object::element_size(unsafe { object::class_of(a) }) as usize;
+    let p = unsafe { (a as *mut u8).add(16 + from as usize * size) };
+    let vals = alloc::vec![v; (to - from) as usize];
+    unsafe { put_prim(p as i64 - 16, size, &vals) };
+    0
+}
+/// `Arrays.fill([FF)V`, `fill([FIIF)V`, `fill([DD)V`, `fill([DIID)V`: a float's or a double's bits.
+pub unsafe fn fill_floats(a: i64, v: f64) -> i64 {
+    if a == 0 {
+        return object::throw(abi::NULL_POINTER);
+    }
+    unsafe { fill_range(a, 0, word(a, 0), i64::from((v as f32).to_bits())) }
+}
+pub unsafe fn fill_floats_range(a: i64, from: i64, to: i64, v: f64) -> i64 {
+    unsafe { fill_range(a, from, to, i64::from((v as f32).to_bits())) }
+}
+pub unsafe fn fill_doubles(a: i64, v: f64) -> i64 {
+    if a == 0 {
+        return object::throw(abi::NULL_POINTER);
+    }
+    unsafe { fill_range(a, 0, word(a, 0), v.to_bits() as i64) }
+}
+/// `Arrays.sort([III)V`: elements `from` to `to` ascending; `sort([F)V`: Java's float order (-0 below +0, NaN last).
+pub unsafe fn sort_ints_range(a: i64, from: i64, to: i64) -> i64 {
+    let t = unsafe { range_check(a, from, to) };
+    if t != 0 {
+        return t;
+    }
+    let mut v = unsafe { prim(a, 4) };
+    v[from as usize..to as usize].sort_unstable_by_key(|&x| x as i32);
+    unsafe { put_prim(a, 4, &v) };
+    0
+}
+pub unsafe fn sort_floats(a: i64) -> i64 {
+    if a == 0 {
+        return object::throw(abi::NULL_POINTER);
+    }
+    let mut v = unsafe { prim(a, 4) };
+    v.sort_by(|&x, &y| (jlang::double_compare(f64::from(f32::from_bits(x as u32)), f64::from(f32::from_bits(y as u32))).value).cmp(&0));
+    unsafe { put_prim(a, 4, &v) };
+    0
+}
+/// `Arrays.binarySearch([JJ)I`, `binarySearch([FF)I`, `binarySearch([FIIF)I`: Java's answer (the index, or -(insertion point) - 1).
+pub unsafe fn binary_search_longs(a: i64, key: i64) -> Ret {
+    if a == 0 {
+        return Ret::throw(object::throw(abi::NULL_POINTER));
+    }
+    let v = unsafe { prim(a, 8) };
+    Ret::of(match v.binary_search(&key) {
+        Ok(k) => k as i64,
+        Err(k) => -(k as i64) - 1,
+    })
+}
+pub unsafe fn binary_search_floats(a: i64, key: f64) -> Ret {
+    if a == 0 {
+        return Ret::throw(object::throw(abi::NULL_POINTER));
+    }
+    unsafe { binary_search_floats_range(a, 0, word(a, 0), key) }
+}
+pub unsafe fn binary_search_floats_range(a: i64, from: i64, to: i64, key: f64) -> Ret {
+    let t = unsafe { range_check(a, from, to) };
+    if t != 0 {
+        return Ret::throw(t);
+    }
+    let v = unsafe { prim(a, 4) };
+    let (mut lo, mut hi) = (from as usize, to as usize);
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        match jlang::double_compare(f64::from(f32::from_bits(v[mid] as u32)), f64::from(key as f32)).value {
+            c if c < 0 => lo = mid + 1,
+            c if c > 0 => hi = mid,
+            _ => return Ret::of(mid as i64),
+        }
+    }
+    Ret::of(-(lo as i64) - 1)
+}
+/// `Arrays.deepEquals([Ljava/lang/Object;[Ljava/lang/Object;)Z`, `deepHashCode(…)I`: arrays within compared and hashed by their elements, the rest by `equals` and `hashCode`.
+pub unsafe fn deep_equals(a: i64, b: i64) -> Ret {
+    if a == b {
+        return Ret::of(1);
+    }
+    if a == 0 || b == 0 {
+        return Ret::of(0);
+    }
+    let (x, y) = unsafe { (object_array(a), object_array(b)) };
+    if x.len() != y.len() {
+        return Ret::of(0);
+    }
+    for (&p, &q) in x.iter().zip(y.iter()) {
+        let r = if p != 0 && q != 0 && object::element_size(unsafe { object::class_of(p) }) != 0 {
+            if object::is_ref_array(unsafe { object::class_of(p) }) { unsafe { deep_equals(p, q) } } else { unsafe { arrays_equals(p, q) } }
+        } else if p == 0 {
+            Ret::of((q == 0) as i64)
+        } else {
+            unsafe { jlang::object_equals_dispatch(p, q) }
+        };
+        if r.thrown != 0 || r.value == 0 {
+            return r;
+        }
+    }
+    Ret::of(1)
+}
+pub unsafe fn deep_hash_code(a: i64) -> Ret {
+    if a == 0 {
+        return Ret::of(0);
+    }
+    let mut h: i32 = 1;
+    for x in unsafe { object_array(a) } {
+        let e = if x == 0 {
+            Ret::of(0)
+        } else if object::is_ref_array(unsafe { object::class_of(x) }) {
+            unsafe { deep_hash_code(x) }
+        } else if object::element_size(unsafe { object::class_of(x) }) != 0 {
+            unsafe { arrays_hash_code_typed(x) }
+        } else {
+            unsafe { jlang::object_hash_dispatch(x) }
+        };
+        if e.thrown != 0 {
+            return e;
+        }
+        // Java's int arithmetic wraps: the hash is defined modulo 2^32.
+        h = h.wrapping_mul(31).wrapping_add(e.value as i32);
+    }
+    Ret::of(i64::from(h))
+}
+
+/// `Level.OFF`, `Level.ALL` (Java's values: above and below every level), `intValue()I`.
+pub fn level_off() -> Ret {
+    level(7)
+}
+pub fn level_all() -> Ret {
+    level(8)
+}
+pub unsafe fn level_int_value(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 1) })
+}
+/// `Logger.logp(…Ljava/lang/Object;)V`, `logp(…[Ljava/lang/Object;)V`: the message said as it stands (its `{0}` parameters not filled in: the console line is for a person reading what happened).
+pub unsafe fn logger_logp_param(this: i64, l: i64, class: i64, method: i64, msg: i64, _param: i64) -> i64 {
+    unsafe { logger_logp(this, l, class, method, msg) }
+}
+/// `LogRecord.setParameters([Ljava/lang/Object;)V`, `setSourceClassName(…)V`, `setSourceMethodName(…)V`: not kept (the record is said once, by its message).
+pub fn record_set_ignored(_this: i64, _v: i64) -> i64 {
+    0
 }

@@ -25,6 +25,13 @@ vsf = { path = "../../../vsf", default-features = false, features = ["x-full"] }
 # vsf hashes with blake3: pure Rust, as ferros_kept has it, since blake3's C and assembly do not build for the bare target.
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 
+# java.util.regex's patterns, Java's syntax as Keep writes it (possessive quantifiers, look-behind of varying length, back-references): a backtracking engine over regex-automata, no_std with alloc (jregex.rs).
+fancy-regex = { version = "0.20", default-features = false, features = ["unicode", "variable-lookbehinds"] }
+
+# java.math.BigInteger's arithmetic (jbig.rs): Java's two's-complement semantics for its bitwise members, no_std with alloc.
+num-bigint = { version = "0.5", default-features = false }
+num-traits = { version = "0.2", default-features = false }
+
 # ferros's one typeface and its glyph engine (the display's): a TextView's words, drawn as coverage under the frame.
 ferros_glyphs = { path = "../glyphs" }
 

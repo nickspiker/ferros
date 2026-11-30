@@ -507,14 +507,10 @@ fn the_pad_has_its_app_table() {
     // The pad's statics hold no reference: the list is empty.
     let list = u32_at(abi::APP_STATIC_REFS) as usize;
     assert_eq!(u32_at(list), 0);
-    // Each library class the pad names has its id (Throwable, a well-known class, in every program; Context, View's constructor's parameter; Bundle, onCreate's); the rest (a bitmap's, a paint style's) 0.
+    // Every library class has its id, named by the pad or not (the library makes objects of them: the decor's FrameLayout, a canvas).
     for (k, desc) in abi::LIBRARY_CLASSES.iter().enumerate() {
         let id = u32_at(abi::APP_LIBRARY_IDS + 4 * k) as usize;
-        if k <= abi::ARRAY_LIST || k == abi::THROWABLE || k == abi::CONTEXT || k == abi::BUNDLE {
-            assert_eq!(&m.classes[id].desc, desc);
-        } else {
-            assert_eq!(id, 0, "{desc}");
-        }
+        assert_eq!(&m.classes[id].desc, desc);
     }
     // The callbacks are each class's overrides (docs/APK.md "Library dispatch"): a callback's dispatch index is its place in CALLBACKS.
     let over = |class: &str, cb: usize| m.overrides(m.id_of(class).unwrap()).iter().find(|(d, _)| *d == cb as u32).map(|&(_, meth)| dex.method_name(meth).to_string());

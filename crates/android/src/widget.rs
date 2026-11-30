@@ -1482,3 +1482,8 @@ mod tests {
         }
     }
 }
+
+/// A view's frame in its parent (left, top, right, bottom), for the console's lines.
+pub unsafe fn frame_of(v: i64) -> [i32; 4] {
+    unsafe { state(v) }.frame
+}

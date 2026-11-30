@@ -165,7 +165,7 @@ pub unsafe fn contains(this: i64, s: i64) -> Ret {
 }
 
 /// A CharSequence's units: a string's, or a StringBuilder's.
-unsafe fn sequence(s: i64) -> Vec<u16> {
+pub unsafe fn sequence(s: i64) -> Vec<u16> {
     if unsafe { is_string(s) } {
         unsafe { units(s) }.to_vec()
     } else {
@@ -350,7 +350,7 @@ pub unsafe fn new_from_chars_range(chars: i64, offset: i64, count: i64) -> Ret {
     Ret::of(new(u))
 }
 
-/// `String.<init>([B)V` and `<init>([BLjava/nio/charset/Charset;)V` as factories: the bytes decoded as UTF-8 (Android's default charset, and the one apps pass), a malformed sequence as U+FFFD.
+/// `String.<init>([B)V` as a factory: the bytes decoded as UTF-8 (Android's default charset), a malformed sequence as U+FFFD.
 pub unsafe fn new_from_bytes(bytes: i64) -> Ret {
     if bytes == 0 {
         return npe();
@@ -358,9 +358,6 @@ pub unsafe fn new_from_bytes(bytes: i64) -> Ret {
     let n = unsafe { word(bytes, 0) } as usize;
     let b = unsafe { core::slice::from_raw_parts((bytes as *const u8).add(16), n) };
     Ret::of(from_str(&String::from_utf8_lossy(b)))
-}
-pub unsafe fn new_from_bytes_charset(bytes: i64, _charset: i64) -> Ret {
-    unsafe { new_from_bytes(bytes) }
 }
 
 /// `String.<init>(Ljava/lang/String;)V` as a factory: a new string of the same units.

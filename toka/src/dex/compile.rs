@@ -2692,6 +2692,13 @@ fn callback_function(cb: &str, name: ir::UserExternalName, config: TargetFronten
                 kinds.push(Ty::Ref);
                 rest = &rest[rest.find(';').ok_or_else(|| format!("callback {cb}: a class name with no end"))? + 1..];
             }
+            // An array is a reference: its dimensions, then its element (a class name to its `;`, else one letter).
+            '[' => {
+                kinds.push(Ty::Ref);
+                let elem = rest.trim_start_matches('[');
+                let len = if elem.starts_with('L') { elem.find(';').ok_or_else(|| format!("callback {cb}: a class name with no end"))? + 1 } else { 1 };
+                rest = &elem[len..];
+            }
             _ => return Err(format!("callback {cb}: a parameter of type {c}, which the trampolines do not pass (ints and references only)")),
         }
     }

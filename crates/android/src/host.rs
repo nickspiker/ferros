@@ -115,6 +115,22 @@ fn uncaught(grants: u64, thrown: i64, what: &[u8]) {
     let text = if message == 0 { alloc::string::String::new() } else { unsafe { crate::jstring::to_rust(message) } };
     let _ = grants;
     say_text(&alloc::format!("android: an uncaught {name} (class A#{class}) from {}: {text}", core::str::from_utf8(what).unwrap_or("?")));
+    // Where it was made, and where its causes were (each its own stack).
+    let mut e = thrown;
+    let mut depth = 0;
+    while e != 0 && depth < 4 && object::extends(unsafe { object::class_of(e) }, abi::THROWABLE_ID) {
+        if depth > 0 {
+            let c = unsafe { object::class_of(e) };
+            let m = unsafe { object::word(e, crate::jlang::MESSAGE) };
+            let t = if m == 0 { alloc::string::String::new() } else { unsafe { crate::jstring::to_rust(m) } };
+            say_text(&alloc::format!("android: caused by {}: {t}", unsafe { crate::jstring::to_rust(object::class_name(c)) }));
+        }
+        for m in unsafe { crate::jlang::trace(e) } {
+            say_text(&alloc::format!("android:   at method A#{m}"));
+        }
+        e = unsafe { object::word(e, crate::jlang::CAUSE) };
+        depth += 1;
+    }
     exit(5)
 }
 
@@ -300,11 +316,16 @@ pub fn run(grants: u64, table: u64) -> ! {
     // The fingers down on this window, in pointer-index order, each with the touch server's contact id it follows.
     let mut pointers: Vec<view::Pointer> = Vec::new();
     let mut contacts: Vec<u8> = Vec::new();
+    // Contacts the display said are not this window's, until they leave.
+    let mut refused: Vec<u8> = Vec::new();
     let mut first = true;
     let mut failed = false;
     let mut invalidates: u64 = 0;
     // The view the fingers down are dispatched to (the one the first finger landed on), and its place in the root.
     let mut target: (i64, f32, f32) = (0, 0., 0.);
+    // Gestures begun, for the first ones' line on the console.
+    let mut gestures = 0u32;
+    let mut replies = 0u32;
     loop {
         // A layout asked for (the first, a `requestLayout`, a view added or changed): the tree measured to the panel and laid out over it, the observers told, the whole drawn.
         let mut whole = first;
@@ -379,6 +400,12 @@ pub fn run(grants: u64, table: u64) -> ! {
             continue;
         }
         failed = false;
+        // The first replies said on the console (their record counts and first phases), the measure for touches that reach nothing.
+        if replies < 8 {
+            let first = if r[0] > 0 { r[2] as i64 } else { -1 };
+            crate::say_line(&alloc::format!("android: touch reply {replies}: {} records, the first's phase {first}", r[0]));
+        }
+        replies += 1;
         // The touch server says how many records it sent; a reply shorter than its count is a bug there, and the slice panics on it.
         for k in 0..r[0] as usize {
             let rec = &r[1 + k * RECORD..1 + (k + 1) * RECORD];
@@ -390,7 +417,8 @@ pub fn run(grants: u64, table: u64) -> ! {
             let at = contacts.iter().position(|&c| c == id);
             let action = match (phase, at) {
                 // WHY the 32: Android's pointer ids are 0 to 31 by its contract, and apps index arrays by them (an app's are 32 long); a contact past 32 at once is not passed.
-                (ENTER, None) if pointers.len() < 32 && mine(display, base, x as u16, y as u16) => {
+                // A move of a contact this reader never saw enter is a finger already down when the reader first read (the touch server starts a new reader at its newest record, and the Pro's showed injected drags reaching the pad as moves alone, 2026-11-29): it enters here, where it is now.
+                (ENTER, None) | (MOVE, None) if pointers.len() < 32 && !refused.contains(&id) && mine(display, base, x as u16, y as u16) => {
                     // The lowest id no finger down holds, as Android gives them.
                     let pid = (0..32).find(|k| !pointers.iter().any(|p| p.id == *k)).unwrap();
                     pointers.push(view::Pointer { id: pid, x, y, pressure });
@@ -405,11 +433,32 @@ pub fn run(grants: u64, table: u64) -> ! {
                     pointers[k] = view::Pointer { id: pointers[k].id, x, y, pressure };
                     if pointers.len() == 1 { view::ACTION_UP } else { view::ACTION_POINTER_UP | ((k as i64) << view::INDEX_SHIFT) }
                 }
+                (LEAVE, None) => {
+                    refused.retain(|&c| c != id);
+                    continue;
+                }
+                (ENTER, None) | (MOVE, None) => {
+                    // Judged once per contact: its later moves are not asked of the display again.
+                    if !refused.contains(&id) {
+                        refused.push(id);
+                    }
+                    if gestures < 8 && phase == ENTER {
+                        crate::say_line(&alloc::format!("android: a contact at {x:.0} {y:.0} is not this window's (display op 27), not passed"));
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             // The first finger picks the view the gesture goes to (the deepest under it that takes touches); every event of the gesture goes to it, in its own coordinates.
             if action == view::ACTION_DOWN {
                 target = unsafe { crate::widget::touch_target(view, x, y) };
+                // The first gestures' targets said on the console, the measure for a touch that draws nothing.
+                if gestures < 8 {
+                    let name = if target.0 == 0 { alloc::string::String::from("nothing") } else { unsafe { crate::jstring::to_rust(object::class_name(object::class_of(target.0))) } };
+                    let f = if target.0 == 0 { [0; 4] } else { unsafe { crate::widget::frame_of(target.0) } };
+                    crate::say_line(&alloc::format!("android: touch {gestures} down at {x:.0} {y:.0} goes to {name}, its frame {} {} {} {}", f[0], f[1], f[2], f[3]));
+                }
+                gestures += 1;
             }
             let local: Vec<view::Pointer> = pointers.iter().map(|p| view::Pointer { id: p.id, x: p.x - target.1, y: p.y - target.2, pressure: p.pressure }).collect();
             unsafe { view::set_event(event, action, &local) };

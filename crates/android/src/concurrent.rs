@@ -123,6 +123,9 @@ pub fn run(r: i64) -> i64 {
     if is_thread(r) {
         return unsafe { thread_body(r) };
     }
+    if crate::messages::is_message(r) {
+        return unsafe { crate::messages::dispatch(r) };
+    }
     if let Some(x) = unsafe { object::call(abi::RUN, r, [0; 4]) } {
         return x.thrown;
     }
@@ -857,4 +860,79 @@ pub fn fork_join_common_pool() -> Ret {
         object::keep(*c);
     }
     Ret::of(*c)
+}
+
+/// `HandlerThread.<init>(Ljava/lang/String;)V`, `<init>(Ljava/lang/String;I)V`: a Thread whose looper is the one looper (every Handler here posts to the main queue, os.rs), so `getLooper()` is the main looper, its body only its `onLooperPrepared()` (the app's), and `quit()`/`quitSafely()` true with nothing to stop.
+pub unsafe fn handler_thread_init(this: i64, name: i64) -> i64 {
+    unsafe { thread_init_all(this, 0, name) };
+    0
+}
+pub unsafe fn handler_thread_init_priority(this: i64, name: i64, _priority: i64) -> i64 {
+    unsafe { handler_thread_init(this, name) }
+}
+pub fn handler_thread_get_looper(_this: i64) -> Ret {
+    crate::os::looper_get_main()
+}
+pub fn handler_thread_quit(_this: i64) -> Ret {
+    Ret::of(1)
+}
+/// `HandlerThread.run()V`: `onLooperPrepared()` (the app's override; the platform's own does nothing), then the loop, which is the main queue's.
+pub unsafe fn handler_thread_run(this: i64) -> i64 {
+    match unsafe { object::call(abi::ON_LOOPER_PREPARED, this, [0; 4]) } {
+        Some(r) => r.thrown,
+        None => 0,
+    }
+}
+/// `Looper.prepare()V`, `loop()V`: one looper, the main one, which the host already runs; `prepare` has nothing to make and `loop` returns at once (the code a thread runs after its `loop` runs then, where Java runs it once the looper quits).
+pub fn looper_prepare() -> i64 {
+    0
+}
+pub fn looper_loop() -> i64 {
+    0
+}
+
+/// `CountDownLatch`'s area: word 0 its count.
+const LATCH_COUNT: usize = 0;
+/// `CountDownLatch.<init>(I)V` (an IllegalArgumentException below 0, Java's), `countDown()V`, `getCount()J`.
+pub unsafe fn latch_init(this: i64, n: i64) -> i64 {
+    if n < 0 {
+        return object::throw(abi::ILLEGAL_ARGUMENT);
+    }
+    unsafe { set_word(this, LATCH_COUNT, n) };
+    0
+}
+pub unsafe fn latch_count_down(this: i64) -> i64 {
+    let n = unsafe { word(this, LATCH_COUNT) };
+    if n > 0 {
+        unsafe { set_word(this, LATCH_COUNT, n - 1) };
+    }
+    0
+}
+pub unsafe fn latch_get_count(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, LATCH_COUNT) })
+}
+/// `CountDownLatch.await()V`, `await(JLjava/util/concurrent/TimeUnit;)Z`: on the one thread, the count can only come down by work already queued, so the queue's work runs now in order until it does; with the queue empty and the count above 0, `await()` is a wait Java would never end (an IllegalStateException that says so) and the timed one Java's timeout (false).
+pub unsafe fn latch_await(this: i64) -> i64 {
+    loop {
+        if unsafe { word(this, LATCH_COUNT) } == 0 {
+            return 0;
+        }
+        match os::run_next() {
+            Some(0) => {}
+            Some(t) => return t,
+            None => return object::throw_named("java.lang.IllegalStateException", jstring::from_str("CountDownLatch.await on the one thread, with nothing queued to count it down")),
+        }
+    }
+}
+pub unsafe fn latch_await_timed(this: i64, _d: i64, _unit: i64) -> Ret {
+    loop {
+        if unsafe { word(this, LATCH_COUNT) } == 0 {
+            return Ret::of(1);
+        }
+        match os::run_next() {
+            Some(0) => {}
+            Some(t) => return Ret::throw(t),
+            None => return Ret::of(0),
+        }
+    }
 }

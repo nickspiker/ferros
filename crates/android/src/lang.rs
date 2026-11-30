@@ -269,3 +269,8 @@ mod tests {
         }
     }
 }
+
+/// Whether a class keeps its elements as the library's list (an ArrayList, a CopyOnWriteArrayList, or an app class below either).
+pub fn is_list_class(class: u32) -> bool {
+    [abi::ARRAY_LIST, abi::COW_LIST, abi::ARRAY_DEQUE, abi::LINKED_LIST, abi::PRIORITY_QUEUE].iter().any(|&k| object::extends(class, object::id(k)))
+}
