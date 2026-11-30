@@ -11,13 +11,27 @@ use alloc::vec::Vec;
 pub struct Provider {
     pub class: String,
     pub authority: String,
-    pub meta: Vec<(String, Result<String, u32>)>,
+    pub meta: Vec<(String, Meta)>,
     pub enabled: bool,
     /// android:exported and android:grantUriPermissions (false where the manifest says nothing: Android's default for a component with no intent filter).
     pub exported: bool,
     pub grant: bool,
 }
 
+/// A `<meta-data>` value as Android's PackageParser puts it in the Bundle: `android:value` as its type (text, an int, a boolean, a float; a reference followed to its value), `android:resource` as the resource's id.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Meta {
+    Text(String),
+    Int(i32),
+    Bool(bool),
+    Float(f32),
+}
+/// The manifest's `<application>`, read once: its meta-data (the class, authority and flags unused).
+pub fn application() -> Option<&'static Provider> {
+    static mut APP: Option<Vec<Provider>> = None;
+    let l = unsafe { &mut *core::ptr::addr_of_mut!(APP) };
+    l.get_or_insert_with(|| components("application")).first()
+}
 /// The manifest's providers, read once.
 pub fn providers() -> &'static [Provider] {
     static mut LIST: Option<Vec<Provider>> = None;
@@ -38,6 +52,20 @@ pub fn activities() -> &'static [Provider] {
         v.extend(components("activity-alias"));
         v
     })
+}
+/// The manifest's receivers, read once.
+pub fn receivers() -> &'static [Provider] {
+    static mut LIST: Option<Vec<Provider>> = None;
+    let l = unsafe { &mut *core::ptr::addr_of_mut!(LIST) };
+    l.get_or_insert_with(|| components("receiver"))
+}
+/// An array of info objects (class `android.content.pm.<class>`) for components.
+pub fn info_array(list: &[Provider], class: &str) -> i64 {
+    let a = object::new_array(object::id_named(&alloc::format!("[Landroid.content.pm.{class};")), list.len(), 8);
+    for (k, p) in list.iter().enumerate() {
+        unsafe { set_word(a, 1 + k, info_of_class(p, &alloc::format!("android.content.pm.{class}"))) };
+    }
+    a
 }
 /// The manifest's elements of one tag (a provider, a service, an activity), each with its class, its authorities, its meta-data and whether it is enabled.
 fn components(want: &str) -> Vec<Provider> {
@@ -71,10 +99,10 @@ fn components(want: &str) -> Vec<Provider> {
                     depth_in = Some(depth);
                 } else if tag == "meta-data" && depth_in.is_some() {
                     let n = text(0x0101_0003).unwrap_or_default();
-                    // android:value (0x01010024) as text, else android:resource (0x01010025) as an id.
-                    let v = match text(0x0101_0024) {
-                        Some(t) => Ok(t),
-                        None => Err(attrs.iter().find(|a| a.id == 0x0101_0025).map_or(0, |a| a.value.data)),
+                    // android:value (0x01010024) by its type, a reference followed; else android:resource (0x01010025) as its id.
+                    let v = match attrs.iter().find(|a| a.id == 0x0101_0024) {
+                        Some(a) => meta_value(&doc, a),
+                        None => Meta::Int(attrs.iter().find(|a| a.id == 0x0101_0025).map_or(0, |a| a.value.data as i32)),
                     };
                     if let Some(p) = out.last_mut() {
                         p.meta.push((n, v));
@@ -103,8 +131,10 @@ fn info_of_class(p: &Provider, class: &str) -> i64 {
     for (n, v) in &p.meta {
         let key = jstring::from_str(n);
         let _ = match v {
-            Ok(t) => unsafe { intent::put_object(meta, key, jstring::from_str(t)) },
-            Err(id) => unsafe { intent::put_int(meta, key, i64::from(*id as i32)) },
+            Meta::Text(t) => unsafe { intent::put_object(meta, key, jstring::from_str(t)) },
+            Meta::Int(x) => unsafe { intent::put_int(meta, key, i64::from(*x)) },
+            Meta::Bool(b) => unsafe { intent::put_boolean(meta, key, *b as i64) },
+            Meta::Float(f) => unsafe { intent::put_object(meta, key, crate::jlang::float_value_of(f64::from(*f)).value) },
         };
     }
     unsafe {
@@ -233,4 +263,27 @@ pub fn launch(application: i64) -> i64 {
         crate::say_line(&alloc::format!("android: provider {} made", p.class));
     }
     0
+}
+
+/// A meta-data attribute's value: its raw text, else its typed value (a reference followed thru the resource table).
+fn meta_value(doc: &Doc, a: &crate::xml::Attr) -> Meta {
+    use crate::res;
+    if let Some(k) = a.raw {
+        return Meta::Text(doc.text(k));
+    }
+    let v = if a.value.ty == res::TYPE_REFERENCE { crate::resources::follow_value(a.value, 0).unwrap_or(a.value) } else { a.value };
+    match v.ty {
+        res::TYPE_STRING if a.value.ty == res::TYPE_REFERENCE => Meta::Text(crate::resources::string_of(i64::from(a.value.data)).map_or(String::new(), |s| unsafe { jstring::to_rust(s) })),
+        res::TYPE_STRING => Meta::Text(doc.text(v.data)),
+        res::TYPE_INT_BOOLEAN => Meta::Bool(v.data != 0),
+        res::TYPE_FLOAT => Meta::Float(f32::from_bits(v.data)),
+        _ => Meta::Int(v.data as i32),
+    }
+}
+/// The application's meta-data as a Bundle (`ApplicationInfo.metaData`), or null where it has none.
+pub fn application_meta() -> i64 {
+    match application() {
+        Some(p) if !p.meta.is_empty() => unsafe { word(info_of(p), 2) },
+        _ => 0,
+    }
 }

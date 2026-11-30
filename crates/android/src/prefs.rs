@@ -119,6 +119,9 @@ fn signed(v: &VsfType) -> Option<i64> {
 /// The vault key of a file.
 #[cfg(target_os = "none")]
 fn store_key(name: &str) -> String {
+    if let Some(own) = name.strip_prefix(OWN_PREFIX) {
+        return alloc::format!("android/{own}");
+    }
     alloc::format!("android/shared_prefs/{name}")
 }
 
@@ -466,4 +469,15 @@ pub unsafe fn get_all(this: i64) -> Ret {
         }
     }
     Ret::of(m)
+}
+
+/// The library's own documents of this shape (not a preferences file of the app's): a name under this prefix is stored at `android/<rest>`, beside the app's `shared_prefs`, and no app's file name starts with it (a control character).
+const OWN_PREFIX: &str = "\u{1}";
+/// One of the library's own documents read (`entries` of `Pref`), by name; empty where it has none.
+pub fn own_load(name: &str) -> Vec<(String, Pref)> {
+    load(&alloc::format!("{OWN_PREFIX}{name}")).and_then(|d| decode(&d)).unwrap_or_default()
+}
+/// One of the library's own documents written whole: true when the vault took it.
+pub fn own_save(name: &str, entries: &[(String, Pref)]) -> bool {
+    encode(entries, eagle()).is_some_and(|d| save(&alloc::format!("{OWN_PREFIX}{name}"), &d))
 }

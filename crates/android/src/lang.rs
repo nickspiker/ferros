@@ -274,3 +274,29 @@ mod tests {
 pub fn is_list_class(class: u32) -> bool {
     [abi::ARRAY_LIST, abi::COW_LIST, abi::ARRAY_DEQUE, abi::LINKED_LIST, abi::PRIORITY_QUEUE].iter().any(|&k| object::extends(class, object::id(k)))
 }
+
+/// `java.util.Random.nextInt(I)I`'s value: uniform in [0, bound), Java's algorithm (a power of two by the high bits; otherwise 31 bits, rejected where the last stretch would bias it).
+///
+/// # Safety
+/// As `random_init`; `bound` above 0 (the caller's check).
+pub unsafe fn random_bounded(this: i64, bound: i64) -> i64 {
+    let n = bound as i32;
+    if n & n.wrapping_neg() == n {
+        return i64::from(((i64::from(n) * i64::from(unsafe { random_next_bits(this, 31) })) >> 31) as i32);
+    }
+    loop {
+        let bits = unsafe { random_next_bits(this, 31) };
+        let val = bits % n;
+        // Java's rejection test: the overflow of this int sum is the test itself.
+        if bits.wrapping_sub(val).wrapping_add(n - 1) >= 0 {
+            return i64::from(val);
+        }
+    }
+}
+/// `java.util.Random.nextInt(I)I`: an IllegalArgumentException for a bound not above 0 (Java's).
+pub unsafe fn random_next_int_bounded(this: i64, bound: i64) -> Ret {
+    if bound <= 0 {
+        return Ret::throw(object::throw(abi::ILLEGAL_ARGUMENT));
+    }
+    Ret::of(unsafe { random_bounded(this, bound) })
+}

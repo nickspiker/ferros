@@ -20,7 +20,12 @@ unsafe fn call(cb: usize, obj: i64, args: [i64; 4], missing: impl FnOnce() -> i6
     match unsafe { object::call(cb, obj, args) } {
         Some(r) if r.thrown != 0 => Err(r.thrown),
         Some(r) => Ok(r.value),
-        None => Err(missing()),
+        None => {
+            // The class that lacks it, said on the console: the measure for the collection the library does not know.
+            let name = unsafe { jstring::to_rust(object::class_name(object::class_of(obj))) };
+            crate::say_line(&alloc::format!("android: {name} has no {} of its own, and the library has none for it", abi::CALLBACKS[cb]));
+            Err(missing())
+        }
     }
 }
 
@@ -54,6 +59,16 @@ pub unsafe fn iterate(it: i64, mut f: impl FnMut(i64) -> Result<(), i64>) -> Res
     r
 }
 
+/// An app collection's iterator: its class's `iterator()`, else, for an AbstractList subclass that keeps AbstractList's, the library's own over its `size()` and `get(int)` (AbstractList's own iterator).
+unsafe fn iterator_of(c: i64) -> Result<i64, i64> {
+    if unsafe { object::override_of(c, abi::ITERATOR) }.is_none() {
+        let list = object::id_named("java.util.AbstractList");
+        if list != 0 && object::extends(unsafe { object::class_of(c) }, list) {
+            return Ok(collections::app_list_iterator(c).value);
+        }
+    }
+    unsafe { call(abi::ITERATOR, c, [0; 4], || abstract_method("iterator()")) }
+}
 /// Every element of a Collection, `f` given each in its order: the library's own collections read directly, the app's thru its `iterator()`.
 pub unsafe fn each(c: i64, mut f: impl FnMut(i64) -> Result<(), i64>) -> Result<(), i64> {
     if c == 0 {
@@ -65,7 +80,7 @@ pub unsafe fn each(c: i64, mut f: impl FnMut(i64) -> Result<(), i64>) -> Result<
         }
         return Ok(());
     }
-    let it = unsafe { call(abi::ITERATOR, c, [0; 4], || abstract_method("iterator()")) }?;
+    let it = unsafe { iterator_of(c) }?;
     unsafe { iterate(it, f) }
 }
 /// Every element of a Collection gathered, each held by the library until the caller lets the list go with `release`.
@@ -121,7 +136,7 @@ unsafe fn own_elements(this: i64) -> Result<Vec<i64>, i64> {
         }
         return Ok(v);
     }
-    let it = unsafe { call(abi::ITERATOR, this, [0; 4], || abstract_method("iterator()")) }?;
+    let it = unsafe { iterator_of(this) }?;
     let mut out = Vec::new();
     let r = unsafe {
         iterate(it, |x| {
@@ -515,8 +530,15 @@ unsafe fn entry_pair(e: i64) -> Result<(i64, i64), i64> {
     object::let_go(k);
     Ok((k, v?))
 }
-/// Every (key, value) of a map that is the app's own, thru its `entrySet()`, each key and value held by the library until the caller releases them (`release` over both).
+/// Every (key, value) of a map that is the app's own (or one of the library's tables), thru its `entrySet()`, each key and value held by the library until the caller releases them (`release` over both).
 pub unsafe fn map_pairs(m: i64) -> Result<Vec<(i64, i64)>, i64> {
+    if let Some(v) = unsafe { collections::table_pairs(m) } {
+        for &(k, x) in &v {
+            object::keep(k);
+            object::keep(x);
+        }
+        return Ok(v);
+    }
     let set = unsafe { call(abi::ENTRY_SET, m, [0; 4], || abstract_method("entrySet()")) }?;
     object::keep(set);
     let mut out: Vec<(i64, i64)> = Vec::new();
@@ -568,4 +590,203 @@ pub unsafe fn entry_set_value(this: i64, v: i64) -> Ret {
 }
 pub fn entry_set_value_immutable(_this: i64, _v: i64) -> Ret {
     Ret::throw(unsupported())
+}
+
+// ---- AbstractMap ----
+
+/// The map's size: its class's `size()`, else its entry set's (AbstractMap's own).
+unsafe fn map_size(this: i64) -> Result<i64, i64> {
+    if let Some(r) = unsafe { object::call(abi::SIZE, this, [0; 4]) } {
+        return if r.thrown != 0 { Err(r.thrown) } else { Ok(r.value) };
+    }
+    let pairs = unsafe { map_pairs(this) }?;
+    let n = pairs.len() as i64;
+    unsafe { release_pairs(&pairs) };
+    Ok(n)
+}
+unsafe fn release_pairs(p: &[(i64, i64)]) {
+    for &(k, v) in p {
+        object::let_go(k);
+        object::let_go(v);
+    }
+}
+/// `AbstractMap.size()I`, `isEmpty()Z`, `get(…)…`, `containsKey(…)Z`, `containsValue(…)Z` over the entry set (Java's skeleton); `put(…)…` Java's UnsupportedOperationException; `putAll(…)V` thru `put`; `remove(…)…`, `clear()V` thru the entry set's iterator's `remove` (an app's), else UnsupportedOperationException.
+pub unsafe fn map_abstract_size(this: i64) -> Ret {
+    match unsafe { map_pairs(this) } {
+        Ok(p) => {
+            let n = p.len() as i64;
+            unsafe { release_pairs(&p) };
+            Ret::of(n)
+        }
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn map_is_empty(this: i64) -> Ret {
+    match unsafe { map_size(this) } {
+        Ok(n) => Ret::of((n == 0) as i64),
+        Err(t) => Ret::throw(t),
+    }
+}
+unsafe fn find_value(this: i64, key: i64) -> Result<Option<i64>, i64> {
+    let p = unsafe { map_pairs(this) }?;
+    let mut found = None;
+    for &(k, v) in &p {
+        match unsafe { same(key, k) } {
+            Ok(true) => {
+                found = Some(v);
+                break;
+            }
+            Ok(false) => {}
+            Err(t) => {
+                unsafe { release_pairs(&p) };
+                return Err(t);
+            }
+        }
+    }
+    unsafe { release_pairs(&p) };
+    Ok(found)
+}
+pub unsafe fn map_get(this: i64, key: i64) -> Ret {
+    match unsafe { find_value(this, key) } {
+        Ok(v) => Ret::of(v.unwrap_or(0)),
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn map_contains_key(this: i64, key: i64) -> Ret {
+    match unsafe { find_value(this, key) } {
+        Ok(v) => Ret::of(v.is_some() as i64),
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn map_contains_value(this: i64, value: i64) -> Ret {
+    let p = match unsafe { map_pairs(this) } {
+        Ok(p) => p,
+        Err(t) => return Ret::throw(t),
+    };
+    let mut r = Ret::of(0);
+    for &(_, v) in &p {
+        match unsafe { same(value, v) } {
+            Ok(true) => {
+                r = Ret::of(1);
+                break;
+            }
+            Ok(false) => {}
+            Err(t) => {
+                r = Ret::throw(t);
+                break;
+            }
+        }
+    }
+    unsafe { release_pairs(&p) };
+    r
+}
+pub fn map_put_refused(_this: i64, _k: i64, _v: i64) -> Ret {
+    Ret::throw(unsupported())
+}
+pub unsafe fn map_put_all(this: i64, other: i64) -> i64 {
+    if other == 0 {
+        return object::throw(abi::NULL_POINTER);
+    }
+    let src: Vec<(i64, i64)> = if let Some(v) = unsafe { collections::table_pairs(other) } {
+        v
+    } else {
+        match unsafe { map_pairs(other) } {
+            Ok(p) => p,
+            Err(t) => return t,
+        }
+    };
+    let mut thrown = 0;
+    for &(k, v) in &src {
+        match unsafe { call(abi::PUT, this, [k, v, 0, 0], unsupported) } {
+            Ok(_) => {}
+            Err(t) => {
+                thrown = t;
+                break;
+            }
+        }
+    }
+    thrown
+}
+/// `AbstractMap.keySet()…`, `values()…`: a new list or set of the map's keys or values now (Java's are live views; these are copies, said here: a write thru them does not reach the map).
+pub unsafe fn map_key_set(this: i64) -> Ret {
+    let p = match unsafe { map_pairs(this) } {
+        Ok(p) => p,
+        Err(t) => return Ret::throw(t),
+    };
+    let s = collections::empty_set().value;
+    for &(k, _) in &p {
+        let r = unsafe { collections::set_add(s, k) };
+        if r.thrown != 0 {
+            unsafe { release_pairs(&p) };
+            return r;
+        }
+    }
+    unsafe { release_pairs(&p) };
+    Ret::of(s)
+}
+pub unsafe fn map_values(this: i64) -> Ret {
+    let p = match unsafe { map_pairs(this) } {
+        Ok(p) => p,
+        Err(t) => return Ret::throw(t),
+    };
+    let l = collections::empty_list().value;
+    for &(_, v) in &p {
+        unsafe { crate::lang::array_list_add(l, v) };
+    }
+    unsafe { release_pairs(&p) };
+    Ret::of(l)
+}
+/// `AbstractMap.toString()…`: "{k=v, …}" (Java's).
+pub unsafe fn map_to_string(this: i64) -> Ret {
+    let p = match unsafe { map_pairs(this) } {
+        Ok(p) => p,
+        Err(t) => return Ret::throw(t),
+    };
+    let mut s = alloc::string::String::from("{");
+    for (k, &(a, b)) in p.iter().enumerate() {
+        if k > 0 {
+            s.push_str(", ");
+        }
+        for (j, x) in [a, b].into_iter().enumerate() {
+            if j == 1 {
+                s.push('=');
+            }
+            let t = if x == 0 { Ret::of(jstring::from_str("null")) } else { unsafe { jlang::object_to_string(x) } };
+            if t.thrown != 0 {
+                unsafe { release_pairs(&p) };
+                return t;
+            }
+            s.push_str(&unsafe { jstring::to_rust(t.value) });
+        }
+    }
+    s.push('}');
+    unsafe { release_pairs(&p) };
+    Ret::of(jstring::from_str(&s))
+}
+/// `AbstractMap.hashCode()I`: the sum of its entries' hashes, each the key's xor the value's (Java's).
+pub unsafe fn map_hash_code(this: i64) -> Ret {
+    let p = match unsafe { map_pairs(this) } {
+        Ok(p) => p,
+        Err(t) => return Ret::throw(t),
+    };
+    let mut h: i32 = 0;
+    for &(k, v) in &p {
+        let one = |x: i64| -> Result<i32, i64> {
+            if x == 0 {
+                return Ok(0);
+            }
+            let r = unsafe { jlang::object_hash_dispatch(x) };
+            if r.thrown != 0 { Err(r.thrown) } else { Ok(r.value as i32) }
+        };
+        match (one(k), one(v)) {
+            // Java's int sum wraps: the hash is defined modulo 2^32.
+            (Ok(a), Ok(b)) => h = h.wrapping_add(a ^ b),
+            (Err(t), _) | (_, Err(t)) => {
+                unsafe { release_pairs(&p) };
+                return Ret::throw(t);
+            }
+        }
+    }
+    unsafe { release_pairs(&p) };
+    Ret::of(i64::from(h))
 }

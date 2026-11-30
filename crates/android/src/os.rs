@@ -354,3 +354,11 @@ pub fn context_main_looper(_this: i64) -> Ret {
 pub fn context_main_executor(_this: i64) -> Ret {
     crate::concurrent::executors_new()
 }
+/// `SdkExtensions.getExtensionVersion(I)I`: ferros carries none of Android's SDK extensions (the updatable modules), so 0 for each (Android's answer for an extension the device lacks).
+pub fn sdk_extension_version(_sdk: i64) -> Ret {
+    Ret::of(0)
+}
+/// How many posts `f` picks.
+pub fn count(f: impl Fn(i64) -> bool) -> i64 {
+    queue().iter().filter(|p| f(p.runnable)).count() as i64
+}

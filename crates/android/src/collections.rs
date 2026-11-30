@@ -243,7 +243,7 @@ pub unsafe fn map_put_all(this: i64, other: i64) -> i64 {
 /// Whether an object is one of the library's HashMaps or HashSets (or below them).
 fn is_table(obj: i64) -> bool {
     let c = unsafe { object::class_of(obj) };
-    [abi::HASH_MAP, abi::HASH_SET, abi::ENUM_MAP, abi::ENUM_SET, abi::WEAK_HASH_MAP, abi::BUNDLE, abi::COW_SET].iter().any(|&k| object::extends(c, object::id(k)))
+    [abi::HASH_MAP, abi::HASH_SET, abi::ENUM_MAP, abi::ENUM_SET, abi::WEAK_HASH_MAP, abi::BUNDLE, abi::COW_SET, abi::ARRAY_MAP, abi::ARRAY_SET].iter().any(|&k| object::extends(c, object::id(k)))
 }
 
 /// `HashSet.add(Ljava/lang/Object;)Z`: true when it was not there.
@@ -868,7 +868,7 @@ pub unsafe fn list_to_array_typed(this: i64, a: i64) -> Ret {
 
 /// Whether a class keeps its elements as the library's set (a HashSet, a CopyOnWriteArraySet, or an app class below either).
 pub fn is_set_class(class: u32) -> bool {
-    object::extends(class, object::id(abi::HASH_SET)) || object::extends(class, object::id(abi::COW_SET))
+    [abi::HASH_SET, abi::COW_SET, abi::ARRAY_SET].iter().any(|&k| object::extends(class, object::id(k)))
 }
 /// A copy-on-write collection's iterator (`CopyOnWriteArrayList.iterator()`, `listIterator()`, `CopyOnWriteArraySet.iterator()`): over a snapshot of its elements as they are now, which later changes do not touch, and whose `remove` is Java's UnsupportedOperationException.
 pub unsafe fn snapshot_iterator(this: i64) -> Ret {
@@ -888,4 +888,118 @@ pub unsafe fn list_add_if_absent(this: i64, x: i64) -> Ret {
     }
     unsafe { crate::lang::array_list_add(this, x) };
     Ret::of(1)
+}
+
+/// The (key, value) pairs of one of the library's tables, or None for a map that is not one.
+pub unsafe fn table_pairs(m: i64) -> Option<Vec<(i64, i64)>> {
+    if is_table(m) { Some(unsafe { table(m) }.iter().map(|e| (e.1, e.2)).collect()) } else { None }
+}
+
+/// `ArrayMap.keyAt(I)…`, `valueAt(I)…`, `removeAt(I)…` (the entry at that place in the map's order), `indexOfKey(…)I` (its place, -1 where absent).
+/// WHY the tests: the index is the app's; Android throws ArrayIndexOutOfBoundsException outside the map.
+pub unsafe fn table_key_at(this: i64, i: i64) -> Ret {
+    let t = unsafe { table(this) };
+    if i < 0 || i as usize >= t.len() {
+        return Ret::throw(object::throw_named("java.lang.ArrayIndexOutOfBoundsException", 0));
+    }
+    Ret::of(t[i as usize].1)
+}
+pub unsafe fn table_value_at(this: i64, i: i64) -> Ret {
+    let t = unsafe { table(this) };
+    if i < 0 || i as usize >= t.len() {
+        return Ret::throw(object::throw_named("java.lang.ArrayIndexOutOfBoundsException", 0));
+    }
+    Ret::of(t[i as usize].2)
+}
+pub unsafe fn table_remove_at(this: i64, i: i64) -> Ret {
+    let t = unsafe { table(this) };
+    if i < 0 || i as usize >= t.len() {
+        return Ret::throw(object::throw_named("java.lang.ArrayIndexOutOfBoundsException", 0));
+    }
+    Ret::of(t.remove(i as usize).2)
+}
+pub unsafe fn table_index_of_key(this: i64, key: i64) -> Ret {
+    match unsafe { place(this, key) } {
+        Ok((_, Some(i))) => Ret::of(i as i64),
+        Ok((_, None)) => Ret::of(-1),
+        Err(t) => Ret::throw(t),
+    }
+}
+
+/// `EnumSet.allOf(Ljava/lang/Class;)…`: every constant of the enum (reflect.rs `enum_constants`); `of(E, E...)…`; `range(E, E)…` (from one to the other in ordinal order, both kept); `copyOf(…)…`; `clone()…`.
+pub unsafe fn enum_set_all_of(class: i64) -> Ret {
+    if class == 0 {
+        return Ret::throw(object::throw(abi::NULL_POINTER));
+    }
+    match unsafe { crate::reflect::enum_constants(object::class_of_object(class)) } {
+        Ok(Some(v)) => unsafe { enum_set_of(&v) },
+        Ok(None) => Ret::throw(object::throw_named("java.lang.ClassCastException", unsafe { object::class_name(object::class_of_object(class)) })),
+        Err(t) => Ret::throw(t),
+    }
+}
+pub unsafe fn enum_set_of_varargs(first: i64, rest: i64) -> Ret {
+    let mut v = alloc::vec![first];
+    if rest != 0 {
+        for k in 0..unsafe { word(rest, 0) } as usize {
+            v.push(unsafe { word(rest, 1 + k) });
+        }
+    }
+    unsafe { enum_set_of(&v) }
+}
+pub unsafe fn enum_set_range(from: i64, to: i64) -> Ret {
+    if from == 0 || to == 0 {
+        return Ret::throw(object::throw(abi::NULL_POINTER));
+    }
+    let all = match unsafe { crate::reflect::enum_constants(object::class_of(from)) } {
+        Ok(Some(v)) => v,
+        Ok(None) => alloc::vec![from, to],
+        Err(t) => return Ret::throw(t),
+    };
+    let (a, b) = unsafe { (word(from, crate::util::ORDINAL), word(to, crate::util::ORDINAL)) };
+    if a > b {
+        return Ret::throw(object::throw(abi::ILLEGAL_ARGUMENT));
+    }
+    let picked: Vec<i64> = all.into_iter().filter(|&e| e != 0 && (a..=b).contains(&unsafe { word(e, crate::util::ORDINAL) })).collect();
+    unsafe { enum_set_of(&picked) }
+}
+pub unsafe fn enum_set_copy_of(c: i64) -> Ret {
+    match unsafe { elements_arg(c) } {
+        Ok(v) => unsafe { enum_set_of(&v) },
+        Err(t) => Ret::throw(t),
+    }
+}
+/// `removeAll(Ljava/util/Collection;)Z`, `retainAll(…)Z` of the library's sets: each element held (or not) by the other taken out.
+unsafe fn set_filter(this: i64, c: i64, drop_held: bool) -> Ret {
+    let held = match unsafe { elements_arg(c) } {
+        Ok(v) => v,
+        Err(t) => return Ret::throw(t),
+    };
+    let mut changed = 0;
+    for (_, k, _) in unsafe { table(this) }.clone() {
+        let mut is_held = false;
+        for &h in &held {
+            match unsafe { same(h, k) } {
+                Ok(true) => {
+                    is_held = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(t) => return Ret::throw(t),
+            }
+        }
+        if is_held == drop_held {
+            let r = unsafe { set_remove(this, k) };
+            if r.thrown != 0 {
+                return r;
+            }
+            changed |= r.value;
+        }
+    }
+    Ret::of(changed)
+}
+pub unsafe fn set_remove_all(this: i64, c: i64) -> Ret {
+    unsafe { set_filter(this, c, true) }
+}
+pub unsafe fn set_retain_all(this: i64, c: i64) -> Ret {
+    unsafe { set_filter(this, c, false) }
 }

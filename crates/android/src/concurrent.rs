@@ -123,6 +123,12 @@ pub fn run(r: i64) -> i64 {
     if is_thread(r) {
         return unsafe { thread_body(r) };
     }
+    if is_async_task(r) {
+        return unsafe { async_run(r) };
+    }
+    if crate::receivers::is_delivery(r) {
+        return unsafe { crate::receivers::deliver(r) };
+    }
     if crate::messages::is_message(r) {
         return unsafe { crate::messages::dispatch(r) };
     }
@@ -509,15 +515,31 @@ pub unsafe fn executor_submit_runnable_value(this: i64, r: i64, v: i64) -> Ret {
     if r == 0 {
         return npe();
     }
-    let t = new_task(r, RUNNABLE, v, this, 0, now());
+    // The future is the executor's `newTaskFor` (an AbstractExecutorService subclass's override, Guava's listenable futures), else the library's own.
+    let t = match unsafe { object::call(abi::NEW_TASK_FOR_RUNNABLE, this, [r, v, 0, 0]) } {
+        Some(x) if x.thrown != 0 => return x,
+        Some(x) => x.value,
+        None => new_task(r, RUNNABLE, v, this, 0, now()),
+    };
     unsafe { hand_over(this, t) }
 }
 pub unsafe fn executor_submit_callable(this: i64, c: i64) -> Ret {
     if c == 0 {
         return npe();
     }
-    let t = new_task(c, CALLABLE, 0, this, 0, now());
+    let t = match unsafe { object::call(abi::NEW_TASK_FOR_CALLABLE, this, [c, 0, 0, 0]) } {
+        Some(x) if x.thrown != 0 => return x,
+        Some(x) => x.value,
+        None => new_task(c, CALLABLE, 0, this, 0, now()),
+    };
     unsafe { hand_over(this, t) }
+}
+/// `AbstractExecutorService.newTaskFor(Ljava/lang/Runnable;Ljava/lang/Object;)…`, `newTaskFor(Ljava/util/concurrent/Callable;)…`: the library's own future (a subclass's `super` call lands here).
+pub fn new_task_for_runnable(this: i64, r: i64, v: i64) -> Ret {
+    Ret::of(new_task(r, RUNNABLE, v, this, 0, now()))
+}
+pub fn new_task_for_callable(this: i64, c: i64) -> Ret {
+    Ret::of(new_task(c, CALLABLE, 0, this, 0, now()))
 }
 /// `ScheduledExecutorService.schedule(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)…` and the Callable form: a future queued for its deadline (a negative delay is now, as Java's).
 pub unsafe fn executor_schedule_runnable(this: i64, r: i64, d: i64, unit: i64) -> Ret {
@@ -935,4 +957,254 @@ pub unsafe fn latch_await_timed(this: i64, _d: i64, _unit: i64) -> Ret {
             None => return Ret::of(0),
         }
     }
+}
+
+// ---- AsyncTask ----
+
+/// `AsyncTask`'s area: word 0 its status (0 pending, 1 running, 2 finished), 1 its params (an Object[]), 2 its result, 3 whether it was cancelled.
+const A_STATUS: usize = 0;
+const A_PARAMS: usize = 1;
+const A_RESULT: usize = 2;
+const A_CANCELLED: usize = 3;
+/// The words of an AsyncTask's area that hold references, for the collector.
+pub const ASYNC_REFS: u8 = (1 << A_PARAMS) | (1 << A_RESULT);
+pub fn is_async_task(o: i64) -> bool {
+    let id = object::id(abi::ASYNC_TASK);
+    id != 0 && object::extends(unsafe { object::class_of(o) }, id)
+}
+/// `AsyncTask.executeOnExecutor(Ljava/util/concurrent/Executor;[Ljava/lang/Object;)…`, `execute([Ljava/lang/Object;)…` (its serial executor): Android's order on the one thread: `onPreExecute()` now, `doInBackground(params)` given to the executor (its `execute`, the app's override first, else the queue), `onPostExecute(result)` (or `onCancelled(result)`) after it; an IllegalStateException for a task already run (Android's).
+pub unsafe fn async_execute_on(this: i64, executor: i64, params: i64) -> Ret {
+    if unsafe { word(this, A_STATUS) } != 0 {
+        return Ret::throw(object::throw_named("java.lang.IllegalStateException", jstring::from_str("Cannot execute task: the task has already been executed (a task can be executed only once)")));
+    }
+    unsafe {
+        set_word(this, A_STATUS, 1);
+        set_word(this, A_PARAMS, params);
+    }
+    if let Some(r) = unsafe { object::call(abi::ON_PRE_EXECUTE, this, [0; 4]) } {
+        if r.thrown != 0 {
+            return r;
+        }
+    }
+    let t = new_task(this, EXECUTE, 0, 0, 0, now());
+    let e = if executor == 0 { unsafe { async_serial_executor() } } else { executor };
+    if let Some(r) = unsafe { object::call(abi::EXECUTE, e, [t, 0, 0, 0]) } {
+        return if r.thrown != 0 { r } else { Ret::of(this) };
+    }
+    os::post_at(now(), t);
+    Ret::of(this)
+}
+pub unsafe fn async_execute(this: i64, params: i64) -> Ret {
+    unsafe { async_execute_on(this, 0, params) }
+}
+/// The queue's run of an AsyncTask: `doInBackground`, then `onPostExecute` or, once cancelled, `onCancelled`.
+pub unsafe fn async_run(this: i64) -> i64 {
+    let params = unsafe { word(this, A_PARAMS) };
+    let r = match unsafe { object::call(abi::DO_IN_BACKGROUND, this, [params, 0, 0, 0]) } {
+        Some(r) => r,
+        None => return object::throw_named("java.lang.AbstractMethodError", jstring::from_str("doInBackground")),
+    };
+    if r.thrown != 0 {
+        unsafe { set_word(this, A_STATUS, 2) };
+        return r.thrown;
+    }
+    unsafe {
+        set_word(this, A_RESULT, r.value);
+        set_word(this, A_STATUS, 2);
+    }
+    let cb = if unsafe { word(this, A_CANCELLED) } != 0 { abi::ON_CANCELLED_RESULT } else { abi::ON_POST_EXECUTE };
+    match unsafe { object::call(cb, this, [r.value, 0, 0, 0]) } {
+        Some(x) => x.thrown,
+        None => 0,
+    }
+}
+/// `AsyncTask.get()…`: a task still queued runs now (the one thread waits for nothing else); its result.
+pub unsafe fn async_get(this: i64) -> Ret {
+    while unsafe { word(this, A_STATUS) } == 1 {
+        match os::run_next() {
+            Some(0) => {}
+            Some(t) => return Ret::throw(t),
+            None => break,
+        }
+    }
+    if unsafe { word(this, A_CANCELLED) } != 0 {
+        return Ret::throw(object::throw_named("java.util.concurrent.CancellationException", 0));
+    }
+    Ret::of(unsafe { word(this, A_RESULT) })
+}
+/// `AsyncTask.cancel(Z)Z` (false for a finished one), `isCancelled()Z`, `getStatus()…`.
+pub unsafe fn async_cancel(this: i64, _interrupt: i64) -> Ret {
+    if unsafe { word(this, A_STATUS) } == 2 {
+        return Ret::of(0);
+    }
+    unsafe { set_word(this, A_CANCELLED, 1) };
+    Ret::of(1)
+}
+pub unsafe fn async_is_cancelled(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, A_CANCELLED) })
+}
+static mut STATUSES: [i64; 3] = [0; 3];
+fn status(k: usize) -> i64 {
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(STATUSES) };
+    if s[k] == 0 {
+        let o = object::new(object::id_named("android.os.AsyncTask$Status"));
+        unsafe { crate::util::enum_init(o, jstring::from_str(["PENDING", "RUNNING", "FINISHED"][k]), k as i64) };
+        object::keep(o);
+        s[k] = o;
+    }
+    s[k]
+}
+pub unsafe fn async_get_status(this: i64) -> Ret {
+    Ret::of(status(unsafe { word(this, A_STATUS) } as usize))
+}
+pub fn status_pending() -> Ret {
+    Ret::of(status(0))
+}
+pub fn status_running() -> Ret {
+    Ret::of(status(1))
+}
+pub fn status_finished() -> Ret {
+    Ret::of(status(2))
+}
+/// `AsyncTask.SERIAL_EXECUTOR`, `THREAD_POOL_EXECUTOR`: executors of the library's own (every executor's work is the queue's), each made once.
+static mut SERIAL: i64 = 0;
+pub unsafe fn async_serial_executor() -> i64 {
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(SERIAL) };
+    if *s == 0 {
+        *s = new_executor(0);
+        object::keep(*s);
+    }
+    *s
+}
+pub fn async_serial() -> Ret {
+    Ret::of(unsafe { async_serial_executor() })
+}
+/// `AsyncTask.<init>()V`: pending, nothing run.
+pub fn async_init(_this: i64) -> i64 {
+    0
+}
+
+// ---- ThreadGroup and the rest of Thread ----
+
+/// A ThreadGroup's area: word 0 its name, word 1 its parent.
+pub const GROUP_REFS: u8 = 0b11;
+/// The main group ("main", Android's), made once and kept.
+static mut MAIN_GROUP: i64 = 0;
+fn main_group() -> i64 {
+    let g = unsafe { &mut *core::ptr::addr_of_mut!(MAIN_GROUP) };
+    if *g == 0 {
+        *g = object::new(object::id(abi::THREAD_GROUP));
+        unsafe { set_word(*g, 0, jstring::from_str("main")) };
+        object::keep(*g);
+    }
+    *g
+}
+/// `Thread.getThreadGroup()…`: every thread is in the main group (a group given to a Thread's constructor is not kept); null for one that ended (Java's).
+pub unsafe fn thread_get_group(this: i64) -> Ret {
+    if !unsafe { is_main(this) } && unsafe { word(this, H_STATE) } == H_ENDED {
+        return Ret::of(0);
+    }
+    Ret::of(main_group())
+}
+/// `ThreadGroup.<init>(Ljava/lang/ThreadGroup;Ljava/lang/String;)V`, `getName()…`.
+pub unsafe fn group_init(this: i64, parent: i64, name: i64) -> i64 {
+    unsafe {
+        set_word(this, 0, name);
+        set_word(this, 1, parent);
+    }
+    0
+}
+pub unsafe fn group_get_name(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 0) })
+}
+/// The threads alive: the main one and every started thread not yet ended.
+fn alive_count() -> i64 {
+    1 + os::count(|r| is_thread(r))
+}
+/// `ThreadGroup.activeCount()I`, `Thread.activeCount()I` (the main group's: every thread alive), `activeGroupCount()I` (no group below it), `enumerate([Ljava/lang/Thread;)I` (the main thread: the others wait in the queue, not yet threads to enumerate), `enumerate([Ljava/lang/ThreadGroup;)I` (none).
+pub fn group_active_count(_this: i64) -> Ret {
+    Ret::of(alive_count())
+}
+pub fn thread_active_count() -> Ret {
+    Ret::of(alive_count())
+}
+pub fn group_active_group_count(_this: i64) -> Ret {
+    Ret::of(0)
+}
+pub unsafe fn group_enumerate_threads(_this: i64, a: i64) -> Ret {
+    if a == 0 {
+        return npe();
+    }
+    if unsafe { word(a, 0) } == 0 {
+        return Ret::of(0);
+    }
+    unsafe { set_word(a, 1, jlang::thread_current().value) };
+    Ret::of(1)
+}
+pub fn group_enumerate_groups(_this: i64, _a: i64) -> Ret {
+    Ret::of(0)
+}
+/// `ThreadGroup.uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V`: Java's default, the default handler where one is set, else the throwable said (here on the console, with its stack).
+pub unsafe fn group_uncaught(_this: i64, t: i64, e: i64) -> i64 {
+    let d = unsafe { DEFAULT_HANDLER };
+    if d != 0 {
+        if let Some(r) = unsafe { object::call(abi::UNCAUGHT_EXCEPTION, d, [t, e, 0, 0]) } {
+            return r.thrown;
+        }
+    }
+    let name = if t == 0 { alloc::string::String::from("?") } else { unsafe { jstring::to_rust(thread_get_name(t).value) } };
+    let text = if e == 0 { alloc::string::String::from("null") } else { unsafe { jstring::to_rust(jlang::object_to_string(e).value) } };
+    crate::say_line(&alloc::format!("android: uncaught in thread {name}: {text}"));
+    0
+}
+/// `Thread.getState()…`: NEW before start, RUNNABLE started or running (the main thread always), TERMINATED ended.
+static mut STATES: [i64; 6] = [0; 6];
+fn state(k: usize) -> i64 {
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(STATES) };
+    if s[k] == 0 {
+        let o = object::new(object::id_named("java.lang.Thread$State"));
+        unsafe { crate::util::enum_init(o, jstring::from_str(["NEW", "RUNNABLE", "BLOCKED", "WAITING", "TIMED_WAITING", "TERMINATED"][k]), k as i64) };
+        object::keep(o);
+        s[k] = o;
+    }
+    s[k]
+}
+pub unsafe fn thread_get_state(this: i64) -> Ret {
+    let k = if unsafe { is_main(this) } {
+        1
+    } else {
+        match unsafe { word(this, H_STATE) } {
+            H_NEW => 0,
+            H_ENDED => 5,
+            _ => 1,
+        }
+    };
+    Ret::of(state(k))
+}
+pub fn state_new() -> Ret {
+    Ret::of(state(0))
+}
+pub fn state_runnable() -> Ret {
+    Ret::of(state(1))
+}
+pub fn state_blocked() -> Ret {
+    Ret::of(state(2))
+}
+pub fn state_waiting() -> Ret {
+    Ret::of(state(3))
+}
+pub fn state_timed_waiting() -> Ret {
+    Ret::of(state(4))
+}
+pub fn state_terminated() -> Ret {
+    Ret::of(state(5))
+}
+/// `Thread.getStackTrace()…`: none kept for a thread (an empty array, as Throwable's here); `getAllStackTraces()…`: the main thread's, empty.
+pub fn thread_get_stack_trace(_this: i64) -> Ret {
+    jlang::throwable_get_stack_trace(0)
+}
+pub unsafe fn thread_all_stack_traces() -> Ret {
+    let m = crate::collections::empty_map().value;
+    let r = unsafe { crate::collections::map_put(m, jlang::thread_current().value, jlang::throwable_get_stack_trace(0).value) };
+    if r.thrown != 0 { r } else { Ret::of(m) }
 }

@@ -876,3 +876,18 @@ mod tests {
 pub fn long_get_long(_name: i64, default: i64) -> Ret {
     long_value_of(default)
 }
+/// `Build.TAGS` ("release-keys": a ferros image is signed with its project's key, not a test key), `DISPLAY` (the build's name, ferros), `CPU_ABI` ("arm64-v8a"), `SUPPORTED_ABIS` (that one alone: a kist is aarch64 code), `SUPPORTED_32_BIT_ABIS` (none).
+pub fn build_tags() -> Ret {
+    Ret::of(jstring::from_str("release-keys"))
+}
+pub fn build_cpu_abi() -> Ret {
+    Ret::of(jstring::from_str("arm64-v8a"))
+}
+pub fn build_supported_abis() -> Ret {
+    let a = object::new_array(object::id_named("[Ljava.lang.String;"), 1, 8);
+    unsafe { set_word(a, 1, jstring::from_str("arm64-v8a")) };
+    Ret::of(a)
+}
+pub fn build_no_abis() -> Ret {
+    Ret::of(object::new_array(object::id_named("[Ljava.lang.String;"), 0, 8))
+}

@@ -128,7 +128,7 @@ unsafe fn not_found(name: i64) -> Ret {
     Ret::throw(object::throw_named("android.content.pm.PackageManager$NameNotFoundException", if name == 0 { 0 } else { name }))
 }
 /// `PackageManager.getPackageInfo(Ljava/lang/String;I)…` (and with PackageInfoFlags): this package's (its version, its application info); NameNotFoundException for any other.
-pub unsafe fn get_package_info(_this: i64, name: i64, _flags: i64) -> Ret {
+pub unsafe fn get_package_info(_this: i64, name: i64, flags: i64) -> Ret {
     if !unsafe { ours(name) } {
         return unsafe { not_found(name) };
     }
@@ -140,7 +140,31 @@ pub unsafe fn get_package_info(_this: i64, name: i64, _flags: i64) -> Ret {
         set_word(p, 2, jstring::from_str(&vname));
         set_word(p, 3, application_info().value);
     }
+    // The component arrays Android fills for the flags asked (GET_ACTIVITIES 1, GET_RECEIVERS 2, GET_SERVICES 4, GET_PROVIDERS 8), null for the rest.
+    for (bit, slot, list, class) in [(1, 4, crate::providers::activities(), "ActivityInfo"), (2, 5, crate::providers::receivers(), "ActivityInfo"), (4, 6, crate::providers::services(), "ServiceInfo"), (8, 7, crate::providers::providers(), "ProviderInfo")] {
+        if flags & bit != 0 {
+            unsafe { set_word(p, slot, crate::providers::info_array(list, class)) };
+        }
+    }
     Ret::of(p)
+}
+/// `PackageManager.getPackageInfo(Ljava/lang/String;Landroid/content/pm/PackageManager$PackageInfoFlags;)…`: the flags object's value.
+pub unsafe fn get_package_info_flags(this: i64, name: i64, flags: i64) -> Ret {
+    let f = if flags == 0 { 0 } else { unsafe { word(flags, crate::jlang::VALUE) } };
+    unsafe { get_package_info(this, name, f) }
+}
+/// `PackageInfo.activities`, `receivers`, `services`, `providers`: the arrays the flags asked for, else null (Android's).
+pub unsafe fn info_activities(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 4) })
+}
+pub unsafe fn info_receivers(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 5) })
+}
+pub unsafe fn info_services(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 6) })
+}
+pub unsafe fn info_providers(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 7) })
 }
 /// `PackageInfo.packageName`, `versionCode`, `versionName`, `applicationInfo`, `getLongVersionCode()J`.
 pub unsafe fn info_package_name(this: i64) -> Ret {
@@ -168,6 +192,7 @@ pub fn application_info() -> Ret {
         set_word(a, 0, object::package_name());
         set_word(a, 1, 34);
         set_word(a, 2, 0);
+        set_word(a, 3, crate::providers::application_meta());
     }
     Ret::of(a)
 }
@@ -183,6 +208,10 @@ pub unsafe fn app_info_target_sdk(this: i64) -> Ret {
 }
 pub unsafe fn app_info_flags(this: i64) -> Ret {
     Ret::of(unsafe { word(this, 2) })
+}
+/// `ApplicationInfo.metaData`: the manifest's `<application>` meta-data (null where it has none, Android's).
+pub unsafe fn app_info_meta_data(this: i64) -> Ret {
+    Ret::of(unsafe { word(this, 3) })
 }
 pub fn app_info_uid(_this: i64) -> Ret {
     Ret::of(10000)
@@ -235,7 +264,7 @@ pub fn unregister_observer(_this: i64, _o: i64) -> i64 {
 }
 
 /// A PackageInfo's words that hold references of the heap (its version name, its application info), for the collector.
-pub const PACKAGE_INFO_REFS: u8 = (1 << 2) | (1 << 3);
+pub const PACKAGE_INFO_REFS: u8 = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
 
 /// The UserManager (service "user"): ferros has one person on the device at a time, the one attested, and a kist runs in their unlocked vault, so the user is the system user, unlocked and running, restricted in nothing an app can ask, with no application restrictions (an empty Bundle) and serial number 0.
 pub fn user_unlocked(_this: i64) -> Ret {
@@ -284,4 +313,59 @@ pub fn backup_manager_init(_this: i64, _context: i64) -> i64 {
 }
 pub fn backup_data_changed(_this: i64) -> i64 {
     0
+}
+
+/// `AppWidgetManager.getInstance(Landroid/content/Context;)…` and its members: ferros's deck hosts no app widgets (a kist's surface is its own window), so a manager with none: no ids (`getAppWidgetIds` the empty int[]), no info (null), empty options, no providers installed (the empty list), a pin request refused (false), and updates to no widget dropped (Android drops one for an id it does not know).
+pub fn widget_manager(_context: i64) -> Ret {
+    Ret::of(singleton("android.appwidget.AppWidgetManager", 0))
+}
+pub fn widget_ids(_this: i64, _provider: i64) -> Ret {
+    Ret::of(object::new_array(object::id_named("[I"), 0, 4))
+}
+pub fn widget_info(_this: i64, _id: i64) -> Ret {
+    Ret::of(0)
+}
+pub fn widget_options(_this: i64, _id: i64) -> Ret {
+    Ret::of(crate::intent::new_bundle())
+}
+pub fn widget_providers(_this: i64) -> Ret {
+    crate::collections::empty_list()
+}
+pub fn widget_pin(_this: i64, _provider: i64, _extras: i64, _callback: i64) -> Ret {
+    Ret::of(0)
+}
+pub fn widget_drop(_this: i64, _id: i64, _x: i64) -> i64 {
+    0
+}
+/// `AppWidgetProvider.onReceive(…)V`: the platform's own, which dispatches widget broadcasts; none come on ferros, so nothing (a subclass's `super` call lands here).
+pub fn widget_provider_on_receive(_this: i64, _context: i64, _intent: i64) -> i64 {
+    0
+}
+
+/// `PackageManager$PackageInfoFlags.of(J)…`: the flags as a long object's value (every answer here is the same whatever flags are asked: the package has one shape).
+pub fn package_info_flags_of(v: i64) -> Ret {
+    crate::jlang::long_value_of(v)
+}
+
+/// `PackageManager.getComponentEnabledSetting(Landroid/content/ComponentName;)I`, `setComponentEnabledSetting(…II)V`: each component's state as the app set it (0 the manifest's default until then), kept in the kist's vault domain (`android/component_states`, the library's own document) so it outlives the process as Android's does.
+pub unsafe fn get_component_setting(_this: i64, c: i64) -> Ret {
+    if c == 0 {
+        return Ret::throw(object::throw(crate::abi::NULL_POINTER));
+    }
+    let class = unsafe { jstring::to_rust(word(c, 1)) };
+    let v = crate::prefs::own_load("component_states").into_iter().find(|(k, _)| *k == class).map_or(0, |(_, p)| match p {
+        crate::prefs::Pref::Int(x) => i64::from(x),
+        _ => 0,
+    });
+    Ret::of(v)
+}
+pub unsafe fn set_component_setting(_this: i64, c: i64, state: i64, _flags: i64) -> i64 {
+    if c == 0 {
+        return object::throw(crate::abi::NULL_POINTER);
+    }
+    let class = unsafe { jstring::to_rust(word(c, 1)) };
+    let mut all = crate::prefs::own_load("component_states");
+    all.retain(|(k, _)| *k != class);
+    all.push((class, crate::prefs::Pref::Int(state as i32)));
+    if crate::prefs::own_save("component_states", &all) { 0 } else { object::throw_named("java.lang.IllegalStateException", jstring::from_str("the vault did not keep the component's state")) }
 }

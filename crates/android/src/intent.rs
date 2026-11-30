@@ -316,13 +316,40 @@ pub unsafe fn component_flatten(this: i64) -> Ret {
 /// The references a ComponentName's area holds (its package and class), for the collector.
 pub const COMPONENT_REFS: u8 = 0b11;
 
-/// `Context.startActivity(Landroid/content/Intent;)V`, `startService(…)…`, `sendBroadcast(…)V`: ferros launches the one activity and runs no other component yet: an ActivityNotFoundException for an activity (the app handles it as no app that can), null for a service (Android's answer where none is found), nothing sent for a broadcast (no receiver of it runs).
+/// `Context.startActivity(Landroid/content/Intent;)V`, `startService(…)…`: ferros launches the one activity and runs no other component yet: an ActivityNotFoundException for an activity (the app handles it as no app that can), null for a service (Android's answer where none is found); a broadcast is receivers.rs's.
 pub fn start_activity(_this: i64, _intent: i64) -> i64 {
     object::throw_named("android.content.ActivityNotFoundException", jstring::from_str("ferros runs one activity of an app today"))
 }
 pub fn start_service(_this: i64, _intent: i64) -> Ret {
     Ret::of(0)
 }
-pub fn send_broadcast(_this: i64, _intent: i64) -> i64 {
+/// `ComponentName.<init>(Landroid/content/Context;Ljava/lang/String;)V`: this package and the class's name; `compareTo(…)I`, `equals(…)Z`, `hashCode()I` by package then class (Android's).
+pub unsafe fn component_init_name(this: i64, _context: i64, class: i64) -> i64 {
+    unsafe {
+        set_word(this, 0, object::package_name());
+        set_word(this, 1, class);
+    }
     0
+}
+pub unsafe fn component_compare_to(this: i64, other: i64) -> Ret {
+    if other == 0 {
+        return Ret::throw(object::throw(abi::NULL_POINTER));
+    }
+    let r = unsafe { jstring::compare_to(word(this, 0), word(other, 0)) };
+    if r.thrown != 0 || r.value != 0 {
+        return r;
+    }
+    unsafe { jstring::compare_to(word(this, 1), word(other, 1)) }
+}
+pub unsafe fn component_equals(this: i64, other: i64) -> Ret {
+    if other == 0 || unsafe { object::class_of(other) } != unsafe { object::class_of(this) } {
+        return Ret::of(0);
+    }
+    Ret::of((unsafe { jstring::units(word(this, 0)) == jstring::units(word(other, 0)) && jstring::units(word(this, 1)) == jstring::units(word(other, 1)) }) as i64)
+}
+pub unsafe fn component_hash_code(this: i64) -> Ret {
+    let a = unsafe { jstring::hash_code(word(this, 0)) }.value as i32;
+    let b = unsafe { jstring::hash_code(word(this, 1)) }.value as i32;
+    // Android's: the package's hash plus the class's (an int sum, wrapping as Java's).
+    Ret::of(i64::from(a.wrapping_add(b)))
 }

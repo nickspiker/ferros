@@ -5,7 +5,7 @@ use crate::{Ret, RetF, abi, jstring};
 
 /// `Enum`'s area: word 0 its name, word 1 its ordinal.
 pub const NAME: usize = 0;
-const ORDINAL: usize = 1;
+pub const ORDINAL: usize = 1;
 
 /// `Enum.<init>(Ljava/lang/String;I)V`.
 pub unsafe fn enum_init(this: i64, name: i64, ordinal: i64) -> i64 {
@@ -110,11 +110,47 @@ pub unsafe fn atomic_long_get_and_increment(this: i64) -> Ret {
 
 /// `ThreadLocal.<init>()V`, `get()`, `set(v)`, `remove()`: the one thread's value (word 0, traced); `get` before any `set` is `initialValue()`'s null.
 pub unsafe fn thread_local_init(this: i64) -> i64 {
-    unsafe { atomic_init(this) }
+    unsafe {
+        set_word(this, VALUE, 0);
+        set_word(this, TL_SET, 0);
+    }
+    0
+}
+/// A ThreadLocal's word 1: whether its value was set (by `set`, or by `initialValue` at the first `get`); `remove` clears it, so the next `get` asks `initialValue` again (Java's).
+const TL_SET: usize = 1;
+/// `ThreadLocal.get()…`: the one thread's value; at the first `get` (or after `remove`), the class's `initialValue()` (the app's override; the platform's own is null), kept.
+pub unsafe fn thread_local_get(this: i64) -> Ret {
+    if unsafe { word(this, TL_SET) } == 0 {
+        let v = match unsafe { object::call(abi::INITIAL_VALUE, this, [0; 4]) } {
+            Some(r) if r.thrown != 0 => return r,
+            Some(r) => r.value,
+            None => 0,
+        };
+        unsafe {
+            set_word(this, VALUE, v);
+            set_word(this, TL_SET, 1);
+        }
+    }
+    Ret::of(unsafe { word(this, VALUE) })
+}
+/// `ThreadLocal.set(…)V`, `remove()V`, `withInitial(Ljava/util/function/Supplier;)…` is the app's own (desugared).
+pub unsafe fn thread_local_set(this: i64, v: i64) -> i64 {
+    unsafe {
+        set_word(this, VALUE, v);
+        set_word(this, TL_SET, 1);
+    }
+    0
 }
 pub unsafe fn thread_local_remove(this: i64) -> i64 {
-    unsafe { set_word(this, VALUE, 0) };
+    unsafe {
+        set_word(this, VALUE, 0);
+        set_word(this, TL_SET, 0);
+    }
     0
+}
+/// `ThreadLocal.initialValue()…`: the platform's own, null (a subclass's `super` call lands here).
+pub fn thread_local_initial_value(_this: i64) -> Ret {
+    Ret::of(0)
 }
 
 /// `WeakReference.<init>(Ljava/lang/Object;)V` (and SoftReference's), `Reference.get()`, `Reference.clear()`: the referent held (traced, never cleared by the collector: see the module's note).

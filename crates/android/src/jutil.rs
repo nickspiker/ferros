@@ -506,7 +506,11 @@ unsafe fn order(cmp: i64, a: i64, b: i64, thrown: &mut i64) -> core::cmp::Orderi
     if *thrown != 0 {
         return core::cmp::Ordering::Equal;
     }
-    let r = if cmp != 0 {
+    let r = if cmp != 0 && unsafe { object::class_of(cmp) } == object::own_id(abi::OWN_REVERSE) {
+        // The library's reverse order: the inner order (natural for none) with its operands swapped.
+        let inner = unsafe { word(cmp, 0) };
+        return unsafe { order(inner, b, a, thrown) };
+    } else if cmp != 0 {
         unsafe { object::call(abi::COMPARE, cmp, [a, b, 0, 0]) }.unwrap_or(Ret::throw(object::throw_named("java.lang.UnsupportedOperationException", 0)))
     } else if a != 0 && unsafe { object::class_of(a) } == abi::STRING {
         unsafe { jstring::compare_to(a, b) }
@@ -1460,4 +1464,161 @@ pub unsafe fn logger_logp_param(this: i64, l: i64, class: i64, method: i64, msg:
 /// `LogRecord.setParameters([Ljava/lang/Object;)V`, `setSourceClassName(…)V`, `setSourceMethodName(…)V`: not kept (the record is said once, by its message).
 pub fn record_set_ignored(_this: i64, _v: i64) -> i64 {
     0
+}
+
+// ---- Collections' members ----
+
+/// A new list of the library's holding `v`.
+fn list_of(v: &[i64]) -> i64 {
+    let l = crate::collections::empty_list().value;
+    unsafe { *crate::lang::list(l) = v.to_vec() };
+    l
+}
+/// `Collections.singleton(…)…`, `singletonList(…)…`, `singletonMap(…)…`, `nCopies(I…)…` (an IllegalArgumentException below 0), `emptyIterator()…`: the library's own collections holding them (Java's are immutable; these are not: said here).
+pub unsafe fn singleton(x: i64) -> Ret {
+    let s = crate::collections::empty_set().value;
+    let r = unsafe { crate::collections::set_add(s, x) };
+    if r.thrown != 0 { r } else { Ret::of(s) }
+}
+pub fn singleton_list(x: i64) -> Ret {
+    Ret::of(list_of(&[x]))
+}
+pub unsafe fn singleton_map(k: i64, v: i64) -> Ret {
+    let m = crate::collections::empty_map().value;
+    let r = unsafe { crate::collections::map_put(m, k, v) };
+    if r.thrown != 0 { r } else { Ret::of(m) }
+}
+pub fn n_copies(n: i64, x: i64) -> Ret {
+    if n < 0 {
+        return Ret::throw(object::throw(abi::ILLEGAL_ARGUMENT));
+    }
+    Ret::of(list_of(&alloc::vec![x; n as usize]))
+}
+pub fn empty_iterator() -> Ret {
+    crate::collections::list_iterator(crate::collections::empty_list().value)
+}
+/// `Collections.reverseOrder()…`, `reverseOrder(Ljava/util/Comparator;)…`: the library's own Comparator (its `compare` the inner order swapped; `order` above reads it).
+pub fn reverse_order() -> Ret {
+    reverse_order_of(0)
+}
+pub fn reverse_order_of(inner: i64) -> Ret {
+    let r = object::new(object::own_id(abi::OWN_REVERSE));
+    unsafe { set_word(r, 0, inner) };
+    Ret::of(r)
+}
+/// `ferros.android.Reverse.compare(…)I`.
+pub unsafe fn reverse_compare(this: i64, a: i64, b: i64) -> Ret {
+    match unsafe { compare_with(this, a, b) } {
+        Ok(c) => Ret::of(i64::from(c)),
+        Err(t) => Ret::throw(t),
+    }
+}
+/// A collection's elements (the library's own, or an app's thru its iterator), for the members below.
+unsafe fn elements(c: i64) -> Result<Vec<i64>, i64> {
+    if c == 0 {
+        return Err(object::throw(abi::NULL_POINTER));
+    }
+    let v = unsafe { crate::jabstract::gather(c) }?;
+    crate::jabstract::release(&v);
+    Ok(v)
+}
+/// `Collections.max(…)…`, `max(…Comparator)…`, `min(…Comparator)…`: NoSuchElementException for an empty collection (Java's).
+unsafe fn extreme(c: i64, cmp: i64, want_max: bool) -> Ret {
+    let v = match unsafe { elements(c) } {
+        Ok(v) => v,
+        Err(t) => return Ret::throw(t),
+    };
+    let Some(&first) = v.first() else { return Ret::throw(object::throw_named("java.util.NoSuchElementException", 0)) };
+    let mut best = first;
+    for &x in &v[1..] {
+        match unsafe { compare_with(cmp, x, best) } {
+            Ok(o) if (want_max && o > 0) || (!want_max && o < 0) => best = x,
+            Ok(_) => {}
+            Err(t) => return Ret::throw(t),
+        }
+    }
+    Ret::of(best)
+}
+pub unsafe fn max(c: i64) -> Ret {
+    unsafe { extreme(c, 0, true) }
+}
+pub unsafe fn max_by(c: i64, cmp: i64) -> Ret {
+    unsafe { extreme(c, cmp, true) }
+}
+pub unsafe fn min_by(c: i64, cmp: i64) -> Ret {
+    unsafe { extreme(c, cmp, false) }
+}
+/// `Collections.reverse(…)V`, `swap(…II)V` (IndexOutOfBoundsException outside the list), `shuffle(…Ljava/util/Random;)V` (Java's: from the end, each swapped with one below it chosen by `nextInt(i + 1)`): on the library's own lists.
+pub unsafe fn reverse(l: i64) -> i64 {
+    if l == 0 || !crate::lang::is_list_class(unsafe { object::class_of(l) }) {
+        return object::throw_named("java.lang.UnsupportedOperationException", jstring::from_str("reversing a list that is not the platform's"));
+    }
+    unsafe { crate::lang::list(l) }.reverse();
+    0
+}
+pub unsafe fn swap(l: i64, i: i64, j: i64) -> i64 {
+    if l == 0 || !crate::lang::is_list_class(unsafe { object::class_of(l) }) {
+        return object::throw_named("java.lang.UnsupportedOperationException", jstring::from_str("swapping in a list that is not the platform's"));
+    }
+    let v = unsafe { crate::lang::list(l) };
+    // WHY: the indices are the app's; Java throws for one outside the list.
+    if i < 0 || j < 0 || i as usize >= v.len() || j as usize >= v.len() {
+        return object::throw(abi::INDEX_OUT_OF_BOUNDS);
+    }
+    v.swap(i as usize, j as usize);
+    0
+}
+pub unsafe fn shuffle(l: i64, rnd: i64) -> i64 {
+    if l == 0 || rnd == 0 || !crate::lang::is_list_class(unsafe { object::class_of(l) }) {
+        return object::throw(abi::NULL_POINTER);
+    }
+    let n = unsafe { crate::lang::list(l) }.len();
+    for i in (1..n).rev() {
+        let j = unsafe { crate::lang::random_bounded(rnd, i as i64 + 1) };
+        unsafe { crate::lang::list(l) }.swap(i, j as usize);
+    }
+    0
+}
+/// `Collections.binarySearch(…Object)I`, `binarySearch(…Object Comparator)I`: Java's answer over a sorted list.
+pub unsafe fn list_binary_search(l: i64, key: i64, cmp: i64) -> Ret {
+    let v = match unsafe { elements(l) } {
+        Ok(v) => v,
+        Err(t) => return Ret::throw(t),
+    };
+    let (mut lo, mut hi) = (0usize, v.len());
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        match unsafe { compare_with(cmp, v[mid], key) } {
+            Ok(o) if o < 0 => lo = mid + 1,
+            Ok(o) if o > 0 => hi = mid,
+            Ok(_) => return Ret::of(mid as i64),
+            Err(t) => return Ret::throw(t),
+        }
+    }
+    Ret::of(-(lo as i64) - 1)
+}
+pub unsafe fn list_binary_search_natural(l: i64, key: i64) -> Ret {
+    unsafe { list_binary_search(l, key, 0) }
+}
+/// `Collections.disjoint(…)Z`: no element of one equals one of the other.
+pub unsafe fn disjoint(a: i64, b: i64) -> Ret {
+    let (x, y) = match unsafe { (elements(a), elements(b)) } {
+        (Ok(x), Ok(y)) => (x, y),
+        (Err(t), _) | (_, Err(t)) => return Ret::throw(t),
+    };
+    for &p in &x {
+        for &q in &y {
+            let same = if p == 0 { q == 0 } else {
+                let r = unsafe { jlang::object_equals_dispatch(p, q) };
+                if r.thrown != 0 {
+                    return r;
+                }
+                r.value != 0
+            };
+            if same {
+                return Ret::of(0);
+            }
+        }
+    }
+    Ret::of(1)
 }

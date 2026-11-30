@@ -73,7 +73,7 @@ pub const CLASS: u32 = 12;
 // ---- the calls the library makes into the app ----
 
 /// The app's overrides the library calls, each by name and proto, in this order (each one's dispatch index, docs/APK.md "Library dispatch", and its trampoline in the app table): a view's drawing and touches, and the lifecycle of an Application and an Activity as Android's ActivityThread runs it.
-pub const CALLBACKS: [&str; 62] = [
+pub const CALLBACKS: [&str; 72] = [
     "onCreate(Landroid/os/Bundle;)V",
     "onSizeChanged(IIII)V",
     "onDraw(Landroid/graphics/Canvas;)V",
@@ -136,6 +136,16 @@ pub const CALLBACKS: [&str; 62] = [
     "entrySet()Ljava/util/Set;",
     "getKey()Ljava/lang/Object;",
     "getValue()Ljava/lang/Object;",
+    "onReceive(Landroid/content/Context;Landroid/content/Intent;)V",
+    "newTaskFor(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;",
+    "newTaskFor(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;",
+    "initialValue()Ljava/lang/Object;",
+    "put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+    "onPreExecute()V",
+    "doInBackground([Ljava/lang/Object;)Ljava/lang/Object;",
+    "onPostExecute(Ljava/lang/Object;)V",
+    "onCancelled(Ljava/lang/Object;)V",
+    "uncaughtException(Ljava/lang/Thread;Ljava/lang/Throwable;)V",
 ];
 pub const ON_CREATE: usize = 0;
 pub const ON_SIZE_CHANGED: usize = 1;
@@ -199,9 +209,19 @@ pub const ON_LOOPER_PREPARED: usize = 58;
 pub const ENTRY_SET: usize = 59;
 pub const GET_KEY: usize = 60;
 pub const GET_VALUE: usize = 61;
+pub const ON_RECEIVE: usize = 62;
+pub const NEW_TASK_FOR_RUNNABLE: usize = 63;
+pub const NEW_TASK_FOR_CALLABLE: usize = 64;
+pub const INITIAL_VALUE: usize = 65;
+pub const PUT: usize = 66;
+pub const ON_PRE_EXECUTE: usize = 67;
+pub const DO_IN_BACKGROUND: usize = 68;
+pub const ON_POST_EXECUTE: usize = 69;
+pub const ON_CANCELLED_RESULT: usize = 70;
+pub const UNCAUGHT_EXCEPTION: usize = 71;
 
 /// The library classes the library must know by id: those whose objects it makes itself (a canvas, a motion event, the cap constants), so the objects carry the id the app's code expects, and those whose opaque areas hold references the collector traces (a view, an activity, a list): their class ids in this image, in this order, in the app table.
-pub const LIBRARY_CLASSES: [&str; 76] = [
+pub const LIBRARY_CLASSES: [&str; 87] = [
     "Landroid/graphics/Canvas;",
     "Landroid/view/MotionEvent;",
     "Landroid/graphics/Paint$Cap;",
@@ -278,6 +298,17 @@ pub const LIBRARY_CLASSES: [&str; 76] = [
     "Ljava/util/AbstractMap$SimpleImmutableEntry;",
     "Ljava/math/BigInteger;",
     "Ljava/nio/ByteBuffer;",
+    "Landroid/content/IntentFilter;",
+    "Lferros/android/Delivery;",
+    "Landroid/os/AsyncTask;",
+    "Landroid/content/pm/ApplicationInfo;",
+    "Landroid/util/ArrayMap;",
+    "Landroid/util/SparseArray;",
+    "Landroid/util/SparseIntArray;",
+    "Landroid/util/SparseBooleanArray;",
+    "Landroid/util/LongSparseArray;",
+    "Landroid/util/ArraySet;",
+    "Ljava/lang/ThreadGroup;",
 ];
 pub const CANVAS: usize = 0;
 pub const MOTION_EVENT: usize = 1;
@@ -355,9 +386,20 @@ pub const SIMPLE_ENTRY: usize = 72;
 pub const SIMPLE_IMMUTABLE_ENTRY: usize = 73;
 pub const BIG_INTEGER: usize = 74;
 pub const BYTE_BUFFER: usize = 75;
+pub const INTENT_FILTER: usize = 76;
+pub const DELIVERY: usize = 77;
+pub const ASYNC_TASK: usize = 78;
+pub const APPLICATION_INFO: usize = 79;
+pub const ARRAY_MAP: usize = 80;
+pub const SPARSE_ARRAY: usize = 81;
+pub const SPARSE_INT_ARRAY: usize = 82;
+pub const SPARSE_BOOLEAN_ARRAY: usize = 83;
+pub const LONG_SPARSE_ARRAY: usize = 84;
+pub const ARRAY_SET: usize = 85;
+pub const THREAD_GROUP: usize = 86;
 
 /// The library's own classes (none of the platform's public API): the objects its members hand out behind an interface (a collection's iterator, a map's entry, a map's view of its keys), each with the interfaces it implements, the platform's above them found by toka; toka gives each a class id, an interface table, and its place in `LIBRARY_CLASSES`-like order here, so an interface call on one lands on the library's member named for it (`ferros.android.Iter.hasNext()Z`).
-pub const OWN_CLASSES: [(&str, &[&str]); 9] = [
+pub const OWN_CLASSES: [(&str, &[&str]); 10] = [
     ("Lferros/android/Iter;", &["Ljava/util/ListIterator;", "Ljava/util/Iterator;", "Ljava/util/Enumeration;"]),
     ("Lferros/android/Entry;", &["Ljava/util/Map$Entry;"]),
     ("Lferros/android/View;", &["Ljava/util/Set;", "Ljava/util/List;", "Ljava/util/Collection;", "Ljava/lang/Iterable;"]),
@@ -379,6 +421,7 @@ pub const OWN_CLASSES: [(&str, &[&str]); 9] = [
         ],
     ),
     ("Lferros/android/ThreadMaker;", &["Ljava/util/concurrent/ThreadFactory;"]),
+    ("Lferros/android/Reverse;", &["Ljava/util/Comparator;"]),
 ];
 pub const OWN_ITER: usize = 0;
 pub const OWN_ENTRY: usize = 1;
@@ -389,6 +432,7 @@ pub const OWN_ATTRS: usize = 5;
 pub const OWN_EXECUTOR: usize = 6;
 pub const OWN_TASK: usize = 7;
 pub const OWN_THREAD_MAKER: usize = 8;
+pub const OWN_REVERSE: usize = 9;
 
 /// The primitive types' classes (`int.class`, `Integer.TYPE`), each a class id of its own named as Java names it (`int`): their descriptors, in Java's order.
 pub const PRIMITIVES: [(&str, &str); 9] = [("Z", "boolean"), ("B", "byte"), ("C", "char"), ("S", "short"), ("I", "int"), ("J", "long"), ("F", "float"), ("D", "double"), ("V", "void")];

@@ -565,3 +565,42 @@ pub unsafe fn constructor_get_parameter_types(this: i64) -> Ret {
     }
     Ret::of(a)
 }
+
+/// An enum class's constants in their ordinal order: its static fields of its own type flagged ACC_ENUM (0x4000), each read from its static slot once the class is initialised (the values its `<clinit>` made); None for a class that is no enum.
+pub unsafe fn enum_constants(class: u32) -> Result<Option<Vec<i64>>, i64> {
+    let t = object::initialise(class);
+    if t != 0 {
+        return Err(t);
+    }
+    let own = descriptor(class);
+    let mut out: Vec<i64> = Vec::new();
+    for (_, ty, place, access) in object::fields_of(class) {
+        if place & abi::FIELD_STATIC != 0 && access & 0x4000 != 0 && unsafe { jstring::to_rust(ty) } == own {
+            out.push(unsafe { object::static_slot(place & !abi::FIELD_STATIC) });
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    out.sort_by_key(|&e| if e == 0 { i64::MAX } else { unsafe { word(e, crate::util::ORDINAL) } });
+    Ok(Some(out))
+}
+/// `Class.getEnumConstants()[Ljava/lang/Object;`: the constants (an array of the enum's own array class where the image has it), null for a class that is no enum (Java's).
+pub unsafe fn class_get_enum_constants(this: i64) -> Ret {
+    let class = unsafe { object::class_of_object(this) };
+    match unsafe { enum_constants(class) } {
+        Ok(Some(v)) => {
+            let mut arr = object::id_named(&alloc::format!("[L{};", jstring::to_rust(object::class_name(class))));
+            if arr == 0 {
+                arr = object::id_named("[Ljava.lang.Object;");
+            }
+            let a = object::new_array(arr, v.len(), 8);
+            for (k, &e) in v.iter().enumerate() {
+                unsafe { set_word(a, 1 + k, e) };
+            }
+            Ret::of(a)
+        }
+        Ok(None) => Ret::of(0),
+        Err(t) => Ret::throw(t),
+    }
+}
