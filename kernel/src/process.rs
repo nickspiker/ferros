@@ -6939,67 +6939,6 @@ fn el0_trap(f: &mut Frame) -> u64 {
                     f.x[2] = ok as u64;
                     if ok == cmds { 0 } else { ERR }
                 }
-                // Op bit 7 (2026-11-28): a list of reads, each run its own place in the window, sent at the flash's queue depth (ferros_hal `read_list_lun`, QUEUE_MOST in flight) where one run a call went at depth one: the vault process's index walks and furrow runs (a kist's 49 MB capsule read in 526 ms, most of it some two thousand single-block commands, each a call and a command's whole latency).
-                // x2 the list in the caller's memory, x4 how many runs, each [block u64 LE][blocks u64 LE]; the runs' blocks land one after another at x3.
-                // The count field (x1 bits 8 to 23) is 0, so a kernel from before refuses the call (a read of no blocks) and the caller reads run by run.
-                // The command runs as a plain read's does: the kernel lock let go, under the UFS lock, thru the run bounce and a copy in the kernel heap; the hold is about one 1 MiB command's at most (the bounce bounds the blocks, the depth overlaps the commands' latencies).
-                // WHY the guard's bounds: the run count is the process's; at least one, and no more than the bounce has blocks (each run is a block at least), before the list is read; the partition must hold the window, as for a plain read.
-                (Some(w), Some((first, blocks))) if f.x[1] & 128 != 0 && !write && count == 0 && (1..=BLOCK_MAX).contains(&f.x[4]) && w.offset + w.blocks <= blocks as u64 => {
-                    use core::sync::atomic::Ordering::Relaxed;
-                    let list = p.read(f.x[2], (f.x[4] as usize) << 4);
-                    let mut runs: Vec<(u32, usize)> = Vec::with_capacity(f.x[4] as usize);
-                    let mut total = 0u64;
-                    let mut fine = true;
-                    for e in list.chunks_exact(16) {
-                        let (at, n) = (u64::from_le_bytes(e[..8].try_into().unwrap()), u64::from_le_bytes(e[8..].try_into().unwrap()));
-                        // WHY the bounds: every run is the process's: at least a block, inside the window, and all of them together inside the bounce (BLOCK_MAX); the sum is checked as n is added, n first so it cannot pass BLOCK_MAX and wrap.
-                        if n == 0 || n > BLOCK_MAX || at >= w.blocks || n > w.blocks - at || n > BLOCK_MAX - total {
-                            fine = false;
-                            break;
-                        }
-                        total += n;
-                        runs.push(((first as u64 + w.offset + at) as u32, n as usize));
-                    }
-                    if !fine {
-                        ERR
-                    } else {
-                        let t0 = crate::platform::cntpct();
-                        let mut data: Vec<u8> = Vec::with_capacity((total as usize) << 12);
-                        let (ok, t_cmd) = unlocked(|| {
-                            UFS.with(|| {
-                                let u = ferros_hal::ufs::UfsController::new(0x1320_0000);
-                                let run = (&raw mut UFS_RUN) as usize;
-                                // The PRDT's stride learned at a run of more than one block, as a plain read learns it.
-                                if ferros_hal::ufs::PRDT_STRIDE.load(Relaxed) == 0 {
-                                    if let Some(&(base, _)) = runs.iter().find(|r| r.1 > 1) {
-                                        u.probe_prdt_stride(0, base, run);
-                                    }
-                                }
-                                let ok = u.read_list_lun(0, &runs, ferros_hal::ufs::QUEUE_MOST, run);
-                                let t = crate::platform::cntpct();
-                                if ok {
-                                    // SAFETY: the bounce holds RUN_MAX blocks and the runs total at most BLOCK_MAX (RUN_MAX), checked above; it is touched only under the UFS lock, held here.
-                                    data.extend_from_slice(unsafe { core::slice::from_raw_parts(run as *const u8, (total as usize) << 12) });
-                                }
-                                (ok, t)
-                            })
-                        });
-                        // The caller found again: the process table may have moved meanwhile.
-                        if let (true, Some(p)) = (ok, proc_of(cur)) {
-                            p.write_from(buf, &data);
-                        }
-                        let t1 = crate::platform::cntpct();
-                        BLOCK_STATS[6].fetch_add(t_cmd - t0, Relaxed);
-                        BLOCK_STATS[0].fetch_add(1, Relaxed);
-                        BLOCK_STATS[1].fetch_add(total, Relaxed);
-                        BLOCK_STATS[2].fetch_add(t1 - t0, Relaxed);
-                        if timed {
-                            f.x[1] = t_cmd - t0;
-                            f.x[2] = t1 - t_cmd;
-                        }
-                        if ok { 0 } else { ERR }
-                    }
-                }
                 // WHY the bounds: the block number and count are the process's; a window is all it may touch, and the partition must hold the window (the same refusal the kernel's own vault makes).
                 (Some(w), Some((first, blocks))) if (1..=BLOCK_MAX).contains(&count) && at < w.blocks && count <= w.blocks - at && w.offset + w.blocks <= blocks as u64 => {
                     use core::sync::atomic::Ordering::Relaxed;
