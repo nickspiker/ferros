@@ -32,7 +32,7 @@ use fluor::host::app::{Context, EventResponse, FluorApp, run_app};
 use fluor::host::chrome::{ResizeEdge, get_resize_edge, strip_height};
 use fluor::host::chrome_widget::DefaultChrome;
 use fluor::host::widget::{Container, Widget, apply_hover, apply_pressed, build_overlay_deltas, dispatch_release};
-use fluor::paint::{self, HIT_NONE, HitId, draw_squircle_rrect, fill_rect};
+use fluor::paint::{HIT_NONE, HitId, draw_squircle_rrect, fill_rect};
 use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
 use fluor::text::{TextRenderer, TextStyle};
 use fluor::widgets::Button;
@@ -62,6 +62,8 @@ const QUIET: u32 = g2t(84, 82, 78);
 const GLOW: u32 = g2t(232, 150, 64);
 /// The glow behind the mark: VSF red, the primary itself (owner, 2026-11-30: "VSF red for the glow behind the logo").
 const MARK_GLOW: u32 = g2t(255, 0, 0);
+/// The arrow from the mark to the device: VSF green, the primary.
+const ARROW: u32 = g2t(0, 255, 0);
 const GREY: u32 = g2t(98, 98, 100);
 const AMBER: u32 = g2t(216, 152, 48);
 const WARM: u32 = g2t(228, 178, 120);
@@ -379,7 +381,8 @@ impl App {
             .map(|i| {
                 let (x, y) = (i % side, i / side);
                 let a = (g.field[(y + g.pad) * (g.side + 2 * g.pad) + x + g.pad] * one * 0.5) as u32;
-                let p = m.pixels[i].under(light.with_alpha(a), BlendMode::Normal).under(ground, BlendMode::Normal);
+                // From empty: the mark's pixel is a paint (straight darkness at its coverage), never an accumulator.
+                let p = G2t16::EMPTY.under(m.pixels[i], BlendMode::Normal).under(light.with_alpha(a), BlendMode::Normal).under(ground, BlendMode::Normal);
                 let c = p.channels();
                 (p.alpha() >> 8) << 24 | (c[0] >> 8) << 16 | (c[1] >> 8) << 8 | (c[2] >> 8)
             })
@@ -484,6 +487,22 @@ fn glow(canvas: &mut Canvas<G2t16>, cx: f32, cy: f32, sx: f32, sy: f32, peak: f3
     }
 }
 
+/// A device's outline as the owner measured it (2026-11-30: "72.5x152.5mm r1cm for the 8a, 76.5x162.5mm r7.5mm for the pro"): (width over height, corner radius over height). Before a device is seen, the mean of the two.
+fn shape_of(d: &Device) -> (f32, f32) {
+    let akita = (72.5 / 152.5, 10. / 152.5);
+    let husky = (76.5 / 162.5, 7.5 / 162.5);
+    match d {
+        Device::Android { model } | Device::Bootloader { model } if model.contains("8a") => akita,
+        Device::Android { model } | Device::Bootloader { model } if model.contains("Pro") => husky,
+        _ => ((akita.0 + husky.0) * 0.5, (akita.1 + husky.1) * 0.5),
+    }
+}
+
+/// The harmonic mean of three sizes, `3 / (1/a + 1/b + 1/c)`: the way one is bounded by the others, smooth where any two cross and biased to the smallest (AGENT.md "Why span uses the harmonic mean").
+fn harmonic3(a: f32, b: f32, c: f32) -> f32 {
+    3. / (1. / a + 1. / b + 1. / c)
+}
+
 /// A height the layout leaves for the silhouette, kept positive: `(d + √(d² + e²)) / 2`, which is `d` itself once `d` is a few `e` above zero and falls smoothly toward zero below it, C∞ everywhere (no clamp, AGENT.md "GUI continuity").
 /// WHY: the room left is the layout's remainder, and a window much wider than tall (the fonts scale with the width) or the unfolded facts take more than there is, so `d` goes negative.
 /// PROOF: at a width three times the height the three lines alone reach past three quarters of it; a negative height would hand the text renderer a negative font size for the silhouette's words.
@@ -493,8 +512,8 @@ fn soft_height(d: f32, e: f32) -> f32 {
 
 /// The device silhouette: a soft squircle outline, `stroke` wide, in `colour`, with the state's word and its line inside it.
 /// Front to back: the words, then the inside in the canvas colour (so the outline is a ring), then the outline.
-fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, h: f32, colour: u32, word: &str, under: &str, word_size: f32) {
-    let w = h * 0.5;
+fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, h: f32, colour: u32, word: &str, under: &str, word_size: f32, shape: (f32, f32)) {
+    let w = h * shape.0;
     let stroke = h / (1 << 6) as f32;
     let under_size = word_size * 0.62;
     if under.is_empty() {
@@ -506,10 +525,10 @@ fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: 
     // Each edge placed from the centre in floats and cast once, so the ring is the same width on both sides (an inset of a cast width was a pixel thicker on the right).
     let (x0, x1, y0, y1) = ((cx - w * 0.5) as isize, (cx + w * 0.5) as isize, (cy - h * 0.5) as isize, (cy + h * 0.5) as isize);
     let (ix0, ix1, iy0, iy1) = ((cx - w * 0.5 + stroke) as isize, (cx + w * 0.5 - stroke) as isize, (cy - h * 0.5 + stroke) as isize, (cy + h * 0.5 - stroke) as isize);
-    // The corners asymmetric, the top ones a twelfth of the width and the bottom ones a twenty-fourth (owner, 2026-11-30: "for funzies, 1/12 and 1/24th"), clockwise from the top left as the rrect takes them.
-    let (top, bottom) = (w / 12., w / 24.);
-    draw_squircle_rrect(canvas, ix0, iy0, ix1 - ix0, iy1 - iy0, BG, [top - stroke, top - stroke, bottom - stroke, bottom - stroke], paint::WINDOW_SHAPE_POWER);
-    draw_squircle_rrect(canvas, x0, y0, x1 - x0, y1 - y0, colour, [top, top, bottom, bottom], paint::WINDOW_SHAPE_POWER);
+    // The corners the device's own, a fraction of its height (`shape`), and circular (power 2): a Pixel's corner is an arc, not the window's squircle.
+    let r = h * shape.1;
+    draw_squircle_rrect(canvas, ix0, iy0, ix1 - ix0, iy1 - iy0, BG, [r - stroke; 4], 2);
+    draw_squircle_rrect(canvas, x0, y0, x1 - x0, y1 - y0, colour, [r; 4], 2);
 }
 
 impl FluorApp<G2t16> for App {
@@ -710,6 +729,19 @@ impl FluorApp<G2t16> for App {
         let target_unfold = if self.ui.consent.on { 1. } else { 0. };
         self.unfold += (target_unfold - self.unfold) * 0.5;
         let u = self.unfold;
+        // The welcome's band: its centre line and the room it has above the sentence (less as the box's choices unfold), the mark's side the harmonic mean of a third of the width and that room, smooth and biased to the smaller.
+        let unfolded_now = u * (l.quiet * 1.9 + l.quiet * 1.6 + 5. * l.quiet * 0.85 * 1.45);
+        let band_room = (l.y(0.775) - unfolded_now - l.quiet * 2.2 - l.body * 1.6 - l.y(0.06)) - l.title_size();
+        let band_cy = l.y(0.06) + band_room * 0.5;
+        let (mark_side, mark_cy) = match self.screen {
+            // The mark's side a third of the effective span, so the zoom scales it with the words (owner, 2026-11-30: "the logo, device and arrow need to scale with the UI stuff"), the harmonic mean with the third's width and the room keeping it inside, smooth and biased to the smallest.
+            Screen::Welcome => (harmonic3(l.span / 3., l.w / 3. - l.margin, band_room) as usize, band_cy),
+            Screen::Steps => (l.mark_side(), l.y(0.085)),
+        };
+        let mark_cx = match self.screen {
+            Screen::Welcome => l.w / 6.,
+            Screen::Steps => l.cx(),
+        };
         let Ui { chrome, install, consent, fails, whole } = &mut self.ui;
         let hit_map = &mut chrome.hit_test_map;
 
@@ -755,7 +787,7 @@ impl FluorApp<G2t16> for App {
                 let unfolded = u * (q * 1.9 + q * 1.6 + fact_lines.len() as f32 * q * 0.85 * 1.45);
                 let box_y = l.y(0.775) - unfolded;
                 let sentence_y = box_y - q * 2.2;
-                text.draw_text_center(&mut canvas, "This replaces all things Android and erases the device.", l.cx(), sentence_y, &TextStyle::new(l.body, TITLE), None, None);
+                text.draw_text_center(&mut canvas, "This replaces all things Android, including any data you may have.", l.cx(), sentence_y, &TextStyle::new(l.body, TITLE), None, None);
 
                 let x0 = l.cx() - (side + gap + text.measure_text(CONSENT_WORDS, &style)) * 0.5;
                 consent.draw(&mut canvas, text, x0, box_y, side, gap, CONSENT_WORDS, &style, 1., Some(&mut hit_map[..]));
@@ -776,10 +808,16 @@ impl FluorApp<G2t16> for App {
                     let id = b.hit_id();
                     b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
                 }
-                // The device, as the cable shows it, in the room between the mark and the sentence.
-                let top = l.y(0.44);
-                let sh = soft_height(sentence_y - l.body * 1.6 - top, l.body * 2.);
-                silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * 1.3 * sh / (l.hh * 0.3));
+                // The band (owner, 2026-11-30: "the big ferros logo on the left third with the ferros text below it, then a green arrow pointing to the right with the device on the right third"): the mark's word under it, the arrow across the middle third, the device in the right third, all on one centre line in the room above the sentence.
+                let (x_l, x_r) = (l.w / 6., l.w * 5. / 6.);
+                let word_style = TextStyle::new(l.title_size() * 0.8, TITLE).weight(600);
+                text.draw_text_center(&mut canvas, "ferros", x_l, band_cy + mark_side as f32 * 0.5 + l.title_size() * 0.7, &word_style, None, None);
+                // The arrow one glyph (owner, 2026-11-30: "is there a unicode symbol for an arrow that isn't ------->"): the heavy round-tipped rightwards arrow, at the title's size, VSF green, centred in the middle third; a glyph, so it zooms as the words do.
+                text.draw_text_center(&mut canvas, "\u{279C}", l.cx(), band_cy, &TextStyle::new(l.title_size() * 0.9, ARROW).weight(600), None, None);
+                let shape = shape_of(&self.device);
+                // The device's height from the span too, the harmonic mean with the room and the third's width over its own proportion.
+                let sh = harmonic3(l.span * 0.42, band_room, (l.w / 3. - l.margin) / shape.0);
+                silhouette(&mut canvas, text, x_r, band_cy, sh, colour, &word, &under, l.body * 1.2 * sh / (l.hh * 0.3), shape);
             }
             Screen::Steps => {
                 text.draw_text_center(&mut canvas, "Welcome!", l.cx(), title_cy, &TextStyle::new(title_size, TITLE).weight(600), None, None);
@@ -811,25 +849,17 @@ impl FluorApp<G2t16> for App {
                 // The silhouette fills what is left under the words, down to nine tenths of the height.
                 let top = y + l.body * 0.4;
                 let sh = soft_height(l.y(0.9) - top, l.body * 2.);
-                silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * sh / (l.hh * 0.17));
+                silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * sh / (l.hh * 0.17), shape_of(&self.device));
                 text.draw_text_center(&mut canvas, "This build goes no further yet: nothing is written to the device.", l.cx(), l.y(0.935), &TextStyle::new(l.quiet, QUIET), None, None);
             }
         }
 
         // The mark, under the words, from the release's own logo document: on the front page the centrepiece, as the attest screen's orb is, a third of the span wide with the warm glow breathing behind it; on the steps screen small at the top.
-        let (mark_side, mark_cy) = match self.screen {
-            Screen::Welcome => {
-                // A third of the span, or less in a short window: the harmonic mean with the room between the strip and the silhouette, smooth and biased to the smaller.
-                let (a, b) = (l.span / 3., l.y(0.42) - l.y(0.05));
-                ((2. * a * b / (a + b)) as usize, l.y(0.24))
-            }
-            Screen::Steps => (l.mark_side(), l.y(0.085)),
-        };
         if let Some(m) = &mut self.mark {
             let side = mark_side;
             m.draw(side);
             // Inside the frame by the layout's own numbers: the side is span/8 and span is at most twice the shorter edge, so half of it is at most an eighth of the height, and the centre sits at the strip (a sixteenth of the span) plus 8.5 % of what is under it, at half the width.
-            let (x0, y0) = ((l.cx() - side as f32 * 0.5) as usize, (mark_cy - side as f32 * 0.5) as usize);
+            let (x0, y0) = ((mark_cx - side as f32 * 0.5) as usize, (mark_cy - side as f32 * 0.5) as usize);
             for y in 0..side {
                 for x in 0..side {
                     let i = (y0 + y) * w + x0 + x;
@@ -852,7 +882,7 @@ impl FluorApp<G2t16> for App {
                 }
                 if let Some(g) = &self.mark_glow {
                     let n = g.side + 2 * g.pad;
-                    let (x0, y0) = (l.cx() - n as f32 * 0.5, mark_cy - n as f32 * 0.5);
+                    let (x0, y0) = (mark_cx - n as f32 * 0.5, mark_cy - n as f32 * 0.5);
                     let light = G2t16::from_g2t8(MARK_GLOW).rgb();
                     let gain = peak * 3. * G2t16::ONE as f32;
                     let (xa, ya) = (x0.max(0.) as usize, y0.max(0.) as usize);
