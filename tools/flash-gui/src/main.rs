@@ -739,7 +739,7 @@ impl FluorApp<G2t16> for App {
             Screen::Steps => (l.mark_side(), l.y(0.085)),
         };
         let mark_cx = match self.screen {
-            Screen::Welcome => l.w / 6.,
+            Screen::Welcome => l.w / 4.,
             Screen::Steps => l.cx(),
         };
         let Ui { chrome, install, consent, fails, whole } = &mut self.ui;
@@ -809,7 +809,8 @@ impl FluorApp<G2t16> for App {
                     b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
                 }
                 // The band (owner, 2026-11-30: "the big ferros logo on the left third with the ferros text below it, then a green arrow pointing to the right with the device on the right third"): the mark's word under it, the arrow across the middle third, the device in the right third, all on one centre line in the room above the sentence.
-                let (x_l, x_r) = (l.w / 6., l.w * 5. / 6.);
+                // The mark and the device at the centres of the halves (owner, 2026-12-01: "center of halves"), the arrow between them.
+                let (x_l, x_r) = (l.w / 4., l.w * 3. / 4.);
                 // The word under the mark at half again the body size (owner, 2026-11-30: at the title's size it was "MMAASSIIVVEE").
                 let word_style = TextStyle::new(l.body * 1.5, TITLE).weight(600);
                 text.draw_text_center(&mut canvas, "ferros", x_l, band_cy + mark_side as f32 * 0.5 + l.body * 1.6, &word_style, None, None);
