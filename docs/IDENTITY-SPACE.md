@@ -8,23 +8,26 @@ That day the Pro's vault process store was wiped by a bug, and the kists, their 
 
 One set of typed facts per person (fgtw::space, ferros's vocabulary in ferros_space):
 
-| Kind | Which | What | This device's copy |
-|---|---|---|---|
-| KIST | developer key, option | capsule (blake3), name, wants in slot order with their reasons | a `kist` section of `kists.list` |
-| ANSWER | developer, option, right | granted or not; stamped when it was given | a want's answer in `kists.list`, or (an unstowed kist's) its `kept` section: a kept answer is a fact like any other since 2026-11-12, so one the person forgot on the unstow sheet goes from the space and every device (KISTS.md "The unstow sheet") |
-| DEFAULT | right | on or off for new kists | `kists.list`'s `defaults` |
-| PLACE | scope, circle (settings, or a kist by developer and option) | x, y, radius, turn | `map.place.<label>` |
-| VIEW | scope | x, y, turn | `map.view` |
-| DECK_SYNC | a device key | on or off | none: set from the Fleet page |
-| ZONE | the fleet | automatic, and the zone by hand (an IANA id) | none: the identity service writes it to the kernel of each device that follows it (docs/TIME.md); chosen on the clock page |
-| LANG | the fleet | the language (`wl`, its ISO 639-3 code) | none: the identity service writes it to the kernel of each device that follows it (SETTINGS.md); chosen on the language page |
-| BASE | the fleet | the number base (`u`, tatau's code: 10, 12, 16, G#8C) | none: the identity service writes it to the kernel of each device that follows it (SETTINGS.md "The number base"); chosen on the units page. Its codec, and the language's, is fgtw::prefs, which Photon reads too |
-| DND | the fleet | do not disturb, on or off (`u`) | none: the identity service writes it to the kernel of every device (preference 40, SETTINGS.md); switched on the quick row (QUICK.md) |
-| PIN | developer key | the commitment of the key bundle that developer's first kist carried (`hp`), and their name when it gave one | a `pin` section of `kists.list` (KISTS.md "Trust on first stow") |
-| PERSON | handle proof | one of the person's people (fgtw::people::Person): the pinned identity key, the genesis, the fleet it folded to, the name the person gave them | none: the identity service serves it (the People page, a kist granted people; docs/FACETS.md "People") |
-| PEOPLE | developer, option | a kist's people: all, or the chosen (all while unset) | none: the kist's card |
-| CHOSEN | developer, option, handle proof | a person picked for a kist (a tombstone once unpicked) | none: the kist's card |
-| SELF | the fleet, and the field (`name` or `avatar_pin`) | the person's own preferred name (`x`) or avatar pin (64 bytes, `ge`); a cleared one is a tombstone, read as an empty value so the clearing reaches friends too; its stamp is the revision every kist signs it under | none: kept by whatever manages the identity (the identity service; Photon on Android and the desktop), seen by every kist, and published by each to its own contacts under its own alias (FACETS.md "Be you"). Its codec is fgtw::profile (`own`, `set_own`) |
+Each entry carries its kind as a code (fgtw::space `Entry::kind`, a u8): sixteen today, 0 to 15, minted in ferros's space crate (`ferros_space::kind`) except the three Photon shares, LANG 8 and BASE 14 (fgtw::prefs) and SELF 15 (fgtw::profile), since a fact both read must carry one code on both sides. Two places mint codes, so the next kind each adds could collide; one registry in fgtw::space is the fix, the owner's call (2026-12-01).
+
+| Code | Kind | Which | What | This device's copy |
+|---|---|---|---|---|
+| 0 | KIST | developer key, option | capsule (blake3), name, wants in slot order with their reasons | a `kist` section of `kists.list` |
+| 1 | ANSWER | developer, option, right | granted or not; stamped when it was given | a want's answer in `kists.list`, or (an unstowed kist's) its `kept` section: a kept answer is a fact like any other since 2026-11-12, so one the person forgot on the unstow sheet goes from the space and every device (KISTS.md "The unstow sheet") |
+| 2 | DEFAULT | right | on or off for new kists | `kists.list`'s `defaults` |
+| 3 | PLACE | scope, circle (settings, or a kist by developer and option) | x, y, radius, turn | `map.place.<label>` |
+| 4 | VIEW | scope | x, y, turn | `map.view` |
+| 5 | DECK_SYNC | a device key | on or off | none: set from the Fleet page |
+| 6 | DEPART | a device key | a member's signed departure request, carried to every member wherever it is, approved on a sibling (2026-11-09) | none: the identity service acts on it |
+| 7 | ZONE | the fleet | automatic, and the zone by hand (an IANA id) | none: the identity service writes it to the kernel of each device that follows it (docs/TIME.md); chosen on the clock page |
+| 8 | LANG | the fleet | the language (`wl`, its ISO 639-3 code) | none: the identity service writes it to the kernel of each device that follows it (SETTINGS.md); chosen on the language page |
+| 14 | BASE | the fleet | the number base (`u`, tatau's code: 10, 12, 16, G#8C) | none: the identity service writes it to the kernel of each device that follows it (SETTINGS.md "The number base"); chosen on the units page. Its codec, and the language's, is fgtw::prefs, which Photon reads too |
+| 10 | DND | the fleet | do not disturb, on or off (`u`) | none: the identity service writes it to the kernel of every device (preference 40, SETTINGS.md); switched on the quick row (QUICK.md) |
+| 9 | PIN | developer key | the commitment of the key bundle that developer's first kist carried (`hp`), and their name when it gave one | a `pin` section of `kists.list` (KISTS.md "Trust on first stow") |
+| 11 | PERSON | handle proof | one of the person's people (fgtw::people::Person): the pinned identity key, the genesis, the fleet it folded to, the name the person gave them | none: the identity service serves it (the People page, a kist granted people; docs/FACETS.md "People") |
+| 12 | PEOPLE | developer, option | a kist's people: all, or the chosen (all while unset) | none: the kist's card |
+| 13 | CHOSEN | developer, option, handle proof | a person picked for a kist (a tombstone once unpicked) | none: the kist's card |
+| 15 | SELF | the fleet, and the field (`name` or `avatar_pin`) | the person's own preferred name (`x`) or avatar pin (64 bytes, `ge`); a cleared one is a tombstone, read as an empty value so the clearing reaches friends too; its stamp is the revision every kist signs it under | none: kept by whatever manages the identity (the identity service; Photon on Android and the desktop), seen by every kist, and published by each to its own contacts under its own alias (FACETS.md "Be you"). Its codec is fgtw::profile (`own`, `set_own`) |
 
 The scope of a place and the view is the fleet's on every device whose deck sync is on (the default) and the device's own key on one switched off, so that device keeps its own arrangement, and gets it back after its own reset too. Kists, answers, defaults and pins always follow the person. A pin carries no stamp of its own into the sync, so a device that pinned another bundle for a developer the space already pins takes the space's: the first pin to reach the person's space stands (two pins made apart and merged before either device synced are settled by the space's merge, the later write).
 
