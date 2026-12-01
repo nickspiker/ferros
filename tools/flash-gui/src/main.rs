@@ -498,9 +498,9 @@ fn shape_of(d: &Device) -> (f32, f32) {
     }
 }
 
-/// The harmonic mean of three sizes, `3 / (1/a + 1/b + 1/c)`: the way one is bounded by the others, smooth where any two cross and biased to the smallest (AGENT.md "Why span uses the harmonic mean").
-fn harmonic3(a: f32, b: f32, c: f32) -> f32 {
-    3. / (1. / a + 1. / b + 1. / c)
+/// A size `x` eased to a ceiling `top`: `top · tanh(x / top)`, which is `x` while `x` is small against `top` and settles under `top` as `x` grows, never past it, C∞ throughout (owner, 2026-11-30: "ease it to max so it doesn't go off the surface"; a mean would still cross the ceiling).
+fn eased(x: f32, top: f32) -> f32 {
+    top * (x / top).tanh()
 }
 
 /// A height the layout leaves for the silhouette, kept positive: `(d + √(d² + e²)) / 2`, which is `d` itself once `d` is a few `e` above zero and falls smoothly toward zero below it, C∞ everywhere (no clamp, AGENT.md "GUI continuity").
@@ -731,11 +731,11 @@ impl FluorApp<G2t16> for App {
         let u = self.unfold;
         // The welcome's band: its centre line and the room it has above the sentence (less as the box's choices unfold), the mark's side the harmonic mean of a third of the width and that room, smooth and biased to the smaller.
         let unfolded_now = u * (l.quiet * 1.9 + l.quiet * 1.6 + 5. * l.quiet * 0.85 * 1.45);
-        let band_room = (l.y(0.775) - unfolded_now - l.quiet * 2.2 - l.body * 1.6 - l.y(0.06)) - l.title_size();
+        let band_room = (l.y(0.775) - unfolded_now - l.quiet * 2.2 - l.body * 1.6 - l.y(0.06)) - l.body * 2.4;
         let band_cy = l.y(0.06) + band_room * 0.5;
         let (mark_side, mark_cy) = match self.screen {
-            // The mark's side a third of the effective span, so the zoom scales it with the words (owner, 2026-11-30: "the logo, device and arrow need to scale with the UI stuff"), the harmonic mean with the third's width and the room keeping it inside, smooth and biased to the smallest.
-            Screen::Welcome => (harmonic3(l.span / 3., l.w / 3. - l.margin, band_room) as usize, band_cy),
+            // The mark's side a sixth of the effective span, so the zoom scales it with the words (owner, 2026-11-30: "the logo, device and arrow need to scale with the UI stuff"; "half the size"), eased to the third's width and to the room (`eased`) so it never leaves the surface.
+            Screen::Welcome => (eased(eased(l.span / 6., l.w / 3. - l.margin), band_room) as usize, band_cy),
             Screen::Steps => (l.mark_side(), l.y(0.085)),
         };
         let mark_cx = match self.screen {
@@ -810,14 +810,16 @@ impl FluorApp<G2t16> for App {
                 }
                 // The band (owner, 2026-11-30: "the big ferros logo on the left third with the ferros text below it, then a green arrow pointing to the right with the device on the right third"): the mark's word under it, the arrow across the middle third, the device in the right third, all on one centre line in the room above the sentence.
                 let (x_l, x_r) = (l.w / 6., l.w * 5. / 6.);
-                let word_style = TextStyle::new(l.title_size() * 0.8, TITLE).weight(600);
-                text.draw_text_center(&mut canvas, "ferros", x_l, band_cy + mark_side as f32 * 0.5 + l.title_size() * 0.7, &word_style, None, None);
+                // The word under the mark at half again the body size (owner, 2026-11-30: at the title's size it was "MMAASSIIVVEE").
+                let word_style = TextStyle::new(l.body * 1.5, TITLE).weight(600);
+                text.draw_text_center(&mut canvas, "ferros", x_l, band_cy + mark_side as f32 * 0.5 + l.body * 1.6, &word_style, None, None);
                 // The arrow one glyph (owner, 2026-11-30: "is there a unicode symbol for an arrow that isn't ------->"): the heavy round-tipped rightwards arrow, at the title's size, VSF green, centred in the middle third; a glyph, so it zooms as the words do.
-                text.draw_text_center(&mut canvas, "\u{279C}", l.cx(), band_cy, &TextStyle::new(l.title_size() * 0.9, ARROW).weight(600), None, None);
+                text.draw_text_center(&mut canvas, "\u{279C}", l.cx(), band_cy, &TextStyle::new(l.title_size() * 0.45, ARROW).weight(600), None, None);
                 let shape = shape_of(&self.device);
-                // The device's height from the span too, the harmonic mean with the room and the third's width over its own proportion.
-                let sh = harmonic3(l.span * 0.42, band_room, (l.w / 3. - l.margin) / shape.0);
-                silhouette(&mut canvas, text, x_r, band_cy, sh, colour, &word, &under, l.body * 1.2 * sh / (l.hh * 0.3), shape);
+                // The device's height from the span too, eased to the room and to the third's width over its own proportion.
+                let sh = eased(eased(l.span * 0.21, band_room), (l.w / 3. - l.margin) / shape.0);
+                // The state's word inside at the body size, eased to a seventh of the outline's height so a small outline keeps it inside.
+                silhouette(&mut canvas, text, x_r, band_cy, sh, colour, &word, &under, eased(l.body, sh / 7.), shape);
             }
             Screen::Steps => {
                 text.draw_text_center(&mut canvas, "Welcome!", l.cx(), title_cy, &TextStyle::new(title_size, TITLE).weight(600), None, None);
