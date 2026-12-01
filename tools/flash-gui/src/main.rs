@@ -36,7 +36,7 @@ use fluor::paint::{self, HIT_NONE, HitId, draw_squircle_rrect, fill_rect};
 use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
 use fluor::text::{TextRenderer, TextStyle};
 use fluor::widgets::Button;
-use mark::Mark;
+use mark::{Glow, Mark};
 use wall::Wall;
 use tick::Tick;
 
@@ -241,6 +241,8 @@ struct App {
     mark: Option<Mark>,
     /// The mark again, drawn at the orb's size for the chrome (one Mark holds one size).
     orb: Option<Mark>,
+    /// The glow behind the front page's mark, made once a size.
+    mark_glow: Option<Glow>,
     /// The ground (wall.rs), and the size a render is under way at, if one is.
     wall: Option<Wall>,
     wall_at: Option<(usize, usize)>,
@@ -297,7 +299,9 @@ impl Layout {
 impl App {
     fn new(base: String, snap: Option<String>, screen: Screen, device: Device, log: Log) -> App {
         let mut hits = HIT_NONE;
-        let chrome = DefaultChrome::with_depth(Viewport::new(1, 1), "ferros flashey tool", None, None, &mut hits);
+        let mut chrome = DefaultChrome::with_depth(Viewport::new(1, 1), "ferros flashey tool", None, None, &mut hits);
+        // The orb's disc the canvas colour, not the focus white (owner, 2026-11-30: "the white looks like ass"); the mark sits on it.
+        chrome.set_orb_tint(fluor::host::chrome::OrbTint::Custom { ring: BG, brighten: false });
         let consent = Tick::new(&mut hits, false, false);
         let fails = Tick::new(&mut hits, true, true);
         let whole = Tick::new(&mut hits, true, false);
@@ -311,6 +315,7 @@ impl App {
             device,
             mark: Mark::read(LOGO).ok(),
             orb: Mark::read(LOGO).ok(),
+            mark_glow: None,
             wall: None,
             wall_at: None,
             release_settled: false,
@@ -333,6 +338,8 @@ impl App {
             let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.845), l.body * 10., bh, l.body * 1.1, "Install ferros");
             b.set_fill(Some(BUTTON));
             b.set_enabled(self.device.seen());
+            // Live, it glows as Photon's buttons do (fluor's focus glow, the smear in four directions); inert, it sits plain.
+            b.set_focused(self.device.seen());
             b
         });
     }
@@ -363,8 +370,20 @@ impl App {
             return;
         }
         m.draw(side);
-        // The icon's bytes: α and the three darknesses at 8 bits from the 16.
-        let pixels = m.pixels.iter().map(|&p| { let c = p.channels(); (p.alpha() >> 8) << 24 | (c[0] >> 8) << 16 | (c[1] >> 8) << 8 | (c[2] >> 8) }).collect();
+        // The icon: the mark in front, its red glow under it (the same spread as the page's, a sixteenth of the side a pass), the disc colour last, opaque; the bytes α and the three darknesses at 8 bits from the 16.
+        let g = m.glow((side / (1 << 4)).max(1));
+        let light = G2t16::from_g2t8(MARK_GLOW).rgb();
+        let ground = G2t16::from_g2t8(BG);
+        let one = G2t16::ONE as f32;
+        let pixels = (0..side * side)
+            .map(|i| {
+                let (x, y) = (i % side, i / side);
+                let a = (g.field[(y + g.pad) * (g.side + 2 * g.pad) + x + g.pad] * one * 0.5) as u32;
+                let p = m.pixels[i].under(light.with_alpha(a), BlendMode::Normal).under(ground, BlendMode::Normal);
+                let c = p.channels();
+                (p.alpha() >> 8) << 24 | (c[0] >> 8) << 16 | (c[1] >> 8) << 8 | (c[2] >> 8)
+            })
+            .collect();
         self.ui.chrome.app_icon = Some(fluor::host::icon::Icon { width: side as u32, height: side as u32, pixels });
         self.ui.chrome.resize(self.viewport);
     }
@@ -628,6 +647,7 @@ impl FluorApp<G2t16> for App {
                         match f.logo.as_deref().map(Mark::read) {
                             Some(Ok(m)) => {
                                 self.mark = Some(m);
+                                self.mark_glow = None;
                                 // The orb too, drawn again at its size from the release's copy.
                                 self.orb = f.logo.as_deref().and_then(|b| Mark::read(b).ok());
                                 self.ui.chrome.app_icon = None;
@@ -755,10 +775,6 @@ impl FluorApp<G2t16> for App {
                 if let Some(b) = install {
                     let id = b.hit_id();
                     b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
-                    // The button's own glow, under it, only while it is live: the same warm light, small and steady.
-                    if self.device.seen() {
-                        glow(&mut canvas, b.center_x, b.center_y, b.width * 0.5, b.height * 0.9, 1. / (1 << 3) as f32, GLOW);
-                    }
                 }
                 // The device, as the cable shows it, in the room between the mark and the sentence.
                 let top = l.y(0.44);
@@ -827,7 +843,34 @@ impl FluorApp<G2t16> for App {
         let phase = self.frame as f32 * (core::f32::consts::TAU / BREATH_FRAMES as f32);
         let peak = (1. / (1 << 3) as f32) * (1.5 + 0.5 * phase.sin());
         match self.screen {
-            Screen::Welcome => glow(&mut canvas, l.cx(), mark_cy, mark_side as f32 * 0.8, mark_side as f32 * 0.8, peak, MARK_GLOW),
+            // The glow behind the mark: its own coverage spread (Mark::glow, a sixteenth of the side a pass), VSF red, its peak breathing between 3/8 and 1/2.
+            Screen::Welcome => {
+                if let Some(m) = &self.mark {
+                    if self.mark_glow.as_ref().is_none_or(|g| g.side != m.side) {
+                        self.mark_glow = Some(m.glow((m.side / (1 << 4)).max(1)));
+                    }
+                }
+                if let Some(g) = &self.mark_glow {
+                    let n = g.side + 2 * g.pad;
+                    let (x0, y0) = (l.cx() - n as f32 * 0.5, mark_cy - n as f32 * 0.5);
+                    let light = G2t16::from_g2t8(MARK_GLOW).rgb();
+                    let gain = peak * 3. * G2t16::ONE as f32;
+                    let (xa, ya) = (x0.max(0.) as usize, y0.max(0.) as usize);
+                    let (xb, yb) = (((x0 + n as f32) as usize).min(w), ((y0 + n as f32) as usize).min(h));
+                    canvas.damage.add_bounds(xa, ya, xb, yb);
+                    for y in ya..yb {
+                        let gy = (y as f32 - y0) as usize;
+                        for x in xa..xb {
+                            let gx = (x as f32 - x0) as usize;
+                            let a = (g.field[gy * n + gx] * gain) as u32;
+                            if a != 0 {
+                                let i = y * w + x;
+                                canvas.pixels[i] = canvas.pixels[i].under(light.with_alpha(a), BlendMode::Normal);
+                            }
+                        }
+                    }
+                }
+            }
             Screen::Steps => glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW),
         }
 
