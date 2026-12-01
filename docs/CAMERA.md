@@ -263,6 +263,16 @@ Nothing was flashed: no kernel change was needed, and boot_b is untouched. boot_
 | the PDMA job | from the vault (`cam.boitata.pdma`), moved into the region in Rust (ferros_cam job, built 2026-11-14) | the vault entry on the Pro |
 | akita's cameras | the main streams and is stored, its kernel flashed (2026-11-19, "The 8a's main streams"); the front and the ultrawide wired | the front's and the ultrawide's D-PHY lines ("The 8a's front and ultrawide"); the main's own IDT |
 
+## The client crate (2026-11-30): crates/camera
+
+The camera as an app holds it, shared (`ferros_camera`; the driver's own tables are `ferros_cam`, crates/cam): what Lumis spoke to the driver from inside itself (std/lumis camera.rs, its first ferros front's) until 2026-11-30, so every holder (Lumis, Photon's calls, a scanner) speaks the same bytes once. The owner, 2026-11-30: no autofocus and no automation of any kind in it; every plane handed over as the driver gives it, and the app decides what to do with them; the camera right one, yes or no; one holder at a time.
+
+- **`wire`**: the operations and their bytes (a frame's header, the view, a MAP's answer, SLITS, the slit's mode block, RAW10 unpacking), tested on the host.
+- **`list`**: the camera list as a `Camera` per readout, the pacing facts (`line_ps`, `fll_least`) as numbers (ferros_clip `Line::of_ps` takes them), so the crate never pulls in the clip coder.
+- **`stream`** (ferros alone): `Endpoint::at_slot(7)` (a kist whose first asked right is the camera), `list`, `open(cam, Ask)` for whole frames read in place (the readout `cam.mode` names, write-back or not), the slit ring, frames by copy, or a message the caller built (RAW video's paced open); a `Frame` per take with its `header`, its `image` plane, its phase-detect rows as a plane when the driver gives them, the GPU's address of it and its buffer, held until the next take (the borrow); `set` (exposure, gain, focus), `hold_frame` (SET 5), `close`; a `Slit` with its count, time, landed and rows, `whole` to check after reading.
+- **Lumis** uses `wire` and `list` since 0.2.81 with no change in what it does; its frame loop (`Source`, the preview thread, the GPU stack, the turns) stays its own until a step of its own, measured on the Pro.
+- **Next in the driver, for the holders** (owner-approved 2026-11-30): the phase-detect rows on every camera that has them (the tele's staged off for slits; the ultrawide's and front's unmeasured), the embedded-data lines (4 a frame on the main and tele) in the MAP header as the PD rows are, and the lens's read-back position beside the target in the frame header; later the laser rangefinder as a reading.
+
 ## The endpoint
 
 `camera`, served by the camera driver, called by a kist holding the camera right (slot 7 for a kist that declares only it).

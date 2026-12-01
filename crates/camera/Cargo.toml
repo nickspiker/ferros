@@ -1,0 +1,21 @@
+[package]
+name = "ferros_camera"
+version = "0.1.0"
+edition = "2021"
+description = "The camera as an app holds it on ferros (docs/CAMERA.md \"The client crate\"): the endpoint's bytes, the camera list, and a stream of frames read in place with every plane they carry, the manual controls beside them. The holder's side; crates/cam (ferros_cam) is the driver's. No automation: an app that wants any builds it on this."
+
+[lib]
+name = "ferros_camera"
+path = "src/lib.rs"
+
+[dependencies]
+vsf = { path = "../../../vsf", default-features = false, features = ["std"] }
+
+# The kernel's calls: on ferros alone, so the bytes and the list test on the host.
+[target.'cfg(target_os = "ferros")'.dependencies]
+ferros_sys = { path = "../sys" }
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ferros"))'] }

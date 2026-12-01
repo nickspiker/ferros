@@ -7,7 +7,8 @@
 //!
 //! Its grant slots, as ferros lays out a kist that declares only the camera (ferros_kist `slots`): 1 display, 2 touch, 3 surface, 4 ira, 5 its vault domain, 6 entropy, 7 camera (an empty slot when the person said no), then the GPU's three and sound out, which it does not use.
 
-mod camera;
+// The camera endpoint's bytes and its list, shared with every holder (crates/camera); `camera::` throughout as before.
+use ferros_camera as camera;
 mod gpu;
 mod hold;
 mod mount;
@@ -97,6 +98,11 @@ impl lumis_core::RowSource for SlitRows<'_> {
         let r = y - self.first;
         out.copy_from_slice(&self.band[r * self.width..(r + 1) * self.width]);
     }
+}
+
+/// The readout's line and least frame as RAW video paces by them (ferros_clip `Line`), from the list's numbers; from a driver before them, the binned main paces by ferros_clip's own exact line and the rest record no video.
+fn line_of(cam: &camera::Camera) -> Option<ferros_clip::Line> {
+    cam.line_ps.zip(cam.fll_least).map(|(ps, least)| ferros_clip::Line::of_ps(ps, least)).or_else(|| (cam.id == 0 && cam.mode == 0).then_some(ferros_clip::MAIN_LINE))
 }
 
 /// The camera opened again for whole frames, after a slit's open that failed or gave no slit ring (that one closed first): Lumis ends if it fails too, keeping what is encoded.
@@ -424,7 +430,7 @@ fn src_is_slit(got: &Got) -> bool {
 
 /// Whether the camera records a stacked CLIP (the owner, 2026-11-23: two controls; an exposure of two of the camera's fastest frames or more stacks them, a clip frame each exposure): CLIP, not Slitscan (its slits are their own open), and an exposure at least twice the readout's fastest frame (its line times fll_least). Such a clip is never paced at the open (the camera runs at its fastest, its frame held to the exposure by SET 5) and is recorded by `stack`, not the paced recorder.
 fn stacked_clip(header: &[u64], cam: &camera::Camera) -> bool {
-    let fastest_ns = cam.line.map_or(0, |l| l.ns_of(l.fll_least));
+    let fastest_ns = line_of(cam).map_or(0, |l| l.ns_of(l.fll_least));
     let exposure_ns = (f64::from_bits(header[lumis_core::shared_memory::EXPOSURE_TIME_MS_IDX]) * 1e6) as u64;
     lumis_core::shared_memory::is_clip(header) && !wants_slits(header) && fastest_ns > 0 && exposure_ns >= 2 * fastest_ns
 }
@@ -1249,7 +1255,7 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         integrator.header[CURRENT_MODE_IDX] = RawMode::Slitscan as u64;
     }
     // RAW video on any binned Bayer readout (mode 0: the pacing's open is the binned kind's) whose line the driver gives (ferros_clip `Line`, forge 117fadb5: each camera paced by its own clock, the GPU coding every binned Bayer readout), its frames read in place from the view; the FPS slider to its fastest whole frame (the Pro: the main 60, the ultrawide 48, the tele 51, the front 33). Quad readouts record none: the GPU codes Bayer only.
-    let line = cam.line.filter(|l| cam.mode == 0 && cam.cfa_period == 2 && l.fps_most() != 0 && matches!(src, Source::View { .. }));
+    let line = line_of(&cam).filter(|l| cam.mode == 0 && cam.cfa_period == 2 && l.fps_most() != 0 && matches!(src, Source::View { .. }));
     let video_ok = line.is_some();
     if let Some(l) = line {
         lumis_core::platform::set_video_fps_most(l.fps_most() as u64);
@@ -1905,7 +1911,7 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
             println!("lumis: the camera did not take exposure {shutter_ns} ns");
         }
         // A stacked CLIP's cadence exact (the owner, 2026-11-23: "always floor and use that"): the camera's frame held at the exposure / n, n the whole frames of the longer of the shutter and the camera's fastest frame that fit in the exposure, so n frames fill it exactly (`set_frame`), and the integrator told n (`set_frames_held`). An exposure under two of the camera's fastest frames is one frame each, paced at the open as ever; every other mode runs at the fastest: no hold.
-        let fastest_ns = cam.line.map_or(0, |l| l.ns_of(l.fll_least));
+        let fastest_ns = line_of(&cam).map_or(0, |l| l.ns_of(l.fll_least));
         let exposure_ns = (f64::from_bits(integrator.header[lumis_core::shared_memory::EXPOSURE_TIME_MS_IDX]) * 1e6) as u64;
         let want_hold = (stacked_clip(&integrator.header, &cam) && !src.is_slit()).then(|| {
             // WHY the maxes: a frame is never shorter than the camera's fastest; a shutter longer than the exposure (capped only while recording) is the exposure's one frame.
@@ -2881,10 +2887,6 @@ fn list() -> Vec<camera::Camera> {
         Ok(mut c) => {
             // Each camera's readouts together, the binned one first (Android's order: the menu shows a lens by its first readout and offers the rest on its page).
             c.sort_by_key(|c| (c.id, c.mode));
-            // A driver from before the lines: the binned main paces by ferros_clip's own line; the rest record no video.
-            for r in c.iter_mut().filter(|r| r.line.is_none() && r.id == 0 && r.mode == 0) {
-                r.line = Some(ferros_clip::MAIN_LINE);
-            }
             println!("lumis: {} readouts listed", c.len());
             for (k, r) in c.iter().enumerate() {
                 println!("lumis: readout {k}: {} (camera {}), mode {}, {} x {}, filter period {}, rotation {}, facing {}, exposures {} ns to {} ns", r.name, r.id, r.mode, r.width, r.height, r.cfa_period, r.rotation, r.facing, r.exposure_min, r.exposure_max);

@@ -1301,6 +1301,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros_camera"
+version = "0.1.0"
+dependencies = [
+ "ferros_sys",
+ "vsf",
+]
+
+[[package]]
 name = "ferros_clip"
 version = "0.1.0"
 dependencies = [
@@ -2727,6 +2735,7 @@ name = "lumis-ferros"
 version = "0.2.80"
 dependencies = [
  "blake3",
+ "ferros_camera",
  "ferros_clip",
  "ferros_fluor",
  "ferros_items",
