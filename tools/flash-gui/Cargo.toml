@@ -19,6 +19,8 @@ ferros-flash = { path = "../flash" }
 fluor = { path = "../../../fluor", features = ["host-winit"] }
 # The mark's analytic shapes (logo.vsf) drawn by vsf's own rasterizer, and the VSF screen capture (`--snap`).
 vsf = { path = "../../../vsf", features = ["raster"] }
+# The window's ground: the ferros wallpaper, the picture a device makes a person from a seed (crates/wallpaper), drawn here on the CPU.
+wallpaper = { path = "../../crates/wallpaper" }
 # Fetching the release and its files, and `send the log` (one POST to fgtw.org/report): rustls and the web's roots, as the CLI.
 ureq = { version = "2", default-features = false, features = ["tls"] }
 

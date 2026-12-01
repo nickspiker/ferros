@@ -13,6 +13,7 @@
 mod detect;
 mod fetch;
 mod mark;
+mod wall;
 mod snap;
 mod tick;
 
@@ -36,9 +37,12 @@ use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
 use fluor::text::{TextRenderer, TextStyle};
 use fluor::widgets::Button;
 use mark::Mark;
+use wall::Wall;
 use tick::Tick;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The mark as the repo keeps it (assets/logo.vsf, tools/logo-vsf from assets/logo.svg): the orb and the front page's mark from the first frame, with no release reached yet; the release's own copy takes over when it comes.
+const LOGO: &[u8] = include_bytes!("../../../assets/logo.vsf");
 /// Where the release lives unless `--release` names another place (tools/flash/publish.sh).
 const BASE: &str = "https://get.ferros.org";
 
@@ -56,12 +60,17 @@ const BODY: u32 = g2t(118, 114, 106);
 const QUIET: u32 = g2t(84, 82, 78);
 /// The one warm glow.
 const GLOW: u32 = g2t(232, 150, 64);
+/// The glow behind the mark: VSF red, the primary itself (owner, 2026-11-30: "VSF red for the glow behind the logo").
+const MARK_GLOW: u32 = g2t(255, 0, 0);
 const GREY: u32 = g2t(98, 98, 100);
 const AMBER: u32 = g2t(216, 152, 48);
 const WARM: u32 = g2t(228, 178, 120);
 const ORANGE: u32 = g2t(238, 120, 28);
 /// The button's resting fill; hover and held are derived from it by fluor.
-const BUTTON: u32 = g2t(92, 56, 24);
+/// The pill as the attest screen has it: a dark warm grey.
+const BUTTON: u32 = g2t(59, 53, 54);
+/// The veil over the wallpaper, three quarters dark, so the words stay readable on it.
+const VEIL: u32 = (((3 << 6) as u32) << 24) | 0x00FF_FFFF;
 /// The dot of a ticked box or a chosen radio button: the warm light's own colour, as a fill.
 const TICK: u32 = GLOW;
 
@@ -72,6 +81,8 @@ const BREATH_FRAMES: u32 = 1 << 9;
 enum UserEvent {
     Device(Device),
     Release(Result<fetch::Fetched, String>),
+    /// The wallpaper drawn at a size (wall.rs).
+    Wall(Wall),
     Sent(Result<[u8; 32], String>),
 }
 
@@ -228,6 +239,11 @@ struct App {
     screen: Screen,
     device: Device,
     mark: Option<Mark>,
+    /// The mark again, drawn at the orb's size for the chrome (one Mark holds one size).
+    orb: Option<Mark>,
+    /// The ground (wall.rs), and the size a render is under way at, if one is.
+    wall: Option<Wall>,
+    wall_at: Option<(usize, usize)>,
     /// The release fetch has answered, one way or the other.
     release_settled: bool,
     /// Shown frames, the glow's phase.
@@ -259,7 +275,9 @@ impl Layout {
     fn of(v: Viewport) -> Layout {
         let (w, h) = (v.width_px as f32, v.height_px as f32);
         let y0 = strip_height(v);
-        Layout { w, y0, hh: h - y0, span: v.effective_span(), margin: w / (1 << 4) as f32, body: w / 50., quiet: w / 48. }
+        // Sizes from the effective span, which carries the zoom (Ctrl and plus or minus): the words, the mark and the controls grow with it; the places stay fractions of the window.
+        let s = v.effective_span();
+        Layout { w, y0, hh: h - y0, span: s, margin: w / (1 << 4) as f32, body: s / 52., quiet: s / 50. }
     }
     fn cx(&self) -> f32 {
         self.w * 0.5
@@ -279,7 +297,7 @@ impl Layout {
 impl App {
     fn new(base: String, snap: Option<String>, screen: Screen, device: Device, log: Log) -> App {
         let mut hits = HIT_NONE;
-        let chrome = DefaultChrome::with_depth(Viewport::new(1, 1), "ferros", None, None, &mut hits);
+        let chrome = DefaultChrome::with_depth(Viewport::new(1, 1), "ferros flashey tool", None, None, &mut hits);
         let consent = Tick::new(&mut hits, false, false);
         let fails = Tick::new(&mut hits, true, true);
         let whole = Tick::new(&mut hits, true, false);
@@ -291,7 +309,10 @@ impl App {
             base,
             screen,
             device,
-            mark: None,
+            mark: Mark::read(LOGO).ok(),
+            orb: Mark::read(LOGO).ok(),
+            wall: None,
+            wall_at: None,
             release_settled: false,
             frame: 0,
             snap,
@@ -314,6 +335,38 @@ impl App {
             b.set_enabled(self.device.seen());
             b
         });
+    }
+
+    /// The wallpaper at the window's size, drawn on its thread when none is under way and the one held is another size; the picture comes back as `UserEvent::Wall`.
+    fn want_wall(&mut self) {
+        let (w, h) = (self.viewport.width_px as usize, self.viewport.height_px as usize);
+        if w == 0 || h == 0 || self.wall_at.is_some() || self.wall.as_ref().is_some_and(|k| (k.w, k.h) == (w, h)) {
+            return;
+        }
+        let Some(proxy) = self.proxy.clone() else { return };
+        self.wall_at = Some((w, h));
+        wall::start(w, h, move |k| {
+            let _ = proxy.send(UserEvent::Wall(k));
+        });
+    }
+
+    /// The chrome's orb from the mark at the orb's own size (owner, 2026-11-30: "use the ferros logo for the top left orb"): the slot is laid out once an icon is there, so a one-pixel icon opens it first, then the mark is drawn at the radius the chrome gives and handed in.
+    fn place_orb(&mut self) {
+        let Some(m) = &mut self.orb else { return };
+        if self.ui.chrome.app_icon.is_none() {
+            self.ui.chrome.app_icon = Some(fluor::host::icon::Icon { width: 1, height: 1, pixels: vec![0] });
+            self.ui.chrome.resize(self.viewport);
+        }
+        let Some((_, _, r)) = self.ui.chrome.orb_geometry() else { return };
+        let side = (2 * r) as usize;
+        if side == 0 || self.ui.chrome.app_icon.as_ref().is_some_and(|i| i.width as usize == side) {
+            return;
+        }
+        m.draw(side);
+        // The icon's bytes: α and the three darknesses at 8 bits from the 16.
+        let pixels = m.pixels.iter().map(|&p| { let c = p.channels(); (p.alpha() >> 8) << 24 | (c[0] >> 8) << 16 | (c[1] >> 8) << 8 | (c[2] >> 8) }).collect();
+        self.ui.chrome.app_icon = Some(fluor::host::icon::Icon { width: side as u32, height: side as u32, pixels });
+        self.ui.chrome.resize(self.viewport);
     }
 
     /// The silhouette's colour for the device's state.
@@ -460,6 +513,7 @@ impl FluorApp<G2t16> for App {
     fn init(&mut self, ctx: &mut Context) {
         self.viewport = ctx.viewport;
         self.ui.chrome.resize(ctx.viewport);
+        self.place_orb();
         self.place_buttons();
         let Some(proxy) = self.proxy.clone() else { return };
         // A pretended device (`--pretend`) stands in for the detector; otherwise the detector runs for the life of the window.
@@ -470,12 +524,16 @@ impl FluorApp<G2t16> for App {
         fetch::start(self.base.clone(), move |r| {
             let _ = proxy.send(UserEvent::Release(r));
         });
+        self.want_wall();
     }
+
 
     fn on_resize(&mut self, _w: u32, _h: u32, ctx: &mut Context) {
         self.viewport = ctx.viewport;
         self.ui.chrome.resize(ctx.viewport);
+        self.place_orb();
         self.place_buttons();
+        self.want_wall();
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Context) -> EventResponse {
@@ -568,7 +626,13 @@ impl FluorApp<G2t16> for App {
                         let commit: String = f.release.commit.iter().map(|b| format!("{b:02x}")).collect();
                         note(&self.log, Ev::info("release", "the release is signed: channel {}, commit {}, A#{} files").t(&f.release.channel).t(&commit).n(f.release.artefacts.len() as u64).id("channel", &f.release.channel).id("commit", &commit));
                         match f.logo.as_deref().map(Mark::read) {
-                            Some(Ok(m)) => self.mark = Some(m),
+                            Some(Ok(m)) => {
+                                self.mark = Some(m);
+                                // The orb too, drawn again at its size from the release's copy.
+                                self.orb = f.logo.as_deref().and_then(|b| Mark::read(b).ok());
+                                self.ui.chrome.app_icon = None;
+                                self.place_orb();
+                            }
                             Some(Err(e)) => note(&self.log, Ev::warn("release", "the mark does not read: {}").t(&e)),
                             None => note(&self.log, Ev::info("release", "no mark in this release")),
                         }
@@ -576,6 +640,12 @@ impl FluorApp<G2t16> for App {
                     Err(e) => note(&self.log, Ev::warn("release", "no release: {}").t(&e)),
                 }
                 self.release_settled = true;
+            }
+            UserEvent::Wall(k) => {
+                self.wall = Some(k);
+                self.wall_at = None;
+                // The window may have changed size while it was drawn.
+                self.want_wall();
             }
             UserEvent::Sent(r) => {
                 self.answer = Some(match r {
@@ -655,7 +725,6 @@ impl FluorApp<G2t16> for App {
             Screen::Welcome => {
                 // The front page, lean (owner, 2026-11-30: "they're already running the installer so obviously they get what's going on"): the mark, the device as it is seen, one sentence, the button, the log line. The thesis stays on ferros.org, where they came from; the consent that counts is "Erase and install" at the step that erases.
                 let q = l.quiet;
-                let body = TextStyle::new(l.body, BODY);
                 let (side, gap) = (q * 1.1, q * 0.6);
                 let style = TextStyle::new(q, BODY);
                 let radio = TextStyle::new(q * 0.95, fade(BODY, u));
@@ -666,7 +735,7 @@ impl FluorApp<G2t16> for App {
                 let unfolded = u * (q * 1.9 + q * 1.6 + fact_lines.len() as f32 * q * 0.85 * 1.45);
                 let box_y = l.y(0.775) - unfolded;
                 let sentence_y = box_y - q * 2.2;
-                text.draw_text_center(&mut canvas, "This replaces all things Android and erases the device.", l.cx(), sentence_y, &body, None, None);
+                text.draw_text_center(&mut canvas, "This replaces all things Android and erases the device.", l.cx(), sentence_y, &TextStyle::new(l.body, TITLE), None, None);
 
                 let x0 = l.cx() - (side + gap + text.measure_text(CONSENT_WORDS, &style)) * 0.5;
                 consent.draw(&mut canvas, text, x0, box_y, side, gap, CONSENT_WORDS, &style, 1., Some(&mut hit_map[..]));
@@ -691,8 +760,8 @@ impl FluorApp<G2t16> for App {
                         glow(&mut canvas, b.center_x, b.center_y, b.width * 0.5, b.height * 0.9, 1. / (1 << 3) as f32, GLOW);
                     }
                 }
-                // The device, as the cable shows it, filling the room between the mark and the sentence.
-                let top = l.y(0.17);
+                // The device, as the cable shows it, in the room between the mark and the sentence.
+                let top = l.y(0.44);
                 let sh = soft_height(sentence_y - l.body * 1.6 - top, l.body * 2.);
                 silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * 1.3 * sh / (l.hh * 0.3));
             }
@@ -731,12 +800,20 @@ impl FluorApp<G2t16> for App {
             }
         }
 
-        // The mark, under the words, from the release's own logo document.
+        // The mark, under the words, from the release's own logo document: on the front page the centrepiece, as the attest screen's orb is, a third of the span wide with the warm glow breathing behind it; on the steps screen small at the top.
+        let (mark_side, mark_cy) = match self.screen {
+            Screen::Welcome => {
+                // A third of the span, or less in a short window: the harmonic mean with the room between the strip and the silhouette, smooth and biased to the smaller.
+                let (a, b) = (l.span / 3., l.y(0.42) - l.y(0.05));
+                ((2. * a * b / (a + b)) as usize, l.y(0.24))
+            }
+            Screen::Steps => (l.mark_side(), l.y(0.085)),
+        };
         if let Some(m) = &mut self.mark {
-            let side = l.mark_side();
+            let side = mark_side;
             m.draw(side);
             // Inside the frame by the layout's own numbers: the side is span/8 and span is at most twice the shorter edge, so half of it is at most an eighth of the height, and the centre sits at the strip (a sixteenth of the span) plus 8.5 % of what is under it, at half the width.
-            let (x0, y0) = ((l.cx() - side as f32 * 0.5) as usize, (l.y(0.085) - side as f32 * 0.5) as usize);
+            let (x0, y0) = ((l.cx() - side as f32 * 0.5) as usize, (mark_cy - side as f32 * 0.5) as usize);
             for y in 0..side {
                 for x in 0..side {
                     let i = (y0 + y) * w + x0 + x;
@@ -746,17 +823,29 @@ impl FluorApp<G2t16> for App {
             canvas.damage.add_bounds(x0, y0, x0 + side, y0 + side);
         }
 
-        // The one warm glow behind the title, breathing with the shown frames: its peak swings between 1/8 and 1/4 on a sine of the frame count, C∞ in time as in space.
-        if self.screen == Screen::Steps {
-            let phase = self.frame as f32 * (core::f32::consts::TAU / BREATH_FRAMES as f32);
-            let peak = (1. / (1 << 3) as f32) * (1.5 + 0.5 * phase.sin());
-            glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW);
+        // The one warm glow, breathing with the shown frames (its peak between 1/8 and 1/4 on a sine of the frame count, C∞ in time as in space): behind the big mark on the front page, behind the title on the steps screen.
+        let phase = self.frame as f32 * (core::f32::consts::TAU / BREATH_FRAMES as f32);
+        let peak = (1. / (1 << 3) as f32) * (1.5 + 0.5 * phase.sin());
+        match self.screen {
+            Screen::Welcome => glow(&mut canvas, l.cx(), mark_cy, mark_side as f32 * 0.8, mark_side as f32 * 0.8, peak, MARK_GLOW),
+            Screen::Steps => glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW),
         }
 
-        // The canvas itself, last: opaque, so every pixel is finished.
+        // The ground, last: the veil, the wallpaper under it where it has landed (a size behind the window's is stretched to it until the new one comes), then the canvas colour, opaque, so every pixel is finished.
+        fill_rect(&mut canvas, 0, 0, w as isize, h as isize, VEIL, None, None);
+        if let Some(k) = &self.wall {
+            for y in 0..h {
+                let row = (y * k.h / h) * k.w;
+                for x in 0..w {
+                    let i = y * w + x;
+                    canvas.pixels[i] = canvas.pixels[i].under(k.pixels[row + x * k.w / w], BlendMode::Normal);
+                }
+            }
+            canvas.damage.add_bounds(0, 0, w, h);
+        }
         fill_rect(&mut canvas, 0, 0, w as isize, h as isize, BG, None, None);
 
-        if self.release_settled {
+        if self.release_settled && self.wall.is_some() {
             if let Some(path) = self.snap.take() {
                 match snap::write(&path, target, w, h) {
                     Ok(()) => eprintln!("ferros-flash-gui: the frame is in {path}"),
