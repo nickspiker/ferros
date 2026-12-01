@@ -330,7 +330,8 @@ impl Client {
         if !st.present || self.space_ready().is_none() || !self.space.settled {
             return alloc::vec![fx::NOT_PRESENT];
         }
-        let people = ferros_space::people_for(&self.space.space, &st.developer, &st.option);
+        let Some(kk) = self.kind_key() else { return alloc::vec![fx::NOT_PRESENT] };
+        let people = ferros_space::people_for(&self.space.space, &kk, &st.developer, &st.option);
         match fgtw::people::doc(&people, eagle()) {
             Ok(doc) => {
                 let mut r = alloc::vec![fx::OK];
@@ -438,7 +439,8 @@ impl Client {
         let p = Person { name: name.clone(), ..found.clone() };
         self.facets.adding = None;
         let me = self.me;
-        if ferros_space::put_person(&mut self.space.space, &me, &p, eagle()) {
+        let Some(kk) = self.kind_key() else { return };
+        if ferros_space::put_person(&mut self.space.space, &kk, &me, &p, eagle()) {
             self.space_keep();
             self.space_to_fleet();
             self.space_seed(true);
@@ -450,9 +452,21 @@ impl Client {
         self.log.line();
     }
 
+    /// The person's people in the space's order: none while no fleet key is held to read the space with.
+    pub(crate) fn people_here(&self) -> Vec<Person> {
+        self.kind_key().map_or_else(Vec::new, |kk| ferros_space::people(&self.space.space, &kk))
+    }
+
+    /// A kist's people as its card shows them: all of them (true) or the chosen ones, and the handle proofs picked; all and none picked while no fleet key is held.
+    fn kist_people(&self, developer: &[u8; 32], option: &[u8; 32]) -> (bool, Vec<[u8; 32]>) {
+        let Some(kk) = self.kind_key() else { return (true, Vec::new()) };
+        let s = &self.space.space;
+        (ferros_space::people_all(s, &kk, developer, option), ferros_space::chosen(s, &kk, developer, option))
+    }
+
     /// Op 25: the People page: [the last add's state][count u8][count × ([handle proof 32][name length u8][name, UTF-8])], in the space's order.
     pub fn people_reply(&self) -> Vec<u8> {
-        let people = ferros_space::people(&self.space.space);
+        let people = self.people_here();
         let mut r = alloc::vec![self.facets.state, people.len().min(255) as u8];
         for p in people.iter().take(255) {
             r.extend_from_slice(&p.handle_proof);
@@ -465,16 +479,15 @@ impl Client {
 
     /// Ops 36 and 37 (docs/NO-CEILINGS.md step 7, U3): the People page's and a kist's card's people a page at a time, every one of them in as many calls as it takes: [the last add's state, or all u8][the people in all u32 LE][rows u16 LE][rows as op 25's, or op 27's with the chosen byte], from person `skip` on, as many rows as fit `PEOPLE_PAGE`. Ops 25 and 27 stay for a map from before, their count a byte.
     pub fn people_page(&self, skip: usize) -> Vec<u8> {
-        let people = ferros_space::people(&self.space.space);
+        let people = self.people_here();
         page(self.facets.state, &people, skip, None)
     }
 
     /// Op 37 [developer 32][option 32][skip u32 LE], as `people_page` with each person's chosen byte.
     pub fn kist_people_page(&self, developer: &[u8; 32], option: &[u8; 32], skip: usize) -> Vec<u8> {
-        let s = &self.space.space;
-        let picked = ferros_space::chosen(s, developer, option);
-        let people = ferros_space::people(s);
-        page(ferros_space::people_all(s, developer, option) as u8, &people, skip, Some(&picked))
+        let (all, picked) = self.kist_people(developer, option);
+        let people = self.people_here();
+        page(all as u8, &people, skip, Some(&picked))
     }
 
     /// Op 26 [handle proof 32]: a person removed from the person's people. → [0 done, 1 before the first pull].
@@ -482,8 +495,8 @@ impl Client {
         if self.space_ready().is_none() || !self.space.settled {
             return 1;
         }
-        let me = self.me;
-        if ferros_space::drop_person(&mut self.space.space, &me, hp, eagle()) {
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if ferros_space::drop_person(&mut self.space.space, &kk, &me, hp, eagle()) {
             self.space_keep();
             self.space_to_fleet();
             self.space_seed(true);
@@ -496,10 +509,9 @@ impl Client {
 
     /// Op 27 [developer 32][option 32]: a kist's card's people: [all u8][count u8][count × ([handle proof 32][chosen u8][name length u8][name])], every one of the person's people with whether the kist has them picked.
     pub fn kist_people_reply(&self, developer: &[u8; 32], option: &[u8; 32]) -> Vec<u8> {
-        let s = &self.space.space;
-        let picked = ferros_space::chosen(s, developer, option);
-        let people = ferros_space::people(s);
-        let mut r = alloc::vec![ferros_space::people_all(s, developer, option) as u8, people.len().min(255) as u8];
+        let (all, picked) = self.kist_people(developer, option);
+        let people = self.people_here();
+        let mut r = alloc::vec![all as u8, people.len().min(255) as u8];
         for p in people.iter().take(255) {
             r.extend_from_slice(&p.handle_proof);
             r.push(picked.contains(&p.handle_proof) as u8);
@@ -515,10 +527,10 @@ impl Client {
         if self.space_ready().is_none() || !self.space.settled {
             return 1;
         }
-        let (me, now) = (self.me, eagle());
+        let (me, now, Some(kk)) = (self.me, eagle(), self.kind_key()) else { return 1 };
         let changed = match (all, pick) {
-            (Some(all), _) => ferros_space::set_people_all(&mut self.space.space, &me, developer, option, all, now),
-            (None, Some((hp, on))) => ferros_space::set_chosen(&mut self.space.space, &me, developer, option, &hp, on, now),
+            (Some(all), _) => ferros_space::set_people_all(&mut self.space.space, &kk, &me, developer, option, all, now),
+            (None, Some((hp, on))) => ferros_space::set_chosen(&mut self.space.space, &kk, &me, developer, option, &hp, on, now),
             (None, None) => false,
         };
         if changed {

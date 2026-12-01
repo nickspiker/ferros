@@ -2,24 +2,26 @@
 //!
 //! The space itself (facts, merge, seal, reconcile) is fgtw's (`fgtw::space`), shared by every client of a fleet. This crate is ferros's vocabulary for it and the sync between it and the device's own copy, the files ferros's programs read and write:
 //!
-//! | Kind | Id | Value | The device's copy |
+//! | Kind (its words, [`kinds`]) | Id | Value | The device's copy |
 //! |---|---|---|---|
-//! | `KIST` | developer `ke`, option `hp` | capsule `hb`, name `a`, then per want (slot order) right `u`, reason `a` | a `kist` section of `kists.list` |
-//! | `ANSWER` | developer, option, right `u` | granted `u` (1 or 0); the entry's stamp is when | a want's answer in `kists.list`, or an unstowed kist's kept answer (its `kept` section) |
-//! | `DEFAULT` | right `u` | on `u` | `kists.list`'s `defaults` |
-//! | `PLACE` | scope `ke`, then `d` "settings" or developer, option | x, y `i` (world ×256), radius `i`, turn cos, sin `i` (Q14) | the map's deck document (`map.deck`, ferros_kept::deck: the map its one writer), read; the fleet's places written to `map.deck.synced` for the map to take. The id stays (developer, option) so a fleet device on an older build still syncs; moving it to the circle's `ht` is a later step (coordinator, 2026-11-20) |
-//! | `VIEW` | scope `ke` | x, y, cos, sin `i` | `map.view`, a `view` document |
-//! | `DECK_SYNC` | a device `ke` | on `u` | none: the space's own, set from settings |
-//! | `DEPART` | the leaving device `ke` | its signed departure request `v`, or once denied the signed deny | none: the identity service's own (payloads/fgtw), so a member answers it wherever it is |
-//! | `ZONE` | the fleet's scope `ke` | automatic `u` (1 or 0), then the IANA id by hand `a` when there is one | none: the identity service writes it to the kernel (SYS_ZONE op 4) on each device, which follows it unless its settings say otherwise |
-//! | `LANG` | the fleet's scope `ke` | the language `wl` (its ISO 639-3 code) | none: the identity service writes it to the kernel (SYS_LANG op 2) on each device, which follows it unless its settings say otherwise |
-//! | `DND` | the fleet's scope `ke` | on `u` (1 or 0) | none: the identity service writes it to the kernel (preference 40) on each device |
-//! | `BASE` | the fleet's scope `ke` | the number base `u` (tatau's code: 10 arabic, 12 DMS, 16 hex, G#8C DLS) | none: the identity service writes it to the kernel (SYS_BASE op 2) on each device, which follows it unless its settings say otherwise |
-//! | `PIN` | developer `ke` | the bundle's commitment `hp`, then the developer's name `a` when their first kist gave one; the entry's stamp is when it was pinned | a `pin` section of `kists.list` (trust on first stow) |
-//! | `PERSON` | the handle proof `hP` | the person (fgtw::people::Person) wrapped `v'W'`: the pinned identity key, the genesis, the fleet it folded to, the name the person gave them | none: the identity service's own (payloads/fgtw), written by the system's add-a-person sheet, served to a kist granted `people` (docs/FACETS.md "People") |
-//! | `PEOPLE` | developer `ke`, option `hp` | all `u` (1) or chosen (0); all while unset | none: the kist's card |
-//! | `CHOSEN` | developer, option, the person's handle proof `hP` | `u` 1 while picked, a tombstone once unpicked | none: the kist's card's chooser |
-//! | fgtw's own kind 255 (`fgtw::person::KIND`) | the person key's id `hb` | when it was minted `e`, the fleet key's fingerprint `hb`, the key sealed under the fleet key `v'X'` | none: the identity service's own (payloads/fgtw), opened at attest and handed to the kernel (docs/FACETS.md D0) |
+//! | kist | developer `ke`, option `hp` | capsule `hb`, name `a`, then per want (slot order) right `u`, reason `a` | a `kist` section of `kists.list` |
+//! | kist answer | developer, option, right `u` | granted `u` (1 or 0); the entry's stamp is when | a want's answer in `kists.list`, or an unstowed kist's kept answer (its `kept` section) |
+//! | right default | right `u` | on `u` | `kists.list`'s `defaults` |
+//! | deck place | scope `ke`, then `d` "settings" or developer, option | x, y `i` (world ×256), radius `i`, turn cos, sin `i` (Q14) | the map's deck document (`map.deck`, ferros_kept::deck: the map its one writer), read; the fleet's places written to `map.deck.synced` for the map to take. The id stays (developer, option) so a fleet device on an older build still syncs; moving it to the circle's `ht` is a later step (coordinator, 2026-11-20) |
+//! | deck view | scope `ke` | x, y, cos, sin `i` | `map.view`, a `view` document |
+//! | deck sync | a device `ke` | on `u` | none: the space's own, set from settings |
+//! | fleet departure | the leaving device `ke` | its signed departure request `v`, or once denied the signed deny | none: the identity service's own (payloads/fgtw), so a member answers it wherever it is |
+//! | time zone | the fleet's scope `ke` | automatic `u` (1 or 0), then the IANA id by hand `a` when there is one | none: the identity service writes it to the kernel (SYS_ZONE op 4) on each device, which follows it unless its settings say otherwise |
+//! | language | the fleet's scope `ke` | the language `wl` (its ISO 639-3 code) | none: the identity service writes it to the kernel (SYS_LANG op 2) on each device, which follows it unless its settings say otherwise |
+//! | do not disturb | the fleet's scope `ke` | on `u` (1 or 0) | none: the identity service writes it to the kernel (preference 40) on each device |
+//! | number base | the fleet's scope `ke` | the number base `u` (tatau's code: 10 arabic, 12 DMS, 16 hex, G#8C DLS) | none: the identity service writes it to the kernel (SYS_BASE op 2) on each device, which follows it unless its settings say otherwise |
+//! | developer pin | developer `ke` | the bundle's commitment `hp`, then the developer's name `a` when their first kist gave one; the entry's stamp is when it was pinned | a `pin` section of `kists.list` (trust on first stow) |
+//! | person | the handle proof `hP` | the person (fgtw::people::Person) wrapped `v'W'`: the pinned identity key, the genesis, the fleet it folded to, the name the person gave them | none: the identity service's own (payloads/fgtw), written by the system's add-a-person sheet, served to a kist granted `people` (docs/FACETS.md "People") |
+//! | kist people | developer `ke`, option `hp` | all `u` (1) or chosen (0); all while unset | none: the kist's card |
+//! | chosen person | developer, option, the person's handle proof `hP` | `u` 1 while picked, a tombstone once unpicked | none: the kist's card's chooser |
+//! | person key (fgtw::person) | the person key's id `hb` | when it was minted `e`, the fleet key's fingerprint `hb`, the key sealed under the fleet key `v'X'` | none: the identity service's own (payloads/fgtw), opened at attest and handed to the kernel (docs/FACETS.md D0) |
+//!
+//! Every kind is fgtw's registry's (`fgtw::space::kinds`): its id in the space the BLAKE3 keyed hash of its words under the person's kind key, derived one way from the fleet key (owner, 2026-12-01: no numbered kinds), so every reader and writer here takes the kind key ([`KindKey`]) the identity service derives where it holds the fleet key.
 //!
 //! The scope of a place and the view is the fleet's (`FLEET`, 32 zero bytes) on every device whose deck sync is on (the default), and the device's own key on one where the person switched it off, so that device keeps an arrangement of its own, which follows it through a reset all the same.
 //!
@@ -34,39 +36,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use ferros_kist::{Kist, Kists, RIGHTS};
 use fgtw::people::Person;
-use fgtw::space::{reconcile, Baseline, Entry, Fact, Space, Write};
+use fgtw::space::{reconcile, Baseline, Fact, Kind, Space, Write};
 use vsf::VsfType;
 
 pub use fgtw::space;
+pub use fgtw::space::kinds::{self, kind_key, KindKey};
 
-/// The kinds of fact in the person's space, as ferros writes them (the table above).
-pub mod kind {
-    pub const KIST: u8 = 0;
-    pub const ANSWER: u8 = 1;
-    pub const DEFAULT: u8 = 2;
-    pub const PLACE: u8 = 3;
-    pub const VIEW: u8 = 4;
-    pub const DECK_SYNC: u8 = 5;
-    /// A member leaving the fleet: its signed departure request, carried by the space to every member wherever it is (owner, 2026-11-09: "broadcast to the devices like a regular message"), approved or denied on any of them, no words (owner, 2026-11-10); once denied, the signed deny in its place; gone once the Remove is published or the device is no longer a member.
-    pub const DEPART: u8 = 6;
-    /// The person's time zone (owner, 2026-11-10: "it's per identity, you can uncheck and set per device tho"): automatic (each device finds its own from its network, then GPS) or a zone by hand; written to each device that follows it, never read back from one (settings flow identity to device only).
-    pub const ZONE: u8 = 7;
-    /// The person's language (SETTINGS.md, as the zone: "per identity, you can uncheck and set per device"): chosen on the language page of a device that follows it, written to each device that follows it, never read back from one.
-    pub const LANG: u8 = fgtw::prefs::LANG;
-    /// A developer the person trusted on first stow (owner, 2026-11-10): the commitment of the key bundle that developer's first kist carried, so every device of theirs refuses a kist from that key with another bundle. An unstow keeps it.
-    pub const PIN: u8 = 9;
-    /// Do not disturb (owner, 2026-11-11: "a fleet/identity preference so it follows the person"): the person's one switch, set from the quick row of any of their devices, written to each device (the kernel's preference 40), never read back from one.
-    pub const DND: u8 = 10;
-    /// One of the person's people (docs/FACETS.md "People", D5): the pin-set Photon keeps of a contact (handle proof, pinned identity key, genesis, the fleet it folded to) and the name the person gave them (fgtw::people::Person). Added only on the system's add-a-person sheet, never by a kist; synced to every device of theirs; served to a kist granted `people` by the identity service.
-    pub const PERSON: u8 = 11;
-    /// A kist's people, all or chosen (FACETS.md "People": "all, or the ones you choose"), by kist identity, beside its answers.
-    pub const PEOPLE: u8 = 12;
-    /// A person the person picked for a kist whose people are the chosen ones, by kist identity and the person's handle proof; a tombstone once unpicked.
-    pub const CHOSEN: u8 = 13;
-    /// The person's number base (SETTINGS.md "The number base", 2026-11-22: settings flow identity to device only, as the language): chosen on the settings page of a device that follows it, written to each device that follows it, never read back from one.
-    pub const BASE: u8 = fgtw::prefs::BASE;
-    /// The person's own preferred name and avatar pin (the owner, 2026-11-26: kept by whatever manages the identity, so every kist sees them and they stay stable across device changes), one entry per field, read and written thru fgtw::profile (`own`, `set_own`), which Photon uses too.
-    pub const SELF: u8 = fgtw::profile::SELF;
+/// A write stamped past the fact's last write (`now`, or one past the entry it replaces), so the person's latest choice wins the merge whatever the clocks say (a Lamport step: see fgtw::space::reconcile).
+fn stamp(space: &Space, key: &KindKey, kind: &Kind, id: &[VsfType], now: i64) -> i64 {
+    space.get(&kind.id(key), id).map_or(now, |e| now.max(e.updated + 1))
 }
 
 /// The scope of the fleet's shared arrangement.
@@ -153,39 +131,44 @@ pub fn depart_id(device: &[u8; 32]) -> Vec<VsfType> {
 }
 
 /// `device`'s departure request into the space (written by that device). Whether the space changed.
-pub fn put_depart(space: &mut Space, device: &[u8; 32], request: &[u8], now: i64) -> bool {
+pub fn put_depart(space: &mut Space, key: &KindKey, device: &[u8; 32], request: &[u8], now: i64) -> bool {
     let value = vec![VsfType::v(b'b', request.to_vec())];
-    if space.get(kind::DEPART, &depart_id(device)).is_some_and(|e| !e.gone && e.value == value) {
+    if space.get(&kinds::FLEET_DEPARTURE.id(key), &depart_id(device)).is_some_and(|e| !e.gone && e.value == value) {
         return false;
     }
-    let updated = space.get(kind::DEPART, &depart_id(device)).map_or(now, |e| now.max(e.updated + 1));
-    space.put(Entry { kind: kind::DEPART, id: depart_id(device), value, updated, by: *device, gone: false })
+    let updated = stamp(space, key, &kinds::FLEET_DEPARTURE, &depart_id(device), now);
+    space.put(kinds::FLEET_DEPARTURE.entry(key, depart_id(device), value, updated, *device, false))
 }
 
 /// The departures in the space: each leaving device and its entry's bytes, its signed request or, once denied, the signed deny (the reader tells them apart by the frame's section name).
-pub fn departures(space: &Space) -> Vec<([u8; 32], Vec<u8>)> {
-    space.live(kind::DEPART).filter_map(|e| Some((e.id.first().and_then(k32)?, e.value.first()?.as_bytes()?.to_vec()))).collect()
+pub fn departures(space: &Space, key: &KindKey) -> Vec<([u8; 32], Vec<u8>)> {
+    space.live(&kinds::FLEET_DEPARTURE.id(key)).filter_map(|e| Some((e.id.first().and_then(k32)?, e.value.first()?.as_bytes()?.to_vec()))).collect()
 }
 
 /// `device`'s departure denied by `by` (owner, 2026-11-10): the entry's value becomes the signed `depart_deny` frame, so every fleet device that joins the space clears the request and the leaving device learns of it, wherever each is. A new request from the leaving device (a new salt) replaces it, as the newer write. Whether the space changed.
-pub fn deny_depart(space: &mut Space, device: &[u8; 32], by: &[u8; 32], deny: &[u8], now: i64) -> bool {
+pub fn deny_depart(space: &mut Space, key: &KindKey, device: &[u8; 32], by: &[u8; 32], deny: &[u8], now: i64) -> bool {
     let value = vec![VsfType::v(b'b', deny.to_vec())];
-    let Some(e) = space.get(kind::DEPART, &depart_id(device)) else { return false };
+    let Some(e) = space.get(&kinds::FLEET_DEPARTURE.id(key), &depart_id(device)) else { return false };
     if e.gone || e.value == value {
         return false;
     }
     let updated = now.max(e.updated + 1);
-    space.put(Entry { kind: kind::DEPART, id: depart_id(device), value, updated, by: *by, gone: false })
+    space.put(kinds::FLEET_DEPARTURE.entry(key, depart_id(device), value, updated, *by, false))
 }
 
 /// `device`'s departure marked gone (by `by`): published, or no longer a member. Whether the space changed.
-pub fn drop_depart(space: &mut Space, device: &[u8; 32], by: &[u8; 32], now: i64) -> bool {
-    let Some(e) = space.get(kind::DEPART, &depart_id(device)) else { return false };
+pub fn drop_depart(space: &mut Space, key: &KindKey, device: &[u8; 32], by: &[u8; 32], now: i64) -> bool {
+    let Some(e) = space.get(&kinds::FLEET_DEPARTURE.id(key), &depart_id(device)) else { return false };
     if e.gone {
         return false;
     }
     let updated = now.max(e.updated + 1);
-    space.put(Entry { kind: kind::DEPART, id: depart_id(device), value: Vec::new(), updated, by: *by, gone: true })
+    space.put(kinds::FLEET_DEPARTURE.entry(key, depart_id(device), Vec::new(), updated, *by, true))
+}
+
+/// When `device`'s departure was marked gone, if it was.
+pub fn depart_gone(space: &Space, key: &KindKey, device: &[u8; 32]) -> Option<i64> {
+    space.get(&kinds::FLEET_DEPARTURE.id(key), &depart_id(device)).filter(|e| e.gone).map(|e| e.updated)
 }
 
 /// A place's id read back: (scope, circle).
@@ -198,21 +181,20 @@ fn place_of(id: &[VsfType]) -> Option<([u8; 32], Circle)> {
 }
 
 /// Whether this device's deck follows the fleet's (on until the person switches it off for this device).
-pub fn deck_sync(space: &Space, device: &[u8; 32]) -> bool {
-    match space.get(kind::DECK_SYNC, &deck_sync_id(device)) {
+pub fn deck_sync(space: &Space, key: &KindKey, device: &[u8; 32]) -> bool {
+    match space.get(&kinds::DECK_SYNC.id(key), &deck_sync_id(device)) {
         Some(e) if !e.gone => e.value.first().and_then(|v| v.as_u64()) != Some(0),
         _ => true,
     }
 }
 
 /// The person switched this device's deck sync on or off (settings): written straight into the space, stamped past everything it holds. True when the space changed.
-pub fn set_deck_sync(space: &mut Space, device: &[u8; 32], on: bool, now: i64) -> bool {
-    if deck_sync(space, device) == on && space.get(kind::DECK_SYNC, &deck_sync_id(device)).is_some() {
+pub fn set_deck_sync(space: &mut Space, key: &KindKey, device: &[u8; 32], on: bool, now: i64) -> bool {
+    if deck_sync(space, key, device) == on && space.get(&kinds::DECK_SYNC.id(key), &deck_sync_id(device)).is_some() {
         return false;
     }
-    // Past the switch's last write, so this one wins the merge whatever the clocks say (a Lamport step: see fgtw::space::reconcile).
-    let updated = space.get(kind::DECK_SYNC, &deck_sync_id(device)).map_or(now, |e| now.max(e.updated + 1));
-    space.put(Entry { kind: kind::DECK_SYNC, id: deck_sync_id(device), value: vec![VsfType::u(on as usize, false)], updated, by: *device, gone: false })
+    let updated = stamp(space, key, &kinds::DECK_SYNC, &deck_sync_id(device), now);
+    space.put(kinds::DECK_SYNC.entry(key, deck_sync_id(device), vec![VsfType::u(on as usize, false)], updated, *device, false))
 }
 
 /// The zone's id: the fleet's scope, one choice for the person.
@@ -221,24 +203,24 @@ pub fn zone_id() -> Vec<VsfType> {
 }
 
 /// The person's zone choice: (automatic, the IANA id by hand, empty for none); None until they have made one.
-pub fn zone(space: &Space) -> Option<(bool, String)> {
-    let e = space.get(kind::ZONE, &zone_id()).filter(|e| !e.gone)?;
+pub fn zone(space: &Space, key: &KindKey) -> Option<(bool, String)> {
+    let e = space.get(&kinds::TIME_ZONE.id(key), &zone_id()).filter(|e| !e.gone)?;
     let auto = e.value.iter().find_map(|v| v.as_u64())? == 1;
     let id = e.value.iter().find_map(|v| v.as_string()).map(String::from).unwrap_or_default();
     Some((auto, id))
 }
 
 /// The person chose their zone on one of their devices (its settings, following them): written straight into the space, stamped past its last write so it wins the merge whatever the clocks say. True when the space changed.
-pub fn set_zone(space: &mut Space, by: &[u8; 32], auto: bool, id: &str, now: i64) -> bool {
-    if zone(space).is_some_and(|z| z.0 == auto && z.1 == id) {
+pub fn set_zone(space: &mut Space, key: &KindKey, by: &[u8; 32], auto: bool, id: &str, now: i64) -> bool {
+    if zone(space, key).is_some_and(|z| z.0 == auto && z.1 == id) {
         return false;
     }
     let mut value = vec![VsfType::u(auto as usize, false)];
     if !id.is_empty() {
         value.push(VsfType::a(vsf::Ascii::checked("zone", String::from(id))));
     }
-    let updated = space.get(kind::ZONE, &zone_id()).map_or(now, |e| now.max(e.updated + 1));
-    space.put(Entry { kind: kind::ZONE, id: zone_id(), value, updated, by: *by, gone: false })
+    let updated = stamp(space, key, &kinds::TIME_ZONE, &zone_id(), now);
+    space.put(kinds::TIME_ZONE.entry(key, zone_id(), value, updated, *by, false))
 }
 
 /// The language's id: the fleet's scope, one choice for the person (fgtw::prefs, the one codec Photon reads too).
@@ -247,13 +229,13 @@ pub fn language_id() -> Vec<VsfType> {
 }
 
 /// The person's language, its ISO 639-3 code; None until they have chosen one (fgtw::prefs).
-pub fn language(space: &Space) -> Option<[u8; 3]> {
-    fgtw::prefs::language(space)
+pub fn language(space: &Space, key: &KindKey) -> Option<[u8; 3]> {
+    fgtw::prefs::language(space, key)
 }
 
 /// The person chose their language on one of their devices (its settings, following them): fgtw::prefs's writer, a vsf `wl` stamped past its last write so it wins the merge whatever the clocks say. `code` is three lowercase letters (an ISO 639-3 code: fgtw::text::Lang::iso); anything else is refused (false). True when the space changed.
-pub fn set_language(space: &mut Space, by: &[u8; 32], code: [u8; 3], now: i64) -> bool {
-    fgtw::prefs::set_language(space, by, code, now)
+pub fn set_language(space: &mut Space, key: &KindKey, by: &[u8; 32], code: [u8; 3], now: i64) -> bool {
+    fgtw::prefs::set_language(space, key, by, code, now)
 }
 
 /// The number base's id: the fleet's scope, one choice for the person (fgtw::prefs).
@@ -262,13 +244,13 @@ pub fn base_id() -> Vec<VsfType> {
 }
 
 /// The person's number base, tatau's code; None until they have chosen one, or one this build does not know (fgtw::prefs, the one codec Photon reads too).
-pub fn base(space: &Space) -> Option<u8> {
-    fgtw::prefs::base(space)
+pub fn base(space: &Space, key: &KindKey) -> Option<u8> {
+    fgtw::prefs::base(space, key)
 }
 
 /// The person chose their number base on one of their devices (its settings page, following them): fgtw::prefs's writer, a vsf `u` stamped past its last write. `code` is tatau's (10, 12, 16, G#8C); anything else is refused (false). True when the space changed.
-pub fn set_base(space: &mut Space, by: &[u8; 32], code: u8, now: i64) -> bool {
-    fgtw::prefs::set_base(space, by, code, now)
+pub fn set_base(space: &mut Space, key: &KindKey, by: &[u8; 32], code: u8, now: i64) -> bool {
+    fgtw::prefs::set_base(space, key, by, code, now)
 }
 
 /// Do not disturb's id: the fleet's scope, one switch for the person.
@@ -277,18 +259,18 @@ pub fn dnd_id() -> Vec<VsfType> {
 }
 
 /// Whether the person has do not disturb on; None until they have ever switched it.
-pub fn dnd(space: &Space) -> Option<bool> {
-    let e = space.get(kind::DND, &dnd_id()).filter(|e| !e.gone)?;
+pub fn dnd(space: &Space, key: &KindKey) -> Option<bool> {
+    let e = space.get(&kinds::DO_NOT_DISTURB.id(key), &dnd_id()).filter(|e| !e.gone)?;
     e.value.iter().find_map(|v| v.as_u64()).map(|v| v == 1)
 }
 
 /// The person switched do not disturb on one of their devices (its quick row): written straight into the space, stamped past its last write so it wins the merge whatever the clocks say. True when the space changed.
-pub fn set_dnd(space: &mut Space, by: &[u8; 32], on: bool, now: i64) -> bool {
-    if dnd(space) == Some(on) {
+pub fn set_dnd(space: &mut Space, key: &KindKey, by: &[u8; 32], on: bool, now: i64) -> bool {
+    if dnd(space, key) == Some(on) {
         return false;
     }
-    let updated = space.get(kind::DND, &dnd_id()).map_or(now, |e| now.max(e.updated + 1));
-    space.put(Entry { kind: kind::DND, id: dnd_id(), value: vec![VsfType::u(on as usize, false)], updated, by: *by, gone: false })
+    let updated = stamp(space, key, &kinds::DO_NOT_DISTURB, &dnd_id(), now);
+    space.put(kinds::DO_NOT_DISTURB.entry(key, dnd_id(), vec![VsfType::u(on as usize, false)], updated, *by, false))
 }
 
 // ── The person's people (docs/FACETS.md "People"; D5) ──
@@ -299,54 +281,54 @@ pub fn person_id(handle_proof: &[u8; 32]) -> Vec<VsfType> {
 }
 
 /// A person added on one of the person's devices (the system's add-a-person sheet, the only writer: no kist adds a person), or their name changed: written straight into the space, stamped past its last write. Whether the space changed.
-pub fn put_person(space: &mut Space, by: &[u8; 32], p: &Person, now: i64) -> bool {
+pub fn put_person(space: &mut Space, key: &KindKey, by: &[u8; 32], p: &Person, now: i64) -> bool {
     let id = person_id(&p.handle_proof);
     let value = vec![p.to_value()];
-    if space.get(kind::PERSON, &id).is_some_and(|e| !e.gone && e.value == value) {
+    if space.get(&kinds::PERSON.id(key), &id).is_some_and(|e| !e.gone && e.value == value) {
         return false;
     }
-    let updated = space.get(kind::PERSON, &id).map_or(now, |e| now.max(e.updated + 1));
-    space.put(Entry { kind: kind::PERSON, id, value, updated, by: *by, gone: false })
+    let updated = stamp(space, key, &kinds::PERSON, &id, now);
+    space.put(kinds::PERSON.entry(key, id, value, updated, *by, false))
 }
 
 /// A person removed from the person's people (the People page): a tombstone, so the removal reaches every device and sticks. Whether the space changed.
-pub fn drop_person(space: &mut Space, by: &[u8; 32], handle_proof: &[u8; 32], now: i64) -> bool {
+pub fn drop_person(space: &mut Space, key: &KindKey, by: &[u8; 32], handle_proof: &[u8; 32], now: i64) -> bool {
     let id = person_id(handle_proof);
-    let Some(e) = space.get(kind::PERSON, &id) else { return false };
+    let Some(e) = space.get(&kinds::PERSON.id(key), &id) else { return false };
     if e.gone {
         return false;
     }
     let updated = now.max(e.updated + 1);
-    space.put(Entry { kind: kind::PERSON, id, value: Vec::new(), updated, by: *by, gone: true })
+    space.put(kinds::PERSON.entry(key, id, Vec::new(), updated, *by, true))
 }
 
 /// The person's people, in the space's order (by handle proof). A fact this build cannot read (a newer form) is skipped.
-pub fn people(space: &Space) -> Vec<Person> {
-    space.live(kind::PERSON).filter_map(|e| Person::from_value(e.value.first()?).ok()).collect()
+pub fn people(space: &Space, key: &KindKey) -> Vec<Person> {
+    space.live(&kinds::PERSON.id(key)).filter_map(|e| Person::from_value(e.value.first()?).ok()).collect()
 }
 
 /// One of the person's people, by handle proof.
-pub fn person(space: &Space, handle_proof: &[u8; 32]) -> Option<Person> {
-    let e = space.get(kind::PERSON, &person_id(handle_proof)).filter(|e| !e.gone)?;
+pub fn person(space: &Space, key: &KindKey, handle_proof: &[u8; 32]) -> Option<Person> {
+    let e = space.get(&kinds::PERSON.id(key), &person_id(handle_proof)).filter(|e| !e.gone)?;
     Person::from_value(e.value.first()?).ok()
 }
 
 /// Whether the kist (`developer`, `option`) granted `people` knows all of them (true) or only the chosen ones. All until the person says otherwise on its card: the question they answered yes to reads "all of them, or the ones you choose", all first.
-pub fn people_all(space: &Space, developer: &[u8; 32], option: &[u8; 32]) -> bool {
-    match space.get(kind::PEOPLE, &kist_id(developer, option)) {
+pub fn people_all(space: &Space, key: &KindKey, developer: &[u8; 32], option: &[u8; 32]) -> bool {
+    match space.get(&kinds::KIST_PEOPLE.id(key), &kist_id(developer, option)) {
         Some(e) if !e.gone => e.value.first().and_then(|v| v.as_u64()) != Some(0),
         _ => true,
     }
 }
 
 /// The person set a kist's people to all or chosen (its card). Whether the space changed.
-pub fn set_people_all(space: &mut Space, by: &[u8; 32], developer: &[u8; 32], option: &[u8; 32], all: bool, now: i64) -> bool {
+pub fn set_people_all(space: &mut Space, key: &KindKey, by: &[u8; 32], developer: &[u8; 32], option: &[u8; 32], all: bool, now: i64) -> bool {
     let id = kist_id(developer, option);
-    if people_all(space, developer, option) == all && space.get(kind::PEOPLE, &id).is_some_and(|e| !e.gone) {
+    if people_all(space, key, developer, option) == all && space.get(&kinds::KIST_PEOPLE.id(key), &id).is_some_and(|e| !e.gone) {
         return false;
     }
-    let updated = space.get(kind::PEOPLE, &id).map_or(now, |e| now.max(e.updated + 1));
-    space.put(Entry { kind: kind::PEOPLE, id, value: vec![VsfType::u(all as usize, false)], updated, by: *by, gone: false })
+    let updated = stamp(space, key, &kinds::KIST_PEOPLE, &id, now);
+    space.put(kinds::KIST_PEOPLE.entry(key, id, vec![VsfType::u(all as usize, false)], updated, *by, false))
 }
 
 /// A chosen person's id: the kist (developer `ke`, option `hp`) and the person's handle proof (`hP`).
@@ -355,33 +337,33 @@ pub fn chosen_id(developer: &[u8; 32], option: &[u8; 32], handle_proof: &[u8; 32
 }
 
 /// The person picked (`on`) or unpicked a person for a kist (its card's chooser): a fact while picked, a tombstone once unpicked. Whether the space changed.
-pub fn set_chosen(space: &mut Space, by: &[u8; 32], developer: &[u8; 32], option: &[u8; 32], handle_proof: &[u8; 32], on: bool, now: i64) -> bool {
+pub fn set_chosen(space: &mut Space, key: &KindKey, by: &[u8; 32], developer: &[u8; 32], option: &[u8; 32], handle_proof: &[u8; 32], on: bool, now: i64) -> bool {
     let id = chosen_id(developer, option, handle_proof);
-    let held = space.get(kind::CHOSEN, &id).is_some_and(|e| !e.gone);
+    let held = space.get(&kinds::CHOSEN_PERSON.id(key), &id).is_some_and(|e| !e.gone);
     if held == on {
         return false;
     }
-    let updated = space.get(kind::CHOSEN, &id).map_or(now, |e| now.max(e.updated + 1));
+    let updated = stamp(space, key, &kinds::CHOSEN_PERSON, &id, now);
     let value = if on { vec![VsfType::u(1, false)] } else { Vec::new() };
-    space.put(Entry { kind: kind::CHOSEN, id, value, updated, by: *by, gone: !on })
+    space.put(kinds::CHOSEN_PERSON.entry(key, id, value, updated, *by, !on))
 }
 
 /// The handle proofs the person picked for a kist.
-pub fn chosen(space: &Space, developer: &[u8; 32], option: &[u8; 32]) -> Vec<[u8; 32]> {
+pub fn chosen(space: &Space, key: &KindKey, developer: &[u8; 32], option: &[u8; 32]) -> Vec<[u8; 32]> {
     space
-        .live(kind::CHOSEN)
+        .live(&kinds::CHOSEN_PERSON.id(key))
         .filter(|e| e.id.first().and_then(k32) == Some(*developer) && e.id.get(1).and_then(k32) == Some(*option))
         .filter_map(|e| e.id.get(2).and_then(k32))
         .collect()
 }
 
 /// The people a kist granted `people` is handed: all of them, or the chosen ones that are still the person's people (a removed person leaves every kist's list with them).
-pub fn people_for(space: &Space, developer: &[u8; 32], option: &[u8; 32]) -> Vec<Person> {
-    let all = people(space);
-    if people_all(space, developer, option) {
+pub fn people_for(space: &Space, key: &KindKey, developer: &[u8; 32], option: &[u8; 32]) -> Vec<Person> {
+    let all = people(space, key);
+    if people_all(space, key, developer, option) {
         return all;
     }
-    let picked = chosen(space, developer, option);
+    let picked = chosen(space, key, developer, option);
     all.into_iter().filter(|p| picked.contains(&p.handle_proof)).collect()
 }
 
@@ -434,6 +416,68 @@ fn ints_of<const N: usize>(v: &[VsfType]) -> Option<[i64; N]> {
 }
 
 // ── The device's copy as facts, and back ──
+
+/// Which of the kinds the device's copy mirrors a fact is (resolved from its hash, [`Ids::of`]), or another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Is {
+    Kist,
+    Answer,
+    Default,
+    Pin,
+    Place,
+    View,
+    Other,
+}
+
+/// The kinds the device's copy mirrors, their ids resolved once a pass under the person's kind key.
+struct Ids {
+    kist: [u8; 32],
+    answer: [u8; 32],
+    default: [u8; 32],
+    pin: [u8; 32],
+    place: [u8; 32],
+    view: [u8; 32],
+}
+
+impl Ids {
+    fn new(key: &KindKey) -> Ids {
+        Ids { kist: kinds::KIST.id(key), answer: kinds::KIST_ANSWER.id(key), default: kinds::RIGHT_DEFAULT.id(key), pin: kinds::DEVELOPER_PIN.id(key), place: kinds::DECK_PLACE.id(key), view: kinds::DECK_VIEW.id(key) }
+    }
+
+    /// Which mirrored kind `kind` is.
+    fn of(&self, kind: &[u8; 32]) -> Is {
+        [(self.kist, Is::Kist), (self.answer, Is::Answer), (self.default, Is::Default), (self.pin, Is::Pin), (self.place, Is::Place), (self.view, Is::View)].into_iter().find(|(k, _)| k == kind).map_or(Is::Other, |(_, is)| is)
+    }
+
+    /// A fact of the device's copy, of the mirrored kind `is` (never `Other`).
+    fn fact(&self, is: Is, id: Vec<VsfType>, value: Vec<VsfType>, stamp: Option<i64>) -> Fact {
+        let (kind, k) = match is {
+            Is::Kist => (self.kist, &kinds::KIST),
+            Is::Answer => (self.answer, &kinds::KIST_ANSWER),
+            Is::Default => (self.default, &kinds::RIGHT_DEFAULT),
+            Is::Pin => (self.pin, &kinds::DEVELOPER_PIN),
+            Is::Place => (self.place, &kinds::DECK_PLACE),
+            Is::View => (self.view, &kinds::DECK_VIEW),
+            Is::Other => unreachable!("a fact of the device's copy is of a kind it mirrors"),
+        };
+        Fact { kind, what: String::from(k.what), id, value, stamp }
+    }
+}
+
+impl Is {
+    /// The kind's words, for the identity service's line.
+    fn what(self) -> &'static str {
+        match self {
+            Is::Kist => kinds::KIST.what,
+            Is::Answer => kinds::KIST_ANSWER.what,
+            Is::Default => kinds::RIGHT_DEFAULT.what,
+            Is::Pin => kinds::DEVELOPER_PIN.what,
+            Is::Place => kinds::DECK_PLACE.what,
+            Is::View => kinds::DECK_VIEW.what,
+            Is::Other => "another kind",
+        }
+    }
+}
 
 /// A kist's fact value: its capsule, name, and wants in slot order (each right and the developer's reason), then where its capsule was fetched from when the stower fetched it (`nu`, last: a reader from before 2026-11-10 takes no URL for a name or a reason and skips it), then its version, a `z` per part as written (a reader from before takes no `z` for a right, a name or a reason and skips them).
 fn kist_value(k: &Kist) -> Vec<VsfType> {
@@ -611,38 +655,38 @@ struct Snapshot {
 }
 
 /// Every fact the device's copy holds now, in `scope` for the arrangement.
-fn snapshot(list: &Kists, space: &Space, store: &mut impl Store, scope: &[u8; 32], now: i64) -> Result<Snapshot, ()> {
+fn snapshot(list: &Kists, space: &Space, ids: &Ids, store: &mut impl Store, scope: &[u8; 32], now: i64) -> Result<Snapshot, ()> {
     let mut facts = Vec::new();
     for k in &list.kists {
         let id = kist_id(&k.developer, &k.option);
         let mut value = kist_value(k);
         // The space's value whole wherever this build reads in it exactly what the device holds.
         // A want of a right this build cannot name (a later build's, on another device of the fleet) is never read here, and without this the device's own value, short of it, would read as the person's change and go out over the fleet's (2026-11-13: an older build dropped `be_you` and `people` from Photon's entry).
-        if let Some(e) = space.get(kind::KIST, &id).filter(|e| !e.gone && e.value != value) {
+        if let Some(e) = space.get(&ids.kist, &id).filter(|e| !e.gone && e.value != value) {
             if as_read(&e.value).as_ref() == Some(&value) {
                 value = e.value.clone();
             }
         }
         // Stamped with when it was stowed: a stow after an unstow (here or on another device) is newer than the unstow's tombstone and wins it; with no stamp the tombstone took it straight back out.
-        facts.push(Fact { kind: kind::KIST, id, value, stamp: (k.stowed != 0).then_some(k.stowed) });
+        facts.push(ids.fact(Is::Kist, id, value, (k.stowed != 0).then_some(k.stowed)));
         for w in &k.wants {
             if let Some((granted, when)) = w.answer {
-                facts.push(Fact { kind: kind::ANSWER, id: answer_id(&k.developer, &k.option, w.right), value: vec![VsfType::u(granted as usize, false)], stamp: Some(when) });
+                facts.push(ids.fact(Is::Answer, answer_id(&k.developer, &k.option, w.right), vec![VsfType::u(granted as usize, false)], Some(when)));
             }
         }
     }
     // The answers kept for an unstowed kist are the person's still: facts like any answer, so one forgotten on an unstow sheet is a removal the fleet follows.
     for k in list.kept.iter().filter(|k| list.by_identity(&k.developer, &k.option).is_none()) {
         for (right, granted, when) in &k.answers {
-            facts.push(Fact { kind: kind::ANSWER, id: answer_id(&k.developer, &k.option, *right), value: vec![VsfType::u(*granted as usize, false)], stamp: Some(*when) });
+            facts.push(ids.fact(Is::Answer, answer_id(&k.developer, &k.option, *right), vec![VsfType::u(*granted as usize, false)], Some(*when)));
         }
     }
     for p in &list.pins {
         // No stamp of its own: a device that pinned another bundle for a developer the space already pins takes the space's (the first to reach the person's space stands, as trust on first use wants), rather than the later pin winning by its time. Two pins made apart and merged before either device synced are the space's merge to settle (the later write).
-        facts.push(Fact { kind: kind::PIN, id: pin_id(&p.developer), value: pin_value(p), stamp: None });
+        facts.push(ids.fact(Is::Pin, pin_id(&p.developer), pin_value(p), None));
     }
     for r in 0..RIGHTS.len() as u8 {
-        facts.push(Fact { kind: kind::DEFAULT, id: default_id(r), value: vec![VsfType::u((list.defaults >> r & 1) as usize, false)], stamp: None });
+        facts.push(ids.fact(Is::Default, default_id(r), vec![VsfType::u((list.defaults >> r & 1) as usize, false)], None));
     }
     let (mut out_ids, mut out) = (Vec::new(), Vec::new());
     let mut circles = vec![Circle::Settings];
@@ -653,7 +697,7 @@ fn snapshot(list: &Kists, space: &Space, store: &mut impl Store, scope: &[u8; 32
         Held::Read(kept) => {
             for c in &circles {
                 if let Some(p) = circle_of(list, c).and_then(|id| kept.get(&id).copied()) {
-                    facts.push(Fact { kind: kind::PLACE, id: place_id(scope, c), value: ints(&p.ints()), stamp: None });
+                    facts.push(ids.fact(Is::Place, place_id(scope, c), ints(&p.ints()), None));
                 }
             }
         }
@@ -664,7 +708,7 @@ fn snapshot(list: &Kists, space: &Space, store: &mut impl Store, scope: &[u8; 32
     }
     match held(store, b"view", ferros_kept::map::read_view)? {
         Held::Absent => {}
-        Held::Read(v) => facts.push(Fact { kind: kind::VIEW, id: view_id(scope), value: ints(&v), stamp: None }),
+        Held::Read(v) => facts.push(ids.fact(Is::View, view_id(scope), ints(&v), None)),
         Held::Out(why) => {
             out_ids.push(view_id(scope));
             out.push(KeptOut { key: b"view".to_vec(), why });
@@ -675,25 +719,25 @@ fn snapshot(list: &Kists, space: &Space, store: &mut impl Store, scope: &[u8; 32
 
 /// Which of the space's entries this device's copy mirrors: every kist and default; an answer for a want its kist declares here (an answer to a want an older capsule lacks waits in the space, untouched, for the update that brings it), or of a kist no longer in the list whose answers the list keeps (`kept`) or that is stowed nowhere (`live`: the kists the space holds live, read before the pass), so the person's answers forgotten on an unstow sheet go from the space and from every device's kept answers (docs/KISTS.md "The unstow sheet"); a place only in this device's scope and only for a circle it has; the view in its scope.
 /// A place or the view in `out` (present here, not a document this build reads: `snapshot`) is not mirrored at all, so its absence from the facts is never read as a removal and the space's value is never written over it.
-fn managed(list: &Kists, live: &[([u8; 32], [u8; 32])], scope: &[u8; 32], out: &[Vec<VsfType>], k: u8, id: &[VsfType]) -> bool {
-    if (k == kind::PLACE || k == kind::VIEW) && out.iter().any(|o| o.as_slice() == id) {
+fn managed(list: &Kists, live: &[([u8; 32], [u8; 32])], scope: &[u8; 32], out: &[Vec<VsfType>], k: Is, id: &[VsfType]) -> bool {
+    if (k == Is::Place || k == Is::View) && out.iter().any(|o| o.as_slice() == id) {
         return false;
     }
     match k {
-        kind::KIST | kind::PIN => true,
+        Is::Kist | Is::Pin => true,
         // A right this build cannot name (a later build's, on another device of the fleet): its default and every answer to it are left in the space as they are.
         // The device's copy never holds one as a fact, so mirrored they would read as the person removing them (2026-11-13).
-        kind::DEFAULT => id.first().and_then(|v| v.as_u64()).is_some_and(|r| (r as usize) < RIGHTS.len()),
-        kind::ANSWER => match (id.first().and_then(k32), id.get(1).and_then(k32), id.get(2).and_then(|v| v.as_u64()).filter(|&r| (r as usize) < RIGHTS.len())) {
+        Is::Default => id.first().and_then(|v| v.as_u64()).is_some_and(|r| (r as usize) < RIGHTS.len()),
+        Is::Answer => match (id.first().and_then(k32), id.get(1).and_then(k32), id.get(2).and_then(|v| v.as_u64()).filter(|&r| (r as usize) < RIGHTS.len())) {
             (Some(d), Some(o), Some(r)) => match list.by_identity(&d, &o) {
                 Some(x) => x.wants.iter().any(|w| w.right as u64 == r),
                 None => list.kept.iter().any(|x| x.developer == d && x.option == o) || !live.contains(&(d, o)),
             },
             _ => false,
         },
-        kind::PLACE => place_of(id).is_some_and(|(s, c)| s == *scope && circle_of(list, &c).is_some()),
-        kind::VIEW => id.first().and_then(k32) == Some(*scope),
-        _ => false,
+        Is::Place => place_of(id).is_some_and(|(s, c)| s == *scope && circle_of(list, &c).is_some()),
+        Is::View => id.first().and_then(k32) == Some(*scope),
+        Is::Other => false,
     }
 }
 
@@ -706,14 +750,14 @@ pub struct Outcome {
     pub space_changed: bool,
     /// Writes made to the device's copy from the space: the map reads its places again.
     pub wrote: usize,
-    /// The kinds written (bit k: kind k), for the identity service's line: a sync that writes on every pass names what does not stay (2026-11-10: four writes every cycle on the Pro, its copy unchanged).
-    pub kinds: u16,
+    /// The kinds written, their words, each once, for the identity service's line: a sync that writes on every pass names what does not stay (2026-11-10: four writes every cycle on the Pro, its copy unchanged).
+    pub kinds: Vec<&'static str>,
 }
 
 /// One write from the space applied to the device's copy (the list in hand; places and the view straight to the vault, as their documents stamped `now`). False when the vault refused.
-fn apply(w: Write, list: &mut Kists, list_changed: &mut bool, store: &mut impl Store, now: i64) -> bool {
-    match w {
-        Write::Set { kind: kind::KIST, id, value, .. } => {
+fn apply(is: Is, w: Write, list: &mut Kists, list_changed: &mut bool, store: &mut impl Store, now: i64) -> bool {
+    match (is, w) {
+        (Is::Kist, Write::Set { id, value, .. }) => {
             let (Some(d), Some(o), Some((capsule, name, wants))) = (id.first().and_then(k32), id.get(1).and_then(k32), kist_of(&value)) else { return true };
             // A kist renamed on another device keeps its place here: the deck knows a circle by its thing, never its name.
             // The answers it had here, or kept from an unstow here (Kists::stow); its source the space's. Its stow time stays this device's own (none for a kist that only arrived): the stamp matters only to a stow made here, which sets it.
@@ -724,25 +768,25 @@ fn apply(w: Write, list: &mut Kists, list_changed: &mut bool, store: &mut impl S
             *list_changed = true;
             true
         }
-        Write::Remove { kind: kind::KIST, id } => {
+        (Is::Kist, Write::Remove { id, .. }) => {
             let (Some(d), Some(o)) = (id.first().and_then(k32), id.get(1).and_then(k32)) else { return true };
             // Unstowed on another device: gone from this list too, its answers kept here for a stow again (Kists::remove).
             list.remove(&d, &o);
             *list_changed = true;
             true
         }
-        Write::Set { kind: kind::ANSWER, id, value, updated } => {
+        (Is::Answer, Write::Set { id, value, updated, .. }) => {
             let granted = value.first().and_then(|v| v.as_u64()) == Some(1);
             set_answer(list, &id, Some((granted, updated)));
             *list_changed = true;
             true
         }
-        Write::Remove { kind: kind::ANSWER, id } => {
+        (Is::Answer, Write::Remove { id, .. }) => {
             set_answer(list, &id, None);
             *list_changed = true;
             true
         }
-        Write::Set { kind: kind::DEFAULT, id, value, .. } => {
+        (Is::Default, Write::Set { id, value, .. }) => {
             if let Some(r) = id.first().and_then(|v| v.as_u64()).filter(|r| (*r as usize) < RIGHTS.len()) {
                 let on = value.first().and_then(|v| v.as_u64()) == Some(1);
                 list.defaults = (list.defaults & !(1 << r)) | ((on as u32) << r);
@@ -750,7 +794,7 @@ fn apply(w: Write, list: &mut Kists, list_changed: &mut bool, store: &mut impl S
             }
             true
         }
-        Write::Set { kind: kind::PIN, id, value, updated } => {
+        (Is::Pin, Write::Set { id, value, updated, .. }) => {
             // Each value by its type marker: the commitment `hp`, the name `a`. WHY `try_from`: the length is the space's (another device wrote it); it refuses any but 32 bytes.
             let bundle = value.iter().find_map(|v| match v {
                 VsfType::hp(h) => <[u8; 32]>::try_from(h.as_slice()).ok(),
@@ -769,7 +813,7 @@ fn apply(w: Write, list: &mut Kists, list_changed: &mut bool, store: &mut impl S
             *list_changed = true;
             true
         }
-        Write::Remove { kind: kind::PIN, id } => {
+        (Is::Pin, Write::Remove { id, .. }) => {
             if let Some(d) = id.first().and_then(k32) {
                 list.pins.retain(|p| p.developer != d);
                 *list_changed = true;
@@ -777,21 +821,21 @@ fn apply(w: Write, list: &mut Kists, list_changed: &mut bool, store: &mut impl S
             true
         }
         // Into the deck document, the circle by its thing (`deck_write`).
-        Write::Set { kind: kind::PLACE, id, value, .. } => match (place_of(&id).and_then(|(_, c)| circle_of(list, &c)), ints_of::<5>(&value)) {
+        (Is::Place, Write::Set { id, value, .. }) => match (place_of(&id).and_then(|(_, c)| circle_of(list, &c)), ints_of::<5>(&value)) {
             (Some(c), Some(p)) => deck_write(store, c, Some(Place::from_ints(&p)), now),
             _ => true,
         },
-        Write::Remove { kind: kind::PLACE, id } => match place_of(&id).and_then(|(_, c)| circle_of(list, &c)) {
+        (Is::Place, Write::Remove { id, .. }) => match place_of(&id).and_then(|(_, c)| circle_of(list, &c)) {
             Some(c) => deck_write(store, c, None, now),
             None => true,
         },
-        Write::Set { kind: kind::VIEW, value, .. } => match ints_of::<4>(&value).map(|v| ferros_kept::map::view(&v, now)) {
+        (Is::View, Write::Set { value, .. }) => match ints_of::<4>(&value).map(|v| ferros_kept::map::view(&v, now)) {
             Some(Some(doc)) => store.set(Scope::Map, b"view", &doc),
             // A view whose document does not build is not written: refused like a write the vault did not take.
             Some(None) => false,
             None => true,
         },
-        Write::Remove { kind: kind::VIEW, .. } => store.remove(Scope::Map, b"view"),
+        (Is::View, Write::Remove { .. }) => store.remove(Scope::Map, b"view"),
         // A default is never removed (every right has one); other kinds are not the device's copy.
         _ => true,
     }
@@ -840,37 +884,45 @@ pub fn read_list(store: &mut impl Store) -> Result<Kists, ()> {
 /// Join the device's copy to the space: the person's changes made here go into the space, the space's into the device's copy. A pass at a time until nothing moves: a kist that arrives in one pass has its answers and its circle's place in the next (at most four; a fifth would mean the copy does not keep what it is given). `me` is this device's key, `now` the Eagle time.
 ///
 /// Fails without writing anything more when the vault refuses a read or a write; the baseline is then left as it was before the pass, so the next sync sees the copy as it really is and never mistakes a write that did not land for the person removing something.
-pub fn sync(space: &mut Space, base: &mut Baseline, store: &mut impl Store, me: &[u8; 32], now: i64) -> Result<Outcome, &'static str> {
+pub fn sync(space: &mut Space, key: &KindKey, base: &mut Baseline, store: &mut impl Store, me: &[u8; 32], now: i64) -> Result<Outcome, &'static str> {
     let start = space.digest();
+    // Every kind under this fleet key's kind key first: facts written under the key before a rotation are the person's still, and with their kinds hashed again they are found (and the change goes out to the fleet).
+    space.rekey(key);
+    let ids = Ids::new(key);
     let mut wrote = 0;
-    let mut kinds = 0u16;
+    let mut kinds: Vec<&'static str> = Vec::new();
     let mut kept_out = Vec::new();
     for _ in 0..4 {
         let mut list = read_list(store).map_err(|_| "the person's list is not readable")?;
-        let scope = if deck_sync(space, me) { FLEET } else { *me };
-        let Snapshot { mut facts, out_ids, out } = snapshot(&list, space, store, &scope, now).map_err(|_| "the map's places are not readable")?;
+        let scope = if deck_sync(space, key, me) { FLEET } else { *me };
+        let Snapshot { mut facts, out_ids, out } = snapshot(&list, space, &ids, store, &scope, now).map_err(|_| "the map's places are not readable")?;
         kept_out = out;
         // A place or the view this device holds where the space holds a removal: the device's, stamped past the removal (owner, 2026-11-12, on the 8a: "sometimes that ferros logo just BOOP!").
         // A circle's place goes with its circle: an unstowed kist's is left alone by every device (`managed`), so a place's tombstone only ever came from a copy that lost its place while the circle stood, and it must not stick.
         // Until this a place has no stamp of its own, so a removal stuck: the settings circle's (in the space since a copy lost it) took map.place.settings back out of the 8a's vault within 4 s of every save, the generation moved, and the map placed every circle again with settings at its seed, far off the deck and at whatever size it last had.
-        for f in facts.iter_mut().filter(|f| f.kind == kind::PLACE || f.kind == kind::VIEW) {
-            if let Some(e) = space.get(f.kind, &f.id).filter(|e| e.gone) {
+        for f in facts.iter_mut().filter(|f| f.kind == ids.place || f.kind == ids.view) {
+            if let Some(e) = space.get(&f.kind, &f.id).filter(|e| e.gone) {
                 f.stamp = Some(e.updated + 1);
             }
         }
         let before = base.clone();
-        let live: Vec<([u8; 32], [u8; 32])> = space.entries().iter().filter(|e| e.kind == kind::KIST && !e.gone).filter_map(|e| Some((e.id.first().and_then(k32)?, e.id.get(1).and_then(k32)?))).collect();
-        let writes = reconcile(space, base, &facts, |k, id| managed(&list, &live, &scope, &out_ids, k, id), *me, now);
+        let live: Vec<([u8; 32], [u8; 32])> = space.entries().iter().filter(|e| e.kind == ids.kist && !e.gone).filter_map(|e| Some((e.id.first().and_then(k32)?, e.id.get(1).and_then(k32)?))).collect();
+        let writes = reconcile(space, base, &facts, |k, id| managed(&list, &live, &scope, &out_ids, ids.of(k), id), *me, now);
         if writes.is_empty() {
             break;
         }
         let mut list_changed = false;
         // Kists before answers and places: an answer or a place names a kist the list must already hold.
-        let (first, rest): (Vec<Write>, Vec<Write>) = writes.into_iter().partition(|w| matches!(w, Write::Set { kind: kind::KIST, .. } | Write::Remove { kind: kind::KIST, .. }));
+        let kind_of = |w: &Write| match w {
+            Write::Set { kind, .. } | Write::Remove { kind, .. } => ids.of(kind),
+        };
+        let (first, rest): (Vec<Write>, Vec<Write>) = writes.into_iter().partition(|w| kind_of(w) == Is::Kist);
         for w in first.into_iter().chain(rest) {
-            // Kinds are 0 to 9 (`kind`): a bit each in a u16.
-            kinds |= 1 << match &w { Write::Set { kind, .. } | Write::Remove { kind, .. } => *kind };
-            if !apply(w, &mut list, &mut list_changed, store, now) {
+            let is = kind_of(&w);
+            if !kinds.contains(&is.what()) {
+                kinds.push(is.what());
+            }
+            if !apply(is, w, &mut list, &mut list_changed, store, now) {
                 *base = before;
                 return Err("the vault did not take a write");
             }
@@ -1052,6 +1104,11 @@ mod tests {
         (read_list(v).unwrap(), said(&v.map))
     }
 
+    /// The test fleet's kind key, from the fleet key `hand_over` seals under.
+    fn kk() -> KindKey {
+        kind_key(&[0x88; 32])
+    }
+
     /// Sealed on one device, opened on another: the bytes that cross the fleet (or sit at fgtw.org).
     fn hand_over(space: &Space) -> Space {
         let (hp, key) = ([0x77; 32], [0x88; 32]);
@@ -1066,43 +1123,43 @@ mod tests {
         let later = RIGHTS.len() as u8;
         let reason = |s: &str| VsfType::a(vsf::Ascii::checked("reason", String::from(s)));
         let mut sp = Space::new();
-        let put = |sp: &mut Space, kind: u8, id: Vec<VsfType>, value: Vec<VsfType>, updated: i64| {
-            sp.put(Entry { kind, id, value, updated, by: OTHER, gone: false });
+        let put = |sp: &mut Space, kind: &Kind, id: Vec<VsfType>, value: Vec<VsfType>, updated: i64| {
+            sp.put(kind.entry(&kk(), id, value, updated, OTHER, false));
         };
         let photon = vec![VsfType::hb(vec![0xA2; 32]), VsfType::a(vsf::Ascii::checked("name", String::from("Photon"))), VsfType::u(7, false), reason("to reach your people"), VsfType::u(ferros_kist::BE_YOU as usize, false), reason("to be you"), VsfType::u(later as usize, false), reason("a later reason"), VsfType::u(ferros_kist::PEOPLE as usize, false), reason("to know your people")];
-        put(&mut sp, kind::KIST, kist_id(&PHOTON.0, &PHOTON.1), photon, 1000);
+        put(&mut sp, &kinds::KIST, kist_id(&PHOTON.0, &PHOTON.1), photon, 1000);
         for (r, t) in [(7, 1001), (ferros_kist::BE_YOU, 1002), (later, 1003), (ferros_kist::PEOPLE, 1004)] {
-            put(&mut sp, kind::ANSWER, answer_id(&PHOTON.0, &PHOTON.1, r), vec![VsfType::u(1, false)], t);
+            put(&mut sp, &kinds::KIST_ANSWER, answer_id(&PHOTON.0, &PHOTON.1, r), vec![VsfType::u(1, false)], t);
         }
-        put(&mut sp, kind::DEFAULT, default_id(later), vec![VsfType::u(1, false)], 1005);
-        put(&mut sp, kind::ANSWER, answer_id(&MAHERE.0, &MAHERE.1, later), vec![VsfType::u(0, false)], 1006);
-        let theirs: Vec<Entry> = sp.entries().to_vec();
+        put(&mut sp, &kinds::RIGHT_DEFAULT, default_id(later), vec![VsfType::u(1, false)], 1005);
+        put(&mut sp, &kinds::KIST_ANSWER, answer_id(&MAHERE.0, &MAHERE.1, later), vec![VsfType::u(0, false)], 1006);
+        let theirs: Vec<fgtw::space::Entry> = sp.entries().to_vec();
         let unchanged = |sp: &Space| {
-            for e in theirs.iter().filter(|e| e.kind != kind::ANSWER || e.id.get(2).and_then(|v| v.as_u64()) != Some(7)) {
-                let now = sp.get(e.kind, &e.id).unwrap();
-                assert_eq!((fgtw::space::bytes_of(&now.value), now.updated, now.gone, now.by), (fgtw::space::bytes_of(&e.value), e.updated, e.gone, e.by), "kind {} {:?}", e.kind, e.id);
+            for e in theirs.iter().filter(|e| e.kind != kinds::KIST_ANSWER.id(&kk()) || e.id.get(2).and_then(|v| v.as_u64()) != Some(7)) {
+                let now = sp.get(&e.kind, &e.id).unwrap();
+                assert_eq!((fgtw::space::bytes_of(&now.value), now.updated, now.gone, now.by), (fgtw::space::bytes_of(&e.value), e.updated, e.gone, e.by), "{} {:?}", e.what, e.id);
             }
         };
         let mut v = Vault::default();
         let mut b = Baseline::default();
-        sync(&mut sp, &mut b, &mut v, &PRO, 2000).unwrap();
+        sync(&mut sp, &kk(), &mut b, &mut v, &PRO, 2000).unwrap();
         unchanged(&sp);
         // Photon in this device's list with the wants it can name, answered; the later right nowhere in it.
         let l = read_list(&mut v).unwrap();
         let k = l.by_identity(&PHOTON.0, &PHOTON.1).unwrap();
         assert_eq!(k.wants.iter().map(|w| (w.right, w.answer.map(|a| a.0))).collect::<Vec<_>>(), vec![(7, Some(true)), (ferros_kist::BE_YOU, Some(true)), (ferros_kist::PEOPLE, Some(true))]);
         // Settled: nothing moves on a second pass.
-        assert_eq!(sync(&mut sp, &mut b, &mut v, &PRO, 2001).unwrap(), Outcome::default());
+        assert_eq!(sync(&mut sp, &kk(), &mut b, &mut v, &PRO, 2001).unwrap(), Outcome::default());
         // The person turns Photon's network off here: that answer goes out, nothing of the later right moves.
         let mut l = read_list(&mut v).unwrap();
         l.kists[0].wants[0].answer = Some((false, 2100));
         v.set(Scope::Kists, ferros_kist::LIST, &l.build(2100).unwrap());
-        assert!(sync(&mut sp, &mut b, &mut v, &PRO, 2101).unwrap().space_changed);
-        assert_eq!(sp.get(kind::ANSWER, &answer_id(&PHOTON.0, &PHOTON.1, 7)).unwrap().value, vec![VsfType::u(0, false)]);
+        assert!(sync(&mut sp, &kk(), &mut b, &mut v, &PRO, 2101).unwrap().space_changed);
+        assert_eq!(sp.get(&kinds::KIST_ANSWER.id(&kk()), &answer_id(&PHOTON.0, &PHOTON.1, 7)).unwrap().value, vec![VsfType::u(0, false)]);
         unchanged(&sp);
         // Across the fleet and back, then a fresh pass from no baseline (a restart): still theirs.
         let mut sp = hand_over(&sp);
-        sync(&mut sp, &mut Baseline::default(), &mut v, &PRO, 2200).unwrap();
+        sync(&mut sp, &kk(), &mut Baseline::default(), &mut v, &PRO, 2200).unwrap();
         unchanged(&sp);
     }
 
@@ -1111,12 +1168,12 @@ mod tests {
     fn a_reset_device_comes_back_as_it_was() {
         let mut pro = arranged_pro();
         let (mut sp, mut bp) = (Space::new(), Baseline::default());
-        let o = sync(&mut sp, &mut bp, &mut pro, &PRO, 2000).unwrap();
+        let o = sync(&mut sp, &kk(), &mut bp, &mut pro, &PRO, 2000).unwrap();
         assert!(o.space_changed);
         assert_eq!(o.wrote, 0, "the first device's copy is the space");
         let mut fresh = Vault::default();
         let (mut sf, mut bf) = (hand_over(&sp), Baseline::default());
-        let o = sync(&mut sf, &mut bf, &mut fresh, &FRESH, 3000).unwrap();
+        let o = sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 3000).unwrap();
         assert!(!o.space_changed, "a fresh device adds nothing of its own");
         assert!(o.wrote > 0);
         let (lp, mp) = seen(&mut pro);
@@ -1126,7 +1183,24 @@ mod tests {
         assert!(lf.kists.iter().all(|k| !k.unanswered()), "nothing asked again");
         assert_eq!(missing_capsules(&lf, |_| false), vec![[0xA1; 32], [0xA2; 32]]);
         // Settled: a second sync moves nothing.
-        assert_eq!(sync(&mut sf, &mut bf, &mut fresh, &FRESH, 3001).unwrap(), Outcome::default());
+        assert_eq!(sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 3001).unwrap(), Outcome::default());
+    }
+
+    /// A rotation of the fleet key (a shrink) moves every kind's id, and no device keeps the key before: a reset device that holds only the new key takes the space written under the old one, its kinds hashed again from their words, and comes back as it was.
+    #[test]
+    fn a_rotated_fleet_key_keeps_every_fact() {
+        let mut pro = arranged_pro();
+        let (mut sp, mut bp) = (Space::new(), Baseline::default());
+        sync(&mut sp, &kk(), &mut bp, &mut pro, &PRO, 2000).unwrap();
+        let later = kind_key(&[0x99; 32]);
+        let mut fresh = Vault::default();
+        let (mut sf, mut bf) = (hand_over(&sp), Baseline::default());
+        assert!(sf.get(&kinds::KIST.id(&later), &kist_id(&MAHERE.0, &MAHERE.1)).is_none(), "under the new key's ids before the sync");
+        let o = sync(&mut sf, &later, &mut bf, &mut fresh, &FRESH, 3000).unwrap();
+        assert!(o.space_changed, "the rekeyed space goes out to the fleet");
+        assert!(sf.get(&kinds::KIST.id(&later), &kist_id(&MAHERE.0, &MAHERE.1)).is_some());
+        assert_eq!(seen(&mut fresh), seen(&mut pro));
+        assert_eq!(sync(&mut sf, &later, &mut bf, &mut fresh, &FRESH, 3001).unwrap(), Outcome::default());
     }
 
     /// Two devices with the sync on: a move on one reaches the other; an answer changed on the other reaches the first; one switched off keeps its own arrangement while kists and answers still follow.
@@ -1134,38 +1208,38 @@ mod tests {
     fn the_fleet_shares_one_deck_unless_a_device_opts_out() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         let mut b = Vault::default();
         let (mut sb, mut bb) = (sa.clone(), Baseline::default());
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2100).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
         // The Pro moves Mahere; the other device revokes Photon's network.
         put_place(&mut a, kc(MAHERE), Some([1 << 8, 2 << 8, 190, 0, ONE]));
         let mut lb = read_list(&mut b).unwrap();
         lb.kists[1].wants[1].answer = Some((false, 2200));
         b.set(Scope::Kists, ferros_kist::LIST, &lb.build(2200).unwrap());
-        assert!(sync(&mut sa, &mut ba, &mut a, &PRO, 2300).unwrap().space_changed);
-        assert!(sync(&mut sb, &mut bb, &mut b, &OTHER, 2201).unwrap().space_changed);
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2300).unwrap().space_changed);
+        assert!(sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2201).unwrap().space_changed);
         sa.merge(hand_over(&sb));
         sb.merge(hand_over(&sa));
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2400).unwrap();
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2401).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2400).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2401).unwrap();
         assert_eq!(seen(&mut a), seen(&mut b));
         assert_eq!(read_list(&mut a).unwrap().kists[1].wants[1].answer, Some((false, 2200)));
         assert_eq!(place_at(&mut a, kc(MAHERE)).unwrap()[0], 1 << 8);
         // The other device switches its deck sync off, then the Pro moves settings: the other keeps its own.
-        set_deck_sync(&mut sb, &OTHER, false, 2500);
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2501).unwrap();
+        set_deck_sync(&mut sb, &kk(), &OTHER, false, 2500);
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2501).unwrap();
         put_place(&mut a, CircleId::Settings, Some([0, 0, 300, 0, ONE]));
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2600).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2600).unwrap();
         sa.merge(hand_over(&sb));
         sb.merge(hand_over(&sa));
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2700).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2700).unwrap();
         assert_ne!(place_at(&mut b, CircleId::Settings), place_at(&mut a, CircleId::Settings), "opted out: its own arrangement");
         assert_eq!(read_list(&mut b).unwrap(), read_list(&mut a).unwrap(), "kists and answers still follow");
         // Its own arrangement is in the space too: reset that device and it comes back to its own, not the fleet's.
         let mut reset = Vault::default();
         let (mut sr, mut br) = (hand_over(&sb), Baseline::default());
-        sync(&mut sr, &mut br, &mut reset, &OTHER, 2800).unwrap();
+        sync(&mut sr, &kk(), &mut br, &mut reset, &OTHER, 2800).unwrap();
         assert_eq!(seen(&mut reset).1, seen(&mut b).1);
     }
 
@@ -1174,23 +1248,23 @@ mod tests {
     fn a_place_removal_does_not_stick() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         // A copy that lost settings' place: the removal goes into the space.
         put_place(&mut a, CircleId::Settings, None);
-        assert!(sync(&mut sa, &mut ba, &mut a, &PRO, 2100).unwrap().space_changed);
-        assert!(sa.get(kind::PLACE, &place_id(&FLEET, &Circle::Settings)).is_some_and(|e| e.gone));
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2100).unwrap().space_changed);
+        assert!(sa.get(&kinds::DECK_PLACE.id(&kk()), &place_id(&FLEET, &Circle::Settings)).is_some_and(|e| e.gone));
         // The map keeps settings' place again (a move, the release's rescale).
         let kept = [3 << 8, 4 << 8, 120, 0, ONE];
         put_place(&mut a, CircleId::Settings, Some(kept));
-        let o = sync(&mut sa, &mut ba, &mut a, &PRO, 2200).unwrap();
+        let o = sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2200).unwrap();
         assert!(o.space_changed, "the place goes back into the space");
         assert_eq!(o.wrote, 0, "and is not taken back out");
         assert_eq!(place_at(&mut a, CircleId::Settings), Some(kept));
-        assert_eq!(sync(&mut sa, &mut ba, &mut a, &PRO, 2300).unwrap(), Outcome::default(), "settled");
+        assert_eq!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2300).unwrap(), Outcome::default(), "settled");
         // A sibling that had taken the removal gets the place.
         let mut b = Vault::default();
         let (mut sb, mut bb) = (hand_over(&sa), Baseline::default());
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2400).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2400).unwrap();
         assert_eq!(place_at(&mut b, CircleId::Settings), Some(kept));
     }
 
@@ -1199,21 +1273,21 @@ mod tests {
     fn an_unstow_travels_and_a_stow_again_asks_nothing() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         let mut b = Vault::default();
         let (mut sb, mut bb) = (sa.clone(), Baseline::default());
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2100).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
         // The Pro unstows Photon.
         let mut la = read_list(&mut a).unwrap();
         assert!(la.remove(&PHOTON.0, &PHOTON.1).is_some());
         a.set(Scope::Kists, ferros_kist::LIST, &la.build(2200).unwrap());
-        assert!(sync(&mut sa, &mut ba, &mut a, &PRO, 2201).unwrap().space_changed);
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2201).unwrap().space_changed);
         sb.merge(hand_over(&sa));
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2300).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2300).unwrap();
         let lb = read_list(&mut b).unwrap();
         assert!(lb.by_identity(&PHOTON.0, &PHOTON.1).is_none(), "gone on the other device");
         assert_eq!(lb.kept.len(), 1, "its answers kept there");
-        assert!(sa.live(kind::ANSWER).any(|e| e.id.first().and_then(k32) == Some(PHOTON.0)), "and in the space");
+        assert!(sa.live(&kinds::KIST_ANSWER.id(&kk())).any(|e| e.id.first().and_then(k32) == Some(PHOTON.0)), "and in the space");
         // Stowed again on the Pro from the directory, after the unstow: a newer capsule, its source, its stow time.
         let mut la = read_list(&mut a).unwrap();
         let p = la.stow([0xB2; 32], PHOTON.0, PHOTON.1, &decl("Photon", &[(0, "to draw"), (7, "to reach your friends")]));
@@ -1222,10 +1296,10 @@ mod tests {
         la.kists[p].stowed = 2400;
         la.kists[p].version = Some(ferros_kist::Version(vec![0, 2, 0]));
         a.set(Scope::Kists, ferros_kist::LIST, &la.build(2400).unwrap());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2401).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2401).unwrap();
         assert!(read_list(&mut a).unwrap().by_identity(&PHOTON.0, &PHOTON.1).is_some(), "not taken back out by the tombstone");
         sb.merge(hand_over(&sa));
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2500).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2500).unwrap();
         let lb = read_list(&mut b).unwrap();
         let k = lb.by_identity(&PHOTON.0, &PHOTON.1).expect("back on the other device");
         assert_eq!(k.capsule, [0xB2; 32]);
@@ -1236,13 +1310,13 @@ mod tests {
         // A fresh device restored from the space: the source comes with the list, for its restore to fetch from.
         let mut fresh = Vault::default();
         let (mut sf, mut bf) = (hand_over(&sa), Baseline::default());
-        sync(&mut sf, &mut bf, &mut fresh, &FRESH, 2600).unwrap();
+        sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2600).unwrap();
         let lf = read_list(&mut fresh).unwrap();
         assert_eq!(lf.by_identity(&PHOTON.0, &PHOTON.1).and_then(|k| k.source.clone()).as_deref(), Some("http://kists.fgtw.org/capsules/b2.vsf"));
         assert_eq!(missing_capsules(&lf, |c| *c == [0xA1; 32]), vec![[0xB2; 32]]);
         // Settled on every device.
-        assert_eq!(sync(&mut sa, &mut ba, &mut a, &PRO, 2700).unwrap().wrote, 0);
-        assert_eq!(sync(&mut sb, &mut bb, &mut b, &OTHER, 2700).unwrap().wrote, 0);
+        assert_eq!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2700).unwrap().wrote, 0);
+        assert_eq!(sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2700).unwrap().wrote, 0);
     }
 
     /// The unstow sheet with "your answers" unticked (docs/KISTS.md "The unstow sheet"): the Pro unstows Photon and forgets its answers; once the unstow has reached the space they go from it, from the other device's kept answers, and from a fresh device; stowed again anywhere, it asks afresh.
@@ -1250,23 +1324,23 @@ mod tests {
     fn answers_forgotten_on_an_unstow_go_everywhere() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         let mut b = Vault::default();
         let (mut sb, mut bb) = (sa.clone(), Baseline::default());
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2100).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
         let mut la = read_list(&mut a).unwrap();
         assert!(la.remove(&PHOTON.0, &PHOTON.1).is_some());
         assert!(la.forget(&PHOTON.0, &PHOTON.1));
         a.set(Scope::Kists, ferros_kist::LIST, &la.build(2200).unwrap());
         // The unstow reaches the space, then the answers' removal (the kist no longer live there).
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2201).unwrap();
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2202).unwrap();
-        let photon_answers = |s: &Space| s.live(kind::ANSWER).filter(|e| e.id.first().and_then(k32) == Some(PHOTON.0)).count();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2201).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2202).unwrap();
+        let photon_answers = |s: &Space| s.live(&kinds::KIST_ANSWER.id(&kk())).filter(|e| e.id.first().and_then(k32) == Some(PHOTON.0)).count();
         assert_eq!(photon_answers(&sa), 0, "gone from the space");
         assert!(read_list(&mut a).unwrap().kept.is_empty(), "and not brought back into the Pro's list");
         sb.merge(hand_over(&sa));
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2300).unwrap();
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2301).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2300).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2301).unwrap();
         let lb = read_list(&mut b).unwrap();
         assert!(lb.by_identity(&PHOTON.0, &PHOTON.1).is_none());
         assert!(lb.kept.is_empty(), "the other device forgot them too");
@@ -1275,14 +1349,14 @@ mod tests {
         // A fresh device restored from the space knows none of Photon's.
         let mut fresh = Vault::default();
         let (mut sf, mut bf) = (hand_over(&sa), Baseline::default());
-        sync(&mut sf, &mut bf, &mut fresh, &FRESH, 2400).unwrap();
+        sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2400).unwrap();
         assert!(read_list(&mut fresh).unwrap().kept.is_empty());
         // Stowed again on the other device: asked afresh.
         let mut lb = read_list(&mut b).unwrap();
         let p = lb.stow([0xB2; 32], PHOTON.0, PHOTON.1, &decl("Photon", &[(0, "to draw"), (7, "to reach your friends")]));
         assert!(lb.kists[p].unanswered());
         // Settled.
-        assert_eq!(sync(&mut sa, &mut ba, &mut a, &PRO, 2500).unwrap().wrote, 0);
+        assert_eq!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2500).unwrap().wrote, 0);
     }
 
     /// An unstow that keeps the answers (the sheet's default): a device that never had the kist learns its kept answers from the space, so a stow there asks nothing either.
@@ -1290,21 +1364,21 @@ mod tests {
     fn kept_answers_reach_a_fresh_device() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         let mut la = read_list(&mut a).unwrap();
         la.remove(&PHOTON.0, &PHOTON.1);
         a.set(Scope::Kists, ferros_kist::LIST, &la.build(2200).unwrap());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2201).unwrap();
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2202).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2201).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2202).unwrap();
         assert_eq!(read_list(&mut a).unwrap().kept.len(), 1, "kept on the Pro, untouched by its own syncs");
         let mut fresh = Vault::default();
         let (mut sf, mut bf) = (hand_over(&sa), Baseline::default());
-        sync(&mut sf, &mut bf, &mut fresh, &FRESH, 2400).unwrap();
+        sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2400).unwrap();
         let mut lf = read_list(&mut fresh).unwrap();
         assert_eq!(lf.kept.len(), 1, "kept on the fresh device too");
         let p = lf.stow([0xB2; 32], PHOTON.0, PHOTON.1, &decl("Photon", &[(0, "to draw"), (7, "to reach your friends")]));
         assert!(!lf.kists[p].unanswered());
-        assert_eq!(sync(&mut sf, &mut bf, &mut fresh, &FRESH, 2500).unwrap().wrote, 0);
+        assert_eq!(sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2500).unwrap().wrote, 0);
     }
 
     /// Trust on first stow follows the person: a developer pinned on one device is pinned on the others and on a reset one; an unstow keeps it; a device that pinned another bundle for that developer before it synced takes the space's, the first to reach it.
@@ -1315,14 +1389,14 @@ mod tests {
         assert_eq!(la.trust(&MAHERE.0, &[0xC1; 32], Some("Mahere's developer"), 1500), ferros_kist::Trust::First);
         a.set(Scope::Kists, ferros_kist::LIST, &la.build(1500).unwrap());
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         // Another device pinned another bundle for the same key while apart (an attacker's capsule reached it first there).
         let mut b = Vault::default();
         let mut lb = Kists::default();
         lb.trust(&MAHERE.0, &[0xEE; 32], Some("someone"), 1900);
         b.set(Scope::Kists, ferros_kist::LIST, &lb.build(1900).unwrap());
         let (mut sb, mut bb) = (hand_over(&sa), Baseline::default());
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2100).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
         let lb = read_list(&mut b).unwrap();
         assert_eq!(lb.pin_of(&MAHERE.0).map(|p| p.bundle), Some([0xC1; 32]), "the space's pin stands");
         assert_eq!(lb.pin_of(&MAHERE.0).and_then(|p| p.name.clone()).as_deref(), Some("Mahere's developer"));
@@ -1330,19 +1404,19 @@ mod tests {
         let mut la = read_list(&mut a).unwrap();
         la.remove(&MAHERE.0, &MAHERE.1);
         a.set(Scope::Kists, ferros_kist::LIST, &la.build(2200).unwrap());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2201).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2201).unwrap();
         assert!(read_list(&mut a).unwrap().pin_of(&MAHERE.0).is_some());
         sb.merge(hand_over(&sa));
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2300).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2300).unwrap();
         assert_eq!(read_list(&mut b).unwrap().pin_of(&MAHERE.0).map(|p| p.bundle), Some([0xC1; 32]));
         // A reset device comes back with it.
         let mut fresh = Vault::default();
         let (mut sf, mut bf) = (hand_over(&sa), Baseline::default());
-        sync(&mut sf, &mut bf, &mut fresh, &FRESH, 2400).unwrap();
+        sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2400).unwrap();
         assert_eq!(read_list(&mut fresh).unwrap().pin_of(&MAHERE.0).map(|p| p.bundle), Some([0xC1; 32]));
         // Settled.
-        assert_eq!(sync(&mut sf, &mut bf, &mut fresh, &FRESH, 2500).unwrap().wrote, 0);
-        assert_eq!(sync(&mut sb, &mut bb, &mut b, &OTHER, 2500).unwrap().wrote, 0);
+        assert_eq!(sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2500).unwrap().wrote, 0);
+        assert_eq!(sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2500).unwrap().wrote, 0);
     }
 
     /// A vault that will not read (nobody present) syncs nothing and removes nothing.
@@ -1350,10 +1424,10 @@ mod tests {
     fn a_locked_vault_is_never_taken_for_an_empty_one() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         let digest = sa.digest();
         a.locked = true;
-        assert!(sync(&mut sa, &mut ba, &mut a, &PRO, 2100).is_err());
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2100).is_err());
         assert_eq!(sa.digest(), digest);
         assert!(sa.entries().iter().all(|e| !e.gone));
     }
@@ -1398,12 +1472,12 @@ mod tests {
     fn an_old_copy_is_kept_out_and_nothing_is_removed() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         let digest = sa.digest();
         let mut old = arranged_pro_old();
         let held = old.map.clone();
         assert!(held.values().all(|v| read_place(v).is_none() && read_view(v).is_none()), "the old forms are not documents");
-        let o = sync(&mut sa, &mut ba, &mut old, &PRO, 2100).unwrap();
+        let o = sync(&mut sa, &kk(), &mut ba, &mut old, &PRO, 2100).unwrap();
         // The places do not migrate to a deck (an old value is no place document): all of them out as one, and the view.
         assert_eq!(o.kept_out.iter().map(|k| k.key.clone()).collect::<Vec<_>>(), vec![deck::KEY.to_vec(), b"view".to_vec()]);
         assert!(!o.space_changed && o.wrote == 0);
@@ -1418,9 +1492,9 @@ mod tests {
     fn a_copy_that_is_not_a_document_is_kept_out_never_removed() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         let mahere = place_id(&FLEET, &Circle::Kist(MAHERE.0, MAHERE.1));
-        let (was, view_was) = (sa.get(kind::PLACE, &mahere).unwrap().clone(), sa.get(kind::VIEW, &view_id(&FLEET)).unwrap().clone());
+        let (was, view_was) = (sa.get(&kinds::DECK_PLACE.id(&kk()), &mahere).unwrap().clone(), sa.get(&kinds::DECK_VIEW.id(&kk()), &view_id(&FLEET)).unwrap().clone());
         map_runs(&mut a);
         let deck_was = a.map[deck::KEY].clone();
         a.map.insert(deck::KEY.to_vec(), b"not a deck".to_vec());
@@ -1429,20 +1503,20 @@ mod tests {
         let mut l = read_list(&mut a).unwrap();
         l.kists[0].wants[0].answer = Some((false, 2050));
         a.set(Scope::Kists, ferros_kist::LIST, &l.build(2050).unwrap());
-        let o = sync(&mut sa, &mut ba, &mut a, &PRO, 2100).unwrap();
+        let o = sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2100).unwrap();
         assert_eq!(o.kept_out.iter().map(|k| k.key.clone()).collect::<Vec<_>>(), vec![deck::KEY.to_vec(), b"view".to_vec()]);
         assert!(o.space_changed, "the answer went out");
-        assert_eq!(sa.get(kind::PLACE, &mahere), Some(&was), "Mahere's place stands in the space");
-        assert_eq!(sa.get(kind::VIEW, &view_id(&FLEET)), Some(&view_was), "and the view");
+        assert_eq!(sa.get(&kinds::DECK_PLACE.id(&kk()), &mahere), Some(&was), "Mahere's place stands in the space");
+        assert_eq!(sa.get(&kinds::DECK_VIEW.id(&kk()), &view_id(&FLEET)), Some(&view_was), "and the view");
         // A sibling moves Mahere: the space's newer value is not written over what this copy holds.
-        sa.put(Entry { kind: kind::PLACE, id: mahere.clone(), value: ints(&[7, 8, 90, ONE, 0]), updated: 3000, by: OTHER, gone: false });
-        let o = sync(&mut sa, &mut ba, &mut a, &PRO, 3100).unwrap();
+        sa.put(kinds::DECK_PLACE.entry(&kk(), mahere.clone(), ints(&[7, 8, 90, ONE, 0]), 3000, OTHER, false));
+        let o = sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 3100).unwrap();
         assert_eq!(o.kept_out.len(), 2);
         assert_eq!(a.map[deck::KEY], b"not a deck".to_vec());
         // Readable again: read, and the space's newer place is taken.
         a.map.insert(deck::KEY.to_vec(), deck_was);
         a.set(Scope::Map, b"view", &encode_view(&[12 << 8, -3 << 8, 11585, 11585]));
-        let o = sync(&mut sa, &mut ba, &mut a, &PRO, 3200).unwrap();
+        let o = sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 3200).unwrap();
         assert!(o.kept_out.is_empty());
         assert_eq!(place_at(&mut a, kc(MAHERE)), Some([7, 8, 90, ONE, 0]));
         assert!(sa.entries().iter().all(|e| !e.gone));
@@ -1453,35 +1527,35 @@ mod tests {
     fn the_map_is_the_decks_one_writer() {
         let mut a = arranged_pro();
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         map_runs(&mut a);
         let (mut sb, mut bb, mut b) = (hand_over(&sa), Baseline::default(), Vault::default());
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2100).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
         // The other device moves Mahere; the Pro syncs it in.
         put_place(&mut b, kc(MAHERE), Some([5 << 8, 6 << 8, 170, ONE, 0]));
-        assert!(sync(&mut sb, &mut bb, &mut b, &OTHER, 2200).unwrap().space_changed);
+        assert!(sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2200).unwrap().space_changed);
         sa.merge(hand_over(&sb));
         let deck_was = a.map[deck::KEY].clone();
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2300).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2300).unwrap();
         assert_eq!(a.map[deck::KEY], deck_was, "the sync left the map's deck alone");
         assert!(a.map.contains_key(deck::SYNCED), "the move waits for the map");
         // Before the map takes it, a sync reads it as the device's: nothing goes back out.
-        assert_eq!(sync(&mut sa, &mut ba, &mut a, &PRO, 2400).unwrap(), Outcome::default());
+        assert_eq!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2400).unwrap(), Outcome::default());
         // The map takes it; the next sync drops it from the copy.
         assert_eq!(place_at(&mut a, kc(MAHERE)), Some([5 << 8, 6 << 8, 170, ONE, 0]));
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2500).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2500).unwrap();
         assert!(!a.map.contains_key(deck::SYNCED));
         // A move from the fleet waiting while the person moves the same circle here: the person's goes out and stays.
         put_place(&mut b, kc(MAHERE), Some([1 << 8, 1 << 8, 160, ONE, 0]));
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2600).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2600).unwrap();
         sa.merge(hand_over(&sb));
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2700).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2700).unwrap();
         put_place(&mut a, kc(MAHERE), Some([9 << 8, 9 << 8, 150, ONE, 0]));
-        assert!(sync(&mut sa, &mut ba, &mut a, &PRO, 2800).unwrap().space_changed);
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2800).unwrap().space_changed);
         assert!(!a.map.contains_key(deck::SYNCED));
         assert_eq!(place_at(&mut a, kc(MAHERE)), Some([9 << 8, 9 << 8, 150, ONE, 0]));
         sb.merge(hand_over(&sa));
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2900).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2900).unwrap();
         assert_eq!(place_at(&mut b, kc(MAHERE)), Some([9 << 8, 9 << 8, 150, ONE, 0]));
     }
 
@@ -1491,25 +1565,25 @@ mod tests {
         let mut a = arranged_pro();
         assert!(a.map.keys().any(|k| k.starts_with(b"place.")));
         let (mut sa, mut ba) = (Space::new(), Baseline::default());
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2000).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
         assert!(a.map.keys().any(|k| k.starts_with(b"place.")), "the sync only reads the old values: the map is the deck's one writer");
         assert!(!a.map.contains_key(deck::KEY));
         map_runs(&mut a);
         assert!(!a.map.keys().any(|k| k.starts_with(b"place.")), "the map migrated them, the old values dropped");
-        assert!(sync(&mut sa, &mut ba, &mut a, &PRO, 2050).unwrap() == Outcome::default(), "the migration is no change to the space");
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2050).unwrap() == Outcome::default(), "the migration is no change to the space");
         assert_eq!(place_at(&mut a, CircleId::Settings), Some([-5 << 8, 7 << 8, 300, 0, ONE]));
         assert_eq!(place_at(&mut a, kc(MAHERE)), Some([900 << 8, -40 << 8, 180, -ONE, 0]));
         assert_eq!(place_at(&mut a, kc(PHOTON)), Some([-700 << 8, 650 << 8, 220, 11585, -11585]));
         assert_eq!(seen(&mut a).1, said(&arranged_pro().map).into_iter().map(|(k, v)| (if k == place_key("Mahere") { ferros_thing::kist(&MAHERE.0, &MAHERE.1).as_bytes().to_vec() } else if k == place_key("Photon") { ferros_thing::kist(&PHOTON.0, &PHOTON.1).as_bytes().to_vec() } else if k == place_key("settings") { b"settings".to_vec() } else { k }, v)).collect(), "every place and the view as they were");
         // Renamed on another device: the place stays with the kist.
         let (mut sb, mut bb, mut b) = (hand_over(&sa), Baseline::default(), Vault::default());
-        sync(&mut sb, &mut bb, &mut b, &OTHER, 2100).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
         let mut l = read_list(&mut b).unwrap();
         l.kists[0].name = String::from("Mahere Maps");
         b.set(Scope::Kists, ferros_kist::LIST, &l.build(2150).unwrap());
-        assert!(sync(&mut sb, &mut bb, &mut b, &OTHER, 2150).unwrap().space_changed);
+        assert!(sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2150).unwrap().space_changed);
         sa.merge(hand_over(&sb));
-        sync(&mut sa, &mut ba, &mut a, &PRO, 2200).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2200).unwrap();
         assert_eq!(read_list(&mut a).unwrap().kists[0].name, "Mahere Maps");
         assert_eq!(place_at(&mut a, kc(MAHERE)), Some([900 << 8, -40 << 8, 180, -ONE, 0]));
         assert_eq!(seen(&mut a).1, seen(&mut b).1);
@@ -1519,80 +1593,80 @@ mod tests {
     #[test]
     fn the_persons_zone_follows_them() {
         let mut sa = Space::new();
-        assert_eq!(zone(&sa), None);
-        assert!(set_zone(&mut sa, &PRO, false, "Pacific/Auckland", 2000));
-        assert!(!set_zone(&mut sa, &PRO, false, "Pacific/Auckland", 2001), "the same choice changes nothing");
+        assert_eq!(zone(&sa, &kk()), None);
+        assert!(set_zone(&mut sa, &kk(), &PRO, false, "Pacific/Auckland", 2000));
+        assert!(!set_zone(&mut sa, &kk(), &PRO, false, "Pacific/Auckland", 2001), "the same choice changes nothing");
         let mut sb = hand_over(&sa);
-        assert_eq!(zone(&sb), Some((false, String::from("Pacific/Auckland"))));
+        assert_eq!(zone(&sb, &kk()), Some((false, String::from("Pacific/Auckland"))));
         // The other device's clock is behind: its choice is stamped past the last write all the same.
-        assert!(set_zone(&mut sb, &OTHER, true, "", 1500));
+        assert!(set_zone(&mut sb, &kk(), &OTHER, true, "", 1500));
         sa.merge(hand_over(&sb));
-        assert_eq!(zone(&sa), Some((true, String::new())));
+        assert_eq!(zone(&sa, &kk()), Some((true, String::new())));
         // A sync of the device's copy neither reads nor writes the zone.
         let mut v = arranged_pro();
         let mut b = Baseline::default();
-        let o = sync(&mut sa, &mut b, &mut v, &PRO, 3000).unwrap();
-        assert_eq!(o.kinds >> kind::ZONE & 1, 0);
-        assert_eq!(zone(&sa), Some((true, String::new())));
+        let o = sync(&mut sa, &kk(), &mut b, &mut v, &PRO, 3000).unwrap();
+        assert!(!o.kinds.contains(&kinds::TIME_ZONE.what));
+        assert_eq!(zone(&sa, &kk()), Some((true, String::new())));
     }
 
     /// The person's language, as the zone: none until chosen; chosen on one device, it crosses the fleet sealed as a vsf `wl`; the later choice wins even from a device whose clock runs behind; a code that is not three letters is refused; the device's own copy is never touched by the sync.
     #[test]
     fn the_persons_language_follows_them() {
         let mut sa = Space::new();
-        assert_eq!(language(&sa), None);
-        assert!(set_language(&mut sa, &PRO, *b"mri", 2000));
-        assert!(!set_language(&mut sa, &PRO, *b"mri", 2001), "the same choice changes nothing");
-        assert!(!set_language(&mut sa, &PRO, *b"MRI", 2002), "not a code");
+        assert_eq!(language(&sa, &kk()), None);
+        assert!(set_language(&mut sa, &kk(), &PRO, *b"mri", 2000));
+        assert!(!set_language(&mut sa, &kk(), &PRO, *b"mri", 2001), "the same choice changes nothing");
+        assert!(!set_language(&mut sa, &kk(), &PRO, *b"MRI", 2002), "not a code");
         let mut sb = hand_over(&sa);
-        assert_eq!(language(&sb), Some(*b"mri"));
-        assert!(set_language(&mut sb, &OTHER, *b"spa", 1500));
+        assert_eq!(language(&sb, &kk()), Some(*b"mri"));
+        assert!(set_language(&mut sb, &kk(), &OTHER, *b"spa", 1500));
         sa.merge(hand_over(&sb));
-        assert_eq!(language(&sa), Some(*b"spa"));
+        assert_eq!(language(&sa, &kk()), Some(*b"spa"));
         let mut v = arranged_pro();
         let mut b = Baseline::default();
-        let o = sync(&mut sa, &mut b, &mut v, &PRO, 3000).unwrap();
-        assert_eq!(o.kinds >> kind::LANG & 1, 0);
-        assert_eq!(language(&sa), Some(*b"spa"));
+        let o = sync(&mut sa, &kk(), &mut b, &mut v, &PRO, 3000).unwrap();
+        assert!(!o.kinds.contains(&kinds::LANGUAGE.what));
+        assert_eq!(language(&sa, &kk()), Some(*b"spa"));
     }
 
     /// The person's number base, as the language: none until chosen; chosen on one device, it crosses the fleet sealed; the later choice wins even from a device whose clock runs behind; a code tatau does not know is refused; the device's own copy is never touched by the sync.
     #[test]
     fn the_persons_base_follows_them() {
         let mut sa = Space::new();
-        assert_eq!(base(&sa), None);
-        assert!(set_base(&mut sa, &PRO, 0x8C, 2000));
-        assert!(!set_base(&mut sa, &PRO, 0x8C, 2001), "the same choice changes nothing");
-        assert!(!set_base(&mut sa, &PRO, 8, 2002), "not a base");
+        assert_eq!(base(&sa, &kk()), None);
+        assert!(set_base(&mut sa, &kk(), &PRO, 0x8C, 2000));
+        assert!(!set_base(&mut sa, &kk(), &PRO, 0x8C, 2001), "the same choice changes nothing");
+        assert!(!set_base(&mut sa, &kk(), &PRO, 8, 2002), "not a base");
         let mut sb = hand_over(&sa);
-        assert_eq!(base(&sb), Some(0x8C));
-        assert!(set_base(&mut sb, &OTHER, 16, 1500));
+        assert_eq!(base(&sb, &kk()), Some(0x8C));
+        assert!(set_base(&mut sb, &kk(), &OTHER, 16, 1500));
         sa.merge(hand_over(&sb));
-        assert_eq!(base(&sa), Some(16));
+        assert_eq!(base(&sa, &kk()), Some(16));
         let mut v = arranged_pro();
         let mut b = Baseline::default();
-        let o = sync(&mut sa, &mut b, &mut v, &PRO, 3000).unwrap();
-        assert_eq!(o.kinds >> kind::BASE & 1, 0);
-        assert_eq!(base(&sa), Some(16));
+        let o = sync(&mut sa, &kk(), &mut b, &mut v, &PRO, 3000).unwrap();
+        assert!(!o.kinds.contains(&kinds::NUMBER_BASE.what));
+        assert_eq!(base(&sa, &kk()), Some(16));
     }
 
     /// Do not disturb, as the language: never switched until it is; switched on one device, it crosses the fleet sealed; the later switch wins even from a device whose clock runs behind; the device's own copy is never touched by the sync.
     #[test]
     fn do_not_disturb_follows_the_person() {
         let mut sa = Space::new();
-        assert_eq!(dnd(&sa), None);
-        assert!(set_dnd(&mut sa, &PRO, true, 2000));
-        assert!(!set_dnd(&mut sa, &PRO, true, 2001), "the same switch changes nothing");
+        assert_eq!(dnd(&sa, &kk()), None);
+        assert!(set_dnd(&mut sa, &kk(), &PRO, true, 2000));
+        assert!(!set_dnd(&mut sa, &kk(), &PRO, true, 2001), "the same switch changes nothing");
         let mut sb = hand_over(&sa);
-        assert_eq!(dnd(&sb), Some(true));
-        assert!(set_dnd(&mut sb, &OTHER, false, 1500));
+        assert_eq!(dnd(&sb, &kk()), Some(true));
+        assert!(set_dnd(&mut sb, &kk(), &OTHER, false, 1500));
         sa.merge(hand_over(&sb));
-        assert_eq!(dnd(&sa), Some(false));
+        assert_eq!(dnd(&sa, &kk()), Some(false));
         let mut v = arranged_pro();
         let mut b = Baseline::default();
-        let o = sync(&mut sa, &mut b, &mut v, &PRO, 3000).unwrap();
-        assert_eq!(o.kinds >> kind::DND & 1, 0);
-        assert_eq!(dnd(&sa), Some(false));
+        let o = sync(&mut sa, &kk(), &mut b, &mut v, &PRO, 3000).unwrap();
+        assert!(!o.kinds.contains(&kinds::DO_NOT_DISTURB.what));
+        assert_eq!(dnd(&sa, &kk()), Some(false));
     }
 
     fn ana() -> Person {
@@ -1607,55 +1681,55 @@ mod tests {
     #[test]
     fn the_persons_people_follow_them() {
         let mut sa = Space::new();
-        assert!(people(&sa).is_empty());
-        assert!(put_person(&mut sa, &PRO, &ana(), 2000));
-        assert!(!put_person(&mut sa, &PRO, &ana(), 2001), "the same person changes nothing");
-        assert!(put_person(&mut sa, &PRO, &ben(), 2002));
+        assert!(people(&sa, &kk()).is_empty());
+        assert!(put_person(&mut sa, &kk(), &PRO, &ana(), 2000));
+        assert!(!put_person(&mut sa, &kk(), &PRO, &ana(), 2001), "the same person changes nothing");
+        assert!(put_person(&mut sa, &kk(), &PRO, &ben(), 2002));
         let mut sb = hand_over(&sa);
-        assert_eq!(people(&sb), vec![ana(), ben()]);
-        assert_eq!(person(&sb, &[0xA0; 32]), Some(ana()));
+        assert_eq!(people(&sb, &kk()), vec![ana(), ben()]);
+        assert_eq!(person(&sb, &kk(), &[0xA0; 32]), Some(ana()));
         // Renamed on the other device, whose clock runs behind: still the person's latest act.
         let renamed = Person { name: String::from("Ana M"), ..ana() };
-        assert!(put_person(&mut sb, &OTHER, &renamed, 1000));
+        assert!(put_person(&mut sb, &kk(), &OTHER, &renamed, 1000));
         sa.merge(hand_over(&sb));
-        assert_eq!(person(&sa, &[0xA0; 32]).map(|p| p.name), Some(String::from("Ana M")));
+        assert_eq!(person(&sa, &kk(), &[0xA0; 32]).map(|p| p.name), Some(String::from("Ana M")));
         // Removed on one device: gone everywhere, and an older copy merged in later does not bring them back.
         let old = hand_over(&sa);
-        assert!(drop_person(&mut sa, &PRO, &[0xB0; 32], 3000));
-        assert!(!drop_person(&mut sa, &PRO, &[0xB0; 32], 3001));
+        assert!(drop_person(&mut sa, &kk(), &PRO, &[0xB0; 32], 3000));
+        assert!(!drop_person(&mut sa, &kk(), &PRO, &[0xB0; 32], 3001));
         sa.merge(old);
-        assert_eq!(people(&sa), vec![renamed]);
+        assert_eq!(people(&sa, &kk()), vec![renamed]);
         let mut v = arranged_pro();
         let mut b = Baseline::default();
-        let o = sync(&mut sa, &mut b, &mut v, &PRO, 4000).unwrap();
-        assert_eq!(o.kinds >> kind::PERSON & 1, 0);
+        let o = sync(&mut sa, &kk(), &mut b, &mut v, &PRO, 4000).unwrap();
+        assert!(!o.kinds.contains(&kinds::PERSON.what));
     }
 
     /// A kist's people: all until the person chooses; chosen, only those picked and still the person's; the choice crosses the fleet; a removed person leaves every kist's list.
     #[test]
     fn a_kists_people_are_all_or_the_chosen() {
         let mut s = Space::new();
-        put_person(&mut s, &PRO, &ana(), 2000);
-        put_person(&mut s, &PRO, &ben(), 2001);
+        put_person(&mut s, &kk(), &PRO, &ana(), 2000);
+        put_person(&mut s, &kk(), &PRO, &ben(), 2001);
         let (d, o) = PHOTON;
-        assert!(people_all(&s, &d, &o));
-        assert_eq!(people_for(&s, &d, &o), vec![ana(), ben()]);
-        assert!(set_people_all(&mut s, &PRO, &d, &o, false, 2002));
-        assert!(!set_people_all(&mut s, &PRO, &d, &o, false, 2003));
-        assert!(people_for(&s, &d, &o).is_empty(), "chosen with nobody picked is nobody");
-        assert!(set_chosen(&mut s, &PRO, &d, &o, &[0xB0; 32], true, 2004));
-        assert!(!set_chosen(&mut s, &PRO, &d, &o, &[0xB0; 32], true, 2005));
+        assert!(people_all(&s, &kk(), &d, &o));
+        assert_eq!(people_for(&s, &kk(), &d, &o), vec![ana(), ben()]);
+        assert!(set_people_all(&mut s, &kk(), &PRO, &d, &o, false, 2002));
+        assert!(!set_people_all(&mut s, &kk(), &PRO, &d, &o, false, 2003));
+        assert!(people_for(&s, &kk(), &d, &o).is_empty(), "chosen with nobody picked is nobody");
+        assert!(set_chosen(&mut s, &kk(), &PRO, &d, &o, &[0xB0; 32], true, 2004));
+        assert!(!set_chosen(&mut s, &kk(), &PRO, &d, &o, &[0xB0; 32], true, 2005));
         let mut t = hand_over(&s);
-        assert_eq!(people_for(&t, &d, &o), vec![ben()]);
+        assert_eq!(people_for(&t, &kk(), &d, &o), vec![ben()]);
         // Another kist knows nothing of this choice: all, its own default.
-        assert_eq!(people_for(&t, &MAHERE.0, &MAHERE.1), vec![ana(), ben()]);
-        assert!(set_chosen(&mut t, &OTHER, &d, &o, &[0xB0; 32], false, 2006));
+        assert_eq!(people_for(&t, &kk(), &MAHERE.0, &MAHERE.1), vec![ana(), ben()]);
+        assert!(set_chosen(&mut t, &kk(), &OTHER, &d, &o, &[0xB0; 32], false, 2006));
         s.merge(hand_over(&t));
-        assert!(people_for(&s, &d, &o).is_empty());
-        set_chosen(&mut s, &PRO, &d, &o, &[0xA0; 32], true, 2007);
-        drop_person(&mut s, &PRO, &[0xA0; 32], 2008);
-        assert!(people_for(&s, &d, &o).is_empty(), "a removed person leaves the chosen list too");
-        assert_eq!(chosen(&s, &d, &o), vec![[0xA0; 32]], "the pick itself stays, harmless, until unpicked");
+        assert!(people_for(&s, &kk(), &d, &o).is_empty());
+        set_chosen(&mut s, &kk(), &PRO, &d, &o, &[0xA0; 32], true, 2007);
+        drop_person(&mut s, &kk(), &PRO, &[0xA0; 32], 2008);
+        assert!(people_for(&s, &kk(), &d, &o).is_empty(), "a removed person leaves the chosen list too");
+        assert_eq!(chosen(&s, &kk(), &d, &o), vec![[0xA0; 32]], "the pick itself stays, harmless, until unpicked");
     }
 }
 
@@ -1700,17 +1774,18 @@ mod device_dump {
         }
         let me = [0x11; 32];
         let (mut space, mut base) = (Space::new(), Baseline::default());
-        let o = sync(&mut space, &mut base, &mut device, &me, 1 << 40).unwrap();
+        let (hp, key) = ([0x77; 32], [0x88; 32]);
+        let kk = kind_key(&key);
+        let o = sync(&mut space, &kk, &mut base, &mut device, &me, 1 << 40).unwrap();
         let list = read_list(&mut device).unwrap();
         std::println!("the device's copy: {} kist(s) ({}), {} fact(s) in its space, {} place(s) and the view", list.kists.len(), list.kists.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", "), space.entries().len(), device.0.keys().filter(|k| k.1.starts_with(b"place.")).count());
         assert!(o.space_changed && o.wrote == 0);
-        let (hp, key) = ([0x77; 32], [0x88; 32]);
         let doc = space.to_doc(1 << 40).unwrap();
         let sealed = fgtw::space::seal(&doc, &hp, &key).unwrap();
         std::println!("sealed: {} bytes of document, {} sealed", doc.len(), sealed.wrap.len());
         let mut fresh = Files(BTreeMap::new());
         let (mut sf, mut bf) = (Space::from_doc(&fgtw::space::open(&sealed, &hp, &key).unwrap()).unwrap(), Baseline::default());
-        let o = sync(&mut sf, &mut bf, &mut fresh, &[0x22; 32], (1 << 40) + 1).unwrap();
+        let o = sync(&mut sf, &kk, &mut bf, &mut fresh, &[0x22; 32], (1 << 40) + 1).unwrap();
         std::println!("the reset device: {} write(s)", o.wrote);
         assert_eq!(read_list(&mut fresh).unwrap(), list, "the same kists, answers and defaults");
         for (k, v) in device.0.iter().filter(|(k, _)| k.0 == Scope::Map as u8) {

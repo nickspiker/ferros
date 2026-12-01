@@ -2972,7 +2972,7 @@ impl Client {
         v.extend_from_slice(&self.space_reply());
         v.extend_from_slice(&self.security_reply());
         // The People page: an add's outcome and every person (a change made here, or merged from another device), all of them however many (op 25's reply stops at 255).
-        let people = ferros_space::people(&self.space.space);
+        let people = self.people_here();
         v.push(self.facets.state);
         for p in &people {
             v.extend_from_slice(&p.handle_proof);

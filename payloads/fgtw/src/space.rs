@@ -5,15 +5,15 @@
 //! - **Then every 4 s** the device's copy (kists.list, map.place.*, map.view) is joined to the space (ferros_space::sync): the person's changes here go into the space, the space's into the copy. A change goes to every fleet device heard (`space_push`) and to fgtw.org (pulled, merged, put back, so a sibling's copy there is never written over).
 //! - **Every 64 s** fgtw.org is asked again, for a sibling's change made where this device could not hear it.
 //! - **The map** reads the generation (op 17), bumped whenever the device's copy was written from the space, and reloads its circles; the Fleet page's switch "sync this device's deck" is op 18.
-//! - **The person's zone** (ferros_space `ZONE`; owner, 2026-11-10: "it's per identity, you can uncheck and set per device tho"): chosen on the clock page of a device that follows it (op 22), and written to the kernel (SYS_ZONE op 4) at every join where it changed, never read back from the kernel (settings flow identity to device only). Whether this device follows it is the device's own switch, kept by the kernel.
-//! - **The person's language** (ferros_space `LANG`), as the zone: chosen on the language page of a device that follows it (op 23), written to the kernel (SYS_LANG op 2) at every join where it changed, never read back.
-//! - **Do not disturb** (ferros_space `DND`; owner, 2026-11-11: "a fleet/identity preference so it follows the person"): switched on the quick row of any device (op 24), written to the kernel (preference 40) at every join where it changed, never read back. No device keeps its own.
+//! - **The person's zone** (the registry's "time zone"; owner, 2026-11-10: "it's per identity, you can uncheck and set per device tho"): chosen on the clock page of a device that follows it (op 22), and written to the kernel (SYS_ZONE op 4) at every join where it changed, never read back from the kernel (settings flow identity to device only). Whether this device follows it is the device's own switch, kept by the kernel.
+//! - **The person's language** (the registry's "language"), as the zone: chosen on the language page of a device that follows it (op 23), written to the kernel (SYS_LANG op 2) at every join where it changed, never read back.
+//! - **Do not disturb** (the registry's "do not disturb"; owner, 2026-11-11: "a fleet/identity preference so it follows the person"): switched on the quick row of any device (op 24), written to the kernel (preference 40) at every join where it changed, never read back. No device keeps its own.
 
 //! - **The person key** (docs/FACETS.md D0, D1; fgtw::person): opened from the space with the fleet key at each join once the first pull is done, minted here when the identity has none (its first device to run this), sealed again under a new fleet key after a shrink, and handed to the kernel (SYS_UNLOCK op 10), which derives each kist's alias from it. Held in RAM only; in the space it is only ever sealed under the fleet key.
 
 use super::*;
 use ferros_space::space::{Baseline, Sealed, Space};
-use ferros_space::Scope;
+use ferros_space::{KindKey, Scope};
 
 /// Grant slot 9: the vault scope `map.` (the arrangement and the view); 10: the vault scope `kists.` (the person's list).
 pub const S_MAP: u64 = 9;
@@ -179,6 +179,11 @@ impl Client {
         VaultCopy { map: cap(self.log.grants, S_MAP), kists: cap(self.log.grants, S_KISTS) }
     }
 
+    /// The person's kind key (fgtw::space::kinds), derived one way from the fleet key held here: what every fact's kind is hashed under. None while no fleet key is held.
+    pub(crate) fn kind_key(&self) -> Option<KindKey> {
+        self.fleet_key.as_ref().map(ferros_space::kind_key)
+    }
+
     /// The fleet's facts in hand: a member with the key.
     pub(crate) fn space_ready(&self) -> Option<([u8; 32], [u8; 32])> {
         match (self.hp, self.bound, self.fleet_key) {
@@ -238,8 +243,19 @@ impl Client {
                 return None;
             }
         };
-        let theirs = match Space::from_doc(&doc) {
+        let mut theirs = match Space::from_doc(&doc) {
             Ok(s) => s,
+            // A copy of an earlier version (version 0's numbered kinds, before 2026-12-01): no reader takes it (owner: "no backwards compatibility"), so nothing of it is merged, and it counts as no copy: ours goes over it, at fgtw.org and at the sibling that sent it.
+            // A copy that opens is never held back for a key (`space_hold`): holding pushes for it would leave every device waiting on a copy none of them reads.
+            Err(_) if fgtw::space::version_of(&doc).is_some_and(|v| v < fgtw::space::VERSION) => {
+                self.log.put(b"fgtw: space: a copy from ");
+                self.log.put(from);
+                self.log.put(b" is a version A#");
+                self.log.dec(fgtw::space::version_of(&doc).unwrap_or(0));
+                self.log.put(b" document, before kinds were keyed hashes: none of it taken; ours goes over it");
+                self.log.line();
+                return Some([0; 32]);
+            }
             Err(e) => {
                 self.log.put(b"fgtw: space: a copy from ");
                 self.log.put(from);
@@ -249,6 +265,8 @@ impl Client {
                 return None;
             }
         };
+        // Its kinds under this device's kind key: a copy written under the fleet key before a rotation reads as the person's still.
+        theirs.rekey(&ferros_space::kind_key(&key));
         let digest = theirs.digest();
         if self.space.space.merge(theirs) {
             self.log.put(b"fgtw: space: ");
@@ -681,6 +699,12 @@ impl Client {
             }
             return;
         }
+        let Some(kk) = self.kind_key() else { return };
+        // Every kind under this fleet key's kind key before anything reads the space: a fact written under the key before a rotation is found under the current one.
+        if self.space.space.rekey(&kk) {
+            self.log.put(b"fgtw: space: its kinds hashed again under the current fleet key");
+            self.log.line();
+        }
         let mut copy = self.copy();
         let me = self.me;
         // The person's zone and language, which no copy on this device mirrors: to the kernel as they change (from a sibling, fgtw.org, or a choice made here).
@@ -689,8 +713,8 @@ impl Client {
         self.space_base_to_kernel();
         self.space_dnd_to_kernel();
         // The facts as they stood, to say which kinds a change made here touched.
-        let before: Vec<(u8, Vec<vsf::VsfType>, i64, bool)> = self.space.space.entries().iter().map(|e| (e.kind, e.id.clone(), e.updated, e.gone)).collect();
-        match ferros_space::sync(&mut self.space.space, &mut self.space.base, &mut copy, &me, eagle()) {
+        let before: Vec<([u8; 32], Vec<vsf::VsfType>, i64, bool)> = self.space.space.entries().iter().map(|e| (e.kind, e.id.clone(), e.updated, e.gone)).collect();
+        match ferros_space::sync(&mut self.space.space, &kk, &mut self.space.base, &mut copy, &me, eagle()) {
             Ok(o) => {
                 self.space.said_join = false;
                 // A place or the view that is not a document this build reads (an old form the converting build could not take, or another build's): left out of the sync, one line each when the set changes.
@@ -710,11 +734,9 @@ impl Client {
                     self.log.put(b"fgtw: space: ");
                     self.log.dec(o.wrote as u64);
                     self.log.put(b" write(s) to this device's kists and deck from the fleet's:");
-                    for (k, name) in [b"kist".as_slice(), b"answer", b"default", b"place", b"view", b"deck sync", b"departure"].iter().enumerate() {
-                        if o.kinds >> k & 1 == 1 {
-                            self.log.put(b" ");
-                            self.log.put(name);
-                        }
+                    for (k, what) in o.kinds.iter().enumerate() {
+                        self.log.put(if k == 0 { b" ".as_slice() } else { b", " });
+                        self.log.put(what.as_bytes());
                     }
                     self.log.line();
                 }
@@ -722,22 +744,22 @@ impl Client {
                     self.space_keep();
                 }
                 if o.space_changed {
-                    // Which kinds of fact moved, and how many facts (a fact new, or written again, or removed).
-                    let (mut kinds, mut n) = (0u16, 0u64);
+                    // Which kinds of fact moved, by their words, and how many facts (a fact new, or written again, or removed).
+                    let (mut kinds, mut n): (Vec<&str>, u64) = (Vec::new(), 0);
                     for e in self.space.space.entries() {
                         if !before.iter().any(|b| b.0 == e.kind && b.1 == e.id && b.2 == e.updated && b.3 == e.gone) {
-                            kinds |= 1 << (e.kind & 15);
+                            if !kinds.contains(&e.what.as_str()) {
+                                kinds.push(e.what.as_str());
+                            }
                             n += 1;
                         }
                     }
                     self.log.put(b"fgtw: space: a change made here, to the fleet: A#");
                     self.log.dec(n);
                     self.log.put(b" fact(s):");
-                    for (k, name) in [b"kist".as_slice(), b"answer", b"default", b"place", b"view", b"deck sync", b"departure", b"zone", b"language", b"pin", b"do not disturb", b"person key", b"people"].iter().enumerate() {
-                        if kinds >> k & 1 == 1 {
-                            self.log.put(b" ");
-                            self.log.put(name);
-                        }
+                    for (k, what) in kinds.iter().enumerate() {
+                        self.log.put(if k == 0 { b" ".as_slice() } else { b", " });
+                        self.log.put(what.as_bytes());
                     }
                     self.log.line();
                     self.space_to_fleet();
@@ -760,7 +782,8 @@ impl Client {
         if self.space_ready().is_none() {
             return;
         }
-        if ferros_space::put_depart(&mut self.space.space, &self.me, request, eagle()) {
+        let Some(kk) = self.kind_key() else { return };
+        if ferros_space::put_depart(&mut self.space.space, &kk, &self.me, request, eagle()) {
             self.log.put(b"fgtw: space: our departure request, to the fleet");
             self.log.line();
             self.space_keep();
@@ -774,7 +797,8 @@ impl Client {
         if self.space_ready().is_none() {
             return;
         }
-        if ferros_space::deny_depart(&mut self.space.space, leaver, &self.me, deny, eagle()) {
+        let Some(kk) = self.kind_key() else { return };
+        if ferros_space::deny_depart(&mut self.space.space, &kk, leaver, &self.me, deny, eagle()) {
             self.space_keep();
             self.space_to_fleet();
             self.space_seed(true);
@@ -786,7 +810,8 @@ impl Client {
         if self.space_ready().is_none() {
             return;
         }
-        if ferros_space::drop_depart(&mut self.space.space, leaver, &self.me, eagle()) {
+        let Some(kk) = self.kind_key() else { return };
+        if ferros_space::drop_depart(&mut self.space.space, &kk, leaver, &self.me, eagle()) {
             self.space_keep();
             self.space_to_fleet();
             self.space_seed(true);
@@ -795,12 +820,13 @@ impl Client {
 
     /// When `leaver`'s departure entry was marked gone (given up, published, or its device no longer a member), if it is.
     pub fn space_depart_gone(&self, leaver: &[u8; 32]) -> Option<i64> {
-        self.space.space.get(ferros_space::kind::DEPART, &ferros_space::depart_id(leaver)).filter(|e| e.gone).map(|e| e.updated)
+        ferros_space::depart_gone(&self.space.space, &self.kind_key()?, leaver)
     }
 
     /// The departures the space carries, to the departure machine as a frame from a LAN hand-over is (depart.rs; the machine checks the signer and keeps a request for the Fleet page); one whose device is no longer a member is marked gone.
     fn space_departures(&mut self) {
-        let live = ferros_space::departures(&self.space.space);
+        let Some(kk) = self.kind_key() else { return };
+        let live = ferros_space::departures(&self.space.space, &kk);
         for (leaver, bytes) in &live {
             // A deny, wherever it was made: this device's own request among them.
             if fgtw::protocol::parse_depart_deny(bytes).is_ok() {
@@ -1058,7 +1084,8 @@ impl Client {
     pub fn space_reply(&self) -> [u8; 8] {
         let mut r = [0u8; 8];
         r[..4].copy_from_slice(&self.space.generation.to_le_bytes());
-        r[4] = ferros_space::deck_sync(&self.space.space, &self.me) as u8;
+        // On while no fleet key is held: the switch's default.
+        r[4] = self.kind_key().map_or(true, |kk| ferros_space::deck_sync(&self.space.space, &kk, &self.me)) as u8;
         r[5] = self.space.settled as u8;
         // WHY the cap: two bytes on the wire; a space past 65535 facts is not one this page lists.
         r[6..8].copy_from_slice(&(self.space.space.entries().len().min(u16::MAX as usize) as u16).to_le_bytes());
@@ -1067,7 +1094,8 @@ impl Client {
 
     /// The person's zone written to the kernel when it differs from what was last written (settings flow identity to device only: the kernel never hands one back). The kernel keeps it in the device settings, and the device follows it unless its settings say otherwise (kernel zone.rs).
     fn space_zone_to_kernel(&mut self) {
-        let z = ferros_space::zone(&self.space.space);
+        let Some(kk) = self.kind_key() else { return };
+        let z = ferros_space::zone(&self.space.space, &kk);
         if self.space.zone_told.as_ref() == Some(&z) {
             return;
         }
@@ -1096,8 +1124,8 @@ impl Client {
         }
         // WHY the bounds: the id is the map's, and goes into the space as ASCII; tzdata's longest is 30 bytes, the kernel holds 64.
         let Some(id) = core::str::from_utf8(id).ok().filter(|s| s.len() <= 1 << 6 && s.bytes().all(|c| c.is_ascii_graphic())) else { return 2 };
-        let me = self.me;
-        if ferros_space::set_zone(&mut self.space.space, &me, auto, id, eagle()) {
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if ferros_space::set_zone(&mut self.space.space, &kk, &me, auto, id, eagle()) {
             self.log.put(b"fgtw: space: the person's zone chosen here, to the fleet");
             self.log.line();
             self.space_keep();
@@ -1110,7 +1138,8 @@ impl Client {
 
     /// The person's language written to the kernel when it differs from what was last written (settings flow identity to device only: the kernel never hands one back). The kernel keeps it in the device settings, and the device follows it unless its settings say otherwise (kernel lang.rs).
     fn space_lang_to_kernel(&mut self) {
-        let l = ferros_space::language(&self.space.space);
+        let Some(kk) = self.kind_key() else { return };
+        let l = ferros_space::language(&self.space.space, &kk);
         if self.space.lang_told == Some(l) {
             return;
         }
@@ -1137,8 +1166,8 @@ impl Client {
         if !code.iter().all(u8::is_ascii_lowercase) {
             return 2;
         }
-        let me = self.me;
-        if ferros_space::set_language(&mut self.space.space, &me, code, eagle()) {
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if ferros_space::set_language(&mut self.space.space, &kk, &me, code, eagle()) {
             self.log.put(b"fgtw: space: the person's language chosen here, to the fleet");
             self.log.line();
             self.space_keep();
@@ -1151,7 +1180,8 @@ impl Client {
 
     /// The person's number base written to the kernel when it differs from what was last written (settings flow identity to device only: the kernel never hands one back). The kernel keeps it in the device settings, and the device follows it unless its settings say otherwise (kernel base.rs).
     fn space_base_to_kernel(&mut self) {
-        let b = ferros_space::base(&self.space.space);
+        let Some(kk) = self.kind_key() else { return };
+        let b = ferros_space::base(&self.space.space, &kk);
         if self.space.base_told == Some(b) {
             return;
         }
@@ -1179,9 +1209,9 @@ impl Client {
         if self.space_ready().is_none() || !self.space.settled {
             return 1;
         }
-        let me = self.me;
-        if ferros_space::base(&self.space.space) != Some(code) {
-            if !ferros_space::set_base(&mut self.space.space, &me, code, eagle()) {
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if ferros_space::base(&self.space.space, &kk) != Some(code) {
+            if !ferros_space::set_base(&mut self.space.space, &kk, &me, code, eagle()) {
                 return 2;
             }
             self.log.put(b"fgtw: space: the person's number base chosen here, to the fleet");
@@ -1196,7 +1226,8 @@ impl Client {
 
     /// Do not disturb written to the kernel when it differs from what was last written (preference 40; settings flow identity to device only: the kernel never hands it back). Never switched is off.
     fn space_dnd_to_kernel(&mut self) {
-        let d = ferros_space::dnd(&self.space.space);
+        let Some(kk) = self.kind_key() else { return };
+        let d = ferros_space::dnd(&self.space.space, &kk);
         if self.space.dnd_told == Some(d) {
             return;
         }
@@ -1217,8 +1248,8 @@ impl Client {
         if self.space_ready().is_none() || !self.space.settled {
             return 1;
         }
-        let me = self.me;
-        if ferros_space::set_dnd(&mut self.space.space, &me, on, eagle()) {
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if ferros_space::set_dnd(&mut self.space.space, &kk, &me, on, eagle()) {
             self.log.put(b"fgtw: space: the person's do not disturb switched here, to the fleet");
             self.log.line();
             self.space_keep();
@@ -1234,8 +1265,8 @@ impl Client {
         if self.space_ready().is_none() || !self.space.settled {
             return 1;
         }
-        let me = self.me;
-        if ferros_space::set_deck_sync(&mut self.space.space, &me, on, eagle()) {
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if ferros_space::set_deck_sync(&mut self.space.space, &kk, &me, on, eagle()) {
             self.log.put(if on { b"fgtw: space: this device's deck follows the fleet's".as_slice() } else { b"fgtw: space: this device keeps a deck of its own" });
             self.log.line();
             self.space_keep();
