@@ -24,6 +24,7 @@
 //! - `9` SLITS + after (u32): with a slit ring, waits for a frame past `after`; the ring's place and shape (`slits`). Frame n is in buffer (n - 1) mod the ring's count, its record (count, counter, Eagle time, whether its probe moved) right after its rows.
 //! - `10` RATE + windows: the sensor's own frame counter (CCS G#0005) read every 2^16 us for `windows` windows (16 if none) beside the front end's count: the sensor's rate against what reached memory (`rate`).
 //! - `11` CAPS (a camera open): the sensor's data formats (CCS G#00C0, its descriptors from G#00C2), its integration limits (G#1004) and the mode registers read back (`caps`).
+//! - `13` RANGE + frames (development, with no camera open; 2026-11-30, the owner: "a few numbers in a circle"): the main module powered, its laser ranger (ST's VL53L8CX, `tof`) booted from the vault's `cam.tof.*`, `frames` frames ranged at 4 x 4 zones (8 if 0), each said on the console, the ranger stopped and the module powered down. `[0][temperature i8]` then each zone's distance (mm, i16) and ST's status (5 or 9 a good range, 255 no target); `[1]` it did not answer (the flash log says where), `[3]` the switch refused, `[4]` an input is missing, `[5]` a camera is open.
 //!
 //! OPEN's mode block (docs/CAMERA.md "Modes, the bench and the slit"; owner, 2026-11-15: "straight as fast as possible full frame 1:1 and 2x binned for all back cams ... Then I want the slitscan wired up"): after `[1][id][view]`, `[kind][rows: u16][fll: u16][exposure: u16][flags][ring: log2][line length: u16]`, every field optional (`Spec`).
 //! After the whole block (its `[cols: u16]` too) one byte of view flags (`VIEW_FLAGS`): bit 0 the view write-back (docs/CAMERA.md "A cacheable view").
@@ -34,6 +35,9 @@
 #![no_main]
 
 extern crate alloc;
+
+/// The main module's laser ranger (ST's VL53L8CX): RANGE, op 13.
+mod tof;
 
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1437,6 +1441,73 @@ fn inputs_held(g: u64, c: &Cam) -> bool {
     has(g, input_key(&mut [0u8; 32], c, b"idt")) && has(g, input_key(&mut [0u8; 32], c, b"pdma")) && (both || main)
 }
 
+/// RANGE (op 13, no camera open): the main module powered thru the switch, its laser ranger booted from the vault (ST's firmware, configuration, crosstalk and NVM command, `cam.tof.*`), `frames` frames ranged and each said, the ranger stopped and the module powered down; the reply as the endpoint's list says. Each step's failure kept in the flash log.
+fn range(g: u64, frames: u8) -> alloc::vec::Vec<u8> {
+    let mut fw = alloc::vec![0u8; 0x15000];
+    let (mut config, mut xtalk, mut nvm) = ([0u8; 1 << 10], [0u8; 1 << 10], [0u8; 1 << 6]);
+    let inputs = (get(g, b"tof.fw", &mut fw).map(|v| v.len()), get(g, b"tof.config", &mut config).map(|v| v.len()), get(g, b"tof.xtalk", &mut xtalk).map(|v| v.len()), get(g, b"tof.nvm", &mut nvm).map(|v| v.len()));
+    let (Some(nf), Some(nc), Some(nx), Some(nn)) = inputs else {
+        step!(g, "camera: range: an input is missing from the vault (cam.tof.fw, .config, .xtalk, .nvm)\n");
+        return alloc::vec![4];
+    };
+    let Some(c) = cams::by_id(0) else { return alloc::vec![4] };
+    CAM.store(c.id as u64, Ordering::Relaxed);
+    if !ferros_sys::power_arg(cap(g, S_POWER), true, c.id) {
+        step!(g, "camera: range: the switch refused on (the flash log says why)\n");
+        return alloc::vec![3];
+    }
+    let bus = Bus::of(g, c);
+    let mut t = tof::Tof::on(&bus);
+    let t0 = ferros_sys::now();
+    let mut out = alloc::vec![1u8];
+    let run = (|| -> Result<(), &'static str> {
+        let (dev, rev) = t.id()?;
+        step!(g, "camera: range: the ranger G#{dev:02X} G#{rev:02X}\n");
+        t.init(&fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
+        step!(g, "camera: range: booted, its firmware down and checked, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
+        t.start()?;
+        for k in 0..frames {
+            // The next frame: asked every 2^-6 s, at most 2 s (WHY a deadline: the chip's own rate, 8 a second, bounds it; a chip that stops must not hang the driver).
+            let mut ready = false;
+            for _ in 0..1 << 7 {
+                if t.ready()? {
+                    ready = true;
+                    break;
+                }
+                ferros_sys::sleep_until(ferros_sys::now() + (ferros_sys::freq() >> 6));
+            }
+            if !ready {
+                return Err("no frame in 2 s");
+            }
+            let f = t.frame()?;
+            let mut l = Line { b: [0; 256], n: 0 };
+            let _ = write!(l, "camera: range {k}: A#{} C, mm:", f.temp);
+            for z in 0..tof::ZONES {
+                let _ = if f.status[z] == 5 || f.status[z] == 9 { write!(l, "{}{}", if z % 4 == 0 { " |" } else { " " }, f.mm[z]) } else { write!(l, "{}-", if z % 4 == 0 { " |" } else { " " }) };
+            }
+            let _ = write!(l, "\n");
+            ferros_sys::console_flash(g, &l.b[..l.n]);
+            out.clear();
+            out.push(0);
+            out.push(f.temp as u8);
+            for z in 0..tof::ZONES {
+                out.extend_from_slice(&f.mm[z].to_le_bytes());
+                out.push(f.status[z]);
+            }
+        }
+        t.stop()
+    })();
+    if let Err(why) = run {
+        step!(g, "camera: range: {why}\n");
+        if out.len() == 1 {
+            out = alloc::vec![1];
+        }
+    }
+    let off = ferros_sys::power(cap(g, S_POWER), false);
+    step!(g, "camera: range: done in A#{} ms; switch off {}\n", ferros_sys::us_since(t0) / 1000, if off { "done" } else { "refused" });
+    out
+}
+
 /// PROBE (op 7, no camera open): camera `c`'s module powered thru the switch, its sensor's identity read, every 7-bit address on its bus asked for one byte (its register 0) to see which acknowledge, the module powered down.
 /// The reply: `[code][id: 2][the error]` and the 16-byte map of the addresses that acknowledged (bit a of byte a / 8): code 0 it answered as itself, 1 another identity answered, 2 it did not answer (the bus's error after the identity), 3 the switch refused (the flash log says why).
 /// The map says whether the bus and the module's 1.8 V side live when the sensor does not: the front camera's EEPROM (G#51) and lens actuator (G#0C) sit on its bus, the ultrawide's EEPROM (G#50) and actuator (G#0F) on its (docs/oracle/CAMERA.md "The buses").
@@ -1460,6 +1531,13 @@ fn probe_id(g: u64, c: &'static Cam) -> [u8; 20] {
             2
         }
     };
+    // The main module's laser ranger (owner, 2026-11-30, on a distance puck: "pro is plugged in if you want to see about getting a few numbers in a circle"): ST's VL53L8CX at G#29 on the same bus (docs/oracle/CAMERA.md: Android's open read G#F0 at G#0000 and G#0C at G#0001, ST's device and revision), its registers 16-bit. Read only: the address written, a byte read back, each.
+    if c.id == 0 {
+        let mut tof = [0u8; 2];
+        let a = bus.write_read(0x29, &[0x00, 0x00], &mut tof[..1]);
+        let b = bus.write_read(0x29, &[0x00, 0x01], &mut tof[1..]);
+        step!(g, "camera: probe {}: the ranger at G#29: device G#{:02X} ({}), revision G#{:02X} ({}); VL53L8CX is G#F0, G#0C\n", c.name, tof[0], if a.is_ok() { "read" } else { "no answer" }, tof[1], if b.is_ok() { "read" } else { "no answer" });
+    }
     let mut acks = 0u32;
     for a in 0x08u8..0x78 {
         let mut b = [0u8; 1];
@@ -3582,6 +3660,12 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                     continue;
                 }
                 pending = Some(Pending { token, want: Want::Snap, after: FRAMES.load(Ordering::Acquire), until: late_tick(), at: ferros_sys::now() });
+            }
+            // RANGE `[13][frames]` (development): the ranger's frames (`range`); `[5]` a camera is open (its module holds the rails).
+            13 => {
+                let frames = if got >= 2 && msg[1] != 0 { msg[1] } else { 1 << 3 };
+                let out = if open_cam.is_some() { alloc::vec![5] } else { range(g, frames) };
+                reply(&token, &out);
             }
             _ => {
                 reply(&token, &[]);

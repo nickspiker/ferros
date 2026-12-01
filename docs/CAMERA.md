@@ -2024,3 +2024,16 @@ As a kist (after a kernel, stower and map with the camera right are on the devic
 
 On the Pro: nothing camera runs beside the shell today (above), and the endpoint has no server.
 The decisions that start the driver: KERNEL-OUT.md 3 (the driver above, and the harness out after it), where the frame region goes, and whether akita's cameras get an oracle capture session (Android under the hv, the Pixel Camera app driven over adb).
+
+## The laser ranger (2026-11-30)
+
+The owner, on a distance puck: "pro is plugged in if you want to see about getting a few numbers in a circle".
+The Pro's main module carries ST's VL53L8CX, a multizone time-of-flight ranger, at G#29 on hsi2c_1 (docs/oracle/CAMERA.md "tof-tarasque": G#F0 at G#0000, G#0C at G#0001, ST's device and revision).
+It is powered with the main module (the `camera` switch, module 0), its reset (gpp15-0) high in the main's sequence; the 8a has none.
+
+- **The driver**: payloads/camera/src/tof.rs, ST's Ultra Lite Driver (BSD-3-Clause; stm32duino/VL53L8CX) ported to what ranging needs: the boot, the firmware download into its three pages and the chip's checksum, the offsets from its NVM and the default crosstalk (both sent for 4 x 4 zones), the default configuration, one target a zone, 8 Hz, the session's outputs (targets detected, distance, status), the results walked block by block. Android's own open does the same boot.
+- **Its inputs**, from the vault, ST's and never the repository: `cam.tof.fw` (86016 bytes), `cam.tof.config` (972, its one macro byte VL53L8CX_FW_NBTAR_RANGING as 2), `cam.tof.xtalk` (776), `cam.tof.nvm` (40), extracted from vl53l8cx_buffers.h.
+- **RANGE** (op 13, development, no camera open): the module powered, the ranger booted, `frames` frames each said in the flash log, the ranger stopped, the module down. camtest's fourth byte G#10 (`08000010`: 8 frames) prints the last frame's grid.
+- **First light on the Pro** (2026-11-30): booted and its firmware checked in 8.6 s (the download is most of it, over the bus's I2C), then 4 x 4 frames about 120 ms apart, a hand and a desk at 20 to 45 cm, each zone steady within a few millimetres, the die at 41 C.
+
+Not built: 8 x 8 zones (ST's 8 x 8 calibration is sent unchanged, no averaging), a faster download, the ranger's interrupt line (ldaf-irq; frames are asked for every 2^-6 s), and a puck: its right, and the main module's rails held while it ranges, are the owner's to decide.
