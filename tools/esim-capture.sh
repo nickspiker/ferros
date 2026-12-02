@@ -63,8 +63,9 @@ wait_adb
 $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'end'"
 # The device's own radio buffer too, for whatever a drop cut out of the live log.
 $ADB logcat -b radio -d -v threadtime > "$OUT/logcat-radio-buffer.txt" 2>/dev/null
-$ADB shell su -c "/data/local/tmp/esim-trace.sh off" >/dev/null
+# The dump before the probes come off: removing a kprobe event drops its records from the ring, so a dump after `off` reads an empty buffer (two runs lost that way, 2026-12-02).
 $ADB shell su -c "/data/local/tmp/esim-trace.sh dump /data/local/tmp/esim-trace.txt" && $ADB pull /data/local/tmp/esim-trace.txt "$OUT/trace.txt" >/dev/null
+$ADB shell su -c "/data/local/tmp/esim-trace.sh off" >/dev/null
 $ADB shell su -c "rm /data/local/tmp/esim-trace.txt"
 kill $LOGCAT 2>/dev/null
 say "the LPA's APDU lines in the radio log:"
