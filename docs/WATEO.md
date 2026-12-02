@@ -181,6 +181,21 @@ These are what today's code must not break, so real service slots in:
 5. The Wāteo page in settings, with the carrier choice; credit notes made, blinded, unblinded, kept in the identity space and spent; the membership record (IDENTITY-SPACE.md), served notes, invites and ballots on the person's side.
 6. Wāteo's side, not ferros's: the gateways, the ledger (blind signing of credit and served notes, the spent list, tickets, receipts, the revocation push), the roll (memberships, blind invites and ballots), the private APN with each sponsor, the association's signing.
 
+## Step 1, measured (2026-12-02): how the modem carries an APDU to the eUICC
+
+Captured on the Pro under Android (tools/esim-capture.sh: kprobes on cpif `txq_write` and `pass_skb_to_demux`, the radio log beside them) while Android's LPA downloaded Hologram's first profile, enabled it, and switched it off and on. The captures carry the EID and the ICCID and stay under keys/husky/esim-capture-2026-12-02*/; nothing of them is here but the shapes.
+
+The eUICC is reached thru the same SIT messages ferros's modem driver already speaks (payloads/modem/src/modem.rs `sit_request`, the FMT channel), three of them new to ferros. Every multi-byte number below is little-endian, as the rest of SIT's.
+
+- **SIT_SIM_OPEN_CHANNEL, id G#0247.** Request: `[u32 0][u8 aid length][the AID]`, the ISD-R's AID for ES10 (`A0000005591010FFFFFFFF8900000100`, 16 bytes). Response: `[u32 error, 0][u32 channel][u8 sw1][u8 sw2][u16 length][the select response]`: the channel the chip opened (1 on the Pro, the physical SIM being channel 0), 90 00, and 108 bytes of FCP (`6F 6A 84 10 ...` naming the AID back).
+- **SIT_SIM_TRANSMIT_APDU_CHANNEL, id G#020F.** Request: `[u32 channel][u32 cla][u32 ins][u32 p1][u32 p2][u32 p3][u16 length][the data]`; the LPA sends cla G#81 (the channel in the class byte), ins G#E2 (STORE DATA), p1 G#91 for a command that fits one APDU and G#11 for each chunk but the last of one that does not, p2 the chunk's number, p3 the chunk's length (255 for a full one). Response: `[u32 error, 0][u8 sw1][u8 sw2][u16 length][the data]`: the chip's answer in full, which Android's own log redacts (`Payload: *******`), so the trace is the only place the eUICC's replies were read.
+- **SIT_SIM_CLOSE_CHANNEL, id G#020E.** Request: `[u32 channel]`. Response: `[u32 error, 0]`.
+- **Unsolicited G#0303** after a profile's enable or disable: a proactive SIM command, REFRESH (`D0 09 81 03 01 01 09 82 02 81 82`), which is the chip telling the modem the SIM changed under it; Android's RIL answers it and the modem re-reads the SIM and attaches again.
+
+Every ES10 command rides one open, one or more transmits, one close: the LPA opens the channel afresh for each command (55 opens for a download and a switch), which ferros need not copy. The commands seen, by their first tag: GetEuiccChallenge BF2E, GetEuiccInfo1 BF20, PrepareDownload BF38 (chunked), LoadBoundProfilePackage BF36 and its chunks (the bulk of a download, about 5 KB on the chip's side in 255-byte chunks), ProfileInfoList BF2D, ListNotification BF28, RetrieveNotification BF2B, RemoveNotification BF30, EnableProfile BF31, DisableProfile BF32. All answered 90 00.
+
+What this settles for the build order above: step 1 is three messages in the modem driver and a reply reader; step 2, the SGP.22 client, can be written against SGP.22's ES10 ASN.1 alone, with the two Hologram codes left for its first download. What it does not settle: whether a code can download a second time (the test profile stays on the chip, enabled), and the data path, which needs the APN `hologram` set in the modem's data profile (the dashboard showed the line Connected on Verizon LTE with a session open and no bytes passed).
+
 ## Open
 
 - **W0. The tunnel's protocol**: proposed above, Wāteo's own small one (ticket-based, a hybrid post-quantum handshake, lean frames), rather than Photon Transport or WireGuard as they are.
