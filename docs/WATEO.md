@@ -196,6 +196,18 @@ Every ES10 command rides one open, one or more transmits, one close: the LPA ope
 
 What this settles for the build order above: step 1 is three messages in the modem driver and a reply reader; step 2, the SGP.22 client, can be written against SGP.22's ES10 ASN.1 alone, with the two Hologram codes left for its first download. What it does not settle: whether a code can download a second time (the test profile stays on the chip, enabled), and the data path, which needs the APN `hologram` set in the modem's data profile (the dashboard showed the line Connected on Verizon LTE with a session open and no bytes passed).
 
+## The sponsor's side by its API (2026-12-02)
+
+Hologram's REST API (docs.hologram.io/api/v1; the OpenAPI document at dashboard.hologram.io/api/1/docs/openapi.json; HTTP basic with an API key and an organization id, which live in keys/hologram and never here) covers what Wāteo's pool needs without the dashboard, and settles W4 and W5 in part:
+
+- **The pool**: `POST /links/cellular/bulkclaim` activates profiles by ICCID or EID range, up to 2500 at once; `GET /devices` lists them with their profiles; `POST /devices/transfer` moves them between organizations; tags for the carriers and the states.
+- **Cutting a device off**: `POST /devices/{id}/state` with `pause`, which "prevents the device from passing any data on all profiles", and `live` to resume; the batch forms for many. This is the revocation lever behind a device reported taken, on the sponsor's side beside Wāteo's own ticket refusal.
+- **Accounting**: `GET /usage/data/`, `/daily` and `/monthly` per SIM; `GET /devices/opensessions`; `GET /devices/{id}/webhook` for session events; usage limits per SIM (`POST /devices/{id}/usagelimit`) as a second ceiling.
+- **Plans and money**: `GET /plans/pricing`, `changeplan` per SIM, the organization's statements as CSV.
+- **Not in the API**: no endpoint returns or regenerates an eSIM activation code, and nothing says whether a code downloads twice; profiles are ordered thru the store and their codes arrive as the order's CSV and PDFs. So the pool's supply is an order at a time, and the question of a second download is answered only by trying it (one of the two test codes, once the SGP.22 client exists).
+
+The gateway-side adapter for this, Wāteo's and not ferros's (build order step 6), is one small std process holding the key: claim, pause, resume, read usage; it never meets a member's identity, only the pool's ICCIDs, which is the unlinkability the Privacy page promises.
+
 ## Open
 
 - **W0. The tunnel's protocol**: proposed above, Wāteo's own small one (ticket-based, a hybrid post-quantum handshake, lean frames), rather than Photon Transport or WireGuard as they are.
