@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# The eSIM capture under Android on the Pro (WATEO.md step 1, owner 2026-12-01: "Provision under Android and monitor?"): the LPA's ES10 traffic to the eUICC two ways at once, Android's own radio log (the LPA logs every APDU it sends the chip) and a kprobe trace of every AP to CP frame (tools/esim-trace.sh), with a mark between the steps the person does on the screen. Everything lands in /mnt/Harbor/Code/keys/husky/esim-capture-<date>/: the captures carry the EID and the ICCID and never enter the repo.
+# Usage: tools/esim-capture.sh   (the Pro in Android, rooted, on the cable; then follow the prompts)
+set -uo pipefail
+ADB=${ADB:-$HOME/android-sdk/platform-tools/adb}
+OUT=/mnt/Harbor/Code/keys/husky/esim-capture-$(date +%Y%m%d-%H%M%S)
+mkdir -p "$OUT"
+say() { echo "== $*"; }
+die() { echo "STOP: $*" >&2; exit 1; }
+$ADB get-state 2>/dev/null | grep -q device || die "no device on adb (the Pro in Android with USB debugging on)"
+$ADB shell su -c id 2>/dev/null | grep -q uid=0 || die "no root (Magisk's su)"
+say "the device: $($ADB shell getprop ro.product.device) Android $($ADB shell getprop ro.build.version.release)"
+$ADB push tools/esim-trace.sh /data/local/tmp/esim-trace.sh >/dev/null && $ADB shell su -c "chmod 755 /data/local/tmp/esim-trace.sh" || die "the trace script did not push"
+# The activation codes as the owner reads them off the order, never written anywhere but the terminal.
+say "the Hologram codes (the CSV at keys/hologram): enter one on the device under Settings, Network, SIMs, add eSIM, enter manually; the PDF beside it has the same as a QR"
+awk -F, 'NR>1 {print "  profile " NR-1 ": " $7}' /mnt/Harbor/Code/keys/hologram/HOLOGRAM_H216855_G3-eSIM-DD.csv
+say "the radio and main logs from now, verbose, to $OUT"
+$ADB logcat -c
+$ADB logcat -b radio -b main -v threadtime '*:V' > "$OUT/logcat.txt" 2>/dev/null &
+LOGCAT=$!
+$ADB shell su -c "/data/local/tmp/esim-trace.sh on" | tee "$OUT/probes.txt"
+grep -q esimtx "$OUT/probes.txt" || die "the txq_write probe did not arm (the symbol or the tracefs path differs; compare /data/adb/post-fs-data.d/ril-debug.sh on the device)"
+step() {
+    say "$1"
+    read -r -p "   press enter when done: " _
+    $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'done: $1'"
+}
+$ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'start'"
+step "step 0: read the EID (Settings, About phone, SIM status, EID) and note it on paper"
+step "step 1: add the eSIM with profile 1's code (enter manually), let it download; do not enable yet"
+step "step 2: enable the new SIM for mobile data, wait for the signal bars, open a page over it"
+step "step 3: disable it (turn it off in SIMs), wait, enable it again"
+step "step 4: look at the Hologram dashboard: the SIM live, the data used; then stop here (delete only if told the code is reusable)"
+$ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'end'"
+$ADB shell su -c "/data/local/tmp/esim-trace.sh off" >/dev/null
+$ADB shell su -c "/data/local/tmp/esim-trace.sh dump /data/local/tmp/esim-trace.txt" && $ADB pull /data/local/tmp/esim-trace.txt "$OUT/trace.txt" >/dev/null
+$ADB shell su -c "rm /data/local/tmp/esim-trace.txt"
+kill $LOGCAT 2>/dev/null
+say "the LPA's APDU lines in the radio log:"
+grep -c -i "EuiccCard\|ApduSender\|es10\|ES10\|openLogicalChannel\|iccTransmitApdu" "$OUT/logcat.txt" || true
+say "frames in the trace: $(grep -c esimtx_txq_write "$OUT/trace.txt") up, $(grep -c esimrx_pass "$OUT/trace.txt") down; files in $OUT"
