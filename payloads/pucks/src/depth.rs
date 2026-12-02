@@ -1,0 +1,177 @@
+//! The depth puck (owner, 2026-12-02: "I'd do an 8x8 and just normalize it. then center it inside the circle. put the min dist up above in the arc the 8x8 doesn't draw in and max dist in the bottom arc"; the ranger grouped under the camera: "it's 'seeing' in a sense").
+//!
+//! - **Data path**: the camera driver's ranging session (docs/CAMERA.md "The laser ranger": RANGE_OPEN, RANGE_FRAME, RANGE_CLOSE) thru the `camera` right, asked: ST's VL53L8CX on the main module, 8 x 8 zones at 8 frames a second.
+//! - **Refresh**: only while its circle is shown: the session opened as it shows (the ranger's boot, its firmware's download, takes about 8.6 s), each frame taken as it lands (the driver holds the call until then), the session closed as it hides, which powers the module down.
+//! - **Face**: the square inside the circle holds the 64 zones, each the grey of its distance between the frame's nearest (bright) and farthest (dark), a zone with no good range left to the plane; the nearest distance in the arc above the square and the farthest in the arc below, in metres in the device base.
+//! - **A camera open** (Lumis) takes the module back: the session ends and the last frame stays until the circle shows again.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[path = "common.rs"]
+mod common;
+
+use ferros_puck::fmt;
+use ferros_puck::square::{cover, solid, under, words};
+use ferros_sys::{call, cap, ERR};
+
+/// The `camera` right: the second asked slot, after `puck`.
+const S_CAMERA: u64 = ferros_sys::kist::asked(1);
+/// The camera driver's ranging ops (payloads/camera).
+const RANGE_OPEN: u8 = 14;
+const RANGE_FRAME: u8 = 15;
+const RANGE_CLOSE: u8 = 16;
+/// The most zones a frame has, and a RANGE_FRAME reply's length: status, count, temperature, zones, then each zone's distance (i16) and status.
+const ZONES: usize = 64;
+const REPLY: usize = 5 + 2 + 3 * ZONES;
+
+/// One frame as the face draws it: the zones on a side (8 or 4), each zone's distance (mm) and whether it is a good range (ST's status 5 or 9).
+#[derive(Clone, Copy)]
+struct Depth {
+    side: usize,
+    mm: [i16; ZONES],
+    good: [bool; ZONES],
+}
+
+impl Depth {
+    fn of(b: &[u8; REPLY]) -> Depth {
+        let zones = b[6] as usize;
+        let side = if zones == 64 { 8 } else { 4 };
+        let mut d = Depth { side, mm: [0; ZONES], good: [false; ZONES] };
+        for z in 0..side * side {
+            let at = 7 + 3 * z;
+            d.mm[z] = i16::from_le_bytes([b[at], b[at + 1]]);
+            d.good[z] = b[at + 2] == 5 || b[at + 2] == 9;
+        }
+        d
+    }
+
+    /// The nearest and farthest good range, none when no zone has one.
+    fn span(&self) -> Option<(i16, i16)> {
+        let mut r: Option<(i16, i16)> = None;
+        for z in (0..self.side * self.side).filter(|&z| self.good[z]) {
+            let m = self.mm[z];
+            r = Some(r.map_or((m, m), |(a, b)| (a.min(m), b.max(m))));
+        }
+        r
+    }
+}
+
+/// A distance in mm as metres in the device base, two places.
+fn metres(mm: i16, b: &mut [u8; fmt::OUT]) -> &str {
+    let base = ferros_sys::device_base() & 0x7F;
+    fmt::number(mm as i64 * 65536 / 1000, 2, fmt::unit::METRE, base, b)
+}
+
+/// The face into `px` (`d` × `d`, cleared), turned by `turn`, front to back: the two distances, the zones, the plane.
+fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyphs: &mut ferros_glyphs::Glyphs) {
+    let th = ferros_sys::theme::current();
+    let r = d as f32 * 0.5;
+    // The square inside the circle, its corners a 32nd in from the rim: its half side.
+    let half = r * core::f32::consts::FRAC_1_SQRT_2 * (1. - 1. / (1 << 5) as f32);
+    let (tc, ts) = turn;
+    // A point of the face's own frame (u right, v down, from the centre) on the square's pixels.
+    let at = |u: f32, v: f32| (r + tc * u - ts * v, r + ts * u + tc * v);
+    let span = depth.and_then(|x| x.span());
+    // The arcs' words: half the arc's depth high, at its middle.
+    let arc = r - half;
+    let size = arc * 0.5;
+    if let Some((near, far)) = span {
+        let mut b = [0u8; fmt::OUT];
+        let (x, y) = at(0., -(half + arc * 0.5));
+        words(px, d, glyphs, x, y, size, turn, th.text, 0xFFFF, metres(near, &mut b));
+        let mut b = [0u8; fmt::OUT];
+        let (x, y) = at(0., half + arc * 0.5);
+        words(px, d, glyphs, x, y, size, turn, th.text2, 0xFFFF, metres(far, &mut b));
+    } else {
+        // Nothing ranged yet (the ranger booting, or the camera holding the module): an ellipsis above.
+        let (x, y) = at(0., -(half + arc * 0.5));
+        words(px, d, glyphs, x, y, size, turn, th.text2, 0xFFFF, "\u{2026}");
+    }
+    // The zones: each pixel's place in the square's own frame, its zone, that zone's grey by where its distance falls between the nearest and the farthest; a gutter a 16th of a zone round each.
+    if let (Some(dp), Some((near, far))) = (depth, span) {
+        let side = dp.side;
+        let cell = 2. * half / side as f32;
+        let gutter = cell * (1. / (1 << 4) as f32);
+        // WHY the floor: a frame whose good zones are all one distance has no spread, and the grey's divisor would be 0.
+        let spread = (far - near).max(1) as f32;
+        let greys: [u64; ZONES] = core::array::from_fn(|z| {
+            if z >= side * side || !dp.good[z] {
+                return 0;
+            }
+            // Near bright, far dark: VSF RGB codes from 240 down to 32.
+            let t = (dp.mm[z] - near) as f32 / spread;
+            let c = (240. - 208. * t) as u32;
+            solid(c << 16 | c << 8 | c)
+        });
+        for y in 0..d {
+            for x in 0..d {
+                let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+                // Back into the face's frame: the turn undone.
+                let (u, v) = (tc * dx + ts * dy, -ts * dx + tc * dy);
+                if u.abs() >= half || v.abs() >= half {
+                    continue;
+                }
+                let (fu, fv) = ((u + half) / cell, (v + half) / cell);
+                let (cu, cv) = (fu as usize, fv as usize);
+                // The distance in from the zone's nearer edge, in pixels: inside the gutter, nothing.
+                let inset = (fu - cu as f32).min(1. - (fu - cu as f32)).min((fv - cv as f32).min(1. - (fv - cv as f32))) * cell;
+                let g = greys[cv * side + cu];
+                // The gutter's edge, C¹ over a pixel (ferros_puck `edge`, the signed distance outside it).
+                let a = (ferros_puck::draw::edge(gutter - inset) * 65535.) as u32;
+                if g == 0 || a == 0 {
+                    continue;
+                }
+                let i = y * d + x;
+                px[i] = under(px[i], cover(g, a));
+            }
+        }
+    }
+    // The plane under everything, the whole circle.
+    let plane = solid(th.plane);
+    for p in px.iter_mut() {
+        *p = under(*p, plane);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
+    let link = common::start(grants, input, input_len, false);
+    let cam = cap(grants, S_CAMERA);
+    let mut last: Option<Depth> = None;
+    let draw = |last: &Option<Depth>| {
+        if let Some(glyphs) = common::glyphs() {
+            common::show_square(link, |px, d, turn| face(px, d, turn, last.as_ref(), glyphs));
+        }
+    };
+    loop {
+        let seen = common::rt::bell();
+        if common::rt::view().shown {
+            draw(&last);
+            let mut r = [0u8; 4];
+            let n = call(cam, &[RANGE_OPEN], &mut r);
+            if n != ERR && n >= 1 && r[0] == 0 {
+                let mut after = 0u32;
+                let mut b = [0u8; REPLY];
+                while common::rt::view().shown {
+                    let mut m = [RANGE_FRAME, 0, 0, 0, 0];
+                    m[1..5].copy_from_slice(&after.to_le_bytes());
+                    let n = call(cam, &m, &mut b);
+                    if n == ERR || (n as usize) < REPLY || b[0] != 0 {
+                        break;
+                    }
+                    after = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+                    last = Some(Depth::of(&b));
+                    draw(&last);
+                }
+                call(cam, &[RANGE_CLOSE], &mut r);
+            }
+        }
+        common::wait(seen, None);
+    }
+}
+
+// The entry and its image header (ferros_sys::entry!), its heap growing as it runs (docs/NO-CEILINGS.md).
+ferros_sys::entry!(payload_main, grows ferros_sys::HEAP_DEVICE, starts common::HEAP_START_LOG2);

@@ -19,10 +19,8 @@ const XTALK: usize = 776;
 const FW: usize = 0x15000;
 /// The firmware's checksum as ST's driver checks it after the download.
 const FW_CRC: u32 = 0x0C0B_6C9E;
-/// 4 x 4 zones, the default configuration's.
-pub const ZONES: usize = 16;
-/// The ranging rate asked for, Hz: 2^3.
-const HZ: u8 = 1 << 3;
+/// The most zones a frame has: 8 x 8 (`resolution`); the default configuration's are 4 x 4.
+pub const ZONES: usize = 64;
 
 /// The result blocks' indices (ST's `*_IDX`, one target a zone).
 const METADATA_IDX: u16 = 0x54B4;
@@ -30,8 +28,9 @@ const NB_TARGET_IDX: u16 = 0xDB84;
 const DISTANCE_IDX: u16 = 0xDF44;
 const STATUS_IDX: u16 = 0xE084;
 
-/// One frame: each zone's distance (mm) and ST's target status (5 and 9 valid; 255 no target), and the die's temperature.
+/// One frame: its zones (16 or 64, rows of 4 or 8 from the top-left as the chip lays them out), each zone's distance (mm) and ST's target status (5 and 9 valid; 255 no target), and the die's temperature.
 pub struct Frame {
+    pub zones: usize,
     pub mm: [i16; ZONES],
     pub status: [u8; ZONES],
     pub targets: [u8; ZONES],
@@ -43,6 +42,10 @@ pub struct Tof<'a> {
     bus: &'a Bus,
     read: usize,
     count: u8,
+    /// The zones ranged (16 or 64), and the calibration kept for a change of them: the NVM's offsets and the default crosstalk.
+    res: usize,
+    nvm: [u8; NVM_DATA],
+    xtalk: Vec<u8>,
 }
 
 fn ms(n: u64) {
@@ -58,7 +61,7 @@ fn swap(b: &mut [u8]) {
 
 impl<'a> Tof<'a> {
     pub fn on(bus: &'a Bus) -> Tof<'a> {
-        Tof { bus, read: 0, count: 255 }
+        Tof { bus, read: 0, count: 255, res: 16, nvm: [0; NVM_DATA], xtalk: Vec::new() }
     }
 
     fn wr(&self, reg: u16, v: u8) -> Result<(), &'static str> {
@@ -231,42 +234,69 @@ impl<'a> Tof<'a> {
         self.answer(4, 0, UI_CMD_STATUS, 0xFF, 2)?;
         let mut nvm = [0u8; NVM_DATA];
         self.rd_multi(UI_CMD_START, &mut nvm)?;
-        self.send_offset(&nvm)?;
-        self.send_xtalk(xtalk)?;
+        self.nvm = nvm;
+        self.xtalk = xtalk.to_vec();
+        self.res = 16;
+        self.send_offset()?;
+        self.send_xtalk()?;
         // The default configuration.
         self.wr_multi(0x2C34, config)?;
         self.answer(4, 1, UI_CMD_STATUS, 0xFF, 0x03)?;
         // One target a zone (ST's pipe control), continuous ranging (single range off: its word 1 as ST writes it).
         self.dci_write(0xDB80, &[1, 0, 1, 0])?;
-        self.dci_write(0xD964, &1u32.to_le_bytes())?;
-        // The rate (ST's `set_ranging_frequency_hz`: the variable's second byte).
+        self.dci_write(0xD964, &1u32.to_le_bytes())
+    }
+
+    /// ST's `set_resolution`: 16 or 64 zones, the zone layout and its DSS set as ST sets them, then the offsets and crosstalk sent again for them. Before the rate, which ST sets after it.
+    pub fn resolution(&mut self, res: usize) -> Result<(), &'static str> {
+        let (dss, side, step, one) = if res == 64 { (16, 8, 4, 1) } else { (64, 4, 8, 4) };
+        let mut d = self.dci_read(0xAD38, 16)?;
+        d[0x04] = dss;
+        d[0x06] = dss;
+        d[0x09] = one;
+        self.dci_write(0xAD38, &d)?;
+        let mut z = self.dci_read(0x5450, 8)?;
+        z[0x00] = side;
+        z[0x01] = side;
+        z[0x04] = step;
+        z[0x05] = step;
+        self.dci_write(0x5450, &z)?;
+        self.res = if res == 64 { 64 } else { 16 };
+        self.send_offset()?;
+        self.send_xtalk()
+    }
+
+    /// ST's `set_ranging_frequency_hz`: frames a second, the variable's second byte (ST allows 1 to 60 at 4 x 4, 1 to 15 at 8 x 8).
+    pub fn rate(&self, hz: u8) -> Result<(), &'static str> {
         let mut f = self.dci_read(0x5458, 4)?;
-        f[1] = HZ;
+        f[1] = hz;
         self.dci_write(0x5458, &f)
     }
 
-    /// ST's `send_offset_data` for 4 x 4: the NVM's offsets, each 4 x 4 zone the mean of its four 8 x 8 ones, behind ST's footer.
-    fn send_offset(&self, nvm: &[u8; NVM_DATA]) -> Result<(), &'static str> {
-        let mut t = *nvm;
-        t[0x10..0x18].copy_from_slice(&[0x0F, 0x04, 0x04, 0x00, 0x08, 0x10, 0x10, 0x07]);
-        swap(&mut t[..OFFSET]);
-        let sig = |t: &[u8], k: usize| u32::from_le_bytes(t[0x3C + 4 * k..0x40 + 4 * k].try_into().unwrap());
-        let rng = |t: &[u8], k: usize| i16::from_le_bytes(t[0x140 + 2 * k..0x142 + 2 * k].try_into().unwrap()) as i32;
-        let mut s = [0u32; 64];
-        let mut r = [0i16; 64];
-        for j in 0..4 {
-            for i in 0..4 {
-                let z = [2 * i + 16 * j, 2 * i + 16 * j + 1, 2 * i + 16 * j + 8, 2 * i + 16 * j + 9];
-                // The four zones' sum: each a u32 of photon counts, their sum within u32 as ST's own sum is.
-                s[i + 4 * j] = z.iter().map(|&k| sig(&t, k)).fold(0u32, |a, v| a.wrapping_add(v)) / 4;
-                r[i + 4 * j] = (z.iter().map(|&k| rng(&t, k)).sum::<i32>() / 4) as i16;
+    /// ST's `send_offset_data`: the NVM's offsets as they are for 8 x 8, or for 4 x 4 each zone the mean of its four 8 x 8 ones; behind ST's footer.
+    fn send_offset(&self) -> Result<(), &'static str> {
+        let mut t = self.nvm;
+        if self.res == 16 {
+            t[0x10..0x18].copy_from_slice(&[0x0F, 0x04, 0x04, 0x00, 0x08, 0x10, 0x10, 0x07]);
+            swap(&mut t[..OFFSET]);
+            let sig = |t: &[u8], k: usize| u32::from_le_bytes(t[0x3C + 4 * k..0x40 + 4 * k].try_into().unwrap());
+            let rng = |t: &[u8], k: usize| i16::from_le_bytes(t[0x140 + 2 * k..0x142 + 2 * k].try_into().unwrap()) as i32;
+            let mut s = [0u32; 64];
+            let mut r = [0i16; 64];
+            for j in 0..4 {
+                for i in 0..4 {
+                    let z = [2 * i + 16 * j, 2 * i + 16 * j + 1, 2 * i + 16 * j + 8, 2 * i + 16 * j + 9];
+                    // The four zones' sum: each a u32 of photon counts, their sum within u32 as ST's own sum is.
+                    s[i + 4 * j] = z.iter().map(|&k| sig(&t, k)).fold(0u32, |a, v| a.wrapping_add(v)) / 4;
+                    r[i + 4 * j] = (z.iter().map(|&k| rng(&t, k)).sum::<i32>() / 4) as i16;
+                }
             }
+            for k in 0..64 {
+                t[0x3C + 4 * k..0x40 + 4 * k].copy_from_slice(&s[k].to_le_bytes());
+                t[0x140 + 2 * k..0x142 + 2 * k].copy_from_slice(&r[k].to_le_bytes());
+            }
+            swap(&mut t[..OFFSET]);
         }
-        for k in 0..64 {
-            t[0x3C + 4 * k..0x40 + 4 * k].copy_from_slice(&s[k].to_le_bytes());
-            t[0x140 + 2 * k..0x142 + 2 * k].copy_from_slice(&r[k].to_le_bytes());
-        }
-        swap(&mut t[..OFFSET]);
         // ST moves the buffer down 8 bytes, its last four from the NVM's read past the offsets.
         t.copy_within(8..OFFSET + 4, 0);
         t[0x1E0..0x1E8].copy_from_slice(&[0, 0, 0, 0x0F, 0x03, 0x01, 0x01, 0xE4]);
@@ -274,27 +304,29 @@ impl<'a> Tof<'a> {
         self.answer(4, 1, UI_CMD_STATUS, 0xFF, 0x03)
     }
 
-    /// ST's `send_xtalk_data` for 4 x 4: the default crosstalk, each 4 x 4 zone the mean of its four 8 x 8 ones, with ST's 4 x 4 profile.
-    fn send_xtalk(&self, xtalk: &[u8]) -> Result<(), &'static str> {
+    /// ST's `send_xtalk_data`: the default crosstalk as it is for 8 x 8, or for 4 x 4 each zone the mean of its four 8 x 8 ones with ST's 4 x 4 profile.
+    fn send_xtalk(&self) -> Result<(), &'static str> {
         let mut t = [0u8; XTALK];
-        t.copy_from_slice(xtalk);
-        t[0x08..0x10].copy_from_slice(&[0x0F, 0x04, 0x04, 0x17, 0x08, 0x10, 0x10, 0x07]);
-        t[0x20..0x28].copy_from_slice(&[0x00, 0x78, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08]);
-        swap(&mut t);
-        let sig = |t: &[u8], k: usize| u32::from_le_bytes(t[0x34 + 4 * k..0x38 + 4 * k].try_into().unwrap());
-        let mut s = [0u32; 64];
-        for j in 0..4 {
-            for i in 0..4 {
-                let z = [2 * i + 16 * j, 2 * i + 16 * j + 1, 2 * i + 16 * j + 8, 2 * i + 16 * j + 9];
-                s[i + 4 * j] = z.iter().map(|&k| sig(&t, k)).fold(0u32, |a, v| a.wrapping_add(v)) / 4;
+        t.copy_from_slice(&self.xtalk);
+        if self.res == 16 {
+            t[0x08..0x10].copy_from_slice(&[0x0F, 0x04, 0x04, 0x17, 0x08, 0x10, 0x10, 0x07]);
+            t[0x20..0x28].copy_from_slice(&[0x00, 0x78, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08]);
+            swap(&mut t);
+            let sig = |t: &[u8], k: usize| u32::from_le_bytes(t[0x34 + 4 * k..0x38 + 4 * k].try_into().unwrap());
+            let mut s = [0u32; 64];
+            for j in 0..4 {
+                for i in 0..4 {
+                    let z = [2 * i + 16 * j, 2 * i + 16 * j + 1, 2 * i + 16 * j + 8, 2 * i + 16 * j + 9];
+                    s[i + 4 * j] = z.iter().map(|&k| sig(&t, k)).fold(0u32, |a, v| a.wrapping_add(v)) / 4;
+                }
             }
+            for k in 0..64 {
+                t[0x34 + 4 * k..0x38 + 4 * k].copy_from_slice(&s[k].to_le_bytes());
+            }
+            swap(&mut t);
+            t[0x134..0x138].copy_from_slice(&[0xA0, 0xFC, 0x01, 0x00]);
+            t[0x78..0x7C].fill(0);
         }
-        for k in 0..64 {
-            t[0x34 + 4 * k..0x38 + 4 * k].copy_from_slice(&s[k].to_le_bytes());
-        }
-        swap(&mut t);
-        t[0x134..0x138].copy_from_slice(&[0xA0, 0xFC, 0x01, 0x00]);
-        t[0x78..0x7C].fill(0);
         self.wr_multi(0x2CF8, &t)?;
         self.answer(4, 1, UI_CMD_STATUS, 0xFF, 0x03)
     }
@@ -311,7 +343,7 @@ impl<'a> Tof<'a> {
             let kind = *bh & 0xF;
             if (1..0x0D).contains(&kind) {
                 // Per zone: one value a zone (ST's ambient block, G#54D0 to 960 past it) or one a zone a target, which with one target a zone is the same.
-                let n = ZONES;
+                let n = self.res;
                 *bh = (*bh & 0xFFFF_000F) | (n as u32) << 4;
                 size += kind as usize * n;
             } else {
@@ -372,7 +404,8 @@ impl<'a> Tof<'a> {
         self.rd_multi(0x0000, &mut t)?;
         self.count = t[0];
         swap(&mut t);
-        let mut f = Frame { mm: [0; ZONES], status: [255; ZONES], targets: [0; ZONES], temp: 0 };
+        let n = self.res;
+        let mut f = Frame { zones: n, mm: [0; ZONES], status: [255; ZONES], targets: [0; ZONES], temp: 0 };
         let mut i = 16;
         while i + 4 <= self.read {
             let bh = u32::from_le_bytes(t[i..i + 4].try_into().unwrap());
@@ -385,18 +418,18 @@ impl<'a> Tof<'a> {
             let d = &t[i + 4..i + 4 + size];
             match idx {
                 METADATA_IDX => f.temp = t[i + 12] as i8,
-                NB_TARGET_IDX => f.targets.copy_from_slice(&d[..ZONES]),
+                NB_TARGET_IDX => f.targets[..n].copy_from_slice(&d[..n]),
                 DISTANCE_IDX => {
-                    for z in 0..ZONES {
+                    for z in 0..n {
                         f.mm[z] = i16::from_le_bytes([d[2 * z], d[2 * z + 1]]) / 4;
                     }
                 }
-                STATUS_IDX => f.status.copy_from_slice(&d[..ZONES]),
+                STATUS_IDX => f.status[..n].copy_from_slice(&d[..n]),
                 _ => {}
             }
             i += 4 + size;
         }
-        for z in 0..ZONES {
+        for z in 0..n {
             if f.targets[z] == 0 {
                 f.status[z] = 255;
             }
@@ -430,4 +463,138 @@ impl<'a> Tof<'a> {
         self.wr(0x09, 0x04)?;
         self.wr(0x7FFF, 0x02)
     }
+}
+
+// ---------------------------------------------------------------- the session (RANGE_OPEN 14, RANGE_FRAME 15, RANGE_CLOSE 16)
+//
+// A puck ranges continuously while its circle shows (owner, 2026-12-02: the depth puck, 8 x 8 normalized in its circle): one thread here owns the main module and the ranger from RANGE_OPEN to RANGE_CLOSE, publishing each frame; the server answers RANGE_FRAME from the newest, holding a call until a frame past the caller's last has landed (the doorbell, `door_ring`), so nobody polls.
+// A camera's OPEN takes the module back: the session is stopped first and the open waits for the thread to have powered it down (`close_and_wait`).
+
+/// The session's state: off, booting (the firmware's download is most of its 8.6 s), ranging, or failed (the flash log says where; the next RANGE_OPEN starts again).
+pub const OFF: u64 = 0;
+pub const BOOTING: u64 = 1;
+pub const RANGING: u64 = 2;
+pub const FAILED: u64 = 3;
+pub static STATE: AtomicU64 = AtomicU64::new(OFF);
+/// Asked to stop (RANGE_CLOSE, a camera's OPEN, the holder gone quiet): the thread stops the ranger and powers the module down at its next look.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// Frames published since the session began: the newest is `LATEST`, its bytes written before this count moves (Release), read after it (Acquire) and checked unchanged after the copy.
+pub static SEQ: AtomicU64 = AtomicU64::new(0);
+/// A frame as RANGE_FRAME answers it after its head: the die's temperature, the zones, then each zone's distance (mm, i16) and status.
+pub const FRAME_BYTES: usize = 2 + 3 * ZONES;
+static mut LATEST: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
+static mut STACK: [u8; 1 << 16] = [0; 1 << 16];
+
+/// RANGE_OPEN: the session started (its thread spawned) unless one runs or boots already. False when one could not be started (a thread refused).
+pub fn open(g: u64) -> bool {
+    match STATE.load(Ordering::Acquire) {
+        BOOTING | RANGING => true,
+        _ => {
+            STOP.store(false, Ordering::Release);
+            SEQ.store(0, Ordering::Release);
+            STATE.store(BOOTING, Ordering::Release);
+            if ferros_sys::thread_spawn(session, unsafe { &mut *(&raw mut STACK) }, g) == ferros_sys::ERR {
+                STATE.store(FAILED, Ordering::Release);
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// RANGE_CLOSE, or a camera's OPEN: the session asked to stop, and waited for until the thread has powered the module down (its state off or failed). WHY a deadline: a ranger stuck on the bus must not hold a camera's open forever; past 2^2 s the open goes ahead and the switch's own guard decides.
+pub fn close_and_wait() {
+    STOP.store(true, Ordering::Release);
+    let until = ferros_sys::now() + (ferros_sys::freq() << 2);
+    while matches!(STATE.load(Ordering::Acquire), BOOTING | RANGING) && ferros_sys::now() < until {
+        ferros_sys::wait(&STATE, STATE.load(Ordering::Acquire), until);
+    }
+}
+
+/// Whether a session holds the module (booting or ranging).
+pub fn live() -> bool {
+    matches!(STATE.load(Ordering::Acquire), BOOTING | RANGING)
+}
+
+/// The newest frame, if one past `after` has landed: its count and bytes.
+pub fn latest(after: u64) -> Option<(u64, [u8; FRAME_BYTES])> {
+    loop {
+        let n = SEQ.load(Ordering::Acquire);
+        if n <= after {
+            return None;
+        }
+        let b = unsafe { *(&raw const LATEST) };
+        if SEQ.load(Ordering::Acquire) == n {
+            return Some((n, b));
+        }
+    }
+}
+
+fn said(g: u64, s: &str) {
+    ferros_sys::console_flash(g, s.as_bytes());
+}
+
+fn end(state: u64) -> ! {
+    STATE.store(state, Ordering::Release);
+    ferros_sys::wake(&STATE, 1);
+    super::door_ring();
+    ferros_sys::thread_exit(0)
+}
+
+/// The session's thread: the main module powered, the ranger booted at 8 x 8 and 8 Hz, each frame published until asked to stop, then the ranger stopped and the module powered down.
+extern "C" fn session(g: u64) -> ! {
+    let mut fw = alloc::vec![0u8; FW];
+    let (mut config, mut xtalk, mut nvm) = ([0u8; 1 << 10], [0u8; 1 << 10], [0u8; 1 << 6]);
+    let inputs = (super::get(g, b"tof.fw", &mut fw).map(|v| v.len()), super::get(g, b"tof.config", &mut config).map(|v| v.len()), super::get(g, b"tof.xtalk", &mut xtalk).map(|v| v.len()), super::get(g, b"tof.nvm", &mut nvm).map(|v| v.len()));
+    let (Some(nf), Some(nc), Some(nx), Some(nn)) = inputs else {
+        said(g, "camera: ranging: an input is missing from the vault (cam.tof.fw, .config, .xtalk, .nvm)\n");
+        end(FAILED);
+    };
+    let Some(c) = cams::by_id(0) else { end(FAILED) };
+    if !ferros_sys::power_arg(cap(g, S_POWER), true, c.id) {
+        said(g, "camera: ranging: the switch refused on\n");
+        end(FAILED);
+    }
+    let bus = Bus::of(g, c);
+    let mut t = Tof::on(&bus);
+    let t0 = ferros_sys::now();
+    let run = (|| -> Result<(), &'static str> {
+        t.init(&fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
+        t.resolution(64)?;
+        t.rate(1 << 3)?;
+        t.start()?;
+        STATE.store(RANGING, Ordering::Release);
+        let mut l = super::Line { b: [0; 256], n: 0 };
+        let _ = write!(l, "camera: ranging: booted, 8 x 8 at 8 Hz, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
+        ferros_sys::console_flash(g, &l.b[..l.n]);
+        while !STOP.load(Ordering::Acquire) {
+            if !t.ready()? {
+                // The next frame asked for every 2^-6 s: the ranger's interrupt line is not wired here, and its own rate (8 a second) is the deadline.
+                ferros_sys::sleep_until(ferros_sys::now() + (ferros_sys::freq() >> 6));
+                continue;
+            }
+            let f = t.frame()?;
+            let b = unsafe { &mut *(&raw mut LATEST) };
+            b[0] = f.temp as u8;
+            b[1] = f.zones as u8;
+            for z in 0..ZONES {
+                b[2 + 3 * z..4 + 3 * z].copy_from_slice(&f.mm[z].to_le_bytes());
+                b[4 + 3 * z] = f.status[z];
+            }
+            SEQ.fetch_add(1, Ordering::Release);
+            super::door_ring();
+        }
+        t.stop()
+    })();
+    let state = match run {
+        Ok(()) => OFF,
+        Err(why) => {
+            let mut l = super::Line { b: [0; 256], n: 0 };
+            let _ = write!(l, "camera: ranging: {why}\n");
+            ferros_sys::console_flash(g, &l.b[..l.n]);
+            FAILED
+        }
+    };
+    ferros_sys::power(cap(g, S_POWER), false);
+    end(state)
 }

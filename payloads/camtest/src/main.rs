@@ -99,15 +99,16 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
     }
     // A fourth byte of 16 (G#10): RANGE, the main module's laser ranger (2026-11-30), the first byte its frames (8 if 0); the last frame's zones said as distances, a dash where it saw no good target, and end.
     if arg(3) == 16 {
-        let mut p = [0u8; 2 + 3 * 16];
+        let mut p = [0u8; 3 + 3 * 64];
         let n = call(ep, &[13, arg(0)], &mut p);
         say!(g, "camtest: RANGE answered A#{} in A#{} ms\n", if n == ERR { 0xEEE } else { p[0] as u64 }, ferros_sys::us_since(t1) / 1000);
-        if n != ERR && n as usize >= p.len() && p[0] == 0 {
-            for row in 0..4 {
+        let side = if p[2] == 64 { 8 } else { 4 };
+        if n != ERR && n as usize >= 3 + 3 * side * side && p[0] == 0 {
+            for row in 0..side {
                 let mut l = Line { b: [0; 256], n: 0 };
                 let _ = write!(l, "camtest: range row {row}:");
-                for col in 0..4 {
-                    let z = 2 + 3 * (row * 4 + col);
+                for col in 0..side {
+                    let z = 3 + 3 * (row * side + col);
                     let (mm, st) = (i16::from_le_bytes([p[z], p[z + 1]]), p[z + 2]);
                     let _ = if st == 5 || st == 9 { write!(l, " {mm:>5}") } else { write!(l, "     -") };
                 }

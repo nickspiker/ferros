@@ -24,7 +24,8 @@
 //! - `9` SLITS + after (u32): with a slit ring, waits for a frame past `after`; the ring's place and shape (`slits`). Frame n is in buffer (n - 1) mod the ring's count, its record (count, counter, Eagle time, whether its probe moved) right after its rows.
 //! - `10` RATE + windows: the sensor's own frame counter (CCS G#0005) read every 2^16 us for `windows` windows (16 if none) beside the front end's count: the sensor's rate against what reached memory (`rate`).
 //! - `11` CAPS (a camera open): the sensor's data formats (CCS G#00C0, its descriptors from G#00C2), its integration limits (G#1004) and the mode registers read back (`caps`).
-//! - `13` RANGE + frames (development, with no camera open; 2026-11-30, the owner: "a few numbers in a circle"): the main module powered, its laser ranger (ST's VL53L8CX, `tof`) booted from the vault's `cam.tof.*`, `frames` frames ranged at 4 x 4 zones (8 if 0), each said on the console, the ranger stopped and the module powered down. `[0][temperature i8]` then each zone's distance (mm, i16) and ST's status (5 or 9 a good range, 255 no target); `[1]` it did not answer (the flash log says where), `[3]` the switch refused, `[4]` an input is missing, `[5]` a camera is open.
+//! - `13` RANGE + frames (development, with no camera open; 2026-11-30, the owner: "a few numbers in a circle"): the main module powered, its laser ranger (ST's VL53L8CX, `tof`) booted from the vault's `cam.tof.*`, `frames` frames ranged (8 if 0), each said on the console, the ranger stopped and the module powered down. `[0][temperature i8][zones u8]` then each zone's distance (mm, i16) and ST's status (5 or 9 a good range, 255 no target), 8 x 8 zones at 8 Hz; `[1]` it did not answer (the flash log says where), `[3]` the switch refused, `[4]` an input is missing, `[5]` a camera is open.
+//! - `14` RANGE_OPEN, `15` RANGE_FRAME + after (u32), `16` RANGE_CLOSE (2026-12-02, the depth puck): a ranging session on the main module (tof.rs, its own thread: 8 x 8 zones at 8 Hz), each RANGE_FRAME held until a frame past `after` lands; a camera's OPEN stops the session first, and a session nobody asks of for `UNASKED_US` stops.
 //!
 //! OPEN's mode block (docs/CAMERA.md "Modes, the bench and the slit"; owner, 2026-11-15: "straight as fast as possible full frame 1:1 and 2x binned for all back cams ... Then I want the slitscan wired up"): after `[1][id][view]`, `[kind][rows: u16][fll: u16][exposure: u16][flags][ring: log2][line length: u16]`, every field optional (`Spec`).
 //! After the whole block (its `[cols: u16]` too) one byte of view flags (`VIEW_FLAGS`): bit 0 the view write-back (docs/CAMERA.md "A cacheable view").
@@ -1464,7 +1465,10 @@ fn range(g: u64, frames: u8) -> alloc::vec::Vec<u8> {
         let (dev, rev) = t.id()?;
         step!(g, "camera: range: the ranger G#{dev:02X} G#{rev:02X}\n");
         t.init(&fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
-        step!(g, "camera: range: booted, its firmware down and checked, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
+        // 8 x 8 zones at 8 frames a second (owner, 2026-12-02: "I'd do an 8x8 and just normalize it").
+        t.resolution(64)?;
+        t.rate(1 << 3)?;
+        step!(g, "camera: range: booted, its firmware down and checked, 8 x 8 at 8 Hz, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
         t.start()?;
         for k in 0..frames {
             // The next frame: asked every 2^-6 s, at most 2 s (WHY a deadline: the chip's own rate, 8 a second, bounds it; a chip that stops must not hang the driver).
@@ -1480,17 +1484,34 @@ fn range(g: u64, frames: u8) -> alloc::vec::Vec<u8> {
                 return Err("no frame in 2 s");
             }
             let f = t.frame()?;
-            let mut l = Line { b: [0; 256], n: 0 };
-            let _ = write!(l, "camera: range {k}: A#{} C, mm:", f.temp);
-            for z in 0..tof::ZONES {
-                let _ = if f.status[z] == 5 || f.status[z] == 9 { write!(l, "{}{}", if z % 4 == 0 { " |" } else { " " }, f.mm[z]) } else { write!(l, "{}-", if z % 4 == 0 { " |" } else { " " }) };
+            // Each frame in a line (its nearest and farthest good zone, how many were good); the last whole, a line a row.
+            let good = |z: usize| f.status[z] == 5 || f.status[z] == 9;
+            let (mut near, mut far, mut n) = (i16::MAX, i16::MIN, 0);
+            for z in (0..f.zones).filter(|&z| good(z)) {
+                near = near.min(f.mm[z]);
+                far = far.max(f.mm[z]);
+                n += 1;
             }
-            let _ = write!(l, "\n");
+            let mut l = Line { b: [0; 256], n: 0 };
+            let _ = write!(l, "camera: range {k}: A#{} C, A#{n} of A#{} zones good, nearest A#{near} mm, farthest A#{far} mm\n", f.temp, f.zones);
             ferros_sys::console_flash(g, &l.b[..l.n]);
+            if k + 1 == frames {
+                let side = if f.zones == 64 { 8 } else { 4 };
+                for row in 0..side {
+                    let mut l = Line { b: [0; 256], n: 0 };
+                    let _ = write!(l, "camera: range row {row}:");
+                    for z in row * side..(row + 1) * side {
+                        let _ = if good(z) { write!(l, " {:>4}", f.mm[z]) } else { write!(l, "    -") };
+                    }
+                    let _ = write!(l, "\n");
+                    ferros_sys::console_flash(g, &l.b[..l.n]);
+                }
+            }
             out.clear();
             out.push(0);
             out.push(f.temp as u8);
-            for z in 0..tof::ZONES {
+            out.push(f.zones as u8);
+            for z in 0..f.zones {
                 out.extend_from_slice(&f.mm[z].to_le_bytes());
                 out.push(f.status[z]);
             }
@@ -3167,13 +3188,16 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
     let mut early: Option<([u8; 64], usize, [u8; 32], u64)> = None;
     // A driver spawned to stay that has closed its one stream (`stay`): it refuses the next open.
     let mut closed_once = false;
+    // A RANGE_FRAME held until a frame past its `after` lands (tof.rs, the session): its reply token and `after`; and when the session's holder last asked, for its quiet deadline (`UNASKED_US`).
+    let mut range_pending: Option<([u8; 32], u64)> = None;
+    let mut range_asked = 0u64;
     // Binning's measures, for the console every 64 frames served.
     let mut served = Served { n: 0, bin_us: 0, since: ferros_sys::now() };
     // The first receive waits (the call that started this driver is queued already; one spawned by hand waits for its first); after it, a look, so a driver with nothing open and nothing waiting ends.
     let mut poll = false;
     loop {
         // The doorbell read before anything is looked at: a frame or the holder's end after this read makes the wait below return at once (`DOOR`).
-        WANT.store((pending.is_some() || early.is_some()) as u64, Ordering::SeqCst);
+        WANT.store((pending.is_some() || early.is_some() || range_pending.is_some()) as u64, Ordering::SeqCst);
         let door = DOOR.load(Ordering::SeqCst);
         // The holder's process has ended (the kernel's watch, `CALLER_ENDED`): its stream closed now, whatever it waits for, its held call (whose caller is gone with it) let go.
         if open_cam.is_some() && door & ferros_sys::CALLER_ENDED != 0 {
@@ -3189,6 +3213,28 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
             }
             closed_once = true;
             continue;
+        }
+        // The ranging session's held call: answered with the newest frame once one past its `after` has landed, or with the session's end (`[1]` failed, `[3]` off).
+        if let Some((tok, after)) = range_pending {
+            if let Some((n, b)) = tof::latest(after) {
+                let mut out = [0u8; 5 + tof::FRAME_BYTES];
+                out[1..5].copy_from_slice(&(n as u32).to_le_bytes());
+                out[5..].copy_from_slice(&b);
+                reply(&tok, &out);
+                range_pending = None;
+                continue;
+            }
+            match tof::STATE.load(Ordering::Acquire) {
+                tof::FAILED => {
+                    reply(&tok, &[1]);
+                    range_pending = None;
+                }
+                tof::OFF => {
+                    reply(&tok, &[3]);
+                    range_pending = None;
+                }
+                _ => {}
+            }
         }
         // The held call looked at: answered once its frame has landed; its reply failing is its holder gone; past its deadline the stream is taken for stopped, as before.
         if let (Some(p), Some(o)) = (pending.as_ref(), open_cam.as_mut()) {
@@ -3232,6 +3278,20 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
             _ => recv(cap(g, S_SERVE), &mut msg, &mut token, poll),
         };
         poll = true;
+        if got == NOTHING && open_cam.is_none() && (tof::live() || range_pending.is_some()) {
+            // A ranging session: wait for a frame (rung while a RANGE_FRAME is held, `WANT`), a call, or the holder's quiet deadline; a holder gone quiet past `UNASKED_US` is gone, and the session stops.
+            let until = range_asked + ferros_sys::freq() * UNASKED_US / 1_000_000;
+            if ferros_sys::now() >= until {
+                say!(g, "camera: ranging: A#{} ms with nobody asking; stopping\n", UNASKED_US / 1000);
+                tof::close_and_wait();
+                if let Some((tok, _)) = range_pending.take() {
+                    reply(&tok, &[3]);
+                }
+                continue;
+            }
+            ferros_sys::wait_or_call(&DOOR, door, until);
+            continue;
+        }
         if got == NOTHING {
             match (&open_cam, &pending) {
                 // Nothing open and nothing waiting: end (a call after this look starts another driver, process.rs `ON_DEMAND`), unless spawned to stay: then the next receive waits.
@@ -3308,6 +3368,14 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                     4
                 } else {
                     let c = c.unwrap();
+                    // A ranging session holds the main module: stopped first, the camera's open coming before the puck's ranging (tof.rs `close_and_wait`).
+                    if tof::live() {
+                        say!(g, "camera: an open stops the ranging session first\n");
+                        tof::close_and_wait();
+                        if let Some((tok, _)) = range_pending.take() {
+                            reply(&tok, &[3]);
+                        }
+                    }
                     match open(g, c, &Spec::of(&msg, got as usize)) {
                         Ok(o) => {
                             open_cam = Some(o);
@@ -3611,7 +3679,7 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
             7 => {
                 let c = if got >= 2 { cams::by_id(msg[1]) } else { None };
                 let mut out = [0u8; 20];
-                match (open_cam.is_some(), c) {
+                match (open_cam.is_some() || tof::live(), c) {
                     (true, _) => out[0] = 5,
                     (false, None) => out[0] = 4,
                     (false, Some(c)) => out = probe_id(g, c),
@@ -3664,8 +3732,45 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
             // RANGE `[13][frames]` (development): the ranger's frames (`range`); `[5]` a camera is open (its module holds the rails).
             13 => {
                 let frames = if got >= 2 && msg[1] != 0 { msg[1] } else { 1 << 3 };
-                let out = if open_cam.is_some() { alloc::vec![5] } else { range(g, frames) };
+                let out = if open_cam.is_some() || tof::live() { alloc::vec![5] } else { range(g, frames) };
                 reply(&token, &out);
+            }
+            // RANGE_OPEN `[14]`: the ranging session started (tof.rs `open`), or running already: `[0]`; `[5]` a camera is open; `[1]` its thread did not start.
+            14 => {
+                range_asked = ferros_sys::now();
+                let r = if open_cam.is_some() { 5 } else if tof::open(g) { 0 } else { 1 };
+                reply(&token, &[r]);
+            }
+            // RANGE_FRAME `[15][after: u32]`: the newest frame once one past `after` has landed, `[0][count: u32]` then the frame (tof.rs `FRAME_BYTES`), held until then (`range_pending`); `[3]` no session, `[1]` it failed (the flash log says where), `[2]` another RANGE_FRAME is held.
+            15 => {
+                range_asked = ferros_sys::now();
+                let after = if got >= 5 { u32::from_le_bytes(msg[1..5].try_into().unwrap()) as u64 } else { 0 };
+                if range_pending.is_some() {
+                    reply(&token, &[2]);
+                } else if let Some((n, b)) = tof::latest(after) {
+                    let mut out = [0u8; 5 + tof::FRAME_BYTES];
+                    out[1..5].copy_from_slice(&(n as u32).to_le_bytes());
+                    out[5..].copy_from_slice(&b);
+                    reply(&token, &out);
+                } else {
+                    match tof::STATE.load(Ordering::Acquire) {
+                        tof::FAILED => {
+                            reply(&token, &[1]);
+                        }
+                        tof::OFF => {
+                            reply(&token, &[3]);
+                        }
+                        _ => range_pending = Some((token, after)),
+                    }
+                }
+            }
+            // RANGE_CLOSE `[16]`: the session stopped and the module powered down; `[0]`.
+            16 => {
+                tof::close_and_wait();
+                if let Some((tok, _)) = range_pending.take() {
+                    reply(&tok, &[3]);
+                }
+                reply(&token, &[0]);
             }
             _ => {
                 reply(&token, &[]);

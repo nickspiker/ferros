@@ -68,6 +68,7 @@ pub fn now_secs() -> Option<f64> {
 static mut NEXT: Option<i64> = None;
 
 /// Write the face for the circle as it is now (`face(w, large)`: the fuller face when the circle is at least half the panel across) and draw it into the square for the display. Nothing while the circle is not on the glass. A face too big for a list is a bug in this puck: said, and the last square stays.
+#[allow(dead_code)]
 pub fn show(link: Link, mut face: impl FnMut(&mut Writer, bool) -> Result<(), Full>) {
     let v = rt::view();
     if !v.shown {
