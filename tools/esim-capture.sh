@@ -22,9 +22,22 @@ $ADB logcat -b radio -b main -v threadtime '*:V' > "$OUT/logcat.txt" 2>/dev/null
 LOGCAT=$!
 $ADB shell su -c "/data/local/tmp/esim-trace.sh on" | tee "$OUT/probes.txt"
 grep -q esimtx "$OUT/probes.txt" || die "the txq_write probe did not arm (the symbol or the tracefs path differs; compare /data/adb/post-fs-data.d/ril-debug.sh on the device)"
+# The host port wedges at the device's USB changes (a -71 storm, "Claude memories/feedback_usb_port_wedge.md"): before every mark, wait for adb back, kicking the port when the kernel gave it up, and start the log again if the drop ended it.
+wait_adb() {
+    until $ADB get-state 2>/dev/null | grep -q device; do
+        "$HERE/usb-kick.sh" --if-wedged >/dev/null 2>&1 || true
+        sleep 2
+    done
+    if ! kill -0 $LOGCAT 2>/dev/null; then
+        say "the log ended with the USB drop; started again (what the drop covered is in the device's own buffer: adb logcat -b radio -d)"
+        $ADB logcat -b radio -b main -v threadtime '*:V' >> "$OUT/logcat.txt" 2>/dev/null &
+        LOGCAT=$!
+    fi
+}
 step() {
     say "$1"
     read -r -p "   press enter when done: " _
+    wait_adb
     $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'done: $1'"
 }
 $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'start'"
@@ -33,7 +46,10 @@ step "step 1: add the eSIM with profile 1's code (enter manually), let it downlo
 step "step 2: enable the new SIM for mobile data, wait for the signal bars, open a page over it"
 step "step 3: disable it (turn it off in SIMs), wait, enable it again"
 step "step 4: look at the Hologram dashboard: the SIM live, the data used; then stop here (delete only if told the code is reusable)"
+wait_adb
 $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'end'"
+# The device's own radio buffer too, for whatever a drop cut out of the live log.
+$ADB logcat -b radio -d -v threadtime > "$OUT/logcat-radio-buffer.txt" 2>/dev/null
 $ADB shell su -c "/data/local/tmp/esim-trace.sh off" >/dev/null
 $ADB shell su -c "/data/local/tmp/esim-trace.sh dump /data/local/tmp/esim-trace.txt" && $ADB pull /data/local/tmp/esim-trace.txt "$OUT/trace.txt" >/dev/null
 $ADB shell su -c "rm /data/local/tmp/esim-trace.txt"
