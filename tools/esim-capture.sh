@@ -10,6 +10,8 @@ OUT=/mnt/Harbor/Code/keys/husky/esim-capture-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 say() { echo "== $*"; }
 die() { echo "STOP: $*" >&2; exit 1; }
+# A dead adb transport from an earlier reset (the device enumerated, adb blind): one server restart before giving up.
+$ADB get-state 2>/dev/null | grep -q device || { $ADB kill-server 2>/dev/null; sleep 2; $ADB start-server >/dev/null 2>&1; sleep 3; }
 $ADB get-state 2>/dev/null | grep -q device || die "no device on adb (the Pro in Android with USB debugging on)"
 $ADB shell su -c id 2>/dev/null | grep -q uid=0 || die "no root (Magisk's su)"
 say "the device: $($ADB shell getprop ro.product.device) Android $($ADB shell getprop ro.build.version.release)"
