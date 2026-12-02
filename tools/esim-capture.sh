@@ -34,18 +34,20 @@ wait_adb() {
         LOGCAT=$!
     fi
 }
+# The mark is one word: the device shell parses the command line su is handed, so no spaces, quotes or parentheses go in it.
 step() {
-    say "$1"
+    say "$2"
     read -r -p "   press enter when done: " _
     wait_adb
-    $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'done: $1'"
+    date +%T >> "$OUT/steps.txt"; echo "  $1 $2" >> "$OUT/steps.txt"
+    $ADB shell su -c "/data/local/tmp/esim-trace.sh mark $1"
 }
 $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'start'"
-step "step 0: read the EID (Settings, About phone, SIM status, EID) and note it on paper"
-step "step 1: add the eSIM with profile 1's code (enter manually), let it download; do not enable yet"
-step "step 2: enable the new SIM for mobile data, wait for the signal bars, open a page over it"
-step "step 3: disable it (turn it off in SIMs), wait, enable it again"
-step "step 4: look at the Hologram dashboard: the SIM live, the data used; then stop here (delete only if told the code is reusable)"
+step step0 "step 0: read the EID (Settings, About phone, SIM status, EID) and note it on paper"
+step step1 "step 1: add the eSIM with profile 1's code (enter manually), let it download; do not enable yet"
+step step2 "step 2: enable the new SIM for mobile data, wait for the signal bars, open a page over it"
+step step3 "step 3: disable it (turn it off in SIMs), wait, enable it again"
+step step4 "step 4: look at the Hologram dashboard: the SIM live, the data used; then stop here (delete only if told the code is reusable)"
 wait_adb
 $ADB shell su -c "/data/local/tmp/esim-trace.sh mark 'end'"
 # The device's own radio buffer too, for whatever a drop cut out of the live log.
