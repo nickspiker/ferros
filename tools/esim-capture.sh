@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # The eSIM capture under Android on the Pro (WATEO.md step 1, owner 2026-12-01: "Provision under Android and monitor?"): the LPA's ES10 traffic to the eUICC two ways at once, Android's own radio log (the LPA logs every APDU it sends the chip) and a kprobe trace of every AP to CP frame (tools/esim-trace.sh), with a mark between the steps the person does on the screen. Everything lands in /mnt/Harbor/Code/keys/husky/esim-capture-<date>/: the captures carry the EID and the ICCID and never enter the repo.
-# Usage: tools/esim-capture.sh   (the Pro in Android, rooted, on the cable; then follow the prompts)
+# Usage: tools/esim-capture.sh, from anywhere   (the Pro in Android, rooted, on the cable; then follow the prompts)
 set -uo pipefail
 ADB=${ADB:-$HOME/android-sdk/platform-tools/adb}
+# The trace script beside this one, wherever this one is run from.
+HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=/mnt/Harbor/Code/keys/husky/esim-capture-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$OUT"
 say() { echo "== $*"; }
@@ -10,7 +12,7 @@ die() { echo "STOP: $*" >&2; exit 1; }
 $ADB get-state 2>/dev/null | grep -q device || die "no device on adb (the Pro in Android with USB debugging on)"
 $ADB shell su -c id 2>/dev/null | grep -q uid=0 || die "no root (Magisk's su)"
 say "the device: $($ADB shell getprop ro.product.device) Android $($ADB shell getprop ro.build.version.release)"
-$ADB push tools/esim-trace.sh /data/local/tmp/esim-trace.sh >/dev/null && $ADB shell su -c "chmod 755 /data/local/tmp/esim-trace.sh" || die "the trace script did not push"
+$ADB push "$HERE/esim-trace.sh" /data/local/tmp/esim-trace.sh >/dev/null && $ADB shell su -c "chmod 755 /data/local/tmp/esim-trace.sh" || die "the trace script did not push"
 # The activation codes as the owner reads them off the order, never written anywhere but the terminal.
 say "the Hologram codes (the CSV at keys/hologram): enter one on the device under Settings, Network, SIMs, add eSIM, enter manually; the PDF beside it has the same as a QR"
 awk -F, 'NR>1 {print "  profile " NR-1 ": " $7}' /mnt/Harbor/Code/keys/hologram/HOLOGRAM_H216855_G3-eSIM-DD.csv
