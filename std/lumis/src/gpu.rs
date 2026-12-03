@@ -187,22 +187,22 @@ impl Gpu {
         let whole = [(0, 0, self.w, self.h)];
         let now = damage.unwrap_or(&whole).to_vec();
         let rects: Vec<_> = match self.drawn.take() {
-            Some(before) => now.iter().chain(&before).copied().filter(|r| r.2 > r.0 && r.3 > r.1).collect(),
+            Some(before) => now.iter().chain(&before).map(|&(x0, y0, x1, y1)| (x0 & !3, y0, (x1 + 3) & !3, y1)).filter(|r| r.2 > r.0 && r.3 > r.1).collect(),
             None => whole.to_vec(),
         };
         self.drawn = Some(now);
         let k = self.next;
         for (j, &(x0, y0, x1, y1)) in rects.iter().enumerate() {
-            let pixels = (x1 - x0) * (y1 - y0);
+            let quads = (x1 - x0) / 4 * (y1 - y0);
             let mut u = [0u64; layers::SLOT_COUNT as usize];
             u[layers::DST as usize] = SURFACES_VA + (self.surfaces[k] - SURFACES_PA);
             u[layers::IMG as usize] = ARENA_VA + self.frame_at as u64;
             u[layers::BLACK as usize] = ARENA_VA + self.ink_at as u64;
             u[layers::WHITE as usize] = ARENA_VA + self.bg_at as u64;
-            u[layers::SIZE as usize] = (x1 - x0) as u64 | (pixels as u64) << 32;
+            u[layers::SIZE as usize] = ((x1 - x0) / 4) as u64 | (quads as u64) << 32;
             u[layers::ORIGIN as usize] = x0 as u64 | (y0 as u64) << 32;
             u[layers::STRIDE as usize] = self.w as u64 | (self.w as u64) << 32;
-            self.exec(Kind::Camera, &u, pixels as u32, j + 1 == rects.len())?;
+            self.exec(Kind::Camera, &u, quads as u32, j + 1 == rects.len())?;
         }
         self.next ^= 1;
         Ok(self.surfaces[k])

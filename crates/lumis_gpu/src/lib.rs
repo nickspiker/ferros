@@ -311,7 +311,7 @@ pub mod layers {
     pub const IMG: u8 = 1;
     pub const BLACK: u8 = 2;
     pub const WHITE: u8 = 3;
-    /// (the rectangle's width in pixels, its pixels), and (its left, its top).
+    /// (quads of four pixels a row of the rectangle, quads in it), and (the rectangle's left, its top): its left and width multiples of 4.
     pub const SIZE: u8 = 4;
     pub const ORIGIN: u8 = 5;
     /// (the surface's stride in pixels, the frame's width in pixels).
@@ -319,48 +319,57 @@ pub mod layers {
     pub const SLOT_COUNT: u8 = 7;
 }
 
-/// A rectangle of the camera screen's layers into fluor's G2t16, opaque, an invocation a pixel (ids 0 to the rectangle's pixels - 1, row by row; past them the last pixel again): what lumis_core's `compose_dark16` does, a channel at a time. What shows thru the controls is the white drawing less the black (a linear blend over black and over white differ by exactly what is not covered); the controls' own gamma-2 code is the black drawing over the coverage, their darkness 65535 (1 - tanh(code)) (g2t of the light code^2); the result is fluor's under: the controls' darkness by their coverage, the image's by what shows thru.
+/// A rectangle of the camera screen's layers into fluor's G2t16, opaque, an invocation four pixels side by side (ids 0 to the rectangle's quads - 1, row by row; past them the last quad again; the rectangle's left and width multiples of 4): what lumis_core's `compose_dark16` does, a channel at a time. What shows thru the controls is the white drawing less the black (a linear blend over black and over white differ by exactly what is not covered); the controls' own gamma-2 code is the black drawing over the coverage, their darkness 65535 (1 - tanh(code)) (g2t of the light code^2); the result is fluor's under: the controls' darkness by their coverage, the image's by what shows thru.
 pub fn layers_kernel() -> Compiled {
     use layers::*;
     ssa::begin();
     ssa::reserve(SLOT_COUNT);
     let g = ssa::gid();
     let n = ssa::uniform(SIZE, 1);
-    // WHY the select: the invocations come in groups of 16, so past a rectangle whose pixels are not a multiple of 16 they would draw outside it; those draw its last pixel again, the same value.
+    // WHY the select: the invocations come in groups of 16, so past a rectangle whose quads are not a multiple of 16 they would draw outside it; those draw its last quad again, the same values.
     let g = U::select(g.lt(n), g, n - U::splat(1));
     let run = ssa::uniform(SIZE, 0);
     let yq = ((F::from_u32(g) + 0.5) / F::from_u32(run)).floor().to_u32();
     let xq = g - yq.wrapping_mul(run);
-    let (x, y) = (ssa::uniform(ORIGIN, 0) + xq, ssa::uniform(ORIGIN, 1) + yq);
+    let (x, y) = (ssa::uniform(ORIGIN, 0) + (xq << 2), ssa::uniform(ORIGIN, 1) + yq);
+    // The quad's four pixels: twelve bytes of each overlay as three words (x and the width multiples of 4, so whole words), and twenty-four bytes of the image plane as six words.
     let p = y.wrapping_mul(ssa::uniform(STRIDE, 1)) + x;
-    let p3 = p.wrapping_mul(U::splat(3));
-    let img: [U; 3] = core::array::from_fn(|c| ssa::load16(IMG, p3, 1, 2 * c as i16));
-    let blk: [U; 3] = core::array::from_fn(|c| ssa::load8(BLACK, p3, 0, c as i16));
-    let wht: [U; 3] = core::array::from_fn(|c| ssa::load8(WHITE, p3, 0, c as i16));
-    // Where nothing is drawn over the image (black over black, white over white, every channel) the pixel is the image's, and the compositing below is skipped by the warp (most of the frame: the owner, 2026-12-03, the compose at 9 ms a frame).
-    let drawn = (blk[0] | blk[1] | blk[2]).ne(U::splat(0)) | (wht[0] & wht[1] & wht[2]).ne(U::splat(255));
-    let dark = ssa::when(drawn, img, || {
-    let mut dark = [U::splat(0); 3];
-    for c in 0..3 {
-        let b = F::from_u32(blk[c]);
-        let w = F::from_u32(wht[c]);
-        let img = F::from_u32(img[c]);
-        // WHY the max: a routine whose blend is not linear can leave the white drawing a code under the black one; nothing shows thru such a pixel.
-        let through = (w - b).max(f(0.));
-        let covered = f(255.) - through;
-        // The controls' code over their coverage (where anything is covered), and its darkness thru tanh: 1 - tanh(x) = 2 / (2^(2 x log2 e) + 1).
-        let any = covered.gt(f(0.));
-        let x = b * F::select(any, covered, f(1.)).rcp();
-        let e = (x * f(2. * core::f32::consts::LOG2_E)).exp2_hw() + f(1.);
-        let ui = f(2. * 65535.) * e.rcp();
-        let out = (ui * covered + img * through) * f(1. / 255.);
-        dark[c] = F::select(any, out, img).to_u32();
-    }
-    dark
+    let word3 = p.wrapping_mul(U::splat(3)) >> 2;
+    let blk: Vec<U> = (0..3).map(|k| ssa::load(BLACK, word3, 2, 4 * k)).collect();
+    let wht: Vec<U> = (0..3).map(|k| ssa::load(WHITE, word3, 2, 4 * k)).collect();
+    let word6 = p.wrapping_mul(U::splat(3)) >> 1;
+    let img: Vec<U> = (0..6).map(|k| ssa::load(IMG, word6, 2, 4 * k)).collect();
+    // Where nothing is drawn over the quad (black over black, white over white, every byte) its pixels are the image's, and the compositing is skipped by the warp (most of the frame: the owner, 2026-12-03, the compose at 9 ms a frame).
+    let drawn = (blk[0] | blk[1] | blk[2]).ne(U::splat(0)) | (wht[0] & wht[1] & wht[2]).ne(U::splat(0xFFFF_FFFF));
+    let byte = |w: &[U], i: usize| (w[i >> 2] >> (8 * (i & 3) as u32)) & U::splat(0xFF);
+    let half = |i: usize| (img[i >> 1] >> (16 * (i & 1) as u32)) & U::splat(0xFFFF);
+    // The image's twelve darknesses as they are, for the quad left alone.
+    let plain: [U; 12] = core::array::from_fn(half);
+    let dark = ssa::when(drawn, plain, || {
+        let mut dark = plain;
+        for i in 0..12 {
+            let b = F::from_u32(byte(&blk, i));
+            let w = F::from_u32(byte(&wht, i));
+            let im = F::from_u32(plain[i]);
+            // WHY the max: a routine whose blend is not linear can leave the white drawing a code under the black one; nothing shows thru such a pixel.
+            let through = (w - b).max(f(0.));
+            let covered = f(255.) - through;
+            // The controls' code over their coverage (where anything is covered), and its darkness thru tanh: 1 - tanh(x) = 2 / (2^(2 x log2 e) + 1).
+            let any = covered.gt(f(0.));
+            let x = b * F::select(any, covered, f(1.)).rcp();
+            let e = (x * f(2. * core::f32::consts::LOG2_E)).exp2_hw() + f(1.);
+            let ui = f(2. * 65535.) * e.rcp();
+            let out = (ui * covered + im * through) * f(1. / 255.);
+            dark[i] = F::select(any, out, im).to_u32();
+        }
+        dark
     });
     let at = y.wrapping_mul(ssa::uniform(STRIDE, 0)) + x;
-    ssa::store_at(DST, at, 3, 0, (dark[1] << 16) | dark[2]);
-    ssa::store_at(DST, at, 3, 4, U::splat(g2t::ALPHA_OPAQUE << 16) | dark[0]);
+    for q in 0..4 {
+        let (r, gr, b) = (dark[3 * q], dark[3 * q + 1], dark[3 * q + 2]);
+        ssa::store_at(DST, at, 3, 8 * q as i16, (gr << 16) | b);
+        ssa::store_at(DST, at, 3, 8 * q as i16 + 4, U::splat(g2t::ALPHA_OPAQUE << 16) | r);
+    }
     ssa::compile()
 }
 
