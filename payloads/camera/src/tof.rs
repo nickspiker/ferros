@@ -545,6 +545,19 @@ pub fn rate() -> u64 {
     RATE.load(Ordering::Acquire)
 }
 
+/// The session's generation, counted at each start (2026-12-03: the Depth puck's close, sent when its held frame was answered "no session" after camtest restarted the session at another rate, closed camtest's new session): RANGE_OPEN answers it, and a RANGE_FRAME or RANGE_CLOSE naming another generation is answered `[3]` and does nothing.
+static GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The session's period in counter ticks (a read every so often), for the server's idle deadline.
+pub fn period() -> u64 {
+    period_of(RATE.load(Ordering::Acquire), ferros_sys::freq()).0
+}
+
+/// The generation of the session up (or last up).
+pub fn generation() -> u8 {
+    GEN.load(Ordering::Acquire) as u8
+}
+
 /// RANGE_OPEN: the session started (its thread spawned) at `hz` frames a second unless one runs or boots already. False when one could not be started (a thread refused).
 pub fn open(g: u64, hz: u8) -> bool {
     RATE.store(if hz == 0 { 1 << 3 } else { hz as u64 }, Ordering::Release);
@@ -553,6 +566,8 @@ pub fn open(g: u64, hz: u8) -> bool {
         _ => {
             STOP.store(false, Ordering::Release);
             SEQ.store(0, Ordering::Release);
+            // WHY the wrap: the generation is a byte on the wire, and 0 is "none named".
+            GEN.store((GEN.load(Ordering::Acquire) % 255) + 1, Ordering::Release);
             STATE.store(BOOTING, Ordering::Release);
             if ferros_sys::thread_spawn(session, unsafe { &mut *(&raw mut STACK) }, g) == ferros_sys::ERR {
                 STATE.store(FAILED, Ordering::Release);
@@ -647,7 +662,8 @@ extern "C" fn session(g: u64) -> ! {
         let mut l = super::Line { b: [0; 256], n: 0 };
         let _ = write!(l, "camera: ranging: booted, 8 x 8, a read every A#{} ms{}, in A#{} ms\n", period * 1000 / hz, if cycled { ", each a cycle thru sleep" } else { "" }, ferros_sys::us_since(t0) / 1000);
         ferros_sys::console_flash(g, &l.b[..l.n]);
-        let mut landed = ferros_sys::now();
+        // The first read at once (a slow cycle's first read a period after the boot, 2026-12-03, outran the server's idle deadline and the session was stopped unread).
+        let mut landed = ferros_sys::now() - period;
         if cycled {
             // Each read: asleep until it is due, then the chip woken, the ranging started, its one frame taken, the ranging stopped, the chip asleep again.
             t.sleep()?;

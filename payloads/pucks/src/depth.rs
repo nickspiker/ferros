@@ -156,6 +156,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let mut large = v.large;
             let mut r = [0u8; 4];
             let n = call(cam, &[RANGE_OPEN, hz(large)], &mut r);
+            // The session's generation (the driver's answer): named in each frame asked and in the close, so this puck never closes a session another client opened in its place.
+            let mut generation = if n >= 2 { r[1] } else { 0 };
             if n != ERR && n >= 1 && r[0] == 0 {
                 let mut after = 0u32;
                 let mut b = [0u8; REPLY];
@@ -167,8 +169,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                         if n == ERR || n < 1 || r[0] != 0 {
                             break;
                         }
+                        generation = if n >= 2 { r[1] } else { 0 };
+                        after = 0;
                     }
-                    let mut m = [RANGE_FRAME, 0, 0, 0, 0];
+                    let mut m = [RANGE_FRAME, 0, 0, 0, 0, generation];
                     m[1..5].copy_from_slice(&after.to_le_bytes());
                     let n = call(cam, &m, &mut b);
                     if n == ERR || (n as usize) < REPLY || b[0] != 0 {
@@ -178,7 +182,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     last = Some(Depth::of(&b));
                     draw(&last);
                 }
-                call(cam, &[RANGE_CLOSE], &mut r);
+                call(cam, &[RANGE_CLOSE, generation], &mut r);
             }
         }
         common::wait(seen, None);

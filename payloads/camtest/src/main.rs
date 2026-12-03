@@ -123,12 +123,13 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
         let frames = if arg(0) == 0 { 64 } else { arg(0) as u32 };
         let mut r = [0u8; 4];
         let n = call(ep, &[14, arg(5)], &mut r);
-        say!(g, "camtest: RANGE_OPEN answered A#{} in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
+        let generation = if n != ERR && n >= 2 { r[1] } else { 0 };
+        say!(g, "camtest: RANGE_OPEN answered A#{} (generation A#{generation}) in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
         let mut after = 0u32;
         let mut p = [0u8; 5 + 2 + 3 * 64];
         let mut got = 0u32;
         for k in 0..frames {
-            let mut m = [15u8, 0, 0, 0, 0];
+            let mut m = [15u8, 0, 0, 0, 0, generation];
             m[1..5].copy_from_slice(&after.to_le_bytes());
             let n = call(ep, &m, &mut p);
             if n == ERR || (n as usize) < p.len() || p[0] != 0 {
@@ -150,7 +151,7 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                 say!(g, "camtest: frame A#{after} at A#{} ms: nearest A#{near} mm, farthest A#{far} mm\n", ferros_sys::us_since(t1) / 1000);
             }
         }
-        let n = call(ep, &[16], &mut r);
+        let n = call(ep, &[16, generation], &mut r);
         say!(g, "camtest: RANGE_CLOSE answered A#{}; A#{got} frames in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
         ferros_sys::exit(0);
     }
