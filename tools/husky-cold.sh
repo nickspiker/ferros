@@ -158,6 +158,8 @@ else
     # The hv gate with this ferros packed in (tools/husky-hv.sh), the image both slots boot.
     ( cd "$REPO" && tools/husky-hv.sh >/dev/null )
     GATE=$REPO/target/hv/boot_a_hv.img
+    # The gate must be newer than the kernel it packs (2026-12-03: two flashes wrote the morning's gate again while ferros.bin had been rebuilt, the probe kernel never reached the device, and nothing here said so).
+    [ "$GATE" -nt "$REPO/target/hv/ferros.bin" ] || { echo "== $GATE is older than target/hv/ferros.bin: the gate was not rebuilt; nothing flashed" >&2; exit 1; }
 fi
 [ -f "$GATE" ] || { echo "no image at $GATE" >&2; exit 1; }
 mkdir -p "$KEEP"

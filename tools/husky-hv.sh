@@ -29,7 +29,8 @@ HV=$(stat -c %s $W/hv.bin); PAD=$((0x180000))
 FERROS_BIN=""
 if [ $FERROS = 1 ]; then
   # The cold ferros image (link base G#8008_0000), the same one slot b boots.
-  cargo build -q -p ferros_kernel --target aarch64-unknown-none --release "${PROFILE_FLAGS[@]}"
+  # FERROS_KERNEL_FEATURES: cargo features for the kernel (`msos` for the Microsoft OS 2.0 descriptors, docs/FLASHER.md "Windows and the driver"); the usb capsule wants the same feature (payloads/usb).
+  cargo build -q -p ferros_kernel --target aarch64-unknown-none --release "${PROFILE_FLAGS[@]}" ${FERROS_KERNEL_FEATURES:+--features "$FERROS_KERNEL_FEATURES"}
   aarch64-linux-gnu-objcopy -O binary target/aarch64-unknown-none/release/ferros_kernel $W/ferros.bin
   FERROS_BIN=$W/ferros.bin
 fi
