@@ -19,6 +19,8 @@ const XTALK: usize = 776;
 const FW: usize = 0x15000;
 /// The firmware's checksum as ST's driver checks it after the download.
 const FW_CRC: u32 = 0x0C0B_6C9E;
+/// The bus clock's divider while the ranger is driven (`Bus::divider`): the kernel's 7 runs about 200 kHz (the 84 KiB firmware took 4.05 s, 2026-12-03); 1 is four times that, under the chip's 1 MHz.
+pub const DIVIDER: u32 = 1;
 /// The most zones a frame has: 8 x 8 (`resolution`); the default configuration's are 4 x 4.
 pub const ZONES: usize = 64;
 
@@ -158,10 +160,20 @@ impl<'a> Tof<'a> {
     }
 
     /// ST's `init`: the boot, the firmware download and its checksum, the calibration from the NVM (offsets, sent for 4 x 4), the default crosstalk and configuration, one target a zone, continuous ranging.
-    pub fn init(&mut self, fw: &[u8], config: &[u8], xtalk: &[u8], nvm_cmd: &[u8]) -> Result<(), &'static str> {
+    pub fn init(&mut self, g: u64, fw: &[u8], config: &[u8], xtalk: &[u8], nvm_cmd: &[u8]) -> Result<(), &'static str> {
         if fw.len() != FW || xtalk.len() != XTALK {
             return Err("the vault's firmware or crosstalk is not ST's size");
         }
+        // Each stage's time, said as it ends (the owner, 2026-12-03, on the 8.6 s boot: "I'd presume that's its internal bringup stuffs?": measured, not presumed).
+        let t0 = ferros_sys::now();
+        let mut last = t0;
+        let mut stage = |what: &str| {
+            let now = ferros_sys::now();
+            let mut l = super::Line { b: [0; 256], n: 0 };
+            let _ = write!(l, "camera: ranger boot: {what} in A#{} ms (A#{} ms so far)\n", (now - last) * 1000 / ferros_sys::freq(), (now - t0) * 1000 / ferros_sys::freq());
+            ferros_sys::console_flash(g, &l.b[..l.n]);
+            last = now;
+        };
         // The software reboot.
         self.wr(0x7FFF, 0x00)?;
         self.wr(0x0009, 0x04)?;
@@ -179,6 +191,7 @@ impl<'a> Tof<'a> {
         // Booted: G#06 reads 1.
         self.wr(0x7FFF, 0x00)?;
         self.answer(1, 0, 0x06, 0xFF, 1)?;
+        stage("the reset and its 100 ms");
         self.wr(0x000E, 0x01)?;
         self.wr(0x7FFF, 0x02)?;
         // The firmware's access on.
@@ -206,6 +219,7 @@ impl<'a> Tof<'a> {
         self.wr(0x7FFF, 0x0B)?;
         self.wr_multi(0, &fw[0x10000..0x15000])?;
         self.wr(0x7FFF, 0x01)?;
+        stage("the firmware's 84 KiB over the bus");
         // Downloaded: checked by the chip.
         self.wr(0x7FFF, 0x01)?;
         self.wr(0x06, 0x03)?;
@@ -223,6 +237,7 @@ impl<'a> Tof<'a> {
         self.wr(0x0B, 0x01)?;
         self.mcu_boot()?;
         self.wr(0x7FFF, 0x02)?;
+        stage("the MCU's boot");
         // The firmware's checksum.
         let mut crc = [0u8; 4];
         self.rd_multi(0x2FFC, &mut crc)?;
@@ -239,9 +254,11 @@ impl<'a> Tof<'a> {
         self.res = 16;
         self.send_offset()?;
         self.send_xtalk()?;
+        stage("the NVM's offsets and the crosstalk");
         // The default configuration.
         self.wr_multi(0x2C34, config)?;
         self.answer(4, 1, UI_CMD_STATUS, 0xFF, 0x03)?;
+        stage("the configuration");
         // One target a zone (ST's pipe control), continuous ranging (single range off: its word 1 as ST writes it).
         self.dci_write(0xDB80, &[1, 0, 1, 0])?;
         self.dci_write(0xD964, &1u32.to_le_bytes())
@@ -556,10 +573,11 @@ extern "C" fn session(g: u64) -> ! {
         end(FAILED);
     }
     let bus = Bus::of(g, c);
+    let was = bus.divider(DIVIDER);
     let mut t = Tof::on(&bus);
     let t0 = ferros_sys::now();
     let run = (|| -> Result<(), &'static str> {
-        t.init(&fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
+        t.init(g, &fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
         t.resolution(64)?;
         t.rate(1 << 3)?;
         t.start()?;
@@ -567,12 +585,19 @@ extern "C" fn session(g: u64) -> ! {
         let mut l = super::Line { b: [0; 256], n: 0 };
         let _ = write!(l, "camera: ranging: booted, 8 x 8 at 8 Hz, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
         ferros_sys::console_flash(g, &l.b[..l.n]);
+        let hz = ferros_sys::freq();
+        let mut landed = ferros_sys::now();
         while !STOP.load(Ordering::Acquire) {
+            // The next frame is due a period (2^-3 s at 8 Hz) after the last landed: asleep until a 2^-5 s before it, then asked every 2^-7 s (the ranger's interrupt line is not wired here; 2026-12-03, asked every 2^-6 s thruout, the session's bus reads were 8 a frame).
+            let due = landed + (hz >> 3) - (hz >> 5);
+            if ferros_sys::now() < due {
+                ferros_sys::sleep_until(due);
+            }
             if !t.ready()? {
-                // The next frame asked for every 2^-6 s: the ranger's interrupt line is not wired here, and its own rate (8 a second) is the deadline.
-                ferros_sys::sleep_until(ferros_sys::now() + (ferros_sys::freq() >> 6));
+                ferros_sys::sleep_until(ferros_sys::now() + (hz >> 7));
                 continue;
             }
+            landed = ferros_sys::now();
             let f = t.frame()?;
             let b = unsafe { &mut *(&raw mut LATEST) };
             b[0] = f.temp as u8;
@@ -595,6 +620,7 @@ extern "C" fn session(g: u64) -> ! {
             FAILED
         }
     };
+    bus.divider(was);
     ferros_sys::power(cap(g, S_POWER), false);
     end(state)
 }

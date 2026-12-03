@@ -241,6 +241,8 @@ const TX_DATA: u64 = 0x34;
 const RX_DATA: u64 = 0x38;
 const AUTO_CONF: u64 = 0x44;
 const TRANS_STATUS: u64 = 0x50;
+/// The bus clock's divider (the kernel's `bring_up` sets 7, about 200 kHz measured by the ranger's firmware download, 2026-12-03); the ranger takes a faster bus (`Bus::divider`).
+const TIMING_FS3: u64 = 0x68;
 const ADDR: u64 = 0x70;
 const CTL_MASTER: u32 = 1 << 3;
 const CTL_RXCHON: u32 = 1 << 6;
@@ -348,21 +350,27 @@ impl Bus {
                 *b = self.rd(RX_DATA) as u8;
             }
         } else {
-            for &b in tx {
-                let mut room = false;
+            // The transmit FIFO fed in runs: the room it has read once (a syscall), then that many bytes written, so a long write (the ranger's 84 KiB firmware, 2026-12-03) costs a status read a run, not two syscalls a byte (one byte at a time it took 8 s).
+            let mut at = 0;
+            while at < tx.len() {
+                let mut room = 0;
                 for _ in 0..WAIT_POLLS {
-                    if self.rd(FIFO_STATUS) & 0x7F < TX_KEEP {
-                        room = true;
+                    let level = self.rd(FIFO_STATUS) & 0x7F;
+                    if level < TX_KEEP {
+                        room = (TX_KEEP - level) as usize;
                         break;
                     }
                     if let Some(e) = self.fail(self.rd(INT_STATUS)) {
                         return Err(e);
                     }
                 }
-                if !room {
+                if room == 0 {
                     return Err(E_TIMEOUT);
                 }
-                self.wr(TX_DATA, b as u32);
+                for &b in &tx[at..(at + room).min(tx.len())] {
+                    self.wr(TX_DATA, b as u32);
+                }
+                at += room;
             }
             self.wait_done()?;
             for _ in 0..WAIT_POLLS {
@@ -372,6 +380,12 @@ impl Bus {
             }
         }
         Ok(())
+    }
+    /// The bus clock's divider set (TIMING_FS3 bits 16-23), the one before returned: the ranger's transfers at a faster clock than the sensor's default (the VL53L8CX takes 1 MHz), put back when it is done; the kernel's `bring_up` at the next switch-on sets its own again.
+    fn divider(&self, div: u32) -> u32 {
+        let t = self.rd(TIMING_FS3);
+        self.wr(TIMING_FS3, (t & !0x00FF_0000) | (div & 0xFF) << 16);
+        t >> 16 & 0xFF
     }
     fn write(&self, target: u8, w: &[u8]) -> Result<(), u32> {
         self.xfer(target, w, &mut [], false)
@@ -1458,13 +1472,14 @@ fn range(g: u64, frames: u8) -> alloc::vec::Vec<u8> {
         return alloc::vec![3];
     }
     let bus = Bus::of(g, c);
+    let was = bus.divider(tof::DIVIDER);
     let mut t = tof::Tof::on(&bus);
     let t0 = ferros_sys::now();
     let mut out = alloc::vec![1u8];
     let run = (|| -> Result<(), &'static str> {
         let (dev, rev) = t.id()?;
         step!(g, "camera: range: the ranger G#{dev:02X} G#{rev:02X}\n");
-        t.init(&fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
+        t.init(g, &fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
         // 8 x 8 zones at 8 frames a second (owner, 2026-12-02: "I'd do an 8x8 and just normalize it").
         t.resolution(64)?;
         t.rate(1 << 3)?;
@@ -1524,6 +1539,7 @@ fn range(g: u64, frames: u8) -> alloc::vec::Vec<u8> {
             out = alloc::vec![1];
         }
     }
+    bus.divider(was);
     let off = ferros_sys::power(cap(g, S_POWER), false);
     step!(g, "camera: range: done in A#{} ms; switch off {}\n", ferros_sys::us_since(t0) / 1000, if off { "done" } else { "refused" });
     out

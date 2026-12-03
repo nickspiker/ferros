@@ -118,6 +118,42 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
         }
         ferros_sys::exit(if n == ERR || p[0] != 0 { 1 } else { 0 });
     }
+    // A fourth byte of 17 (G#11): the ranging session (RANGE_OPEN, RANGE_FRAME held until each frame lands, RANGE_CLOSE; 2026-12-03, the depth puck's path, for its power), the first byte its frames (64 if 0): each frame's count and its nearest and farthest zone said every 16th, the whole time, and end.
+    if arg(3) == 17 {
+        let frames = if arg(0) == 0 { 64 } else { arg(0) as u32 };
+        let mut r = [0u8; 4];
+        let n = call(ep, &[14], &mut r);
+        say!(g, "camtest: RANGE_OPEN answered A#{} in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
+        let mut after = 0u32;
+        let mut p = [0u8; 5 + 2 + 3 * 64];
+        let mut got = 0u32;
+        for k in 0..frames {
+            let mut m = [15u8, 0, 0, 0, 0];
+            m[1..5].copy_from_slice(&after.to_le_bytes());
+            let n = call(ep, &m, &mut p);
+            if n == ERR || (n as usize) < p.len() || p[0] != 0 {
+                say!(g, "camtest: RANGE_FRAME {k} answered A#{} (A#{} bytes)\n", if n == ERR { 0xEEE } else { p[0] as u64 }, if n == ERR { 0 } else { n });
+                break;
+            }
+            after = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
+            got += 1;
+            if k % 16 == 0 {
+                let side = if p[6] == 64 { 8 } else { 4 } as usize;
+                let (mut near, mut far) = (i16::MAX, i16::MIN);
+                for z in 0..side * side {
+                    let (mm, st) = (i16::from_le_bytes([p[7 + 3 * z], p[8 + 3 * z]]), p[9 + 3 * z]);
+                    if st == 5 || st == 9 {
+                        near = near.min(mm);
+                        far = far.max(mm);
+                    }
+                }
+                say!(g, "camtest: frame A#{after} at A#{} ms: nearest A#{near} mm, farthest A#{far} mm\n", ferros_sys::us_since(t1) / 1000);
+            }
+        }
+        let n = call(ep, &[16], &mut r);
+        say!(g, "camtest: RANGE_CLOSE answered A#{}; A#{got} frames in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
+        ferros_sys::exit(0);
+    }
     // A fourth byte of 4: where the analogue gain really ends (owner, 2026-11-17: "Was that a typo?" of 160x), from raw samples thru the view.
     if arg(3) == 4 {
         gain_noise(g, ep, id, arg(0), arg(5), t1);
