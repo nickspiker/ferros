@@ -415,6 +415,26 @@ In practice: what the GPU writes and the GPU or the panel's engine reads, or wha
 
 The one place a clean is needed is the hand-off of pool frames. The kernel zeroes a GPU block's and a surface's frames as it takes them (frames.rs `take_top`, `dc zva`, and `clean_step`'s zeroing ahead) and leaves the zeros' lines dirty in the CPU's caches; only the camera's take (`clean_invalidate`), the wipe after a jump and the scrub before a reset clean what they zeroed. Under a coherent mapping that is harmless (the GPU's write takes the CPU's line with it); under a cached one a zero line evicted after a job's end flush would overwrite the GPU's bytes. So the kernel's zeroing now cleans what it zeroed (frames.rs `zero`, 2026-12-03: `dc cvac` after each `dc zva` and a `dsb sy` at the end, as `scrub` and `wipe_step` do). It is the zeroing itself and not only `take_top`'s, because every zeroing feeds the frames `take_top` hands out: `clean_step`, `prepare`, `reclaim_step` and `test_frame` mark the frames they zero known clean, and a take hands those out unzeroed. The cost: each frame's 2 MiB written to DRAM when it is zeroed instead of whenever its lines are evicted (the same bytes, sooner), about a tenth of a millisecond a frame zeroed and cleaned (`wipe_step`'s figure) against about 90 µs zeroed alone (`prepare`'s), mostly off the kernel lock. Block frames or a surface may be declared cached only with a kernel from this change on; under an older one, an owner first writes such memory whole thru its coherent mapping (a GPU job, which takes the CPU's lines with it), then declares it cached.
 
-**What the device should show** (not yet run):
-- The bench, the GPU service stopped first (`diag kill gpu`), then `gpu.bin` spawned as tools/husky-gpu.sh spawns it with input 02 (non-cacheable), 06 (GPU-cached) and 82 (coherent), each line `gpu: bench (mapping): 1048576 pixels, 0 FMAs a pixel: done in … us`, then the service again (`diag "restart gpu"`). Expected: cached under non-cacheable (0.69 against 1.06 ms at the floor clock before); where coherent lands is the snoop's cost on this hardware, the number this section rests on.
-- The display (gpu and display capsules stored, op 86 on, compbench 23's full-screen window): the `display: GPU compose A#… jobs, A#… us the GPU's own` line with the phases coherent (op 86's 6) against cached (5).
+**Measured on the Pro** (2026-12-03, a cold boot on a kernel with the clean above, the attest screen up; SOC_C 44 °C before, 47 after).
+
+The bench (`gpu.bin` spawned with the service stopped, G3D 890 MHz, G3DL2 900 MHz, MIF 2028 MHz; 1M pixels, 8 bytes in and 4 out each, 12 MiB a run; the 16-pixel row is the dispatch's fixed cost):
+
+| Bulk buffers | 16 px | 0 FMAs | 24 FMAs | 48 FMAs |
+|---|---|---|---|---|
+| non-cacheable (02) | 103 µs | 850 µs | 847 µs | 850 µs |
+| GPU-cached (06) | 85 µs | 551 µs | 555 µs | 561 µs |
+| coherent (82) | 89 µs | 586 µs | 571 µs | 553 µs |
+
+- **The snoop costs next to nothing here:** coherent is within a few percent of GPU-cached, both about 23 GB/s over the whole run (about 27 with the dispatch taken off), where non-cacheable is about 15. The 14 to 17 GB/s this section began from is the non-cacheable figure, not the coherent one.
+- This proxy's input is in gpu-mem, which the CPU maps non-cacheable, so no snoop ever hits a CPU line. A snoop that finds lines (a client's block, written back on the CPU) is not measured.
+
+The display's compose (`gpu` and `display` stored from this commit's tree, compbench 23 with the new third byte: op 86's 6 or 5, then on, for 20 s, a full-screen BAKED window at 120 a second):
+
+| Phases on the GPU | Jobs | The GPU's own a job | The round a job | Left to NEON | By the crossover |
+|---|---|---|---|---|---|
+| coherent (6) | 2332 | 2310 µs | 2415 µs | 1 | 80 |
+| GPU-cached (5) | 2336 | 2184 µs | 2293 µs | 1 | 78 |
+
+- GPU-cached phases take about 5 % off a whole-screen compose (126 µs of the GPU's own a job). The windows it reads stay coherent.
+- The render thread's own time was 21 µs a frame either way, and 2392 shows went out in 20 s each way.
+- The first coherent run, right after the display's start (its first op 86 on), composed nothing on the GPU: every show went to NEON and the stats counted no job and no NEON frame, so `compose` left at its first test. The same run again later composed as above. That first-ON path is not looked into here.
