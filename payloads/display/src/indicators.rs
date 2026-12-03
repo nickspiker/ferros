@@ -29,10 +29,17 @@ pub const SLOT_BITS: [[Option<u32>; beads::SLOTS]; 2] = [[Some(uses::MOTION), So
 /// Fact 90's word as the console's worker last read it (`console_draw`); all ones, unknown, until then.
 pub static WORD: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// The indicators now: (lit, missed), a bit each; none for an unknown word. Missed is only what is not lit too, so a shape is drawn once.
+/// Whether the controls are hidden (full screen, main.rs `FULL`): a missed indicator hides with them, a lit one never does (owner, 2026-12-03: "this until looked thing, sure, but hide it when the controls are hidden too"; 2026-11-26: a full-screen app must not be able to hide a live microphone).
+pub static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// The indicators now: (lit, missed), a bit each; none for an unknown word. Missed is only what is not lit too, so a shape is drawn once, and nothing while the controls are hidden.
 pub fn bits() -> (u8, u8) {
     let w = WORD.load(Ordering::Acquire);
-    if w == u64::MAX { (0, 0) } else { (uses::live(w), uses::missed(w) & !uses::live(w)) }
+    if w == u64::MAX {
+        return (0, 0);
+    }
+    let missed = if HIDDEN.load(Ordering::Acquire) { 0 } else { uses::missed(w) & !uses::live(w) };
+    (uses::live(w), missed)
 }
 
 /// An indicator's colour, working values (gamma 2, white at Q14): the camera white, the microphones, fine location (GPS's own 550 nm), motion, screen and sound by their wavelengths, nearby scanning Bluetooth's flavour.

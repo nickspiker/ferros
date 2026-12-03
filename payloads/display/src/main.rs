@@ -4985,6 +4985,8 @@ fn full_follow() -> bool {
     unsafe {
         let was = FULL;
         FULL = f;
+        // The missed indicators hide with the controls (indicators.rs `HIDDEN`); the layer is drawn again by its key at the next pass.
+        indicators::HIDDEN.store(f, core::sync::atomic::Ordering::Release);
         HITS_STALE |= was != f;
         was != f
     }
