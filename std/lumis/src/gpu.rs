@@ -222,7 +222,7 @@ impl Gpu {
         self.q.refresh()
     }
 
-    /// The Average fit view developed on the GPU into the image plane (lumis_gpu `develop_kernel`; lumis_core ui::fit::FitPlan), its source plane at `src_at` in the block: before `camera` composes the pass. Not counted as a frame of its own (the camera screen's job ends the frame).
+    /// The Average fit view developed on the GPU into the image plane (lumis_gpu `develop_kernel`; lumis_core ui::fit::FitPlan), its source plane at `src_at` in the block: before `camera` composes the pass, counted as frames of its own kind for the console's line.
     pub fn develop(&mut self, plan: &lumis_core::ui::fit::FitPlan, src_at: usize) -> Result<(), String> {
         let mut words = [0u32; develop::PLAN_WORDS];
         words[develop::W] = plan.w as u32;
@@ -259,7 +259,7 @@ impl Gpu {
         u[develop::SRC as usize] = ARENA_VA + src_at as u64;
         u[develop::PLAN as usize] = ARENA_VA + PLAN_AT as u64;
         u[develop::SIZE as usize] = (plan.w / 2) as u64 | (pairs as u64) << 32;
-        self.exec(if plan.region == 4 { Kind::DevelopQuad } else { Kind::Develop }, &u, pairs as u32, false)
+        self.exec(if plan.region == 4 { Kind::DevelopQuad } else { Kind::Develop }, &u, pairs as u32, true)
     }
 
     /// A camera frame stacked into the integrator's plane on the GPU (lumis_gpu `stack_kernel`): its RAW10 at `src` (`CAMERA_VA` plus its place in the view), `line` bytes a row, `width` x `height` samples, into the plane at `plane` bytes into the block (`INTEGRATOR_AT` on), written or added (`add`). Waited for.

@@ -2893,13 +2893,20 @@ impl FluorApp<G2t16> for Lumis {
         // The camera screen: Lumis's frame as lumis_core drew it (in the block), whole, in place of the CPU's present of its changed rects (the owner, 2026-11-21: the GPU composes full frames).
         // The Average fit view the pass left to the GPU, developed into the image plane first; a source the block does not hold (a frozen snapshot) is developed on the CPU instead.
         if let (true, Some(plan)) = (camera, self.develop.take()) {
+            static SAID: AtomicBool = AtomicBool::new(false);
             match gpu::plane_in_block(plan.src as *const u16, plan.src_len) {
                 Some(at) => {
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        println!("lumis: the Average view developed on the GPU (lumis_gpu develop_kernel), the source plane at G#{at:X} in the block, region A#{}", plan.region);
+                    }
                     if let Err(e) = gpu.develop(&plan, at) {
                         println!("lumis: {e}");
                     }
                 }
                 None => {
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        println!("lumis: the Average view developed on the CPU: its source plane is not in the GPU block");
+                    }
                     if let (Screen::Camera(ui), Some(planes)) = (&mut self.screen, self.layers.as_mut()) {
                         lumis_core::ui::screen::draw_image_plane(ui, planes.layers().image);
                     }
