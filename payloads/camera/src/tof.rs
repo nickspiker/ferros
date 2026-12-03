@@ -98,12 +98,12 @@ impl<'a> Tof<'a> {
         Ok(())
     }
 
-    /// ST's `poll_for_answer`: `size` bytes at `reg` read every 10 ms until byte `pos` masked is `want`; 2 s, or the firmware's error byte (the third at 7F or over), end it. WHY a deadline: the chip's own answer time bounds it, and a chip that never answers must not hang the driver.
+    /// ST's `poll_for_answer`: `size` bytes at `reg` read every millisecond (ST's own every 10 ms: a cycle's start and sleep were mostly waiting, 2026-12-03) until byte `pos` masked is `want`; 2 s, or the firmware's error byte (the third at 7F or over), end it. WHY a deadline: the chip's own answer time bounds it, and a chip that never answers must not hang the driver.
     fn answer(&self, size: usize, pos: usize, reg: u16, mask: u8, want: u8) -> Result<(), &'static str> {
         let mut b = [0u8; 4];
-        for _ in 0..200 {
+        for _ in 0..2000 {
             self.rd_multi(reg, &mut b[..size])?;
-            ms(10);
+            ms(1);
             if size >= 4 && b[2] >= 0x7F {
                 return Err("the ranger's firmware said an error");
             }
@@ -459,6 +459,22 @@ impl<'a> Tof<'a> {
         Ok(f)
     }
 
+    /// ST's `set_power_mode(SLEEP)`: the chip asleep with its firmware and configuration kept (the ranging stopped first), its MCU and rails quiet, until `wake`.
+    pub fn sleep(&self) -> Result<(), &'static str> {
+        self.wr(0x7FFF, 0x00)?;
+        self.wr(0x09, 0x02)?;
+        self.answer(1, 0, 0x06, 0x01, 0)?;
+        self.wr(0x7FFF, 0x02)
+    }
+
+    /// ST's `set_power_mode(WAKEUP)` from `sleep` (not deep sleep: nothing to download again).
+    pub fn wake(&self) -> Result<(), &'static str> {
+        self.wr(0x7FFF, 0x00)?;
+        self.wr(0x09, 0x04)?;
+        self.answer(1, 0, 0x06, 0x01, 1)?;
+        self.wr(0x7FFF, 0x02)
+    }
+
     /// ST's `stop_ranging`, its MCU stopped and the bypass undone.
     pub fn stop(&mut self) -> Result<(), &'static str> {
         let mut flag = [0u8; 4];
@@ -467,11 +483,11 @@ impl<'a> Tof<'a> {
             self.wr(0x7FFF, 0x00)?;
             self.wr(0x15, 0x16)?;
             self.wr(0x14, 0x01)?;
-            for _ in 0..500 {
+            for _ in 0..5000 {
                 if self.rd(0x06)? & 0x80 != 0 {
                     break;
                 }
-                ms(10);
+                ms(1);
             }
         }
         self.wr(0x7FFF, 0x00)?;
@@ -502,10 +518,29 @@ pub const FRAME_BYTES: usize = 2 + 3 * ZONES;
 static mut LATEST: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
 static mut STACK: [u8; 1 << 16] = [0; 1 << 16];
 
-/// The session's rate, frames a second (RANGE_OPEN's byte; 8 if none), read by the thread as it boots.
+/// The session's rate (RANGE_OPEN's byte; 8 if none), read by the thread as it boots: reads a second, or with bit 7 set the seconds between reads (`period_of`).
 static RATE: AtomicU64 = AtomicU64::new(1 << 3);
+/// The chip's own rate while reads are cycled thru sleep: its fastest at 8 x 8, so each read's frame comes soonest and the stop after it waits the least (at the session's own 1 Hz the stop waited most of a period: 377 ms of a 554 ms cycle, 2026-12-03).
+const CYCLE_CHIP_HZ: u8 = 15;
 
-/// The rate the session runs at (or was asked for).
+/// The rate byte as a period in counter ticks, and whether reads are cycled thru sleep: bit 7 set, the low bits seconds between reads (always cycled); else reads a second, 1 to 15 (ST's 8 x 8 span), cycled at `CYCLE_HZ` and under.
+fn period_of(rate: u64, hz: u64) -> (u64, bool, u64) {
+    if rate & 0x80 != 0 {
+        // WHY the floor: a byte of G#80 alone names no period; a second is the least.
+        let s = (rate & 0x7F).max(1);
+        (hz * s, true, 1)
+    } else {
+        // WHY the bound: ST allows 1 to 15 Hz at 8 x 8; the byte is the caller's word.
+        let r = rate.clamp(1, 15);
+        (hz / r, r <= CYCLE_HZ, r)
+    }
+}
+/// At this rate and under, each read is its own cycle thru ST's sleep (owner, 2026-12-03, "go for it": the chip woken, one frame ranged, stopped, put to sleep, left until the next read is due), so the session's standing cost is the chip asleep, not its MCU and rails awake between frames (62 mW measured). Above it the ranging runs continuously.
+const CYCLE_HZ: u64 = 2;
+/// A cycle's stages, µs summed since the last line and how many: the wake, the start, the frame's wait, the stop and the sleep; said every 2^4 cycles.
+static mut CYCLE_US: [u64; 6] = [0; 6];
+
+/// The rate byte the session runs at (or was asked for).
 pub fn rate() -> u64 {
     RATE.load(Ordering::Acquire)
 }
@@ -556,6 +591,19 @@ pub fn latest(after: u64) -> Option<(u64, [u8; FRAME_BYTES])> {
     }
 }
 
+/// A frame published as the newest (`LATEST`, then `SEQ`), the server rung.
+fn publish(f: &Frame) {
+    let b = unsafe { &mut *(&raw mut LATEST) };
+    b[0] = f.temp as u8;
+    b[1] = f.zones as u8;
+    for z in 0..ZONES {
+        b[2 + 3 * z..4 + 3 * z].copy_from_slice(&f.mm[z].to_le_bytes());
+        b[4 + 3 * z] = f.status[z];
+    }
+    SEQ.fetch_add(1, Ordering::Release);
+    super::door_ring();
+}
+
 fn said(g: u64, s: &str) {
     ferros_sys::console_flash(g, s.as_bytes());
 }
@@ -588,20 +636,73 @@ extern "C" fn session(g: u64) -> ! {
     let run = (|| -> Result<(), &'static str> {
         t.init(g, &fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
         t.resolution(64)?;
-        // WHY the bound: ST allows 1 to 15 Hz at 8 x 8; the byte is the caller's word.
-        let rate = RATE.load(Ordering::Acquire).clamp(1, 15);
-        RATE.store(rate, Ordering::Release);
-        t.rate(rate as u8)?;
-        t.start()?;
+        let hz = ferros_sys::freq();
+        let asked = RATE.load(Ordering::Acquire);
+        let (period, cycled, rate) = period_of(asked, hz);
+        t.rate(if cycled { CYCLE_CHIP_HZ } else { rate as u8 })?;
+        if !cycled {
+            t.start()?;
+        }
         STATE.store(RANGING, Ordering::Release);
         let mut l = super::Line { b: [0; 256], n: 0 };
-        let _ = write!(l, "camera: ranging: booted, 8 x 8 at A#{rate} Hz, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
+        let _ = write!(l, "camera: ranging: booted, 8 x 8, a read every A#{} ms{}, in A#{} ms\n", period * 1000 / hz, if cycled { ", each a cycle thru sleep" } else { "" }, ferros_sys::us_since(t0) / 1000);
         ferros_sys::console_flash(g, &l.b[..l.n]);
-        let hz = ferros_sys::freq();
         let mut landed = ferros_sys::now();
+        if cycled {
+            // Each read: asleep until it is due, then the chip woken, the ranging started, its one frame taken, the ranging stopped, the chip asleep again.
+            t.sleep()?;
+            let mut cycles = 0u64;
+            while !STOP.load(Ordering::Acquire) {
+                let due = landed + period;
+                if ferros_sys::now() < due {
+                    ferros_sys::sleep_until(due);
+                }
+                let c0 = ferros_sys::now();
+                t.wake()?;
+                let c1 = ferros_sys::now();
+                t.start()?;
+                let c2 = ferros_sys::now();
+                // WHY a deadline: a frame that never comes must not hold the cycle; the chip's own period bounds it.
+                let mut ready = false;
+                let until = c2 + (hz << 1);
+                while ferros_sys::now() < until {
+                    if t.ready()? {
+                        ready = true;
+                        break;
+                    }
+                    ferros_sys::sleep_until(ferros_sys::now() + (hz >> 8));
+                }
+                if !ready {
+                    return Err("no frame in 2 s of a cycle");
+                }
+                landed = ferros_sys::now();
+                let f = t.frame()?;
+                publish(&f);
+                let c3 = ferros_sys::now();
+                t.stop()?;
+                t.sleep()?;
+                let c4 = ferros_sys::now();
+                unsafe {
+                    let u = &mut *(&raw mut CYCLE_US);
+                    for (k, (a, b)) in [(c0, c1), (c1, c2), (c2, c3), (c3, c4)].iter().enumerate() {
+                        u[k] += (b - a) * 1_000_000 / hz;
+                    }
+                    u[5] += 1;
+                    cycles += 1;
+                    if cycles % (1 << 4) == 0 {
+                        let mut l = super::Line { b: [0; 256], n: 0 };
+                        let _ = write!(l, "camera: ranging: a cycle, us each of A#{}: wake A#{}, start A#{}, the frame A#{}, stop and sleep A#{}\n", u[5], u[0] / u[5], u[1] / u[5], u[2] / u[5], u[3] / u[5]);
+                        ferros_sys::console_flash(g, &l.b[..l.n]);
+                        *u = [0; 6];
+                    }
+                }
+            }
+            t.wake()?;
+            return Ok(());
+        }
         while !STOP.load(Ordering::Acquire) {
             // The next frame is due a period (1/rate) after the last landed: asleep until a 2^-5 s before it, then asked every 2^-7 s (the ranger's interrupt line is not wired here; 2026-12-03, asked every 2^-6 s thruout, the session's bus reads were 8 a frame).
-            let due = landed + hz / rate - (hz >> 5);
+            let due = landed + period - (hz >> 5);
             if ferros_sys::now() < due {
                 ferros_sys::sleep_until(due);
             }
@@ -611,15 +712,7 @@ extern "C" fn session(g: u64) -> ! {
             }
             landed = ferros_sys::now();
             let f = t.frame()?;
-            let b = unsafe { &mut *(&raw mut LATEST) };
-            b[0] = f.temp as u8;
-            b[1] = f.zones as u8;
-            for z in 0..ZONES {
-                b[2 + 3 * z..4 + 3 * z].copy_from_slice(&f.mm[z].to_le_bytes());
-                b[4 + 3 * z] = f.status[z];
-            }
-            SEQ.fetch_add(1, Ordering::Release);
-            super::door_ring();
+            publish(&f);
         }
         t.stop()
     })();
