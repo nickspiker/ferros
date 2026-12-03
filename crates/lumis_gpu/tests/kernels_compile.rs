@@ -8,3 +8,8 @@ fn every_kernel_compiles() {
     let _ = lumis_gpu::develop_kernel(false);
     let _ = lumis_gpu::develop_kernel(true);
 }
+
+#[test]
+fn the_tiles_kernel_compiles() {
+    let _ = lumis_gpu::tiles_kernel();
+}

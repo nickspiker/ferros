@@ -377,7 +377,7 @@ pub fn layers_kernel() -> Compiled {
 
 /// The Average fit view developed on the GPU (lumis_core ui::fit::FitPlan) for `develop_kernel`: every screen pixel one CFA region of the source, binned, black-subtracted with the clip indicators, thru the folded magic, into the image plane as 16-bit g2t darkness.
 pub mod develop {
-    /// The image plane (three u16 a pixel, the screen's width a row), the source plane (u16 samples, `SRC_W` a row), and the plan's words (`PLAN_WORDS` u32: the indexes below).
+    /// The surface (fluor's G2t16, a u64 a pixel, the screen's width a row: the window's pixel 0), the source plane (u16 samples, `SRC_W` a row), and the plan's words (`PLAN_WORDS` u32: the indexes below).
     pub const DST: u8 = 0;
     pub const SRC: u8 = 1;
     pub const PLAN: u8 = 2;
@@ -418,7 +418,7 @@ pub mod develop {
     pub const PLAN_END: usize = 37;
 }
 
-/// The Average fit view into the image plane, an invocation two pixels side by side (ids 0 to the frame's pairs - 1, row by row; past them the last pair again): what lumis_core's `avg_band` does with the `Dark16` sink, in f32 (`quad`: a region of four clusters of four samples each, else one sample a cluster). Outside the image, black.
+/// The Average fit view straight into the surface, opaque (the owner, 2026-12-03: the 16-bit plane written then read again by the compose was bytes the GPU had no bandwidth for), an invocation two pixels side by side (ids 0 to the frame's pairs - 1, row by row; past them the last pair again): what lumis_core's `avg_band` does with the `Dark16` sink, in f32 (`quad`: a region of four clusters of four samples each, else one sample a cluster). Outside the image, black.
 pub fn develop_kernel(quad: bool) -> Compiled {
     use develop::*;
     ssa::begin();
@@ -493,11 +493,77 @@ pub fn develop_kernel(quad: bool) -> Compiled {
             dark[i][c] = F::select(inside & lit, d, f(65535.)).to_u32();
         }
     }
-    // The pair's six u16 as three words at the pair's place in the plane.
+    // The pair as two G2t16 pixels at their place in the surface (as the frame kernel wrote them).
     let p = y.wrapping_mul(w) + x0;
-    let wi = (p.wrapping_mul(U::splat(3))) >> 1;
-    ssa::store_at(DST, wi, 2, 0, dark[0][0] | (dark[0][1] << 16));
-    ssa::store_at(DST, wi, 2, 4, dark[0][2] | (dark[1][0] << 16));
-    ssa::store_at(DST, wi, 2, 8, dark[1][1] | (dark[1][2] << 16));
+    for i in 0..2 {
+        ssa::store_at(DST, p, 3, 8 * i as i16, (dark[i][1] << 16) | dark[i][2]);
+        ssa::store_at(DST, p, 3, 8 * i as i16 + 4, U::splat(g2t::ALPHA_OPAQUE << 16) | dark[i][0]);
+    }
+    ssa::compile()
+}
+
+/// The controls composed over the surface in place, where they lie (the tile map), for `tiles_kernel`.
+pub mod tiles {
+    /// The surface (fluor's G2t16, the window's pixel 0), the controls drawn over black and over white (three bytes a pixel each), and the tile map: a byte a tile of 2^TILE_LOG pixels square, row by row, 1 where the controls touch it.
+    pub const DST: u8 = 0;
+    pub const BLACK: u8 = 1;
+    pub const WHITE: u8 = 2;
+    pub const TILES: u8 = 3;
+    /// (quads of four pixels a row of the rectangle, quads in it), and (its left, its top): its left and width multiples of 4.
+    pub const SIZE: u8 = 4;
+    pub const ORIGIN: u8 = 5;
+    /// (the surface's stride in pixels, the frame's width in pixels), and (tiles a row, 0).
+    pub const STRIDE: u8 = 6;
+    pub const TPR: u8 = 7;
+    pub const SLOT_COUNT: u8 = 8;
+    pub const TILE_LOG: u32 = 5;
+}
+
+/// A rectangle of the surface with the controls composed over it where they lie: an invocation a quad (ids 0 to the rectangle's quads - 1, row by row; past them the last quad again); a quad in a tile the controls do not touch is left as the develop wrote it, with nothing loaded or stored; in one they do, each pixel is `compose_dark16` over the surface's own darkness, in place.
+pub fn tiles_kernel() -> Compiled {
+    use tiles::*;
+    ssa::begin();
+    ssa::reserve(SLOT_COUNT);
+    let g = ssa::gid();
+    let n = ssa::uniform(SIZE, 1);
+    // WHY the select: the invocations come in groups of 16, so past a rectangle whose quads are not a multiple of 16 they would draw outside it; those draw its last quad again, the same values.
+    let g = U::select(g.lt(n), g, n - U::splat(1));
+    let run = ssa::uniform(SIZE, 0);
+    let yq = ((F::from_u32(g) + 0.5) / F::from_u32(run)).floor().to_u32();
+    let xq = g - yq.wrapping_mul(run);
+    let (x, y) = (ssa::uniform(ORIGIN, 0) + (xq << 2), ssa::uniform(ORIGIN, 1) + yq);
+    let tile = (y >> TILE_LOG).wrapping_mul(ssa::uniform(TPR, 0)) + (x >> TILE_LOG);
+    let touched = ssa::load8(TILES, tile, 0, 0).ne(U::splat(0));
+    ssa::when(touched, (), || {
+        let p = y.wrapping_mul(ssa::uniform(STRIDE, 1)) + x;
+        let word3 = p.wrapping_mul(U::splat(3)) >> 2;
+        let blk: Vec<U> = (0..3).map(|k| ssa::load(BLACK, word3, 2, 4 * k)).collect();
+        let wht: Vec<U> = (0..3).map(|k| ssa::load(WHITE, word3, 2, 4 * k)).collect();
+        let at = y.wrapping_mul(ssa::uniform(STRIDE, 0)) + x;
+        let byte = |w: &[U], i: usize| (w[i >> 2] >> (8 * (i & 3) as u32)) & U::splat(0xFF);
+        for q in 0..4 {
+            let lo = ssa::load(DST, at, 3, 8 * q as i16);
+            let hi = ssa::load(DST, at, 3, 8 * q as i16 + 4);
+            let img = [hi & U::splat(0xFFFF), lo >> 16, lo & U::splat(0xFFFF)];
+            let mut dark = [U::splat(0); 3];
+            for c in 0..3 {
+                let i = 3 * q + c;
+                let b = F::from_u32(byte(&blk, i));
+                let w = F::from_u32(byte(&wht, i));
+                let im = F::from_u32(img[c]);
+                // WHY the max: a routine whose blend is not linear can leave the white drawing a code under the black one; nothing shows thru such a pixel.
+                let through = (w - b).max(f(0.));
+                let covered = f(255.) - through;
+                let any = covered.gt(f(0.));
+                let xc = b * F::select(any, covered, f(1.)).rcp();
+                let e = (xc * f(2. * core::f32::consts::LOG2_E)).exp2_hw() + f(1.);
+                let ui = f(2. * 65535.) * e.rcp();
+                let out = (ui * covered + im * through) * f(1. / 255.);
+                dark[c] = F::select(any, out, im).to_u32();
+            }
+            ssa::store_at(DST, at, 3, 8 * q as i16, (dark[1] << 16) | dark[2]);
+            ssa::store_at(DST, at, 3, 8 * q as i16 + 4, U::splat(g2t::ALPHA_OPAQUE << 16) | dark[0]);
+        }
+    });
     ssa::compile()
 }

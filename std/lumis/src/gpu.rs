@@ -4,7 +4,7 @@
 
 use ferros_sys::gpu::queue::{Job, Queue, E_CAMERA, S_DONE, S_LOST};
 use ferros_sys::gpu::{ARENA_VA, PRELOAD_REGS64, PRELOAD_X, SURFACES_PA, SURFACES_VA};
-use lumis_gpu::{develop, layers, menu, stack, Compiled};
+use lumis_gpu::{develop, layers, menu, stack, tiles, Compiled};
 
 /// Lumis's part of the GPU block, 2^26 bytes (64 MiB): the Pro's menu's parts take 29 MiB of it, the camera screen's frame 12 more.
 pub const UI_LOG: u32 = 26;
@@ -23,6 +23,8 @@ const SLOTS_MOST: usize = ((1 << 18) - SLOTS_AT) / (menu::RECORD_WORDS * 4);
 const ROWS_AT: usize = 1 << 18;
 /// The develop kernel's plan (lumis_core ui::fit::FitPlan as its words, lumis_gpu develop::PLAN_WORDS u32) past the rows.
 const PLAN_AT: usize = ROWS_AT + (1 << 16);
+/// The tile map past the plan (lumis_gpu tiles: a byte a tile of 2^TILE_LOG pixels square, 1 where the controls touch it; `mark_tiles`).
+const TILES_AT: usize = PLAN_AT + (1 << 12);
 /// The coverage from 2^20, then the splash, the ink and the camera screen's frame, each on a MiB.
 const COVER_AT: usize = 1 << 20;
 
@@ -42,6 +44,7 @@ enum Kind {
     StackAdd = 3,
     Develop = 4,
     DevelopQuad = 5,
+    Tiles = 6,
 }
 
 /// Lumis's GPU: the queue on its part of the block, the two kernels, the two surfaces of Lumis's layer.
@@ -53,8 +56,8 @@ pub struct Gpu {
     size: u64,
     q: Queue,
     /// Each kernel's handle in the queue and its recording: the menu's, the frame's, the stack written, the stack added.
-    kernels: [u8; 6],
-    compiled: [Compiled; 6],
+    kernels: [u8; 7],
+    compiled: [Compiled; 7],
     /// The two surfaces, each its base as Lumis's own `dma` of it (what the show names), and the one the next frame goes into.
     surfaces: [u64; 2],
     next: usize,
@@ -69,8 +72,8 @@ pub struct Gpu {
     /// The slots as lumis_core gave them (`MainMenu::ink_frame`).
     slots: Vec<lumis_core::ui::draw::Slot>,
     /// The GPU's time of each kind's frames since its last line, counter ticks, and how many.
-    ticks: [u64; 6],
-    frames: [u64; 6],
+    ticks: [u64; 7],
+    frames: [u64; 7],
     /// The camera screen's damage the pass before drew (rects x0, y0, x1, y1), which the next surface lacks: None, the whole frame (a menu frame, the first pass).
     drawn: Option<Vec<(usize, usize, usize, usize)>>,
 }
@@ -105,18 +108,18 @@ impl Gpu {
             surfaces[k] = ferros_sys::surface_ask(surface, &mut t[k]).ok_or("no surface of Lumis's own (at most four a process)")?;
         }
         let base = ferros_sys::dma(block) as *mut u8;
-        let compiled = [lumis_gpu::menu_kernel(), lumis_gpu::layers_kernel(), lumis_gpu::stack_kernel(false), lumis_gpu::stack_kernel(true), lumis_gpu::develop_kernel(false), lumis_gpu::develop_kernel(true)];
+        let compiled = [lumis_gpu::menu_kernel(), lumis_gpu::layers_kernel(), lumis_gpu::stack_kernel(false), lumis_gpu::stack_kernel(true), lumis_gpu::develop_kernel(false), lumis_gpu::develop_kernel(true), lumis_gpu::tiles_kernel()];
         let (q, kernels) = Self::queue(service, block, base, &compiled)?;
         // SAFETY: the table's 2^10 bytes at LUT_AT, under Lumis's 2^UI_LOG of the block.
         unsafe { core::ptr::copy_nonoverlapping(lut.as_ptr() as *const u8, base.add(LUT_AT), 1 << 10) };
         *PLACE.lock().unwrap() = Some((block, base as usize));
-        Ok(Gpu { service, block, base, size, q, kernels, compiled, surfaces, next: 0, w, h, bg_at, ink_at, frame_at, bg_written: false, slots: Vec::new(), ticks: [0; 6], frames: [0; 6], drawn: None })
+        Ok(Gpu { service, block, base, size, q, kernels, compiled, surfaces, next: 0, w, h, bg_at, ink_at, frame_at, bg_written: false, slots: Vec::new(), ticks: [0; 7], frames: [0; 7], drawn: None })
     }
 
     /// The queue opened on the block as it is now and the kernels' words given to it.
-    fn queue(service: u64, block: u64, base: *mut u8, compiled: &[Compiled; 6]) -> Result<(Queue, [u8; 6]), String> {
+    fn queue(service: u64, block: u64, base: *mut u8, compiled: &[Compiled; 7]) -> Result<(Queue, [u8; 7]), String> {
         let q = Queue::open(service, block, QUEUE_AT, DEPTH_LOG2).map_err(|s| format!("the GPU queue did not open (status G#{s:X})"))?;
-        let mut kernels = [0u8; 6];
+        let mut kernels = [0u8; 7];
         for (k, c) in compiled.iter().enumerate() {
             let at = CODE_AT + (k << CODE_SLOT_LOG);
             // A kernel of a few hundred words (8 bytes each) in its 2^CODE_SLOT_LOG bytes.
@@ -183,8 +186,8 @@ impl Gpu {
         self.run(Kind::Menu, &mut u, (w * h) as u32)
     }
 
-    /// The camera screen's layers as Lumis drew them (`layers`: the image plane, the controls over black and over white) composed into the next surface on the GPU (lumis_gpu `layers_kernel`, fluor's under in 16-bit darkness): `damage`, the rects the frame changed this pass (None: the whole frame), and the rects the pass before changed (that surface last showed the frame before it: the two buffers take turns); the rest of it is already this frame. Each rect its own job, not one box around them all (the Pro, 2026-11-22: the counters at the top and the exposure's progress at the bottom tick every frame, and the box around them was most of the screen, 2 to 4 ms of the GPU's every pass beside the camera's stack; capture before display, the owner's rule). A pixel in two of them (this pass's and the last's) is drawn twice, the same both times. Columns to whole quads of four (the frame kernel's). The surface's base, for the show.
-    pub fn camera(&mut self, damage: Option<&[(usize, usize, usize, usize)]>) -> Result<u64, String> {
+    /// The camera screen into the next surface on the GPU: `plan`, the Average view the pass left to the GPU with its source plane's place in the block, developed straight into the surface first (the whole frame, black outside the image: lumis_gpu `develop_kernel`), then the controls composed over it in place where they lie (the tile map, `mark_tiles`; `tiles_kernel`) over `damage`, the rects the frame changed this pass (None: the whole frame), and the rects the pass before changed (that surface last showed the frame before it: the two buffers take turns). Without a plan (the CPU drew the image into its plane: 1:1, the phase view, a mask view, a frozen frame) the layers kernel composes the plane with the controls over those rects. Each rect its own job, not one box around them all (the Pro, 2026-11-22: the counters at the top and the exposure's progress at the bottom tick every frame, and the box around them was most of the screen). Columns to whole quads of four. The surface's base, for the show.
+    pub fn camera(&mut self, damage: Option<&[(usize, usize, usize, usize)]>, plan: Option<(&lumis_core::ui::fit::FitPlan, usize)>) -> Result<u64, String> {
         let whole = [(0, 0, self.w, self.h)];
         let now = damage.unwrap_or(&whole).to_vec();
         let rects: Vec<_> = match self.drawn.take() {
@@ -193,23 +196,42 @@ impl Gpu {
         };
         self.drawn = Some(now);
         let k = self.next;
+        let dst = SURFACES_VA + (self.surfaces[k] - SURFACES_PA);
+        if let Some((plan, src_at)) = plan {
+            self.develop_into(dst, plan, src_at)?;
+        }
+        let at = |o: usize| ARENA_VA + o as u64;
         for (j, &(x0, y0, x1, y1)) in rects.iter().enumerate() {
             let quads = (x1 - x0) / 4 * (y1 - y0);
-            let mut u = [0u64; layers::SLOT_COUNT as usize];
-            u[layers::DST as usize] = SURFACES_VA + (self.surfaces[k] - SURFACES_PA);
-            u[layers::IMG as usize] = ARENA_VA + self.frame_at as u64;
-            u[layers::BLACK as usize] = ARENA_VA + self.ink_at as u64;
-            u[layers::WHITE as usize] = ARENA_VA + self.bg_at as u64;
-            u[layers::SIZE as usize] = ((x1 - x0) / 4) as u64 | (quads as u64) << 32;
-            u[layers::ORIGIN as usize] = x0 as u64 | (y0 as u64) << 32;
-            u[layers::STRIDE as usize] = self.w as u64 | (self.w as u64) << 32;
-            self.exec(Kind::Camera, &u, quads as u32, j + 1 == rects.len())?;
+            let last = j + 1 == rects.len();
+            if plan.is_some() {
+                let mut u = [0u64; tiles::SLOT_COUNT as usize];
+                u[tiles::DST as usize] = dst;
+                u[tiles::BLACK as usize] = at(self.ink_at);
+                u[tiles::WHITE as usize] = at(self.bg_at);
+                u[tiles::TILES as usize] = at(TILES_AT);
+                u[tiles::SIZE as usize] = ((x1 - x0) / 4) as u64 | (quads as u64) << 32;
+                u[tiles::ORIGIN as usize] = x0 as u64 | (y0 as u64) << 32;
+                u[tiles::STRIDE as usize] = self.w as u64 | (self.w as u64) << 32;
+                u[tiles::TPR as usize] = self.w.div_ceil(1 << tiles::TILE_LOG) as u64;
+                self.exec(Kind::Tiles, &u, quads as u32, last)?;
+            } else {
+                let mut u = [0u64; layers::SLOT_COUNT as usize];
+                u[layers::DST as usize] = dst;
+                u[layers::IMG as usize] = at(self.frame_at);
+                u[layers::BLACK as usize] = at(self.ink_at);
+                u[layers::WHITE as usize] = at(self.bg_at);
+                u[layers::SIZE as usize] = ((x1 - x0) / 4) as u64 | (quads as u64) << 32;
+                u[layers::ORIGIN as usize] = x0 as u64 | (y0 as u64) << 32;
+                u[layers::STRIDE as usize] = self.w as u64 | (self.w as u64) << 32;
+                self.exec(Kind::Camera, &u, quads as u32, last)?;
+            }
         }
         self.next ^= 1;
         Ok(self.surfaces[k])
     }
 
-    /// A job of `kind`'s kernel with uniforms `u` (its DST, slot 0 in both, set here to the next surface) over `invocations`, waited for: the surface it drew.
+    /// A job of `kind`'s kernel with uniforms `u` (its DST, slot 0, set here to the next surface) over `invocations`, waited for: the surface it drew.
     fn run(&mut self, kind: Kind, u: &mut [u64], invocations: u32) -> Result<u64, String> {
         let k = self.next;
         u[0] = SURFACES_VA + (self.surfaces[k] - SURFACES_PA);
@@ -218,13 +240,8 @@ impl Gpu {
         Ok(self.surfaces[k])
     }
 
-    /// The camera's view mapped in this process's GPU space now (the GPU service's op 5): after each OPEN, at `CAMERA_VA` (a frame at its place in the view, the MAP header's +48); after a CLOSE, gone. None: the service did not answer.
-    pub fn camera_mapped(&self) -> Option<bool> {
-        self.q.refresh()
-    }
-
-    /// The Average fit view developed on the GPU into the image plane (lumis_gpu `develop_kernel`; lumis_core ui::fit::FitPlan), its source plane at `src_at` in the block: before `camera` composes the pass, counted as frames of its own kind for the console's line.
-    pub fn develop(&mut self, plan: &lumis_core::ui::fit::FitPlan, src_at: usize) -> Result<(), String> {
+    /// The Average fit view developed on the GPU straight into the surface at `dst` (lumis_gpu `develop_kernel`; lumis_core ui::fit::FitPlan), its source plane at `src_at` in the block; counted as frames of its own kind for the console's line.
+    fn develop_into(&mut self, dst: u64, plan: &lumis_core::ui::fit::FitPlan, src_at: usize) -> Result<(), String> {
         let mut words = [0u32; develop::PLAN_WORDS];
         words[develop::W] = plan.w as u32;
         words[develop::H] = plan.h as u32;
@@ -253,16 +270,47 @@ impl Gpu {
             words[develop::PICKS + 2 * k] = dx;
             words[develop::PICKS + 2 * k + 1] = dy;
         }
-        // SAFETY: the plan's words at PLAN_AT, under COVER_AT, Lumis's part of the block.
+        // SAFETY: the plan's words at PLAN_AT, under TILES_AT, Lumis's part of the block.
         unsafe { core::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, self.base.add(PLAN_AT), develop::PLAN_WORDS * 4) };
         let pairs = plan.w / 2 * plan.h;
         let mut u = [0u64; develop::SLOT_COUNT as usize];
-        u[develop::DST as usize] = ARENA_VA + self.frame_at as u64;
+        u[develop::DST as usize] = dst;
         u[develop::SRC as usize] = ARENA_VA + src_at as u64;
         u[develop::PLAN as usize] = ARENA_VA + PLAN_AT as u64;
         u[develop::SIZE as usize] = (plan.w / 2) as u64 | (pairs as u64) << 32;
         self.exec(if plan.region == 4 { Kind::DevelopQuad } else { Kind::Develop }, &u, pairs as u32, true)
     }
+
+    /// The tile map written again over `rects` (the controls drawn whole, or the parts that ticked): a tile is marked where any of its pixels has something drawn over the image (the black drawing not black, or the white not white), scanned whole so what else lies in it counts.
+    pub fn mark_tiles(&mut self, rects: &[(usize, usize, usize, usize)]) {
+        let (w, h) = (self.w, self.h);
+        let t = 1usize << tiles::TILE_LOG;
+        let tpr = w.div_ceil(t);
+        // SAFETY: the overlays and the tile map at their places in Lumis's part of the block (`open` checked the overlays; the map's 2^12 bytes under COVER_AT hold tpr x rows tiles of a 1344 x 2992 frame, 42 x 94), this thread's alone now.
+        let (black, white, map) = unsafe { (core::slice::from_raw_parts(self.base.add(self.ink_at), w * h * 3), core::slice::from_raw_parts(self.base.add(self.bg_at), w * h * 3), core::slice::from_raw_parts_mut(self.base.add(TILES_AT), 1 << 12)) };
+        assert!(tpr * h.div_ceil(t) <= 1 << 12, "the tile map passes its room");
+        for &(x0, y0, x1, y1) in rects {
+            for ty in y0 / t..y1.min(h).div_ceil(t) {
+                for tx in x0 / t..x1.min(w).div_ceil(t) {
+                    let mut touched = false;
+                    'scan: for y in ty * t..((ty + 1) * t).min(h) {
+                        let row = (y * w + tx * t) * 3..(y * w + ((tx + 1) * t).min(w)) * 3;
+                        if black[row.clone()].iter().any(|&b| b != 0) || white[row].iter().any(|&b| b != 255) {
+                            touched = true;
+                            break 'scan;
+                        }
+                    }
+                    map[ty * tpr + tx] = touched as u8;
+                }
+            }
+        }
+    }
+
+    /// The camera's view mapped in this process's GPU space now (the GPU service's op 5): after each OPEN, at `CAMERA_VA` (a frame at its place in the view, the MAP header's +48); after a CLOSE, gone. None: the service did not answer.
+    pub fn camera_mapped(&self) -> Option<bool> {
+        self.q.refresh()
+    }
+
 
     /// A camera frame stacked into the integrator's plane on the GPU (lumis_gpu `stack_kernel`): its RAW10 at `src` (`CAMERA_VA` plus its place in the view), `line` bytes a row, `width` x `height` samples, into the plane at `plane` bytes into the block (`INTEGRATOR_AT` on), written or added (`add`). Waited for.
     pub fn stack(&mut self, src: u64, line: usize, width: usize, height: usize, plane: usize, add: bool) -> Result<(), String> {
@@ -291,12 +339,12 @@ impl Gpu {
         let n = self.q.submit(&Job { kernel: self.kernels[i], groups, uniforms: &uniforms }).ok_or("the GPU queue took no job")?;
         let mut e = self.q.wait(n);
         // A menu or camera screen job (neither reads the camera) lost because the camera's view went while a job was in flight (E_CAMERA: the service ends the queue at a CLOSE or a view given anew) did nothing wrong: the queue opened again and the job run once more, the GPU kept (the Pro, 2026-11-22: the camera screen's job lost at the tele's CLOSE for Slitscan turned Lumis's screen over to the CPU for the rest of the session). `close_camera` holds the GPU across its CLOSE so none is in flight; this is for any other way the view goes.
-        if e.status == S_LOST && self.q.ended() == E_CAMERA && matches!(kind, Kind::Menu | Kind::Camera | Kind::Develop | Kind::DevelopQuad) {
+        if e.status == S_LOST && self.q.ended() == E_CAMERA && matches!(kind, Kind::Menu | Kind::Camera | Kind::Develop | Kind::DevelopQuad | Kind::Tiles) {
             self.q.reopen();
             let n = self.q.submit(&Job { kernel: self.kernels[i], groups, uniforms: &uniforms }).ok_or("the GPU queue took no job")?;
             e = self.q.wait(n);
         }
-        let name = ["the menu", "the camera screen", "the stack (a frame written)", "the stack (a frame added)", "the develop", "the develop (quad)"][i];
+        let name = ["the menu", "the camera screen", "the stack (a frame written)", "the stack (a frame added)", "the develop", "the develop (quad)", "the controls' tiles"][i];
         if e.status != S_DONE {
             // The queue ended with it (a fault ends a queue): opened again for the next frame.
             let why = format!("{name}'s GPU job ended with status A#{} (the GPU address G#{:X}, fault G#{:X})", e.status, e.fault_address, e.fault_status);

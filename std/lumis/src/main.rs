@@ -2413,6 +2413,10 @@ struct Lumis {
     layers: Option<Planes>,
     /// The Average fit view the last pass left to the GPU (lumis_core ui::screen::LayersPass::develop): developed into the image plane before the pass is composed (`render_own`).
     develop: Option<lumis_core::ui::fit::FitPlan>,
+    /// The last plan the GPU developed and its source's place in the block: developed again into the next surface on a pass with no new one (that surface holds the frame from two passes ago), until a pass draws the image on the CPU.
+    develop_last: Option<(lumis_core::ui::fit::FitPlan, usize)>,
+    /// The rects the overlays were drawn over this pass (the whole frame, or the parts that tick): the tile map is scanned there before the compose (`gpu::Gpu::mark_tiles`).
+    tile_rects: Option<Vec<(usize, usize, usize, usize)>>,
 }
 
 /// The three planes, each the frame's pixels by three: the image (u16 darkness), the controls over black and over white (bytes).
@@ -2461,7 +2465,7 @@ impl Lumis {
             let light = (v as f32 / 255.) * (v as f32 / 255.);
             *d = G2t16::ONE - vsf::colour::convert::delinearize_gamma2tanh_bits_f32(light, 16);
         }
-        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None }
+        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None, develop_last: None, tile_rects: None }
     }
 
     /// The screen's controls claimed into the hit map over `rects` (the frame's damage, where the host cleared the map), front to back as lumis_core lists them (`ui::hits::hit_rects`, `MainMenu::hit_rects`): the first claim at a pixel wins, as the first test in the touch path does. Ids are each rect's index in the list plus one (0 is nobody's).
@@ -2782,6 +2786,17 @@ impl FluorApp<G2t16> for Lumis {
                 if pass.develop.is_some() {
                     self.develop = pass.develop;
                 }
+                if pass.image_on_cpu {
+                    self.develop_last = None;
+                }
+                // Where the controls were drawn this pass, for the tile map: whole, or the parts that tick (nothing when the controls are hidden and only the image moved).
+                self.tile_rects = if pass.overlays_whole {
+                    Some(vec![(0, 0, self.width, self.height)])
+                } else if ui.controls_visible {
+                    Some(partial_parts(ui, &[]).iter().map(|r| (r.x0, r.y0, r.x1, r.y1)).collect())
+                } else {
+                    None
+                };
                 self.probe.pass(ui.previous_image_counter, t.elapsed().as_micros() as u64, &mut ui.draw_why);
                 // Every reason draw_screen draws the whole screen that this side can read: a new image, a new exposure, a new histogram, a calibration hold or its end, the calibration screens, and any touch (a touch may change any control).
                 // Not readable from here: a buffer whose corner pixel another drew over (never on ferros: the buffer is Lumis's own). A turn of the device is read below, from the field lumis_core keeps for it; a moved level is a part of its own (`partial_parts`).
@@ -2891,29 +2906,33 @@ impl FluorApp<G2t16> for Lumis {
         let camera = matches!(self.screen, Screen::Camera(_));
         let t = std::time::Instant::now();
         // The camera screen: Lumis's frame as lumis_core drew it (in the block), whole, in place of the CPU's present of its changed rects (the owner, 2026-11-21: the GPU composes full frames).
-        // The Average fit view the pass left to the GPU, developed into the image plane first; a source the block does not hold (a frozen snapshot) is developed on the CPU instead.
-        if let (true, Some(plan)) = (camera, self.develop.take()) {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            match gpu::plane_in_block(plan.src as *const u16, plan.src_len) {
-                Some(at) => {
-                    if !SAID.swap(true, Ordering::Relaxed) {
-                        println!("lumis: the Average view developed on the GPU (lumis_gpu develop_kernel), the source plane at G#{at:X} in the block, region A#{}", plan.region);
+        // The Average view the pass left to the GPU, with its source plane's place in the block (kept, and developed again on a pass with no new one: the surface shown next holds the frame from two passes ago); a source the block does not hold (a frozen snapshot) is developed on the CPU into the plane instead, and the GPU composes from the plane until a plan comes again.
+        if camera {
+            if let Some(plan) = self.develop.take() {
+                static SAID: AtomicBool = AtomicBool::new(false);
+                match gpu::plane_in_block(plan.src as *const u16, plan.src_len) {
+                    Some(at) => {
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            println!("lumis: the Average view developed on the GPU straight into the surface (lumis_gpu develop_kernel), the source plane at G#{at:X} in the block, region A#{}", plan.region);
+                        }
+                        self.develop_last = Some((plan, at));
                     }
-                    if let Err(e) = gpu.develop(&plan, at) {
-                        println!("lumis: {e}");
-                    }
-                }
-                None => {
-                    if !SAID.swap(true, Ordering::Relaxed) {
-                        println!("lumis: the Average view developed on the CPU: its source plane is not in the GPU block");
-                    }
-                    if let (Screen::Camera(ui), Some(planes)) = (&mut self.screen, self.layers.as_mut()) {
-                        lumis_core::ui::screen::draw_image_plane(ui, planes.layers().image);
+                    None => {
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            println!("lumis: the Average view developed on the CPU: its source plane is not in the GPU block");
+                        }
+                        if let (Screen::Camera(ui), Some(planes)) = (&mut self.screen, self.layers.as_mut()) {
+                            lumis_core::ui::screen::draw_image_plane(ui, planes.layers().image);
+                        }
+                        self.develop_last = None;
                     }
                 }
             }
+            if let Some(r) = self.tile_rects.take() {
+                gpu.mark_tiles(&r);
+            }
         }
-        let drawn = if camera { gpu.camera(damage.as_deref()) } else { gpu.menu(menu, std::mem::take(&mut self.menu_fresh)) };
+        let drawn = if camera { gpu.camera(damage.as_deref(), self.develop_last.as_ref().map(|(p, at)| (p, *at))) } else { gpu.menu(menu, std::mem::take(&mut self.menu_fresh)) };
         gpu::UI_HELD_AT.store(held_at, Ordering::Relaxed);
         gpu::UI_HELD_US.store(ferros_clip::micros() - held_at, Ordering::Relaxed);
         match drawn {
