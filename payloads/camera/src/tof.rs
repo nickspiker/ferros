@@ -502,8 +502,17 @@ pub const FRAME_BYTES: usize = 2 + 3 * ZONES;
 static mut LATEST: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
 static mut STACK: [u8; 1 << 16] = [0; 1 << 16];
 
-/// RANGE_OPEN: the session started (its thread spawned) unless one runs or boots already. False when one could not be started (a thread refused).
-pub fn open(g: u64) -> bool {
+/// The session's rate, frames a second (RANGE_OPEN's byte; 8 if none), read by the thread as it boots.
+static RATE: AtomicU64 = AtomicU64::new(1 << 3);
+
+/// The rate the session runs at (or was asked for).
+pub fn rate() -> u64 {
+    RATE.load(Ordering::Acquire)
+}
+
+/// RANGE_OPEN: the session started (its thread spawned) at `hz` frames a second unless one runs or boots already. False when one could not be started (a thread refused).
+pub fn open(g: u64, hz: u8) -> bool {
+    RATE.store(if hz == 0 { 1 << 3 } else { hz as u64 }, Ordering::Release);
     match STATE.load(Ordering::Acquire) {
         BOOTING | RANGING => true,
         _ => {
@@ -579,17 +588,20 @@ extern "C" fn session(g: u64) -> ! {
     let run = (|| -> Result<(), &'static str> {
         t.init(g, &fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
         t.resolution(64)?;
-        t.rate(1 << 3)?;
+        // WHY the bound: ST allows 1 to 15 Hz at 8 x 8; the byte is the caller's word.
+        let rate = RATE.load(Ordering::Acquire).clamp(1, 15);
+        RATE.store(rate, Ordering::Release);
+        t.rate(rate as u8)?;
         t.start()?;
         STATE.store(RANGING, Ordering::Release);
         let mut l = super::Line { b: [0; 256], n: 0 };
-        let _ = write!(l, "camera: ranging: booted, 8 x 8 at 8 Hz, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
+        let _ = write!(l, "camera: ranging: booted, 8 x 8 at A#{rate} Hz, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
         ferros_sys::console_flash(g, &l.b[..l.n]);
         let hz = ferros_sys::freq();
         let mut landed = ferros_sys::now();
         while !STOP.load(Ordering::Acquire) {
-            // The next frame is due a period (2^-3 s at 8 Hz) after the last landed: asleep until a 2^-5 s before it, then asked every 2^-7 s (the ranger's interrupt line is not wired here; 2026-12-03, asked every 2^-6 s thruout, the session's bus reads were 8 a frame).
-            let due = landed + (hz >> 3) - (hz >> 5);
+            // The next frame is due a period (1/rate) after the last landed: asleep until a 2^-5 s before it, then asked every 2^-7 s (the ranger's interrupt line is not wired here; 2026-12-03, asked every 2^-6 s thruout, the session's bus reads were 8 a frame).
+            let due = landed + hz / rate - (hz >> 5);
             if ferros_sys::now() < due {
                 ferros_sys::sleep_until(due);
             }

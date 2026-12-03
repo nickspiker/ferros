@@ -1,7 +1,7 @@
 //! The depth puck (owner, 2026-12-02: "I'd do an 8x8 and just normalize it. then center it inside the circle. put the min dist up above in the arc the 8x8 doesn't draw in and max dist in the bottom arc"; the ranger grouped under the camera: "it's 'seeing' in a sense").
 //!
 //! - **Data path**: the camera driver's ranging session (docs/CAMERA.md "The laser ranger": RANGE_OPEN, RANGE_FRAME, RANGE_CLOSE) thru the `camera` right, asked: ST's VL53L8CX on the main module, 8 x 8 zones at 8 frames a second.
-//! - **Refresh**: only while its circle is shown: the session opened as it shows (the ranger's boot, its firmware's download, takes about 8.6 s), each frame taken as it lands (the driver holds the call until then), the session closed as it hides, which powers the module down.
+//! - **Refresh**: only while its circle is shown: the session opened as it shows (the ranger's boot, its firmware's download, takes about 1.4 s), at 1 frame a second while the circle is small and 8 while it is large (owner, 2026-12-03: "if we lower it to 1hz unless we're focused on the puck"; the ranger sleeps between frames, so its cost follows the rate), each frame taken as it lands (the driver holds the call until then), the session closed as it hides, which powers the module down.
 //! - **Face**: the square inside the circle holds the 64 zones, each the grey of its distance between the frame's nearest (bright) and farthest (dark), a zone with no good range left to the plane; the nearest distance in the arc above the square and the farthest in the arc below, in metres in the device base.
 //! - **A camera open** (Lumis) takes the module back: the session ends and the last frame stays until the circle shows again.
 
@@ -148,14 +148,26 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     };
     loop {
         let seen = common::rt::bell();
-        if common::rt::view().shown {
+        let v = common::rt::view();
+        if v.shown {
             draw(&last);
+            // The rate by the view: 8 a second while the circle is large (the person looking at it), 1 otherwise; the session opened again at the other rate when the view crosses (the driver restarts a session asked at another rate).
+            let hz = |large: bool| if large { 1 << 3 } else { 1 };
+            let mut large = v.large;
             let mut r = [0u8; 4];
-            let n = call(cam, &[RANGE_OPEN], &mut r);
+            let n = call(cam, &[RANGE_OPEN, hz(large)], &mut r);
             if n != ERR && n >= 1 && r[0] == 0 {
                 let mut after = 0u32;
                 let mut b = [0u8; REPLY];
                 while common::rt::view().shown {
+                    let now_large = common::rt::view().large;
+                    if now_large != large {
+                        large = now_large;
+                        let n = call(cam, &[RANGE_OPEN, hz(large)], &mut r);
+                        if n == ERR || n < 1 || r[0] != 0 {
+                            break;
+                        }
+                    }
                     let mut m = [RANGE_FRAME, 0, 0, 0, 0];
                     m[1..5].copy_from_slice(&after.to_le_bytes());
                     let n = call(cam, &m, &mut b);

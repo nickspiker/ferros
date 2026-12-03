@@ -118,11 +118,11 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
         }
         ferros_sys::exit(if n == ERR || p[0] != 0 { 1 } else { 0 });
     }
-    // A fourth byte of 17 (G#11): the ranging session (RANGE_OPEN, RANGE_FRAME held until each frame lands, RANGE_CLOSE; 2026-12-03, the depth puck's path, for its power), the first byte its frames (64 if 0): each frame's count and its nearest and farthest zone said every 16th, the whole time, and end.
+    // A fourth byte of 17 (G#11): the ranging session (RANGE_OPEN, RANGE_FRAME held until each frame lands, RANGE_CLOSE; 2026-12-03, the depth puck's path, for its power), the first byte its frames (64 if 0), the sixth its rate in Hz (8 if 0): each frame's count and its nearest and farthest zone said every 16th, the whole time, and end.
     if arg(3) == 17 {
         let frames = if arg(0) == 0 { 64 } else { arg(0) as u32 };
         let mut r = [0u8; 4];
-        let n = call(ep, &[14], &mut r);
+        let n = call(ep, &[14, arg(5)], &mut r);
         say!(g, "camtest: RANGE_OPEN answered A#{} in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
         let mut after = 0u32;
         let mut p = [0u8; 5 + 2 + 3 * 64];

@@ -25,7 +25,7 @@
 //! - `10` RATE + windows: the sensor's own frame counter (CCS G#0005) read every 2^16 us for `windows` windows (16 if none) beside the front end's count: the sensor's rate against what reached memory (`rate`).
 //! - `11` CAPS (a camera open): the sensor's data formats (CCS G#00C0, its descriptors from G#00C2), its integration limits (G#1004) and the mode registers read back (`caps`).
 //! - `13` RANGE + frames (development, with no camera open; 2026-11-30, the owner: "a few numbers in a circle"): the main module powered, its laser ranger (ST's VL53L8CX, `tof`) booted from the vault's `cam.tof.*`, `frames` frames ranged (8 if 0), each said on the console, the ranger stopped and the module powered down. `[0][temperature i8][zones u8]` then each zone's distance (mm, i16) and ST's status (5 or 9 a good range, 255 no target), 8 x 8 zones at 8 Hz; `[1]` it did not answer (the flash log says where), `[3]` the switch refused, `[4]` an input is missing, `[5]` a camera is open.
-//! - `14` RANGE_OPEN, `15` RANGE_FRAME + after (u32), `16` RANGE_CLOSE (2026-12-02, the depth puck): a ranging session on the main module (tof.rs, its own thread: 8 x 8 zones at 8 Hz), each RANGE_FRAME held until a frame past `after` lands; a camera's OPEN stops the session first, and a session nobody asks of for `UNASKED_US` stops.
+//! - `14` RANGE_OPEN + hz (8 if none), `15` RANGE_FRAME + after (u32), `16` RANGE_CLOSE (2026-12-02, the depth puck): a ranging session on the main module (tof.rs, its own thread: 8 x 8 zones at `hz`, 1 to 15), each RANGE_FRAME held until a frame past `after` lands; a camera's OPEN stops the session first, and a session nobody asks of for `UNASKED_US` stops.
 //!
 //! OPEN's mode block (docs/CAMERA.md "Modes, the bench and the slit"; owner, 2026-11-15: "straight as fast as possible full frame 1:1 and 2x binned for all back cams ... Then I want the slitscan wired up"): after `[1][id][view]`, `[kind][rows: u16][fll: u16][exposure: u16][flags][ring: log2][line length: u16]`, every field optional (`Spec`).
 //! After the whole block (its `[cols: u16]` too) one byte of view flags (`VIEW_FLAGS`): bit 0 the view write-back (docs/CAMERA.md "A cacheable view").
@@ -3751,10 +3751,17 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                 let out = if open_cam.is_some() || tof::live() { alloc::vec![5] } else { range(g, frames) };
                 reply(&token, &out);
             }
-            // RANGE_OPEN `[14]`: the ranging session started (tof.rs `open`), or running already: `[0]`; `[5]` a camera is open; `[1]` its thread did not start.
+            // RANGE_OPEN `[14][hz]`: the ranging session started (tof.rs `open`) at `hz` frames a second (8 if none or 0; ST allows 1 to 15 at 8 x 8), or running already: at the same rate (or none asked) as it is, else stopped and started again at the rate asked (ST sets the rate before a session starts; the held RANGE_FRAME, if any, is answered `[3]`): `[0]`; `[5]` a camera is open; `[1]` its thread did not start.
             14 => {
                 range_asked = ferros_sys::now();
-                let r = if open_cam.is_some() { 5 } else if tof::open(g) { 0 } else { 1 };
+                let hz = if got >= 2 { msg[1] } else { 0 };
+                if tof::live() && hz != 0 && tof::rate() != hz as u64 {
+                    tof::close_and_wait();
+                    if let Some((tok, _)) = range_pending.take() {
+                        reply(&tok, &[3]);
+                    }
+                }
+                let r = if open_cam.is_some() { 5 } else if tof::open(g, hz) { 0 } else { 1 };
                 reply(&token, &[r]);
             }
             // RANGE_FRAME `[15][after: u32]`: the newest frame once one past `after` has landed, `[0][count: u32]` then the frame (tof.rs `FRAME_BYTES`), held until then (`range_pending`); `[3]` no session, `[1]` it failed (the flash log says where), `[2]` another RANGE_FRAME is held.
