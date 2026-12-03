@@ -32,7 +32,7 @@ use fluor::host::app::{Context, EventResponse, FluorApp, run_app};
 use fluor::host::chrome::{ResizeEdge, get_resize_edge, strip_height};
 use fluor::host::chrome_widget::DefaultChrome;
 use fluor::host::widget::{Container, Widget, apply_hover, apply_pressed, build_overlay_deltas, dispatch_release};
-use fluor::paint::{HIT_NONE, HitId, draw_squircle_rrect, fill_rect};
+use fluor::paint::{HIT_NONE, HitId, apply_textbox_glow_bottom, apply_textbox_glow_left, apply_textbox_glow_right, apply_textbox_glow_top, circle_filled, draw_rect, draw_rect_rotated, draw_squircle_rrect, fill_rect};
 use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
 use fluor::text::{TextRenderer, TextStyle};
 use fluor::widgets::Button;
@@ -68,9 +68,10 @@ const GREY: u32 = g2t(98, 98, 100);
 const AMBER: u32 = g2t(216, 152, 48);
 const WARM: u32 = g2t(228, 178, 120);
 const ORANGE: u32 = g2t(238, 120, 28);
-/// The button's resting fill; hover and held are derived from it by fluor.
-/// The pill as the attest screen has it: a dark warm grey.
+/// The button's resting fill, the pill as the attest screen has it, a dark warm grey; its hovered and held fills each lighter than the last.
 const BUTTON: u32 = g2t(59, 53, 54);
+const BUTTON_HOVER: u32 = g2t(84, 76, 78);
+const BUTTON_HELD: u32 = g2t(118, 108, 110);
 /// The veil over the wallpaper, three quarters dark, so the words stay readable on it.
 const VEIL: u32 = (((3 << 6) as u32) << 24) | 0x00FF_FFFF;
 /// The dot of a ticked box or a chosen radio button: the warm light's own colour, as a fill.
@@ -243,6 +244,8 @@ struct App {
     mark: Option<Mark>,
     /// The mark again, drawn at the orb's size for the chrome (one Mark holds one size).
     orb: Option<Mark>,
+    /// The mark inside the device's ring when the device already runs ferros.
+    badge: Option<Mark>,
     /// The glow behind the front page's mark, made once a size.
     mark_glow: Option<Glow>,
     /// The ground (wall.rs), and the size a render is under way at, if one is.
@@ -317,6 +320,7 @@ impl App {
             device,
             mark: Mark::read(LOGO).ok(),
             orb: Mark::read(LOGO).ok(),
+            badge: Mark::read(LOGO).ok(),
             mark_glow: None,
             wall: None,
             wall_at: None,
@@ -339,9 +343,11 @@ impl App {
         self.ui.install = (self.screen == Screen::Welcome).then(|| {
             let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.845), l.body * 10., bh, l.body * 1.1, "Install ferros");
             b.set_fill(Some(BUTTON));
+            // Its hovered and held fills named outright, lighter than the fill (owner's Windows run, 2026-12-03: "mouse hover does not lighten the button", and "sporadic thin speckly bright ringing just at the button edge"): fluor derives them from a custom fill by scaling its darkness up, which on this dark fill lands on black, and the host's overlay then adds that step mod 2^depth to every pixel the button claims, its anti-aliased rim included, where a blend with the near-black ground wraps to a bright speckle. A lightening step wraps only on a pixel brighter than the step, and nothing under the rim is.
+            b.set_hover_fill(Some(BUTTON_HOVER));
+            b.set_held_fill(Some(BUTTON_HELD));
             b.set_enabled(self.device.seen());
-            // Live, it glows as Photon's buttons do (fluor's focus glow, the smear in four directions); inert, it sits plain.
-            b.set_focused(self.device.seen());
+            // Not focused: fluor's focused fill is the theme's own active colour, a dark step from this fill through the same overlay. The live glow is drawn here instead (`button_glow`), the same four smears.
             b
         });
     }
@@ -510,24 +516,92 @@ fn soft_height(d: f32, e: f32) -> f32 {
     (d + (d * d + e * e).sqrt()) * 0.5
 }
 
-/// The device silhouette: a soft squircle outline, `stroke` wide, in `colour`, with the state's word and its line inside it.
-/// Front to back: the words, then the inside in the canvas colour (so the outline is a ring), then the outline.
-fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, h: f32, colour: u32, word: &str, under: &str, word_size: f32, shape: (f32, f32)) {
+/// fluor's focus smear (widgets::button, the same numbers): the reach in pixels this seed decays across, as a factor of 256.
+fn glow_factor_256(font_size: f32, radius_scale: f32) -> u32 {
+    let drop = (1240. / (font_size * radius_scale)) as u32;
+    (256. - drop as f32) as u8 as u32
+}
+
+/// The live button's glow: fluor's four smears (right and left at a seed of 1/2, top and bottom at 1/4, the reach from the label's size as a Button's own), drawn under the button so the light carries as far as its falloff does.
+fn button_glow(canvas: &mut Canvas<G2t16>, cx: f32, cy: f32, bw: f32, bh: f32, font: f32) {
+    let (x, y, w, h) = ((cx - bw * 0.5) as isize, (cy - bh * 0.5) as isize, bw as isize, bh as isize);
+    let (across, up) = (glow_factor_256(font, 1.5), glow_factor_256(font, 0.75));
+    apply_textbox_glow_right(canvas, x, y, w, h, fluor::theme::GLOW_DARK, 0x80, across, None);
+    apply_textbox_glow_left(canvas, x, y, w, h, fluor::theme::GLOW_DARK, 0x80, across, None);
+    apply_textbox_glow_top(canvas, x, y, w, h, fluor::theme::GLOW_DARK, 0x40, up, None);
+    apply_textbox_glow_bottom(canvas, x, y, w, h, fluor::theme::GLOW_DARK, 0x40, up, None);
+}
+
+/// Android's green, the robot's own (#A4C639).
+const ANDROID: u32 = g2t(164, 198, 57);
+
+/// The Android robot's head, `r` the dome's radius: the dome, two eyes and two antennae, drawn front to back (the eyes in the canvas colour first, then the flat base's mask, the dome, the antennae).
+fn android_head(canvas: &mut Canvas<G2t16>, cx: f32, cy: f32, r: f32) {
+    let cy_d = cy + r * 0.3;
+    for s in [-1., 1.] {
+        circle_filled(canvas, (cx + s * r * 0.42) as isize, (cy_d - r * 0.45) as isize, (r * 0.09) as isize, BG, None, None);
+    }
+    draw_rect(canvas, cx, cy_d + r * 0.6, r * 2.4, r * 1.2, BG, None);
+    circle_filled(canvas, cx as isize, cy_d as isize, r as isize, ANDROID, None, None);
+    // The antennae lean out at 35 degrees from the dome's top, a tall thin rect each, rotated to lean (fluor's angle runs counter-clockwise).
+    let lean = 35f32.to_radians();
+    let (sn, cs) = lean.sin_cos();
+    for s in [-1., 1.] {
+        draw_rect_rotated(canvas, cx + s * 1.2 * r * sn, cy_d - 1.2 * r * cs, r * 0.09, r * 0.5, -s * lean, ANDROID, None);
+    }
+}
+
+/// A word drawn at `size`, eased to the size at which it would span `room`, so a short word keeps its size and a long one shrinks smoothly, C∞ (AGENT.md "GUI continuity"); the word is never empty, so its measure is above zero.
+fn fitted(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, word: &str, cx: f32, cy: f32, size: f32, room: f32, colour: u32, weight: u16) -> f32 {
+    let asked = TextStyle::new(size, colour).weight(weight);
+    let size = eased(size, size * room / text.measure_text(word, &asked));
+    text.draw_text_center(canvas, word, cx, cy, &TextStyle::new(size, colour).weight(weight), None, None);
+    size
+}
+
+/// The device silhouette: a soft squircle outline, `stroke` wide, in `colour`, with what runs on the device inside it (owner, 2026-12-03: "the android logo in the device rectangle, or the ferros one if ferros is on it, or fastboot, or whatever options we may encounter", "? if it's not plugged in") and the device's name and state below it ("put the device name below the rectangle").
+/// Front to back: the words, the inside's picture, the inside in the canvas colour (so the outline is a ring), then the outline.
+fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, h: f32, device: &Device, colour: u32, badge: Option<&mut Mark>, name_size: f32, shape: (f32, f32)) {
     let w = h * shape.0;
     let stroke = h / (1 << 6) as f32;
-    // The words fit the ring's width (owner, 2026-12-03: "ixel 8 Pr is all that shows since the words don't wrap inside the device"): each measured at the size asked and eased to the size at which it would span the room, so a short word keeps its size and a long one shrinks smoothly, C∞ (AGENT.md "GUI continuity").
-    // The quotient is the size that spans the room exactly; a word is never empty (detect.rs `word`), so its measure is above zero.
     let room = w - stroke * 8.;
-    let asked = TextStyle::new(word_size, colour).weight(600);
-    let word_size = eased(word_size, word_size * room / text.measure_text(word, &asked));
-    let style = TextStyle::new(word_size, colour).weight(600);
-    if under.is_empty() {
-        text.draw_text_center(canvas, word, cx, cy, &style, None, None);
-    } else {
-        let asked = TextStyle::new(word_size * 0.62, BODY);
-        let under_size = eased(word_size * 0.62, word_size * 0.62 * room / text.measure_text(under, &asked));
-        text.draw_text_center(canvas, word, cx, cy - under_size * 0.7, &style, None, None);
-        text.draw_text_center(canvas, under, cx, cy + word_size * 0.75, &TextStyle::new(under_size, BODY), None, None);
+    // Below the ring: the name at `name_size` and the state under it, each fitted to twice the ring's width (owner, 2026-12-03: "ixel 8 Pr is all that shows since the words don't wrap inside the device").
+    let (name, under) = match device {
+        Device::Failed { .. } => ("", ""),
+        _ => (device.word(), device.under()),
+    };
+    let name_y = cy + h * 0.5 + name_size * 1.2;
+    let drawn = fitted(canvas, text, name, cx, name_y, name_size, w * 2., colour, 600);
+    if !under.is_empty() {
+        fitted(canvas, text, under, cx, name_y + drawn * 0.6 + name_size * 0.5, name_size * 0.62, w * 2., BODY, 400);
+    }
+    // Inside the ring: the OS, or the state.
+    match device {
+        Device::Android { .. } => android_head(canvas, cx, cy, w * 0.26),
+        Device::Ferros => {
+            if let Some(m) = badge {
+                let side = (w * 0.55) as usize;
+                m.draw(side);
+                let (x0, y0) = ((cx - side as f32 * 0.5) as usize, (cy - side as f32 * 0.5) as usize);
+                let cw = canvas.width;
+                for y in 0..side {
+                    for x in 0..side {
+                        let i = (y0 + y) * cw + x0 + x;
+                        canvas.pixels[i] = canvas.pixels[i].under(m.pixels[y * side + x], BlendMode::Normal);
+                    }
+                }
+                canvas.damage.add_bounds(x0, y0, x0 + side, y0 + side);
+            }
+        }
+        Device::Bootloader { .. } => {
+            fitted(canvas, text, "fastboot", cx, cy, name_size, room, colour, 600);
+        }
+        Device::NoAccess { .. } => {
+            fitted(canvas, text, "!", cx, cy, name_size * 2.5, room, colour, 600);
+        }
+        Device::None | Device::Failed { .. } => {
+            fitted(canvas, text, "?", cx, cy, name_size * 2.5, room, colour, 600);
+        }
     }
     // Each edge placed from the centre in floats and cast once, so the ring is the same width on both sides (an inset of a cast width was a pixel thicker on the right).
     let (x0, x1, y0, y1) = ((cx - w * 0.5) as isize, (cx + w * 0.5) as isize, (cy - h * 0.5) as isize, (cy + h * 0.5) as isize);
@@ -676,6 +750,7 @@ impl FluorApp<G2t16> for App {
                                 self.mark_glow = None;
                                 // The orb too, drawn again at its size from the release's copy.
                                 self.orb = f.logo.as_deref().and_then(|b| Mark::read(b).ok());
+                                self.badge = f.logo.as_deref().and_then(|b| Mark::read(b).ok());
                                 self.ui.chrome.app_icon = None;
                                 self.place_orb();
                             }
@@ -731,7 +806,7 @@ impl FluorApp<G2t16> for App {
 
         let text = &mut *ctx.text;
         let mut canvas = Canvas::new(target, w, h, &mut *ctx.damage);
-        let (colour, word, under) = (self.device_colour(), self.device.word().to_string(), self.device.under().to_string());
+        let colour = self.device_colour();
         // The choices under the box unfold while it is ticked and fold while it is not: each shown frame halves what is left of the way, so the motion is smooth and needs no clock.
         let target_unfold = if self.ui.consent.on { 1. } else { 0. };
         self.unfold += (target_unfold - self.unfold) * 0.5;
@@ -814,6 +889,10 @@ impl FluorApp<G2t16> for App {
                 if let Some(b) = install {
                     let id = b.hit_id();
                     b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
+                    // Live, it glows as Photon's buttons do: fluor's own four smears, under the button, while a device is seen.
+                    if self.device.seen() {
+                        button_glow(&mut canvas, l.cx(), l.y(0.845), l.body * 10., l.body * 2.4, l.body * 1.1);
+                    }
                 }
                 // The band (owner, 2026-11-30: "the big ferros logo on the left third with the ferros text below it, then a green arrow pointing to the right with the device on the right third"): the mark's word under it, the arrow across the middle third, the device in the right third, all on one centre line in the room above the sentence.
                 // The mark and the device at the centres of the halves (owner, 2026-12-01: "center of halves"), the arrow between them.
@@ -827,16 +906,17 @@ impl FluorApp<G2t16> for App {
                 // The device's height from the span too, eased to the room and to the third's width over its own proportion.
                 let sh = eased(eased(l.span * 0.21, band_room), (l.w / 3. - l.margin) / shape.0);
                 // The state's word inside at the body size, eased to a seventh of the outline's height so a small outline keeps it inside.
-                silhouette(&mut canvas, text, x_r, band_cy, sh, colour, &word, &under, eased(l.body, sh / 7.), shape);
+                silhouette(&mut canvas, text, x_r, band_cy, sh, &self.device, colour, self.badge.as_mut(), eased(l.body, sh / 7.), shape);
             }
             Screen::Steps => {
                 text.draw_text_center(&mut canvas, "Welcome!", l.cx(), title_cy, &TextStyle::new(title_size, TITLE).weight(600), None, None);
                 let body = TextStyle::new(l.body, BODY);
                 let mut y = l.y(0.27);
                 let max = l.w - 2. * l.margin;
+                // Distilled (owner, 2026-12-03: "there's too much"; the Pixel line on a line of its own): what it does, what you need, the steps.
                 for words in [
-                    "This completely removes Android and as much google as we can and replaces it with an operating system that respects you. You'll need a Pixel 8a or a Pixel 8 Pro as that's all there is right now, oh and a fast cable to transfer the goods.",
-                    "This tool fetches the signed ferros release, named by its hash and checked before anything is written. The steps ahead:",
+                    "This removes Android, and as much Google as we can, and puts on an operating system that respects you.",
+                    "You'll need a Pixel 8a or a Pixel 8 Pro, and a fast cable.",
                 ] {
                     for line in wrap(text, words, &body, max) {
                         text.draw_text_center(&mut canvas, &line, l.cx(), y, &body, None, None);
@@ -859,7 +939,9 @@ impl FluorApp<G2t16> for App {
                 // The silhouette fills what is left under the words, down to nine tenths of the height.
                 let top = y + l.body * 0.4;
                 let sh = soft_height(l.y(0.9) - top, l.body * 2.);
-                silhouette(&mut canvas, text, l.cx(), top + sh * 0.5, sh, colour, &word, &under, l.body * sh / (l.hh * 0.17), shape_of(&self.device));
+                // The ring takes the room less the name and its line below it (three and a half body sizes), kept positive the same way.
+                let ring = soft_height(sh - l.body * 3.4, l.body);
+                silhouette(&mut canvas, text, l.cx(), top + ring * 0.5, ring, &self.device, colour, self.badge.as_mut(), l.body, shape_of(&self.device));
                 text.draw_text_center(&mut canvas, "This build goes no further yet: nothing is written to the device.", l.cx(), l.y(0.935), &TextStyle::new(l.quiet, QUIET), None, None);
             }
         }
