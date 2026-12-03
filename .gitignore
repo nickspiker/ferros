@@ -27,6 +27,7 @@ texput.log
 data/pixel-8-pro-calibration/*average.vsf
 __pycache__/
 web/.wrangler/
+/.wrangler/
 # The kists Worker's worker-build output and wrangler's state.
 tools/kistcat/worker/build/
 tools/kistcat/worker/.wrangler/

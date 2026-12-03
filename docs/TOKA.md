@@ -24,7 +24,7 @@ Today it runs on the developer's machine; it is built to run on the device (pure
   - Under BTI every return is `br x30` and every call is followed by `bti j`. Pointer authentication stays off (its keys hold shares of the ira and the wairua).
   - The atomic retry loops and CASP take fixed registers from x8 to x15, and a trap is `brk #G#C11F` (the checker refuses `udf`).
   - Branches resolve after the masking is in, and Cranelift bridges a short branch the masking moved out of reach with a veneer (ferros-as's assembler relaxes nothing).
-- **toka** (toka/, its own workspace and lock, as tools/transcribe): the module reader and validator (wasmparser), wasmtime's operator translator (toka/src/translate, NOTICE beside it) over toka's own environment, toka's runtime functions, the linker, and the checker over every function.
+- **toka** (toka/, its own workspace and lock): the module reader and validator (wasmparser), wasmtime's operator translator (toka/src/translate, NOTICE beside it) over toka's own environment, toka's runtime functions, the linker, and the checker over every function.
   `cargo build --manifest-path toka/Cargo.toml` (needs the fork beside the checkout, at ../wasmtime), then `toka/target/debug/toka <in.wasm|in.wat> -o <out.bin> [--fixed K] [--bti] [--reserve LOG2] [--lib]`.
 
 ## What toka takes

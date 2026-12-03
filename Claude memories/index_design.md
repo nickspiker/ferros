@@ -1,0 +1,56 @@
+---
+name: index-design
+description: Sub-index: ferros subsystem designs (sensors, kists, display, input, wake, colour, Android/hv, storage internals, radios, cellular, APK/toka, GPU, Photon on ferros, FGTW org, Wateo, tools, Aemulus, TOKEN)
+metadata:
+  type: reference
+---
+
+- [Sensor mailboxes](sensor_mailboxes.md) - drivers publish to a cap-gated read-only mailbox; unlimited readers wait on its sequence, never call the driver
+- [IR thermometer](ir_thermometer.md) - MLX90632 into a `thermo` mailbox + puck, open (no permission); owner has blackbodies for calibration
+- [App scale and theme are global](app_scale_theme_global.md) - every kist follows PREF_SCALE (RU) + PREF_THEME, implicit; deck has its own scale; fluor host applies them
+- [Thing identity `ht`](thing_identity_ht.md) - stable 32-byte thing id (ht) beside content hp and kind hi; h-marker newtypes; deck keyed by (kind, Ht), icons by Hp
+- [Implicit rights](rights_implicit_set.md) - display, touch, surface, domain, entropy, ira, audio out, GPU, IR thermometer: never asked
+- [GPU is implicit](gpu_implicit.md) - no GPU permission ever; isolation between clients is the protection
+- [Notifications: in view](notifications_in_view.md) - in the deck's resting view can notify, out of view silent; three kinds
+- [Clipboard = capability handoff](clipboard_capability_handoff.md) - no buffer; one-shot caps on gesture; fleet doorbell
+- [Screencap goes to the clipboard](screencap_goes_to_clipboard.md) - no save-to-file; paste where wanted
+- [Kist distribution p2p](kist_distribution_p2p.md) - fgtw.org = bootstrap/phonebook; devices serve signed capsules; "support the network" on per device (WiFi + plugged in); devs append at will
+- [Kist catalog](kist_catalog.md) - pandok: no account, gatekeeper, fees or ads; metrics many-dimensional, never stars
+- [Kist keys follow ownership](kist_keys_follow_ownership.md) - Photon + ferros commons keys; Lumis + Mahere the owner's key
+- [Kist version stages](kist_version_stages.md) - any number of parts, more parts = later stage, each part in chosen base
+- [Ideas: language-independent meanings](ideas_language_independent.md) - 32-byte id per meaning; UI Msgs + kist reasons are ideas
+- [Time zones decided](time_zones_decided.md) - arabic = legal DST wall time; dozenal/hex = standard offset, never DST
+- [Windows](windows_design_pending.md) - full-screen surface per app, frontmost first, inside a circle; WINDOWS.md
+- [Display: global mask, then layers](display_global_mask_then_layers.md) - one per-row shape plan per size, then span layers
+- [Display hit map (queued)](display_hitmap_queued.md) - u16 owner map at the opaque layer; dev view every 4th frame
+- [Display driver: design first](display_driver_design_first.md) - show the owner a knobs inventory + ideal design first
+- [Console circles: numbers for now](console_orbs_not_text.md) - radios show measures, GPS rings; orbs off for now
+- [Link measures, no bars](link_measures_no_bars.md) - tagged per-link measures, never bars; indicators top, navigation bottom
+- [Input: honeycomb shape writing](input_rhe_on_glass.md) - flush 9-10-9 honeycomb, extent, two-finger scroll; Hive + ahau
+- [ferros wake policy](ferros_wake_policy_prox_gate.md) - lights only on power press + prox far + no touch; nothing turns it off
+- [Colourspace pinned: VSF gamma2tanh](colourspace_pinned_vsf_gamma2tanh.md) - panel roll-off is THE profile, also for Mahere
+- [Android behind attestation](android_behind_attestation.md) - off by default, opt in after attest + disclaimer; no launcher
+- [Android starts by identity](android_start_by_identity.md) - Android keeps Google's plate and papers; starts only by a ferros reboot the attested identity chose; start-into setting
+- [hv chords](hv_chords_decided.md) - power+vol up jumps to ferros, vol up+down kills; hv core 3 takes the key SPIs
+- [UFS firewall decided](ufs_firewall_decided.md) - hv refuses Android boot-chain writes + UFS reset; built 2026-11-01
+- [Firmware validate on demand](firmware_validate_on_demand.md) - no per-boot chain hashing; informational, never a green badge
+- [Pages allowed when equivalent](pages_allowed_when_equivalent.md) - masking by default, MMU pages where equal and faster
+- [Syscall buffers: resolve or trap](syscall_buffers_resolve_or_trap.md) - arc, own DMA regions, else trap with report; built
+- [Biometrics move with identity](biometrics_move_with_identity.md) - fingerprint only if templates are ours; low priority
+- [Bluetooth pairing moves with identity](bluetooth_pairing_moves_with_identity.md) - one radio at a time, follows the person
+- [Radio addresses belong to the identity](radio_addresses_belong_to_identity.md) - WiFi MAC + BT address worn by the identity
+- [Radios at attest, GPS locked](radios_at_attest_gps_locked.md) - radios up at attest (fenced, signed-only); GPS after attest
+- [MVNO is data-only](mvno_data_only.md) - no POTS/numbers/SMS/MMS/911; EMS via Photon; CALEA = comply
+- [TTL 63 everywhere](cellular_ttl_63.md) - TTL/hop limit 63 for all ferros traffic (`HOP` in payloads/ip)
+- [APK support is required to ship](apk_support_required.md) - compiled on device at stow, sealed; never translated at runtime
+- [toka pipeline + trust model A](toka_pipeline_trust_model_a.md) - device compiles everything; toka = WASM fork
+- [GPU role: compose reversed](gpu_role_layers.md) - since 2026-11-21 the GPU composites full frames + damage above the measured crossover; NEON small damage
+- [tapuwae: NEON then GPU](tapuwae_neon_then_gpu.md) - attest mark on NEON now; convert to the Mali GPU later
+- [Photon on ferros: no bootstrap](photon_on_ferros_no_bootstrap.md) - peers from pairing + LAN; UDP 4383; device key from ira
+- [fgtw.org serves plain HTTP](fgtw_plain_http_for_ferros.md) - port 80, no redirect; never enable Always Use HTTPS
+- [FGTW is a DUNA](fgtw_duna_runanga.md) - nobody owns it; service buyers are the runanga; at-cost pricing
+- [Wateo (wateo.net)](wateo_net.md) - data-only member carrier; no dollars; DUNA forming, invite only; site + logo rules
+- [ferros flasher tool](ferros_flasher_tool.md) - planned GPT/partition library + CLI, fluor GUI later
+- [Aemulus, the Genesis kist](genesis_kist_shelved.md) - named Aemulus 2026-11-21; cartridges as hold items; jgenesis core; VSF RGB, no CD/32X, VSF saves in the person's vault
+- [USB session auth design](project_usb_auth_design.md) - March 2026 PT-over-USB auth (Ed25519, X25519, ChaCha20); unbuilt
+- [TOKEN recovery = Shamir not OPRF](token_recovery_shamir_not_oprf.md) - hardened Shamir; never re-propose threshold-OPRF

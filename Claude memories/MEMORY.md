@@ -16,6 +16,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: an identity belongs to a person](feedback_identity_belongs_to_a_person.md) - ask whose device + identity first
 - [Feedback: a handle is not a password](feedback_handle_not_password.md) - never mask a handle; minting asks twice, visibly
 - [Threat model: harm, not observation](threat_model_harm_not_observation.md) - design against harm and swaps, not watchers
+- [Feedback: a fixed size needs a proof](feedback_fixed_size_needs_proof.md) - no-ceilings = no fixed size without a proof it never binds (u16 hit ids, u16 TCP handle)
 - [Feedback: measure before fixing](feedback_measure_before_fixing.md) - surface diagnostics first; never fix from a theory
 - [Feedback: single egg rule](feedback_single_egg_rule.md) - critical inputs (entropy) from several independent sources
 - [Feedback: NO TIMERS](feedback_no_animations.md) - no waits/delays (dev Ready? 1 s only); post-lift motion = shown-frame physics
@@ -29,6 +30,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: darkness space](feedback_darkness_space.md) - alpha + premultiplied darkness, front to back `under` only
 - [Feedback: painter's needs a proof](feedback_painters_needs_proof.md) - any last-writer-wins write (pixels or hits) needs WHY/PROOF, else front to back
 - [Feedback: VSF RGB only](feedback_vsf_rgb_only.md) - no sRGB/OKLab/709; photopic match via VSF's LMS function
+- [Feedback: English internal labels](feedback_english_internal_labels.md) - every schema name, kind description and hashed phrasing in English; VSF's spec is yet to say so
 - [Feedback: no web encodings](feedback_no_web_encodings.md) - no base64/JSON ferros-side; sole exception the eSIM SGP.22 client
 - [Feedback: VSF not for framing](feedback_vsf_not_for_framing.md) - encrypted transport frames lean; VSF for control + the assembled payload
 - [Feedback: no em dashes](feedback_no_em_dashes.md) + [short spellings](feedback_short_spellings.md) - never em dashes in wire text or VSF `a`; thru, altho, thruout
@@ -39,6 +41,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: Photon cfg keeps Android](feedback_photon_cfg_keep_android.md) - twin cfgs go ABOVE the original's attributes
 - [Feedback: vsf concurrent edits](feedback_vsf_concurrent_edits.md) - a vsf build break = wait or message; never touch, never pin
 - [Feedback: check published before a bump](feedback_check_published_before_bump.md) - unpublished versions absorb changes
+- [Feedback: never edit a running script](feedback_never_edit_running_script.md) - bash reads incrementally; fix a copy or stop it first
 - [Feedback: perl pipe delimiter](feedback_perl_pipe_delimiter.md) - never perl s|..| on text with pipes; Edit tool or s{..}{..}
 - [Feedback: GPU mark not bit-exact](feedback_gpu_mark_not_bit_exact.md) - "looks the same" is the bar; don't invent invariants
 - [Feedback: the jump is a killswitch](feedback_jump_is_killswitch.md) - never adopt what Android started; crowbar it
@@ -60,6 +63,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Owner decisions 2026-11-19](owner_decisions_2026_11_19.md) - approved: RAW video first, heat any method, GPU fence + host Mesa; NOT approved: gnss/fgtw fetch, camera cap, A510s, gain floor, motion right
 - [Owner decisions 2026-11-21 night](owner_decisions_2026_11_21_night.md) - GPU + hardware after a jump; build GPU compose now; promo Photon (Opsin in) + Lumis (RAW, 4 cams)
 - [Owner decisions 2026-11-22](owner_decisions_2026_11_22.md) - flush per commit; 3a key adopted; cam power stays in kernel; slide 1/24; full-range focus; Mahere GUI free rein
+- [Brand thesis](brand_thesis.md) - money = "control people"; we advertise to ourselves, nobody buys the data, nobody to call but you; your utility, your OS
 - [Owner decisions 2026-11-23](owner_decisions_2026_11_23.md) - founding rules; storage to his specs; NO-CEILINGS all yes; the Pro's data disposable
 - [Owner directions 2026-10-27](owner_directions_2026_10_27.md) - windows, arcs, drivers out, attest at boot, HashMap rule
 - [No baked apps](no_baked_apps.md) - one built-in circle (settings); no identity = no way past attest
@@ -72,61 +76,16 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Identity restores the device](identity_restores_the_device.md) - attest syncs roster, answers, layout; capsules refetched
 - [Settings flow identity to device only](settings_identity_to_device_only.md) - never device to identity; settings are spec VSF
 - [Permissions asked once, ever](permissions_asked_once.md) - per person, per kist, per permission; travels to all devices
-- [Sensor mailboxes](sensor_mailboxes.md) - drivers publish to a cap-gated read-only mailbox; unlimited readers wait on its sequence, never call the driver
-- [IR thermometer](ir_thermometer.md) - MLX90632 into a `thermo` mailbox + puck, open (no permission); owner has blackbodies for calibration
-- [App scale and theme are global](app_scale_theme_global.md) - every kist follows PREF_SCALE (RU) + PREF_THEME, implicit; deck has its own scale; fluor host applies them
-- [Thing identity `ht`](thing_identity_ht.md) - stable 32-byte thing id (ht) beside content hp and kind hi; h-marker newtypes; deck keyed by (kind, Ht), icons by Hp
-- [Implicit rights](rights_implicit_set.md) - display, touch, surface, domain, entropy, ira, audio out, GPU, IR thermometer: never asked
-- [GPU is implicit](gpu_implicit.md) - no GPU permission ever; isolation between clients is the protection
-- [Notifications: in view](notifications_in_view.md) - in the deck's resting view can notify, out of view silent; three kinds
-- [Clipboard = capability handoff](clipboard_capability_handoff.md) - no buffer; one-shot caps on gesture; fleet doorbell
-- [Screencap goes to the clipboard](screencap_goes_to_clipboard.md) - no save-to-file; paste where wanted
-- [Kist distribution p2p](kist_distribution_p2p.md) - fgtw.org = bootstrap/phonebook; devices serve signed capsules; "support the network" on per device (WiFi + plugged in); devs append at will
-- [Kist catalog](kist_catalog.md) - pandok: no account, gatekeeper, fees or ads; metrics many-dimensional, never stars
-- [Kist keys follow ownership](kist_keys_follow_ownership.md) - Photon + ferros commons keys; Lumis + Mahere the owner's key
-- [Kist version stages](kist_version_stages.md) - any number of parts, more parts = later stage, each part in chosen base
-- [Ideas: language-independent meanings](ideas_language_independent.md) - 32-byte id per meaning; UI Msgs + kist reasons are ideas
 - [People vs devices split](people_not_devices_split.md) - a contact is a person with a fleet of device keys
 - [Device add rules](fleet_add_needs_open.md) - Fleet page passive until "bind new device" + an approve on attest; then NFC, else BLE Add; words only behind "not in range"
-- [Time zones decided](time_zones_decided.md) - arabic = legal DST wall time; dozenal/hex = standard offset, never DST
-- [Windows](windows_design_pending.md) - full-screen surface per app, frontmost first, inside a circle; WINDOWS.md
-- [Display: global mask, then layers](display_global_mask_then_layers.md) - one per-row shape plan per size, then span layers
-- [Display hit map (queued)](display_hitmap_queued.md) - u16 owner map at the opaque layer; dev view every 4th frame
-- [Display driver: design first](display_driver_design_first.md) - show the owner a knobs inventory + ideal design first
-- [Console circles: numbers for now](console_orbs_not_text.md) - radios show measures, GPS rings; orbs off for now
-- [Link measures, no bars](link_measures_no_bars.md) - tagged per-link measures, never bars; indicators top, navigation bottom
-- [Input: honeycomb shape writing](input_rhe_on_glass.md) - flush 9-10-9 honeycomb, extent, two-finger scroll; Hive + ahau
-- [ferros wake policy](ferros_wake_policy_prox_gate.md) - lights only on power press + prox far + no touch; nothing turns it off
-- [Colourspace pinned: VSF gamma2tanh](colourspace_pinned_vsf_gamma2tanh.md) - panel roll-off is THE profile, also for Mahere
-- [Android behind attestation](android_behind_attestation.md) - off by default, opt in after attest + disclaimer; no launcher
-- [Android starts by identity](android_start_by_identity.md) - Android keeps Google's plate and papers; starts only by a ferros reboot the attested identity chose; start-into setting
-- [hv chords](hv_chords_decided.md) - power+vol up jumps to ferros, vol up+down kills; hv core 3 takes the key SPIs
-- [UFS firewall decided](ufs_firewall_decided.md) - hv refuses Android boot-chain writes + UFS reset; built 2026-11-01
-- [Firmware validate on demand](firmware_validate_on_demand.md) - no per-boot chain hashing; informational, never a green badge
-- [Pages allowed when equivalent](pages_allowed_when_equivalent.md) - masking by default, MMU pages where equal and faster
 - [Storage: seed runs, all else in the vault](storage_seed_only_fixed.md) - the seed is the only fixed thing and must run; everything in the vault (rotates, levels); RAW video one-copy unverified write only
 - [Vault: flush per commit](vault_flush_per_commit.md) - every commit flushes the UFS cache before Ok; Ok carries copies (2, or 1 degraded)
-- [Syscall buffers: resolve or trap](syscall_buffers_resolve_or_trap.md) - arc, own DMA regions, else trap with report; built
-- [Biometrics move with identity](biometrics_move_with_identity.md) - fingerprint only if templates are ours; low priority
-- [Bluetooth pairing moves with identity](bluetooth_pairing_moves_with_identity.md) - one radio at a time, follows the person
-- [Radio addresses belong to the identity](radio_addresses_belong_to_identity.md) - WiFi MAC + BT address worn by the identity
-- [Radios at attest, GPS locked](radios_at_attest_gps_locked.md) - radios up at attest (fenced, signed-only); GPS after attest
-- [MVNO is data-only](mvno_data_only.md) - no POTS/numbers/SMS/MMS/911; EMS via Photon; CALEA = comply
-- [TTL 63 everywhere](cellular_ttl_63.md) - TTL/hop limit 63 for all ferros traffic (`HOP` in payloads/ip)
-- [APK support is required to ship](apk_support_required.md) - compiled on device at stow, sealed; never translated at runtime
-- [toka pipeline + trust model A](toka_pipeline_trust_model_a.md) - device compiles everything; toka = WASM fork
-- [GPU role: compose reversed](gpu_role_layers.md) - since 2026-11-21 the GPU composites full frames + damage above the measured crossover; NEON small damage
-- [tapuwae: NEON then GPU](tapuwae_neon_then_gpu.md) - attest mark on NEON now; convert to the Mali GPU later
-- [Photon on ferros: no bootstrap](photon_on_ferros_no_bootstrap.md) - peers from pairing + LAN; UDP 4383; device key from ira
-- [fgtw.org serves plain HTTP](fgtw_plain_http_for_ferros.md) - port 80, no redirect; never enable Always Use HTTPS
-- [FGTW is a DUNA](fgtw_duna_runanga.md) - nobody owns it; service buyers are the runanga; at-cost pricing
-- [Wateo (wateo.net)](wateo_net.md) - data-only member carrier; no dollars; DUNA forming, invite only; site + logo rules
-- [ferros flasher tool](ferros_flasher_tool.md) - planned GPT/partition library + CLI, fluor GUI later
-- [Aemulus, the Genesis kist](genesis_kist_shelved.md) - named Aemulus 2026-11-21; cartridges as hold items; jgenesis core; VSF RGB, no CD/32X, VSF saves in the person's vault
-- [USB session auth design](project_usb_auth_design.md) - March 2026 PT-over-USB auth (Ed25519, X25519, ChaCha20); unbuilt
-- [TOKEN recovery = Shamir not OPRF](token_recovery_shamir_not_oprf.md) - hardened Shamir; never re-propose threshold-OPRF
+
+- [Privacy indicators decided](privacy_indicators_decided.md) - beads round the camera, permissions circle replaces full screen in the quick row, tap opens the page; mic gets its own right
+- [SELF and the rotation](self_fact_identity_profile.md) - name/avatar in the identity space (SELF), kists publish under their alias; readers built, speakers wait for the owner
 
 ## Identity and keys
+- [identity_seed is handle-derived](identity_seed_is_handle_derived.md) - fast BLAKE3 of the handle: identity keys forgeable by handle-knowers; profile chain op blocked on a real root
 - [ira is a brand not a credential](ira_is_brand_not_credential.md) - theft handled by fleet-key wraps + lock/shrink
 - [ira entropy = unforgeability](ira_entropy_is_unforgeability.md) - forgery resistance, not secrecy; Google-visible OK
 - [ira: network owns assignment](ira_network_owns_assignment.md) - two secret classes (ira / wairua); fleet holds ira to handle
@@ -135,70 +94,9 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [AVB signed, unlocked](avb_signed_unlocked.md) - owner-key signed gate, avb_ret=OK both slots; A/B fallback proven
 - [ANDROID_ID userkey seed](android_id_userkey_seed.md) - SSAID userkey seeds ANDROID_ID; backup in keys/, restore steps
 
-## Project state and traps
-- [ferros process model on husky](ferros_process_model_husky.md) - VHE, EL0 arcs, capability IPC, capsules; x27/x28 reserved
-- [Sandbox state 2026-11-03](sandbox_state_2026_11_03.md) - fixed/ring/exact + BTI built; check capsule sections, many are native
-- [Vault absent after reboot = scope skew](vault_absent_after_reboot_scope_skew.md) - RAM kernel's scope moved it; flashed kernel can't see it
-- [Payload stack on .bss (fixed)](payload_stack_on_bss.md) - payloads need ferros_sys::entry! header; re-store capsules first
-- [Kernel out: moves](kernel_out_moves.md) - USB, touch, sensors, amp as processes; pattern, traps, owner decisions pending
-- [Kernel on the X3](kernel_on_x3.md) - kernel hops to the Cortex-X3; copy every per-core EL2 register; FERROS_X3=0
-- [SMP first cut](smp_first_cut.md) - X3 kernel + render, A715 workers; tlbi-is; per-core state by Aff1
-- [eret race: IRQs masked around eret](eret_race_irqs_masked.md) - every eret sequence with IRQs masked; `diag core <k>`
-- [sched trace + past-deadline spin](sched_trace_and_past_deadline_spin.md) - diag sched; stack overflow checks (canary)
-- [PMU timing: pin to the X3](pmu_timing_pin_x3.md) - pin, sleep 1 ms, report cycles/us and the clock
-- [Power profile traps](power_profile_traps.md) - `diag power start`; DVFS inside zuma-cpu.dtsi floors; ODPM quirks; the X3's sev storm (doze), the busy lift
-- [std target](std_target_status.md) - Rust std on ferros: target JSON + ferros_rt + forked std; Photon runs
-- [std apps miss ferros_rt changes](std_rebuild_ferros_rt.md) - delete the app's ferros-rt fingerprints before rebuilding
-- [Masked capsule needs a seal](masked_capsule_needs_seal.md) - after store put of a masked payload run `bridge seal` per device
-- [capsule arg order](capsule_arg_order.md) - `bridge capsule <in> <out>` first, flags after, or the old capsule ships
-- [fluor pixel depth](fluor_pixel_depth.md) - fluor generic over Argb8/G2t16; display takes G2t16 natively
-- [Baked present](baked_present.md) - colours baked into panel codes; the present is dither + pack, 1.17 cycles a pixel
-- [GPU online](gpu_online.md) - Mali-G715 CSF (payloads/gpu), Valhall compute, coherency; traps
-- [hv jump to ferros](hv_jump_to_ferros.md) - freeze Android, fresh ferros on the hv core; high bank taken after a jump (tripwire clean); ETE reads stall
-- [Stored capsules need the flashed kernel](stored_capsules_need_flashed_kernel.md) - capsules stored under a RAM kernel break cold boots + jumps until that kernel is flashed
-- [f2fs roll-forward after a jump](f2fs_rollforward_after_jump.md) - Android data newer only in the node chain; `diag part f2fs`
-- [Modem: registration, IP, driver](modem_uecap_registration.md) - Verizon LTE/NR + IP under ferros; uecap file service blocker
-- [GPS fix via on-chip engine](gps_onchip_fix.md) - BCM4776's own engine via a replayed gpsd session; indoor fix 2026-11-19; the 82 81 windows are LNAV ephemerides
-- [akita KEPLER GNSS](akita_kepler_gnss.md) - CHPP over spi_21 in PIO, BETP in handle G#10; firmware load needs a cold power-on capture
-- [NFC + BT drivers](husky_radios_nfc_bt.md) - nfc/bt processes; WiFi turns BT off before cycling WL_REG_ON; BT off must drive its pins (a reload wedged WiFi)
-- [AoC + USF under ferros](aoc_start_needs_trusty.md) - sensors via Trusty-started AoC, rails, registry scripts with board CDT
-- [husky camera bring-up](husky_camera_bringup.md) - main streams in the driver; ultrawide built in (untested); front/tele: LV buck guess; traps
-- [Kernel lock and device threads](kernel_lock_device_threads.md) - diag lock/dev; dev first/follow/core; what kills 96 fps streams; lock fixes
-- [husky touch bring-up](husky_touch_bringup.md) - FTM5 cold: scan-mode two writes, event nibble, burst drain
-- [HK3 emission duty is the panel's](hk3_emission_duty_is_panel.md) - full duty down to DBV ~1246; ferros dims in pixels
-- [DPU power + secure registers](dpu_power_secure_registers.md) - `diag dpu`; never touch secure zero words (EL3 poison)
-- [Opsin recordings on Harbor](opsin_recordings_on_harbor.md) - /mnt/Harbor/Videos/opsin; transcribe + MOV audio recovery tools
-
-## Devices and hardware
-- [Pixel is the wife's device](pixel8_dedicated_dev_device.md) - free to flash and wipe; HER device: no identity unasked
-- [Pixel 8a (akita)](akita_pixel8a.md) - second dev device, "could be anyone's"; always flash with an AVB footer; BOARDS.md
-- [husky cold boot](husky_cold_slot_b.md) - ABL to ferros: husky-cold.sh, link base G#8008_0000; never set-active b from fastboot
-- [Pixel 8 boot findings](pixel8_boot_findings.md) - ABL quirks, eUSB2 PHY, PT framing, payload RUN tooling
-- [UFS husky wall: solved](ufs_husky_wall.md) - ABL cut the flash VCC (gpp0-1); lesson: check what the previous stage does on exit
-- [Linux handoff = register oracle](husky_linux_handoff_oracle.md) - husky-hotload.sh for captures only; SYSMMU, nexus, EL3 poison
-- [Pro flash paths](husky_flash_paths.md) - 64 MiB fastboot fails were the cable; prefix flash or Android dd as fallbacks
-- [pKVM resets on wipe](pkvm_resets_on_wipe.md) - `fastboot -w` re-enables pKVM; disable + check status after every wipe
-- [Android boot experiments trip rescue](android_boot_experiments_rescue_party.md) - one slot at a time; never factory reset
-- [husky factory partitions backup](husky_factory_partitions_backup.md) - re-dumped 2026-11-18 via `bridge part dump` into keys/<device>/partitions-2026-11-18/
-- [Bridge: debug build for two devices](bridge_debug_for_two_devices.md) - target/debug bridge for FERROS_BUS; check `diag log`
-- [Dev box network for device tests](devbox_network_for_phone_tests.md) - WiFi .156 not the DMX NIC; receiver sends first
-- [gs-google reference tree](gs_google_reference_tree.md) - Pixel kernel source at /mnt/Harbor/ferros-ref; grep it
-- [FP5 sovereignty test](fp5_sovereignty_test.md) - FP5 bricked on purpose; owner-level recoverability is a core value
-
-## PIPE (the owner's FPGA TRNG enclave)
-- [PIPE comms status](pipe_comms_status.md) - 256/256 Claims 7+12 reliable; late slip = slot tracker; SM2 sampler next
-- [PIPE comms acceptance test](pipe_comms_acceptance_test.md) - done = 1-minute full-duplex PRNG, BLAKE3 match both ends
-- [PIPE load_dev is RAM hotload](pipe_load_dev_is_ram_hotload.md) - needs --features ram-image; no-pong is a host race
-- [PIPE mirror-XOR line code](pipe_mirror_xor_line_code.md) - Claim 12 one-XOR single-wire duplex code; DC trace in [pipe_dc_balance_worked_trace.md](pipe_dc_balance_worked_trace.md): wire exactly 40/40
-- [PIPE pubkey does five jobs](pipe_pubkey_does_five_jobs.md) - Claim 13: the ephemeral pubkey field does five jobs
-- [PIPE handshake = entropy request](pipe_handshake_is_entropy_request.md) - one bit in, 256 fresh entropy bits out
-- [PT unified stack](pipe_pt_unified_stack.md) - Photon Transport L0-L4; PIPE = single-wire L0-L1; USB reuses L2-L4
-- [PIPE host asks, enclave answers](pipe_host_asks_enclave_answers.md) - enclave never volunteers state; heartbeat alive/dead only
-- [PIPE state set](pipe_kore_state.md) - KORE=0 WHARA=1 HARA=2 ORA=3; NGARO has no code; KORE-KOHI-BLAKE3-TAHU-ORA
-- [PIPE NGARO = silent wire](pipe_ngaro_state_silent_wire.md) - <8/16 healthy rings, bad OTP or interrupted burn: no heartbeat
-- [PIPE byzantine threshold + ring health](pipe_byzantine_ring_threshold.md) - 16 rings, 8-of-16, 0.79%/ring; health = RCT+APT+GF(2) diff ([pipe_popcount_alone_insufficient.md](pipe_popcount_alone_insufficient.md))
-- [PIPE: slow is the security property](pipe_slow_is_security.md) - bounded throughput caps attacker rate; primitives in [pipe_trng_silicon_primitives.md](pipe_trng_silicon_primitives.md)
-- [PIPE ira is meaningless alone](pipe_ira_is_meaningless_alone.md) - boot secret means nothing without TOKEN binding
-- [PIPE keypad topology](pipe_dozenal_keypad_topology.md) - resolved: Multiply to a GND tab, row 4 ad hoc; PIPE/KEYPAD.md
-- [PIPE FPGA wire: two pins, no 5k pulldown](pipe_fpga_dual_pin_wire.md) - TX+RX bridged, GP0 bidirectional; 400 ohm + weak pulldown ([pipe_dev_rig_no_external_pulldown.md](pipe_dev_rig_no_external_pulldown.md))
-- [PIPE Verilog traps](pipe_two_always_blocks_dce_trap.md) - two always blocks on one reg: yosys drops one; OLED fb reads gated on CE ([pipe_oled_fb_ce_gating.md](pipe_oled_fb_ce_gating.md))
+## Sub-indexes (read the one for the area you work in)
+- [ferros subsystem designs](index_design.md) - sensors, kists, display, input, radios, cellular, GPU, Android/hv, storage internals, FGTW org, tools
+- [Project state and traps](index_traps.md) - process model, SMP, power, std, capsules, GPU, hv jump, modem, GPS, camera, touch, DPU
+- [Devices and hardware](index_devices.md) - husky + akita boot/flash/UFS, handoff oracle, pKVM, backups, bridge, dev box network, FP5
+- [PIPE, the owner's FPGA TRNG](index_pipe.md) - comms, line code, handshake, PT stack, states, ring health
+- [Pending Pro work 2026-11-29](pending_pro_work_2026_11_29.md) - stows (pad, Toddler draw, pie timer, Photon v160), the launch flight tap, the kiststart kit; delete once done

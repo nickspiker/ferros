@@ -821,6 +821,7 @@ dependencies = [
  "fluor",
  "ureq",
  "vsf",
+ "wallpaper",
 ]
 
 [[package]]
@@ -3158,6 +3159,14 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "wallpaper"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "vsf",
 ]
 
 [[package]]

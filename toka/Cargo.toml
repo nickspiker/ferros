@@ -5,7 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 description = "toka: ferros's compiler, WebAssembly (forked and extended) to masked aarch64 on Cranelift (docs/TOKA.md)"
 
-# Its own workspace and lock (as tools/transcribe): Cranelift's tree stays out of the ferros workspace's lock, and toka builds for the host now and for the ferros std target later.
+# Its own workspace and lock: Cranelift's tree stays out of the ferros workspace's lock, and toka builds for the host now and for the ferros std target later.
 [workspace]
 
 [[bin]]

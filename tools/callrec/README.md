@@ -1,6 +1,6 @@
 # CallRec — automatic dual-channel VoIP call recorder (husky)
 
-Records every VoIP call automatically, both directions on **separate channels**, to the shared **Recordings** folder as stereo Opus. No tapping record, survives reboots, works for any VoIP call app (Google Voice, Signal, WhatsApp…). Pairs with [`../transcribe/`](../transcribe/) for a fully-local, speaker-labeled transcript.
+Records every VoIP call automatically, both directions on **separate channels**, to the shared **Recordings** folder as stereo Opus. No tapping record, survives reboots, works for any VoIP call app (Google Voice, Signal, WhatsApp…). Pairs with [`transcribe`](../../../transcribe/) (its own repo beside ferros in Code/) for a fully-local, speaker-labeled transcript.
 
 This is the husky/Android stopgap; the proper version is native ferros audio policy later.
 
