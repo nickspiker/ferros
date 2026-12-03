@@ -160,6 +160,8 @@ fn affinity_info(c: usize) -> i64 {
 
 /// Start worker core `c` (MPIDR Aff1) from the core the kernel runs on (its registers are what it copies): the hand-over block, then PSCI CPU_ON (or the hv's mailbox after the jump, platform::start_core). Returns CPU_ON's answer (0: started).
 fn cpu_on(c: usize) -> i64 {
+    // Crumbs round the two firmware calls, the core in the low byte (2026-12-03: the jump b1255 ended with the X3's last crumb at `launch_all`'s entry, no worker ever crumbed, and the watchdog reset the device 57 s later; which call it sat in, and for which core, is the measure): G#C1 before the off wait, G#C2 after it, G#C3 before the start, G#C4 after it with the mailbox bit above.
+    crate::platform::crumb(0xC100 | c as u64);
     // An A510 not parked on the hv's mailbox is started by PSCI only once EL3 says it is off (AFFINITY_INFO 1), a quarter second at most, else it is left off.
     // WHY the wait: the core the boot ran on (CPU0 cold, core 3 after the jump) switches itself off in x3.rs's park a few instructions after the X3 takes the hand-over, and the service's first `launch_all` can come before that lands. CPU_ON of a core EL3 still holds on answers ALREADY_ON at best, and it hung EL3 on one jump in two when it was an Android core's (2026-11-01/02), so it is never asked of one.
     if c < 4 && !crate::platform::on_mailbox(c) {
@@ -172,6 +174,7 @@ fn cpu_on(c: usize) -> i64 {
             core::hint::spin_loop();
         }
     }
+    crate::platform::crumb(0xC200 | c as u64);
     let (mair, tcr, ttbr, sctlr, hcr, vbar, cptr, cnthctl): (u64, u64, u64, u64, u64, u64, u64, u64);
     unsafe {
         core::arch::asm!("mrs {a}, mair_el2", "mrs {b}, tcr_el2", "mrs {c}, ttbr0_el2", "mrs {d}, sctlr_el2", "mrs {e}, hcr_el2", "mrs {f}, vbar_el2", "mrs {g}, cptr_el2", "mrs {h}, cnthctl_el2",
@@ -190,7 +193,11 @@ fn cpu_on(c: usize) -> i64 {
         w(H_CNTHCTL, cnthctl);
         w(H_STACK, (&raw const STACKS as usize + (c + 1) * (128 << 10)) as u64);
         core::arch::asm!("dsb sy");
-        crate::platform::start_core(c, (c as u64) << 8, ferros_core_entry as usize as u64, b as u64)
+        let mailbox = crate::platform::on_mailbox(c) as u64;
+        crate::platform::crumb(0xC300 | mailbox << 12 | c as u64);
+        let ret = crate::platform::start_core(c, (c as u64) << 8, ferros_core_entry as usize as u64, b as u64);
+        crate::platform::crumb(0xC400 | mailbox << 12 | c as u64);
+        ret
     }
 }
 
