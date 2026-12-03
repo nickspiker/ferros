@@ -4,7 +4,7 @@
 
 use ferros_sys::gpu::queue::{Job, Queue, E_CAMERA, S_DONE, S_LOST};
 use ferros_sys::gpu::{ARENA_VA, PRELOAD_REGS64, PRELOAD_X, SURFACES_PA, SURFACES_VA};
-use lumis_gpu::{layers, menu, stack, Compiled};
+use lumis_gpu::{develop, layers, menu, stack, Compiled};
 
 /// Lumis's part of the GPU block, 2^26 bytes (64 MiB): the Pro's menu's parts take 29 MiB of it, the camera screen's frame 12 more.
 pub const UI_LOG: u32 = 26;
@@ -21,6 +21,8 @@ const LUT_AT: usize = 1 << 17;
 const SLOTS_AT: usize = LUT_AT + (1 << 10);
 const SLOTS_MOST: usize = ((1 << 18) - SLOTS_AT) / (menu::RECORD_WORDS * 4);
 const ROWS_AT: usize = 1 << 18;
+/// The develop kernel's plan (lumis_core ui::fit::FitPlan as its words, lumis_gpu develop::PLAN_WORDS u32) past the rows.
+const PLAN_AT: usize = ROWS_AT + (1 << 16);
 /// The coverage from 2^20, then the splash, the ink and the camera screen's frame, each on a MiB.
 const COVER_AT: usize = 1 << 20;
 
@@ -38,6 +40,8 @@ enum Kind {
     Camera = 1,
     Stack = 2,
     StackAdd = 3,
+    Develop = 4,
+    DevelopQuad = 5,
 }
 
 /// Lumis's GPU: the queue on its part of the block, the two kernels, the two surfaces of Lumis's layer.
@@ -49,8 +53,8 @@ pub struct Gpu {
     size: u64,
     q: Queue,
     /// Each kernel's handle in the queue and its recording: the menu's, the frame's, the stack written, the stack added.
-    kernels: [u8; 4],
-    compiled: [Compiled; 4],
+    kernels: [u8; 6],
+    compiled: [Compiled; 6],
     /// The two surfaces, each its base as Lumis's own `dma` of it (what the show names), and the one the next frame goes into.
     surfaces: [u64; 2],
     next: usize,
@@ -65,8 +69,8 @@ pub struct Gpu {
     /// The slots as lumis_core gave them (`MainMenu::ink_frame`).
     slots: Vec<lumis_core::ui::draw::Slot>,
     /// The GPU's time of each kind's frames since its last line, counter ticks, and how many.
-    ticks: [u64; 4],
-    frames: [u64; 4],
+    ticks: [u64; 6],
+    frames: [u64; 6],
     /// The camera screen's damage the pass before drew (rects x0, y0, x1, y1), which the next surface lacks: None, the whole frame (a menu frame, the first pass).
     drawn: Option<Vec<(usize, usize, usize, usize)>>,
 }
@@ -101,18 +105,18 @@ impl Gpu {
             surfaces[k] = ferros_sys::surface_ask(surface, &mut t[k]).ok_or("no surface of Lumis's own (at most four a process)")?;
         }
         let base = ferros_sys::dma(block) as *mut u8;
-        let compiled = [lumis_gpu::menu_kernel(), lumis_gpu::layers_kernel(), lumis_gpu::stack_kernel(false), lumis_gpu::stack_kernel(true)];
+        let compiled = [lumis_gpu::menu_kernel(), lumis_gpu::layers_kernel(), lumis_gpu::stack_kernel(false), lumis_gpu::stack_kernel(true), lumis_gpu::develop_kernel(false), lumis_gpu::develop_kernel(true)];
         let (q, kernels) = Self::queue(service, block, base, &compiled)?;
         // SAFETY: the table's 2^10 bytes at LUT_AT, under Lumis's 2^UI_LOG of the block.
         unsafe { core::ptr::copy_nonoverlapping(lut.as_ptr() as *const u8, base.add(LUT_AT), 1 << 10) };
         *PLACE.lock().unwrap() = Some((block, base as usize));
-        Ok(Gpu { service, block, base, size, q, kernels, compiled, surfaces, next: 0, w, h, bg_at, ink_at, frame_at, bg_written: false, slots: Vec::new(), ticks: [0; 4], frames: [0; 4], drawn: None })
+        Ok(Gpu { service, block, base, size, q, kernels, compiled, surfaces, next: 0, w, h, bg_at, ink_at, frame_at, bg_written: false, slots: Vec::new(), ticks: [0; 6], frames: [0; 6], drawn: None })
     }
 
     /// The queue opened on the block as it is now and the kernels' words given to it.
-    fn queue(service: u64, block: u64, base: *mut u8, compiled: &[Compiled; 4]) -> Result<(Queue, [u8; 4]), String> {
+    fn queue(service: u64, block: u64, base: *mut u8, compiled: &[Compiled; 6]) -> Result<(Queue, [u8; 6]), String> {
         let q = Queue::open(service, block, QUEUE_AT, DEPTH_LOG2).map_err(|s| format!("the GPU queue did not open (status G#{s:X})"))?;
-        let mut kernels = [0u8; 4];
+        let mut kernels = [0u8; 6];
         for (k, c) in compiled.iter().enumerate() {
             let at = CODE_AT + (k << CODE_SLOT_LOG);
             // A kernel of a few hundred words (8 bytes each) in its 2^CODE_SLOT_LOG bytes.
@@ -218,6 +222,46 @@ impl Gpu {
         self.q.refresh()
     }
 
+    /// The Average fit view developed on the GPU into the image plane (lumis_gpu `develop_kernel`; lumis_core ui::fit::FitPlan), its source plane at `src_at` in the block: before `camera` composes the pass. Not counted as a frame of its own (the camera screen's job ends the frame).
+    pub fn develop(&mut self, plan: &lumis_core::ui::fit::FitPlan, src_at: usize) -> Result<(), String> {
+        let mut words = [0u32; develop::PLAN_WORDS];
+        words[develop::W] = plan.w as u32;
+        words[develop::OFF_X] = plan.offset_x as u32;
+        words[develop::OFF_Y] = plan.offset_y as u32;
+        words[develop::SCALE] = plan.scale.to_bits();
+        words[develop::EW] = plan.ew as u32;
+        words[develop::EH] = plan.eh as u32;
+        words[develop::AX] = plan.ax.0 as u32 | (plan.ax.1 as u32) << 1;
+        words[develop::AXS] = plan.ax.2 as u32;
+        words[develop::AY] = plan.ay.0 as u32 | (plan.ay.1 as u32) << 1;
+        words[develop::AYS] = plan.ay.2 as u32;
+        words[develop::MASK] = !(plan.region as u32 - 1);
+        words[develop::RB_SHIFT] = plan.rb_shift;
+        words[develop::SRC_W] = plan.src_w as u32;
+        words[develop::SRC_H_MASK] = if plan.is_slitscan { plan.src_h as u32 - 1 } else { u32::MAX };
+        words[develop::HEAD] = plan.head as u32;
+        words[develop::SLIT] = plan.is_slitscan as u32;
+        words[develop::BLACK] = plan.black as u32;
+        words[develop::CLIP] = plan.clip as u32;
+        words[develop::CV] = plan.controls_visible as u32;
+        for (k, q) in plan.qm.iter().enumerate() {
+            words[develop::QM + k] = q.to_bits();
+        }
+        for (k, &(dx, dy)) in plan.picks.iter().enumerate() {
+            words[develop::PICKS + 2 * k] = dx;
+            words[develop::PICKS + 2 * k + 1] = dy;
+        }
+        // SAFETY: the plan's words at PLAN_AT, under COVER_AT, Lumis's part of the block.
+        unsafe { core::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, self.base.add(PLAN_AT), develop::PLAN_WORDS * 4) };
+        let pairs = plan.w / 2 * plan.h;
+        let mut u = [0u64; develop::SLOT_COUNT as usize];
+        u[develop::DST as usize] = ARENA_VA + self.frame_at as u64;
+        u[develop::SRC as usize] = ARENA_VA + src_at as u64;
+        u[develop::PLAN as usize] = ARENA_VA + PLAN_AT as u64;
+        u[develop::SIZE as usize] = (plan.w / 2) as u64 | (pairs as u64) << 32;
+        self.exec(if plan.region == 4 { Kind::DevelopQuad } else { Kind::Develop }, &u, pairs as u32, false)
+    }
+
     /// A camera frame stacked into the integrator's plane on the GPU (lumis_gpu `stack_kernel`): its RAW10 at `src` (`CAMERA_VA` plus its place in the view), `line` bytes a row, `width` x `height` samples, into the plane at `plane` bytes into the block (`INTEGRATOR_AT` on), written or added (`add`). Waited for.
     pub fn stack(&mut self, src: u64, line: usize, width: usize, height: usize, plane: usize, add: bool) -> Result<(), String> {
         let chunks = width / stack::CHUNK * height;
@@ -245,12 +289,12 @@ impl Gpu {
         let n = self.q.submit(&Job { kernel: self.kernels[i], groups, uniforms: &uniforms }).ok_or("the GPU queue took no job")?;
         let mut e = self.q.wait(n);
         // A menu or camera screen job (neither reads the camera) lost because the camera's view went while a job was in flight (E_CAMERA: the service ends the queue at a CLOSE or a view given anew) did nothing wrong: the queue opened again and the job run once more, the GPU kept (the Pro, 2026-11-22: the camera screen's job lost at the tele's CLOSE for Slitscan turned Lumis's screen over to the CPU for the rest of the session). `close_camera` holds the GPU across its CLOSE so none is in flight; this is for any other way the view goes.
-        if e.status == S_LOST && self.q.ended() == E_CAMERA && matches!(kind, Kind::Menu | Kind::Camera) {
+        if e.status == S_LOST && self.q.ended() == E_CAMERA && matches!(kind, Kind::Menu | Kind::Camera | Kind::Develop | Kind::DevelopQuad) {
             self.q.reopen();
             let n = self.q.submit(&Job { kernel: self.kernels[i], groups, uniforms: &uniforms }).ok_or("the GPU queue took no job")?;
             e = self.q.wait(n);
         }
-        let name = ["the menu", "the camera screen", "the stack (a frame written)", "the stack (a frame added)"][i];
+        let name = ["the menu", "the camera screen", "the stack (a frame written)", "the stack (a frame added)", "the develop", "the develop (quad)"][i];
         if e.status != S_DONE {
             // The queue ended with it (a fault ends a queue): opened again for the next frame.
             let why = format!("{name}'s GPU job ended with status A#{} (the GPU address G#{:X}, fault G#{:X})", e.status, e.fault_address, e.fault_status);

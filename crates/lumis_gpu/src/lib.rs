@@ -355,3 +355,118 @@ pub fn layers_kernel() -> Compiled {
     ssa::store_at(DST, at, 3, 4, U::splat(g2t::ALPHA_OPAQUE << 16) | dark[0]);
     ssa::compile()
 }
+
+/// The Average fit view developed on the GPU (lumis_core ui::fit::FitPlan) for `develop_kernel`: every screen pixel one CFA region of the source, binned, black-subtracted with the clip indicators, thru the folded magic, into the image plane as 16-bit g2t darkness.
+pub mod develop {
+    /// The image plane (three u16 a pixel, the screen's width a row), the source plane (u16 samples, `SRC_W` a row), and the plan's words (`PLAN_WORDS` u32: the indexes below).
+    pub const DST: u8 = 0;
+    pub const SRC: u8 = 1;
+    pub const PLAN: u8 = 2;
+    /// (pairs of pixels a row, pairs in the frame).
+    pub const SIZE: u8 = 3;
+    pub const SLOT_COUNT: u8 = 4;
+    pub const PLAN_WORDS: usize = 1 << 6;
+    /// The screen's width; the image's left and top on it and its scale (f32 bits); its width and height in effective pixels.
+    pub const W: usize = 0;
+    pub const OFF_X: usize = 1;
+    pub const OFF_Y: usize = 2;
+    pub const SCALE: usize = 3;
+    pub const EW: usize = 4;
+    pub const EH: usize = 5;
+    /// Each sensor axis from the effective coordinates: bit 0 driven by the effective y (else x), bit 1 flipped (size - 1 - v); and its size.
+    pub const AX: usize = 6;
+    pub const AXS: usize = 7;
+    pub const AY: usize = 8;
+    pub const AYS: usize = 9;
+    /// The region origin's mask (!(region - 1)) and the cluster sum's shift (0 a sample, 2 a quad's cluster of four).
+    pub const MASK: usize = 10;
+    pub const RB_SHIFT: usize = 11;
+    /// The source's row in samples, its rows' mask for the slitscan ring (the ring's rows less one; 0xFFFFFFFF a frame), the ring's head and whether it is a ring.
+    pub const SRC_W: usize = 12;
+    pub const SRC_H_MASK: usize = 13;
+    pub const HEAD: usize = 14;
+    pub const SLIT: usize = 15;
+    /// The source's black and clip, and whether the clip indicators show (the controls visible).
+    pub const BLACK: usize = 16;
+    pub const CLIP: usize = 17;
+    pub const CV: usize = 18;
+    /// The display magic with the gain and the span folded in, light at 1 (nine f32 bits, row-major).
+    pub const QM: usize = 19;
+    /// Each channel's cluster in the region: red's (dx, dy), the two greens', blue's.
+    pub const PICKS: usize = 28;
+    pub const PLAN_END: usize = 36;
+}
+
+/// The Average fit view into the image plane, an invocation two pixels side by side (ids 0 to the frame's pairs - 1, row by row; past them the last pair again): what lumis_core's `avg_band` does with the `Dark16` sink, in f32 (`quad`: a region of four clusters of four samples each, else one sample a cluster). Outside the image, black.
+pub fn develop_kernel(quad: bool) -> Compiled {
+    use develop::*;
+    ssa::begin();
+    ssa::reserve(SLOT_COUNT);
+    let g = ssa::gid();
+    let n = ssa::uniform(SIZE, 1);
+    // WHY the select: the invocations come in groups of 16, so past a frame whose pairs are not a multiple of 16 they would draw outside it; those draw its last pair again, the same values.
+    let g = U::select(g.lt(n), g, n - U::splat(1));
+    let pairs = ssa::uniform(SIZE, 0);
+    let y = ((F::from_u32(g) + 0.5) / F::from_u32(pairs)).floor().to_u32();
+    let x0 = (g - y.wrapping_mul(pairs)) << 1;
+    let word = |k: usize| ssa::load(PLAN, U::splat(k as u32), 2, 0);
+    let fword = |k: usize| F::from_bits(word(k));
+    let w = word(W);
+    let (off_x, off_y, inv_scale) = (F::from_u32(word(OFF_X)), F::from_u32(word(OFF_Y)), fword(SCALE).rcp());
+    let (ew, eh) = (F::from_u32(word(EW)), F::from_u32(word(EH)));
+    let (ax, axs, ay, ays, mask) = (word(AX), word(AXS), word(AY), word(AYS), word(MASK));
+    let (src_w, src_h_mask, head, slit) = (word(SRC_W), word(SRC_H_MASK), word(HEAD), word(SLIT).ne(U::splat(0)));
+    let (black, clip, cv) = (word(BLACK), word(CLIP), word(CV).ne(U::splat(0)));
+    let rb_shift = word(RB_SHIFT);
+    let ey_f = ((F::from_u32(y) - off_y) * inv_scale).floor();
+    let row_in = ey_f.ge(f(0.)) & ey_f.lt(eh);
+    let ey = ey_f.to_u32();
+    // One sensor axis from the effective coordinates.
+    let axis = |flags: U, size: U, ex: U| -> U {
+        let v = U::select((flags & U::splat(1)).ne(U::splat(0)), ey, ex);
+        U::select((flags & U::splat(2)).ne(U::splat(0)), size - U::splat(1) - v, v)
+    };
+    let mut dark = [[U::splat(0); 3]; 2];
+    for i in 0..2 {
+        let x = x0 + U::splat(i as u32);
+        let ex_f = ((F::from_u32(x) - off_x) * inv_scale).floor();
+        let inside = row_in & ex_f.ge(f(0.)) & ex_f.lt(ew);
+        let ex = ex_f.to_u32();
+        let (tx, ty) = (axis(ax, axs, ex) & mask, axis(ay, ays, ex) & mask);
+        // WHY the selects on the coordinates: outside the image the effective coordinates are anything (the floor of a negative, or past the size), and the loads below must stay inside the plane; a pixel outside is black whatever is loaded.
+        let (tx, ty) = (U::select(inside, tx, U::splat(0)), U::select(inside, ty, U::splat(0)));
+        // A channel's cluster: its sample, or in a quad its four summed.
+        let pick = |k: usize| -> U {
+            let (dx, dy) = (word(PICKS + 2 * k), word(PICKS + 2 * k + 1));
+            // A sample above black with the clip indicators (preview_sub): with them, at or past the clip 0, else the wrapping difference (below black wraps bright); without, the difference held at 0.
+            let at = |ox: u32, oy: u32| -> U {
+                let r = ty + dy + U::splat(oy);
+                let r = U::select(slit, (head + r) & src_h_mask, r);
+                let v = ssa::load16(SRC, r.wrapping_mul(src_w) + tx + dx + U::splat(ox), 1, 0);
+                let wrapped = (v - black) & U::splat(0xFFFF);
+                let held = U::select(v.ge(black), v - black, U::splat(0));
+                U::select(cv, U::select(v.ge(clip), U::splat(0), wrapped), held)
+            };
+            if quad { at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) } else { at(0, 0) }
+        };
+        let r = F::from_u32(pick(0).shr_by(rb_shift));
+        let gsum = (pick(1) + pick(2)).shr_by(rb_shift + U::splat(1));
+        let gr = F::from_u32(gsum);
+        let b = F::from_u32(pick(3).shr_by(rb_shift));
+        for c in 0..3 {
+            // The light (white at 1) thru the folded magic, then its 16-bit g2t darkness: 65535 (1 - tanh(sqrt(light))) = 65535 x 2 / (2^(2 sqrt(light) log2 e) + 1); black (and below) 65535.
+            let light = fword(QM + 3 * c) * r + fword(QM + 3 * c + 1) * gr + fword(QM + 3 * c + 2) * b;
+            let lit = light.gt(f(0.));
+            let e = (F::select(lit, light, f(0.)).sqrt() * f(2. * core::f32::consts::LOG2_E)).exp2_hw() + f(1.);
+            let d = f(2. * 65535.) * e.rcp();
+            dark[i][c] = F::select(inside & lit, d, f(65535.)).to_u32();
+        }
+    }
+    // The pair's six u16 as three words at the pair's place in the plane.
+    let p = y.wrapping_mul(w) + x0;
+    let wi = (p.wrapping_mul(U::splat(3))) >> 1;
+    ssa::store_at(DST, wi, 2, 0, dark[0][0] | (dark[0][1] << 16));
+    ssa::store_at(DST, wi, 2, 4, dark[0][2] | (dark[1][0] << 16));
+    ssa::store_at(DST, wi, 2, 8, dark[1][1] | (dark[1][2] << 16));
+    ssa::compile()
+}

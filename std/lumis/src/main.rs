@@ -2411,6 +2411,8 @@ struct Lumis {
     hits: paint::HitMap,
     /// The camera screen's layers (lumis_core ui::screen::Layers; the owner, 2026-12-03: the image at the panel's sixteen bits): the image's 16-bit g2t darkness and the controls drawn over black and over white, in the GPU block where the layers kernel composes them (`gpu::Gpu::layers`), or on the heap, composed here (`render`, `present_baked`: lumis_core `compose_dark16`).
     layers: Option<Planes>,
+    /// The Average fit view the last pass left to the GPU (lumis_core ui::screen::LayersPass::develop): developed into the image plane before the pass is composed (`render_own`).
+    develop: Option<lumis_core::ui::fit::FitPlan>,
 }
 
 /// The three planes, each the frame's pixels by three: the image (u16 darkness), the controls over black and over white (bytes).
@@ -2442,7 +2444,7 @@ impl Planes {
 
     fn layers(&mut self) -> lumis_core::ui::screen::Layers<'_> {
         // SAFETY: the planes' memory (`new` or `at`), this thread's alone now.
-        unsafe { lumis_core::ui::screen::Layers { image: std::slice::from_raw_parts_mut(self.image, 3 * self.n), over_black: std::slice::from_raw_parts_mut(self.black, 3 * self.n), over_white: std::slice::from_raw_parts_mut(self.white, 3 * self.n) } }
+        unsafe { lumis_core::ui::screen::Layers { image: std::slice::from_raw_parts_mut(self.image, 3 * self.n), over_black: std::slice::from_raw_parts_mut(self.black, 3 * self.n), over_white: std::slice::from_raw_parts_mut(self.white, 3 * self.n), develop_on_host: false } }
     }
 
     /// The planes as last drawn, read between passes.
@@ -2459,7 +2461,7 @@ impl Lumis {
             let light = (v as f32 / 255.) * (v as f32 / 255.);
             *d = G2t16::ONE - vsf::colour::convert::delinearize_gamma2tanh_bits_f32(light, 16);
         }
-        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None }
+        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None }
     }
 
     /// The screen's controls claimed into the hit map over `rects` (the frame's damage, where the host cleared the map), front to back as lumis_core lists them (`ui::hits::hit_rects`, `MainMenu::hit_rects`): the first claim at a pixel wins, as the first test in the touch path does. Ids are each rect's index in the list plus one (0 is nobody's).
@@ -2772,7 +2774,14 @@ impl FluorApp<G2t16> for Lumis {
                     println!("lumis: development: the gravity given, {gravity:?} (None: upright)");
                 }
                 let Some(planes) = self.layers.as_mut() else { return false };
-                app::ui_frame_layers(ui, &mut planes.layers(), Buttons::default(), gravity.unwrap_or(UPRIGHT), self.finger);
+                // The GPU develops the Average fit view (lumis_gpu develop_kernel) when it draws the screen; the CPU develops the rest, and everything when it draws the screen.
+                let on_host = planes._own.is_none();
+                let mut layers = planes.layers();
+                layers.develop_on_host = on_host;
+                let pass = app::ui_frame_layers(ui, &mut layers, Buttons::default(), gravity.unwrap_or(UPRIGHT), self.finger);
+                if pass.develop.is_some() {
+                    self.develop = pass.develop;
+                }
                 self.probe.pass(ui.previous_image_counter, t.elapsed().as_micros() as u64, &mut ui.draw_why);
                 // Every reason draw_screen draws the whole screen that this side can read: a new image, a new exposure, a new histogram, a calibration hold or its end, the calibration screens, and any touch (a touch may change any control).
                 // Not readable from here: a buffer whose corner pixel another drew over (never on ferros: the buffer is Lumis's own). A turn of the device is read below, from the field lumis_core keeps for it; a moved level is a part of its own (`partial_parts`).
@@ -2882,6 +2891,21 @@ impl FluorApp<G2t16> for Lumis {
         let camera = matches!(self.screen, Screen::Camera(_));
         let t = std::time::Instant::now();
         // The camera screen: Lumis's frame as lumis_core drew it (in the block), whole, in place of the CPU's present of its changed rects (the owner, 2026-11-21: the GPU composes full frames).
+        // The Average fit view the pass left to the GPU, developed into the image plane first; a source the block does not hold (a frozen snapshot) is developed on the CPU instead.
+        if let (true, Some(plan)) = (camera, self.develop.take()) {
+            match gpu::plane_in_block(plan.src as *const u16, plan.src_len) {
+                Some(at) => {
+                    if let Err(e) = gpu.develop(&plan, at) {
+                        println!("lumis: {e}");
+                    }
+                }
+                None => {
+                    if let (Screen::Camera(ui), Some(planes)) = (&mut self.screen, self.layers.as_mut()) {
+                        lumis_core::ui::screen::draw_image_plane(ui, planes.layers().image);
+                    }
+                }
+            }
+        }
         let drawn = if camera { gpu.camera(damage.as_deref()) } else { gpu.menu(menu, std::mem::take(&mut self.menu_fresh)) };
         gpu::UI_HELD_AT.store(held_at, Ordering::Relaxed);
         gpu::UI_HELD_US.store(ferros_clip::micros() - held_at, Ordering::Relaxed);
