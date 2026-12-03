@@ -409,7 +409,9 @@ pub fn develop_kernel(quad: bool) -> Compiled {
     let pairs = ssa::uniform(SIZE, 0);
     let y = ((F::from_u32(g) + 0.5) / F::from_u32(pairs)).floor().to_u32();
     let x0 = (g - y.wrapping_mul(pairs)) << 1;
-    let word = |k: usize| ssa::load(PLAN, U::splat(k as u32), 2, 0);
+    // The plan's words by their offsets from a zero in a register: a load's address instruction reads the slot's two words and the byte table, so its index can hold no constant of its own (valhall `address`; the compiler refused a constant index at Lumis's open, 2026-12-03), and a constant added to a register folds into the load's offset (`split_index`).
+    let zero = n - n;
+    let word = |k: usize| ssa::load(PLAN, zero + U::splat(k as u32), 2, 0);
     let fword = |k: usize| F::from_bits(word(k));
     let w = word(W);
     let (off_x, off_y, inv_scale) = (F::from_u32(word(OFF_X)), F::from_u32(word(OFF_Y)), fword(SCALE).rcp());
