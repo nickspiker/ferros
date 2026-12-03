@@ -75,6 +75,8 @@ pub struct Gpu {
     ticks: [u64; 7],
     frames: [u64; 7],
     /// The camera screen's damage the pass before drew (rects x0, y0, x1, y1), which the next surface lacks: None, the whole frame (a menu frame, the first pass).
+    /// What each surface was last developed with (the plan's words, its source's place, its rows, the image's counter): a pass whose plan is the same develops nothing into it.
+    developed: [Option<([u32; develop::PLAN_WORDS], usize, (usize, usize), u64)>; 2],
     drawn: Option<Vec<(usize, usize, usize, usize)>>,
 }
 
@@ -113,7 +115,7 @@ impl Gpu {
         // SAFETY: the table's 2^10 bytes at LUT_AT, under Lumis's 2^UI_LOG of the block.
         unsafe { core::ptr::copy_nonoverlapping(lut.as_ptr() as *const u8, base.add(LUT_AT), 1 << 10) };
         *PLACE.lock().unwrap() = Some((block, base as usize));
-        Ok(Gpu { service, block, base, size, q, kernels, compiled, surfaces, next: 0, w, h, bg_at, ink_at, frame_at, bg_written: false, slots: Vec::new(), ticks: [0; 7], frames: [0; 7], drawn: None })
+        Ok(Gpu { service, block, base, size, q, kernels, compiled, surfaces, next: 0, w, h, bg_at, ink_at, frame_at, bg_written: false, slots: Vec::new(), ticks: [0; 7], frames: [0; 7], drawn: None, developed: [None, None] })
     }
 
     /// The queue opened on the block as it is now and the kernels' words given to it.
@@ -197,8 +199,20 @@ impl Gpu {
         self.drawn = Some(now);
         let k = self.next;
         let dst = SURFACES_VA + (self.surfaces[k] - SURFACES_PA);
+        let mut rects = rects;
         if let Some((plan, src_at)) = plan {
-            self.develop_into(dst, plan, src_at)?;
+            // The whole frame on a whole pass (black outside the image, the controls composed over all of it below), else the image's rows alone (the controls outside them stay as the surface holds them); nothing when this surface was last developed with the same plan (a pass with no new image).
+            let rows = if damage.is_none() { (0, self.h) } else { (plan.offset_y.min(self.h), (plan.offset_y + (plan.eh as f32 * plan.scale).ceil() as usize).min(self.h)) };
+            let words = Self::plan_words(plan);
+            let key = (words, src_at, rows, plan.counter);
+            if self.developed[k].as_ref() != Some(&key) {
+                self.develop_into(dst, &words, src_at, rows)?;
+                self.developed[k] = Some(key);
+                // The rows written again are composed again, whole: the controls that lie in them, in or out of the image.
+                if damage.is_some() {
+                    rects.push((0, rows.0, self.w, rows.1));
+                }
+            }
         }
         let at = |o: usize| ARENA_VA + o as u64;
         for (j, &(x0, y0, x1, y1)) in rects.iter().enumerate() {
@@ -240,8 +254,8 @@ impl Gpu {
         Ok(self.surfaces[k])
     }
 
-    /// The Average fit view developed on the GPU straight into the surface at `dst` (lumis_gpu `develop_kernel`; lumis_core ui::fit::FitPlan), its source plane at `src_at` in the block; counted as frames of its own kind for the console's line.
-    fn develop_into(&mut self, dst: u64, plan: &lumis_core::ui::fit::FitPlan, src_at: usize) -> Result<(), String> {
+    /// A plan as the develop kernel's words (lumis_gpu develop), the rows left for `develop_into`.
+    fn plan_words(plan: &lumis_core::ui::fit::FitPlan) -> [u32; develop::PLAN_WORDS] {
         let mut words = [0u32; develop::PLAN_WORDS];
         words[develop::W] = plan.w as u32;
         words[develop::H] = plan.h as u32;
@@ -270,15 +284,25 @@ impl Gpu {
             words[develop::PICKS + 2 * k] = dx;
             words[develop::PICKS + 2 * k + 1] = dy;
         }
+        words
+    }
+
+    /// The Average fit view developed on the GPU straight into the surface at `dst` (lumis_gpu `develop_kernel`; the plan's `words`), its source plane at `src_at` in the block, over `rows` (the first, one past the last); counted as frames of its own kind for the console's line.
+    fn develop_into(&mut self, dst: u64, words: &[u32; develop::PLAN_WORDS], src_at: usize, rows: (usize, usize)) -> Result<(), String> {
+        let mut words = *words;
+        words[develop::Y0] = rows.0 as u32;
+        words[develop::H] = (rows.1 - rows.0) as u32;
         // SAFETY: the plan's words at PLAN_AT, under TILES_AT, Lumis's part of the block.
         unsafe { core::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, self.base.add(PLAN_AT), develop::PLAN_WORDS * 4) };
-        let pairs = plan.w / 2 * plan.h;
+        let w = words[develop::W] as usize;
+        let pairs = w / 2 * (rows.1 - rows.0);
+        let quad = words[develop::MASK] == !3;
         let mut u = [0u64; develop::SLOT_COUNT as usize];
         u[develop::DST as usize] = dst;
         u[develop::SRC as usize] = ARENA_VA + src_at as u64;
         u[develop::PLAN as usize] = ARENA_VA + PLAN_AT as u64;
-        u[develop::SIZE as usize] = (plan.w / 2) as u64 | (pairs as u64) << 32;
-        self.exec(if plan.region == 4 { Kind::DevelopQuad } else { Kind::Develop }, &u, pairs as u32, true)
+        u[develop::SIZE as usize] = (w / 2) as u64 | (pairs as u64) << 32;
+        self.exec(if quad { Kind::DevelopQuad } else { Kind::Develop }, &u, pairs as u32, true)
     }
 
     /// The tile map written again over `rects` (the controls drawn whole, or the parts that ticked): a tile is marked where any of its pixels has something drawn over the image (the black drawing not black, or the white not white), scanned whole so what else lies in it counts.

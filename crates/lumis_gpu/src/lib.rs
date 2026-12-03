@@ -413,9 +413,10 @@ pub mod develop {
     pub const QM: usize = 19;
     /// Each channel's cluster in the region: red's (dx, dy), the two greens', blue's.
     pub const PICKS: usize = 28;
-    /// The screen's height.
-    pub const H: usize = 36;
-    pub const PLAN_END: usize = 37;
+    /// The rows developed: the first, and how many (the whole frame after a whole pass, else the image's rows: outside the image the kernel writes black).
+    pub const Y0: usize = 36;
+    pub const H: usize = 37;
+    pub const PLAN_END: usize = 38;
 }
 
 /// The Average fit view straight into the surface, opaque (the owner, 2026-12-03: the 16-bit plane written then read again by the compose was bytes the GPU had no bandwidth for), an invocation two pixels side by side (ids 0 to the frame's pairs - 1, row by row; past them the last pair again): what lumis_core's `avg_band` does with the `Dark16` sink, in f32 (`quad`: a region of four clusters of four samples each, else one sample a cluster). Outside the image, black.
@@ -441,7 +442,7 @@ pub fn develop_kernel(quad: bool) -> Compiled {
     let xq_row = g - yq_row.wrapping_mul(pairs);
     let xq_col = ((F::from_u32(g) + 0.5) / F::from_u32(h)).floor().to_u32();
     let yq_col = g - xq_col.wrapping_mul(h);
-    let y = U::select(rotated, yq_col, yq_row);
+    let y = word(Y0) + U::select(rotated, yq_col, yq_row);
     let x0 = U::select(rotated, xq_col, xq_row) << 1;
     let (off_x, off_y, inv_scale) = (F::from_u32(word(OFF_X)), F::from_u32(word(OFF_Y)), fword(SCALE).rcp());
     let (ew, eh) = (F::from_u32(word(EW)), F::from_u32(word(EH)));
