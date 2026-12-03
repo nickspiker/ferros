@@ -202,7 +202,8 @@ impl Gpu {
         let mut rects = rects;
         if let Some((plan, src_at)) = plan {
             // The whole frame on a whole pass (black outside the image, the controls composed over all of it below), else the image's rows alone (the controls outside them stay as the surface holds them); nothing when this surface was last developed with the same plan (a pass with no new image).
-            let rows = if damage.is_none() { (0, self.h) } else { (plan.offset_y.min(self.h), (plan.offset_y + (plan.eh as f32 * plan.scale).ceil() as usize).min(self.h)) };
+            // A surface's first develop is whole too (0.2.99 on the Pro: the second surface kept the menu's pixels outside the image's rows).
+            let rows = if damage.is_none() || self.developed[k].is_none() { (0, self.h) } else { (plan.offset_y.min(self.h), (plan.offset_y + (plan.eh as f32 * plan.scale).ceil() as usize).min(self.h)) };
             let words = Self::plan_words(plan);
             let key = (words, src_at, rows, plan.counter);
             if self.developed[k].as_ref() != Some(&key) {
