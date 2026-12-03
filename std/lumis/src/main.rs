@@ -20,6 +20,7 @@ use fluor::coord::Coord;
 use fluor::event::{CursorIcon, ElementState, Event, MouseButton};
 use fluor::host::app::{Context, FluorApp};
 use fluor::host::EventResponse;
+use fluor::paint::{self, HitId};
 use fluor::pixel::{G2t16, Pixel};
 use lumis_core::app::{self, Buttons, CameraSetup, SensorColour};
 use lumis_core::platform::{ConfigStore, PixelSurface};
@@ -2406,6 +2407,8 @@ struct Lumis {
     relaid_us: u64,
     /// The mount's state changes the menu last drew (lumis_core `spin::mount_changes`): its MOUNT row drawn again when they move.
     mount_seen: u32,
+    /// Lumis's hit map, a fluor `HitMap` the host lends the display's hit plane (ferros docs/HITMAP.md "The plane is the map"; the owner, 2026-12-03: Lumis was not on the global hit map): every frame claims the screen's controls into it (`claim_hits`, from lumis_core `ui::hits`), each under its index in that frame's list plus one, so the display's debug view, its list and a tap by id reach Lumis's controls. Touches keep their path (`on_event` to lumis_core's touch handling); the map is what the display reads.
+    hits: paint::HitMap,
 }
 
 impl Lumis {
@@ -2415,7 +2418,31 @@ impl Lumis {
             let light = (v as f32 / 255.) * (v as f32 / 255.);
             *d = G2t16::ONE - vsf::colour::convert::delinearize_gamma2tanh_bits_f32(light, 16);
         }
-        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0 }
+        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default() }
+    }
+
+    /// The screen's controls claimed into the hit map over `rects` (the frame's damage, where the host cleared the map), front to back as lumis_core lists them (`ui::hits::hit_rects`, `MainMenu::hit_rects`): the first claim at a pixel wins, as the first test in the touch path does. Ids are each rect's index in the list plus one (0 is nobody's).
+    fn claim_hits(&mut self, rects: &[fluor::canvas::PixelRect]) {
+        let list = match &self.screen {
+            Screen::Camera(ui) => lumis_core::ui::hits::hit_rects(ui),
+            Screen::Menu => self.menu.as_ref().map(|m| m.hit_rects()).unwrap_or_default(),
+            // The camera opening: touches ignored, nothing to claim.
+            Screen::Opening => Vec::new(),
+        };
+        let (w, h) = self.hits.size();
+        let map: &mut [HitId] = &mut self.hits;
+        for (k, &(_, (x0, y0, x1, y1))) in list.iter().enumerate() {
+            let id = (k + 1) as HitId;
+            for r in rects {
+                // The rect's part inside this damage rect and the map (a rect is laid out for the frame, which is the map's size; a frame of another size, which Lumis does not draw, would be cut here).
+                let (ax0, ay0, ax1, ay1) = (x0.max(r.x0), y0.max(r.y0), x1.min(r.x1).min(w), y1.min(r.y1).min(h));
+                for y in ay0..ay1 {
+                    if ax0 < ax1 {
+                        paint::claim_hits(&mut map[y * w + ax0..y * w + ax1], id);
+                    }
+                }
+            }
+        }
     }
 
     /// The menu asked to open camera `index` (its place in the list).
@@ -2504,6 +2531,8 @@ impl FluorApp<G2t16> for Lumis {
         }
         // The frame is the panel, set once at start (ferros windows are the whole screen); Lumis is built for that size, as Android builds its menu and UI for the surface's.
         (self.width, self.height) = (w, h);
+        // The hit map the frame's size, here, before the host takes the display's plane (fluor's ferros host sizes the app in its `new`, then lends the plane a map as wide as the panel).
+        self.hits = paint::HitMap::new(w, h);
         // Lumis's frames on the GPU (`gpu::Gpu`): asked for with the first frame; a frame of another size later is the CPU's (the GPU's parts were laid out for the first).
         let mut shared = gpu::SHARED.lock().unwrap();
         let fits = shared.as_ref().map(|g| g.fits(w, h));
@@ -2775,6 +2804,8 @@ impl FluorApp<G2t16> for Lumis {
             self.probe.convert += t.elapsed().as_micros() as u64;
             self.probe.converts += 1;
         }
+        let rects: Vec<_> = ctx.damage_rects().to_vec();
+        self.claim_hits(&rects);
     }
 
     /// The menu (and the menu still shown while a camera opens) drawn whole on the GPU straight into a surface of Lumis's own (`gpu::Gpu::frame`), which the host shows (`own_surface`): no scratch, no conversion, no bake on the CPU. A GPU that fails leaves the menu to the CPU from then, said on the console.
@@ -2782,6 +2813,9 @@ impl FluorApp<G2t16> for Lumis {
         self.own = None;
         // The camera screen's damage this pass: the whole frame when Lumis drew it whole, else the rects of the parts it repainted (the controls that ticked), each drawn by itself on the GPU (`gpu::Gpu::camera`), which is all it draws (the owner, 2026-11-20: "you render every px all at once thru the gpu when anything within that damage rectangle changes"; the Pro, 2026-11-22: a whole frame every pass, 9 ms on the GPU, held the stack up).
         let damage: Option<Vec<_>> = (!self.changed).then(|| ctx.damage_rects().iter().map(|r| (r.x0, r.y0, r.x1, r.y1)).collect());
+        // The controls' ids over this pass's damage, whichever path draws the pixels (the host cleared the map there either way).
+        let rects: Vec<_> = ctx.damage_rects().to_vec();
+        self.claim_hits(&rects);
         let mut shared = gpu::SHARED.lock().unwrap();
         let (Some(gpu), Some(menu), Some(surface)) = (shared.as_mut(), self.menu.as_mut(), self.surface.as_ref()) else { return false };
         let held_at = ferros_clip::micros();
@@ -2824,6 +2858,15 @@ impl FluorApp<G2t16> for Lumis {
 
     fn own_surface(&self) -> Option<u64> {
         self.own
+    }
+
+    fn hit_test_map(&mut self) -> Option<(&mut [HitId], usize, usize)> {
+        let (w, h) = self.hits.size();
+        Some((&mut *self.hits, w, h))
+    }
+
+    fn hit_map(&mut self) -> Option<&mut paint::HitMap> {
+        Some(&mut self.hits)
     }
 
     fn own_changed(&self) -> Option<fluor::canvas::PixelRect> {
