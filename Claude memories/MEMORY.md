@@ -94,6 +94,8 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [AVB signed, unlocked](avb_signed_unlocked.md) - owner-key signed gate, avb_ret=OK both slots; A/B fallback proven
 - [ANDROID_ID userkey seed](android_id_userkey_seed.md) - SSAID userkey seeds ANDROID_ID; backup in keys/, restore steps
 
+- [IP portfolio](ip_portfolio.md) - the patents (numbers, dates, 2027 deadlines, record locations) and the three-entity sketch for Jon
+
 ## Sub-indexes (read the one for the area you work in)
 - [ferros subsystem designs](index_design.md) - sensors, kists, display, input, radios, cellular, GPU, Android/hv, storage internals, FGTW org, tools
 - [Project state and traps](index_traps.md) - process model, SMP, power, std, capsules, GPU, hv jump, modem, GPS, camera, touch, DPU
