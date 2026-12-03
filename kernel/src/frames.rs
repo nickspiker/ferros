@@ -483,13 +483,17 @@ pub fn give(f: usize) {
     RETURNING_N.store(returning().len(), core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Zero a frame by its own address (Normal, the kernel's: cachemap `frame_block`), 64 bytes at a time with `dc zva` (the block DCZID_EL0 gives on these cores, as platform::scrub_memory steps).
+/// Zero a frame by its own address (Normal, the kernel's: cachemap `frame_block`), 64 bytes at a time with `dc zva` (the block DCZID_EL0 gives on these cores, as platform::scrub_memory steps), each line cleaned to DRAM after it (`dc cvac`) and a barrier at the end, as `scrub` and `wipe_step` do.
+/// WHY the clean (2026-12-03, docs/GPU.md "GPU-cached buffers"): a GPU block's or a surface's frames may be mapped cached on the GPU (MEMATTR index 0, snooping nothing), and a GPU write there never reaches the CPU's caches, so a dirty zero line left by this zeroing and evicted after a job's end flush would write zeros over the GPU's bytes in DRAM.
+/// It is here and not only in `take_top` and `clean_step` because every zeroing feeds the frames `take_top` hands out: a take zeroes those not known clean, and `clean_step`, `prepare`, `reclaim_step` and `test_frame` zero frames and mark them known clean, which a later take hands out unzeroed.
+/// The lines stay in the cache, clean: only a dirty line can overwrite what a DMA master wrote.
 fn zero(a: usize) {
     let mut x = a;
     while x < a + FRAME {
-        unsafe { core::arch::asm!("dc zva, {x}", x = in(reg) x) };
+        unsafe { core::arch::asm!("dc zva, {x}", "dc cvac, {x}", x = in(reg) x) };
         x += 64;
     }
+    unsafe { core::arch::asm!("dsb sy") };
 }
 
 /// Every frame a process holds, zeroed and cleaned to DRAM before a reset (platform::scrub_memory, every other core stopped): the tables hold no process's bytes, and neither does a free frame: one given back was wiped (`give`) or is still marked used until it is (`RETURNING`), and so zeroed here, one never taken this boot holds what DRAM held before it (after a jump, Android's, until the background wipe passes it; held and armed frames likewise), never a ferros process's, since every take zeroes first. A reset before the wipe is done so leaves only Android's leftovers in the never-taken frames, which the power cycle that ends a jumped session decays (HV.md). Returns the bytes zeroed.
