@@ -757,6 +757,10 @@ impl FluorApp<G2t16> for App {
                             Some(Err(e)) => note(&self.log, Ev::warn("release", "the mark does not read: {}").t(&e)),
                             None => note(&self.log, Ev::info("release", "no mark in this release")),
                         }
+                        match &f.tool {
+                            Ok(w) => note(&self.log, Ev::info("tool", "{}").t(w)),
+                            Err(e) => note(&self.log, Ev::warn("tool", "the command line tool: {}").t(e)),
+                        }
                     }
                     Err(e) => note(&self.log, Ev::warn("release", "no release: {}").t(&e)),
                 }

@@ -8,6 +8,46 @@ pub struct Fetched {
     pub release: Release,
     /// The mark's VSF document, when the release carries one.
     pub logo: Option<Vec<u8>>,
+    /// What became of the command line tool beside the window (`sibling`): the words for the log, or why not.
+    pub tool: Result<String, String>,
+}
+
+/// The release's name for this platform (tools/flash/publish.sh: windows-x86_64, linux-x86_64, macos-arm64).
+fn platform() -> String {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        a => a,
+    };
+    format!("{}-{}", std::env::consts::OS, arch)
+}
+
+/// The command line tool beside this window (owner, 2026-12-03: the installer script downloads the window alone, and the window, which checks the release by the ferros key, fetches its own sibling): the release's tool for this platform that is not the window itself, written beside the running executable when it is not there or is not this build, runnable, whole before it takes the name.
+pub fn sibling(base: &str, release: &Release) -> Result<String, String> {
+    let platform = platform();
+    let art = release
+        .artefacts
+        .iter()
+        .find(|a| a.role == Role::Tool && a.platform == platform && !a.name.contains("gui"))
+        .ok_or_else(|| format!("no command line tool for {platform} in the release"))?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("the window's executable has no directory")?;
+    let path = dir.join(&art.name);
+    if let Ok(have) = std::fs::read(&path) {
+        if art.check(&have).is_ok() {
+            return Ok(format!("{} beside the window is this build", art.name));
+        }
+    }
+    let bytes = get(base, &art.file_name())?;
+    art.check(&bytes)?;
+    let tmp = dir.join(format!("{}.new", art.name));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!("{} fetched and put beside the window, A#{} bytes", art.name, bytes.len()))
 }
 
 /// One file of the release's host, by name.
@@ -34,7 +74,8 @@ pub fn release(base: &str) -> Result<Fetched, String> {
         }
         None => None,
     };
-    Ok(Fetched { release, logo })
+    let tool = sibling(base, &release);
+    Ok(Fetched { release, logo, tool })
 }
 
 /// The fetch on its own thread; `deliver` gets the result once.
