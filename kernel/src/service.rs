@@ -2123,7 +2123,8 @@ fn sensor_step(st: SensorBoot, now: u64, get: &mut dyn FnMut(&str) -> Option<all
         }
         SensorBoot::Pieces(mut l) => match l.piece(get, &mut out) {
             Ok(true) => SensorBoot::Pieces(l),
-            Ok(false) if l.finish(&mut out) && crate::trusty::aoc_start(&mut out, 0) => SensorBoot::Online(now),
+            // The start over Trusty, else over GSA's mailbox (aoc.rs `start_by_mailbox`: a jumped session whose Trusty has panicked).
+            Ok(false) if l.finish(&mut out) && (crate::trusty::aoc_start(&mut out, 0) || crate::aoc::start_by_mailbox(&mut out)) => SensorBoot::Online(now),
             _ => SensorBoot::Done,
         },
         SensorBoot::Online(t0) if crate::aoc::online() => {

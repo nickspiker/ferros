@@ -269,6 +269,13 @@ impl Loader {
     }
 }
 
+/// The start over GSA's non-secure mailbox, for a session Trusty gives nothing to (2026-12-03, the jump b1264: every Trusty call answered SM_ERR_PANIC, -11, so the secure world had panicked under Android before the freeze, while the mailbox still took the shutdown, the unload and the load): `CMD_AOC` with GSA_AOC_START (1), as the crowbar's shutdown sends 4. The answer's state is the AoC's after the command (2 = running).
+pub fn start_by_mailbox(out: &mut alloc::vec::Vec<u8>) -> bool {
+    let r = crate::gsa::call(crate::gsa::CMD_AOC, &[1], GSA_MS);
+    out.extend_from_slice(alloc::format!("GSA start over the mailbox: {r:?} (cmd, err, [state]; 2 = running)\n").as_bytes());
+    matches!(r, Ok((_, 0, _)))
+}
+
 /// Whether the firmware's control block is up (its magic in place of the parameter block).
 pub fn online() -> bool {
     rd32(IPC) == AOC_MAGIC
