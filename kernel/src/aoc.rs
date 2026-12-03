@@ -234,6 +234,19 @@ impl Loader {
         let f = crate::platform::cntfrq();
         unsafe { core::arch::asm!("dsb sy") };
         out.extend_from_slice(alloc::format!("copied A#{} bytes (image size G#{:X})\n", self.off, self.image_size).as_bytes());
+        // The header as it reads back, and whether a word written past it lands (2026-12-03, the first crowbar on a jumped Pro, b1258: the body read back as the vault's, HDR_BUF held high-entropy bytes that were not the header, the firmware's IOMMU table parsed empty and GSA's load answered 1).
+        let probe = HDR_BUF + AUTH_HEADER;
+        let before = rd32(probe);
+        wr32(probe, 0xFE44_0551);
+        unsafe { core::arch::asm!("dsb sy") };
+        let after = rd32(probe);
+        out.extend_from_slice(
+            alloc::format!(
+                "header read back: G#{:08X} G#{:08X} G#{:08X} G#{:08X}, image_config G#{:08X} at +G#{:X}; a word past the header G#{before:08X} -> written G#FE440551 -> reads G#{after:08X}\n",
+                rd32(HDR_BUF), rd32(HDR_BUF + 4), rd32(HDR_BUF + 8), rd32(HDR_BUF + 12), rd32(HDR_BUF + 0x580 + 20), 0x580 + 20
+            )
+            .as_bytes(),
+        );
         mmu(out);
         // A fenced AoC (after a jump, or a crowbar: s2mpu.rs `fence_aoc`) gets its fence refitted to the map its SysMMU now has: the firmware's own windows and this table. A cold boot's stays open, as ABL leaves it.
         if crate::s2mpu::aoc_fenced() {
