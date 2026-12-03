@@ -92,10 +92,15 @@ The gateway learns the Wāteo key and the Wāteo device key, and nothing else.
 
 ### Metering
 
-- Each gateway counts bytes per Wāteo key.
-- The device and the gateway co-sign a **usage receipt** from time to time, so neither can inflate or hide traffic.
-- The ledger collects receipts and debits credit: credit in, receipts out.
-- **A gateway keeps no record of where packets went or when**, per key or at all: the receipts' byte counts are everything metering keeps.
+**Decided** (owner, 2026-12-02: "who did you think was going to keep the meter? I figure that's basically the point of hologram"): the sponsor's per-SIM count is the meter of record.
+It is what the sponsor bills Wāteo on, so billing members from the same number is at cost by definition.
+
+- The ledger knows which SIM a Wāteo key holds (it handed the key its activation code), reads the sponsor's usage per SIM once a period, and debits the key's credit: credit in, the sponsor's usage out.
+- **The cutoff is the sponsor's usage limit, set to the credit**: whenever credit changes, the ledger sets the SIM's limit to the bytes that credit buys at cost, and the network pauses the SIM when it is spent. Every path pays, the tunnel or the raw line.
+- **A gateway counts nothing and signs nothing**: it checks a ticket, opens a tunnel, forwards, and keeps no record of where packets went or when, per key or at all.
+- The device shows its own use live from the modem's counters; nothing polls the sponsor's API.
+- The ticket still gates the tunnel (the locate device tunnel, and a private APN once a sponsor gives one), but it is no longer what stops a non-payer.
+- A disagreement with the sponsor's count is a conversation, not a protocol: no co-signed receipts.
 
 ### The frames
 
@@ -119,8 +124,17 @@ So:
 **Destination.** Two sides that never touch: the **line** (the Wāteo key, its credit, its use) and the **member** (a person on the roll, vouched by name, one vote).
 Every crossing between them is a blind signature (Chaum, 1982): the signer signs what it cannot see, the holder unblinds it, and when it comes back the signer can check its own signature but cannot tell which signing it came from.
 
+**Decided** (owner, 2026-12-02, "Deal"): a credit note is denominated in **bytes**, never in any currency; Wāteo is a **merchant** that receives payment for its own service to its own keys, converts it the same day, holds no float and never converts for anyone; the rails Wāteo receives on are **bitcoin, USDC and Litecoin**, and anything else reaches one of those by a swap on the member's side, signed by the member's own wallet.
+Why those three: bitcoin is the point (nobody's issuance, the one supply rule tested against its own users); Litecoin is the fixed-supply rail a month can be paid with (a cent a transaction, listed for over a decade); USDC is the easy door for someone arriving from a card thru an on-ramp, a payment and never a holding.
+Why not a committee coin as a rail (SOL, ADA, XRP, ETH): a stake-weighted or foundation vote can change their issuance, which is the dollar's problem without the dollar's stability; they are accepted by swap, not built on.
+Why USDC at all, against the 2026-11-19 line that an issuer can freeze it: the cost Wāteo settles is set in dollars by the sponsor, so for the minutes between a member paying and Wāteo converting a dollar token is the honest unit, and pricing in a volatile coin would hand members exchange risk on a service whose cost does not move.
+Circle can blacklist one address (it does, on sanctions and court orders, to the illicit address, never a merchant paid from it), an exchange can hold a deposit (the common case, not coin-specific), the peg has slipped once (March 2023, a weekend) and the whole supply could be paused by order (never done, the same order of event as a bank account seized): each is answered by holding nothing at rest, so the exposure is one payment or one day, and by the prepaid period at the sponsor, so service never stops.
+The alternative, members paying in a volatile coin for a service priced in dollars, is a far likelier loss.
+
 **Paying buys credit blind.**
-- The person pays from any wallet. In the ferros settings page the device makes a batch of credit notes of fixed sizes, each a fresh random serial, and blinds them; the ledger signs the blinded notes against the payment; the device unblinds them.
+- The ferros settings page asks the ledger for a **one-time receive address** on the rail the member picks (one address per payment, so nothing joins payments and no memo is needed) and shows no invoice amount: the member sends what they like.
+- When it lands the ledger sweeps it to Wāteo's exchange account the same day, converts it, and the bytes credited are exactly what the conversion realised divided by the sponsor's rate: no quote window, no shortfall, the published ledger shows the realised figure.
+- Against that payment the device presents a batch of credit notes of fixed sizes in bytes, each a fresh random serial, and blinds them; the ledger signs the blinded notes; the device unblinds them.
 - The notes are kept sealed in the identity space (IDENTITY-SPACE.md), so any of the person's devices can spend them and a lost device loses none.
 - The device spends notes under the Wāteo key when its credit runs low: the ledger checks its own signature, checks the serial against the spent list, adds it there, and credits the Wāteo key. Tickets renew while credit holds, and receipts debit it at cost.
 - So the ledger sees a payment, and separately a spend, and cannot join them. Fixed sizes keep an amount from joining them; spending when credit runs low, not when the payment lands, keeps the time from joining them.
@@ -137,7 +151,31 @@ The invite is blind too: the roll signs a blinded invite for the sponsoring memb
 
 **What is left outside**: the supplier sees the eUICC's EID when a profile downloads, and the network sees where that chip is; an exchange that knows the payer knows they paid Wāteo. wateo.net's Privacy page lists these as the gaps Wāteo cannot close.
 
-At cost includes paying the people who build and run it (the hui of 2026-11-11), and the supplier bills Wāteo in fiat while members pay in crypto: who converts, and how pay is set and approved, are open (W7, with the legal work).
+**The price is three published lines, never one percent** (owner, 2026-12-02): data at the sponsor's rate, pass-thru, nothing on top; a per-line share of the fixed costs (the sponsor's per-SIM fee, the gateway machines, the bank, the filings), last period's spend divided by active lines, recomputed every period; and leakage (overshoot past limits, the lapsed line's slack, chain fees on sweeps, a dead profile), the one true percentage, starting at 1/16 of the data charge and re-set each period to what the ledger measured.
+A single percent would hide the fixed share in the data rate, so heavy users subsidise light ones and nobody can see what the service costs to run.
+Pay for the people who build and run it is a fourth line of its own, on the ledger and voted on; how it is set waits on the legal work.
+
+**Money's edges, settled (was W7; owner, 2026-12-02).**
+- Wāteo is a merchant: it receives payment for its own service, so it needs no money-transmitter licence; the moment it took a card or a coin and handed back another asset, or held funds toward a purchase, it would be an exchange, licensed or not. It never does.
+- The member turns dollars into coin on their own: their exchange, a friend for cash, or an on-ramp whose merchant of record and KYC are the on-ramp's. ferros shows the address; the on-ramp is a web widget, so if Wāteo offers one it lives on wateo.net, never on the device (web encodings stay off ferros; "Claude memories/feedback_no_web_encodings.md").
+- Same-day: receive to own keys, sweep at once, convert at once (USDC to dollars is free at the exchange; coin spreads are a fraction of a percent), bank daily; the sponsor's card is paid from the bank, one period ahead, so the day or three the bank takes never matters and a frozen anything costs one day of receipts and no service.
+- Nothing sits anywhere: no float at the exchange (its balance is an IOU from the exchange, not money), no coin held for a spread, nothing on a processor, and no on-chain escrow holding months of members' coin, which would be the largest freezable pile we could build; transparency is the published ledger, not funds on a chain.
+- Two exchanges, Coinbase and Kraken, so a hold at one moves the sweep to the other; a plain bank account; and a charge card billed monthly from the bank if the sponsor's charge wants a card, so any float runs toward Wāteo, never from it.
+- Tax: a coin received as revenue at its value that day and converted the same day is a gain of zero on every rail; the member's side is theirs (a USDC payment is a dollar for a dollar; a bitcoin or Litecoin payment is a disposition on their own basis), and Wāteo can send nobody a form because it does not know who paid, which the site says plainly.
+- No chargebacks: Wāteo takes no cards, so card money's 120-day dispute window never touches its books and the balance is exact.
+
+**Android on the line** (owner, 2026-12-02: "we advise against it but you can").
+After the download ferros enables PIN1 on the Wāteo profile and sets it to a value derived from the Wāteo device key, verifying it itself at attach (the modem has the message; Android's RIL uses it).
+Android boots to a locked SIM on that profile and cannot attach; three wrong guesses block it and the PUK is needed, so whether the sponsor shows the PUK and whether its profile lets PIN1 be enabled are the first test once the SIM messages exist.
+A person who roots Android, joins it to their own fleet and derives the key can type the PIN: their device, their key, their credit, and their privacy lost (the raw line has no tunnel, so the sponsor and the carrier see every destination); the usage limit meters them the same, so Wāteo loses nothing by it.
+Three locks, any one of which holds: the PIN stops Android attaching, the limit pauses whatever attaches anyway, and a private APN, if a sponsor ever gives one, makes the raw line worthless.
+
+**Renewing from the line** (2026-12-02).
+At credit lapse the ledger does not pause the SIM: it sets the usage limit to current usage plus a small allowance, about a megabyte, and ferros's `ip` routes a lapsed line to the ledger only, so a note spend (kilobytes) renews the line with no WiFi; anyone burning the allowance on the raw line is paused by the network.
+Pause proper is for abuse and a device reported taken.
+Members are told a lapsed line still reaches Wāteo to renew; the size of the allowance is not advertised.
+The limit is enforced from the carrier's usage records, which arrive in chunks, so a fast line can overrun a limit by some megabytes before the pause lands; those bytes are leakage, measured and published, not chased.
+Whether a limit can be set below current usage, and the pause latency, are to be measured on the Pro's test profile before the ledger is written around them.
 
 ## While locked
 
@@ -169,7 +207,8 @@ These are what today's code must not break, so real service slots in:
 - **Nothing joins the line to the person.** Nothing ferros sends Wāteo's gateways or ledger carries the handle, the handle proof, a binding, the identity key, the ira, the member key or any kist's alias; every crossing between the line and the member is blind.
 - **The modem stays ferros's.** Android runs only after a ferros attest (the gate's rule); nothing on ferros hands Android a Wāteo credential or the Wāteo key.
 - **Nothing of a Hologram account (logins, ICCIDs, IMEIs, EIDs, the organisation) goes in the repo.**
-- **No dollars anywhere**, in code, docs or pages.
+- **No dollars anywhere**, in code, docs or pages: a credit note is bytes; the only dollar is the sponsor's bill, paid from Wāteo's bank.
+- **Wāteo holds nothing**: no float, no one's keys, no conversion for anyone, no card.
 
 ## What to build, in order
 
@@ -177,9 +216,12 @@ These are what today's code must not break, so real service slots in:
 1. **Reaching the eUICC**: the SGP.22 client speaks to the eSIM chip thru the modem's SIM interface (logical channels, APDUs), over the Samsung modem's closed protocol. This is ferros's own biggest unknown in the whole path, and it comes first.
 2. The SGP.22 client: profile download, enable, disable, delete; profiles kept per device (rustls in one std process, trusting only the GSMA CI root).
 3. The modem driver taking its APN and network selection from the active profile and the person's carrier setting (today: Verizon's table, RADIO-CONTROLS.md).
-4. The tunnel in `ip`: the handshake, the ticket, the standby and resumption, receipts, lean data frames, the person tunnel and the device tunnel, and the rule that a Wāteo profile's traffic goes nowhere else.
-5. The Wāteo page in settings, with the carrier choice; credit notes made, blinded, unblinded, kept in the identity space and spent; the membership record (IDENTITY-SPACE.md), served notes, invites and ballots on the person's side.
-6. Wāteo's side, not ferros's: the gateways, the ledger (blind signing of credit and served notes, the spent list, tickets, receipts, the revocation push), the roll (memberships, blind invites and ballots), the private APN with each sponsor, the association's signing.
+4. The tunnel in `ip`: the handshake, the ticket, the standby and resumption, lean data frames, the person tunnel and the device tunnel, the ledger-only path for a lapsed ticket, and the rule that a Wāteo profile's traffic goes nowhere else.
+5. **The wallet, the identity's and not Wāteo's**: bitcoin, Litecoin and USDC keys derived from the person key (domain-separated, one per chain, no seed phrase anywhere; the chain's address is the key), signing after attest, state in the identity space; Wāteo is its first customer, Photon payments the next.
+   PIN1 on the Wāteo profile from the Wāteo device key.
+6. The Wāteo page in settings, with the carrier choice and the three rails; credit notes in bytes made, blinded, unblinded, kept in the identity space and spent; the membership record (IDENTITY-SPACE.md), served notes, invites and ballots on the person's side.
+7. Wāteo's side, not ferros's: the ledger (one-time addresses and the chain watchers, the same-day sweep and conversion, blind signing of credit and served notes, the spent list, tickets, the sponsor's usage read and the limit set to credit, the revocation push, the published ledger), the gateways, the roll (memberships, blind invites and ballots), the sponsor adapter (claim, pause, live, limit, usage), the exchange and bank accounts in Wāteo's own name, the association's signing.
+   The sponsor-side measurements first: limit below usage, pause latency, overrun, PIN1 and PUK on the test profile.
 
 ## Step 1, measured (2026-12-02): how the modem carries an APDU to the eUICC
 
@@ -217,5 +259,8 @@ The gateway-side adapter for this, Wāteo's and not ferros's (build order step 6
 - **W4. The supplier and SGP.22** (blocks build step 2): does Hologram issue SGP.22 downloadable profiles to a phone's eUICC, or only to its own cards and servers? If not, another supplier (an eSIM wholesaler issuing consumer profiles on the same carriers).
 - **W5. The profiles' shape**: one profile reaching all three networks with the device choosing the network, or one profile per carrier; and whether a profile downloaded but disabled costs anything.
 - **W6. Hosting**: where the supplier's packet gateways are, whether it offers cloud interconnect or only IPsec, and cloud against colocation by egress cost.
-- **W7. Money's edges**: who turns members' crypto into the supplier's fiat, and how pay for the people who build and run it is set and approved.
+- **W7. Pay** for the people who build and run it: how it is set and approved (the rest of money's edges settled above, 2026-12-02).
+- **W9. The on-ramp**: whether wateo.net offers an embedded card-to-USDC on-ramp (the on-ramp's KYC, never Wāteo's) beside the plain address, given that joining was decided to happen only on the device.
+- **W10. The Lightning tab**: a direct channel from each device to Wāteo's node (instant, feeless, Wāteo only receives, no routing of anyone's money, the member's balance theirs until a signed update) for small frequent payments, built only if the pilot shows people pay that way; on-chain quarterly bitcoin and Litecoin cover the pilot.
+- **W11. Transferable notes**: a byte note handed member to member over Photon, bearer style, the community's own instant feeless unit with no chain; closed-loop prepaid credit for one merchant's service, which counsel confirms stays out of money-transmission law.
 - **W8. The blind signature**: Chaum's RSA blind signature has perfect blinding, so no computer, quantum included, ever joins a payment to a spend; but a quantum computer could forge its signatures, so the ledger would need to move to a post-quantum blind scheme before one exists, and those are young. Which scheme, and the credit notes' sizes.
