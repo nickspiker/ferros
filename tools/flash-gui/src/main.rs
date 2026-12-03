@@ -893,8 +893,8 @@ impl FluorApp<G2t16> for App {
                 if let Some(b) = install {
                     let id = b.hit_id();
                     b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
-                    // Live, it glows as Photon's buttons do: fluor's own four smears, under the button, while a device is seen.
-                    if self.device.seen() {
+                    // Pressed, it glows as Photon's buttons do: fluor's own four smears, under the button, while the pointer holds it (owner, 2026-12-03: "lighten upon hover and do the Photon style glow when pressed"); hover is its lighter fill.
+                    if ctx.pressed_hit == id && self.device.seen() {
                         button_glow(&mut canvas, l.cx(), l.y(0.845), l.body * 10., l.body * 2.4, l.body * 1.1);
                     }
                 }
@@ -1025,7 +1025,10 @@ impl FluorApp<G2t16> for App {
     }
 
     fn cursor_for(&self, x: Coord, y: Coord, _ctx: &Context) -> CursorIcon {
-        if self.ui.chrome.hit_at(x, y) != HIT_NONE { CursorIcon::Pointer } else { CursorIcon::Default }
+        let hit = self.ui.chrome.hit_at(x, y);
+        // The inert button (no device seen) takes no pointer (owner, 2026-12-03: "hovering over the install ferros button whilst the device is not plugged in turns it to a hand").
+        let inert_button = self.ui.install.as_ref().is_some_and(|b| hit == b.hit_id()) && !self.device.seen();
+        if hit != HIT_NONE && !inert_button { CursorIcon::Pointer } else { CursorIcon::Default }
     }
 
     fn hit_test_map(&mut self) -> Option<(&mut [HitId], usize, usize)> {
