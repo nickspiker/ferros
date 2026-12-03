@@ -193,7 +193,8 @@ impl Quick {
         self.last = frame;
         for _ in 0..steps {
             let left = self.target - self.off;
-            self.off = self.target - left.signum() * (left.abs() >> 1);
+            // What is left halves each tuned frame; in panel frames by 2^(-frame) (`frame`, main.rs), the fraction of a pixel dropped either way (at 60 the shift it was).
+            self.off = self.target - left.signum() * ((left.abs() as f64 * libm::exp2(-super::frame())) as i64);
             if self.off == self.target {
                 self.settling = false;
                 break;

@@ -283,12 +283,19 @@ const ONE: i64 = 1 << 14;
 /// The rate of every motion after a finger lifts or a tap: the halving's, ln 2 a display frame (owner, 2026-11-05: halve what is left each frame), as a critically damped spring (owner, 2026-11-06: "just needs some ease").
 const SPRING: f64 = core::f64::consts::LN_2;
 
+/// The tuned frame in panel frames, 60 over the panel's rate (f64 bits; `frame`): every motion's rate was tuned at 60 shows a second, so at 120 each panel frame is half a tuned frame and the same curve is sampled twice as often (owner, 2026-12-03: stepping the tuned physics every second panel frame drew every frame twice, "I go to settings and I get 60").
+static FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0x3FF0_0000_0000_0000);
+/// The tuned frame in panel frames (`FRAME`).
+fn frame() -> f64 {
+    f64::from_bits(FRAME.load(core::sync::atomic::Ordering::Relaxed))
+}
+
 /// A packed circle this little past another or a wall (pixels) touches it: the pack's own sixteenth (`jam`), finer than the eye tells from touching.
 const TOUCH: f64 = 1. / ((1 << 4) as f64);
 
 /// A critically damped spring to 0, `t` display frames after it started at offset `x0` with speed `v0` (a frame): its offset and speed then. x(t) = (x₀ + (v₀ + ωx₀)t)·e^(−ωt): it leaves at v₀ (from rest, easing in) and comes to 0 with every derivative going to 0, passing it at most once.
 fn spring(x0: f64, v0: f64, t: i32) -> (f64, f64) {
-    spring_at(x0, v0, t, SPRING)
+    spring_at(x0, v0, t, SPRING * frame())
 }
 
 /// The friction on a fling, the plane's pan and a page's scroll alike: true, the owner's pixel a frame per frame that fades out as the fling stops (f = −v/√(1 + v²): 1 at any real speed, so the same reach, v²/2, and easing to nothing at the stop, the algebraic sigmoid, so the stop has no kink); false, the pixel a frame per frame exactly (owner, 2026-11-05), which stops dead (owner, 2026-11-06: "let's try b, but I'ma think we'll go for a at the end"; tried, b was "too slippery" — its friction fades with the speed, so the last pixels creep on — "let's go with a").
@@ -306,7 +313,9 @@ fn coast(v: f64) -> (f64, f64) {
         }
         (d, if v.abs() < 1. / 16. { 0. } else { v })
     } else {
-        (v, if v.abs() <= 1. { 0. } else { v - v.signum() })
+        // The tuned friction is a pixel a frame each frame; in panel frames it is a tuned frame squared of that (`frame`), and the fling is at rest once the next frame would turn it round.
+        let f = frame() * frame();
+        (v, if v.abs() <= f { 0. } else { v - f * v.signum() })
     }
 }
 
@@ -1739,11 +1748,6 @@ struct Map {
     swipe: u8,
     drag_base: (i64, i64),
     dys: [i64; 3],
-    /// The panel's frames a tuned frame (the motion was tuned by eye on ABL's 60 Hz; the panel runs at 120 since 2026-12-03, display op 7): the drag's movements are summed over this many passes before they count as one frame's, and the motion after a lift steps once per this many frame starts, so the feel is the one tuned whatever the rate.
-    k: u32,
-    /// The passes of the drag summed so far toward the next frame's movement, and the frame starts since the motion last stepped.
-    acc: (i64, i64, u32),
-    sub: u32,
     /// Across: the last three frames' movements, and the strip's spring to its page once the finger lifts: (offset at the start, speed at the start in pixels a frame in `page_dx`'s sense, frames gone); None at rest or under a finger.
     dxs: [i64; 3],
     spring: Option<(f64, f64, i32, f64)>,
@@ -6571,9 +6575,7 @@ impl Map {
         }
         if self.swipe == 1 {
             let moved = if prev.0 { cur.1 - prev.1 } else { 0 };
-            if let Some(m) = self.window(moved, 0) {
-                self.dxs = [self.dxs[1], self.dxs[2], m];
-            }
+            self.dxs = [self.dxs[1], self.dxs[2], moved];
             self.page_dx = self.drag_base.0 + dx;
             while self.page_dx > self.w / 2 {
                 self.page = self.wrap(self.page as isize - 1);
@@ -6592,9 +6594,7 @@ impl Map {
             let v = (self.drag_base.1 - dy).clamp(0, self.vscroll_max());
             self.set_vscroll(v);
             let moved = if prev.0 { cur.2 - prev.2 } else { 0 };
-            if let Some(m) = self.window(moved, 1) {
-                self.dys = [self.dys[1], self.dys[2], m];
-            }
+            self.dys = [self.dys[1], self.dys[2], moved];
         }
     }
 
@@ -6602,7 +6602,7 @@ impl Map {
     fn step_strip(&mut self) {
         let (x0, v0, t, w) = match self.spring {
             Some(s) => s,
-            None if self.page_dx != 0 => (self.page_dx as f64, 0., 0, SPRING),
+            None if self.page_dx != 0 => (self.page_dx as f64, 0., 0, SPRING * frame()),
             None => return,
         };
         let t = t + 1;
@@ -6634,7 +6634,7 @@ impl Map {
             }
             // The spring's rate: the halving's, or, when the strip is already heading for its page faster than that rate would bring it (v0 toward the page above w·|x0|), the rate at which it arrives exactly at the finger's speed: x(t) = (x0 + (v0 + w·x0)·t)·e^(−w·t) crosses the page only where v0 + w·x0 has the opposite sign to x0, so w = −v0/x0 makes the approach a plain decay, never past the page, its speed at release the finger's (owner, 2026-11-08: "it could overshoot when you combine the two and settle").
             let (x0, v0) = (self.page_dx as f64, vx as f64);
-            let w = if x0 * v0 < 0. { SPRING.max(-v0 / x0) } else { SPRING };
+            let w = if x0 * v0 < 0. { (SPRING * frame()).max(-v0 / x0) } else { SPRING * frame() };
             self.spring = if self.page_dx != 0 || vx != 0 { Some((x0, v0, 0, w)) } else { None };
         }
         if self.swipe == 2 {
@@ -6647,28 +6647,6 @@ impl Map {
         }
         self.swipe = 0;
         self.settling = self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.knob.is_some();
-    }
-
-    /// One pass of a drag's movement, `axis` 0 across and 1 up and down, summed with the passes before it: the sum once `k` passes make a tuned frame, else None.
-    fn window(&mut self, moved: i64, axis: u8) -> Option<i64> {
-        if axis == 0 { self.acc.0 += moved } else { self.acc.1 += moved }
-        self.acc.2 += 1;
-        if self.acc.2 < self.k {
-            return None;
-        }
-        let m = if axis == 0 { self.acc.0 } else { self.acc.1 };
-        self.acc = (0, 0, 0);
-        Some(m)
-    }
-
-    /// One panel frame of the motion after a lift: the tuned frame's physics (`step`) once every `k` frame starts, the frames between left as they are. Whether it still moves.
-    fn step_paced(&mut self) -> bool {
-        self.sub += 1;
-        if self.sub < self.k {
-            return true;
-        }
-        self.sub = 0;
-        self.step()
     }
 
     /// One display frame of the motion after a finger lifted or a tap (owner, 2026-11-05: frame-counted): the camera's flight (`step_cam`), the settings' strip on its spring (`step_strip`), and the flings — a page's scroll and the plane's pan — carried by their speed under `coast`'s friction, whole pixels moved and the fraction kept for the next frame. Returns whether anything is still moving.
@@ -7850,11 +7828,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut r = [0u8; 256];
 
     // The panel's size, from the display server.
-    // The panel's rate (display op 7 alone), and the frames of it that make one tuned frame of motion.
+    // The panel's rate (display op 7 alone): the tuned frame in its frames (`FRAME`), so every motion keeps the feel tuned at 60.
     let hz = {
         let mut h = [0u8; 4];
         if call(display, &[7], &mut h) >= 1 && h[0] >= 60 { h[0] as u32 } else { 60 }
     };
+    FRAME.store((60. / hz as f64).to_bits(), core::sync::atomic::Ordering::Relaxed);
     if call(display, &[5], &mut r) < 4 {
         console(grants, b"map: no display server\n");
         ferros_sys::exit(1);
@@ -7893,9 +7872,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         swipe: 0,
         drag_base: (0, 0),
         dys: [0; 3],
-        k: hz / 60,
-        acc: (0, 0, 0),
-        sub: 0,
         dxs: [0; 3],
         spring: None,
         settling: false,
@@ -8822,7 +8798,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.drag_base = (map.page_dx, map.vscroll());
             map.dys = [0; 3];
             map.dxs = [0; 3];
-            map.acc = (0, 0, 0);
             map.spring = None;
             map.fling = 0.;
             map.pans = [(0, 0); 3];
@@ -9417,7 +9392,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.frame_seen = Some(frame_count);
             let mut moving = true;
             for _ in 0..steps {
-                moving = map.step_paced();
+                moving = map.step();
                 if !moving {
                     break;
                 }
