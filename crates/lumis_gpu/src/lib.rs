@@ -324,6 +324,8 @@ pub fn layers_kernel() -> Compiled {
     use layers::*;
     ssa::begin();
     ssa::reserve(SLOT_COUNT);
+    // Workgroups of 2^6 (the Pro, 2026-12-03: at 16 a workgroup, one warp, a copy-only compose took 6.9 ms a frame, the develop 4.4; the scheduling a workgroup was the cost, not the pixels).
+    ssa::workgroup(6, 0);
     let g = ssa::gid();
     let n = ssa::uniform(SIZE, 1);
     // WHY the select: the invocations come in groups of 16, so past a rectangle whose quads are not a multiple of 16 they would draw outside it; those draw its last quad again, the same values.
@@ -421,6 +423,7 @@ pub fn develop_kernel(quad: bool) -> Compiled {
     use develop::*;
     ssa::begin();
     ssa::reserve(SLOT_COUNT);
+    ssa::workgroup(6, 0);
     let g = ssa::gid();
     let n = ssa::uniform(SIZE, 1);
     // WHY the select: the invocations come in groups of 16, so past a frame whose pairs are not a multiple of 16 they would draw outside it; those draw its last pair again, the same values.

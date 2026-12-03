@@ -124,7 +124,8 @@ impl Gpu {
             // SAFETY: the words at their place, under LUT_AT.
             unsafe { core::ptr::copy_nonoverlapping(c.words.as_ptr() as *const u8, base.add(at), c.words.len() * 8) };
             let preload = PRELOAD_X | if c.regs64 { PRELOAD_REGS64 } else { 0 };
-            kernels[k] = q.kernel(at, c.words.len(), preload).ok_or("the GPU service took no kernel")?;
+            // A kernel recorded with a workgroup wider than a warp is loaded with it (valhall::ssa `workgroup`; the service then counts a job's grid in such workgroups).
+            kernels[k] = if c.wg_log2 > 4 { q.kernel_group(at, c.words.len(), preload, c.wg_log2 as u8, 0, 0, 0).ok_or("the GPU service took no kernel with a workgroup")?.0 } else { q.kernel(at, c.words.len(), preload).ok_or("the GPU service took no kernel")? };
         }
         Ok((q, kernels))
     }
@@ -286,7 +287,7 @@ impl Gpu {
         let i = kind as usize;
         let mut uniforms = u.to_vec();
         uniforms.extend_from_slice(&self.compiled[i].consts);
-        let groups = (invocations.div_ceil(1 << 4), 1);
+        let groups = (invocations.div_ceil(1 << self.compiled[i].wg_log2), 1);
         let n = self.q.submit(&Job { kernel: self.kernels[i], groups, uniforms: &uniforms }).ok_or("the GPU queue took no job")?;
         let mut e = self.q.wait(n);
         // A menu or camera screen job (neither reads the camera) lost because the camera's view went while a job was in flight (E_CAMERA: the service ends the queue at a CLOSE or a view given anew) did nothing wrong: the queue opened again and the job run once more, the GPU kept (the Pro, 2026-11-22: the camera screen's job lost at the tele's CLOSE for Slitscan turned Lumis's screen over to the CPU for the rest of the session). `close_camera` holds the GPU across its CLOSE so none is in flight; this is for any other way the view goes.
