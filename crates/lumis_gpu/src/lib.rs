@@ -334,11 +334,17 @@ pub fn layers_kernel() -> Compiled {
     let (x, y) = (ssa::uniform(ORIGIN, 0) + xq, ssa::uniform(ORIGIN, 1) + yq);
     let p = y.wrapping_mul(ssa::uniform(STRIDE, 1)) + x;
     let p3 = p.wrapping_mul(U::splat(3));
+    let img: [U; 3] = core::array::from_fn(|c| ssa::load16(IMG, p3, 1, 2 * c as i16));
+    let blk: [U; 3] = core::array::from_fn(|c| ssa::load8(BLACK, p3, 0, c as i16));
+    let wht: [U; 3] = core::array::from_fn(|c| ssa::load8(WHITE, p3, 0, c as i16));
+    // Where nothing is drawn over the image (black over black, white over white, every channel) the pixel is the image's, and the compositing below is skipped by the warp (most of the frame: the owner, 2026-12-03, the compose at 9 ms a frame).
+    let drawn = (blk[0] | blk[1] | blk[2]).ne(U::splat(0)) | (wht[0] & wht[1] & wht[2]).ne(U::splat(255));
+    let dark = ssa::when(drawn, img, || {
     let mut dark = [U::splat(0); 3];
     for c in 0..3 {
-        let b = F::from_u32(ssa::load8(BLACK, p3, 0, c as i16));
-        let w = F::from_u32(ssa::load8(WHITE, p3, 0, c as i16));
-        let img = F::from_u32(ssa::load16(IMG, p3, 1, 2 * c as i16));
+        let b = F::from_u32(blk[c]);
+        let w = F::from_u32(wht[c]);
+        let img = F::from_u32(img[c]);
         // WHY the max: a routine whose blend is not linear can leave the white drawing a code under the black one; nothing shows thru such a pixel.
         let through = (w - b).max(f(0.));
         let covered = f(255.) - through;
@@ -350,6 +356,8 @@ pub fn layers_kernel() -> Compiled {
         let out = (ui * covered + img * through) * f(1. / 255.);
         dark[c] = F::select(any, out, img).to_u32();
     }
+    dark
+    });
     let at = y.wrapping_mul(ssa::uniform(STRIDE, 0)) + x;
     ssa::store_at(DST, at, 3, 0, (dark[1] << 16) | dark[2]);
     ssa::store_at(DST, at, 3, 4, U::splat(g2t::ALPHA_OPAQUE << 16) | dark[0]);
@@ -394,7 +402,9 @@ pub mod develop {
     pub const QM: usize = 19;
     /// Each channel's cluster in the region: red's (dx, dy), the two greens', blue's.
     pub const PICKS: usize = 28;
-    pub const PLAN_END: usize = 36;
+    /// The screen's height.
+    pub const H: usize = 36;
+    pub const PLAN_END: usize = 37;
 }
 
 /// The Average fit view into the image plane, an invocation two pixels side by side (ids 0 to the frame's pairs - 1, row by row; past them the last pair again): what lumis_core's `avg_band` does with the `Dark16` sink, in f32 (`quad`: a region of four clusters of four samples each, else one sample a cluster). Outside the image, black.
@@ -407,13 +417,20 @@ pub fn develop_kernel(quad: bool) -> Compiled {
     // WHY the select: the invocations come in groups of 16, so past a frame whose pairs are not a multiple of 16 they would draw outside it; those draw its last pair again, the same values.
     let g = U::select(g.lt(n), g, n - U::splat(1));
     let pairs = ssa::uniform(SIZE, 0);
-    let y = ((F::from_u32(g) + 0.5) / F::from_u32(pairs)).floor().to_u32();
-    let x0 = (g - y.wrapping_mul(pairs)) << 1;
     // The plan's words by their offsets from a zero in a register: a load's address instruction reads the slot's two words and the byte table, so its index can hold no constant of its own (valhall `address`; the compiler refused a constant index at Lumis's open, 2026-12-03), and a constant added to a register folds into the load's offset (`split_index`).
     let zero = n - n;
     let word = |k: usize| ssa::load(PLAN, zero + U::splat(k as u32), 2, 0);
     let fword = |k: usize| F::from_bits(word(k));
     let w = word(W);
+    // The invocations walk the source plane in its memory order: the upright family a screen row at a time (its x is the sensor's x), the rotated family (the sensor's x driven by the screen's y) a screen column at a time, so consecutive invocations read consecutive samples (the owner, 2026-12-03: the develop at 9 ms a frame, a cache line a pixel the other way).
+    let rotated = (word(AX) & U::splat(1)).ne(U::splat(0));
+    let h = word(H);
+    let yq_row = ((F::from_u32(g) + 0.5) / F::from_u32(pairs)).floor().to_u32();
+    let xq_row = g - yq_row.wrapping_mul(pairs);
+    let xq_col = ((F::from_u32(g) + 0.5) / F::from_u32(h)).floor().to_u32();
+    let yq_col = g - xq_col.wrapping_mul(h);
+    let y = U::select(rotated, yq_col, yq_row);
+    let x0 = U::select(rotated, xq_col, xq_row) << 1;
     let (off_x, off_y, inv_scale) = (F::from_u32(word(OFF_X)), F::from_u32(word(OFF_Y)), fword(SCALE).rcp());
     let (ew, eh) = (F::from_u32(word(EW)), F::from_u32(word(EH)));
     let (ax, axs, ay, ays, mask) = (word(AX), word(AXS), word(AY), word(AYS), word(MASK));

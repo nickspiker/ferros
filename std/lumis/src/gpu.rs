@@ -226,6 +226,7 @@ impl Gpu {
     pub fn develop(&mut self, plan: &lumis_core::ui::fit::FitPlan, src_at: usize) -> Result<(), String> {
         let mut words = [0u32; develop::PLAN_WORDS];
         words[develop::W] = plan.w as u32;
+        words[develop::H] = plan.h as u32;
         words[develop::OFF_X] = plan.offset_x as u32;
         words[develop::OFF_Y] = plan.offset_y as u32;
         words[develop::SCALE] = plan.scale.to_bits();
