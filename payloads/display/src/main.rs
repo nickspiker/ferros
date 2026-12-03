@@ -151,6 +151,8 @@ const S_MAP_SCOPE: u64 = 26;
 const INT_EN: u64 = 0x0060;
 const INT_EN_FRAME_START: u32 = 1 << 12;
 static FRAME_STARTS: AtomicU64 = AtomicU64::new(0);
+/// The panel's refresh rate as last set (op 7, and the start's 120 on husky): what the map paces its motion by (op 7 with no rate answers it). ABL leaves the HK3 at 60, which every cold boot kept until 2026-12-03 (the owner: "I was under the assumption that touch was 1:1 with the panel 120hz").
+static PANEL_HZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(60);
 /// The frame-start count, as `present`, `arm` and `settle` compare it (truncated: they look only for a change). They read DECON's FRAME_COUNT register until 2026-11-01, which on this pipe stays at 1: `settle` never saw its frame start, left the TE trigger unmasked until a later pass, and the panel re-sent the same frame at up to 120 Hz meanwhile — 68 frame starts a second for the attest screen's 12 presents, which held the kernel's clock policy in its active profile (it counts 24 a second as animating) and the device warm at rest.
 fn frame_no() -> u32 {
     FRAME_STARTS.load(Ordering::Acquire) as u32
@@ -8991,6 +8993,15 @@ fn server(grants: u64) -> ! {
     log.dec(hs_mbps as u64);
     log.s(b" Mbps\n");
     log.flush();
+    // The panel to 120 Hz (owner, 2026-12-03): the HK3's own script and DSIM's command-TE timers for it, as op 7 does from the host. ABL leaves it at 60 and a jump leaves it as Android had it, so every cold boot ran at 60 and a jumped one at 120, and the frame-counted flings came out a quarter as long after a jump.
+    if !ferros_sys::akita() {
+        let (_, fail) = dsi.sequence(ferros_dsi::hk3::REFRESH_120);
+        dsi.set_cmd_te(120, hs_mbps, width as u32);
+        if fail.is_none() {
+            PANEL_HZ.store(120, Ordering::Release);
+        }
+        log.s(if fail.is_none() { b"display: the panel at 120 Hz\n" as &[u8] } else { b"display: the panel's 120 Hz script failed; left as it was\n" });
+    }
     // Nothing moves between presents, so the panel may rest: the 10 Hz auto-rate floor (its own engine drops the refresh when frames stop and comes back for the next one; DISPLAY-POWER.md: 150–190 mW under 120 Hz) — with the TE kept fixed at 120 Hz, as Android runs it: DECON triggers on TE, so a changeable TE at the floor would make every present wait for the next 100 ms tick (measured 10 Hz on the pin, 2026-10-16 night). Fixed, the panel inserts the frame at once and the saving stays. A client can change the floor (op 8).
     if dsi.alive() && !akita {
         log.at(b"panel idle + TE commands");
@@ -10846,8 +10857,16 @@ fn server(grants: u64) -> ! {
                     } else {
                         let (_, fail) = dsi.sequence(script);
                         dsi.set_cmd_te(fps, hs_mbps, width as u32);
+                        if fail.is_none() {
+                            PANEL_HZ.store(fps, Ordering::Release);
+                        }
                         out[0] = fail.is_some() as u8 * 3;
                     }
+                }
+                // 7 alone: the panel's rate as last set, for the map's pacing.
+                Some(7) if m.len() == 1 => {
+                    out[0] = PANEL_HZ.load(Ordering::Acquire) as u8;
+                    len = 1;
                 }
                 Some(8) if m.len() >= 2 && !akita => {
                     let script = match m[1] {
