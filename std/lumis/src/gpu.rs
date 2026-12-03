@@ -314,9 +314,13 @@ impl Gpu {
         // SAFETY: the overlays and the tile map at their places in Lumis's part of the block (`open` checked the overlays; the map's 2^12 bytes under COVER_AT hold tpr x rows tiles of a 1344 x 2992 frame, 42 x 94), this thread's alone now.
         let (black, white, map) = unsafe { (core::slice::from_raw_parts(self.base.add(self.ink_at), w * h * 3), core::slice::from_raw_parts(self.base.add(self.bg_at), w * h * 3), core::slice::from_raw_parts_mut(self.base.add(TILES_AT), 1 << 12)) };
         assert!(tpr * h.div_ceil(t) <= 1 << 12, "the tile map passes its room");
+        // The tile rows of a rect across the worker cores (the owner, 2026-12-03: a finger down redraws the controls whole every pass, and the whole frame's scan on one core was most of a 40 ms pass).
+        use rayon::prelude::*;
         for &(x0, y0, x1, y1) in rects {
-            for ty in y0 / t..y1.min(h).div_ceil(t) {
-                for tx in x0 / t..x1.min(w).div_ceil(t) {
+            let (ty0, ty1, tx0, tx1) = (y0 / t, y1.min(h).div_ceil(t), x0 / t, x1.min(w).div_ceil(t));
+            map[ty0 * tpr..ty1 * tpr].par_chunks_mut(tpr).enumerate().for_each(|(i, row_map)| {
+                let ty = ty0 + i;
+                for tx in tx0..tx1 {
                     let mut touched = false;
                     'scan: for y in ty * t..((ty + 1) * t).min(h) {
                         let row = (y * w + tx * t) * 3..(y * w + ((tx + 1) * t).min(w)) * 3;
@@ -325,9 +329,9 @@ impl Gpu {
                             break 'scan;
                         }
                     }
-                    map[ty * tpr + tx] = touched as u8;
+                    row_map[tx] = touched as u8;
                 }
-            }
+            });
         }
     }
 
