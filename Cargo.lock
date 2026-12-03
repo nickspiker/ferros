@@ -1249,6 +1249,7 @@ name = "ferros-payload-map"
 version = "0.1.0"
 dependencies = [
  "ahau_core",
+ "ferros_console",
  "ferros_detail",
  "ferros_faces",
  "ferros_glow",

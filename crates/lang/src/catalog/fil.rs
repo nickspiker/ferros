@@ -34,6 +34,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageClock => "orasan",
         Msg::PageLanguage => "wika",
         Msg::PageAbout => "tungkol dito",
+        Msg::PageLog => "talaan",
         Msg::PageSound => "tunog",
         Msg::PageDeveloper => "developer",
         // ---- a link's state ----

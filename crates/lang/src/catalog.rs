@@ -78,6 +78,8 @@ messages! {
     PageClock,
     PageLanguage,
     PageAbout,
+    /// The kernel's console (2026-12-03): the Log page.
+    PageLog,
     /// The sound page: the speaker, microphone and buzz tests (owner, 2026-11-24).
     PageSound,
     PageDeveloper,

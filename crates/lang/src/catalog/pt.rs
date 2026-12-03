@@ -34,6 +34,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageClock => "relógio",
         Msg::PageLanguage => "idioma",
         Msg::PageAbout => "sobre",
+        Msg::PageLog => "registro",
         Msg::PageSound => "som",
         Msg::PageDeveloper => "desenvolvedor",
         // ---- a link's state ----

@@ -127,6 +127,7 @@ fn lock() {
 }
 fn unlock() {
     use core::sync::atomic::Ordering::Relaxed;
+    console_bell();
     let held = crate::platform::cntpct().wrapping_sub(LOCK_AT.load(Relaxed));
     if held > LOCK_HOLD_MAX.load(Relaxed) {
         LOCK_HOLD_MAX.store(held, Relaxed);
@@ -2367,6 +2368,8 @@ const SYS_BASE: u64 = 48;
 const SYS_SHARE: u64 = 49;
 /// sound(op, …) (2026-11-29, docs/AUDIO.md "The level tree"; ferros_sys `sound`): the sound's level tree's kist nodes, kept in the device's settings (settings.rs `SOUND_NODES`), and the audio service's word on what plays. Op 0, a Settings holder (x1 its token): every kist that has played into x2/x3, `NODE` bytes each ([thing 32][down u8][muted u8]), in the order they first played → how many (whole records past the buffer are not written). Op 1, a Settings holder (x1): the node at x2 ([thing 32][down u8][muted u8]) set and kept (x3 = 1: set and not yet kept, a dial under a finger, kept by the call at the lift) → 0; ERR for a thing that has never played. Op 2, the audio service (by its name, a system process): x1 the classes playing now, a bit each (ferros_sys audio `class_bit`), which the volume keys move by (`rocker`) → 0. Op 3, the audio service: the process of epoch x1 has no stream left, so the sound mark it received for that process ends (the bead and the permissions page; `use_end`) → 0, also with none. ERR for anything else. SYS_CALLER x2 = 2 answers the audio service a caller's node at each OPEN (`sound_node_of`).
 const SYS_SOUND: u64 = 50;
+/// console(buf, len, word) (2026-12-03; owner: "we do need to show the log in settings"): the console's text since the position the word at `word` holds, into `buf`, for a Settings holder that is not a kist (the map's Log page); the word moved to where the copy ends.
+const SYS_CONSOLE: u64 = 51;
 #[path = "share.rs"]
 mod share;
 #[path = "notify.rs"]
@@ -7905,6 +7908,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 bell_register(p, pi, source, f.x[1], PUCKS_LIVE.load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_GPU_CAMERA && p.cspace.iter().any(|c| matches!(c.object, Object::Dma(i) if DMA[i].name == "arena")) {
                 bell_register(p, pi, source, f.x[1], BELL_COUNT[source].load(core::sync::atomic::Ordering::Acquire))
+            } else if source == BELL_CONSOLE && !p.kist && caller_holds(p) & CALLER_SETTINGS != 0 {
+                bell_register(p, pi, source, f.x[1], CONSOLE_RUNG.load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_FRONT && holds_surfaces(p) {
                 // The display's own word, read by the kernel and never written (`BELL_FRONT`): kept with the bells' words for its process's life and for `held_in`, nothing written into it now.
                 match p.word(f.x[1]) {
@@ -8286,6 +8291,30 @@ fn el0_trap(f: &mut Frame) -> u64 {
             crate::sensorlink::scope_copy(end, n, &mut b);
             p.write(f.x[0], &b);
             f.x[0] = b.len() as u64;
+            0
+        }
+        SYS_CONSOLE => {
+            // The console's bytes since the position in the word at x2, into the buffer at x0 (x1 long), for a Settings holder that is not a kist (the map's Log page); the word moved to the position the copy ends at, so the next call carries on from there, past whatever the ring let go of.
+            f.x[0] = if p.kist || caller_holds(p) & CALLER_SETTINGS == 0 {
+                ERR
+            } else if let Some(addr) = p.word(f.x[2]) {
+                let at = unsafe { core::ptr::read_volatile(addr as *const u64) };
+                let w = kk.console.pos();
+                // WHY the bound: the position is the caller's word, and `since` counts back from the write position; a position past it would count back past the ring's start. PROOF: nothing past `w` was written, so a word there reads the same as `w`.
+                let (a, b) = kk.console.since(if at > w { w } else { at });
+                let from = w - (a.len() + b.len()) as u64;
+                // WHY the bound: the buffer is the caller's, and the ring may hold more than it takes; the rest comes with the next call.
+                let room = f.x[1] as usize;
+                let mut v: Vec<u8> = Vec::with_capacity(room.min(a.len() + b.len()));
+                v.extend_from_slice(&a[..a.len().min(room)]);
+                v.extend_from_slice(&b[..b.len().min(room - v.len())]);
+                p.write(f.x[0], &v);
+                unsafe { core::ptr::write_volatile(addr as *mut u64, from + v.len() as u64) };
+                v.len() as u64
+            } else {
+                p.bad_buf(f.x[2], 8, true);
+                ERR
+            };
             0
         }
         SYS_FACTS => {
@@ -9021,7 +9050,21 @@ const BELL_GPU_CAMERA: usize = 15;
 const BELL_ID_STATE: usize = 16;
 /// The app in front (2026-11-18, `stop_front`, WINDOWS.md "Stop"), for the holder of the `surfaces` region (the display): not a bell the kernel rings but a word the display keeps and the kernel reads, the app window in front as the display last composed it, its surface slot in bits 0-7, its generation in 8-15, bit 16 set (0 none). Read at power + volume down, so the stop needs nothing of the display at that moment.
 const BELL_FRONT: usize = 17;
-const BELLS: usize = 18;
+/// The console's (2026-12-03), for a Settings holder that is not a kist (the map's Log page): its word the console's write position, rung when the kernel's lock is released after the console moved (`console_bell`).
+pub const BELL_CONSOLE: usize = 18;
+const BELLS: usize = 19;
+/// The console's write position last rung into its bell (`console_bell`).
+static CONSOLE_RUNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The console moved since its bell last rang: rung with the write position (`BELL_CONSOLE`).
+/// At the kernel lock's release, still under it: the console's writers are many (every `console.extend_from_slice`), the release one place, and the write position one load to compare.
+fn console_bell() {
+    let w = k().console.pos();
+    if CONSOLE_RUNG.load(core::sync::atomic::Ordering::Relaxed) != w {
+        CONSOLE_RUNG.store(w, core::sync::atomic::Ordering::Relaxed);
+        bell_ring(BELL_CONSOLE, w);
+    }
+}
 /// The lock epoch last rung into the identity's bell (`identity_bell`).
 static IDENTITY_RUNG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The identity's bell word as last rung (`identity_ring`): bits 0 to 7 SYS_UNLOCK op 0's answer (bit 0 an identity unlocked, bit 1 the device bound, bit 2 the person key held), the change count above bit 8.

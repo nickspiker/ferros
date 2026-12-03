@@ -1227,7 +1227,7 @@ enum Choice {
 }
 
 /// The settings pages, the ring a swipe goes round (Photon's split, photon docs/settings-panel.md; owner, 2026-11-05: "I like the page scopes and your organization"); a page for each link after Connections (owner, 2026-11-07: a radio's numbers and config, reached from its console circle by a drag toward the centre, or from Connections). Developer is a page only on development builds, or once the twelve taps made it one. The torch after the battery (owner, 2026-11-11: its brightness, strobe, lit share and timeout; QUICK.md "Quick pages"), opened by a tap on its quick circle as well (a drag down from it, since 2026-11-12, is its level), as Appearance, the look's one page, is by a tap on the brightness ring. The clock after them (docs/RADIO-CONTROLS.md): its time, zone and sources. The language after the clock, as the zone's twin (SETTINGS.md). The Deck, first named Items (owner, 2026-11-12: "make sure it says items in settings, not kists"): everything on the deck as a circle, by kind, each row opening its card. These are the pages' keys (the code finds a page by them); what a person reads is `page_title`.
-const PAGES: [&str; 25] = ["appearance", "units", "keyboard", "security", "Android", "deck", "helm", "permissions", "fleet", "people", "power", "connections", "cellular", "WiFi", "Bluetooth", "NFC", "GPS", "USB", "battery", "sound", "torch", "clock", "language", "about", "developer"];
+const PAGES: [&str; 26] = ["appearance", "units", "keyboard", "security", "Android", "deck", "helm", "permissions", "fleet", "people", "power", "connections", "cellular", "WiFi", "Bluetooth", "NFC", "GPS", "USB", "battery", "sound", "torch", "clock", "language", "about", "log", "developer"];
 /// Whether this is a development build (the display's own test, `FERROS_PRODUCTION` unset): Developer is always a page there.
 const DEV: bool = option_env!("FERROS_PRODUCTION").is_none();
 /// Whether it starts looking like one (the orange hairlines, as the display's): FERROS_RELEASE_LOOK set gives a development build the release look for screen captures (owner, 2026-11-10), its tools kept.
@@ -1268,6 +1268,7 @@ fn page_title(key: &'static str) -> &'static str {
         "clock" => Msg::PageClock,
         "language" => Msg::PageLanguage,
         "about" => Msg::PageAbout,
+        "log" => Msg::PageLog,
         "battery" => Msg::Battery,
         "sound" => Msg::PageSound,
         "torch" => Msg::Torch,
@@ -1730,6 +1731,10 @@ struct Map {
     pan: Option<(f64, f64, f64, f64, f64)>,
     /// Each page's content height as last laid out, for how far it scrolls.
     page_h: [i64; PAGES.len()],
+    /// The console's text the Log page holds: the kernel's ring as it keeps it, read since `LOG_AT` (`log_take`).
+    log: Vec<u8>,
+    /// Whether the Log page follows the console's end: opened at it; a scroll that leaves the end stops the following, one back to the end starts it again.
+    log_follow: bool,
     /// The drag on the settings: which way it is locked (0 not yet, 1 across, 2 up and down), where the strip and the scroll stood at the touch, and the last three frames' movements up and down.
     swipe: u8,
     drag_base: (i64, i64),
@@ -2075,6 +2080,10 @@ static CLAIMS_WORD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 static KISTS_WORD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The kernel's bells (ferros_sys::bell, SYS_BELL): each link's change count in LINKS' order (its measures, tracks and detail), then the facts' (`ferros_sys::BELL_FACTS`: the battery, the processes, the vault's keys, the chip's heat), written here by the kernel at every change. The main loop draws the page that shows one again when it moves, nothing asked on a timer (owner, 2026-11-10: "1s poll can desync too").
 static BELLS: [core::sync::atomic::AtomicU64; ferros_sys::BELL_FACTS as usize + 1] = [const { core::sync::atomic::AtomicU64::new(0) }; ferros_sys::BELL_FACTS as usize + 1];
+/// The console's bell (`ferros_sys::BELL_CONSOLE`): the kernel writes the console's write position into it at every change, so the Log page draws again as lines come.
+static CONSOLE_BELL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The Log page's place in the console: the position its text runs to, moved by the kernel at each read (`ferros_sys::console_since`).
+static LOG_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// `gps_watch`'s copy published under `GPS_SEQ`.
 fn gps_publish(v: Option<Option<GpsFix>>) {
@@ -3780,6 +3789,66 @@ impl Map {
         (title, title + (3 * uq >> 8), cy + r - (4 * uq >> 8))
     }
     /// How far page `p` scrolls: what of it does not fit its band.
+    /// The console's text since the Log page last read it, onto `log` (kernel SYS_CONSOLE), as much as the kernel's ring holds: what `log` holds past the ring's length goes, from a line's start, so the page shows the console as the kernel keeps it and no more.
+    /// A move of the position larger than the bytes given is text the ring let go of before this read: an ellipsis line stands for it.
+    fn log_take(&mut self) {
+        let mut buf = [0u8; 1 << 12];
+        loop {
+            let before = LOG_AT.load(core::sync::atomic::Ordering::Relaxed);
+            let Some(n) = ferros_sys::console_since(&mut buf, &LOG_AT) else { return };
+            let after = LOG_AT.load(core::sync::atomic::Ordering::Relaxed);
+            if after - before > n as u64 {
+                self.log.extend_from_slice("\u{2026}\n".as_bytes());
+            }
+            self.log.extend_from_slice(&buf[..n]);
+            if n < buf.len() {
+                break;
+            }
+        }
+        if self.log.len() > ferros_console::RING {
+            let cut = self.log.len() - ferros_console::RING;
+            let cut = self.log[cut..].iter().position(|&c| c == b'\n').map_or(cut, |k| cut + k + 1);
+            self.log.drain(..cut);
+        }
+    }
+    /// The console's lines, the last one's newline not making an empty line after it.
+    fn log_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+        text.strip_suffix(b"\n").unwrap_or(text).split(|&c| c == b'\n')
+    }
+    /// Where a Log row's line breaks, as `row` breaks a row's words: at `fits` bytes, back at the last space when there is one, on a character boundary.
+    /// As `row` has it: a line that takes nothing would never end the caller's loop, so at least one character goes.
+    fn log_cut(rest: &str, fits: usize) -> usize {
+        let cut = if rest.len() <= fits {
+            rest.len()
+        } else {
+            let mut f = fits;
+            while !rest.is_char_boundary(f) {
+                f -= 1;
+            }
+            rest[..f].rfind(' ').map_or(f, |k| k + 1)
+        };
+        if cut == 0 { rest.chars().next().map_or(rest.len(), char::len_utf8) } else { cut }
+    }
+    /// The Log page's height as `draw_page` lays it out (the same wrap, `log_cut`, at the note size): its rows a line's height apart, then a unit and a half under the last and a unit to the page's end.
+    /// The words run from the card's gutter to its edge: the card a unit inside the half width either side (sheet.rs), the words a unit inside that.
+    fn log_height(&self) -> i64 {
+        let uq = self.unit();
+        let uu = |n: i64, d: i64| n * uq / (d << 8);
+        let fits = ((self.w - 4 * (uq >> 8)) * 8 / (uu(7, 8) * 5)) as usize;
+        let mut rows = 0i64;
+        for line in Self::log_lines(&self.log) {
+            let line = alloc::string::String::from_utf8_lossy(line);
+            let mut rest = line.trim_end();
+            loop {
+                rest = rest[Self::log_cut(rest, fits)..].trim_start();
+                rows += 1;
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        rows * uu(3, 2) + uu(3, 1)
+    }
     fn scroll_max(&self, p: usize) -> i64 {
         let (_, top, bottom) = self.bands();
         (self.page_h[p] - (bottom - top)).max(0)
@@ -5441,6 +5510,40 @@ impl Map {
                     None => Msg::BootloaderNotRead,
                 };
                 row(self, b, &mut y, note, grey(), tr(lock), None);
+            }
+            "log" => {
+                // The kernel's console as it keeps it (owner, 2026-12-03: "we do need to show the log in settings"; what `diag console kept` shows), the newest line last, each line wrapped as a row's words are, a line's height apart, on one card of its own.
+                // Drawn only where it falls within a reach of the band: the lines above and below are counted for the page's height and cost the display nothing.
+                // The card is drawn by hand, not thru `row`, so its ground can be bounded the same way while the page's height stays the text's (`log_height` measures this layout).
+                // WHY the bounds: the display rasterises a ground whole, and one the ring's length tall took it 33 ms a pass, 10 frames a second (2026-12-03). PROOF: the band is what the page shows, so nothing a reach beyond it is ever seen.
+                self.log_take();
+                let px = note;
+                let (_, top, bottom) = self.bands();
+                let fits = ((edge - gut) * 8 / (px * 5)) as usize;
+                let (step, reach) = (uu(3, 2), uu(8, 1));
+                let text = core::mem::take(&mut self.log);
+                let first = y;
+                for line in Self::log_lines(&text) {
+                    let line = alloc::string::String::from_utf8_lossy(line);
+                    let mut rest = line.trim_end();
+                    loop {
+                        let cut = Self::log_cut(rest, fits);
+                        if y + reach >= top && y - reach <= bottom {
+                            b.text(gut, y, px as u16, sh.look.note, 0, rest[..cut].trim_end());
+                        }
+                        rest = rest[cut..].trim_start();
+                        y += step;
+                        if rest.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                let last = y - step;
+                // The ground after the rows (it lies behind them), from two units over the first to a unit and a half under the last, within the reach either side of the band.
+                let within = |v: i64| if v < top - reach { top - reach } else if v > bottom + reach { bottom + reach } else { v };
+                sh.ground(b, within(first - uu(2, 1)), within(last + uu(3, 2)), false, None);
+                y += uu(3, 1);
+                self.log = text;
             }
             "deck" => {
                 // Everything on the deck, each row opening its card (`card`): what it is, who made it, its rights as switches (owner, 2026-11-08: per kist, its rights; a tap changes the answer for every device of the person's, and a kist running is killed and started again with the answers as they now stand), stop, update and unstow.
@@ -7785,6 +7888,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         panned: false,
         pan: None,
         page_h: [0; PAGES.len()],
+        log: Vec::new(),
+        log_follow: true,
         swipe: 0,
         drag_base: (0, 0),
         dys: [0; 3],
@@ -8103,6 +8208,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut last_app_check = 0u64;
     // The bells as the pages were last drawn with them (BELLS), the radios' switches (preference 15) likewise, and the second the clock or About last drew (`tick`).
     let mut bells_seen = [0u64; ferros_sys::BELL_FACTS as usize + 1];
+    // The console's bell as the Log page was last drawn with it, and whether the Log page was on show at the last pass (`log_follow`).
+    let mut console_seen = 0u64;
+    let mut log_open_seen = false;
+    // The Log page's scroll as the last pass left it: moved since, the person scrolled it (the page's own landing on the end sets it too).
+    let mut log_scroll_seen = 0i64;
+    // Whether the console moved since the Log page last drew it.
+    let mut log_moved = false;
     let mut radios_seen = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF);
     // The torch as last drawn: its answer and its four settings (preferences 42-45).
     const TORCH_PREFS: [u64; 4] = [ferros_sys::PREF_TORCH_LEVEL, ferros_sys::PREF_TORCH_STROBE, ferros_sys::PREF_TORCH_DUTY, ferros_sys::PREF_TORCH_TIMEOUT];
@@ -8212,6 +8324,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             console(grants, b"map: the kernel has no bells\n");
             break;
         }
+    }
+    // The console's bell (SYS_BELL, `BELL_CONSOLE`): the kernel writes the console's write position into CONSOLE_BELL at every change.
+    if !ferros_sys::bell(ferros_sys::BELL_CONSOLE, &CONSOLE_BELL) {
+        console(grants, b"map: the kernel has no console bell; the Log page draws as it opens\n");
     }
     // FERROS_MAP_START=drag: a synthetic finger instead of the touch server for the first 192 passes — two seconds after start (past the display's first full frame), a pan through the air and back, so the frame pacing can be measured with no one at the panel (it logs passes, draws and the rate).
     let mut synth = 0u32;
@@ -8456,6 +8572,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     }
                 }
             }
+        }
+        // The console moved (CONSOLE_BELL): the Log page drawn again while it shows, at the pass's end (`log_moved`).
+        let cv = CONSOLE_BELL.load(core::sync::atomic::Ordering::Acquire);
+        if cv != console_seen {
+            console_seen = cv;
+            log_moved |= open && page == "log";
         }
         // A radio switched on or off (preference 15, from here or from a status circle): its switch and state on Connections and on its page.
         let radios = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF);
@@ -9244,6 +9366,28 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         prev = cur;
         // Locked to the panel while a finger is down: each pass starts when the display's next frame has started (op 24, `frame wait`), so the touch is read fresh right after a refresh begins and the update is ready for the next one — one update a refresh while it fits, every other refresh (steady, no beat) when it does not. Was a fixed 1/120 s after the work: a period of work + 8.3 ms, about 60 a second (2026-10-24); the display replies to a frame before drawing it, so the frame call itself paces nothing. A thirtieth at rest.
         // The screen off: no frame starts, so a settle waiting on them never steps and `frame wait` came back each refresh period with nothing done, 120 passes a second in the dark, the X3 near full (2026-11-10). Dark, the map rests an eighth of a second a pass and a settle carries on when the frames do.
+        // The Log page (owner, 2026-12-03): opened at the console's end and following it; a scroll the person made (a drag or its fling, not the landing) that left the end stops the following, one back to the end starts it again.
+        // The console moved (`log_moved`): while the page follows, its text is taken and its height measured before the draw (`log_height`), so the landing and the new lines come in one frame; drawn once no finger is down and nothing settles, and left for the next draw otherwise.
+        let log_open = matches!(map.view, View::Open(_)) && PAGES[map.page] == "log";
+        if log_open {
+            if !log_open_seen {
+                map.log_follow = true;
+                log_moved = true;
+            } else if map.scroll != log_scroll_seen {
+                map.log_follow = map.scroll + (map.unit() >> 8) >= map.scroll_max(map.page);
+            }
+            if log_moved && held == 0 && !map.settling {
+                if map.log_follow {
+                    map.log_take();
+                    map.page_h[map.page] = map.log_height();
+                    map.scroll = map.scroll_max(map.page);
+                }
+                map.draw();
+                log_moved = false;
+            }
+            log_scroll_seen = map.scroll;
+        }
+        log_open_seen = log_open;
         let dark = ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1;
         if dark {
             sleep_until(now() + freq() / (1 << 3));

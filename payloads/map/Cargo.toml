@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
+# The kernel's console ring, for how much of it the Log page holds (RING).
+ferros_console = { path = "../../crates/console" }
 # A link's detail document (docs/RADIO-CONTROLS.md).
 ferros_detail = { path = "../../crates/detail" }
 # The heap the links' detail documents are read in (ferros_sys::detail, docs/RADIO-CONTROLS.md).

@@ -113,6 +113,7 @@ pub mod nr {
     pub const BASE: u64 = 48;
     pub const SHARE: u64 = 49;
     pub const SOUND: u64 = 50;
+    pub const CONSOLE: u64 = 51;
 }
 
 /// Notes: what a kist has waiting on the person (kernel SYS_NOTIFY, docs/NOTIFY.md; owner, 2026-11-12: "I think we try it with the in view, it can notify me, out of view, silent"). A note is a VSF document (ferros_kist::note). A kist posts and withdraws its own, with no capability (the kernel knows it by its capsule); the deck (a Settings holder that is not a kist) lists them, rings on them and clears them as the person looks.
@@ -1856,6 +1857,9 @@ pub const BELL_GPU_CAMERA: u64 = 15;
 /// The app in front (2026-11-18, docs/WINDOWS.md "Stop"), for the holder of the `surfaces` region (the display): not a bell the kernel rings but the display's own word, which the kernel reads at power + volume down to end the app in front without asking the display anything (`bell_front`, `front_word`).
 pub const BELL_FRONT: u64 = 17;
 
+/// The console's (2026-12-03), for a Settings holder that is not a kist (the map's Log page): the console's write position, as `console_since` counts it, at every change.
+pub const BELL_CONSOLE: u64 = 18;
+
 /// The display's word for the app window in front (`BELL_FRONT`): its surface slot in bits 0-7, its generation in 8-15, bit 16 set; 0 with none.
 pub const fn front_word(slot: usize, generation: u8) -> u64 {
     1 << 16 | (generation as u64) << 8 | slot as u64
@@ -1895,6 +1899,14 @@ pub const fn surface_generation(word: u64, k: usize) -> u8 {
 /// A doorbell on what the settings pages show (kernel SYS_BELL; owner, 2026-11-10: "Needs a doorbell"): the kernel writes `source`'s change count into `word` now and whenever it changes, waking whatever waits on it (`wait_world`). Source 0-5 a link (its measures, tracks and detail, as its driver sets them, and emptied as it ends), `BELL_FACTS` the facts. A reader that compares the word to the count it last drew with knows to draw again, and asks nothing on a timer. False for no such source, or a kernel without bells.
 pub fn bell(source: u64, word: &core::sync::atomic::AtomicU64) -> bool {
     svc(nr::BELL, source, off(word as *const _ as *const u8), 0, 0, 0) == 0
+}
+
+/// The console's text since the position `at` holds, into `buf` (kernel SYS_CONSOLE; 2026-12-03, the map's Log page), for a Settings holder that is not a kist: how many bytes came, `at` moved to where they end, so the next call carries on from there.
+/// A move of `at` larger than the bytes given says the ring let go of the rest before they were read.
+/// None from a kernel without it, or for anyone else.
+pub fn console_since(buf: &mut [u8], at: &core::sync::atomic::AtomicU64) -> Option<usize> {
+    let r = svc(nr::CONSOLE, off(buf.as_mut_ptr()), buf.len() as u64, off(at as *const _ as *const u8), 0, 0);
+    (r != ERR).then_some(r as usize)
 }
 
 /// The kist launches that did not start (kernel SYS_NOT_STARTED; owner, 2026-11-11: Mahere's circle tapped, nothing opened, "it looked stuck"). Init answers a launch "started" as soon as it is queued (ferros_kist::launch::STARTED); the kernel then reads the capsule from the vault, checks it and sizes its arc, and a launch that fails there is kept here, one record a capsule, until that kist next starts; a kist that started and then ended by a fault, a panic or a kill from outside is kept the same way; and the kists alive now (`live`). For the Settings holder alone (the map), as the claims' users list.
