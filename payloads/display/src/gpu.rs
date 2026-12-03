@@ -8,6 +8,7 @@ use crate::gpu_layout::*;
 use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, BAKED, CLEAR, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ferros_sys::gpu::queue::{Job, Queue, S_DONE};
+use ferros_sys::gpu::Cached;
 
 /// The display's grants past init's (the kernel's, process.rs `build_from`): 27 use gpu, 28 its GPU block. Empty slots when no GPU service ran at its start (after a jump): then nothing here ever starts.
 const S_GPU: u64 = 27;
@@ -31,6 +32,12 @@ static BELL: AtomicU64 = AtomicU64::new(0);
 /// The windows' surfaces the view should name and does name: a nibble a surface slot, its generation (0 not named).
 static VIEW_WANT: AtomicU64 = AtomicU64::new(0);
 static VIEW_NAMED: AtomicU64 = AtomicU64::new(0);
+/// The phases on the GPU (docs/GPU.md "GPU-cached buffers (2026-12-03)"): wanted GPU-cached (1, the default) or coherent (0, op 86's 6, the measure against it), and what the GPU service was last told (`UNSAID` before the first).
+/// They qualify for the cached mapping because no CPU cache ever holds a line of them: the CPU maps them non-cacheable (the kernel's cachemap `DISPLAY_PHASES`), so NEON's writes, the check's reads and the glass console's spans all go to DRAM, and the GPU's land there at each job's end flush, before its `DONE`, where the panel's engine reads them.
+/// Nothing else of the display's is declared cached: its block holds what the CPU writes and the GPU reads (the front layer, the tables, the kernels' words) and what the GPU writes and the CPU reads (the check), and the windows it composes are read by NEON too.
+static PHASES_WANT: AtomicU64 = AtomicU64::new(1);
+static PHASES_SAID: AtomicU64 = AtomicU64::new(UNSAID);
+const UNSAID: u64 = 2;
 /// The queue and the kernel's handle, made by the GPU thread before `STATE` says `READY` (Release), used by the render thread alone after it reads `READY` (Acquire).
 struct Ctx {
     q: Queue,
@@ -66,6 +73,11 @@ pub fn start(grants: u64) {
 
 /// Op 86 `gpu compose [what u8: 0 off, 1 on, 2 toggle, 3 ask]` → [0][on u8][state u8: 0 not started, 2 ready, 3 failed].
 pub fn op(what: u8) -> [u8; 3] {
+    // 5 the phases GPU-cached (the default), 6 coherent (a measure): told to the GPU service by the GPU thread once it is ready.
+    if what == 5 || what == 6 {
+        PHASES_WANT.store((what == 5) as u64, Ordering::Release);
+        ring();
+    }
     let was = ON.load(Ordering::Acquire);
     let on = match what {
         0 => false,
@@ -137,6 +149,21 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                     l.flush();
                 }
                 // Asked again at once if it changed meanwhile.
+                continue;
+            }
+            let want = PHASES_WANT.load(Ordering::Acquire);
+            if want != PHASES_SAID.load(Ordering::Acquire) {
+                let ok = ferros_sys::gpu::cached(ferros_sys::cap(grants, S_GPU), &Cached { phases: want == 1, ..Cached::COHERENT });
+                let mut l = crate::Log { grants, buf: [0; 256], n: 0 };
+                l.s(match (ok, want == 1) {
+                    (true, true) => b"display: the phases GPU-cached on the GPU\n",
+                    (true, false) => b"display: the phases coherent on the GPU\n",
+                    // A service from before op 8 refuses it: everything it maps stays coherent, as before.
+                    (false, _) => b"display: the GPU service kept the phases as they were (no op 8)\n",
+                });
+                l.flush();
+                // Said either way, so a refusal is not asked again until op 86 changes what is wanted.
+                PHASES_SAID.store(want, Ordering::Release);
                 continue;
             }
         }

@@ -119,7 +119,7 @@ The question: should fluor's present stage (the display server's per-pixel ODT, 
 - Its present stage is 19 ms of NEON plus 4 ms of copying, in CPU time over 15.7 Mpx (four phases of 4 Mpx), shared by four threads.
 - That is about 1.2 ns of CPU per pixel, roughly 6 ms of CPU and 1.5 ms of wall per phase.
 
-**The GPU** (`gpu.bin` input bit 1, bit 2 for GPU-cached buffers). The proxy has the present stage's shape: a 64-bit pixel in, a 32-bit word out, with 0, 24 or 48 FMAs between, over 1M pixels (a quarter phase).
+**The GPU** (`gpu.bin` input bit 1, bit 2 for GPU-cached buffers, bit 7 for coherent ones since 2026-12-03). The proxy has the present stage's shape: a 64-bit pixel in, a 32-bit word out, with 0, 24 or 48 FMAs between, over 1M pixels (a quarter phase).
 
 | Mapping (GPU side) | 1M pixels | A whole phase (4 Mpx, scaled) |
 |---|---|---|
@@ -178,7 +178,7 @@ Repeated three times, the same every time.
 
 **The GPU's own L2 is not kept coherent** (2026-11-21, GPU-KISTS.md section 3, "The queue's uniforms read stale"): the GPU snoops the CPU's caches on a miss, but nothing drops a line the GPU's L2 already holds when the CPU writes that memory, so a job read what an earlier job had left there (a queue record's uniforms, a pane the CPU rewrote: up to 683 of 2^10 jobs wrong). Every job now ends with the L2 and load-store caches cleaned and invalidated (`ferros_gpuq::END_FLUSH`), not only cleaned: about 50 µs more for an empty job alone, 8 µs a job pipelined, nothing seen on a 6 ms job.
 
-**Not measured yet:** what snooping costs in bandwidth against non-cacheable access.
+**Not measured yet:** what snooping costs in bandwidth against non-cacheable access (the bench's input bit 7 since 2026-12-03, "GPU-cached buffers" below).
 
 ## The present stage on the GPU: bit-exact (2026-11-05)
 
@@ -383,4 +383,38 @@ The verbs (each refused while a GPU service runs; `diag kill gpu` first):
 - `diag pd on g3d-top`: pd_g3d alone, as before.
 The boot still leaves a GPU found down as it is (`Power::Leave`) until the power-on is proven.
 
+## GPU-cached buffers (2026-12-03)
 
+The owner, 2026-12-03: "build it: ferros needs it, Lumis needs it, Photon will like it when we get to beaming"; and the shape of it: "a stack that the GPU flattens into phases; the CPU can touch them and swap them out but shouldn't actually be in the hot path".
+
+**Why.** Every GPU kernel on the Pro moves bytes at 14 to 17 GB/s whatever its arithmetic (Lumis's develop, compose and stack kernels; the present-stage proxy above, 17 GB/s), about a third of what the LPDDR5X gives. Every client's memory has been mapped coherent (MEMATTR index 6, the shared type): each miss of the GPU's snoops the CPU's caches and nothing of it is the GPU's L2's to keep. The proxy above ran 1.06 ms non-cacheable against 0.69 ms with its input GPU-cached; coherent against either was never measured (now the bench's input bit 7).
+
+**The rule.** A buffer may be mapped GPU-cached (index 0: write-back in the GPU's L2, snooping nothing) only when no CPU cache holds a line of it that matters while the GPU uses it:
+- **No dirty line.** The CPU never writes it thru its caches while a GPU job may hold it, and the lines of its last CPU write (the kernel's zeroing when it gave the frames included) are in DRAM before the first GPU job. A GPU write at index 0 never reaches the CPU's caches, so a dirty line evicted after the job's end flush writes the old bytes over the GPU's.
+- **No stale line read.** Nothing reads it after a GPU write thru the CPU's caches: not the CPU, and not a GPU mapping that snoops them (a snoop that hits answers from the CPU's line, which is how the 2026-11-05 test read the CPU's newer words), unless those lines are invalidated first. Clean lines a CPU prefetcher pulls in thru a write-back mapping are harmless under this: nothing reads them.
+
+In practice: what the GPU writes and the GPU or the panel's engine reads, or what another DMA master writes and the GPU reads. Everything the CPU writes thru its caches and the GPU reads (plan words, queue records, uniforms, kernels' words, CPU-drawn surfaces) and everything the GPU writes and the CPU reads thru its caches stays coherent. The stale-uniforms rule ("Coherency" above, GPU-KISTS.md section 3) is about the GPU's own L2 and holds for both mappings; the GPU's side needs nothing new: every job ends with END_FLUSH (the L2 and the load-store caches cleaned and invalidated, `ferros_gpuq::END_FLUSH`), so at a job's start the L2 holds nothing of a client's and at its end everything it wrote is in DRAM, before its `DONE`.
+
+**Who chooses.** The client that owns the buffer, as it registers it with the GPU service: op 8 on `gpu`. Not the kernel's stamp: the stamp is the kernel's word on what memory a client holds, which the service trusts; the attribute is the client's word on how it uses its own memory, and it reaches nothing of anyone else's (its block's frames and its surfaces in its own space, the phases in the display's), so it rides the request as op 5's camera byte does, and needs no kernel change. A client that breaks the rule reads its own stale bytes and shows its own stale pixels, nobody else's.
+
+**The API** (ferros_sys::gpu): `Cached { phases, surfaces, frames }` (the display's phases; a bit a surface slot; a bit a 2 MiB frame of the caller's block from its start, `set_frames(first, n)`), sent by `gpu::cached(service, &c)` or `Queue::cached(&c)`. On the wire: `[8][flags u8: bit 0 the phases][surfaces u32][n u8][n × (first frame u32, frames u32)]`, the cached frames as runs, `[0]` or `[1]` back. Each request states the whole and what it leaves out is coherent; a client that never sends one is mapped as before, and each new client of a slot starts coherent (and with its camera cached, op 5's default, which a slot's last client could leave cleared until now).
+
+**The service** (payloads/gpu serve.rs `tables`): each leaf takes its attribute from the slot's `Cached`: a block's frames (2 MiB level-2 entries), a surface in its owner's space (4 KiB pages), the phases (2 MiB). A changed declaration makes the tables again and installs them at once when the group runs (LOCK and FLUSH_PT, which clean and invalidate the L2: op 5's path). The windows the display composes stay coherent in its view whatever their owners declared, as does the fixed arena of a kernel from before 2026-11-13.
+
+**Which buffers qualify today:**
+
+| Buffer | On the GPU | Why |
+|---|---|---|
+| A camera view (since 2026-11-20, op 5) | cached | the camera's DMA writes it, the kernel cleans and invalidates its frames as it gives them (process.rs `cam_ask`), the GPU reads it |
+| The display's phases | cached from today; op 86's 6 back to coherent, 5 cached again (the measure) | the CPU maps them non-cacheable (cachemap `DISPLAY_PHASES`, the kernel's own map of them too), so no CPU cache ever holds a line: NEON's writes, the check's reads and the glass console's spans go to DRAM, the GPU's land there at each job's end flush, and the panel's engine reads DRAM, never snooping (GPU-COMPOSE.md knob 17). NEON writes phase j while the GPU writes k ≠ j (GPU-COMPOSE.md R5): disjoint 16 MiB buffers. |
+| The display's block | coherent | the front layer, the bake's tables and the kernels' words (the CPU writes, the GPU reads), the check (the GPU writes, the CPU reads). Its workgroup storage (`SHARED_AT`, the layered kernel's scratch) is the GPU's alone and qualifies with the clean below. |
+| A client's surface (Lumis's developed frame, Mahere's map, every kist's window) | coherent | the display composes windows on NEON too (the crossover, one frame in 2^5 the other way, every frame step 2 does not take), reading thru its caches: a line kept from one pass would show over the GPU's next write, and the display's coherent GPU read would take that line too. A surface qualifies only when no reader snoops: the display composing it on the GPU alone with its view mapping it cached, or invalidating before NEON reads it. |
+| What only the GPU writes and reads in a client's block (Lumis's stack plane in progress, for Lumis to name; scratch; workgroup storage) | cached once its owner opts in, with the clean below | the CPU never touches it |
+
+**The CPU's side.** A CPU that must read a GPU-cached buffer invalidates its own lines of it first (`dc ivac`); a CPU that must write one thru its caches cleans after (`dc cvac`), before the next GPU job. EL0 can do neither (SCTLR_EL2.UCI clear), so either is a kernel service. Today's qualifying buffers need neither: the phases because the CPU's mapping of them is non-cacheable, the camera's view because only the camera writes it and its frames were cleaned as they were given.
+
+The one place a clean is needed is the hand-off of pool frames. The kernel zeroes a GPU block's and a surface's frames as it takes them (frames.rs `take_top`, `dc zva`, and `clean_step`'s zeroing ahead) and leaves the zeros' lines dirty in the CPU's caches; only the camera's take (`clean_invalidate`), the wipe after a jump and the scrub before a reset clean what they zeroed. Under a coherent mapping that is harmless (the GPU's write takes the CPU's line with it); under a cached one a zero line evicted after a job's end flush would overwrite the GPU's bytes. So before block frames or a surface are declared cached, the kernel's take must clean what it zeroed (`dc cvac` after each `dc zva`, as `scrub` and `wipe_step` do: about a tenth of a millisecond a 2 MiB frame, sixteen a surface). That is a kernel change, not made here (no kernel reload in this step). Until it is in, an owner opting such memory in first writes it whole thru its coherent mapping (a GPU job, which takes the CPU's lines with it), then declares it cached.
+
+**What the device should show** (not yet run):
+- The bench, the GPU service stopped first (`diag kill gpu`), then `gpu.bin` spawned as tools/husky-gpu.sh spawns it with input 02 (non-cacheable), 06 (GPU-cached) and 82 (coherent), each line `gpu: bench (mapping): 1048576 pixels, 0 FMAs a pixel: done in … us`, then the service again (`diag "restart gpu"`). Expected: cached under non-cacheable (0.69 against 1.06 ms at the floor clock before); where coherent lands is the snoop's cost on this hardware, the number this section rests on.
+- The display (gpu and display capsules stored, op 86 on, compbench 23's full-screen window): the `display: GPU compose A#… jobs, A#… us the GPU's own` line with the phases coherent (op 86's 6) against cached (5).

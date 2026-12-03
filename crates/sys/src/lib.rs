@@ -708,6 +708,115 @@ pub mod gpu {
     /// The most bytes of phases the service maps.
     pub const PHASES_MOST: u64 = 64 << 20;
 
+    /// Op 8 on `gpu` (docs/GPU.md "GPU-cached buffers (2026-12-03)"): which of the caller's own memory its GPU space maps cached on the GPU (MEMATTR index 0: write-back in the GPU's L2, snooping nothing) instead of coherent (index 6, the default: every miss snoops the CPU's caches).
+    /// `[8][flags u8: bit 0 the display's phases][surfaces u32: bit k surface slot k][n u8][n × (first frame u32, frames u32)]`, the frames 2 MiB each from the start of the caller's GPU block; the reply `[0]`, or `[1]` (malformed, or no slot).
+    /// Each request states the whole: what it leaves out is coherent, and a client that never sends one has everything coherent, as before.
+    /// The client owns the rule for what it names (GPU.md has it): no CPU cache holds a dirty line of it while a GPU job may hold it, and nothing reads it thru the CPU's caches or a snooping mapping after a GPU write without invalidating first.
+    /// The attribute reaches only the caller's own memory, so a client that breaks the rule reads its own stale bytes and shows its own stale pixels, nobody else's.
+    pub const OP_CACHED: u8 = 8;
+    /// Op 8's flag: the display's phases (only the display's space maps them; ignored for any other client).
+    pub const CACHED_PHASES: u8 = 1;
+    /// The most frames a GPU block holds (`super::GPU_BLOCK_MOST`), and the words of `Cached::frames`, a bit a frame.
+    pub const BLOCK_FRAMES: usize = super::GPU_BLOCK_MOST / FRAME as usize;
+    pub const BLOCK_FRAME_WORDS: usize = BLOCK_FRAMES.div_ceil(64);
+    /// The longest op 8 request: its fixed 7 bytes and a range for every other frame, the most ranges a block's frames split into.
+    pub const CACHED_REQUEST_MOST: usize = 7 + 8 * BLOCK_FRAMES.div_ceil(2);
+    const _: () = assert!(BLOCK_FRAMES.div_ceil(2) <= u8::MAX as usize && super::SURFACE_SLOTS <= 32, "op 8: its range count fits its byte, its surfaces their word");
+
+    /// What a client's GPU space maps cached (op 8): the display's phases, its surfaces by slot, its block's frames by their place from the block's start.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Cached {
+        pub phases: bool,
+        pub surfaces: u32,
+        pub frames: [u64; BLOCK_FRAME_WORDS],
+    }
+
+    impl Cached {
+        /// Everything coherent: a client's memory until it says otherwise.
+        pub const COHERENT: Cached = Cached { phases: false, surfaces: 0, frames: [0; BLOCK_FRAME_WORDS] };
+
+        /// Frames `first` to `first + n` of the block cached.
+        /// False past the most frames a block holds: the caller names the range, and there is no frame of a block there.
+        pub fn set_frames(&mut self, first: usize, n: usize) -> bool {
+            // WHY: the range is the caller's (a client's request, or a client building one); the subtraction cannot underflow once `first` is inside.
+            if first > BLOCK_FRAMES || n > BLOCK_FRAMES - first {
+                return false;
+            }
+            for j in first..first + n {
+                self.frames[j / 64] |= 1 << (j % 64);
+            }
+            true
+        }
+
+        /// Whether frame `j` of the block is cached; `j` is under `BLOCK_FRAMES` (a block the kernel gave: at most `GPU_BLOCK_MOST`).
+        pub fn frame(&self, j: usize) -> bool {
+            self.frames[j / 64] >> (j % 64) & 1 == 1
+        }
+
+        /// Whether surface slot `k` (under `SURFACE_SLOTS`) is cached.
+        pub fn surface(&self, k: usize) -> bool {
+            self.surfaces >> k & 1 == 1
+        }
+
+        /// Its op 8 request in `out`, the cached frames as runs in order, and the request's length.
+        pub fn encode(&self, out: &mut [u8; CACHED_REQUEST_MOST]) -> usize {
+            out[0] = OP_CACHED;
+            out[1] = if self.phases { CACHED_PHASES } else { 0 };
+            out[2..6].copy_from_slice(&self.surfaces.to_le_bytes());
+            let (mut n, mut j) = (0, 0);
+            while j < BLOCK_FRAMES {
+                if !self.frame(j) {
+                    j += 1;
+                    continue;
+                }
+                let first = j;
+                while j < BLOCK_FRAMES && self.frame(j) {
+                    j += 1;
+                }
+                // Runs are separated by a frame not cached, so there are at most half the frames of them (rounded up): `out` holds them all.
+                let at = 7 + 8 * n;
+                out[at..at + 4].copy_from_slice(&(first as u32).to_le_bytes());
+                out[at + 4..at + 8].copy_from_slice(&((j - first) as u32).to_le_bytes());
+                n += 1;
+            }
+            out[6] = n as u8;
+            7 + 8 * n
+        }
+
+        /// An op 8 request read, the op byte first.
+        /// None when it is malformed: shorter than its count says, or a range past a block's frames.
+        pub fn read(m: &[u8]) -> Option<Cached> {
+            // WHY each check: the bytes are another process's; a request cut short or naming past a block is refused whole, never applied in part.
+            if m.len() < 7 || m[0] != OP_CACHED {
+                return None;
+            }
+            let n = m[6] as usize;
+            if m.len() < 7 + 8 * n {
+                return None;
+            }
+            let mut c = Cached { phases: m[1] & CACHED_PHASES != 0, surfaces: u32::from_le_bytes(m[2..6].try_into().unwrap()), ..Cached::COHERENT };
+            for r in m[7..7 + 8 * n].chunks_exact(8) {
+                let first = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
+                let count = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
+                if !c.set_frames(first, count) {
+                    return None;
+                }
+            }
+            Some(c)
+        }
+    }
+
+    /// `c` declared to the GPU service granted at `service` (op 8): from the next job on, its GPU space maps what `c` names cached and the rest of its memory coherent.
+    /// Whether the service took it (one from before op 8 refuses it, and everything stays coherent).
+    /// Live, as every call after a queue's open (`queue::Queue`): a service gone since answers ERR at once.
+    pub fn cached(service: u64, c: &Cached) -> bool {
+        let mut msg = [0u8; CACHED_REQUEST_MOST];
+        let len = c.encode(&mut msg);
+        let mut reply = [1u8; 1];
+        let r = super::call_live(service, &msg[..len], &mut reply);
+        r == 1 && reply[0] == 0
+    }
+
     /// What names a client's GPU memory (`Stamp::key`): its epoch and its regions, and for the display the windows it views read-only (their slots and generations). A surface's frames never change while it is held, and a block's only as it grows (the kernel appends frames, its size in its region), so the same key is the same frames.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct Key {
@@ -987,6 +1096,11 @@ pub mod gpu {
                 let mut reply = [1u8; 2];
                 let r = super::super::call_live(self.service, &msg[..3 + 2 * n], &mut reply);
                 r == 2 && reply[0] == 0
+            }
+
+            /// This client's memory declared cached or coherent on the GPU from the next job on (op 8, `super::cached`), and whether the service took it.
+            pub fn cached(&self, c: &super::Cached) -> bool {
+                super::cached(self.service, c)
             }
 
             /// This client's GPU work run as a kist's from now (op 7, a measure: priority 8 and the kists' turns): a client may only give up its standing. Whether the service took it (an older one refuses it).

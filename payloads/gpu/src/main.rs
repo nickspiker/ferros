@@ -115,6 +115,10 @@ const PAGE_RW: u64 = 0x443;
 /// A level-2 block of 2 MiB, read-write (kbase mmu_mode_aarch64.c: an ATE above level 3 ends in 1, ENTRY_IS_ATE_L02, where a level-3 one ends in 3), with the access flag; a client's GPU block's frames (since 2026-11-13).
 const BLOCK_RW: u64 = 0x441;
 const NC: u64 = 5 << 2;
+/// A leaf's attribute for coherent memory: MEMATTR index 6, the shared type, shareable both ways (kbase's mapping for coherent memory): every miss of the GPU's snoops the CPU's caches, and its writes reach them (GPU.md "Coherency").
+const COHERENT: u64 = 6 << 2 | 2 << 8;
+/// A leaf's attribute for GPU-cached memory: MEMATTR index 0, write-back in the GPU's L2, snooping nothing; every job's end flush cleans it to DRAM (GPU.md "GPU-cached buffers (2026-12-03)").
+const CACHED: u64 = 0;
 const NX: u64 = 1 << 54;
 
 /// The MCU's view: its shared interface at G#0400_0000, and where this driver maps a group's suspend buffer and a queue's two user-IO pages (the MCU shared zone, after the interface, before any mapping exists, so no live update is needed).
@@ -269,7 +273,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let regs = ferros_sys::dma(cap(grants, S_REGS)) as usize;
     let base = ferros_sys::dma(cap(grants, S_MEM)) as usize;
     let g = Gpu { regs, grants, f: freq() };
-    // The input's first byte, the run's switches: bit 0 show, 1 the present bench, 2 the bulk buffers GPU-cached, 3 the snoop test, 4 ACE-Lite coherency.
+    // The input's first byte, the run's switches: bit 0 show, 1 the present bench, 2 the bulk buffers GPU-cached, 3 the snoop test, 4 ACE-Lite coherency, 5 the present-stage test, 6 the layer arena, 7 the bulk buffers coherent.
     let in0 = if input_len > 0 { unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + input) as *const u8) } } else { 0 };
     let mut m = Mem::new(base);
     say!(grants, "gpu: GPU_ID G#{:X}, MCU_STATUS G#{:X}\n", g.rd(GPU_ID), g.rd(MCU_STATUS));
@@ -453,7 +457,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The picture a show renders (input bit 0): 1024 x 2048 escape counts, 8 MiB. Mapped with the rest before the address space is installed: the GPU caches its page-table walks in the L2, so a page mapped after it could meet a stale table line.
     let img = m.alloc(IMG_W * IMG_H * 4 / PAGE);
     // Input bit 2: the picture and the bench's buffers cached on the GPU side (MEMATTR index 0, write-back; every compute stream ends with the L2 cleaned and invalidated, `ferros_gpuq::END_FLUSH`), else non-cacheable (index 5).
-    let bulk = if in0 & 4 != 0 { 0 } else { NC };
+    // Input bit 7 (2026-12-03, GPU.md "GPU-cached buffers"): coherent instead (index 6, as every client's memory is mapped unless it says otherwise), whatever bit 2 says: the snoop's cost against the other two, on the same proxy.
+    let bulk = if in0 & 0x80 != 0 { COHERENT } else if in0 & 4 != 0 { CACHED } else { NC };
     as1.map(&mut m, IMG_VA, img, IMG_W * IMG_H * 4 / PAGE, PAGE_RW | bulk | NX, TABLE);
     // The present-stage bench's output (input bit 1): a 32-bit word for each of the 1M 64-bit pixels the picture's 8 MiB holds as its input.
     let bench = m.alloc(BENCH_PX * 4 / PAGE);
@@ -462,7 +467,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let snoop = base + (30 << 20);
     let res = m.alloc(1);
     as1.map(&mut m, SNOOP_NC_VA, snoop, 1, PAGE_RW | NC | NX, TABLE);
-    as1.map(&mut m, SNOOP_CO_VA, snoop, 1, PAGE_RW | 6 << 2 | 2 << 8 | NX, TABLE);
+    as1.map(&mut m, SNOOP_CO_VA, snoop, 1, PAGE_RW | COHERENT | NX, TABLE);
     as1.map(&mut m, RES_VA, res, 1, PAGE_RW | NC | NX, TABLE);
     // The present-stage test (input bit 5): 64 rows of the panel's width as a canvas, the words the kernel writes, and its table buffer (the code table, 64 Ki u16, then five 32 x 32 threshold slabs), GPU-cacheable: written once before any job reads it.
     let canvas = m.alloc(PRESENT_W * PRESENT_H * 8 / PAGE);
@@ -481,7 +486,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let arena_ok = in0 & 0x40 != 0 && arena != 0 && arena != usize::MAX && !windowed;
     let arena_bytes = ferros_sys::dma_size(cap(grants, S_ARENA), ARENA_MOST as u64).map_or(ARENA_BEFORE, |n| n as usize);
     if arena_ok {
-        as1.map(&mut m, ARENA_VA, arena, arena_bytes / PAGE, PAGE_RW | 6 << 2 | 2 << 8 | NX, TABLE);
+        as1.map(&mut m, ARENA_VA, arena, arena_bytes / PAGE, PAGE_RW | COHERENT | NX, TABLE);
     }
     if !g.install(1, as1.root) {
         g.fail("AS1 never went idle");
@@ -969,7 +974,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let t0 = now();
             let finished = run_for("bench", &words[..n], &|| rd32(out + 0x200) == 1, 2000);
             let us = ferros_sys::us_since(t0);
-            say!(grants, "gpu: bench: {px} pixels, {fmas} FMAs a pixel: {} in {us} us ({} ns a pixel); word 0 G#{:X}\n", if finished { "done" } else { "not finished" }, us * 1000 / px as u64, rd32(bench));
+            let mapping = if in0 & 0x80 != 0 { "coherent" } else if in0 & 4 != 0 { "GPU-cached" } else { "non-cacheable" };
+            say!(grants, "gpu: bench ({mapping}): {px} pixels, {fmas} FMAs a pixel: {} in {us} us ({} ns a pixel); word 0 G#{:X}\n", if finished { "done" } else { "not finished" }, us * 1000 / px as u64, rd32(bench));
         }
     }
     // Input bit 0: show it (tools/husky-gpu.sh show). The GPU renders the Mandelbrot set at 1024 x 2048 (up to 256 iterations, real -2.2 to 0.8), the CPU turns the counts into grey on a surface (black in the set, brighter the faster a point escapes: gamma 2, the display's working values), and the display shows it at the app level, in front of the map, for 60 s (the system level is the system's alone, WINDOWS.md "Whose level"). Grant slots for it: 5 use display, 6 a surface.

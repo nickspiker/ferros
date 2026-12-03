@@ -19,6 +19,7 @@
 //! - `[5]`, `[5][cached u8]`: its memory looked at again (a camera view given or taken), `[0][the camera mapped u8]`; from the display, `[5][1][n][n × (surface slot, generation)]` names the windows it composes, which the kernel stamps read-only (ferros_sys `Queue::view`).
 //! - `[6][on u8]`: the GPU's clock held up or let go (a development measure).
 //! - `[7]`: the client runs as a kist from now (a measure; `rotate`).
+//! - `[8][flags u8][surfaces u32][n u8][n × (first frame u32, frames u32)]` (ferros_sys::gpu `Cached`, 2026-12-03, GPU.md "GPU-cached buffers"): which of its own memory its space maps cached on the GPU (MEMATTR index 0) instead of coherent (index 6): the display's phases (flags bit 0), its surfaces by slot, its block's frames; each request the whole, the rest coherent, `[0]` or `[1]`.
 //!
 //! The kists take turns (`rotate`): at each kist job's end, with another kist's work in flight, the kists' groups are ranked by when each was last served, 8 down; the firmware runs the highest with work first.
 //!
@@ -28,7 +29,7 @@ use super::*;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::mem::rd64;
 use ferros_gpuq as q;
-use ferros_sys::gpu::{is_block, is_camera, Key, Stamp, CAMERA_VA, OUTSIDE, SURFACES_PA, UNCHECKED};
+use ferros_sys::gpu::{is_block, is_camera, Cached, Key, Stamp, CAMERA_VA, OUTSIDE, SURFACES_PA, UNCHECKED};
 use ferros_sys::BELL_GPU_CAMERA;
 
 /// Each slot's command stream: 4 pages, room for the deepest queue's jobs and a call's (ferros_gpuq `JOB_WORDS_MOST` words a job, padded to 64 bytes: 17 jobs in flight at most, 4352 bytes).
@@ -110,6 +111,8 @@ struct Slot {
     /// Its client's camera view is mapped in its space; and mapped cacheable on the GPU, every job ending with the GPU's caches invalidated (`q::END_FLUSH`; the default since 2026-11-20; op 5's byte 0 maps it non-cacheable, the measure).
     camera: bool,
     camera_cached: bool,
+    /// What of its client's memory its space maps cached on the GPU rather than coherent (op 8, the client's own declaration; everything coherent until it sends one, and again for each new client of the slot).
+    cached: Cached,
     /// Its address space's root while a client is bound.
     root: usize,
     insert: usize,
@@ -148,7 +151,7 @@ struct Slot {
 }
 
 impl Slot {
-    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, code: 0, pools: [0; 2], cur: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, root: 0, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], demoted: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, code_used: 0, kern_wg: [4; KERNELS_MOST], kern_wls: [false; KERNELS_MOST], queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
+    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, code: 0, pools: [0; 2], cur: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], demoted: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, code_used: 0, kern_wg: [4; KERNELS_MOST], kern_wls: [false; KERNELS_MOST], queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
 }
 
 struct State {
@@ -846,7 +849,7 @@ fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
     let (bbase, bsize) = sl.block;
     if !is_block(bbase, bsize) {
         // A kernel from before 2026-11-13: a block of the fixed arena, at its physical address.
-        t.map(&mut tm, ARENA_VA, bbase as usize, bsize as usize / PAGE, PAGE_RW | 6 << 2 | 2 << 8 | NX, TABLE);
+        t.map(&mut tm, ARENA_VA, bbase as usize, bsize as usize / PAGE, PAGE_RW | COHERENT | NX, TABLE);
     }
     let mut at = 0;
     sl.camera = false;
@@ -862,7 +865,7 @@ fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
             if is_block(b, sz) {
                 // The block's frames in 2 MiB blocks from `ARENA_VA` (2026-11-13: frames of the pool, wherever it had them), in the stamp's order, which is the CPU's from the block's base.
                 if (b, sz) == (bbase, bsize) {
-                    t.map_block(&mut tm, ARENA_VA + off, pa, BLOCK_RW | 6 << 2 | 2 << 8 | NX, TABLE);
+                    t.map_block(&mut tm, ARENA_VA + off, pa, BLOCK_RW | if sl.cached.frame(j) { CACHED } else { COHERENT } | NX, TABLE);
                 }
             } else if is_camera(b, sz) {
                 if camera {
@@ -870,17 +873,20 @@ fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
                     sl.camera = true;
                 }
             } else if s.surfaces_ok {
-                t.map(&mut tm, SURFACES_VA + (b - SURFACES_PA) + off, pa, ferros_sys::gpu::FRAME as usize / PAGE, PAGE_RW | 6 << 2 | 2 << 8 | NX, TABLE);
+                // Its surface slot: the region lies in the surfaces' window (`in_window`, neither a block nor the camera), so under `SURFACE_SLOTS`.
+                let k = ((b - ferros_sys::SURFACES_WINDOW) / ferros_sys::SURFACE_BYTES as u64) as usize;
+                t.map(&mut tm, SURFACES_VA + (b - SURFACES_PA) + off, pa, ferros_sys::gpu::FRAME as usize / PAGE, PAGE_RW | if sl.cached.surface(k) { CACHED } else { COHERENT } | NX, TABLE);
             }
         }
         at += n;
     }
-    // The display's view (GPU-COMPOSE.md 1.2, 2.0): the phases read-write and never executable at `PHASES_VA`, coherent as its block (each job's end flush cleans them to DRAM before its `DONE`, where the panel's engine reads them), in 2 MiB blocks (fixed memory, side by side, 2 MiB aligned); each window it composes read-only and never executable at its place from `SURFACES_VA`, as its owner's space has it, in 2 MiB blocks. Nothing else of any window, and nothing for any other client (`display` comes from the kernel's stamp alone).
+    // The display's view (GPU-COMPOSE.md 1.2, 2.0): the phases read-write and never executable at `PHASES_VA`, coherent as its block, or GPU-cached when the display said so (op 8; GPU.md "GPU-cached buffers": the CPU maps them non-cacheable, so no CPU cache ever holds a line of them), each job's end flush cleaning them to DRAM before its `DONE`, where the panel's engine reads them, in 2 MiB blocks (fixed memory, side by side, 2 MiB aligned); each window it composes read-only and never executable at its place from `SURFACES_VA`, as its owner's space has it, in 2 MiB blocks.
+    // Nothing else of any window, and nothing for any other client (`display` comes from the kernel's stamp alone).
     if sl.display {
         let (pb, pn) = sl.phases;
         for j in 0..(pn / ferros_sys::gpu::FRAME) as usize {
             let off = j as u64 * ferros_sys::gpu::FRAME;
-            t.map_block(&mut tm, ferros_sys::gpu::PHASES_VA + off, (pb + off) as usize, BLOCK_RW | 6 << 2 | 2 << 8 | NX, TABLE);
+            t.map_block(&mut tm, ferros_sys::gpu::PHASES_VA + off, (pb + off) as usize, BLOCK_RW | if sl.cached.phases { CACHED } else { COHERENT } | NX, TABLE);
         }
         let mut at = 0;
         for k in 0..ferros_sys::SURFACE_SLOTS {
@@ -889,7 +895,8 @@ fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
             }
             let base = SURFACES_VA + (ferros_sys::SURFACES_WINDOW + (k * ferros_sys::SURFACE_BYTES) as u64 - SURFACES_PA);
             for j in 0..ferros_sys::gpu::SURFACE_FRAMES {
-                t.map_block(&mut tm, base + j as u64 * ferros_sys::gpu::FRAME, sl.ro_frames[at] as usize, BLOCK_RO | 6 << 2 | 2 << 8 | NX, TABLE);
+                // Coherent whatever its owner declared (GPU.md "GPU-cached buffers"): the display also composes windows on NEON thru its CPU caches, so a line of a window can sit there, and only a snooping read sees what the CPU holds.
+                t.map_block(&mut tm, base + j as u64 * ferros_sys::gpu::FRAME, sl.ro_frames[at] as usize, BLOCK_RO | COHERENT | NX, TABLE);
                 at += 1;
             }
         }
@@ -930,6 +937,9 @@ fn slot_for(st: &mut State, stamp: &Stamp, bbase: u64, bsize: u64) -> Option<usi
     st.slots[k].code_used = 0;
     st.slots[k].demoted = false;
     st.slots[k].turn = 0;
+    // A new client's memory as every client's starts: coherent (op 8) and its camera cached (op 5), whatever the slot's last client said.
+    st.slots[k].cached = Cached::COHERENT;
+    st.slots[k].camera_cached = true;
     bind(s, &mut st.slots[k], stamp, bbase, bsize);
     // The thread storage descriptor every job of the slot names: no local storage (G#8000_0000 packed as log2), as since 2026-11-04.
     for j in 0..8 {
@@ -1080,7 +1090,7 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
         }
         // The client's block: the first region inside the arena (a client holds one; a holder of the whole arena, a development spawn's `--dma arena`, gets the whole).
         let block = stamp.regions().iter().copied().find(|&(b, sz)| arena_ok && b as usize >= arena && b as usize + sz as usize <= arena + arena_bytes);
-        let Some((bbase, bsize)) = block.filter(|_| !m.is_empty() && (1..=7).contains(&m[0])) else {
+        let Some((bbase, bsize)) = block.filter(|_| !m.is_empty() && (1..=8).contains(&m[0])) else {
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
         };
@@ -1191,6 +1201,24 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                     Some(c) => ferros_sys::reply(&token, &[0, c as u8]),
                     None => ferros_sys::reply(&token, &[1, 0]),
                 };
+                continue;
+            }
+            // Its memory declared cached or coherent on the GPU (op 8, 2026-12-03): its tables made again when the declaration changed, installed at once when its group runs (the old lines cleaned out with the walks: `space_install`), `[0]`; `[1]` for a malformed request.
+            ferros_sys::gpu::OP_CACHED => {
+                let ok = Cached::read(m).is_some_and(|c| {
+                    with(|st| {
+                        let Some(k) = slot_for(st, &stamp, bbase, bsize) else { return false };
+                        if st.slots[k].cached != c {
+                            st.slots[k].cached = c;
+                            tables(s, &mut st.slots[k], true);
+                            if st.slots[k].running && !space_install(&s.g, k + 1, st.slots[k].root) {
+                                say!(s.grants, "gpu: slot {k}'s address space did not take its new tables\n");
+                            }
+                        }
+                        true
+                    })
+                });
+                ferros_sys::reply(&token, &[!ok as u8]);
                 continue;
             }
             // `[7]`: the client's group runs as a kist's from now (priority 8 and the kists' turns, `rotate`), a measure (compbench beside a hostile client, both as kists): a client may only give up its standing, never take one. `[0]`.

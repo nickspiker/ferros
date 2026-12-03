@@ -8531,7 +8531,9 @@ extern "C" fn receive(grants: u64) -> ! {
             ferros_sys::reply(&tok, &frames_op(m[1]));
             continue;
         }
-        // 86 `gpu compose [what u8: 0 off, 1 on, 2 toggle, 3 ask, 4 check]` → [0][on u8][state u8: 0 not started, 2 ready, 3 failed] (docs/GPU-COMPOSE.md step 2, 2026-11-21): the windows' frames composed on the GPU (`gpu::compose`), off at every start; 4 asks the render thread to compose the next app frame on NEON and again on the GPU, and to say how many words differ (`gpu::check`). Development builds only (status 1 on a release build), as op 63. Answered here, at once.
+        // 86 `gpu compose [what u8: 0 off, 1 on, 2 toggle, 3 ask, 4 check, 5 the phases GPU-cached, 6 the phases coherent]` → [0][on u8][state u8: 0 not started, 2 ready, 3 failed] (docs/GPU-COMPOSE.md step 2, 2026-11-21): the windows' frames composed on the GPU (`gpu::compose`), off at every start; 4 asks the render thread to compose the next app frame on NEON and again on the GPU, and to say how many words differ (`gpu::check`); 5 and 6 (2026-12-03, docs/GPU.md "GPU-cached buffers") map the phases on the GPU cached (the default) or coherent, the measure between them.
+        // Development builds only (status 1 on a release build), as op 63.
+        // Answered here, at once.
         if op == 86 && n >= 2 {
             if DEV {
                 if m[1] == 4 {
