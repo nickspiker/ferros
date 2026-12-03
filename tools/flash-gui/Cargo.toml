@@ -21,6 +21,9 @@ fluor = { path = "../../../fluor", features = ["host-winit"] }
 vsf = { path = "../../../vsf", features = ["raster"] }
 # The window's ground: the ferros wallpaper, the picture a device makes a person from a seed (crates/wallpaper), drawn here on the CPU.
 wallpaper = { path = "../../crates/wallpaper" }
+# The ground's seed: this computer's own identity (tohu's machine oracle: /etc/machine-id, MachineGuid, IOPlatformUUID), hashed, so every computer draws its own picture and nothing of the id leaves it (owner, 2026-12-03: "the machine id determines the background so it's unique per windows/mac/whatever installer").
+tohu = { path = "../../../tohu" }
+blake3 = "1"
 # Fetching the release and its files, and `send the log` (one POST to fgtw.org/report): rustls and the web's roots, as the CLI.
 ureq = { version = "2", default-features = false, features = ["tls"] }
 

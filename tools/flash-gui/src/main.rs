@@ -52,12 +52,12 @@ const fn g2t(r: u32, g: u32, b: u32) -> u32 {
 }
 /// The canvas: near black, a hair warm.
 const BG: u32 = g2t(9, 9, 10);
-/// The headline and the words inside the silhouette.
-const TITLE: u32 = g2t(198, 192, 180);
+/// The headline, the sentence and the words inside the silhouette (brighter since 2026-12-03, owner: "Brighter paragraph text").
+const TITLE: u32 = g2t(232, 226, 214);
 /// The three dim lines.
-const BODY: u32 = g2t(118, 114, 106);
+const BODY: u32 = g2t(150, 146, 138);
 /// The bottom line, the log's facts and the answer line.
-const QUIET: u32 = g2t(84, 82, 78);
+const QUIET: u32 = g2t(104, 102, 98);
 /// The one warm glow.
 const GLOW: u32 = g2t(232, 150, 64);
 /// The glow behind the mark: VSF red, the primary itself (owner, 2026-11-30: "VSF red for the glow behind the logo").
@@ -515,11 +515,18 @@ fn soft_height(d: f32, e: f32) -> f32 {
 fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, h: f32, colour: u32, word: &str, under: &str, word_size: f32, shape: (f32, f32)) {
     let w = h * shape.0;
     let stroke = h / (1 << 6) as f32;
-    let under_size = word_size * 0.62;
+    // The words fit the ring's width (owner, 2026-12-03: "ixel 8 Pr is all that shows since the words don't wrap inside the device"): each measured at the size asked and eased to the size at which it would span the room, so a short word keeps its size and a long one shrinks smoothly, C∞ (AGENT.md "GUI continuity").
+    // The quotient is the size that spans the room exactly; a word is never empty (detect.rs `word`), so its measure is above zero.
+    let room = w - stroke * 8.;
+    let asked = TextStyle::new(word_size, colour).weight(600);
+    let word_size = eased(word_size, word_size * room / text.measure_text(word, &asked));
+    let style = TextStyle::new(word_size, colour).weight(600);
     if under.is_empty() {
-        text.draw_text_center(canvas, word, cx, cy, &TextStyle::new(word_size, colour).weight(600), None, None);
+        text.draw_text_center(canvas, word, cx, cy, &style, None, None);
     } else {
-        text.draw_text_center(canvas, word, cx, cy - under_size * 0.7, &TextStyle::new(word_size, colour).weight(600), None, None);
+        let asked = TextStyle::new(word_size * 0.62, BODY);
+        let under_size = eased(word_size * 0.62, word_size * 0.62 * room / text.measure_text(under, &asked));
+        text.draw_text_center(canvas, word, cx, cy - under_size * 0.7, &style, None, None);
         text.draw_text_center(canvas, under, cx, cy + word_size * 0.75, &TextStyle::new(under_size, BODY), None, None);
     }
     // Each edge placed from the centre in floats and cast once, so the ring is the same width on both sides (an inset of a cast width was a pixel thicker on the right).
