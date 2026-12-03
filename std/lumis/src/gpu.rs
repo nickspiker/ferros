@@ -4,7 +4,7 @@
 
 use ferros_sys::gpu::queue::{Job, Queue, E_CAMERA, S_DONE, S_LOST};
 use ferros_sys::gpu::{ARENA_VA, PRELOAD_REGS64, PRELOAD_X, SURFACES_PA, SURFACES_VA};
-use lumis_gpu::{frame, menu, stack, Compiled};
+use lumis_gpu::{layers, menu, stack, Compiled};
 
 /// Lumis's part of the GPU block, 2^26 bytes (64 MiB): the Pro's menu's parts take 29 MiB of it, the camera screen's frame 12 more.
 pub const UI_LOG: u32 = 26;
@@ -88,7 +88,8 @@ impl Gpu {
         let bg_at = COVER_AT + mib(w * h);
         let ink_at = bg_at + mib(w * h * 3);
         let frame_at = ink_at + mib(w * h * 3);
-        if frame_at + mib(w * h * 3) > 1 << UI_LOG {
+        // The camera screen's layers: the image plane (six bytes a pixel) at frame_at, the controls over black in the ink's MiBs and over white in the splash's (the menu is not shown then; its splash is written again on return, `layers`).
+        if frame_at + mib(w * h * 6) > 1 << UI_LOG {
             return Err(format!("a A#{w} x A#{h} frame's parts pass Lumis's 2^A#{UI_LOG} bytes of the block"));
         }
         // The recorder's part after Lumis's: its kernel and frames from 2^UI_LOG.
@@ -100,7 +101,7 @@ impl Gpu {
             surfaces[k] = ferros_sys::surface_ask(surface, &mut t[k]).ok_or("no surface of Lumis's own (at most four a process)")?;
         }
         let base = ferros_sys::dma(block) as *mut u8;
-        let compiled = [lumis_gpu::menu_kernel(), lumis_gpu::frame_kernel(), lumis_gpu::stack_kernel(false), lumis_gpu::stack_kernel(true)];
+        let compiled = [lumis_gpu::menu_kernel(), lumis_gpu::layers_kernel(), lumis_gpu::stack_kernel(false), lumis_gpu::stack_kernel(true)];
         let (q, kernels) = Self::queue(service, block, base, &compiled)?;
         // SAFETY: the table's 2^10 bytes at LUT_AT, under Lumis's 2^UI_LOG of the block.
         unsafe { core::ptr::copy_nonoverlapping(lut.as_ptr() as *const u8, base.add(LUT_AT), 1 << 10) };
@@ -129,10 +130,11 @@ impl Gpu {
         (self.w, self.h) == (w, h)
     }
 
-    /// Where Lumis's own frame lies in the block (`w` x `h` x 3 bytes): its PixelSurface's (lumis_core `PixelSurface::at`), which `camera` draws from.
-    pub fn frame_bits(&self) -> *mut u8 {
-        // SAFETY: frame_at is inside Lumis's part of the block (`open` checked).
-        unsafe { self.base.add(self.frame_at) }
+    /// The camera screen's layers in the block (lumis_core ui::screen::Layers), which `camera` composes from: the image plane (`w` x `h` x 3 u16 at frame_at), the controls over black (the ink's MiBs) and over white (the splash's: the splash is written again at the menu's next frame).
+    pub fn layers(&mut self) -> (*mut u16, *mut u8, *mut u8) {
+        self.bg_written = false;
+        // SAFETY: each part inside Lumis's part of the block (`open` checked).
+        unsafe { (self.base.add(self.frame_at) as *mut u16, self.base.add(self.ink_at), self.base.add(self.bg_at)) }
     }
 
     /// A new menu: its splash written again at the next frame.
@@ -176,26 +178,27 @@ impl Gpu {
         self.run(Kind::Menu, &mut u, (w * h) as u32)
     }
 
-    /// The camera screen's frame as Lumis drew it (`frame_bits`) into the next surface on the GPU: `damage`, the rects the frame changed this pass (None: the whole frame), and the rects the pass before changed (that surface last showed the frame before it: the two buffers take turns); the rest of it is already this frame. Each rect its own job, not one box around them all (the Pro, 2026-11-22: the counters at the top and the exposure's progress at the bottom tick every frame, and the box around them was most of the screen, 2 to 4 ms of the GPU's every pass beside the camera's stack; capture before display, the owner's rule). A pixel in two of them (this pass's and the last's) is drawn twice, the same both times. Columns to whole quads of four (the frame kernel's). The surface's base, for the show.
+    /// The camera screen's layers as Lumis drew them (`layers`: the image plane, the controls over black and over white) composed into the next surface on the GPU (lumis_gpu `layers_kernel`, fluor's under in 16-bit darkness): `damage`, the rects the frame changed this pass (None: the whole frame), and the rects the pass before changed (that surface last showed the frame before it: the two buffers take turns); the rest of it is already this frame. Each rect its own job, not one box around them all (the Pro, 2026-11-22: the counters at the top and the exposure's progress at the bottom tick every frame, and the box around them was most of the screen, 2 to 4 ms of the GPU's every pass beside the camera's stack; capture before display, the owner's rule). A pixel in two of them (this pass's and the last's) is drawn twice, the same both times. Columns to whole quads of four (the frame kernel's). The surface's base, for the show.
     pub fn camera(&mut self, damage: Option<&[(usize, usize, usize, usize)]>) -> Result<u64, String> {
         let whole = [(0, 0, self.w, self.h)];
         let now = damage.unwrap_or(&whole).to_vec();
         let rects: Vec<_> = match self.drawn.take() {
-            Some(before) => now.iter().chain(&before).map(|&(x0, y0, x1, y1)| (x0 & !3, y0, (x1 + 3) & !3, y1)).filter(|r| r.2 > r.0 && r.3 > r.1).collect(),
+            Some(before) => now.iter().chain(&before).copied().filter(|r| r.2 > r.0 && r.3 > r.1).collect(),
             None => whole.to_vec(),
         };
         self.drawn = Some(now);
         let k = self.next;
         for (j, &(x0, y0, x1, y1)) in rects.iter().enumerate() {
-            let quads = (x1 - x0) / 4 * (y1 - y0);
-            let mut u = [0u64; frame::SLOT_COUNT as usize];
-            u[frame::DST as usize] = SURFACES_VA + (self.surfaces[k] - SURFACES_PA);
-            u[frame::SRC as usize] = ARENA_VA + self.frame_at as u64;
-            u[frame::LUT as usize] = ARENA_VA + LUT_AT as u64;
-            u[frame::SIZE as usize] = ((x1 - x0) / 4) as u64 | (quads as u64) << 32;
-            u[frame::ORIGIN as usize] = x0 as u64 | (y0 as u64) << 32;
-            u[frame::STRIDE as usize] = self.w as u64 | (self.w as u64) << 32;
-            self.exec(Kind::Camera, &u, quads as u32, j + 1 == rects.len())?;
+            let pixels = (x1 - x0) * (y1 - y0);
+            let mut u = [0u64; layers::SLOT_COUNT as usize];
+            u[layers::DST as usize] = SURFACES_VA + (self.surfaces[k] - SURFACES_PA);
+            u[layers::IMG as usize] = ARENA_VA + self.frame_at as u64;
+            u[layers::BLACK as usize] = ARENA_VA + self.ink_at as u64;
+            u[layers::WHITE as usize] = ARENA_VA + self.bg_at as u64;
+            u[layers::SIZE as usize] = (x1 - x0) as u64 | (pixels as u64) << 32;
+            u[layers::ORIGIN as usize] = x0 as u64 | (y0 as u64) << 32;
+            u[layers::STRIDE as usize] = self.w as u64 | (self.w as u64) << 32;
+            self.exec(Kind::Camera, &u, pixels as u32, j + 1 == rects.len())?;
         }
         self.next ^= 1;
         Ok(self.surfaces[k])

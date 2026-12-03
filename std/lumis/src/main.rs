@@ -2409,6 +2409,47 @@ struct Lumis {
     mount_seen: u32,
     /// Lumis's hit map, a fluor `HitMap` the host lends the display's hit plane (ferros docs/HITMAP.md "The plane is the map"; the owner, 2026-12-03: Lumis was not on the global hit map): every frame claims the screen's controls into it (`claim_hits`, from lumis_core `ui::hits`), each under its index in that frame's list plus one, so the display's debug view, its list and a tap by id reach Lumis's controls. Touches keep their path (`on_event` to lumis_core's touch handling); the map is what the display reads.
     hits: paint::HitMap,
+    /// The camera screen's layers (lumis_core ui::screen::Layers; the owner, 2026-12-03: the image at the panel's sixteen bits): the image's 16-bit g2t darkness and the controls drawn over black and over white, in the GPU block where the layers kernel composes them (`gpu::Gpu::layers`), or on the heap, composed here (`render`, `present_baked`: lumis_core `compose_dark16`).
+    layers: Option<Planes>,
+}
+
+/// The three planes, each the frame's pixels by three: the image (u16 darkness), the controls over black and over white (bytes).
+struct Planes {
+    image: *mut u16,
+    black: *mut u8,
+    white: *mut u8,
+    n: usize,
+    _own: Option<(Vec<u16>, Vec<u8>, Vec<u8>)>,
+}
+
+// SAFETY: as lumis_core's PixelSurface: one thread draws and reads them (the UI thread); the GPU reads them only during `Gpu::camera`, on that thread.
+unsafe impl Send for Planes {}
+unsafe impl Sync for Planes {}
+
+impl Planes {
+    /// On the heap, the image black and the controls undrawn (over white: white).
+    fn new(w: usize, h: usize) -> Self {
+        let (mut i, mut b, mut v) = (vec![65535u16; w * h * 3], vec![0u8; w * h * 3], vec![255u8; w * h * 3]);
+        Self { image: i.as_mut_ptr(), black: b.as_mut_ptr(), white: v.as_mut_ptr(), n: w * h, _own: Some((i, b, v)) }
+    }
+
+    /// In the GPU block (`Gpu::layers`), `n` pixels each.
+    /// # Safety
+    /// Each pointer is that many pixels' worth of writable memory for the planes' life, and nothing else writes them meanwhile.
+    unsafe fn at(image: *mut u16, black: *mut u8, white: *mut u8, n: usize) -> Self {
+        Self { image, black, white, n, _own: None }
+    }
+
+    fn layers(&mut self) -> lumis_core::ui::screen::Layers<'_> {
+        // SAFETY: the planes' memory (`new` or `at`), this thread's alone now.
+        unsafe { lumis_core::ui::screen::Layers { image: std::slice::from_raw_parts_mut(self.image, 3 * self.n), over_black: std::slice::from_raw_parts_mut(self.black, 3 * self.n), over_white: std::slice::from_raw_parts_mut(self.white, 3 * self.n) } }
+    }
+
+    /// The planes as last drawn, read between passes.
+    fn read(&self) -> (&[u16], &[u8], &[u8]) {
+        // SAFETY: as `layers`, not being drawn now.
+        unsafe { (std::slice::from_raw_parts(self.image, 3 * self.n), std::slice::from_raw_parts(self.black, 3 * self.n), std::slice::from_raw_parts(self.white, 3 * self.n)) }
+    }
 }
 
 impl Lumis {
@@ -2418,7 +2459,7 @@ impl Lumis {
             let light = (v as f32 / 255.) * (v as f32 / 255.);
             *d = G2t16::ONE - vsf::colour::convert::delinearize_gamma2tanh_bits_f32(light, 16);
         }
-        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default() }
+        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None }
     }
 
     /// The screen's controls claimed into the hit map over `rects` (the frame's damage, where the host cleared the map), front to back as lumis_core lists them (`ui::hits::hit_rects`, `MainMenu::hit_rects`): the first claim at a pixel wins, as the first test in the touch path does. Ids are each rect's index in the list plus one (0 is nobody's).
@@ -2554,11 +2595,15 @@ impl FluorApp<G2t16> for Lumis {
             }
             None => {}
         }
-        // Lumis's own frame where the GPU reads it (in the block) when it has one, else on the heap.
-        self.surface = Some(match shared.as_ref() {
-            // SAFETY: the frame's w h 3 bytes in Lumis's part of the GPU block, which is the process's for its life; only this thread draws them, and the GPU reads them only during `Gpu::camera`, on this thread.
-            Some(g) => unsafe { PixelSurface::at(g.frame_bits(), w, h) },
-            None => PixelSurface::new(w, h),
+        // Lumis's own frame (the menu, drawn on the CPU when the GPU does not) on the heap, and the camera screen's layers where the GPU composes them (in the block) when it has one, else on the heap.
+        self.surface = Some(PixelSurface::new(w, h));
+        self.layers = Some(match shared.as_mut() {
+            Some(g) => {
+                let (i, b, v) = g.layers();
+                // SAFETY: the planes in Lumis's part of the GPU block, which is the process's for its life; only this thread draws them, and the GPU reads them only during `Gpu::camera`, on this thread.
+                unsafe { Planes::at(i, b, v, w * h) }
+            }
+            None => Planes::new(w, h),
         });
         self.changed = true;
         self.menu = Some(app::menu_new(width, height, DENSITY_DPI, camera_infos(&self.cameras)));
@@ -2726,7 +2771,8 @@ impl FluorApp<G2t16> for Lumis {
                 if self.knobs & DEV_OPEN != 0 && dev_knobs2() & DEV_FULL != 0 && !SAID.swap(true, Ordering::Relaxed) {
                     println!("lumis: development: the gravity given, {gravity:?} (None: upright)");
                 }
-                app::ui_frame(ui, surface, Buttons::default(), gravity.unwrap_or(UPRIGHT), self.finger);
+                let Some(planes) = self.layers.as_mut() else { return false };
+                app::ui_frame_layers(ui, &mut planes.layers(), Buttons::default(), gravity.unwrap_or(UPRIGHT), self.finger);
                 self.probe.pass(ui.previous_image_counter, t.elapsed().as_micros() as u64, &mut ui.draw_why);
                 // Every reason draw_screen draws the whole screen that this side can read: a new image, a new exposure, a new histogram, a calibration hold or its end, the calibration screens, and any touch (a touch may change any control).
                 // Not readable from here: a buffer whose corner pixel another drew over (never on ferros: the buffer is Lumis's own). A turn of the device is read below, from the field lumis_core keeps for it; a moved level is a part of its own (`partial_parts`).
@@ -2743,7 +2789,7 @@ impl FluorApp<G2t16> for Lumis {
                     // A turn of the device: the controls are drawn whole. A level that moved repaints its own area alone (lumis_core `repaint_level`), among the parts (`partial_parts`, `level_area`).
                     || ui.device_rotation != before.5;
                 self.parts.clear();
-                if surface.take_posted() {
+                {
                     let camera: Option<Vec<fluor::canvas::PixelRect>> = lumis_core::ui::screen::camera_damage(ui).map(|v| v.into_iter().map(|(x0, y0, x1, y1)| fluor::canvas::PixelRect::new(x0, y0, x1, y1)).collect());
                     if other || self.knobs & DEV_WHOLE != 0 {
                         self.changed = true;
@@ -2792,13 +2838,27 @@ impl FluorApp<G2t16> for Lumis {
         self.changed = false;
         let t = std::time::Instant::now();
         let (w, lut) = (self.width, &self.lut);
-        // Each damage rect (the host cut them at the frame), its rows across the workers.
-        for &fluor::canvas::PixelRect { x0, y0, x1, y1 } in ctx.damage_rects() {
-            target[y0 * w..y1 * w].par_chunks_mut(w).zip(surface.pixels()[y0 * w * 3..y1 * w * 3].par_chunks(w * 3)).for_each(|(px, src)| {
-                for (p, rgb) in px[x0..x1].iter_mut().zip(src[x0 * 3..x1 * 3].chunks_exact(3)) {
-                    *p = G2t16::from_channels(G2t16::ONE, [lut[rgb[0] as usize], lut[rgb[1] as usize], lut[rgb[2] as usize]]);
-                }
-            });
+        // Each damage rect (the host cut them at the frame), its rows across the workers: the camera screen composed from its layers (lumis_core compose_dark16, what the GPU's layers kernel does), the menu converted from Lumis's bytes.
+        if let (Screen::Camera(_), Some(planes)) = (&self.screen, self.layers.as_ref()) {
+            let (img, b, v) = planes.read();
+            for &fluor::canvas::PixelRect { x0, y0, x1, y1 } in ctx.damage_rects() {
+                target[y0 * w..y1 * w].par_chunks_mut(w).enumerate().for_each(|(k, px)| {
+                    let row = (y0 + k) * w;
+                    for (x, p) in px[x0..x1].iter_mut().enumerate() {
+                        let i = (row + x0 + x) * 3;
+                        let d = |c: usize| lumis_core::ui::fit::compose_dark16(img[i + c], b[i + c], v[i + c]) as u32;
+                        *p = G2t16::from_channels(G2t16::ONE, [d(0), d(1), d(2)]);
+                    }
+                });
+            }
+        } else {
+            for &fluor::canvas::PixelRect { x0, y0, x1, y1 } in ctx.damage_rects() {
+                target[y0 * w..y1 * w].par_chunks_mut(w).zip(surface.pixels()[y0 * w * 3..y1 * w * 3].par_chunks(w * 3)).for_each(|(px, src)| {
+                    for (p, rgb) in px[x0..x1].iter_mut().zip(src[x0 * 3..x1 * 3].chunks_exact(3)) {
+                        *p = G2t16::from_channels(G2t16::ONE, [lut[rgb[0] as usize], lut[rgb[1] as usize], lut[rgb[2] as usize]]);
+                    }
+                });
+            }
         }
         if matches!(self.screen, Screen::Camera(_)) {
             self.probe.convert += t.elapsed().as_micros() as u64;
@@ -2896,17 +2956,33 @@ impl FluorApp<G2t16> for Lumis {
         let code: [u16; 256] = core::array::from_fn(|v| (G2t16::ONE - self.lut[v]) as u16);
         // The opaque lane: the transparency 16384 - 65535 / 4, in bits 49-62.
         let opaque = ((16384 - (G2t16::ONE >> 2)) << 1) as u16;
-        let src = surface.pixels();
-        rows.par_chunks_mut(stride).enumerate().for_each(|(k, row)| {
-            let line = &src[(rect.y0 + k) * w * 3..];
-            bake.row(
-                |i| {
-                    let p = (rect.x0 + i) * 3;
-                    ([code[line[p] as usize], code[line[p + 1] as usize], code[line[p + 2] as usize]], opaque)
-                },
-                &mut row[fx + rect.x0..fx + rect.x1],
-            );
-        });
+        // The camera screen from its layers (lumis_core compose_dark16: a darkness, so the code is its complement), the menu from Lumis's bytes.
+        if let (Screen::Camera(_), Some(planes)) = (&self.screen, self.layers.as_ref()) {
+            let (img, b, v) = planes.read();
+            rows.par_chunks_mut(stride).enumerate().for_each(|(k, row)| {
+                let line = (rect.y0 + k) * w;
+                bake.row(
+                    |i| {
+                        let p = (line + rect.x0 + i) * 3;
+                        let c = |n: usize| 65535 - lumis_core::ui::fit::compose_dark16(img[p + n], b[p + n], v[p + n]);
+                        ([c(0), c(1), c(2)], opaque)
+                    },
+                    &mut row[fx + rect.x0..fx + rect.x1],
+                );
+            });
+        } else {
+            let src = surface.pixels();
+            rows.par_chunks_mut(stride).enumerate().for_each(|(k, row)| {
+                let line = &src[(rect.y0 + k) * w * 3..];
+                bake.row(
+                    |i| {
+                        let p = (rect.x0 + i) * 3;
+                        ([code[line[p] as usize], code[line[p + 1] as usize], code[line[p + 2] as usize]], opaque)
+                    },
+                    &mut row[fx + rect.x0..fx + rect.x1],
+                );
+            });
+        }
         if matches!(self.screen, Screen::Camera(_)) {
             self.probe.convert += t.elapsed().as_micros() as u64;
             self.probe.converts += 1;
