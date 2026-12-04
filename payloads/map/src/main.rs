@@ -45,6 +45,8 @@ mod sound;
 // The settings' colour by wavelength and their pages as cards (owner, 2026-11-28; COMPOSITOR.md "Cards").
 mod look;
 mod sheet;
+/// The deck's undo (owner, 2026-12-04): Back's tap on the plane reverses the last gesture, Again redoes it, one step kept.
+mod undo;
 
 use alloc::vec::Vec;
 use camera::spring_at;
@@ -318,6 +320,12 @@ fn spring(x0: f64, v0: f64, t: i32) -> (f64, f64) {
     spring_at(x0, v0, t, SPRING * frame())
 }
 
+/// The angle from the turn `to` to the turn `from` (each (cos, sin) in Q14), the short way round, in radians.
+fn turn_between(to: deck::Turn, from: deck::Turn) -> f64 {
+    let (tc, ts, fc, fs) = (to.c as f64, to.s as f64, from.c as f64, from.s as f64);
+    libm::atan2(tc * fs - ts * fc, tc * fc + ts * fs)
+}
+
 /// The friction on a fling, the plane's pan and a page's scroll alike: true, the owner's pixel a frame per frame that fades out as the fling stops (f = −v/√(1 + v²): 1 at any real speed, so the same reach, v²/2, and easing to nothing at the stop, the algebraic sigmoid, so the stop has no kink); false, the pixel a frame per frame exactly (owner, 2026-11-05), which stops dead (owner, 2026-11-06: "let's try b, but I'ma think we'll go for a at the end"; tried, b was "too slippery" — its friction fades with the speed, so the last pixels creep on — "let's go with a").
 const FRICTION_FADES: bool = false;
 
@@ -360,7 +368,7 @@ struct Launching {
     t: u64,
 }
 
-/// The deck's circles on their way to a pack into the screen or back to the scatter they came from (`Map::pack_deck`, `Map::scatter_back`), a shown frame a step (`Map::step_travel`).
+/// The deck's circles on their way to a pack into the screen, or back or forward to a step of the deck's undo (`Map::pack_deck`, undo.rs), a shown frame a step (`Map::step_travel`).
 /// On the glass each circle rides the settings strip's spring (`spring`: the halving's rate, ln 2 a shown frame, eased from the speed it had) from where it shows to where it lands, while the camera flies to the camera it lands under on the same spring, so its size eases at the same rate; its world place each frame is whatever the camera then shows at its glass place.
 /// Should another flight or a pan take the camera, the rest of the way is in the world, from where each stands at the speed it has.
 struct Travel {
@@ -375,8 +383,12 @@ struct Travel {
     vel: Vec<(f64, f64)>,
     t: i32,
     glass: bool,
-    /// The way back to the scatter.
-    back: bool,
+    /// Each circle's radius (world units) and own turn where it lands; its offset from there when the travel began (the radius in world units, the turn in radians) and its speed then (a shown frame), on the same spring as its place. A pack keeps every radius and turn (offsets nought, so they stand still); an undo brings back a size and a turn too.
+    size: Vec<(i64, deck::Turn)>,
+    size_off: Vec<(f64, f64)>,
+    size_vel: Vec<(f64, f64)>,
+    /// Where they go, for the console (development builds): "packed", "back where they stood", "where they went again".
+    what: &'static str,
 }
 
 /// A circle's radius in world units: area = share x the map's total, so r = 110 x sqrt(4 x share). Integer square root, no floats.
@@ -1861,11 +1873,11 @@ struct Map {
     front_kist: Option<[u8; 32]>,
     /// The display's frame count as op 5 last gave it (`display_seen`): a smaller one means the display started again.
     display_frames: u32,
-    /// The deck's circles packed into the screen (`pack_deck`; owner, 2026-11-18, of the cluster it replaced: "tapping on back reverses back to whatever scatter they were in"): each circle's place in the scatter it came from (world ×256) and the camera then; None while scattered.
-    scatter: Option<(alloc::vec::Vec<(i64, i64)>, Cam)>,
+    /// The deck's undo (undo.rs; owner, 2026-12-04): the step before the last gesture, for Back's tap, and the step Back undid, for Again. Until 2026-12-04 a pack kept its scatter here for Back alone (owner, 2026-11-18: "tapping on back reverses back to whatever scatter they were in"); that scatter is the pack's step now.
+    undo: undo::Undo,
     /// The display's count of unused Escapes when Back last sent one to the app in front (`escapes_unused`), for PREF_HELM `BACK_OUT`.
     escape_sent: Option<u8>,
-    /// The circles on their way (`pack_deck`, `scatter_back`).
+    /// The circles on their way (`pack_deck`, the undo's `go_to`).
     travel: Option<Travel>,
     /// The pucks launched since the person attested, by capsule (docs/PUCKS.md: a puck lives while a person is present, launched once, never by a tap).
     pucks_up: alloc::vec::Vec<[u8; 32]>,
@@ -2436,6 +2448,8 @@ impl Map {
         self.with_settings(&held);
         self.push_apart(None);
         self.send_scene();
+        // Placed afresh: the undo's next step starts from the deck as the next touch finds it, not from before this (undo.rs).
+        self.undo_forget_rest();
     }
 
     /// Every circle not in `held` (one a circle, true where its place was kept) sized as the median of the kept ones, and a kept one smaller than that by more than the ratio grown to it.
@@ -2934,14 +2948,9 @@ impl Map {
             self.deck.circles[i].r = near(self.deck.circles[i].r).max(1);
             self.deck.circles[i].arranged = true;
         }
-        // What else is kept in world units goes with it, so it shows as before: the scatter Back's tap goes to (until 2026-11-21 it kept the old scale, and a Back after a pan put the circles back at the wrong size for their places), and a travel's places and the camera it lands under (its glass offsets are the glass's, unchanged).
+        // What else is kept in world units goes with it, so it shows as before: the undo's steps, by the circles' own rounding so each stays equal to the deck it was taken from (until 2026-12-04 the pack's scatter, which until 2026-11-21 kept the old scale, and a Back after a pan put the circles back at the wrong size for their places), and a travel's places, radii and the camera it lands under (its glass offsets are the glass's, unchanged).
         let rez = |c: Cam| Cam { x: c.x * z / Z_ONE, y: c.y * z / Z_ONE, z: c.z * Z_ONE / z, c: c.c, s: c.s };
-        if let Some((places, cam)) = self.scatter.as_mut() {
-            for q in places.iter_mut() {
-                *q = (q.0 * z / Z_ONE, q.1 * z / Z_ONE);
-            }
-            *cam = rez(*cam);
-        }
+        self.undo_rescale(near, rez);
         // The view before a puck was centred, which the helm's Deck flies back to, likewise.
         self.puck_view = self.puck_view.map(rez);
         // A launch flight's two cameras likewise (2026-11-29: the flight landed at its zoom, the world was rescaled to it, and the window's arrival put the camera back to the deck's at the old scale, so the deck came up eight times its size with one circle filling the glass).
@@ -2958,12 +2967,18 @@ impl Map {
                 *q = (q.0 * z / Z_ONE, q.1 * z / Z_ONE);
             }
             t.cam = if t.cam == was { self.cam } else { rez(t.cam) };
+            let a = z as f64 / Z_ONE as f64;
             if !t.glass {
-                let a = z as f64 / Z_ONE as f64;
                 for i in 0..t.n {
                     t.off[i] = (t.off[i].0 * a, t.off[i].1 * a);
                     t.vel[i] = (t.vel[i].0 * a, t.vel[i].1 * a);
                 }
+            }
+            // The radii are world units on the glass's way too.
+            for i in 0..t.n {
+                t.size[i].0 = near(t.size[i].0).max(1);
+                t.size_off[i].0 *= a;
+                t.size_vel[i].0 *= a;
             }
         }
         self.send_scene();
@@ -6855,8 +6870,8 @@ impl Map {
     /// The deck's circles packed into the screen (owner, 2026-11-21: "zoomed in as possible to fit all pieces but do a dense pack, not a cluster, then a fit, like a pack into screen instead of bunch"), from where they stand (`jam::pack`).
     /// The walls are the deck's fit's (`deck_fit_at`): the screen's left and right edges, and the big circle (ferros_sys::active_circle), whose top arc sits under the camera's knockout and whose bottom arc on the screen's bottom; at the camera's own turn.
     /// The circles keep their radii: the pack is a camera (the zoom found, the room's centre showing the fit's centre) and a world place for each, on whole world units as the display's scene holds them.
-    /// Each travels there on the glass while the camera flies there (`Travel`), and the scatter is kept for Back's tap (`scatter_back`); a deck packed again, or packed on its way back, keeps the scatter it came from.
-    /// Nothing is marked as arranged by hand, as with the cluster before it (2026-11-18): the places are kept when the plane is next let go, where the world goes back to zoom one and every circle is kept (`renormalise`).
+    /// Each travels there on the glass while the camera flies there (`Travel`); the pack is a gesture, so the deck as it stood before it is the step Back's tap goes back to (undo.rs; until 2026-12-04 a scatter of its own, `scatter_back`).
+    /// Nothing is marked as arranged by hand, as with the cluster before it (2026-11-18): the places are kept once the pack lands (`step_travel`), and as the world goes back to zoom one every circle is kept (`renormalise`).
     fn pack_deck(&mut self) -> &'static str {
         let n = self.deck.n();
         let (c, s) = (self.cam.c as f64, self.cam.s as f64);
@@ -6901,15 +6916,13 @@ impl Map {
             q[i] = best.2;
         }
         let took = ferros_sys::us_since(t0);
-        if self.scatter.is_none() {
-            self.scatter = Some(match &self.travel {
-                Some(t) if t.back => (t.land.clone(), t.cam),
-                _ => ((0..n).map(|i| (self.deck.circles[i].at.x, self.deck.circles[i].at.y)).collect(), self.cam),
-            });
-        }
+        // A gesture, its step a pack (undo.rs): what the deck was at its last rest is what Back's tap goes back to.
+        self.undo.gesture = true;
+        self.undo.pack = true;
         // The camera goes to the pack: Deck no longer goes back to a view before a centred puck.
         self.puck_view = None;
-        self.travel_to(&land, cam, false);
+        let size: Vec<(i64, deck::Turn)> = self.deck.circles.iter().map(|c| (c.r, c.turn)).collect();
+        self.travel_to(&land, &size, cam, "packed");
         self.fly(cam);
         // The pack as the glass will show it, its places on whole world units: the largest overlap there and the most any circle stands off everything (the display draws a circle at its whole world units).
         let over = jam::overlap(&r, &q, k, room);
@@ -6941,17 +6954,31 @@ impl Map {
         "map: deck: the circles packed into the screen"
     }
 
-    /// The circles set travelling (`Travel`) to `land` (world ×256) under the camera `cam`: each from where it shows now, at the speed it has on a travel under way (one turned round keeps its speed, so no jolt), else from rest.
-    fn travel_to(&mut self, land: &[(i64, i64)], cam: Cam, back: bool) {
-        // WHY the least: a scatter taken before a circle was stowed or unstowed holds another count; the circles both know travel, the rest stay.
-        let n = land.len().min(self.deck.n());
+    /// The circles set travelling (`Travel`) to `land` (world ×256) under the camera `cam`, each to its radius and own turn in `size`: each from where it shows now, at the speed it has on a travel under way (one turned round keeps its speed, so no jolt), else from rest.
+    fn travel_to(&mut self, land: &[(i64, i64)], size: &[(i64, deck::Turn)], cam: Cam, what: &'static str) {
+        // WHY the least: the callers hand a place for every circle on the deck now, but the least keeps the travel to the circles all three lists know should a caller ever hand fewer; the rest stay.
+        let n = land.len().min(size.len()).min(self.deck.n());
         let land = land[..n].to_vec();
+        let size = size[..n].to_vec();
         let to: Vec<(f64, f64)> = land.iter().map(|l| cam.glass(l.0 as f64, l.1 as f64)).collect();
         let off = (0..n).map(|i| { let at = self.cam.glass(self.deck.circles[i].at.x as f64, self.deck.circles[i].at.y as f64); (at.0 - to[i].0, at.1 - to[i].1) }).collect();
         let vel = (0..n).map(|i| self.travel_speed(i)).collect();
-        let t = Travel { n, land, cam, to, off, vel, t: 0, glass: true, back };
+        // The radius's offset in world units and the turn's the short way round, in radians.
+        let size_off = (0..n).map(|i| { let c = &self.deck.circles[i]; ((c.r - size[i].0) as f64, turn_between(size[i].1, c.turn)) }).collect();
+        let size_vel = (0..n).map(|i| self.travel_size_speed(i)).collect();
+        let t = Travel { n, land, cam, to, off, vel, t: 0, glass: true, size, size_off, size_vel, what };
         self.travel = Some(t);
         self.settling = true;
+    }
+
+    /// Circle `i`'s radius and turn speed (world units and radians a shown frame) on the travel under way; none at rest.
+    fn travel_size_speed(&self, i: usize) -> (f64, f64) {
+        let Some(t) = &self.travel else { return (0., 0.) };
+        // WHY: a circle stowed since the travel began is not on it.
+        if i >= t.n {
+            return (0., 0.);
+        }
+        (spring(t.size_off[i].0, t.size_vel[i].0, t.t).1, spring(t.size_off[i].1, t.size_vel[i].1, t.t).1)
     }
 
     /// Circle `i`'s speed on the glass (pixels a shown frame) on the travel under way; none at rest.
@@ -6963,16 +6990,6 @@ impl Map {
         }
         let (vx, vy) = (spring(t.off[i].0, t.vel[i].0, t.t).1, spring(t.off[i].1, t.vel[i].1, t.t).1);
         if t.glass { (vx, vy) } else { self.cam.glass_dir(vx, vy) }
-    }
-
-    /// Back's tap on a packed deck: every circle back to where it stood before (`pack_deck`), the camera with them, on the same travel. Whether there was a scatter to go back to.
-    fn scatter_back(&mut self) -> bool {
-        let Some((to, cam)) = self.scatter.take() else { return false };
-        // The camera goes back with the scatter: Deck no longer goes back to a view before a centred puck.
-        self.puck_view = None;
-        self.travel_to(&to, cam, true);
-        self.fly(cam);
-        true
     }
 
     /// One shown frame of the circles on their way (`Travel`), each sent to the display (op 17): its glass place on its spring, and its world place what the camera now shows there. Whether any still moves: until every circle is within half a pixel of its place at under half a pixel a frame, and the camera has landed; then each stands exactly on its place.
@@ -6993,6 +7010,8 @@ impl Map {
         tr.t += 1;
         // A unit of the offsets on the glass: a pixel, or on the world's way world ×256 at 16.16 pixels a unit, as `step_cam` measures.
         let px = if tr.glass { 1. } else { self.cam.z as f64 / (1u64 << 24) as f64 };
+        // A radius in pixels on the glass: world units at 16.16 pixels a unit.
+        let rpx = self.cam.z as f64 / Z_ONE as f64;
         let mut still = false;
         for i in 0..n {
             let (x, vx) = spring(tr.off[i].0, tr.vel[i].0, tr.t);
@@ -7000,19 +7019,34 @@ impl Map {
             let (wx, wy) = if tr.glass { self.cam.unglass(tr.to[i].0 + x, tr.to[i].1 + y) } else { (tr.land[i].0 as f64 + x, tr.land[i].1 as f64 + y) };
             self.deck.circles[i].at.x = libm::round(wx) as i64;
             self.deck.circles[i].at.y = libm::round(wy) as i64;
-            self.send_move(i);
             still |= [x, y, vx, vy].iter().any(|v| v.abs() * px >= 0.5);
+            // The radius and the own turn, only where they travel: a pack's stand still, untouched (a turn made again from its angle could come back a Q14 unit off).
+            if tr.size_off[i] != (0., 0.) || tr.size_vel[i] != (0., 0.) {
+                let (dr, vr) = spring(tr.size_off[i].0, tr.size_vel[i].0, tr.t);
+                let (da, va) = spring(tr.size_off[i].1, tr.size_vel[i].1, tr.t);
+                let (r, turn) = tr.size[i];
+                self.deck.circles[i].r = libm::round(r as f64 + dr) as i64;
+                let a = libm::atan2(turn.s as f64, turn.c as f64) + da;
+                self.deck.circles[i].turn = deck::Turn { c: libm::round(libm::cos(a) * ONE as f64) as i64, s: libm::round(libm::sin(a) * ONE as f64) as i64 };
+                // The turn's offset as the circle's rim moves on the glass.
+                let rim = r as f64 * rpx;
+                still |= (dr.abs() + vr.abs()) * rpx >= 0.5 || (da.abs() + va.abs()) * rim >= 0.5;
+            }
+            self.send_move(i);
         }
         if still || (tr.glass && self.target == Some(tr.cam)) {
             self.travel = Some(tr);
             return true;
         }
+        // Landed: each exactly on its place, radius and turn, and kept (`save_arranged` at the rest).
         for i in 0..n {
             (self.deck.circles[i].at.x, self.deck.circles[i].at.y) = tr.land[i];
+            (self.deck.circles[i].r, self.deck.circles[i].turn) = tr.size[i];
+            self.deck.circles[i].arranged = true;
             self.send_move(i);
         }
         if DEV {
-            let l = alloc::format!("map: deck: the circles {} after A#{} shown frames{}\n", if tr.back { "back in their scatter" } else { "packed" }, tr.t, if tr.glass { "" } else { ", the last of the way in the world" });
+            let l = alloc::format!("map: deck: the circles {} after A#{} shown frames{}\n", tr.what, tr.t, if tr.glass { "" } else { ", the last of the way in the world" });
             console(self.grants, l.as_bytes());
         }
         false
@@ -7033,6 +7067,8 @@ impl Map {
         }
         // The camera goes out to every circle: Deck no longer goes back to a view before a centred puck.
         self.puck_view = None;
+        // A gesture (undo.rs): the view before the fit is what Back's tap goes back to.
+        self.undo.gesture = true;
         let t0 = now();
         let (to, gain, turned) = self.deck_turned();
         let us = ferros_sys::us_since(t0);
@@ -7111,9 +7147,9 @@ impl Map {
                 return "map: back: to the view before the puck was centred";
             }
         }
-        // A packed deck: the circles back where they stood (`scatter_back`).
-        if self.view == View::Map && self.scatter_back() {
-            return "map: back: the circles back where they stood";
+        // On the plane, the last gesture undone (undo.rs; owner, 2026-12-04: "back button def needs to reverse whatever just happened on the deck, zoom, rotate, move, whatever"): the circles and the camera back as they stood before it, a pack's scatter among them. With nothing to undo, a level back as before.
+        if let Some(said) = self.undo_step() {
+            return said;
         }
         self.back_step()
     }
@@ -7983,7 +8019,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         recent: alloc::vec::Vec::new(),
         front_kist: None,
         display_frames: 0,
-        scatter: None,
+        undo: undo::Undo::default(),
         escape_sent: None,
         travel: None,
         pucks_up: alloc::vec::Vec::new(),
@@ -8872,6 +8908,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if held > 0 && !down {
             down = true;
             map.touching = true;
+            // The deck's undo needs a start for the first step (undo.rs).
+            map.undo_seed();
             most = 0;
             moved = false;
             start = [(false, 0, 0); 16];
@@ -9058,6 +9096,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     } else if map.app_front && helm & BACK_SWIPE_FORWARD != 0 {
                         // Forward, the redo of the last step back (owner: "like a redo or a forward browser navigation"): the Again key to the app in front.
                         if ferros_sys::window::key(map.display, ferros_sys::window::KEY_AGAIN).is_some() { "map: back: forward to the app in front" } else { map.flip() }
+                    } else if helm & BACK_SWIPE_FORWARD != 0 && map.redo_waits() {
+                        // Forward on the plane: Again, the step Back's tap undid done again (undo.rs); with none waiting, Back's swipe on the deck does as chosen below.
+                        map.again_step().unwrap_or("map: again: nothing to redo")
                     } else if !map.app_front && map.view == View::Map && helm & BACK_SWIPE_DECK_RECENT == 0 {
                         map.pack_deck()
                     } else {
@@ -9227,6 +9268,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.tap(most, sx / k, sy / k);
                 }
             }
+            // At rest at the lift (nothing coasting, flying or travelling): a gesture is a step of the deck's undo (undo.rs), taken from what the deck was at its last rest; the vault took what it is now just above.
+            if !map.settling {
+                map.undo_rest();
+            }
         }
 
         // The quick row this pass (QUICK.md): stepped by the frames the panel showed since its last step; its state to the display when anything in it moved.
@@ -9299,6 +9344,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 map.view = View::Map;
                 map.back = None;
             }
+            // A gesture on the plane (undo.rs): once it rests, the deck as it stood before it is what Back's tap goes back to.
+            if nb >= 1 {
+                map.undo.gesture = true;
+            }
             // A one-finger drag of a circle on the deck: its drop targets grow (targets.rs); a second finger, or none held, and they go.
             if regrab {
                 match grab {
@@ -9325,8 +9374,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.deck.circles[i].at.y += dy;
                     map.send_move(i);
                     map.deck.circles[i].arranged = true;
-                    // A circle moved by hand: the pack is the arrangement now, the scatter it came from forgotten, and a travel under way ends where it stands (it would move the circle back under the finger's place).
-                    map.scatter = None;
+                    // A circle moved by hand: a travel under way ends where it stands (it would move the circle back under the finger's place). Until 2026-12-04 the pack's scatter was forgotten here too; the undo's step stays (undo.rs).
                     map.travel = None;
                     move_us += ferros_sys::us_since(t_m);
                     let t_p = now();
@@ -9372,8 +9420,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     }
                     map.send_move(i);
                     map.deck.circles[i].arranged = true;
-                    // A circle moved by hand: the pack is the arrangement now, the scatter it came from forgotten, and a travel under way ends where it stands (it would move the circle back under the finger's place).
-                    map.scatter = None;
+                    // A circle moved by hand: a travel under way ends where it stands (it would move the circle back under the finger's place). Until 2026-12-04 the pack's scatter was forgotten here too; the undo's step stays (undo.rs).
                     map.travel = None;
                     map.push_apart(Some(i));
                     scene_moved = true;
@@ -9492,9 +9539,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             if steps > 0 {
                 map.draw();
             }
-            // Come to rest after the lift (a fling, a flight): the view into the vault if it moved, as the lift does for what the fingers left.
+            // Come to rest after the lift (a fling, a flight): the view into the vault if it moved, as the lift does for what the fingers left, and the circles a travel landed (a pack, an undo); then the deck's undo takes its step (undo.rs).
             if !moving {
                 map.keep_view(&mut saved_view);
+                map.save_arranged();
+                map.undo_rest();
             }
         }
     }

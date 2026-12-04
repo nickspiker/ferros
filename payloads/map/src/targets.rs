@@ -18,11 +18,10 @@ pub const STOP: u8 = 3;
 /// A target's radius whole: the span over 2^SHARE (a quarter).
 const SHARE: u32 = 2;
 
-/// The deck as it stood when a drag began: the circle dragged, every circle's place and whether it was arranged (the deck's circles in their order then), and the gather's scatter (a hand move forgets it).
+/// The deck as it stood when a drag began: the circle dragged, and every circle's place and whether it was arranged (the deck's circles in their order then). Until 2026-12-04 the pack's scatter too, which the deck's undo has replaced (undo.rs): the drop puts the deck back as it stood, so its rest is no step.
 pub struct Before {
     pub i: usize,
     places: Vec<(deck::At, bool)>,
-    scatter: Option<(Vec<(i64, i64)>, Cam)>,
 }
 
 #[derive(Default)]
@@ -60,7 +59,7 @@ impl Map {
         let item = self.kist(i).map(|k| (k.capsule, k.is_puck()));
         self.drop.unstow = item.is_some();
         self.drop.stop = item.is_some_and(|(c, puck)| if puck { self.pucks_up.contains(&c) && self.live.as_ref().is_none_or(|l| l.contains(&c)) } else { self.kist_state(&c).is_some_and(|s| s.0 == Msg::Running) });
-        self.drop.held = Some(Before { i, places: self.deck.circles.iter().map(|c| (c.at, c.arranged)).collect(), scatter: self.scatter.clone() });
+        self.drop.held = Some(Before { i, places: self.deck.circles.iter().map(|c| (c.at, c.arranged)).collect() });
         self.drop.lit = 0;
         self.drop_goal(1.);
     }
@@ -165,7 +164,6 @@ impl Map {
                 self.send_move(i);
             }
         }
-        self.scatter = before.scatter;
         let i = before.i;
         Some(match lit {
             ABOUT => self.about(i),
