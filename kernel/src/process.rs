@@ -3124,8 +3124,8 @@ pub static DMA: &[Dma] = &[
     puck_slot(0), puck_slot(1), puck_slot(2), puck_slot(3), puck_slot(4), puck_slot(5), puck_slot(6), puck_slot(7),
     puck_slot(8), puck_slot(9), puck_slot(10), puck_slot(11), puck_slot(12), puck_slot(13), puck_slot(14), puck_slot(15),
     // The mailboxes (cachemap MBOX_VA and MBOX_VIEW_VA, docs/KERNEL.md "Mailboxes", 2026-11-19): each one's writer's region (`gps-mailbox`, read-write), then each one's readers' view (`gps-view`, read-only), in ferros_mailbox's order, a frame of the pool behind both from the first ask (`mbox_frame`). Granted by name, or a view opened with a proof (SYS_MAILBOX). Must stay consecutive and in order: `mbox0() + k` is mailbox k's writer's region, `mbox0() + MBOXES + k` its view.
-    mbox_slot(0, false), mbox_slot(1, false), mbox_slot(2, false), mbox_slot(3, false), mbox_slot(4, false), mbox_slot(5, false),
-    mbox_slot(0, true), mbox_slot(1, true), mbox_slot(2, true), mbox_slot(3, true), mbox_slot(4, true), mbox_slot(5, true),
+    mbox_slot(0, false), mbox_slot(1, false), mbox_slot(2, false), mbox_slot(3, false), mbox_slot(4, false), mbox_slot(5, false), mbox_slot(6, false),
+    mbox_slot(0, true), mbox_slot(1, true), mbox_slot(2, true), mbox_slot(3, true), mbox_slot(4, true), mbox_slot(5, true), mbox_slot(6, true),
 ];
 
 /// Mailbox k's writer's region (`view` false) or its readers' view as a DMA region (`DMA`): its frame's address in that window.
@@ -3138,7 +3138,7 @@ const fn mbox_slot(k: usize, view: bool) -> Dma {
 }
 /// How many mailboxes there are.
 const MBOXES: usize = crate::cachemap::MBOXES;
-const _: () = assert!(MBOXES == 6 && ferros_mailbox::BYTES == crate::frames::FRAME, "the DMA table lists six mailboxes, a frame each");
+const _: () = assert!(MBOXES == 7 && ferros_mailbox::BYTES == crate::frames::FRAME, "the DMA table lists seven mailboxes, a frame each");
 /// Where the mailboxes' regions begin in `DMA`.
 fn mbox0() -> usize {
     DMA.iter().position(|r| r.name == ferros_mailbox::BOX_NAMES[0]).unwrap()
@@ -3288,7 +3288,7 @@ fn wake_range(lo: usize, hi: usize) -> u64 {
 }
 
 /// SYS_MAILBOX op 0: mailbox `id`'s view for the caller, proved by the token at arc offset `proof`; the view's token written at arc offset `out` (the one it holds already, or a new one), answered the view's base (`mbox_dma`). ERR: no such mailbox, the proof refused, no frame.
-/// The proof, per mailbox: GPS, what proves a GPS claim (Settings, the `gps` right as its endpoint's send right) or a GPS view; motion, none (gravity and the field are what SYS_FACTS gives anyone today; a `sensors` right is the owner's to decide, rights_implicit_set); the thermometer and the display's frames, none (the owner's, 2026-11-20); the microphones and the test mailbox are granted by name only.
+/// The proof, per mailbox: GPS, what proves a GPS claim (Settings, the `gps` right as its endpoint's send right) or a GPS view; motion, none (gravity and the field are what SYS_FACTS gives anyone today; a `sensors` right is the owner's to decide, rights_implicit_set); the thermometer and the display's frames, none (the owner's, 2026-11-20); the light sensors, none (2026-12-03, as the thermometer's); the microphones and the test mailbox are granted by name only.
 fn mbox_open(p: &mut Process, id: u64, proof: u64, out: u64) -> u64 {
     // WHY the bound: the number is the caller's, an index into the mailboxes.
     if id >= MBOXES as u64 {
@@ -3311,6 +3311,8 @@ fn mbox_open(p: &mut Process, id: u64, proof: u64, out: u64) -> u64 {
         ferros_mailbox::FRAME => true,
         // The IR thermometer (owner, 2026-11-20: open, no permission necessary, an implicit right as the display or the GPU).
         ferros_mailbox::THERMO => true,
+        // The light sensors (owner, 2026-12-03: as the thermometer's, for the calibration kist): open, no proof.
+        ferros_mailbox::LIGHT => true,
         // The microphones (2026-11-26, the mic right): Settings, the `mic` endpoint's send right (a kist the person granted the microphones), or a view of it already held.
         ferros_mailbox::MIC => match held(proof) {
             Some(Object::Settings) => true,
@@ -11585,6 +11587,12 @@ fn build_from(name: &[u8], mut arc: Arc, code_len: usize, input: &[u8], objects:
     let thermo = mbox0() + ferros_mailbox::THERMO;
     if cspace.iter().any(|c| c.object == Object::Sensors) && !cspace.iter().any(|c| c.object == Object::Dma(thermo)) && TOKENS + 4 + 32 * (cspace.len() + 1) <= PREFS_HI {
         let object = Object::Dma(thermo);
+        cspace.push(CapEntry { token: mint(object, RIGHT_SEND | RIGHT_RECV, epoch), object, rights: RIGHT_SEND | RIGHT_RECV });
+    }
+    // The light sensors' mailbox's writer's region the same way, the slot after the thermometer's (2026-12-03, docs/SENSORS.md "The light mailbox"): the sensors process publishes the TMD3719's and the VD6282's samples there.
+    let light = mbox0() + ferros_mailbox::LIGHT;
+    if cspace.iter().any(|c| c.object == Object::Sensors) && !cspace.iter().any(|c| c.object == Object::Dma(light)) && TOKENS + 4 + 32 * (cspace.len() + 1) <= PREFS_HI {
+        let object = Object::Dma(light);
         cspace.push(CapEntry { token: mint(object, RIGHT_SEND | RIGHT_RECV, epoch), object, rights: RIGHT_SEND | RIGHT_RECV });
     }
     // The tokens (owner decision 7, docs/NO-CEILINGS.md 1.0, step 5): in the grants page while they fit there (108 slots and the console, every process before), on pages of their own after it past that, as many as they need, the code moved up past them.

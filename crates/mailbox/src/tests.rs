@@ -154,6 +154,31 @@ fn the_names_line_up() {
     assert_eq!(NAMES[TEST], "test");
     assert_eq!(NAMES[FRAME], "frame");
     assert_eq!(NAMES[THERMO], "thermo");
+    assert_eq!(NAMES[LIGHT], "light");
+}
+
+#[test]
+fn light_round_trip() {
+    let mut b = [light::EMPTY; light::BLOCKS];
+    b[light::RAW] = light::Block { samples: u32::MAX, floats: 15, aoc_ns: u64::MAX - 3, at: 1 << 40, raw: [0.; light::FLOATS] };
+    for k in 0..15 {
+        b[light::RAW].raw[k] = 8090910. + k as f32 * -0.25;
+    }
+    b[light::FUSION] = light::Block { samples: 1, floats: 1 << 6, aoc_ns: 5, at: 6, raw: [f32::NAN; light::FLOATS] };
+    let mut w = [0u64; light::WORDS];
+    light::encode(&b, &mut w);
+    let d = light::decode(&w).unwrap();
+    assert_eq!(d[light::RAW], b[light::RAW]);
+    assert_eq!(d[light::RAW].kept().len(), 15);
+    assert_eq!(d[light::LIGHT], light::EMPTY);
+    // NaN is never equal to itself: the bits come back as they went, and a count past the floats kept keeps the slice inside them.
+    let e = d[light::FUSION];
+    assert_eq!((e.samples, e.floats, e.aoc_ns, e.at), (1, 1 << 6, 5, 6));
+    assert!(e.raw.iter().all(|f| f.to_bits() == f32::NAN.to_bits()));
+    assert_eq!(e.kept().len(), light::FLOATS);
+    assert_eq!(light::decode(&w[..light::WORDS - 1]), None);
+    assert_eq!(light::TYPES[light::RAW], 54);
+    assert_eq!(light::BLOCK_NAMES[light::SPECTRAL], "spectral");
 }
 
 #[test]

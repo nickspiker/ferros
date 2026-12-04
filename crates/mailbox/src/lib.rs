@@ -9,7 +9,7 @@
 //! The header, eight words:
 //! - word 0, `SEQ`: the sequence, even while the words are whole and odd while a publish is under way, bit 63 (`DEAD`) set by the kernel when the writer's process has ended.
 //!   Readers wait on this word (SYS_WAIT), the writer's wake (SYS_WAKE) ends every wait on it.
-//! - word 1, `KIND`: the payload's layout, the writer's tag (`gps::KIND`, `motion::KIND`, `thermo::KIND`, `mic::KIND`), so a reader never takes one layout for another.
+//! - word 1, `KIND`: the payload's layout, the writer's tag (`gps::KIND`, `motion::KIND`, `thermo::KIND`, `light::KIND`, `mic::KIND`), so a reader never takes one layout for another.
 //! - word 2, `LEN`: how many payload words the writer published.
 //! - word 3, `AT`: the counter (CNTVCT) at the publish, so a reader measures how late it woke.
 //! - words 4 to 7: not yet used, zero.
@@ -45,7 +45,7 @@ pub const AT: usize = 3;
 pub const DEAD: u64 = 1 << 63;
 
 /// The mailboxes, by number: the kernel's regions are `<name>-mailbox` (the writer's) and `<name>-view` (a reader's) for each, in this order.
-pub const NAMES: [&str; 6] = ["gps", "motion", "mic", "test", "frame", "thermo"];
+pub const NAMES: [&str; 7] = ["gps", "motion", "mic", "test", "frame", "thermo", "light"];
 /// The GPS driver's: its fix and its tracks, the predicted birds among them (`gps`).
 pub const GPS: usize = 0;
 /// The sensors process's: gravity, the magnetometers and the accelerometer (`motion`).
@@ -58,10 +58,12 @@ pub const TEST: usize = 3;
 pub const FRAME: usize = 4;
 /// The sensors process's IR thermometer (2026-11-20, docs/SENSORS.md "The thermo mailbox"): the MLX90632's object and sensor temperatures, both ranges (`thermo`).
 pub const THERMO: usize = 5;
+/// The sensors process's light sensors (2026-12-03, docs/SENSORS.md "The light mailbox"): the TMD3719's light, raw light, fusion info and proximity, and the VD6282's spectral counts, every float as the AoC sends it, for calibration (`light`).
+pub const LIGHT: usize = 6;
 /// The writers' regions, by number.
-pub const BOX_NAMES: [&str; 6] = ["gps-mailbox", "motion-mailbox", "mic-mailbox", "test-mailbox", "frame-mailbox", "thermo-mailbox"];
+pub const BOX_NAMES: [&str; 7] = ["gps-mailbox", "motion-mailbox", "mic-mailbox", "test-mailbox", "frame-mailbox", "thermo-mailbox", "light-mailbox"];
 /// The readers' regions, by number.
-pub const VIEW_NAMES: [&str; 6] = ["gps-view", "motion-view", "mic-view", "test-view", "frame-view", "thermo-view"];
+pub const VIEW_NAMES: [&str; 7] = ["gps-view", "motion-view", "mic-view", "test-view", "frame-view", "thermo-view", "light-view"];
 
 /// One publish under way: the sequence made odd at `begin`, the words written with `put`, the sequence even and two on at `finish`.
 /// For a payload built in place (a ring's new samples); `publish` is the whole of it for a payload in hand.
@@ -532,6 +534,102 @@ pub mod thermo {
             return None;
         }
         Some([Range::decode(&w[..RANGE_WORDS]), Range::decode(&w[RANGE_WORDS..WORDS])])
+    }
+}
+
+/// The sensors process's light mailbox (payloads/sensors; docs/SENSORS.md "The light mailbox"; owner, 2026-12-03, for the calibration with his lights and spectrometer): the Pro's front light and proximity sensor (TMD3719, under the panel) and its rear spectral sensor (VD6282) as Google's AoC firmware reports them over USF, published with every sample of any.
+/// Five blocks of `BLOCK_WORDS`, one per USF type (`TYPES`): how many samples have come and how many floats the newest carried, its time as the AoC stamped it and on ferros's counter, then every float of it in the order the AoC sent them.
+/// Nothing is named or converted: which float is lux, which a channel count, which a gain is what the calibration is to establish, so the floats are kept as they came.
+pub mod light {
+    /// The layout's tag: "LIGHT" and its version, 0.
+    pub const KIND: u64 = 0x4C49_4748_5400_0000;
+    /// The blocks: raw light (USF type 54, "TMD3719 Ambient Light Raw"), light (type 9, "TMD3719 Ambient Light"), the fusion's info (type 74, "ALSP Fusion Info"), proximity (type 3, "TMD3719 Proximity"), the rear spectral sensor (type 12, "VD6282 Spectral").
+    pub const BLOCKS: usize = 5;
+    pub const RAW: usize = 0;
+    pub const LIGHT: usize = 1;
+    pub const FUSION: usize = 2;
+    pub const PROX: usize = 3;
+    pub const SPECTRAL: usize = 4;
+    /// Each block's USF sensor type, by block.
+    pub const TYPES: [u16; BLOCKS] = [54, 9, 74, 3, 12];
+    /// Each block's name, by block, for a reader's lines (the cal kist's console).
+    pub const BLOCK_NAMES: [&str; BLOCKS] = ["raw", "light", "fusion", "prox", "spectral"];
+    /// The most floats of a sample kept: 2^4, the most any of the five carried in the 2026-10-24 survey (spectral 16, light and proximity 15, fusion 8); a sample with more keeps its first `FLOATS`, and says how many it had.
+    pub const FLOATS: usize = 1 << 4;
+    /// In a block, word 0: the samples so far (zero: none yet) | the floats the newest sample carried << 32.
+    pub const COUNT: usize = 0;
+    /// Word 1: the newest sample's time as the AoC stamped it (its nanoseconds, the word as sent).
+    pub const AOC_NS: usize = 1;
+    /// Word 2: the same time on ferros's counter (CNTVCT ticks), as the thermo mailbox's.
+    pub const AT: usize = 2;
+    /// Words 3 on: the newest sample's floats, two a word, float 2k in the low half.
+    pub const RAW_AT: usize = 3;
+    /// A block's words.
+    pub const BLOCK_WORDS: usize = RAW_AT + FLOATS / 2;
+    /// The payload's words: the blocks in their order.
+    pub const WORDS: usize = BLOCKS * BLOCK_WORDS;
+
+    /// One block as published.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub struct Block {
+        /// The samples so far: zero until the first.
+        pub samples: u32,
+        /// The floats the newest sample carried (more than `FLOATS` when it had more than were kept).
+        pub floats: u32,
+        pub aoc_ns: u64,
+        pub at: u64,
+        /// The newest sample's floats, the first `floats` (at most `FLOATS`) of them its own, the rest zero.
+        pub raw: [f32; FLOATS],
+    }
+
+    /// A block with no sample yet.
+    pub const EMPTY: Block = Block { samples: 0, floats: 0, aoc_ns: 0, at: 0, raw: [0.; FLOATS] };
+
+    impl Default for Block {
+        fn default() -> Block {
+            EMPTY
+        }
+    }
+
+    impl Block {
+        /// The floats of the newest sample that are its own: the first `floats`, at most `FLOATS`.
+        pub fn kept(&self) -> &[f32] {
+            // WHY the min: `floats` is the AoC's count (a reader's copy of the writer's word); the slice stays inside the block's floats whatever it says.
+            &self.raw[..(self.floats as usize).min(FLOATS)]
+        }
+        /// The block's words into `w` (`BLOCK_WORDS` of them).
+        pub fn encode(&self, w: &mut [u64]) {
+            w[COUNT] = self.samples as u64 | (self.floats as u64) << 32;
+            w[AOC_NS] = self.aoc_ns;
+            w[AT] = self.at;
+            for k in 0..FLOATS / 2 {
+                w[RAW_AT + k] = self.raw[2 * k].to_bits() as u64 | (self.raw[2 * k + 1].to_bits() as u64) << 32;
+            }
+        }
+        /// A block from its words (`BLOCK_WORDS` of them).
+        pub fn decode(w: &[u64]) -> Block {
+            let mut raw = [0f32; FLOATS];
+            for k in 0..FLOATS / 2 {
+                raw[2 * k] = f32::from_bits(w[RAW_AT + k] as u32);
+                raw[2 * k + 1] = f32::from_bits((w[RAW_AT + k] >> 32) as u32);
+            }
+            Block { samples: w[COUNT] as u32, floats: (w[COUNT] >> 32) as u32, aoc_ns: w[AOC_NS], at: w[AT], raw }
+        }
+    }
+
+    /// Every block's words into the payload `w`.
+    pub fn encode(b: &[Block; BLOCKS], w: &mut [u64; WORDS]) {
+        for (k, block) in b.iter().enumerate() {
+            block.encode(&mut w[k * BLOCK_WORDS..(k + 1) * BLOCK_WORDS]);
+        }
+    }
+
+    /// Every block from a payload; None for one shorter than the layout (a reader's buffer cut short, or another layout).
+    pub fn decode(w: &[u64]) -> Option<[Block; BLOCKS]> {
+        if w.len() < WORDS {
+            return None;
+        }
+        Some(core::array::from_fn(|k| Block::decode(&w[k * BLOCK_WORDS..(k + 1) * BLOCK_WORDS])))
     }
 }
 

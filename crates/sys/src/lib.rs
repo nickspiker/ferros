@@ -1646,7 +1646,7 @@ pub mod share {
 /// - A reader holds the `<name>-view` region, granted at its spawn (`Reader::map`) or opened with a proof (`Reader::open`: the GPS right, Settings); it waits for the next publish (`wait`) and reads a whole one (`read`), never calling the writer. Masked code reads thru the view's handle instead (`View`).
 /// - The kernel marks the mailbox dead when the writer's process ends and zeroes its payload (`Got::Dead`); a new writer's first publish brings it back.
 pub mod mailbox {
-    pub use ferros_mailbox::{frame, gps, mic, motion, thermo, Got, Publish, AT, BOX_NAMES, DEAD, FRAME, GPS, HEADER, KIND, LEN, MIC, MOTION, NAMES, PAYLOAD_MAX, SEQ, TEST, THERMO, VIEW_NAMES, WORDS};
+    pub use ferros_mailbox::{frame, gps, light, mic, motion, thermo, Got, Publish, AT, BOX_NAMES, DEAD, FRAME, GPS, HEADER, KIND, LEN, LIGHT, MIC, MOTION, NAMES, PAYLOAD_MAX, SEQ, TEST, THERMO, VIEW_NAMES, WORDS};
     use super::{dma, now, nr, off, svc, wait, wait_world, wake, ERR};
     use core::sync::atomic::AtomicU64;
 
