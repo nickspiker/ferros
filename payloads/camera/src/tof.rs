@@ -538,14 +538,20 @@ impl<'a> Tof<'a> {
 // A puck ranges continuously while its circle shows (owner, 2026-12-02: the depth puck, 8 x 8 normalized in its circle): one thread here owns the main module and the ranger from RANGE_OPEN to RANGE_CLOSE, publishing each frame; the server answers RANGE_FRAME from the newest, holding a call until a frame past the caller's last has landed (the doorbell, `door_ring`), so nobody polls.
 // A camera's OPEN takes the module back: the session is stopped first and the open waits for the thread to have powered it down (`close_and_wait`).
 
-/// The session's state: off, booting (the firmware's download is most of its 8.6 s), ranging, or failed (the flash log says where; the next RANGE_OPEN starts again).
+/// The session's state: off, booting (the firmware's download, 1.2 s), ranging (in any of its modes), or failed (the flash log says where; the next RANGE_OPEN starts again).
 pub const OFF: u64 = 0;
 pub const BOOTING: u64 = 1;
 pub const RANGING: u64 = 2;
 pub const FAILED: u64 = 3;
 pub static STATE: AtomicU64 = AtomicU64::new(OFF);
-/// Asked to stop (RANGE_CLOSE, a camera's OPEN, the holder gone quiet): the thread stops the ranger and powers the module down at its next look.
+/// Asked to stop (RANGE_CLOSE, its opener gone, a camera open of another module): the thread stops the ranger and gives the module's power back at its next look.
 static STOP: AtomicBool = AtomicBool::new(false);
+/// The mode changed (RANGE_OPEN on a live session with another rate or integration): the thread takes the new one in place, the session and its generation kept (the Depth puck's small and large, Lumis's ready and live, 2026-12-03).
+static CHANGE: AtomicBool = AtomicBool::new(false);
+/// A read asked of a ready session (RANGE_FRAME while ready, from the server): one cycle, its frame published.
+static ASK: AtomicBool = AtomicBool::new(false);
+/// What the session thread waits on between reads (the server wakes it for a stop, a change or an ask).
+static BELL: AtomicU64 = AtomicU64::new(0);
 /// Frames published since the session began: the newest is `LATEST`, its bytes written before this count moves (Release), read after it (Acquire) and checked unchanged after the copy.
 pub static SEQ: AtomicU64 = AtomicU64::new(0);
 /// A frame as RANGE_FRAME answers it after its head: the die's temperature, the zones, then each zone's distance (mm, i16), status, sigma (mm, u16), reflectance (percent, u8) and signal (kcps a SPAD, u16).
@@ -556,27 +562,37 @@ static mut STATUS_FRAMES: u32 = 0;
 static mut LATEST: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
 static mut STACK: [u8; 1 << 16] = [0; 1 << 16];
 
-/// The session's rate (RANGE_OPEN's byte; 8 if none), read by the thread as it boots: reads a second, or with bit 7 set the seconds between reads (`period_of`).
-static RATE: AtomicU64 = AtomicU64::new(1 << 3);
+/// The session's rate (RANGE_OPEN's byte): 0 ready (booted and asleep, a read on each RANGE_FRAME: Lumis's focus tap, 2026-12-03), reads a second, or with bit 7 set the seconds between reads (`mode_of`).
+static RATE: AtomicU64 = AtomicU64::new(0);
 /// The session's integration time, ms (RANGE_OPEN's third byte, times 4; 0 ST's default 5 ms): the laser on for that long each frame (the owner, 2026-12-03: "can we shine it so I can look with my cam"; and the range on dark targets).
 static INTEGRATION: AtomicU64 = AtomicU64::new(0);
-/// The chip's own rate while reads are cycled thru sleep: its fastest at 8 x 8, so each read's frame comes soonest and the stop after it waits the least (at the session's own 1 Hz the stop waited most of a period: 377 ms of a 554 ms cycle, 2026-12-03).
+/// The chip's own rate while reads are cycled thru sleep or asked one at a time: its fastest at 8 x 8, so each read's frame comes soonest and the stop after it waits the least (at the session's own 1 Hz the stop waited most of a period: 377 ms of a 554 ms cycle, 2026-12-03).
 const CYCLE_CHIP_HZ: u8 = 15;
+/// At this rate and under, each read is its own cycle thru ST's sleep (owner, 2026-12-03, "go for it": the chip woken, one frame ranged, stopped, put to sleep, left until the next read is due), so the session's standing cost is the chip asleep, not its MCU and rails awake between frames (62 mW measured). Above it the ranging runs continuously.
+const CYCLE_HZ: u64 = 2;
 
-/// The rate byte as a period in counter ticks, and whether reads are cycled thru sleep: bit 7 set, the low bits seconds between reads (always cycled); else reads a second, 1 to 15 (ST's 8 x 8 span), cycled at `CYCLE_HZ` and under.
-fn period_of(rate: u64, hz: u64) -> (u64, bool, u64) {
-    if rate & 0x80 != 0 {
+/// How a session ranges: asleep until asked (ready), a read every `period` ticks each a cycle thru sleep, or continuously at `rate` a second.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Ready,
+    Cycled(u64),
+    Live(u64),
+}
+
+/// The rate byte's mode: 0 ready; bit 7 set, the low bits seconds between reads (always cycled); else reads a second, 1 to 15 (ST's 8 x 8 span), cycled at `CYCLE_HZ` and under.
+fn mode_of(rate: u64, hz: u64) -> Mode {
+    if rate == 0 {
+        Mode::Ready
+    } else if rate & 0x80 != 0 {
         // WHY the floor: a byte of G#80 alone names no period; a second is the least.
-        let s = (rate & 0x7F).max(1);
-        (hz * s, true, 1)
+        Mode::Cycled(hz * (rate & 0x7F).max(1))
     } else {
         // WHY the bound: ST allows 1 to 15 Hz at 8 x 8; the byte is the caller's word.
         let r = rate.clamp(1, 15);
-        (hz / r, r <= CYCLE_HZ, r)
+        if r <= CYCLE_HZ { Mode::Cycled(hz / r) } else { Mode::Live(r) }
     }
 }
-/// At this rate and under, each read is its own cycle thru ST's sleep (owner, 2026-12-03, "go for it": the chip woken, one frame ranged, stopped, put to sleep, left until the next read is due), so the session's standing cost is the chip asleep, not its MCU and rails awake between frames (62 mW measured). Above it the ranging runs continuously.
-const CYCLE_HZ: u64 = 2;
+
 /// A cycle's stages, µs summed since the last line and how many: the wake, the start, the frame's wait, the stop and the sleep; said every 2^4 cycles.
 static mut CYCLE_US: [u64; 6] = [0; 6];
 
@@ -585,12 +601,22 @@ pub fn rate() -> u64 {
     RATE.load(Ordering::Acquire)
 }
 
-/// The session's generation, counted at each start (2026-12-03: the Depth puck's close, sent when its held frame was answered "no session" after camtest restarted the session at another rate, closed camtest's new session): RANGE_OPEN answers it, and a RANGE_FRAME or RANGE_CLOSE naming another generation is answered `[3]` and does nothing.
+/// Whether the session is ready (asleep until asked): a RANGE_FRAME then asks a read (`ask`).
+pub fn ready() -> bool {
+    live() && mode_of(RATE.load(Ordering::Acquire), 1) == Mode::Ready
+}
+
+/// The session's generation, counted at each start (2026-12-03: the Depth puck's close, sent when its held frame was answered "no session" after camtest restarted the session at another rate, closed camtest's new session): RANGE_OPEN answers it, and a RANGE_FRAME or RANGE_CLOSE naming another generation is answered `[3]` and does nothing. 0 before any session of this driver: a client naming one then is from before a restart (`[6]`).
 static GEN: AtomicU64 = AtomicU64::new(0);
 
-/// The session's period in counter ticks (a read every so often), for the server's idle deadline.
+/// The session's period in counter ticks (a read every so often; a live session's frame, a ready one's none), for the server's idle deadline.
 pub fn period() -> u64 {
-    period_of(RATE.load(Ordering::Acquire), ferros_sys::freq()).0
+    let hz = ferros_sys::freq();
+    match mode_of(RATE.load(Ordering::Acquire), hz) {
+        Mode::Ready => 0,
+        Mode::Cycled(p) => p,
+        Mode::Live(r) => hz / r,
+    }
 }
 
 /// The generation of the session up (or last up).
@@ -598,14 +624,58 @@ pub fn generation() -> u8 {
     GEN.load(Ordering::Acquire) as u8
 }
 
-/// RANGE_OPEN: the session started (its thread spawned) at `hz` frames a second unless one runs or boots already. False when one could not be started (a thread refused).
+/// Who holds the main module's power (the `camera` switch, module 0): bit 0 the session, bit 1 a camera open. The switch goes on with the first holder and off with the last; the kernel refuses a second on (its overvoltage guard), so the switch is asked once (2026-12-03: a camera open and the ranger session share the module, Lumis's touch-to-focus).
+static POWER: AtomicU64 = AtomicU64::new(0);
+pub const HOLDER_SESSION: u64 = 1;
+pub const HOLDER_CAMERA: u64 = 2;
+
+/// Module 0's power taken for `who`: the switch on if nobody held it. False when the switch refused.
+pub fn power_take(g: u64, who: u64) -> bool {
+    let was = POWER.load(Ordering::Acquire);
+    if was == 0 && !ferros_sys::power_arg(cap(g, S_POWER), true, 0) {
+        return false;
+    }
+    POWER.store(was | who, Ordering::Release);
+    true
+}
+
+/// Module 0's power given back by `who`: the switch off once nobody holds it (tried four times as `close` does: the switch can be refused from a worker core). Whether the switch went off, or stays on for the other holder.
+pub fn power_give(g: u64, who: u64) -> bool {
+    let left = POWER.load(Ordering::Acquire) & !who;
+    POWER.store(left, Ordering::Release);
+    if left != 0 {
+        return true;
+    }
+    for _ in 0..4 {
+        if ferros_sys::power(cap(g, S_POWER), false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a camera open holds the module's power (the session then uses it, and keeps the switch on after the camera closes while it lives).
+pub fn camera_holds() -> bool {
+    POWER.load(Ordering::Acquire) & HOLDER_CAMERA != 0
+}
+
+/// RANGE_OPEN: the session started (its thread spawned) in the mode `hz` names, with `integration`, unless one runs or boots already: then its mode changed in place, the session and its generation kept. False when a thread could not be started.
 pub fn open(g: u64, hz: u8, integration: u8) -> bool {
-    RATE.store(if hz == 0 { 1 << 3 } else { hz as u64 }, Ordering::Release);
-    INTEGRATION.store(integration as u64 * 4, Ordering::Release);
+    let rate_changed = RATE.swap(hz as u64, Ordering::AcqRel) != hz as u64;
+    let integration_changed = INTEGRATION.swap(integration as u64 * 4, Ordering::AcqRel) != integration as u64 * 4;
+    let changed = rate_changed || integration_changed;
     match STATE.load(Ordering::Acquire) {
-        BOOTING | RANGING => true,
+        BOOTING | RANGING => {
+            if changed {
+                CHANGE.store(true, Ordering::Release);
+                ring();
+            }
+            true
+        }
         _ => {
             STOP.store(false, Ordering::Release);
+            CHANGE.store(false, Ordering::Release);
+            ASK.store(false, Ordering::Release);
             SEQ.store(0, Ordering::Release);
             // WHY the wrap: the generation is a byte on the wire, and 0 is "none named".
             GEN.store((GEN.load(Ordering::Acquire) % 255) + 1, Ordering::Release);
@@ -619,16 +689,29 @@ pub fn open(g: u64, hz: u8, integration: u8) -> bool {
     }
 }
 
-/// RANGE_CLOSE, or a camera's OPEN: the session asked to stop, and waited for until the thread has powered the module down (its state off or failed). WHY a deadline: a ranger stuck on the bus must not hold a camera's open forever; past 2^2 s the open goes ahead and the switch's own guard decides.
+/// A read asked of a ready session (RANGE_FRAME): one cycle, its frame published, the server rung as any frame rings it.
+pub fn ask() {
+    ASK.store(true, Ordering::Release);
+    ring();
+}
+
+/// The session thread woken (a stop, a change, an ask).
+fn ring() {
+    BELL.fetch_add(1, Ordering::SeqCst);
+    ferros_sys::wake(&BELL, 1);
+}
+
+/// RANGE_CLOSE, its opener gone, or a camera's open of another module: the session asked to stop, and waited for until the thread has given the power back (its state off or failed). WHY a deadline: a ranger stuck on the bus must not hold a camera's open forever; past 2^2 s the open goes ahead and the switch's own guard decides.
 pub fn close_and_wait() {
     STOP.store(true, Ordering::Release);
+    ring();
     let until = ferros_sys::now() + (ferros_sys::freq() << 2);
     while matches!(STATE.load(Ordering::Acquire), BOOTING | RANGING) && ferros_sys::now() < until {
         ferros_sys::wait(&STATE, STATE.load(Ordering::Acquire), until);
     }
 }
 
-/// Whether a session holds the module (booting or ranging).
+/// Whether a session is up (booting or ranging).
 pub fn live() -> bool {
     matches!(STATE.load(Ordering::Acquire), BOOTING | RANGING)
 }
@@ -695,7 +778,76 @@ fn end(state: u64) -> ! {
     ferros_sys::thread_exit(0)
 }
 
-/// The session's thread: the main module powered, the ranger booted at 8 x 8 and 8 Hz, each frame published until asked to stop, then the ranger stopped and the module powered down.
+/// One cycle thru sleep: the chip woken, the ranging started, its one frame taken and published, the ranging stopped, the chip asleep again; the stages' times kept for the line every 2^4 cycles.
+fn cycle(g: u64, t: &mut Tof, hz: u64) -> Result<(), &'static str> {
+    let c0 = ferros_sys::now();
+    t.wake()?;
+    let c1 = ferros_sys::now();
+    t.start()?;
+    let c2 = ferros_sys::now();
+    // WHY a deadline: a frame that never comes must not hold the cycle; the chip's own period bounds it.
+    let until = c2 + (hz << 1);
+    let mut ready = false;
+    while ferros_sys::now() < until {
+        if t.ready()? {
+            ready = true;
+            break;
+        }
+        ferros_sys::sleep_until(ferros_sys::now() + (hz >> 8));
+    }
+    if !ready {
+        return Err("no frame in 2 s of a cycle");
+    }
+    let f = t.frame()?;
+    publish(&f);
+    let c3 = ferros_sys::now();
+    t.stop()?;
+    t.sleep()?;
+    let c4 = ferros_sys::now();
+    unsafe {
+        let u = &mut *(&raw mut CYCLE_US);
+        for (k, (a, b)) in [(c0, c1), (c1, c2), (c2, c3), (c3, c4)].iter().enumerate() {
+            u[k] += (b - a) * 1_000_000 / hz;
+        }
+        u[5] += 1;
+        if u[5] == 1 << 4 {
+            let mut l = super::Line { b: [0; 256], n: 0 };
+            let _ = write!(l, "camera: ranging: a cycle, us each of A#{}: wake A#{}, start A#{}, the frame A#{}, stop and sleep A#{}\n", u[5], u[0] / u[5], u[1] / u[5], u[2] / u[5], u[3] / u[5]);
+            ferros_sys::console_flash(g, &l.b[..l.n]);
+            *u = [0; 6];
+        }
+    }
+    Ok(())
+}
+
+/// The mode taken (at the boot, and at each change in place): the chip's rate and integration set for it, the ranging started for a live mode, the chip asleep for the others. The ranging must be stopped when this is called.
+fn take_mode(g: u64, t: &mut Tof, hz: u64, t0: u64) -> Result<Mode, &'static str> {
+    let mode = mode_of(RATE.load(Ordering::Acquire), hz);
+    let chip_hz = match mode {
+        Mode::Live(r) => r as u8,
+        _ => CYCLE_CHIP_HZ,
+    };
+    t.rate(chip_hz)?;
+    // The integration asked for, within the frame's period less ST's overhead, over the four windows an 8 x 8 frame integrates in (320 ms asked at 3 Hz gave frames 1.3 s apart, 2026-12-03); ST's default otherwise. WHY the bound: the byte is the caller's word; past the period the chip would slow its rate.
+    let integration = INTEGRATION.load(Ordering::Acquire);
+    if integration != 0 {
+        t.integration(integration.min((1000 / chip_hz as u64 - 8) >> 2).max(2) as u32)?;
+    }
+    match mode {
+        Mode::Live(_) => t.start()?,
+        _ => t.sleep()?,
+    }
+    let mut l = super::Line { b: [0; 256], n: 0 };
+    let _ = match mode {
+        Mode::Ready => write!(l, "camera: ranging: ready, asleep until asked, at A#{} ms\n", ferros_sys::us_since(t0) / 1000),
+        Mode::Cycled(p) => write!(l, "camera: ranging: a read every A#{} ms, each a cycle thru sleep, at A#{} ms\n", p * 1000 / hz, ferros_sys::us_since(t0) / 1000),
+        Mode::Live(r) => write!(l, "camera: ranging: live at A#{r} a second, at A#{} ms\n", ferros_sys::us_since(t0) / 1000),
+    };
+    ferros_sys::console_flash(g, &l.b[..l.n]);
+    Ok(mode)
+}
+
+/// The session's thread: the main module's power taken (the switch, unless a camera open holds it), the ranger booted at 8 x 8, then its mode: ready (asleep until a RANGE_FRAME asks a read), cycled (a read every period, each thru sleep) or live (continuous, each frame published); the mode changed in place when RANGE_OPEN asks another; until asked to stop, then the ranger stopped and the power given back.
 extern "C" fn session(g: u64) -> ! {
     STATUS_GRANTS.store(g, Ordering::Relaxed);
     let mut fw = alloc::vec![0u8; FW];
@@ -706,104 +858,78 @@ extern "C" fn session(g: u64) -> ! {
         end(FAILED);
     };
     let Some(c) = cams::by_id(0) else { end(FAILED) };
-    if !ferros_sys::power_arg(cap(g, S_POWER), true, c.id) {
+    if !power_take(g, HOLDER_SESSION) {
         said(g, "camera: ranging: the switch refused on\n");
         end(FAILED);
     }
-    let bus = Bus::of(g, c);
-    let was = bus.divider(DIVIDER);
+    let bus = Bus::ranger(g, c);
     let mut t = Tof::on(&bus);
     let t0 = ferros_sys::now();
+    let hz = ferros_sys::freq();
     let run = (|| -> Result<(), &'static str> {
         t.init(g, &fw[..nf], &config[..nc], &xtalk[..nx], &nvm[..nn])?;
         t.resolution(64)?;
-        let hz = ferros_sys::freq();
-        let asked = RATE.load(Ordering::Acquire);
-        let (period, cycled, rate) = period_of(asked, hz);
-        t.rate(if cycled { CYCLE_CHIP_HZ } else { rate as u8 })?;
-        // The integration asked for, within the frame's period less ST's overhead (a cycle's chip period is 1/15 s, a continuous session's 1/rate); ST's default otherwise.
-        let integration = INTEGRATION.load(Ordering::Acquire);
-        let chip_period_ms = if cycled { 1000 / CYCLE_CHIP_HZ as u64 } else { 1000 / rate };
-        if integration != 0 {
-            // WHY the bound: an 8 x 8 frame integrates in four windows (320 ms asked at 3 Hz gave frames 1.3 s apart, 2026-12-03), so the frame's period less about 8 ms of the chip's own, over four, is the most that keeps the rate; the byte is the caller's word.
-            t.integration(integration.min((chip_period_ms - 8) >> 2).max(2) as u32)?;
-        }
-        if !cycled {
-            t.start()?;
-        }
-        STATE.store(RANGING, Ordering::Release);
         let mut l = super::Line { b: [0; 256], n: 0 };
-        let _ = write!(l, "camera: ranging: booted, 8 x 8, a read every A#{} ms{}, in A#{} ms\n", period * 1000 / hz, if cycled { ", each a cycle thru sleep" } else { "" }, ferros_sys::us_since(t0) / 1000);
+        let _ = write!(l, "camera: ranging: booted, 8 x 8, in A#{} ms\n", ferros_sys::us_since(t0) / 1000);
         ferros_sys::console_flash(g, &l.b[..l.n]);
+        let mut mode = take_mode(g, &mut t, hz, t0)?;
+        STATE.store(RANGING, Ordering::Release);
         // The first read at once (a slow cycle's first read a period after the boot, 2026-12-03, outran the server's idle deadline and the session was stopped unread).
-        let mut landed = ferros_sys::now() - period;
-        if cycled {
-            // Each read: asleep until it is due, then the chip woken, the ranging started, its one frame taken, the ranging stopped, the chip asleep again.
-            t.sleep()?;
-            let mut cycles = 0u64;
-            while !STOP.load(Ordering::Acquire) {
-                let due = landed + period;
-                if ferros_sys::now() < due {
-                    ferros_sys::sleep_until(due);
+        let mut landed = 0u64;
+        loop {
+            if STOP.load(Ordering::Acquire) {
+                break;
+            }
+            if CHANGE.swap(false, Ordering::AcqRel) {
+                if let Mode::Live(_) = mode {
+                    t.stop()?;
+                } else {
+                    t.wake()?;
                 }
-                let c0 = ferros_sys::now();
-                t.wake()?;
-                let c1 = ferros_sys::now();
-                t.start()?;
-                let c2 = ferros_sys::now();
-                // WHY a deadline: a frame that never comes must not hold the cycle; the chip's own period bounds it.
-                let mut ready = false;
-                let until = c2 + (hz << 1);
-                while ferros_sys::now() < until {
-                    if t.ready()? {
-                        ready = true;
-                        break;
+                mode = take_mode(g, &mut t, hz, t0)?;
+                landed = 0;
+            }
+            match mode {
+                Mode::Ready => {
+                    if ASK.swap(false, Ordering::AcqRel) {
+                        cycle(g, &mut t, hz)?;
+                    } else {
+                        ferros_sys::wait(&BELL, BELL.load(Ordering::Acquire), 0);
                     }
-                    ferros_sys::sleep_until(ferros_sys::now() + (hz >> 8));
                 }
-                if !ready {
-                    return Err("no frame in 2 s of a cycle");
+                Mode::Cycled(period) => {
+                    let due = landed + period;
+                    if landed != 0 && ferros_sys::now() < due {
+                        // Asleep until the read is due, or the bell (a stop, a change, an ask: an ask brings the read forward).
+                        ferros_sys::wait(&BELL, BELL.load(Ordering::Acquire), due);
+                        if ferros_sys::now() < due && !ASK.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
+                    }
+                    cycle(g, &mut t, hz)?;
+                    landed = ferros_sys::now();
                 }
-                landed = ferros_sys::now();
-                let f = t.frame()?;
-                publish(&f);
-                let c3 = ferros_sys::now();
-                t.stop()?;
-                t.sleep()?;
-                let c4 = ferros_sys::now();
-                unsafe {
-                    let u = &mut *(&raw mut CYCLE_US);
-                    for (k, (a, b)) in [(c0, c1), (c1, c2), (c2, c3), (c3, c4)].iter().enumerate() {
-                        u[k] += (b - a) * 1_000_000 / hz;
+                Mode::Live(r) => {
+                    // The next frame is due a period after the last landed: asleep until a 2^-5 s before it, then asked every 2^-7 s (the ranger's interrupt line is not wired here; 2026-12-03, asked every 2^-6 s thruout, the session's bus reads were 8 a frame).
+                    let due = landed + hz / r - (hz >> 5);
+                    if landed != 0 && ferros_sys::now() < due {
+                        ferros_sys::wait(&BELL, BELL.load(Ordering::Acquire), due);
+                        continue;
                     }
-                    u[5] += 1;
-                    cycles += 1;
-                    if cycles % (1 << 4) == 0 {
-                        let mut l = super::Line { b: [0; 256], n: 0 };
-                        let _ = write!(l, "camera: ranging: a cycle, us each of A#{}: wake A#{}, start A#{}, the frame A#{}, stop and sleep A#{}\n", u[5], u[0] / u[5], u[1] / u[5], u[2] / u[5], u[3] / u[5]);
-                        ferros_sys::console_flash(g, &l.b[..l.n]);
-                        *u = [0; 6];
+                    if !t.ready()? {
+                        ferros_sys::sleep_until(ferros_sys::now() + (hz >> 7));
+                        continue;
                     }
+                    landed = ferros_sys::now();
+                    let f = t.frame()?;
+                    publish(&f);
                 }
             }
-            t.wake()?;
-            return Ok(());
         }
-        while !STOP.load(Ordering::Acquire) {
-            // The next frame is due a period (1/rate) after the last landed: asleep until a 2^-5 s before it, then asked every 2^-7 s (the ranger's interrupt line is not wired here; 2026-12-03, asked every 2^-6 s thruout, the session's bus reads were 8 a frame).
-            let due = landed + period - (hz >> 5);
-            if ferros_sys::now() < due {
-                ferros_sys::sleep_until(due);
-            }
-            if !t.ready()? {
-                ferros_sys::sleep_until(ferros_sys::now() + (hz >> 7));
-                continue;
-            }
-            landed = ferros_sys::now();
-            let f = t.frame()?;
-            publish(&f);
+        match mode {
+            Mode::Live(_) => t.stop(),
+            _ => t.wake(),
         }
-        t.stop()
     })();
     let state = match run {
         Ok(()) => OFF,
@@ -814,7 +940,6 @@ extern "C" fn session(g: u64) -> ! {
             FAILED
         }
     };
-    bus.divider(was);
-    ferros_sys::power(cap(g, S_POWER), false);
+    power_give(g, HOLDER_SESSION);
     end(state)
 }
