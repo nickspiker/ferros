@@ -2433,6 +2433,9 @@ impl Ahau {
             (ap::SHRED, _) => tx(Msg::ApproveShred),
             (ap::REVOKE, _) => tx(Msg::ApproveRevoke),
             (ap::REINSTATE, _) => tx(Msg::ApproveReinstate),
+            // "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b)), its number the new value: 1 on, 0 off (Request::new takes no other).
+            (ap::ALLOW_UNLOCK, 1) => tx(Msg::ApproveAllowUnlockingOn),
+            (ap::ALLOW_UNLOCK, _) => tx(Msg::ApproveAllowUnlockingOff),
             _ => tx(Msg::ApproveDeveloper),
         };
         // The state line first, as on the plain screen (owner, 2026-11-24), then what is approved under it.

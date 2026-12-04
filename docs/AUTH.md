@@ -202,6 +202,7 @@ The owner, after the attest-at-boot confirm screen took Enter differently from t
 | Bind device | the Fleet page's button | held for the identity service, which takes it as it opens the add flow ("Bind device" below) |
 | Shred | the Security page | held for the identity service: the attest screen hands it the seed (fgtw op 33 [2]) once it holds the roots again, and the kernel renews the secret only with the approval held ("The Security page" below) |
 | Revoke, reinstate | the Security page, a row for each other device (the number the first seven bytes of its key, `ahau_core::approve::device_arg`) | held for the identity service, which takes it once it holds the roots and the fleet key again and signs the chain op |
+| Allow unlocking on, off | the Security page's checkbox (the number the new value, 1 or 0) | the bootloader's OEM-unlocking flag written in frp by the kernel's service loop once the attest settles (SETTINGS.md "Allow unlocking") |
 | A guard off, a guarded change | "Require attest" below | the guard off, the cap, what the device starts into; developer mode held for the map, which turns it on |
 
 The kernel refuses the plain way to each: `SYS_SET_PREF` refuses attest at boot both ways, op 13 refuses Android on (its request 2), the removal's erase needs the approval held.

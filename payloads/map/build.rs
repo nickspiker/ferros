@@ -10,4 +10,11 @@ fn main() {
     println!("cargo:rustc-link-arg=-z");
     println!("cargo:rustc-link-arg=notext");
     println!("cargo:rerun-if-changed={}", ld.display());
+    // FERROS_PRODUCTION, as the kernel's build.rs takes it (cfg ferros_production; docs/FLASHER.md "Production images"): a production map has no Android page and no path to the Android requests, which a production kernel compiles out and no longer acts on.
+    // The same variable `DEV` reads (option_env!), so the two never disagree.
+    println!("cargo:rustc-check-cfg=cfg(ferros_production)");
+    println!("cargo:rerun-if-env-changed=FERROS_PRODUCTION");
+    if std::env::var("FERROS_PRODUCTION").is_ok() {
+        println!("cargo:rustc-cfg=ferros_production");
+    }
 }

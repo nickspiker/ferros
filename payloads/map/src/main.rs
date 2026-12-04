@@ -1158,13 +1158,20 @@ enum Choice {
     /// A setting's "require attest" guard (ahau_core::approve::guard; owner, 2026-11-24): on in one tap, off by an approve on the attest screen.
     Guard(u8),
     /// The Android page (docs/BOOT.md "Android only by the identity's choice"): what this device starts into (0 ferros, 1 Android: SYS_UNLOCK op 13, requests 4 and 5; an approve while its guard is on), start Android now (two taps), Android off, and Android on (on again for a person who accepted before, or the disclaimer's agreement), an approve on the attest screen.
+    #[cfg(not(ferros_production))]
     StartInto(u8),
+    #[cfg(not(ferros_production))]
     AndroidNow,
+    #[cfg(not(ferros_production))]
     AndroidOff,
+    #[cfg(not(ferros_production))]
     AndroidOn,
+    #[cfg(not(ferros_production))]
     AndroidAgree,
     /// Android's recovery request on the Android page (docs/BOOT.md "Recovery requests from Android"): allow once (two taps; SYS_UNLOCK op 13 request 7), and no (request 8).
+    #[cfg(not(ferros_production))]
     RecoveryAllow,
+    #[cfg(not(ferros_production))]
     RecoveryRefuse,
     /// About's version line: twelve taps in a row and Developer is a page.
     Version,
@@ -1184,6 +1191,8 @@ enum Choice {
     SecReinstate(u8),
     SecShred,
     SecUnbind,
+    /// The Security page's "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b)): the value asked for, an approve on the attest screen either way (ahau_core::approve::ALLOW_UNLOCK).
+    AllowUnlocking(bool),
     /// The Fleet page's add flow (fgtw::sponsor through payloads/fgtw ops 8-15): open it, pick a device heard nearby (its row), type the newcomer's words (on the attest screen's keyboard, ahau), confirm a nearby pick turned green, close it.
     FleetAdd,
     FleetPick(u8),
@@ -1255,8 +1264,19 @@ enum Choice {
     LiveDecline,
 }
 
+/// The ring's keys, written once: `$android` is the Android page's, there only when the Android paths are compiled in.
+macro_rules! pages {
+    ($($android:literal)?) => {
+        ["appearance", "units", "keyboard", "security", $($android,)? "deck", "helm", "permissions", "fleet", "people", "power", "connections", "cellular", "WiFi", "Bluetooth", "NFC", "GPS", "USB", "battery", "sound", "torch", "clock", "language", "about", "log", "developer"]
+    };
+}
 /// The settings pages, the ring a swipe goes round (Photon's split, photon docs/settings-panel.md; owner, 2026-11-05: "I like the page scopes and your organization"); a page for each link after Connections (owner, 2026-11-07: a radio's numbers and config, reached from its console circle by a drag toward the centre, or from Connections). Developer is a page only on development builds, or once the twelve taps made it one. The torch after the battery (owner, 2026-11-11: its brightness, strobe, lit share and timeout; QUICK.md "Quick pages"), opened by a tap on its quick circle as well (a drag down from it, since 2026-11-12, is its level), as Appearance, the look's one page, is by a tap on the brightness ring. The clock after them (docs/RADIO-CONTROLS.md): its time, zone and sources. The language after the clock, as the zone's twin (SETTINGS.md). The Deck, first named Items (owner, 2026-11-12: "make sure it says items in settings, not kists"): everything on the deck as a circle, by kind, each row opening its card. These are the pages' keys (the code finds a page by them); what a person reads is `page_title`.
-const PAGES: [&str; 26] = ["appearance", "units", "keyboard", "security", "Android", "deck", "helm", "permissions", "fleet", "people", "power", "connections", "cellular", "WiFi", "Bluetooth", "NFC", "GPS", "USB", "battery", "sound", "torch", "clock", "language", "about", "log", "developer"];
+/// A production build (FERROS_PRODUCTION, cfg ferros_production from build.rs as the kernel's) has no Android page: its kernel compiles out the Android launch, the start-into launch and the recovery yes (docs/BOOT.md "Production: pure ferros, no Android"), so the page's controls would ask for what it no longer does.
+#[cfg(not(ferros_production))]
+const PAGES: [&str; 26] = pages!("Android");
+/// The same ring on a production build, without the Android page.
+#[cfg(ferros_production)]
+const PAGES: [&str; 25] = pages!();
 /// Whether this is a development build (the display's own test, `FERROS_PRODUCTION` unset): Developer is always a page there.
 const DEV: bool = option_env!("FERROS_PRODUCTION").is_none();
 /// Whether it starts looking like one (the orange hairlines, as the display's): FERROS_RELEASE_LOOK set gives a development build the release look for screen captures (owner, 2026-11-10), its tools kept.
@@ -1863,10 +1883,12 @@ struct Map {
     /// The People page's remove, armed by a first tap on that person's row.
     person_armed: Option<u32>,
     /// The Android page's "start Android now", its first tap taken (the second restarts into Android).
+    #[cfg(not(ferros_production))]
     android_armed: bool,
     /// Developer mode asked for under its guard (an approve on the attest screen): taken from the kernel once approved, at the main loop's passes, and dropped when declined or failed.
     dev_asked: bool,
     /// The Android page's "allow once" for Android's recovery request, its first tap taken (the second answers yes).
+    #[cfg(not(ferros_production))]
     recovery_armed: bool,
     /// The Deck page's card open, by the capsule of the kist or puck it is for (owner, 2026-11-12: a row opens its card, the one way to see a kist's info); None on the list. Gone with it when that thing is unstowed.
     card: Option<[u8; 32]>,
@@ -4473,8 +4495,20 @@ impl Map {
                 // A checkbox; its words say attest, as the attest screen does (owner, 2026-11-10: "always attest").
                 mark(self, b, &mut y, 50, tr(Msg::AttestAtBoot), on, Some(Choice::UnlockAtBoot));
                 notes(b, &mut y, tr(Msg::AttestAtBootNote));
+                // "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b), docs/SETTINGS.md): the OEM-unlocking flag the bootloader reads, as the kernel last read it from frp's last byte (SYS_UNLOCK op 23).
+                // A tap asks for the approve on the attest screen with the other value (ahau_core::approve::ALLOW_UNLOCK), either way; the kernel writes it once the attest settles and the main loop draws the page again when op 23 reads the new value.
+                // Not read yet (the first seconds of a boot, no frp): said so, with nothing to tap.
+                split(b, &mut y);
+                match ferros_sys::approve::allow_unlocking(cap(self.grants, S_SETTINGS)) {
+                    Some(on) => mark(self, b, &mut y, 50, tr(Msg::AllowUnlocking), on, Some(Choice::AllowUnlocking(!on))),
+                    None => row(self, b, &mut y, small, grey(), tr(Msg::AllowUnlockingUnread), None),
+                }
+                notes(b, &mut y, tr(Msg::AllowUnlockingAsks));
+                y += uu(1, 2);
+                notes(b, &mut y, tr(Msg::AllowUnlockingNote));
             }
             // Android on this device (owner, 2026-11-21: Android keeps Google's own identity and starts only when the attested identity chose it, by a reboot ferros triggers; docs/BOOT.md "Android only by the identity's choice"). Off until the person has read the disclaimer in full here and typed their own handle again (2026-11-01: no tap, no hold; once per person). On: what this device starts into, Android now, and off again.
+            #[cfg(not(ferros_production))]
             "Android" => {
                 let st = ferros_sys::android(cap(self.grants, S_SETTINGS), ferros_sys::Android::State).unwrap_or(0);
                 let (allowed, accepted) = (st & 1 == 1, st & 2 == 2);
@@ -7270,9 +7304,11 @@ impl Map {
                 if !matches!(row, Some(Choice::Unstow(_))) {
                     self.unstow_armed = None;
                 }
+                #[cfg(not(ferros_production))]
                 if row != Some(Choice::AndroidNow) {
                     self.android_armed = false;
                 }
+                #[cfg(not(ferros_production))]
                 if row != Some(Choice::RecoveryAllow) {
                     self.recovery_armed = false;
                 }
@@ -7397,6 +7433,7 @@ impl Map {
                         }
                     }
                     // The Android page (docs/BOOT.md "Android only by the identity's choice"). What it starts into: the kernel takes Android only while a person is present on a device that allows it.
+                    #[cfg(not(ferros_production))]
                     Some(Choice::StartInto(v)) => {
                         if self.guard_on(ahau_core::approve::guard::START_INTO) {
                             self.approve_ask(ahau_core::approve::START_INTO, v as u64);
@@ -7405,6 +7442,7 @@ impl Map {
                         }
                     }
                     // Start Android now, on the second tap: the kernel leaves the hv's gate its word and resets (the person present checked there again).
+                    #[cfg(not(ferros_production))]
                     Some(Choice::AndroidNow) => {
                         if self.android_armed {
                             self.android_armed = false;
@@ -7413,12 +7451,15 @@ impl Map {
                             self.android_armed = true;
                         }
                     }
+                    #[cfg(not(ferros_production))]
                     Some(Choice::AndroidOff) => {
                         let _ = ferros_sys::android(cap(self.grants, S_SETTINGS), ferros_sys::Android::Off);
                     }
                     // Android on, for a person who accepted the disclaimer before, and the disclaimer's agreement: an approve on the attest screen (owner, 2026-11-24), the kernel keeping the acceptance (once per person) and allowing Android at its unlock.
+                    #[cfg(not(ferros_production))]
                     Some(Choice::AndroidOn | Choice::AndroidAgree) => self.approve_ask(ahau_core::approve::ANDROID_ON, 0),
                     // Android's recovery request: allow once on the second tap (the kernel checks the person and misc again, then resets into recovery with Android's own arguments), no in one (the kernel clears the command and arguments in misc; ferros stays).
+                    #[cfg(not(ferros_production))]
                     Some(Choice::RecoveryAllow) => {
                         if self.recovery_armed {
                             self.recovery_armed = false;
@@ -7427,6 +7468,7 @@ impl Map {
                             self.recovery_armed = true;
                         }
                     }
+                    #[cfg(not(ferros_production))]
                     Some(Choice::RecoveryRefuse) => {
                         let _ = ferros_sys::android(cap(self.grants, S_SETTINGS), ferros_sys::Android::RecoveryNo);
                     }
@@ -7468,6 +7510,8 @@ impl Map {
                     Some(Choice::FleetRemove) => self.approve_ask(ahau_core::approve::REMOVE_DEVICE, 0),
                     // The Security page (fgtw::security): its press against the rows as drawn; a lock is carried out at once (SYS_UNLOCK op 21), every other act asks for the approve on the attest screen, whose outcome the identity service reports (op 41).
                     Some(c @ (Choice::SecLock | Choice::SecRevoke(_) | Choice::SecReinstate(_) | Choice::SecShred | Choice::SecUnbind)) => self.sec_press(c),
+                    // "Allow unlocking": the approve asked (the device locks at once and the attest screen says what is asked); the kernel applies it itself at the approve's unlock, so nothing is held for the map to take (ahau_core::approve::Request::kernel), and the page follows op 23 in the main loop.
+                    Some(Choice::AllowUnlocking(v)) => self.approve_ask(ahau_core::approve::ALLOW_UNLOCK, v as u64),
                     Some(Choice::Version) => {
                         // WHY the stop at twelve: the count means nothing past it, and held there an endless run of taps cannot wrap the u8 back under the hint.
                         if self.taps < DEV_TAPS {
@@ -7961,8 +8005,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         tag_adds: 0,
         unstow_armed: None,
         person_armed: None,
+        #[cfg(not(ferros_production))]
         android_armed: false,
         dev_asked: false,
+        #[cfg(not(ferros_production))]
         recovery_armed: false,
         card: None,
         sheet: None,
@@ -8174,7 +8220,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut scale_seen = ferros_sys::pref(ferros_sys::PREF_SCALE);
     let mut unlock_boot_seen = ferros_sys::pref(ferros_sys::PREF_UNLOCK_AT_BOOT);
     // The Android page's state as last drawn (allowed, accepted, what the device starts into, and Android's recovery request waiting): it changes under the keyboard (the disclaimer's agreement) and from the bridge.
+    #[cfg(not(ferros_production))]
     let mut android_seen = u64::MAX;
+    // "Allow unlocking" as the Security page was last drawn with it.
+    let mut unlocking_seen: Option<bool> = None;
     // The guards and the charge cap as their pages were last drawn with them.
     // Whether a person was present at the last pass (the Deck button follows a change).
     let mut present_seen = true;
@@ -8397,10 +8446,19 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
         }
         // The Android page follows the kernel's state while it shows: read at a wake, never on a timer.
+        #[cfg(not(ferros_production))]
         if matches!(map.view, View::Open(_)) && PAGES[map.page] == "Android" && !map.settling {
             let a = ferros_sys::android(cap(map.grants, S_SETTINGS), ferros_sys::Android::State).unwrap_or(0) | ferros_sys::android(cap(map.grants, S_SETTINGS), ferros_sys::Android::RecoveryAsk).unwrap_or(0) << 8;
             if a != android_seen {
                 android_seen = a;
+                map.draw();
+            }
+        }
+        // The Security page follows "Allow unlocking" while it shows (the kernel reads it 2 s into a boot, and writes it after an approve's attest, off the kernel lock): read at a wake, never on a timer.
+        if matches!(map.view, View::Open(_)) && PAGES[map.page] == "security" && !map.settling {
+            let u = ferros_sys::approve::allow_unlocking(cap(map.grants, S_SETTINGS));
+            if u != unlocking_seen {
+                unlocking_seen = u;
                 map.draw();
             }
         }

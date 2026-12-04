@@ -309,6 +309,13 @@ messages! {
     AttestAtBoot,
     /// Two lines.
     AttestAtBootNote,
+    /// "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b), docs/SETTINGS.md): the checkbox for the OEM-unlocking flag the bootloader reads (the last byte of frp), and the row drawn instead while the kernel has not read it yet (the first seconds of a boot). "fastboot flashing unlock" is a command and stays.
+    AllowUnlocking,
+    AllowUnlockingUnread,
+    /// One line under it, as the guards' note: changing it either way is an approve.
+    AllowUnlockingAsks,
+    /// Two lines in the guide's voice: what off means, what on means.
+    AllowUnlockingNote,
 
     // ---- the Android page (owner, 2026-11-21: Android starts only when the attested identity chose it; docs/BOOT.md "Android only by the identity's choice"); "ferros" and "Android" are names and stay ----
     /// The heading over the choice of what this device starts into: ferros or Android.
@@ -788,6 +795,9 @@ messages! {
     ApproveShred,
     ApproveRevoke,
     ApproveReinstate,
+    /// "Allow unlocking" on and off (ahau_core::approve::ALLOW_UNLOCK, its number 1 or 0): two lines each, as the others.
+    ApproveAllowUnlockingOn,
+    ApproveAllowUnlockingOff,
     /// The attest screen while an approved shred runs: the person's data erased here, then the restart.
     ShreddingDevice,
     /// The button while a network is being joined.
