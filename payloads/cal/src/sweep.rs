@@ -1,6 +1,7 @@
 //! The panel's own light at the front sensor, mapped (owner, 2026-12-03: "in current said dark room in a radial pattern at max brightness to cut down on time needed"): one tap on sweep runs it whole.
 //!
 //! - **Floor**: the glass black, two fresh raw samples (`cal: sweep floor`).
+//! - **Full fields** (version 4): the whole window white, then red, green and blue alone, two fresh samples each (`cal: sweep white`, `white-red`, `white-green`, `white-blue`), then black: each primary's total leak, for the normalisation.
 //! - **Find** (version 3, owner: "can do horizontal and vertical bands too"): white vertical bands the coarse size wide (`COARSE_LOG`: a 32nd of the width) down the whole top third, stepped across the width, then horizontal bands the coarse size tall across the whole width, stepped down the top third, each shown alone on black, two fresh samples each (`cal: sweep band v|h`); the band whose response (the largest of raw floats `LEAK`, less the floor) is largest gives the column, then the row: the sensor's centre.
 //! - **Rings**: the centre patch, then rings about it, radius stepping by the ring's patch size, one patch per patch width of circumference and at least 8: fine patches (`FINE_LOG`: a 256th of the width, an eighth of the coarse) while the radius is under one coarse patch, coarse past it. Each patch red, then green, then blue alone at the panel's full code, two fresh samples each (`cal: sweep red|green|blue`).
 //! - **End**: the first ring in which every patch, every primary, reads within the floor's noise (twice the spread of its two samples on each of `LEAK`, at least a count), or a ring with no patch left on the glass: `cal: sweep done`. A finger landing anywhere in the window, or the window going behind, stops it (`cal: sweep stopped at ring`).
@@ -153,7 +154,11 @@ fn response(b: &light::Block, floor: &[f32; light::FLOATS]) -> (f32, usize) {
 /// The sweep, whole: floor, find, rings, done; the caller draws the working window again after.
 pub fn run(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) {
     let mut sw = Sweep { grants, display, base, w, h, view: *view, stamped: false, lit: None, shown_at: 0, last: 0, ring: 0 };
-    sw.say(&alloc::format!("cal: sweep brightness pref A#{}\n", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS)));
+    let stop = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
+    sw.say(&alloc::format!("cal: sweep brightness pref A#{stop} (stops below the top; 255 unset, the display uses 2)\n"));
+    if stop != 0 {
+        sw.say("cal: sweep note: brightness is not at the top dot; the leak map is at this stop\n");
+    }
     // The AoC's stamps on ferros's counter: the newest raw sample's within the last 2^2 s and not ahead of now by more than a second.
     let now = ferros_sys::now();
     let f = ferros_sys::freq();
@@ -187,6 +192,16 @@ fn sweep(sw: &mut Sweep) -> Result<(), Stopped> {
         // WHY the floor of one: the counts are whole, and a floor whose two samples agree would read a single count's flicker as light, so no ring would ever end.
         noise[i] = if d < 1. { 1. } else { d };
     }
+    // The full fields (owner, 2026-12-03): white, then each primary alone, over the whole window, two fresh samples each, then black again: each primary's total leak, for the normalisation.
+    for (name, code) in [("white", WHITE), ("white-red", PRIMARIES[0].1), ("white-green", PRIMARIES[1].1), ("white-blue", PRIMARIES[2].1)] {
+        sw.show_box(0, 0, w as i64, h as i64, code);
+        for b in sw.fresh(2)? {
+            sw.line(name, &b);
+        }
+    }
+    sw.lit.take();
+    Surf::fill64(window::PORCH, (w * h) as u64, 0);
+    sw.present((0, 0, w, h));
     // Find (owner, 2026-12-03: "can do horizontal and vertical bands too"): white vertical bands a coarse patch wide down the whole top third, stepped across the width, give the column; then white horizontal bands a coarse patch tall across the whole width, stepped down the top third, give the row.
     let coarse = w >> COARSE_LOG;
     let third = (h / 3) as i64;
