@@ -3,9 +3,9 @@
 //! That is a compression to the jam (Lubachevsky-Stillinger), quasi-static and deterministic: from the fit, the zoom grows a step at a time, each circle growing about its own centre on the glass (the compression's inflation), and after each step the overlaps (circle on circle, circle on wall) are relaxed by projection with momentum (a heavy ball), a fixed order, no randomness.
 //! The pressure is the overlap left after relaxing: drained, the zoom is legal; one that will not drain is jammed, and the zoom is bisected between the last legal one and the first jammed one to under a sixteenth of a pixel on the largest circle.
 //! The walls are the room the deck's fit uses (`camera::Room`): the screen's left and right edges, and the big circle (ferros_sys::active_circle), whose top arc is tangent to the camera's knockout and whose bottom arc is tangent to the screen's bottom.
-//! f64 and libm only, no state, no allocation: the host tests it (tools/deck-fit).
+//! f64 and libm only, no state, no allocation: the caller hands the scratch, as long as its deck, so no count of circles is fixed here (owner, 2026-12-03: the Pro's 16 kists and settings, one past the map's 16 circles); the host tests it (tools/deck-fit).
 
-use super::camera::{MAX, Room};
+use super::camera::Room;
 
 /// Each step of the zoom's growth: a sixteenth more than the last legal one.
 const GROW: f64 = 1. / ((1 << 4) as f64);
@@ -38,7 +38,8 @@ pub struct Pack {
 /// The circles at zoom `k` relaxed against each other and the walls, `p` in pixels from the room's centre and `r` in any unit (`k` pixels each): whether the pressure drained, the sweeps taken, and the largest correction the last sweep made.
 /// A sweep pushes every overlapping pair apart along the line between their centres, the smaller circle (by area) moving more, then puts every circle back inside the walls; it is drained when no push or put was as large as `DRAINED`.
 /// Each sweep starts with the momentum (`BALL`): every circle carried on by that share of how far the last sweep moved it, which goes when the pressure rises.
-fn relax(r: &[f64], p: &mut [(f64, f64)], k: f64, room: Room) -> (bool, u32, f64) {
+/// `last` is the caller's scratch, as long as `p`: each circle's place the sweep before, for the momentum.
+fn relax(r: &[f64], p: &mut [(f64, f64)], last: &mut [(f64, f64)], k: f64, room: Room) -> (bool, u32, f64) {
     let n = r.len();
     // WHY: a circle wider than the room between the edges, or than the big circle, fits at no position; that zoom is jammed whatever the others do, and the wall's projection below would have no side to put it on.
     let biggest = r.iter().fold(0f64, |m, &x| m.max(x)) * k;
@@ -46,8 +47,7 @@ fn relax(r: &[f64], p: &mut [(f64, f64)], k: f64, room: Room) -> (bool, u32, f64
         return (false, 0, biggest - room.half_w.min(room.radius));
     }
     let mut worst = 0.;
-    let mut last = [(0f64, 0f64); MAX];
-    last[..n].copy_from_slice(p);
+    last.copy_from_slice(p);
     let mut was = f64::MAX;
     for s in 0..SWEEPS {
         for i in 0..n {
@@ -97,7 +97,7 @@ fn relax(r: &[f64], p: &mut [(f64, f64)], k: f64, room: Room) -> (bool, u32, f64
             return (true, s + 1, worst);
         }
         if worst > was {
-            last[..n].copy_from_slice(p);
+            last.copy_from_slice(p);
         }
         was = worst;
     }
@@ -135,18 +135,20 @@ fn clearance(r: &[f64], p: &[(f64, f64)], k: f64, room: Room, i: usize) -> (f64,
 /// From the fit the zoom grows by `GROW` a step, each circle growing about its own centre on the glass, and the overlaps relaxed (`relax`); the first zoom that jams is bisected against the last legal one to `FINE`, each try starting from the last legal positions; the rattlers are then moved to touch the nearest thing, by the gap to it, which nothing else is nearer than (`clearance`).
 /// `p` ends as the packed centres, at the zoom returned.
 /// Should the fit's own zoom not drain (a deck whose circles overlap where they stand), the zoom halves until it does, at most `HALVINGS` times.
+/// `scratch` is the caller's, twice as long as `p` (a trial's places, then the momentum's last ones), so the pack allocates nothing and takes as many circles as it is handed.
 /// Growing each circle about its own centre, rather than zooming every centre out from the room's, was measured on the 8a's deck (2026-11-21): 1.471 times the fit's zoom against 1.438, and its largest hole a circle of radius 124 pixels against 148 (tools/deck-fit).
-pub fn pack(r: &[f64], p: &mut [(f64, f64)], k0: f64, room: Room) -> Pack {
+pub fn pack(r: &[f64], p: &mut [(f64, f64)], k0: f64, room: Room, scratch: &mut [(f64, f64)]) -> Pack {
     let n = r.len();
     let mut out = Pack { k: k0, trials: 0, sweeps: 0, pressure: 0., loose: 0 };
     if n == 0 {
         return out;
     }
-    let mut trial = [(0f64, 0f64); MAX];
+    let (trial, last) = scratch.split_at_mut(n);
+    let last = &mut last[..n];
     let mut lo = k0;
     let mut halvings = 0;
     loop {
-        let (ok, s, _) = relax(r, p, lo, room);
+        let (ok, s, _) = relax(r, p, last, lo, room);
         out.trials += 1;
         out.sweeps += s;
         // WHY the bound: a loop with no proof of its end is worse than a pack a little small; see `HALVINGS`.
@@ -160,14 +162,13 @@ pub fn pack(r: &[f64], p: &mut [(f64, f64)], k0: f64, room: Room) -> Pack {
     let mut hi;
     loop {
         let k = lo * (1. + GROW);
-        let t = &mut trial[..n];
-        t.copy_from_slice(p);
-        let (ok, s, pressure) = relax(r, t, k, room);
+        trial.copy_from_slice(p);
+        let (ok, s, pressure) = relax(r, trial, last, k, room);
         out.trials += 1;
         out.sweeps += s;
         if ok {
             lo = k;
-            p.copy_from_slice(t);
+            p.copy_from_slice(trial);
         } else {
             hi = k;
             out.pressure = pressure;
@@ -178,14 +179,13 @@ pub fn pack(r: &[f64], p: &mut [(f64, f64)], k0: f64, room: Room) -> Pack {
     let largest = r.iter().fold(0f64, |m, &x| m.max(x));
     while (hi - lo) * largest >= FINE {
         let k = (lo + hi) * 0.5;
-        let t = &mut trial[..n];
-        t.copy_from_slice(p);
-        let (ok, s, pressure) = relax(r, t, k, room);
+        trial.copy_from_slice(p);
+        let (ok, s, pressure) = relax(r, trial, last, k, room);
         out.trials += 1;
         out.sweeps += s;
         if ok {
             lo = k;
-            p.copy_from_slice(t);
+            p.copy_from_slice(trial);
         } else {
             hi = k;
             out.pressure = pressure;

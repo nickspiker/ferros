@@ -972,7 +972,7 @@ fn icon_decode() -> [u16; 256] {
 const ICON_FERROS: u8 = 7;
 /// The scene icon of the cache's first slot; slot k is `ICON_SLOT0 + k` (owner, 2026-11-20: the display keeps the icons it is handed by their `hp`, and carries no kist's icon of its own).
 const ICON_SLOT0: u8 = 0x40;
-/// The cache's slots, one for every circle the deck holds (payloads/map `MAX`, 16; coordinator, 2026-11-20: no thrashing): each holds one icon at its own size, 256 x 256, as the map handed it over (256 KiB of `g2t` RGBA, to bake again at a brightness change), and its chain (`draw::Mips`: the levels from 256 down to 4, A#91_552 texels of 8 bytes, 716 KiB), made at the start, before the heap's mark, and filled in place. Drawn scaled from them (`draw::icon`), never kept at a circle's size. 16 slots are 15.5 MiB.
+/// The cache's slots, one for every circle the deck held (payloads/map `MAX`, 16, until 2026-12-03, when the deck lost its count: a deck with more icons than slots draws the rest in the theme's fill, NO-CEILINGS.md step 7; coordinator, 2026-11-20: no thrashing): each holds one icon at its own size, 256 x 256, as the map handed it over (256 KiB of `g2t` RGBA, to bake again at a brightness change), and its chain (`draw::Mips`: the levels from 256 down to 4, A#91_552 texels of 8 bytes, 716 KiB), made at the start, before the heap's mark, and filled in place. Drawn scaled from them (`draw::icon`), never kept at a circle's size. 16 slots are 15.5 MiB.
 const ICON_SLOTS: usize = 1 << 4;
 /// An icon's side in texels (ferros_kept::icon `SIDE`).
 const ICON_SIDE: usize = ferros_kept::icon::SIDE;

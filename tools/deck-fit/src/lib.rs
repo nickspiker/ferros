@@ -554,7 +554,7 @@ mod tests {
             for l in layouts(256) {
                 for a in [0., 0.7, 2.3] {
                     let (r, mut p, k0, room) = pack_start(&l, s, a);
-                    let got = jam::pack(&r, &mut p, k0, room);
+                    let got = jam::pack(&r, &mut p, k0, room, &mut vec![(0., 0.); 2 * r.len()]);
                     let over = jam::overlap(&r, &p, got.k, room);
                     assert!(over <= 1. / 256., "an overlap of {over} pixels ({} circles, {}x{})", r.len(), s.w, s.h);
                     for i in 0..r.len() {
@@ -578,6 +578,38 @@ mod tests {
         println!("pack: A#{n} decks, the zoom A#{:.3}x the fit's on average (geometric), at most A#{most_trials} zooms tried and A#{most_sweeps} sweeps a deck, A#{loose} rattlers moved; walls touched (left, right, top arc, bottom arc) {sides:?} of A#{n}; A#{} us a deck on the host", (gain / n as f64).exp(), el.as_micros() / n as u128);
     }
 
+    /// No count of circles is fixed (owner, 2026-12-03: the Pro had 16 kists and the map held 16 circles with settings, so the newest had none): decks of A#19 to A#64 circles fit and pack as the small ones do, no overlap, nothing loose, never smaller than the fit.
+    #[test]
+    fn large_decks_fit_and_pack() {
+        let mut g = Rng(0x6c61_7267_6520_6465);
+        for s in &screens() {
+            for n in [19usize, 32, 64] {
+                let mut l = Layout { xs: vec![], ys: vec![], rs: vec![] };
+                let mut tries = 0;
+                while l.xs.len() < n && tries < 1 << 16 {
+                    tries += 1;
+                    let (x, y, r) = ((g.unit() - 0.5) * 4000., (g.unit() - 0.5) * 4000., 40. + g.unit() * 200.);
+                    let r = r as i64;
+                    if (0..l.xs.len()).all(|j| {
+                        let (dx, dy) = (x - l.xs[j] as f64 / 256., y - l.ys[j] as f64 / 256.);
+                        (dx * dx + dy * dy).sqrt() >= (r + l.rs[j]) as f64
+                    }) {
+                        l.xs.push((x * 256.) as i64);
+                        l.ys.push((y * 256.) as i64);
+                        l.rs.push(r);
+                    }
+                }
+                assert_eq!(l.xs.len(), n, "the layout's circles placed");
+                let (r, mut p, k0, room) = pack_start(&l, s, 0.7);
+                assert!(jam::overlap(&r, &p, k0, room) <= 1. / 256., "the fit of A#{n} circles leaves the room");
+                let got = jam::pack(&r, &mut p, k0, room, &mut vec![(0., 0.); 2 * n]);
+                assert!(jam::overlap(&r, &p, got.k, room) <= 1. / 256., "the pack of A#{n} circles overlaps");
+                assert!(got.k >= k0, "the pack of A#{n} circles is smaller than the fit");
+                println!("A#{n} circles on {}x{}: the pack A#{:.3}x the fit, A#{} zooms tried, A#{} rattlers", s.w, s.h, got.k / k0, got.trials, got.loose);
+            }
+        }
+    }
+
     /// The same deck packs the same, bit for bit (a fixed order, no randomness), and a packed deck packed again stays where it is to within a sixteenth of a pixel.
     #[test]
     fn pack_is_deterministic() {
@@ -585,8 +617,8 @@ mod tests {
             for l in layouts(64) {
                 let (r, p0, k0, room) = pack_start(&l, s, 0.3);
                 let (mut p, mut q) = (p0.clone(), p0.clone());
-                let a = jam::pack(&r, &mut p, k0, room);
-                let b = jam::pack(&r, &mut q, k0, room);
+                let a = jam::pack(&r, &mut p, k0, room, &mut vec![(0., 0.); 2 * r.len()]);
+                let b = jam::pack(&r, &mut q, k0, room, &mut vec![(0., 0.); 2 * r.len()]);
                 assert!(a.k.to_bits() == b.k.to_bits() && p.iter().zip(&q).all(|(x, y)| x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits()), "two packs of one deck differ");
             }
         }
@@ -600,7 +632,7 @@ mod tests {
         let s = &screens()[0];
         let (r, mut p, k0, room) = pack_start(&l, s, (15992f64).atan2(3562.));
         let t0 = std::time::Instant::now();
-        let got = jam::pack(&r, &mut p, k0, room);
+        let got = jam::pack(&r, &mut p, k0, room, &mut vec![(0., 0.); 2 * r.len()]);
         let el = t0.elapsed();
         assert!(jam::overlap(&r, &p, got.k, room) <= 1. / 256.);
         println!("the 8a's deck: zoom A#{:.4}x the fit's (fit G#{:X}, pack G#{:X} Q16), A#{} zooms tried, A#{} sweeps, pressure at the jam A#{:.4} px, A#{} rattlers; walls {:?}; A#{} us on the host", got.k / k0, (k0 * 65536. * 256.) as i64, (got.k * 65536. * 256.) as i64, got.trials, got.sweeps, got.pressure, got.loose, walls_touched(&r, &p, got.k, room), el.as_micros());

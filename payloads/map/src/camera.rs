@@ -3,9 +3,6 @@
 
 use core::f64::consts::PI;
 
-/// The most circles a fit takes (the map's `MAX`).
-pub const MAX: usize = 1 << 4;
-
 /// Golden-section steps in the fit's centre search, each keeping 0.618 of the bracket: 2⁵ steps leave 2⁻²² of the circles' extent, a thousandth of a pixel on any screen.
 const FIT_STEPS: usize = 1 << 5;
 
@@ -59,22 +56,20 @@ fn golden_min(mut lo: f64, mut hi: f64, f: impl Fn(f64) -> f64) -> (f64, f64) {
 /// Else the big circle binds (a layout tall in the turned frame, or lopsided: a big circle at one end, small ones fanned at the other) and the middle of the extent is not the best centre: up to 3.7% of zoom lost over 200 random layouts, a quarter of them short (tools/deck-fit).
 /// The centre is then searched: across, the least over cu of max(width's part, the big circle's least over cv), each convex, so golden sections nested; the least lies between the two parts' own leasts, both within the circles' extent.
 pub fn fit_at(discs: &[Disc], c: f64, s: f64, room: Room) -> (f64, f64, f64) {
-    let mut t = [(0f64, 0f64, 0f64); MAX];
+    // Each circle in the turned frame, turned again wherever it is read rather than kept: no copy, so the fit takes as many circles as it is handed (owner, 2026-12-03: the Pro's 16 kists and settings, one past the map's 16 circles).
+    let t = || discs.iter().map(|&(x, y, r)| (c * x - s * y, s * x + c * y, r));
     let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for (i, &(x, y, r)) in discs.iter().enumerate() {
-        let (u, v) = (c * x - s * y, s * x + c * y);
-        t[i] = (u, v, r);
+    for (u, v, r) in t() {
         u0 = u0.min(u - r);
         v0 = v0.min(v - r);
         u1 = u1.max(u + r);
         v1 = v1.max(v + r);
     }
-    let t = &t[..discs.len()];
     let (um, vm) = ((u0 + u1) * 0.5, (v0 + v1) * 0.5);
     // The width's part: the farthest reach across, from either end of the extent.
     let across = |cu: f64| (u1 - cu).max(cu - u0) / room.half_w;
     // The big circle's part: the farthest reach from the centre.
-    let round = |cu: f64, cv: f64| t.iter().fold(0f64, |g, &(u, v, r)| g.max((libm::sqrt((u - cu) * (u - cu) + (v - cv) * (v - cv)) + r) / room.radius));
+    let round = |cu: f64, cv: f64| t().fold(0f64, |g, (u, v, r)| g.max((libm::sqrt((u - cu) * (u - cu) + (v - cv) * (v - cv)) + r) / room.radius));
     let least_across = across(um);
     let at_middle = least_across.max(round(um, vm));
     let (cu, cv, g) = if round(um, vm) <= least_across {

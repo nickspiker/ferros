@@ -208,10 +208,30 @@ struct Spec<'a> {
 
 /// The one built-in circle: the system's own, the device's settings. It never lights (lit means a person sent you something).
 const CIRCLES: [Spec<'static>; 1] = [Spec { label: "settings", ring: 1, lit: 0, share: 250, icon: 7 }];
-/// The most circles the map holds: settings and the kists the person stowed (KISTS.md), each a kist circle after it.
-const MAX: usize = 1 << 4;
-// The deck's fit holds every circle the map does.
-const _: () = assert!(camera::MAX == MAX);
+// The deck holds settings and a kist circle for every kist the person stowed (KISTS.md), as many as there are: no count is fixed (owner, 2026-12-03, founding rule 3; the Pro had 16 kists and the map held 16 circles with settings, so the newest, Cal, had no circle, silently).
+/// The display's scene names a circle by a byte, G#FF none (ops 17, 57, 77, 87 and 90; payloads/display `SCENE`, 256 circles): the display's ceiling, not the map's, said on the console when the deck passes it (`send_scene`), and a circle past it is never sent under another's byte.
+const SCENE_MOST: usize = (1 << 8) - 1;
+
+/// Circle `i`'s byte in the display's scene ops: G#FF (none) past what a byte names (`SCENE_MOST`), never another circle's.
+fn scene_byte(i: usize) -> u8 {
+    // WHY: `i as u8` past 254 wraps onto another circle (or G#FF, none), and the display would move, glow or picture that circle instead.
+    if i < SCENE_MOST { i as u8 } else { 0xFF }
+}
+
+/// A kernel list of whole records of `rec` bytes read whole (ferros_sys::not_started `list` and `live`, each answering how many there are and writing as many whole ones as fit): first with room for `guess`, then again with room for the count answered while it is more.
+/// The bytes, cut to the records; None when refused.
+fn read_whole(rec: usize, guess: usize, mut read: impl FnMut(&mut [u8]) -> Option<usize>) -> Option<Vec<u8>> {
+    let mut buf = alloc::vec![0u8; rec * guess];
+    loop {
+        let n = read(&mut buf)?;
+        // WHY the test: the count is the kernel's, of a list that may be longer than the guess or have grown since the last read; records past the room are not written, so it is read again with room for all of them.
+        if n * rec <= buf.len() {
+            buf.truncate(n * rec);
+            return Some(buf);
+        }
+        buf = alloc::vec![0u8; rec * n];
+    }
+}
 /// A kist circle's share of the map's area until it is sized by hand (thousandths, as `Spec::share`).
 const KIST_SHARE: u32 = 125;
 
@@ -343,16 +363,16 @@ struct Launching {
 /// The deck's circles on their way to a pack into the screen or back to the scatter they came from (`Map::pack_deck`, `Map::scatter_back`), a shown frame a step (`Map::step_travel`).
 /// On the glass each circle rides the settings strip's spring (`spring`: the halving's rate, ln 2 a shown frame, eased from the speed it had) from where it shows to where it lands, while the camera flies to the camera it lands under on the same spring, so its size eases at the same rate; its world place each frame is whatever the camera then shows at its glass place.
 /// Should another flight or a pan take the camera, the rest of the way is in the world, from where each stands at the speed it has.
-#[derive(Clone, Copy)]
 struct Travel {
+    /// The circles travelling, the first `n` of the deck (each list below holds `n`).
     n: usize,
     /// Where each lands, world ×256 on whole world units (the display's scene holds whole units), and the camera it lands under.
-    land: [(i64, i64); MAX],
+    land: Vec<(i64, i64)>,
     cam: Cam,
     /// Where each lands on the glass under `cam` (pixels from the panel's centre); its offset from there when the travel began and its speed then (a shown frame), in glass pixels while `glass`, in world ×256 after.
-    to: [(f64, f64); MAX],
-    off: [(f64, f64); MAX],
-    vel: [(f64, f64); MAX],
+    to: Vec<(f64, f64)>,
+    off: Vec<(f64, f64)>,
+    vel: Vec<(f64, f64)>,
     t: i32,
     glass: bool,
     /// The way back to the scatter.
@@ -1716,7 +1736,7 @@ struct Map {
     display: u64,
     w: i64,
     h: i64,
-    /// The circles (ferros_kept::deck, owner 2026-11-20): settings, then a kist circle for each kist in the person's list (at most `MAX`), each its thing, its place in world units ×256, its radius in world units, its own turn (its icon; two fingers in a circle twist it), its icon by content, and whether it was moved by hand since arranging began.
+    /// The circles (ferros_kept::deck, owner 2026-11-20): settings, then a kist circle for each kist in the person's list (as many as it holds), each its thing, its place in world units ×256, its radius in world units, its own turn (its icon; two fingers in a circle twist it), its icon by content, and whether it was moved by hand since arranging began.
     deck: Deck,
     /// The places kept by hand, as the deck document (`map.deck`) holds them, each by its circle's thing: written whole at every change.
     kept: deck::Kept,
@@ -1898,10 +1918,10 @@ struct Map {
     ended: alloc::vec::Vec<([u8; 32], u8)>,
     /// Things waiting on the person, by kist capsule, with how many: a for-you glow, its reach growing with the count. Nothing adds to it yet: ferros has no notifications (owner, 2026-11-11: for you is "anything waiting on the person"), and whatever brings them sets the count here and calls `send_states`.
     waiting: alloc::vec::Vec<([u8; 32], u16)>,
-    /// Each circle's state as last sent to the display (op 57: the glow's byte and the count), so a ring of the kists' bell sends only what changed.
-    sent: [(u8, u16); MAX],
-    /// Each circle's loading pie as last sent to the display (op 87, `send_pies`), so a ring of the stower's bell sends only what moved.
-    sent_pie: [ferros_glow::pie::Shares; MAX],
+    /// Each circle's state as last sent to the display (op 57: the glow's byte and the count), so a ring of the kists' bell sends only what changed; as long as the deck at the last send.
+    sent: Vec<(u8, u16)>,
+    /// Each circle's loading pie as last sent to the display (op 87, `send_pies`), so a ring of the stower's bell sends only what moved; as long as the deck at the last send.
+    sent_pie: Vec<ferros_glow::pie::Shares>,
     /// The notes waiting on the person as the kernel last listed them (notes.rs, docs/NOTIFY.md), the newest one taken (its bell count: `notes_rang` acts on each once), and when the earliest deadline among them passes (counter ticks; the main loop's rest ends there and the list is read again).
     notes: Vec<notes::Rec>,
     notes_read: u64,
@@ -2317,8 +2337,8 @@ impl Map {
         if !self.reload_kists() {
             return;
         }
-        // WHY: the scene holds MAX circles (as at start).
-        let n = (1 + self.kists.kists.len()).min(MAX);
+        // Settings, then a circle for every kist in the list.
+        let n = 1 + self.kists.kists.len();
         let fresh = self.fresh_deck(n);
         // The same circles (each the same thing, of the same kind, showing the same icon): placed where they stand.
         if n == self.deck.n() && fresh.circles.iter().zip(&self.deck.circles).all(|(a, b)| a.id == b.id && a.icon == b.icon) {
@@ -2344,8 +2364,8 @@ impl Map {
         if !self.reload_kists() {
             return;
         }
-        // WHY: the scene holds MAX circles (as at start).
-        let n = (1 + self.kists.kists.len()).min(MAX);
+        // Settings, then a circle for every kist in the list.
+        let n = 1 + self.kists.kists.len();
         self.place_circles(n, &was);
         let viewed = self.load_view();
         if viewed {
@@ -2383,29 +2403,30 @@ impl Map {
         // The vault's places win; a circle it keeps none for that is already on the deck stays where it stands; a new one (a kist just stowed) goes with the settings circle, about which the seeds are laid.
         let mut held = self.load_places();
         for i in 0..n {
-            if held >> i & 1 == 0 {
+            if !held[i] {
                 if let Some((_, p)) = was.iter().find(|(id, _)| id.same(&self.deck.circles[i].id)) {
                     self.deck.circles[i].set_place(p);
-                    held |= 1 << i;
+                    held[i] = true;
                 }
             }
         }
-        self.size_unkept(held);
-        self.with_settings(held);
-        self.push_apart(MAX);
+        self.size_unkept(&held);
+        self.with_settings(&held);
+        self.push_apart(None);
         self.send_scene();
     }
 
-    fn size_unkept(&mut self, held: u32) {
+    /// Every circle not in `held` (one a circle, true where its place was kept) sized as the median of the kept ones, and a kept one smaller than that by more than the ratio grown to it.
+    fn size_unkept(&mut self, held: &[bool]) {
         let n = self.deck.n();
-        let mut rs: Vec<i64> = (0..n).filter(|&i| held >> i & 1 != 0).map(|i| self.deck.circles[i].r).collect();
+        let mut rs: Vec<i64> = (0..n).filter(|&i| held[i]).map(|i| self.deck.circles[i].r).collect();
         if rs.is_empty() {
             return;
         }
         rs.sort_unstable();
         let m = rs[rs.len() / 2];
         for i in 0..n {
-            if held >> i & 1 == 0 || self.deck.circles[i].r * RADIUS_RATIO < m {
+            if !held[i] || self.deck.circles[i].r * RADIUS_RATIO < m {
                 self.deck.circles[i].r = m;
             }
         }
@@ -2414,16 +2435,16 @@ impl Map {
     /// The places kept by hand (`load_places`), then every circle still at its seeded place moved with the settings circle: the seeded fit is about the settings circle at the origin, and a kist circle stowed after the person moved settings would otherwise land far from it, off the view they keep.
     fn load_places_near(&mut self) -> usize {
         let kept = self.load_places();
-        self.size_unkept(kept);
-        self.with_settings(kept);
-        kept.count_ones() as usize
+        self.size_unkept(&kept);
+        self.with_settings(&kept);
+        kept.iter().filter(|&&k| k).count()
     }
 
-    /// Every circle not in `held` (a bit a circle) still at its seed, which is laid about the settings circle at the origin: moved by where settings stands now.
-    fn with_settings(&mut self, held: u32) {
+    /// Every circle not in `held` (one a circle) still at its seed, which is laid about the settings circle at the origin: moved by where settings stands now.
+    fn with_settings(&mut self, held: &[bool]) {
         let (dx, dy) = (self.deck.circles[0].at.x, self.deck.circles[0].at.y);
         for i in 1..self.deck.n() {
-            if held >> i & 1 == 0 {
+            if !held[i] {
                 self.deck.circles[i].at.x += dx;
                 self.deck.circles[i].at.y += dy;
             }
@@ -2563,10 +2584,10 @@ impl Map {
 
     /// The kists' bell rang (KISTS_WORD): the records the kernel keeps (ferros_sys::not_started) read, each one newer than the last taken (`kists_read`) taken once. The launch asked last (`asked`), rung after the ask, whether it did not start or started and then stopped: kept for its circle (`fault`) and shown once the plane is at rest (`show_fault`), the person having just tapped it or being in it. Any other kist that stopped abnormally (a fault, a panic, a kill from outside): said as its circle is next tapped, once (`stopped`). A start that failed for a launch this map did not ask (a relaunch) says nothing here. A stop the kernel no longer keeps (that kist started again since) is dropped unsaid. Then the kists alive read, and the circles' states sent where they changed (`state`, `send_states`).
     fn kists_rang(&mut self) {
-        // WHY the size and the `take`: one record a kist the person has, and the circles hold at most MAX of them; a list longer than the buffer is cut to whole records by the kernel, and a shorter one leaves the rest of the buffer unwritten, so only the first n records are read.
-        let mut buf = [0u8; ferros_sys::not_started::REC * MAX];
-        let Some(n) = ferros_sys::not_started::list(cap(self.grants, S_SETTINGS), &mut buf) else { return };
-        let records = || buf.chunks_exact(ferros_sys::not_started::REC).take(n);
+        // The guess: the kernel keeps a record a kist at most, so the person's list (and one more) holds them; a longer list (a kist unstowed here, its record still kept) is read again whole (`read_whole`), never cut.
+        let settings = cap(self.grants, S_SETTINGS);
+        let Some(buf) = read_whole(ferros_sys::not_started::REC, 1 + self.kists.kists.len(), |b| ferros_sys::not_started::list(settings, b)) else { return };
+        let records = || buf.chunks_exact(ferros_sys::not_started::REC);
         // Every kist the kernel keeps a record for is stopped on its circle (`state`), whatever the reason, until it starts again.
         self.ended = records().map(|r| (r[1..33].try_into().unwrap(), r[0])).collect();
         self.stopped.retain(|s| records().any(|r| r[1..33] == s.0 && ferros_kist::launch::why::stopped(r[0])));
@@ -2609,10 +2630,9 @@ impl Map {
             console(self.grants, l.as_str().as_bytes());
         }
         // The kists alive (op 2), and every circle whose state that changed sent again (`state`): the bell rings at each kist's start and end, so the glows follow them with nothing asked on a timer. A kernel without op 2 leaves them with no state.
-        // WHY the size: one capsule a kist circle, at most MAX of them; a longer list is cut to whole addresses by the kernel, and only the first `k` are read.
-        let mut live = [0u8; 32 * MAX];
-        if let Some(k) = ferros_sys::not_started::live(cap(self.grants, S_SETTINGS), &mut live) {
-            self.live = Some(live.chunks_exact(32).take(k).map(|c| c.try_into().unwrap()).collect());
+        // The guess: a capsule a kist circle; more alive (a kist off this device's deck) is read again whole (`read_whole`).
+        if let Some(live) = read_whole(32, 1 + self.kists.kists.len(), |b| ferros_sys::not_started::live(settings, b)) {
+            self.live = Some(live.chunks_exact(32).map(|c| c.try_into().unwrap()).collect());
         }
         // A puck that ended is up no more (2026-11-18 on the 8a: a puck stowed over its running self kept the old process, and one that ended was never started again): launched again by `send_pucks` unless it stopped on a fault, which waits for a tap on its circle, so a broken puck never runs in a loop.
         // The puck starting settles when it is alive or the kernel kept a record of it newer than its ask (it did not start, or stopped); then the next puck may go.
@@ -2739,14 +2759,14 @@ impl Map {
         }
     }
 
-    /// The arrangement made by hand, from the vault's deck document (ferros_kept::deck, the one definition ferros_space syncs too): each circle's place by its thing, x and y in world units ×256, the radius, and its turn as cos and sin in Q14 (a turn that is not one left upright). Which circles it placed, a bit each (MAX is 16).
-    fn load_places(&mut self) -> u32 {
+    /// The arrangement made by hand, from the vault's deck document (ferros_kept::deck, the one definition ferros_space syncs too): each circle's place by its thing, x and y in world units ×256, the radius, and its turn as cos and sin in Q14 (a turn that is not one left upright). Which circles it placed, one a circle (a bit each until 2026-12-03, a u32 of them).
+    fn load_places(&mut self) -> Vec<bool> {
         self.load_deck();
-        let mut loaded = 0u32;
+        let mut loaded = alloc::vec![false; self.deck.n()];
         for i in 0..self.deck.n() {
             let Some(p) = self.kept.get(&self.deck.circles[i].id).copied() else { continue };
             self.deck.circles[i].set_place(&p);
-            loaded |= 1 << i;
+            loaded[i] = true;
         }
         loaded
     }
@@ -2769,8 +2789,8 @@ impl Map {
         kept
     }
 
-    /// No two circles overlap: after circle `held` moved or grew, every overlapping pair is pushed apart along the line between their centres until they touch (with a hair of air), the held one never moving — so a push carries on through the neighbours (owner, 2026-10-22). A few rounds settle it; every circle that moved is redrawn and kept when the fingers lift.
-    fn push_apart(&mut self, held: usize) {
+    /// No two circles overlap: after circle `held` moved or grew (None: none held), every overlapping pair is pushed apart along the line between their centres until they touch (with a hair of air), the held one never moving — so a push carries on through the neighbours (owner, 2026-10-22). A few rounds settle it; every circle that moved is redrawn and kept when the fingers lift.
+    fn push_apart(&mut self, held: Option<usize>) {
         const AIR: i64 = 4;
         for _ in 0..8 {
             let mut any = false;
@@ -2787,13 +2807,13 @@ impl Map {
                     let (ux, uy) = if d > 0 { ((dx << 14) / d, (dy << 14) / d) } else { (ONE, 0) };
                     let gap = want - d;
                     // The held circle stays where the fingers are; between two others, each gives half.
-                    let (ka, kb) = if a == held { (0, gap) } else if b == held { (gap, 0) } else { (gap / 2, gap - gap / 2) };
+                    let (ka, kb) = if Some(a) == held { (0, gap) } else if Some(b) == held { (gap, 0) } else { (gap / 2, gap - gap / 2) };
                     self.deck.circles[a].at.x -= ux * ka >> 14;
                     self.deck.circles[a].at.y -= uy * ka >> 14;
                     self.deck.circles[b].at.x += ux * kb >> 14;
                     self.deck.circles[b].at.y += uy * kb >> 14;
                     for i in [a, b] {
-                        if i != held {
+                        if Some(i) != held {
                             self.deck.circles[i].arranged = true;
                             self.send_move(i);
                         }
@@ -2850,7 +2870,7 @@ impl Map {
         ((m / RADIUS_RATIO).max(1), (m * RADIUS_RATIO).max(1))
     }
 
-    /// The median radius of the circles but `i` (the deck holds at most MAX circles, a sort of that many is nothing): the upper middle one of an even count.
+    /// The median radius of the circles but `i` (a sort of a deck's circles, at a two-finger size: tens of them is nothing): the upper middle one of an even count.
     fn median_radius(&self, i: usize) -> i64 {
         let mut rs: Vec<i64> = (0..self.deck.n()).filter(|&j| j != i).map(|j| self.deck.circles[j].r.max(1)).collect();
         rs.sort_unstable();
@@ -3083,10 +3103,16 @@ impl Map {
         let labels = ferros_sys::pref(ferros_sys::PREF_LABELS) == 1;
         let mut r = [0u8; 4];
         call(self.display, &[12], &mut r);
-        let mut m = [0u8; 2 + 30 * MAX];
+        // WHY the least: the display's scene names a circle by a byte (`SCENE_MOST`); past it the circles are not sent, and the console says so, a clear refusal rather than a circle drawn under another's byte.
+        let shown = self.deck.n().min(SCENE_MOST);
+        if shown < self.deck.n() {
+            ferros_sys::console_flash(self.grants, alloc::format!("map: the deck holds A#{} circles; the display's scene names A#{SCENE_MOST} (a byte each), so A#{} are not drawn\n", self.deck.n(), self.deck.n() - shown).as_bytes());
+        }
+        // One call, 30 bytes a circle: the display takes a message at its length (`recv_long`, docs/NO-CEILINGS.md 1.0), and the count is a byte, which `shown` is within.
+        let mut m = alloc::vec![0u8; 2 + 30 * shown];
         m[0] = 13;
-        m[1] = self.deck.n() as u8;
-        for i in 0..self.deck.n() {
+        m[1] = shown as u8;
+        for i in 0..shown {
             let a = self.spec(i);
             let at = 2 + i * 30;
             m[at..at + 4].copy_from_slice(&((self.deck.circles[i].at.x >> 8) as i32).to_le_bytes());
@@ -3105,7 +3131,7 @@ impl Map {
         call(self.display, &m, &mut r);
         self.send_crowd();
         // The circles' own turns ride on `scene move`: a fresh scene starts every circle upright.
-        for i in 0..self.deck.n() {
+        for i in 0..shown {
             if self.deck.circles[i].turn.c != ONE || self.deck.circles[i].turn.s != 0 {
                 self.send_move(i);
             }
@@ -3204,10 +3230,13 @@ impl Map {
 
     /// Each circle's loading pie to the display (op 87: `[87][count] [index][blue u16][green u16][red u16]…`), only those that moved unless `all`; true when any was sent (a frame then shows it).
     fn send_pies(&mut self, all: bool) -> bool {
-        let mut m = [0u8; 2 + 7 * MAX];
+        // WHY the least: the scene names a circle by a byte (`SCENE_MOST`, `send_scene`), and the count is a byte too, so at most that many go in one call.
+        let shown = self.deck.n().min(SCENE_MOST);
+        self.sent_pie.resize(shown, ferros_glow::pie::Shares::DONE);
+        let mut m = alloc::vec![0u8; 2 + 7 * shown];
         m[0] = 87;
         let mut count = 0;
-        for i in 0..self.deck.n() {
+        for i in 0..shown {
             let p = self.pie_of(i);
             if !all && self.sent_pie[i] == p {
                 continue;
@@ -3228,10 +3257,13 @@ impl Map {
     }
 
     fn send_states(&mut self, all: bool) -> bool {
-        let mut m = [0u8; 2 + 4 * MAX];
+        // WHY the least: as `send_pies`.
+        let shown = self.deck.n().min(SCENE_MOST);
+        self.sent.resize(shown, (0, 0));
+        let mut m = alloc::vec![0u8; 2 + 4 * shown];
         m[0] = 57;
         let mut count = 0;
-        for i in 0..self.deck.n() {
+        for i in 0..shown {
             let (g, n) = self.state(i);
             let s = (g as u8, n);
             if !all && self.sent[i] == s {
@@ -3325,6 +3357,10 @@ impl Map {
 
     /// One circle moved or resized in the display server's scene (op 17).
     fn send_move(&self, i: usize) {
+        // WHY: a circle past what the scene's byte names was never sent (`send_scene`); its byte would move another.
+        if i >= SCENE_MOST {
+            return;
+        }
         let mut m = [0u8; 16];
         m[0] = 17;
         m[1] = i as u8;
@@ -3362,13 +3398,10 @@ impl Map {
     /// `deck_fit` at the turn (c, s), Q14: the camera, and the fit's own zoom before the zoom limits hold it (what the turn is chosen by).
     /// The circles as the display draws them: its scene holds whole world units (`send_scene`), so the fit takes the same, and the outermost circle touches its edge on the glass, not a world unit off it.
     fn deck_fit_at(&self, c: i64, s: i64) -> (Cam, f64) {
-        let mut discs = [(0f64, 0f64, 0f64); camera::MAX];
-        for i in 0..self.deck.n() {
-            discs[i] = (((self.deck.circles[i].at.x >> 8) << 8) as f64, ((self.deck.circles[i].at.y >> 8) << 8) as f64, (self.deck.circles[i].r << 8) as f64);
-        }
+        let discs: Vec<camera::Disc> = self.deck.circles.iter().map(|d| ((((d.at.x >> 8) << 8) as f64), (((d.at.y >> 8) << 8) as f64), ((d.r << 8) as f64))).collect();
         let (_, ay, ar) = self.arrived();
         let room = camera::Room { half_w: self.w as f64 * 0.5, radius: ar as f64 };
-        let (wx, wy, z) = camera::fit_at(&discs[..self.deck.n()], c as f64 / ONE as f64, s as f64 / ONE as f64, room);
+        let (wx, wy, z) = camera::fit_at(&discs, c as f64 / ONE as f64, s as f64 / ONE as f64, room);
         let (lo, hi) = self.zoom_limits();
         let mut cam = Cam { x: libm::round(wx) as i64, y: libm::round(wy) as i64, z: (z as i64).clamp(lo, hi), c, s };
         // The camera's centre is the panel's: it stands off the fit's middle by the big circle's offset from the panel's centre, as `at` does.
@@ -3466,7 +3499,7 @@ impl Map {
 
     /// A point of a drag on circle i's puck to the display (op 90), which passes it to the puck in its face's frame.
     fn puck_drag(&self, i: usize, x: i64, y: i64, phase: u8) {
-        // WHY the casts: the point is a finger on the glass (the touch's own u16 pixels), and i a scene circle, which the scene's u8 index holds.
+        // WHY the casts: the point is a finger on the glass (the touch's own u16 pixels), and i a scene circle, which the display hit-tested, so within the scene's byte (`SCENE_MOST`).
         let mut m = [0u8; 7];
         m[0] = 90;
         m[1] = i as u8;
@@ -5815,7 +5848,7 @@ impl Map {
                     split(b, &mut y);
                     // Its picture over its name, larger, with its state's glow and its loading pie, as on its card in the list.
                     let i = ki + 1;
-                    picture(b, cx, y + u, uu(2, 1), i as u8, self.state(i), self.pie_of(i));
+                    picture(b, cx, y + u, uu(2, 1), scene_byte(i), self.state(i), self.pie_of(i));
                     y += uu(9, 2);
                     row(self, b, &mut y, uu(3, 2), white(), &k.name, None);
                     y -= uu(3, 4);
@@ -6002,7 +6035,7 @@ impl Map {
                             continue;
                         }
                         let i = ki + 1;
-                        face(b, y0, i as u8, self.state(i), self.pie_of(i), &k.name, under, if failed.is_some() { white() } else { grey() }, true);
+                        face(b, y0, scene_byte(i), self.state(i), self.pie_of(i), &k.name, under, if failed.is_some() { white() } else { grey() }, true);
                         match &doing {
                             Some(w) => {
                                 for (kk, line) in wrap_lines(w.as_str(), words_width, note).iter().enumerate() {
@@ -6071,7 +6104,7 @@ impl Map {
                         a.s(&e.about);
                         // Its picture: the deck's circle when it is there (an update), its pie with it; else a plain one, with the stow's pie while it runs.
                         let (index, glow, pie) = match mine {
-                            Some(ki) => ((ki + 1) as u8, self.state(ki + 1), self.pie_of(ki + 1)),
+                            Some(ki) => (scene_byte(ki + 1), self.state(ki + 1), self.pie_of(ki + 1)),
                             None => (0xFF, (ferros_glow::Glow::None, 0), job.and_then(stower::pie).unwrap_or(ferros_glow::pie::Shares::DONE)),
                         };
                         let failed = job.filter(|j| j.stage == stower::FAILED).map(|j| stower::words(j, f));
@@ -6799,23 +6832,15 @@ impl Map {
         let room = camera::Room { half_w: self.w as f64 * 0.5, radius: ar as f64 };
         // The room's centre on the glass, from the panel's centre.
         let (gx, gy) = (ax as f64 - (self.w / 2) as f64, ay as f64 - (self.h / 2) as f64);
-        let mut discs = [(0f64, 0f64, 0f64); MAX];
-        for i in 0..n {
-            discs[i] = (self.deck.circles[i].at.x as f64, self.deck.circles[i].at.y as f64, (self.deck.circles[i].r << 8) as f64);
-        }
+        let discs: Vec<camera::Disc> = self.deck.circles.iter().map(|d| (d.at.x as f64, d.at.y as f64, (d.r << 8) as f64)).collect();
         // The start: the fit, every circle inside the walls; each centre in glass pixels from the room's centre, in the turned frame.
-        let (wx, wy, z0) = camera::fit_at(&discs[..n], uc, us, room);
+        let (wx, wy, z0) = camera::fit_at(&discs, uc, us, room);
         let k0 = z0 / (1u64 << 24) as f64;
         let (cu, cv) = (uc * wx - us * wy, us * wx + uc * wy);
-        let mut r = [0f64; MAX];
-        let mut p = [(0f64, 0f64); MAX];
-        for i in 0..n {
-            let (x, y, rr) = discs[i];
-            r[i] = rr;
-            p[i] = (k0 * (uc * x - us * y - cu), k0 * (us * x + uc * y - cv));
-        }
+        let r: Vec<f64> = discs.iter().map(|d| d.2).collect();
+        let mut p: Vec<(f64, f64)> = discs.iter().map(|&(x, y, _)| (k0 * (uc * x - us * y - cu), k0 * (us * x + uc * y - cv))).collect();
         let t0 = now();
-        let got = jam::pack(&r[..n], &mut p[..n], k0, room);
+        let got = jam::pack(&r, &mut p, k0, room, &mut alloc::vec![(0., 0.); 2 * n]);
         // The camera: the zoom found (the turn's Q14 length taken out, as the display turns by it as it is), floored so no circle shows larger than the pack; centred so the room's centre shows the fit's centre.
         let mut cam = Cam { x: 0, y: 0, z: libm::floor(got.k * ((1u64 << 24) as f64) * ONE as f64 / l) as i64, c: self.cam.c, s: self.cam.s };
         let (dx, dy) = cam.unglass_dir(gx, gy);
@@ -6823,11 +6848,8 @@ impl Map {
         cam.y = libm::round(wy - dy) as i64;
         // Each place on whole world units, as the display draws it: of the four whole units round its exact place, the one nearest touching without overlapping anything (the circles before it as they landed, the ones after it where the pack put them, the walls; under `TOUCH` counts as touching), else the one overlapping least, in order. Measured on the 8a's deck (2026-11-21), the nearest unit alone left 13 sixteenths of a pixel of overlap (a unit is 1.4 pixels there).
         let k = l * cam.z as f64 / ((1u64 << 24) as f64 * ONE as f64);
-        let mut land = [(0i64, 0i64); MAX];
-        let mut q = [(0f64, 0f64); MAX];
-        for i in 0..n {
-            q[i] = p[i];
-        }
+        let mut land = alloc::vec![(0i64, 0i64); n];
+        let mut q = p.clone();
         for i in 0..n {
             let (x, y) = cam.unglass(p[i].0 + gx, p[i].1 + gy);
             let (fx, fy) = (libm::floor(x / 256.) as i64, libm::floor(y / 256.) as i64);
@@ -6835,7 +6857,7 @@ impl Map {
             for (c, (ux, uy)) in [(fx, fy), (fx + 1, fy), (fx, fy + 1), (fx + 1, fy + 1)].into_iter().enumerate() {
                 let g = cam.glass((ux * 256) as f64, (uy * 256) as f64);
                 q[i] = (g.0 - gx, g.1 - gy);
-                let clear = jam::gap(&r[..n], &q[..n], k, room, i);
+                let clear = jam::gap(&r, &q, k, room, i);
                 let better = |b: f64| if (clear >= -TOUCH) != (b >= -TOUCH) { clear >= -TOUCH } else if clear >= -TOUCH { clear < b } else { clear > b };
                 if c == 0 || better(best.0) {
                     best = (clear, (ux * 256, uy * 256), q[i]);
@@ -6846,18 +6868,18 @@ impl Map {
         }
         let took = ferros_sys::us_since(t0);
         if self.scatter.is_none() {
-            self.scatter = Some(match self.travel {
-                Some(t) if t.back => (t.land[..t.n].to_vec(), t.cam),
+            self.scatter = Some(match &self.travel {
+                Some(t) if t.back => (t.land.clone(), t.cam),
                 _ => ((0..n).map(|i| (self.deck.circles[i].at.x, self.deck.circles[i].at.y)).collect(), self.cam),
             });
         }
         // The camera goes to the pack: Deck no longer goes back to a view before a centred puck.
         self.puck_view = None;
-        self.travel_to(&land[..n], cam, false);
+        self.travel_to(&land, cam, false);
         self.fly(cam);
         // The pack as the glass will show it, its places on whole world units: the largest overlap there and the most any circle stands off everything (the display draws a circle at its whole world units).
-        let over = jam::overlap(&r[..n], &q[..n], k, room);
-        let apart = (0..n).map(|i| jam::gap(&r[..n], &q[..n], k, room, i)).fold(0f64, f64::max);
+        let over = jam::overlap(&r, &q, k, room);
+        let apart = (0..n).map(|i| jam::gap(&r, &q, k, room, i)).fold(0f64, f64::max);
         let fit_z = z0 * ONE as f64 / l;
         let said = alloc::format!(
             "map: deck: packed in A#{took} us: zoom G#{:X} (the fit's G#{:X}, A#{} per mille of it), A#{} zooms tried, A#{} sweeps, pressure at the jam A#{} 1024ths of a pixel, A#{} loose moved; on whole world units the most overlap A#{} and the most apart A#{} 16ths of a pixel\n",
@@ -6889,21 +6911,18 @@ impl Map {
     fn travel_to(&mut self, land: &[(i64, i64)], cam: Cam, back: bool) {
         // WHY the least: a scatter taken before a circle was stowed or unstowed holds another count; the circles both know travel, the rest stay.
         let n = land.len().min(self.deck.n());
-        let mut t = Travel { n, land: [(0, 0); MAX], cam, to: [(0., 0.); MAX], off: [(0., 0.); MAX], vel: [(0., 0.); MAX], t: 0, glass: true, back };
-        for i in 0..n {
-            t.land[i] = land[i];
-            t.to[i] = cam.glass(land[i].0 as f64, land[i].1 as f64);
-            let at = self.cam.glass(self.deck.circles[i].at.x as f64, self.deck.circles[i].at.y as f64);
-            t.off[i] = (at.0 - t.to[i].0, at.1 - t.to[i].1);
-            t.vel[i] = self.travel_speed(i);
-        }
+        let land = land[..n].to_vec();
+        let to: Vec<(f64, f64)> = land.iter().map(|l| cam.glass(l.0 as f64, l.1 as f64)).collect();
+        let off = (0..n).map(|i| { let at = self.cam.glass(self.deck.circles[i].at.x as f64, self.deck.circles[i].at.y as f64); (at.0 - to[i].0, at.1 - to[i].1) }).collect();
+        let vel = (0..n).map(|i| self.travel_speed(i)).collect();
+        let t = Travel { n, land, cam, to, off, vel, t: 0, glass: true, back };
         self.travel = Some(t);
         self.settling = true;
     }
 
     /// Circle `i`'s speed on the glass (pixels a shown frame) on the travel under way; none at rest.
     fn travel_speed(&self, i: usize) -> (f64, f64) {
-        let Some(t) = self.travel else { return (0., 0.) };
+        let Some(t) = &self.travel else { return (0., 0.) };
         // WHY: a circle stowed since the travel began is not on it.
         if i >= t.n {
             return (0., 0.);
@@ -7844,8 +7863,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The circles: settings, then a kist circle for each kist the person stowed (their list, `kists.list`; none readable, none shown), sized by share and placed once.
     let kists = ferros_kist::store::read_here(cap(grants, S_KIST_LIST)).unwrap_or_default();
     t_start[2] = now();
-    // WHY: the scene and the arrays hold MAX circles; kists past it get no circle until there is room (the settings' Deck page still lists them).
-    let n = (1 + kists.kists.len()).min(MAX);
+    // Settings, then a circle for every kist the person stowed: as many as there are (until 2026-12-03 at most 16, and kists past them got no circle).
+    let n = 1 + kists.kists.len();
     let mut map = Map {
         grants,
         display,
@@ -7952,8 +7971,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         live: None,
         ended: alloc::vec::Vec::new(),
         waiting: alloc::vec::Vec::new(),
-        sent: [(0, 0); MAX],
-        sent_pie: [ferros_glow::pie::Shares::DONE; MAX],
+        sent: Vec::new(),
+        sent_pie: Vec::new(),
         notes: Vec::new(),
         notes_read: 0,
         notes_due: None,
@@ -8006,7 +8025,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let kept = map.load_places_near();
     t_start[3] = now();
     // Whatever the vault held, no two circles start overlapping (places kept before circles pushed each other could).
-    map.push_apart(MAX);
+    map.push_apart(None);
     if kept > 0 {
         let mut l = Line::new();
         let _ = write!(l, "map: {kept} circle(s) where the owner put them\n");
@@ -9245,7 +9264,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.travel = None;
                     move_us += ferros_sys::us_since(t_m);
                     let t_p = now();
-                    map.push_apart(i);
+                    map.push_apart(Some(i));
                     push_us += ferros_sys::us_since(t_p);
                     scene_moved = true;
                     // The target under the finger lit, by the rule they are drawn with.
@@ -9290,7 +9309,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     // A circle moved by hand: the pack is the arrangement now, the scatter it came from forgotten, and a travel under way ends where it stands (it would move the circle back under the finger's place).
                     map.scatter = None;
                     map.travel = None;
-                    map.push_apart(i);
+                    map.push_apart(Some(i));
                     scene_moved = true;
                 } else if d0 > 8 * 16 && d1 > 8 * 16 {
                     // Two fingers: zoom by how much they spread and turn by how much they twist, about the point between them, so what is under your fingers stays under your fingers.
