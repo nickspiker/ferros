@@ -4,7 +4,7 @@
 
 use crate::adb::{self, Adb, Props};
 use crate::board::Board;
-use crate::door::Door;
+use crate::door::{Door, DoorState};
 use crate::factory::{self, Factory};
 use crate::fastboot::{self, Fastboot, Transport};
 use crate::release::{Artefact, Release, Role};
@@ -465,6 +465,36 @@ pub fn backup(door: &mut dyn Door, board: &Board, serial: &str, dir: &Path, r: &
     Ok((Backup { path, parts }, persist))
 }
 
+/// The newest backup of a board's phone on this computer (the run that carved it may have ended before the firmware went in).
+pub fn latest_backup(dir: &Path, product: &str) -> Option<PathBuf> {
+    let mut b: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{product}-")) && n.to_string_lossy().ends_with(".backup.vsf"))).collect();
+    // The names carry the Eagle time in fixed-width hex: their order is the backups' order.
+    b.sort();
+    b.pop()
+}
+
+/// Where a device found running ferros stands in the install, from its door's state.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Resume {
+    /// No ferros partition yet: from the backup.
+    Backup,
+    /// Carved, the vault open, no init yet: from the firmware.
+    Firmware,
+    /// Installed: the door is shut.
+    Installed,
+    /// The door is open but the device has no vault to store into (it has not restarted since the carve, or the vault did not open): restart it.
+    NoVault,
+}
+
+pub fn resume(st: &DoorState) -> Resume {
+    match (st.open, st.ferros_partition, st.vault) {
+        (false, _, _) => Resume::Installed,
+        (true, false, _) => Resume::Backup,
+        (true, true, true) => Resume::Firmware,
+        (true, true, false) => Resume::NoVault,
+    }
+}
+
 /// A backup document's partitions, (name, bytes), each checked against its BLAKE3.
 pub fn read_backup(doc: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     vsf::verification::is_original(doc)?;
@@ -599,8 +629,8 @@ pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &
 pub fn status(door: &mut dyn Door, r: &mut dyn Report) -> Result<String, Stop> {
     let s = door.status().map_err(|why| Stop::Phone { step: "status", why })?;
     r.ev(Ev::info("status", "the device's processes").words("status", &s));
-    if let Ok((open, words)) = door.state() {
-        r.ev(Ev::info("status", "the install door: {}").t(&words).flag("open", open));
+    if let Ok(st) = door.state() {
+        r.ev(Ev::info("status", "the install door: {}").t(&st.words).flag("open", st.open).flag("init", st.init));
     }
     Ok(s)
 }
@@ -703,8 +733,11 @@ mod tests {
         fn read_part(&mut self, name: &str, _: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
             self.parts.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()).ok_or_else(|| format!("no {name}"))
         }
-        fn state(&mut self) -> Result<(bool, String), String> {
-            Ok((true, "open".into()))
+        fn state(&mut self) -> Result<DoorState, String> {
+            Ok(DoorState { open: true, words: "open".into(), ..Default::default() })
+        }
+        fn reboot_bootloader(&mut self) -> Result<(), String> {
+            Ok(())
         }
         fn read_gpt(&mut self) -> Result<GptEnds, String> {
             let b = 4096usize;
@@ -838,8 +871,11 @@ mod tests {
             fn read_part(&mut self, n: &str, p: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
                 self.0.read_part(n, p)
             }
-            fn state(&mut self) -> Result<(bool, String), String> {
+            fn state(&mut self) -> Result<DoorState, String> {
                 self.0.state()
+            }
+            fn reboot_bootloader(&mut self) -> Result<(), String> {
+                Ok(())
             }
             fn read_gpt(&mut self) -> Result<GptEnds, String> {
                 self.0.read_gpt()
@@ -871,6 +907,151 @@ mod tests {
         let mut q = Quiet(vec![]);
         assert!(matches!(carve(&mut d, &small_board(), &mut q), Err(Stop::Mismatch { .. })));
         assert_eq!(d.0.reboots, 0);
+    }
+
+    /// A bootloader played from a script.
+    struct Script(std::collections::VecDeque<Vec<u8>>, Vec<Vec<u8>>);
+    impl Transport for Script {
+        fn write(&mut self, d: &[u8]) -> Result<(), String> {
+            self.1.push(d.to_vec());
+            Ok(())
+        }
+        fn read(&mut self, _: usize, _: std::time::Duration) -> Result<Vec<u8>, String> {
+            self.0.pop_front().ok_or_else(|| "timed out".into())
+        }
+    }
+
+    fn fb(answers: &[&[u8]]) -> Fastboot<Script> {
+        Fastboot::new(Script(answers.iter().map(|a| a.to_vec()).collect(), vec![]), Board::akita())
+    }
+
+    #[test]
+    fn the_lock_request() {
+        let mut q = Quiet(vec![]);
+        // No ferros vbmeta in the release: refused before anything is sent.
+        let mut f = fb(&[]);
+        assert!(matches!(lock(&mut f, &release(), fastboot::LockYes::button(), &mut q).unwrap(), Lock::NotReady(_)));
+        assert!(f.t.1.is_empty());
+        let mut rel = release();
+        rel.artefacts.push(Artefact { role: Role::Vbmeta, name: "vbmeta".into(), board: "akita".into(), platform: String::new(), size: 1, blake3: [0; 32] });
+        // Unlocked, the person says yes on the phone: locked, read back.
+        let mut f = fb(&[b"OKAYyes", b"INFOlocking", b"OKAY", b"OKAYno"]);
+        assert_eq!(lock(&mut f, &rel, fastboot::LockYes::typed("yes").unwrap(), &mut q).unwrap(), Lock::Locked);
+        assert_eq!(f.t.1, vec![b"getvar:unlocked".to_vec(), b"flashing lock".to_vec(), b"getvar:unlocked".to_vec()]);
+        // The person declines on the phone: still unlocked.
+        let mut f = fb(&[b"OKAYyes", b"FAILdeclined", b"OKAYyes"]);
+        assert!(matches!(lock(&mut f, &rel, fastboot::LockYes::button(), &mut q), Err(Stop::Phone { .. })));
+        let mut f = fb(&[b"OKAYyes", b"OKAY", b"OKAYyes"]);
+        assert_eq!(lock(&mut f, &rel, fastboot::LockYes::button(), &mut q).unwrap(), Lock::StillUnlocked);
+        // Already locked: nothing sent but the read.
+        let mut f = fb(&[b"OKAYno"]);
+        assert_eq!(lock(&mut f, &rel, fastboot::LockYes::button(), &mut q).unwrap(), Lock::Locked);
+        assert_eq!(f.t.1.len(), 1);
+    }
+
+    /// A bootloader that answers by the command, its versions changing when a bundle is flashed and it restarts: what the base station sends, in order.
+    #[derive(Default)]
+    struct Bl {
+        bootloader: String,
+        baseband: String,
+        pending: Option<(String, String)>,
+        sent: Vec<String>,
+    }
+    struct Fake(std::rc::Rc<std::cell::RefCell<Bl>>, std::collections::VecDeque<Vec<u8>>, usize, String);
+    impl Transport for Fake {
+        fn write(&mut self, d: &[u8]) -> Result<(), String> {
+            if self.2 > 0 {
+                self.2 -= d.len();
+                if self.2 == 0 {
+                    self.1.push_back(b"OKAY".to_vec());
+                }
+                return Ok(());
+            }
+            let c = String::from_utf8_lossy(d).into_owned();
+            let mut bl = self.0.borrow_mut();
+            bl.sent.push(c.clone());
+            let a = match c.as_str() {
+                "getvar:max-download-size" => "OKAY0x10000000".to_string(),
+                "getvar:version-bootloader" => format!("OKAY{}", bl.bootloader),
+                "getvar:version-baseband" => format!("OKAY{}", bl.baseband),
+                "getvar:unlocked" => "OKAYyes".into(),
+                "getvar:snapshot-update-status" => "OKAYnone".into(),
+                "getvar:partition-size:super" => "OKAY0x1fc800000".into(),
+                "flash:bootloader" => {
+                    bl.pending = Some(("bl".into(), self.3.clone()));
+                    "OKAY".into()
+                }
+                "flash:radio" => {
+                    bl.pending = Some(("bb".into(), self.3.clone()));
+                    "OKAY".into()
+                }
+                "reboot-bootloader" => "OKAY".into(),
+                c if c.starts_with("download:") => {
+                    self.2 = usize::from_str_radix(&c[9..], 16).unwrap();
+                    format!("DATA{}", &c[9..])
+                }
+                c if c.starts_with("flash:") => "OKAY".into(),
+                c => format!("FAILunknown {c}"),
+            };
+            self.1.push_back(a.into_bytes());
+            Ok(())
+        }
+        fn read(&mut self, _: usize, _: std::time::Duration) -> Result<Vec<u8>, String> {
+            self.1.pop_front().ok_or_else(|| "timed out".into())
+        }
+    }
+
+    /// The base station against akita cp2a.260805.005's factory image (FERROS_FLASH_TEST_FACTORY) and a bootloader of another build: Google's order, every bundle checked after its restart, never boot or userdata, super in pieces no larger than the bootloader takes.
+    #[test]
+    fn the_base_in_googles_order() {
+        let Some(path) = std::env::var_os("FERROS_FLASH_TEST_FACTORY") else { return };
+        let mut f = Factory::open(Path::new(&path)).unwrap();
+        let reqs = f.requires().unwrap();
+        let want = |n: &str| reqs.iter().find(|(k, _)| k == n).unwrap().1.clone();
+        let st = std::rc::Rc::new(std::cell::RefCell::new(Bl { bootloader: "akita-17.0-15681527".into(), baseband: "old".into(), ..Default::default() }));
+        let (bl, bb) = (want("version-bootloader"), want("version-baseband"));
+        let mk = |st: &std::rc::Rc<std::cell::RefCell<Bl>>| Fastboot::new(Fake(st.clone(), Default::default(), 0, String::new()), Board::akita());
+        let mut fb = mk(&st);
+        fb.t.3 = bl.clone();
+        let mut restarts = 0;
+        let st2 = st.clone();
+        let (bl2, bb2) = (bl.clone(), bb.clone());
+        let mut reopen = || -> Result<Fastboot<Fake>, String> {
+            restarts += 1;
+            let mut s = st2.borrow_mut();
+            if let Some((which, _)) = s.pending.take() {
+                if which == "bl" { s.bootloader = bl2.clone() } else { s.baseband = bb2.clone() }
+            }
+            drop(s);
+            let mut f = mk(&st2);
+            f.t.3 = bb2.clone();
+            Ok(f)
+        };
+        let mut q = Quiet(vec![]);
+        let (_, done) = base(fb, &mut reopen, &mut f, &release(), "", &mut q).unwrap();
+        assert_eq!(restarts, 2);
+        assert!(!done.vbmeta_ferros);
+        let sent = st.borrow().sent.clone();
+        let flashes: Vec<&str> = sent.iter().filter_map(|c| c.strip_prefix("flash:")).collect();
+        let order: Vec<&str> = flashes.iter().copied().filter(|p| *p != "super").collect();
+        assert_eq!(order, ["bootloader", "radio", "init_boot", "dtbo", "vendor_kernel_boot", "pvmfw", "vendor_boot", "vbmeta_system", "vbmeta_vendor", "vbmeta"]);
+        assert!(flashes.iter().filter(|p| **p == "super").count() >= 4);
+        assert!(!sent.iter().any(|c| c.contains("boot_a") || c.contains("boot_b") || c.contains("userdata") || c.contains("erase") || c.contains("set_active")));
+        assert!(sent.iter().filter(|c| c.starts_with("download:")).all(|c| usize::from_str_radix(&c[9..], 16).unwrap() <= 1 << 28));
+        // A second run with the bundles already on: no restart, no bundle sent again.
+        let st3 = std::rc::Rc::new(std::cell::RefCell::new(Bl { bootloader: bl.clone(), baseband: bb.clone(), ..Default::default() }));
+        let mut never = || -> Result<Fastboot<Fake>, String> { Err("no restart was due".into()) };
+        base(mk(&st3), &mut never, &mut f, &release(), "", &mut q).unwrap();
+        assert!(!st3.borrow().sent.iter().any(|c| c == "flash:bootloader" || c == "flash:radio"));
+    }
+
+    #[test]
+    fn where_a_device_resumes() {
+        let st = |open, p, v| DoorState { open, ferros_partition: p, vault: v, ..Default::default() };
+        assert_eq!(resume(&st(true, false, false)), Resume::Backup);
+        assert_eq!(resume(&st(true, true, true)), Resume::Firmware);
+        assert_eq!(resume(&st(true, true, false)), Resume::NoVault);
+        assert_eq!(resume(&st(false, true, true)), Resume::Installed);
     }
 
     /// The carve planned on the 8a's own table as the bench captured it (FERROS_FLASH_TEST_GPT=<dir with sda-gpt-primary.img and sda-gpt-backup.img>, keys/akita/partitions-2026-11-18/): carved already, so refused; with the bench's ferros entry taken out and userdata run back to the end (the table as Google shipped it), planned again to the same ferros start.

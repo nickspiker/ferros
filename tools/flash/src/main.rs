@@ -1,5 +1,5 @@
 //! ferros-flash: the CLI over the library (lib.rs and its modules).
-//!   ferros-flash guide                         the walk thru for a person: find the phone, name it, its lock state, the choices, each step said before it is done (docs/FLASHER.md)
+//!   ferros-flash guide [--release <url|dir>]   the walk thru for a person, every station in order (docs/FLASHER.md "The installer"): in Android over ADB, the bootloader and its unlock, Google's base, ferros on both slots, thru the door (backup, slots read back, carve, firmware, programs, status), the lock; each step said before it is done
 //!   ferros-flash devices                       every phone in fastboot on this computer, by product and serial (read only)
 //!   ferros-flash getvar <name|all> [serial]    one bootloader variable, or all of them (read only)
 //!   ferros-flash board <product> <out.vsf>     the built-in board manifest as its VSF document
@@ -117,7 +117,11 @@ fn ask(question: &str) -> bool {
 #[cfg(feature = "usb")]
 mod phone {
     use super::*;
+    use ferros_flash::adb;
+    use ferros_flash::door::{Door, LinkDoor};
+    use ferros_flash::factory::{self, Factory};
     use ferros_flash::fastboot::Fastboot;
+    use ferros_flash::install::{self, Android, Bootloader, Lock, Report, Resume, Stop};
     use ferros_flash::usb::{self, Usb};
 
     /// The phones in fastboot with the product each answers; one a line.
@@ -351,127 +355,297 @@ mod phone {
         }
     }
 
-    /// The walk thru, as far as it is built: every step says what it will do, and stops before anything it cannot yet do.
-    pub fn guide() {
+    /// The station's words and records: each record to the run's log, progress as a percentage on one line.
+    struct Cli {
+        log: Log,
+        last: (String, u64),
+    }
+
+    impl Report for Cli {
+        fn ev(&mut self, ev: Ev) {
+            note(&self.log, ev);
+        }
+        fn progress(&mut self, what: &str, done: u64, total: u64) {
+            let pct = if total == 0 { 100 } else { done * 100 / total };
+            if (what.to_string(), pct) != self.last {
+                print!("\r  {what}: {pct}%   ");
+                let _ = std::io::stdout().flush();
+                if done >= total {
+                    println!();
+                }
+                self.last = (what.to_string(), pct);
+            }
+        }
+    }
+
+    /// A station's stop: said, logged, and the run ends (its log offered).
+    fn stopped(cli: &mut Cli, s: Stop) -> ! {
+        note(&cli.log, Ev::error("stop", "{}").t(&s.to_string()));
+        println!();
+        println!("Stopped: {s}");
+        offer_send(&cli.log);
+        exit(1)
+    }
+
+    fn offer_send(log: &Log) {
+        let path = log.lock().unwrap().path().to_path_buf();
+        println!();
+        send(&path);
+    }
+
+    /// The release the guide installs from: `--release <url or staged dir>`, else get.ferros.org.
+    fn release_base(args: &[String]) -> String {
+        args.iter().position(|a| a == "--release").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| ferros_flash::release::HOST.to_string())
+    }
+
+    /// The name this computer gives itself on the phone's Allow prompt.
+    fn computer_name() -> String {
+        let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "computer".into());
+        format!("ferros-flash@{host}")
+    }
+
+    /// Station 0, in Android: debugging, the Allow prompt, the facts; ready, the phone goes to its bootloader.
+    fn in_android(cli: &mut Cli, release: &Release, adb: Option<usb::Found>) -> bool {
+        let Some(f) = adb else {
+            let out = Android::DebuggingOff;
+            note(&cli.log, Ev::warn("android", "a Pixel in Android with no ADB interface"));
+            println!("{}", out.words(release));
+            return false;
+        };
+        let key = adb::Key::load_or_make(&runlog::tool_dir().join("adb.key.vsf")).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
+        let u = Usb::open(&f).unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "android", why: e }));
+        let mut r = Cli { log: cli.log.clone(), last: Default::default() };
+        let out = install::android(u, &key, &computer_name(), release, || println!("The phone is asking \"Allow USB debugging?\": tap Allow (tick \"Always allow from this computer\")."), &mut r)
+            .unwrap_or_else(|s| stopped(cli, s));
+        println!("{}", out.words(release));
+        match out {
+            Android::Ready { .. } => {
+                println!("The phone is restarting into its bootloader.");
+                true
+            }
+            Android::UnlockOff { .. } => {
+                for l in install::FIRST_STEP {
+                    println!("  {l}");
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The phone in fastboot, opened, named, and its lock read; locked, the unlock walkthrough. Returns the client and the serial, or None when the person must do something first.
+    fn at_bootloader(cli: &mut Cli) -> Option<(Fastboot<Usb>, String)> {
+        let (f, u) = find(&cli.log);
+        let mut fb = Fastboot::new(u, Board::akita());
+        let mut r = Cli { log: cli.log.clone(), last: Default::default() };
+        match install::bootloader(&mut fb, &f.serial, &mut r).unwrap_or_else(|s| stopped(cli, s)) {
+            Bootloader::NotABoard { product } => stopped(cli, Stop::Mismatch { step: "name", why: format!("this phone answers `{product}`: ferros runs on the Pixel 8a (akita) and the Pixel 8 Pro (husky) only; nothing was written") }),
+            Bootloader::Unlocked { board } => {
+                println!("This is a {} ({}), serial {}. Its bootloader is unlocked.", board.model, board.product, f.serial);
+                for t in &board.traps {
+                    println!("  Note: {t}");
+                }
+                Some((fb, f.serial))
+            }
+            Bootloader::Locked { board, able: false } => {
+                say(&cli.log, Ev::warn("lock", "unlocking is not allowed on this phone yet"), &format!("This is a {}. Its bootloader is locked and OEM unlocking is off. Start it into Android and:", board.model));
+                for l in install::FIRST_STEP {
+                    println!("  {l}");
+                }
+                None
+            }
+            Bootloader::Locked { board, able: true } => {
+                println!("This is a {}. Its bootloader is locked.", board.model);
+                println!("Unlocking WIPES THE PHONE: every app, photo and file on it is erased.");
+                println!("The phone will ask you itself: choose with the volume keys and press power. The tool only sends the request.");
+                if !ask("Send the unlock request to the phone?") {
+                    say(&cli.log, Ev::info("lock", "the person chose not to unlock"), "Stopped. Nothing was written.");
+                    return None;
+                }
+                note(&cli.log, Ev::info("lock", "sent flashing unlock"));
+                fb.unlock().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "lock", why: e.to_string() }));
+                if fb.unlocked().unwrap_or(false) {
+                    say(&cli.log, Ev::info("lock", "unlocked"), "Unlocked. The phone erased itself.");
+                    Some((fb, f.serial))
+                } else {
+                    say(&cli.log, Ev::info("lock", "still locked after the request"), "The phone is still locked (the request was declined on its screen). Run this again when you want to go on.");
+                    None
+                }
+            }
+        }
+    }
+
+    /// The walk thru, every station in order, each said before it is done; a stop ends the run and offers its log.
+    pub fn guide(args: &[String]) {
         let log = open_log("guide");
+        let mut cli = Cli { log: log.clone(), last: Default::default() };
         println!("ferros-flash {VERSION}: put ferros on a Pixel.");
         println!("Each step says what it will do before it does it. Nothing is written to the phone without your yes.");
         println!("Everything this run does is kept in the log named above; you can send it to us at any point (ferros-flash log send).");
         println!();
-        say(&log, Ev::info("find", "looking for a phone in fastboot"), "Step 0: find the phone. Put it in its bootloader (power it off, then hold power and volume down) and plug it in.");
-        let (f, u) = find(&log);
-        let mut fb = Fastboot::new(u, Board::akita());
-        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let l2 = lines.clone();
-        fb.on_line = Some(Box::new(move |s| l2.lock().unwrap().push(s.to_string())));
-        let product = fb.getvar("product").unwrap_or_else(|e| die(e));
-        let Some(board) = Board::for_product(product.trim()) else {
-            note(
-                &log,
-                Ev::error("name", "{} is not a phone ferros runs on")
-                    .t(&product)
-                    .id("product", &product),
-            );
-            die(format!("this phone answers `{product}`: ferros runs on the Pixel 8a (akita) and the Pixel 8 Pro (husky) only; nothing was written"));
-        };
-        fb.board = board.clone();
-        let mut ev = Ev::info("name", "found a {}")
-            .t(&board.model)
-            .id("product", &board.product)
-            .id("serial", &f.serial);
-        for v in [
-            "version-bootloader",
-            "version-baseband",
-            "current-slot",
-            "secure",
-            "unlocked",
-        ] {
-            if let Ok(x) = fb.getvar(v) {
-                ev = ev.id(&v.replace('-', "_"), x.trim());
-            }
-        }
-        say(
-            &log,
-            ev,
-            &format!(
-                "Step 1: this is a {} ({}), serial {}.",
-                board.model, board.product, f.serial
-            ),
-        );
-        for t in &board.traps {
-            println!("  Note: {t}");
+        let base_url = release_base(args);
+        let release = ferros_flash::release::fetch(&base_url).unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(format!("the release at {base_url}: {e}"))));
+        note(&log, Ev::info("release", "the release from {}: {}, commit {}").t(&base_url).t(&release.channel).t(&hex(&release.commit)));
+
+        // A device already running ferros: where it stands in the install.
+        let seen = usb::scan().unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(e)));
+        if seen.iter().any(|s| matches!(s, usb::Seen::Ferros { .. })) {
+            let board = board_arg(args).unwrap_or_else(|| stopped(&mut cli, Stop::Mismatch { step: "door", why: "a device running ferros: name its board with --board akita or --board husky".into() }));
+            return from_ferros(&mut cli, &release, &base_url, &board, "", None);
         }
 
+        say(&log, Ev::info("find", "looking for a phone"), "Step 0: the phone. In Android with USB debugging on, or already in its bootloader, plugged in.");
+        let android = seen.iter().find_map(|s| match s {
+            usb::Seen::Other { adb, .. } => Some(adb.clone()),
+            _ => None,
+        });
+        if let Some(adb) = android {
+            if !in_android(&mut cli, &release, adb) {
+                offer_send(&log);
+                return;
+            }
+            usb::wait_fastboot("", install::COME_BACK).unwrap_or_else(|why| stopped(&mut cli, Stop::Gone { step: "android", why }));
+        }
         println!();
-        println!("Step 2: the bootloader's lock.");
-        let unlocked = fb.unlocked().unwrap_or_else(|e| die(e));
-        note(
-            &log,
-            Ev::info("lock", "unlocked: {}")
-                .t(if unlocked { "yes" } else { "no" })
-                .flag("unlocked", unlocked),
-        );
-        if !unlocked {
-            let able = fb.unlock_ability().unwrap_or(false);
-            note(
-                &log,
-                Ev::info("lock", "unlock allowed: {}")
-                    .t(if able { "yes" } else { "no" })
-                    .flag("unlock_ability", able),
-            );
-            if !able {
-                say(
-                    &log,
-                    Ev::warn("lock", "unlocking is not allowed on this phone yet"),
-                    "Unlocking is not allowed yet. In Android: Settings, About phone, tap Build number seven times; then Settings, System, Developer options, turn on OEM unlocking. (A carrier-locked phone may not offer it.) Then come back to the bootloader and run the guide again.",
-                );
-                return;
-            }
-            println!("Unlocking WIPES THE PHONE: every app, photo and file on it is erased. Back up what you want to keep first.");
-            println!("The phone will ask you itself: choose with the volume keys and press power. The tool only sends the request.");
-            if !ask("Send the unlock request to the phone?") {
-                say(
-                    &log,
-                    Ev::info("lock", "the person chose not to unlock"),
-                    "Stopped. Nothing was written.",
-                );
-                return;
-            }
-            note(&log, Ev::info("lock", "sent flashing unlock"));
-            match fb.unlock() {
-                Ok(_) => say(&log, Ev::info("lock", "the phone answered the unlock request"), "The phone answered. If you chose to unlock, it is wiping itself and will restart; put it back in the bootloader and run the guide again."),
-                Err(e) => {
-                    note(&log, Ev::error("lock", "{}").t(&e.to_string()));
-                    die(e)
-                }
-            }
+        println!("Step 1: the bootloader.");
+        let Some((fb, serial)) = at_bootloader(&mut cli) else {
+            offer_send(&log);
+            return;
+        };
+        let board = fb.board.clone();
+        let Some(base) = release.base(&board.product).cloned() else {
+            stopped(&mut cli, Stop::Release(format!("base build for the {}", board.model)))
+        };
+
+        println!();
+        println!("Step 2: what will be done. ferros replaces Android entirely.");
+        println!("  Google's factory image for {} ({}, A#{} MiB) is downloaded from Google and checked against the SHA-256 Google publishes.", board.model, base.build.to_uppercase(), base.size >> 20);
+        println!("  Its bootloader, radio and the parts ferros reads from it go on the phone; then the ferros key and ferros itself, on both boot slots.");
+        println!("  ferros starts, and the phone's own calibration (persist, efs and the rest) is copied to this computer before anything else changes.");
+        println!("  userdata shrinks to A#{} MiB and a new partition, ferros, takes the rest of the flash.", board.userdata_floor >> 20);
+        println!("  Last, the lock, which you confirm on the phone.");
+        if !ask("Erase and install?") {
+            say(&log, Ev::info("consent", "the person chose not to install"), "Stopped. Nothing was written.");
+            offer_send(&log);
             return;
         }
+        note(&log, Ev::info("consent", "erase and install: yes"));
 
         println!();
-        println!("Step 3: what will be done. ferros replaces Android entirely (the only option: ferros does not run beside Android).");
-        println!("  The phone's own calibration (persist, efs and the rest) is copied to this computer first, and the tool stops if any copy fails.");
-        println!("  userdata shrinks to A#{} MiB and a new partition, ferros, takes the rest of the flash.", board.userdata_floor >> 20);
-        println!("  ferros's signed boot image goes on both boot slots, each checked by reading it back.");
-        println!("  Then ferros starts, and the tool checks it answers.");
-        println!("  Last, the re-lock to the ferros key, which you do on the phone yourself.");
-        note(
-            &log,
-            Ev::info("plan", "the plan was shown").u("userdata_floor", board.userdata_floor),
-        );
+        println!("Step 3: Google's factory image.");
+        let (path, how) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| cli.progress(if stage == 0 { "downloading from Google" } else { "checking it" }, d, t)).unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(e)));
+        note(&log, Ev::info("base", "Google's factory image ({:?}) at {}").t(&format!("{how:?}")).t(&path.display().to_string()).id("build", &base.build).u("bytes", base.size));
+        let mut f = Factory::open(&path).unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(e)));
+        let mut reopen = || -> Result<Fastboot<Usb>, String> {
+            let found = usb::wait_fastboot(&serial, install::COME_BACK)?;
+            Ok(Fastboot::new(Usb::open(&found)?, Board::akita()))
+        };
+        let mut r = Cli { log: log.clone(), last: Default::default() };
+        let (fb, done) = install::base(fb, &mut reopen, &mut f, &release, &base_url, &mut r).unwrap_or_else(|s| stopped(&mut cli, s));
+        say(&log, Ev::info("base", "the base is on"), &format!("The base is on: bootloader {}, radio {}.", done.bootloader, done.baseband));
+
         println!();
-        say(
-            &log,
-            Ev::warn("stop", "the steps from the backup on are not built yet"),
-            "This build of the tool stops here: the backup, the carve and the flash run thru ferros on the phone, and that part is not built yet (docs/FLASHER.md). Nothing was written. Thank you: the log of this run is worth sending.",
-        );
-        let words = lines.lock().unwrap().clone();
-        for w in words {
-            note(&log, Ev::info("bootloader", "{}").t(&w));
+        println!("Step 4: ferros on both boot slots, then it starts.");
+        install::ferros(fb, &release, &base_url, &mut r).unwrap_or_else(|s| stopped(&mut cli, s));
+        from_ferros(&mut cli, &release, &base_url, &board, &serial, Some(&mut f));
+    }
+
+    /// `--board <product>`: the board of a device found already running ferros (its door does not name it).
+    fn board_arg(args: &[String]) -> Option<Board> {
+        args.iter().position(|a| a == "--board").and_then(|i| args.get(i + 1)).and_then(|p| Board::for_product(p))
+    }
+
+    /// The stations thru the door, from wherever the device stands.
+    fn from_ferros(cli: &mut Cli, release: &Release, base_url: &str, board: &Board, serial: &str, given: Option<&mut Factory>) {
+        let log = cli.log.clone();
+        let mut r = Cli { log: log.clone(), last: Default::default() };
+        println!();
+        println!("Waiting for ferros on USB.");
+        usb::wait_ferros(install::COME_BACK * 2).unwrap_or_else(|why| stopped(cli, Stop::Gone { step: "door", why }));
+        let mut door = LinkDoor::open().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "door", why: e }));
+        let st = door.state().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "door", why: e }));
+        note(&log, Ev::info("door", "the install door: {}").t(&st.words).flag("open", st.open).flag("ferros_partition", st.ferros_partition).flag("vault", st.vault).flag("init", st.init));
+        // Google's image is needed again for the firmware: the one this run opened, else the cached file checked again.
+        let mut opened;
+        let f: &mut Factory = match given {
+            Some(f) => f,
+            None => {
+                let base = release.base(&board.product).cloned().unwrap_or_else(|| stopped(cli, Stop::Release(format!("base build for the {}", board.model))));
+                let (path, _) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| r.progress(if stage == 0 { "downloading from Google" } else { "checking Google's file" }, d, t)).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
+                opened = Factory::open(&path).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
+                &mut opened
+            }
+        };
+        let persist = match install::resume(&st) {
+            Resume::Installed => {
+                say(&log, Ev::info("door", "the device is installed"), &format!("This device runs ferros and is installed ({}).", st.words));
+                return lock_step(cli, release, board, &mut door);
+            }
+            Resume::NoVault => stopped(cli, Stop::Mismatch { step: "door", why: format!("the device has its ferros partition but no vault open ({}): restart it and run this again", st.words) }),
+            Resume::Backup => {
+                println!();
+                println!("Step 5: the phone's own calibration, copied to this computer.");
+                let (b, persist) = install::backup(&mut door, board, serial, &install::backup_dir(), &mut r).unwrap_or_else(|s| stopped(cli, s));
+                say(&log, Ev::info("backup", "kept"), &format!("Kept: {} (A#{} partitions). Keep this file: it is the only copy of the phone's calibration off the phone.", b.path.display(), b.parts.len()));
+                println!("Step 6: both boot slots read back.");
+                install::check_slots(&mut door, release, board, &mut r).unwrap_or_else(|s| stopped(cli, s));
+                println!("Step 7: the carve: userdata shrinks, ferros takes the rest.");
+                let c = install::carve(&mut door, board, &mut r).unwrap_or_else(|s| stopped(cli, s));
+                say(&log, Ev::info("carve", "carved"), &format!("Carved: ferros is LBA A#{}..=A#{}. The phone restarts and makes its vault.", c.ferros_first, c.ferros_last));
+                drop(door);
+                usb::wait_ferros(install::COME_BACK * 2).unwrap_or_else(|why| stopped(cli, Stop::Gone { step: "carve", why }));
+                door = LinkDoor::open().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "door", why: e }));
+                persist
+            }
+            Resume::Firmware => {
+                let p = install::latest_backup(&install::backup_dir(), &board.product).unwrap_or_else(|| stopped(cli, Stop::Computer("no backup of this phone on this computer: its calibration is needed for the sensors".into())));
+                let parts = install::read_backup(&std::fs::read(&p).unwrap_or_else(|e| stopped(cli, Stop::Computer(format!("{}: {e}", p.display()))))).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
+                note(&log, Ev::info("backup", "persist from {}").t(&p.display().to_string()));
+                parts.into_iter().find(|(n, _)| n == "persist").map(|(_, b)| b).unwrap_or_else(|| stopped(cli, Stop::Computer(format!("{} holds no persist", p.display()))))
+            }
+        };
+        println!("Step 8: the firmware ferros takes from Google's image and the phone's calibration, into its vault.");
+        let n = install::ingest(&mut door, f, &persist, &mut r).unwrap_or_else(|s| stopped(cli, s));
+        say(&log, Ev::info("firmware", "stored"), &format!("Stored A#{n} pieces."));
+        println!("Step 9: ferros's programs, into its vault.");
+        let n = install::capsules(&mut door, release, base_url, board, &mut r).unwrap_or_else(|s| stopped(cli, s));
+        say(&log, Ev::info("capsules", "stored"), &format!("Stored and sealed A#{n} programs."));
+        let s = install::status(&mut door, &mut r).unwrap_or_else(|s| stopped(cli, s));
+        println!("The device says:\n{s}");
+        lock_step(cli, release, board, &mut door);
+    }
+
+    /// The lock: said in full, asked, sent from the bootloader.
+    fn lock_step(cli: &mut Cli, release: &Release, board: &Board, door: &mut LinkDoor) {
+        let log = cli.log.clone();
+        println!();
+        println!("Step 10: the lock.");
+        if release.find(ferros_flash::release::Role::Vbmeta, &board.product, "").is_none() {
+            say(&log, Ev::warn("lock", "the release has no ferros vbmeta: not offered"), "This release cannot lock the phone yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked. That is all for now.");
+            offer_send(&log);
+            return;
         }
-        let path = log.lock().unwrap().path().to_path_buf();
-        println!();
-        send(&path);
+        println!("{}", install::LOCK_WORDS);
+        print!("Lock the phone? Type yes to go on: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        let Some(yes) = ferros_flash::fastboot::LockYes::typed(&line) else {
+            say(&log, Ev::info("lock", "the person chose not to lock"), "Not locked. The phone runs ferros unlocked; run this again to lock it.");
+            offer_send(&log);
+            return;
+        };
+        door.reboot_bootloader().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "lock", why: e }));
+        let found = usb::wait_fastboot("", install::COME_BACK).unwrap_or_else(|why| stopped(cli, Stop::Gone { step: "lock", why }));
+        let mut fb = Fastboot::new(Usb::open(&found).unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "lock", why: e })), board.clone());
+        let mut r = Cli { log: log.clone(), last: Default::default() };
+        match install::lock(&mut fb, release, yes, &mut r).unwrap_or_else(|s| stopped(cli, s)) {
+            Lock::Locked => say(&log, Ev::info("lock", "locked"), "Locked. The phone starts ferros, and only ferros."),
+            Lock::StillUnlocked => say(&log, Ev::info("lock", "still unlocked"), "Still unlocked (declined on the phone's screen)."),
+            Lock::NotReady(why) => say(&log, Ev::warn("lock", "not ready"), &why),
+        }
+        let _ = fb.reboot();
+        offer_send(&log);
     }
 }
 
@@ -728,7 +902,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         #[cfg(feature = "usb")]
-        Some("guide") | None => phone::guide(),
+        Some("guide") | None => phone::guide(&a),
         #[cfg(feature = "usb")]
         Some("devices") => phone::devices(),
         #[cfg(feature = "usb")]

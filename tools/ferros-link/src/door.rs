@@ -180,7 +180,16 @@ pub async fn remove(link: &UsbLink, key: &str) -> Result<bool, String> {
 
 /// A plain restart (mode 0), open in production. The device drops off the bus as it goes, so a pipe that breaks after the request is the request taken.
 pub async fn reboot(link: &UsbLink) -> Result<(), String> {
-    match pt::send(link, &pt::command(caps::REBOOT, Op::Exec, &[0])).await {
+    reboot_mode(link, 0).await
+}
+
+/// A restart into the bootloader (mode 1), for the lock request.
+pub async fn reboot_bootloader(link: &UsbLink) -> Result<(), String> {
+    reboot_mode(link, 1).await
+}
+
+async fn reboot_mode(link: &UsbLink, mode: u8) -> Result<(), String> {
+    match pt::send(link, &pt::command(caps::REBOOT, Op::Exec, &[mode])).await {
         Ok(_) => Ok(()),
         Err(e) if e.contains("recv") || e.contains("transfer") || e.contains("Timeout") => Ok(()),
         Err(e) => Err(e),

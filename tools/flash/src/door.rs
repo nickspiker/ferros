@@ -8,10 +8,19 @@ pub struct GptEnds {
     pub tail_lba: u64,
 }
 
+/// The door's state, as the device tells it whatever the state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DoorState {
+    pub open: bool,
+    pub ferros_partition: bool,
+    pub vault: bool,
+    pub init: bool,
+    pub words: String,
+}
+
 /// What a device running ferros that is not yet installed answers.
 pub trait Door {
-    /// Whether the door is open, and the device's words for its state.
-    fn state(&mut self) -> Result<(bool, String), String>;
+    fn state(&mut self) -> Result<DoorState, String>;
     /// A partition, whole, by its GPT name; `progress(done, total)` in blocks.
     fn read_part(&mut self, name: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String>;
     /// LU 0's GPT.
@@ -27,6 +36,8 @@ pub trait Door {
     /// The processes and their threads, in the device's words.
     fn status(&mut self) -> Result<String, String>;
     fn reboot(&mut self) -> Result<(), String>;
+    /// A restart into the bootloader (the lock request is sent there).
+    fn reboot_bootloader(&mut self) -> Result<(), String>;
 }
 
 /// The door over USB (ferros-link), one session held for the station.
@@ -48,9 +59,9 @@ impl LinkDoor {
 
 #[cfg(feature = "usb")]
 impl Door for LinkDoor {
-    fn state(&mut self) -> Result<(bool, String), String> {
+    fn state(&mut self) -> Result<DoorState, String> {
         let s = self.rt.block_on(ferros_link::door::state(&self.link))?;
-        Ok((s.open, format!("{}; ferros partition {}, vault {}, init {}{}", s.words, s.ferros_partition as u8, s.vault as u8, s.init as u8, if s.development { ", the development override" } else { "" })))
+        Ok(DoorState { open: s.open, ferros_partition: s.ferros_partition, vault: s.vault, init: s.init, words: format!("{}{}", s.words, if s.development { " (the development override)" } else { "" }) })
     }
     fn read_part(&mut self, name: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
         self.rt.block_on(ferros_link::door::read_part(&self.link, name, progress))
@@ -79,5 +90,8 @@ impl Door for LinkDoor {
     }
     fn reboot(&mut self) -> Result<(), String> {
         self.rt.block_on(ferros_link::door::reboot(&self.link))
+    }
+    fn reboot_bootloader(&mut self) -> Result<(), String> {
+        self.rt.block_on(ferros_link::door::reboot_bootloader(&self.link))
     }
 }

@@ -31,7 +31,7 @@ The targets are the Pixel 8a (akita, the first real-world test, from a Windows P
 4. The calibration backup, never optional, kept on the computer with its BLAKE3.
 5. Download and flash: the signed release fetched, every file checked against its BLAKE3 before anything is written, the carve, both slots flashed and read back.
 6. First boot: the tool waits for ferros on USB and checks it answers, then hands the phone to the attest screen.
-7. **Re-lock, the default** (owner, 2026-11-13: "3 is required"): the ferros key set as the bootloader's custom key, and `flashing lock` on the phone's own screen, the person's own act (the tool never sends it: "Claude memories/feedback_lock_prep_not_lock.md"). Leaving it unlocked is an explicit choice, and the tool says what it exposes: the device's ID (the ira) has no papers, so while unlocked anyone holding the phone can boot their own image, derive it, and read the device's settings, stowed kists and cached wallpaper; the person's identity, their people and anything of the fleet stay closed without the identity. ferros shows the lock state afterwards, never a nag: a line on the settings' About page, a console line at boot, and SYS_FACTS fact 87 (`Facts::boot_lock`), from ABL's bootconfig (kernel bootlock.rs).
+7. **Re-lock, the default** (owner, 2026-11-13: "3 is required"): the ferros key set as the bootloader's custom key, and `flashing lock`, sent by the tool only after the person's typed yes and confirmed by them on the phone's own screen (owner, 2026-12-04: "Ships fully locked"; agents still never send it to a bench device: "Claude memories/feedback_lock_prep_not_lock.md"). Leaving it unlocked is an explicit choice, and the tool says what it exposes: the device's ID (the ira) has no papers, so while unlocked anyone holding the phone can boot their own image, derive it, and read the device's settings, stowed kists and cached wallpaper; the person's identity, their people and anything of the fleet stay closed without the identity. ferros shows the lock state afterwards, never a nag: a line on the settings' About page, a console line at boot, and SYS_FACTS fact 87 (`Facts::boot_lock`), from ABL's bootconfig (kernel bootlock.rs).
 
 Every step says what it will do before it does it, every write is read back, and every step is in the run's log.
 
@@ -41,9 +41,9 @@ Every step says what it will do before it does it, every write is read back, and
 |---|---|---|
 | 0 Firmware from the phone's own partitions | surveyed, per-firmware proposal below; kernel and driver work, staged, needs device slots | this file |
 | 1 Board manifests in VSF | built and host-tested (akita, husky) | tools/flash/src/board.rs |
-| `ferros-flash provision` | not built: needs the production install door (below) | |
+| The installer's stations | built and host-tested (2026-12-04): ADB, the base from Google, ferros on both slots, the door (backup, slots, carve, firmware, capsules, status), the lock request; not yet run on a phone | tools/flash/src/install.rs, adb.rs, factory.rs, superimg.rs, door.rs; tools/ferros-link door.rs |
 | 2 Native fastboot | built, host-tested against a scripted bootloader; not yet run on a phone | tools/flash/src/fastboot.rs, usb.rs |
-| 3 The guide | built to the lock step (find, name, lock state, unlock walkthrough, the plan); stops before the backup | tools/flash/src/main.rs `guide` |
+| 3 The guide | every station in order (2026-12-04, "The installer") | tools/flash/src/main.rs `guide` |
 | 4 Distribution | built and live: the signed release (VSF, BLAKE3 names), the PowerShell and sh installers, on https://get.ferros.org (R2 bucket `ferros`) | tools/flash/src/release.rs, publish.sh, install/ |
 | 5 Logging | built and live: the run log, `log send` to fgtw.org/report on a typed yes, the endpoint, `reports.sh` to read what came | tools/flash/src/runlog.rs, reports.sh; fgtw-bootstrap `handle_report` |
 | Production images | Android paths compiled out of the kernel and the hv; image composition proposed (bare ferros) | below |
@@ -91,7 +91,7 @@ The fixed windows inside the partition (flash log, kvault, the vault window, cli
 
 tools/flash/src/fastboot.rs speaks the protocol over any bulk pipe; usb.rs is that pipe over nusb.
 - Commands: `getvar` (one or `all`), `download` (refused before sending when larger than the bootloader's `max-download-size`; sent in 1 MiB writes so a failing cable fails on a piece the log names), `flash`, `set_active`, `oem pkvm status|disable`, `flashing get_unlock_ability`, `flashing unlock`, `reboot`, `reboot-bootloader`.
-- Never sent, whoever asks: `flashing lock`, `flashing lock_critical`, `oem lock`; `set_active` on husky; a flash of anything but `boot_a`, `boot_b` and `avb_custom_key`.
+- Never sent, whoever asks: `flashing lock_critical`, `oem lock`; `flashing lock` except thru `Fastboot::lock`, which takes the person's yes (`LockYes`); `set_active` on husky; a flash of anything outside `WRITABLE` (ferros's boot slots and `avb_custom_key`, and the base's partitions from Google's image: "The installer"); an erase of anything but `avb_custom_key`.
 - pKVM: with no Android and no hv in a production image, pKVM no longer matters to ferros; the guide reads its status into the log only.
 
 **nusb, and why.** Plain Rust on Linux (usbfs), macOS (IOKit) and Windows (WinUSB), no libusb to ship or build, and the crate ferros-bridge and ferros-link already use. rusb would bring libusb's C and the same WinUSB need on Windows.
@@ -116,10 +116,72 @@ tools/flash/src/fastboot.rs speaks the protocol over any bulk pipe; usb.rs is th
 - **Words**: simple ("they can google it or ask you"); the quiet line under the steps went the same day.
 - **The words for the first step screen after Welcome** (owner, 2026-12-04: "skip the google account setup bullshit", "leave wifi off unless they need carrier unlocking"; Google greys OEM unlocking on a fresh Pixel until it has been online once after setup, its carrier-lock check): "Set the phone up only as far as the home screen. Skip the Google account and everything else it offers. Leave Wi-Fi off." "Settings › About phone › tap Build number seven times." "Settings › System › Developer options › turn on OEM unlocking and USB debugging." "If OEM unlocking is greyed out, join Wi-Fi once; the switch lights up within a minute. Then turn Wi-Fi off again. If it stays grey, the phone is carrier-locked and this stops here." "Plug the phone in and tap Allow when it asks."
 - **Build order**: the install door (kernel), the installer's door client (backup, carve, store, checks), the factory image fetch and base flash, the lock request, "Allow unlocking".
+
+## The installer (built 2026-12-04, to the agreed road)
+
+The computer's side is a library, tools/flash `install.rs`, which the CLI (`ferros-flash guide`) and the window (tools/flash-gui) both drive: each station a function, each ending in a typed outcome or a `Stop`, each writing run-log records thru the caller's `Report` (`ev` for a record, `progress` for a long step).
+Nothing in the library asks the person anything: a question is the caller's, and a station that needs a yes takes it as a value (`fastboot::LockYes`, made only from a typed `yes` or the window's button).
+
+| Station | Function | Outcome |
+|---|---|---|
+| 0 In Android | `install::android(transport, key, name, release, on_prompt, report)` over adb.rs | `Android::{DebuggingOff, NotAllowed, NotABoard, UnlockOff, Ready { facts, board, validated }}`; `words(release)` says each; Ready has sent `reboot:bootloader` |
+| 1 The bootloader | `install::bootloader(fastboot, serial, report)` | `Bootloader::{NotABoard, Locked { able }, Unlocked}`; the unlock itself is `Fastboot::unlock`, sent by the caller after the person's yes |
+| 2 The base | `factory::fetch(base, dir, progress)`, `Factory::open`, `install::base(fastboot, reopen, factory, release, host, report)` | `BaseDone { bootloader, baseband, vbmeta_ferros }` |
+| 2 ferros | `install::ferros(fastboot, release, host, report)` | the AVB key and both slots written, the phone restarting |
+| 3 Thru the door | `install::backup`, `check_slots`, `carve`, `ingest`, `capsules`, `status`, over `door::Door` (`LinkDoor` on USB) | `Backup { path, parts }`, `Carved { userdata_bytes, ferros_first, ferros_last }`, counts, the device's words; `install::resume(door state)` says where a device found running ferros stands (`Backup`, `Firmware`, `NoVault`, `Installed`) |
+| 4 The lock | `install::lock(fastboot, release, LockYes, report)` | `Lock::{Locked, StillUnlocked, NotReady(why)}` |
+
+`Stop` is one of `Computer` (a file, the network, Google's download), `Phone { step, why }` (refused, or the cable dropped), `Gone { step, why }` (it did not come back after a restart), `Release` (a file the release lacks), `Mismatch { step, why }` (what was read is not what was written); its `Display` is the guide's words.
+`usb::wait_fastboot`, `usb::wait_adb` and `usb::wait_ferros` find the phone again after each restart on nusb's hotplug stream, with one deadline (`install::COME_BACK`, 2^7 s), never a poll.
+
+**In Android (adb.rs).** ADB's wire natively over nusb: the 24-byte header and payload, CNXN, AUTH with this computer's RSA-2048 key (the token signed PKCS#1 v1.5 as a SHA-1 digest, as adb does; an unknown key offered in Android's own layout, base64 because adbd takes it no other way, and the person's Allow awaited 2^7 s), `shell:getprop`, `reboot:bootloader`.
+The key is kept once per computer as `<data>/ferros-flash/adb.key.vsf` (section `adb_key`: `kgr` p ‖ q, `kvr` the modulus), readable by its owner only.
+The facts read: `ro.build.version.release`, `ro.build.id`, `ro.build.fingerprint`, `ro.product.device`, `ro.boot.flash.locked`, `sys.oem_unlock_allowed`, `ro.boot.verifiedbootstate`.
+OEM unlocking off gives the first step screen's words (`install::FIRST_STEP`, above); a carrier lock and a phone never online both grey the switch, and the words say both, since no property tells them apart.
+USB debugging off shows as a Pixel in Android with no ADB interface (`usb::Seen::Other { adb: None }`).
+
+**The release's new fields (release.rs).** A `base` section per board: `board`, `build` (Google's id, lower case), `url` (Google's own), `sha256` (`hs`, as Google's page lists it), `size`; `Release::base(board)`.
+akita's is cp2a.260805.005, the build the bench validated (BOARDS.md, tools/akita-aoc.sh): https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip, SHA-256 b143bf4128968df345dfb8ae51d09598084249606ae222a7bfd7c2c54f8c1a0c, A#3960523466 bytes; husky has none named yet.
+A new role, `vbmeta` (6): the board's top vbmeta re-signed with the ferros AVB key for its base build (tools/mkimg `avb-sign`); without one the tool flashes Google's and refuses the lock.
+publish.sh writes the bases (checking Google's served size at every publish), the AVB key's public blob made from keys/avb.vsf by path (`ferros-mkimg avb-pubkey`), and takes `FERROS_FLASH_VBMETA_<BOARD>` and `FERROS_FLASH_CAPSULES_<BOARD>` (a directory of `<name>.capsule.vsf`).
+
+**The base from Google (factory.rs, superimg.rs).** The file is fetched from Google's URL into `<data>/ferros-flash/google/<its SHA-256>.zip`, resumed from where a cut download stopped, and its size and SHA-256 checked before anything is read; a kept file is checked again at each run.
+It is read in place with the zip crate: the bootloader and radio bundles, and the image zip, which Google stores uncompressed inside, so nothing is copied out; `android-info.txt` names the bootloader and baseband versions the images require, and each is read back after its restart.
+The order is Google's (flash-all.sh, then fastboot-info.txt), every partition on the slot the phone runs, no `set_active`:
+
+| Written | Why ferros needs it |
+|---|---|
+| `bootloader` (the bundle), then a restart | ABL, GSA (which loads the AoC firmware ingested from the same build), the secure monitor and the rest of the boot chain at the validated version |
+| `radio` (the bundle), then a restart | modem.bin and uecap, which the modem driver reads from `modem_X` |
+| `init_boot`, `pvmfw`, `vbmeta_system`, `vbmeta_vendor` | named by the top vbmeta's descriptors: kept from the same build so a locked bootloader's chain is whole |
+| `dtbo`, `vendor_kernel_boot` | the base device tree and the board overlays ABL builds the tree it hands ferros from |
+| `vendor_boot` | the bootconfig ABL hands ferros (the lock state, the slot) |
+| `vbmeta` | the release's ferros-signed one when it has one, else Google's |
+| `super`, vendor alone | the files the kernel and its drivers read from vendor (carrier configs, the Bluetooth patch; partfs.rs) |
+
+Never `boot` (ferros's, next), never `userdata`, never a calibration partition, never `system`, `product` or `vendor_dlkm` (ferros reads none of them).
+`super` is built on the computer, since Google's `fastboot update` writes logical partitions from fastbootd, which runs from Android's recovery ramdisk in `boot`: liblp's metadata from the build's own `super_empty.img` (its groups, names and block device, sized to the phone's `getvar partition-size:super`), every partition empty but vendor, written once at the first logical sector and named both `vendor_a` and `vendor_b` (one extent, shared), the same metadata in every slot and its backup, sent as Android sparse images no larger than `max-download-size`, vendor's blocks first and the metadata last.
+An Android update half applied (`snapshot-update-status` not `none`) is cancelled first, as Google's fastboot does; a bundle whose version the bootloader already reports is passed over, so a run cut short starts again from the top.
+Then `ferros`: `avb_custom_key` erased and the release's AVB key blob flashed, the release's boot image (its whole partition, footer included, its size checked against `partition-size:boot_X`) on `boot_a` and `boot_b`, a restart.
+
+**Thru the door (door.rs; ferros-link `door`).** The wire is the kernel's `ferros.install.door` (crates/pt `caps::DOOR`, the kernel's install.rs): its state, a partition by name, a partition's blocks 256 a command, LU 0's GPT ends, the carved table checked then written, a capsule sealed, the threads; the store's put, get and remove while it is open; a reboot.
+- **Backup**: every partition the board manifest names (persist, efs, efs_backup, modem_userdata, devinfo, pinfo, blenv, mfg_data, fips, trusty_persist, misc, frp) read whole, kept as one VSF document `<data>/ferros-flash/backups/<board>-<Eagle time>.backup.vsf` (section `backup` with the product and serial, a `part` section each with its name, size, BLAKE3 and bytes), read back from the disk and checked before anything on the phone changes; the log holds names, sizes and hashes only. The base flash before it touches none of them.
+- **The slots**: `boot_a` and `boot_b` read back and checked against the release's BLAKE3.
+- **The carve**: the GPT read, `Gpt::carve` planned on the computer at the board's floor (husky: its kernel's LBAs), the planned table read back as a disk would, sent to be checked by the kernel against its flash, then written; read again and compared; a restart.
+- **The firmware**: what tools/akita-aoc.sh did by script, now the library's: `/firmware/aoc.bin` and `/etc/sensors/registry`'s scripts out of the base's vendor image with ferros_ext4 (Windows has no debugfs), in ext4's readdir order (the half-MD4 directory hash with vendor's seed, a one-block directory being read as indexed; files before subdirectories), then persist's `/sensors/registry` calibration from the backup with ferros_f2fs in its entry order; stored as `aoc.fw.0`.. (2 MiB pieces) and `aoc.reg.0`.., each read back, stale higher keys removed.
+- **The capsules**: the release's for the board stored under their names, read back and sealed, `init` last (the door shuts once the vault holds an `init`).
+- **The status**: the device's processes and the door's state, into the log.
+
+**The lock.** Offered only when the release carries a ferros-signed vbmeta for the board (else the phone stays unlocked, said); said first (`install::LOCK_WORDS`), sent only on a typed `yes` (the window: its button), the phone restarted into its bootloader thru ferros, `flashing lock` sent, the person confirming on the phone, `getvar unlocked` read back. `Fastboot::command` still refuses `flashing lock` from any other path.
+
+**Scripts and library.** tools/akita-aoc.sh and tools/husky-aoc-fw.sh stay the bench's (development kernels, the bridge); the installer does the same ingest itself. tools/pixel-carve.sh stays the bench's carve thru Android; the installer carves thru the door. The per-unit backups the bench made with `ferros-bridge part dump` are the installer's `backup`.
+
+**Tested on this computer, no device:** ADB's framing, auth (the signature verified as adbd verifies it), the key offer, Allow, Deny and a timeout, getprop and reboot against a scripted phone; the release's bases signed and read back; akita cp2a.260805.005's factory image fetched from Google and checked by its SHA-256: android-info's requirements, aoc.bin and the seven registry scripts byte for byte as debugfs dumps them and in akita-aoc.sh's order, the 8a's persist backup's five calibration files; super's metadata parsed from the build's super_empty.img, written, and read back as the kernel's partfs reads it, the sparse pieces covering every byte once; the base station's order against a scripted bootloader (each bundle's version read back after its restart, nothing to boot or userdata, no piece over the bootloader's size, a second run passing the bundles over); the carve planned on the 8a's captured GPT; the door stations against a device in memory, a device that writes wrong caught; the lock refused without a vbmeta, sent only with a yes, read back.
+**Waits for the 8a:** every station on a real phone; the Allow prompt; `flash super` in the bootloader with sparse pieces (AOSP's fastboot does it, not yet seen on this ABL); the ferros-signed vbmeta and with it the lock.
+
 ## 3. The guide
 
-`ferros-flash guide` (the default with no arguments): find the phone (one in fastboot, else the serial named), name it from the board manifests, the bootloader's lock state and unlock ability, the unlock walkthrough (the request sent only after a typed yes; the phone asks again on its own screen), then the plan in words.
-It stops there and says so: the backup, the carve and the flash run thru ferros on the phone (below), which is not built yet.
+`ferros-flash guide [--release <url|dir>] [--board <product>]` (the default with no arguments) runs the stations of "The installer" in order, each said before it is done: the phone in Android (debugging, Allow, the facts, to the bootloader) or already in its bootloader; its name and lock, the unlock walkthrough (the request sent only after a typed yes; the phone asks again on its own screen); the plan in words and "Erase and install?"; Google's image and the base; ferros on both slots; then thru the door from wherever the device stands (a device found already running ferros resumes there, named by `--board`); the lock, offered when the release can lock; the log offered at every end.
 
 **The carve without Android.** A person's phone has no root, so the GPT edit cannot go thru Android as tools/pixel-carve.sh does. The proposed order:
 0. Unlock (the phone wipes itself).

@@ -5,7 +5,8 @@
 # Files named by their BLAKE3 never change, so they are cached for good; the installers and the fixed-name executables change with every publish, so they go up with `no-cache` (an edge holding an old executable beside a new installer would fail every install's hash check).
 # Boot images: FERROS_FLASH_BOOT_<BOARD>=<whole signed boot partition image> adds one; the owner's rule (2026-11-24) is that only production builds are hosted, with every Android path compiled out, so the channel is `production` only when every image given is one, else `development`.
 # FERROS_FLASH_COMMIT names the commit when building outside a checkout (a scratch export).
-# Usage: [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img] tools/flash/publish.sh [--upload]
+# The installer's files (docs/FLASHER.md "The installer"): each board's base (the Google build ferros is validated against: Google's URL, the SHA-256 Google's page lists, the size, checked here against what Google serves); the ferros AVB key's public blob for avb_custom_key, made from keys/avb.vsf by path (FERROS_AVB_KEY), never copied; FERROS_FLASH_VBMETA_<BOARD>=<vbmeta signed with the ferros key for the base build> (tools/mkimg avb-sign) when one is made; FERROS_FLASH_CAPSULES_<BOARD>=<a directory of <name>.capsule.vsf>, each stored under its name by the installer.
+# Usage: [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img] [FERROS_FLASH_VBMETA_AKITA=img] [FERROS_FLASH_CAPSULES_AKITA=dir] tools/flash/publish.sh [--upload]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 BASE=${FERROS_FLASH_BASE:-https://get.ferros.org}
@@ -61,6 +62,28 @@ FILES=(--file tool - windows-x86_64 ferros-flash.exe "$OUT/ferros-flash-windows-
 for b in akita husky; do
     v=FERROS_FLASH_BOOT_${b^^}
     [ -n "${!v:-}" ] && FILES+=(--file boot "$b" - boot "${!v}")
+    v=FERROS_FLASH_VBMETA_${b^^}
+    [ -n "${!v:-}" ] && FILES+=(--file vbmeta "$b" - vbmeta "${!v}")
+    v=FERROS_FLASH_CAPSULES_${b^^}
+    if [ -n "${!v:-}" ]; then
+        for c in "${!v}"/*.capsule.vsf; do
+            FILES+=(--file capsule "$b" - "$(basename "$c" .capsule.vsf)" "$c")
+        done
+    fi
+done
+# The ferros AVB key's public blob (avb_custom_key), from the owner's key by path; the key itself never leaves keys/.
+AVB_KEY=${FERROS_AVB_KEY:-/mnt/Harbor/Code/keys/avb.vsf}
+if [ -r "$AVB_KEY" ]; then
+    cargo run -q -p ferros-mkimg -- avb-pubkey --key "$AVB_KEY" -o "$OUT/avb_custom_key.bin"
+    FILES+=(--file avbkey - - avb_custom_key "$OUT/avb_custom_key.bin")
+fi
+# Each board's base, as Google publishes it (developers.google.com/android/images): board, build, URL, SHA-256, size. akita's is the build the bench validated (BOARDS.md, tools/akita-aoc.sh: cp2a.260805.005); husky has none named yet.
+BASES=("akita cp2a.260805.005 https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip b143bf4128968df345dfb8ae51d09598084249606ae222a7bfd7c2c54f8c1a0c 3960523466")
+for base in "${BASES[@]}"; do
+    read -r board build url sha size <<< "$base"
+    served=$(curl -sSIL "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n}')
+    [ "$served" = "$size" ] || { echo "Google serves $url at $served bytes, not $size: check developers.google.com/android/images and pin the base again"; exit 1; }
+    FILES+=(--base "$board" "$build" "$url" "$sha" "$size")
 done
 $FF release make --channel "$CHANNEL" --commit "${FERROS_FLASH_COMMIT:-$(git rev-parse HEAD)}" --key "$KEY" --out "$OUT/release.vsf" "${FILES[@]}"
 $FF release verify "$OUT/release.vsf"
