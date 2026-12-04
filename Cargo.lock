@@ -959,6 +959,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros-payload-cal"
+version = "0.1.0"
+dependencies = [
+ "ferros_heap",
+ "ferros_sys",
+ "libm",
+]
+
+[[package]]
 name = "ferros-payload-cambench"
 version = "0.1.0"
 dependencies = [

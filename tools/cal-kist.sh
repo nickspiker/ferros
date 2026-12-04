@@ -1,0 +1,24 @@
+#!/bin/bash
+# Cal, the light sensors' capture kist (payloads/cal; owner, 2026-12-03, the calibration with his lights and spectrometer): a black window with one "capture" button, each tap the light mailbox's every float on the console (docs/SENSORS.md "The light mailbox").
+# Built masked (tools/ferros-masked-build.sh), then signed by the owner's developer key with every egg and its whole public bundle (kistcat kist; KISTS.md "Trust on first stow"), its developer's name from the key's public record. Written to target/kists/cal.capsule.vsf.
+# It declares no wants: everything it uses is the implicit set (display, touch, its surface), and the light mailbox opens with no proof, as the thermometer's (the thermometer puck declares only `puck`, its circle).
+# Then stowed, unless --no-stow (docs/KISTS.md "Stowing"): `ferros send` offers it to the device over USB, its stower checks and seals it, and the person attested there says Stow or Cancel on its screen.
+# The option is Cal's identity across versions (ORACLE.md §5): minted once on 2026-12-03 as blake3("ferros kist cal 2026-12-03"), kept; never change it.
+# The version is in the capsule's signed declaration; raise it with every capsule published ($VERSION, default 1: version 0 was the first stow, without the meter).
+# The key: $FERROS_DEVELOPER_KEY (default the owner's), its public record beside it (.pub.vsf); the paths are passed, the key never leaves kistcat's process.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$here"
+key=${FERROS_DEVELOPER_KEY:-/mnt/Harbor/Code/keys/developer-nick.key.vsf}
+record=${key%.key.vsf}.pub.vsf
+tools/ferros-masked-build.sh cal
+M=target/masked/cal
+out=target/kists/cal.capsule.vsf
+mkdir -p target/kists
+cargo run -q --release --manifest-path tools/kistcat/Cargo.toml -- kist --key "$key" --record "$record" \
+    --masked $M/cal.bin --text-len "$(cat $M/cal.textlen)" \
+    --name Cal --option 740394985aef8bc8546a514c5bba88074e129def042dab78a2189e7bbd459006 --version "${VERSION:-1}" \
+    --out "$out"
+[ "${1:-}" = --no-stow ] && exit 0
+# Not -q: a build, or a wait on another build's lock, says so instead of looking like a silent device.
+cargo run -p ferros-send -- send "$out"

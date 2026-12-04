@@ -1,0 +1,15 @@
+[package]
+name = "ferros-payload-cal"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# Cal, the light sensors' capture kist (owner, 2026-12-03, for the calibration with his lights and spectrometer): a black window with one "capture" button; each tap writes the light mailbox's every float to the console (docs/SENSORS.md "The light mailbox").
+[[bin]]
+name = "cal"
+path = "src/main.rs"
+
+[dependencies]
+ferros_sys = { path = "../../crates/sys" }
+ferros_heap = { path = "../../crates/heap", features = ["process"] }
+libm = "0.2"

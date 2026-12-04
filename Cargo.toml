@@ -47,6 +47,7 @@ members = [
     "payloads/usb",
     "payloads/gpstest",
     "payloads/clock",
+    "payloads/cal",
     "payloads/aliastest",
     "payloads/removedry",
     "payloads/tidetest",
