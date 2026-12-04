@@ -7069,6 +7069,14 @@ impl Map {
             self.app_front = false;
             self.front_kist = None;
         }
+        // A puck centred by a tap (`centred`): Back goes up a level, to the deck's view before it, its place and its turn alike (owner, 2026-12-03: "when pressing back from a centered puck, it should resume the previous deck position AND rotation"), as the helm's Deck does.
+        if self.view == View::Map {
+            if let Some(to) = self.puck_view.take() {
+                self.fly(to);
+                self.draw();
+                return "map: back: to the view before the puck was centred";
+            }
+        }
         // A packed deck: the circles back where they stood (`scatter_back`).
         if self.view == View::Map && self.scatter_back() {
             return "map: back: the circles back where they stood";
