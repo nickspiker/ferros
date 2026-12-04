@@ -59,6 +59,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Display frame costs](display_frame_costs.md) - 2026-12-03: full scene ~40 ms, a puck box 2 to 5 ms, a region call 11 to 28 ms, a pan a shift; the deck idles at 9 to 10 fps with pucks
 - [Pucks draw squares](pucks_draw_squares.md) - on the 8a; deck = settings, kists, pucks only (display widgets deleted); basecalc dial
 - [Deck loading pie](deck_loading_pie.md) - loading kists/pucks: blue download, green verify, red final, pie sweeps multiplied by the icon
+- [Deck: Back is undo](deck_back_is_undo.md) - 2026-12-04: Back reverses the last gesture (move, turn, zoom, pack), Again redoes; one step
 - [Deck packs into the screen](deck_pack_into_screen.md) - jammed pack touching all sides by compression + pressure; halve the distance each frame; after the GPU queue fix
 
 ## Owner decisions and design
@@ -84,6 +85,9 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Storage: seed runs, all else in the vault](storage_seed_only_fixed.md) - the seed is the only fixed thing and must run; everything in the vault (rotates, levels); RAW video one-copy unverified write only
 - [Vault: flush per commit](vault_flush_per_commit.md) - every commit flushes the UFS cache before Ok; Ok carries copies (2, or 1 degraded)
 
+- [Present stage on the GPU](present_stage_on_gpu.md) - 2026-12-04: apps render G2t16 only; the GPU present does adaptation, ODT, power law, dither per frame; the app-side bake goes
+- [Ambient display modes](ambient_display_modes.md) - 2026-12-04: absolute, ambient white point, white point + brightness (paper); newest sample per frame; C1 taper to E in the dark and under high IR
+- [Attest screen drawer is a preference](attest_screen_drawer_preference.md) - 2026-12-04: Helm section, switch per item before attest; brightness + torch on, radios off; guarded, travels with the identity
 - [Privacy indicators decided](privacy_indicators_decided.md) - beads round the camera, permissions circle replaces full screen in the quick row, tap opens the page; mic gets its own right
 - [SELF and the rotation](self_fact_identity_profile.md) - name/avatar in the identity space (SELF), kists publish under their alias; readers built, speakers wait for the owner
 
