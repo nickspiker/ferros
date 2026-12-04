@@ -27,6 +27,8 @@ const RANGE_CLOSE: u8 = 16;
 /// The most zones a frame has, and a RANGE_FRAME reply's length: status, count, temperature, zones, then each zone's distance (i16), status and sigma (u16, mm).
 const ZONES: usize = 64;
 const REPLY: usize = 5 + 2 + 5 * ZONES;
+/// The chip's grid turned onto the glass, in quarter turns clockwise (the owner, 2026-12-03, on the first face: "the orientation is off 90 deg"): the ranger sits landscape in the module as the main sensor does, so its rows run along the device's long side.
+const TURN: usize = 1;
 /// The integration a frame gets, in RANGE_OPEN's units of 4 ms: small 16 ms, large 24 ms.
 const INTEGRATION_SMALL: u8 = 4;
 const INTEGRATION_LARGE: u8 = 6;
@@ -134,7 +136,14 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyph
                 let (cu, cv) = (fu as usize, fv as usize);
                 // The distance in from the zone's nearer edge, in pixels: inside the gutter, nothing.
                 let inset = (fu - cu as f32).min(1. - (fu - cu as f32)).min((fv - cv as f32).min(1. - (fv - cv as f32))) * cell;
-                let g = greys[cv * side + cu];
+                // The screen's cell (cv down, cu across) in the chip's grid, the chip's rows turned `TURN` quarters clockwise onto the glass.
+                let (r, c) = match TURN & 3 {
+                    0 => (cv, cu),
+                    1 => (side - 1 - cu, cv),
+                    2 => (side - 1 - cv, side - 1 - cu),
+                    _ => (cu, side - 1 - cv),
+                };
+                let g = greys[r * side + c];
                 // The gutter's edge, C¹ over a pixel (ferros_puck `edge`, the signed distance outside it).
                 let a = (ferros_puck::draw::edge(gutter - inset) * 65535.) as u32;
                 if g == 0 || a == 0 {
