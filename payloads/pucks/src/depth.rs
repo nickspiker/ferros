@@ -262,11 +262,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     draw(&last);
                 }
                 call(cam, &[RANGE_CLOSE, generation], &mut r);
-                common::wait(seen, None);
-            } else {
-                // The open refused or unanswered (the camera driver starts on demand, and one ending as the call lands answers nothing; 2026-12-03, a stow's restart left the puck waiting for a view change that never came): asked again a second on, a deadline for a failed call, not a poll.
-                common::wait(seen, common::rt::eagle_now().map(|t| t + ferros_puck::OSC));
             }
+            // Shown with no session (the open refused or unanswered, or the frames answered "no session": the camera driver starts on demand and ends with its last client, so a stow's restart or another client's close can take the session from under this puck; 2026-12-03, twice it then waited for a view change that never came): asked again a second on, a deadline for a failed call, not a poll. A view that moves wakes it sooner.
+            common::wait(seen, common::rt::eagle_now().map(|t| t + ferros_puck::OSC));
         } else {
             common::wait(seen, None);
         }
