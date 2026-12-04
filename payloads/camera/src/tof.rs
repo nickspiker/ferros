@@ -29,11 +29,14 @@ const METADATA_IDX: u16 = 0x54B4;
 const NB_TARGET_IDX: u16 = 0xDB84;
 const DISTANCE_IDX: u16 = 0xDF44;
 const STATUS_IDX: u16 = 0xE084;
+const SIGMA_IDX: u16 = 0xDEC4;
 
 /// One frame: its zones (16 or 64, rows of 4 or 8 from the top-left as the chip lays them out), each zone's distance (mm) and ST's target status (5 and 9 valid; 255 no target), and the die's temperature.
 pub struct Frame {
     pub zones: usize,
     pub mm: [i16; ZONES],
+    /// The chip's own estimate of each range's error, mm (ST's range sigma, its 128ths rounded): the zone's confidence, continuous (the owner, 2026-12-03: "colour green to red on confidence").
+    pub sigma: [u16; ZONES],
     pub status: [u8; ZONES],
     pub targets: [u8; ZONES],
     pub temp: i8,
@@ -361,7 +364,7 @@ impl<'a> Tof<'a> {
     /// ST's `start_ranging` with the outputs this reads (the mandatory three, targets detected, distance, status): the result's size worked out as the firmware will lay it out, the list and its enables sent, the session started, its size and the laser's safety checked.
     pub fn start(&mut self) -> Result<(), &'static str> {
         let mut out: [u32; 12] = [0x0000_000D, 0x54B4_00C0, 0x54C0_0040, 0x54D0_0104, 0x55D0_0404, 0xDB84_0401, 0xDBC4_0404, 0xDEC4_0402, 0xDF44_0402, 0xE044_0401, 0xE084_0401, 0xD858_08C0];
-        let enables: [u32; 4] = [0x7 | 32 | 256 | 1024, 0, 0, 0xC000_0000];
+        let enables: [u32; 4] = [0x7 | 32 | 128 | 256 | 1024, 0, 0, 0xC000_0000];
         let mut size = 0usize;
         for (k, bh) in out.iter_mut().enumerate() {
             if enables[k / 32] >> (k % 32) & 1 == 0 {
@@ -432,7 +435,7 @@ impl<'a> Tof<'a> {
         self.count = t[0];
         swap(&mut t);
         let n = self.res;
-        let mut f = Frame { zones: n, mm: [0; ZONES], status: [255; ZONES], targets: [0; ZONES], temp: 0 };
+        let mut f = Frame { zones: n, mm: [0; ZONES], sigma: [0; ZONES], status: [255; ZONES], targets: [0; ZONES], temp: 0 };
         let mut i = 16;
         while i + 4 <= self.read {
             let bh = u32::from_le_bytes(t[i..i + 4].try_into().unwrap());
@@ -452,6 +455,11 @@ impl<'a> Tof<'a> {
                     }
                 }
                 STATUS_IDX => f.status[..n].copy_from_slice(&d[..n]),
+                SIGMA_IDX => {
+                    for z in 0..n {
+                        f.sigma[z] = (u16::from_le_bytes([d[2 * z], d[2 * z + 1]]) + 64) >> 7;
+                    }
+                }
                 _ => {}
             }
             i += 4 + size;
@@ -523,8 +531,11 @@ pub static STATE: AtomicU64 = AtomicU64::new(OFF);
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Frames published since the session began: the newest is `LATEST`, its bytes written before this count moves (Release), read after it (Acquire) and checked unchanged after the copy.
 pub static SEQ: AtomicU64 = AtomicU64::new(0);
-/// A frame as RANGE_FRAME answers it after its head: the die's temperature, the zones, then each zone's distance (mm, i16) and status.
-pub const FRAME_BYTES: usize = 2 + 3 * ZONES;
+/// A frame as RANGE_FRAME answers it after its head: the die's temperature, the zones, then each zone's distance (mm, i16), status and sigma (mm, u16).
+pub const FRAME_BYTES: usize = 2 + 5 * ZONES;
+/// The statuses the session's frames carried (ST's codes 0 to 15, 255 as 15), said every 2^6 frames: what the materials in front return (the owner, 2026-12-03: "sometimes I do not get any distance").
+static mut STATUSES: [u32; 16] = [0; 16];
+static mut STATUS_FRAMES: u32 = 0;
 static mut LATEST: [u8; FRAME_BYTES] = [0; FRAME_BYTES];
 static mut STACK: [u8; 1 << 16] = [0; 1 << 16];
 
@@ -625,12 +636,34 @@ fn publish(f: &Frame) {
     b[0] = f.temp as u8;
     b[1] = f.zones as u8;
     for z in 0..ZONES {
-        b[2 + 3 * z..4 + 3 * z].copy_from_slice(&f.mm[z].to_le_bytes());
-        b[4 + 3 * z] = f.status[z];
+        b[2 + 5 * z..4 + 5 * z].copy_from_slice(&f.mm[z].to_le_bytes());
+        b[4 + 5 * z] = f.status[z];
+        b[5 + 5 * z..7 + 5 * z].copy_from_slice(&f.sigma[z].to_le_bytes());
     }
     SEQ.fetch_add(1, Ordering::Release);
     super::door_ring();
+    unsafe {
+        let h = &mut *(&raw mut STATUSES);
+        for z in 0..f.zones {
+            h[(f.status[z] as usize).min(15)] += 1;
+        }
+        STATUS_FRAMES += 1;
+        if STATUS_FRAMES == 1 << 6 {
+            let mut l = super::Line { b: [0; 256], n: 0 };
+            let _ = write!(l, "camera: ranging: the zones' statuses over A#64 frames (ST's code: count; 15 is none):");
+            for (k, n) in h.iter().enumerate() {
+                if *n != 0 {
+                    let _ = write!(l, " {k}: A#{n}");
+                }
+            }
+            let _ = write!(l, "\n");
+            ferros_sys::console_flash(STATUS_GRANTS.load(Ordering::Relaxed), &l.b[..l.n]);
+            *h = [0; 16];
+            STATUS_FRAMES = 0;
+        }
+    }
 }
+static STATUS_GRANTS: AtomicU64 = AtomicU64::new(0);
 
 fn said(g: u64, s: &str) {
     ferros_sys::console_flash(g, s.as_bytes());
@@ -645,6 +678,7 @@ fn end(state: u64) -> ! {
 
 /// The session's thread: the main module powered, the ranger booted at 8 x 8 and 8 Hz, each frame published until asked to stop, then the ranger stopped and the module powered down.
 extern "C" fn session(g: u64) -> ! {
+    STATUS_GRANTS.store(g, Ordering::Relaxed);
     let mut fw = alloc::vec![0u8; FW];
     let (mut config, mut xtalk, mut nvm) = ([0u8; 1 << 10], [0u8; 1 << 10], [0u8; 1 << 6]);
     let inputs = (super::get(g, b"tof.fw", &mut fw).map(|v| v.len()), super::get(g, b"tof.config", &mut config).map(|v| v.len()), super::get(g, b"tof.xtalk", &mut xtalk).map(|v| v.len()), super::get(g, b"tof.nvm", &mut nvm).map(|v| v.len()));
@@ -672,8 +706,8 @@ extern "C" fn session(g: u64) -> ! {
         let integration = INTEGRATION.load(Ordering::Acquire);
         let chip_period_ms = if cycled { 1000 / CYCLE_CHIP_HZ as u64 } else { 1000 / rate };
         if integration != 0 {
-            // WHY the bound: ST refuses an integration past the period less about 7 ms of its own; the byte is the caller's word.
-            t.integration(integration.min(chip_period_ms - 8).max(2) as u32)?;
+            // WHY the bound: an 8 x 8 frame integrates in four windows (320 ms asked at 3 Hz gave frames 1.3 s apart, 2026-12-03), so the frame's period less about 8 ms of the chip's own, over four, is the most that keeps the rate; the byte is the caller's word.
+            t.integration(integration.min((chip_period_ms - 8) >> 2).max(2) as u32)?;
         }
         if !cycled {
             t.start()?;

@@ -99,16 +99,16 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
     }
     // A fourth byte of 16 (G#10): RANGE, the main module's laser ranger (2026-11-30), the first byte its frames (8 if 0); the last frame's zones said as distances, a dash where it saw no good target, and end.
     if arg(3) == 16 {
-        let mut p = [0u8; 3 + 3 * 64];
+        let mut p = [0u8; 3 + 5 * 64];
         let n = call(ep, &[13, arg(0)], &mut p);
         say!(g, "camtest: RANGE answered A#{} in A#{} ms\n", if n == ERR { 0xEEE } else { p[0] as u64 }, ferros_sys::us_since(t1) / 1000);
         let side = if p[2] == 64 { 8 } else { 4 };
-        if n != ERR && n as usize >= 3 + 3 * side * side && p[0] == 0 {
+        if n != ERR && n as usize >= 3 + 5 * side * side && p[0] == 0 {
             for row in 0..side {
                 let mut l = Line { b: [0; 256], n: 0 };
                 let _ = write!(l, "camtest: range row {row}:");
                 for col in 0..side {
-                    let z = 3 + 3 * (row * side + col);
+                    let z = 3 + 5 * (row * side + col);
                     let (mm, st) = (i16::from_le_bytes([p[z], p[z + 1]]), p[z + 2]);
                     let _ = if st == 5 || st == 9 { write!(l, " {mm:>5}") } else { write!(l, "     -") };
                 }
@@ -127,7 +127,7 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
         let generation = if n != ERR && n >= 2 { r[1] } else { 0 };
         say!(g, "camtest: RANGE_OPEN answered A#{} (generation A#{generation}) in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
         let mut after = 0u32;
-        let mut p = [0u8; 5 + 2 + 3 * 64];
+        let mut p = [0u8; 5 + 2 + 5 * 64];
         let mut got = 0u32;
         for k in 0..frames {
             let mut m = [15u8, 0, 0, 0, 0, generation];
@@ -143,7 +143,7 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                 let side = if p[6] == 64 { 8 } else { 4 } as usize;
                 let (mut near, mut far) = (i16::MAX, i16::MIN);
                 for z in 0..side * side {
-                    let (mm, st) = (i16::from_le_bytes([p[7 + 3 * z], p[8 + 3 * z]]), p[9 + 3 * z]);
+                    let (mm, st) = (i16::from_le_bytes([p[7 + 5 * z], p[8 + 5 * z]]), p[9 + 5 * z]);
                     if st == 5 || st == 9 {
                         near = near.min(mm);
                         far = far.max(mm);

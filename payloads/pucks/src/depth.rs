@@ -2,7 +2,8 @@
 //!
 //! - **Data path**: the camera driver's ranging session (docs/CAMERA.md "The laser ranger": RANGE_OPEN, RANGE_FRAME, RANGE_CLOSE) thru the `camera` right, asked: ST's VL53L8CX on the main module, 8 x 8 zones at 8 frames a second.
 //! - **Refresh**: only while its circle is shown: the session opened as it shows (the ranger's boot, its firmware's download, takes about 1.4 s), at 1 frame a second while the circle is small and 8 while it is large (owner, 2026-12-03: "if we lower it to 1hz unless we're focused on the puck"; the ranger sleeps between frames, so its cost follows the rate), each frame taken as it lands (the driver holds the call until then), the session closed as it hides, which powers the module down.
-//! - **Face**: the square inside the circle holds the 64 zones, each the grey of its distance between the frame's nearest (bright) and farthest (dark), a zone with no good range left to the plane; the nearest distance in the arc above the square and the farthest in the arc below, in metres in the device base.
+//! - **Face**: the square inside the circle holds the 64 zones, each coloured by its confidence (owner, 2026-12-03: "colour green to red on confidence": the chip's range sigma, green within a few mm, red past a few cm or with no valid range) at a brightness by its distance between the frame's nearest (bright) and farthest (dark), a zone with no return left to the plane; the nearest distance in the arc above the square and the farthest in the arc below, in metres in the device base.
+//! - **Integration**: 16 ms a frame while small and 24 ms while large (ST's default 5; the range on dark targets grows about with its square root), within what keeps the rate.
 //! - **A camera open** (Lumis) takes the module back: the session ends and the last frame stays until the circle shows again.
 
 #![no_std]
@@ -23,9 +24,12 @@ const S_CAMERA: u64 = ferros_sys::kist::asked(1);
 const RANGE_OPEN: u8 = 14;
 const RANGE_FRAME: u8 = 15;
 const RANGE_CLOSE: u8 = 16;
-/// The most zones a frame has, and a RANGE_FRAME reply's length: status, count, temperature, zones, then each zone's distance (i16) and status.
+/// The most zones a frame has, and a RANGE_FRAME reply's length: status, count, temperature, zones, then each zone's distance (i16), status and sigma (u16, mm).
 const ZONES: usize = 64;
-const REPLY: usize = 5 + 2 + 3 * ZONES;
+const REPLY: usize = 5 + 2 + 5 * ZONES;
+/// The integration a frame gets, in RANGE_OPEN's units of 4 ms: small 16 ms, large 24 ms.
+const INTEGRATION_SMALL: u8 = 4;
+const INTEGRATION_LARGE: u8 = 6;
 
 /// One frame as the face draws it: the zones on a side (8 or 4), each zone's distance (mm) and whether it is a good range (ST's status 5 or 9).
 #[derive(Clone, Copy)]
@@ -33,17 +37,21 @@ struct Depth {
     side: usize,
     mm: [i16; ZONES],
     good: [bool; ZONES],
+    /// The chip's error estimate, mm.
+    sigma: [u16; ZONES],
 }
 
 impl Depth {
     fn of(b: &[u8; REPLY]) -> Depth {
         let zones = b[6] as usize;
         let side = if zones == 64 { 8 } else { 4 };
-        let mut d = Depth { side, mm: [0; ZONES], good: [false; ZONES] };
+        let mut d = Depth { side, mm: [0; ZONES], good: [false; ZONES], sigma: [0; ZONES] };
         for z in 0..side * side {
-            let at = 7 + 3 * z;
+            let at = 7 + 5 * z;
             d.mm[z] = i16::from_le_bytes([b[at], b[at + 1]]);
-            d.good[z] = b[at + 2] == 5 || b[at + 2] == 9;
+            // ST's valid statuses: 5 (whole confidence), 6 and 9 (half); the rest have no range worth a distance, but their zones still show, red.
+            d.good[z] = matches!(b[at + 2], 5 | 6 | 9);
+            d.sigma[z] = u16::from_le_bytes([b[at + 3], b[at + 4]]);
         }
         d
     }
@@ -98,13 +106,21 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyph
         // WHY the floor: a frame whose good zones are all one distance has no spread, and the grey's divisor would be 0.
         let spread = (far - near).max(1) as f32;
         let greys: [u64; ZONES] = core::array::from_fn(|z| {
-            if z >= side * side || !dp.good[z] {
+            if z >= side * side {
                 return 0;
             }
-            // Near bright, far dark: VSF RGB codes from 240 down to 32.
-            let t = (dp.mm[z] - near) as f32 / spread;
-            let c = (240. - 208. * t) as u32;
-            solid(c << 16 | c << 8 | c)
+            // The hue by confidence: green at a sigma of 4 mm or under, red at 32 mm or over or with no valid range, the mix between on the C∞ sigmoid of its log; the brightness by nearness (near bright, far dark), VSF RGB codes from 240 down to 32; a zone with no valid range at the far brightness.
+            let red = if dp.good[z] {
+                let s = dp.sigma[z].max(1) as f32;
+                let x = libm::log2f(s * (1. / (1 << 2) as f32)) - 1.5;
+                x / libm::sqrtf(1. + x * x) * 0.5 + 0.5
+            } else {
+                1.
+            };
+            let t = if dp.good[z] { (dp.mm[z] - near) as f32 / spread } else { 1. };
+            let c = 240. - 208. * t;
+            let (r, g) = ((c * red) as u32, (c * (1. - red)) as u32);
+            solid(r << 16 | g << 8 | (c * (1. / (1 << 3) as f32)) as u32)
         });
         for y in 0..d {
             for x in 0..d {
@@ -155,7 +171,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let hz = |large: bool| if large { 1 << 3 } else { 1 };
             let mut large = v.large;
             let mut r = [0u8; 4];
-            let n = call(cam, &[RANGE_OPEN, hz(large)], &mut r);
+            let integration = |large: bool| if large { INTEGRATION_LARGE } else { INTEGRATION_SMALL };
+            let n = call(cam, &[RANGE_OPEN, hz(large), integration(large)], &mut r);
             // The session's generation (the driver's answer): named in each frame asked and in the close, so this puck never closes a session another client opened in its place.
             let mut generation = if n >= 2 { r[1] } else { 0 };
             if n != ERR && n >= 1 && r[0] == 0 {
@@ -165,7 +182,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     let now_large = common::rt::view().large;
                     if now_large != large {
                         large = now_large;
-                        let n = call(cam, &[RANGE_OPEN, hz(large)], &mut r);
+                        let n = call(cam, &[RANGE_OPEN, hz(large), integration(large)], &mut r);
                         if n == ERR || n < 1 || r[0] != 0 {
                             break;
                         }
