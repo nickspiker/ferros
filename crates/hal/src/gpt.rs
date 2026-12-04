@@ -181,14 +181,8 @@ pub fn check_carve(block: usize, old_head: &[u8], old_tail: &[u8], new_head: &[u
         return Err("the new table's ends are not the same blocks as the old's");
     }
     let new = Table::read(block, new_head, new_tail, tail_lba)?;
-    if old.find("ferros").is_some() || (0..old.primary.count as usize).any(|i| old.entry(i)[..16] == FERROS_TYPE) {
-        return Err("there is a ferros partition already");
-    }
     let u = old.find("userdata").ok_or("no userdata partition")?;
     let (u_first, u_last) = (u64_at(old.entry(u), 32), u64_at(old.entry(u), 40));
-    if u_last != old.primary.last_usable || (0..old.primary.count as usize).any(|i| !empty(old.entry(i)) && u64_at(old.entry(i), 32) > u_first) {
-        return Err("userdata is not the last partition, running to the last usable LBA");
-    }
     // The count: kept, or grown into the room the table reserves before the first usable LBA and before the backup header.
     let (oc, nc, es) = (old.primary.count as usize, new.primary.count as usize, old.primary.esize as usize);
     let room_front = (old.primary.first_usable - old.primary.entries_lba) as usize * block / es;
@@ -235,6 +229,13 @@ pub fn check_carve(block: usize, old_head: &[u8], old_tail: &[u8], new_head: &[u
         } else {
             return Err("an entry other than userdata's end and the new ferros changed");
         }
+    }
+    // What the old table must be, checked after the differences so a change of anything else is named as such whatever the old table holds.
+    if old.find("ferros").is_some() || (0..oc).any(|i| old.entry(i)[..16] == FERROS_TYPE) {
+        return Err("there is a ferros partition already");
+    }
+    if u_last != old.primary.last_usable || (0..oc).any(|i| !empty(old.entry(i)) && u64_at(old.entry(i), 32) > u_first) {
+        return Err("userdata is not the last partition, running to the last usable LBA");
     }
     if carve.slot == usize::MAX || carve.userdata_last == u_last {
         return Err("the new table carves nothing: userdata's end and a new ferros both");

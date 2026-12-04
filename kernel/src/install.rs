@@ -1,0 +1,282 @@
+//! The install door (docs/FLASHER.md "The install door"; owner, 2026-11-24: "Yes"): what the installer on a computer needs from a freshly unlocked device, over USB, in a production build too, and only while the device is not yet installed.
+//!
+//! The rule: the door is open while this device has no `ferros` partition, or while the kernel's vault (opened at boot on that partition) holds no `init`, the capsule the boot starts the system from. An installed device always has `init` (it would not run otherwise), so its door is shut; the installer stores `init` last, which shuts it.
+//! A development build follows the same rule and keeps its full bridge besides; FERROS_DOOR_OPEN=1 at build (development only, refused with FERROS_PRODUCTION) opens it whatever the device holds, to test the ops on an installed device.
+//!
+//! The ops (PT cap `ferros.install.door`, ferros_pt::command::caps::DOOR), each answered [status][...]: 0 done, 1 the door is shut, 2 refused (words follow), 3 a request not as below, 4 the flash refused a read or a write.
+//! - Read [0]: the door's state, answered whatever it is: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita)][words].
+//! - Read [1][name]: a partition by its GPT name, on any LU → [0][LU u8][first LBA u64 LE][last LBA u64 LE].
+//! - Read [2][first block u64 LE][blocks u32 LE][name]: blocks of a partition by name, from its own block `first`, at most `READ_MOST` → [0][the bytes].
+//! - Read [3]: LU 0's GPT, both ends → [0][head blocks u32 LE][tail's first LBA u64 LE][head: LBA 0 to the first usable][tail: past the last usable to the backup header].
+//! - Write [4][mode u8: 0 check only, 1 write][head blocks u32 LE][head][tail]: a new LU 0 table, the same blocks as op 3 gives, checked against the one on the flash (ferros_hal gpt `check_carve`): with 1, written (the primary first, the backup last), the cache flushed, read back, and the new partition's fresh regions zeroed (the flash log's ring, the kernel vault's mirrors, the vault process's mirrors), so its vault is made at the next boot → [0][words] or [2][why].
+//! - Exec [5][capsule]: install a masked capsule (the gate and the sandbox checker once, its seal into the vault's `sealed` list), as the development SEAL does with a staged one → [0][seal 32].
+//! - Read [6]: the processes, typed (process.rs `status_records`) → [0][per process: state u8 (0 alive, not petting its watchdog; 1 running, petting it; 2 ending; 3 held), flags u8 (bit 0 a kist), name length u8, name].
+//! - Read [7]: the processes and their threads in words, as `diag threads` → [0][words].
+//! The development `store` op (put, get, list, remove) is also answered while the door is open (service.rs), for the release's capsules and values.
+
+use alloc::vec::Vec;
+
+use crate::vault_boot::ShimStore;
+
+/// Status bytes of every answer.
+pub const DONE: u8 = 0;
+pub const SHUT: u8 = 1;
+pub const REFUSED: u8 = 2;
+pub const MALFORMED: u8 = 3;
+pub const IO: u8 = 4;
+
+/// Blocks a partition read gives in one answer: one UFS run (ferros_hal `RUN_MAX`, 1 MiB), the reply built whole in the kernel heap.
+pub const READ_MOST: u64 = ferros_hal::ufs::RUN_MAX as u64;
+
+/// The flash's block (4 KiB on both boards).
+const BLOCK: usize = 1 << 12;
+
+/// The GPT's ends this door reads and writes: at most a run each (a Pixel's head is 6 blocks, its tail 5).
+const ENDS_MOST: u64 = ferros_hal::ufs::RUN_MAX as u64;
+
+/// What the door sees: a ferros partition, the vault opened, `init` stored.
+pub struct State {
+    pub partition: bool,
+    pub vault: bool,
+    pub init: bool,
+}
+
+impl State {
+    pub fn read(store: &mut Option<ShimStore>) -> State {
+        let partition = crate::ufs_device::part().is_some();
+        let vault = store.is_some();
+        // The names list, not the value: one small document, read under the vault's lock as every vault read.
+        let init = crate::process::VAULT.with(|| store.as_mut().and_then(|s| s.keys().ok()).is_some_and(|k| k.iter().any(|n| n == "init")));
+        State { partition, vault, init }
+    }
+
+    /// The rule (module docs): no ferros partition, or a vault opened on it with no `init`; or the development override.
+    pub fn open(&self) -> bool {
+        cfg!(ferros_door_open) || !self.partition || (self.vault && !self.init)
+    }
+}
+
+#[cfg(all(ferros_door_open, ferros_production))]
+compile_error!("FERROS_DOOR_OPEN is a development override: never in a production build");
+
+fn say(status: u8, words: &str) -> Vec<u8> {
+    let mut r = alloc::vec![status];
+    r.extend_from_slice(words.as_bytes());
+    r
+}
+
+/// `n` blocks of `lun` from `lba`, a run a command.
+fn read_blocks(lun: u8, lba: u64, n: u64) -> Option<Vec<u8>> {
+    let mut out = alloc::vec![0u8; n as usize * BLOCK];
+    let mut k = 0u64;
+    while k < n {
+        // WHY the smaller: the last run is what is left, the others a run's most.
+        let m = if n - k < ferros_hal::ufs::RUN_MAX as u64 { n - k } else { ferros_hal::ufs::RUN_MAX as u64 };
+        // WHY the bound: READ(10) takes a 32-bit LBA; a partition past it (none on these devices) is refused rather than wrapped onto other blocks.
+        if lba + k + m > u32::MAX as u64 {
+            return None;
+        }
+        crate::platform::pet_watchdogs();
+        if !crate::process::ufs_read_run(lun, (lba + k) as u32, &mut out[(k as usize) * BLOCK..((k + m) as usize) * BLOCK]) {
+            return None;
+        }
+        k += m;
+    }
+    Some(out)
+}
+
+/// LU 0's GPT as the flash holds it: (the head, the tail, the tail's first LBA).
+fn gpt_ends() -> Result<(Vec<u8>, Vec<u8>, u64), Vec<u8>> {
+    let hb = read_blocks(0, 1, 1).ok_or_else(|| say(IO, "LU 0's GPT header unreadable"))?;
+    let h = ferros_hal::gpt::header(&hb).map_err(|e| say(REFUSED, e))?;
+    // WHY the bounds: the header is read off the flash; ends longer than a run are no Pixel's, and the allocation follows them.
+    if h.first_usable < 2 || h.first_usable > ENDS_MOST || h.alt_lba <= h.last_usable || h.alt_lba - h.last_usable > ENDS_MOST {
+        return Err(say(REFUSED, "LU 0's GPT header gives ends this door does not take"));
+    }
+    let head = read_blocks(0, 0, h.first_usable).ok_or_else(|| say(IO, "LU 0's GPT head unreadable"))?;
+    let tail = read_blocks(0, h.last_usable + 1, h.alt_lba - h.last_usable).ok_or_else(|| say(IO, "LU 0's GPT tail unreadable"))?;
+    Ok((head, tail, h.last_usable + 1))
+}
+
+/// The fewest blocks a ferros partition may have: the farthest end of what the kernel keeps in it (the vault process's and the clips windows, the kernel vault's mirrors, the flash log's ring).
+pub fn least_blocks() -> u64 {
+    let w = crate::process::WINDOWS.iter().map(|w| w.offset + w.blocks).max().unwrap_or(0);
+    let (k, kn) = crate::kvault::regions();
+    let (l, ln) = crate::flashlog::ring_region();
+    [w, k + kn, l + ln].into_iter().max().unwrap_or(0)
+}
+
+/// The door's ops (module docs), the door's state read once for the command.
+pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) -> Vec<u8> {
+    let state = State::read(store);
+    let which = params.first().copied();
+    if op == ferros_pt::Op::Read && which == Some(0) {
+        let board = if crate::board::akita() { 2u8 } else { 1 };
+        let bits = state.partition as u8 | (state.vault as u8) << 1 | (state.init as u8) << 2 | (cfg!(ferros_door_open) as u8) << 3 | board << 4;
+        let mut r = alloc::vec![if state.open() { 0 } else { 1 }, bits];
+        r.extend_from_slice(if cfg!(ferros_door_open) {
+            b"open: the development override (FERROS_DOOR_OPEN)".as_slice()
+        } else if !state.partition {
+            b"open: no ferros partition".as_slice()
+        } else if state.vault && !state.init {
+            b"open: the vault holds no init".as_slice()
+        } else if !state.vault {
+            b"shut: a ferros partition whose vault did not open".as_slice()
+        } else {
+            b"shut: installed".as_slice()
+        });
+        return r;
+    }
+    if !state.open() {
+        return say(SHUT, "the install door is shut: this device is installed");
+    }
+    let rest = &params[params.len().min(1)..];
+    match (op, which) {
+        (ferros_pt::Op::Read, Some(1)) => {
+            let Some(name) = core::str::from_utf8(rest).ok().filter(|n| !n.is_empty() && n.len() <= 36) else { return say(MALFORMED, "a partition's name, ASCII, up to 36 bytes") };
+            match crate::partfs::find(name) {
+                Some(p) => {
+                    let mut r = alloc::vec![DONE, p.lun];
+                    r.extend_from_slice(&p.first.to_le_bytes());
+                    r.extend_from_slice(&p.last.to_le_bytes());
+                    r
+                }
+                None => say(REFUSED, "no partition of that name"),
+            }
+        }
+        (ferros_pt::Op::Read, Some(2)) => {
+            // WHY each check: the request is the host's (external input).
+            if rest.len() < 13 {
+                return say(MALFORMED, "[2][first block u64][blocks u32][name]");
+            }
+            let first = u64::from_le_bytes(rest[0..8].try_into().unwrap());
+            let n = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as u64;
+            let Some(name) = core::str::from_utf8(&rest[12..]).ok().filter(|n| n.len() <= 36) else { return say(MALFORMED, "a partition's name, ASCII, up to 36 bytes") };
+            if n == 0 || n > READ_MOST {
+                return say(MALFORMED, "1 to READ_MOST (A#256) blocks a read");
+            }
+            let Some(p) = crate::partfs::find(name) else { return say(REFUSED, "no partition of that name") };
+            let len = p.last - p.first + 1;
+            if first >= len || n > len - first {
+                return say(REFUSED, "past the partition's end");
+            }
+            match read_blocks(p.lun, p.first + first, n) {
+                Some(b) => {
+                    let mut r = Vec::with_capacity(1 + b.len());
+                    r.push(DONE);
+                    r.extend_from_slice(&b);
+                    r
+                }
+                None => say(IO, "the flash refused the read"),
+            }
+        }
+        (ferros_pt::Op::Read, Some(3)) => match gpt_ends() {
+            Ok((head, tail, tail_lba)) => {
+                let mut r = alloc::vec![DONE];
+                r.extend_from_slice(&((head.len() / BLOCK) as u32).to_le_bytes());
+                r.extend_from_slice(&tail_lba.to_le_bytes());
+                r.extend_from_slice(&head);
+                r.extend_from_slice(&tail);
+                r
+            }
+            Err(r) => r,
+        },
+        (ferros_pt::Op::Write, Some(4)) => carve(rest),
+        (ferros_pt::Op::Exec, Some(5)) => seal(rest, store),
+        (ferros_pt::Op::Read, Some(6)) => {
+            let mut r = alloc::vec![DONE];
+            crate::process::status_records(&mut r);
+            r
+        }
+        (ferros_pt::Op::Read, Some(7)) => {
+            let mut r = alloc::vec![DONE];
+            crate::process::threads_report(&mut r);
+            r
+        }
+        _ => say(MALFORMED, "not one of the door's ops"),
+    }
+}
+
+/// Op 4: the carve's table checked against the flash's, and with mode 1 written, read back and the new partition's fresh regions zeroed.
+fn carve(rest: &[u8]) -> Vec<u8> {
+    if rest.len() < 5 || rest[0] > 1 {
+        return say(MALFORMED, "[4][mode 0 or 1][head blocks u32][head][tail]");
+    }
+    let write = rest[0] == 1;
+    let hn = u32::from_le_bytes(rest[1..5].try_into().unwrap()) as usize;
+    let (old_head, old_tail, tail_lba) = match gpt_ends() {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let body = &rest[5..];
+    // WHY: the lengths are the host's: the new ends must be exactly the old ends' blocks.
+    if hn * BLOCK != old_head.len() || body.len() != old_head.len() + old_tail.len() {
+        return say(MALFORMED, "the new table's ends are not the blocks op 3 gives");
+    }
+    let (new_head, new_tail) = body.split_at(old_head.len());
+    let c = match ferros_hal::gpt::check_carve(BLOCK, &old_head, &old_tail, new_head, new_tail, tail_lba, least_blocks()) {
+        Ok(c) => c,
+        Err(why) => {
+            crate::flashlog::line(&alloc::format!("install door: a carve refused: {why}"));
+            return say(REFUSED, why);
+        }
+    };
+    let what = alloc::format!("userdata to LBA A#{}, ferros LBA A#{}..=A#{} (A#{} blocks) in slot A#{}, A#{} entries", c.userdata_last, c.ferros_first, c.ferros_last, c.ferros_last - c.ferros_first + 1, c.slot, c.count);
+    if !write {
+        return say(DONE, &alloc::format!("taken (not written): {what}"));
+    }
+    crate::flashlog::line(&alloc::format!("install door: writing the carve: {what}"));
+    let t0 = crate::platform::cntpct();
+    // The blocks that change, the head's in order (the primary header, then its entries), then the tail's (the backup's entries, then its header last): a write torn anywhere leaves one whole table for the bootloader.
+    for (img, old, base) in [(new_head, &old_head, 0u64), (new_tail, &old_tail, tail_lba)] {
+        for (i, (nb, ob)) in img.chunks(BLOCK).zip(old.chunks(BLOCK)).enumerate() {
+            if nb != ob && !crate::process::ufs_write_run(0, (base + i as u64) as u32, nb) {
+                crate::flashlog::line(&alloc::format!("install door: the carve's write refused at LBA A#{}", base + i as u64));
+                return say(IO, "the flash refused a write of the table");
+            }
+        }
+    }
+    if !crate::process::ufs_sync(0) {
+        return say(IO, "the flash did not flush the table");
+    }
+    match gpt_ends() {
+        Ok((h, t, _)) if h == new_head && t == new_tail => {}
+        _ => {
+            crate::flashlog::line("install door: the carve's table did not read back as written");
+            return say(IO, "the table did not read back as written");
+        }
+    }
+    // The new partition's fresh regions, zeroed, so the next boot's vault, flash log and vault process start blank (manifestus refuses to make a vault over sealed blocks it cannot open: an earlier install's, left in the blocks userdata gave up).
+    let first = c.ferros_first;
+    let blocks = c.ferros_last - c.ferros_first + 1;
+    for (at, n) in crate::process::fresh_regions() {
+        if !crate::process::zero_blocks_in(first, blocks, at, n) {
+            crate::flashlog::line(&alloc::format!("install door: zeroing the new partition refused at its block A#{at}"));
+            return say(IO, "the table is written, and zeroing the new partition's fresh regions was refused");
+        }
+    }
+    let ms = crate::platform::cntpct().wrapping_sub(t0) * 1000 / crate::platform::cntfrq();
+    crate::flashlog::line(&alloc::format!("install door: the carve written, read back and its fresh regions zeroed in A#{ms} ms; the vault is made at the next boot"));
+    say(DONE, &alloc::format!("written, read back, the fresh regions zeroed in A#{ms} ms: {what}; reboot to make the vault"))
+}
+
+/// Op 5: a masked capsule installed, its seal added to the vault's `sealed` list.
+fn seal(capsule: &[u8], store: &mut Option<ShimStore>) -> Vec<u8> {
+    if capsule.is_empty() {
+        return say(MALFORMED, "[5][the capsule]");
+    }
+    let seal = match crate::process::install_capsule(capsule) {
+        Ok(s) => s,
+        Err(e) => return say(REFUSED, e),
+    };
+    let r = crate::process::VAULT.with(|| store.as_mut().map(|s| crate::service::seal_add(s, &seal)));
+    match r {
+        Some(Ok(())) => {
+            let mut r = alloc::vec![DONE];
+            r.extend_from_slice(&seal);
+            r
+        }
+        Some(Err(why)) => say(REFUSED, why),
+        None => say(REFUSED, "no vault: carve and reboot first"),
+    }
+}

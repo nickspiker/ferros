@@ -115,6 +115,17 @@ pub mod caps {
     pub const OFFER: &[u8] = b"ferros.kist.offer";
     /// The end of a command the device answered `held::STILL` (docs/USB.md "Long commands"): Read, no parameters → that command's own answer once its work ends, or `STILL` again at the end of a lease, or `NOTHING` when no command is held. Answered by a production build too: it tells only the end of the host's own last command.
     pub const HELD: &[u8] = b"ferros.pt.held";
+    /// The install door (docs/FLASHER.md "The install door", ferros_kernel install.rs): what an installer needs from a device that is not yet installed (no `ferros` partition, or a vault with no `init`), answered by a production build too and refused once the device is installed. Every answer [status][...]: 0 done, 1 the door is shut, 2 refused (words), 3 a request not as below, 4 the flash refused.
+    /// - Read [0] → [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita)][words], whatever the door's state.
+    /// - Read [1][name] → [0][LU u8][first LBA u64 LE][last LBA u64 LE]: a partition by its GPT name, on any LU.
+    /// - Read [2][first block u64 LE][blocks u32 LE][name] → [0][bytes]: a partition's blocks from its own block `first`, 1 to 256 a read.
+    /// - Read [3] → [0][head blocks u32 LE][tail's first LBA u64 LE][head][tail]: LU 0's GPT, LBA 0 to the first usable and past the last usable to the backup header.
+    /// - Write [4][mode u8: 0 check, 1 write][head blocks u32 LE][head][tail] → [0][words] or [2][why]: a carved LU 0 table (the same blocks as Read [3]) checked by the kernel against the flash's; with 1 written, read back, and the new partition's fresh regions zeroed.
+    /// - Exec [5][capsule] → [0][seal 32]: a masked capsule installed (the gate and the sandbox checker once, its seal into the vault's `sealed` list).
+    /// - Read [6] → [0][per process: state u8 (0 alive, not petting its watchdog; 1 running, petting it; 2 ending; 3 held), flags u8 (bit 0 a kist), name length u8, name]: the processes, typed.
+    /// - Read [7] → [0][words]: the processes and their threads in words.
+    /// While it is open, `STORE`'s put, get, list and remove are answered too.
+    pub const DOOR: &[u8] = b"ferros.install.door";
 }
 
 /// A command whose work outlives one answer (docs/USB.md "Long commands"; 2026-11-13, the 8a: the last part of Photon's 92 MB capsule committed the whole value on a busy vault and ran past the USB driver's 16 s, which gives up on a command the kernel never answers).

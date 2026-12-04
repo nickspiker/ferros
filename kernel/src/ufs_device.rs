@@ -26,11 +26,11 @@ pub const FERROS_BLOCKS: u32 = FERROS_LAST_LBA - FERROS_BASE_LBA + 1; // 33_554_
 /// The ferros partition as this device's GPT names it (`locate`): first LBA << 32 | blocks, on LU 0; 0 until found. The vault and the flash log take their places from it, so on akita (whose partition is elsewhere and smaller, docs/BOARDS.md) nothing lands at husky's numbers, which run past akita's last LBA into its backup GPT.
 static PART: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Find the ferros partition by name once the link is up. husky's was carved (2026-08) at the place everything there was written to, the constants above: there the GPT must agree with them, or nothing is opened anywhere new. Returns whether it is known now.
+/// Find the ferros partition by name once the link is up. husky's was carved (2026-08) at the place everything there was written to, the constants above: there a development build demands the GPT agree with them, or nothing is opened anywhere new. A production build takes it by name on husky too: a person's husky is carved by the installer (docs/FLASHER.md "The install door") wherever its userdata's floor leaves it. Returns whether it is known now.
 pub fn locate() -> bool {
     let Some(p) = crate::partfs::find("ferros") else { return false };
     let (base, blocks) = (p.first as u32, (p.last - p.first + 1) as u32);
-    if p.lun != 0 || (!crate::board::akita() && (base != FERROS_BASE_LBA || blocks != FERROS_BLOCKS)) {
+    if p.lun != 0 || (!crate::board::akita() && !cfg!(ferros_production) && (base != FERROS_BASE_LBA || blocks != FERROS_BLOCKS)) {
         return false;
     }
     PART.store((base as u64) << 32 | blocks as u64, core::sync::atomic::Ordering::Relaxed);

@@ -53,6 +53,12 @@ fn main() {
         println!("cargo:rustc-cfg=ferros_production");
     }
     println!("cargo:rustc-check-cfg=cfg(ferros_production)");
+    // FERROS_DOOR_OPEN=1: a development build whose install door (install.rs) is open whatever the device holds, to test its ops on an installed device. Never with FERROS_PRODUCTION (install.rs refuses to compile so).
+    println!("cargo:rustc-check-cfg=cfg(ferros_door_open)");
+    println!("cargo:rerun-if-env-changed=FERROS_DOOR_OPEN");
+    if std::env::var("FERROS_DOOR_OPEN").map(|v| v == "1").unwrap_or(false) {
+        println!("cargo:rustc-cfg=ferros_door_open");
+    }
     // FERROS_NO_UFS_WP=1: a control build that does not arm the UFS power-on write protect at boot (bisecting the gate's Android path, 2026-10-17).
     println!("cargo:rustc-check-cfg=cfg(ferros_no_ufs_wp)");
     println!("cargo:rerun-if-env-changed=FERROS_NO_UFS_WP");

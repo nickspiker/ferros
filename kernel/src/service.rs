@@ -262,8 +262,15 @@ const EXTENT_PULL: u64 = 768;
 /// One transfer of the kernel's channel (process.rs STORE_MAX, the vault process's one-transfer bound).
 const VAULT_PIECE: usize = crate::process::STORE_MAX;
 
+/// Whether a `store` command is one the install door answers in a production build (install.rs): a put, a get of a name, the listing, a remove; never the development reads (extents, the hold, the drops: a first byte of G#F8 or above).
+fn store_door_op(op: ferros_pt::Op, params: &[u8]) -> bool {
+    match op {
+        ferros_pt::Op::Write | ferros_pt::Op::Exec => true,
+        ferros_pt::Op::Read => params.first().is_none_or(|&b| b < 0xF8),
+    }
+}
+
 /// A bridge `store` command for the vault process: Some(Ok(the job, its first call made)) when the vault process serves and the name is one it holds (a scope's, not one the kernel keeps), or the listing; Some(Err(the PT reply)) when the call could not be made; None: the kernel's vault answers, as before.
-#[cfg(not(ferros_production))]
 fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u8]) -> Option<Result<VaultJob, alloc::vec::Vec<u8>>> {
     if !crate::process::vault_serving() {
         return None;
@@ -357,7 +364,6 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u
 
 /// A bridge get or remove of a name the kernel's vault does not hold, under a scope this kernel does not know (process.rs `foreign_name`): the vault process asked under the name's own prefix, as a kernel that knows the scope would ask it. Its job, its first call made; None when there is nothing to ask (no vault process, a put, a name of no scope's shape, the call not made).
 /// A kernel without a scope another kernel added (or one that dropped it) then still sees what that kernel moved: on 2026-11-15 the flashed kernel said `cam.frame` absent after the camera kernel had moved it, and it was stored again by hand.
-#[cfg(not(ferros_production))]
 fn foreign_job(op: ferros_pt::Op, params: &[u8]) -> Option<VaultJob> {
     if !crate::process::vault_serving() {
         return None;
@@ -1452,8 +1458,8 @@ fn home_grants() -> alloc::vec::Vec<crate::process::Grant<'static>> {
         // 68: was the PMU a second time (the modem takes slot 40's, the same grant, since 2026-11-05); now the layer arena (GPU.md "Layers"), whole: init passes it on as a 32 MiB block of it, the child's own (process.rs SYS_SPAWN; GPU-KISTS.md plan step 1, 2026-11-12), the attest screen's. The grants page holds 108 slots (process.rs PREFS at G#FC0), so slots are reused, never appended past 108.
         Dma(b"arena"),
         Dma(b"modem-pktproc"), Dma(b"modem-ipc"), Dma(b"modem-msi"),
-        // 72 and 76, the modem and vendor partitions of the slot Android runs from: akita's is slot b (its Bluetooth patch read from there, 2026-11-09), husky's slot a.
-        Part(if crate::board::akita() { b"modem_b" } else { b"modem_a" }), Part(b"efs"), Part(b"persist"), Part(b"modem_userdata"), Part(if crate::board::akita() { b"vendor_b" } else { b"vendor_a" }),
+        // 72 and 76, the modem and vendor partitions of the slot the base build's firmware is in (partfs.rs `firmware_slot`: the slot whose vendor super lists, which the installer's base flash wrote; both or neither, the board's development slot, akita b and husky a).
+        Part(if crate::partfs::firmware_slot() == b'b' { b"modem_b" } else { b"modem_a" }), Part(b"efs"), Part(b"persist"), Part(b"modem_userdata"), Part(if crate::partfs::firmware_slot() == b'b' { b"vendor_b" } else { b"vendor_a" }),
         // The NFC driver (payloads/nfc, docs/NFC.md): 77 serve nfc, 78 hsi2c_0, 79 its power; its interrupt line is read in gpio-alive (67). 80 use nfc (Photon's, the tap's secret).
         Serve(b"nfc"), Hardware(b"hsi2c0"), Power(b"nfc"), Use(b"nfc"),
         // The Bluetooth driver (payloads/bt, docs/BT.md): 81 serve bt, 82 the APM UART, 83 its power; the patch from vendor_a (76), entropy (41). 84 use bt (Photon's, the beacon).
@@ -1659,7 +1665,7 @@ fn seals_for_launch(store: &mut Option<ShimStore>) -> alloc::vec::Vec<u8> {
 }
 
 /// A seal added to the list (an install, a stow's check), unless it is there already: refused, the list untouched, when the list does not read.
-fn seal_add(s: &mut ShimStore, seal: &[u8; 32]) -> Result<(), &'static str> {
+pub fn seal_add(s: &mut ShimStore, seal: &[u8; 32]) -> Result<(), &'static str> {
     let mut list = seals_read(s)?;
     if list.chunks_exact(32).any(|e| e == seal) {
         return Ok(());
@@ -1783,17 +1789,19 @@ fn restart_with(store: &mut Option<ShimStore>, names: &[u8], input: &[u8], rep: 
             platform::crumb(0x54);
             continue;
         }
-        // The vault restarts from the stored capsule (the development loop pushes one), else from the one the kernel image carries.
+        // The vault restarts from the stored capsule (the development loop pushes one), else from the one the kernel image carries (trusted as the kernel is, in a production build too: `spawn_carried`).
         let stored = vault(|| store.as_mut().and_then(|s| s.get_by_key(core::str::from_utf8(name).unwrap_or("")).ok().flatten()));
-        let Some(capsule) = stored.or_else(|| (name == b"vault" && !VAULT_CARRIED.is_empty()).then(|| VAULT_CARRIED.to_vec())) else {
+        let carried = stored.is_none() && name == b"vault" && !VAULT_CARRIED.is_empty();
+        let Some(capsule) = stored.or_else(|| carried.then(alloc::vec::Vec::new)) else {
             rep.extend_from_slice(b"no capsule in the vault for ");
             rep.extend_from_slice(name);
             rep.push(b'\n');
             continue;
         };
-        crate::flashlog::line(&alloc::format!("restart {nm}: capsule {} bytes; spawning", capsule.len()));
+        crate::flashlog::line(&alloc::format!("restart {nm}: capsule {} bytes{}; spawning", if carried { VAULT_CARRIED.len() } else { capsule.len() }, if carried { " (the kernel image's)" } else { "" }));
         platform::crumb(0x53);
-        match crate::process::spawn_capsule_as(name, &capsule, input, &grants, &sealed, once) {
+        let spawned = if carried { crate::process::spawn_carried(name, VAULT_CARRIED, input, &grants, true) } else { crate::process::spawn_capsule_as(name, &capsule, input, &grants, &sealed, once) };
+        match spawned {
             Ok(o) => {
                 crate::process::console_flashlog(&o.console);
                 rep.extend_from_slice(alloc::format!("{} {}\n", core::str::from_utf8(name).unwrap_or("?"), if killed { "restarted" } else { "started" }).as_bytes());
@@ -1829,7 +1837,8 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
     if bare {
         #[cfg(ferros_usb_capsule)]
         // Without a vault there is no ira and so no oracle secret: the capsule is checked by its signature and runs without an ihi (spawn_capsule would refuse it: "no ira: no system secret, no ihi", the first akita boots, 2026-11-06).
-        match shell_grants(b"usb").map(|g| crate::process::spawn_capsule_no_ihi(b"usb", USB_CARRIED, b"", &g)) {
+        // In a production build too (`spawn_carried`, docs/FLASHER.md "Production images", 2026-12-04): this is the install door's USB on a fresh device.
+        match shell_grants(b"usb").map(|g| crate::process::spawn_carried(b"usb", USB_CARRIED, b"", &g, false)) {
             Some(Ok(o)) => {
                 mark_ran(&o);
                 crate::process::push_console(b"home: no init in the vault: the usb process from the kernel's capsule\n");
@@ -1853,8 +1862,9 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
         crate::process::push_console(b"home: no init in the vault, and this kernel carries no usb capsule (target/akita-usb.capsule.vsf)\n");
         // The vault process too when the kernel image carries one (FERROS_VAULT_CAPSULE), never one from this vault: with no init the vault may be one this kernel cannot read, and the carried capsule is checked by its signature alone (native, no seal needed).
         // So the bridge's `store get` reaches what the vault process keeps (the device's firmware, replays, camera inputs) before a fresh start, and `store put` after it lands there again (2026-11-18, the Pro: its kernel vault part-moved to VSF, the vault process's store untouched).
-        if !VAULT_CARRIED.is_empty() {
-            match crate::process::spawn_capsule(b"vault", VAULT_CARRIED, b"", &vault_grants(), &[]) {
+        // Not while there is no ferros partition (a device the install door serves before its carve): its windows are in that partition, so it would have nothing to keep.
+        if !VAULT_CARRIED.is_empty() && crate::ufs_device::part().is_some() {
+            match crate::process::spawn_carried(b"vault", VAULT_CARRIED, b"", &vault_grants(), true) {
                 Ok(o) => {
                     mark_ran(&o);
                     crate::process::console_flashlog(&o.console);
@@ -1882,7 +1892,7 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
     // The vault process first (VAULT-OUT.md, decision 0), so it is serving when the processes init starts ask for what they keep; until it is, the kernel's vault answers them. From the capsule the kernel image carries (FERROS_VAULT_CAPSULE at build), else the `vault` entry of the kernel's own vault (kept by the kernel: never forwarded, never moved). Neither: every store call is the kernel's vault's, as before.
     let mut vault_up = false;
     if !VAULT_CARRIED.is_empty() {
-        match crate::process::spawn_capsule(b"vault", VAULT_CARRIED, b"", &vault_grants(), &sealed) {
+        match crate::process::spawn_carried(b"vault", VAULT_CARRIED, b"", &vault_grants(), true) {
             Ok(o) => {
                 mark_ran(&o);
                 crate::process::console_flashlog(&o.console);
@@ -1978,7 +1988,7 @@ fn usb_rescue(why: &str, glass: bool) {
         say(&alloc::format!("usb rescue: {why}, and this kernel carries no usb capsule (target/akita-usb.capsule.vsf at build): no USB until a reset"));
         return;
     }
-    match shell_grants(b"usb").map(|g| crate::process::spawn_capsule_no_ihi(b"usb", USB_CARRIED, b"", &g)) {
+    match shell_grants(b"usb").map(|g| crate::process::spawn_carried(b"usb", USB_CARRIED, b"", &g, false)) {
         Some(Ok(o)) => {
             mark_ran(&o);
             crate::process::console_flashlog(&o.console);
@@ -3266,6 +3276,7 @@ pub fn run(mut b: Boot) -> ! {
     // Not a development door (docs/USB.md "Offering a kist"): a production build answers it too.
     let cap_offer = ferros_pt::command::dev_cap(ferros_pt::command::caps::OFFER);
     let cap_held = ferros_pt::command::dev_cap(ferros_pt::command::caps::HELD);
+    let cap_door = ferros_pt::command::dev_cap(ferros_pt::command::caps::DOOR);
     // RELOAD and RUN share STAGE; at most one of these is set, so a payload can never be jumped to as a kernel or vice versa.
     let mut reload_ok = false;
     let mut reload_size = 0usize;
@@ -4002,6 +4013,11 @@ pub fn run(mut b: Boot) -> ! {
         gauge_poll();
         charge_poll();
         power_poll();
+        // "Allow unlocking" (frp.rs): its flag read once, 2 s in (off the boot's path), and a change the attest screen's approve settled written.
+        #[cfg(not(shim_handoff))]
+        if now.wrapping_sub(t_boot) > 2 * cntfrq() {
+            crate::frp::step();
+        }
         // The heap's second region, 2 s in (main.rs heap2_join: its line invalidation kept off the boot path).
         #[cfg(not(shim_handoff))]
         if now.wrapping_sub(t_boot) > 2 * cntfrq() {
@@ -4257,9 +4273,15 @@ pub fn run(mut b: Boot) -> ! {
             // Production builds (FERROS_PRODUCTION=1) close the development doors over USB, for the locked bootloader (BOOT.md): a cable must not be able to reload the kernel, run code, read or write memory or the vault, read the screen, spawn, or drive a diagnostic, since ABL checks only what it boots. Open: a reboot, and DIAG with no parameters (status, no secrets). The portal will grant the rest to the owner's identity (STATUS.md 7); until then they are closed outright.
             // And a kist offered to stow (`ferros.kist.offer`, docs/USB.md "Offering a kist"): the person checks it on the glass, so it is no door around them.
             // And the end of a long command (`ferros.pt.held`): only the host's own last command's answer, which an offer's part needs.
-            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held;
+            // And the install door (install.rs, docs/FLASHER.md "The install door"): its own ops, which answer their state always and act only while the door is open, and the store's put, get, list and remove while it is open.
+            let door = cmd.cap == cap_door || (cfg!(ferros_production) && cmd.cap == cap_store && store_door_op(cmd.op, cmd.params) && crate::install::State::read(&mut store).open());
+            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door;
             if !open {
-                queue_pt_response(&mut pt_out_data, b"closed: a production build answers only a reboot, a plain DIAG and a kist offered to stow over USB\n");
+                queue_pt_response(&mut pt_out_data, b"closed: a production build answers only a reboot, a plain DIAG, a kist offered to stow and, while the device is not installed, the install door over USB\n");
+            } else if cmd.cap == cap_door {
+                // The install door's ops (install.rs): the kernel's own vault and the flash, never the vault process's channel, so a long command at work does not hold them.
+                let resp = crate::install::command(cmd.op, cmd.params, &mut store);
+                queue_pt_response(&mut pt_out_data, &resp);
             } else if cmd.cap == cap_held {
                 // The end of the command answered STILL: kept already, or held until the job ends or this read's lease does (the top of the loop answers it), or NOTHING when no command is held.
                 if let Some(resp) = job_end.take() {
@@ -5014,6 +5036,31 @@ pub fn run(mut b: Boot) -> ! {
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }
+                // `diag frp`: "Allow unlocking"'s flag as frp holds it (frp.rs) and whether its digest matches. `diag "frp set <0|1> [again]"` (development builds): the flag written as the attest screen's approve writes it, without the approve; `again` writes the same bytes over themselves when nothing would change (the write path's test).
+                if cmd.params == b"frp" {
+                    resp.extend_from_slice(crate::frp::read().as_bytes());
+                    resp.push(b'\n');
+                    queue_pt_response(&mut pt_out_data, &resp);
+                    continue;
+                }
+                if let Some(a) = cmd.params.strip_prefix(b"frp set ") {
+                    let on = a.first() == Some(&b'1');
+                    let again = a.ends_with(b" again");
+                    if !matches!(a.first(), Some(b'0') | Some(b'1')) {
+                        resp.extend_from_slice(b"usage: frp set <0|1> [again]\n");
+                    } else {
+                        let r = crate::frp::write(on, again);
+                        let words = match r {
+                            Ok(w) => w,
+                            Err(e) => alloc::format!("allow unlocking NOT written: {e}"),
+                        };
+                        crate::flashlog::line(&alloc::format!("diag frp set: {words}"));
+                        resp.extend_from_slice(words.as_bytes());
+                        resp.push(b'\n');
+                    }
+                    queue_pt_response(&mut pt_out_data, &resp);
+                    continue;
+                }
                 if cmd.params == b"threads" {
                     crate::process::threads_report(&mut resp);
                     queue_pt_response(&mut pt_out_data, &resp);
@@ -5577,12 +5624,9 @@ pub fn run(mut b: Boot) -> ! {
                         crate::process::with_lock(|| {
                             crate::process::VAULT.with(|| {
                                 crate::process::LOG.with(|| {
-                                    let (l, ln) = crate::flashlog::ring_region();
-                                    let (k, kn) = crate::kvault::regions();
-                                    let w = crate::process::WINDOWS[0].offset;
-                                    // The vault process's two halves (payloads/vault: HALF 2^21 blocks apart, MIRROR 2^17 blocks zeroed by its own FRESH).
+                                    // The flash log's ring, the kernel vault's mirrors and the vault process's two halves (process.rs `fresh_regions`, as the install door's carve zeroes them in a new partition).
                                     // A refused run stops the zeroing where it is; the reset follows either way, and the next boot says what it found (a vault that neither opens nor genesises names itself in the flash log).
-                                    let _ = crate::process::UFS.with(|| crate::process::zero_blocks(l, ln) && crate::process::zero_blocks(k, kn) && crate::process::zero_blocks(w, 1 << 17) && crate::process::zero_blocks(w + (1 << 21), 1 << 17));
+                                    let _ = crate::process::UFS.with(|| crate::process::fresh_regions().iter().all(|&(at, n)| crate::process::zero_blocks(at, n)));
                                     platform::reboot()
                                 })
                             })
@@ -6204,8 +6248,7 @@ pub fn run(mut b: Boot) -> ! {
                 resp.extend_from_slice(b"END\n");
                 queue_pt_response(&mut pt_out_data, &resp);
             } else if cmd.cap == cap_store {
-                // A development door: compiled out of a production build (its `open` check refuses it there anyway).
-                #[cfg(not(ferros_production))]
+                // A development door, and in a production build the install door's store (its `open` check above lets only its put, get, list and remove thru, and only while the device is not installed).
                 {
                 // A name the vault process holds (and the listing, while it serves): its job, the reply when its last call is answered (`vault_job_step`, at the top of a later pass).
                 match vault_job_start(&mut store, cmd.op, cmd.params) {

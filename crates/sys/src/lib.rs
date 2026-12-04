@@ -3791,6 +3791,16 @@ pub mod approve {
         svc(nr::UNLOCK, settings, 21, 0, 0, 0) == 0
     }
 
+    /// "Allow unlocking" (SYS_UNLOCK op 23, the Settings or the Unlock right; docs/FLASHER.md "Updating while locked" (b), docs/SETTINGS.md): the OEM-unlocking flag the bootloader reads, kept in the `frp` partition's last byte, as the kernel last read it. Some(true) on, Some(false) off, None while it is not read (no frp, unreadable, the first seconds of a boot) or without the right.
+    /// Changing it is an approve on the attest screen: `ask(settings, Request { kind: ahau_core::approve::ALLOW_UNLOCK, arg: 1 or 0 }.word())`; the kernel writes it once the attest settles and this reads the new value after.
+    pub fn allow_unlocking(cap: u64) -> Option<bool> {
+        match svc(nr::UNLOCK, cap, 23, 0, 0, 0) {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
     /// The request waiting on the attest screen (SYS_UNLOCK op 17, the Unlock or the Settings right): its word, None when there is none.
     pub fn pending(cap: u64) -> Option<u64> {
         match svc(nr::UNLOCK, cap, 17, 0, 0, 0) {

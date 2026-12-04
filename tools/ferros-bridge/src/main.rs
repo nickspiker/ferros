@@ -13,6 +13,8 @@
 extern crate alloc;
 /// `deaths`: the flash log's recent deaths, their frames named from the processes' ELFs (KERNEL.md "A process that dies").
 mod deaths;
+// The install door (docs/FLASHER.md "The install door").
+mod door;
 mod input;
 /// The flash log: `diag log` rendered, `log-render`, `log-legacy` (LEDGER.md "Reading it").
 // The hold on the device, as the person (docs/STORE.md): `items find | card | get | put | rm | kinds`.
@@ -140,6 +142,7 @@ async fn main() {
         "items" => items::cmd_items(&args[2..]).await,
         // part list | dump <name> <out> | gpt <lu> <primary> <backup>: Android's partitions read block for block thru the development `diag lun`, for the per-unit backups (part.rs).
         "part" => part::cmd(&args[2..]).await,
+        "door" => door::cmd(&args[2..]).await,
         // input tap|hold|swipe|drag|pinch|rotate|key|idle|shot|script …: fingers and keys in shown frames (input.rs, docs/INPUT-INJECT.md).
         "input" => input::cmd(&args[2..]).await,
         // kist stow <capsule.vsf>: the development fallback (KISTS.md "Stowing"): a signed kist capsule kept in the vault and added to the attested person's list with no check by the device's stower and no Stow on its screen, for unattended loops. `ferros send` (tools/ferros-send) is the checked path every script uses.

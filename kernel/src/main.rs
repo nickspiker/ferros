@@ -177,6 +177,10 @@ mod text;
 
 // UFS-backed vault Device (windowed onto the ferros partition), used by shim::entry_genesis.
 mod ufs_device;
+// "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b)): the OEM-unlocking flag in frp, read, and written on the attest screen's approve.
+mod frp;
+// The install door (docs/FLASHER.md "The install door"): what an installer needs over USB while the device is not yet installed, in a production build too.
+mod install;
 
 
 // ---------------------------------------------------------------------------

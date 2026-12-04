@@ -1861,6 +1861,7 @@ dependencies = [
  "fontdue",
  "ihi 0.0.48",
  "manifestus",
+ "sha2",
  "tatau",
  "vsf 0.11.0",
 ]

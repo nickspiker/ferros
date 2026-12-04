@@ -1619,6 +1619,21 @@ pub fn threads_report(out: &mut Vec<u8>) {
     unlock();
 }
 
+/// The processes as typed records (the install door's Read [6], install.rs; the installer checks each process came up without parsing words): per live process [state u8][flags u8][name length u8][name]. State: 0 alive (it has not petted its watchdog: still in its start, or a service that does not pet), 1 running (its main loop has petted its watchdog at least once), 2 ending (ended while a thread of it still runs elsewhere), 3 held off the cores (its arc moving). Flags: bit 0 a kist. In the process table's order.
+pub fn status_records(out: &mut Vec<u8>) {
+    lock();
+    for p in k().procs.iter().flatten() {
+        let state = if p.dying { 2 } else if p.hold.is_some() { 3 } else if p.pets > 0 { 1 } else { 0 };
+        // WHY the bound: a name is the spawner's bytes; a record carries its length in one byte, and no process name comes near 255.
+        let n = p.name.len().min(u8::MAX as usize);
+        out.push(state);
+        out.push(p.kist as u8);
+        out.push(n as u8);
+        out.extend_from_slice(&p.name[..n]);
+    }
+    unlock();
+}
+
 /// The trace, oldest first, as text: time since the first entry in microseconds, the event, the process name and the detail. Then per call: the wait before the server took it, the server's time to the reply, and the caller's wait after the reply before it ran again — the three parts of a round trip.
 /// `all`: every event the ring holds rather than the last 512 (`diag "sched all"`: rayon's yields after a parallel section fill 512 in a few milliseconds).
 pub fn sched_report(out: &mut Vec<u8>, all: bool) {
@@ -2310,7 +2325,7 @@ const SYS_LIGHT: u64 = 21;
 const SYS_POWER: u64 = 22;
 /// ira_key(cap, domain, domain len, out): x0 the Ira capability's token offset, x1/x2 a domain string in the caller's arc (1-64 bytes), x3 a 32-byte buffer that receives `blake3::derive_key("ferros process ira v1 " ‖ domain, ira)`. Returns 32, or ERR (no ira this boot, no capability, bad domain).
 const SYS_IRA: u64 = 23;
-/// unlock(cap, op, seed): x0 the Unlock capability, x1 the op: 0 the state (bit 0 an identity is unlocked, bit 1 the device is bound to one, bit 2 the person key held), 1 unlock the identity whose 32-byte seed is at x2 (the number of entries it has on this device; NOTHING: the device is bound to another identity; ERR: no vault or no ira), 2 lock, 3 bind the device to the unlocked identity, 4 release the device (every identity entry deleted) (0, or ERR), 5 the person's export, 6-9 attest with a tag (`tag_syscall`: unlock by a tag, keep, forget, list), 10 the person key, 11 the identity's doorbell (x2 a word: the state and a change count, rung at every change, `identity_ring`), 13 Android (Settings), 15 remove this device (the identity service, with an approve held), 16-20 attest to approve (`approve_syscall`). AUTH.md.
+/// unlock(cap, op, seed): x0 the Unlock capability, x1 the op: 0 the state (bit 0 an identity is unlocked, bit 1 the device is bound to one, bit 2 the person key held), 1 unlock the identity whose 32-byte seed is at x2 (the number of entries it has on this device; NOTHING: the device is bound to another identity; ERR: no vault or no ira), 2 lock, 3 bind the device to the unlocked identity, 4 release the device (every identity entry deleted) (0, or ERR), 5 the person's export, 6-9 attest with a tag (`tag_syscall`: unlock by a tag, keep, forget, list), 10 the person key, 11 the identity's doorbell (x2 a word: the state and a change count, rung at every change, `identity_ring`), 13 Android (Settings), 15 remove this device (the identity service, with an approve held), 16-21 attest to approve and lock (`approve_syscall`), 23 "Allow unlocking"'s flag (frp.rs). AUTH.md.
 const SYS_UNLOCK: u64 = 24;
 /// pt(cap, op, ptr, len, offset): the kernel's PT commands for the USB driver process (ptlink.rs). `ptr` is an offset in the arc, or `DMA_ADDR | address` inside a DMA region the caller holds. Op 0 hands over a command of `len` bytes at `ptr` (op 3: the same command again, to act once its reply is out) → 0 or ERR (one is already in, or too large). Op 2 says a transfer is moving (the clock policy counts it as activity) → 0. Op 1 copies its reply from `offset` into `len` bytes at `ptr` → the reply's full length, plus bit 32 when the command waits to act and bit 33 when it gave no reply at all; NOTHING while it runs; ERR when none was handed over.
 const SYS_PT: u64 = 25;
@@ -5650,13 +5665,14 @@ fn export_route(p: &Process, f: &Frame) -> Option<Result<usize, ()>> {
 /// - 8 forget (x2 the first `TAG_SHOWN` bytes of a tag's id as op 9 gives them, x3 that length; x3 0: every tag) → how many went;
 /// - 9 list (x2 a buffer, x3 its length) → how many tags are kept, as many `TAG_ENTRY` entries written as the buffer holds whole.
 /// Ops 7-9 are also a Settings holder's (the settings page keeps tags and holds no right to unlock); none acts while nobody is present.
-/// Attest to approve (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"), SYS_UNLOCK ops 16 to 21. Under the kernel lock.
+/// Attest to approve (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"), SYS_UNLOCK ops 16 to 21 and 23. Under the kernel lock.
 /// 16 ask (the Settings right, never a kist): x2 a request's word; taken only while a person is present on a bound device and none waits, with what only the kernel knows checked (a cap the battery takes, Android allowed here for starting into it); the identity locked at once (`unlock` op 2: its keys dropped, the identity service's bell rung) and the attest screen started again over everything (`APPROVE_RESTART`), which shows what is asked. → 0, ERR refused.
 /// 17 the request waiting (Unlock or Settings): its word, 0 none.
 /// 18 is no op (Decline until it was removed, 2026-11-24): ERR.
 /// 19 the "require attest" guards (Settings; reading also Unlock): x2 0 their bits; x2 1 guard x3 on, kept in the device's settings document (no attest: tightening is always safe) → the bits after. Off is an approve (op 16, GUARD_OFF).
 /// 20 take an approval of kind x2 that a process carries out itself (Settings or Unlock): the approved word (the kernel holds it no longer; x3 1 only looks, leaving it held for the process that takes it), NOTHING while it waits on the attest screen, 0 neither.
 /// 21 lock (Settings, never a kist; fgtw::security, the Security page): the identity locked and the attest screen started again, as an ask does, with no request. Only while a person is present. → 0, ERR nobody present.
+/// 23 "Allow unlocking" (Settings or Unlock): the OEM-unlocking flag kept in frp (frp.rs) → 1 on, 0 off, NOTHING not read. Changed only by an approve (op 16, ahau_core::approve::ALLOW_UNLOCK, 1 on or 0 off).
 fn approve_syscall(p: &Process, f: &Frame) -> u64 {
     use ahau_core::approve::{self, Request};
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
@@ -5701,6 +5717,11 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
             0
         }
         17 if settings || unlock_right => APPROVAL.load(Acquire),
+        // 23, "Allow unlocking" (frp.rs; docs/FLASHER.md "Updating while locked" (b)): the OEM-unlocking flag as the service loop last read it from frp: 1 on, 0 off, NOTHING not read (before the loop's first read, no frp, unreadable). Changing it is an approve (op 16, ALLOW_UNLOCK).
+        23 if settings || unlock_right => match crate::frp::flag() {
+            Some(on) => on as u64,
+            None => NOTHING,
+        },
         19 if f.x[2] == 0 && (settings || unlock_right) => crate::settings::GUARDS.load(Acquire),
         19 if f.x[2] == 1 && settings && !p.kist && approve::guard::known(f.x[3]) => {
             let was = crate::settings::GUARDS.fetch_or(1 << f.x[3], AcqRel);
@@ -5757,6 +5778,11 @@ fn approve_settle(r: Result<u64, ()>, unlock: fn(u8, Option<&[u8; 32]>) -> Resul
         approve::START_INTO if req.arg == 0 || crate::service::ANDROID_ALLOWED.load(Relaxed) == 2 => {
             crate::settings::START_ANDROID.store(req.arg == 1, Relaxed);
             keep_settings()
+        }
+        // "Allow unlocking" (frp.rs): written by the service loop on its next pass, outside the kernel lock (a read of the whole partition and two block writes); its flash log line says how it went, and op 23 reads it after.
+        approve::ALLOW_UNLOCK => {
+            crate::frp::want(req.arg == 1);
+            true
         }
         _ if !req.kernel() => {
             APPROVED.store(req.word(), Release);
@@ -7362,8 +7388,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             };
             0
         }
-        // Attest to approve, ops 16 to 20, and the plain lock, op 21 (`approve_syscall`).
-        SYS_UNLOCK if (16..=21).contains(&f.x[1]) => {
+        // Attest to approve, ops 16 to 20, the plain lock, op 21, and "Allow unlocking"'s flag, op 23 (`approve_syscall`).
+        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 => {
             f.x[0] = approve_syscall(p, f);
             // An ask locked the identity.
             identity_bell();
@@ -11849,6 +11875,18 @@ pub fn arcs_report() -> alloc::string::String {
     s
 }
 
+/// A native capsule the kernel image carries (service.rs `USB_CARRIED`, `VAULT_CARRIED`), spawned in a production build too: trusted as the kernel is, since whatever verifies the kernel verifies it (VAULT-OUT.md decision 0; AVB checks the image that holds it on a locked device). The decision of 2026-12-04 (docs/FLASHER.md "Production images"): without it a fresh device, which has no vault and so no `sealed` list, would refuse the usb process and have no install door.
+/// The gate still proves the signature over the bytes; masked code is refused (a carried capsule is native). With `ihi` the oracle's ihi as `spawn_capsule` gives it (the vault process), without it none (the usb process reads none, and a device with no ira yet has no system secret).
+/// `&'static`: only bytes linked into the kernel image come here.
+pub fn spawn_carried(name: &[u8], capsule: &'static [u8], input: &[u8], grants: &[Grant], ihi: bool) -> Result<Outcome, &'static str> {
+    let g = crate::oracle::gate(capsule)?;
+    if g.masked {
+        return Err("gate: a carried capsule is native code");
+    }
+    let ihi = if ihi { Some(crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?) } else { None };
+    spawn(name, &g.code, input, grants, ihi, false, g.text_len, g.fixed | (g.bti as u32) << 8)
+}
+
 /// A signed native capsule spawned with no ihi, for a device that has no ira yet (akita, storage-off until its partitions are backed up: board.rs). The gate still proves the signature over the content; only the oracle's ihi is missing, since it needs the system secret the ira gives. Masked code is refused (its seal needs that secret too), and so is everything on a production build.
 pub fn spawn_capsule_no_ihi(name: &[u8], capsule: &[u8], input: &[u8], grants: &[Grant]) -> Result<Outcome, &'static str> {
     let g = crate::oracle::gate(capsule)?;
@@ -11865,14 +11903,28 @@ pub fn spawn_capsule_no_ihi(name: &[u8], capsule: &[u8], input: &[u8], grants: &
 /// Whether every run was written; it stops at the first refusal.
 /// Under the UFS lock (`UFS`) for the whole of it, so no other UFS command runs between the runs or writes the bounce they share.
 pub fn zero_blocks(at: u64, count: u64) -> bool {
-    UFS.with(|| zero_blocks_held(at, count))
-}
-fn zero_blocks_held(at: u64, count: u64) -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
     let Some((first, blocks)) = crate::ufs_device::part() else { return false };
+    zero_blocks_in(first as u64, blocks as u64, at, count)
+}
+
+/// `zero_blocks` in a partition named by its first block and its length rather than the one `locate` found: the install door's carve (install.rs), whose new partition this boot has not located.
+pub fn zero_blocks_in(first: u64, blocks: u64, at: u64, count: u64) -> bool {
+    UFS.with(|| zero_blocks_held(first, blocks, at, count))
+}
+
+/// The regions a ferros partition starts blank in, each (its first block in the partition, its blocks): the flash log's ring (both copies), the kernel vault's two mirrors, and the start of each of the vault process's two mirrors (payloads/vault: halves 2^21 blocks apart, MIRROR 2^17 blocks, what its own FRESH zeroes). `vault fresh` zeroes them for the owner's fresh start; the install door's carve zeroes them in a new partition.
+pub fn fresh_regions() -> [(u64, u64); 4] {
+    let (l, ln) = crate::flashlog::ring_region();
+    let (k, kn) = crate::kvault::regions();
+    let w = WINDOWS[0].offset;
+    [(l, ln), (k, kn), (w, 1 << 17), (w + (1 << 21), 1 << 17)]
+}
+
+fn zero_blocks_held(first: u64, blocks: u64, at: u64, count: u64) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
     // WHY the bound: the regions are the kernel's own constants, but the partition is the GPT's; a region past its end would zero whatever follows the partition.
     // PROOF of no overflow: at and count are below 2^32 (block numbers of a partition the GPT gives as u32).
-    if at + count > blocks as u64 {
+    if at + count > blocks {
         return false;
     }
     let u = ferros_hal::ufs::UfsController::new(0x1320_0000);

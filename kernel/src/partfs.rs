@@ -65,6 +65,28 @@ fn find_locked(name: &str) -> Option<Part> {
     None
 }
 
+/// The slot whose Android firmware the drivers read, `modem_<s>` and `vendor_<s>` (service.rs grants): the one whose `vendor` super's metadata lists. The installer's base flash writes the slot the device runs at install (it never switches slots) and `fastboot update` leaves only that slot's logical partitions in super, so that is where the base build's firmware is; an A/B update of ferros later boots the other slot, and the firmware stays where it was put (docs/FLASHER.md "Which slot's vendor"). When both slots list one (a development device Android still updates), or neither reads, the board's development slot: akita b, husky a, as the grants were fixed before 2026-12-04.
+/// Found once, at the first spawn that needs it, and kept: 1 a, 2 b.
+pub fn firmware_slot() -> u8 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static SLOT: AtomicU8 = AtomicU8::new(0);
+    match SLOT.load(Ordering::Acquire) {
+        1 => return b'a',
+        2 => return b'b',
+        _ => {}
+    }
+    let (a, b) = (logical_extents("vendor_a").is_ok(), logical_extents("vendor_b").is_ok());
+    let s = match (a, b) {
+        (true, false) => b'a',
+        (false, true) => b'b',
+        _ if crate::board::akita() => b'b',
+        _ => b'a',
+    };
+    crate::flashlog::line(&alloc::format!("firmware slot: {} (vendor_a in super {a}, vendor_b {b}): the modem and vendor partitions the drivers read", s as char));
+    SLOT.store(if s == b'a' { 1 } else { 2 }, Ordering::Release);
+    s
+}
+
 /// The extents of a logical partition inside `super` (Android's dynamic partitions, liblp metadata_format.h), read-only: the geometry at byte 4096 (magic "gDla"), slot 0's metadata header at byte 12288 (magic "0PLA": tables descriptors at 80 partitions, 92 extents, each {offset, count, entry size}, the tables after the header), the partition entry by name (name[36], attributes, first extent, extent count, group), and its extents (u64 sectors, u32 type, u64 first sector, u32 source; 512-byte sectors). Each extent must be linear, on `super` itself, 4 KiB aligned; anything else is refused, not guessed at. The metadata's checksums are not checked: it is read only to find an ext4 filesystem that checks itself.
 pub fn logical_extents(name: &str) -> Result<Vec<Part>, String> {
     crate::process::UFS.with(|| logical_extents_locked(name))
