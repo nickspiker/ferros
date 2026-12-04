@@ -13,6 +13,9 @@
 //! [`Writer`] makes one (the puck's side); [`check`] refuses any list with an unknown kind, a body of the wrong length, a bad colour or a bound passed, whole (the display's side: the last good list stays); [`draw::draw`] draws a checked list.
 #![no_std]
 
+// The square's scratch is a Vec (rt.rs `scratch`): every puck links an allocator (ferros_heap).
+extern crate alloc;
+
 pub mod draw;
 pub mod fmt;
 pub mod square;

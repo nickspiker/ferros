@@ -6,6 +6,7 @@
 //! The place: a GPS fix taken only when the person granted GPS (a claim, released at the first fix or after `FIX_GIVE_UP_S`), rounded to the ~10 km cell (ferros_weather's grid) before it is kept, and kept in the puck's own vault domain as a VSF document; the finer fix never leaves the process's memory.
 
 use crate::{call, OSC};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use ferros_sys::{cap, freq, now};
 
@@ -205,31 +206,26 @@ pub fn bell() -> u64 {
 struct Held {
     held: u64,
     shown: Option<(u64, u64)>,
-    scratch: (usize, usize),
+    scratch: Vec<u64>,
 }
-static mut HELD: Held = Held { held: 0, shown: None, scratch: (0, 0) };
+static mut HELD: Held = Held { held: 0, shown: None, scratch: Vec::new() };
 /// The square's slot as a handle: a puck's surface slot (ferros_kist `slots`).
 type Square = ferros_sys::Handle<{ ferros_sys::kist::SURFACE }>;
 /// The porch every slot starts with (cachemap SURFACE_PORCH): offsets in a SHOW are past it.
 const PORCH: u64 = 64;
 
-/// The scratch at least `bytes` long: the arc grown at its top (the scratch is always the arc's last bytes, nothing else of the puck grows it), or given back down to twice what is needed when it holds more than eight times it. None when the kernel refuses the growth.
+/// The scratch at least `bytes` long, from the heap (a Vec kept across squares, grown as a circle grows and given back down to twice what is needed when it holds more than eight times it). Until 2026-12-03 it was the arc's top, grown and shrunk here, while the no-ceilings heap (ferros_heap) grew and shrank the same top: each chopped the other's memory, and Tide, the one puck whose heap grows after its scratch exists, faulted and then panicked in its allocator (the owner: "Why does tide keep crashing?"). One owner of the arc's top now: the heap.
 fn scratch(h: &mut Held, bytes: usize) -> Option<&'static mut [u64]> {
-    if h.scratch.1 < bytes {
-        let (top, was) = ferros_sys::arc::grow(bytes - h.scratch.1).ok()?;
-        // The first growth starts the scratch; a later one extends it in place (the arc's top was the scratch's end).
-        if h.scratch.1 == 0 || h.scratch.0 + h.scratch.1 != was {
-            h.scratch = (was, top - was);
-        } else {
-            h.scratch.1 = top - h.scratch.0;
-        }
-    } else if h.scratch.1 > 8 * bytes {
-        if let Ok((top, _)) = ferros_sys::arc::shrink(h.scratch.0 + 2 * bytes) {
-            h.scratch.1 = top - h.scratch.0;
-        }
+    let words = bytes / 8;
+    if h.scratch.len() < words {
+        h.scratch.try_reserve_exact(words - h.scratch.len()).ok()?;
+        h.scratch.resize(words, 0);
+    } else if h.scratch.len() > 8 * words {
+        h.scratch.truncate(2 * words);
+        h.scratch.shrink_to_fit();
     }
-    // SAFETY: [scratch.0, scratch.0 + scratch.1) is the arc's own top, grown for this alone and zeroed by the kernel; nothing else of the process holds it.
-    Some(unsafe { core::slice::from_raw_parts_mut((ferros_sys::arc_base() as usize + h.scratch.0) as *mut u64, bytes / 8) })
+    // SAFETY: the Vec lives in `HELD` for the process's life and is resized only here, between squares; the slice handed out is used before the next call.
+    Some(unsafe { core::slice::from_raw_parts_mut(h.scratch.as_mut_ptr(), words) })
 }
 
 /// Where the next square of `bytes` goes: at the slot's start when that clears the one the display has, else just past it (the two never overlap, so the display reads a whole square while the next is drawn).
