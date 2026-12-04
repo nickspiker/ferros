@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "allow unlocking",
         Msg::AllowUnlockingUnread => "allow unlocking: not read yet",
         Msg::AllowUnlockingAsks => "asks for an approve on the attest screen",
-        Msg::AllowUnlockingNote => "off, this phone's bootloader cannot be unlocked by anyone, including you;\non, fastboot flashing unlock is allowed and erases the phone",
+        Msg::AllowUnlockingNote => "off, this device's bootloader cannot be unlocked by anyone, including you;\non, fastboot flashing unlock is allowed and erases the device",
         Msg::StartInto => "start into",
         Msg::StartIntoNote => "Android: ferros starts, you attest,\nthen it restarts into Android",
         Msg::StartAndroidNow => "start Android now",
