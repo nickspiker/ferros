@@ -6,7 +6,7 @@
 //! - **Grid** (version 6, from the measured run on the Pro, 2026-12-03: nothing above the noise past 84 px from the centre): fine squares (`FINE_LOG`: a 64th of the width, 21 px) on a pitch of their size over the square `GRID_HALF` squares (168 px) each side of the centre, 16 by 16, each red, then green, then blue alone at the panel's full code, two fresh samples each (`cal: sweep red|green|blue`), the host averaging.
 //! - **End**: the whole grid, then `cal: sweep done: grid`; no end test, the extent being the measured reach with margin. A finger landing anywhere in the window, or the window going behind (the controls shown), stops it (`cal: sweep stopped at grid position ...: a finger or the controls`).
 //!
-//! The patches are the panel's own codes: the window is shown as `BAKED` while the sweep runs (each channel the panel's code, Q16 of its top, 65472 the top), no dither, square edges, everything else black.
+//! The patches are the panel's own codes: the window is shown as `BAKED` with the `PANEL` mode bit while the sweep runs (each channel the panel's code, Q16 of its top, 65472 the top; the display's present passes them thru untouched), no dither, square edges, everything else black.
 //! Fresh: a raw sample (type 54) new to the mailbox, stamped by the AoC at least `SETTLE` after the patch was shown (its integration, 200 ms by the raw report's float 8 as guessed, all after the show), when the AoC's stamps are on ferros's counter; else, by count alone, the first new sample after a show is passed over.
 //! No timer: every wait is on the main thread's bell, which the mailbox's thread rings at each publish.
 
@@ -91,9 +91,9 @@ impl Sweep {
         Some((((x0 + x1) >> 1), ((y0 + y1) >> 1)))
     }
 
-    /// The box `c` presented, the window as `BAKED`.
+    /// The box `c` presented, the window as `BAKED` codes of the panel's own (`window::PANEL`: the display's present passes them thru untouched since 2026-12-04, when `BAKED` alone became working values).
     fn present(&mut self, c: (usize, usize, usize, usize)) {
-        window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::APP, window::BAKED, (c.0 as u16, c.1 as u16, (c.2 - c.0) as u16, (c.3 - c.1) as u16), window::OPAQUE);
+        window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::APP, window::BAKED, (c.0 as u16, c.1 as u16, (c.2 - c.0) as u16, (c.3 - c.1) as u16), window::OPAQUE | window::PANEL);
         self.shown_at = ferros_sys::now();
     }
 
@@ -205,6 +205,21 @@ fn block_line(head: &str, k: usize, b: &light::Block, tail: &str) -> String {
 /// Eagle time now in nanoseconds (Eagle seconds are SI seconds; ferros_sys `eagle_now` counts hydrogen periods).
 fn eagle_ns() -> i64 {
     (ferros_sys::eagle_now() as i128 * 1_000_000_000 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128) as i64
+}
+
+/// The white field (version 10; owner, 2026-12-04, the i1 Pro on the glass measuring the panel's white and greys): the whole window white at the full code (all three primaries, as the sweep's white reference), nothing else drawn, held until a finger lands anywhere in the window (or it goes behind). The caller draws the working window again after.
+pub fn white(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) {
+    let mut sw = Sweep::new(grants, display, base, w, h, view);
+    sw.show_box(0, 0, w as i64, h as i64, WHITE);
+    sw.say("cal: white held\n");
+    loop {
+        let seen = BELL.load(Ordering::Acquire);
+        if STOP.load(Ordering::Acquire) || BEHIND.load(Ordering::Acquire) {
+            break;
+        }
+        ferros_sys::wait_world(&BELL, seen, 0);
+    }
+    sw.say("cal: white released\n");
 }
 
 /// Capture `k` (version 9; owner, 2026-12-04, the illuminant calibration against a Sekonic: RGB panels and tungsten): the whole window black (the meter and the buttons gone, nothing lit), the light box read until the gain settles (`settle`, as the sweep's floor), then two lines each for the raw block, the light block (type 9) and the rear spectral block (type 12, the VD6282, which faces the table), and `cal: capture A#<k> done`. `k` counts from 0 since Cal started, so the owner's Sekonic scans match by order. The caller draws the working window again after.

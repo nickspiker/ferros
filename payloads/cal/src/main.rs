@@ -1,6 +1,6 @@
 //! Cal, the light sensors' calibration kist (owner, 2026-12-03: calibrated lights and a Sekonic spectrometer on the bench, the device's light sensors read beside them; then "Need readouts too and likely a cute auto expose would be fine too. I'm not super keen on flying blind. you can make them scale with the RU's and keep them near the bottom buttons.").
 //!
-//! - **The screen**: the upper two thirds black, always (the front sensor sits under the top of the panel), the meter in a band at the bottom, and under it two buttons, "capture" and "sweep" (version 9), in fluor's look (a squircle in fluor's button fill, lit in its held fill while a finger is down on it; owner, 2026-12-04: "why do I have two buttons?", so the capture button went, the sweep's floor and full fields logging what a capture did).
+//! - **The screen**: the upper two thirds black, always (the front sensor sits under the top of the panel), the meter in a band at the bottom, and under it three buttons, "capture", "sweep" (version 9) and "white" (version 10: the whole window white at full code until a tap anywhere, for the i1 Pro on the glass), in fluor's look (a squircle in fluor's button fill, lit in its held fill while a finger is down on it; owner, 2026-12-04: "why do I have two buttons?", so the capture button went, the sweep's floor and full fields logging what a capture did).
 //!   Every size is in the RU: the span (2wh/(w+h)) over 2^6, times the person's app scale (preference 14, 2^(s/64), as fluor's).
 //!   The button sits inside the app's circle (`window::circle`), where nothing of the system's covers it.
 //! - **The meter**: each block's newest floats, small and dim, a row or two a block (raw light, light, the fusion's info, proximity, the spectral counts and the rest), the raw report's named by the measured map (`RAW_NAMES`: lux, clear, red, green, blue, IR, wide), then the exposure row: its gain word and integration time and which values sit at their full scale (`sat`).
@@ -70,17 +70,19 @@ const METER_DIGITS: i32 = 4;
 static BELL: AtomicU64 = AtomicU64::new(0);
 /// The window is behind (the display's op 62): nothing is drawn and no touch is read.
 static BEHIND: AtomicBool = AtomicBool::new(false);
-/// The button a finger is down on (the touch thread's): 0 none, else `CAPTURE + 1` or `SWEEP + 1`.
+/// The button a finger is down on (the touch thread's): 0 none, else its index plus one.
 static LIT: AtomicU8 = AtomicU8::new(0);
 /// The taps on sweep so far.
 static SWEEPS: AtomicU32 = AtomicU32::new(0);
 /// The taps on capture so far.
 static TAPS: AtomicU32 = AtomicU32::new(0);
+/// The taps on white so far.
+static WHITES: AtomicU32 = AtomicU32::new(0);
 /// A sweep is running (the touch thread then takes any finger landing in the window as its stop), and one was asked to stop.
 static SWEEPING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 /// What the threads share, set before they start and never written after: the grants, the surface's base, the buttons, the view.
-static mut SHARED: Option<(u64, u64, [Button; 2], Option<View<S_VIEW>>)> = None;
+static mut SHARED: Option<(u64, u64, [Button; 3], Option<View<S_VIEW>>)> = None;
 static mut TOUCH_STACK: [u8; 1 << 13] = [0; 1 << 13];
 static mut EVENTS_STACK: [u8; 1 << 13] = [0; 1 << 13];
 static mut BOX_STACK: [u8; 1 << 13] = [0; 1 << 13];
@@ -90,7 +92,7 @@ fn ring() {
     ferros_sys::wake(&BELL, 1 << 4);
 }
 
-fn shared() -> (u64, u64, [Button; 2], Option<View<S_VIEW>>) {
+fn shared() -> (u64, u64, [Button; 3], Option<View<S_VIEW>>) {
     unsafe { *(&raw const SHARED) }.unwrap()
 }
 
@@ -105,10 +107,11 @@ fn while_behind() {
     }
 }
 
-/// The buttons, by index, and their labels: sweep alone in version 7 (owner, 2026-12-04: "why do I have two buttons?"), capture back beside it in version 9 for the illuminant calibration.
+/// The buttons, by index, and their labels: sweep alone in version 7 (owner, 2026-12-04: "why do I have two buttons?"), capture back beside it in version 9 for the illuminant calibration, white in version 10 (a full white field held for the i1 Pro on the glass).
 const CAPTURE: usize = 0;
 const SWEEP: usize = 1;
-const LABELS: [&[u8]; 2] = [b"capture", b"sweep"];
+const WHITE: usize = 2;
+const LABELS: [&[u8]; 3] = [b"capture", b"sweep", b"white"];
 
 /// A button's place on the glass, from its size and the RU.
 #[derive(Clone, Copy)]
@@ -122,12 +125,13 @@ struct Button {
 }
 
 impl Button {
-    /// Button `k` (capture left, sweep right) 12 RU wide and 4 high, 2 RU apart about the centre, their bottoms 8 RU above the glass's bottom: inside the app's circle and above the helm's wedges on the Pro (they take the rows below 2825 of 2992).
+    /// Button `k` (capture, sweep, white, left to right) 12 RU wide and 4 high, 2 RU apart, the row centred, their bottoms 8 RU above the glass's bottom: inside the app's circle and above the helm's wedges on the Pro (they take the rows below 2825 of 2992).
     fn place(w: usize, h: usize, k: usize) -> Button {
         let span = 2 * w * h / (w + h);
         let ru = ((span >> 6) as f32 * libm::exp2f(ferros_sys::pref(ferros_sys::PREF_SCALE) as i8 as f32 / (1 << 6) as f32)) as usize;
         let (bw, bh) = (ru * 12, ru << 2);
-        let x0 = if k == CAPTURE { w / 2 - ru - bw } else { w / 2 + ru };
+        let row = LABELS.len() * bw + (LABELS.len() - 1) * (ru << 1);
+        let x0 = (w - row) / 2 + k * (bw + (ru << 1));
         Button { x0, y0: h - (ru << 3) - bh, w: bw, h: bh, ru }
     }
     fn holds(&self, x: usize, y: usize) -> bool {
@@ -355,7 +359,7 @@ extern "C" fn touch_thread(_: u64) -> ! {
                 1 => on[id] = if hit(x, y) == on[id] { on[id] } else { 0 },
                 _ => {
                     if on[id] != 0 && hit(x, y) == on[id] {
-                        if on[id] as usize == CAPTURE + 1 { &TAPS } else { &SWEEPS }.fetch_add(1, Ordering::Release);
+                        [&TAPS, &SWEEPS, &WHITES][on[id] as usize - 1].fetch_add(1, Ordering::Release);
                         rang = true;
                     }
                     on[id] = 0;
@@ -413,7 +417,7 @@ extern "C" fn box_thread(_: u64) -> ! {
 }
 
 /// The whole window drawn again in working values: black, the button, the meter on its next look.
-fn draw_rest(display: u64, base: u64, w: usize, h: usize, buttons: &[Button; 2], lit: u8) {
+fn draw_rest(display: u64, base: u64, w: usize, h: usize, buttons: &[Button; 3], lit: u8) {
     Surf::fill64(window::PORCH, (w * h) as u64, 0);
     window::show_full(display, base, 0, 0, w as u16, h as u16, window::APP, window::WORKING, (0, 0, w as u16, h as u16), window::OPAQUE);
     for (k, b) in buttons.iter().enumerate() {
@@ -443,7 +447,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     if view.is_none() {
         ferros_sys::console(grants, b"cal: no light mailbox (a kernel from before 2026-12-03, or no handle at slot 11): the meter and a sweep say so\n");
     }
-    let buttons = [Button::place(w, h, CAPTURE), Button::place(w, h, SWEEP)];
+    let buttons = [Button::place(w, h, CAPTURE), Button::place(w, h, SWEEP), Button::place(w, h, WHITE)];
     unsafe { SHARED = Some((grants, base, buttons, view)) };
     // Black everywhere, the buttons and the meter over it, the whole window shown once.
     Surf::fill64(window::PORCH, (w * h) as u64, 0);
@@ -457,24 +461,27 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             ferros_sys::console(grants, b"cal: a thread did not start\n");
         }
     }
-    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor\n");
+    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds a white field until the next tap\n");
     let mut lit = 0u8;
-    let (mut swept, mut captured) = (0u32, 0u32);
+    let (mut swept, mut captured, mut whited) = (0u32, 0u32, 0u32);
     // The sequence the meter shows (none yet, and none again after the window was behind or a sweep: drawn whole then).
     let mut shown: Option<u64> = None;
     loop {
         let seen = BELL.load(Ordering::Acquire);
-        let (sweeps, taps) = (SWEEPS.load(Ordering::Acquire), TAPS.load(Ordering::Acquire));
-        if swept != sweeps || captured != taps {
+        let (sweeps, taps, whites) = (SWEEPS.load(Ordering::Acquire), TAPS.load(Ordering::Acquire), WHITES.load(Ordering::Acquire));
+        if swept != sweeps || captured != taps || whited != whites {
             // A capture counts from 0 since Cal started (the owner's Sekonic scans match by order).
             let k = (captured != taps).then_some(captured);
+            let white = k.is_none() && whited != whites;
             swept = sweeps;
             captured = taps;
+            whited = whites;
             if !BEHIND.load(Ordering::Acquire) {
                 STOP.store(false, Ordering::Release);
                 SWEEPING.store(true, Ordering::Release);
                 match k {
                     Some(k) => sweep::capture(grants, display, base, w, h, &view, k),
+                    None if white => sweep::white(grants, display, base, w, h, &view),
                     None => sweep::run(grants, display, base, w, h, &view),
                 }
                 SWEEPING.store(false, Ordering::Release);
@@ -484,6 +491,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 // A tap that stopped a run is not a press of anything.
                 SWEEPS.store(swept, Ordering::Release);
                 TAPS.store(captured, Ordering::Release);
+                WHITES.store(whited, Ordering::Release);
             }
         }
         let l = LIT.load(Ordering::Acquire);
