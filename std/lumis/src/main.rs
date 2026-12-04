@@ -155,8 +155,75 @@ static CLIP: Mutex<Option<Clip>> = Mutex::new(None);
 /// The stacked CLIP recording, if any (`stack::Stack`): the camera thread starts it and hands it each completed exposure, and whatever ends Lumis seals it (`seal_at_exit`).
 static STACK: Mutex<Option<stack::Stack>> = Mutex::new(None);
 
+/// The ranger's session, open ready for Lumis's life (the owner, 2026-12-03: "keep it hot but sleeping and ideally do the bringup during the menu so it's instant once the user picks a cam"; the camera session, the same day: the driver no longer exits while a session lives, so every camera close and re-open for a shutter change lands on the same driver). Opened at the launch (`ranger_open`), closed as Lumis ends.
+static RANGER: Mutex<Option<camera::Ranging>> = Mutex::new(None);
+
+/// Whether the ranger is read now (the focus screen showing): the camera pass sets it and rings `RANGER_BELL`; the ranger thread reads frames while it is set, a cycle thru sleep each (about 130 ms in ready mode), and hands the centre distance to lumis_core (`platform::set_range_mm`).
+static RANGER_WANTED: AtomicBool = AtomicBool::new(false);
+static RANGER_BELL: std::sync::Condvar = std::sync::Condvar::new();
+static RANGER_WAIT: Mutex<()> = Mutex::new(());
+
+/// The ranger thread: frames while wanted, the centre distance from the four middle zones with a good range (the least of them: the nearest thing under the middle of the frame); none when no zone has one. A session the driver lost (its restart) is opened again.
+fn ranger_reads() {
+    loop {
+        {
+            let mut g = RANGER_WAIT.lock().unwrap();
+            while !RANGER_WANTED.load(Ordering::Relaxed) {
+                g = RANGER_BELL.wait(g).unwrap();
+            }
+        }
+        let mut r = RANGER.lock().unwrap();
+        let Some(session) = r.as_mut() else { return };
+        match session.frame() {
+            Some(f) => {
+                let side = f.side;
+                let mid = [(side / 2 - 1, side / 2 - 1), (side / 2 - 1, side / 2), (side / 2, side / 2 - 1), (side / 2, side / 2)];
+                let mm = mid.iter().map(|&(y, x)| f.zone(y, x)).filter(|z| z.good() && z.mm > 0).map(|z| z.mm as u16).min();
+                lumis_core::platform::set_range_mm(mm);
+            }
+            None => {
+                lumis_core::platform::set_range_mm(None);
+                *r = camera::Endpoint::at_slot(CAMERA).range_open(0, 0);
+                println!("lumis: the ranger's session {}", if r.is_some() { "opened again" } else { "gone, and not opened again: no distances" });
+                if r.is_none() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The ranger read while `wanted` (the focus screen): the thread rung when it turns on.
+fn ranger_want(wanted: bool) {
+    if RANGER_WANTED.swap(wanted, Ordering::Relaxed) != wanted {
+        if !wanted {
+            lumis_core::platform::set_range_mm(None);
+        }
+        let _g = RANGER_WAIT.lock().unwrap();
+        RANGER_BELL.notify_all();
+    }
+}
+
+/// The ranger's session opened ready, when the device has one and the driver answers; said either way.
+fn ranger_open() {
+    if !sys::held(CAMERA) {
+        return;
+    }
+    match camera::Endpoint::at_slot(CAMERA).range_open(0, 0) {
+        Some(r) => {
+            println!("lumis: the ranger's session open, ready (generation {})", r.generation());
+            *RANGER.lock().unwrap() = Some(r);
+            std::thread::Builder::new().name("ranger".into()).spawn(ranger_reads).expect("the ranger thread");
+        }
+        None => println!("lumis: no ranger session (the driver refused or did not answer): no distances"),
+    }
+}
+
 /// lumis_core `set_before_exit`: a clip recording sealed before Lumis ends, so the Exit button (the UI thread) or an error never leaves one open. The camera thread never ends Lumis while it holds `CLIP` (it seals a clip itself before each of its own exits), so this waits at most for the frame in hand.
 fn seal_at_exit() {
+    if let Some(r) = RANGER.lock().unwrap().take() {
+        r.close();
+    }
     if let Some(c) = CLIP.lock().unwrap().take() {
         end_clip(c, None, "Lumis ending");
     }
@@ -2506,6 +2573,7 @@ impl Lumis {
         let (vault, opened) = (self.vault.clone(), self.opened.clone());
         if std::thread::Builder::new().name("lumis-camera".into()).spawn(move || camera_service(cam, calibration, vault, opened)).is_err() {
             println!("lumis: no thread for the camera; back to the menu");
+            ranger_want(false);
             self.screen = Screen::Menu;
         }
     }
@@ -2694,6 +2762,7 @@ impl FluorApp<G2t16> for Lumis {
                 }
                 Some(Opened::Failed(why)) => {
                     println!("lumis: back to the menu ({why})");
+                    ranger_want(false);
                     self.screen = Screen::Menu;
                     self.menu_dirty = true;
                 }
@@ -2783,6 +2852,7 @@ impl FluorApp<G2t16> for Lumis {
                 let mut layers = planes.layers();
                 layers.develop_on_host = on_host;
                 let pass = app::ui_frame_layers(ui, &mut layers, Buttons::default(), gravity.unwrap_or(UPRIGHT), self.finger);
+                ranger_want(ui.focus_visible);
                 if pass.develop.is_some() {
                     self.develop = pass.develop;
                 }
@@ -3101,6 +3171,7 @@ fn main() {
         let _ = VAULT.set(v.clone());
     }
     let cameras = list();
+    ranger_open();
     // The menu drawn as ink (lumis_core `ui::draw::set_ink`): the CPU draws its words and lines, the GPU (or, without one, the CPU) the splash and the slots under them.
     lumis_core::ui::draw::set_ink(true);
     // The camera's integrator keeps its shared memory in the GPU block when the GPU is open (lumis_core `platform::set_shared_place`, `gpu::shared_place`), where the GPU stacks each frame.

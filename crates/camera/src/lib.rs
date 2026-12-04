@@ -9,10 +9,14 @@
 
 pub mod list;
 pub mod wire;
+pub mod ranger;
 #[cfg(target_os = "ferros")]
 pub mod stream;
 
 pub use list::{parse_list, Camera};
 pub use wire::*;
+pub use ranger::{RangeFrame, Zone};
+#[cfg(target_os = "ferros")]
+pub use ranger::Ranging;
 #[cfg(target_os = "ferros")]
 pub use stream::{Ask, Endpoint, Frame, Plane, Refused, Slit, Stream};

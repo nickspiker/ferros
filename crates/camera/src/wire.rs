@@ -328,3 +328,10 @@ mod tests {
         assert!(parse_frame(&r[..r.len() - 1]).is_none());
     }
 }
+/// The laser ranger's session (docs/CAMERA.md "The laser ranger"): RANGE_OPEN `[14][hz][integration]` answers `[0][generation]` (hz 0: ready, booted and asleep, a read on each frame asked; 1 to 15 a second); RANGE_FRAME `[15][after u32 LE][generation]` answers the newest frame past `after` (`RANGE_REPLY` bytes: status, its count, the die's temperature, the zones, then each zone); RANGE_CLOSE `[16][generation]`.
+pub const OP_RANGE_OPEN: u8 = 14;
+pub const OP_RANGE_FRAME: u8 = 15;
+pub const OP_RANGE_CLOSE: u8 = 16;
+/// The most zones a frame has (8 x 8), and a RANGE_FRAME reply's length: status, count (u32), temperature, zones, then each zone's distance (i16, mm), status, sigma (u16, mm), reflectance (u8, percent) and signal (u16, kcps a SPAD).
+pub const RANGE_ZONES: usize = 64;
+pub const RANGE_REPLY: usize = 5 + 2 + 8 * RANGE_ZONES;

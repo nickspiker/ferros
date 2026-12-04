@@ -46,6 +46,11 @@ impl Endpoint {
         (n != ferros_sys::ERR).then_some(n as usize)
     }
 
+    /// `call`, for the ranger's session (ranger.rs).
+    pub(crate) fn call_raw(&self, msg: &[u8], reply: &mut [u8]) -> Option<usize> {
+        self.call(msg, reply)
+    }
+
     /// The driver's list: a `Camera` per readout it can stream (none: a device whose cameras ferros does not drive yet), or why it did not answer.
     pub fn list(&self) -> Result<Vec<Camera>, String> {
         // The list is a few KiB (nine readouts on the Pro); 64 KiB leaves room for every camera a device could carry.
