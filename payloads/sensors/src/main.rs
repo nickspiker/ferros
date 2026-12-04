@@ -3,10 +3,11 @@
 //! The kernel keeps the AoC's start — its rails, the firmware through GSA and Trusty: secure-world calls it makes on the `sensors` switch's word (decision 2, 2026-11-01: no FF-A door for EL0). This process turns the switch on, waits for the AoC to come online, then holds the whole conversation: the kernel has no USF of its own. Should it end, init's keeper starts another.
 //!
 //! Spawn: ferros-bridge spawn sensors.bin --name sensors --dma aoc-ipc --hw aoc-mbox --store aoc --sensors --power sensors
-//! Grant slots: 0 console, 1 the AoC's IPC block (`aoc-ipc`), 2 its mailboxes (`aoc-mbox`), 3 the vault scope `aoc.` (the registry scripts), 4 the Sensors right (publish), 5 the `sensors` power switch, 6 the AoC's a32 mailbox line (`aoc-mbox-a32`: the kernel adds it after the Sensors right's holder's last slot, as it adds pcie1's line), 7 the motion mailbox's writer's region (`motion-mailbox`, added the same way since 2026-11-19), 8 the thermometer's (`thermo-mailbox`, since 2026-11-20).
+//! Grant slots: 0 console, 1 the AoC's IPC block (`aoc-ipc`), 2 its mailboxes (`aoc-mbox`), 3 the vault scope `aoc.` (the registry scripts), 4 the Sensors right (publish), 5 the `sensors` power switch, 6 the AoC's a32 mailbox line (`aoc-mbox-a32`: the kernel adds it after the Sensors right's holder's last slot, as it adds pcie1's line), 7 the motion mailbox's writer's region (`motion-mailbox`, added the same way since 2026-11-19), 8 the thermometer's (`thermo-mailbox`, since 2026-11-20), 9 the light sensors' (`light-mailbox`, since 2026-12-03).
 //!
 //! The motion mailbox (ferros_sys::mailbox, ferros_mailbox::motion; docs/SENSORS.md "The motion mailbox"; owner, 2026-11-19: "same with accelerometer, mic, etc."): gravity, its last two samples, the field and the accelerometer, published with each sample of any, for any number of readers waiting on it, none of them calling this process.
 //! The thermo mailbox (ferros_mailbox::thermo; docs/SENSORS.md "The thermo mailbox"; owner, 2026-11-20): the IR thermometer's object and sensor temperatures and every float of its samples, both ranges, published with each sample of either.
+//! The light mailbox (ferros_mailbox::light; docs/SENSORS.md "The light mailbox"; owner, 2026-12-03, for the calibration): the TMD3719's raw light, light, fusion info and proximity and the VD6282's spectral samples, every float as the AoC sends it, published with each sample of any.
 //! The block the kernel reads stays as it was (SYS_FACTS, SYS_LIGHT, the wake rule).
 #![no_std]
 #![no_main]
@@ -29,6 +30,8 @@ pub const S_DOORBELL: u64 = 6;
 pub const S_MOTION: u64 = 7;
 /// The thermometer's mailbox's writer's region, which the kernel hands with the Sensors right after motion's.
 pub const S_THERMO: u64 = 8;
+/// The light sensors' mailbox's writer's region, which the kernel hands with the Sensors right after the thermometer's.
+pub const S_LIGHT: u64 = 9;
 
 global_asm!(
     r#"
@@ -84,6 +87,8 @@ const GRAVITY_MS: u64 = 10;
 const ACCEL_MS: u64 = 1 << 4;
 /// The IR thermometer's batching (2026-11-20): the AoC samples it at its own fixed rates whatever period is asked (64 a second in the normal range, 20 in the extended: their sensor info's least and most delay are one value) and holds the samples up to 2^9 ms, so each range wakes this process about twice a second (docs/SENSORS.md "The thermo mailbox").
 const THERMO_MS: u64 = 1 << 9;
+/// The front light sensor's period and batching (2026-12-03, the light mailbox): asked every 2^7 ms, held by the AoC up to 2^9 ms, so the three streams wake this process about twice a second as the thermometer's do; a capture reads the newest sample, at most half a second old.
+const LIGHT_MS: u64 = 1 << 7;
 
 pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
@@ -165,6 +170,20 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             }
         }
     }
+    // The front light sensor for the light mailbox (2026-12-03), its three reports, continuous (on change where the AoC refuses continuous), batched up to `THERMO_MS`: no unsubscribe is known in USF, so they stream from here on (docs/SENSORS.md "The light mailbox").
+    // Found by their names in the AoC's firmware; another board has no such part, and those blocks stay empty. Proximity and spectral are subscribed above and fill their blocks too.
+    for name in ["TMD3719 Ambient Light Raw", "TMD3719 Ambient Light", "ALSP Fusion Info"] {
+        match usf::find_exact(name) {
+            Some(h) => {
+                if usf::subscribe_batched(h, LIGHT_MS, THERMO_MS, 1, false, &mut out) == 0 {
+                    usf::subscribe_batched(h, LIGHT_MS, THERMO_MS, 2, false, &mut out);
+                }
+            }
+            None => {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("sensors: no {name} listed: the light mailbox leaves its block empty\n"));
+            }
+        }
+    }
     say(&out);
     out.clear();
     // The block is valid from here: the kernel answers from it once the magic is written.
@@ -187,6 +206,13 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     }
     let mut thermo_seen = (0u32, 0u32);
     let mut thermo_w = [0u64; ferros_sys::mailbox::thermo::WORDS];
+    // The light mailbox: the light sensors' five blocks, published when any has a new sample. None from a kernel before 2026-12-03 (no such slot).
+    let light = ferros_sys::mailbox::Writer::take(cap(grants, S_LIGHT));
+    if light.is_none() {
+        say("sensors: no light mailbox to publish in\n");
+    }
+    let mut light_seen = 0u64;
+    let mut light_w = [0u64; ferros_sys::mailbox::light::WORDS];
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
         ferros_sys::pet();
@@ -206,6 +232,13 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             if counts != thermo_seen {
                 thermo_seen = counts;
                 w.publish(ferros_sys::mailbox::thermo::KIND, &thermo_w);
+            }
+        }
+        if let Some(w) = &light {
+            let counts = usf::light_words(&mut light_w);
+            if counts != light_seen {
+                light_seen = counts;
+                w.publish(ferros_sys::mailbox::light::KIND, &light_w);
             }
         }
         // The display's state follows the screen (the under-display sensor times its bursts to the panel), and the light scope follows its preference: both the kernel's to watch before the move.

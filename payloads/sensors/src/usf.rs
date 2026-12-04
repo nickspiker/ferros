@@ -496,6 +496,9 @@ fn sample(p: &[u8]) {
         if ty == THERMO_TYPES[0] || ty == THERMO_TYPES[1] {
             thermo(ty, count, size, p);
         }
+        if let Some(k) = ferros_sys::mailbox::light::TYPES.iter().position(|&t| t == ty) {
+            light(k, count, size, p);
+        }
         if ty != 22 || size < 12 {
             return;
         }
@@ -564,6 +567,47 @@ pub fn thermo_words(w: &mut [u64; ferros_sys::mailbox::thermo::WORDS]) -> (u32, 
     (r[0].samples, r[1].samples)
 }
 
+/// Each block of the light mailbox as the samples come (ferros_mailbox::light `Block`): raw light, light, the fusion's info, proximity, spectral.
+static mut LIGHT: [ferros_sys::mailbox::light::Block; ferros_sys::mailbox::light::BLOCKS] = [ferros_sys::mailbox::light::EMPTY; ferros_sys::mailbox::light::BLOCKS];
+
+/// A light sample event (block `k`'s USF type, ferros_mailbox::light `TYPES`): each sample kept whole as it comes, the newest left in the block, its time as the AoC stamped it and on ferros's counter; each block's first sample said on the console with every float, so the counts each type carries are read on the device.
+fn light(k: usize, count: u8, size: u8, p: &[u8]) {
+    use ferros_sys::mailbox::light::{BLOCK_NAMES, FLOATS};
+    let floats = size as usize / 4;
+    // WHY the min: the sample's size is the AoC's byte; the block keeps `FLOATS` and says how many there were.
+    let kept = floats.min(FLOATS);
+    let fq = freq() as u128;
+    for s in 0..count as usize {
+        let a = 16 + s * (8 + size as usize);
+        let ns = u32_at(p, a).unwrap_or(0) as u64 | (u32_at(p, a + 4).unwrap_or(0) as u64) << 32;
+        let b = unsafe { &mut (*(&raw mut LIGHT))[k] };
+        // WHY the floor of one: the count is a reader's "a sample has come" flag (zero: none yet), so its wrap past 2^32 skips zero.
+        b.samples = b.samples.wrapping_add(1).max(1);
+        b.floats = floats as u32;
+        b.aoc_ns = ns;
+        b.at = ((ns & 0x00FF_FFFF_FFFF_FFFF) as u128 * fq / 1_000_000_000) as u64;
+        b.raw = [0.; FLOATS];
+        for i in 0..kept {
+            b.raw[i] = f32::from_bits(u32_at(p, a + 8 + 4 * i).unwrap_or(0));
+        }
+        if b.samples == 1 {
+            let mut line = alloc::format!("sensors: light mailbox: first {} sample A#{floats} floats (type A#{}, at A#{ns} ns):", BLOCK_NAMES[k], ferros_sys::mailbox::light::TYPES[k]);
+            for i in 0..floats {
+                let _ = write!(line, " {}", f32::from_bits(u32_at(p, a + 8 + 4 * i).unwrap_or(0)));
+            }
+            line.push('\n');
+            crate::say(&line);
+        }
+    }
+}
+
+/// The light mailbox's payload (ferros_mailbox::light): every block. Answers their sample counts summed, which moves with each sample of any.
+pub fn light_words(w: &mut [u64; ferros_sys::mailbox::light::WORDS]) -> u64 {
+    let b = unsafe { &*(&raw const LIGHT) };
+    ferros_sys::mailbox::light::encode(b, w);
+    b.iter().map(|x| x.samples as u64).sum()
+}
+
 /// The light waveform's format (FlickerFormat: f0 rate Hz, f1 code — bytes per sample —, f2 little-endian, f3 low bits to ignore).
 fn flk_format(p: &[u8]) {
     let Some(t) = root(p) else { return };
@@ -625,6 +669,11 @@ fn info(handle: u32) -> Option<String> {
     let txn = send(m, Some(60))?;
     let (_, body) = reply(txn, 64)?;
     body_text(&body, 0).map(String::from)
+}
+
+/// The handle of the first listed sensor whose name is `name` exactly (the TMD3719's "Ambient Light" is the start of its "Ambient Light Raw").
+pub fn find_exact(name: &str) -> Option<u32> {
+    (1..128).find(|&k| info(k).is_some_and(|n| n == name))
 }
 
 /// The handle of the first listed sensor whose name starts with `name`.
