@@ -9,7 +9,8 @@ name = "usb"
 path = "src/main.rs"
 
 [features]
-# As the kernel's: Microsoft OS 2.0 descriptors, so Windows reaches ferros with no driver (docs/FLASHER.md).
+# As the kernel's: Microsoft OS 2.0 descriptors, so Windows reaches ferros with no driver (docs/FLASHER.md "Windows and the driver"); on by default since 2026-12-04 (`--no-default-features` leaves them out).
+default = ["msos"]
 msos = ["ferros_hal/msos"]
 
 [dependencies]

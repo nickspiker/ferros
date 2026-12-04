@@ -6,10 +6,11 @@ license.workspace = true
 description = "Ferros bare-metal kernel — boots on aarch64, mounts the ledger"
 
 [features]
-default = ["pixel8"]
+default = ["pixel8", "msos"]
 pixel8 = []
 m1 = ["dep:ferros_hal_m1"]
-# Microsoft OS 2.0 descriptors on ferros's USB device (ferros_hal msos.rs): Windows binds WinUSB with no driver; off until a device has enumerated with it (docs/FLASHER.md).
+# Microsoft OS 2.0 descriptors on ferros's USB device (ferros_hal msos.rs): Windows binds WinUSB with no driver; on by default since 2026-12-04, once the Pro enumerated with them on Linux (docs/FLASHER.md "Windows and the driver").
+# On husky the kernel serves no USB itself: the usb process does (payloads/usb, the same default), from the vault or from the capsule this kernel carries (target/akita-usb.capsule.vsf, which must come from a usb build with it).
 msos = ["ferros_hal/msos"]
 
 [dependencies]
