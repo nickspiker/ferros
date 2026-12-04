@@ -24,6 +24,8 @@
 //
 // hsi2c.rs ── Exynos HSI2C (USI-I2C) master, polling/auto-mode (port of i2c-exynos5.c, hardware-proven on Pixel 8 hsi2c_11) struct Hsi2c { base } ::new(base), init() — MASTER+AUTO_MODE, reuses ABL timing (no SW_RST) ::xfer(addr, buf, is_read, stop) → Result<(), trans_status> ::read_reg(addr, reg) → Result<u8, u32>, write_reg(addr, reg, val) PIXEL8_HSI2C11_BASE (G#10CB0000), PIXEL8_EUSB_REPEATER_ADDR (G#3E)
 //
+// gpt.rs ── the install door's GPT check (portable, host-tested against tools/flash's carve) header(blk), Table::read(block, head, tail, tail_lba), check_carve(..) → Carve { slot, ferros_first, ferros_last, userdata, userdata_last, count }
+//
 // bcb.rs ── Android's bootloader control block at misc's start (portable, host-tested): what recovery Android asked for, classed by the proof it needs ask(block) → ASK_NONE / ASK_WIPE / ASK_RESCUE / ASK_REMOTE / ASK_CHANGES, args(block) → the arguments as text
 
 //! Ferros Hardware Abstraction Layer
@@ -75,5 +77,7 @@ pub mod msos;
 pub mod usb;
 // Android's recovery request in misc (docs/BOOT.md "Recovery requests from Android"): portable, so its tests run on the host.
 pub mod bcb;
+// The GPT a carve may write (docs/FLASHER.md "The install door"): the kernel's check of the installer's table, portable and host-tested against the installer's own carve.
+pub mod gpt;
 #[cfg(feature = "alloc")]
 pub mod hamt;

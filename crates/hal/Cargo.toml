@@ -12,6 +12,10 @@ ferros_glass = { path = "../glass" }
 vsf = { path = "../../../vsf", default-features = false }
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 
+[dev-dependencies]
+# The installer's own carve (tools/flash lib.rs), so gpt.rs's check is tested against the tables it plans.
+ferros-flash = { path = "../../tools/flash", default-features = false }
+
 [features]
 default = ["alloc"]
 alloc = []
