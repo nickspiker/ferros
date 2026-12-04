@@ -77,13 +77,24 @@ if [ -r "$AVB_KEY" ]; then
     cargo run -q -p ferros-mkimg -- avb-pubkey --key "$AVB_KEY" -o "$OUT/avb_custom_key.bin"
     FILES+=(--file avbkey - - avb_custom_key "$OUT/avb_custom_key.bin")
 fi
-# Each board's base, as Google publishes it (developers.google.com/android/images): board, build, URL, SHA-256, size. akita's is the build the bench validated (BOARDS.md, tools/akita-aoc.sh: cp2a.260805.005); husky has none named yet.
+# Each board's base, as Google publishes it (developers.google.com/android/images): board, build, URL, SHA-256, size. akita's is the build the bench validated (BOARDS.md, tools/akita-aoc.sh: cp2a.260805.005).
+# husky has none: Google's images page lists nothing without its script, so its URL and SHA-256 cannot be read off the page here; the release carries only the bases known, and the installer stops on a board with none ("no base for this board in this release", install.rs `base_of`) before anything is written.
 BASES=("akita cp2a.260805.005 https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip b143bf4128968df345dfb8ae51d09598084249606ae222a7bfd7c2c54f8c1a0c 3960523466")
-for base in "${BASES[@]}"; do
-    read -r board build url sha size <<< "$base"
-    served=$(curl -sSIL "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n}')
-    [ "$served" = "$size" ] || { echo "Google serves $url at $served bytes, not $size: check developers.google.com/android/images and pin the base again"; exit 1; }
-    FILES+=(--base "$board" "$build" "$url" "$sha" "$size")
+for b in akita husky; do
+    known=
+    for base in "${BASES[@]}"; do
+        read -r board build url sha size <<< "$base"
+        [ "$board" = "$b" ] || continue
+        known=$build
+        served=$(curl -sSIL "$url" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n}')
+        [ "$served" = "$size" ] || { echo "Google serves $url at $served bytes, not $size: check developers.google.com/android/images and pin the base again"; exit 1; }
+        FILES+=(--base "$board" "$build" "$url" "$sha" "$size")
+    done
+    if [ -n "$known" ]; then
+        echo "== $b: base $known (Google's size checked)"
+    else
+        echo "== $b: no base known; the release carries none, and the installer stops on a $b with \"no base for this board in this release\""
+    fi
 done
 $FF release make --channel "$CHANNEL" --commit "${FERROS_FLASH_COMMIT:-$(git rev-parse HEAD)}" --key "$KEY" --out "$OUT/release.vsf" "${FILES[@]}"
 $FF release verify "$OUT/release.vsf"

@@ -490,8 +490,7 @@ mod phone {
         // A device already running ferros: where it stands in the install.
         let seen = usb::scan().unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(e)));
         if seen.iter().any(|s| matches!(s, usb::Seen::Ferros { .. })) {
-            let board = board_arg(args).unwrap_or_else(|| stopped(&mut cli, Stop::Mismatch { step: "door", why: "a device running ferros: name its board with --board akita or --board husky".into() }));
-            return from_ferros(&mut cli, &release, &base_url, &board, "", None);
+            return from_ferros(&mut cli, &release, &base_url, board_arg(args), "", None);
         }
 
         say(&log, Ev::info("find", "looking for a phone"), "Step 0: the phone. In Android with USB debugging on, or already in its bootloader, plugged in.");
@@ -513,9 +512,7 @@ mod phone {
             return;
         };
         let board = fb.board.clone();
-        let Some(base) = release.base(&board.product).cloned() else {
-            stopped(&mut cli, Stop::Release(format!("base build for the {}", board.model)))
-        };
+        let base = install::base_of(&release, &board).cloned().unwrap_or_else(|s| stopped(&mut cli, s));
 
         println!();
         println!("Step 2: what will be done. ferros replaces Android entirely.");
@@ -547,41 +544,52 @@ mod phone {
         println!();
         println!("Step 4: ferros on both boot slots, then it starts.");
         install::ferros(fb, &release, &base_url, &mut r).unwrap_or_else(|s| stopped(&mut cli, s));
-        from_ferros(&mut cli, &release, &base_url, &board, &serial, Some(&mut f));
+        from_ferros(&mut cli, &release, &base_url, Some(board), &serial, Some(&mut f));
     }
 
-    /// `--board <product>`: the board of a device found already running ferros (its door does not name it).
+    /// `--board <product>`: the board of a device found already running ferros, needed only when its door does not name it (a kernel from before 2026-12-04).
     fn board_arg(args: &[String]) -> Option<Board> {
         args.iter().position(|a| a == "--board").and_then(|i| args.get(i + 1)).and_then(|p| Board::for_product(p))
     }
 
-    /// The stations thru the door, from wherever the device stands.
-    fn from_ferros(cli: &mut Cli, release: &Release, base_url: &str, board: &Board, serial: &str, given: Option<&mut Factory>) {
+    /// The stations thru the door, from wherever the device stands; the board the door names, else the one the run knows (`--board`, or the bootloader's).
+    fn from_ferros(cli: &mut Cli, release: &Release, base_url: &str, known: Option<Board>, serial: &str, given: Option<&mut Factory>) {
         let log = cli.log.clone();
         let mut r = Cli { log: log.clone(), last: Default::default() };
         println!();
         println!("Waiting for ferros on USB.");
         usb::wait_ferros(install::COME_BACK * 2).unwrap_or_else(|why| stopped(cli, Stop::Gone { step: "door", why }));
-        let mut door = LinkDoor::open().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "door", why: e }));
-        let st = door.state().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "door", why: e }));
-        note(&log, Ev::info("door", "the install door: {}").t(&st.words).flag("open", st.open).flag("ferros_partition", st.ferros_partition).flag("vault", st.vault).flag("init", st.init));
-        // Google's image is needed again for the firmware: the one this run opened, else the cached file checked again.
-        let mut opened;
-        let f: &mut Factory = match given {
-            Some(f) => f,
-            None => {
-                let base = release.base(&board.product).cloned().unwrap_or_else(|| stopped(cli, Stop::Release(format!("base build for the {}", board.model))));
-                let (path, _) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| r.progress(if stage == 0 { "downloading from Google" } else { "checking Google's file" }, d, t)).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
-                opened = Factory::open(&path).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
-                &mut opened
-            }
-        };
-        let persist = match install::resume(&st) {
+        let mut door = LinkDoor::open().unwrap_or_else(|e| stopped(cli, install::door_stop("door")(e)));
+        let st = door.state().unwrap_or_else(|e| stopped(cli, install::door_stop("door")(e)));
+        let mut ev = Ev::info("door", "the install door: {}").t(&st.words).flag("open", st.open).flag("ferros_partition", st.ferros_partition).flag("vault", st.vault).flag("init", st.init);
+        if let Some(b) = &st.board {
+            ev = ev.id("product", &b.product);
+        }
+        note(&log, ev);
+        let board = st.board.clone().or(known).unwrap_or_else(|| stopped(cli, Stop::Mismatch { step: "door", why: "this device's door does not name its board: name it with --board akita or --board husky".into() }));
+        let board = &board;
+        let at = install::resume(&st);
+        match at {
             Resume::Installed => {
                 say(&log, Ev::info("door", "the device is installed"), &format!("This device runs ferros and is installed ({}).", st.words));
                 return lock_step(cli, release, board, &mut door);
             }
             Resume::NoVault => stopped(cli, Stop::Mismatch { step: "door", why: format!("the device has its ferros partition but no vault open ({}): restart it and run this again", st.words) }),
+            Resume::Backup | Resume::Firmware => {}
+        }
+        // Google's image is needed again for the firmware: the one this run opened, else the cached file checked again.
+        let mut opened;
+        let f: &mut Factory = match given {
+            Some(f) => f,
+            None => {
+                let base = install::base_of(release, board).cloned().unwrap_or_else(|s| stopped(cli, s));
+                let (path, _) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| r.progress(if stage == 0 { "downloading from Google" } else { "checking Google's file" }, d, t)).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
+                opened = Factory::open(&path).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
+                &mut opened
+            }
+        };
+        let persist = match at {
+            Resume::Installed | Resume::NoVault => unreachable!("answered above"),
             Resume::Backup => {
                 println!();
                 println!("Step 5: the phone's own calibration, copied to this computer.");
@@ -594,7 +602,7 @@ mod phone {
                 say(&log, Ev::info("carve", "carved"), &format!("Carved: ferros is LBA A#{}..=A#{}. The phone restarts and makes its vault.", c.ferros_first, c.ferros_last));
                 drop(door);
                 usb::wait_ferros(install::COME_BACK * 2).unwrap_or_else(|why| stopped(cli, Stop::Gone { step: "carve", why }));
-                door = LinkDoor::open().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "door", why: e }));
+                door = LinkDoor::open().unwrap_or_else(|e| stopped(cli, install::door_stop("door")(e)));
                 persist
             }
             Resume::Firmware => {
@@ -610,8 +618,11 @@ mod phone {
         println!("Step 9: ferros's programs, into its vault.");
         let n = install::capsules(&mut door, release, base_url, board, &mut r).unwrap_or_else(|s| stopped(cli, s));
         say(&log, Ev::info("capsules", "stored"), &format!("Stored and sealed A#{n} programs."));
-        let s = install::status(&mut door, &mut r).unwrap_or_else(|s| stopped(cli, s));
-        println!("The device says:\n{s}");
+        let procs = install::status(&mut door, &mut r).unwrap_or_else(|s| stopped(cli, s));
+        println!("The device's programs:");
+        for p in &procs {
+            println!("  {} {}{}", p.name, p.state.words(), if p.kist { " (a kist)" } else { "" });
+        }
         lock_step(cli, release, board, &mut door);
     }
 
@@ -635,7 +646,7 @@ mod phone {
             offer_send(&log);
             return;
         };
-        door.reboot_bootloader().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "lock", why: e }));
+        door.reboot_bootloader().unwrap_or_else(|e| stopped(cli, install::door_stop("lock")(e)));
         let found = usb::wait_fastboot("", install::COME_BACK).unwrap_or_else(|why| stopped(cli, Stop::Gone { step: "lock", why }));
         let mut fb = Fastboot::new(Usb::open(&found).unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "lock", why: e })), board.clone());
         let mut r = Cli { log: log.clone(), last: Default::default() };

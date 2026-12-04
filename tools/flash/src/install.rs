@@ -4,7 +4,7 @@
 
 use crate::adb::{self, Adb, Props};
 use crate::board::Board;
-use crate::door::{Door, DoorState};
+use crate::door::{Door, DoorError, DoorState, ProcState, Process};
 use crate::factory::{self, Factory};
 use crate::fastboot::{self, Fastboot, Transport};
 use crate::release::{Artefact, Release, Role};
@@ -33,6 +33,10 @@ pub enum Stop {
     Release(String),
     /// What was read is not what was written or expected.
     Mismatch { step: &'static str, why: String },
+    /// The release names no Google base for the board (publish.sh says per board which it knows), so nothing of Google's can go on and ferros has no build it was validated against there.
+    NoBase { model: String },
+    /// The phone said nothing thru its install door within the door's deadline (ferros-link `door::DEADLINE`, its seconds here): the window never waits on it longer.
+    Silent { step: &'static str, secs: u64 },
 }
 
 impl core::fmt::Display for Stop {
@@ -43,12 +47,35 @@ impl core::fmt::Display for Stop {
             Stop::Gone { step, why } => write!(f, "{step}: the phone did not come back ({why}). Unplug it, plug it back in, and run this again: every step already done is checked and passed over"),
             Stop::Release(s) => write!(f, "the release has no {s}"),
             Stop::Mismatch { step, why } => write!(f, "{step}: {why}"),
+            Stop::NoBase { model } => write!(f, "no base for this board in this release: the {model} has no Google build ferros is validated against yet"),
+            Stop::Silent { step, secs } => write!(f, "{step}: the phone did not answer thru its install door in A#{secs} s; unplug it and plug it back in"),
         }
     }
 }
 
 fn phone(step: &'static str) -> impl Fn(fastboot::Error) -> Stop {
     move |e| Stop::Phone { step, why: e.to_string() }
+}
+
+/// The release's base for the board, or the stop that says it has none: asked before anything is written (the CLI before its "Erase and install?", the window before the unlock).
+pub fn base_of<'a>(release: &'a Release, board: &Board) -> Result<&'a crate::release::Base, Stop> {
+    release.base(&board.product).ok_or_else(|| Stop::NoBase { model: board.model.clone() })
+}
+
+/// A door call's error as the stop at `step`: the device's words, or its silence past the deadline.
+pub fn door_stop(step: &'static str) -> impl Fn(DoorError) -> Stop {
+    move |e| match e {
+        DoorError::Said(why) => Stop::Phone { step, why },
+        DoorError::Silent(secs) => Stop::Silent { step, secs },
+    }
+}
+
+/// A door error's words put in context (a silence stays a silence).
+fn about(e: DoorError, what: &str) -> DoorError {
+    match e {
+        DoorError::Said(why) => DoorError::Said(format!("{what}: {why}")),
+        e => e,
+    }
 }
 
 // ==================== 0. In Android ====================
@@ -280,7 +307,7 @@ fn require(reqs: &[(String, String)], name: &str) -> Result<String, Stop> {
     reqs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).ok_or_else(|| Stop::Mismatch { step: "base", why: format!("the factory image's android-info.txt requires no {name}") })
 }
 
-/// Station 2: Google's base in Google's order (its flash-all.sh and fastboot-info.txt): the bootloader bundle, a restart, the radio bundle, a restart, then the partitions ferros needs from the image zip (`BASE_IMAGES`, the top vbmeta, and `super` with vendor alone); never boot, never userdata. A bundle whose version the bootloader already reports is passed over, so a run cut short is run again from the start.
+/// Station 2: Google's base in Google's order (its flash-all.sh and fastboot-info.txt): the bootloader bundle, a restart, the radio bundle, a restart, then the partitions ferros needs from the image zip (`BASE_IMAGES`, the top vbmeta, and `super` with vendor alone, named for the running slot only); all on the slot the phone runs, never switched; never boot, never userdata. A bundle whose version the bootloader already reports is passed over, so a run cut short is run again from the start.
 pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Result<Fastboot<T>, String>, f: &mut Factory, release: &Release, base_url: &str, r: &mut dyn Report) -> Result<(Fastboot<T>, BaseDone), Stop> {
     let board = fb.board.clone();
     let reqs = f.requires().map_err(Stop::Computer)?;
@@ -292,6 +319,9 @@ pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Resul
     if !fb.unlocked().map_err(phone("base"))? {
         return Err(Stop::Phone { step: "base", why: "the bootloader is locked: it must be unlocked before anything is written".into() });
     }
+    // The slot the phone runs: every partition below is written on it (the bootloader's own suffix, no `set_active`), and super names vendor for it alone.
+    let slot = current_slot(&mut fb)?;
+    r.ev(Ev::info("base", "the phone runs slot {}: the base goes on it").t(&slot.to_string()).id("slot", &slot.to_string()));
     // An Android update half applied keeps the bootloader from writing super: cancelled first, as Google's fastboot does.
     if let Ok(s) = fb.getvar("snapshot-update-status") {
         let s = s.trim().to_string();
@@ -342,14 +372,14 @@ pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Resul
             false
         }
     };
-    // super: vendor alone, under both slots' names.
+    // super: vendor alone, under the running slot's name only, the other slot's logical partitions left out as `fastboot update` leaves them: the kernel takes the modem and vendor of the slot whose vendor super lists (partfs.rs `firmware_slot`), which is then the slot every flash above wrote (the radio's modem_X with it).
     let empty = superimg_of(f)?;
     let vendor = f.image("vendor.img").map_err(Stop::Computer)?;
     let super_bytes = fb.getvar("partition-size:super").ok().and_then(|v| fastboot::parse_num(&v)).ok_or_else(|| Stop::Phone { step: "base", why: "the bootloader names no size for super".into() })?;
-    let meta = empty.with_one_image(&["vendor_a", "vendor_b"], vendor.len() as u64, super_bytes).map_err(|why| Stop::Mismatch { step: "base", why })?;
+    let meta = empty.for_slot(slot, &format!("vendor_{slot}"), vendor.len() as u64, super_bytes).map_err(|why| Stop::Mismatch { step: "base", why })?;
     let max = fb.getvar("max-download-size").ok().and_then(|v| fastboot::parse_num(&v)).unwrap_or(fastboot::PIECE as u64) as usize;
     let pieces = crate::superimg::pieces(&meta, &vendor, super_bytes, max).map_err(|why| Stop::Mismatch { step: "base", why })?;
-    r.ev(Ev::info("base", "super: vendor (A#{} bytes) as vendor_a and vendor_b, in A#{} pieces").n(vendor.len() as u64).n(pieces.len() as u64).hash("vendor", blake3::hash(&vendor).as_bytes()).u("super_bytes", super_bytes));
+    r.ev(Ev::info("base", "super: vendor (A#{} bytes) as vendor_{}, in A#{} pieces").n(vendor.len() as u64).t(&slot.to_string()).n(pieces.len() as u64).hash("vendor", blake3::hash(&vendor).as_bytes()).u("super_bytes", super_bytes));
     let n = pieces.len();
     for (k, p) in pieces.iter().enumerate() {
         let what = format!("super, piece {} of {n}", k + 1);
@@ -358,6 +388,16 @@ pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Resul
     }
     r.ev(Ev::info("base", "super written"));
     Ok((fb, BaseDone { bootloader: want_bl, baseband: want_bb, vbmeta_ferros }))
+}
+
+/// `getvar current-slot`, `a` or `b` (some bootloaders answer `_a`).
+fn current_slot<T: Transport>(fb: &mut Fastboot<T>) -> Result<char, Stop> {
+    let v = fb.getvar("current-slot").map_err(phone("base"))?;
+    match v.trim().trim_start_matches('_') {
+        "a" => Ok('a'),
+        "b" => Ok('b'),
+        other => Err(Stop::Phone { step: "base", why: format!("the bootloader names its slot `{other}`, not a or b") }),
+    }
 }
 
 fn superimg_of(f: &mut Factory) -> Result<crate::superimg::Metadata, Stop> {
@@ -425,7 +465,7 @@ pub fn backup(door: &mut dyn Door, board: &Board, serial: &str, dir: &Path, r: &
     let mut persist = Vec::new();
     for name in &board.backup {
         let what = format!("backing up {name}");
-        let bytes = door.read_part(name, &mut |d, t| r.progress(&what, d, t)).map_err(|why| Stop::Phone { step: "backup", why })?;
+        let bytes = door.read_part(name, &mut |d, t| r.progress(&what, d, t)).map_err(door_stop("backup"))?;
         let h = *blake3::hash(&bytes).as_bytes();
         r.ev(Ev::info("backup", "{}: A#{} bytes").t(name).n(bytes.len() as u64).id("part", name).u("bytes", bytes.len() as u64).hash("blake3", &h));
         let mut s = VsfSection::new("part");
@@ -519,7 +559,7 @@ pub fn check_slots(door: &mut dyn Door, release: &Release, board: &Board, r: &mu
     let boot = release.find(Role::Boot, &board.product, "").ok_or_else(|| Stop::Release(format!("boot image for {}", board.product)))?;
     for slot in ["boot_a", "boot_b"] {
         let what = format!("reading {slot} back");
-        let got = door.read_part(slot, &mut |d, t| r.progress(&what, d, t)).map_err(|why| Stop::Phone { step: "slots", why })?;
+        let got = door.read_part(slot, &mut |d, t| r.progress(&what, d, t)).map_err(door_stop("slots"))?;
         let h = *blake3::hash(&got).as_bytes();
         r.ev(Ev::info("slots", "{} read back").t(slot).id("part", slot).u("bytes", got.len() as u64).hash("blake3", &h));
         boot.check(&got).map_err(|why| Stop::Mismatch { step: "slots", why: format!("{slot}: {why}") })?;
@@ -554,23 +594,23 @@ pub fn plan(board: &Board, ends: &crate::door::GptEnds) -> Result<(Gpt, Carved),
 
 /// Station 3c: LU 0's GPT read, the carve planned on this computer and checked by reading the planned table back as a disk would, the carved table sent to be checked by the device against its flash, then written (the device reads it back and zeroes the new partition's fresh regions), the table read again and compared with the plan; then a restart.
 pub fn carve(door: &mut dyn Door, board: &Board, r: &mut dyn Report) -> Result<Carved, Stop> {
-    let ends = door.read_gpt().map_err(|why| Stop::Phone { step: "carve", why })?;
+    let ends = door.read_gpt().map_err(door_stop("carve"))?;
     r.ev(Ev::info("carve", "read the GPT").hash("head", blake3::hash(&ends.head).as_bytes()).hash("tail", blake3::hash(&ends.tail).as_bytes()).u("tail_lba", ends.tail_lba));
     let (g, c) = plan(board, &ends).map_err(|why| Stop::Mismatch { step: "carve", why })?;
     let mut carved = ends.clone();
     g.apply(&mut carved.head, &mut carved.tail, ends.tail_lba);
     let planned = Gpt::read(board.block as usize, &carved.head, &carved.tail, ends.tail_lba).map_err(|e| Stop::Mismatch { step: "carve", why: format!("the planned table does not read back: {e}") })?;
     r.ev(Ev::info("carve", "planned: userdata A#{} bytes, ferros LBA A#{}..=A#{}").n(c.userdata_bytes).n(c.ferros_first).n(c.ferros_last).words("table", &planned.table()));
-    let words = door.carve(&carved, false).map_err(|why| Stop::Phone { step: "carve", why })?;
+    let words = door.carve(&carved, false).map_err(door_stop("carve"))?;
     r.ev(Ev::info("carve", "the device checked the table: {}").t(&words));
-    let words = door.carve(&carved, true).map_err(|why| Stop::Phone { step: "carve", why })?;
+    let words = door.carve(&carved, true).map_err(door_stop("carve"))?;
     r.ev(Ev::info("carve", "the device wrote the table: {}").t(&words));
-    let after = door.read_gpt().map_err(|why| Stop::Phone { step: "carve", why })?;
+    let after = door.read_gpt().map_err(door_stop("carve"))?;
     if after != carved {
         return Err(Stop::Mismatch { step: "carve", why: "the table read back is not the one planned".into() });
     }
     r.ev(Ev::info("carve", "the new table read back as planned"));
-    door.reboot().map_err(|why| Stop::Phone { step: "carve", why })?;
+    door.reboot().map_err(door_stop("carve"))?;
     r.ev(Ev::info("carve", "restarting: ferros makes its vault on the new partition"));
     Ok(c)
 }
@@ -586,8 +626,8 @@ pub fn ingest(door: &mut dyn Door, f: &mut Factory, persist: &[u8], r: &mut dyn 
     let n = values.len();
     for (k, (key, v)) in values.iter().enumerate() {
         r.progress("storing the firmware", k as u64, n as u64);
-        door.put(key, v).map_err(|why| Stop::Phone { step: "firmware", why })?;
-        let back = door.get(key).map_err(|why| Stop::Phone { step: "firmware", why })?;
+        door.put(key, v).map_err(door_stop("firmware"))?;
+        let back = door.get(key).map_err(door_stop("firmware"))?;
         if back.as_deref() != Some(&v[..]) {
             return Err(Stop::Mismatch { step: "firmware", why: format!("{key} does not read back as stored") });
         }
@@ -598,7 +638,7 @@ pub fn ingest(door: &mut dyn Door, f: &mut Factory, persist: &[u8], r: &mut dyn 
     let reg = n - fw;
     for (prefix, from) in [("aoc.fw.", fw), ("aoc.reg.", reg)] {
         let mut k = from;
-        while door.remove(&format!("{prefix}{k}")).map_err(|why| Stop::Phone { step: "firmware", why })? {
+        while door.remove(&format!("{prefix}{k}")).map_err(door_stop("firmware"))? {
             r.ev(Ev::info("firmware", "removed a stale {}{}").t(prefix).n(k as u64));
             k += 1;
         }
@@ -615,24 +655,38 @@ pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &
     arts.sort_by_key(|a| a.name == "init");
     for a in &arts {
         let bytes = crate::release::file(base_url, a).map_err(Stop::Computer)?;
-        door.put(&a.name, &bytes).map_err(|why| Stop::Phone { step: "capsules", why })?;
-        if door.get(&a.name).map_err(|why| Stop::Phone { step: "capsules", why })?.as_deref() != Some(&bytes[..]) {
+        door.put(&a.name, &bytes).map_err(door_stop("capsules"))?;
+        if door.get(&a.name).map_err(door_stop("capsules"))?.as_deref() != Some(&bytes[..]) {
             return Err(Stop::Mismatch { step: "capsules", why: format!("{} does not read back as stored", a.name) });
         }
-        let seal = door.seal(&bytes).map_err(|why| Stop::Phone { step: "capsules", why: format!("{}: {why}", a.name) })?;
+        let seal = door.seal(&bytes).map_err(|e| door_stop("capsules")(about(e, &a.name)))?;
         r.ev(Ev::info("capsules", "stored and sealed {}").t(&a.name).id("key", &a.name).u("bytes", a.size).hash("blake3", &a.blake3).hash("seal", &seal));
     }
     Ok(arts.len())
 }
 
-/// Station 3f: the device's processes after the capsules, in its own words, into the log; and the door's state, which reads shut once `init` is in the vault.
-pub fn status(door: &mut dyn Door, r: &mut dyn Report) -> Result<String, Stop> {
-    let s = door.status().map_err(|why| Stop::Phone { step: "status", why })?;
-    r.ev(Ev::info("status", "the device's processes").words("status", &s));
+/// Station 3f: the device's processes after the capsules, read as the door's typed records (Read [6]), each into the log by its fields; the same in the device's words (Read [7]) into the log only; and the door's state, which reads shut once `init` is in the vault.
+pub fn status(door: &mut dyn Door, r: &mut dyn Report) -> Result<Vec<Process>, Stop> {
+    let procs = door.processes().map_err(door_stop("status"))?;
+    for p in &procs {
+        let code = match p.state {
+            ProcState::Alive => 0,
+            ProcState::Running => 1,
+            ProcState::Ending => 2,
+            ProcState::Held => 3,
+            ProcState::Other(n) => n as u64,
+        };
+        let ev = if matches!(p.state, ProcState::Running | ProcState::Alive) { Ev::info("status", "{}: {}") } else { Ev::warn("status", "{}: {}") };
+        r.ev(ev.t(&p.name).t(&p.state.words()).id("process", &p.name).u("state", code).flag("kist", p.kist));
+    }
+    match door.threads() {
+        Ok(words) => r.ev(Ev::info("status", "the device's processes and threads in its words").words("threads", &words)),
+        Err(e) => r.ev(Ev::warn("status", "the threads in words were not read: {}").t(&door_stop("status")(e).to_string())),
+    }
     if let Ok(st) = door.state() {
         r.ev(Ev::info("status", "the install door: {}").t(&st.words).flag("open", st.open).flag("init", st.init));
     }
-    Ok(s)
+    Ok(procs)
 }
 
 // ==================== 4. The lock ====================
@@ -706,6 +760,10 @@ mod tests {
         assert!(matches!(judge(facts("akita", "CP4A.261205.008", Some(false), Some(false)), &r), Android::Ready { validated: false, .. }));
         // Husky has no base in this release: ready, not validated.
         assert!(matches!(judge(facts("husky", "CP2A.260805.005", Some(true), Some(true)), &r), Android::Ready { validated: false, .. }));
+        // And the install stops on it, in words, before anything is written.
+        let s = base_of(&r, &Board::husky()).unwrap_err();
+        assert!(s.to_string().starts_with("no base for this board in this release"), "{s}");
+        assert!(base_of(&r, &Board::akita()).is_ok());
         let w = judge(facts("akita", "CP4A.261205.008", Some(false), None), &r).words(&r);
         assert!(w.contains("CP2A.260805.005"), "{w}");
         assert!(Android::UnlockOff { facts: Default::default() }.words(&r).contains("greyed out"));
@@ -730,22 +788,22 @@ mod tests {
     }
 
     impl Door for Mem {
-        fn read_part(&mut self, name: &str, _: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
-            self.parts.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()).ok_or_else(|| format!("no {name}"))
+        fn read_part(&mut self, name: &str, _: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, DoorError> {
+            self.parts.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()).ok_or_else(|| format!("no {name}").into())
         }
-        fn state(&mut self) -> Result<DoorState, String> {
+        fn state(&mut self) -> Result<DoorState, DoorError> {
             Ok(DoorState { open: true, words: "open".into(), ..Default::default() })
         }
-        fn reboot_bootloader(&mut self) -> Result<(), String> {
+        fn reboot_bootloader(&mut self) -> Result<(), DoorError> {
             Ok(())
         }
-        fn read_gpt(&mut self) -> Result<GptEnds, String> {
+        fn read_gpt(&mut self) -> Result<GptEnds, DoorError> {
             let b = 4096usize;
             Ok(GptEnds { head: self.disk[..self.first_usable as usize * b].to_vec(), tail: self.disk[(self.last_usable as usize + 1) * b..(self.alt as usize + 1) * b].to_vec(), tail_lba: self.last_usable + 1 })
         }
-        fn carve(&mut self, c: &GptEnds, write: bool) -> Result<String, String> {
+        fn carve(&mut self, c: &GptEnds, write: bool) -> Result<String, DoorError> {
             // The kernel's check, as far as a test goes: the table must read.
-            Gpt::read(4096, &c.head, &c.tail, c.tail_lba).map_err(|e| e.to_string())?;
+            Gpt::read(4096, &c.head, &c.tail, c.tail_lba).map_err(|e| DoorError::Said(e.to_string()))?;
             if write {
                 let b = 4096usize;
                 self.disk[..c.head.len()].copy_from_slice(&c.head);
@@ -754,26 +812,29 @@ mod tests {
             }
             Ok("checked".into())
         }
-        fn seal(&mut self, capsule: &[u8]) -> Result<[u8; 32], String> {
+        fn seal(&mut self, capsule: &[u8]) -> Result<[u8; 32], DoorError> {
             Ok(*blake3::hash(capsule).as_bytes())
         }
-        fn put(&mut self, key: &str, value: &[u8]) -> Result<(), String> {
+        fn put(&mut self, key: &str, value: &[u8]) -> Result<(), DoorError> {
             self.vault.retain(|(k, _)| k != key);
             self.vault.push((key.into(), value.to_vec()));
             Ok(())
         }
-        fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>, DoorError> {
             Ok(self.vault.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
         }
-        fn remove(&mut self, key: &str) -> Result<bool, String> {
+        fn remove(&mut self, key: &str) -> Result<bool, DoorError> {
             let n = self.vault.len();
             self.vault.retain(|(k, _)| k != key);
             Ok(self.vault.len() != n)
         }
-        fn status(&mut self) -> Result<String, String> {
-            Ok("ferros: every process up".into())
+        fn processes(&mut self) -> Result<Vec<Process>, DoorError> {
+            Ok(vec![Process { name: "usb".into(), state: ProcState::Running, kist: false }, Process { name: "vault".into(), state: ProcState::Running, kist: false }])
         }
-        fn reboot(&mut self) -> Result<(), String> {
+        fn threads(&mut self) -> Result<String, DoorError> {
+            Ok("usb: 1 thread\nvault: 1 thread".into())
+        }
+        fn reboot(&mut self) -> Result<(), DoorError> {
             self.reboots += 1;
             Ok(())
         }
@@ -861,44 +922,48 @@ mod tests {
         let u = g.find("userdata").unwrap();
         assert_eq!((g.entries[u].last() + 1 - g.entries[u].first()) * 4096, 1 << 22);
         assert!(matches!(carve(&mut d, &board, &mut q), Err(Stop::Mismatch { .. })));
-        assert!(status(&mut d, &mut q).unwrap().contains("up"));
+        let p = status(&mut d, &mut q).unwrap();
+        assert!(p.iter().all(|p| p.state == ProcState::Running) && p.len() == 2);
     }
 
     #[test]
     fn a_door_that_writes_wrong_is_caught() {
         struct Liar(Mem);
         impl Door for Liar {
-            fn read_part(&mut self, n: &str, p: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+            fn read_part(&mut self, n: &str, p: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, DoorError> {
                 self.0.read_part(n, p)
             }
-            fn state(&mut self) -> Result<DoorState, String> {
+            fn state(&mut self) -> Result<DoorState, DoorError> {
                 self.0.state()
             }
-            fn reboot_bootloader(&mut self) -> Result<(), String> {
+            fn reboot_bootloader(&mut self) -> Result<(), DoorError> {
                 Ok(())
             }
-            fn read_gpt(&mut self) -> Result<GptEnds, String> {
+            fn read_gpt(&mut self) -> Result<GptEnds, DoorError> {
                 self.0.read_gpt()
             }
-            fn carve(&mut self, _: &GptEnds, _: bool) -> Result<String, String> {
+            fn carve(&mut self, _: &GptEnds, _: bool) -> Result<String, DoorError> {
                 Ok("written, it says".into())
             }
-            fn seal(&mut self, c: &[u8]) -> Result<[u8; 32], String> {
+            fn seal(&mut self, c: &[u8]) -> Result<[u8; 32], DoorError> {
                 self.0.seal(c)
             }
-            fn put(&mut self, k: &str, v: &[u8]) -> Result<(), String> {
+            fn put(&mut self, k: &str, v: &[u8]) -> Result<(), DoorError> {
                 self.0.put(k, &v[..v.len() / 2])
             }
-            fn get(&mut self, k: &str) -> Result<Option<Vec<u8>>, String> {
+            fn get(&mut self, k: &str) -> Result<Option<Vec<u8>>, DoorError> {
                 self.0.get(k)
             }
-            fn remove(&mut self, k: &str) -> Result<bool, String> {
+            fn remove(&mut self, k: &str) -> Result<bool, DoorError> {
                 self.0.remove(k)
             }
-            fn status(&mut self) -> Result<String, String> {
-                self.0.status()
+            fn processes(&mut self) -> Result<Vec<Process>, DoorError> {
+                self.0.processes()
             }
-            fn reboot(&mut self) -> Result<(), String> {
+            fn threads(&mut self) -> Result<String, DoorError> {
+                self.0.threads()
+            }
+            fn reboot(&mut self) -> Result<(), DoorError> {
                 self.0.reboot()
             }
         }
@@ -976,6 +1041,7 @@ mod tests {
                 "getvar:version-baseband" => format!("OKAY{}", bl.baseband),
                 "getvar:unlocked" => "OKAYyes".into(),
                 "getvar:snapshot-update-status" => "OKAYnone".into(),
+                "getvar:current-slot" => "OKAYa".into(),
                 "getvar:partition-size:super" => "OKAY0x1fc800000".into(),
                 "flash:bootloader" => {
                     bl.pending = Some(("bl".into(), self.3.clone()));
@@ -1036,6 +1102,8 @@ mod tests {
         let order: Vec<&str> = flashes.iter().copied().filter(|p| *p != "super").collect();
         assert_eq!(order, ["bootloader", "radio", "init_boot", "dtbo", "vendor_kernel_boot", "pvmfw", "vendor_boot", "vbmeta_system", "vbmeta_vendor", "vbmeta"]);
         assert!(flashes.iter().filter(|p| **p == "super").count() >= 4);
+        // The running slot read before anything is written: super names vendor for it alone (the kernel's `firmware_slot`).
+        assert!(sent.iter().position(|c| c == "getvar:current-slot").unwrap() < sent.iter().position(|c| c.starts_with("flash:")).unwrap());
         assert!(!sent.iter().any(|c| c.contains("boot_a") || c.contains("boot_b") || c.contains("userdata") || c.contains("erase") || c.contains("set_active")));
         assert!(sent.iter().filter(|c| c.starts_with("download:")).all(|c| usize::from_str_radix(&c[9..], 16).unwrap() <= 1 << 28));
         // A second run with the bundles already on: no restart, no bundle sent again.

@@ -6,12 +6,59 @@ use crate::usb::UsbLink;
 use ferros_pt::command::caps;
 use ferros_pt::Op;
 
-/// The door's capability name (its hash is the command's capability: ferros_pt `dev_cap`).
-pub const DOOR: &[u8] = b"ferros.install.door";
+/// The door's capability name, the kernel's own constant (its hash is the command's capability: ferros_pt `dev_cap`).
+pub const DOOR: &[u8] = caps::DOOR;
 /// A UFS logical block (husky and akita: 4 KiB).
 pub const BLOCK: usize = 1 << 12;
 /// Blocks a partition read takes a command: the kernel's most (install.rs `READ_MOST`).
 pub const PER_READ: u64 = 1 << 8;
+
+/// How long one exchange with the door may take before the installer stops and says so: 2^5 s.
+/// WHY this long: the device's USB driver (payloads/usb) gives up on any command the kernel has not answered in 16 s, and a long store command answers `STILL` at its 8 s lease (ferros_pt `held::LEASE_SECONDS`), so a door that answers at all answers inside 16 s.
+/// The longest legitimate exchanges sit well inside it: the carve's write (the table's changed blocks, the flush, both ends read back, then the new partition's fresh regions zeroed: 2^15 + 2^17 + 2^18 blocks, 1.6 GiB, about 3 s at the 556 MB/s the flash writes) and a 256-block read (1 MiB back, under a second at Photon Transport's rate); a 6 MiB capsule sent for its seal is about 2 s on the wire.
+/// Twice the driver's own limit leaves the wire's time on top of the device's; past it the door is not coming back on this plug.
+pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(1 << 5);
+
+/// Why a door call ended without its answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    /// The device answered and refused, or the link failed: the words.
+    Said(String),
+    /// Nothing within `DEADLINE`.
+    Silent,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self {
+            Error::Said(s) => f.write_str(s),
+            Error::Silent => write!(f, "the phone did not answer thru its install door in A#{} s; unplug it and plug it back in", DEADLINE.as_secs()),
+        }
+    }
+}
+
+impl Error {
+    /// The same error, its words put in context.
+    fn about(self, what: &str) -> Error {
+        match self {
+            Error::Said(s) => Error::Said(format!("{what}: {s}")),
+            e => e,
+        }
+    }
+}
+
+/// One exchange, under the deadline.
+async fn within<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Result<T, Error> {
+    match tokio::time::timeout(DEADLINE, f).await {
+        Ok(r) => r.map_err(Error::Said),
+        Err(_) => Err(Error::Silent),
+    }
+}
+
+/// The device found and a session started on it, under the deadline (the session's control request is answered by the device's USB driver, which a wedged device may never do).
+pub async fn open() -> Result<UsbLink, Error> {
+    within(UsbLink::open()).await
+}
 
 /// What the door answered, by its status byte.
 fn answer(r: &[u8]) -> Result<Vec<u8>, String> {
@@ -19,15 +66,53 @@ fn answer(r: &[u8]) -> Result<Vec<u8>, String> {
         Some(0) => Ok(r[1..].to_vec()),
         Some(1) => Err(format!("the install door is shut: this device is installed ({})", String::from_utf8_lossy(&r[1..]))),
         Some(2) => Err(format!("refused: {}", String::from_utf8_lossy(&r[1..]))),
-        Some(3) => Err("the device does not take the request as sent (an older or newer door)".into()),
+        Some(3) => Err(format!("the device does not take the request as sent (an older or newer door): {}", String::from_utf8_lossy(&r[1..]))),
         Some(4) => Err(format!("the flash refused: {}", String::from_utf8_lossy(&r[1..]))),
         Some(s) => Err(format!("status A#{s}: {}", String::from_utf8_lossy(&r[1..]))),
         None => Err("an empty answer".into()),
     }
 }
 
-async fn call(link: &UsbLink, op: Op, params: &[u8]) -> Result<Vec<u8>, String> {
-    answer(&pt::call_held(link, &pt::command(DOOR, op, params)).await?)
+/// A command sent and its answer read, under the deadline. The kernel answers every door op itself, never `STILL` (install.rs `command`), so this is one exchange.
+/// A transfer the device's COMPLETE marks failed is refused, as the bridge's door client has it (the kernel queues no answer for a command it never took).
+async fn exchange(link: &UsbLink, cmd: &[u8]) -> Result<Vec<u8>, Error> {
+    within(async {
+        if !pt::send(link, cmd).await?.success {
+            return Err("the device refused the transfer".to_string());
+        }
+        pt::recv(link).await
+    })
+    .await
+}
+
+async fn call(link: &UsbLink, op: Op, params: &[u8]) -> Result<Vec<u8>, Error> {
+    answer(&exchange(link, &pt::command(DOOR, op, params)).await?).map_err(Error::Said)
+}
+
+/// A store command (put, get, remove), which the vault may hold past one answer: each exchange under the deadline, the device's `STILL` (at most every 8 s, its lease) followed by a held read of its end, as `pt::call_held` does.
+async fn held(link: &UsbLink, cmd: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut r = exchange(link, cmd).await?;
+    while r.first() == Some(&ferros_pt::command::held::STILL) {
+        r = exchange(link, &pt::command(caps::HELD, Op::Read, &[])).await?;
+    }
+    Ok(r)
+}
+
+/// The board the door names (state bits 4-5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Board {
+    Husky,
+    Akita,
+}
+
+impl Board {
+    /// Its product name (Android's `ro.product.device`, the flasher's board manifests' key).
+    pub fn product(self) -> &'static str {
+        match self {
+            Board::Husky => "husky",
+            Board::Akita => "akita",
+        }
+    }
 }
 
 /// The door's state: whether it is open, and why (the device's own words).
@@ -39,35 +124,43 @@ pub struct State {
     pub init: bool,
     /// A development build's override (the door open on an installed device).
     pub development: bool,
+    /// The board, when the door names it (a kernel from 2026-12-04 on always does).
+    pub board: Option<Board>,
     pub words: String,
 }
 
+/// Read [0]'s answer: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita)][words].
 pub fn parse_state(r: &[u8]) -> Result<State, String> {
     if r.len() < 2 {
         return Err(format!("an answer of A#{} bytes: a kernel without the install door", r.len()));
     }
     let b = r[1];
-    Ok(State { open: r[0] == 0, ferros_partition: b & 1 != 0, vault: b & 2 != 0, init: b & 4 != 0, development: b & 8 != 0, words: String::from_utf8_lossy(&r[2..]).into_owned() })
+    let board = match b >> 4 & 3 {
+        1 => Some(Board::Husky),
+        2 => Some(Board::Akita),
+        _ => None,
+    };
+    Ok(State { open: r[0] == 0, ferros_partition: b & 1 != 0, vault: b & 2 != 0, init: b & 4 != 0, development: b & 8 != 0, board, words: String::from_utf8_lossy(&r[2..]).into_owned() })
 }
 
 /// Read [0]: answered whatever the door's state.
-pub async fn state(link: &UsbLink) -> Result<State, String> {
-    parse_state(&pt::call_held(link, &pt::command(DOOR, Op::Read, &[0])).await?)
+pub async fn state(link: &UsbLink) -> Result<State, Error> {
+    parse_state(&exchange(link, &pt::command(DOOR, Op::Read, &[0])).await?).map_err(Error::Said)
 }
 
 /// Read [1][name]: a partition by its GPT name, on any LU: (LU, first LBA, last LBA).
-pub async fn find(link: &UsbLink, name: &str) -> Result<(u8, u64, u64), String> {
+pub async fn find(link: &UsbLink, name: &str) -> Result<(u8, u64, u64), Error> {
     let mut p = vec![1u8];
     p.extend_from_slice(name.as_bytes());
-    let r = call(link, Op::Read, &p).await.map_err(|e| format!("{name}: {e}"))?;
+    let r = call(link, Op::Read, &p).await.map_err(|e| e.about(name))?;
     if r.len() != 17 {
-        return Err(format!("{name}: an answer of A#{} bytes", r.len()));
+        return Err(Error::Said(format!("{name}: an answer of A#{} bytes", r.len())));
     }
     Ok((r[0], u64::from_le_bytes(r[1..9].try_into().unwrap()), u64::from_le_bytes(r[9..17].try_into().unwrap())))
 }
 
-/// Read [2][first u64][blocks u32][name], `PER_READ` blocks a command: a partition whole; `progress(done, total)` in blocks.
-pub async fn read_part(link: &UsbLink, name: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+/// Read [2][first u64][blocks u32][name], `PER_READ` blocks a command, each under the deadline: a partition whole; `progress(done, total)` in blocks.
+pub async fn read_part(link: &UsbLink, name: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, Error> {
     let (_, first, last) = find(link, name).await?;
     let total = last + 1 - first;
     let mut out = Vec::with_capacity(total as usize * BLOCK);
@@ -78,9 +171,9 @@ pub async fn read_part(link: &UsbLink, name: &str, progress: &mut dyn FnMut(u64,
         p.extend_from_slice(&at.to_le_bytes());
         p.extend_from_slice(&(n as u32).to_le_bytes());
         p.extend_from_slice(name.as_bytes());
-        let b = call(link, Op::Read, &p).await.map_err(|e| format!("{name} block A#{at}: {e}"))?;
+        let b = call(link, Op::Read, &p).await.map_err(|e| e.about(&format!("{name} block A#{at}")))?;
         if b.len() != n as usize * BLOCK {
-            return Err(format!("{name} block A#{at}: A#{} bytes for A#{n} blocks", b.len()));
+            return Err(Error::Said(format!("{name} block A#{at}: A#{} bytes for A#{n} blocks", b.len())));
         }
         out.extend_from_slice(&b);
         at += n;
@@ -103,12 +196,12 @@ pub fn parse_gpt(r: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u64), String> {
     Ok((body[..hn].to_vec(), body[hn..].to_vec(), tail_lba))
 }
 
-pub async fn read_gpt(link: &UsbLink) -> Result<(Vec<u8>, Vec<u8>, u64), String> {
-    parse_gpt(&call(link, Op::Read, &[3]).await?)
+pub async fn read_gpt(link: &UsbLink) -> Result<(Vec<u8>, Vec<u8>, u64), Error> {
+    parse_gpt(&call(link, Op::Read, &[3]).await?).map_err(Error::Said)
 }
 
 /// Write [4][mode][head blocks u32][head][tail]: the carved LU 0 table (the same two ends Read [3] gives) checked by the kernel against the flash's, and with `write` written, read back and the new partition's fresh regions zeroed. The device's words on success.
-pub async fn carve(link: &UsbLink, head: &[u8], tail: &[u8], write: bool) -> Result<String, String> {
+pub async fn carve(link: &UsbLink, head: &[u8], tail: &[u8], write: bool) -> Result<String, Error> {
     let mut p = vec![4u8, write as u8];
     p.extend_from_slice(&((head.len() / BLOCK) as u32).to_le_bytes());
     p.extend_from_slice(head);
@@ -117,16 +210,47 @@ pub async fn carve(link: &UsbLink, head: &[u8], tail: &[u8], write: bool) -> Res
 }
 
 /// Exec [5][capsule]: a masked capsule installed (the gate and the sandbox checker once, its seal into the vault's `sealed` list); its seal.
-pub async fn seal(link: &UsbLink, capsule: &[u8]) -> Result<[u8; 32], String> {
+pub async fn seal(link: &UsbLink, capsule: &[u8]) -> Result<[u8; 32], Error> {
     let mut p = vec![5u8];
     p.extend_from_slice(capsule);
     let r = call(link, Op::Exec, &p).await?;
-    r.as_slice().try_into().map_err(|_| format!("a seal of A#{} bytes", r.len()))
+    r.as_slice().try_into().map_err(|_| Error::Said(format!("a seal of A#{} bytes", r.len())))
 }
 
-/// Read [6]: the processes and their threads, in the device's words.
-pub async fn threads(link: &UsbLink) -> Result<String, String> {
-    call(link, Op::Read, &[6]).await.map(|w| String::from_utf8_lossy(&w).into_owned())
+/// One process as Read [6] gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Process {
+    /// 0 alive and not petting its watchdog, 1 running (petting it), 2 ending, 3 held.
+    pub state: u8,
+    /// A kist (flags bit 0).
+    pub kist: bool,
+    pub name: String,
+}
+
+/// Read [6]'s answer: [per process: state u8, flags u8, name length u8, name].
+pub fn parse_processes(r: &[u8]) -> Result<Vec<Process>, String> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < r.len() {
+        // WHY each check: the device's answer (external input).
+        if at + 3 > r.len() || at + 3 + r[at + 2] as usize > r.len() {
+            return Err(format!("a process record cut short at byte A#{at}"));
+        }
+        let n = r[at + 2] as usize;
+        out.push(Process { state: r[at], kist: r[at + 1] & 1 != 0, name: String::from_utf8_lossy(&r[at + 3..at + 3 + n]).into_owned() });
+        at += 3 + n;
+    }
+    Ok(out)
+}
+
+/// Read [6]: the processes, typed.
+pub async fn processes(link: &UsbLink) -> Result<Vec<Process>, Error> {
+    parse_processes(&call(link, Op::Read, &[6]).await?).map_err(Error::Said)
+}
+
+/// Read [7]: the processes and their threads, in the device's words (for the run's log).
+pub async fn threads(link: &UsbLink) -> Result<String, Error> {
+    call(link, Op::Read, &[7]).await.map(|w| String::from_utf8_lossy(&w).into_owned())
 }
 
 /// The store's answer: 0 done, 1 not found, else the vault's refusal.
@@ -149,49 +273,50 @@ fn store_status(r: &[u8]) -> Result<bool, String> {
 }
 
 /// A vault value by its key (a capsule is stored as one, under its process's name).
-pub async fn put(link: &UsbLink, key: &str, value: &[u8]) -> Result<(), String> {
+pub async fn put(link: &UsbLink, key: &str, value: &[u8]) -> Result<(), Error> {
     let k = key.as_bytes();
     let mut p = Vec::with_capacity(2 + k.len() + value.len());
     p.extend_from_slice(&(k.len() as u16).to_be_bytes());
     p.extend_from_slice(k);
     p.extend_from_slice(value);
-    let r = pt::call_held(link, &pt::command(caps::STORE, Op::Write, &p)).await?;
+    let r = held(link, &pt::command(caps::STORE, Op::Write, &p)).await?;
     match store_status(&r) {
         Ok(true) => Ok(()),
-        Ok(false) => Err(format!("{key}: not found")),
-        Err(e) => Err(format!("{key}: {e}")),
+        Ok(false) => Err(Error::Said(format!("{key}: not found"))),
+        Err(e) => Err(Error::Said(format!("{key}: {e}"))),
     }
 }
 
 /// A vault value by its key; None when there is none.
-pub async fn get(link: &UsbLink, key: &str) -> Result<Option<Vec<u8>>, String> {
-    let r = pt::call_held(link, &pt::command(caps::STORE, Op::Read, key.as_bytes())).await?;
-    match store_status(&r).map_err(|e| format!("{key}: {e}"))? {
+pub async fn get(link: &UsbLink, key: &str) -> Result<Option<Vec<u8>>, Error> {
+    let r = held(link, &pt::command(caps::STORE, Op::Read, key.as_bytes())).await?;
+    match store_status(&r).map_err(|e| Error::Said(format!("{key}: {e}")))? {
         true => Ok(Some(r[1..].to_vec())),
         false => Ok(None),
     }
 }
 
 /// A vault value removed; false when there was none.
-pub async fn remove(link: &UsbLink, key: &str) -> Result<bool, String> {
-    let r = pt::call_held(link, &pt::command(caps::STORE, Op::Exec, key.as_bytes())).await?;
-    store_status(&r).map_err(|e| format!("{key}: {e}"))
+pub async fn remove(link: &UsbLink, key: &str) -> Result<bool, Error> {
+    let r = held(link, &pt::command(caps::STORE, Op::Exec, key.as_bytes())).await?;
+    store_status(&r).map_err(|e| Error::Said(format!("{key}: {e}")))
 }
 
 /// A plain restart (mode 0), open in production. The device drops off the bus as it goes, so a pipe that breaks after the request is the request taken.
-pub async fn reboot(link: &UsbLink) -> Result<(), String> {
+pub async fn reboot(link: &UsbLink) -> Result<(), Error> {
     reboot_mode(link, 0).await
 }
 
 /// A restart into the bootloader (mode 1), for the lock request.
-pub async fn reboot_bootloader(link: &UsbLink) -> Result<(), String> {
+pub async fn reboot_bootloader(link: &UsbLink) -> Result<(), Error> {
     reboot_mode(link, 1).await
 }
 
-async fn reboot_mode(link: &UsbLink, mode: u8) -> Result<(), String> {
-    match pt::send(link, &pt::command(caps::REBOOT, Op::Exec, &[mode])).await {
+/// The request under the deadline too; a silent one is an error like any other, and the caller's wait for the device to come back (the flasher's `COME_BACK`) is what says whether it restarted.
+async fn reboot_mode(link: &UsbLink, mode: u8) -> Result<(), Error> {
+    match within(pt::send(link, &pt::command(caps::REBOOT, Op::Exec, &[mode]))).await {
         Ok(_) => Ok(()),
-        Err(e) if e.contains("recv") || e.contains("transfer") || e.contains("Timeout") => Ok(()),
+        Err(Error::Said(e)) if e.contains("recv") || e.contains("transfer") || e.contains("Timeout") => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -214,7 +339,15 @@ mod tests {
     #[test]
     fn state_and_gpt() {
         let s = parse_state(&[0, 0b0110, b'o', b'k']).unwrap();
-        assert_eq!((s.open, s.ferros_partition, s.vault, s.init, s.development, s.words.as_str()), (true, false, true, true, false, "ok"));
+        assert_eq!((s.open, s.ferros_partition, s.vault, s.init, s.development, s.board, s.words.as_str()), (true, false, true, true, false, None, "ok"));
+        // The Pro as it answered 2026-12-04: shut, partition, vault and init, husky.
+        let s = parse_state(&[1, 0b0001_0111]).unwrap();
+        assert_eq!((s.open, s.init, s.board), (false, true, Some(Board::Husky)));
+        assert_eq!(parse_state(&[0, 0b0010_0000]).unwrap().board, Some(Board::Akita));
+        let p = parse_processes(&[1, 0, 3, b'u', b's', b'b', 3, 1, 1, b'x']).unwrap();
+        assert_eq!(p, [Process { state: 1, kist: false, name: "usb".into() }, Process { state: 3, kist: true, name: "x".into() }]);
+        assert!(parse_processes(&[1, 0, 4, b'u']).is_err());
+        assert!(Error::Silent.to_string().contains("did not answer thru its install door in A#32 s"));
         assert!(parse_state(&[0]).is_err());
         let mut r = 2u32.to_le_bytes().to_vec();
         r.extend_from_slice(&1000u64.to_le_bytes());

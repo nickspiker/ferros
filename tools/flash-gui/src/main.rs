@@ -671,13 +671,19 @@ impl App {
                 self.progress = if total == 0 { 1. } else { done as f32 / total as f32 };
             }
             Up::Door(st, at) => {
+                // The board the door names (its state bits): the question below is never asked of such a device.
+                if let Some(b) = st.board.clone() {
+                    self.ui.akita.on = b.product == "akita";
+                    self.ui.husky.on = b.product == "husky";
+                    self.board = Some(b);
+                }
                 if at == Resume::Installed {
                     self.step = format!("This device runs ferros and is installed ({}).", st.words);
                 }
             }
             Up::NeedBoard => {
                 self.need_board = true;
-                self.step = "Which device is this? ferros does not say over USB yet.".into();
+                self.step = "Which device is this? The ferros on it does not say over USB.".into();
             }
             Up::Installed => {
                 self.step = "ferros is installed.".into();
@@ -1239,7 +1245,7 @@ impl FluorApp<G2t16> for App {
         if self.ui.go.as_mut().is_some_and(|b| b.take_click()) {
             self.confirm();
         }
-        // Which device a ferros device is, when the door must know (the door does not name its board).
+        // Which device a ferros device is, asked only when its door names no board (a kernel from before 2026-12-04) and the step must know.
         for (picked, board) in [(self.ui.akita.take_click(), Board::akita()), (self.ui.husky.take_click(), Board::husky())] {
             if picked && self.need_board && !self.job {
                 note(&self.log, Ev::info("board", "the person said the device is a {}").t(&board.model).id("product", &board.product));

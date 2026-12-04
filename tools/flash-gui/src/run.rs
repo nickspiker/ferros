@@ -174,6 +174,8 @@ pub fn erase_and_install(j: Job) {
         let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("name"))?, Board::akita());
         let mut w = Wire::of(j);
         let board = match install::bootloader(&mut fb, &serial, &mut w)? {
+            // A board this release has no Google base for stops here, before the unlock's wipe: nothing is written.
+            Bootloader::Locked { board, .. } | Bootloader::Unlocked { board } if j.release.base(&board.product).is_none() => return Err(install::base_of(&j.release, &board).unwrap_err()),
             Bootloader::Locked { board, able: true } => {
                 note(&j.log, Ev::info("lock", "sent flashing unlock"));
                 (j.tell)(Up::Unlocking);
@@ -230,7 +232,7 @@ pub fn erase_and_install(j: Job) {
     });
 }
 
-/// A device found already running ferros: thru the door from where it stands (`install::resume`). `board` is what the run knows of it (the door does not name its board).
+/// A device found already running ferros: thru the door from where it stands (`install::resume`). `board` is what the run knows of it, used only when the door names none.
 pub fn resume(j: Job, board: Option<Board>) {
     spawn("resume", j, move |j| {
         (j.tell)(Up::Installing);
@@ -248,8 +250,8 @@ pub fn lock(j: Job, board: Board, word: String) {
         let seen = usb::scan().map_err(Stop::Computer)?;
         if seen.iter().any(|s| matches!(s, Seen::Ferros { .. })) {
             w.step("Restarting into the bootloader");
-            let mut door = LinkDoor::open().map_err(phone("lock"))?;
-            door.reboot_bootloader().map_err(phone("lock"))?;
+            let mut door = LinkDoor::open().map_err(install::door_stop("lock"))?;
+            door.reboot_bootloader().map_err(install::door_stop("lock"))?;
         }
         let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("lock"))?;
         let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("lock"))?, board);
@@ -263,7 +265,7 @@ pub fn lock(j: Job, board: Board, word: String) {
 
 /// Google's factory image for the board, from this computer when it is here (checked again) or from Google's own URL, opened in place.
 fn fetch(j: &Job, w: &mut Wire, board: &Board) -> Result<Factory, Stop> {
-    let base = j.release.base(&board.product).cloned().ok_or_else(|| Stop::Release(format!("base build for the {}", board.model)))?;
+    let base = install::base_of(&j.release, board)?.clone();
     w.step(&format!("Google's factory image for the {} ({})", board.model, base.build.to_uppercase()));
     let (path, how) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| w.progress(if stage == 0 { "downloading from Google" } else { "checking it against Google's SHA-256" }, d, t)).map_err(Stop::Computer)?;
     note(&j.log, Ev::info("base", "Google's factory image ({}) at {}").t(&format!("{how:?}")).t(&path.display().to_string()).id("build", &base.build).u("bytes", base.size));
@@ -274,10 +276,16 @@ fn fetch(j: &Job, w: &mut Wire, board: &Board) -> Result<Factory, Stop> {
 fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: Option<Factory>) -> Result<(), Stop> {
     w.step("Waiting for ferros on USB");
     usb::wait_ferros(install::COME_BACK * 2).map_err(gone("door"))?;
-    let mut door = LinkDoor::open().map_err(phone("door"))?;
+    let mut door = LinkDoor::open().map_err(install::door_stop("door"))?;
     w.step("Asking ferros where the install stands");
-    let st = door.state().map_err(phone("door"))?;
-    note(&j.log, Ev::info("door", "the install door: {}").t(&st.words).flag("open", st.open).flag("ferros_partition", st.ferros_partition).flag("vault", st.vault).flag("init", st.init));
+    let st = door.state().map_err(install::door_stop("door"))?;
+    let mut ev = Ev::info("door", "the install door: {}").t(&st.words).flag("open", st.open).flag("ferros_partition", st.ferros_partition).flag("vault", st.vault).flag("init", st.init);
+    if let Some(b) = &st.board {
+        ev = ev.id("product", &b.product);
+    }
+    note(&j.log, ev);
+    // The board the door names; the run's own (the bootloader's, or the person's answer) only when it names none.
+    let board = st.board.clone().or(board);
     let at = install::resume(&st);
     (j.tell)(Up::Door(st.clone(), at.clone()));
     match at {
@@ -307,7 +315,7 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
         drop(door);
         w.step("Waiting for ferros to make its vault");
         usb::wait_ferros(install::COME_BACK * 2).map_err(gone("carve"))?;
-        door = LinkDoor::open().map_err(phone("door"))?;
+        door = LinkDoor::open().map_err(install::door_stop("door"))?;
         persist
     } else {
         let p = install::latest_backup(&install::backup_dir(), &board.product).ok_or_else(|| Stop::Computer("no backup of this phone on this computer: its calibration is needed for the sensors".into()))?;

@@ -1,4 +1,4 @@
-//! `super` as ferros needs it, flashed from the bootloader: vendor alone, written once and named both `vendor_a` and `vendor_b` (docs/FLASHER.md "The installer": the kernel reads vendor's files by either slot's name, partfs.rs `logical_extents`).
+//! `super` as ferros needs it, flashed from the bootloader: vendor alone, written once and named for the slot the phone runs, the other slot's logical partitions left out as Google's `fastboot update` leaves them (docs/FLASHER.md "Which slot's vendor": the kernel takes the modem and vendor of the slot whose `vendor` super lists, partfs.rs `firmware_slot`, which is then the slot the base flash wrote).
 //! Google's `fastboot update` flashes super's logical partitions from fastbootd, which runs in Android's recovery ramdisk out of `boot`; ferros is in `boot`, so the installer builds the whole of super on this computer (liblp's metadata, metadata_format.h) and sends it to the bootloader as Android sparse images, as AOSP's fastboot does when it flashes super in the bootloader ("optimized flashing").
 //! The metadata starts from the build's own `super_empty.img` (its groups, its partition names and attributes, its block device): every partition is kept and empty but vendor's two names, which share one linear extent at the first logical sector. Nothing ferros never reads (system, product, vendor_dlkm) is written.
 //! Sparse images (libsparse's format): a header, then chunks of raw blocks or don't-care; each piece sent covers the whole partition, its own bytes raw and the rest don't-care, so the bootloader writes only what each piece carries.
@@ -110,6 +110,18 @@ impl Metadata {
     pub fn device(&self) -> Result<(u64, u64), String> {
         let d = self.devices.entries.first().ok_or("no block device in the metadata")?;
         Ok((u64at(d, 0), u64at(d, 16)))
+    }
+
+    /// The metadata for slot `slot` ('a' or 'b') alone: every partition named for the other slot left out, every one kept empty but `name`, which gets one linear extent of `bytes` at the first logical sector (`with_one_image`).
+    pub fn for_slot(&self, slot: char, name: &str, bytes: u64, super_bytes: u64) -> Result<Metadata, String> {
+        let other = match slot {
+            'a' => "_b",
+            'b' => "_a",
+            _ => return Err(format!("slot `{slot}`: a or b")),
+        };
+        let mut m = self.clone();
+        m.partitions.entries.retain(|p| !name36(p).ends_with(other));
+        m.with_one_image(&[name], bytes, super_bytes)
     }
 
     /// The metadata with every partition empty but `names`, which all get one linear extent of `bytes` at the first logical sector, and the block device sized to the phone's `super` (`getvar partition-size:super`).
@@ -365,6 +377,13 @@ mod tests {
         assert_eq!(Metadata::parse_empty(&back).unwrap().encode().unwrap(), n.encode().unwrap());
         // A name the build does not have, an image too big for its group or for super: refused.
         assert!(m.with_one_image(&["vendor_c"], 1 << 24, 1 << 33).is_err());
+        // One slot's: the other slot's names gone, so the kernel finds vendor under that slot alone.
+        let b = m.for_slot('b', "vendor_b", 1 << 24, 1 << 33).unwrap();
+        assert_eq!(b.partition_names(), ["system_b", "vendor_b"]);
+        let mut back = b.geometry();
+        back.extend_from_slice(&b.encode().unwrap());
+        assert_eq!(Metadata::parse_empty(&back).unwrap().partition_names(), ["system_b", "vendor_b"]);
+        assert!(m.for_slot('a', "vendor_b", 1 << 24, 1 << 33).is_err());
         assert!(m.with_one_image(&["vendor_a"], (1 << 30) + 4096, 1 << 33).is_err());
         assert!(m.with_one_image(&["vendor_a"], 1 << 24, 1 << 24).is_err());
     }
@@ -401,7 +420,7 @@ mod tests {
         assert_eq!((m.max_size, m.slots), (1 << 16, 3));
         let (first, size) = m.device().unwrap();
         assert_eq!(first * 512, 1 << 20);
-        let n = m.with_one_image(&["vendor_a", "vendor_b"], 866_430_976, size).unwrap();
+        let n = m.for_slot('a', "vendor_a", 866_430_976, size).unwrap();
         assert!(n.head().unwrap().len() < 1 << 20);
     }
 }
