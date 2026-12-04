@@ -55,6 +55,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 
 ## Vocabulary
 - [ferros vocabulary](ferros_vocabulary.md) - photon, beam, kist, stow, puck, the deck (Deck/Back), the hold, pandok, GPS
+- [Front sensor calibration plan](front_sensor_calibration_plan.md) - 2026-12-03: Sekonic truth, tungsten for IR, RGB panels for the matrix, Cal kist captures, later the per-pixel panel leak map
 - [Display frame costs](display_frame_costs.md) - 2026-12-03: full scene ~40 ms, a puck box 2 to 5 ms, a region call 11 to 28 ms, a pan a shift; the deck idles at 9 to 10 fps with pucks
 - [Pucks draw squares](pucks_draw_squares.md) - on the 8a; deck = settings, kists, pucks only (display widgets deleted); basecalc dial
 - [Deck loading pie](deck_loading_pie.md) - loading kists/pucks: blue download, green verify, red final, pie sweeps multiplied by the icon
@@ -65,6 +66,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Owner decisions 2026-11-21 night](owner_decisions_2026_11_21_night.md) - GPU + hardware after a jump; build GPU compose now; promo Photon (Opsin in) + Lumis (RAW, 4 cams)
 - [Owner decisions 2026-11-22](owner_decisions_2026_11_22.md) - flush per commit; 3a key adopted; cam power stays in kernel; slide 1/24; full-range focus; Mahere GUI free rein
 - [Brand thesis](brand_thesis.md) - money = "control people"; we advertise to ourselves, nobody buys the data, nobody to call but you; your utility, your OS
+- [Owner decisions 2026-12-04, installer](owner_decisions_2026_12_04_installer.md) - Google factory image as the base, ferros key + boot, carve, ship locked; Allow unlocking behind attest; an unlock = a new device
 - [Owner decisions 2026-11-23](owner_decisions_2026_11_23.md) - founding rules; storage to his specs; NO-CEILINGS all yes; the Pro's data disposable
 - [Owner directions 2026-10-27](owner_directions_2026_10_27.md) - windows, arcs, drivers out, attest at boot, HashMap rule
 - [No baked apps](no_baked_apps.md) - one built-in circle (settings); no identity = no way past attest
