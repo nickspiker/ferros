@@ -1,9 +1,11 @@
 ---
 name: baked-present
-description: Since 2026-11-12 the display's canvas and BAKED (format 2) surfaces hold the panel's own codes (roll-off, ODT, 1/2.19 applied by producers); the present is dither + pack only; blue-noise 16x16 dither with low-bit XOR per phase
+description: SUPERSEDED 2026-12-04 by the present stage (present_stage_on_gpu.md): from 2026-11-12 to 2026-12-04 the canvas and BAKED surfaces held the panel's own codes; the blue-noise dither below still holds
 metadata:
   type: project
 ---
+
+**Superseded 2026-12-04** ([[present-stage-on-gpu]], COMPOSITOR.md "The present"): the canvas holds g2t codes, the display's bake is the identity, op 65 answers it, the present stage does roll-off, matrix, power law and dither per frame; "Never write working values into the canvas" below is reversed. The dither notes still hold.
 
 The owner (2026-11-12): "if the GPU touches it last and we precompute the tanh highlight colours for all elements then it's a straight thru render and a sqrt to get the gamma close". Built on ferros branch `sqrt-present` (payloads/display bake.rs, neon.rs `present16`; COMPOSITOR.md "Baked"), fluor branch `baked` (host/panel.rs `Bake`, host/ferros op 65 + EV_BAKE), Mahere branch `ferros-baked` (GPU kernel ends with the bake).
 
