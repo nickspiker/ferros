@@ -124,6 +124,41 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, large
         words(px, d, glyphs, x, y, size, turn, th.text2, 0xFFFF, "\u{2026}");
     }
     // The numbers (owner, 2026-12-03: "show the mm in each square when full/center only"): large, each cell's millimetres at its middle; small, one number in the middle, the mean of the centre four zones; a zone with no valid range has none.
+    // Each cell's colour, for its number's ink and its fill alike (`rgb`, G#RRGGBB VSF RGB codes; u32::MAX a zone off the grid).
+    let rgb: [u32; ZONES] = match (depth, span) {
+        (Some(dp), Some((near, far))) => {
+            let side = dp.side;
+            // WHY the floor: a frame whose good zones are all one distance has no spread, and the grey's divisor would be 0.
+            let spread = (far - near).max(1) as f32;
+            core::array::from_fn(|z| {
+                if z >= side * side {
+                    return u32::MAX;
+                }
+                // One variable a channel (the owner, 2026-12-03: "distance should be green, confidence blue and red return strength"), each a VSF RGB code up to the theme's white:
+                // green by nearness (the frame's nearest bright, its farthest dark; none without a valid range);
+                // blue by confidence (the chip's range sigma: bright at 4 mm or under, dark at 32 mm or over, on the C∞ sigmoid of its log; none without a valid range);
+                // red by the return's strength (the signal rate a SPAD, on its log: dark under 1 kcps, bright at 4096 and over), lit whether or not the chip accepted the range, so a weak return shows dim red where it once showed nothing.
+                // Each channel at most the theme's white code (the owner, 2026-12-03: "it appears you are exceeding white"): a cell is never brighter than the deck's own white.
+                let top = ((th.text >> 16 & 0xFF).max(th.text >> 8 & 0xFF).max(th.text & 0xFF)) as f32;
+                let green = if dp.good[z] { top * (1. - (dp.mm[z] - near) as f32 / spread) } else { 0. };
+                let blue = if dp.good[z] {
+                    let x = 1.5 - libm::log2f(dp.sigma[z].max(1) as f32 * (1. / (1 << 2) as f32));
+                    top * (x / libm::sqrtf(1. + x * x) * 0.5 + 0.5)
+                } else {
+                    0.
+                };
+                let red = top * libm::log2f(1. + dp.signal[z] as f32) * (1. / 12.);
+                (red.min(top) as u32) << 16 | (green as u32) << 8 | blue as u32
+            })
+        }
+        _ => [u32::MAX; ZONES],
+    };
+    // A number's ink against its cell, each channel inverted at half (owner, 2026-12-03: "Text for each channel when above 127 needs to flip to black. so red-cyan, green-magenta, etc."): a channel over 127 in the cell is 0 in the ink, under it the theme's white.
+    let ink = |c: u32| -> u32 {
+        let top = ((th.text >> 16 & 0xFF).max(th.text >> 8 & 0xFF).max(th.text & 0xFF)) as u32;
+        let flip = |v: u32| if v > 127 { 0 } else { top };
+        flip(c >> 16 & 0xFF) << 16 | flip(c >> 8 & 0xFF) << 8 | flip(c & 0xFF)
+    };
     if let Some(dp) = depth {
         let side = dp.side;
         let cell = 2. * half / side as f32;
@@ -136,11 +171,11 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, large
                     }
                     let mut b = [0u8; fmt::OUT];
                     let (x, y) = at(-half + (cu as f32 + 0.5) * cell, -half + (cv as f32 + 0.5) * cell);
-                    words(px, d, glyphs, x, y, cell * 0.3, turn, th.text, 0xFFFF, count(dp.mm[z], &mut b));
+                    words(px, d, glyphs, x, y, cell * 0.3, turn, ink(rgb[z]), 0xFFFF, count(dp.mm[z], &mut b));
                 }
             }
         } else {
-            let (mut sum, mut n) = (0i32, 0i32);
+            let (mut sum, mut n, mut mix) = (0i32, 0i32, [0u32; 3]);
             for cv in side / 2 - 1..side / 2 + 1 {
                 for cu in side / 2 - 1..side / 2 + 1 {
                     let z = zone_at(side, cu, cv);
@@ -148,42 +183,26 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, large
                         sum += dp.mm[z] as i32;
                         n += 1;
                     }
+                    // The four centre cells' colours averaged, for the number's ink.
+                    for k in 0..3 {
+                        mix[k] += rgb[z] >> (8 * k) & 0xFF;
+                    }
                 }
             }
             if n > 0 {
                 let mut b = [0u8; fmt::OUT];
                 let (x, y) = at(0., 0.);
-                words(px, d, glyphs, x, y, half * 0.4, turn, th.text, 0xFFFF, count((sum / n) as i16, &mut b));
+                let c = (mix[2] >> 2) << 16 | (mix[1] >> 2) << 8 | (mix[0] >> 2);
+                words(px, d, glyphs, x, y, half * 0.4, turn, ink(c), 0xFFFF, count((sum / n) as i16, &mut b));
             }
         }
     }
     // The zones: each pixel's place in the square's own frame, its zone, that zone's grey by where its distance falls between the nearest and the farthest; a gutter a 16th of a zone round each.
-    if let (Some(dp), Some((near, far))) = (depth, span) {
+    if let (Some(dp), Some(_)) = (depth, span) {
         let side = dp.side;
         let cell = 2. * half / side as f32;
         let gutter = cell * (1. / (1 << 4) as f32);
-        // WHY the floor: a frame whose good zones are all one distance has no spread, and the grey's divisor would be 0.
-        let spread = (far - near).max(1) as f32;
-        let greys: [u64; ZONES] = core::array::from_fn(|z| {
-            if z >= side * side {
-                return 0;
-            }
-            // One variable a channel (the owner, 2026-12-03: "distance should be green, confidence blue and red return strength"), each a VSF RGB code up to the theme's white:
-            // green by nearness (the frame's nearest bright, its farthest dark; none without a valid range);
-            // blue by confidence (the chip's range sigma: bright at 4 mm or under, dark at 32 mm or over, on the C∞ sigmoid of its log; none without a valid range);
-            // red by the return's strength (the signal rate a SPAD, on its log: dark under 1 kcps, bright at 4096 and over), lit whether or not the chip accepted the range, so a weak return shows dim red where it once showed nothing.
-            // Each channel at most the theme's white code (the owner, 2026-12-03: "it appears you are exceeding white"): a cell is never brighter than the deck's own white.
-            let top = ((th.text >> 16 & 0xFF).max(th.text >> 8 & 0xFF).max(th.text & 0xFF)) as f32;
-            let green = if dp.good[z] { top * (1. - (dp.mm[z] - near) as f32 / spread) } else { 0. };
-            let blue = if dp.good[z] {
-                let x = 1.5 - libm::log2f(dp.sigma[z].max(1) as f32 * (1. / (1 << 2) as f32));
-                top * (x / libm::sqrtf(1. + x * x) * 0.5 + 0.5)
-            } else {
-                0.
-            };
-            let red = top * libm::log2f(1. + dp.signal[z] as f32) * (1. / 12.);
-            solid((red.min(top) as u32) << 16 | (green as u32) << 8 | blue as u32)
-        });
+        let greys: [u64; ZONES] = core::array::from_fn(|z| if rgb[z] == u32::MAX { 0 } else { solid(rgb[z]) });
         for y in 0..d {
             for x in 0..d {
                 let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
