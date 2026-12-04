@@ -933,13 +933,7 @@ impl FluorApp<G2t16> for App {
                     text.draw_text_center(&mut canvas, line, l.cx(), y, &step, None, None);
                     y += l.body * 1.5;
                 }
-                // The owner's line under the steps (2026-11-28), in the quiet style.
-                let quiet = TextStyle::new(l.quiet, QUIET);
-                y += l.body * 0.4;
-                for line in wrap(text, "A fresh OS, a bumpy road. Don't expect it to pair with your DJI goggles and fly your drone today.", &quiet, max) {
-                    text.draw_text_center(&mut canvas, &line, l.cx(), y, &quiet, None, None);
-                    y += l.quiet * 1.5;
-                }
+                // The quiet line that stood here ("A fresh OS, a bumpy road...") went on 2026-12-04 (owner: "most of them are techey enough, they just want the clean flashey tool").
                 // The silhouette fills what is left under the words, down to nine tenths of the height.
                 let top = y + l.body * 0.4;
                 let sh = soft_height(l.y(0.9) - top, l.body * 2.);
