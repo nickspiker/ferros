@@ -3,7 +3,7 @@
 //! - **The screen**: the upper two thirds black, always (the front sensor sits under the top of the panel), the meter in a band at the bottom, and under it one button, "sweep", in fluor's look (a squircle in fluor's button fill, lit in its held fill while a finger is down on it; owner, 2026-12-04: "why do I have two buttons?", so the capture button went, the sweep's floor and full fields logging what a capture did).
 //!   Every size is in the RU: the span (2wh/(w+h)) over 2^6, times the person's app scale (preference 14, 2^(s/64), as fluor's).
 //!   The button sits inside the app's circle (`window::circle`), where nothing of the system's covers it.
-//! - **The meter**: each block's newest floats, small and dim, a row or two a block (raw light, light, the fusion's info, proximity, the spectral counts and the rest), then the exposure row: the raw report's floats taken for its exposure (a guess, `EXPOSURE`) and which values sit at their full scale (`sat`).
+//! - **The meter**: each block's newest floats, small and dim, a row or two a block (raw light, light, the fusion's info, proximity, the spectral counts and the rest), the raw report's named by the measured map (`RAW_NAMES`: lux, clear, red, green, blue, IR, wide), then the exposure row: its gain word and integration time and which values sit at their full scale (`sat`).
 //!   Redrawn when the light mailbox's sequence moves (a worker thread waits on it, a push wake), only while the window is in front.
 //! - **Auto exposure** is the AoC driver's own (its gain table and ASTEP/ATIME, which ferros cannot write yet), so the meter shows its state instead of setting it.
 //! - **A tap on sweep** maps the panel's own light at the sensor, whole, with no further taps (sweep.rs; owner, 2026-12-03, a dark room at the brightest): the floor, the full fields, then a grid of red, green and blue squares about the sensor's measured centre. A finger anywhere stops it.
@@ -54,9 +54,11 @@ const TOUCH_WAIT: u8 = 1;
 const RECORD: usize = 12;
 /// The most records one reply carries (payloads/touch, CHANGES).
 const BATCH: usize = 1 << 4;
-/// The raw report's floats taken for its exposure, by index, with what they are guessed to be (docs/SENSORS.md "The light mailbox": a guess from one sample's values, to be confirmed under the owner's lights).
-/// Floats 1 and 2 read 0.5 and 0.5, the TMD3719's least analog gain (0.5x), so the gain; float 8 read 200000 in both the raw and the light report, a round integration time (200 ms in microseconds the likeliest reading); floats 7 and 9 are large whole numbers that differ between the two reports, shown unnamed.
-const EXPOSURE: [(usize, &str); 5] = [(1, "gain? f1"), (2, "f2"), (8, "time? f8"), (7, "f7"), (9, "f9")];
+/// The raw report's floats (USF type 54) by name, measured (version 8): the grid sweep of 2026-12-04 (keys/husky/cal-2026-12-04/), in which each primary raised the channels named (red patches float 2, green 3, blue 4; every patch clear 1 and wide 6; the IR 5 apart), float 0 the AoC's lux, float 7 the packed gain word (the four channel pairs' gains as decimal digit pairs, 05 05 05 05 at the start, 07 08 09 10 under a white field), float 8 the integration time (200000, microseconds by the reading). Floats past 8 are shown by number.
+const RAW_NAMES: [&str; 9] = ["lux", "clear", "red", "green", "blue", "ir", "wide", "gains", "itime"];
+/// The raw floats the exposure row shows: the gain word and the integration time.
+const GAINS: usize = 7;
+const ITIME: usize = 8;
 /// A TMD3719 channel's full-scale count (its 16-bit ADC): a raw or light float at it is saturated.
 const ALS_FULL: f32 = 65535.;
 /// The spectral report's float that carries its counts' ceiling (2^24 - 1 on the Pro, the VD6282's 24-bit count): a count at it is saturated.
@@ -167,9 +169,10 @@ fn saturated(k: usize, i: usize, b: &light::Block) -> bool {
 }
 
 /// The meter's rows: a block, its first float and how many.
-const ROWS: [(usize, &str, usize, usize); 9] = [
-    (light::RAW, "raw", 0, 8),
-    (light::RAW, "", 8, 8),
+const ROWS: [(usize, &str, usize, usize); 10] = [
+    (light::RAW, "raw", 0, 4),
+    (light::RAW, "", 4, 3),
+    (light::RAW, "", 9, 7),
     (light::LIGHT, "light", 0, 8),
     (light::LIGHT, "", 8, 8),
     (light::FUSION, "fusion", 0, 8),
@@ -212,6 +215,15 @@ fn draw_meter(display: u64, base: u64, w: usize, h: usize, b: &Button, blocks: R
                 s.clear();
                 let blk = &blocks[k];
                 for (f, &v) in blk.kept().iter().enumerate().skip(from).take(n) {
+                    if k == light::RAW {
+                        match RAW_NAMES.get(f) {
+                            Some(name) => s.push_str(name),
+                            None => {
+                                let _ = write!(s, "f{f}");
+                            }
+                        }
+                        s.push(' ');
+                    }
                     float(&mut s, v, METER_DIGITS);
                     if saturated(k, f, blk) {
                         s.push_str(" sat");
@@ -223,8 +235,8 @@ fn draw_meter(display: u64, base: u64, w: usize, h: usize, b: &Button, blocks: R
             }
             s.clear();
             let raw = &blocks[light::RAW];
-            for &(i, name) in EXPOSURE.iter() {
-                let _ = write!(s, "{name} ");
+            for i in [GAINS, ITIME] {
+                let _ = write!(s, "{} ", RAW_NAMES[i]);
                 float(&mut s, raw.raw[i], METER_DIGITS);
                 s.push(' ');
             }

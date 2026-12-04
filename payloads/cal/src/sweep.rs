@@ -1,7 +1,7 @@
 //! The panel's own light at the front sensor, mapped (owner, 2026-12-03: "in current said dark room in a radial pattern at max brightness to cut down on time needed"): one tap on sweep runs it whole.
 //!
-//! - **Floor**: the glass black, two fresh raw samples (`cal: sweep floor`).
-//! - **Full fields** (version 4): the whole window white, then red, green and blue alone, two fresh samples each (`cal: sweep white`, `white-red`, `white-green`, `white-blue`), then black: each primary's total leak, for the normalisation.
+//! - **Floor**: the glass black, two fresh raw samples once the gain has settled (`cal: sweep floor`).
+//! - **Full fields** (version 4): the whole window white, then red, green and blue alone, two fresh samples each once the gain has settled (version 8: two in a row with the same gain word, raw float 7, at most 8 waited for, else the last two marked " (gain unsettled)") (`cal: sweep white`, `white-red`, `white-green`, `white-blue`), then black: each primary's total leak, for the normalisation.
 //! - **Centre** (version 7; owner, 2026-12-04: "Shouldn't need to re zebra the whole screen. we know the area of interest."): the sensor's measured centre (`CENTRE`), scaled to this glass; the band find of versions 3 to 6 is gone.
 //! - **Grid** (version 6, from the measured run on the Pro, 2026-12-03: nothing above the noise past 84 px from the centre): fine squares (`FINE_LOG`: a 64th of the width, 21 px) on a pitch of their size over the square `GRID_HALF` squares (168 px) each side of the centre, 16 by 16, each red, then green, then blue alone at the panel's full code, two fresh samples each (`cal: sweep red|green|blue`), the host averaging.
 //! - **End**: the whole grid, then `cal: sweep done: grid`; no end test, the extent being the measured reach with margin. A finger landing anywhere in the window, or the window going behind (the controls shown), stops it (`cal: sweep stopped at grid position ...: a finger or the controls`).
@@ -23,6 +23,9 @@ const FINE_LOG: u32 = 6;
 /// Scaled by the window's width and height, so another panel's glass keeps the same fraction.
 const CENTRE: (u64, u64) = (399, 189);
 const CENTRE_ON: (u64, u64) = (1344, 2992);
+/// The raw report's packed gain word (float 7; Cal's `RAW_NAMES`), and the most samples a field waits for it to hold still: 2^3.
+const GAIN_WORD: usize = 7;
+const SETTLE_MOST: usize = 1 << 3;
 /// The grid reaches this many fine squares each side of the centre: 8, 168 px on the Pro, twice the measured reach (nothing above the noise past 84 px, 2026-12-03).
 const GRID_HALF: usize = 1 << 3;
 /// The panel's top code in a `BAKED` pixel's channel (the display's bake.rs `TOP`), and the no-dither bit.
@@ -128,6 +131,11 @@ impl Sweep {
 
     /// One line: `head`, the sample's number and stamp, then its floats with `sat` marks.
     fn line(&self, head: &str, b: &light::Block) {
+        self.line_with(head, b, "");
+    }
+
+    /// `line` with `tail` after the floats.
+    fn line_with(&self, head: &str, b: &light::Block, tail: &str) {
         let mut s = String::new();
         let _ = write!(s, "cal: sweep {head} A#{} aoc A#{}:", b.samples, b.aoc_ns);
         for (i, &f) in b.kept().iter().enumerate() {
@@ -137,8 +145,27 @@ impl Sweep {
                 s.push_str(" sat");
             }
         }
+        s.push_str(tail);
         s.push('\n');
         self.say(&s);
+    }
+
+    /// The field on the glass now read once the AoC's auto gain has settled (version 8: the 2026-12-04 run's red field, read right after white, came out near zero while its gains still moved): fresh samples one at a time until two in a row carry the same gain word (raw float `GAIN_WORD`), those two logged as `name`'s; at `SETTLE_MOST` samples, the last two with " (gain unsettled)".
+    fn settled(&mut self, name: &str) -> Result<(), Stopped> {
+        let mut last = self.fresh(1)?.pop().unwrap();
+        let mut before = last;
+        for _ in 1..SETTLE_MOST {
+            let b = self.fresh(1)?.pop().unwrap();
+            if b.raw[GAIN_WORD] == last.raw[GAIN_WORD] {
+                self.line(name, &last);
+                self.line(name, &b);
+                return Ok(());
+            }
+            before = core::mem::replace(&mut last, b);
+        }
+        self.line_with(name, &before, " (gain unsettled)");
+        self.line_with(name, &last, " (gain unsettled)");
+        Ok(())
     }
 }
 
@@ -171,17 +198,12 @@ pub fn run(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Opti
 
 fn sweep(sw: &mut Sweep) -> Result<(), Stopped> {
     let (w, h) = (sw.w, sw.h);
-    // The floor.
-    let floor = sw.fresh(2)?;
-    for b in &floor {
-        sw.line("floor", b);
-    }
-    // The full fields (owner, 2026-12-03): white, then each primary alone, over the whole window, two fresh samples each, then black again: each primary's total leak, for the normalisation.
+    // The floor, once the gain has settled.
+    sw.settled("floor")?;
+    // The full fields (owner, 2026-12-03): white, then each primary alone, over the whole window, each read once its gain has settled, then black again: each primary's total leak, for the normalisation.
     for (name, code) in [("white", WHITE), ("white-red", PRIMARIES[0].1), ("white-green", PRIMARIES[1].1), ("white-blue", PRIMARIES[2].1)] {
         sw.show_box(0, 0, w as i64, h as i64, code);
-        for b in sw.fresh(2)? {
-            sw.line(name, &b);
-        }
+        sw.settled(name)?;
     }
     sw.lit.take();
     Surf::fill64(window::PORCH, (w * h) as u64, 0);
