@@ -1,18 +1,20 @@
 //! ferros-flash-gui: the ferros installer as people see it (docs/FLASHER.md "The GUI", docs/BRAND.md).
 //! A fluor window on the same library as the ferros-flash CLI: the same detection over nusb, the same signed release, the same VSF run log.
 //! Screen 0 is the welcome: the mark, "Consent.", three dim lines, the box that sends this run's log (unticked; ticking it unfolds its two choices and the plain facts), the device silhouette that is the live detector, the honest wipe line.
-//! Screen 1, after "Install ferros", says what this does and the steps ahead.
-//! Nothing is sent unless the box is ticked: then the run's report goes to fgtw.org at a failure ("only when something fails") or at the run's end ("the whole run"), and the answer shows in a small line at the bottom of whatever screen is up.
+//! After "Install ferros", the steps of the agreed road (docs/FLASHER.md, owner 2026-12-04), each a screen driving tools/flash's stations (run.rs): turn on unlocking (the phone in Android, the screen moving on by itself when the phone is ready), unlock (the wipe said, one typed yes), install (one progress line, nothing to answer), lock it back (one typed yes, confirmed on the phone), done.
+//! A device found already running ferros goes to the station it stands at (install.rs `resume`).
+//! Nothing is sent unless the box is ticked: then the run's report goes to fgtw.org at a failure ("only when something fails") or at the run's end ("the whole run", the done screen or a stop), and the answer shows in a small line at the bottom of whatever screen is up.
 //! Everything is drawn front to back into one frame (fluor's `under`): the words first, then the shapes, the glow behind the title, and the near-black canvas last.
 //! The glow breathes and the choices unfold with the shown frames (one step a frame, no clock), the silhouette changes on USB events (no poll), and nothing happens on a timer.
-//! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>]
-//! `--snap` writes the first settled frame as a VSF visual (snap.rs) and keeps running; `--steps` opens on screen 1 and `--pretend` shows a device state in place of the detector (which is not started), both for looking at the screens without a device on the cable.
+//! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>]
+//! `--snap` writes the first settled frame as a VSF visual (snap.rs) and keeps running; `--stage` opens on a step screen with a made-up outcome on it (`--steps` is `--stage unlocking`) and `--pretend` shows a device state in place of the detector (which is not started), both for looking at the screens without a device on the cable; either one runs no station.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod detect;
 mod fetch;
 mod mark;
+mod run;
 mod wall;
 mod snap;
 mod tick;
@@ -22,20 +24,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use detect::Device;
+use ferros_flash::board::Board;
+use ferros_flash::install::{self, Android, Bootloader, Lock, Resume, Stop};
+use ferros_flash::release::Release;
 use ferros_flash::runlog::{self, Ev, Level, RunLog};
 use fluor::canvas::Canvas;
 use fluor::coord::Coord;
-use fluor::event::{CursorIcon, ElementState, Event, ModifiersState, MouseButton};
+use fluor::event::{CursorIcon, ElementState, Event, Key, ModifiersState, MouseButton, NamedKey};
 use fluor::geom::Viewport;
 use fluor::host::WakeSender;
 use fluor::host::app::{Context, EventResponse, FluorApp, run_app};
 use fluor::host::chrome::{ResizeEdge, get_resize_edge, strip_height};
 use fluor::host::chrome_widget::DefaultChrome;
-use fluor::host::widget::{Container, Widget, apply_hover, apply_pressed, build_overlay_deltas, dispatch_release};
+use fluor::host::widget::{Container, Widget, apply_focus_change, apply_hover, apply_pressed, build_overlay_deltas, dispatch_click, dispatch_key, dispatch_release};
 use fluor::paint::{HIT_NONE, HitId, apply_textbox_glow_bottom, apply_textbox_glow_left, apply_textbox_glow_right, apply_textbox_glow_top, circle_filled, draw_rect, draw_rect_rotated, draw_squircle_rrect, fill_rect};
 use fluor::pixel::{Blend, BlendMode, G2t16, Pixel};
 use fluor::text::{TextRenderer, TextStyle};
-use fluor::widgets::Button;
+use fluor::widgets::{Button, Textbox};
 use mark::{Glow, Mark};
 use wall::Wall;
 use tick::Tick;
@@ -87,13 +92,75 @@ enum UserEvent {
     /// The wallpaper drawn at a size (wall.rs).
     Wall(Wall),
     Sent(Result<[u8; 32], String>),
+    /// A station's word (run.rs).
+    Run(run::Up),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// The welcome, then the steps of the agreed road, one screen each.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Screen {
     Welcome,
-    Steps,
+    /// The phone in Android: Developer options, OEM unlocking, USB debugging, Allow.
+    Unlocking,
+    /// The wipe said and the typed yes; the unlock request answered on the phone.
+    Unlock,
+    /// Everything that writes, one progress line.
+    Install,
+    /// The lock, its typed yes, confirmed on the phone.
+    Lock,
+    Done,
 }
+
+/// The steps as the strip under each step screen's title names them (docs/BRAND.md "The steps", plug in being the welcome's).
+const STEPS: [&str; 5] = ["turn on unlocking", "unlock", "install", "lock it back", "done"];
+
+impl Screen {
+    /// The screen's place in `STEPS`.
+    fn index(self) -> usize {
+        match self {
+            Screen::Welcome | Screen::Unlocking => 0,
+            Screen::Unlock => 1,
+            Screen::Install => 2,
+            Screen::Lock => 3,
+            Screen::Done => 4,
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Screen::Welcome => "",
+            Screen::Unlocking => "Turn on unlocking",
+            Screen::Unlock => "Unlock",
+            Screen::Install => "Install",
+            Screen::Lock => "Lock it back",
+            Screen::Done => "Done",
+        }
+    }
+}
+
+/// The words a step screen says, a paragraph each, in the order drawn.
+struct Para {
+    words: String,
+    colour: u32,
+    /// One of a list: left-aligned behind a bullet, not centred.
+    bullet: bool,
+}
+
+fn para(words: impl Into<String>, colour: u32) -> Para {
+    Para { words: words.into(), colour, bullet: false }
+}
+
+/// The Allow prompt, as the CLI says it.
+const ALLOW: &str = "The phone is asking \"Allow USB debugging?\": tap Allow (tick \"Always allow from this computer\").";
+/// What a phone in Android needs to be asked again after a switch changed nothing on the cable.
+const REPLUG: &str = "Unplug the phone and plug it back in when that's done.";
+/// While the phone is away after the unlock request (the coordinator's words, 2026-12-04).
+const AWAY: &str = "Put it back on the cable in its bootloader when it's up (power off, then hold power and volume down).";
+/// The unlock's own warning, the guide's words.
+const WIPE: &str = "Unlocking WIPES THE PHONE: every app, photo and file on it is erased.";
+const ASKS: &str = "The phone asks you itself: volume keys, then power.";
+const DONE: &str = "ferros is on. The phone boots to its attest screen.";
+/// The typed word every irreversible step takes, checked exactly.
+const YES: &str = "yes";
 
 /// The box's two choices (the owner, 2026-11-28): send at each failure, or once at the run's end.
 #[derive(Clone, Copy, PartialEq)]
@@ -151,6 +218,13 @@ struct Ui {
     /// Its two choices, unfolded under it while it is ticked; they take hits only then.
     fails: Tick,
     whole: Tick,
+    /// The typed yes on the unlock and lock screens: a plain text box, the word checked exactly.
+    typed: Textbox<G2t16>,
+    /// The step's button ("Erase and install", "Lock it back"), live once the box holds the word.
+    go: Option<Button<G2t16>>,
+    /// Which device a ferros device is, asked only when the door must know and the run does not (the door does not name its board).
+    akita: Tick,
+    husky: Tick,
 }
 
 impl Container for Ui {
@@ -159,7 +233,11 @@ impl Container for Ui {
         if let Some(b) = &mut self.install {
             f(b);
         }
-        for t in [&mut self.consent, &mut self.fails, &mut self.whole] {
+        if let Some(b) = &mut self.go {
+            f(b);
+        }
+        f(&mut self.typed);
+        for t in [&mut self.consent, &mut self.fails, &mut self.whole, &mut self.akita, &mut self.husky] {
             f(t);
         }
     }
@@ -265,6 +343,39 @@ struct App {
     unsent_fail: bool,
     answer: Option<Answer>,
     viewport: Viewport,
+    /// The signed release once fetched, or why not: every station reads it.
+    release: Option<Release>,
+    release_failed: Option<String>,
+    /// A pretended device or stage (`--pretend`, `--stage`): no station runs.
+    pretend: bool,
+    /// A station is running (run.rs); the next waits for its end.
+    job: bool,
+    /// The device changed since the screen last acted on it: the phone's state is the button.
+    fresh: bool,
+    /// The board the run knows the device to be (from Android, the bootloader, or the person's choice).
+    board: Option<Board>,
+    /// The person typed yes to erase and install: a phone that went off the cable and came back unlocked goes on without asking again.
+    erase_yes: bool,
+    /// The unlock screen's bootloader as read: `Some(true)` locked, `Some(false)` already unlocked, `None` not read yet.
+    locked: Option<bool>,
+    /// What the station last said for the person (the outcome's words), and whether it asks for attention.
+    status: Option<(String, bool)>,
+    /// The install step running, in the guide's words, and its progress: what, and how far (ZERO to ONE).
+    step: String,
+    what: String,
+    progress: f32,
+    /// The bar as drawn: each shown frame half the remaining way to `progress`, so it moves smoothly with no clock.
+    shown: f32,
+    /// The run stopped: the Stop's words.
+    stop: Option<String>,
+    /// The done screen's second line (the lock not offered, and why).
+    note_done: Option<String>,
+    /// A ferros device whose board the door must know and the run does not.
+    need_board: bool,
+    /// The board the lock is offered for.
+    lock_board: Option<Board>,
+    /// Where the typed box and the step's button were last placed, so their caches are redrawn only when that changes.
+    typed_at: [f32; 5],
 }
 
 /// Where everything sits, from the window's size alone: fractions of the height under the chrome's strip, sizes from the span and the width, never a pixel count.
@@ -310,8 +421,11 @@ impl App {
         let consent = Tick::new(&mut hits, false, false);
         let fails = Tick::new(&mut hits, true, true);
         let whole = Tick::new(&mut hits, true, false);
+        let typed = Textbox::with_depth(&mut hits, 0., 0., 1., 1., 12.);
+        let akita = Tick::new(&mut hits, true, false);
+        let husky = Tick::new(&mut hits, true, false);
         App {
-            ui: Ui { chrome, install: None, consent, fails, whole },
+            ui: Ui { chrome, install: None, consent, fails, whole, typed, go: None, akita, husky },
             hits,
             proxy: None,
             log,
@@ -332,6 +446,24 @@ impl App {
             unsent_fail: false,
             answer: None,
             viewport: Viewport::new(1, 1),
+            release: None,
+            release_failed: None,
+            pretend: false,
+            job: false,
+            fresh: false,
+            board: None,
+            erase_yes: false,
+            locked: None,
+            status: None,
+            step: String::new(),
+            what: String::new(),
+            progress: 0.,
+            shown: 0.,
+            stop: None,
+            note_done: None,
+            need_board: false,
+            lock_board: None,
+            typed_at: [0.; 5],
         }
     }
 
@@ -350,6 +482,376 @@ impl App {
             // Not focused: fluor's focused fill is the theme's own active colour, a dark step from this fill through the same overlay. The live glow is drawn here instead (`button_glow`), the same four smears.
             b
         });
+        // The step's own button, placed where the words leave room (`render` moves it there) and live once the box holds the word.
+        let label = match self.screen {
+            Screen::Unlock => Some("Erase and install"),
+            Screen::Lock => Some("Lock it back"),
+            _ => None,
+        };
+        self.ui.go = label.map(|label| {
+            let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.6), l.body * 10., bh, l.body * 1.1, label);
+            b.set_fill(Some(BUTTON));
+            b.set_hover_fill(Some(BUTTON_HOVER));
+            b.set_held_fill(Some(BUTTON_HELD));
+            b.set_enabled(false);
+            b
+        });
+        self.typed_at = [0.; 5];
+    }
+
+    /// The typed box takes the keyboard, its cursor shown steady (no blink timer).
+    fn focus_typed(&mut self, on: bool) {
+        let id = self.ui.typed.hit_id();
+        if on && !self.ui.typed.is_focused() {
+            apply_focus_change(&mut self.ui, None, Some(id));
+            self.ui.typed.blinkey_visible = true;
+        } else if !on && self.ui.typed.is_focused() {
+            apply_focus_change(&mut self.ui, Some(id), None);
+        }
+    }
+
+    /// The word in the typed box.
+    fn typed(&self) -> String {
+        self.ui.typed.chars.iter().collect()
+    }
+
+    /// A screen of the road: logged, its button made, the typed box emptied and focused where it asks for a yes.
+    fn go_to(&mut self, screen: Screen) {
+        if self.screen != screen {
+            note(&self.log, Ev::info("screen", "{}").t(screen.title()).id("screen", screen.title()));
+            self.screen = screen;
+            self.ui.typed.clear();
+            self.place_buttons();
+        }
+        let asks = matches!(screen, Screen::Unlock | Screen::Lock);
+        self.focus_typed(asks);
+    }
+
+    /// The person pressed "Install ferros": the road starts from wherever the device stands.
+    fn start(&mut self) {
+        note(&self.log, Ev::info("screen", "Install ferros, the device {}").t(self.device.word()).id("device", self.device.word()));
+        self.go_to(Screen::Unlocking);
+        self.fresh = true;
+        self.drive();
+    }
+
+    /// A job's handle on the window: the run's log, the release, and the way back (each word a user event).
+    fn job(&mut self) -> Option<run::Job> {
+        let release = self.release.clone()?;
+        let proxy = self.proxy.clone()?;
+        self.job = true;
+        Some(run::Job {
+            log: self.log.clone(),
+            release,
+            base: self.base.clone(),
+            tell: Arc::new(move |u| {
+                let _ = proxy.send(UserEvent::Run(u));
+            }),
+        })
+    }
+
+    /// What the screen does with the device as it now is, once per change on the cable (the phone's state is the button): a phone with debugging on is read over ADB, a bootloader is read (or, after the yes, unlocked and installed), a device running ferros resumes where it stands.
+    /// Nothing runs while a station runs, after a stop, or when pretending; a change seen meanwhile is acted on at the station's end.
+    fn drive(&mut self) {
+        if self.pretend || self.job || self.stop.is_some() || !self.fresh || !matches!(self.screen, Screen::Unlocking | Screen::Unlock) {
+            return;
+        }
+        if self.release.is_none() {
+            match self.release_failed.clone() {
+                Some(e) => self.stopped(Stop::Computer(format!("the signed release: {e}"))),
+                None => self.status = Some(("Fetching the signed release.".into(), false)),
+            }
+            return;
+        }
+        self.fresh = false;
+        match self.device.clone() {
+            Device::Android { adb: true, .. } => {
+                self.go_to(Screen::Unlocking);
+                self.status = Some(("Reading the phone.".into(), false));
+                if let Some(j) = self.job() {
+                    run::android(j);
+                }
+            }
+            Device::Android { adb: false, .. } => {
+                self.go_to(Screen::Unlocking);
+                let words = Android::DebuggingOff.words(self.release.as_ref().unwrap());
+                self.status = Some((words, true));
+            }
+            Device::Bootloader { .. } => {
+                if self.erase_yes {
+                    self.go_to(Screen::Unlock);
+                    self.status = Some(("Reading its bootloader.".into(), false));
+                    if let Some(j) = self.job() {
+                        run::erase_and_install(j);
+                    }
+                } else {
+                    self.locked = None;
+                    self.go_to(Screen::Unlock);
+                    self.status = Some(("Reading its bootloader.".into(), false));
+                    if let Some(j) = self.job() {
+                        run::bootloader(j);
+                    }
+                }
+            }
+            Device::Ferros => {
+                self.go_to(Screen::Install);
+                if let Some(j) = self.job() {
+                    run::resume(j, self.board.clone());
+                }
+            }
+            Device::NoAccess { why } => {
+                let words = if cfg!(windows) {
+                    format!("Windows cannot open the phone yet: it has no driver for it ({why}). Install Google's USB driver (ferros-flash guide offers it), then plug the phone back in.")
+                } else {
+                    format!("This computer sees the phone but cannot open it ({why}). On Linux, reaching it without root needs a udev rule for USB vendor 18d1 (most distributions' android-udev package has it).")
+                };
+                self.status = Some((words, true));
+            }
+            Device::Failed { why } => self.status = Some((format!("USB cannot be read: {why}."), true)),
+            // Unplugged (or restarting): the ring says so, and what the station last said stays.
+            Device::None => {}
+        }
+    }
+
+    /// A station's word.
+    fn on_up(&mut self, up: run::Up) {
+        use run::Up;
+        match up {
+            Up::Prompt => self.status = Some((ALLOW.into(), true)),
+            Up::Android(out, words) => match out {
+                Android::Ready { board, .. } => {
+                    self.board = Some(board);
+                    self.status = Some((format!("{words} The phone is restarting into its bootloader."), false));
+                }
+                Android::NotABoard { .. } => self.stopped(Stop::Mismatch { step: "android", why: words }),
+                Android::UnlockOff { .. } | Android::NotAllowed => self.status = Some((format!("{} {REPLUG}", words.lines().next().unwrap_or("")), true)),
+                Android::DebuggingOff => self.status = Some((words, true)),
+            },
+            Up::Bootloader(out) => match out {
+                Bootloader::NotABoard { product } => self.stopped(Stop::Mismatch { step: "name", why: format!("this phone answers `{product}`: ferros runs on the Pixel 8a (akita) and the Pixel 8 Pro (husky) only; nothing was written") }),
+                Bootloader::Locked { board, able: false } => {
+                    self.go_to(Screen::Unlocking);
+                    self.status = Some((format!("This is a {}. Its bootloader is locked and OEM unlocking is off. Start it into Android and turn it on as above.", board.model), true));
+                    self.board = Some(board);
+                }
+                Bootloader::Locked { board, able: true } => {
+                    self.board = Some(board);
+                    self.locked = Some(true);
+                    self.status = None;
+                    self.go_to(Screen::Unlock);
+                }
+                Bootloader::Unlocked { board } => {
+                    self.board = Some(board);
+                    self.locked = Some(false);
+                    self.status = None;
+                    self.go_to(Screen::Unlock);
+                }
+            },
+            Up::Unlocking => self.status = Some((ASKS.into(), true)),
+            Up::Unlocked => self.status = Some(("Unlocked. The phone erased itself.".into(), false)),
+            Up::StillLocked(why) => {
+                self.erase_yes = false;
+                self.ui.typed.clear();
+                self.status = Some((format!("The phone is still locked ({why}). Type yes again to ask once more."), true));
+            }
+            Up::Away => self.status = Some((AWAY.into(), true)),
+            Up::Installing => {
+                self.status = None;
+                self.go_to(Screen::Install);
+            }
+            Up::Step(words) => {
+                self.step = words;
+                self.what.clear();
+                self.progress = 0.;
+                self.shown = 0.;
+            }
+            Up::Progress { what, done, total } => {
+                self.what = what;
+                // WHY: a total of zero (nothing to move) would divide by zero. PROOF: run.rs passes the library's totals through, zero for an empty step.
+                self.progress = if total == 0 { 1. } else { done as f32 / total as f32 };
+            }
+            Up::Door(st, at) => {
+                if at == Resume::Installed {
+                    self.step = format!("This device runs ferros and is installed ({}).", st.words);
+                }
+            }
+            Up::NeedBoard => {
+                self.need_board = true;
+                self.step = "Which device is this? ferros does not say over USB yet.".into();
+            }
+            Up::Installed => {
+                self.step = "ferros is installed.".into();
+                self.what.clear();
+            }
+            Up::LockOffer(board) => {
+                self.lock_board = Some(board);
+                self.status = None;
+                self.go_to(Screen::Lock);
+            }
+            Up::LockNotReady(why) => {
+                self.note_done = Some(why);
+                self.finish();
+            }
+            Up::Lock(out) => match out {
+                Lock::Locked => self.finish(),
+                Lock::StillUnlocked => {
+                    self.ui.typed.clear();
+                    self.status = Some(("Still unlocked (declined on the phone's screen). Type yes to ask again.".into(), true));
+                }
+                Lock::NotReady(why) => {
+                    self.note_done = Some(why);
+                    self.finish();
+                }
+            },
+            Up::Stop(s) => self.stopped(s),
+            Up::Error => self.failed(),
+            Up::End => {
+                self.job = false;
+                self.drive();
+            }
+        }
+    }
+
+    /// The typed yes, from the step's button or Enter in the box: checked exactly, then acted on.
+    fn confirm(&mut self) {
+        let word = self.typed();
+        if word.trim() != YES || self.job || self.stop.is_some() {
+            return;
+        }
+        self.ui.typed.clear();
+        match self.screen {
+            Screen::Unlock => {
+                note(&self.log, Ev::info("consent", "the person typed yes: erase and install").flag("erase", true));
+                self.erase_yes = true;
+                if self.pretend {
+                    return;
+                }
+                if matches!(self.device, Device::Bootloader { .. }) {
+                    self.status = Some((if self.locked == Some(true) { ASKS } else { "Starting." }.into(), false));
+                    if let Some(j) = self.job() {
+                        run::erase_and_install(j);
+                    }
+                } else {
+                    // The phone is not on the cable in its bootloader now: when it is, `drive` goes on with the yes held.
+                    self.fresh = true;
+                    self.status = Some((AWAY.into(), true));
+                }
+            }
+            Screen::Lock => {
+                note(&self.log, Ev::info("consent", "the person typed yes: lock").flag("lock", true));
+                self.status = Some(("Confirm on the phone.".into(), true));
+                if self.pretend {
+                    return;
+                }
+                if let (Some(board), Some(j)) = (self.lock_board.clone(), self.job()) {
+                    run::lock(j, board, word);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The run's end: the done screen, and the whole run's log sent when the person chose that.
+    fn finish(&mut self) {
+        self.status = None;
+        self.go_to(Screen::Done);
+        if self.consent() == Some(When::Whole) {
+            self.send_log("the run's end");
+        }
+    }
+
+    /// A station stopped: its words on the screen and in the log, nothing after it done; the run ends here, so either choice of the box sends.
+    fn stopped(&mut self, s: Stop) {
+        self.stop = Some(s.to_string());
+        self.record(Ev::error("stop", "{}").t(&s.to_string()));
+        if self.consent() == Some(When::Whole) {
+            self.send_log("the run's end, at a stop");
+        }
+    }
+
+    /// What the step screen says, in order: the step's own words, then what the station last said, then a stop.
+    fn paras(&self) -> Vec<Para> {
+        let mut v = Vec::new();
+        let model = self.board.as_ref().map(|b| b.model.clone()).unwrap_or_else(|| "phone".into());
+        match self.screen {
+            Screen::Welcome => {}
+            // The approved words, verbatim (docs/FLASHER.md "The agreed road", install.rs `FIRST_STEP`).
+            Screen::Unlocking => v.extend(install::FIRST_STEP.iter().map(|w| Para { words: w.to_string(), colour: TITLE, bullet: true })),
+            Screen::Unlock => {
+                if let Some(locked) = self.locked {
+                    v.push(if locked { para(WIPE, TITLE) } else { para(format!("This {model}'s bootloader is already unlocked. Installing still erases the phone: every app, photo and file on it is erased."), TITLE) });
+                    v.push(para(format!("Then the installer puts Google's base for the {model} on it and ferros on both boot slots, copies the phone's own calibration to this computer, and gives ferros the rest of the flash. Nothing more to answer until the lock."), BODY));
+                    v.push(para(if locked { format!("Type yes and press Erase and install. {ASKS}") } else { "Type yes and press Erase and install.".into() }, BODY));
+                }
+            }
+            Screen::Install if self.stop.is_none() => v.push(para("Nothing to answer here. Leave the phone on the cable.", BODY)),
+            Screen::Install => {}
+            Screen::Lock => {
+                v.push(para(install::LOCK_WORDS, TITLE));
+                v.push(para("Type yes and press Lock it back.", BODY));
+            }
+            Screen::Done => {
+                v.push(para(DONE, TITLE));
+                if let Some(n) = &self.note_done {
+                    v.push(para(n.clone(), BODY));
+                }
+            }
+        }
+        if let Some((words, attention)) = &self.status {
+            v.push(para(words.clone(), if *attention { WARM } else { BODY }));
+        }
+        if let Some(why) = &self.stop {
+            v.push(para(format!("Stopped: {why}."), AMBER));
+            let path = self.log.lock().map(|l| l.path().display().to_string()).unwrap_or_default();
+            v.push(para(format!("This run's log is {path}"), QUIET));
+        }
+        v
+    }
+
+    /// A made-up stage for looking at a step screen without a phone (`--stage`); no station runs.
+    fn pretend_stage(&mut self, stage: &str) {
+        self.pretend = true;
+        self.board = Some(Board::akita());
+        let release = Release { channel: String::new(), made: 0, commit: [0; 20], artefacts: vec![], bases: vec![] };
+        match stage {
+            "unlocking" => {
+                self.screen = Screen::Unlocking;
+                self.status = Some((format!("{} {REPLUG}", Android::UnlockOff { facts: Default::default() }.words(&release).lines().next().unwrap_or("")), true));
+            }
+            "unlock" => {
+                self.screen = Screen::Unlock;
+                self.locked = Some(true);
+            }
+            "install" | "stop" => {
+                self.screen = Screen::Install;
+                self.step = "Google's base: its bootloader, its radio and the parts ferros reads from it".into();
+                self.what = "sending vendor_boot".into();
+                self.progress = 0.4;
+                if stage == "stop" {
+                    self.stop = Some(Stop::Gone { step: "base", why: "nothing came back on USB in A#128 s".into() }.to_string());
+                }
+            }
+            "lock" => {
+                self.screen = Screen::Lock;
+                self.lock_board = self.board.clone();
+            }
+            "done" => {
+                self.screen = Screen::Done;
+                self.note_done = Some("This release cannot lock the phone yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked.".into());
+            }
+            x => {
+                eprintln!("ferros-flash-gui: `--stage {x}`? unlocking, unlock, install, lock, done or stop");
+                std::process::exit(2)
+            }
+        }
+    }
+
+    /// A failure already in the log: sent now under "only when something fails", else kept for when that choice is made.
+    fn failed(&mut self) {
+        match self.consent() {
+            Some(When::Fails) => self.send_log("a failure"),
+            _ => self.unsent_fail = true,
+        }
     }
 
     /// The wallpaper at the window's size, drawn on its thread when none is under way and the one held is another size; the picture comes back as `UserEvent::Wall`.
@@ -417,10 +919,7 @@ impl App {
         let fail = ev.level() == Level::Error && ev.step() != "send";
         note(&self.log, ev);
         if fail {
-            match self.consent() {
-                Some(When::Fails) => self.send_log("a failure"),
-                _ => self.unsent_fail = true,
-            }
+            self.failed();
         }
     }
 
@@ -498,9 +997,31 @@ fn shape_of(d: &Device) -> (f32, f32) {
     let akita = (72.5 / 152.5, 10. / 152.5);
     let husky = (76.5 / 162.5, 7.5 / 162.5);
     match d {
-        Device::Android { model } | Device::Bootloader { model } if model.contains("8a") => akita,
-        Device::Android { model } | Device::Bootloader { model } if model.contains("Pro") => husky,
+        Device::Android { model, .. } | Device::Bootloader { model } if model.contains("8a") => akita,
+        Device::Android { model, .. } | Device::Bootloader { model } if model.contains("Pro") => husky,
         _ => ((akita.0 + husky.0) * 0.5, (akita.1 + husky.1) * 0.5),
+    }
+}
+
+/// The strip of steps under a step screen's title: the steps done in the body colour, this one in the title's colour and weight, the ones ahead quiet, the whole eased to the room (`eased`) so a narrow window shrinks it smoothly.
+fn strip(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, size: f32, room: f32, at: usize) {
+    const SEP: &str = "  \u{00B7}  ";
+    let style = |i: usize, size: f32| {
+        let colour = if i < at { BODY } else if i == at { TITLE } else { QUIET };
+        TextStyle::new(size, colour).weight(if i == at { 600 } else { 400 })
+    };
+    let width = |text: &mut TextRenderer, size: f32| STEPS.iter().enumerate().map(|(i, s)| text.measure_text(s, &style(i, size))).sum::<f32>() + (STEPS.len() - 1) as f32 * text.measure_text(SEP, &style(STEPS.len(), size));
+    let size = eased(size, size * room / width(text, size));
+    let mut x = cx - width(text, size) * 0.5;
+    for (i, name) in STEPS.iter().enumerate() {
+        let st = style(i, size);
+        text.draw_text_left(canvas, name, x, cy, &st, None, None);
+        x += text.measure_text(name, &st);
+        if i + 1 < STEPS.len() {
+            let sep = style(STEPS.len(), size);
+            text.draw_text_left(canvas, SEP, x, cy, &sep, None, None);
+            x += text.measure_text(SEP, &sep);
+        }
     }
 }
 
@@ -634,6 +1155,8 @@ impl FluorApp<G2t16> for App {
         self.ui.chrome.resize(ctx.viewport);
         self.place_orb();
         self.place_buttons();
+        // A window opened on a step that asks for a yes (`--stage`) has its box take the keyboard, as `go_to` does.
+        self.focus_typed(matches!(self.screen, Screen::Unlock | Screen::Lock));
         let Some(proxy) = self.proxy.clone() else { return };
         // A pretended device (`--pretend`) stands in for the detector; otherwise the detector runs for the life of the window.
         if self.device == Device::None {
@@ -676,6 +1199,13 @@ impl FluorApp<G2t16> for App {
                 // Every press goes in the log with what was under it: the one record that tells a dead button from a missed one.
                 let hit = self.ui.chrome.hit_at(ctx.cursor_x, ctx.cursor_y);
                 note(&self.log, Ev::info("press", "press at {} {} on hit {}").n(ctx.cursor_x as u64).n(ctx.cursor_y as u64).n(hit as u64));
+                // The typed box: it takes the keyboard and the click places its cursor.
+                if hit == self.ui.typed.hit_id() && matches!(self.screen, Screen::Unlock | Screen::Lock) {
+                    self.focus_typed(true);
+                    let r = dispatch_click(&mut self.ui, hit, ctx.cursor_x, ctx.cursor_y, ctx.modifiers);
+                    ctx.window.request_redraw();
+                    return r;
+                }
                 let edge = get_resize_edge(ctx.viewport, ctx.cursor_x, ctx.cursor_y);
                 if edge != ResizeEdge::None {
                     EventResponse::StartResize(edge)
@@ -685,6 +1215,18 @@ impl FluorApp<G2t16> for App {
                     EventResponse::Handled
                 }
             }
+            // The keyboard goes to the typed box; Enter is the step's button.
+            Event::KeyboardInput { event: kev } if kev.state == ElementState::Pressed && self.ui.typed.is_focused() => {
+                if matches!(&kev.logical_key, Key::Named(NamedKey::Enter)) {
+                    self.confirm();
+                    ctx.window.request_redraw();
+                    return EventResponse::Handled;
+                }
+                let id = self.ui.typed.hit_id();
+                let r = dispatch_key(&mut self.ui, id, kev, ctx.modifiers, ctx.text);
+                ctx.window.request_redraw();
+                r
+            }
             _ => EventResponse::Pass,
         }
     }
@@ -692,13 +1234,24 @@ impl FluorApp<G2t16> for App {
     fn on_activate(&mut self, hit: HitId, x: Coord, y: Coord, mods: ModifiersState, _ctx: &mut Context) -> EventResponse {
         let r = dispatch_release(&mut self.ui, hit, x, y, mods);
         if self.ui.install.as_mut().is_some_and(|b| b.take_click()) && self.device.seen() {
-            note(&self.log, Ev::info("screen", "Install ferros: the steps screen").id("device", self.device.word()));
-            self.screen = Screen::Steps;
-            self.place_buttons();
-            // Today the run ends here: nothing past screen 1 is built ("This build goes no further yet"), so reaching it is the end "the whole run" waits for.
-            // When the steps after it are built, this send moves to the real end.
-            if self.consent() == Some(When::Whole) {
-                self.send_log("the run's end");
+            self.start();
+        }
+        if self.ui.go.as_mut().is_some_and(|b| b.take_click()) {
+            self.confirm();
+        }
+        // Which device a ferros device is, when the door must know (the door does not name its board).
+        for (picked, board) in [(self.ui.akita.take_click(), Board::akita()), (self.ui.husky.take_click(), Board::husky())] {
+            if picked && self.need_board && !self.job {
+                note(&self.log, Ev::info("board", "the person said the device is a {}").t(&board.model).id("product", &board.product));
+                self.ui.akita.on = board.product == "akita";
+                self.ui.husky.on = board.product == "husky";
+                self.need_board = false;
+                self.board = Some(board.clone());
+                if !self.pretend {
+                    if let Some(j) = self.job() {
+                        run::resume(j, Some(board));
+                    }
+                }
             }
         }
         // The consent, each tick and untick recorded in the run's own log as it happens.
@@ -730,14 +1283,18 @@ impl FluorApp<G2t16> for App {
                 let ev = match &d {
                     Device::None => Ev::info("device", "no device on USB"),
                     Device::NoAccess { why } => Ev::warn("device", "a Google device this computer cannot open: {}").t(why),
-                    Device::Android { model } => Ev::info("device", "{} in Android").t(model).id("model", model),
+                    Device::Android { model, adb } => Ev::info("device", "{} in Android, USB debugging {}").t(model).t(if *adb { "on" } else { "off" }).id("model", model).flag("adb", *adb),
                     Device::Bootloader { model } => Ev::info("device", "{} in its bootloader").t(model).id("model", model),
                     Device::Ferros => Ev::info("device", "a device running ferros"),
                     Device::Failed { why } => Ev::error("device", "USB cannot be read: {}").t(why),
                 };
                 self.record(ev);
                 self.device = d;
-                self.place_buttons();
+                if let Some(b) = &mut self.ui.install {
+                    b.set_enabled(self.device.seen());
+                }
+                self.fresh = true;
+                self.drive();
             }
             UserEvent::Release(r) => {
                 match r {
@@ -761,10 +1318,15 @@ impl FluorApp<G2t16> for App {
                             Ok(w) => note(&self.log, Ev::info("tool", "{}").t(w)),
                             Err(e) => note(&self.log, Ev::warn("tool", "the command line tool: {}").t(e)),
                         }
+                        self.release = Some(f.release);
                     }
-                    Err(e) => note(&self.log, Ev::warn("release", "no release: {}").t(&e)),
+                    Err(e) => {
+                        note(&self.log, Ev::warn("release", "no release: {}").t(&e));
+                        self.release_failed = Some(e);
+                    }
                 }
                 self.release_settled = true;
+                self.drive();
             }
             UserEvent::Wall(k) => {
                 self.wall = Some(k);
@@ -772,6 +1334,7 @@ impl FluorApp<G2t16> for App {
                 // The window may have changed size while it was drawn.
                 self.want_wall();
             }
+            UserEvent::Run(up) => self.on_up(up),
             UserEvent::Sent(r) => {
                 self.answer = Some(match r {
                     Ok(h) => {
@@ -822,13 +1385,16 @@ impl FluorApp<G2t16> for App {
         let (mark_side, mark_cy) = match self.screen {
             // The mark's side a sixth of the effective span, so the zoom scales it with the words (owner, 2026-11-30: "the logo, device and arrow need to scale with the UI stuff"; "half the size"), eased to the third's width and to the room (`eased`) so it never leaves the surface.
             Screen::Welcome => (eased(eased(l.span / 6., l.w / 3. - l.margin), band_room) as usize, band_cy),
-            Screen::Steps => (l.mark_side(), l.y(0.085)),
+            _ => (l.mark_side(), l.y(0.085)),
         };
         let mark_cx = match self.screen {
             Screen::Welcome => l.w / 4.,
-            Screen::Steps => l.cx(),
+            _ => l.cx(),
         };
-        let Ui { chrome, install, consent, fails, whole } = &mut self.ui;
+        // The bar eases toward the progress told: half the remaining way each shown frame.
+        self.shown += (self.progress - self.shown) * 0.5;
+        let paras = self.paras();
+        let Ui { chrome, install, consent, fails, whole, typed, go, akita, husky } = &mut self.ui;
         let hit_map = &mut chrome.hit_test_map;
 
         // The send's answer, in front, a small line at the bottom of whatever screen is up.
@@ -851,13 +1417,13 @@ impl FluorApp<G2t16> for App {
 
         let title_size = match self.screen {
             Screen::Welcome => l.title_size(),
-            Screen::Steps => l.title_size() * 0.8,
+            _ => l.title_size() * 0.6,
         };
         // Unfolding lifts the title and its lines by a thirty-second of the height, linear in the unfold, to give the choices room.
         let lift = l.hh * (1. / (1 << 5) as f32) * u;
         let title_cy = match self.screen {
             Screen::Welcome => l.y(0.26) - lift,
-            Screen::Steps => l.y(0.16),
+            _ => l.y(0.16),
         };
         match self.screen {
             Screen::Welcome => {
@@ -912,35 +1478,95 @@ impl FluorApp<G2t16> for App {
                 // The state's word inside at the body size, eased to a seventh of the outline's height so a small outline keeps it inside.
                 silhouette(&mut canvas, text, x_r, band_cy, sh, &self.device, colour, self.badge.as_mut(), eased(l.body, sh / 7.), shape);
             }
-            Screen::Steps => {
-                text.draw_text_center(&mut canvas, "Welcome!", l.cx(), title_cy, &TextStyle::new(title_size, TITLE).weight(600), None, None);
-                let body = TextStyle::new(l.body, BODY);
-                let mut y = l.y(0.27);
+            _ => {
                 let max = l.w - 2. * l.margin;
-                // Distilled (owner, 2026-12-03: "there's too much"; the Pixel line on a line of its own): what it does, what you need, the steps.
-                for words in [
-                    "This removes Android, and as much Google as we can, and puts on an operating system that respects you.",
-                    "You'll need a Pixel 8a or a Pixel 8 Pro, and a fast cable.",
-                ] {
-                    for line in wrap(text, words, &body, max) {
-                        text.draw_text_center(&mut canvas, &line, l.cx(), y, &body, None, None);
-                        y += l.body * 1.6;
+                // The step's name, eased to the width, and the strip of steps under it with this one lit.
+                fitted(&mut canvas, text, self.screen.title(), l.cx(), title_cy, title_size, max, TITLE, 600);
+                strip(&mut canvas, text, l.cx(), l.y(0.215), l.quiet * 0.9, max, self.screen.index());
+                let mut y = l.y(0.27);
+                for p in &paras {
+                    let style = TextStyle::new(l.body, p.colour);
+                    if p.bullet {
+                        // A list: left-aligned in the text column, each item behind a bullet, its wrapped lines hanging under its first word.
+                        let indent = l.body * 1.2;
+                        let x0 = l.margin * 1.5;
+                        let lines = wrap(text, &p.words, &style, max - l.margin - indent);
+                        text.draw_text_left(&mut canvas, "\u{2022}", x0, y, &style, None, None);
+                        for line in &lines {
+                            text.draw_text_left(&mut canvas, line, x0 + indent, y, &style, None, None);
+                            y += l.body * 1.45;
+                        }
+                        y += l.body * 0.35;
+                    } else {
+                        let lines: Vec<String> = p.words.lines().flat_map(|w| wrap(text, w.trim(), &style, max)).collect();
+                        for line in &lines {
+                            text.draw_text_center(&mut canvas, line, l.cx(), y, &style, None, None);
+                            y += l.body * 1.5;
+                        }
+                        y += l.body * 0.6;
                     }
-                    y += l.body * 0.8;
                 }
-                let step = TextStyle::new(l.body, TITLE);
-                for line in ["plug in", "turn on unlocking", "unlock on the device (this erases it)", "install", "lock it back", "done"] {
-                    text.draw_text_center(&mut canvas, line, l.cx(), y, &step, None, None);
-                    y += l.body * 1.5;
+                // The typed yes and the step's button side by side, live once the box holds the word exactly.
+                if let Some(b) = go.as_mut().filter(|_| self.stop.is_none() && (self.screen == Screen::Lock || self.locked.is_some())) {
+                    let (tw, bw, gap, bh) = (l.body * 7., l.body * 10., l.body, l.body * 2.4);
+                    let row = y + bh * 0.5;
+                    let left = l.cx() - (tw + gap + bw) * 0.5;
+                    let at = [left + tw * 0.5, row, tw, bh, l.body * 1.1];
+                    if at != self.typed_at {
+                        typed.set_rect(at[0], at[1], at[2], at[3]);
+                        typed.set_font_size(at[4], text);
+                        b.set_rect(left + tw + gap + bw * 0.5, row, bw, bh);
+                        self.typed_at = at;
+                    }
+                    let word: String = typed.chars.iter().collect();
+                    let live = word.trim() == YES && !self.job;
+                    if b.is_enabled() != live {
+                        b.set_enabled(live);
+                    }
+                    let id = b.hit_id();
+                    b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
+                    if ctx.pressed_hit == id && live {
+                        button_glow(&mut canvas, left + tw + gap + bw * 0.5, row, bw, bh, l.body * 1.1);
+                    }
+                    typed.render_blinkey_into(&mut canvas, 0., 0.);
+                    let tid = typed.hit_id();
+                    typed.render_content_into(&mut canvas, 0., 0., text, None, None, Some(&mut hit_map[..]), tid);
+                    y += bh + l.body;
                 }
-                // The quiet line that stood here ("A fresh OS, a bumpy road...") went on 2026-12-04 (owner: "most of them are techey enough, they just want the clean flashey tool").
-                // The silhouette fills what is left under the words, down to nine tenths of the height.
+                // The install's one progress line: the step running, its bar, what it is moving.
+                if self.screen == Screen::Install && self.stop.is_none() && !self.step.is_empty() {
+                    let style = TextStyle::new(l.body, TITLE);
+                    for line in wrap(text, &self.step, &style, max) {
+                        text.draw_text_center(&mut canvas, &line, l.cx(), y, &style, None, None);
+                        y += l.body * 1.5;
+                    }
+                    if self.need_board {
+                        let q = l.quiet;
+                        let radio = TextStyle::new(q, BODY);
+                        let (side, gap, between) = (q * 1.1, q * 0.6, q * 2.);
+                        let (aw, hw) = (text.measure_text("Pixel 8a", &radio), text.measure_text("Pixel 8 Pro", &radio));
+                        let rx0 = l.cx() - (2. * (side + gap) + aw + between + hw) * 0.5;
+                        akita.draw(&mut canvas, text, rx0, y, side, gap, "Pixel 8a", &radio, 1., Some(&mut hit_map[..]));
+                        husky.draw(&mut canvas, text, rx0 + side + gap + aw + between, y, side, gap, "Pixel 8 Pro", &radio, 1., Some(&mut hit_map[..]));
+                        y += q * 2.;
+                    } else if !self.what.is_empty() {
+                        // The bar: the filled part in front, the track under it; the fill starts as a dot the track's height and grows to the whole track, so its rounded ends never fold.
+                        let (bw, bh) = (max * 0.8, l.body * 0.5);
+                        let (x0, y0) = (l.cx() - bw * 0.5, y);
+                        let fill = bh + (bw - bh) * self.shown;
+                        draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, fill as isize, bh as isize, WARM, [bh * 0.5; 4], 2);
+                        draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, bw as isize, bh as isize, BUTTON, [bh * 0.5; 4], 2);
+                        y += bh + l.body * 1.2;
+                        text.draw_text_center(&mut canvas, &self.what, l.cx(), y, &TextStyle::new(l.quiet * 0.9, QUIET), None, None);
+                        y += l.body * 1.2;
+                    }
+                }
+                // The device ring fills what is left under the words, down to nine tenths of the height.
                 let top = y + l.body * 0.4;
                 let sh = soft_height(l.y(0.9) - top, l.body * 2.);
                 // The ring takes the room less the name and its line below it (three and a half body sizes), kept positive the same way.
                 let ring = soft_height(sh - l.body * 3.4, l.body);
                 silhouette(&mut canvas, text, l.cx(), top + ring * 0.5, ring, &self.device, colour, self.badge.as_mut(), l.body, shape_of(&self.device));
-                text.draw_text_center(&mut canvas, "This build goes no further yet: nothing is written to the device.", l.cx(), l.y(0.935), &TextStyle::new(l.quiet, QUIET), None, None);
             }
         }
 
@@ -991,7 +1617,7 @@ impl FluorApp<G2t16> for App {
                     }
                 }
             }
-            Screen::Steps => glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW),
+            _ => glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW),
         }
 
         // The ground, last: the veil, the wallpaper under it where it has landed (a size behind the window's is stretched to it until the new one comes), then the canvas colour, opaque, so every pixel is finished.
@@ -1022,7 +1648,14 @@ impl FluorApp<G2t16> for App {
         let hit = self.ui.chrome.hit_at(x, y);
         // The inert button (no device seen) takes no pointer (owner, 2026-12-03: "hovering over the install ferros button whilst the device is not plugged in turns it to a hand").
         let inert_button = self.ui.install.as_ref().is_some_and(|b| hit == b.hit_id()) && !self.device.seen();
-        if hit != HIT_NONE && !inert_button { CursorIcon::Pointer } else { CursorIcon::Default }
+        let inert_go = self.ui.go.as_ref().is_some_and(|b| hit == b.hit_id() && !b.is_enabled());
+        if hit == self.ui.typed.hit_id() && matches!(self.screen, Screen::Unlock | Screen::Lock) {
+            CursorIcon::Text
+        } else if hit != HIT_NONE && !inert_button && !inert_go {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        }
     }
 
     fn hit_test_map(&mut self) -> Option<(&mut [HitId], usize, usize)> {
@@ -1038,7 +1671,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let mut base = BASE.to_string();
     let mut snap = None;
-    let mut screen = Screen::Welcome;
+    let mut stage: Option<String> = None;
     let mut device = Device::None;
     let mut i = 1;
     while i < a.len() {
@@ -1046,21 +1679,22 @@ fn main() {
             "--release" if i + 1 < a.len() => base = a[i + 1].clone(),
             "--snap" if i + 1 < a.len() => snap = Some(a[i + 1].clone()),
             "--steps" => {
-                screen = Screen::Steps;
+                stage = Some("unlocking".into());
                 i += 1;
                 continue;
             }
+            "--stage" if i + 1 < a.len() => stage = Some(a[i + 1].clone()),
             "--pretend" if i + 1 < a.len() => {
                 device = match a[i + 1].as_str() {
                     "noaccess" => Device::NoAccess { why: "pretended".into() },
-                    "android" => Device::Android { model: "Pixel 8a".into() },
+                    "android" => Device::Android { model: "Pixel 8a".into(), adb: true },
                     "bootloader" => Device::Bootloader { model: "Pixel 8a".into() },
                     "ferros" => Device::Ferros,
                     _ => Device::None,
                 }
             }
             x => {
-                eprintln!("ferros-flash-gui: `{x}`? usage: ferros-flash-gui [--release <base>] [--snap <out.vsf>] [--steps]");
+                eprintln!("ferros-flash-gui: `{x}`? usage: ferros-flash-gui [--release <base>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop>] [--pretend <none|noaccess|android|bootloader|ferros>]");
                 std::process::exit(2)
             }
         }
@@ -1071,5 +1705,21 @@ fn main() {
         eprintln!("ferros-flash-gui: this run's log is {}", l.path().display());
     }
     note(&log, Ev::info("release", "fetching the release from {}").t(&base).id("base", &base));
-    run_app(App::new(base, snap, screen, device, log)).expect("the window's event loop");
+    // A stage with no pretended device shows the device that stage meets, and no detector runs.
+    if let Some(st) = &stage {
+        if device == Device::None {
+            device = match st.as_str() {
+                "unlocking" => Device::Android { model: "Pixel 8a".into(), adb: true },
+                "unlock" | "stop" => Device::Bootloader { model: "Pixel 8a".into() },
+                _ => Device::Ferros,
+            };
+        }
+    }
+    let pretend = device != Device::None;
+    let mut app = App::new(base, snap, Screen::Welcome, device, log);
+    app.pretend = pretend;
+    if let Some(st) = &stage {
+        app.pretend_stage(st);
+    }
+    run_app(app).expect("the window's event loop");
 }

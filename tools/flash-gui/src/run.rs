@@ -1,0 +1,342 @@
+//! The installer's stations driven for the window (docs/FLASHER.md "The installer", "The agreed road"): each job a thread on tools/flash's install.rs, telling the window what happened as `Up` and writing every record into the run's own log as it goes.
+//! No job waits on the person: a job reads, or acts on a yes the window already holds, and ends; the window starts the next one when the person answers or when the device changes on the cable (detect.rs), so the phone's state is the button.
+//! While a job holds the phone the detector opens nothing (detect.rs `hold`), so the two never claim the same interface.
+
+use std::sync::Arc;
+
+use ferros_flash::adb;
+use ferros_flash::board::Board;
+use ferros_flash::door::{Door, DoorState, LinkDoor};
+use ferros_flash::factory::{self, Factory};
+use ferros_flash::fastboot::{self, Fastboot, LockYes};
+use ferros_flash::install::{self, Android, Bootloader, Lock, Report, Resume, Stop};
+use ferros_flash::release::{Release, Role};
+use ferros_flash::runlog::{self, Ev, Level};
+use ferros_flash::usb::{self, Seen, Usb};
+
+use crate::{Log, detect, note};
+
+/// What a job tells the window.
+pub enum Up {
+    /// The phone shows "Allow USB debugging?".
+    Prompt,
+    /// Station 0's outcome and its words for the person.
+    Android(Android, String),
+    /// Station 1's outcome, read without writing anything.
+    Bootloader(Bootloader),
+    /// The unlock request is on the phone's screen.
+    Unlocking,
+    /// The phone says it is unlocked.
+    Unlocked,
+    /// Still locked after the request (declined on its screen): the bootloader's words.
+    StillLocked(String),
+    /// The phone went off the cable after the unlock request; it comes back in its bootloader.
+    Away,
+    /// The writing has begun: the install screen.
+    Installing,
+    /// An install step begins, in the guide's words.
+    Step(String),
+    Progress { what: String, done: u64, total: u64 },
+    /// A device running ferros and where it stands.
+    Door(DoorState, Resume),
+    /// The door does not name its board and this step needs it.
+    NeedBoard,
+    /// Everything thru the door is done (the device's own words are in the log, from `install::status`).
+    Installed,
+    /// The release can lock this board: the window asks for the yes.
+    LockOffer(Board),
+    /// It cannot, and why: the phone stays unlocked.
+    LockNotReady(String),
+    Lock(Lock),
+    /// The job stopped here: nothing after it was done.
+    Stop(Stop),
+    /// A record of level error went into the log (the consent box's "only when something fails").
+    Error,
+    /// The job ended.
+    End,
+}
+
+/// The window's end of a job: where its words go.
+pub type Tell = Arc<dyn Fn(Up) + Send + Sync>;
+
+/// What every job needs: the run's log, the signed release and where its files are, and the way back to the window.
+#[derive(Clone)]
+pub struct Job {
+    pub log: Log,
+    pub release: Release,
+    pub base: String,
+    pub tell: Tell,
+}
+
+/// The library's `Report` for a job: each record into the run's log before the station goes on, an error also told to the window, progress told in 2^8 steps a step name so a 4 GB download is a few hundred events and not one a read.
+struct Wire {
+    log: Log,
+    tell: Tell,
+    last: (String, u64),
+}
+
+impl Wire {
+    fn of(j: &Job) -> Wire {
+        Wire { log: j.log.clone(), tell: j.tell.clone(), last: (String::new(), u64::MAX) }
+    }
+    fn step(&mut self, words: &str) {
+        note(&self.log, Ev::info("step", "{}").t(words));
+        (self.tell)(Up::Step(words.to_string()));
+    }
+}
+
+impl Report for Wire {
+    fn ev(&mut self, ev: Ev) {
+        let error = ev.level() == Level::Error;
+        note(&self.log, ev);
+        if error {
+            (self.tell)(Up::Error);
+        }
+    }
+    fn progress(&mut self, what: &str, done: u64, total: u64) {
+        // WHY: a total of zero (an empty partition, a step with nothing to store) would divide by zero. PROOF: `ingest` reports `n` values and `read_part` the partition's blocks, both zero when there is nothing.
+        let at = if total == 0 { 1 << 8 } else { (done << 8) / total };
+        if self.last.1 != at || self.last.0 != what {
+            self.last = (what.to_string(), at);
+            (self.tell)(Up::Progress { what: what.to_string(), done, total });
+        }
+    }
+}
+
+/// Tells the window the job ended and lets the detector open devices again, however the job ended (a panic included).
+struct End(Tell);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        detect::hold(false);
+        (self.0)(Up::End);
+    }
+}
+
+fn spawn(name: &str, j: Job, body: impl FnOnce(&Job) -> Result<(), Stop> + Send + 'static) {
+    detect::hold(true);
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _end = End(j.tell.clone());
+            if let Err(s) = body(&j) {
+                (j.tell)(Up::Stop(s));
+            }
+        })
+        .expect("a station's thread");
+}
+
+/// The name this computer gives itself on the phone's Allow prompt (the CLI's).
+fn computer_name() -> String {
+    let host = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "computer".into());
+    format!("ferros-flash@{host}")
+}
+
+fn gone(step: &'static str) -> impl Fn(String) -> Stop {
+    move |why| Stop::Gone { step, why }
+}
+
+fn phone(step: &'static str) -> impl Fn(String) -> Stop {
+    move |why| Stop::Phone { step, why }
+}
+
+/// Station 0: the phone in Android over ADB (the Allow prompt when this computer is new to it), its facts, and when it is ready, the restart into its bootloader.
+pub fn android(j: Job) {
+    spawn("android", j, |j| {
+        let f = usb::wait_adb(install::COME_BACK).map_err(gone("android"))?;
+        let key = adb::Key::load_or_make(&runlog::tool_dir().join("adb.key.vsf")).map_err(Stop::Computer)?;
+        let u = Usb::open(&f).map_err(phone("android"))?;
+        let mut w = Wire::of(j);
+        let tell = j.tell.clone();
+        let out = install::android(u, &key, &computer_name(), &j.release, || tell(Up::Prompt), &mut w)?;
+        let words = out.words(&j.release);
+        (j.tell)(Up::Android(out, words));
+        Ok(())
+    });
+}
+
+/// Station 1, read only: the phone in its bootloader named and its lock read; nothing is written.
+pub fn bootloader(j: Job) {
+    spawn("bootloader", j, |j| {
+        let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("name"))?;
+        let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("name"))?, Board::akita());
+        let out = install::bootloader(&mut fb, &f.serial, &mut Wire::of(j))?;
+        (j.tell)(Up::Bootloader(out));
+        Ok(())
+    });
+}
+
+/// After the person's typed yes ("Erase and install"): the bootloader read again, the unlock request when it is locked, then everything that writes, in order, to the lock's offer.
+pub fn erase_and_install(j: Job) {
+    spawn("install", j, |j| {
+        let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("name"))?;
+        let serial = f.serial.clone();
+        let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("name"))?, Board::akita());
+        let mut w = Wire::of(j);
+        let board = match install::bootloader(&mut fb, &serial, &mut w)? {
+            Bootloader::Locked { board, able: true } => {
+                note(&j.log, Ev::info("lock", "sent flashing unlock"));
+                (j.tell)(Up::Unlocking);
+                match fb.unlock() {
+                    Ok(_) => {}
+                    Err(fastboot::Error::Pipe(why)) => {
+                        note(&j.log, Ev::warn("lock", "the phone left the cable after the unlock request: {}").t(&why));
+                        (j.tell)(Up::Away);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        note(&j.log, Ev::info("lock", "the unlock request was not taken: {}").t(&e.to_string()));
+                        (j.tell)(Up::StillLocked(e.to_string()));
+                        return Ok(());
+                    }
+                }
+                match fb.unlocked() {
+                    Ok(true) => {
+                        note(&j.log, Ev::info("lock", "unlocked"));
+                        (j.tell)(Up::Unlocked);
+                    }
+                    Ok(false) => {
+                        note(&j.log, Ev::info("lock", "still locked after the request"));
+                        (j.tell)(Up::StillLocked("declined on its screen".into()));
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        note(&j.log, Ev::warn("lock", "the phone left the cable after the unlock request: {}").t(&e.to_string()));
+                        (j.tell)(Up::Away);
+                        return Ok(());
+                    }
+                }
+                board
+            }
+            Bootloader::Unlocked { board } => board,
+            // Locked with unlocking off, or not a board: nothing is written; the window says why.
+            other => {
+                (j.tell)(Up::Bootloader(other));
+                return Ok(());
+            }
+        };
+        (j.tell)(Up::Installing);
+        let mut f = fetch(j, &mut w, &board)?;
+        w.step("Google's base: its bootloader, its radio and the parts ferros reads from it");
+        let mut reopen = || -> Result<Fastboot<Usb>, String> {
+            let found = usb::wait_fastboot(&serial, install::COME_BACK)?;
+            Ok(Fastboot::new(Usb::open(&found)?, Board::akita()))
+        };
+        let (fb, done) = install::base(fb, &mut reopen, &mut f, &j.release, &j.base, &mut w)?;
+        note(&j.log, Ev::info("base", "the base is on: bootloader {}, radio {}").t(&done.bootloader).t(&done.baseband));
+        w.step("ferros on both boot slots");
+        install::ferros(fb, &j.release, &j.base, &mut w)?;
+        thru_door(j, &mut w, Some(board), &serial, Some(f))
+    });
+}
+
+/// A device found already running ferros: thru the door from where it stands (`install::resume`). `board` is what the run knows of it (the door does not name its board).
+pub fn resume(j: Job, board: Option<Board>) {
+    spawn("resume", j, move |j| {
+        (j.tell)(Up::Installing);
+        thru_door(j, &mut Wire::of(j), board, "", None)
+    });
+}
+
+/// The lock, after the person's typed yes: the phone restarted into its bootloader thru the door (or found there, a lock declined before), `flashing lock`, the person confirming on the phone, the lock read back; then it starts.
+pub fn lock(j: Job, board: Board, word: String) {
+    spawn("lock", j, move |j| {
+        let Some(yes) = LockYes::typed(&word) else {
+            return Ok(());
+        };
+        let mut w = Wire::of(j);
+        let seen = usb::scan().map_err(Stop::Computer)?;
+        if seen.iter().any(|s| matches!(s, Seen::Ferros { .. })) {
+            w.step("Restarting into the bootloader");
+            let mut door = LinkDoor::open().map_err(phone("lock"))?;
+            door.reboot_bootloader().map_err(phone("lock"))?;
+        }
+        let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("lock"))?;
+        let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("lock"))?, board);
+        w.step("Confirm on the phone");
+        let out = install::lock(&mut fb, &j.release, yes, &mut w)?;
+        (j.tell)(Up::Lock(out));
+        let _ = fb.reboot();
+        Ok(())
+    });
+}
+
+/// Google's factory image for the board, from this computer when it is here (checked again) or from Google's own URL, opened in place.
+fn fetch(j: &Job, w: &mut Wire, board: &Board) -> Result<Factory, Stop> {
+    let base = j.release.base(&board.product).cloned().ok_or_else(|| Stop::Release(format!("base build for the {}", board.model)))?;
+    w.step(&format!("Google's factory image for the {} ({})", board.model, base.build.to_uppercase()));
+    let (path, how) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| w.progress(if stage == 0 { "downloading from Google" } else { "checking it against Google's SHA-256" }, d, t)).map_err(Stop::Computer)?;
+    note(&j.log, Ev::info("base", "Google's factory image ({}) at {}").t(&format!("{how:?}")).t(&path.display().to_string()).id("build", &base.build).u("bytes", base.size));
+    Factory::open(&path).map_err(Stop::Computer)
+}
+
+/// Station 3 from wherever the device stands: the backup, both slots read back and the carve (a device with no ferros partition), the firmware and the capsules (one with a vault and no init), the status; then the lock's offer.
+fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: Option<Factory>) -> Result<(), Stop> {
+    w.step("Waiting for ferros on USB");
+    usb::wait_ferros(install::COME_BACK * 2).map_err(gone("door"))?;
+    let mut door = LinkDoor::open().map_err(phone("door"))?;
+    w.step("Asking ferros where the install stands");
+    let st = door.state().map_err(phone("door"))?;
+    note(&j.log, Ev::info("door", "the install door: {}").t(&st.words).flag("open", st.open).flag("ferros_partition", st.ferros_partition).flag("vault", st.vault).flag("init", st.init));
+    let at = install::resume(&st);
+    (j.tell)(Up::Door(st.clone(), at.clone()));
+    match at {
+        Resume::Installed => {
+            drop(door);
+            return offer_lock(j, board);
+        }
+        Resume::NoVault => return Err(Stop::Mismatch { step: "door", why: format!("the device has its ferros partition but no vault open ({}): restart it and run this again", st.words) }),
+        Resume::Backup | Resume::Firmware => {}
+    }
+    let Some(board) = board else {
+        (j.tell)(Up::NeedBoard);
+        return Ok(());
+    };
+    let mut f = match given {
+        Some(f) => f,
+        None => fetch(j, w, &board)?,
+    };
+    let persist = if at == Resume::Backup {
+        w.step("The phone's own calibration, copied to this computer");
+        let (b, persist) = install::backup(&mut door, &board, serial, &install::backup_dir(), w)?;
+        note(&j.log, Ev::info("backup", "kept: {}, A#{} partitions").t(&b.path.display().to_string()).n(b.parts.len() as u64));
+        w.step("Both boot slots read back");
+        install::check_slots(&mut door, &j.release, &board, w)?;
+        w.step("The carve: userdata shrinks, ferros takes the rest");
+        install::carve(&mut door, &board, w)?;
+        drop(door);
+        w.step("Waiting for ferros to make its vault");
+        usb::wait_ferros(install::COME_BACK * 2).map_err(gone("carve"))?;
+        door = LinkDoor::open().map_err(phone("door"))?;
+        persist
+    } else {
+        let p = install::latest_backup(&install::backup_dir(), &board.product).ok_or_else(|| Stop::Computer("no backup of this phone on this computer: its calibration is needed for the sensors".into()))?;
+        let parts = install::read_backup(&std::fs::read(&p).map_err(|e| Stop::Computer(format!("{}: {e}", p.display())))?).map_err(Stop::Computer)?;
+        note(&j.log, Ev::info("backup", "persist from {}").t(&p.display().to_string()));
+        parts.into_iter().find(|(n, _)| n == "persist").map(|(_, b)| b).ok_or_else(|| Stop::Computer(format!("{} holds no persist", p.display())))?
+    };
+    w.step("The firmware ferros takes from Google's image and the phone's calibration");
+    install::ingest(&mut door, &mut f, &persist, w)?;
+    w.step("ferros's programs, into its vault");
+    install::capsules(&mut door, &j.release, &j.base, &board, w)?;
+    w.step("Asking the device how it is");
+    install::status(&mut door, w)?;
+    (j.tell)(Up::Installed);
+    drop(door);
+    offer_lock(j, Some(board))
+}
+
+/// The CLI's words when the release cannot lock the board.
+const CANNOT_LOCK: &str = "This release cannot lock the phone yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked.";
+
+/// The lock is offered only when the release carries a ferros-signed vbmeta for the board (install.rs `lock` refuses it otherwise); a board the run does not know is asked for only when some board has one.
+fn offer_lock(j: &Job, board: Option<Board>) -> Result<(), Stop> {
+    let can = |product: &str| j.release.find(Role::Vbmeta, product, "").is_some();
+    match board {
+        Some(b) if can(&b.product) => (j.tell)(Up::LockOffer(b)),
+        Some(_) => (j.tell)(Up::LockNotReady(CANNOT_LOCK.into())),
+        None if j.release.artefacts.iter().any(|a| a.role == Role::Vbmeta) => (j.tell)(Up::NeedBoard),
+        None => (j.tell)(Up::LockNotReady(CANNOT_LOCK.into())),
+    }
+    Ok(())
+}
