@@ -61,6 +61,13 @@ One spec VSF document in the vault under the key `device` (ferros_kernel `settin
 - **Written whole** on every change: a process holding Settings (`SYS_SET_PREF`) or a radio knob or the zone (`SYS_CONTROL`, docs/RADIO-CONTROLS.md; the clock page sets the zone a quarter hour at a time), `ferros-bridge diag "pref <name> <value>"`, or a `device` document stored from the bridge (applied at once).
 - **The language** is kept as a language (vsf `wl`), as the zone is kept (2026-11-10, below).
 
+## Allow unlocking (not in the document: the bootloader's own flag)
+
+The OEM-unlocking flag the bootloader reads (docs/FLASHER.md "Updating while locked" (b)): with it off, a locked device can never be unlocked again. It is not a setting of the device's document: it lives where Android kept it, the last byte of the `frp` partition (1 on, 0 off) under a SHA-256 in that partition's first 32 bytes, and the kernel reads it there (kernel frp.rs).
+- Read: SYS_UNLOCK op 23 with the Settings or the Unlock right, `ferros_sys::approve::allow_unlocking(cap)`: Some(true) on, Some(false) off, None not read (the first seconds of a boot, no frp, unreadable).
+- Changed only by an approve on the attest screen, either way: `ferros_sys::approve::ask(settings, Request { kind: ahau_core::approve::ALLOW_UNLOCK, arg }.word())`, kind 13, arg 1 on or 0 off. The kernel writes it once the attest settles (the flag's block, then the digest's, flushed and read back) and op 23 reads the new value after.
+- The Security page's switch is the map's; the attest screen's words for kind 13 are ahau's and ferros_lang's (not yet written: until then it shows the fallback's words).
+
 ## The language (`device.language`)
 
 The shell speaks Photon's sixteen languages (English, Español, Māori, Português, Français, Bahasa Indonesia, Deutsch, Kiswahili, Tiếng Việt, Türkçe, Русский, हिन्दी, Українська, Italiano, Polski, Filipino), from one list shared with Photon (fgtw::text `Lang`, Photon's storage order and autonyms).
