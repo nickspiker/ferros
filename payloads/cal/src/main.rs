@@ -1,6 +1,6 @@
 //! Cal, the light sensors' capture kist (owner, 2026-12-03: calibrated lights and a Sekonic spectrometer on the bench, the device's light sensors read beside them; then "Need readouts too and likely a cute auto expose would be fine too. I'm not super keen on flying blind. you can make them scale with the RU's and keep them near the bottom buttons.").
 //!
-//! - **The screen**: the upper two thirds black, always (the front sensor sits under the top of the panel), the meter in a band at the bottom, and under it one button, "capture", in fluor's look (a squircle in fluor's button fill, lit in its held fill while a finger is down on it).
+//! - **The screen**: the upper two thirds black, always (the front sensor sits under the top of the panel), the meter in a band at the bottom, and under it two buttons, "capture" and "sweep", in fluor's look (a squircle in fluor's button fill, lit in its held fill while a finger is down on it).
 //!   Every size is in the RU: the span (2wh/(w+h)) over 2^6, times the person's app scale (preference 14, 2^(s/64), as fluor's).
 //!   The button sits inside the app's circle (`window::circle`), where nothing of the system's covers it.
 //! - **The meter**: each block's newest floats, small and dim, a row or two a block (raw light, light, the fusion's info, proximity, the spectral counts and the rest), then the exposure row: the raw report's floats taken for its exposure (a guess, `EXPOSURE`) and which values sit at their full scale (`sat`).
@@ -10,6 +10,7 @@
 //!   `cal: eagle A#<ns> <block> A#<samples> aoc A#<ns>: <every float>`, a value at its full scale followed by `sat`, then `cal: eagle A#<ns> panel dbv A#<n> brightness pref A#<n>` (the panel's own light, to subtract).
 //!   The floats are the AoC's, in its order, unnamed: what each is the calibration establishes.
 //!   A float that is a whole number is written whole (the raw counts, exact up to 2^24), any other at 6 significant digits.
+//! - **A tap on sweep** maps the panel's own light at the sensor, whole, with no further taps (sweep.rs; owner, 2026-12-03, a dark room at the brightest): the floor, the sensor found by coarse white patches across the top third, then rings of red, green and blue patches about it until a ring reads within the floor's noise. A finger anywhere stops it.
 //! - **No timer, no polling**: three threads each held in one wait (the touch server's op 0 with its `WAIT` byte, the display's window events, the mailbox's sequence) ring the main thread's bell, and the main thread draws only what changed.
 //!
 //! Grant slots (ferros_kist `slots` for a capsule that declares nothing): 0 console, 1 display, 2 touch, 3 its surface, 4 to 6 its key, its domain and entropy, 7 to 9 the GPU's, 10 sound; the light mailbox's view at 11, the first pair past them (the kernel writes it at the open, `mbox_open`).
@@ -21,9 +22,11 @@ extern crate alloc;
 
 use alloc::string::String;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use ferros_sys::mailbox::{light, Got, View, LIGHT};
 use ferros_sys::{call, cap, kist, window};
+
+mod sweep;
 
 /// Where the kernel puts the light mailbox's view: the first pair past the slots the build wrote (sound, `kist::audio(0)`, is the last).
 const S_VIEW: u64 = kist::audio(0) + 1;
@@ -70,11 +73,16 @@ const METER_DIGITS: i32 = 4;
 static BELL: AtomicU64 = AtomicU64::new(0);
 /// The window is behind (the display's op 62): nothing is drawn and no touch is read.
 static BEHIND: AtomicBool = AtomicBool::new(false);
-/// A finger is down on the button (the touch thread's), and the taps on it so far.
-static LIT: AtomicBool = AtomicBool::new(false);
+/// The button a finger is down on (the touch thread's): 0 none, else `CAPTURE + 1` or `SWEEP + 1`.
+static LIT: AtomicU8 = AtomicU8::new(0);
+/// The taps on capture and on sweep so far.
 static TAPS: AtomicU32 = AtomicU32::new(0);
-/// What the threads share, set before they start and never written after: the grants, the surface's base, the button, the view.
-static mut SHARED: Option<(u64, u64, Button, Option<View<S_VIEW>>)> = None;
+static SWEEPS: AtomicU32 = AtomicU32::new(0);
+/// A sweep is running (the touch thread then takes any finger landing in the window as its stop), and one was asked to stop.
+static SWEEPING: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
+/// What the threads share, set before they start and never written after: the grants, the surface's base, the buttons, the view.
+static mut SHARED: Option<(u64, u64, [Button; 2], Option<View<S_VIEW>>)> = None;
 static mut TOUCH_STACK: [u8; 1 << 13] = [0; 1 << 13];
 static mut EVENTS_STACK: [u8; 1 << 13] = [0; 1 << 13];
 static mut BOX_STACK: [u8; 1 << 13] = [0; 1 << 13];
@@ -84,7 +92,7 @@ fn ring() {
     ferros_sys::wake(&BELL, 1 << 4);
 }
 
-fn shared() -> (u64, u64, Button, Option<View<S_VIEW>>) {
+fn shared() -> (u64, u64, [Button; 2], Option<View<S_VIEW>>) {
     unsafe { *(&raw const SHARED) }.unwrap()
 }
 
@@ -99,7 +107,12 @@ fn while_behind() {
     }
 }
 
-/// The places on the glass, from its size and the RU.
+/// The buttons, by index, and their labels.
+const CAPTURE: usize = 0;
+const SWEEP: usize = 1;
+const LABELS: [&[u8]; 2] = [b"capture", b"sweep"];
+
+/// A button's place on the glass, from its size and the RU.
 #[derive(Clone, Copy)]
 struct Button {
     x0: usize,
@@ -111,12 +124,13 @@ struct Button {
 }
 
 impl Button {
-    /// The button 16 RU wide and 4 high, centred, its bottom 8 RU above the glass's bottom: inside the app's circle and above the helm's wedges on the Pro (they take the rows below 2825 of 2992).
-    fn place(w: usize, h: usize) -> Button {
+    /// Button `k` (capture left, sweep right) 12 RU wide and 4 high, 2 RU apart about the centre, their bottoms 8 RU above the glass's bottom: inside the app's circle and above the helm's wedges on the Pro (they take the rows below 2825 of 2992).
+    fn place(w: usize, h: usize, k: usize) -> Button {
         let span = 2 * w * h / (w + h);
         let ru = ((span >> 6) as f32 * libm::exp2f(ferros_sys::pref(ferros_sys::PREF_SCALE) as i8 as f32 / (1 << 6) as f32)) as usize;
-        let (bw, bh) = (ru << 4, ru << 2);
-        Button { x0: (w - bw) / 2, y0: h - (ru << 3) - bh, w: bw, h: bh, ru }
+        let (bw, bh) = (ru * 12, ru << 2);
+        let x0 = if k == CAPTURE { w / 2 - ru - bw } else { w / 2 + ru };
+        Button { x0, y0: h - (ru << 3) - bh, w: bw, h: bh, ru }
     }
     fn holds(&self, x: usize, y: usize) -> bool {
         x >= self.x0 && x < self.x0 + self.w && y >= self.y0 && y < self.y0 + self.h
@@ -129,8 +143,8 @@ fn working(rgb: u32, a: f32) -> u64 {
     ch(16) | ch(8) << 16 | ch(0) << 32
 }
 
-/// The button painted into the surface in `fill`, its label over it, and shown (that box alone changed).
-fn draw_button(display: u64, base: u64, w: usize, h: usize, b: &Button, fill: u32) {
+/// A button painted into the surface in `fill`, its label over it, and shown (that box alone changed).
+fn draw_button(display: u64, base: u64, w: usize, h: usize, b: &Button, label: &[u8], fill: u32) {
     let r = b.h as f32 / 2.;
     let mut row = alloc::vec![0u64; b.w];
     for y in 0..b.h {
@@ -147,7 +161,7 @@ fn draw_button(display: u64, base: u64, w: usize, h: usize, b: &Button, fill: u3
         }
         Surf::write_words(window::PORCH + (((b.y0 + y) * w + b.x0) * 8) as u64, &row);
     }
-    window::text_centred(display, base, (b.x0 + b.w / 2) as i16, (b.y0 + b.h / 2 + b.h / 6) as i16, (b.h >> 1) as u16, LABEL, b"capture");
+    window::text_centred(display, base, (b.x0 + b.w / 2) as i16, (b.y0 + b.h / 2 + b.h / 6) as i16, (b.h >> 1) as u16, LABEL, label);
     window::show_full(display, base, 0, 0, w as u16, h as u16, window::APP, window::WORKING, (b.x0 as u16, b.y0 as u16, b.w as u16, b.h as u16), window::OPAQUE);
 }
 
@@ -320,18 +334,19 @@ fn capture(grants: u64, view: &Option<View<S_VIEW>>, n: u32) {
     ferros_sys::console(grants, s.as_bytes());
 }
 
-/// The touches (payloads/touch op 0), held in the server's call with `WAIT` until a contact event lands: a finger that lands on the button lights it, one that lifts there is a tap. Behind, it holds no call; in front again it drops what queued meanwhile (another window's touches).
+/// The touches (payloads/touch op 0), held in the server's call with `WAIT` until a contact event lands: a finger that lands on a button lights it, one that lifts there is a tap; while a sweep runs, a finger landing anywhere in the window stops it. Behind, it holds no call; in front again it drops what queued meanwhile (another window's touches).
 extern "C" fn touch_thread(_: u64) -> ! {
-    let (grants, base, button, _) = shared();
+    let (grants, base, buttons, _) = shared();
     let (display, touch) = (cap(grants, kist::DISPLAY), cap(grants, kist::TOUCH));
     let mut r = [0u8; 1 + RECORD * BATCH];
-    // Each contact that landed on the button in this window, by its id: still on it.
-    let mut on = [false; 1 << 4];
+    // Each contact that landed on a button in this window, by its id: the button it is still on, plus one (0 none).
+    let mut on = [0u8; 1 << 4];
     let mut failed = false;
+    let hit = |x: usize, y: usize| buttons.iter().position(|b| b.holds(x, y)).map_or(0, |k| k as u8 + 1);
     loop {
         if BEHIND.load(Ordering::Acquire) {
-            on = [false; 1 << 4];
-            LIT.store(false, Ordering::Release);
+            on = [0; 1 << 4];
+            LIT.store(0, Ordering::Release);
             while_behind();
             // Read until a reply carries less than a full batch: what queued while behind was made on another window.
             loop {
@@ -357,27 +372,38 @@ extern "C" fn touch_thread(_: u64) -> ! {
         if BEHIND.load(Ordering::Acquire) {
             continue;
         }
+        let mut rang = false;
         // The touch server says how many records it sent; a reply shorter than its count is a bug there, and the slice panics on it.
-        let mut tapped = false;
         for rec in r[1..1 + r[0] as usize * RECORD].chunks_exact(RECORD) {
             let (id, phase) = ((rec[0] & 15) as usize, rec[1]);
             let (x, y) = (u16::from_le_bytes([rec[4], rec[5]]) as usize, u16::from_le_bytes([rec[6], rec[7]]) as usize);
+            if SWEEPING.load(Ordering::Acquire) {
+                on[id] = 0;
+                if phase == 0 && window::mine(display, base, x as u16, y as u16) {
+                    STOP.store(true, Ordering::Release);
+                    rang = true;
+                }
+                continue;
+            }
             match phase {
-                // Landed: the button's only on it and in this window (in front, not under the system's controls).
-                0 => on[id] = button.holds(x, y) && window::mine(display, base, x as u16, y as u16),
-                // Moved off: let go without a capture.
-                1 => on[id] = on[id] && button.holds(x, y),
+                // Landed: a button's only on it and in this window (in front, not under the system's controls).
+                0 => on[id] = if window::mine(display, base, x as u16, y as u16) { hit(x, y) } else { 0 },
+                // Moved off: let go without a tap.
+                1 => on[id] = if hit(x, y) == on[id] { on[id] } else { 0 },
                 _ => {
-                    if on[id] && button.holds(x, y) {
-                        TAPS.fetch_add(1, Ordering::Release);
-                        tapped = true;
+                    if on[id] != 0 && hit(x, y) == on[id] {
+                        if on[id] as usize == CAPTURE + 1 { &TAPS } else { &SWEEPS }.fetch_add(1, Ordering::Release);
+                        rang = true;
                     }
-                    on[id] = false;
+                    on[id] = 0;
                 }
             }
         }
-        let lit = on.iter().any(|&o| o);
-        if tapped || LIT.swap(lit, Ordering::AcqRel) != lit {
+        let lit = on.iter().copied().find(|&o| o != 0).unwrap_or(0);
+        if LIT.swap(lit, Ordering::AcqRel) != lit {
+            rang = true;
+        }
+        if rang {
             ring();
         }
     }
@@ -423,6 +449,15 @@ extern "C" fn box_thread(_: u64) -> ! {
     }
 }
 
+/// The whole window drawn again in working values: black, both buttons, the meter on its next look.
+fn draw_rest(display: u64, base: u64, w: usize, h: usize, buttons: &[Button; 2], lit: u8) {
+    Surf::fill64(window::PORCH, (w * h) as u64, 0);
+    window::show_full(display, base, 0, 0, w as u16, h as u16, window::APP, window::WORKING, (0, 0, w as u16, h as u16), window::OPAQUE);
+    for (k, b) in buttons.iter().enumerate() {
+        draw_button(display, base, w, h, b, LABELS[k], if lit as usize == k + 1 { HELD } else { FILL });
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
@@ -445,24 +480,24 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     if view.is_none() {
         ferros_sys::console(grants, b"cal: no light mailbox (a kernel from before 2026-12-03, or no handle at slot 11): the meter and a capture say so\n");
     }
-    let button = Button::place(w, h);
-    unsafe { SHARED = Some((grants, base, button, view)) };
-    // Black everywhere, the button and the meter over it, the whole window shown once.
+    let buttons = [Button::place(w, h, CAPTURE), Button::place(w, h, SWEEP)];
+    unsafe { SHARED = Some((grants, base, buttons, view)) };
+    // Black everywhere, the buttons and the meter over it, the whole window shown once.
     Surf::fill64(window::PORCH, (w * h) as u64, 0);
     if !window::show_full(display, base, 0, 0, w as u16, h as u16, window::APP, window::WORKING, (0, 0, w as u16, h as u16), window::OPAQUE) {
         ferros_sys::console(grants, b"cal: the display refused the window\n");
         ferros_sys::exit(3);
     }
-    draw_button(display, base, w, h, &button, FILL);
+    draw_rest(display, base, w, h, &buttons, 0);
     for (entry, stack) in [(touch_thread as extern "C" fn(u64) -> !, unsafe { &mut *(&raw mut TOUCH_STACK) }), (events_thread, unsafe { &mut *(&raw mut EVENTS_STACK) }), (box_thread, unsafe { &mut *(&raw mut BOX_STACK) })] {
         if ferros_sys::thread_spawn(entry, stack, 0) != 0 {
             ferros_sys::console(grants, b"cal: a thread did not start\n");
         }
     }
-    ferros_sys::console(grants, b"cal: shown; each tap on capture writes the light mailbox here\n");
-    let mut lit = false;
-    let mut done = 0u32;
-    // The sequence the meter shows (none yet, and none again after the window was behind: drawn whole at the front).
+    ferros_sys::console(grants, b"cal: shown; each tap on capture writes the light mailbox here, a tap on sweep maps the panel's own light at the sensor\n");
+    let mut lit = 0u8;
+    let (mut done, mut swept) = (0u32, 0u32);
+    // The sequence the meter shows (none yet, and none again after the window was behind or a sweep: drawn whole then).
     let mut shown: Option<u64> = None;
     loop {
         let seen = BELL.load(Ordering::Acquire);
@@ -471,10 +506,30 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             done = done.wrapping_add(1);
             capture(grants, &view, done);
         }
+        let sweeps = SWEEPS.load(Ordering::Acquire);
+        if swept != sweeps {
+            swept = sweeps;
+            if !BEHIND.load(Ordering::Acquire) {
+                STOP.store(false, Ordering::Release);
+                SWEEPING.store(true, Ordering::Release);
+                sweep::run(grants, display, base, w, h, &view);
+                SWEEPING.store(false, Ordering::Release);
+                lit = LIT.load(Ordering::Acquire);
+                draw_rest(display, base, w, h, &buttons, lit);
+                shown = None;
+                // A tap that stopped the sweep is not a press of anything.
+                TAPS.store(done, Ordering::Release);
+                SWEEPS.store(swept, Ordering::Release);
+            }
+        }
         let l = LIT.load(Ordering::Acquire);
         if l != lit {
+            for (k, b) in buttons.iter().enumerate() {
+                if lit as usize == k + 1 || l as usize == k + 1 {
+                    draw_button(display, base, w, h, b, LABELS[k], if l as usize == k + 1 { HELD } else { FILL });
+                }
+            }
             lit = l;
-            draw_button(display, base, w, h, &button, if lit { HELD } else { FILL });
         }
         if BEHIND.load(Ordering::Acquire) {
             shown = None;
@@ -483,8 +538,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             if shown != Some(seq) {
                 shown = Some(seq);
                 match read_box(&view) {
-                    Ok(b) => draw_meter(display, base, w, h, &button, Ok(&b)),
-                    Err(why) => draw_meter(display, base, w, h, &button, Err(why)),
+                    Ok(b) => draw_meter(display, base, w, h, &buttons[CAPTURE], Ok(&b)),
+                    Err(why) => draw_meter(display, base, w, h, &buttons[CAPTURE], Err(why)),
                 }
             }
         }
