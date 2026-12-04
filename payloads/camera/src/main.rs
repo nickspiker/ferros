@@ -24,7 +24,7 @@
 //! - `9` SLITS + after (u32): with a slit ring, waits for a frame past `after`; the ring's place and shape (`slits`). Frame n is in buffer (n - 1) mod the ring's count, its record (count, counter, Eagle time, whether its probe moved) right after its rows.
 //! - `10` RATE + windows: the sensor's own frame counter (CCS G#0005) read every 2^16 us for `windows` windows (16 if none) beside the front end's count: the sensor's rate against what reached memory (`rate`).
 //! - `11` CAPS (a camera open): the sensor's data formats (CCS G#00C0, its descriptors from G#00C2), its integration limits (G#1004) and the mode registers read back (`caps`).
-//! - `13` RANGE + frames (development, with no camera open; 2026-11-30, the owner: "a few numbers in a circle"): the main module powered, its laser ranger (ST's VL53L8CX, `tof`) booted from the vault's `cam.tof.*`, `frames` frames ranged (8 if 0), each said on the console, the ranger stopped and the module powered down. `[0][temperature i8][zones u8]` then each zone's distance (mm, i16), ST's status (5 or 9 a good range, 255 no target) and its sigma (mm, u16), 8 x 8 zones at 8 Hz; `[1]` it did not answer (the flash log says where), `[3]` the switch refused, `[4]` an input is missing, `[5]` a camera is open.
+//! - `13` RANGE + frames (development, with no camera open; 2026-11-30, the owner: "a few numbers in a circle"): the main module powered, its laser ranger (ST's VL53L8CX, `tof`) booted from the vault's `cam.tof.*`, `frames` frames ranged (8 if 0), each said on the console, the ranger stopped and the module powered down. `[0][temperature i8][zones u8]` then each zone's distance (mm, i16), ST's status (5 or 9 a good range, 255 no target), its sigma (mm, u16) and its reflectance (percent, u8), 8 x 8 zones at 8 Hz; `[1]` it did not answer (the flash log says where), `[3]` the switch refused, `[4]` an input is missing, `[5]` a camera is open.
 //! - `14` RANGE_OPEN + hz (8 if none; bit 7 set, seconds between reads) + integration (times 4 ms; 0 ST's default 5 ms, held within the frame's period) → `[0][generation]`, `15` RANGE_FRAME + after (u32) + generation (optional), `16` RANGE_CLOSE + generation (optional) (2026-12-02, the depth puck): a ranging session on the main module (tof.rs, its own thread: 8 x 8 zones at `hz`, 1 to 15; reads at 2 Hz and under each a cycle thru the chip's sleep); a call naming a generation that is not the session's is answered `[3]` and does nothing, so a client whose session another replaced never closes the other's, each RANGE_FRAME held until a frame past `after` lands; a camera's OPEN stops the session first, and a session nobody asks of for `UNASKED_US` stops.
 //!
 //! OPEN's mode block (docs/CAMERA.md "Modes, the bench and the slit"; owner, 2026-11-15: "straight as fast as possible full frame 1:1 and 2x binned for all back cams ... Then I want the slitscan wired up"): after `[1][id][view]`, `[kind][rows: u16][fll: u16][exposure: u16][flags][ring: log2][line length: u16]`, every field optional (`Spec`).
@@ -1530,6 +1530,7 @@ fn range(g: u64, frames: u8) -> alloc::vec::Vec<u8> {
                 out.extend_from_slice(&f.mm[z].to_le_bytes());
                 out.push(f.status[z]);
                 out.extend_from_slice(&f.sigma[z].to_le_bytes());
+                out.push(f.reflectance[z]);
             }
         }
         t.stop()

@@ -30,6 +30,7 @@ const NB_TARGET_IDX: u16 = 0xDB84;
 const DISTANCE_IDX: u16 = 0xDF44;
 const STATUS_IDX: u16 = 0xE084;
 const SIGMA_IDX: u16 = 0xDEC4;
+const REFLECTANCE_IDX: u16 = 0xE044;
 
 /// One frame: its zones (16 or 64, rows of 4 or 8 from the top-left as the chip lays them out), each zone's distance (mm) and ST's target status (5 and 9 valid; 255 no target), and the die's temperature.
 pub struct Frame {
@@ -37,6 +38,8 @@ pub struct Frame {
     pub mm: [i16; ZONES],
     /// The chip's own estimate of each range's error, mm (ST's range sigma, its 128ths rounded): the zone's confidence, continuous (the owner, 2026-12-03: "colour green to red on confidence").
     pub sigma: [u16; ZONES],
+    /// The chip's estimate of each zone's reflectance at 940 nm, percent (ST's halves rounded): the material (the owner, 2026-12-03: "it does appear to depend on material"; "We have another colour channel open. Yellow/blue").
+    pub reflectance: [u8; ZONES],
     pub status: [u8; ZONES],
     pub targets: [u8; ZONES],
     pub temp: i8,
@@ -364,7 +367,7 @@ impl<'a> Tof<'a> {
     /// ST's `start_ranging` with the outputs this reads (the mandatory three, targets detected, distance, status): the result's size worked out as the firmware will lay it out, the list and its enables sent, the session started, its size and the laser's safety checked.
     pub fn start(&mut self) -> Result<(), &'static str> {
         let mut out: [u32; 12] = [0x0000_000D, 0x54B4_00C0, 0x54C0_0040, 0x54D0_0104, 0x55D0_0404, 0xDB84_0401, 0xDBC4_0404, 0xDEC4_0402, 0xDF44_0402, 0xE044_0401, 0xE084_0401, 0xD858_08C0];
-        let enables: [u32; 4] = [0x7 | 32 | 128 | 256 | 1024, 0, 0, 0xC000_0000];
+        let enables: [u32; 4] = [0x7 | 32 | 128 | 256 | 512 | 1024, 0, 0, 0xC000_0000];
         let mut size = 0usize;
         for (k, bh) in out.iter_mut().enumerate() {
             if enables[k / 32] >> (k % 32) & 1 == 0 {
@@ -435,7 +438,7 @@ impl<'a> Tof<'a> {
         self.count = t[0];
         swap(&mut t);
         let n = self.res;
-        let mut f = Frame { zones: n, mm: [0; ZONES], sigma: [0; ZONES], status: [255; ZONES], targets: [0; ZONES], temp: 0 };
+        let mut f = Frame { zones: n, mm: [0; ZONES], sigma: [0; ZONES], reflectance: [0; ZONES], status: [255; ZONES], targets: [0; ZONES], temp: 0 };
         let mut i = 16;
         while i + 4 <= self.read {
             let bh = u32::from_le_bytes(t[i..i + 4].try_into().unwrap());
@@ -455,6 +458,11 @@ impl<'a> Tof<'a> {
                     }
                 }
                 STATUS_IDX => f.status[..n].copy_from_slice(&d[..n]),
+                REFLECTANCE_IDX => {
+                    for z in 0..n {
+                        f.reflectance[z] = (d[z] + 1) >> 1;
+                    }
+                }
                 SIGMA_IDX => {
                     for z in 0..n {
                         f.sigma[z] = (u16::from_le_bytes([d[2 * z], d[2 * z + 1]]) + 64) >> 7;
@@ -531,8 +539,8 @@ pub static STATE: AtomicU64 = AtomicU64::new(OFF);
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Frames published since the session began: the newest is `LATEST`, its bytes written before this count moves (Release), read after it (Acquire) and checked unchanged after the copy.
 pub static SEQ: AtomicU64 = AtomicU64::new(0);
-/// A frame as RANGE_FRAME answers it after its head: the die's temperature, the zones, then each zone's distance (mm, i16), status and sigma (mm, u16).
-pub const FRAME_BYTES: usize = 2 + 5 * ZONES;
+/// A frame as RANGE_FRAME answers it after its head: the die's temperature, the zones, then each zone's distance (mm, i16), status, sigma (mm, u16) and reflectance (percent, u8).
+pub const FRAME_BYTES: usize = 2 + 6 * ZONES;
 /// The statuses the session's frames carried (ST's codes 0 to 15, 255 as 15), said every 2^6 frames: what the materials in front return (the owner, 2026-12-03: "sometimes I do not get any distance").
 static mut STATUSES: [u32; 16] = [0; 16];
 static mut STATUS_FRAMES: u32 = 0;
@@ -636,9 +644,10 @@ fn publish(f: &Frame) {
     b[0] = f.temp as u8;
     b[1] = f.zones as u8;
     for z in 0..ZONES {
-        b[2 + 5 * z..4 + 5 * z].copy_from_slice(&f.mm[z].to_le_bytes());
-        b[4 + 5 * z] = f.status[z];
-        b[5 + 5 * z..7 + 5 * z].copy_from_slice(&f.sigma[z].to_le_bytes());
+        b[2 + 6 * z..4 + 6 * z].copy_from_slice(&f.mm[z].to_le_bytes());
+        b[4 + 6 * z] = f.status[z];
+        b[5 + 6 * z..7 + 6 * z].copy_from_slice(&f.sigma[z].to_le_bytes());
+        b[7 + 6 * z] = f.reflectance[z];
     }
     SEQ.fetch_add(1, Ordering::Release);
     super::door_ring();

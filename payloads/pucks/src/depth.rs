@@ -3,6 +3,7 @@
 //! - **Data path**: the camera driver's ranging session (docs/CAMERA.md "The laser ranger": RANGE_OPEN, RANGE_FRAME, RANGE_CLOSE) thru the `camera` right, asked: ST's VL53L8CX on the main module, 8 x 8 zones at 8 frames a second.
 //! - **Refresh**: only while its circle is shown: the session opened as it shows (the ranger's boot, its firmware's download, takes about 1.4 s), at 1 frame a second while the circle is small and 8 while it is large (owner, 2026-12-03: "if we lower it to 1hz unless we're focused on the puck"; the ranger sleeps between frames, so its cost follows the rate), each frame taken as it lands (the driver holds the call until then), the session closed as it hides, which powers the module down.
 //! - **Face**: the square inside the circle holds the 64 zones, each coloured by its confidence (owner, 2026-12-03: "colour green to red on confidence": the chip's range sigma, green within a few mm, red past a few cm or with no valid range) at a brightness by its distance between the frame's nearest (bright) and farthest (dark), a zone with no return left to the plane; the nearest distance in the arc above the square and the farthest in the arc below, in metres in the device base.
+//! - **Material**: the yellow-blue axis is the chip's reflectance estimate at 940 nm, warm for a bright surface and blue for a dark one (owner: "We have another colour channel open. Yellow/blue").
 //! - **Integration**: 16 ms a frame while small and 24 ms while large (ST's default 5; the range on dark targets grows about with its square root), within what keeps the rate.
 //! - **A camera open** (Lumis) takes the module back: the session ends and the last frame stays until the circle shows again.
 
@@ -24,9 +25,9 @@ const S_CAMERA: u64 = ferros_sys::kist::asked(1);
 const RANGE_OPEN: u8 = 14;
 const RANGE_FRAME: u8 = 15;
 const RANGE_CLOSE: u8 = 16;
-/// The most zones a frame has, and a RANGE_FRAME reply's length: status, count, temperature, zones, then each zone's distance (i16), status and sigma (u16, mm).
+/// The most zones a frame has, and a RANGE_FRAME reply's length: status, count, temperature, zones, then each zone's distance (i16), status, sigma (u16, mm) and reflectance (u8, percent).
 const ZONES: usize = 64;
-const REPLY: usize = 5 + 2 + 5 * ZONES;
+const REPLY: usize = 5 + 2 + 6 * ZONES;
 /// The chip's grid turned onto the glass, in quarter turns clockwise (the owner, 2026-12-03, on the first face: "the orientation is off 90 deg"): the ranger sits landscape in the module as the main sensor does, so its rows run along the device's long side.
 const TURN: usize = 1;
 /// The integration a frame gets, in RANGE_OPEN's units of 4 ms: small 16 ms, large 24 ms.
@@ -41,19 +42,22 @@ struct Depth {
     good: [bool; ZONES],
     /// The chip's error estimate, mm.
     sigma: [u16; ZONES],
+    /// The chip's reflectance estimate, percent.
+    reflectance: [u8; ZONES],
 }
 
 impl Depth {
     fn of(b: &[u8; REPLY]) -> Depth {
         let zones = b[6] as usize;
         let side = if zones == 64 { 8 } else { 4 };
-        let mut d = Depth { side, mm: [0; ZONES], good: [false; ZONES], sigma: [0; ZONES] };
+        let mut d = Depth { side, mm: [0; ZONES], good: [false; ZONES], sigma: [0; ZONES], reflectance: [0; ZONES] };
         for z in 0..side * side {
-            let at = 7 + 5 * z;
+            let at = 7 + 6 * z;
             d.mm[z] = i16::from_le_bytes([b[at], b[at + 1]]);
             // ST's valid statuses: 5 (whole confidence), 6 and 9 (half); the rest have no range worth a distance, but their zones still show, red.
             d.good[z] = matches!(b[at + 2], 5 | 6 | 9);
             d.sigma[z] = u16::from_le_bytes([b[at + 3], b[at + 4]]);
+            d.reflectance[z] = b[at + 5];
         }
         d
     }
@@ -121,8 +125,15 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyph
             };
             let t = if dp.good[z] { (dp.mm[z] - near) as f32 / spread } else { 1. };
             let c = 240. - 208. * t;
-            let (r, g) = ((c * red) as u32, (c * (1. - red)) as u32);
-            solid(r << 16 | g << 8 | (c * (1. / (1 << 3) as f32)) as u32)
+            // The yellow-blue axis by the material (owner: "We have another colour channel open. Yellow/blue"): a bright surface (reflectance 64 % or over at 940 nm) warm, no blue; a dark one (4 % or under) blue; between on the C∞ sigmoid of the log, the red and green giving way to the blue equally so the hue of the confidence stays.
+            let blue = {
+                let p = dp.reflectance[z].max(1) as f32;
+                let x = 2. - libm::log2f(p * (1. / (1 << 2) as f32));
+                x / libm::sqrtf(1. + x * x) * 0.5 + 0.5
+            };
+            let warm = 1. - blue * 0.75;
+            let (r, g, b) = ((c * red * warm) as u32, (c * (1. - red) * warm) as u32, (c * blue) as u32);
+            solid(r << 16 | g << 8 | b)
         });
         for y in 0..d {
             for x in 0..d {
