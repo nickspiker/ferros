@@ -82,7 +82,24 @@ fn metres(mm: i16, b: &mut [u8; fmt::OUT]) -> &str {
 }
 
 /// The face into `px` (`d` × `d`, cleared), turned by `turn`, front to back: the two distances, the zones, the plane.
-fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyphs: &mut ferros_glyphs::Glyphs) {
+/// A distance in mm as a count in the device base, no unit (the cells' numbers).
+fn count(mm: i16, b: &mut [u8; fmt::OUT]) -> &str {
+    let base = ferros_sys::device_base() & 0x7F;
+    fmt::number(mm as i64 * 65536, 0, fmt::unit::NONE, base, b)
+}
+
+/// The chip's zone at the screen's cell (cv down, cu across), the chip's rows turned `TURN` quarters clockwise onto the glass.
+fn zone_at(side: usize, cu: usize, cv: usize) -> usize {
+    let (r, c) = match TURN & 3 {
+        0 => (cv, cu),
+        1 => (side - 1 - cu, cv),
+        2 => (side - 1 - cv, side - 1 - cu),
+        _ => (cu, side - 1 - cv),
+    };
+    r * side + c
+}
+
+fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, large: bool, glyphs: &mut ferros_glyphs::Glyphs) {
     let th = ferros_sys::theme::current();
     let r = d as f32 * 0.5;
     // The square inside the circle, its corners a 32nd in from the rim: its half side.
@@ -105,6 +122,40 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyph
         // Nothing ranged yet (the ranger booting, or the camera holding the module): an ellipsis above.
         let (x, y) = at(0., -(half + arc * 0.5));
         words(px, d, glyphs, x, y, size, turn, th.text2, 0xFFFF, "\u{2026}");
+    }
+    // The numbers (owner, 2026-12-03: "show the mm in each square when full/center only"): large, each cell's millimetres at its middle; small, one number in the middle, the mean of the centre four zones; a zone with no valid range has none.
+    if let Some(dp) = depth {
+        let side = dp.side;
+        let cell = 2. * half / side as f32;
+        if large {
+            for cv in 0..side {
+                for cu in 0..side {
+                    let z = zone_at(side, cu, cv);
+                    if !dp.good[z] {
+                        continue;
+                    }
+                    let mut b = [0u8; fmt::OUT];
+                    let (x, y) = at(-half + (cu as f32 + 0.5) * cell, -half + (cv as f32 + 0.5) * cell);
+                    words(px, d, glyphs, x, y, cell * 0.3, turn, th.text, 0xFFFF, count(dp.mm[z], &mut b));
+                }
+            }
+        } else {
+            let (mut sum, mut n) = (0i32, 0i32);
+            for cv in side / 2 - 1..side / 2 + 1 {
+                for cu in side / 2 - 1..side / 2 + 1 {
+                    let z = zone_at(side, cu, cv);
+                    if dp.good[z] {
+                        sum += dp.mm[z] as i32;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                let mut b = [0u8; fmt::OUT];
+                let (x, y) = at(0., 0.);
+                words(px, d, glyphs, x, y, half * 0.4, turn, th.text, 0xFFFF, count((sum / n) as i16, &mut b));
+            }
+        }
     }
     // The zones: each pixel's place in the square's own frame, its zone, that zone's grey by where its distance falls between the nearest and the farthest; a gutter a 16th of a zone round each.
     if let (Some(dp), Some((near, far))) = (depth, span) {
@@ -145,14 +196,7 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyph
                 let (cu, cv) = (fu as usize, fv as usize);
                 // The distance in from the zone's nearer edge, in pixels: inside the gutter, nothing.
                 let inset = (fu - cu as f32).min(1. - (fu - cu as f32)).min((fv - cv as f32).min(1. - (fv - cv as f32))) * cell;
-                // The screen's cell (cv down, cu across) in the chip's grid, the chip's rows turned `TURN` quarters clockwise onto the glass.
-                let (r, c) = match TURN & 3 {
-                    0 => (cv, cu),
-                    1 => (side - 1 - cu, cv),
-                    2 => (side - 1 - cv, side - 1 - cu),
-                    _ => (cu, side - 1 - cv),
-                };
-                let g = greys[r * side + c];
+                let g = greys[zone_at(side, cu, cv)];
                 // The gutter's edge, C¹ over a pixel (ferros_puck `edge`, the signed distance outside it).
                 let a = (ferros_puck::draw::edge(gutter - inset) * 65535.) as u32;
                 if g == 0 || a == 0 {
@@ -177,7 +221,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut last: Option<Depth> = None;
     let draw = |last: &Option<Depth>| {
         if let Some(glyphs) = common::glyphs() {
-            common::show_square(link, |px, d, turn| face(px, d, turn, last.as_ref(), glyphs));
+            common::show_square(link, |px, d, turn| face(px, d, turn, last.as_ref(), common::rt::view().large, glyphs));
         }
     };
     loop {
