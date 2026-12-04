@@ -12,7 +12,8 @@ pkgs=(); for n in "$@"; do pkgs+=(-p "ferros-payload-$n"); done
 # The display server embeds the app icons; bring the bundle up to date first.
 [[ " $* " == *" display "* ]] && (cd tools/app-icons && OPUS_NO_PKG=1 OPUS_STATIC=1 cargo run -q -- bundle "$REPO/target/icons" >/dev/null)
 # A failed build stops here: under pipefail the old `cargo | grep && exit 1 || true` carried on and stored the last good binary (2026-10-29: init kept its old table for an evening).
-out=$(cargo el0 -q "${pkgs[@]}" "${PROFILE_FLAGS[@]}" 2>&1) || { echo "$out" | grep -E "^error" -A10; exit 1; }
+# FERROS_PAYLOAD_FEATURES: cargo features for the payloads built, as husky-hv.sh's FERROS_KERNEL_FEATURES for the kernel (`<package>/<feature>` when several are named, e.g. `ferros-payload-usb/msos`).
+out=$(cargo el0 -q "${pkgs[@]}" "${PROFILE_FLAGS[@]}" ${FERROS_PAYLOAD_FEATURES:+--features "$FERROS_PAYLOAD_FEATURES"} 2>&1) || { echo "$out" | grep -E "^error" -A10; exit 1; }
 # Every image must declare its whole memory to the kernel (tools/payload-check.sh) before it reaches the vault.
 "$REPO/tools/payload-check.sh" "$@" || exit 1
 restart=()
