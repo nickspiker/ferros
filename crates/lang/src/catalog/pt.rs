@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "permitir desbloqueio",
         Msg::AllowUnlockingUnread => "permitir desbloqueio: ainda não lido",
         Msg::AllowUnlockingAsks => "pede uma aprovação na tela de identificação",
-        Msg::AllowUnlockingNote => "desligado, ninguém pode desbloquear o bootloader deste telefone, nem você;\nligado, fastboot flashing unlock é permitido e apaga o telefone",
+        Msg::AllowUnlockingNote => "desligado, ninguém pode desbloquear o bootloader deste dispositivo, nem você;\nligado, fastboot flashing unlock é permitido e apaga o dispositivo",
         Msg::StartInto => "iniciar em",
         Msg::StartIntoNote => "Android: o ferros inicia, você atesta,\ndepois ele reinicia no Android",
         Msg::StartAndroidNow => "iniciar o Android agora",

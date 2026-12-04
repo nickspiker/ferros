@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "ruhusu kufungua",
         Msg::AllowUnlockingUnread => "ruhusu kufungua: bado haijasomwa",
         Msg::AllowUnlockingAsks => "huomba idhini kwenye skrini ya uthibitisho",
-        Msg::AllowUnlockingNote => "ikizimwa, hakuna anayeweza kufungua bootloader ya simu hii, hata wewe;\nikiwashwa, fastboot flashing unlock inaruhusiwa na hufuta simu",
+        Msg::AllowUnlockingNote => "ikizimwa, hakuna anayeweza kufungua bootloader ya kifaa hiki, hata wewe;\nikiwashwa, fastboot flashing unlock inaruhusiwa na hufuta kifaa",
         Msg::StartInto => "washa kwenye",
         Msg::StartIntoNote => "Android: ferros inawaka, unathibitisha,\nkisha inawaka upya kwenye Android",
         Msg::StartAndroidNow => "washa Android sasa",

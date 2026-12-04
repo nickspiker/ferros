@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "kilit açmaya izin ver",
         Msg::AllowUnlockingUnread => "kilit açmaya izin ver: henüz okunmadı",
         Msg::AllowUnlockingAsks => "doğrulama ekranında onay ister",
-        Msg::AllowUnlockingNote => "kapalıyken bu telefonun önyükleyicisinin kilidini kimse açamaz, sen de;\naçıkken fastboot flashing unlock'a izin verilir ve telefonu siler",
+        Msg::AllowUnlockingNote => "kapalıyken bu cihazın önyükleyicisinin kilidini kimse açamaz, sen de;\naçıkken fastboot flashing unlock'a izin verilir ve cihazı siler",
         Msg::StartInto => "açılış",
         Msg::StartIntoNote => "Android: ferros açılır, tasdik edersin,\nsonra Android'e yeniden başlar",
         Msg::StartAndroidNow => "Android'i şimdi başlat",

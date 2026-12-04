@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "अनलॉक की अनुमति",
         Msg::AllowUnlockingUnread => "अनलॉक की अनुमति: अभी पढ़ा नहीं गया",
         Msg::AllowUnlockingAsks => "पहचान वाली स्क्रीन पर मंज़ूरी माँगता है",
-        Msg::AllowUnlockingNote => "बंद: इस फ़ोन का बूटलोडर कोई भी अनलॉक नहीं कर सकता, तुम भी नहीं;\nचालू: fastboot flashing unlock की अनुमति है और यह फ़ोन को मिटा देता है",
+        Msg::AllowUnlockingNote => "बंद: इस डिवाइस का बूटलोडर कोई भी अनलॉक नहीं कर सकता, तुम भी नहीं;\nचालू: fastboot flashing unlock की अनुमति है और यह डिवाइस को मिटा देता है",
         Msg::StartInto => "शुरू होने पर खोलो",
         Msg::StartIntoNote => "Android: ferros शुरू होता है, तुम अटेस्ट करते हो,\nफिर यह Android में दोबारा शुरू होता है",
         Msg::StartAndroidNow => "Android अभी शुरू करो",

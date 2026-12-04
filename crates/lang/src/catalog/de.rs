@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "Entsperren erlauben",
         Msg::AllowUnlockingUnread => "Entsperren erlauben: noch nicht gelesen",
         Msg::AllowUnlockingAsks => "verlangt eine Bestätigung auf dem Ausweis-Bildschirm",
-        Msg::AllowUnlockingNote => "aus, niemand kann den Bootloader dieses Telefons entsperren, auch du nicht;\nan, fastboot flashing unlock ist erlaubt und löscht das Telefon",
+        Msg::AllowUnlockingNote => "aus, niemand kann den Bootloader dieses Geräts entsperren, auch du nicht;\nan, fastboot flashing unlock ist erlaubt und löscht das Gerät",
         Msg::StartInto => "starten in",
         Msg::StartIntoNote => "Android: ferros startet, du bezeugst,\ndann startet es neu in Android",
         Msg::StartAndroidNow => "Android jetzt starten",

@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "izinkan buka kunci",
         Msg::AllowUnlockingUnread => "izinkan buka kunci: belum terbaca",
         Msg::AllowUnlockingAsks => "meminta persetujuan di layar pembuktian",
-        Msg::AllowUnlockingNote => "jika mati, bootloader ponsel ini tidak bisa dibuka kuncinya oleh siapa pun, termasuk kamu;\njika nyala, fastboot flashing unlock diizinkan dan menghapus isi ponsel",
+        Msg::AllowUnlockingNote => "jika mati, bootloader perangkat ini tidak bisa dibuka kuncinya oleh siapa pun, termasuk kamu;\njika nyala, fastboot flashing unlock diizinkan dan menghapus isi perangkat",
         Msg::StartInto => "mulai ke",
         Msg::StartIntoNote => "Android: ferros menyala, kamu sahkan,\nlalu ia mulai ulang ke Android",
         Msg::StartAndroidNow => "mulai Android sekarang",

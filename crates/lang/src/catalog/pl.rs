@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "zezwalaj na odblokowanie",
         Msg::AllowUnlockingUnread => "zezwalaj na odblokowanie: jeszcze nie odczytano",
         Msg::AllowUnlockingAsks => "prosi o zatwierdzenie na ekranie potwierdzenia",
-        Msg::AllowUnlockingNote => "wyłączone, nikt nie odblokuje bootloadera tego telefonu, nawet ty;\nwłączone, fastboot flashing unlock jest dozwolone i czyści telefon",
+        Msg::AllowUnlockingNote => "wyłączone, nikt nie odblokuje bootloadera tego urządzenia, nawet ty;\nwłączone, fastboot flashing unlock jest dozwolone i czyści urządzenie",
         Msg::StartInto => "uruchamiaj w",
         Msg::StartIntoNote => "Android: ferros startuje, poświadczasz,\npotem uruchamia się ponownie w Androidzie",
         Msg::StartAndroidNow => "uruchom Androida teraz",

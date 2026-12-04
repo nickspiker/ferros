@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "payagan ang pag-unlock",
         Msg::AllowUnlockingUnread => "payagan ang pag-unlock: hindi pa nababasa",
         Msg::AllowUnlockingAsks => "humihingi ng pag-apruba sa screen ng pagpapatunay",
-        Msg::AllowUnlockingNote => "kapag patay, walang makaka-unlock ng bootloader ng teleponong ito, kahit ikaw;\nkapag bukas, pinapayagan ang fastboot flashing unlock at binubura nito ang telepono",
+        Msg::AllowUnlockingNote => "kapag patay, walang makaka-unlock ng bootloader ng device na ito, kahit ikaw;\nkapag bukas, pinapayagan ang fastboot flashing unlock at binubura nito ang device",
         Msg::StartInto => "magsimula sa",
         Msg::StartIntoNote => "Android: magsisimula ang ferros, magpapatotoo ka,\npagkatapos magre-restart ito sa Android",
         Msg::StartAndroidNow => "simulan ang Android ngayon",

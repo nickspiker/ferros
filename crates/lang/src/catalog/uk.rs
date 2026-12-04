@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "дозволити розблокування",
         Msg::AllowUnlockingUnread => "дозволити розблокування: ще не прочитано",
         Msg::AllowUnlockingAsks => "просить схвалення на екрані підтвердження",
-        Msg::AllowUnlockingNote => "вимк: ніхто не зможе розблокувати завантажувач цього телефона, навіть ти;\nувімк: fastboot flashing unlock дозволено, і він стирає телефон",
+        Msg::AllowUnlockingNote => "вимк: ніхто не зможе розблокувати завантажувач цього пристрою, навіть ти;\nувімк: fastboot flashing unlock дозволено, і він стирає пристрій",
         Msg::StartInto => "завантажуватися в",
         Msg::StartIntoNote => "Android: ferros завантажується, ти засвідчуєш,\nпотім він перезавантажується в Android",
         Msg::StartAndroidNow => "запустити Android зараз",

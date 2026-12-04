@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "autoriser le déverrouillage",
         Msg::AllowUnlockingUnread => "autoriser le déverrouillage : pas encore lu",
         Msg::AllowUnlockingAsks => "demande une approbation sur l’écran d’identification",
-        Msg::AllowUnlockingNote => "désactivé, personne ne peut déverrouiller le bootloader de ce téléphone, pas même toi ;\nactivé, fastboot flashing unlock est permis et efface le téléphone",
+        Msg::AllowUnlockingNote => "désactivé, personne ne peut déverrouiller le bootloader de cet appareil, pas même toi ;\nactivé, fastboot flashing unlock est permis et efface l’appareil",
         Msg::StartInto => "démarrer dans",
         Msg::StartIntoNote => "Android : ferros démarre, tu attestes,\npuis il redémarre dans Android",
         Msg::StartAndroidNow => "démarrer Android maintenant",

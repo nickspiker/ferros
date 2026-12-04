@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "cho phép mở khóa",
         Msg::AllowUnlockingUnread => "cho phép mở khóa: chưa đọc được",
         Msg::AllowUnlockingAsks => "cần chấp thuận ở màn hình xác minh",
-        Msg::AllowUnlockingNote => "khi tắt, không ai mở khóa được bootloader của điện thoại này, kể cả bạn;\nkhi bật, fastboot flashing unlock được phép và sẽ xóa sạch điện thoại",
+        Msg::AllowUnlockingNote => "khi tắt, không ai mở khóa được bootloader của thiết bị này, kể cả bạn;\nkhi bật, fastboot flashing unlock được phép và sẽ xóa sạch thiết bị",
         Msg::StartInto => "khởi động vào",
         Msg::StartIntoNote => "Android: ferros khởi động, bạn chứng thực,\nrồi nó khởi động lại vào Android",
         Msg::StartAndroidNow => "khởi động Android ngay",

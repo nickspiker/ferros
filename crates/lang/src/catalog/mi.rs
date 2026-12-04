@@ -185,7 +185,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AllowUnlocking => "tukua te wewete",
         Msg::AllowUnlockingUnread => "tukua te wewete: kāore anō kia pānuitia",
         Msg::AllowUnlockingAsks => "e tono ana kia whakaaetia i te mata whakaatu",
-        Msg::AllowUnlockingNote => "ki te weto, kāore e taea e tētahi te wewete i te bootloader o tēnei waea, tae atu ki a koe;\nki te kā, ka whakaaetia te fastboot flashing unlock, ā, ka ūkuia te waea",
+        Msg::AllowUnlockingNote => "ki te weto, kāore e taea e tētahi te wewete i te bootloader o tēnei pūrere, tae atu ki a koe;\nki te kā, ka whakaaetia te fastboot flashing unlock, ā, ka ūkuia te pūrere",
         Msg::StartInto => "tīmata ki",
         Msg::StartIntoNote => "Android: ka tīmata a ferros, ka whakaū koe,\nkātahi ka tīmata anō ki Android",
         Msg::StartAndroidNow => "tīmatahia a Android ināianei",
