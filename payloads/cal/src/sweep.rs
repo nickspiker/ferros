@@ -97,8 +97,8 @@ impl Sweep {
         self.shown_at = ferros_sys::now();
     }
 
-    /// The next `n` fresh raw samples, asleep on the bell between publishes; Stopped by a finger, the window going behind, or the mailbox gone.
-    fn fresh(&mut self, n: usize) -> Result<Vec<light::Block>, Stopped> {
+    /// The next `n` fresh raw samples (each with every block as the mailbox held it then), asleep on the bell between publishes; Stopped by a finger, the window going behind, or the mailbox gone.
+    fn fresh(&mut self, n: usize) -> Result<Vec<[light::Block; light::BLOCKS]>, Stopped> {
         let mut got = Vec::new();
         let mut pass = !self.stamped;
         loop {
@@ -113,7 +113,7 @@ impl Sweep {
                         self.last = raw.samples;
                         let after = if self.stamped { raw.at >= self.shown_at + settle() } else { !core::mem::replace(&mut pass, false) };
                         if after {
-                            got.push(raw);
+                            got.push(b);
                             if got.len() == n {
                                 return Ok(got);
                             }
@@ -121,7 +121,7 @@ impl Sweep {
                     }
                 }
                 Err(why) => {
-                    self.say(&alloc::format!("cal: sweep: {why}\n"));
+                    self.say(&alloc::format!("cal: {why}\n"));
                     return Err(Stopped(false));
                 }
             }
@@ -136,59 +136,108 @@ impl Sweep {
 
     /// `line` with `tail` after the floats.
     fn line_with(&self, head: &str, b: &light::Block, tail: &str) {
-        let mut s = String::new();
-        let _ = write!(s, "cal: sweep {head} A#{} aoc A#{}:", b.samples, b.aoc_ns);
-        for (i, &f) in b.kept().iter().enumerate() {
-            s.push(' ');
-            float(&mut s, f, 6);
-            if saturated(light::RAW, i, b) {
-                s.push_str(" sat");
-            }
-        }
-        s.push_str(tail);
-        s.push('\n');
-        self.say(&s);
+        self.say(&block_line(&alloc::format!("cal: sweep {head}"), light::RAW, b, tail));
     }
 
-    /// The field on the glass now read once the AoC's auto gain has settled (version 8: the 2026-12-04 run's red field, read right after white, came out near zero while its gains still moved): fresh samples one at a time until two in a row carry the same gain word (raw float `GAIN_WORD`), those two logged as `name`'s; at `SETTLE_MOST` samples, the last two with " (gain unsettled)".
-    fn settled(&mut self, name: &str) -> Result<(), Stopped> {
+    /// What is on the glass now read once the AoC's auto gain has settled (version 8: the 2026-12-04 run's red field, read right after white, came out near zero while its gains still moved): fresh samples one at a time until two in a row carry the same gain word (raw float `GAIN_WORD`), those two answered; at `SETTLE_MOST` samples, the last two, and true: the gain never settled.
+    /// The sweep's floor and fields and a capture share it.
+    fn settle(&mut self) -> Result<([[light::Block; light::BLOCKS]; 2], bool), Stopped> {
         let mut last = self.fresh(1)?.pop().unwrap();
         let mut before = last;
         for _ in 1..SETTLE_MOST {
             let b = self.fresh(1)?.pop().unwrap();
-            if b.raw[GAIN_WORD] == last.raw[GAIN_WORD] {
-                self.line(name, &last);
-                self.line(name, &b);
-                return Ok(());
+            if b[light::RAW].raw[GAIN_WORD] == last[light::RAW].raw[GAIN_WORD] {
+                return Ok(([last, b], false));
             }
             before = core::mem::replace(&mut last, b);
         }
-        self.line_with(name, &before, " (gain unsettled)");
-        self.line_with(name, &last, " (gain unsettled)");
+        Ok(([before, last], true))
+    }
+
+    /// The field on the glass now, settled (`settle`), its two raw samples logged as `name`'s, " (gain unsettled)" after each when it never settled.
+    fn settled(&mut self, name: &str) -> Result<(), Stopped> {
+        let (two, unsettled) = self.settle()?;
+        let tail = if unsettled { " (gain unsettled)" } else { "" };
+        for b in &two {
+            self.line_with(name, &b[light::RAW], tail);
+        }
         Ok(())
+    }
+
+    /// The sweep's state for a run: the stamps checked against the counter, the last raw sample taken as seen.
+    fn new(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) -> Sweep {
+        let mut sw = Sweep { grants, display, base, w, h, view: *view, stamped: false, lit: None, shown_at: 0, last: 0, at: 0 };
+        // The AoC's stamps on ferros's counter: the newest raw sample's within the last 2^2 s and not ahead of now by more than a second.
+        let now = ferros_sys::now();
+        let f = ferros_sys::freq();
+        if let Ok(b) = read_box(view) {
+            let raw = b[light::RAW];
+            sw.last = raw.samples;
+            sw.stamped = raw.samples != 0 && raw.at < now + f && raw.at + (f << 2) > now;
+        }
+        sw
+    }
+
+    /// The whole window black, as panel codes.
+    fn blank(&mut self) {
+        self.lit = None;
+        Surf::fill64(window::PORCH, (self.w * self.h) as u64, 0);
+        self.present((0, 0, self.w, self.h));
+    }
+}
+
+/// One console line: `head`, the block's sample number and stamp, then its floats with `sat` marks (block `k`'s full scale), then `tail`.
+fn block_line(head: &str, k: usize, b: &light::Block, tail: &str) -> String {
+    let mut s = String::new();
+    let _ = write!(s, "{head} A#{} aoc A#{}:", b.samples, b.aoc_ns);
+    for (i, &f) in b.kept().iter().enumerate() {
+        s.push(' ');
+        float(&mut s, f, 6);
+        if saturated(k, i, b) {
+            s.push_str(" sat");
+        }
+    }
+    s.push_str(tail);
+    s.push('\n');
+    s
+}
+
+/// Eagle time now in nanoseconds (Eagle seconds are SI seconds; ferros_sys `eagle_now` counts hydrogen periods).
+fn eagle_ns() -> i64 {
+    (ferros_sys::eagle_now() as i128 * 1_000_000_000 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128) as i64
+}
+
+/// Capture `k` (version 9; owner, 2026-12-04, the illuminant calibration against a Sekonic: RGB panels and tungsten): the whole window black (the meter and the buttons gone, nothing lit), the light box read until the gain settles (`settle`, as the sweep's floor), then two lines each for the raw block, the light block (type 9) and the rear spectral block (type 12, the VD6282, which faces the table), and `cal: capture A#<k> done`. `k` counts from 0 since Cal started, so the owner's Sekonic scans match by order. The caller draws the working window again after.
+pub fn capture(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>, k: u32) {
+    let mut sw = Sweep::new(grants, display, base, w, h, view);
+    sw.blank();
+    match sw.settle() {
+        Ok((two, unsettled)) => {
+            let t = eagle_ns();
+            let tail = if unsettled { " (gain unsettled)" } else { "" };
+            for (block, name) in [(light::RAW, "raw"), (light::LIGHT, "light"), (light::SPECTRAL, "spectral")] {
+                for b in &two {
+                    sw.say(&block_line(&alloc::format!("cal: capture A#{k} eagle A#{t} {name}"), block, &b[block], tail));
+                }
+            }
+            sw.say(&alloc::format!("cal: capture A#{k} done\n"));
+        }
+        Err(Stopped(true)) => sw.say(&alloc::format!("cal: capture A#{k} stopped: a finger or the controls\n")),
+        Err(Stopped(false)) => sw.say(&alloc::format!("cal: capture A#{k} stopped\n")),
     }
 }
 
 /// The sweep, whole: floor, full fields, grid about the measured centre, done; the caller draws the working window again after.
 pub fn run(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) {
-    let mut sw = Sweep { grants, display, base, w, h, view: *view, stamped: false, lit: None, shown_at: 0, last: 0, at: 0 };
+    let mut sw = Sweep::new(grants, display, base, w, h, view);
     let stop = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
     sw.say(&alloc::format!("cal: sweep brightness pref A#{stop} (stops below the top; 255 unset, the display uses 2)\n"));
     if stop != 0 {
         sw.say("cal: sweep note: brightness is not at the top dot; the leak map is at this stop\n");
     }
-    // The AoC's stamps on ferros's counter: the newest raw sample's within the last 2^2 s and not ahead of now by more than a second.
-    let now = ferros_sys::now();
-    let f = ferros_sys::freq();
-    if let Ok(b) = read_box(view) {
-        let raw = b[light::RAW];
-        sw.last = raw.samples;
-        sw.stamped = raw.samples != 0 && raw.at < now + f && raw.at + (f << 2) > now;
-    }
     sw.say(if sw.stamped { "cal: sweep: fresh by the AoC's stamps, a sample wholly after its patch's show\n" } else { "cal: sweep: the AoC's stamps are not on the counter here; fresh by count, the first sample after a show passed over\n" });
     // Black, as working values are black too, then the window as panel codes.
-    Surf::fill64(window::PORCH, (w * h) as u64, 0);
-    sw.present((0, 0, w, h));
+    sw.blank();
     match sweep(&mut sw) {
         Ok(()) => {}
         Err(Stopped(true)) => sw.say(&alloc::format!("cal: sweep stopped at grid position A#{}: a finger or the controls: hide the controls and the edges before the next run\n", sw.at)),
@@ -225,7 +274,7 @@ fn sweep(sw: &mut Sweep) -> Result<(), Stopped> {
             for &(name, code) in PRIMARIES.iter() {
                 let Some((x, y)) = sw.show_box(bx, by, bx + fine as i64, by + fine as i64, code) else { continue };
                 on_glass = true;
-                for b in sw.fresh(2)? {
+                for b in sw.fresh(2)?.iter().map(|b| b[light::RAW]) {
                     sw.line(&alloc::format!("{name} x A#{x} y A#{y} s A#{fine}"), &b);
                 }
             }
