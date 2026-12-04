@@ -1,6 +1,6 @@
 //! A fastboot client (docs/FLASHER.md step 2), so the executable needs no Android platform-tools: the protocol over any bulk transport (usb.rs over nusb on the phone; a script in the tests).
 //! The protocol: the host sends one command in ASCII; the bootloader answers packets beginning `INFO` or `TEXT` (words on the way), `DATA` (send this many bytes now), `OKAY` (done) or `FAIL` (refused, with its reason).
-//! What this client will not send, whoever asks: `flashing lock`, `flashing lock_critical` and `oem lock` (the lock is the person's own act on the phone, never the tool's: "Claude memories/feedback_lock_prep_not_lock.md"); `set_active` on a board that forbids it (husky); a flash or erase of any partition outside `WRITABLE`.
+//! What this client will not send, whoever asks: `flashing lock_critical` and `oem lock`; `flashing lock` except thru `lock`, which takes a `LockYes` that only the person's own typed yes (or the window's button) makes, and the phone asks again on its own screen (owner, 2026-12-04: "Ships fully locked"; no agent ever sends it to a bench device: "Claude memories/feedback_lock_prep_not_lock.md"); `set_active` on a board that forbids it (husky); a flash of any partition outside `WRITABLE`, an erase of any but `avb_custom_key`.
 
 use crate::board::Board;
 use std::time::Duration;
@@ -12,8 +12,37 @@ pub trait Transport {
     fn read(&mut self, max: usize, wait: Duration) -> Result<Vec<u8>, String>;
 }
 
-/// The only partitions the tool ever writes thru fastboot: the two boot slots and the custom AVB key the re-lock needs.
-pub const WRITABLE: &[&str] = &["boot_a", "boot_b", "avb_custom_key"];
+/// The only partitions the tool ever writes thru fastboot: the two boot slots and the custom AVB key the lock needs (ferros's own files, from the signed release), and the base from Google's factory image (docs/FLASHER.md "The installer": the bootloader and radio bundles, the partitions the bootloader hands ferros its device tree and bootconfig from, the verified-boot chain, and `super` with vendor). Never userdata, never a calibration partition.
+pub const WRITABLE: &[&str] = &[
+    "boot_a",
+    "boot_b",
+    "avb_custom_key",
+    "bootloader",
+    "radio",
+    "init_boot",
+    "dtbo",
+    "vendor_kernel_boot",
+    "pvmfw",
+    "vendor_boot",
+    "vbmeta",
+    "vbmeta_system",
+    "vbmeta_vendor",
+    "super",
+];
+
+/// The person's yes to the lock: made only from their own typed word or the window's button, never by the tool on its own.
+pub struct LockYes(());
+
+impl LockYes {
+    /// The CLI's typed answer: exactly `yes`, any case, nothing else.
+    pub fn typed(answer: &str) -> Option<LockYes> {
+        answer.trim().eq_ignore_ascii_case("yes").then_some(LockYes(()))
+    }
+    /// The window's button, pressed by the person (tools/flash-gui).
+    pub fn button() -> LockYes {
+        LockYes(())
+    }
+}
 
 /// How long an ordinary command may take.
 pub const WAIT: Duration = Duration::from_secs(1 << 4);
@@ -209,6 +238,26 @@ impl<T: Transport> Fastboot<T> {
         self.command(&format!("flash:{part}"), WAIT * 4)
     }
 
+    /// Erase `avb_custom_key` (the bootloader takes a new key only into an erased slot); nothing else is ever erased.
+    pub fn erase(&mut self, part: &str) -> Result<Okay, Error> {
+        if part != "avb_custom_key" {
+            return Err(Error::Refused(format!("`{part}` is not a partition this tool erases")));
+        }
+        self.command(&format!("erase:{part}"), WAIT * 4)
+    }
+
+    /// The lock request, the person's own act: the phone shows its own screen and the person chooses with its keys; the bootloader then wipes userdata and locks. Only with their yes.
+    pub fn lock(&mut self, _yes: LockYes) -> Result<Okay, Error> {
+        let cmd = "flashing lock";
+        self.t.write(cmd.as_bytes()).map_err(|e| Error::Pipe(format!("sending `{cmd}`: {e}")))?;
+        self.answer(cmd, WAIT_PERSON)
+    }
+
+    /// Cancel an Android update half applied (virtual A/B's snapshot), which keeps the bootloader from writing `super` and userdata; asked only when `getvar snapshot-update-status` is not `none`.
+    pub fn snapshot_cancel(&mut self) -> Result<Okay, Error> {
+        self.command("snapshot-update:cancel", WAIT)
+    }
+
     pub fn set_active(&mut self, slot: &str) -> Result<Okay, Error> {
         if !self.board.slot_switch {
             return Err(Error::Refused(format!(
@@ -361,7 +410,7 @@ mod tests {
         }
         for p in [
             "userdata",
-            "super",
+            "metadata",
             "vendor_boot_a",
             "bootloader_a",
             "persist",
@@ -369,7 +418,21 @@ mod tests {
         ] {
             assert!(matches!(f.flash(p), Err(Error::Refused(_))), "{p}");
         }
+        assert!(matches!(f.erase("userdata"), Err(Error::Refused(_))));
+        assert!(LockYes::typed("y").is_none());
+        assert!(LockYes::typed("").is_none());
+        assert!(LockYes::typed("yes please").is_none());
         assert!(f.t.sent.is_empty());
+    }
+
+    #[test]
+    fn the_lock_only_with_a_yes() {
+        let mut f = fb(&[b"INFOlocking", b"OKAY"], Board::akita());
+        f.lock(LockYes::typed(" YES\n").unwrap()).unwrap();
+        assert_eq!(f.t.sent, vec![b"flashing lock".to_vec()]);
+        let mut f = fb(&[b"OKAY"], Board::akita());
+        f.erase("avb_custom_key").unwrap();
+        assert_eq!(f.t.sent, vec![b"erase:avb_custom_key".to_vec()]);
     }
 
     #[test]

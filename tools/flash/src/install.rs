@@ -1,0 +1,905 @@
+//! The installer's stations (docs/FLASHER.md "The installer"), one function each, each ending in a typed outcome the CLI says in words and the window draws: in Android over ADB, the bootloader's lock, the base from Google, ferros's own boot, thru the door (the backup, the slots read back, the carve, the firmware, the capsules, the status), and the lock request.
+//! Every station says what it does as it does it thru `Report`: a run-log record (runlog.rs `Ev`) for each fact read and each thing written (names, sizes, hashes; never a calibration partition's contents), and progress for the long ones.
+//! Nothing here asks the person anything: the questions (unlock, the lock) are the caller's, and a station that needs a yes takes it as a typed value (fastboot.rs `LockYes`).
+
+use crate::adb::{self, Adb, Props};
+use crate::board::Board;
+use crate::door::Door;
+use crate::factory::{self, Factory};
+use crate::fastboot::{self, Fastboot, Transport};
+use crate::release::{Artefact, Release, Role};
+use crate::runlog::Ev;
+use crate::Gpt;
+use std::path::{Path, PathBuf};
+
+/// Where a station's words and progress go: the CLI prints and logs them, the window draws and logs them.
+pub trait Report {
+    /// One run-log record (on the disk before the station goes on).
+    fn ev(&mut self, ev: Ev);
+    /// Progress of a long step: `what` in words, `done` of `total` (bytes or blocks).
+    fn progress(&mut self, what: &str, done: u64, total: u64);
+}
+
+/// Why a station stopped. Each says what happened in the guide's voice; nothing after the stop was done.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stop {
+    /// On this computer: a file, the network, Google's download.
+    Computer(String),
+    /// The phone refused, or the cable dropped, at `step`.
+    Phone { step: &'static str, why: String },
+    /// The phone did not come back after a restart.
+    Gone { step: &'static str, why: String },
+    /// The release has no file this step needs.
+    Release(String),
+    /// What was read is not what was written or expected.
+    Mismatch { step: &'static str, why: String },
+}
+
+impl core::fmt::Display for Stop {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self {
+            Stop::Computer(s) => write!(f, "on this computer: {s}"),
+            Stop::Phone { step, why } => write!(f, "{step}: the phone answered: {why}"),
+            Stop::Gone { step, why } => write!(f, "{step}: the phone did not come back ({why}). Unplug it, plug it back in, and run this again: every step already done is checked and passed over"),
+            Stop::Release(s) => write!(f, "the release has no {s}"),
+            Stop::Mismatch { step, why } => write!(f, "{step}: {why}"),
+        }
+    }
+}
+
+fn phone(step: &'static str) -> impl Fn(fastboot::Error) -> Stop {
+    move |e| Stop::Phone { step, why: e.to_string() }
+}
+
+// ==================== 0. In Android ====================
+
+/// What the phone said of itself over ADB (`getprop`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AndroidFacts {
+    /// `ro.build.version.release` (Android's version, "16").
+    pub version: String,
+    /// `ro.build.id` (CP2A.260805.005).
+    pub build: String,
+    pub fingerprint: String,
+    /// `ro.product.device` (akita).
+    pub device: String,
+    /// `ro.boot.flash.locked`: whether the bootloader is locked.
+    pub locked: Option<bool>,
+    /// `sys.oem_unlock_allowed`: Developer options' OEM unlocking switch.
+    pub unlock_allowed: Option<bool>,
+    /// `ro.boot.verifiedbootstate` (green on a locked phone running Google's build, orange when unlocked).
+    pub verified_boot: String,
+}
+
+impl AndroidFacts {
+    pub fn from_props(p: &Props) -> AndroidFacts {
+        let flag = |n: &str| p.get(n).and_then(|v| match v.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        });
+        let s = |n: &str| p.get(n).unwrap_or("").to_string();
+        AndroidFacts {
+            version: s("ro.build.version.release"),
+            build: s("ro.build.id"),
+            fingerprint: s("ro.build.fingerprint"),
+            device: s("ro.product.device"),
+            locked: flag("ro.boot.flash.locked"),
+            unlock_allowed: flag("sys.oem_unlock_allowed"),
+            verified_boot: s("ro.boot.verifiedbootstate"),
+        }
+    }
+
+    fn ev(&self) -> Ev {
+        let mut e = Ev::info("android", "Android {} ({}) on {}").t(&self.version).t(&self.build).t(&self.device);
+        e = e.id("version", &self.version).id("build", &self.build).id("fingerprint", &self.fingerprint).id("product", &self.device).id("verified_boot", &self.verified_boot);
+        if let Some(l) = self.locked {
+            e = e.flag("locked", l);
+        }
+        if let Some(a) = self.unlock_allowed {
+            e = e.flag("unlock_allowed", a);
+        }
+        e
+    }
+}
+
+/// Where the phone in Android stands, and so what the next screen says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Android {
+    /// A Pixel in Android with no ADB interface: USB debugging is off (or the phone is set to charge only).
+    DebuggingOff,
+    /// The phone has not allowed this computer (Allow not tapped, or tapped Deny).
+    NotAllowed,
+    /// Not a phone ferros runs on.
+    NotABoard { device: String },
+    /// OEM unlocking is off: the first step screen's words (greyed out means it has not been online since setup, or it is carrier-locked).
+    UnlockOff { facts: AndroidFacts },
+    /// Ready for the bootloader. `validated`: its build is the release's base for the board (the base is flashed whatever it runs; this is said, not acted on).
+    Ready { facts: AndroidFacts, board: Board, validated: bool },
+}
+
+/// The first step screen's words (docs/FLASHER.md, owner 2026-12-04), one line each.
+pub const FIRST_STEP: [&str; 5] = [
+    "Set the phone up only as far as the home screen. Skip the Google account and everything else it offers. Leave Wi-Fi off.",
+    "Settings › About phone › tap Build number seven times.",
+    "Settings › System › Developer options › turn on OEM unlocking and USB debugging.",
+    "If OEM unlocking is greyed out, join Wi-Fi once; the switch lights up within a minute. Then turn Wi-Fi off again. If it stays grey, the phone is carrier-locked and this stops here.",
+    "Plug the phone in and tap Allow when it asks.",
+];
+
+impl Android {
+    /// The words for the person.
+    pub fn words(&self, release: &Release) -> String {
+        match self {
+            Android::DebuggingOff => format!("The phone is in Android, but USB debugging is off.\n  {}\n  {}", FIRST_STEP[1], FIRST_STEP[2]),
+            Android::NotAllowed => "The phone has not allowed this computer yet. Unlock its screen and tap Allow on the question \"Allow USB debugging?\".".into(),
+            Android::NotABoard { device } => format!("This phone answers `{device}`: ferros runs on the Pixel 8a and the Pixel 8 Pro only. Nothing was changed."),
+            Android::UnlockOff { .. } => format!("OEM unlocking is off on the phone.\n  {}\n  {}", FIRST_STEP[2], FIRST_STEP[3]),
+            Android::Ready { facts, board, validated } => {
+                let base = release.base(&board.product).map(|b| b.build.to_uppercase()).unwrap_or_default();
+                let build = if *validated {
+                    format!("Android {} ({}), the build ferros is checked against.", facts.version, facts.build)
+                } else {
+                    format!("Android {} ({}). ferros is checked against {base}: the installer puts that build's bootloader, radio and firmware on first, whatever the phone runs now.", facts.version, facts.build)
+                };
+                format!("This is a {}. {build}", board.model)
+            }
+        }
+    }
+}
+
+/// Judge the facts: which outcome they make.
+pub fn judge(facts: AndroidFacts, release: &Release) -> Android {
+    let Some(board) = Board::for_product(facts.device.trim()) else {
+        return Android::NotABoard { device: facts.device };
+    };
+    // An unlocked bootloader needs no switch: the person unlocked it before.
+    if facts.locked != Some(false) && facts.unlock_allowed != Some(true) {
+        return Android::UnlockOff { facts };
+    }
+    let validated = release.base(&board.product).is_some_and(|b| b.is_build(&facts.build));
+    Android::Ready { facts, board, validated }
+}
+
+/// Station 0: connect over ADB (the Allow prompt, when this computer is new to the phone: `on_prompt` says so), read the facts, judge them, and when they are ready send the phone to its bootloader.
+pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release, on_prompt: impl FnMut(), r: &mut dyn Report) -> Result<Android, Stop> {
+    let mut a = match Adb::connect(t, key, name, adb::WAIT_PERSON, on_prompt) {
+        Ok(a) => a,
+        Err(adb::Error::NotAllowed) => {
+            r.ev(Ev::warn("android", "the phone has not allowed this computer"));
+            return Ok(Android::NotAllowed);
+        }
+        Err(e) => return Err(Stop::Phone { step: "android", why: e.to_string() }),
+    };
+    r.ev(Ev::info("android", "connected over ADB").words("banner", &a.banner));
+    let props = a.getprop().map_err(|e| Stop::Phone { step: "android", why: e.to_string() })?;
+    let facts = AndroidFacts::from_props(&props);
+    r.ev(facts.ev());
+    let out = judge(facts, release);
+    match &out {
+        Android::Ready { board, validated, .. } => {
+            r.ev(Ev::info("android", "a {}; the base build: {}").t(&board.model).t(if *validated { "yes" } else { "no" }).flag("validated", *validated));
+            a.reboot_bootloader().map_err(|e| Stop::Phone { step: "android", why: e.to_string() })?;
+            r.ev(Ev::info("android", "sent reboot:bootloader"));
+        }
+        Android::NotABoard { device } => r.ev(Ev::warn("android", "not a board ferros runs on: {}").t(device)),
+        Android::UnlockOff { .. } => r.ev(Ev::warn("android", "OEM unlocking is off")),
+        _ => {}
+    }
+    Ok(out)
+}
+
+// ==================== 1. The bootloader ====================
+
+/// The bootloader's facts and its lock.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bootloader {
+    NotABoard { product: String },
+    /// Locked: `able` is whether OEM unlocking lets it unlock (`flashing get_unlock_ability`).
+    Locked { board: Board, able: bool },
+    Unlocked { board: Board },
+}
+
+/// Station 1: name the phone in fastboot, log its variables, read its lock. The unlock itself (`Fastboot::unlock`) is sent by the caller after the person's yes.
+pub fn bootloader<T: Transport>(fb: &mut Fastboot<T>, serial: &str, r: &mut dyn Report) -> Result<Bootloader, Stop> {
+    let product = fb.getvar("product").map_err(phone("name"))?;
+    let Some(board) = Board::for_product(product.trim()) else {
+        r.ev(Ev::error("name", "{} is not a phone ferros runs on").t(&product).id("product", &product));
+        return Ok(Bootloader::NotABoard { product });
+    };
+    fb.board = board.clone();
+    let mut ev = Ev::info("name", "found a {}").t(&board.model).id("product", &board.product).id("serial", serial);
+    for v in ["version-bootloader", "version-baseband", "current-slot", "secure", "unlocked", "snapshot-update-status"] {
+        if let Ok(x) = fb.getvar(v) {
+            ev = ev.id(&v.replace('-', "_"), x.trim());
+        }
+    }
+    if let Ok(o) = fb.pkvm_status() {
+        ev = ev.words("pkvm", &o.info.join("; "));
+    }
+    r.ev(ev);
+    let unlocked = fb.unlocked().map_err(phone("lock"))?;
+    r.ev(Ev::info("lock", "unlocked: {}").t(if unlocked { "yes" } else { "no" }).flag("unlocked", unlocked));
+    if unlocked {
+        return Ok(Bootloader::Unlocked { board });
+    }
+    let able = fb.unlock_ability().unwrap_or(false);
+    r.ev(Ev::info("lock", "unlock allowed: {}").t(if able { "yes" } else { "no" }).flag("unlock_ability", able));
+    Ok(Bootloader::Locked { board, able })
+}
+
+// ==================== 2. The base from Google ====================
+
+/// The partitions of the image zip the base flash writes, in Google's order (its fastboot-info.txt), and why ferros needs each (docs/FLASHER.md "The installer").
+pub const BASE_IMAGES: [(&str, &str); 7] = [
+    ("init_boot", "named by the top vbmeta's chain: kept from the same build so the verified-boot chain is whole"),
+    ("dtbo", "the board overlays the bootloader applies to the device tree it hands ferros"),
+    ("vendor_kernel_boot", "the base device tree the bootloader hands ferros"),
+    ("pvmfw", "named by the top vbmeta: kept from the same build"),
+    ("vendor_boot", "the bootconfig the bootloader hands ferros (the lock state, the slot)"),
+    ("vbmeta_system", "chained from the top vbmeta: kept from the same build"),
+    ("vbmeta_vendor", "chained from the top vbmeta: kept from the same build"),
+];
+
+/// How long a restarted phone has to come back on USB.
+pub const COME_BACK: std::time::Duration = std::time::Duration::from_secs(1 << 7);
+
+/// What the base flash left on the phone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BaseDone {
+    pub bootloader: String,
+    pub baseband: String,
+    /// The top vbmeta is the release's, signed with the ferros key (else Google's: the phone boots ferros only unlocked).
+    pub vbmeta_ferros: bool,
+}
+
+fn flash_bytes<T: Transport>(fb: &mut Fastboot<T>, part: &str, bytes: &[u8], step: &'static str, r: &mut dyn Report) -> Result<(), Stop> {
+    let t0 = std::time::Instant::now();
+    let total = bytes.len() as u64;
+    let what = format!("sending {part}");
+    fb.download(bytes, |n| r.progress(&what, n as u64, total)).map_err(phone(step))?;
+    let o = fb.flash(part).map_err(phone(step))?;
+    r.ev(Ev::info(step, "flashed {}, A#{} bytes").t(part).n(total).id("part", part).u("bytes", total).hash("blake3", blake3::hash(bytes).as_bytes()).u("ms", t0.elapsed().as_millis() as u64).words("bootloader", &o.info.join("; ")));
+    Ok(())
+}
+
+/// A restart into the bootloader and the phone found again.
+fn restart<T: Transport>(fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Result<Fastboot<T>, String>, step: &'static str, r: &mut dyn Report) -> Result<Fastboot<T>, Stop> {
+    let mut fb = fb;
+    let board = fb.board.clone();
+    fb.reboot_bootloader().map_err(phone(step))?;
+    drop(fb);
+    r.ev(Ev::info(step, "restarting into the bootloader"));
+    let mut fb = reopen().map_err(|why| Stop::Gone { step, why })?;
+    fb.board = board;
+    r.ev(Ev::info(step, "the bootloader is back"));
+    Ok(fb)
+}
+
+fn require(reqs: &[(String, String)], name: &str) -> Result<String, Stop> {
+    reqs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).ok_or_else(|| Stop::Mismatch { step: "base", why: format!("the factory image's android-info.txt requires no {name}") })
+}
+
+/// Station 2: Google's base in Google's order (its flash-all.sh and fastboot-info.txt): the bootloader bundle, a restart, the radio bundle, a restart, then the partitions ferros needs from the image zip (`BASE_IMAGES`, the top vbmeta, and `super` with vendor alone); never boot, never userdata. A bundle whose version the bootloader already reports is passed over, so a run cut short is run again from the start.
+pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Result<Fastboot<T>, String>, f: &mut Factory, release: &Release, base_url: &str, r: &mut dyn Report) -> Result<(Fastboot<T>, BaseDone), Stop> {
+    let board = fb.board.clone();
+    let reqs = f.requires().map_err(Stop::Computer)?;
+    let want_board = require(&reqs, "board")?;
+    if want_board != board.product {
+        return Err(Stop::Mismatch { step: "base", why: format!("the factory image is for {want_board}, the phone is {}", board.product) });
+    }
+    let (want_bl, want_bb) = (require(&reqs, "version-bootloader")?, require(&reqs, "version-baseband")?);
+    if !fb.unlocked().map_err(phone("base"))? {
+        return Err(Stop::Phone { step: "base", why: "the bootloader is locked: it must be unlocked before anything is written".into() });
+    }
+    // An Android update half applied keeps the bootloader from writing super: cancelled first, as Google's fastboot does.
+    if let Ok(s) = fb.getvar("snapshot-update-status") {
+        let s = s.trim().to_string();
+        if !s.is_empty() && s != "none" {
+            r.ev(Ev::warn("base", "an Android update is half applied ({}): cancelling it").t(&s));
+            fb.snapshot_cancel().map_err(phone("base"))?;
+        }
+    }
+    let have = |fb: &mut Fastboot<T>, v: &str| fb.getvar(v).map(|x| x.trim().to_string()).unwrap_or_default();
+    if have(&mut fb, "version-bootloader") != want_bl {
+        let b = f.bootloader().map_err(Stop::Computer)?;
+        flash_bytes(&mut fb, "bootloader", &b, "base", r)?;
+        fb = restart(fb, reopen, "base", r)?;
+        let got = have(&mut fb, "version-bootloader");
+        if got != want_bl {
+            return Err(Stop::Mismatch { step: "base", why: format!("the bootloader reports {got} after the flash, not {want_bl}") });
+        }
+    } else {
+        r.ev(Ev::info("base", "the bootloader is already {}").t(&want_bl));
+    }
+    if !have(&mut fb, "version-baseband").eq_ignore_ascii_case(&want_bb) {
+        let b = f.radio().map_err(Stop::Computer)?;
+        flash_bytes(&mut fb, "radio", &b, "base", r)?;
+        fb = restart(fb, reopen, "base", r)?;
+        let got = have(&mut fb, "version-baseband");
+        if !got.eq_ignore_ascii_case(&want_bb) {
+            return Err(Stop::Mismatch { step: "base", why: format!("the radio reports {got} after the flash, not {want_bb}") });
+        }
+    } else {
+        r.ev(Ev::info("base", "the radio is already {}").t(&want_bb));
+    }
+    for (part, why) in BASE_IMAGES {
+        let b = f.image(&format!("{part}.img")).map_err(Stop::Computer)?;
+        r.ev(Ev::info("base", "{}: {}").t(part).t(why));
+        flash_bytes(&mut fb, part, &b, "base", r)?;
+    }
+    // The top vbmeta: the release's, signed with the ferros key for this build, when it has one; else Google's own.
+    let vbmeta_ferros = match release.find(Role::Vbmeta, &board.product, "") {
+        Some(art) => {
+            let b = crate::release::file(base_url, art).map_err(Stop::Computer)?;
+            flash_bytes(&mut fb, "vbmeta", &b, "base", r)?;
+            true
+        }
+        None => {
+            let b = f.image("vbmeta.img").map_err(Stop::Computer)?;
+            r.ev(Ev::warn("base", "the release has no ferros vbmeta for this build: Google's goes on, and the phone runs ferros only unlocked"));
+            flash_bytes(&mut fb, "vbmeta", &b, "base", r)?;
+            false
+        }
+    };
+    // super: vendor alone, under both slots' names.
+    let empty = superimg_of(f)?;
+    let vendor = f.image("vendor.img").map_err(Stop::Computer)?;
+    let super_bytes = fb.getvar("partition-size:super").ok().and_then(|v| fastboot::parse_num(&v)).ok_or_else(|| Stop::Phone { step: "base", why: "the bootloader names no size for super".into() })?;
+    let meta = empty.with_one_image(&["vendor_a", "vendor_b"], vendor.len() as u64, super_bytes).map_err(|why| Stop::Mismatch { step: "base", why })?;
+    let max = fb.getvar("max-download-size").ok().and_then(|v| fastboot::parse_num(&v)).unwrap_or(fastboot::PIECE as u64) as usize;
+    let pieces = crate::superimg::pieces(&meta, &vendor, super_bytes, max).map_err(|why| Stop::Mismatch { step: "base", why })?;
+    r.ev(Ev::info("base", "super: vendor (A#{} bytes) as vendor_a and vendor_b, in A#{} pieces").n(vendor.len() as u64).n(pieces.len() as u64).hash("vendor", blake3::hash(&vendor).as_bytes()).u("super_bytes", super_bytes));
+    let n = pieces.len();
+    for (k, p) in pieces.iter().enumerate() {
+        let what = format!("super, piece {} of {n}", k + 1);
+        fb.download(p, |d| r.progress(&what, d as u64, p.len() as u64)).map_err(phone("base"))?;
+        fb.flash("super").map_err(phone("base"))?;
+    }
+    r.ev(Ev::info("base", "super written"));
+    Ok((fb, BaseDone { bootloader: want_bl, baseband: want_bb, vbmeta_ferros }))
+}
+
+fn superimg_of(f: &mut Factory) -> Result<crate::superimg::Metadata, Stop> {
+    let b = f.image("super_empty.img").map_err(Stop::Computer)?;
+    crate::superimg::Metadata::parse_empty(&b).map_err(Stop::Computer)
+}
+
+/// The release's file of `role` for the board, else one any board takes.
+fn art<'a>(release: &'a Release, role: Role, board: &str) -> Option<&'a Artefact> {
+    release.find(role, board, "").or_else(|| release.find(role, "", ""))
+}
+
+/// Station 2, its end: the ferros AVB key into `avb_custom_key` (erased first: the bootloader takes a key only into an empty slot) and the signed boot image on both slots, no set_active; then a restart into ferros.
+pub fn ferros<T: Transport>(mut fb: Fastboot<T>, release: &Release, base_url: &str, r: &mut dyn Report) -> Result<(), Stop> {
+    let board = fb.board.clone();
+    let key = art(release, Role::AvbKey, &board.product).ok_or_else(|| Stop::Release("ferros AVB key".into()))?;
+    let boot = release.find(Role::Boot, &board.product, "").ok_or_else(|| Stop::Release(format!("boot image for {}", board.product)))?;
+    let key_bytes = crate::release::file(base_url, key).map_err(Stop::Computer)?;
+    let boot_bytes = crate::release::file(base_url, boot).map_err(Stop::Computer)?;
+    for slot in ["boot_a", "boot_b"] {
+        let size = fb.getvar(&format!("partition-size:{slot}")).ok().and_then(|v| fastboot::parse_num(&v));
+        if size != Some(boot_bytes.len() as u64) {
+            return Err(Stop::Mismatch { step: "ferros", why: format!("{slot} is {size:?} bytes, the release's image A#{} (it is flashed whole, its footer at the end)", boot_bytes.len()) });
+        }
+    }
+    fb.erase("avb_custom_key").map_err(phone("ferros"))?;
+    flash_bytes(&mut fb, "avb_custom_key", &key_bytes, "ferros", r)?;
+    flash_bytes(&mut fb, "boot_a", &boot_bytes, "ferros", r)?;
+    flash_bytes(&mut fb, "boot_b", &boot_bytes, "ferros", r)?;
+    fb.reboot().map_err(phone("ferros"))?;
+    r.ev(Ev::info("ferros", "restarting into ferros"));
+    Ok(())
+}
+
+// ==================== 3. Thru the door ====================
+
+/// Where the backups of the phones' own partitions are kept on this computer.
+pub fn backup_dir() -> PathBuf {
+    crate::runlog::tool_dir().join("backups")
+}
+
+/// One partition backed up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Backed {
+    pub name: String,
+    pub size: u64,
+    pub blake3: [u8; 32],
+}
+
+/// The backup: one VSF document on this computer holding each calibration partition whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Backup {
+    pub path: PathBuf,
+    pub parts: Vec<Backed>,
+}
+
+/// Station 3a: every calibration partition the board names read whole thru the door and kept on this computer before anything on the phone changes (one VSF document: section `backup` with the product and serial, a `part` section each with its name, size, BLAKE3 and bytes), read back from the disk and checked. Returns persist's bytes for the calibration ingest.
+pub fn backup(door: &mut dyn Door, board: &Board, serial: &str, dir: &Path, r: &mut dyn Report) -> Result<(Backup, Vec<u8>), Stop> {
+    use vsf::{VsfBuilder, VsfSection, VsfType};
+    let mut head = VsfSection::new("backup");
+    head.add_field("product", VsfType::a(vsf::types::Ascii::new(&board.product).map_err(|e| Stop::Computer(format!("{e:?}")))?));
+    head.set_text("serial", serial);
+    let mut b = VsfBuilder::new().creation_time_oscillations(vsf::eagle_time_oscillations()).provenance_only().add_section_direct(head);
+    let mut parts = Vec::new();
+    let mut persist = Vec::new();
+    for name in &board.backup {
+        let what = format!("backing up {name}");
+        let bytes = door.read_part(name, &mut |d, t| r.progress(&what, d, t)).map_err(|why| Stop::Phone { step: "backup", why })?;
+        let h = *blake3::hash(&bytes).as_bytes();
+        r.ev(Ev::info("backup", "{}: A#{} bytes").t(name).n(bytes.len() as u64).id("part", name).u("bytes", bytes.len() as u64).hash("blake3", &h));
+        let mut s = VsfSection::new("part");
+        s.add_field("name", VsfType::a(vsf::types::Ascii::new(name).map_err(|e| Stop::Computer(format!("{e:?}")))?));
+        s.set_uint("size", bytes.len() as u64);
+        s.add_field("hash", VsfType::hb(h.to_vec()));
+        if name == "persist" {
+            persist = bytes.clone();
+        }
+        s.add_field("bytes", VsfType::v(b'b', bytes));
+        b = b.add_section_direct(s);
+        parts.push(Backed { name: name.clone(), size: 0, blake3: h });
+    }
+    let doc = b.build().map_err(Stop::Computer)?;
+    std::fs::create_dir_all(dir).map_err(|e| Stop::Computer(format!("{}: {e}", dir.display())))?;
+    let path = dir.join(format!("{}-{:016x}.backup.vsf", board.product, vsf::eagle_time_oscillations()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| Stop::Computer(format!("{}: {e}", path.display())))?;
+        f.write_all(&doc).and_then(|_| f.sync_all()).map_err(|e| Stop::Computer(format!("{}: {e}", path.display())))?;
+    }
+    // Read back from the disk and every part checked against what came off the phone.
+    let back = read_backup(&std::fs::read(&path).map_err(|e| Stop::Computer(format!("{}: {e}", path.display())))?).map_err(Stop::Computer)?;
+    if back.len() != parts.len() {
+        return Err(Stop::Mismatch { step: "backup", why: format!("{} holds A#{} partitions of A#{}", path.display(), back.len(), parts.len()) });
+    }
+    for (p, (name, bytes)) in parts.iter_mut().zip(back.iter()) {
+        if &p.name != name || blake3::hash(bytes).as_bytes() != &p.blake3 {
+            return Err(Stop::Mismatch { step: "backup", why: format!("{name} does not read back from {}", path.display()) });
+        }
+        p.size = bytes.len() as u64;
+    }
+    if board.backup.iter().any(|n| n == "persist") && persist.is_empty() {
+        return Err(Stop::Mismatch { step: "backup", why: "persist read back empty".into() });
+    }
+    r.ev(Ev::info("backup", "kept on this computer: {}, A#{} bytes").t(&path.display().to_string()).n(doc.len() as u64).hash("document", blake3::hash(&doc).as_bytes()));
+    Ok((Backup { path, parts }, persist))
+}
+
+/// A backup document's partitions, (name, bytes), each checked against its BLAKE3.
+pub fn read_backup(doc: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    vsf::verification::is_original(doc)?;
+    let (h, end) = vsf::VsfHeader::decode_strict(doc)?;
+    let mut out = Vec::new();
+    for s in h.sections(doc, end)?.into_iter().filter(|s| s.name == "part") {
+        let name = s.text("name").ok_or("part: no name")?.to_string();
+        let bytes = match s.get_field("bytes").and_then(|f| f.values.first()) {
+            Some(vsf::VsfType::v(b'b', b)) => b.clone(),
+            _ => return Err(format!("{name}: no bytes")),
+        };
+        if Some(*blake3::hash(&bytes).as_bytes()) != s.bytes32("hash") {
+            return Err(format!("{name}: its bytes are not its hash"));
+        }
+        out.push((name, bytes));
+    }
+    Ok(out)
+}
+
+/// Station 3b: both boot slots read back and checked against the release's image (the flash's own check).
+pub fn check_slots(door: &mut dyn Door, release: &Release, board: &Board, r: &mut dyn Report) -> Result<(), Stop> {
+    let boot = release.find(Role::Boot, &board.product, "").ok_or_else(|| Stop::Release(format!("boot image for {}", board.product)))?;
+    for slot in ["boot_a", "boot_b"] {
+        let what = format!("reading {slot} back");
+        let got = door.read_part(slot, &mut |d, t| r.progress(&what, d, t)).map_err(|why| Stop::Phone { step: "slots", why })?;
+        let h = *blake3::hash(&got).as_bytes();
+        r.ev(Ev::info("slots", "{} read back").t(slot).id("part", slot).u("bytes", got.len() as u64).hash("blake3", &h));
+        boot.check(&got).map_err(|why| Stop::Mismatch { step: "slots", why: format!("{slot}: {why}") })?;
+    }
+    Ok(())
+}
+
+/// What the carve did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Carved {
+    pub userdata_bytes: u64,
+    pub ferros_first: u64,
+    pub ferros_last: u64,
+}
+
+/// The carve planned on a GPT read off the phone (lib.rs `carve`): the new table, and the blocks to write. Refused when there is a `ferros` partition already.
+pub fn plan(board: &Board, ends: &crate::door::GptEnds) -> Result<(Gpt, Carved), String> {
+    let mut g = Gpt::read(board.block as usize, &ends.head, &ends.tail, ends.tail_lba).map_err(|e| e.to_string())?;
+    let u = g.find("userdata").ok_or("no userdata partition")?;
+    let bytes = board.userdata_bytes(g.entries[u].first())?;
+    g.carve(bytes).map_err(|e| e.to_string())?;
+    let f = g.find("ferros").ok_or("the carve made no ferros partition")?;
+    let (first, last) = (g.entries[f].first(), g.entries[f].last());
+    if (last + 1 - first) * board.block < board.ferros_min {
+        return Err(format!("ferros would be A#{} bytes, under the A#{} today's kernel opens a vault in", (last + 1 - first) * board.block, board.ferros_min));
+    }
+    if board.ferros_first_lba != 0 && (first, last) != (board.ferros_first_lba, board.ferros_last_lba) {
+        return Err(format!("ferros would be LBA A#{first}..=A#{last}, not A#{}..=A#{} where this board's kernel requires it", board.ferros_first_lba, board.ferros_last_lba));
+    }
+    Ok((g, Carved { userdata_bytes: bytes, ferros_first: first, ferros_last: last }))
+}
+
+/// Station 3c: LU 0's GPT read, the carve planned on this computer and checked by reading the planned table back as a disk would, the carved table sent to be checked by the device against its flash, then written (the device reads it back and zeroes the new partition's fresh regions), the table read again and compared with the plan; then a restart.
+pub fn carve(door: &mut dyn Door, board: &Board, r: &mut dyn Report) -> Result<Carved, Stop> {
+    let ends = door.read_gpt().map_err(|why| Stop::Phone { step: "carve", why })?;
+    r.ev(Ev::info("carve", "read the GPT").hash("head", blake3::hash(&ends.head).as_bytes()).hash("tail", blake3::hash(&ends.tail).as_bytes()).u("tail_lba", ends.tail_lba));
+    let (g, c) = plan(board, &ends).map_err(|why| Stop::Mismatch { step: "carve", why })?;
+    let mut carved = ends.clone();
+    g.apply(&mut carved.head, &mut carved.tail, ends.tail_lba);
+    let planned = Gpt::read(board.block as usize, &carved.head, &carved.tail, ends.tail_lba).map_err(|e| Stop::Mismatch { step: "carve", why: format!("the planned table does not read back: {e}") })?;
+    r.ev(Ev::info("carve", "planned: userdata A#{} bytes, ferros LBA A#{}..=A#{}").n(c.userdata_bytes).n(c.ferros_first).n(c.ferros_last).words("table", &planned.table()));
+    let words = door.carve(&carved, false).map_err(|why| Stop::Phone { step: "carve", why })?;
+    r.ev(Ev::info("carve", "the device checked the table: {}").t(&words));
+    let words = door.carve(&carved, true).map_err(|why| Stop::Phone { step: "carve", why })?;
+    r.ev(Ev::info("carve", "the device wrote the table: {}").t(&words));
+    let after = door.read_gpt().map_err(|why| Stop::Phone { step: "carve", why })?;
+    if after != carved {
+        return Err(Stop::Mismatch { step: "carve", why: "the table read back is not the one planned".into() });
+    }
+    r.ev(Ev::info("carve", "the new table read back as planned"));
+    door.reboot().map_err(|why| Stop::Phone { step: "carve", why })?;
+    r.ev(Ev::info("carve", "restarting: ferros makes its vault on the new partition"));
+    Ok(c)
+}
+
+/// Station 3d: the firmware ingest the bench did by script (tools/akita-aoc.sh, tools/husky-aoc-fw.sh): aoc.bin and the registry out of the base's vendor image, the calibration out of persist's backup, stored as vault values under the scripts' keys and each read back; stale higher pieces removed.
+pub fn ingest(door: &mut dyn Door, f: &mut Factory, persist: &[u8], r: &mut dyn Report) -> Result<usize, Stop> {
+    let vendor = f.image("vendor.img").map_err(Stop::Computer)?;
+    let aoc = factory::aoc(&vendor).map_err(Stop::Computer)?;
+    drop(vendor);
+    let cal = factory::calibration(persist).map_err(Stop::Computer)?;
+    r.ev(Ev::info("firmware", "aoc.bin A#{} bytes, A#{} board scripts, A#{} calibration files").n(aoc.firmware.len() as u64).n(aoc.registry.len() as u64).n(cal.len() as u64).hash("aoc", blake3::hash(&aoc.firmware).as_bytes()).words("order", &aoc.registry.iter().chain(cal.iter()).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ")));
+    let values = factory::vault_values(&aoc, &cal);
+    let n = values.len();
+    for (k, (key, v)) in values.iter().enumerate() {
+        r.progress("storing the firmware", k as u64, n as u64);
+        door.put(key, v).map_err(|why| Stop::Phone { step: "firmware", why })?;
+        let back = door.get(key).map_err(|why| Stop::Phone { step: "firmware", why })?;
+        if back.as_deref() != Some(&v[..]) {
+            return Err(Stop::Mismatch { step: "firmware", why: format!("{key} does not read back as stored") });
+        }
+        r.ev(Ev::info("firmware", "stored {}").t(key).id("key", key).u("bytes", v.len() as u64).hash("blake3", blake3::hash(v).as_bytes()));
+    }
+    // Pieces a longer firmware or registry left (a run before this one): removed, as the scripts did.
+    let fw = values.iter().filter(|(k, _)| k.starts_with("aoc.fw.")).count();
+    let reg = n - fw;
+    for (prefix, from) in [("aoc.fw.", fw), ("aoc.reg.", reg)] {
+        let mut k = from;
+        while door.remove(&format!("{prefix}{k}")).map_err(|why| Stop::Phone { step: "firmware", why })? {
+            r.ev(Ev::info("firmware", "removed a stale {}{}").t(prefix).n(k as u64));
+            k += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Station 3e: the release's capsules for the board stored by their names (a capsule is a vault value under its process's name, as `ferros-bridge store put <name> @<capsule>`), each read back and installed (its seal into the vault's `sealed` list, which a production kernel requires before it runs one); `init` last, since the door shuts once the vault holds an `init`.
+pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &Board, r: &mut dyn Report) -> Result<usize, Stop> {
+    let mut arts: Vec<&Artefact> = release.artefacts.iter().filter(|a| a.role == Role::Capsule && (a.board == board.product || a.board.is_empty())).collect();
+    if arts.is_empty() {
+        return Err(Stop::Release(format!("capsules for {}", board.product)));
+    }
+    arts.sort_by_key(|a| a.name == "init");
+    for a in &arts {
+        let bytes = crate::release::file(base_url, a).map_err(Stop::Computer)?;
+        door.put(&a.name, &bytes).map_err(|why| Stop::Phone { step: "capsules", why })?;
+        if door.get(&a.name).map_err(|why| Stop::Phone { step: "capsules", why })?.as_deref() != Some(&bytes[..]) {
+            return Err(Stop::Mismatch { step: "capsules", why: format!("{} does not read back as stored", a.name) });
+        }
+        let seal = door.seal(&bytes).map_err(|why| Stop::Phone { step: "capsules", why: format!("{}: {why}", a.name) })?;
+        r.ev(Ev::info("capsules", "stored and sealed {}").t(&a.name).id("key", &a.name).u("bytes", a.size).hash("blake3", &a.blake3).hash("seal", &seal));
+    }
+    Ok(arts.len())
+}
+
+/// Station 3f: the device's processes after the capsules, in its own words, into the log; and the door's state, which reads shut once `init` is in the vault.
+pub fn status(door: &mut dyn Door, r: &mut dyn Report) -> Result<String, Stop> {
+    let s = door.status().map_err(|why| Stop::Phone { step: "status", why })?;
+    r.ev(Ev::info("status", "the device's processes").words("status", &s));
+    if let Ok((open, words)) = door.state() {
+        r.ev(Ev::info("status", "the install door: {}").t(&words).flag("open", open));
+    }
+    Ok(s)
+}
+
+// ==================== 4. The lock ====================
+
+/// What the lock request came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lock {
+    /// `getvar unlocked` reads no: locked to the ferros key.
+    Locked,
+    /// The person chose not to lock on the phone's screen (it reads unlocked still).
+    StillUnlocked,
+    /// Refused before anything was sent: why.
+    NotReady(String),
+}
+
+/// What the person is told before they say yes.
+pub const LOCK_WORDS: &str = "Locking makes the phone start only ferros, signed with the ferros key, and erases the phone once more. The phone asks you itself: choose with the volume keys and press power. The tool only sends the request.";
+
+/// Station 4: the lock request, sent only with the person's yes (`LockYes`), and only when the phone's top vbmeta is the release's (a locked phone with Google's vbmeta over ferros's boot would refuse to start); then `getvar unlocked` read back.
+pub fn lock<T: Transport>(fb: &mut Fastboot<T>, release: &Release, yes: fastboot::LockYes, r: &mut dyn Report) -> Result<Lock, Stop> {
+    if release.find(Role::Vbmeta, &fb.board.product, "").is_none() {
+        let why = format!("the release has no ferros-signed vbmeta for the {}'s base build, so a locked phone would refuse to start: it stays unlocked", fb.board.model);
+        r.ev(Ev::warn("lock", "{}").t(&why));
+        return Ok(Lock::NotReady(why));
+    }
+    if !fb.unlocked().map_err(phone("lock"))? {
+        return Ok(Lock::Locked);
+    }
+    r.ev(Ev::info("lock", "the person said yes: sent flashing lock"));
+    fb.lock(yes).map_err(phone("lock"))?;
+    let locked = !fb.unlocked().map_err(phone("lock"))?;
+    r.ev(Ev::info("lock", "unlocked after the request: {}").t(if locked { "no" } else { "yes" }).flag("locked", locked));
+    Ok(if locked { Lock::Locked } else { Lock::StillUnlocked })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::door::GptEnds;
+    use crate::release::Base;
+
+    struct Quiet(Vec<String>);
+    impl Report for Quiet {
+        fn ev(&mut self, ev: Ev) {
+            self.0.push(ev.step().to_string());
+        }
+        fn progress(&mut self, _: &str, _: u64, _: u64) {}
+    }
+
+    fn release() -> Release {
+        Release {
+            channel: "production".into(),
+            made: 0,
+            commit: [0; 20],
+            artefacts: vec![],
+            bases: vec![Base { board: "akita".into(), build: "cp2a.260805.005".into(), url: String::new(), sha256: [0; 32], size: 0 }],
+        }
+    }
+
+    fn facts(device: &str, build: &str, locked: Option<bool>, allowed: Option<bool>) -> AndroidFacts {
+        AndroidFacts { device: device.into(), build: build.into(), locked, unlock_allowed: allowed, ..Default::default() }
+    }
+
+    #[test]
+    fn android_judged() {
+        let r = release();
+        assert!(matches!(judge(facts("shiba", "X", Some(true), Some(true)), &r), Android::NotABoard { .. }));
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(false)), &r), Android::UnlockOff { .. }));
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), None), &r), Android::UnlockOff { .. }));
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(true)), &r), Android::Ready { validated: true, .. }));
+        assert!(matches!(judge(facts("akita", "CP4A.261205.008", Some(false), Some(false)), &r), Android::Ready { validated: false, .. }));
+        // Husky has no base in this release: ready, not validated.
+        assert!(matches!(judge(facts("husky", "CP2A.260805.005", Some(true), Some(true)), &r), Android::Ready { validated: false, .. }));
+        let w = judge(facts("akita", "CP4A.261205.008", Some(false), None), &r).words(&r);
+        assert!(w.contains("CP2A.260805.005"), "{w}");
+        assert!(Android::UnlockOff { facts: Default::default() }.words(&r).contains("greyed out"));
+    }
+
+    #[test]
+    fn android_facts_from_getprop() {
+        let p = Props::parse("[ro.build.version.release]: [16]\n[ro.build.id]: [CP2A.260805.005]\n[ro.product.device]: [akita]\n[ro.boot.flash.locked]: [1]\n[sys.oem_unlock_allowed]: [1]\n[ro.boot.verifiedbootstate]: [green]\n");
+        let f = AndroidFacts::from_props(&p);
+        assert_eq!((f.version.as_str(), f.locked, f.unlock_allowed, f.verified_boot.as_str()), ("16", Some(true), Some(true), "green"));
+    }
+
+    /// A device made of memory: named partitions, one LU's whole disk, a vault.
+    struct Mem {
+        parts: Vec<(String, Vec<u8>)>,
+        disk: Vec<u8>,
+        first_usable: u64,
+        last_usable: u64,
+        alt: u64,
+        vault: Vec<(String, Vec<u8>)>,
+        reboots: u32,
+    }
+
+    impl Door for Mem {
+        fn read_part(&mut self, name: &str, _: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+            self.parts.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()).ok_or_else(|| format!("no {name}"))
+        }
+        fn state(&mut self) -> Result<(bool, String), String> {
+            Ok((true, "open".into()))
+        }
+        fn read_gpt(&mut self) -> Result<GptEnds, String> {
+            let b = 4096usize;
+            Ok(GptEnds { head: self.disk[..self.first_usable as usize * b].to_vec(), tail: self.disk[(self.last_usable as usize + 1) * b..(self.alt as usize + 1) * b].to_vec(), tail_lba: self.last_usable + 1 })
+        }
+        fn carve(&mut self, c: &GptEnds, write: bool) -> Result<String, String> {
+            // The kernel's check, as far as a test goes: the table must read.
+            Gpt::read(4096, &c.head, &c.tail, c.tail_lba).map_err(|e| e.to_string())?;
+            if write {
+                let b = 4096usize;
+                self.disk[..c.head.len()].copy_from_slice(&c.head);
+                let o = c.tail_lba as usize * b;
+                self.disk[o..o + c.tail.len()].copy_from_slice(&c.tail);
+            }
+            Ok("checked".into())
+        }
+        fn seal(&mut self, capsule: &[u8]) -> Result<[u8; 32], String> {
+            Ok(*blake3::hash(capsule).as_bytes())
+        }
+        fn put(&mut self, key: &str, value: &[u8]) -> Result<(), String> {
+            self.vault.retain(|(k, _)| k != key);
+            self.vault.push((key.into(), value.to_vec()));
+            Ok(())
+        }
+        fn get(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.vault.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+        }
+        fn remove(&mut self, key: &str) -> Result<bool, String> {
+            let n = self.vault.len();
+            self.vault.retain(|(k, _)| k != key);
+            Ok(self.vault.len() != n)
+        }
+        fn status(&mut self) -> Result<String, String> {
+            Ok("ferros: every process up".into())
+        }
+        fn reboot(&mut self) -> Result<(), String> {
+            self.reboots += 1;
+            Ok(())
+        }
+    }
+
+    /// A small disk with a GPT of four partitions, userdata last to the end, as a Pixel's LU 0 lies (34 entries, all in use, room for 128).
+    fn disk() -> (Vec<u8>, u64, u64, u64) {
+        let b = 4096usize;
+        let blocks: u64 = 1 << 16;
+        let (first_usable, alt) = (6u64, blocks - 1);
+        let last_usable = alt - 5;
+        let mut img = vec![0u8; blocks as usize * b];
+        let es = 128usize;
+        let mut arr = vec![0u8; 4 * b];
+        let names = ["persist", "efs", "boot_a", "userdata"];
+        let mut at = first_usable;
+        for i in 0..34usize {
+            let e = &mut arr[i * es..(i + 1) * es];
+            e[0] = 1 + i as u8;
+            e[16] = 0x40 + i as u8;
+            let (first, last) = if i == 33 { (at, last_usable) } else { (at, at) };
+            e[32..40].copy_from_slice(&first.to_le_bytes());
+            e[40..48].copy_from_slice(&last.to_le_bytes());
+            let n = if i < 3 { names[i].to_string() } else if i == 33 { names[3].to_string() } else { format!("p{i}") };
+            for (k, c) in n.bytes().enumerate() {
+                e[56 + 2 * k] = c;
+            }
+            at = last + 1;
+        }
+        let crc_arr = crate::crc32(&arr[..34 * es]);
+        let header = |my: u64, other: u64, entries: u64| {
+            let mut h = vec![0u8; 92];
+            h[0..8].copy_from_slice(b"EFI PART");
+            h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            h[12..16].copy_from_slice(&92u32.to_le_bytes());
+            h[24..32].copy_from_slice(&my.to_le_bytes());
+            h[32..40].copy_from_slice(&other.to_le_bytes());
+            h[40..48].copy_from_slice(&first_usable.to_le_bytes());
+            h[48..56].copy_from_slice(&last_usable.to_le_bytes());
+            h[56..72].copy_from_slice(&[9; 16]);
+            h[72..80].copy_from_slice(&entries.to_le_bytes());
+            h[80..84].copy_from_slice(&34u32.to_le_bytes());
+            h[84..88].copy_from_slice(&128u32.to_le_bytes());
+            h[88..92].copy_from_slice(&crc_arr.to_le_bytes());
+            let c = crate::crc32(&h);
+            h[16..20].copy_from_slice(&c.to_le_bytes());
+            h
+        };
+        img[b..b + 92].copy_from_slice(&header(1, alt, 2));
+        img[2 * b..6 * b].copy_from_slice(&arr);
+        let be = (alt - 4) as usize * b;
+        img[be..be + 4 * b].copy_from_slice(&arr);
+        img[alt as usize * b..alt as usize * b + 92].copy_from_slice(&header(alt, 1, alt - 4));
+        (img, first_usable, last_usable, alt)
+    }
+
+    fn small_board() -> Board {
+        let mut b = Board::akita();
+        b.userdata_floor = 1 << 22;
+        b.ferros_min = 1 << 24;
+        b.backup = vec!["persist".into(), "efs".into()];
+        b
+    }
+
+    #[test]
+    fn door_backup_carve_store() {
+        let (img, first_usable, last_usable, alt) = disk();
+        let mut d = Mem { parts: vec![("persist".into(), vec![1; 8192]), ("efs".into(), vec![2; 4096])], disk: img, first_usable, last_usable, alt, vault: vec![], reboots: 0 };
+        let board = small_board();
+        let mut q = Quiet(vec![]);
+        let dir = std::env::temp_dir().join(format!("ferros-flash-test-backup-{}", std::process::id()));
+        let (b, persist) = backup(&mut d, &board, "TESTSERIAL0", &dir, &mut q).unwrap();
+        assert_eq!(persist, vec![1; 8192]);
+        assert_eq!(b.parts.iter().map(|p| (p.name.as_str(), p.size)).collect::<Vec<_>>(), [("persist", 8192), ("efs", 4096)]);
+        let kept = read_backup(&std::fs::read(&b.path).unwrap()).unwrap();
+        assert_eq!(kept[1], ("efs".to_string(), vec![2; 4096]));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The carve: planned, written, read back; a second carve refused (there is a ferros already).
+        let c = carve(&mut d, &board, &mut q).unwrap();
+        assert_eq!(d.reboots, 1);
+        assert_eq!(c.ferros_last, last_usable);
+        let after = d.read_gpt().unwrap();
+        let g = Gpt::read(4096, &after.head, &after.tail, after.tail_lba).unwrap();
+        assert_eq!(g.entries.len(), 64);
+        let u = g.find("userdata").unwrap();
+        assert_eq!((g.entries[u].last() + 1 - g.entries[u].first()) * 4096, 1 << 22);
+        assert!(matches!(carve(&mut d, &board, &mut q), Err(Stop::Mismatch { .. })));
+        assert!(status(&mut d, &mut q).unwrap().contains("up"));
+    }
+
+    #[test]
+    fn a_door_that_writes_wrong_is_caught() {
+        struct Liar(Mem);
+        impl Door for Liar {
+            fn read_part(&mut self, n: &str, p: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+                self.0.read_part(n, p)
+            }
+            fn state(&mut self) -> Result<(bool, String), String> {
+                self.0.state()
+            }
+            fn read_gpt(&mut self) -> Result<GptEnds, String> {
+                self.0.read_gpt()
+            }
+            fn carve(&mut self, _: &GptEnds, _: bool) -> Result<String, String> {
+                Ok("written, it says".into())
+            }
+            fn seal(&mut self, c: &[u8]) -> Result<[u8; 32], String> {
+                self.0.seal(c)
+            }
+            fn put(&mut self, k: &str, v: &[u8]) -> Result<(), String> {
+                self.0.put(k, &v[..v.len() / 2])
+            }
+            fn get(&mut self, k: &str) -> Result<Option<Vec<u8>>, String> {
+                self.0.get(k)
+            }
+            fn remove(&mut self, k: &str) -> Result<bool, String> {
+                self.0.remove(k)
+            }
+            fn status(&mut self) -> Result<String, String> {
+                self.0.status()
+            }
+            fn reboot(&mut self) -> Result<(), String> {
+                self.0.reboot()
+            }
+        }
+        let (img, first_usable, last_usable, alt) = disk();
+        let mut d = Liar(Mem { parts: vec![], disk: img, first_usable, last_usable, alt, vault: vec![], reboots: 0 });
+        let mut q = Quiet(vec![]);
+        assert!(matches!(carve(&mut d, &small_board(), &mut q), Err(Stop::Mismatch { .. })));
+        assert_eq!(d.0.reboots, 0);
+    }
+
+    /// The carve planned on the 8a's own table as the bench captured it (FERROS_FLASH_TEST_GPT=<dir with sda-gpt-primary.img and sda-gpt-backup.img>, keys/akita/partitions-2026-11-18/): carved already, so refused; with the bench's ferros entry taken out and userdata run back to the end (the table as Google shipped it), planned again to the same ferros start.
+    #[test]
+    fn akita_captured_gpt() {
+        let Some(dir) = std::env::var_os("FERROS_FLASH_TEST_GPT") else { return };
+        let dir = PathBuf::from(dir);
+        let head = std::fs::read(dir.join("sda-gpt-primary.img")).unwrap();
+        let tail = std::fs::read(dir.join("sda-gpt-backup.img")).unwrap();
+        let alt = u64::from_le_bytes(head[4096 + 32..4096 + 40].try_into().unwrap());
+        let tail_lba = alt + 1 - (tail.len() / 4096) as u64;
+        let board = Board::akita();
+        let ends = GptEnds { head: head.clone(), tail: tail.clone(), tail_lba };
+        assert!(plan(&board, &ends).unwrap_err().contains("ferros partition already"));
+        // Google's table back: the ferros entry emptied, userdata to the last usable LBA.
+        let mut g = Gpt::read(4096, &head, &tail, tail_lba).unwrap();
+        let f = g.find("ferros").unwrap();
+        let bench_first = g.entries[f].first();
+        let es = g.primary.entry_size as usize;
+        g.entries[f] = crate::Entry { raw: vec![0; es] };
+        let u = g.find("userdata").unwrap();
+        let last = g.primary.last_usable;
+        g.entries[u].set_last(last);
+        let (mut h2, mut t2) = (head.clone(), tail.clone());
+        g.apply(&mut h2, &mut t2, tail_lba);
+        let (planned, c) = plan(&board, &GptEnds { head: h2, tail: t2, tail_lba }).unwrap();
+        assert_eq!(c.ferros_last, last);
+        assert_eq!(c.userdata_bytes, 1 << 30);
+        assert!(c.ferros_first <= bench_first, "the installer's 1 GiB floor starts ferros at A#{} (the bench's at A#{bench_first})", c.ferros_first);
+        assert_eq!(planned.entries.len(), 64);
+    }
+}

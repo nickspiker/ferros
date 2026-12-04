@@ -2,6 +2,7 @@
 //! The tool fetches it first, checks the signature against the key it was built with, and checks every file it later downloads against the manifest's hash before writing anything.
 //! Files live on the host under their own hash (`<base>/<blake3 hex>`), so a host can swap nothing without the manifest changing, and the manifest cannot change without the key.
 //! The owner, 2026-11-24: hosted images are production builds only, with every Android path compiled out; the manifest's `channel` says which a release is.
+//! Each board's base (owner, 2026-12-04, docs/FLASHER.md "The agreed road"): the one Android build ferros is validated against, named by Google's own download URL, the file's SHA-256 as Google publishes it, its size and its build id. The tool fetches that file from Google, never from us, and checks it before reading anything out of it (factory.rs).
 
 use vsf::{VsfBuilder, VsfHeader, VsfSection, VsfType};
 
@@ -11,8 +12,36 @@ pub const FERROS_PUB: [u8; 32] = [
     0x6d, 0xe0, 0xe8, 0xd4, 0x1b, 0xfd, 0x78, 0xbb, 0xce, 0xa4, 0x63, 0x24, 0xed, 0x3c, 0xb8, 0x0d,
 ];
 
+/// Where people's releases are served (R2 bucket `ferros`, publish.sh `--upload`).
+pub const HOST: &str = "https://get.ferros.org";
+
+/// One file of a release's host by its name: `base` a URL, or a directory a staged release sits in (publish.sh's output, for a run against a release before it is published).
+pub fn get(base: &str, name: &str) -> Result<Vec<u8>, String> {
+    if base.starts_with("http://") || base.starts_with("https://") {
+        let r = ureq::get(&format!("{base}/{name}")).call().map_err(|e| format!("{base}/{name}: {e}"))?;
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut r.into_reader(), &mut b).map_err(|e| format!("{base}/{name}: {e}"))?;
+        Ok(b)
+    } else {
+        std::fs::read(std::path::Path::new(base).join(name)).map_err(|e| format!("{base}/{name}: {e}"))
+    }
+}
+
+/// The release at `base`, checked against the ferros key.
+pub fn fetch(base: &str) -> Result<Release, String> {
+    Release::verify(&get(base, "release.vsf")?, &FERROS_PUB)
+}
+
+/// One of the release's files, checked against its BLAKE3 before it is handed over.
+pub fn file(base: &str, art: &Artefact) -> Result<Vec<u8>, String> {
+    let b = get(base, &art.file_name())?;
+    art.check(&b)?;
+    Ok(b)
+}
+
 const RELEASE: &str = "release";
 const ARTEFACT: &str = "artefact";
+const BASE: &str = "base";
 
 /// What a published file is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +58,8 @@ pub enum Role {
     AvbKey = 4,
     /// The ferros mark as analytic VSF shapes (logo.vsf): the installer draws it from here, never from a copy baked into its executable.
     Logo = 5,
+    /// The board's top-level `vbmeta` re-signed with the ferros AVB key for the board's base build (tools/mkimg `avb-sign`): flashed in place of Google's, so a locked bootloader verifies ferros's boot. Without one the tool refuses the lock.
+    Vbmeta = 6,
 }
 
 impl Role {
@@ -40,6 +71,7 @@ impl Role {
             Role::Capsule,
             Role::AvbKey,
             Role::Logo,
+            Role::Vbmeta,
         ]
         .into_iter()
         .find(|r| *r as u64 == v)
@@ -83,7 +115,27 @@ impl Artefact {
     }
 }
 
-/// A release: which channel, when, from which commit, and its files.
+/// A board's base: Google's factory image of the build ferros is validated against on that board, fetched from Google's own URL and checked by Google's own SHA-256.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Base {
+    pub board: String,
+    /// Google's build id, lower case as in its file names (`cp2a.260805.005`); a phone's `ro.build.id` is the same in upper case.
+    pub build: String,
+    /// Google's download URL (developers.google.com/android/images), never one of ours.
+    pub url: String,
+    /// The file's SHA-256, as Google's page lists it.
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
+impl Base {
+    /// Whether a phone's `ro.build.id` is this build.
+    pub fn is_build(&self, build_id: &str) -> bool {
+        build_id.trim().eq_ignore_ascii_case(&self.build)
+    }
+}
+
+/// A release: which channel, when, from which commit, its files, and each board's base.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     /// `production` (the only channel hosted for people, owner 2026-11-24) or `development`.
@@ -92,6 +144,7 @@ pub struct Release {
     /// The ferros commit it was built from (git SHA-1, 20 bytes).
     pub commit: [u8; 20],
     pub artefacts: Vec<Artefact>,
+    pub bases: Vec<Base>,
 }
 
 fn a(s: &str) -> VsfType {
@@ -120,6 +173,15 @@ impl Release {
             }
             s.set_uint("size", f.size);
             s.add_field("hash", VsfType::hb(f.blake3.to_vec()));
+            b = b.add_section_direct(s);
+        }
+        for base in &self.bases {
+            let mut s = VsfSection::new(BASE);
+            s.add_field("board", a(&base.board));
+            s.add_field("build", a(&base.build));
+            s.add_field("url", a(&base.url));
+            s.add_field("sha256", VsfType::hs(base.sha256.to_vec()));
+            s.set_uint("size", base.size);
             b = b.add_section_direct(s);
         }
         b.build()
@@ -171,6 +233,23 @@ impl Release {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let bases = sections
+            .iter()
+            .filter(|s| s.name == BASE)
+            .map(|s| {
+                let sha256 = match s.get_field("sha256").and_then(|f| f.values.first()) {
+                    Some(VsfType::hs(b)) if b.len() == 32 => <[u8; 32]>::try_from(&b[..]).unwrap(),
+                    _ => return Err("base: no 32-byte SHA-256 (`hs`) `sha256`".to_string()),
+                };
+                Ok(Base {
+                    board: s.text("board").ok_or("base: no `board`")?.to_string(),
+                    build: s.text("build").ok_or("base: no `build`")?.to_string(),
+                    url: s.text("url").ok_or("base: no `url`")?.to_string(),
+                    sha256,
+                    size: s.uint("size").ok_or("base: no `size`")?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Release {
             channel: r
                 .text("channel")
@@ -183,7 +262,13 @@ impl Release {
                 .unwrap_or(0),
             commit,
             artefacts,
+            bases,
         })
+    }
+
+    /// The board's base, when the release names one.
+    pub fn base(&self, board: &str) -> Option<&Base> {
+        self.bases.iter().find(|b| b.board == board)
     }
 
     /// The release's file of `role` for `board` (and `platform`, for the tool), when it has one.
@@ -222,6 +307,13 @@ mod tests {
                     blake3: *blake3::hash(b"exe").as_bytes(),
                 },
             ],
+            bases: vec![Base {
+                board: "akita".into(),
+                build: "cp2a.260805.005".into(),
+                url: "https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip".into(),
+                sha256: [0xB1; 32],
+                size: 3_960_523_466,
+            }],
         }
     }
 
@@ -246,6 +338,10 @@ mod tests {
             .check(&[8u8; 1 << 12])
             .is_err());
         assert!(back.find(Role::Boot, "husky", "").is_none());
+        let base = back.base("akita").unwrap();
+        assert!(base.is_build("CP2A.260805.005"));
+        assert!(!base.is_build("CP3A.261005.005"));
+        assert!(back.base("husky").is_none());
     }
 
     #[test]

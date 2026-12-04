@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 default = ["usb"]
 # The fastboot transport on a real phone (usb.rs); off, the library is the host-tested protocol alone.
-usb = ["dep:nusb", "dep:tokio", "dep:futures-core"]
+usb = ["dep:nusb", "dep:tokio", "dep:futures-core", "dep:ferros-link"]
 # Signing a release (the publisher's side, keys from keys/, never in the tool people download).
 publish = ["vsf/crypto", "dep:ed25519-dalek", "dep:ferros_kist"]
 
@@ -31,3 +31,15 @@ sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # The signing key's one reader (keys/ferros.key.vsf), for `release make` only.
 ferros_kist = { path = "../../crates/kist", optional = true }
+# ADB's auth (adb.rs): RSA-2048 is what adbd verifies with (PKCS#1 v1.5 over the token); the key kept as VSF (`kgr` + `kvr`), as tools/mkimg keeps the AVB key.
+rsa = "0.9"
+rand = "0.8"
+# Google's factory image (factory.rs): the zip and the image zip inside it read in place, deflate in pure Rust; no shelling out to unzip.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# zip's deflate thru flate2's pure-Rust backend (miniz_oxide, its default): zip turns flate2's defaults off and names no backend of its own.
+flate2 = "1"
+# The firmware ingest (factory.rs): vendor's ext4 and persist's f2fs read with the readers the kernel itself uses, so what the installer reads is what ferros reads.
+ferros_ext4 = { path = "../../crates/ext4" }
+ferros_f2fs = { path = "../../crates/f2fs" }
+# The install door (door.rs): the host's link to a ferros device, shared with ferros-bridge and ferros-send.
+ferros-link = { path = "../ferros-link", optional = true }

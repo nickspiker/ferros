@@ -1,13 +1,18 @@
 //! ferros-flash: the partition steps of putting ferros on a phone, as a library (the CLI now, the fluor installer later, both on this).
 //! A Pixel's GPT is edited surgically, never cleared and recreated: a fresh table loses the A/B slot attributes the bootloader keeps in the entries, and the phone no longer boots. The carve keeps every entry as it is except two: userdata ends earlier, and `ferros` takes the space after it. When every entry slot is in use (Pixels ship 34, all used), the entry count grows into the blocks the table already reserves before the first partition, so nothing moves.
 //! Everything works on images of the disk's two ends (the head from LBA 0, the tail ending at the last LBA), never on a device: reading them off the phone and writing the changed blocks back is the caller's (tools/pixel-carve.sh).
-//! The rest of putting ferros on a phone, each a module: board manifests (board.rs), the signed release (release.rs), the fastboot client (fastboot.rs, usb.rs) and the run log (runlog.rs).
+//! The rest of putting ferros on a phone, each a module: board manifests (board.rs), the signed release (release.rs), the fastboot client (fastboot.rs, usb.rs), ADB (adb.rs), Google's factory image and the firmware read out of it (factory.rs), super as ferros needs it (superimg.rs), the install door (door.rs), the run log (runlog.rs), and the installer's stations over all of them (install.rs: the API the CLI and the window both drive).
 
+pub mod adb;
 pub mod board;
+pub mod door;
 pub mod driver;
+pub mod factory;
 pub mod fastboot;
+pub mod install;
 pub mod release;
 pub mod runlog;
+pub mod superimg;
 #[cfg(feature = "usb")]
 pub mod usb;
 

@@ -126,6 +126,11 @@ pub struct RunLog {
 
 /// Where this computer keeps the runs: under the person's own application data, never beside the executable.
 pub fn default_dir() -> PathBuf {
+    tool_dir().join("runs")
+}
+
+/// The tool's own state on this computer, under the person's application data: the runs (`runs/`), the ADB key (`adb.key.vsf`), Google's fetched factory images (`google/`) and the phones' calibration backups (`backups/`).
+pub fn tool_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -139,7 +144,7 @@ pub fn default_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("ferros-flash").join("runs")
+    base.join("ferros-flash")
 }
 
 impl RunLog {

@@ -607,6 +607,9 @@ fn release_cmd(a: &[String]) {
                     f.file_name()
                 );
             }
+            for b in &r.bases {
+                println!("  base\t{}\t{}\tA#{}\t{}\tSHA-256 {}", b.board, b.build, b.size, b.url, hex(&b.sha256));
+            }
         }
         #[cfg(feature = "publish")]
         Some("make") => publish::make(&a[3..]),
@@ -619,11 +622,12 @@ mod publish {
     use super::*;
     use ferros_flash::release::{Artefact, Role};
 
-    /// `release make --channel <c> --commit <hex40> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ...`
+    /// `release make --channel <c> --commit <hex40> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --base <board> <build> <url> <sha256 hex> <size> ...`
     /// Each file is hashed here and copied to `<out dir>/<blake3 hex>`, the name the host serves it under.
     pub fn make(a: &[String]) {
         let (mut channel, mut commit, mut key, mut out) = (None, None, None, None);
         let mut files = Vec::new();
+        let mut bases = Vec::new();
         let mut i = 0;
         while i < a.len() {
             match a[i].as_str() {
@@ -633,6 +637,20 @@ mod publish {
                 "--out" => out = a.get(i + 1).cloned(),
                 "--file" if i + 5 < a.len() => {
                     files.push(a[i + 1..i + 6].to_vec());
+                    i += 6;
+                    continue;
+                }
+                "--base" if i + 5 < a.len() => {
+                    let sha: Vec<u8> = (0..32)
+                        .map(|k| u8::from_str_radix(a[i + 4].get(2 * k..2 * k + 2).unwrap_or("zz"), 16).unwrap_or_else(|_| die("--base: the SHA-256 is 64 hex digits")))
+                        .collect();
+                    bases.push(ferros_flash::release::Base {
+                        board: a[i + 1].clone(),
+                        build: a[i + 2].to_ascii_lowercase(),
+                        url: a[i + 3].clone(),
+                        sha256: sha.try_into().unwrap(),
+                        size: num(&a[i + 5]),
+                    });
                     i += 6;
                     continue;
                 }
@@ -665,6 +683,7 @@ mod publish {
                 "capsule" => Role::Capsule,
                 "avbkey" => Role::AvbKey,
                 "logo" => Role::Logo,
+                "vbmeta" => Role::Vbmeta,
                 r => die(format!("role `{r}`?")),
             };
             let bytes = read(&f[4]);
@@ -695,6 +714,7 @@ mod publish {
             made: vsf::eagle_time_oscillations(),
             commit,
             artefacts,
+            bases,
         };
         let doc = r.sign(&seed);
         seed.fill(0);

@@ -1,7 +1,8 @@
 //! The fastboot transport on a real phone: nusb (plain Rust on Linux, macOS and Windows, no libusb), the crate the bridge already uses.
 //! A bootloader in fastboot shows one interface of class G#FF, subclass G#42, protocol G#03 with a bulk endpoint each way; that triple finds it, whatever its USB ids.
 //! On Windows nusb needs the WinUSB driver bound to that interface; when it is not, the guide installs Google's own USB driver package (the CLI's driver.rs).
-//! `watch` is the live detector (the GUI's device silhouette): nusb's hotplug stream, a scan on each arrival or departure, never a poll.
+//! `watch` is the live detector (the GUI's device silhouette): nusb's hotplug stream, a scan on each arrival or departure, never a poll; `wait` is the same stream with a deadline, for a phone the tool has just restarted.
+//! The same pipe carries ADB (adb.rs): a phone in Android shows an interface of class G#FF, subclass G#42, protocol G#01 when USB debugging is on.
 
 use crate::fastboot::Transport;
 use nusb::transfer::{Direction, EndpointType, RequestBuffer};
@@ -30,8 +31,8 @@ pub enum Seen {
     Fastboot(Found),
     /// A Google device this computer cannot open (on Windows: no WinUSB driver bound to it; on Linux: no udev rule), with the system's own words.
     NoDriver { vid: u16, pid: u16, why: String },
-    /// A Google device that is not in fastboot (the device in Android): its USB ids and the product its descriptor names ("Pixel 8a").
-    Other { vid: u16, pid: u16, product: String },
+    /// A Google device that is not in fastboot (the device in Android): its USB ids, the product its descriptor names ("Pixel 8a"), and its ADB interface when USB debugging is on (absent: debugging is off, or the phone is set to charge only and shows no ADB).
+    Other { vid: u16, pid: u16, product: String, adb: Option<Found> },
     /// A device already running ferros (its own USB ids).
     Ferros { product: String },
 }
@@ -54,12 +55,12 @@ fn found(d: &nusb::DeviceInfo, interface: u8) -> Found {
     }
 }
 
-/// The fastboot interface's number in an opened device's active configuration.
-fn fastboot_interface(dev: &nusb::Device) -> Option<u8> {
+/// The number of the interface with this protocol (fastboot's or ADB's, both class G#FF subclass G#42) in an opened device's active configuration.
+fn interface_in(dev: &nusb::Device, protocol: u8) -> Option<u8> {
     let config = dev.active_configuration().ok()?;
     for i in config.interfaces() {
         for a in i.alt_settings() {
-            if a.class() == CLASS && a.subclass() == SUBCLASS && a.protocol() == PROTOCOL {
+            if a.class() == CLASS && a.subclass() == SUBCLASS && a.protocol() == protocol {
                 return Some(a.interface_number());
             }
         }
@@ -97,9 +98,12 @@ pub fn scan() -> Result<Vec<Seen>, String> {
                     pid,
                     why: e.to_string(),
                 }),
-                Ok(dev) => match fastboot_interface(&dev) {
+                Ok(dev) => match interface_in(&dev, PROTOCOL) {
                     Some(n) => out.push(Seen::Fastboot(found(&d, n))),
-                    None => out.push(Seen::Other { vid, pid, product }),
+                    None => {
+                        let adb = interface_in(&dev, ADB_PROTOCOL).map(|n| found(&d, n));
+                        out.push(Seen::Other { vid, pid, product, adb })
+                    }
                 },
             }
             continue;
@@ -119,10 +123,11 @@ pub fn scan() -> Result<Vec<Seen>, String> {
                         pid,
                         why: e.to_string(),
                     }),
-                    Ok(()) => out.push(Seen::Other { vid, pid, product }),
+                    Ok(()) => out.push(Seen::Other { vid, pid, product, adb: Some(found(&d, n)) }),
                 }
             }
-            _ => out.push(Seen::Other { vid, pid, product }),
+            Some(n) => out.push(Seen::Other { vid, pid, product, adb: Some(found(&d, n)) }),
+            None => out.push(Seen::Other { vid, pid, product, adb: None }),
         }
     }
     Ok(out)
@@ -159,6 +164,60 @@ pub fn watch(mut seen: impl FnMut(Result<Vec<Seen>, String>) -> bool) -> Result<
             Poll::Pending => std::thread::park(),
         }
     }
+}
+
+/// Wait for what `pick` finds among the devices on this computer, rescanning on each USB arrival or departure (nusb's hotplug stream, as `watch`), never on a timer; `deadline` is the one bound, how long a person is told the phone has to come back before the tool says it has not (a phone restarting into its bootloader or into ferros reappears within about a minute).
+pub fn wait<T>(deadline: std::time::Duration, mut pick: impl FnMut(&[Seen]) -> Option<T>) -> Result<T, String> {
+    use std::task::{Context, Poll};
+    let end = std::time::Instant::now() + deadline;
+    let mut stream = Box::pin(nusb::watch_devices().map_err(|e| format!("watching USB devices: {e}"))?);
+    if let Some(t) = pick(&scan()?) {
+        return Ok(t);
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match futures_core::Stream::poll_next(stream.as_mut(), &mut cx) {
+            Poll::Ready(Some(_)) => {
+                if let Some(t) = pick(&scan()?) {
+                    return Ok(t);
+                }
+            }
+            Poll::Ready(None) => return Err("the USB watch ended".into()),
+            Poll::Pending => {
+                let now = std::time::Instant::now();
+                if now >= end {
+                    return Err(format!("nothing came back on USB in A#{} s", deadline.as_secs()));
+                }
+                std::thread::park_timeout(end - now);
+            }
+        }
+    }
+}
+
+/// The phone in fastboot with this serial, once it is there (after a `reboot-bootloader` or an ADB `reboot:bootloader`).
+pub fn wait_fastboot(serial: &str, deadline: std::time::Duration) -> Result<Found, String> {
+    wait(deadline, |seen| {
+        seen.iter().find_map(|s| match s {
+            Seen::Fastboot(f) if serial.is_empty() || f.serial == serial => Some(f.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// A phone in Android with its ADB interface up: the first one seen.
+pub fn wait_adb(deadline: std::time::Duration) -> Result<Found, String> {
+    wait(deadline, |seen| {
+        seen.iter().find_map(|s| match s {
+            Seen::Other { adb: Some(f), .. } => Some(f.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// A device running ferros, once it has enumerated.
+pub fn wait_ferros(deadline: std::time::Duration) -> Result<(), String> {
+    wait(deadline, |seen| seen.iter().any(|s| matches!(s, Seen::Ferros { .. })).then_some(()))
 }
 
 /// Every phone in fastboot on this computer.

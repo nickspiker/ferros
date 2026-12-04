@@ -13,6 +13,17 @@ const VENDOR_REQ_SESSION: u8 = 0x5D;
 const QUEUE_DEPTH: usize = 4;
 const QUEUE_PIECE: usize = 1 << 17;
 
+/// The device's sysfs name (`1-2.2`), which `FERROS_PORT` picks by: Linux only, since no other system has sysfs (elsewhere `FERROS_PORT` matches nothing, and `FERROS_BUS` or a single device is the way).
+#[cfg(target_os = "linux")]
+fn sysfs_name(d: &nusb::DeviceInfo) -> Option<String> {
+    d.sysfs_path().file_name().map(|n| n.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sysfs_name(_d: &nusb::DeviceInfo) -> Option<String> {
+    None
+}
+
 pub struct UsbLink {
     interface: nusb::Interface,
     ep_out: u8,
@@ -47,7 +58,7 @@ impl UsbLink {
                 d.vendor_id() == FERROS_VID
                     && d.product_id() == FERROS_PID
                     && bus.is_none_or(|b| d.bus_number() == b)
-                    && port.as_deref().is_none_or(|p| d.sysfs_path().file_name().is_some_and(|n| n == p))
+                    && port.as_deref().is_none_or(|p| sysfs_name(d).is_some_and(|n| n == p))
             })
             .ok_or_else(|| {
                 format!("No device found with VID={FERROS_VID:04x} PID={FERROS_PID:04x}")
