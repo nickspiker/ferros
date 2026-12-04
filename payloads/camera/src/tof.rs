@@ -283,6 +283,16 @@ impl<'a> Tof<'a> {
         self.send_xtalk()
     }
 
+    /// ST's `set_integration_time_ms`: how long each frame's laser and SPADs run, 2 to 1000 ms (ST's bounds; the default 5), within the frame's period; longer reaches darker targets (the range grows about with its square root) and costs its share of the laser's time.
+    pub fn integration(&self, ms: u32) -> Result<(), &'static str> {
+        if !(2..=1000).contains(&ms) {
+            return Err("an integration time outside ST's 2 to 1000 ms");
+        }
+        let mut d = self.dci_read(0x545C, 20)?;
+        d[..4].copy_from_slice(&(ms * 1000).to_le_bytes());
+        self.dci_write(0x545C, &d)
+    }
+
     /// ST's `set_ranging_frequency_hz`: frames a second, the variable's second byte (ST allows 1 to 60 at 4 x 4, 1 to 15 at 8 x 8).
     pub fn rate(&self, hz: u8) -> Result<(), &'static str> {
         let mut f = self.dci_read(0x5458, 4)?;
@@ -520,6 +530,8 @@ static mut STACK: [u8; 1 << 16] = [0; 1 << 16];
 
 /// The session's rate (RANGE_OPEN's byte; 8 if none), read by the thread as it boots: reads a second, or with bit 7 set the seconds between reads (`period_of`).
 static RATE: AtomicU64 = AtomicU64::new(1 << 3);
+/// The session's integration time, ms (RANGE_OPEN's third byte, times 4; 0 ST's default 5 ms): the laser on for that long each frame (the owner, 2026-12-03: "can we shine it so I can look with my cam"; and the range on dark targets).
+static INTEGRATION: AtomicU64 = AtomicU64::new(0);
 /// The chip's own rate while reads are cycled thru sleep: its fastest at 8 x 8, so each read's frame comes soonest and the stop after it waits the least (at the session's own 1 Hz the stop waited most of a period: 377 ms of a 554 ms cycle, 2026-12-03).
 const CYCLE_CHIP_HZ: u8 = 15;
 
@@ -559,8 +571,9 @@ pub fn generation() -> u8 {
 }
 
 /// RANGE_OPEN: the session started (its thread spawned) at `hz` frames a second unless one runs or boots already. False when one could not be started (a thread refused).
-pub fn open(g: u64, hz: u8) -> bool {
+pub fn open(g: u64, hz: u8, integration: u8) -> bool {
     RATE.store(if hz == 0 { 1 << 3 } else { hz as u64 }, Ordering::Release);
+    INTEGRATION.store(integration as u64 * 4, Ordering::Release);
     match STATE.load(Ordering::Acquire) {
         BOOTING | RANGING => true,
         _ => {
@@ -655,6 +668,13 @@ extern "C" fn session(g: u64) -> ! {
         let asked = RATE.load(Ordering::Acquire);
         let (period, cycled, rate) = period_of(asked, hz);
         t.rate(if cycled { CYCLE_CHIP_HZ } else { rate as u8 })?;
+        // The integration asked for, within the frame's period less ST's overhead (a cycle's chip period is 1/15 s, a continuous session's 1/rate); ST's default otherwise.
+        let integration = INTEGRATION.load(Ordering::Acquire);
+        let chip_period_ms = if cycled { 1000 / CYCLE_CHIP_HZ as u64 } else { 1000 / rate };
+        if integration != 0 {
+            // WHY the bound: ST refuses an integration past the period less about 7 ms of its own; the byte is the caller's word.
+            t.integration(integration.min(chip_period_ms - 8).max(2) as u32)?;
+        }
         if !cycled {
             t.start()?;
         }

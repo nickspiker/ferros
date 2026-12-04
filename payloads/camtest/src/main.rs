@@ -122,7 +122,8 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
     if arg(3) == 17 {
         let frames = if arg(0) == 0 { 64 } else { arg(0) as u32 };
         let mut r = [0u8; 4];
-        let n = call(ep, &[14, arg(5)], &mut r);
+        // The seventh byte: the integration time in units of 4 ms (0 the chip's default 5 ms): the laser on for that long each frame.
+        let n = call(ep, &[14, arg(5), arg(6)], &mut r);
         let generation = if n != ERR && n >= 2 { r[1] } else { 0 };
         say!(g, "camtest: RANGE_OPEN answered A#{} (generation A#{generation}) in A#{} ms\n", if n == ERR { 0xEEE } else { r[0] as u64 }, ferros_sys::us_since(t1) / 1000);
         let mut after = 0u32;
