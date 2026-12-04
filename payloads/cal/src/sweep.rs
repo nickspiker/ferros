@@ -2,7 +2,7 @@
 //!
 //! - **Floor**: the glass black, two fresh raw samples (`cal: sweep floor`).
 //! - **Full fields** (version 4): the whole window white, then red, green and blue alone, two fresh samples each (`cal: sweep white`, `white-red`, `white-green`, `white-blue`), then black: each primary's total leak, for the normalisation.
-//! - **Find** (version 3, owner: "can do horizontal and vertical bands too"): white vertical bands the coarse size wide (`COARSE_LOG`: a 32nd of the width) down the whole top third, stepped across the width, then horizontal bands the coarse size tall across the whole width, stepped down the top third, each shown alone on black, two fresh samples each (`cal: sweep band v|h`); the band whose response (version 5: raw float 0, the lux, less the floor's, the sum of floats 1 to 6 the tiebreak) is largest gives the column, then the row: the sensor's centre.
+//! - **Centre** (version 7; owner, 2026-12-04: "Shouldn't need to re zebra the whole screen. we know the area of interest."): the sensor's measured centre (`CENTRE`), scaled to this glass; the band find of versions 3 to 6 is gone.
 //! - **Grid** (version 6, from the measured run on the Pro, 2026-12-03: nothing above the noise past 84 px from the centre): fine squares (`FINE_LOG`: a 64th of the width, 21 px) on a pitch of their size over the square `GRID_HALF` squares (168 px) each side of the centre, 16 by 16, each red, then green, then blue alone at the panel's full code, two fresh samples each (`cal: sweep red|green|blue`), the host averaging.
 //! - **End**: the whole grid, then `cal: sweep done: grid`; no end test, the extent being the measured reach with margin. A finger landing anywhere in the window, or the window going behind (the controls shown), stops it (`cal: sweep stopped at grid position ...: a finger or the controls`).
 //!
@@ -17,14 +17,12 @@ use core::fmt::Write;
 use core::sync::atomic::Ordering;
 use ferros_sys::window;
 
-/// The coarse patch, a 2^-5 of the width (42 px on the Pro), and the fine, a 2^-6 (21 px), half of it (version 5, the owner's).
-const COARSE_LOG: u32 = 5;
+/// The grid's squares, a 2^-6 of the width (21 px on the Pro; version 5, the owner's).
 const FINE_LOG: u32 = 6;
-/// The raw report's floats the leak is read on (version 5, from the Pro's first sweep, 2026-12-03): float 0, the lux, first; the channel counts, floats 1 to 6 in quarter steps, summed, as the tiebreak. Floats 3 to 6 alone stayed at single quarter steps and found no band.
-const LUX: usize = 0;
-const COUNTS: core::ops::Range<usize> = 1..7;
-/// The least noise on the counts' sum: a quarter count, their step.
-const SUM_STEP: f32 = 0.25;
+/// The front sensor's centre, measured: x 399, y 189 on the Pro's 1344 by 2992 glass (`CENTRE_ON`), by Cal's sweep on 2026-12-03 evening (its band find, at the top stop with the gain cap at 11), inside Google's registry histogram rectangle for it (335 to 465 by 120 to 270).
+/// Scaled by the window's width and height, so another panel's glass keeps the same fraction.
+const CENTRE: (u64, u64) = (399, 189);
+const CENTRE_ON: (u64, u64) = (1344, 2992);
 /// The grid reaches this many fine squares each side of the centre: 8, 168 px on the Pro, twice the measured reach (nothing above the noise past 84 px, 2026-12-03).
 const GRID_HALF: usize = 1 << 3;
 /// The panel's top code in a `BAKED` pixel's channel (the display's bake.rs `TOP`), and the no-dither bit.
@@ -144,22 +142,7 @@ impl Sweep {
     }
 }
 
-/// A sample's response over the floor: the lux (float `LUX`) less the floor's, and the counts' sum (floats `COUNTS`) less the floor's.
-fn response(b: &light::Block, floor: (f32, f32)) -> (f32, f32) {
-    (b.raw[LUX] - floor.0, COUNTS.map(|i| b.raw[i]).sum::<f32>() - floor.1)
-}
-
-/// Whether response `a` is above `b`: the lux first, the counts' sum when the lux ties.
-fn above(a: (f32, f32), b: (f32, f32)) -> bool {
-    a.0 > b.0 || (a.0 == b.0 && a.1 > b.1)
-}
-
-/// Whether a response rose past the floor's noise on either.
-fn rose(r: (f32, f32), noise: (f32, f32)) -> bool {
-    r.0 > noise.0 || r.1 > noise.1
-}
-
-/// The sweep, whole: floor, full fields, find, grid, done; the caller draws the working window again after.
+/// The sweep, whole: floor, full fields, grid about the measured centre, done; the caller draws the working window again after.
 pub fn run(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) {
     let mut sw = Sweep { grants, display, base, w, h, view: *view, stamped: false, lit: None, shown_at: 0, last: 0, at: 0 };
     let stop = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
@@ -193,15 +176,6 @@ fn sweep(sw: &mut Sweep) -> Result<(), Stopped> {
     for b in &floor {
         sw.line("floor", b);
     }
-    let mut mean = [0f32; light::FLOATS];
-    for i in 0..light::FLOATS {
-        mean[i] = (floor[0].raw[i] + floor[1].raw[i]) * 0.5;
-    }
-    let sums = [COUNTS.map(|i| floor[0].raw[i]).sum::<f32>(), COUNTS.map(|i| floor[1].raw[i]).sum::<f32>()];
-    let base = (mean[LUX], (sums[0] + sums[1]) * 0.5);
-    let d = (sums[0] - sums[1]).abs() * 2.;
-    // WHY the floor of a quarter count on the sum: the counts come in quarter steps, and a floor whose two samples agree would read a single step's flicker as light, so the find would take a single step's flicker for the sensor.
-    let noise = ((floor[0].raw[LUX] - floor[1].raw[LUX]).abs() * 2., if d < SUM_STEP { SUM_STEP } else { d });
     // The full fields (owner, 2026-12-03): white, then each primary alone, over the whole window, two fresh samples each, then black again: each primary's total leak, for the normalisation.
     for (name, code) in [("white", WHITE), ("white-red", PRIMARIES[0].1), ("white-green", PRIMARIES[1].1), ("white-blue", PRIMARIES[2].1)] {
         sw.show_box(0, 0, w as i64, h as i64, code);
@@ -212,43 +186,9 @@ fn sweep(sw: &mut Sweep) -> Result<(), Stopped> {
     sw.lit.take();
     Surf::fill64(window::PORCH, (w * h) as u64, 0);
     sw.present((0, 0, w, h));
-    // Find (owner, 2026-12-03: "can do horizontal and vertical bands too"): white vertical bands a coarse patch wide down the whole top third, stepped across the width, give the column; then white horizontal bands a coarse patch tall across the whole width, stepped down the top third, give the row.
-    let coarse = w >> COARSE_LOG;
-    let third = (h / 3) as i64;
-    let mut best_v = ((f32::MIN, f32::MIN), 0usize);
-    let mut x = 0;
-    while x < w {
-        if let Some((cx, _)) = sw.show_box(x as i64, 0, (x + coarse) as i64, third, WHITE) {
-            for b in sw.fresh(2)? {
-                sw.line(&alloc::format!("band v at A#{cx} s A#{coarse}"), &b);
-                let r = response(&b, base);
-                if above(r, best_v.0) {
-                    best_v = (r, cx);
-                }
-            }
-        }
-        x += coarse;
-    }
-    let mut best = ((f32::MIN, f32::MIN), best_v.1, 0usize);
-    let mut y = 0;
-    while (y as i64) < third {
-        if let Some((_, cy)) = sw.show_box(0, y as i64, w as i64, (y + coarse) as i64, WHITE) {
-            for b in sw.fresh(2)? {
-                sw.line(&alloc::format!("band h at A#{cy} s A#{coarse}"), &b);
-                let r = response(&b, base);
-                if above(r, best.0) {
-                    best = (r, best_v.1, cy);
-                }
-            }
-        }
-        y += coarse;
-    }
-    if !rose(best_v.0, noise) || !rose(best.0, noise) {
-        sw.say(&alloc::format!("cal: sweep find: no band rose above the floor's noise on raw float A#{LUX} or the sum of floats A#{} to A#{}; no centre, stopped\n", COUNTS.start, COUNTS.end - 1));
-        return Ok(());
-    }
-    let (cx, cy) = (best.1 as i64, best.2 as i64);
-    sw.say(&alloc::format!("cal: sweep centre x A#{cx} y A#{cy}: raw float A#{LUX} {} and the sum of floats A#{} to A#{} {} over the floor (column), {} and {} (row)\n", best_v.0 .0, COUNTS.start, COUNTS.end - 1, best_v.0 .1, best.0 .0, best.0 .1));
+    // The sensor's centre, measured (version 7; owner, 2026-12-04: "Shouldn't need to re zebra the whole screen. we know the area of interest."), in this glass's pixels.
+    let (cx, cy) = ((CENTRE.0 * w as u64 / CENTRE_ON.0) as i64, (CENTRE.1 * h as u64 / CENTRE_ON.1) as i64);
+    sw.say(&alloc::format!("cal: sweep centre x A#{cx} y A#{cy} (measured on the Pro, x A#{} y A#{} of A#{} by A#{})\n", CENTRE.0, CENTRE.1, CENTRE_ON.0, CENTRE_ON.1));
     // The grid (version 6, from the measured run: nothing read above the noise past 84 px from the centre): fine squares on a pitch of their own size over the square `GRID_HALF` squares each side of the centre, each red, then green, then blue alone. No end test: the extent is the measured reach with margin.
     let fine = w >> FINE_LOG;
     let side = GRID_HALF << 1;
