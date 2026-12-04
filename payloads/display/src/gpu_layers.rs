@@ -166,7 +166,6 @@ pub fn record() -> Compiled {
     let (x0, x1) = (r0 & low, r1 & low);
     let (c0, c1) = (ssa::uniform(slot::CLIP, 0), ssa::uniform(slot::CLIP, 1));
     let odt: [F; 9] = core::array::from_fn(|k| F::from_bits(ssa::uniform(slot::ODT + (k / 2) as u8, (k % 2) as u8)));
-    let sc = ssa::uniform(slot::SCREEN, 1);
     for q in 0..PX {
         let j = U::splat(q * wg) + i;
         let x = U::select(is_left, axis - U::splat(1) - j, axis + j);
@@ -224,13 +223,9 @@ pub fn record() -> Compiled {
             let cg = under(flo >> 16, acc[1]);
             let cb = under(fhi & low, acc[2]);
             let flag = U::select(pass, zero, fhi >> 16) & U::splat(1);
-            let th = (ssa::load8(slot::BLUE, ((y & U::splat(15)) << 4) | (x & U::splat(15)), 0, 0) ^ (sc & U::splat(3))) & (flag - U::splat(1));
-            let code = |c: U, m: U| {
-                let s = c + th;
-                ((s >> 8) - (s >> 16)) & m
-            };
-            let (mr, mg, mb) = ((sc >> 8) & U::splat(0xFF), (sc >> 16) & U::splat(0xFF), sc >> 24);
-            let word = (code(cb, mb) << 24) | (code(cg, mg) << 14) | (code(cr, mr) << 4) | U::splat(3);
+            // 3. The present (gpu_kernel.rs `present`), the room's set alone.
+            let pr = crate::gpu_kernel::Present { light: slot::PLIGHT, code: slot::PCODE, mat: slot::MAT, mat_abs: None, blue: slot::BLUE, screen: slot::SCREEN };
+            let word = crate::gpu_kernel::present(&pr, [cr, cg, cb], flag, M::splat(false), x, y);
             ssa::store_at(slot::PHASE, at, 2, 0, word);
         });
     }

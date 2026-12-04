@@ -3,8 +3,8 @@
 //! Preference 11 (`PREF_WHITE`) picks one of three: absolute (E at the set stop, as always), the room's white point (a von Kries adaptation from E to the room's white in front of the ODT), or the white point and the white's level ("paper": the white at the illuminance over π, as a sheet of paper in the room, never below the stop the person set).
 //!
 //! The estimate, on a thread of its own (`thread`), asleep on the light mailbox's sequence word (a push wake at each publish, never a timer): on each new raw sample of the TMD3719 under the glass (the AoC's report, USF type 54; docs/SENSORS.md "The light mailbox"), each channel to gain 8 by its gain, the panel's own light at the sensor taken off (`leak`: the measured leak kernel times what the panel shows in that square centimetre now, at its brightness), then the measured 3 by 4 matrix to VSF RGB (`TO_VSF`), with a weight (`weight`) that lets go toward E where the counts are too few to trust or the light is a filament's.
-//! The adaptation, in the render thread's pass (main.rs, where the brightness preference rebuilds the bake): the cone gains and the white from `target`, the bake made again only when they moved by more than a just visible step (`Target::moved`), applied from the next composed frame; nothing animated, no ramp, no timer.
-//! A window that declares its colour absolute (ferros_sys `window::ABSOLUTE`) keeps E at the set stop (bake.rs `abs`): the camera's preview, a picture, a video.
+//! The adaptation, in the render thread's pass (main.rs, where the brightness preference sets the present): the cone gains and the white from `target`, every change taken (present.rs: the present stage's matrix and roll-off, no bake and no app told), applied from the next composed frame; nothing animated, no ramp, no timer, no gate.
+//! A window that declares its colour absolute (ferros_sys `window::ABSOLUTE`) keeps E at the set stop (present.rs, the absolute set): the camera's preview, a picture, a video.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ferros_sys::mailbox::{light, Got, Reader, LIGHT};
@@ -101,16 +101,13 @@ const IR_MID: f32 = 2.;
 const IR_SLOPE: f32 = (1 << 3) as f32;
 /// The paper white's softness at the person's stop, in stops (`target`): the softplus (x + √(x² + h²)) / 2 that keeps it never below the set stop with no kink there. It lifts the white h/2 (a 16th of a stop) over the set stop where the paper white equals it: 500 lux over a set 147 cd/m² gives 161, against 159 for the paper alone.
 const PAPER_SOFT: f32 = 1. / (1 << 3) as f32;
-/// The steps a rebake waits for (`Target::moved`): a cone gain moving by 2^-7 (under a just visible white point step, about 0.003 in r or g) or the white by a 32nd of a stop (the brightness slider's own step). Smaller moves are the sensor's quarter-count noise, and each rebake costs every app a whole frame (`EV_BAKE`) and the wallpaper a read from the vault.
-const GAIN_STEP: f32 = 1. / (1 << 7) as f32;
-const STOP_STEP: f32 = 1.;
 /// At most one console line in this many microseconds (2^20, about a second): the estimate for the Log page.
 const SAY_US: u64 = 1 << 20;
 
 /// The newest estimate, as f32 bits: the three cone gains already blended by the weight (L, M, S: the room's white over E's, luminance kept), the illuminance in lux, the weight. Written by `thread` alone, under `EST_SEQ` (odd while it writes).
 static EST: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 static EST_SEQ: AtomicU64 = AtomicU64::new(0);
-/// The panel's native peak now (cd/m², f32 bits), set by the render thread with each bake: the leak's scale.
+/// The panel's native peak now (cd/m², f32 bits), set by the render thread with each present: the leak's scale.
 pub static PANEL_NITS: AtomicU32 = AtomicU32::new(0);
 
 /// The room as the render thread takes it.
@@ -144,7 +141,7 @@ fn publish(e: &Est) {
     EST_SEQ.fetch_add(1, Ordering::AcqRel);
 }
 
-/// What the bake is made for: the white in 32nds of a stop below the brightest (main.rs `brightness_f`) and the cone gains.
+/// What the present is set for: the white in 32nds of a stop below the brightest (main.rs `brightness_f`) and the cone gains.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Target {
     pub v: f32,
@@ -152,10 +149,6 @@ pub struct Target {
 }
 
 impl Target {
-    /// Moved past a just visible step from `o`.
-    pub fn moved(&self, o: &Target) -> bool {
-        (self.v - o.v).abs() >= STOP_STEP || self.gains.iter().zip(&o.gains).any(|(a, b)| (a - b).abs() > GAIN_STEP)
-    }
     /// The adaptation, VSF RGB to VSF RGB: into cones (vsf `VSF_RGB2LMS`), each cone scaled by its gain (the room's white over E's, von Kries), back (vsf `LMS2VSF_RGB`). Rows by columns. The identity at gains 1.
     pub fn adapt(&self) -> [[f32; 3]; 3] {
         use vsf::colour::{LMS2VSF_RGB, VSF_RGB2LMS};
@@ -164,7 +157,7 @@ impl Target {
     }
 }
 
-/// The bake's target for white preference `mode` and brightness `b` (preference 3) under the newest estimate:
+/// The present's target for white preference `mode` and brightness `b` (preference 3) under the newest estimate:
 /// - absolute (0): the set stop, no adaptation;
 /// - the room's white point (1): the set stop, the estimate's gains;
 /// - paper (2): the gains, and the white raised from the set stop toward the illuminance over π (500 lux about 160 cd/m²) by the estimate's weight, in stops: s = s_set + w · softplus(s_paper − s_set), so never below the set stop and C∞ at it; then held under the brightest white by r · tanh(d / r), r the stops from the set one to the top, also C∞. A dark room (weight 0) leaves the set stop.
@@ -247,7 +240,7 @@ impl core::fmt::Write for Line {
     }
 }
 
-/// The estimate's thread (main.rs spawns it on husky, where the leak and the matrix were measured): asleep on the light mailbox's sequence word, a push wake at each publish; on each new raw sample while the white preference is not absolute, the estimate made and published, the render thread's bell rung when its target moved past a step, and at most one console line a second.
+/// The estimate's thread (main.rs spawns it on husky, where the leak and the matrix were measured): asleep on the light mailbox's sequence word, a push wake at each publish; on each new raw sample while the white preference is not absolute, the estimate made and published, the render thread's bell rung when its target moved at all (the present takes every change, present.rs), and at most one console line a second.
 pub extern "C" fn thread(grants: u64) -> ! {
     let say = |t: &[u8]| ferros_sys::console(grants, t);
     let mut token = [0u8; 32];
@@ -263,7 +256,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
     let lights: [f32; 256] = core::array::from_fn(|c| crate::odt::pow(c as f32 * (1. / 255.), gm));
     let mut words = [0u64; light::WORDS];
     let mut seq = r.seq();
-    let (mut last, mut said_at, mut rung) = (0u32, 0u64, Target { v: 0., gains: [1.; 3] });
+    let (mut last, mut said_at, mut rung) = (0u32, 0u64, Target { v: -1., gains: [1.; 3] });
     loop {
         seq = r.wait(seq, 0);
         let mode = ferros_sys::pref(ferros_sys::PREF_WHITE);
@@ -302,7 +295,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
         publish(&e);
         let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
         let t = target(mode, b);
-        if t.moved(&rung) {
+        if t != rung {
             rung = t;
             crate::ring_bell();
         }

@@ -510,7 +510,7 @@ extern "C" fn compbench_main(grants: u64, input: u64, input_len: u64) -> ! {
     }
     unsafe { BLOCK = base as usize };
     // The bake: the display's, white two stops under the E peak.
-    bake::set(0.25, 1.);
+    bake::set(0.25, 1., &bake::IDENTITY);
     let akita = ferros_sys::akita();
     let k = tables::gain(0.25);
     let t0 = ferros_sys::now();

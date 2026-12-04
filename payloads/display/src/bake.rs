@@ -1,14 +1,14 @@
-//! The bake (COMPOSITOR.md "Baked"; owner, 2026-11-12: "if the GPU touches it last and we precompute the tanh highlight colours for all elements then it's a straight thru render and a sqrt to get the gamma close (we'd bake the diff in the precomputed colours but that makes the last step a sqrt instead)").
+//! The display's own bake (COMPOSITOR.md "The present"; until 2026-12-04 "Baked"): since the present stage (present.rs) the identity, every working value to its g2t code and nothing more.
 //!
-//! Every pixel the display composes is in the panel's own codes: VSF RGB working values (gamma 2, white at Q14) thru the roll-off (tanh in root space, white at its share of the peak), the ODT to the panel's primaries (E's gains in its row sums) and the panel's 1/2.19, as a fraction of the panel's top code in Q16 (65535 is code 255.996 of the 8-bit link, `b >> 8` the code, its low byte the fraction the dither spends). The owner's last step, the root, is in the bake too: the canvas has always held roots (gamma 2 working values, fluor's g2t codes), so compositing stays where it was, in root space after the roll-off, and the present is only the dither and the pack (neon.rs `present_pack`).
+//! The canvas, every surface the display composes and every colour it draws hold g2t codes: each channel 2^16 · tanh(v) of its working value v (VSF RGB, gamma 2, white 1), premultiplied over black, the fourth lane the pixel's α or its flags. That is fluor's G2t16 light over black (its α less its darkness, a channel), so a fluor window's pixels go in by a subtraction, and every other working value by this bake: the roll-off at gain 1 (tanh, the field's own headroom above white), no matrix, the code's root (the power 1/2) of a light that is the square of the code, at the code's own scale (`IDENTITY_M`). The panel's roll-off, its ODT, the room's adaptation and its power law are the present's, once a frame (present.rs).
 //!
-//! What it costs: once per colour (`px`, `rgb8`: the theme's palette, the inks, the glows, at each draw op), once per image (`working_row`, `g2t_row`, `codes_row`: the icons as they are built, the wallpaper as it loads, the console's rows as they decode), per frame only for a window whose surface is not baked (format 0 or 1). A brightness change bakes everything again (the render thread's `rebake`, the windows' `EV_BAKE`); the owner, 2026-11-12: "I don't particularly plan on putting quick brightness changing in the UI".
+//! Op 65 hands out this bake's numbers (k 1, m `IDENTITY_M`, g 1/2), so an app that still bakes its frames (`BAKED`, a capsule from before 2026-12-04, Lumis's own frame, Mahere's kernel) makes exactly the g2t codes the canvas holds: working values pass thru, and a `BAKED` window is taken as it is. The numbers never change (`generation` stays), so no window ever hears `EV_BAKE` from a brightness or a room change.
+//! A bake for other numbers (`set`) is kept for compbench, whose benches bake the old way.
 //!
-//! The parameters live in two slots, the one in use and the one the next change is built in, with a generation: a reader takes the slot in use for one draw or one row and never holds it across a change (`now`).
-//! Since 2026-12-04 a second pair holds the absolute windows' bake (`abs`): with the white preference other than absolute the room's bake carries the room's adaptation and white (ambient.rs), and a window that declares its colour absolute (ferros_sys `window::ABSOLUTE`, the camera's preview, a picture, a video) keeps E at the set stop thru the ODT alone.
+//! What it costs: once per colour (`px`, `rgb8`), once per image (`working_row`, `g2t_row`, `codes_row`), per frame only for a window shown in working values (format 0); a fluor window (format 1) is a subtraction a channel (`g2t_row`).
 
 use crate::{neon, odt};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// One brightness's bake.
 pub struct Bake {
@@ -16,9 +16,11 @@ pub struct Bake {
     pub odt: neon::Odt,
     /// The roll-off's gain on a working value (white 1): atanh(√(white / peak)).
     pub k: f32,
-    /// The ODT, panel rows by VSF columns (odt.rs `odt`), after the room's adaptation (ambient.rs) for the room's bake: what op 65 hands an app.
+    /// The matrix, panel rows by VSF columns: `IDENTITY_M` for the display's own, the ODT after an adaptation for compbench's; what op 65 hands an app.
     pub m: [[f32; 3]; 3],
-    /// One over the panel's gamma.
+    /// The identity (`set_identity`): fluor's pixels and the wallpaper's codes go in by integer steps (`g2t_ptr`, `codes_in_place`), exactly.
+    pub id: bool,
+    /// The code's power: one over the panel's gamma, 1/2 for the identity.
     pub g: f32,
     /// Each 8-bit gamma 2 code's light (c / 255 the working value): the palette's (`rgb8`).
     l8: *const f32,
@@ -47,19 +49,15 @@ const TABLE_LEN: usize = 256 + CODE_STEPS + 2 + UNP_STEPS + 1 + UNV_STEPS + 1;
 /// The baked code at the panel's peak: the old present's Q4 top (16368, 1023 × 16) times four, so a code means what it did.
 pub const TOP: f32 = 65472.;
 
-/// The bakes' slots: 0 and 1 the room's (every pixel the display bakes for itself, and every window not absolute), 2 and 3 the absolute windows' (`abs`, ambient.rs), each pair the one in use and the one the next change is built in.
-static mut SLOTS: [Option<Bake>; 4] = [None, None, None, None];
-/// The room's slot in use.
+/// The bakes' slots: the one in use and the one the next `set` is built in (compbench's; the display's identity is built once, in slot 0).
+static mut SLOTS: [Option<Bake>; 2] = [None, None];
+/// The slot in use.
 static NOW: AtomicUsize = AtomicUsize::new(0);
-/// The absolute windows' slot in use (2 or 3), while they have a bake of their own (`ABS_ON`).
-static ABS_NOW: AtomicUsize = AtomicUsize::new(2);
-/// Whether the absolute windows have a bake of their own (the white preference not absolute: SETTINGS.md "The display's white"); else they take the room's, which is then E at the set stop.
-static ABS_ON: AtomicBool = AtomicBool::new(false);
-/// Counts every bake set, the room's and the absolute windows' alike (they change in the same pass): a cache made under another generation is stale.
+/// Counts every bake set: a cache made under another generation is stale. The display's moves once, at start.
 static GEN: AtomicU32 = AtomicU32::new(0);
-/// The four slots' light tables (`Bake::light`), allocated once at start (4 × 128 KiB, before the heap's mark), and their palette and code tables (`Bake::l8`, `Bake::code`: 17 KiB each, with the unbake's). On the heap, not in the `Bake`: the display's first thread has a 64 KiB stack, and a `Bake` built there with its tables in it ran past it (2026-11-12, the first start on the 8a: a permission fault at sp).
-static mut LIGHTS: [usize; 4] = [0; 4];
-static mut TABLES: [usize; 4] = [0; 4];
+/// The slots' light tables (`Bake::light`, 2 × 128 KiB) and their palette, code and unbake tables (`Bake::l8`, `Bake::code`, ...), allocated once (before the heap's mark). On the heap, not in the `Bake`: the display's first thread has a 64 KiB stack, and a `Bake` built there with its tables in it ran past it (2026-11-12, the first start on the 8a: a permission fault at sp).
+static mut LIGHTS: [usize; 2] = [0; 2];
+static mut TABLES: [usize; 2] = [0; 2];
 
 /// The bake in use. Its slot is rebuilt only by the second `set` after this one, so a reader holds it for a draw or a row, never across frames.
 #[inline]
@@ -68,45 +66,21 @@ pub fn now() -> &'static Bake {
     unsafe { (*(&raw const SLOTS))[NOW.load(Ordering::Acquire)].as_ref().unwrap_unchecked() }
 }
 
-/// The bake an absolute window is made with (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04: "think about camera and how we may want to honor absolute profiles and not honor the screen rendering preferences but only for that window section"): E at the person's set stop thru the ODT alone, on the panel setting the room's bake chose. The room's own while the white preference is absolute.
-#[inline]
-pub fn abs() -> &'static Bake {
-    if !ABS_ON.load(Ordering::Acquire) {
-        return now();
-    }
-    // SAFETY: `set_abs` fills its slot before `ABS_NOW` and `ABS_ON` publish it; a slot is rebuilt only by the second `set_abs` after.
-    unsafe { (*(&raw const SLOTS))[ABS_NOW.load(Ordering::Acquire)].as_ref().unwrap_unchecked() }
-}
-
-/// The bake before the one in use (its slot is the other, and stays as it was until the next `set`): what a re-bake undoes (main.rs `wall_rebake_rows`). At start, the one in use.
-#[inline]
-pub fn before() -> &'static Bake {
-    // SAFETY: as `now`; a slot never filled (the first `set` only) falls back to the one in use.
-    unsafe {
-        let slots = &*(&raw const SLOTS);
-        let i = NOW.load(Ordering::Acquire);
-        slots[i ^ 1].as_ref().unwrap_or_else(|| slots[i].as_ref().unwrap_unchecked())
-    }
-}
-
 /// The bake's generation: every `set` moves it.
 #[inline]
 pub fn generation() -> u32 {
     GEN.load(Ordering::Acquire)
 }
 
-/// The identity: no adaptation (the absolute white, and every bake until 2026-12-04).
+/// No adaptation (compbench's `set`).
+#[allow(dead_code)]
 pub const IDENTITY: [[f32; 3]; 3] = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 
-/// A new room bake for `white` and the E peak it rolls off into (main.rs `brightness`), its working colours first thru `adapt` (VSF RGB to VSF RGB, the room's von Kries, ambient.rs; `IDENTITY` for none), built into the slot not in use and then made current. The render thread's, at start (before anything is drawn) and at a change of the brightness or the room.
+/// A bake for `white` and the E peak it rolls off into, its working colours first thru `adapt` (`IDENTITY` for none), built into the slot not in use and then made current: compbench's benches of the old present (the display's own is `set_identity`).
+#[allow(dead_code)]
 pub fn set(white: f32, peak_e: f32, adapt: &[[f32; 3]; 3]) {
     unsafe {
-        if LIGHTS[0] == 0 {
-            for k in 0..4 {
-                LIGHTS[k] = alloc::vec![0u16; 1 << 16].leak().as_mut_ptr() as usize;
-                TABLES[k] = alloc::vec![0f32; TABLE_LEN].leak().as_mut_ptr() as usize;
-            }
-        }
+        alloc_tables();
         let first = (*(&raw const SLOTS))[0].is_none();
         let s = if first { 0 } else { NOW.load(Ordering::Acquire) ^ 1 };
         build(s, white, peak_e, adapt);
@@ -115,29 +89,44 @@ pub fn set(white: f32, peak_e: f32, adapt: &[[f32; 3]; 3]) {
     }
 }
 
-/// The absolute windows' own bake (`abs`) for `white` and the E peak the room's bake chose, no adaptation: before the room's `set` of the same pass, whose generation covers both.
-pub fn set_abs(white: f32, peak_e: f32) {
+/// Slot `s` built for `white`, `peak_e` and `adapt` (the tables `set` allocated): the roll-off's gain for that white, the ODT after the adaptation, the panel's power law.
+unsafe fn build(s: usize, white: f32, peak_e: f32, adapt: &[[f32; 3]; 3]) {
+    let o = odt::odt();
+    // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
+    let m: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| o[r][0] * adapt[0][c] + o[r][1] * adapt[1][c] + o[r][2] * adapt[2][c]));
+    unsafe { build_kmg(s, odt::roll_off(white, peak_e), m, 1. / odt::panel_gamma()) };
+}
+
+/// The identity's matrix: the code's own scale, (2^16 / `TOP`)² on the diagonal, so a light l codes as `TOP` · √(l · (2^16 / TOP)²) = 2^16 · √l, the g2t code of the working value whose light it is (`set_identity`).
+pub const IDENTITY_M: [[f32; 3]; 3] = {
+    const S: f32 = (65536. / TOP) * (65536. / TOP);
+    [[S, 0., 0.], [0., S, 0.], [0., 0., S]]
+};
+
+/// The display's bake, the identity (the module's head): built once at start, before anything is drawn, and never again.
+pub fn set_identity() {
     unsafe {
-        let s = if (*(&raw const SLOTS))[2].is_none() { 2 } else { ABS_NOW.load(Ordering::Acquire) ^ 1 };
-        build(s, white, peak_e, &IDENTITY);
-        ABS_NOW.store(s, Ordering::Release);
-        ABS_ON.store(true, Ordering::Release);
+        alloc_tables();
+        build_kmg(0, 1., IDENTITY_M, 0.5);
+        NOW.store(0, Ordering::Release);
+        GEN.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-/// The absolute windows back on the room's bake (the white preference absolute again).
-pub fn abs_follow() {
-    ABS_ON.store(false, Ordering::Release);
+unsafe fn alloc_tables() {
+    unsafe {
+        if LIGHTS[0] == 0 {
+            for k in 0..2 {
+                LIGHTS[k] = alloc::vec![0u16; 1 << 16].leak().as_mut_ptr() as usize;
+                TABLES[k] = alloc::vec![0f32; TABLE_LEN].leak().as_mut_ptr() as usize;
+            }
+        }
+    }
 }
 
-/// Slot `s` built for `white`, `peak_e` and `adapt` (the tables `set` allocated).
-unsafe fn build(s: usize, white: f32, peak_e: f32, adapt: &[[f32; 3]; 3]) {
+/// Slot `s` built for the roll-off's gain `k`, the matrix `m` (panel rows by VSF columns) and the code's power `g`.
+unsafe fn build_kmg(s: usize, k: f32, m: [[f32; 3]; 3], g: f32) {
     unsafe {
-        let k = libm::atanh(libm::sqrt((white / peak_e).min(0.999) as f64)) as f32;
-        let o = odt::odt();
-        // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
-        let m: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| o[r][0] * adapt[0][c] + o[r][1] * adapt[1][c] + o[r][2] * adapt[2][c]));
-        let g = 1. / odt::panel_gamma();
         let (l8, rest) = core::slice::from_raw_parts_mut(TABLES[s] as *mut f32, TABLE_LEN).split_at_mut(256);
         let (code, rest) = rest.split_at_mut(CODE_STEPS + 2);
         let (to_p, to_v) = rest.split_at_mut(UNP_STEPS + 1);
@@ -162,7 +151,7 @@ unsafe fn build(s: usize, white: f32, peak_e: f32, adapt: &[[f32; 3]; 3]) {
         }
         // Made in its slot, not on the stack and moved there.
         let slot = &mut (*(&raw mut SLOTS))[s];
-        *slot = Some(Bake { odt: odt::odt_tables_m(white, peak_e, m), k, m, g, l8: l8.as_ptr(), code: code.as_ptr(), light: light.as_mut_ptr(), white: [0; 3], to_p: to_p.as_ptr(), to_v: to_v.as_ptr(), inv: invert(&m) });
+        *slot = Some(Bake { odt: odt::odt_tables_kmg(k, m, g), id: k == 1. && g == 0.5 && m == IDENTITY_M, k, m, g, l8: l8.as_ptr(), code: code.as_ptr(), light: light.as_mut_ptr(), white: [0; 3], to_p: to_p.as_ptr(), to_v: to_v.as_ptr(), inv: invert(&m) });
         let b = slot.as_mut().unwrap_unchecked();
         let w = b.px([1., 1., 1.]);
         b.white = [w as u32 & 0xFFFF, (w >> 16) as u32 & 0xFFFF, (w >> 32) as u32 & 0xFFFF];
@@ -283,6 +272,10 @@ impl Bake {
 
     /// `g2t_row`'s work on `n` pixels from `src` into `dst`, which may be the same: each block of 16 is read whole before it is written.
     unsafe fn g2t_ptr(&self, src: *const u64, dst: *mut u64, n: usize) {
+        if self.id {
+            unsafe { g2t_identity(src, dst, n) };
+            return;
+        }
         let light = unsafe { core::slice::from_raw_parts(self.light, 1 << 16) };
         let mut x = 0;
         while x < n {
@@ -310,6 +303,10 @@ impl Bake {
 
     /// A row of opaque pixels whose lanes hold 16-bit g2t codes (the wallpaper as the loader puts it, red in bits 0-15) baked in place, α whole.
     pub fn codes_in_place(&self, row: &mut [u64]) {
+        // The identity: the codes are what the canvas holds, and the loader set every pixel opaque.
+        if self.id {
+            return;
+        }
         let light = unsafe { core::slice::from_raw_parts(self.light, 1 << 16) };
         let n = row.len();
         let mut x = 0;
@@ -363,6 +360,30 @@ impl Bake {
                 (a + (b - a) * (x - i as f32) + 0.5) as u16 as u64
             };
             *p = (*p & 0xFFFF << 48) | w(0) | w(1) << 16 | w(2) << 32;
+        }
+    }
+}
+
+/// fluor's G2t16 pixels (α in bits 48-63, each channel's premultiplied darkness, R in bits 32-47) into g2t codes, `n` from `src` into `dst` (which may be `src`): each channel α − darkness (its light over black, the code itself), red to bits 0-15, the fourth lane the transparency (16384 − α/4, Q14, in bits 49-62: the see-through bit where α is 0), eight at a time.
+/// WHY the saturating subtract: the pixels may be another process's (a window's surface), and darkness ≤ α is fluor's invariant there, not one the display can prove; a pixel breaking it is black on that channel, never a wrapped code.
+unsafe fn g2t_identity(src: *const u64, dst: *mut u64, n: usize) {
+    use core::arch::aarch64::*;
+    let one = |p: u64| -> u64 {
+        let a = p >> 48;
+        let c = |sh: u32| a.saturating_sub(p >> sh & 0xFFFF);
+        c(32) | c(16) << 16 | c(0) << 32 | (16384 - (a >> 2)) << 49
+    };
+    let mut x = 0;
+    unsafe {
+        while x + 8 <= n {
+            let v = vld4q_u16(src.add(x) as *const u16);
+            let t = vshlq_n_u16::<1>(vsubq_u16(vdupq_n_u16(16384), vshrq_n_u16::<2>(v.3)));
+            vst4q_u16(dst.add(x) as *mut u16, uint16x8x4_t(vqsubq_u16(v.3, v.2), vqsubq_u16(v.3, v.1), vqsubq_u16(v.3, v.0), t));
+            x += 8;
+        }
+        while x < n {
+            *dst.add(x) = one(*src.add(x));
+            x += 1;
         }
     }
 }

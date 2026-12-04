@@ -21,6 +21,9 @@ pub const L_AT: usize = 256 << 10;
 /// The bake's tables for the layered kernel's noise (bake.rs `Bake::tables`): 2^16 f16, then 2^12 + 2 f32.
 pub const LIGHT_AT: usize = 49 << 20;
 pub const CODE_AT: usize = (49 << 20) + (128 << 10);
+/// The present's tables (present.rs): each canvas code's light, the room's set then the absolute windows' (2^16 f16 each, so an absolute pixel's index is its code plus 2^16), and the panel's code by a light's f16 bits (2^16 u16).
+pub const P_LIGHT_AT: usize = (49 << 20) + (256 << 10);
+pub const P_CODE_AT: usize = (49 << 20) + (512 << 10);
 /// The layered kernel's workgroup storage, 2^`SHARED_ROOM_LOG2` bytes set aside (as compbench's, for every core's workgroups: about 3.2 MiB on the Pro).
 pub const SHARED_AT: usize = 50 << 20;
 pub const SHARED_ROOM_LOG2: u8 = 23;
@@ -47,9 +50,14 @@ pub mod slot {
     pub const GRID: u8 = 4;
     /// [the screen's width][the phase's turn of the thresholds (neon.rs `TURN`) | the channels' masks << 8 (a byte each, R G B: G#FF on, 0 off)].
     pub const SCREEN: u8 = 5;
-    /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque].
+    /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes].
     pub const WIN: u8 = 6;
-    pub const RESERVED: u8 = WIN + 4 * super::WINDOWS as u8;
+    /// The present (present.rs, gpu_kernel.rs `Present`): the light tables (`P_LIGHT_AT`), the code table (`P_CODE_AT`), the room's matrix in three slots and the absolute windows' in three (`matrix_words`).
+    pub const PLIGHT: u8 = WIN + 4 * super::WINDOWS as u8;
+    pub const PCODE: u8 = PLIGHT + 1;
+    pub const MAT: u8 = PCODE + 1;
+    pub const MAT_ABS: u8 = MAT + 3;
+    pub const RESERVED: u8 = MAT_ABS + 3;
 }
 
 /// The layered window's kernel's uniform slots (gpu_layers.rs, step 4).
@@ -79,5 +87,15 @@ pub mod lslot {
     pub const ODT: u8 = 16;
     /// Pixel layer l's four slots from `LAYER + 4 l`, as the step 2 kernel's windows: its pixel 0, its rect, its ring's rect, [origin][bit 0 opaque].
     pub const LAYER: u8 = 21;
-    pub const RESERVED: u8 = LAYER + 4 * 4;
+    /// The present, as the step 2 kernel's (the room's set alone).
+    pub const PLIGHT: u8 = LAYER + 4 * 4;
+    pub const PCODE: u8 = PLIGHT + 1;
+    pub const MAT: u8 = PCODE + 1;
+    pub const RESERVED: u8 = MAT + 3;
+}
+
+/// A 3 by 3 matrix (panel rows by VSF columns) as the present's three uniform slots (gpu_kernel.rs `Present`), each an f16 pair (lane 0 low): [(m00, m10) | (m01, m11) << 32], [(m02, m12) | (m20, m21) << 32], [(m22, 0)].
+pub fn matrix_words(m: &[[f32; 3]; 3], to_f16: impl Fn(f32) -> u16) -> [u64; 3] {
+    let h = |lo: f32, hi: f32| (to_f16(hi) as u64) << 16 | to_f16(lo) as u64;
+    [h(m[0][0], m[1][0]) | h(m[0][1], m[1][1]) << 32, h(m[0][2], m[1][2]) | h(m[2][0], m[2][1]) << 32, h(m[2][2], 0.)]
 }

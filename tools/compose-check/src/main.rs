@@ -62,12 +62,99 @@ struct Win {
     rect: (usize, usize, usize, usize),
     ring: (usize, usize, usize, usize, usize),
     opaque: bool,
+    /// The window's colour is absolute (bit 1 of its flags).
+    absolute: bool,
+    /// fluor's G2t16 (α and darkness) rather than g2t codes (bit 2).
+    g2t: bool,
+}
+
+/// The present's tables and matrices (the display's present.rs, made the same way): each canvas code's light for the room's white and the absolute windows' (f16 bits), the code by a light's f16 bits, the two matrices.
+struct Pres {
+    light: [Vec<u16>; 2],
+    code16: Vec<u16>,
+    m: [[[f32; 3]; 3]; 2],
+}
+
+/// husky's ODT (odt.rs `ODT_HUSKY`).
+const ODT: [[f32; 3]; 3] = [[1.359550, -0.372458, 0.012909], [-0.098444, 0.863965, -0.026116], [0.001826, -0.001101, 0.816481]];
+
+impl Pres {
+    fn new() -> Pres {
+        let gm = 1. / tables::gamma(false);
+        let light = |wp: f64| -> Vec<u16> { (0..1 << 16).map(|c| tables::light_entry(tables::gain(wp), c, valhall::f32_to_f16)).collect() };
+        let code16 = (0..1u32 << 16)
+            .map(|h| {
+                let ex = h >> 10 & 31;
+                if h & 0x8000 != 0 || ex == 0 {
+                    0
+                } else if ex == 31 {
+                    0xFFFF
+                } else {
+                    (tables::pow(valhall::f16_to_f32(h as u16) * (1. / 16384.), gm) * tables::TOP + 0.5) as u16
+                }
+            })
+            .collect();
+        // The room's: the ODT after a warm adaptation (a 3 by 3 with every entry non-zero, as the cone space's makes); the absolute windows' the ODT alone.
+        let ad = [[1.08, 0.03, -0.01], [0.02, 0.98, 0.01], [-0.02, -0.04, 0.82]];
+        let room = core::array::from_fn(|r| core::array::from_fn(|c| (0..3).map(|k| ODT[r][k] * ad[k][c]).sum()));
+        Pres { light: [light(0.18), light(0.4)], code16, m: [room, ODT] }
+    }
+
+    /// A composed pixel's g2t codes to its word, as the kernel works it: the light by the table (f16), the matrix in f16 (each product and sum rounded as v2f16 rounds it), the code by the light's f16 bits, the dither and the pack.
+    fn word(&self, c: [u64; 3], flag: u64, abs: bool, x: usize, y: usize, phase: usize, cm: u32) -> u32 {
+        let s = abs as usize;
+        let h = |v: f32| valhall::f16_to_f32(valhall::f32_to_f16(v));
+        // WHY the mask: a code past 2^16 − 1 (the front's sum rounded up) reads the next table's entries on the GPU; here the same entry.
+        let l: [f32; 3] = core::array::from_fn(|i| {
+            let at = c[i] as usize + (s << 16);
+            valhall::f16_to_f32(if at < 1 << 16 { self.light[0][at] } else if at < 2 << 16 { self.light[1][at - (1 << 16)] } else { 0 })
+        });
+        let m = self.m[s].map(|r| r.map(h));
+        let fma = |a: f32, b: f32, c: f32| h(a.mul_add(b, c));
+        let red = fma(m[0][2], l[2], fma(m[0][1], l[1], h(m[0][0] * l[0])));
+        let green = fma(m[1][2], l[2], fma(m[1][1], l[1], h(m[1][0] * l[0])));
+        let (p0, p1) = (h(m[2][0] * l[0]), h(m[2][1] * l[1]));
+        let blue = fma(m[2][2], l[2], h(p0 + p1));
+        let code = |v: f32| self.code16[valhall::f32_to_f16(v) as usize] as u64;
+        let q = [code(red), code(green), code(blue)];
+        let th = if flag == 1 { 0 } else { (BLUE_T[y & 15][x & 15] ^ TURN[phase]) as u64 };
+        let on = |b: u32| if cm >> b & 1 == 1 { 0xFFu32 } else { 0 };
+        let code8 = |i: usize| (((q[i] + th).min(0xFFFF) >> 8) as u32) & on(i as u32);
+        code8(2) << 24 | code8(1) << 14 | code8(0) << 4 | 3
+    }
+
+    /// The tables into the emulator's memory at `light_at` (both sets) and `code_at`.
+    fn put(&self, mem: &mut Memory, light_at: usize, code_at: usize) {
+        for (t, tab) in self.light.iter().enumerate() {
+            for (c, &l) in tab.iter().enumerate() {
+                let at = light_at + (t << 17) + 2 * c;
+                mem.bytes[at..at + 2].copy_from_slice(&l.to_le_bytes());
+            }
+        }
+        for (i, &c) in self.code16.iter().enumerate() {
+            mem.bytes[code_at + 2 * i..code_at + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    /// A set's matrix as its three uniform slots.
+    fn mat(&self, s: usize) -> [u64; 3] {
+        gpu_layout::matrix_words(&self.m[s], valhall::f32_to_f16)
+    }
+}
+
+/// The largest difference of two words' three 8-bit codes.
+fn codes_apart(a: u32, b: u32) -> u32 {
+    [4u32, 14, 24].iter().map(|&sh| ((a >> sh) & 0xFF).abs_diff((b >> sh) & 0xFF)).max().unwrap()
 }
 
 fn main() {
     let k = gpu_kernel::record();
     println!("the compose kernel: {} words, peak {} registers", k.words.len(), k.peak);
-    let mut mem = Memory { base: VA, bytes: vec![0; SURF + 2 * SURF_BYTES] };
+    const LIGHT: usize = 1 << 20;
+    const CODE: usize = (1 << 20) + (256 << 10);
+    let mut mem = Memory { base: VA, bytes: vec![0; CODE + (128 << 10)] };
+    let pres = Pres::new();
+    pres.put(&mut mem, LIGHT, CODE);
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     // The front: a quarter nothing in front, an eighth the mask whole (with and without its no-dither bit), the rest partly covering with what of the scene shows from 0 to 2^14.
     let mut front = vec![0u64; W * H];
@@ -91,19 +178,28 @@ fn main() {
     for y in 0..16 {
         mem.bytes[BLUE + 16 * y..BLUE + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
     }
-    // Two surfaces: baked pixels, some see-through (bit 63), some with the no-dither bit, channels up to the field's top.
-    let mut surf = vec![vec![0u64; W * H]; 2];
+    let wins = [
+        Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false, absolute: false, g2t: false },
+        Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: true, g2t: false },
+        Win { rect: (0, 25, 60, 40), ring: (0, 0, 0, 0, 0), opaque: true, absolute: false, g2t: true },
+    ];
+    // The surfaces: g2t codes, some see-through (bit 63), some with the no-dither bit, channels up to the field's top; the fluor window's α and darkness, a few pixels breaking darkness ≤ α.
+    let mut surf = vec![vec![0u64; W * H]; wins.len()];
     for (j, sf) in surf.iter_mut().enumerate() {
         for (i, p) in sf.iter_mut().enumerate() {
             let r = rng(&mut s);
-            *p = (r & 0xFFFF_FFFF_FFFF) | (r >> 50 & 1) << 48 | if r >> 59 == 0 { 1 << 63 } else { 0 };
+            *p = if wins[j].g2t {
+                let a = (r >> 48) | if r & 3 == 0 { 0 } else { 0xF000 };
+                let d = |sh: u32| if (r >> 40) & 31 == 0 { (r >> sh) & 0xFFFF } else { ((r >> sh) & 0xFFFF) * a >> 16 };
+                a << 48 | d(0) << 32 | d(16) << 16 | d(32)
+            } else {
+                (r & 0xFFFF_FFFF_FFFF) | (r >> 50 & 1) << 48 | if r >> 59 == 0 { 1 << 63 } else { 0 }
+            };
             mem.bytes[SURF + j * SURF_BYTES + 8 * i..SURF + j * SURF_BYTES + 8 * i + 8].copy_from_slice(&p.to_le_bytes());
         }
     }
-    let wins = [Win { rect: (0, 0, 60, 25), ring: (5, 55, 3, 23, 7), opaque: false }, Win { rect: (60, 10, 100, 40), ring: (0, 0, 0, 0, 0), opaque: true }];
     let (x0, y0, x1, y1) = (3usize, 1usize, 97usize, 38usize);
-    let mut wrong = 0;
-    let mut outside = 0;
+    let (mut wrong, mut far, mut outside, mut total) = (0usize, 0u32, 0usize, 0usize);
     for (phase, cm) in [(1usize, 0b111u32), (2, 0b101)] {
         let marker = 0xA5A5_A5A5u32;
         for i in 0..W * H {
@@ -123,8 +219,12 @@ fn main() {
             u[b] = VA + (SURF + i * SURF_BYTES) as u64;
             u[b + 1] = (w.rect.0 as u64 | (w.rect.1 as u64) << 16) | (w.rect.2 as u64 | (w.rect.3 as u64) << 16) << 32;
             u[b + 2] = (w.ring.0 as u64 | (w.ring.1 as u64) << 16) | (w.ring.2 as u64 | (w.ring.3 as u64) << 16) << 32;
-            u[b + 3] = w.ring.4 as u64 | (w.opaque as u64) << 32;
+            u[b + 3] = w.ring.4 as u64 | (w.opaque as u64 | (w.absolute as u64) << 1 | (w.g2t as u64) << 2) << 32;
         }
+        u[slot::PLIGHT as usize] = VA + LIGHT as u64;
+        u[slot::PCODE as usize] = VA + CODE as u64;
+        u[slot::MAT as usize..slot::MAT as usize + 3].copy_from_slice(&pres.mat(0));
+        u[slot::MAT_ABS as usize..slot::MAT_ABS as usize + 3].copy_from_slice(&pres.mat(1));
         assert!(wins.len() <= WINDOWS);
         let n = slot::RESERVED as usize + k.consts.len();
         u[slot::RESERVED as usize..n].copy_from_slice(&k.consts);
@@ -140,39 +240,51 @@ fn main() {
                     outside += (got != marker) as usize;
                     continue;
                 }
-                // The scene: main.rs `src_row`, the copy (opaque) or the select then `clear_mark`.
-                let mut p = 0u64;
+                // The scene: main.rs `src_row`, the copy (opaque) or the select then `clear_mark`; a fluor window's α less each darkness.
+                let (mut p, mut abs) = (0u64, false);
                 for (j, w) in wins.iter().enumerate() {
                     if x >= w.rect.0 && x < w.rect.2 && y >= w.rect.1 && y < w.rect.3 {
                         let (rx0, rx1, ry0, ry1, o) = w.ring;
                         let sy = if x >= rx0 && x < rx1 && y >= ry0 && y < ry1 { let (r, h) = (y - ry0 + o, ry1 - ry0); ry0 + if r >= h { r - h } else { r } } else { y };
                         let v = surf[j][sy * W + x];
-                        p = if w.opaque { v } else { v & ((v >> 63) ^ 1).wrapping_neg() };
+                        p = if w.g2t {
+                            let a = v >> 48;
+                            let c = |sh: u32| a.saturating_sub(v >> sh & 0xFFFF);
+                            c(32) | c(16) << 16 | c(0) << 32
+                        } else if w.opaque {
+                            v
+                        } else {
+                            v & ((v >> 63) ^ 1).wrapping_neg()
+                        };
+                        abs = w.absolute;
                     }
                 }
                 // `glass_front` / `bars_front` from the front's (channels, what shows), then the present.
                 let f = front[i];
                 let t = f >> 49;
-                let px = if t == 0x7FFF { p } else { (0..3).fold(f & 1 << 48, |a, c| a | (((f >> (16 * c)) & 0xFFFF) + (((p >> (16 * c)) & 0xFFFF) * t >> 14)) << (16 * c)) };
-                let th = if px >> 48 & 1 == 1 { 0 } else { (BLUE_T[y & 15][x & 15] ^ TURN[phase]) as u64 };
-                let code = |c: usize| (((((px >> (16 * c)) & 0xFFFF) + th).min(0xFFFF) >> 8) as u32) & on(c as u32) as u32;
-                let want = code(2) << 24 | code(1) << 14 | code(0) << 4 | 3;
+                let pass = t == 0x7FFF;
+                let px = if pass { p } else { (0..3).fold(f & 1 << 48, |a, c| a | (((f >> (16 * c)) & 0xFFFF) + (((p >> (16 * c)) & 0xFFFF) * t >> 14)) << (16 * c)) };
+                let c = [px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF];
+                let want = pres.word(c, px >> 48 & 1, abs && pass, x, y, phase, cm);
+                total += 1;
                 if got != want {
-                    if wrong < 4 {
-                        println!("phase {phase} at {x},{y}: the kernel G#{got:08X}, the display G#{want:08X} (front G#{f:016X}, scene G#{p:016X})");
+                    let d = codes_apart(got, want);
+                    far = far.max(d);
+                    if wrong < 4 && d > 1 {
+                        println!("phase {phase} at {x},{y}: the kernel G#{got:08X}, the reference G#{want:08X} (front G#{f:016X}, scene G#{p:016X})");
                     }
                     wrong += 1;
                 }
             }
         }
     }
-    println!("{wrong} words of the owed rects differ, {outside} written outside them");
-    let (_, lfar, lout) = layered();
-    std::process::exit((wrong + outside + lout != 0 || lfar > 1) as i32);
+    println!("{wrong} of {total} words of the owed rects differ (the most by {far} 8-bit codes: f16's rounding order), {outside} written outside them");
+    let (_, lfar, lout) = layered(&pres);
+    std::process::exit((outside + lout != 0 || far > 1 || lfar > 1) as i32);
 }
 
 /// The layered kernel (gpu_layers.rs, step 4) in the emulator, a workgroup a half-row with its storage and barriers, against the same frame worked out on the CPU: the parallel noise by its scalar reference (compbench noise.rs `reference_row`), baked by compbench's scalar bake (tables.rs `bake_px`, the display's bake in the kernel's order), the pixel layers front to back in codes, the front layer and the present. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
-fn layered() -> (usize, u32, usize) {
+fn layered(pres: &Pres) -> (usize, u32, usize) {
     use gpu_layout::lslot as ls;
     use valhall::sim::run_group;
     const LW: usize = 300;
@@ -180,7 +292,9 @@ fn layered() -> (usize, u32, usize) {
     let k = gpu_layers::record();
     println!("the layered kernel: {} words, peak {} registers, workgroup 2^{}, {} B of storage", k.words.len(), k.peak, k.wg_log2, k.shared_bytes);
     let (front_at, blue_at, light_at, code_at, lay_at, phase_at) = (0usize, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 6 << 20);
-    let mut mem = Memory { base: VA, bytes: vec![0; 8 << 20] };
+    let (plight_at, pcode_at) = (8 << 20, (8 << 20) + (256 << 10));
+    let mut mem = Memory { base: VA, bytes: vec![0; (8 << 20) + (384 << 10)] };
+    pres.put(&mut mem, plight_at, pcode_at);
     let mut s = 0x2545_F491_4F6C_DD1Du64;
     let put64 = |m: &mut Memory, at: usize, v: u64| m.bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
     // The bake: compbench's tables for white two stops under the E peak (as its bench), the Pro's ODT.
@@ -283,6 +397,9 @@ fn layered() -> (usize, u32, usize) {
             u[b + 2] = pair(xy(ring.0, ring.1), xy(ring.2, ring.3));
             u[b + 3] = ring.4 as u64;
         }
+        u[ls::PLIGHT as usize] = VA + plight_at as u64;
+        u[ls::PCODE as usize] = VA + pcode_at as u64;
+        u[ls::MAT as usize..ls::MAT as usize + 3].copy_from_slice(&pres.mat(0));
         let n = ls::RESERVED as usize + k.consts.len();
         u[ls::RESERVED as usize..n].copy_from_slice(&k.consts);
         for g in 0..2 * rows {
@@ -331,11 +448,9 @@ fn layered() -> (usize, u32, usize) {
                 let f = front[i];
                 let ft = f >> 49;
                 let px = if ft == 0x7FFF { acc[0] | acc[1] << 16 | acc[2] << 32 } else { (0..3).fold(f & 1 << 48, |a, c| a | (((f >> (16 * c)) & 0xFFFF) + (acc[c] * ft >> 14)) << (16 * c)) };
-                let th = if px >> 48 & 1 == 1 { 0 } else { (BLUE_T[y & 15][x & 15] ^ TURN[phase]) as u64 };
-                let code8 = |c: usize| (((((px >> (16 * c)) & 0xFFFF) + th).min(0xFFFF) >> 8) as u32) & on(c as u32) as u32;
-                let want = code8(2) << 24 | code8(1) << 14 | code8(0) << 4 | 3;
+                let want = pres.word([px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF], px >> 48 & 1, false, x, y, phase, cm);
                 if got != want {
-                    let d = [4u32, 14, 24].iter().map(|&sh| ((got >> sh) & 0xFF).abs_diff((want >> sh) & 0xFF)).max().unwrap();
+                    let d = codes_apart(got, want);
                     far = far.max(d);
                     if wrong < 3 && d > 1 {
                         println!("layered, phase {phase} at {x},{y}: the kernel G#{got:08X}, the reference G#{want:08X}");
@@ -345,6 +460,6 @@ fn layered() -> (usize, u32, usize) {
             }
         }
     }
-    println!("layered: {wrong} words of the owed rects differ (the most by {far} 8-bit codes: the bake's f32 rounding), {outside} written outside them");
+    println!("layered: {wrong} words of the owed rects differ (the most by {far} 8-bit codes: the bake's f32 rounding and f16's order), {outside} written outside them");
     (wrong, far, outside)
 }

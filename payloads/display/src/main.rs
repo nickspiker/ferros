@@ -32,7 +32,7 @@
 //! - 47 `button [cx i16][cy i16][w u16][h u16][px u16][fill][edge top-left][edge bottom-right][ink][utf8 label]` and 48 `slider [x0 i16][x1 i16][cy i16][track r u16 Q8][knob r u16 Q8][at u16 Q16][left][right][knob]`: fluor's button and slider as a page's elements (COMPOSITOR.md "Controls"), drawn like the page's text, in the front layer while a region is up.
 //! - 49 `radio` and 50 `check [cx i16][cy i16][px u16][mark u16][stroke u16 Q8][state u8][stroke colour][fill][ink][tick][utf8 label]`: a radio button or a checkbox with its label, centred together (COMPOSITOR.md "Controls").
 //! - 22 `app [x u16][y u16][w u16][h u16]`: the app in front's frame, its 16-bit pixels in the `app-surface` region (R, G, B in bits 0-15, 16-31, 32-47; bit 48 = no dither), by the optional format byte: 0 working values (gamma 2, white = Q14), 1 fluor's G2T16, both baked by the display every frame; 2 `BAKED`, already the panel's codes (bake.rs), presented as they are; 23 `app done`: the screen is the map's again. Op 5's reply carries whether an app is in front (byte 12) and the forms this display reads (byte 14, `FEATURES`: bit 0, the 50-byte form's ring; byte 13 is the Escapes the apps did not use, op 76).
-//! - 65 `bake` → [0][generation u32][k f32][m 9 × f32][g f32]: the bake a `BAKED` surface is made with (bake.rs, ferros_sys `window::bake`); a change of it is each window's event `EV_BAKE` (op 62).
+//! - 65 `bake` → [0][generation u32][k f32][m 9 × f32][g f32]: the bake a `BAKED` surface is made with (bake.rs, ferros_sys `window::bake`): since the present stage (2026-12-04, present.rs) the identity, so an app that bakes passes its working values thru; it never changes.
 //! - 21 `ramps [column u8]`: the present stage's test screen, or one column of it alone on black between two thin white lines (dithered bands: our 4×4 to 8 bits, 12 effective; undithered: the 8-bit truncation), straight from 16-bit working values (see `ramps`); status 3 when the pipe is not in 10 bits.
 //! - 56 `quick [offset i32][flags u8][torch level u8][held u8][unused u8][brightness ring u16 Q16][torch ring u16 Q16][unused u16]`: the quick row's state from the map (quick.rs `set`, docs/QUICK.md): its slide offset in whole pixels and its circles' looks, composed by the console's worker; answered at once with [0][the slide's length u16]. Op 41 answers the row's circles (32 + k, then x, y, r u16) while it is open, its doorway (10), the top's other ground (11) and behind it (12).
 //! - 27 `whose point` and 41 `what of the system's` read the hit map (hit.rs: a u16 a pixel, the owner the compose wrote there, front to back); 58 `hit view [0 off, 1 on, 2 toggle, 3 ask]` → [0][on]: the map shown in the fourth temporal phase, a new palette each redraw (development builds; status 1 on a release build).
@@ -61,6 +61,7 @@ mod keyboard;
 mod modeset;
 mod neon;
 mod odt;
+mod present;
 mod quick;
 mod beads;
 mod indicators;
@@ -1814,9 +1815,6 @@ fn pub_take(job: u64) {
         } else if unsafe { PUB_KIND } == 4 {
             // An app's publish (`publish_app_mask`): this stripe's rows into the phases.
             publish_app_rows(stripe, unsafe { &*(&raw const PUB_TABS) }, mask, w, h, unsafe { PUB_APP_HITS });
-        } else if unsafe { PUB_KIND } == 5 {
-            // The wallpaper baked again (a brightness change, `rebake`): this stripe's rows.
-            wall_rebake_rows(w, h, stripe.y0 as usize, stripe.y1 as usize);
         } else if unsafe { PUB_KIND } == 6 {
             // A step of the screenshot's degauss (`degauss_publish`): this stripe's rows of the offer into the one phase the mask names.
             degauss_rows(base, w, unsafe { &*(&raw const PUB_TABS) }, mask.trailing_zeros() as usize, stripe);
@@ -1976,6 +1974,8 @@ fn publish_band(back: &[Px], width: usize, height: usize, _tabs: &neon::Odt, mas
     let view = hit::view();
     let codes = codes_row();
     let cm = neon::Chans::new(CHANNELS.load(Ordering::Relaxed));
+    // The present's sets for this publish (present.rs): the deck is the room's alone.
+    let pr = present::now();
     for y in r.y0 as usize..r.y1 as usize {
         // The row's edge: its masked columns and its listed edge pixels, as the columns from the left and from the right that need it.
         let g = &rows[y];
@@ -2006,8 +2006,14 @@ fn publish_band(back: &[Px], width: usize, height: usize, _tabs: &neon::Odt, mas
         } else {
             None
         };
-        // Whether this row's glass blocks have their codes in `codes` (a phase before this one wrote the row).
-        let mut have = false;
+        // The row's tail in the panel's codes, once for every phase.
+        let tail_px = tail_px.map(|f| {
+            let mut c = [0u64; 16];
+            unsafe { present::panel16(&pr, f.as_ptr(), c.as_mut_ptr(), 0) };
+            c
+        });
+        // The blocks whose panel codes are in `codes` (bit j for the block from 16j): composed and presented once a row by the first phase that writes them, and only dithered by the rest.
+        let mut made = 0u128;
         for k in 0..PHASES {
             if mask >> k & 1 == 0 {
                 continue;
@@ -2067,13 +2073,20 @@ fn publish_band(back: &[Px], width: usize, height: usize, _tabs: &neon::Odt, mas
                         continue;
                     }
                     PUB_BLOCKS[if any == 0 { 1 } else { 2 }] += 1;
-                    // A glass block an earlier phase of this row composed: presented with this phase's thresholds.
-                    if glass && have {
-                        clean[ci] &= !(bit | wbit);
-                        neon::present_app16(codes[x / 16].as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
+                    // A block an earlier phase of this row composed and presented: dithered with this phase's thresholds.
+                    if made >> (x / 16) & 1 != 0 {
+                        if glass {
+                            clean[ci] &= !(bit | wbit);
+                            neon::present_app16(codes[x / 16].as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
+                        } else {
+                            neon::present16(codes[x / 16].as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
+                            let b = if bare { wbit } else { 0 } | if text_layer != 0 && any == 0 { bit } else { 0 };
+                            clean[ci] = clean[ci] & !(bit | wbit) | b;
+                        }
                         x += 16;
                         continue;
                     }
+                    made |= 1 << (x / 16);
                     // The scene: the canvas, and the wallpaper under it where there is one (the canvas's pixels are premultiplied with their alpha, so the wallpaper shows in exactly the room each leaves: a circle's edge, a glow).
                     let mut scene = [0u64; 16];
                     let scene_at = if text_layer != 0 && any != 0 {
@@ -2107,9 +2120,12 @@ fn publish_band(back: &[Px], width: usize, height: usize, _tabs: &neon::Odt, mas
                             let p = *scene_at.add(j) & ((1 << 48) - 1);
                             front[j] = if xx >= el && xx < er && !(xx >= hl && xx < hr) { bars_front(c, p) } else { glass_front(xx, g, edge_px, c, p) };
                         }
+                        present::panel16(&pr, front.as_ptr(), front.as_mut_ptr(), 0);
                         neon::present_app16(front.as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
                     } else {
-                        neon::present16(scene_at as *const Px, row.as_mut_ptr().add(x), t0, t1, cm);
+                        let c = &mut codes[x / 16];
+                        present::panel16(&pr, scene_at as *const u64, c.as_mut_ptr(), 0);
+                        neon::present16(c.as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
                         // The background alone, or not; and a region's clean window with no text, or not (off the region, the mode's bit says nothing).
                         let b = if bare { wbit } else { 0 } | if text_layer != 0 && any == 0 { bit } else { 0 };
                         clean[ci] = clean[ci] & !(bit | wbit) | b;
@@ -2121,7 +2137,6 @@ fn publish_band(back: &[Px], width: usize, height: usize, _tabs: &neon::Odt, mas
                     PUB_TICKS[2] += (x1 - run) as u64;
                 }
             }
-            have = true;
             unsafe {
                 PUB_TICKS[0] += now() - t_n;
             }
@@ -2961,7 +2976,6 @@ fn stripes(kind: u8, base: usize, width: usize, height: usize, r: draw::Rect) {
             match kind {
                 1 => scene_stripe(core::slice::from_raw_parts_mut(base as *mut Px, width * height), width, height, r),
                 2 => hit::stripe(width, height, r),
-                5 => wall_rebake_rows(width, height, r.y0 as usize, r.y1 as usize),
                 _ => hit::paint_stripe(width, r),
             }
             return;
@@ -3232,6 +3246,8 @@ unsafe fn flight_codes(f: &FlightFrame, canvas: *const u64, width: usize, height
 unsafe fn flight_publish_row(f: &FlightFrame, canvas: *const u64, width: usize, height: usize, k: usize, y: usize, x0: usize, x1: usize, wall: usize, clean: &mut [u8], clean_w: usize, row: &mut [u32; 1344], dst: &mut [u32], g: &GlassRow, edge_px: &[(u16, u16, u16, u16)], edges: (usize, usize, usize, usize), bw: &[u64], th: (core::arch::aarch64::uint16x8_t, core::arch::aarch64::uint16x8_t, neon::Chans)) {
     use core::arch::aarch64::{uint16x8_t, vdupq_laneq_u16, vld1q_u16, vrhaddq_u16};
     unsafe {
+        // The present's sets (present.rs): the deck's, the room's alone.
+        let pr = present::now();
         let scratch = flight_row_buf();
         let seq = FLIGHT_SEQ;
         // The rows of the pair's top and of the next pair's (the last pair: its own again), each made once a frame into its slot.
@@ -3295,17 +3311,17 @@ unsafe fn flight_publish_row(f: &FlightFrame, canvas: *const u64, width: usize, 
                     let p = if cur.is_some() { *h.add(xx / 2) } else if wall != 0 { *(wall as *const u64).add(y * width + xx) } else { 0 };
                     front[j] = glass_front(xx, g, edge_px, c, p & ((1 << 48) - 1));
                 }
-                neon::present_app16(front.as_ptr(), row.as_mut_ptr().add(x), th.0, th.1, th.2);
+                present::app16(&pr, front.as_ptr(), row.as_mut_ptr().add(x), th.0, th.1, th.2);
                 clean[ci] &= !(bit | wbit);
             } else if let Some(c) = cur {
                 // Spread toward the next block's first codes, or held at this block's last where it has none.
                 let n = nxt.unwrap_or([vdupq_laneq_u16::<7>(c[0]), vdupq_laneq_u16::<7>(c[1]), vdupq_laneq_u16::<7>(c[2])]);
-                neon::present_pack(neon::spread16(c, n), th.0, th.1, th.2, row.as_mut_ptr().add(x));
+                present::lanes16(&pr, neon::spread16(c, n), row.as_mut_ptr().add(x), th.0, th.1, th.2);
                 clean[ci] &= !(bit | wbit);
             } else {
                 // Only the wallpaper (or black) here, which this phase does not hold yet: presented at full resolution, and then it does.
                 let src = if wall != 0 { (wall as *const u64).add(y * width + x) } else { ZERO16.as_ptr() };
-                neon::present16(src, row.as_mut_ptr().add(x), th.0, th.1, th.2);
+                present::canvas16(&pr, src, row.as_mut_ptr().add(x), th.0, th.1, th.2);
                 clean[ci] = clean[ci] & !bit | wbit;
             }
             x += 16;
@@ -3768,8 +3784,10 @@ static mut ORDER: [(u8, u8, u8); SURFACES] = [(0, 0, 0); SURFACES];
 /// Bit 4 (`IDS`) is the show's, not the window's: the frame's hit ids were written into its plane this frame, and is taken off before the byte is kept (`ids_bit`).
 const MODE_MASK: u8 = 7;
 const OPAQUE: u8 = 8;
-/// The mode byte's bit 5 (ferros_sys `window::ABSOLUTE`): the window's colour is absolute, baked with `bake::abs` (E at the set stop) whatever the room's white does.
+/// The mode byte's bit 5 (ferros_sys `window::ABSOLUTE`): the window's colour is absolute, presented with the absolute set (present.rs: E at the set stop thru the ODT alone) whatever the room's white does.
 const ABSOLUTE: u8 = ferros_sys::window::ABSOLUTE;
+/// The mode byte's bit 6 (ferros_sys `window::PANEL`): the window's `BAKED` pixels are the panel's own codes, passed thru the present untouched (Cal's sweep).
+const PANEL: u8 = ferros_sys::window::PANEL;
 /// Op 22's mode byte, bit 4: this show's frame wrote its hit ids into the window's plane (docs/HITMAP.md "The plane is the map, written at rest"), so its present copies them into the map's low half over the rows it composes (hit.rs `Write::Ids`); a show without it leaves the map's ids as the last show with it did. The app writes ids at rest only (no finger down, no glide), so the bit is clear through a scroll or a drag and set the frame after.
 const IDS: u8 = 1 << 4;
 
@@ -3857,17 +3875,13 @@ fn partial_run(px: &mut [u64], blocks: u128, chain: &[u8], order: &[(u8, u8, u8)
     // Each layer's source row for this run (`ring_cuts`: one source row a window in a run) and its format.
     let mut srcs: [&[u64]; SURFACES] = [&[]; SURFACES];
     let mut fmts = [0u8; SURFACES];
+    // The display's bake, the identity (bake.rs): a `BAKED` window's g2t codes unbaked to working values and the sum converted back. Absolute windows are the present's to tell apart (present.rs), not the bake's.
     let bk = bake::now();
-    // Each layer's bake for its unbake: an absolute window's own (bake.rs `abs`). The composed pixel is baked with the room's: a partly covered pixel at an absolute window's edge follows the room.
-    let mut bks: [&bake::Bake; SURFACES] = [bk; SURFACES];
     for (n, &i) in chain.iter().enumerate() {
-        let (k, f, m) = order[i as usize];
+        let (k, f, _) = order[i as usize];
         let sy = src_row(k as usize, y, a);
         srcs[n] = &window_pixels(k as usize, width, height)[sy * width..(sy + 1) * width];
         fmts[n] = f;
-        if m & ABSOLUTE != 0 {
-            bks[n] = bake::abs();
-        }
     }
     let (mut blk, mut at, mut m, mut count) = ([0u64; 16], [0usize; 16], 0usize, 0u64);
     let mut flush = |blk: &mut [u64; 16], at: &[usize; 16], m: usize, px: &mut [u64]| {
@@ -3886,12 +3900,12 @@ fn partial_run(px: &mut [u64], blocks: u128, chain: &[u8], order: &[(u8, u8, u8)
             continue;
         }
         let (mut acc, mut t, mut shown) = ([0f32; 3], 1f32, 0u32);
-        for ((s, &f), ub) in srcs[..chain.len()].iter().zip(&fmts).zip(&bks) {
+        for (s, &f) in srcs[..chain.len()].iter().zip(&fmts) {
             let p = s[x];
             if p >> 63 != 0 {
                 continue;
             }
-            let w = if f == BAKED { ub.unbake_px(p) } else { [(p & 0xFFFF) as f32, (p >> 16 & 0xFFFF) as f32, (p >> 32 & 0xFFFF) as f32] };
+            let w = if f == BAKED { bk.unbake_px(p) } else { [(p & 0xFFFF) as f32, (p >> 16 & 0xFFFF) as f32, (p >> 32 & 0xFFFF) as f32] };
             for c in 0..3 {
                 acc[c] += w[c] * t;
             }
@@ -3934,8 +3948,7 @@ fn layer_row(k: usize, format: u8, y: usize, a: usize, b: usize, width: usize, h
     let y = src_row(k, y, a);
     let src = &window_pixels(k, width, height)[y * width + a..y * width + b];
     let dst = &mut out[a..b];
-    // An absolute window's own bake (E at the set stop, no room adaptation), every other window the room's.
-    let bk = if unsafe { WINS[k] }.is_some_and(|w| w.mode & ABSOLUTE != 0) { bake::abs() } else { bake::now() };
+    let bk = bake::now();
     if format == G2T16 {
         bk.g2t_row(src, dst);
         return;
@@ -4098,7 +4111,7 @@ static EDGE_ORANGE: AtomicU64 = AtomicU64::new(1 << 48);
 fn edge_mask() -> u64 {
     if dev_look() { EDGE_ORANGE.load(Ordering::Relaxed) } else { 1 << 48 }
 }
-/// The bake's constants the publish reads per pixel, made again with each bake (`bake::set`'s caller): the edge's orange.
+/// The bake's constants the publish reads per pixel, made once with the identity bake at start: the edge's orange.
 fn bake_consts() {
     let v = EDGE_ORANGE_V.map(|c| c as f32 * (1. / 16384.));
     EDGE_ORANGE.store(1 << 48 | bake::now().px(v), Ordering::Relaxed);
@@ -4476,11 +4489,20 @@ fn publish_app_rows(r: draw::Rect, _tabs: &neon::Odt, mask: u32, width: usize, h
     let mut codes_cyc = 0u64;
     // A capture (op 30) takes the whole composed row from `px`; otherwise an opaque front window over the whole row is read in place (`direct`).
     let can_direct = unsafe { CAPTURE } == 0;
+    // The present's sets for this publish (present.rs), and the row in the panel's codes, made once a row for every phase (this thread's composed blocks, `codes_row`, which only the deck's publish uses otherwise: 2048 pixels, past any row).
+    let pr = present::now();
+    let prow = unsafe { core::slice::from_raw_parts_mut(codes_row().as_mut_ptr() as *mut u64, CODES_BLOCKS * 16) };
     for y in r.y0 as usize..r.y1 as usize {
         hits.put(y, xa, xb, width, height);
         if write == 0 {
             continue;
         }
+        // Columns (from xa) shown from an absolute window (ferros_sys `window::ABSOLUTE`), bit x of word x / 64: the spans whose frontmost window says so, less every column the glass, the bars or the hole stand in front of (those are the room's).
+        let mut absb = [0u64; ABS_WORDS];
+        let mut any_abs = false;
+        // And the columns shown from a window of the panel's own codes (ferros_sys `window::PANEL`): passed thru the present untouched.
+        let mut rawb = [0u64; ABS_WORDS];
+        let mut any_raw = false;
         let t0 = now();
         // The front window's row when it is opaque, in working values and covers the whole of xa..xb: its pixels go to the codes from the surface itself, and only the 16-pixel blocks something composes over (the glass, the chrome, the bars, the hole) are copied into `px` (2026-11-12: the copy of every pixel was 1.6 cycles a pixel of a whole-screen app's publish on the X3, for the few dozen a row the glass touches).
         let mut direct: Option<&[u64]> = None;
@@ -4511,6 +4533,14 @@ fn publish_app_rows(r: draw::Rect, _tabs: &neon::Odt, mask: u32, width: usize, h
             // The span in runs, cut where a window's ring starts or ends on this row (`ring_cuts`): in each run every window's row comes from one source row (`src_row`).
             // One run, the span, without a ring.
             let nc = ring_cuts(chain, order, y, a, b, &mut cuts);
+            if order[chain[0] as usize].2 & ABSOLUTE != 0 {
+                abs_bits(&mut absb, a - xa, b - xa, true);
+                any_abs = true;
+            }
+            if order[chain[0] as usize].2 & PANEL != 0 {
+                abs_bits(&mut rawb, a - xa, b - xa, true);
+                any_raw = true;
+            }
             for c in 0..nc - 1 {
                 let (a, b) = (cuts[c], cuts[c + 1]);
                 let layer = |i: u8| order[i as usize];
@@ -4625,6 +4655,12 @@ fn publish_app_rows(r: draw::Rect, _tabs: &neon::Odt, mask: u32, width: usize, h
                 }
                 // Only the columns something is in front of: left of the edge's columns, right of them, the bars, the hole (`glass_cols`); every other pixel of the row is the scene as it came. Each pixel was tested against all four until 2026-11-12, 4 cycles a pixel of a whole-screen app's publish on the X3 for a few dozen pixels a row.
                 for (a, b) in glass_cols(xa, xb, [(0, el), (er, width), (bl, br), (hl, hr)]) {
+                    if any_abs {
+                        abs_bits(&mut absb, a - xa, b - xa, false);
+                    }
+                    if any_raw {
+                        abs_bits(&mut rawb, a - xa, b - xa, false);
+                    }
                     for x in a..b {
                         let c = if x >= bl && x < br { bw[x] } else { CLEAR };
                         // Between the edge's columns and off the hole, no edge pixel: the bars in front of the pixel, it under them, without the walk (`bars_front`).
@@ -4655,9 +4691,37 @@ fn publish_app_rows(r: draw::Rect, _tabs: &neon::Odt, mask: u32, width: usize, h
             let j = (xb - xa) >> 4;
             pin[..tail].copy_from_slice(unsafe { core::slice::from_raw_parts(at(xb - tail, j), tail) });
         }
+        // The row into the panel's codes once (present.rs `panel16`: the roll-off, the matrix, the power law; an absolute window's columns by their own set), for every phase it goes into.
+        let bits = |w: &[u64; ABS_WORDS], x: usize| -> u32 { (w[x >> 6] >> (x & 63)) as u32 & 0xFFFF };
+        // A panel window's pixels (`PANEL`) as they came, over what the present made of them.
+        let raw = |src: *const u64, dst: *mut u64, rb: u32| unsafe {
+            for i in 0..16 {
+                if rb >> i & 1 != 0 {
+                    *dst.add(i) = *src.add(i);
+                }
+            }
+        };
+        unsafe {
+            let (mut x, mut j) = (xa, 0usize);
+            while x + 16 <= xb {
+                present::panel16(&pr, at(x, j), prow.as_mut_ptr().add(x - xa), bits(&absb, x - xa));
+                if any_raw {
+                    raw(at(x, j), prow.as_mut_ptr().add(x - xa), bits(&rawb, x - xa));
+                }
+                x += 16;
+                j += 1;
+            }
+            if tail != 0 {
+                let came = pin;
+                present::panel16(&pr, pin.as_ptr(), pin.as_mut_ptr(), bits(&absb, x - xa));
+                if any_raw {
+                    raw(came.as_ptr(), pin.as_mut_ptr(), bits(&rawb, x - xa));
+                }
+            }
+        }
         let t3 = now();
         parts[2] += t3 - t2;
-        // Each phase: the row presented with its thresholds (baked, the codes are the pixels: dither and pack, neon.rs `present_app16`), and its words out.
+        // Each phase: the row's panel codes dithered with its thresholds and packed (neon.rs `present_app16`), and its words out.
         for k in 0..PHASES {
             if write >> k & 1 == 0 {
                 continue;
@@ -4665,11 +4729,10 @@ fn publish_app_rows(r: draw::Rect, _tabs: &neon::Odt, mask: u32, width: usize, h
             let dst = phase_slice(k, width * height);
             let (t0, t1) = neon::row_thresholds_at(y, k, xa);
             unsafe {
-                let (mut x, mut j) = (xa, 0usize);
+                let mut x = xa;
                 while x + 16 <= xb {
-                    neon::present_app16(at(x, j), row.as_mut_ptr().add(x), t0, t1, cm);
+                    neon::present_app16(prow.as_ptr().add(x - xa), row.as_mut_ptr().add(x), t0, t1, cm);
                     x += 16;
-                    j += 1;
                 }
                 if tail != 0 {
                     let mut pout = [0u32; 16];
@@ -4693,6 +4756,22 @@ fn publish_app_rows(r: draw::Rect, _tabs: &neon::Odt, mask: u32, width: usize, h
         APP_CODES_T.fetch_add(parts[2], Ordering::Relaxed);
     }
     APP_ROWS[slot].fetch_add((r.y1 - r.y0) as u64, Ordering::Relaxed);
+}
+
+/// Words of a row's absolute-window bits (`publish_app_rows`): a bit a column, past the widest glass's 1344.
+const ABS_WORDS: usize = 1 << 5;
+
+/// Bits `a..b` of a row's absolute-window bits set (`on`) or cleared, a word at a time.
+fn abs_bits(w: &mut [u64; ABS_WORDS], a: usize, b: usize, on: bool) {
+    let mut x = a;
+    while x < b {
+        // The run to this word's end or to b, whichever is first: the loop's step, not a guard.
+        let n = (64 - (x & 63)).min(b - x);
+        // WHY the test: a whole word is n = 64, and 1 << 64 is past the shift's width (it would panic in a debug build and wrap to 1 in release, an empty mask).
+        let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << (x & 63) };
+        w[x >> 6] = if on { w[x >> 6] | m } else { w[x >> 6] & !m };
+        x += n;
+    }
 }
 
 /// The column ranges of `xa..xb` inside any of `r` (half-open; an empty one, start at or past its end, adds nothing), in order and merged so no column comes twice: what a row's glass, bars and hole cover.
@@ -4855,7 +4934,7 @@ struct Degauss {
 
 impl Degauss {
     fn new() -> Degauss {
-        Degauss { start: None, end: degauss::end(bake::now().k, panel_gamma(), bake::TOP) }
+        Degauss { start: None, end: degauss::end(present::now().room.k, panel_gamma(), bake::TOP) }
     }
 }
 
@@ -4872,6 +4951,8 @@ fn degauss_rows(at: usize, width: usize, tabs: &neon::Odt, k: usize, r: draw::Re
     let w16 = width & !15;
     let mut row = [0u32; DEGAUSS_ROW];
     let mut baked = [0u64; 16];
+    // The present's sets (present.rs): the step's g2t codes (the identity bake's, the light's factor in its gain) thru the room's.
+    let pr = present::now();
     for y in y0..y1 {
         let line = &src[y * width..(y + 1) * width];
         let (t0, t1) = neon::row_thresholds(y, k);
@@ -4879,7 +4960,7 @@ fn degauss_rows(at: usize, width: usize, tabs: &neon::Odt, k: usize, r: draw::Re
             let mut x = 0;
             while x < w16 {
                 neon::bake16(tabs, line.as_ptr().add(x), baked.as_mut_ptr());
-                neon::present_app16(baked.as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
+                present::app16(&pr, baked.as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
                 x += 16;
             }
             // The row's tail past the whole blocks (akita's last 8 columns), from a padded copy, as `publish10`: nothing read past the row; its 16 words land inside `row`, and only the row's own are copied out.
@@ -4887,7 +4968,7 @@ fn degauss_rows(at: usize, width: usize, tabs: &neon::Odt, k: usize, r: draw::Re
                 let mut pad = [0u64; 16];
                 pad[..width - w16].copy_from_slice(&line[w16..]);
                 neon::bake16(tabs, pad.as_ptr(), baked.as_mut_ptr());
-                neon::present_app16(baked.as_ptr(), row.as_mut_ptr().add(w16), t0, t1, cm);
+                present::app16(&pr, baked.as_ptr(), row.as_mut_ptr().add(w16), t0, t1, cm);
             }
         }
         dst[y * width..(y + 1) * width].copy_from_slice(&row[..width]);
@@ -6273,15 +6354,31 @@ fn present_bench(width: usize, log: &mut Log) {
     });
     // The light-like values for the root: each baked code squared (Q16).
     let light: alloc::vec::Vec<u64> = baked.iter().map(|&p| (0..3).fold(p & 0xFFFF << 48, |a, c| a | ((p >> (16 * c) & 0xFFFF) * (p >> (16 * c) & 0xFFFF) >> 16) << (16 * c))).collect();
+    // The present's sets now (present.rs): the room's roll-off, matrix and code tables, for the old present too.
+    let pr = present::now();
     let before = best(&mut || unsafe {
         for y in 0..rows {
             let th = neon::thresholds(y, 0, &BAYER, &TEMPORAL_RANK);
             let thv = core::arch::aarch64::vld1q_u8(th.as_ptr());
             for x in (0..w).step_by(16) {
-                neon::sixteen_canvas(&b.odt, src.as_ptr().add(y * width + x), out.as_mut_ptr().add(x), thv);
+                neon::sixteen_canvas(&pr.room.odt, src.as_ptr().add(y * width + x), out.as_mut_ptr().add(x), thv);
             }
         }
     });
+    // The present since 2026-12-04 (present.rs): the canvas's g2t codes (`baked`, the identity bake's) thru the light tables, the matrix, the code, the dither and the pack; then with every other pixel an absolute window's (both matrices, the pixels' tables by pixel).
+    let mut panel = [0u64; 16];
+    let mut stage = |abs: u32| {
+        best(&mut || unsafe {
+            for y in 0..rows {
+                let (t0, t1) = neon::row_thresholds(y, 0);
+                for x in (0..w).step_by(16) {
+                    present::panel16(&pr, baked.as_ptr().add(y * width + x), panel.as_mut_ptr(), abs);
+                    neon::present16(panel.as_ptr(), out.as_mut_ptr().add(x), t0, t1, cm);
+                }
+            }
+        })
+    };
+    let (stage_room, stage_abs) = (stage(0), stage(0x5555));
     let after = best(&mut || unsafe {
         for y in 0..rows {
             let (t0, t1) = neon::row_thresholds(y, 0);
@@ -6316,6 +6413,12 @@ fn present_bench(width: usize, log: &mut Log) {
     dec2(log, per(rsqrte));
     log.s(b"; the bake ");
     dec2(log, per(bake_c));
+    log.s(b"\n");
+    log.flush();
+    log.s(b"display: present stage bench (cycles a pixel): tables, matrix, code, dither, pack ");
+    dec2(log, per(stage_room));
+    log.s(b", half the pixels absolute ");
+    dec2(log, per(stage_abs));
     log.s(b"\n");
     log.flush();
 }
@@ -6423,55 +6526,6 @@ fn under_bench(width: usize, log: &mut Log) {
     log.flush();
 }
 
-/// Everything the display keeps baked, baked again with the bake now in use (a brightness change, the render thread between passes; COMPOSITOR.md "Baked"): the icons' chains in place from the bundle; the sprites, the region's front layer and its clean window, made again when next asked for; the pan's anchor and the flight's images (none in flight) dropped; the wallpaper from its codes, by stripes on the publish workers, and from its source once the brightness settles (`wall_refresh`); the console, the helm and the quick row by their worker, which sees the generation move (`console_worker`), nudged; and each window told (`EV_BAKE`), so its app bakes its surface again. The canvas is the caller's: the map's last frame drawn again.
-fn rebake(width: usize, height: usize, abs_changed: bool) {
-    let decode = icon_decode();
-    for k in 0..ICON_SLOTS {
-        if let (Some((px, _)), Some(m)) = (icon(ICON_SLOT0 + k as u8), icon_mips(ICON_SLOT0 + k as u8)) {
-            m.fill(px, &decode);
-        }
-    }
-    unsafe {
-        for k in 0..256 {
-            SPRITES[k].valid = false;
-            SPRITES[k].cap = 0;
-        }
-        ARENA_NEXT = 0;
-        FRONT_OLD.k = 0;
-        FRONT_OLD.n = 0;
-        if let Some(front) = front_layer(width, height) {
-            if REGION_ON {
-                front.fill(0);
-            }
-        }
-        CLEAN_KEY = None;
-        PAN = None;
-        if (*(&raw const FLIGHT_FRAME)).is_none() {
-            FLIGHT = None;
-        }
-        // Every shown wallpaper, a replacement going in included (2026-11-21): with one on the glass a load writes only whole rows baked with the bake in use, under `WALL_LOCK` as this is (`wall_refresh` replacing); one read with none on the glass (`WALL_ON` false) is baked by the loader once whole.
-        if WALL_ON {
-            // The old bake's unbake tables in this pass's scratch, read by every stripe.
-            let (to_p, to_v) = (alloc::vec![0f32; 1 << 16].leak(), alloc::vec![0u16; UNBAKE_V + 1].leak());
-            bake::before().unbake_tables(to_p, to_v);
-            WALL_UNBAKE = (to_p.as_ptr() as usize, to_v.as_ptr() as usize);
-            stripes(5, 0, width, height, draw::Rect::full(width, height));
-            // The caller holds `WALL_LOCK`.
-            held_pages_again(width, height);
-        }
-    }
-    CON_NUDGE.fetch_add(1, Ordering::Release);
-    ferros_sys::wake(&CON_NUDGE, 1);
-    // An absolute window (ferros_sys `window::ABSOLUTE`) hears it only when its own bake moved (bake.rs `abs`): the room's light alone changes nothing of its pixels.
-    for k in 0..SURFACES {
-        if let Some(w) = unsafe { WINS[k] } {
-            if w.mode & ABSOLUTE == 0 || abs_changed {
-                events::post(k, w.generation, (ferros_sys::window::EV_BAKE as u16) << 8);
-            }
-        }
-    }
-}
-
 /// Sample `s` of the three planes (each `n` pixels) into its pixel's lane as the code it is: the first plane sets the pixel opaque with its red, the others add theirs.
 #[inline(always)]
 fn wall_sample(buf: &mut [u64], n: usize, s: usize, code: u16) {
@@ -6489,20 +6543,6 @@ fn wall_bake_rows(width: usize, height: usize, y0: usize, y1: usize) {
     }
 }
 
-/// The tables `wall_rebake_rows` unbakes with (`Bake::unbake_tables`, the bake before this one's), made by the render thread for one brightness change in its frame scratch: (to_p, to_v).
-static mut WALL_UNBAKE: (usize, usize) = (0, 0);
-
-/// Rows `y0..y1` of the wallpaper baked again at a brightness change (`stripes` kind 5, `rebake`): each pixel unbaked with the bake before (`Bake::unbake_with`, its tables in `WALL_UNBAKE`), back to working values, and baked with the new one. A round trip thru the codes, so the wallpaper changes with everything else: close, but not the source (a dim bake keeps fewer steps of a gradient than the source has, and each change would start from the last one's result), so the loader bakes it again from the source once the brightness settles (`wall_refresh`).
-fn wall_rebake_rows(width: usize, height: usize, y0: usize, y1: usize) {
-    let buf = unsafe { core::slice::from_raw_parts_mut(WALL_BUF as *mut u64, width * height) };
-    let (to_p, to_v) = unsafe { (core::slice::from_raw_parts(WALL_UNBAKE.0 as *const f32, 1 << 16), core::slice::from_raw_parts(WALL_UNBAKE.1 as *const u16, UNBAKE_V + 1)) };
-    let (old, new) = (bake::before(), bake::now());
-    for y in y0..y1 {
-        let row = &mut buf[y * width..(y + 1) * width];
-        old.unbake_with(row, to_p, to_v);
-        new.working_row(row);
-    }
-}
 /// The unbake's root table's steps (`Bake::unbake_tables`).
 const UNBAKE_V: usize = 1 << 12;
 
@@ -8080,19 +8120,20 @@ fn publish10(back: &[Px], screen: &mut [u32], width: usize, _tabs: &neon::Odt) {
     let mut row = [0u32; 4096];
     let w16 = width & !15;
     let cm = neon::Chans::new(CHANNELS.load(Ordering::Relaxed));
+    let pr = present::now();
     for (y, (src, dst)) in back.chunks(width).zip(screen.chunks_mut(width)).enumerate() {
         let (t0, t1) = neon::row_thresholds(y, 0);
         unsafe {
             let mut x = 0;
             while x < w16 {
-                neon::present16(src.as_ptr().add(x), row.as_mut_ptr().add(x), t0, t1, cm);
+                present::canvas16(&pr, src.as_ptr().add(x), row.as_mut_ptr().add(x), t0, t1, cm);
                 x += 16;
             }
             // The row's tail past the whole blocks (akita's last 8 columns, `tail_front`), from a padded copy: the row's own pixels and black past them, so nothing is read past the row.
             if w16 < width {
                 let mut pad = [0u64; 16];
                 pad[..width - w16].copy_from_slice(&src[w16..]);
-                neon::present16(pad.as_ptr(), row.as_mut_ptr().add(w16), t0, t1, cm);
+                present::canvas16(&pr, pad.as_ptr(), row.as_mut_ptr().add(w16), t0, t1, cm);
             }
         }
         dst.copy_from_slice(&row[..width]);
@@ -8163,13 +8204,19 @@ fn publish(back: &[Px], screen: &mut [u32]) {
     // The hit map with it, as `publish10` writes it.
     let (w, h) = unsafe { SCREEN_WH };
     hit::refresh(w as usize, h as usize, draw::Rect::full(w as usize, h as usize));
-    // Baked, the code is the value's high byte.
+    // Thru the present (present.rs), the code is the panel value's high byte.
     let c8 = |v: u64| (v >> 8 & 0xFF) as u32;
     // The panel's channels that are off (`CHANNELS`, op 63) at 0, in this path's XRGB bytes.
     let m = CHANNELS.load(Ordering::Relaxed);
     let keep = 0xFF00_0000 | (m & 1) * 0xFF << 16 | (m >> 1 & 1) * 0xFF << 8 | (m >> 2 & 1) * 0xFF;
-    for (d, &p) in screen.iter_mut().zip(back.iter()) {
-        *d = (0xFF00_0000 | c8(p) << 16 | c8(p >> 16) << 8 | c8(p >> 32)) & keep;
+    let pr = present::now();
+    for (d, s) in screen.chunks_mut(16).zip(back.chunks(16)) {
+        let mut c = [0u64; 16];
+        c[..s.len()].copy_from_slice(s);
+        unsafe { present::panel16(&pr, c.as_ptr(), c.as_mut_ptr(), 0) };
+        for (d, &p) in d.iter_mut().zip(c.iter()) {
+            *d = (0xFF00_0000 | c8(p) << 16 | c8(p >> 16) << 8 | c8(p >> 32)) & keep;
+        }
     }
 }
 
@@ -8588,24 +8635,17 @@ extern "C" fn receive(grants: u64) -> ! {
             ferros_sys::reply(&tok, &look_op(m[1]));
             continue;
         }
-        // 65 `bake` → [0][generation u32][k f32][m 9 × f32, the panel's rows][g f32] (ferros_sys `window::bake`): what a `BAKED` surface is made with (bake.rs; COMPOSITOR.md "Baked"). Answered here, at once, by anyone: the panel's matrix and the brightness are no secret. Read between two looks at the generation, so the numbers are one bake's.
-        // `[65, 1]`: the absolute windows' bake (bake.rs `abs`; ferros_sys `window::bake_absolute`), the same answer: E at the set stop thru the ODT alone, the room's own while the white preference is absolute.
+        // 65 `bake` → [0][generation u32][k f32][m 9 × f32][g f32] (ferros_sys `window::bake`): since the present stage (2026-12-04, COMPOSITOR.md "The present") the display's own bake, the identity (bake.rs: k 1, m the code's own scale, g 1/2), so an app that still bakes its frames makes the g2t codes the canvas holds and its `BAKED` window passes thru as it is. Answered here, at once, by anyone; the numbers never change.
+        // `[65, 1]` (`window::bake_absolute`) has the same answer: an absolute window is the present's to tell apart (its mode's bit 5), not its app's.
         if op == 65 {
-            let absolute = n >= 2 && m[1] == 1;
+            let b = bake::now();
             let mut out = [0u8; 49];
-            loop {
-                let g0 = bake::generation();
-                let b = if absolute { bake::abs() } else { bake::now() };
-                out[1..5].copy_from_slice(&g0.to_le_bytes());
-                out[5..9].copy_from_slice(&b.k.to_le_bytes());
-                for (i, v) in b.m.iter().flatten().enumerate() {
-                    out[9 + 4 * i..13 + 4 * i].copy_from_slice(&v.to_le_bytes());
-                }
-                out[45..49].copy_from_slice(&b.g.to_le_bytes());
-                if bake::generation() == g0 {
-                    break;
-                }
+            out[1..5].copy_from_slice(&bake::generation().to_le_bytes());
+            out[5..9].copy_from_slice(&b.k.to_le_bytes());
+            for (i, v) in b.m.iter().flatten().enumerate() {
+                out[9 + 4 * i..13 + 4 * i].copy_from_slice(&v.to_le_bytes());
             }
+            out[45..49].copy_from_slice(&b.g.to_le_bytes());
             ferros_sys::reply(&tok, &out);
             continue;
         }
@@ -8866,24 +8906,25 @@ fn server(grants: u64) -> ! {
     let t_lut = now();
     let lut: &'static mut [u16] = alloc::vec![0u16; 65536].leak();
     let mut bright = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
-    // The white preference and the room's target the bake was last made for (ambient.rs): absolute and the set stop at start, so a start with another white makes its bake at the first pass.
+    // The white preference and the room's target the present was last set for (ambient.rs): absolute and the set stop at start, so a start with another white sets its present at the first pass.
     let mut white_mode = ferros_sys::WHITE_ABSOLUTE;
     let mut applied = ambient::target(white_mode, bright);
-    // The absolute windows' bake as last made (white, E peak), or None while they take the room's (bake.rs `abs`).
-    let mut abs_applied: Option<(f32, f32)> = None;
-    // A brightness change not yet followed by a pass without one (the wallpaper's refresh waits for it, `wall_refresh`).
-    let mut settle_owed = false;
+    // The panel setting last sent (HBM, DBV): a change of the present that keeps it sends nothing to the panel.
     let (white0, peak0, hbm0, dbv0) = brightness(bright);
+    let mut panel_applied = (hbm0, dbv0);
     build_lut(lut, white0, peak0);
     unsafe { LUT_FOR = bright };
-    // The bake for this white (bake.rs): set before anything is drawn (the icons below are baked as they are built). Its ODT's tables (neon.rs `Odt`) are what a surface not yet baked goes through, every frame.
-    bake::set(white0, peak0, &bake::IDENTITY);
-    ambient::PANEL_NITS.store((peak0 / e_light()).to_bits(), Ordering::Release);
+    // The display's own bake, the identity (bake.rs): working values to g2t codes, set before anything is drawn (the icons below are converted as they are built), and never again.
+    bake::set_identity();
     bake_consts();
-    let mut tabs = bake::now().odt;
-    // The f16 app light against the f32 one, over every value, once (neon.rs `light_check`).
+    let tabs = bake::now().odt;
+    // The present stage (present.rs): the canvas's g2t codes to the panel's codes, the roll-off for this white, the ODT, the power law; set before anything is presented, and again at each change of the brightness, the white preference or the room's light.
+    present::init();
+    present::set(odt::roll_off(white0, peak0), odt::odt(), None);
+    ambient::PANEL_NITS.store((peak0 / e_light()).to_bits(), Ordering::Release);
+    // The f16 app light against the f32 one, over every value, once (neon.rs `light_check`), at this white's roll-off.
     {
-        let (rel, at, steps) = neon::light_check(&tabs);
+        let (rel, at, steps) = neon::light_check(&odt::odt_tables(white0, peak0));
         log.s(b"display: f16 light against f32: worst ");
         log.dec(rel as u64);
         log.s(b" in 2^20 of the light at value ");
@@ -9230,8 +9271,6 @@ fn server(grants: u64) -> ! {
         wall_load(false);
     }
     let (mut frames_last_tick, mut starts_last_tick) = (0u64, 0u64);
-    // The map's last frame owed a redraw with a new bake (`rebake`).
-    let mut rebake_replay = false;
     loop {
         // The doorbell as this pass starts (`BELL`): the wait at its end sleeps only while nobody has rung since.
         let bell = BELL.load(Ordering::Acquire);
@@ -11035,11 +11074,6 @@ fn server(grants: u64) -> ! {
                 let _ = handle(m, &mut out);
             }
         };
-        // A brightness change baked everything again (`rebake`): the map's last frame drawn whole with the new bake.
-        if rebake_replay {
-            rebake_replay = false;
-            replay(&mut handle);
-        }
         // The pucks (puck.rs): an app in front hides every puck's circle and the deck coming back shows them (`covered`); a binding, a puck gone or, without the flips, a new square (`due`): the deck's last frame drawn again, the pucks' sprites keyed afresh. Only when the deck is what shows; under an app the next frame of the deck draws them.
         let app_up = unsafe { (*(&raw const APP)).is_some() };
         puck::covered(app_up || screen_off);
@@ -11684,45 +11718,35 @@ fn server(grants: u64) -> ! {
         // The temporal dither: the next phase frame on the layer every 100 ms, once a client owns the surface (the frames are only written by its presents). Measured 2026-10-24 with the screen on (DISPLAY-POWER.md): with the 10 Hz floor set the flips cost nothing (3.03 W against 3.05 without them) — the panel idles at its floor between them; held at 120 Hz they would cost 0.37 W.
         // A frame armed by the last camera op: masked again once it has started.
         pipe.settle(&mut armed, false);
-        // Brightness (preference 3) and the display's white (preference 11, ambient.rs): a new white or a new adaptation, so a new bake and panel setting; everything baked with the old one baked again (`rebake`: the icons, the wallpaper, the sprites, the region, the console; the windows told), the map's last frame drawn again, and every pixel published again.
-        // The room's estimate moves the target as each light sample lands (the ambient thread rings the bell when it moved past a step, `Target::moved`); the bake is made again only then, applied from this pass's frame: nothing animated (owner, 2026-12-04).
+        // Brightness (preference 3) and the display's white (preference 11, ambient.rs): the present stage's parameters (present.rs), taken by this pass's frames: the room's roll-off for the white, the ODT after the room's adaptation, and the absolute windows' own set (the set stop thru the ODT alone) while the white is not absolute; the panel's setting when it moved. Nothing is baked again (the canvas, the wallpaper, the icons, the console and every window hold working values), no window is told; every phase is owed the whole screen and presented again.
+        // The room's estimate moves the target as each light sample lands (the ambient thread rings the bell at each one); every change is taken, the newest sample in the next composed frame, nothing animated (owner, 2026-12-04).
         let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
         let wm = ferros_sys::pref(ferros_sys::PREF_WHITE);
         let want = ambient::target(wm, b);
-        if (b != bright || wm != white_mode || want.moved(&applied)) && ten {
+        if (b != bright || wm != white_mode || want != applied) && ten {
+            // A change of the person's own (the slider, the preference) says its line; the room's moves say theirs on the ambient thread's line.
+            let said = b != bright || wm != white_mode;
             bright = b;
             white_mode = wm;
             applied = want;
             let (white, peak_e, hbm, dbv) = brightness_f(want.v);
             let t_rb = now();
-            // The wallpaper's rows held from the new bake to the end of the re-bake from its codes, so no row a refresh makes with the old bake goes in after it (`wall_refresh`).
-            wall_lock();
-            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose; their own bake only when the room's is not that already. The room's white is never under the set stop (`ambient::target`), so the panel's peak is at least the set stop's and their white keeps its headroom.
-            let abs_want = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (brightness(b).0, peak_e));
-            let abs_moved = abs_want != abs_applied;
-            if let Some((wa, pa)) = abs_want {
-                bake::set_abs(wa, pa);
-            } else {
-                bake::abs_follow();
-            }
-            abs_applied = abs_want;
-            bake::set(white, peak_e, &want.adapt());
+            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The room's white is never under the set stop (`ambient::target`), so the panel's peak is at least the set stop's and their white keeps its headroom.
+            let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
+            let o = odt::odt();
+            let ad = want.adapt();
+            // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
+            let m: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| o[r][0] * ad[0][c] + o[r][1] * ad[1][c] + o[r][2] * ad[2][c]));
+            present::set(odt::roll_off(white, peak_e), m, abs);
             ambient::PANEL_NITS.store((peak_e / e_light()).to_bits(), Ordering::Release);
-            bake_consts();
-            tabs = bake::now().odt;
-            rebake(width, height, abs_want.is_none() || abs_moved);
-            wall_unlock();
-            settle_owed = true;
-            // The map's last frame drawn again with the new bake, at the top of the next pass (where the clock's replays run), which the bell starts at once.
-            rebake_replay = unsafe { (*(&raw const APP)).is_none() && LAST_FRAME.1 > 0 };
-            ring_bell();
-            log.s(b"display: baked again in ");
-            log.dec(ferros_sys::us_since(t_rb));
-            log.s(b" us; ");
-            // The panel's own setting, by the panel thread.
-            PANEL_BRIGHT.store((hbm as u64) << 16 | dbv as u64, Ordering::Release);
-            PANEL_SEQ.fetch_add(1, Ordering::AcqRel);
-            ferros_sys::wake(&PANEL_SEQ, 1);
+            let set_us = ferros_sys::us_since(t_rb);
+            // The panel's own setting, by the panel thread, only when it moved.
+            if (hbm, dbv) != panel_applied {
+                panel_applied = (hbm, dbv);
+                PANEL_BRIGHT.store((hbm as u64) << 16 | dbv as u64, Ordering::Release);
+                PANEL_SEQ.fetch_add(1, Ordering::AcqRel);
+                ferros_sys::wake(&PANEL_SEQ, 1);
+            }
             let full = draw::Rect::full(width, height);
             unsafe {
                 PHASE_DIRTY = [full; PHASES];
@@ -11732,40 +11756,41 @@ fn server(grants: u64) -> ! {
             if unsafe { TEMPORAL } && client_owned {
                 pipe.settle(&mut armed, true);
                 let t_p = now();
+                // The deck's next phase now; with an app in front the idle fill brings the phases round (as a change of the channels, `DEV_GEN`).
                 publish_next(pixels, width, height, &tabs, full);
                 pub_us = ferros_sys::us_since(t_p);
                 ferros_sys::dma_barrier();
                 pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                 armed = Some(pipe.arm(win));
             }
-            log.s(b"full publish ");
-            log.dec(pub_us);
-            log.s(b" us; brightness ");
-            log.dec(b as u64);
-            if wm != ferros_sys::WHITE_ABSOLUTE {
-                // The room's part: the white in 32nds of a stop (Q4), the cone gains in 2^-10.
-                log.s(if wm == ferros_sys::WHITE_PAPER { b", paper at " } else { b", white point at " });
-                log.dec((want.v * (1 << 4) as f32) as u64);
-                log.s(b" Q4, gains ");
-                for g in want.gains {
-                    log.dec((g * (1 << 10) as f32) as u64);
-                    log.s(b" ");
+            if said {
+                log.s(b"display: present set in ");
+                log.dec(set_us);
+                log.s(b" us; full publish ");
+                log.dec(pub_us);
+                log.s(b" us; brightness ");
+                log.dec(b as u64);
+                if wm != ferros_sys::WHITE_ABSOLUTE {
+                    // The room's part: the white in 32nds of a stop (Q4), the cone gains in 2^-10.
+                    log.s(if wm == ferros_sys::WHITE_PAPER { b", paper at " } else { b", white point at " });
+                    log.dec((want.v * (1 << 4) as f32) as u64);
+                    log.s(b" Q4, gains ");
+                    for g in want.gains {
+                        log.dec((g * (1 << 10) as f32) as u64);
+                        log.s(b" ");
+                    }
                 }
+                log.s(b": white ");
+                log.dec(white as u64);
+                log.s(b" cd/m2, E peak ");
+                log.dec(peak_e as u64);
+                log.s(if hbm { b" (HBM)\n" } else { b" (DBV " });
+                if !hbm {
+                    log.dec(dbv as u64);
+                    log.s(b")\n");
+                }
+                log.flush();
             }
-            log.s(b": white ");
-            log.dec(white as u64);
-            log.s(b" cd/m2, E peak ");
-            log.dec(peak_e as u64);
-            log.s(if hbm { b" (HBM)\n" } else { b" (DBV " });
-            if !hbm {
-                log.dec(dbv as u64);
-                log.s(b")\n");
-            }
-            log.flush();
-        } else if settle_owed {
-            // A whole pass with the brightness as the last change left it: the loader bakes the wallpaper again from its source (`wall_refresh`), which the next change, if one comes, supersedes.
-            settle_owed = false;
-            loader_bell();
         }
         // The panel's channels or the look switched (ops 59, 60; development builds): every pixel published again from the back buffer (the present masks the channels, `neon::Chans`), so no phase keeps the old channels or the orange. With an app in front the idle fill brings the phases round.
         let g = DEV_GEN.load(Ordering::Acquire);

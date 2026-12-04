@@ -2,10 +2,11 @@
 //!
 //! The display is a GPU client like any other (GPU-COMPOSE.md 1.2): its own block (slot 28, grown to 64 MiB), its own queue there, its kernel recorded on the host (gpu_kernel.rs, build.rs). The kernel stamps its calls on `gpu` with its view (the phases read-write, the windows it names read-only), so its GPU space maps nothing of anyone's it does not compose, and nothing writable but its block and the phases.
 //! Two threads: the render thread composes (`compose`: one job a phase, waited for, so the phases' rules are NEON's: a phase is written only while it is neither on the glass nor armed); the GPU thread (`gpu_thread`) makes the calls (the block, the queue, the kernel, the view), so a call never holds the render thread.
-//! What step 2 leaves to NEON (`eligible`): formats 0 and 1, blend modes, windows that overlap (a partly covered pixel over another window is composed in working values, main.rs `partial_run`), more than `WINDOWS` windows, the screencap, the hit map's development view, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those frames is published as before, so the glass never waits on the GPU.
+//! The present stage is the kernel's last step since 2026-12-04 (present.rs, gpu_kernel.rs `present`): the windows and the front in g2t codes, each pixel's light by its white's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for an absolute window), the panel's code, the dither; its tables and matrices copied into the block when the present changes (`present_update`), no compile.
+//! What step 2 leaves to NEON (`eligible`): format 0 (working values), blend modes, windows that overlap (a partly covered pixel over another window is composed in working values, main.rs `partial_run`), more than `WINDOWS` windows, the screencap, the hit map's development view, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those frames is published as before, so the glass never waits on the GPU.
 
 use crate::gpu_layout::*;
-use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, BAKED, CLEAR, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
+use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, ABSOLUTE, BAKED, CLEAR, G2T16, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ferros_sys::gpu::queue::{Job, Queue, S_DONE};
 use ferros_sys::gpu::Cached;
@@ -47,6 +48,9 @@ struct Ctx {
     block: usize,
     /// The bake's generation whose tables lie in the block (`tables_update`).
     tables: u32,
+    /// The present's generation whose tables lie in the block, and its matrices as the kernels' uniforms, the room's and the absolute windows' (`present_update`).
+    present: u32,
+    mats: [[u64; 3]; 2],
 }
 static mut CTX: Option<Ctx> = None;
 /// Frames composed here and their GPU µs, since the stats line last said them (`stats`).
@@ -218,7 +222,7 @@ fn setup(grants: u64) -> bool {
     if lk.is_none() {
         l.s(b"display: GPU compose: the layered kernel was not loaded (layered windows stay on NEON)\n");
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, block: base, tables: u32::MAX }) };
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, block: base, tables: u32::MAX, present: u32::MAX, mats: [[0; 3]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
     l.dec(1 << (BLOCK_LOG2 - 20));
     l.s(b" MiB, kernel A#");
@@ -235,18 +239,64 @@ struct Wn {
     rect: draw::Rect,
     ring: crate::Ring,
     opaque: bool,
+    /// Its colour absolute (ferros_sys `window::ABSOLUTE`): the present's absolute set.
+    absolute: bool,
+    /// fluor's G2t16 (α and darkness), taken as α less each darkness; else g2t codes (`BAKED`).
+    g2t: bool,
 }
 
-/// The windows up, if step 2 composes them: at most `WINDOWS`, each `BAKED` in Normal, none overlapping another (so every pixel has one window or none, and no partly covered pixel stands over a window).
+impl Wn {
+    /// Its four uniform slots (gpu_layout.rs `slot::WIN`).
+    fn words(&self) -> [u64; 4] {
+        let xy = |x: i32, y: i32| (x as u64) | (y as u64) << 16;
+        [
+            ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (self.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64,
+            xy(self.rect.x0, self.rect.y0) | xy(self.rect.x1, self.rect.y1) << 32,
+            (self.ring.x0 as u64 | (self.ring.x1 as u64) << 16) | (self.ring.y0 as u64 | (self.ring.y1 as u64) << 16) << 32,
+            self.ring.o as u64 | (self.opaque as u64 | (self.absolute as u64) << 1 | (self.g2t as u64) << 2) << 32,
+        ]
+    }
+}
+
+/// The present's tables in the block (`P_LIGHT_AT`: the room's lights then the absolute windows', `P_CODE_AT`: the code by a light's f16 bits) and its matrices in `mats`, when the present changed since they were copied (present.rs `set`: a brightness, a white preference or the room's light). No job reads them while the render thread writes: each job is waited for.
+fn present_update(c: &mut Ctx) {
+    let g = crate::present::generation();
+    if c.present == g {
+        return;
+    }
+    let p = crate::present::now();
+    // SAFETY: the tables lie in the block (gpu_layout.rs: 2 × 2^16 u16 from `P_LIGHT_AT`, 2^16 u16 from `P_CODE_AT`, under `SHARED_AT`).
+    unsafe {
+        core::slice::from_raw_parts_mut((c.block + P_LIGHT_AT) as *mut u16, 1 << 16).copy_from_slice(p.room.light());
+        core::slice::from_raw_parts_mut((c.block + P_LIGHT_AT + (2 << 16)) as *mut u16, 1 << 16).copy_from_slice(p.abs.light());
+        core::slice::from_raw_parts_mut((c.block + P_CODE_AT) as *mut u16, 1 << 16).copy_from_slice(crate::present::code16());
+    }
+    c.mats = [matrix_words(&p.room.m, crate::odt::f32_to_f16), matrix_words(&p.abs.m, crate::odt::f32_to_f16)];
+    c.present = g;
+}
+
+/// The present's uniforms (gpu_layout.rs `slot::PLIGHT` to `MAT_ABS`) into `u`.
+fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, mat: u8, mat_abs: Option<u8>) {
+    let va = ferros_sys::gpu::ARENA_VA;
+    u[light as usize] = va + P_LIGHT_AT as u64;
+    u[code as usize] = va + P_CODE_AT as u64;
+    u[mat as usize..mat as usize + 3].copy_from_slice(&c.mats[0]);
+    if let Some(a) = mat_abs {
+        u[a as usize..a as usize + 3].copy_from_slice(&c.mats[1]);
+    }
+}
+
+/// The windows up, if step 2 composes them: at most `WINDOWS`, each `BAKED` (g2t codes) or fluor's G2t16 in Normal, none overlapping another (so every pixel has one window or none, and no partly covered pixel stands over a window).
 fn eligible(width: usize, height: usize) -> Option<([Wn; WINDOWS], usize)> {
     let (ord, n) = front_order();
     if n > WINDOWS {
         return None;
     }
-    let mut out = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false }; WINDOWS];
+    let mut out = [Wn { slot: 0, rect: draw::Rect::EMPTY, ring: crate::NO_RING, opaque: false, absolute: false, g2t: false }; WINDOWS];
     let mut i = 0;
     for &(k, w) in &ord[..n] {
-        if w.format != BAKED || w.mode & MODE_MASK != 0 {
+        // A window of the panel's own codes (`PANEL`, Cal's sweep) is NEON's: the kernel presents every pixel.
+        if (w.format != BAKED && w.format != G2T16) || w.mode & MODE_MASK != 0 || w.mode & crate::PANEL != 0 {
             return None;
         }
         let rect = w.rect.clip(width, height);
@@ -257,7 +307,7 @@ fn eligible(width: usize, height: usize) -> Option<([Wn; WINDOWS], usize)> {
         if out[..i].iter().any(|o| !o.rect.intersect(rect).is_empty()) {
             return None;
         }
-        out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: w.mode & OPAQUE != 0 };
+        out[i] = Wn { slot: unsafe { PIXELS[k] } as usize, rect, ring: unsafe { RINGS[k] }, opaque: w.mode & OPAQUE != 0, absolute: w.mode & ABSOLUTE != 0, g2t: w.format == G2T16 };
         i += 1;
     }
     Some((out, i))
@@ -306,6 +356,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     front_update(width, height);
     // SAFETY: `READY` was read above (Acquire), and only this thread uses the context after it.
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
+    present_update(c);
     let va = ferros_sys::gpu::ARENA_VA;
     let blocks = (r.x1 - r.x0 + 15) as u32 >> 4;
     let rows = (r.y1 - r.y0) as u32;
@@ -321,11 +372,9 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     u[slot::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
     for (i, w) in wins.iter().enumerate() {
         let s = slot::WIN as usize + 4 * i;
-        u[s] = ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (w.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64;
-        u[s + 1] = xy(w.rect.x0, w.rect.y0) | xy(w.rect.x1, w.rect.y1) << 32;
-        u[s + 2] = (w.ring.x0 as u64 | (w.ring.x1 as u64) << 16) | (w.ring.y0 as u64 | (w.ring.y1 as u64) << 16) << 32;
-        u[s + 3] = w.ring.o as u64 | (w.opaque as u64) << 32;
+        u[s..s + 4].copy_from_slice(&w.words());
     }
+    present_words(c, &mut u, slot::PLIGHT, slot::PCODE, slot::MAT, Some(slot::MAT_ABS));
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
     u[slot::RESERVED as usize..nu].copy_from_slice(kernel::CONSTS);
     for k in 0..crate::PHASES {
@@ -499,6 +548,7 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
     }
     front_update(width, height);
     let c = unsafe { (*(&raw mut CTX)).as_mut() }?;
+    present_update(c);
     let va = ferros_sys::gpu::ARENA_VA;
     let blocks = (width as u32 + 15) >> 4;
     let cm = crate::CHANNELS.load(Ordering::Relaxed);
@@ -512,11 +562,9 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
     u[slot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
     for (i, w) in wins.iter().enumerate() {
         let s = slot::WIN as usize + 4 * i;
-        u[s] = ferros_sys::gpu::SURFACES_VA + ferros_sys::SURFACES_WINDOW + (w.slot * ferros_sys::SURFACE_BYTES) as u64 - ferros_sys::gpu::SURFACES_PA + crate::PORCH as u64;
-        u[s + 1] = (w.rect.x0 as u64 | (w.rect.y0 as u64) << 16) | (w.rect.x1 as u64 | (w.rect.y1 as u64) << 16) << 32;
-        u[s + 2] = (w.ring.x0 as u64 | (w.ring.x1 as u64) << 16) | (w.ring.y0 as u64 | (w.ring.y1 as u64) << 16) << 32;
-        u[s + 3] = w.ring.o as u64 | (w.opaque as u64) << 32;
+        u[s..s + 4].copy_from_slice(&w.words());
     }
+    present_words(c, &mut u, slot::PLIGHT, slot::PCODE, slot::MAT, Some(slot::MAT_ABS));
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
     u[slot::RESERVED as usize..nu].copy_from_slice(kernel::CONSTS);
     let j = c.q.submit(&Job { kernel: c.kernel, groups: (height as u32 * blocks, 1), uniforms: &u[..nu] })?;
@@ -703,6 +751,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
     let Some(lk) = c.lkernel else { return false };
     tables_update(c);
+    present_update(c);
     use crate::gpu_layout::lslot as ls;
     let va = ferros_sys::gpu::ARENA_VA;
     let pair = |a: u64, b: u64| a | b << 32;
@@ -746,6 +795,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
         u[b + 2] = pair(p.ring.x0 as u64 | (p.ring.x1 as u64) << 16, p.ring.y0 as u64 | (p.ring.y1 as u64) << 16);
         u[b + 3] = p.ring.o as u64 | (p.opaque as u64) << 32;
     }
+    present_words(c, &mut u, ls::PLIGHT, ls::PCODE, ls::MAT, None);
     let nu = ls::RESERVED as usize + kernel::L_CONSTS.len();
     u[ls::RESERVED as usize..nu].copy_from_slice(kernel::L_CONSTS);
     let mut jobs = [0u64; crate::PHASES];

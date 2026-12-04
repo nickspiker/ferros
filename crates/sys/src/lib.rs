@@ -3327,10 +3327,10 @@ pub mod window {
     pub const WORKING: u8 = 0;
     /// A surface of fluor's 16-bit pixels (fluor `pixel::G2t16`: α and darkness of VSF `g2t` codes), which the display decodes itself.
     pub const G2T16: u8 = 1;
-    /// A surface already in the panel's codes (the display's COMPOSITOR.md "Baked"; owner, 2026-11-12): R, G, B in bits 0-15, 16-31, 32-47, each the panel's own code (its primaries, the roll-off and its gamma applied by the producer, `bake`) in Q16 of its top, premultiplied; bit 63 see-through, bits 49-62 the transparency (Q14), bit 48 no dither, as `WORKING`'s. The display composes and presents them as they are.
+    /// A surface of g2t codes (the display's COMPOSITOR.md "The present"; until 2026-12-04 the panel's own codes): R, G, B in bits 0-15, 16-31, 32-47, each 2^16 · tanh(v) of its working value (VSF RGB, gamma 2, white 1), premultiplied; bit 63 see-through, bits 49-62 the transparency (Q14), bit 48 no dither, as `WORKING`'s. The display composes them as they are and its present stage makes the panel's codes. What `bake` (op 65) makes from working values since 2026-12-04: an app that bakes passes its working values thru. A new app shows `G2T16` or `WORKING` and never bakes.
     pub const BAKED: u8 = 2;
 
-    /// The bake a `BAKED` surface is made with (display op 65), its generation first: a working colour (VSF RGB, gamma 2, white at 1) v becomes, per channel, l = tanh²(k·v); the panel's light p = m·l (rows the panel's red, green, blue; columns VSF's); its code p^g, × 65472 (the panel's top code in Q16 less its last quarter step), held at the field's ends. A brightness change moves the generation and is told to every window as `EV_BAKE`.
+    /// The bake a `BAKED` surface is made with (display op 65), its generation first: a working colour (VSF RGB, gamma 2, white at 1) v becomes, per channel, l = tanh²(k·v); p = m·l; its code p^g, × 65472, held at the field's ends. Since 2026-12-04 the display answers the identity (k 1, m (2^16 / 65472)² on the diagonal, g 1/2: the code 2^16 · tanh(v), the g2t code), so an app from before passes its working values thru; the panel's roll-off, primaries, room adaptation and power law are the display's present stage, once a frame. The generation does not move, and no window hears `EV_BAKE` for a brightness or a room change. Kept for apps from before (Lumis's own frame, Mahere's kernel); it goes once none asks.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Bake {
         pub generation: u32,
@@ -3344,7 +3344,7 @@ pub mod window {
         bake_of(display, &[65])
     }
 
-    /// The bake an `ABSOLUTE` window's `BAKED` surface is made with (op 65's `[65, 1]` form, the same answer): E at the person's set stop thru the panel's ODT alone, whatever the room's light does to the rest of the glass (owner, 2026-12-04, the camera's preview, pictures and videos). The room's own bake while the white preference is absolute. None from a display without the form.
+    /// The bake an `ABSOLUTE` window's `BAKED` surface is made with (op 65's `[65, 1]` form): the same identity as `bake` since the present stage (2026-12-04), the window's mode bit telling the display to present it at the person's set stop thru the ODT alone. None from a display without the form.
     pub fn bake_absolute(display: u64) -> Option<Bake> {
         bake_of(display, &[65, 1])
     }
@@ -3407,8 +3407,10 @@ pub mod window {
     pub const OPAQUE: u8 = 8;
     /// The mode byte's bit 4, the show's and not the window's: this frame's hit ids were written into the window's plane (display op 88), so the display reads them into its map with the show's rows (docs/HITMAP.md "The plane is the map, written at rest"). An app writes ids at rest only (no finger down, no glide), and shows without the bit in between.
     pub const IDS: u8 = 1 << 4;
-    /// The mode byte's bit 5, the window's: its colour is absolute (owner, 2026-12-04: "think about camera and how we may want to honor absolute profiles and not honor the screen rendering preferences but only for that window section"). Its pixels go thru the ODT alone at the person's set stop (E white at that stop, within the working format's headroom), never the room's adaptation or the paper white (preference 11, `PREF_WHITE`); a `BAKED` surface of such a window is made with `bake_absolute`. The camera and Lumis set it for a preview, a picture or a video; the shell's own windows never do.
+    /// The mode byte's bit 5, the window's: its colour is absolute (owner, 2026-12-04: "think about camera and how we may want to honor absolute profiles and not honor the screen rendering preferences but only for that window section"). Its pixels go thru the ODT alone at the person's set stop (E white at that stop, within the working format's headroom), never the room's adaptation or the paper white (preference 11, `PREF_WHITE`): the display's present stage picks the absolute set for the pixels it shows with nothing in front of them (its glass, the bars and other windows stay the room's). The camera and Lumis set it for a preview, a picture or a video; the shell's own windows never do.
     pub const ABSOLUTE: u8 = 1 << 5;
+    /// The mode byte's bit 6, the window's: its `BAKED` pixels are the panel's own codes (Q16 of the panel's top, 65472 the top code; what `BAKED` meant until 2026-12-04), passed thru the display's present stage untouched: no roll-off, no ODT, no room. For measuring the panel itself (Cal's sweep: each primary alone at its top code); a window of anything a person looks at never sets it.
+    pub const PANEL: u8 = 1 << 6;
 
     /// As `show_changed`, with the window's mode byte (a blend mode, `OPAQUE`, or both); `changed` is the whole window when nothing narrower is known.
     #[allow(clippy::too_many_arguments)]
@@ -3544,7 +3546,7 @@ pub mod window {
     pub const PAYLOAD_KINDS: u8 = 6;
     /// The most bytes one event's payload holds (a typed word, a key's text); longer text is sent in pieces.
     pub const PIECE: usize = 1 << 6;
-    /// The display's bake changed (a brightness change): a `BAKED` surface is made again with the new one (`bake`), every pixel of it.
+    /// The display's bake changed: a `BAKED` surface is made again with the new one (`bake`), every pixel of it. Since the present stage (2026-12-04) the bake never changes: a window hears it only from a display started again (its first answer to a window that was in front).
     pub const EV_BAKE: u8 = 4;
     /// Escape, by its USB HID usage: what back's tap sends the app in front (up one page; nothing at its main page).
     pub const KEY_ESCAPE: u8 = 0x29;

@@ -44,11 +44,21 @@ pub fn odt_tables(white: f32, peak_e: f32) -> neon::Odt {
 }
 
 /// `odt_tables` with the matrix given (panel rows by VSF columns): the ODT times the room's adaptation (bake.rs, ambient.rs), or the ODT itself. E's gains are its row sums and K the rest, as for the ODT alone: `neon::Odt`'s gains-and-K form holds for any matrix (each row's K sums to its off-gain part, so a grey still gets g∘l).
+#[allow(dead_code)]
 pub fn odt_tables_m(white: f32, peak_e: f32, o: [[f32; 3]; 3]) -> neon::Odt {
+    odt_tables_kmg(roll_off(white, peak_e), o, 1.0 / panel_gamma())
+}
+
+/// The roll-off's gain on a working value (white 1) for a white and the E peak it rolls off into: atanh(√(white / peak)), so white lands at its share of the peak.
+pub fn roll_off(white: f32, peak_e: f32) -> f32 {
+    libm::atanh(libm::sqrt((white / peak_e).min(0.999) as f64)) as f32
+}
+
+/// `odt_tables_m` with the roll-off's gain `k`, the matrix `o` and the code's power `gm` (one over the panel's gamma, or 1/2 for the display's own identity bake, bake.rs) given.
+pub fn odt_tables_kmg(k: f32, o: [[f32; 3]; 3], gm: f32) -> neon::Odt {
     use core::arch::aarch64::*;
-    let k = libm::atanh(libm::sqrt((white / peak_e).min(0.999) as f64));
+    let k = k as f64;
     let h = |x: f64| f32_to_f16(x as f32);
-    let gm = 1.0 / panel_gamma();
     let nudge = |i: usize| (pow(1.0 + i as f32 / 64.0, gm) * 32768.0 + 0.5) as u32;
     let (mut nudge_hi, mut nudge_lo, mut slope) = ([0u8; 64], [0u8; 64], [0u8; 64]);
     for i in 0..64 {
