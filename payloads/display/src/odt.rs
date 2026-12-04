@@ -23,11 +23,6 @@ pub const ODT_AKITA: [[f32; 3]; 3] = [[1.3065, -0.3222, 0.0157], [-0.0987, 0.882
 pub fn odt() -> [[f32; 3]; 3] {
     if ferros_sys::akita() { ODT_AKITA } else { ODT_HUSKY }
 }
-/// Its row sums: E's gains.
-pub fn e_gain() -> [f32; 3] {
-    let o = odt();
-    core::array::from_fn(|r| o[r][0] + o[r][1] + o[r][2])
-}
 
 /// The ODT's light scale: the E peak at 2^14 in f16, so 2^-28 of the peak is f16's smallest normal.
 pub const F16_SCALE: f64 = 16384.0;
@@ -42,7 +37,14 @@ pub fn f32_to_f16(x: f32) -> u16 {
 /// The ODT's constants and tables (`neon::Odt`) for a white and the E peak it rolls off into (`build_lut`'s k = atanh(√(white/peak))):
 /// - the app light's k/16384 and 2^14;
 /// - the output tables: per exponent, twice the code at the octave's foot, 2·16368·2^((e − 29)/2.19) (e = 0: zero and subnormals, under 2^-28 of the peak, code 0; e = 30, 31: past the peak, the most a u16 holds, so the dither saturates); per top six mantissa bits, the nudge (1 + i/64)^(1/2.19) in Q15 and its slope to the next.
+/// The GPU driver's (payloads/gpu includes this file, its present kernel checked against them); the display bakes thru `odt_tables_m`.
+#[allow(dead_code)]
 pub fn odt_tables(white: f32, peak_e: f32) -> neon::Odt {
+    odt_tables_m(white, peak_e, odt())
+}
+
+/// `odt_tables` with the matrix given (panel rows by VSF columns): the ODT times the room's adaptation (bake.rs, ambient.rs), or the ODT itself. E's gains are its row sums and K the rest, as for the ODT alone: `neon::Odt`'s gains-and-K form holds for any matrix (each row's K sums to its off-gain part, so a grey still gets g∘l).
+pub fn odt_tables_m(white: f32, peak_e: f32, o: [[f32; 3]; 3]) -> neon::Odt {
     use core::arch::aarch64::*;
     let k = libm::atanh(libm::sqrt((white / peak_e).min(0.999) as f64));
     let h = |x: f64| f32_to_f16(x as f32);
@@ -61,7 +63,7 @@ pub fn odt_tables(white: f32, peak_e: f32) -> neon::Odt {
         scale_hi[e] = (s >> 8) as u8;
         scale_lo[e] = s as u8;
     }
-    let (o, eg) = (odt(), e_gain());
+    let eg: [f32; 3] = core::array::from_fn(|r| o[r][0] + o[r][1] + o[r][2]);
     let kk = |r: usize, c: usize| (o[r][c] - if r == c { eg[r] } else { 0.0 }) as f64;
     let c0 = [eg[0] as f64, eg[1] as f64, eg[2] as f64, kk(0, 0), kk(0, 2), kk(1, 0), kk(1, 2), kk(2, 0)].map(h);
     let c1 = [kk(2, 2), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].map(h);

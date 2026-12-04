@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "gusa tena: ondoa",
         Msg::Shows => "inaonyesha",
         Msg::TheTime => "saa",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "weupe wa skrini",
+        Msg::WhiteAbsolute => "kamili",
+        Msg::WhiteAmbient => "nukta nyeupe ya mazingira",
+        Msg::WhitePaper => "nukta nyeupe na mwangaza wa mazingira",
         // ---- Developer ----
         Msg::TemporalDither => "dither ya muda",
         Msg::LightScope => "kipima mwanga",

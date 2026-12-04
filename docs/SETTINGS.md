@@ -122,6 +122,17 @@ Measured on the phone, 2026-10-22:
 | 5 | 18 | 294 | DBV 2126 |
 | 8 | 2.3 | 36 | DBV 831 |
 
+## The display's white (`device.white`)
+
+Owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT". One byte, preference 11 (ferros_sys `PREF_WHITE`), kept as `white`; set on the Appearance page as a row of three radios under the brightness, or from the host with `ferros-bridge diag "pref white <n>"`:
+- **0, absolute** (the default): E white at the set stop thru the panel's ODT, as always.
+- **1, ambient white point**: the room's white point. The display estimates the room's light from the TMD3719 under the glass and puts a von Kries adaptation from E to the room's white in front of the ODT (payloads/display ambient.rs; COMPOSITOR.md "The room's white").
+- **2, ambient white point and brightness** ("paper"): the same, and the white's level follows the illuminance as a sheet of paper's would, the illuminance over π (500 lux about 160 cd/m²), never below the stop the person set and never above the brightest.
+
+In a dark room, or under a filament, the estimate's weight falls and the white goes back to E at the set stop smoothly. A window that declares its colour absolute (the camera's preview, a picture, a video: WINDOWS.md "Absolute windows") keeps E at the set stop whatever this says.
+
+Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day (kernel process.rs `SURFACES_OLD_PREFS`): both preference blocks were otherwise full.
+
 ## How a process sees and changes them
 
 - Every process reads the current values from its own grants page (`ferros_sys::device_base`, `ferros_sys::pref`): the kernel rewrites that block in every live process the moment a value changes.

@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "tekrar dokun: kaldır",
         Msg::Shows => "gösterir",
         Msg::TheTime => "saat",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "ekranın beyazı",
+        Msg::WhiteAbsolute => "mutlak",
+        Msg::WhiteAmbient => "ortamın beyaz noktası",
+        Msg::WhitePaper => "ortamın beyaz noktası ve parlaklığı",
         // ---- Developer ----
         Msg::TemporalDither => "zamansal dither",
         Msg::LightScope => "ışık skopu",

@@ -410,6 +410,11 @@ pub const PREF_THEME: u64 = 5;
 pub const PREF_SCOPE: u64 = 7;
 /// Preference 6: the proximity wake, 0 off or 1 on (the kernel refuses a wake press while proximity reads near).
 pub const PREF_PROX_WAKE: u64 = 6;
+/// Preference 11: the display's white (owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"; SETTINGS.md "The display's white"): `WHITE_ABSOLUTE` (0, the default: E at the set stop, as always), `WHITE_AMBIENT` (the white point follows the room's light) or `WHITE_PAPER` (the white point and the white's level follow it, as a sheet of paper in the room). Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day (kernel process.rs `SURFACES_OLD`).
+pub const PREF_WHITE: u64 = 11;
+pub const WHITE_ABSOLUTE: u8 = 0;
+pub const WHITE_AMBIENT: u8 = 1;
+pub const WHITE_PAPER: u8 = 2;
 /// Preference 12: the honeycomb keyboard's layout, 0 Dvorak (the default) or 1 QWERTY with Q on the bottom row (honeycomb::LAYOUTS).
 pub const PREF_LAYOUT: u64 = 12;
 /// Preference 13: unlock at boot, 0 off (the default: the handle is typed each boot, nothing of the identity on disk) or 1 on (the seed is stored so the device unlocks without typing — a stolen device then holds the identity).
@@ -3336,8 +3341,17 @@ pub mod window {
 
     /// The display's bake now (op 65 → `[0][generation u32][k f32][m 9 × f32, row by row][g f32]`, little-endian), None from a display without it.
     pub fn bake(display: u64) -> Option<Bake> {
+        bake_of(display, &[65])
+    }
+
+    /// The bake an `ABSOLUTE` window's `BAKED` surface is made with (op 65's `[65, 1]` form, the same answer): E at the person's set stop thru the panel's ODT alone, whatever the room's light does to the rest of the glass (owner, 2026-12-04, the camera's preview, pictures and videos). The room's own bake while the white preference is absolute. None from a display without the form.
+    pub fn bake_absolute(display: u64) -> Option<Bake> {
+        bake_of(display, &[65, 1])
+    }
+
+    fn bake_of(display: u64, ask: &[u8]) -> Option<Bake> {
         let mut r = [0u8; 49];
-        if super::call(display, &[65], &mut r) != 49 || r[0] != 0 {
+        if super::call(display, ask, &mut r) != 49 || r[0] != 0 {
             return None;
         }
         let f = |i: usize| f32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
@@ -3393,6 +3407,8 @@ pub mod window {
     pub const OPAQUE: u8 = 8;
     /// The mode byte's bit 4, the show's and not the window's: this frame's hit ids were written into the window's plane (display op 88), so the display reads them into its map with the show's rows (docs/HITMAP.md "The plane is the map, written at rest"). An app writes ids at rest only (no finger down, no glide), and shows without the bit in between.
     pub const IDS: u8 = 1 << 4;
+    /// The mode byte's bit 5, the window's: its colour is absolute (owner, 2026-12-04: "think about camera and how we may want to honor absolute profiles and not honor the screen rendering preferences but only for that window section"). Its pixels go thru the ODT alone at the person's set stop (E white at that stop, within the working format's headroom), never the room's adaptation or the paper white (preference 11, `PREF_WHITE`); a `BAKED` surface of such a window is made with `bake_absolute`. The camera and Lumis set it for a preview, a picture or a video; the shell's own windows never do.
+    pub const ABSOLUTE: u8 = 1 << 5;
 
     /// As `show_changed`, with the window's mode byte (a blend mode, `OPAQUE`, or both); `changed` is the whole window when nothing narrower is known.
     #[allow(clippy::too_many_arguments)]

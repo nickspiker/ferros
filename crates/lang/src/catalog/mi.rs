@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "pāwhiri anō: tangohia",
         Msg::Shows => "ka whakaatu",
         Msg::TheTime => "te wā",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "te mā o te mata",
+        Msg::WhiteAbsolute => "pūmau",
+        Msg::WhiteAmbient => "te ira mā o te taiao",
+        Msg::WhitePaper => "te ira mā me te pīataata o te taiao",
         // ---- Developer ----
         Msg::TemporalDither => "dither ā-wā",
         Msg::LightScope => "tirohanga rama",

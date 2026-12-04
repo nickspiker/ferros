@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use vsf::schema::{SectionBuilder, SectionSchema, TypeConstraint};
 use vsf::VsfType;
 
-use crate::process::{PREF_BRIGHTNESS, PREF_DITHER, PREF_DND, PREF_LABELS, PREF_LAYOUT, PREF_PROX_WAKE, PREF_RADIOS_BEFORE, PREF_RADIOS_OFF, PREF_SCALE, PREF_SCOPE, PREF_SOUND, PREF_THEME, PREF_TORCH_DUTY, PREF_TORCH_LEVEL, PREF_TORCH_STROBE, PREF_TORCH_TIMEOUT, PREF_UNLOCK_AT_BOOT, PREF_VOLUME, PREF_HELM};
+use crate::process::{PREF_BRIGHTNESS, PREF_DITHER, PREF_DND, PREF_LABELS, PREF_LAYOUT, PREF_PROX_WAKE, PREF_RADIOS_BEFORE, PREF_RADIOS_OFF, PREF_SCALE, PREF_SCOPE, PREF_SOUND, PREF_THEME, PREF_TORCH_DUTY, PREF_TORCH_LEVEL, PREF_TORCH_STROBE, PREF_TORCH_TIMEOUT, PREF_UNLOCK_AT_BOOT, PREF_VOLUME, PREF_HELM, PREF_WHITE};
 
 /// The vault key and the section name.
 pub const KEY: &str = "device";
@@ -13,9 +13,10 @@ const SECTION: &str = "device";
 
 /// Each kept preference: its field name and its index in the preferences block. The screen's on/off (preference 2) is not kept: it is the power key's, every boot starts lit. Do not disturb is the identity's as its service last wrote it (`dnd_identity`, as `language_identity`), never read back into the identity.
 /// The number base is not among them: preference 0 is the base in effect, and the document keeps this device's own and the identity's (`BASE`, base.rs).
-pub const FIELDS: [(&str, usize); 19] = [
+pub const FIELDS: [(&str, usize); 20] = [
     ("labels", PREF_LABELS),
     ("brightness", PREF_BRIGHTNESS),
+    ("white", PREF_WHITE),
     ("dither", PREF_DITHER),
     ("theme", PREF_THEME),
     ("prox_wake", PREF_PROX_WAKE),

@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "ketuk lagi: hapus",
         Msg::Shows => "menampilkan",
         Msg::TheTime => "waktu",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "putih layar",
+        Msg::WhiteAbsolute => "absolut",
+        Msg::WhiteAmbient => "titik putih sekitar",
+        Msg::WhitePaper => "titik putih dan kecerahan sekitar",
         // ---- Developer ----
         Msg::TemporalDither => "dither temporal",
         Msg::LightScope => "pengamat cahaya",

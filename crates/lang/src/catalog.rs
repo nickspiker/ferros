@@ -692,6 +692,16 @@ messages! {
     /// The clock puck's: the time.
     TheTime,
 
+    // ---- the Appearance page: the display's white (preference 11; owner, 2026-12-04) ----
+    /// The row's title over its three choices.
+    DisplayWhite,
+    /// E at the set stop, as always (the default).
+    WhiteAbsolute,
+    /// The white point follows the room's light.
+    WhiteAmbient,
+    /// The white point and the white's level follow it ("paper").
+    WhitePaper,
+
     // ---- Developer ----
     TemporalDither,
     LightScope,

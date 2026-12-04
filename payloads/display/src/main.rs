@@ -70,6 +70,8 @@ mod gpu;
 mod gpu_layout;
 /// The layered show (docs/GPU-COMPOSE.md 3.1, step 4).
 mod layered;
+/// The room's light and the display's white (preference 11; owner, 2026-12-04).
+mod ambient;
 use odt::{panel_gamma, pow};
 
 use core::alloc::{GlobalAlloc, Layout};
@@ -1627,10 +1629,15 @@ fn panel_for(nits: f32) -> (bool, u16, f32) {
 
 /// Brightness (32nds of a stop below the brightest white, preference 3) to (white, the E peak the table lands on, the panel setting): the brightest white is half the E peak at the panel's top (owner: max white one stop under max); every 32 halve it, continuously between (owner, 2026-11-08: a continuous slider); the panel's own brightness comes down once its peak would be more than 16× white (the working format's headroom), so the codes are never wasted on light no value can reach.
 fn brightness(v: u8) -> (f32, f32, bool, u16) {
+    brightness_f(v as f32)
+}
+
+/// `brightness` for any number of 32nds of a stop, whole or not: the paper white's (ambient.rs `target`).
+fn brightness_f(v: f32) -> (f32, f32, bool, u16) {
     // akita's AK3B by husky's law (owner, 2026-11-08: "Why are we restricting full power mode?"): the brightest white half the panel's peak (its high brightness mode, 1400 cd/m²), the panel following the brightness down to its floor, every finer step in the pixels.
     if ferros_sys::akita() {
         let top_e = AK3B_HBM_NITS * e_light();
-        let white = top_e * 0.5 * libm::exp2f(-(v as f32) * (1. / (1 << 5) as f32));
+        let white = top_e * 0.5 * libm::exp2f(-v * (1. / (1 << 5) as f32));
         // WHY the floor (owner, 2026-11-08: "guess it goes the same for both"): never under an eighth of the panel's peak light (AK3B_HBM_NITS / 8, 175 cd/m², about DBV 1590), as husky; the emission duty drops below about DBV 1280 (photodiode, about 108 cd/m², where husky's drops too). An eighth of the normal top (100 cd/m², DBV 1234) would be under it.
         let want = (white * 16.0).min(top_e) / e_light();
         let floor = AK3B_HBM_NITS * (1. / (1 << 3) as f32);
@@ -1645,7 +1652,7 @@ fn brightness(v: u8) -> (f32, f32, bool, u16) {
         return (white, nits * e_light(), hbm, dbv);
     }
     let top_e = HBM_NITS * e_light();
-    let white = top_e * 0.5 * libm::exp2f(-(v as f32) * (1. / (1 << 5) as f32));
+    let white = top_e * 0.5 * libm::exp2f(-v * (1. / (1 << 5) as f32));
     // (Until 2026-11-08 the panel never went below the normal-mode top, owner 2026-11-03; now never below an eighth of its peak, below.) Below about DBV 1246 the DDIC dims by lengthening each frame's dark window (95 % emission duty at DBV 1490 and above, about 85 % at 1236, under half at 983, measured by eye in Android), so every step under it is the pixel values' (the table and the 12-bit dither), the light's duty staying at the panel's 95 %. High brightness mode only for the steps that need more than DBV 3307 gives.
     let want = (white * 16.0).min(top_e) / e_light();
     // WHY the floor (the owner's, 2026-11-08: "let's be conservative ... 12.5% we cap the dim"): the panel never under an eighth of its peak light (HBM_NITS / 8, 184 cd/m², about DBV 1549), three stops under the top; below DBV 1219-1246 (108-114 cd/m²) the HK3 cuts its emission duty (measured with a photodiode, DISPLAY-CALIB.md), so every dimmer step stays in the pixels at full duty. Was DBV 3307 (984 cd/m²).
@@ -1691,6 +1698,16 @@ fn layer_fb(fb: usize) -> usize {
             fb
         }
     }
+}
+
+/// The framebuffer's address (`S_FB`), for `shown_words` without the temporal dither.
+static FB_ADDR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The words the panel shows now (the phase on the layer, or the one framebuffer), read by the ambient thread for the panel's own light at the light sensor (ambient.rs `leak`): a read of what the layer scans out, racing only the publish into it, which changes a few pixels' dither at most.
+fn shown_words(width: usize, height: usize) -> &'static [u32] {
+    // SAFETY: both are set once at start, before the ambient thread is spawned; the phase index is a word the render thread writes.
+    let at = unsafe { if (&raw const TEMPORAL).read_volatile() { PHASE_BASE[(&raw const CUR_PHASE).read_volatile()] } else { FB_ADDR.load(Ordering::Acquire) } };
+    unsafe { core::slice::from_raw_parts(at as *const u32, width * height) }
 }
 
 fn phase_slice(k: usize, n: usize) -> &'static mut [u32] {
@@ -3751,6 +3768,8 @@ static mut ORDER: [(u8, u8, u8); SURFACES] = [(0, 0, 0); SURFACES];
 /// Bit 4 (`IDS`) is the show's, not the window's: the frame's hit ids were written into its plane this frame, and is taken off before the byte is kept (`ids_bit`).
 const MODE_MASK: u8 = 7;
 const OPAQUE: u8 = 8;
+/// The mode byte's bit 5 (ferros_sys `window::ABSOLUTE`): the window's colour is absolute, baked with `bake::abs` (E at the set stop) whatever the room's white does.
+const ABSOLUTE: u8 = ferros_sys::window::ABSOLUTE;
 /// Op 22's mode byte, bit 4: this show's frame wrote its hit ids into the window's plane (docs/HITMAP.md "The plane is the map, written at rest"), so its present copies them into the map's low half over the rows it composes (hit.rs `Write::Ids`); a show without it leaves the map's ids as the last show with it did. The app writes ids at rest only (no finger down, no glide), so the bit is clear through a scroll or a drag and set the frame after.
 const IDS: u8 = 1 << 4;
 
@@ -3838,13 +3857,18 @@ fn partial_run(px: &mut [u64], blocks: u128, chain: &[u8], order: &[(u8, u8, u8)
     // Each layer's source row for this run (`ring_cuts`: one source row a window in a run) and its format.
     let mut srcs: [&[u64]; SURFACES] = [&[]; SURFACES];
     let mut fmts = [0u8; SURFACES];
+    let bk = bake::now();
+    // Each layer's bake for its unbake: an absolute window's own (bake.rs `abs`). The composed pixel is baked with the room's: a partly covered pixel at an absolute window's edge follows the room.
+    let mut bks: [&bake::Bake; SURFACES] = [bk; SURFACES];
     for (n, &i) in chain.iter().enumerate() {
-        let (k, f, _) = order[i as usize];
+        let (k, f, m) = order[i as usize];
         let sy = src_row(k as usize, y, a);
         srcs[n] = &window_pixels(k as usize, width, height)[sy * width..(sy + 1) * width];
         fmts[n] = f;
+        if m & ABSOLUTE != 0 {
+            bks[n] = bake::abs();
+        }
     }
-    let bk = bake::now();
     let (mut blk, mut at, mut m, mut count) = ([0u64; 16], [0usize; 16], 0usize, 0u64);
     let mut flush = |blk: &mut [u64; 16], at: &[usize; 16], m: usize, px: &mut [u64]| {
         unsafe { neon::bake16(&bk.odt, blk.as_ptr(), blk.as_mut_ptr()) };
@@ -3862,12 +3886,12 @@ fn partial_run(px: &mut [u64], blocks: u128, chain: &[u8], order: &[(u8, u8, u8)
             continue;
         }
         let (mut acc, mut t, mut shown) = ([0f32; 3], 1f32, 0u32);
-        for (s, &f) in srcs[..chain.len()].iter().zip(&fmts) {
+        for ((s, &f), ub) in srcs[..chain.len()].iter().zip(&fmts).zip(&bks) {
             let p = s[x];
             if p >> 63 != 0 {
                 continue;
             }
-            let w = if f == BAKED { bk.unbake_px(p) } else { [(p & 0xFFFF) as f32, (p >> 16 & 0xFFFF) as f32, (p >> 32 & 0xFFFF) as f32] };
+            let w = if f == BAKED { ub.unbake_px(p) } else { [(p & 0xFFFF) as f32, (p >> 16 & 0xFFFF) as f32, (p >> 32 & 0xFFFF) as f32] };
             for c in 0..3 {
                 acc[c] += w[c] * t;
             }
@@ -3910,15 +3934,17 @@ fn layer_row(k: usize, format: u8, y: usize, a: usize, b: usize, width: usize, h
     let y = src_row(k, y, a);
     let src = &window_pixels(k, width, height)[y * width + a..y * width + b];
     let dst = &mut out[a..b];
+    // An absolute window's own bake (E at the set stop, no room adaptation), every other window the room's.
+    let bk = if unsafe { WINS[k] }.is_some_and(|w| w.mode & ABSOLUTE != 0) { bake::abs() } else { bake::now() };
     if format == G2T16 {
-        bake::now().g2t_row(src, dst);
+        bk.g2t_row(src, dst);
         return;
     }
     for (d, &p) in dst.iter_mut().zip(src) {
         *d = if p >> 63 != 0 { CLEAR } else { p };
     }
     if format != BAKED {
-        bake::now().working_row(dst);
+        bk.working_row(dst);
     }
 }
 
@@ -6398,7 +6424,7 @@ fn under_bench(width: usize, log: &mut Log) {
 }
 
 /// Everything the display keeps baked, baked again with the bake now in use (a brightness change, the render thread between passes; COMPOSITOR.md "Baked"): the icons' chains in place from the bundle; the sprites, the region's front layer and its clean window, made again when next asked for; the pan's anchor and the flight's images (none in flight) dropped; the wallpaper from its codes, by stripes on the publish workers, and from its source once the brightness settles (`wall_refresh`); the console, the helm and the quick row by their worker, which sees the generation move (`console_worker`), nudged; and each window told (`EV_BAKE`), so its app bakes its surface again. The canvas is the caller's: the map's last frame drawn again.
-fn rebake(width: usize, height: usize) {
+fn rebake(width: usize, height: usize, abs_changed: bool) {
     let decode = icon_decode();
     for k in 0..ICON_SLOTS {
         if let (Some((px, _)), Some(m)) = (icon(ICON_SLOT0 + k as u8), icon_mips(ICON_SLOT0 + k as u8)) {
@@ -6436,9 +6462,12 @@ fn rebake(width: usize, height: usize) {
     }
     CON_NUDGE.fetch_add(1, Ordering::Release);
     ferros_sys::wake(&CON_NUDGE, 1);
+    // An absolute window (ferros_sys `window::ABSOLUTE`) hears it only when its own bake moved (bake.rs `abs`): the room's light alone changes nothing of its pixels.
     for k in 0..SURFACES {
         if let Some(w) = unsafe { WINS[k] } {
-            events::post(k, w.generation, (ferros_sys::window::EV_BAKE as u16) << 8);
+            if w.mode & ABSOLUTE == 0 || abs_changed {
+                events::post(k, w.generation, (ferros_sys::window::EV_BAKE as u16) << 8);
+            }
         }
     }
 }
@@ -8256,6 +8285,8 @@ const RECV_STACK_LEN: usize = 1 << 15;
 /// The facts' doorbell word (SYS_BELL `BELL_FACTS`; 2026-11-26, the privacy indicators): the kernel writes its count here and wakes the waiter when a fact the pages show changes, the rights in use (fact 90) among them.
 static FACTS_WORD: AtomicU64 = AtomicU64::new(0);
 static mut FACTS_STACK: [u8; 1 << 12] = [0; 1 << 12];
+/// The ambient thread's stack (ambient.rs `thread`): the mailbox's words, the light table and a console line, no heap.
+static mut AMBIENT_STACK: [u8; 1 << 14] = [0; 1 << 14];
 
 /// The facts' doorbell, on a thread of its own: each ring asks the render thread for a pass (`ring_bell`), whose console pass reads the facts, so an indicator lights on the frame after the kernel marks a microphone or a camera open, not at the next idle look. Nothing rings on a kernel without the bell, and the indicators wait for that look as before.
 extern "C" fn facts_bell(_: u64) -> ! {
@@ -8558,11 +8589,13 @@ extern "C" fn receive(grants: u64) -> ! {
             continue;
         }
         // 65 `bake` → [0][generation u32][k f32][m 9 × f32, the panel's rows][g f32] (ferros_sys `window::bake`): what a `BAKED` surface is made with (bake.rs; COMPOSITOR.md "Baked"). Answered here, at once, by anyone: the panel's matrix and the brightness are no secret. Read between two looks at the generation, so the numbers are one bake's.
+        // `[65, 1]`: the absolute windows' bake (bake.rs `abs`; ferros_sys `window::bake_absolute`), the same answer: E at the set stop thru the ODT alone, the room's own while the white preference is absolute.
         if op == 65 {
+            let absolute = n >= 2 && m[1] == 1;
             let mut out = [0u8; 49];
             loop {
                 let g0 = bake::generation();
-                let b = bake::now();
+                let b = if absolute { bake::abs() } else { bake::now() };
                 out[1..5].copy_from_slice(&g0.to_le_bytes());
                 out[5..9].copy_from_slice(&b.k.to_le_bytes());
                 for (i, v) in b.m.iter().flatten().enumerate() {
@@ -8681,6 +8714,7 @@ fn server(grants: u64) -> ! {
     let mut log = Log { grants, buf: [0; 256], n: 0 };
     let pipe = Pipe { grants };
     let fb = ferros_sys::dma(cap(grants, S_FB)) as usize;
+    FB_ADDR.store(fb, Ordering::Release);
     if fb == 0 || fb == u64::MAX as usize {
         log.s(b"display: no framebuffer region\n");
         log.flush();
@@ -8832,13 +8866,19 @@ fn server(grants: u64) -> ! {
     let t_lut = now();
     let lut: &'static mut [u16] = alloc::vec![0u16; 65536].leak();
     let mut bright = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
+    // The white preference and the room's target the bake was last made for (ambient.rs): absolute and the set stop at start, so a start with another white makes its bake at the first pass.
+    let mut white_mode = ferros_sys::WHITE_ABSOLUTE;
+    let mut applied = ambient::target(white_mode, bright);
+    // The absolute windows' bake as last made (white, E peak), or None while they take the room's (bake.rs `abs`).
+    let mut abs_applied: Option<(f32, f32)> = None;
     // A brightness change not yet followed by a pass without one (the wallpaper's refresh waits for it, `wall_refresh`).
     let mut settle_owed = false;
     let (white0, peak0, hbm0, dbv0) = brightness(bright);
     build_lut(lut, white0, peak0);
     unsafe { LUT_FOR = bright };
     // The bake for this white (bake.rs): set before anything is drawn (the icons below are baked as they are built). Its ODT's tables (neon.rs `Odt`) are what a surface not yet baked goes through, every frame.
-    bake::set(white0, peak0);
+    bake::set(white0, peak0, &bake::IDENTITY);
+    ambient::PANEL_NITS.store((peak0 / e_light()).to_bits(), Ordering::Release);
     bake_consts();
     let mut tabs = bake::now().odt;
     // The f16 app light against the f32 one, over every value, once (neon.rs `light_check`).
@@ -9112,6 +9152,11 @@ fn server(grants: u64) -> ! {
     // The facts' doorbell for the privacy indicators (`facts_bell`).
     if ferros_sys::thread_spawn(facts_bell, unsafe { &mut *(&raw mut FACTS_STACK) }, 0) != 0 {
         log.s(b"display: no facts doorbell thread: the privacy indicators follow the next idle look\n");
+        log.flush();
+    }
+    // The room's light (ambient.rs): husky alone, where the leak and the matrix were measured; asleep on the light mailbox, and idle while the white preference is absolute.
+    if !ferros_sys::akita() && ferros_sys::thread_spawn(ambient::thread, unsafe { &mut *(&raw mut AMBIENT_STACK) }, grants) != 0 {
+        log.s(b"display: no ambient thread: the white preference stays absolute\n");
         log.flush();
     }
     // The pucks' lists arrive on their own endpoint (slot 9; puck.rs), each behind its kist's identity.
@@ -11639,18 +11684,33 @@ fn server(grants: u64) -> ! {
         // The temporal dither: the next phase frame on the layer every 100 ms, once a client owns the surface (the frames are only written by its presents). Measured 2026-10-24 with the screen on (DISPLAY-POWER.md): with the 10 Hz floor set the flips cost nothing (3.03 W against 3.05 without them) — the panel idles at its floor between them; held at 120 Hz they would cost 0.37 W.
         // A frame armed by the last camera op: masked again once it has started.
         pipe.settle(&mut armed, false);
-        // Brightness (preference 3): a new white, so a new bake and panel setting; everything baked with the old one baked again (`rebake`: the icons, the wallpaper, the sprites, the region, the console; the windows told), the map's last frame drawn again, and every pixel published again.
+        // Brightness (preference 3) and the display's white (preference 11, ambient.rs): a new white or a new adaptation, so a new bake and panel setting; everything baked with the old one baked again (`rebake`: the icons, the wallpaper, the sprites, the region, the console; the windows told), the map's last frame drawn again, and every pixel published again.
+        // The room's estimate moves the target as each light sample lands (the ambient thread rings the bell when it moved past a step, `Target::moved`); the bake is made again only then, applied from this pass's frame: nothing animated (owner, 2026-12-04).
         let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
-        if b != bright && ten {
+        let wm = ferros_sys::pref(ferros_sys::PREF_WHITE);
+        let want = ambient::target(wm, b);
+        if (b != bright || wm != white_mode || want.moved(&applied)) && ten {
             bright = b;
-            let (white, peak_e, hbm, dbv) = brightness(b);
+            white_mode = wm;
+            applied = want;
+            let (white, peak_e, hbm, dbv) = brightness_f(want.v);
             let t_rb = now();
             // The wallpaper's rows held from the new bake to the end of the re-bake from its codes, so no row a refresh makes with the old bake goes in after it (`wall_refresh`).
             wall_lock();
-            bake::set(white, peak_e);
+            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose; their own bake only when the room's is not that already. The room's white is never under the set stop (`ambient::target`), so the panel's peak is at least the set stop's and their white keeps its headroom.
+            let abs_want = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (brightness(b).0, peak_e));
+            let abs_moved = abs_want != abs_applied;
+            if let Some((wa, pa)) = abs_want {
+                bake::set_abs(wa, pa);
+            } else {
+                bake::abs_follow();
+            }
+            abs_applied = abs_want;
+            bake::set(white, peak_e, &want.adapt());
+            ambient::PANEL_NITS.store((peak_e / e_light()).to_bits(), Ordering::Release);
             bake_consts();
             tabs = bake::now().odt;
-            rebake(width, height);
+            rebake(width, height, abs_want.is_none() || abs_moved);
             wall_unlock();
             settle_owed = true;
             // The map's last frame drawn again with the new bake, at the top of the next pass (where the clock's replays run), which the bell starts at once.
@@ -11682,6 +11742,16 @@ fn server(grants: u64) -> ! {
             log.dec(pub_us);
             log.s(b" us; brightness ");
             log.dec(b as u64);
+            if wm != ferros_sys::WHITE_ABSOLUTE {
+                // The room's part: the white in 32nds of a stop (Q4), the cone gains in 2^-10.
+                log.s(if wm == ferros_sys::WHITE_PAPER { b", paper at " } else { b", white point at " });
+                log.dec((want.v * (1 << 4) as f32) as u64);
+                log.s(b" Q4, gains ");
+                for g in want.gains {
+                    log.dec((g * (1 << 10) as f32) as u64);
+                    log.s(b" ");
+                }
+            }
             log.s(b": white ");
             log.dec(white as u64);
             log.s(b" cd/m2, E peak ");

@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "chạm lần nữa: gỡ",
         Msg::Shows => "hiển thị",
         Msg::TheTime => "giờ",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "màu trắng của màn hình",
+        Msg::WhiteAbsolute => "tuyệt đối",
+        Msg::WhiteAmbient => "điểm trắng môi trường",
+        Msg::WhitePaper => "điểm trắng và độ sáng môi trường",
         // ---- Developer ----
         Msg::TemporalDither => "dither theo thời gian",
         Msg::LightScope => "máy soi ánh sáng",

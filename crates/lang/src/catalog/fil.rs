@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "pindutin ulit: alisin",
         Msg::Shows => "ipinapakita",
         Msg::TheTime => "ang oras",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "ang puti ng screen",
+        Msg::WhiteAbsolute => "absoluto",
+        Msg::WhiteAmbient => "white point ng paligid",
+        Msg::WhitePaper => "white point at liwanag ng paligid",
         // ---- Developer ----
         Msg::TemporalDither => "temporal dither",
         Msg::LightScope => "light scope",

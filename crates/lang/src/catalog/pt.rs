@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "toque de novo: remover",
         Msg::Shows => "mostra",
         Msg::TheTime => "a hora",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "o branco da tela",
+        Msg::WhiteAbsolute => "absoluto",
+        Msg::WhiteAmbient => "ponto branco do ambiente",
+        Msg::WhitePaper => "ponto branco e brilho do ambiente",
         // ---- Developer ----
         Msg::TemporalDither => "pontilhado temporal",
         Msg::LightScope => "visor de luz",

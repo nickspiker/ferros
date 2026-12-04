@@ -403,6 +403,11 @@ pub fn text(m: Msg) -> &'static str {
         Msg::TapAgainRemove => "торкнись ще раз: прибрати",
         Msg::Shows => "показує",
         Msg::TheTime => "час",
+        // ---- the Appearance page: the display's white ----
+        Msg::DisplayWhite => "білий колір екрана",
+        Msg::WhiteAbsolute => "абсолютний",
+        Msg::WhiteAmbient => "точка білого оточення",
+        Msg::WhitePaper => "точка білого та яскравість оточення",
         // ---- Developer ----
         Msg::TemporalDither => "часовий дизеринг",
         Msg::LightScope => "осцилограф світла",

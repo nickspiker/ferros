@@ -2864,8 +2864,12 @@ pub const PREF_THEME: usize = 5;
 pub const PREF_PROX_WAKE: usize = 6;
 /// Preference 7: the light scope, 0 off or 1–6 the VD6282 channel its 16 kHz trace follows (in the sensor's register order, VD6283 datasheet: 1 red, 2 visible, 3 blue, 4 green, 5 IR, 6 clear — provisional for the VD6282) (usf.rs, the display's scope widget).
 pub const PREF_SCOPE: usize = 7;
-/// Preference 12: the keyboard layout on the honeycomb (honeycomb::Layout), 0 Dvorak (the default, owner 2026-10-27) or 1 QWERTY with Q on the bottom row. Bytes 8-11 are slots 0 to 3's surface generations for a display from before 2026-11-12 (`PREF_SURFACES`; the windows' bell carries them since, but the kernel still writes them, so they are not free: preference 8 as "Start into" read a window's generation as Android, 2026-11-21), 16-31 the wall clock; the language is in the second block (PREF_LANG).
+/// Preference 12: the keyboard layout on the honeycomb (honeycomb::Layout), 0 Dvorak (the default, owner 2026-10-27) or 1 QWERTY with Q on the bottom row. Bytes 8-10 are slots 0 to 2's surface generations for a display from before 2026-11-12 (`PREF_SURFACES`; the windows' bell carries them since, but the kernel still writes them, so they are not free: preference 8 as "Start into" read a window's generation as Android, 2026-11-21), 11 the display's white (`PREF_WHITE`), 16-31 the wall clock; the language is in the second block (PREF_LANG).
 pub const PREF_LAYOUT: usize = 12;
+/// Preference 11: the display's white (ferros_sys PREF_WHITE; SETTINGS.md "The display's white"), 0 absolute (the default), 1 the room's white point, 2 its white point and brightness. Kept in the device document as `white`. The last free byte of the first block: slot 3's old surface generation gave it up on 2026-12-04 (`SURFACES_OLD_PREFS`), both blocks being otherwise full.
+pub const PREF_WHITE: usize = 11;
+/// How many whites there are: the valid range of PREF_WHITE.
+const WHITES: u8 = 3;
 /// How many layouts the honeycomb carries: the valid range of PREF_LAYOUT.
 pub const LAYOUTS: u8 = 2;
 /// Preference 13: unlock at boot, 0 off (the default) or 1 on — the identity seed is stored so the device unlocks without the handle being typed (owner 2026-10-28; a stolen device then holds the identity, so it is opt-in and warned).
@@ -3055,6 +3059,7 @@ fn pref_valid(index: usize, value: u8) -> bool {
         PREF_PROX_WAKE => value <= 1,
         PREF_SCOPE => value <= 6,
         PREF_LAYOUT => value < LAYOUTS,
+        PREF_WHITE => value < WHITES,
         PREF_UNLOCK_AT_BOOT => value <= 1,
         PREF_SCALE => (value as i8).unsigned_abs() <= SCALE_REACH as u8,
         // Five radios, a bit each.
@@ -3639,10 +3644,12 @@ static SURFACES_LIVE: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 const PREF_SURFACES: usize = 8;
 /// How many slots a display from before knows.
 const SURFACES_OLD: usize = 4;
+/// How many of them get their generation in the preference bytes: three since 2026-12-04, byte 11 being the display's white (`PREF_WHITE`; both preference blocks were otherwise full). The fourth never reads live there, which only a display older than 2026-11-12 could notice (the windows' bell carries every slot, the old bell word all four).
+const SURFACES_OLD_PREFS: usize = 3;
 
 /// Slot k's preference byte, for a display from before (`PREF_SURFACES`): its generation, or 0. Under the lock.
 fn surface_pref(k: usize, g: u8) {
-    if k < SURFACES_OLD {
+    if k < SURFACES_OLD_PREFS {
         unsafe { (*(&raw mut PREFS_NOW))[PREF_SURFACES + k] = g };
         write_pref_all(PREF_SURFACES + k, g);
     }
