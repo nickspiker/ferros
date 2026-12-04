@@ -2,8 +2,7 @@
 //!
 //! - **Data path**: the camera driver's ranging session (docs/CAMERA.md "The laser ranger": RANGE_OPEN, RANGE_FRAME, RANGE_CLOSE) thru the `camera` right, asked: ST's VL53L8CX on the main module, 8 x 8 zones at 8 frames a second.
 //! - **Refresh**: only while its circle is shown: the session opened as it shows (the ranger's boot, its firmware's download, takes about 1.4 s), at 1 frame a second while the circle is small and 8 while it is large (owner, 2026-12-03: "if we lower it to 1hz unless we're focused on the puck"; the ranger sleeps between frames, so its cost follows the rate), each frame taken as it lands (the driver holds the call until then), the session closed as it hides, which powers the module down.
-//! - **Face**: the square inside the circle holds the 64 zones, each coloured by its confidence (owner, 2026-12-03: "colour green to red on confidence": the chip's range sigma, green within a few mm, red past a few cm or with no valid range) at a brightness by its distance between the frame's nearest (bright) and farthest (dark), a zone with no return left to the plane; the nearest distance in the arc above the square and the farthest in the arc below, in metres in the device base.
-//! - **Material**: the yellow-blue axis is the chip's reflectance estimate at 940 nm, warm for a bright surface and blue for a dark one (owner: "We have another colour channel open. Yellow/blue").
+//! - **Face**: the square inside the circle holds the 64 zones, one variable a colour channel (owner, 2026-12-03: "distance should be green, confidence blue and red return strength"): green by nearness between the frame's nearest (bright) and farthest (dark), blue by the chip's range sigma (bright within a few mm), red by the return's strength (the signal rate a SPAD, lit even where the chip rejects the range); the nearest distance in the arc above the square and the farthest in the arc below, in metres in the device base.
 //! - **Integration**: 16 ms a frame while small and 24 ms while large (ST's default 5; the range on dark targets grows about with its square root), within what keeps the rate.
 //! - **A camera open** (Lumis) takes the module back: the session ends and the last frame stays until the circle shows again.
 
@@ -27,7 +26,7 @@ const RANGE_FRAME: u8 = 15;
 const RANGE_CLOSE: u8 = 16;
 /// The most zones a frame has, and a RANGE_FRAME reply's length: status, count, temperature, zones, then each zone's distance (i16), status, sigma (u16, mm) and reflectance (u8, percent).
 const ZONES: usize = 64;
-const REPLY: usize = 5 + 2 + 6 * ZONES;
+const REPLY: usize = 5 + 2 + 8 * ZONES;
 /// The chip's grid turned onto the glass, in quarter turns clockwise (the owner, 2026-12-03, on the first face: "the orientation is off 90 deg"): the ranger sits landscape in the module as the main sensor does, so its rows run along the device's long side.
 const TURN: usize = 1;
 /// The integration a frame gets, in RANGE_OPEN's units of 4 ms: small 16 ms, large 24 ms.
@@ -44,20 +43,23 @@ struct Depth {
     sigma: [u16; ZONES],
     /// The chip's reflectance estimate, percent.
     reflectance: [u8; ZONES],
+    /// The return's strength, kcps a SPAD.
+    signal: [u16; ZONES],
 }
 
 impl Depth {
     fn of(b: &[u8; REPLY]) -> Depth {
         let zones = b[6] as usize;
         let side = if zones == 64 { 8 } else { 4 };
-        let mut d = Depth { side, mm: [0; ZONES], good: [false; ZONES], sigma: [0; ZONES], reflectance: [0; ZONES] };
+        let mut d = Depth { side, mm: [0; ZONES], good: [false; ZONES], sigma: [0; ZONES], reflectance: [0; ZONES], signal: [0; ZONES] };
         for z in 0..side * side {
-            let at = 7 + 6 * z;
+            let at = 7 + 8 * z;
             d.mm[z] = i16::from_le_bytes([b[at], b[at + 1]]);
             // ST's valid statuses: 5 (whole confidence), 6 and 9 (half); the rest have no range worth a distance, but their zones still show, red.
             d.good[z] = matches!(b[at + 2], 5 | 6 | 9);
             d.sigma[z] = u16::from_le_bytes([b[at + 3], b[at + 4]]);
             d.reflectance[z] = b[at + 5];
+            d.signal[z] = u16::from_le_bytes([b[at + 6], b[at + 7]]);
         }
         d
     }
@@ -115,25 +117,21 @@ fn face(px: &mut [u64], d: usize, turn: (f32, f32), depth: Option<&Depth>, glyph
             if z >= side * side {
                 return 0;
             }
-            // The hue by confidence: green at a sigma of 4 mm or under, red at 32 mm or over or with no valid range, the mix between on the C∞ sigmoid of its log; the brightness by nearness (near bright, far dark), VSF RGB codes from 240 down to 32; a zone with no valid range at the far brightness.
-            let red = if dp.good[z] {
-                let s = dp.sigma[z].max(1) as f32;
-                let x = libm::log2f(s * (1. / (1 << 2) as f32)) - 1.5;
-                x / libm::sqrtf(1. + x * x) * 0.5 + 0.5
+            // One variable a channel (the owner, 2026-12-03: "distance should be green, confidence blue and red return strength"), each a VSF RGB code up to the theme's white:
+            // green by nearness (the frame's nearest bright, its farthest dark; none without a valid range);
+            // blue by confidence (the chip's range sigma: bright at 4 mm or under, dark at 32 mm or over, on the C∞ sigmoid of its log; none without a valid range);
+            // red by the return's strength (the signal rate a SPAD, on its log: dark under 1 kcps, bright at 4096 and over), lit whether or not the chip accepted the range, so a weak return shows dim red where it once showed nothing.
+            // Each channel at most the theme's white code (the owner, 2026-12-03: "it appears you are exceeding white"): a cell is never brighter than the deck's own white.
+            let top = ((th.text >> 16 & 0xFF).max(th.text >> 8 & 0xFF).max(th.text & 0xFF)) as f32;
+            let green = if dp.good[z] { top * (1. - (dp.mm[z] - near) as f32 / spread) } else { 0. };
+            let blue = if dp.good[z] {
+                let x = 1.5 - libm::log2f(dp.sigma[z].max(1) as f32 * (1. / (1 << 2) as f32));
+                top * (x / libm::sqrtf(1. + x * x) * 0.5 + 0.5)
             } else {
-                1.
+                0.
             };
-            let t = if dp.good[z] { (dp.mm[z] - near) as f32 / spread } else { 1. };
-            let c = 240. - 208. * t;
-            // The yellow-blue axis by the material (owner: "We have another colour channel open. Yellow/blue"): a bright surface (reflectance 64 % or over at 940 nm) warm, no blue; a dark one (4 % or under) blue; between on the C∞ sigmoid of the log, the red and green giving way to the blue equally so the hue of the confidence stays.
-            let blue = {
-                let p = dp.reflectance[z].max(1) as f32;
-                let x = 2. - libm::log2f(p * (1. / (1 << 2) as f32));
-                x / libm::sqrtf(1. + x * x) * 0.5 + 0.5
-            };
-            let warm = 1. - blue * 0.75;
-            let (r, g, b) = ((c * red * warm) as u32, (c * (1. - red) * warm) as u32, (c * blue) as u32);
-            solid(r << 16 | g << 8 | b)
+            let red = top * libm::log2f(1. + dp.signal[z] as f32) * (1. / 12.);
+            solid((red.min(top) as u32) << 16 | (green as u32) << 8 | blue as u32)
         });
         for y in 0..d {
             for x in 0..d {
