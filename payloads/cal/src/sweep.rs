@@ -1,7 +1,7 @@
 //! The panel's own light at the front sensor, mapped (owner, 2026-12-03: "in current said dark room in a radial pattern at max brightness to cut down on time needed"): one tap on sweep runs it whole.
 //!
 //! - **Floor**: the glass black, two fresh raw samples (`cal: sweep floor`).
-//! - **Find**: white patches of the coarse size (`COARSE_LOG`: a 32nd of the width) tiled across the top third, each shown alone on black, two fresh samples each (`cal: sweep find`); the patch whose response (the largest of raw floats `LEAK`, less the floor) is largest is the sensor's centre.
+//! - **Find** (version 3, owner: "can do horizontal and vertical bands too"): white vertical bands the coarse size wide (`COARSE_LOG`: a 32nd of the width) down the whole top third, stepped across the width, then horizontal bands the coarse size tall across the whole width, stepped down the top third, each shown alone on black, two fresh samples each (`cal: sweep band v|h`); the band whose response (the largest of raw floats `LEAK`, less the floor) is largest gives the column, then the row: the sensor's centre.
 //! - **Rings**: the centre patch, then rings about it, radius stepping by the ring's patch size, one patch per patch width of circumference and at least 8: fine patches (`FINE_LOG`: a 256th of the width, an eighth of the coarse) while the radius is under one coarse patch, coarse past it. Each patch red, then green, then blue alone at the panel's full code, two fresh samples each (`cal: sweep red|green|blue`).
 //! - **End**: the first ring in which every patch, every primary, reads within the floor's noise (twice the spread of its two samples on each of `LEAK`, at least a count), or a ring with no patch left on the glass: `cal: sweep done`. A finger landing anywhere in the window, or the window going behind, stops it (`cal: sweep stopped at ring`).
 //!
@@ -62,10 +62,14 @@ impl Sweep {
         ferros_sys::console(self.grants, s.as_bytes());
     }
 
-    /// The patch of side `s` centred on (x, y), in `code`, the last one gone, shown; its box clipped to the glass, None when none of it is on the glass (nothing shown).
+    /// The patch of side `s` centred on (x, y), in `code`, the last one gone, shown; its centre once clipped to the glass, None when none of it is on the glass (nothing shown).
     fn show(&mut self, x: i64, y: i64, s: usize, code: u64) -> Option<(usize, usize)> {
         let half = (s >> 1) as i64;
-        let (x0, y0, x1, y1) = (x - half, y - half, x - half + s as i64, y - half + s as i64);
+        self.show_box(x - half, y - half, x - half + s as i64, y - half + s as i64, code)
+    }
+
+    /// The box [x0, x1) by [y0, y1) in `code`, the last one gone, shown; as `show`.
+    fn show_box(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, code: u64) -> Option<(usize, usize)> {
         if x1 <= 0 || y1 <= 0 || x0 >= self.w as i64 || y0 >= self.h as i64 {
             return None;
         }
@@ -183,33 +187,44 @@ fn sweep(sw: &mut Sweep) -> Result<(), Stopped> {
         // WHY the floor of one: the counts are whole, and a floor whose two samples agree would read a single count's flicker as light, so no ring would ever end.
         noise[i] = if d < 1. { 1. } else { d };
     }
-    // Find: coarse white patches across the top third.
+    // Find (owner, 2026-12-03: "can do horizontal and vertical bands too"): white vertical bands a coarse patch wide down the whole top third, stepped across the width, give the column; then white horizontal bands a coarse patch tall across the whole width, stepped down the top third, give the row.
     let coarse = w >> COARSE_LOG;
-    let mut best = (f32::MIN, 0usize, 0usize, LEAK.start);
-    let mut y = coarse >> 1;
-    while y < h / 3 {
-        let mut x = coarse >> 1;
-        while x < w {
-            sw.ring = 0;
-            if let Some((cx, cy)) = sw.show(x as i64, y as i64, coarse, WHITE) {
-                for b in sw.fresh(2)? {
-                    sw.line(&alloc::format!("find x A#{cx} y A#{cy} s A#{coarse}"), &b);
-                    let (r, i) = response(&b, &mean);
-                    if r > best.0 {
-                        best = (r, cx, cy, i);
-                    }
+    let third = (h / 3) as i64;
+    let mut best_v = (f32::MIN, 0usize, LEAK.start);
+    let mut x = 0;
+    while x < w {
+        sw.ring = 0;
+        if let Some((cx, _)) = sw.show_box(x as i64, 0, (x + coarse) as i64, third, WHITE) {
+            for b in sw.fresh(2)? {
+                sw.line(&alloc::format!("band v at A#{cx} s A#{coarse}"), &b);
+                let (r, i) = response(&b, &mean);
+                if r > best_v.0 {
+                    best_v = (r, cx, i);
                 }
             }
-            x += coarse;
+        }
+        x += coarse;
+    }
+    let mut best = (f32::MIN, best_v.1, 0usize, LEAK.start);
+    let mut y = 0;
+    while (y as i64) < third {
+        if let Some((_, cy)) = sw.show_box(0, y as i64, w as i64, (y + coarse) as i64, WHITE) {
+            for b in sw.fresh(2)? {
+                sw.line(&alloc::format!("band h at A#{cy} s A#{coarse}"), &b);
+                let (r, i) = response(&b, &mean);
+                if r > best.0 {
+                    best = (r, best_v.1, cy, i);
+                }
+            }
         }
         y += coarse;
     }
-    if best.0 <= noise[best.3] {
-        sw.say(&alloc::format!("cal: sweep find: no patch rose above the floor's noise on raw floats A#{} to A#{}; no centre, stopped\n", LEAK.start, LEAK.end - 1));
+    if best_v.0 <= noise[best_v.2] || best.0 <= noise[best.3] {
+        sw.say(&alloc::format!("cal: sweep find: no band rose above the floor's noise on raw floats A#{} to A#{}; no centre, stopped\n", LEAK.start, LEAK.end - 1));
         return Ok(());
     }
     let (cx, cy) = (best.1 as i64, best.2 as i64);
-    sw.say(&alloc::format!("cal: sweep centre x A#{cx} y A#{cy}: raw float A#{} {} over the floor\n", best.3, best.0));
+    sw.say(&alloc::format!("cal: sweep centre x A#{cx} y A#{cy}: raw float A#{} {} over the floor (column), raw float A#{} {} (row)\n", best_v.2, best_v.0, best.3, best.0));
     // The rings: ring 0 the centre patch, then fine rings while the radius is under a coarse patch, coarse past it.
     let fine = w >> FINE_LOG;
     let (mut radius, mut patches) = (0usize, 0usize);
