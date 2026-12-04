@@ -17,7 +17,7 @@ out=target/kists/cal.capsule.vsf
 mkdir -p target/kists
 cargo run -q --release --manifest-path tools/kistcat/Cargo.toml -- kist --key "$key" --record "$record" \
     --masked $M/cal.bin --text-len "$(cat $M/cal.textlen)" \
-    --name Cal --option 740394985aef8bc8546a514c5bba88074e129def042dab78a2189e7bbd459006 --version "${VERSION:-10}" \
+    --name Cal --option 740394985aef8bc8546a514c5bba88074e129def042dab78a2189e7bbd459006 --version "${VERSION:-11}" \
     --out "$out"
 [ "${1:-}" = --no-stow ] && exit 0
 # Not -q: a build, or a wait on another build's lock, says so instead of looking like a silent device.
