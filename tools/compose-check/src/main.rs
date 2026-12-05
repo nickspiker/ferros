@@ -8,6 +8,8 @@ mod gpu_layout;
 mod gpu_kernel;
 #[path = "../../../payloads/display/src/gpu_layers.rs"]
 mod gpu_layers;
+#[path = "../../../payloads/display/src/gpu_deck.rs"]
+mod gpu_deck;
 #[path = "../../../payloads/compbench/src/noise.rs"]
 #[allow(dead_code)]
 mod noise;
@@ -371,7 +373,8 @@ fn check(pres: &Pres) -> bool {
     }
     println!("{wrong} of {total} words of the owed rects differ (the most by {far} 8-bit codes: f16's rounding order), {outside} written outside them");
     let (_, lfar, lout) = layered(pres);
-    outside + lout != 0 || far > 1 || lfar > 1
+    let (_, dfar, dout) = deck(pres);
+    outside + lout + dout != 0 || far > 1 || lfar > 1 || dfar > 1
 }
 
 /// The layered kernel (gpu_layers.rs, step 4) in the emulator, a workgroup a half-row with its storage and barriers, against the same frame worked out on the CPU: the parallel noise by its scalar reference (compbench noise.rs `reference_row`), baked by compbench's scalar bake (tables.rs `bake_px`, the display's bake in the kernel's order), the pixel layers front to back in codes, the front layer and the present. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
@@ -552,5 +555,130 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
         }
     }
     println!("layered: {wrong} words of the owed rects differ (the most by {far} 8-bit codes: the bake's f32 rounding and f16's order), {outside} written outside them");
+    (wrong, far, outside)
+}
+
+/// neon.rs `under2` on one pixel (R, G, B, α at 16 bits): `f` in front of `b`.
+fn under16(f: u64, b: u64) -> u64 {
+    let room = 65535 - (f >> 48);
+    (0..4).fold(0u64, |a, c| {
+        let x = ((b >> (16 * c)) & 0xFFFF) * room;
+        let q = (x + (x >> 16) + 0x8000) >> 16;
+        a | (((f >> (16 * c)) & 0xFFFF) + q).min(0xFFFF) << (16 * c)
+    })
+}
+
+/// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, an open circle's text in front of the canvas, the wallpaper under both, the present; with the text and the wallpaper each on and off. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
+fn deck(pres: &Pres) -> (usize, u32, usize) {
+    use gpu_layout::dslot as ds;
+    let k = gpu_deck::record();
+    println!("the deck's kernel: {} words, peak {} registers", k.words.len(), k.peak);
+    let n = W * H;
+    let (front_at, blue_at, canvas_at, text_at, wall_at, phase_at) = (0usize, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 5 << 20);
+    let (plight_at, pcode_at) = (8 << 20, (8 << 20) + (256 << 10));
+    let mut mem = Memory { base: VA, bytes: vec![0; (8 << 20) + (512 << 10)] };
+    pres.put(&mut mem, plight_at, pcode_at, (8 << 20) + (384 << 10));
+    let mut s = 0xD1B5_4A32_D192_ED03u64;
+    // The front as compose-check's step 2 frame makes it.
+    let front: Vec<u64> = (0..n)
+        .map(|_| {
+            let r = rng(&mut s);
+            match r >> 61 {
+                0 | 1 | 2 => PASS,
+                3 => (r & 0x3FFF) | (r >> 14 & 0x3FFF) << 16 | (r >> 28 & 0x3FFF) << 32 | (r >> 50 & 1) << 48,
+                _ => {
+                    let t = (r >> 40) % 16385;
+                    let most = ((16384 - t) * 65535 >> 14) + 1;
+                    (0..3).fold(t << 49, |a, c| a | (rng(&mut s) % most) << (16 * c))
+                }
+            }
+        })
+        .collect();
+    // A premultiplied pixel: α, each channel at most α; a quarter of them empty, a quarter opaque.
+    let mut pm = |s: &mut u64| -> u64 {
+        let r = rng(s);
+        let a = match r >> 62 {
+            0 => 0,
+            1 => 0xFFFF,
+            _ => r >> 46 & 0xFFFF,
+        };
+        (0..3).fold(a << 48, |acc, c| acc | (rng(s) % (a + 1)) << (16 * c))
+    };
+    let canvas: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
+    let text: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
+    let wall: Vec<u64> = (0..n).map(|_| pm(&mut s) | 0xFFFF << 48).collect();
+    let put = |mem: &mut Memory, at: usize, v: &[u64]| {
+        for (i, w) in v.iter().enumerate() {
+            mem.bytes[at + 8 * i..at + 8 * i + 8].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    put(&mut mem, front_at, &front);
+    put(&mut mem, canvas_at, &canvas);
+    put(&mut mem, text_at, &text);
+    put(&mut mem, wall_at, &wall);
+    for y in 0..16 {
+        mem.bytes[blue_at + 16 * y..blue_at + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
+    }
+    let (x0, y0, x1, y1) = (5usize, 2usize, 93usize, 37usize);
+    let (mut wrong, mut far, mut outside) = (0usize, 0u32, 0usize);
+    for (layers, phase, cm) in [(0u64, 0usize, 0b111u32), (1, 1, 0b111), (2, 2, 0b110), (3, 3, 0b111)] {
+        let marker = 0x5A5A_5A5Au32;
+        for i in 0..n {
+            mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
+        }
+        let blocks = ((x1 - x0) as u32).div_ceil(16);
+        let on = |b: u32| if cm >> b & 1 == 1 { 0xFFu64 } else { 0 };
+        let mut u = [0u64; 64];
+        u[ds::PHASE as usize] = VA + phase_at as u64;
+        u[ds::FRONT as usize] = VA + front_at as u64;
+        u[ds::BLUE as usize] = VA + blue_at as u64;
+        u[ds::RECT as usize] = (x0 as u64 | (y0 as u64) << 16) | (x1 as u64 | (y1 as u64) << 16) << 32;
+        u[ds::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
+        u[ds::SCREEN as usize] = W as u64 | (TURN[phase] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
+        u[ds::CANVAS as usize] = VA + canvas_at as u64;
+        u[ds::TEXT as usize] = VA + text_at as u64;
+        u[ds::WALL as usize] = VA + wall_at as u64;
+        u[ds::LAYERS as usize] = layers;
+        u[ds::PLIGHT as usize] = VA + plight_at as u64;
+        u[ds::PCODE as usize] = VA + pcode_at as u64;
+        let ns = gpu_layout::SET_SLOTS as usize;
+        u[ds::SET as usize..ds::SET as usize + ns].copy_from_slice(&pres.words(0));
+        let nu = ds::RESERVED as usize + k.consts.len();
+        u[ds::RESERVED as usize..nu].copy_from_slice(&k.consts);
+        for g in 0..(y1 - y0) as u32 * blocks * 16 {
+            run(&k.words, &u[..nu], [g, 0], &mut mem);
+        }
+        for y in 0..H {
+            for x in 0..W {
+                let i = y * W + x;
+                let got = u32::from_le_bytes(mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].try_into().unwrap());
+                if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
+                    outside += (got != marker) as usize;
+                    continue;
+                }
+                let mut p = canvas[i];
+                if layers & 1 != 0 {
+                    p = under16(text[i], p);
+                }
+                if layers & 2 != 0 {
+                    p = under16(p, wall[i]);
+                }
+                let f = front[i];
+                let t = f >> 49;
+                let pass = t == 0x7FFF;
+                let px = if pass { p & ((1 << 48) - 1) } else { (0..3).fold(f & 1 << 48, |a, c| a | (((f >> (16 * c)) & 0xFFFF) + (((p >> (16 * c)) & 0xFFFF) * t >> 14)) << (16 * c)) };
+                let want = pres.word([px & 0xFFFF, px >> 16 & 0xFFFF, px >> 32 & 0xFFFF], px >> 48 & 1, false, x, y, phase, cm);
+                if got != want {
+                    let d = codes_apart(got, want);
+                    far = far.max(d);
+                    if wrong < 3 && d > 1 {
+                        println!("deck, layers {layers} at {x},{y}: the kernel G#{got:08X}, the reference G#{want:08X}");
+                    }
+                    wrong += 1;
+                }
+            }
+        }
+    }
+    println!("deck: {wrong} words of the owed rects differ (the most by {far} 8-bit codes), {outside} written outside them");
     (wrong, far, outside)
 }

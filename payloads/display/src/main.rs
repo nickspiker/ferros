@@ -1881,10 +1881,30 @@ extern "C" fn pub_worker(_idx: u64) -> ! {
     }
 }
 
-/// The canvas through the present stage into the phases `mask` names, over `r`: in stripes taken by the workers and this thread when tall, else here.
+/// The display's GPU block when the display's start found one (`gpu::block_early`): the deck's layers live in it and the GPU presents them; 0 none.
+static mut DECK_BLOCK: usize = 0;
+
+/// The canvas through the present stage into the phases `mask` names, over `r`: on the GPU whenever it serves (`gpu::deck`, GPU-COMPOSE.md step 6), else on NEON, in stripes taken by the workers and this thread when tall, else here.
+/// NEON's still: a flight's frames (sampled from its two images, `flight_publish_row`, not built on the GPU yet), the hit map's development view, the GPU not ready (the display's first frames, a boot with no GPU).
 fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask: u32, r: draw::Rect) {
     let r = r.clip(width, height);
-    if r.is_empty() {
+    if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
+        return;
+    }
+    let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
+    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, wall) {
+        // The phases written hold the frame, not the background alone: NEON's block skip (`CLEAN`) must not take them for it.
+        let clean_w = unsafe { CLEAN_W };
+        let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
+        // WHY the min: a width that is not a multiple of 16 (akita's 1080) has its tail past the last whole block, which `CLEAN` has no byte for.
+        let (b0, b1) = ((r.x0 as usize) / 16, (r.x1 as usize).div_ceil(16).min(clean_w));
+        let bits = (0..PHASES).filter(|&k| mask >> k & 1 != 0).fold(0u8, |a, k| a | 1 << k | wall_bit(k));
+        for y in r.y0 as usize..r.y1 as usize {
+            for c in &mut clean[y * clean_w + b0..y * clean_w + b1] {
+                *c &= !bits;
+            }
+        }
+        fps_dot(mask, width, height);
         return;
     }
     let workers = PUB_UP.load(Ordering::Acquire) as usize;
@@ -8992,8 +9012,16 @@ fn server(grants: u64) -> ! {
     }
     // The back buffer: every frame is composited here, in cacheable memory, and copied to the framebuffer only at present. fluor reads every pixel it blends onto, and a read from the non-cacheable framebuffer costs about 300 ns: drawing straight into it took 2.7 s for one dashboard frame (2026-10-22: a screen-sized disc 394 ms, the scene 2.3 s, while clearing all 16 MB took 1 ms — the writes are combined, the reads are not).
     // The back buffer: the 16-bit canvas in its own region (8 bytes a pixel); the heap keeps its whole region.
-    let back = ferros_sys::dma(cap(grants, S_CANVAS));
-    if back == 0 || back == ferros_sys::ERR || (width * height * 8) > (32 << 20) {
+    // With a GPU block at the start (GPU-COMPOSE.md step 6; owner, 2026-12-05: "don't put the CPU in the final compose path"), the canvas, the sprite arena (an open circle's text) and the wallpaper live in it, where the GPU composes and presents them (gpu.rs `deck`); without one (no GPU service at the start, after a jump) in the display's own regions, and NEON presents every frame for the display's life. Chosen here, once.
+    let gblock = gpu::block_early(grants, width, height, core::mem::size_of::<WallHeld>());
+    unsafe { DECK_BLOCK = gblock.map_or(0, |b| b.0) };
+    log.s(if gblock.is_some() { &b"display: the deck's frames: composed and presented on the GPU (its layers in the GPU block), NEON only until the GPU is ready\n"[..] } else { &b"display: the deck's frames: NEON (no GPU block at the start: no GPU service, as after a jump, or the pool too full)\n"[..] });
+    log.flush();
+    let back = match gblock {
+        Some((b, d)) => (b + d.canvas) as u64,
+        None => ferros_sys::dma(cap(grants, S_CANVAS)),
+    };
+    if back == 0 || back == ferros_sys::ERR || (gblock.is_none() && (width * height * 8) > (32 << 20)) {
         log.s(b"display: no canvas region (display-canvas): cannot draw\n");
         log.flush();
         ferros_sys::exit(3);
@@ -9076,8 +9104,17 @@ fn server(grants: u64) -> ! {
     }
     heap_at[1] = ALLOC.used();
     unsafe {
-        let sprites = ferros_sys::dma(cap(grants, S_SPRITES));
-        if sprites != 0 && sprites != ferros_sys::ERR {
+        // The sprite arena and the wallpaper in the GPU block when it is there (above), the text layer the GPU reads; else the region.
+        let sprites = match gblock {
+            Some((b, d)) => (b + d.text) as u64,
+            None => ferros_sys::dma(cap(grants, S_SPRITES)),
+        };
+        if let Some((b, d)) = gblock {
+            // Each layer holds a screen and the wallpaper's record by `deck_layout`'s construction.
+            ARENA = sprites as usize;
+            ARENA_WORDS = d.layer / 8;
+            WALL_BUF = b + d.wall;
+        } else if sprites != 0 && sprites != ferros_sys::ERR {
             // The region's lower 32 MiB are the sprites', its upper 32 MiB the wallpaper's (a full screen of baked pixels, 1344 × 2992 × 8 bytes, just fits).
             ARENA = sprites as usize;
             ARENA_WORDS = (32 << 20) / 8;
@@ -11787,6 +11824,15 @@ fn server(grants: u64) -> ! {
                     tlog.s(b" us each");
                 }
                 // The compose on the GPU (gpu.rs, op 86): its jobs, the GPU's own and the queue's round each, and the frames it left to NEON while on.
+                // The deck on the GPU (gpu.rs `deck`, step 6): its frames and their costs, a line of its own.
+                let (df, dj, dg, dc, dw) = gpu::deck_stats();
+                if df > 0 {
+                    // A line of its own, flushed before and after: the line before fills the log's 256 bytes.
+                    tlog.s(b"\n");
+                    tlog.flush();
+                    tlog.s(alloc::format!("display: GPU deck A#{df} frames A#{dj} jobs: the GPU A#{dg} us a job; a frame A#{dc} us of the render thread, A#{dw} us whole\n").as_bytes());
+                    tlog.flush();
+                }
                 let (jobs, gpu_us, round_us, neon) = gpu::stats();
                 if jobs + neon > 0 {
                     // A line of its own: the line before it is cut at the log's 256 bytes.

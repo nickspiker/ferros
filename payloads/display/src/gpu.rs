@@ -45,6 +45,8 @@ struct Ctx {
     kernel: u8,
     /// The layered window's kernel (gpu_layers.rs, step 4), when it loaded.
     lkernel: Option<u8>,
+    /// The deck's kernel (gpu_deck.rs, step 6), when it loaded.
+    dkernel: Option<u8>,
     block: usize,
     /// The bake's generation whose tables lie in the block (`tables_update`).
     tables: u32,
@@ -184,13 +186,14 @@ fn setup(grants: u64) -> bool {
     let (gcap, bcap) = (ferros_sys::cap(grants, S_GPU), ferros_sys::cap(grants, S_BLOCK));
     let mut l = crate::Log { grants, buf: [0; 256], n: 0 };
     let base = ferros_sys::dma(bcap);
-    if base == ferros_sys::ERR || base == 0 || ferros_sys::gpu_block_ask(bcap, BLOCK_LOG2).is_none() {
+    let log2 = BLOCK_LOG2_NOW.load(Ordering::Acquire);
+    if base == ferros_sys::ERR || base == 0 || ferros_sys::gpu_block_ask(bcap, log2).is_none() {
         l.s(b"display: GPU compose: no GPU block (no GPU service at the display's start, or the pool too full)\n");
         l.flush();
         return false;
     }
     let base = ferros_sys::dma(bcap) as usize;
-    // SAFETY: the block is this process's for its life, mapped at `base`, 2^BLOCK_LOG2 bytes (grown above); each buffer lies inside it (gpu_layout.rs).
+    // SAFETY: the block is this process's for its life, mapped at `base`, 2^log2 bytes (grown above); each buffer lies inside it (gpu_layout.rs).
     unsafe {
         let words = core::slice::from_raw_parts_mut((base + K_AT) as *mut u64, kernel::WORDS.len());
         words.copy_from_slice(kernel::WORDS);
@@ -222,9 +225,16 @@ fn setup(grants: u64) -> bool {
     if lk.is_none() {
         l.s(b"display: GPU compose: the layered kernel was not loaded (layered windows stay on NEON)\n");
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
+    // The deck's kernel: its words in its own room (`D_AT`).
+    unsafe { core::slice::from_raw_parts_mut((base + D_AT) as *mut u64, kernel::D_WORDS.len()).copy_from_slice(kernel::D_WORDS) };
+    let dpre = ferros_sys::gpu::PRELOAD_X | if kernel::D_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
+    let dk = q.kernel(D_AT, kernel::D_WORDS.len(), dpre);
+    if dk.is_none() {
+        l.s(b"display: GPU compose: the deck's kernel was not loaded (the deck stays on NEON)\n");
+    }
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
-    l.dec(1 << (BLOCK_LOG2 - 20));
+    l.dec(1 << (log2 - 20));
     l.s(b" MiB, kernel A#");
     l.dec(kernel::WORDS.len() as u64);
     l.s(b" words\n");
@@ -432,6 +442,121 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
     CPU_US.fetch_add((t_sub - t0 + ferros_sys::now() - t_hits) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     GPU_FRAMES.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// The block's size, log 2, as the display's start set it (`block_early`: the deck's layers' `deck_layout`); `BLOCK_LOG2` until then.
+static BLOCK_LOG2_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(BLOCK_LOG2);
+/// The deck's layers' place in the block (`block_early`).
+static mut DECK: Option<DeckLayout> = None;
+
+/// The display's GPU block grown at the display's start to hold the compose's buffers and the deck's layers (`deck_layout` for this screen, `extra` the wallpaper's record), before the canvas is placed (main.rs): the block's base and the layers' places. None with no block (no GPU service at the display's start, after a jump) or the pool too full: then the deck's layers live in the display's own regions and NEON presents them, for the display's life (GPU-COMPOSE.md step 6).
+pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Option<(usize, DeckLayout)> {
+    let d = deck_layout(width, height, extra);
+    let bcap = ferros_sys::cap(grants, S_BLOCK);
+    let base = ferros_sys::dma(bcap);
+    if base == ferros_sys::ERR || base == 0 || ferros_sys::gpu_block_ask(bcap, d.log2).is_none() {
+        return None;
+    }
+    BLOCK_LOG2_NOW.store(d.log2, Ordering::Release);
+    unsafe { DECK = Some(d) };
+    Some((ferros_sys::dma(bcap) as usize, d))
+}
+
+/// The deck's frames on the GPU (GPU-COMPOSE.md step 6; owner, 2026-12-05: no CPU in the final compose path): rect `r` of the phases `mask` names composed from the front layer, an open circle's text (`text`, its pixel 0's address, or 0), the canvas (`canvas`) and the wallpaper (`wall`, or 0), and presented, one job a phase, waited for; the hit map's rows written on the CPU while the jobs run.
+/// False when the GPU is not serving (not yet ready at the display's start, after a jump, op 86 off, a failed job: the caller presents on NEON) or a layer lies outside the block (the display's start found no block). No crossover: the deck is the GPU's whenever it serves.
+pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, wall: usize) -> bool {
+    if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || r.is_empty() {
+        return false;
+    }
+    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
+    let Some(dk) = c.dkernel else { return false };
+    let va = ferros_sys::gpu::ARENA_VA;
+    // Each layer's GPU address: inside the block, or this frame is NEON's.
+    let Some(d) = (unsafe { *(&raw const DECK) }) else { return false };
+    let inside = |a: usize| a >= c.block && a + d.layer <= c.block + (1 << d.log2);
+    if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) {
+        return false;
+    }
+    let t0 = ferros_sys::now();
+    front_update(width, height);
+    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
+    present_update(c);
+    let blocks = (r.x1 - r.x0 + 15) as u32 >> 4;
+    let rows = (r.y1 - r.y0) as u32;
+    let cm = crate::CHANNELS.load(Ordering::Relaxed);
+    let on = |b: u32| if cm >> b & 1 == 1 { 0xFFu64 } else { 0 };
+    let gva = |a: usize| if a == 0 { 0 } else { va + (a - c.block) as u64 };
+    let mut u = [0u64; 64];
+    u[dslot::FRONT as usize] = va + FRONT_AT as u64;
+    u[dslot::BLUE as usize] = va + BLUE_AT as u64;
+    let xy = |x: i32, y: i32| (x as u64) | (y as u64) << 16;
+    u[dslot::RECT as usize] = xy(r.x0, r.y0) | xy(r.x1, r.y1) << 32;
+    u[dslot::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
+    u[dslot::CANVAS as usize] = gva(canvas);
+    u[dslot::TEXT as usize] = gva(text);
+    u[dslot::WALL as usize] = gva(wall);
+    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1;
+    present_words(c, &mut u, dslot::PLIGHT, dslot::PCODE, Some(dslot::SET), None, None);
+    let nu = dslot::RESERVED as usize + kernel::D_CONSTS.len();
+    u[dslot::RESERVED as usize..nu].copy_from_slice(kernel::D_CONSTS);
+    let mut jobs = [0u64; crate::PHASES];
+    let mut nj = 0;
+    for k in 0..crate::PHASES {
+        if mask >> k & 1 == 0 {
+            continue;
+        }
+        u[dslot::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (k << 24) as u64;
+        u[dslot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
+        match c.q.submit(&Job { kernel: dk, groups: (rows * blocks, 1), uniforms: &u[..nu] }) {
+            Some(j) => {
+                jobs[nj] = j;
+                nj += 1;
+            }
+            None => break,
+        }
+    }
+    let t_sub = ferros_sys::now();
+    // The hit map's rows while the jobs run (main.rs `publish_band` wrote them with its first phase).
+    hit::refresh(width, height, r);
+    let t_hits = ferros_sys::now();
+    let mut ok = nj == (mask & 15).count_ones() as usize;
+    for &j in &jobs[..nj] {
+        let e = c.q.wait(j);
+        ok &= e.status == S_DONE;
+        DECK_GPU_US.fetch_add(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+    }
+    if !ok {
+        let reopened = c.q.reopen();
+        let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
+        l.s(b"display: a GPU deck job failed; the queue opened again: ");
+        l.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
+        l.s(b"\n");
+        l.flush();
+        return false;
+    }
+    DECK_JOBS.fetch_add(nj as u64, Ordering::Relaxed);
+    DECK_CPU_US.fetch_add((t_hits - t0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+    DECK_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+    DECK_FRAMES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// The deck's GPU frames since the line last said them (`deck_stats`): frames, jobs, the GPU's own µs summed, the render thread's own µs (the front, the uniforms, the hit map) and the wall µs from the call to the last job's end.
+static DECK_FRAMES: AtomicU64 = AtomicU64::new(0);
+static DECK_JOBS: AtomicU64 = AtomicU64::new(0);
+static DECK_GPU_US: AtomicU64 = AtomicU64::new(0);
+static DECK_CPU_US: AtomicU64 = AtomicU64::new(0);
+static DECK_WALL_US: AtomicU64 = AtomicU64::new(0);
+
+/// The deck's line's part, taken and reset: (frames, jobs, mean GPU µs a job, mean CPU µs a frame, mean wall µs a frame).
+pub fn deck_stats() -> (u64, u64, u64, u64, u64) {
+    let f = DECK_FRAMES.swap(0, Ordering::Relaxed);
+    let j = DECK_JOBS.swap(0, Ordering::Relaxed);
+    let g = DECK_GPU_US.swap(0, Ordering::Relaxed);
+    let c = DECK_CPU_US.swap(0, Ordering::Relaxed);
+    let w = DECK_WALL_US.swap(0, Ordering::Relaxed);
+    // WHY the max: a second with no deck frame has no mean, and a divide by 0 would panic the display.
+    (f, j, g / j.max(1), c / f.max(1), w / f.max(1))
 }
 
 /// The stats line's part (main.rs's once-a-second line), taken and reset: (jobs, their mean GPU µs, their mean round µs, frames left to NEON).

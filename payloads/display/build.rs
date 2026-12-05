@@ -5,6 +5,8 @@ mod gpu_layout;
 mod gpu_kernel;
 #[path = "src/gpu_layers.rs"]
 mod gpu_layers;
+#[path = "src/gpu_deck.rs"]
+mod gpu_deck;
 /// The background noise's parallel form (the Photon session's generator, as compbench copies it; fluor's own constants stay private until the Photon session makes them public, GPU-COMPOSE.md 3.4).
 #[path = "../compbench/src/noise.rs"]
 #[allow(dead_code)]
@@ -90,6 +92,21 @@ fn compose_kernel() {
     }
     s.push_str("];\npub static L_CONSTS: &[u64] = &[");
     for x in &l.consts {
+        let _ = write!(s, "{x},");
+    }
+    s.push_str("];\n");
+    // The deck's kernel (step 6, src/gpu_deck.rs): `D_WORDS`, `D_CONSTS`, `D_REGS64`.
+    println!("cargo:rerun-if-changed=src/gpu_deck.rs");
+    let d = gpu_deck::record();
+    assert!(d.words.len() * 8 <= gpu_layout::K_ROOM, "the deck's kernel's {} words pass its room", d.words.len());
+    let _ = writeln!(s, "/// The deck's kernel: {} words, peak {} registers.", d.words.len(), d.peak);
+    let _ = writeln!(s, "pub const D_REGS64: bool = {};", d.regs64);
+    s.push_str("pub static D_WORDS: &[u64] = &[");
+    for x in &d.words {
+        let _ = write!(s, "{x},");
+    }
+    s.push_str("];\npub static D_CONSTS: &[u64] = &[");
+    for x in &d.consts {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\n");

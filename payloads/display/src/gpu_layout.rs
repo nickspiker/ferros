@@ -34,8 +34,36 @@ pub const SET_SLOTS: u8 = 8;
 /// The layered kernel's workgroup storage, 2^`SHARED_ROOM_LOG2` bytes set aside (as compbench's, for every core's workgroups: about 3.2 MiB on the Pro).
 pub const SHARED_AT: usize = 50 << 20;
 pub const SHARED_ROOM_LOG2: u8 = 23;
-/// The block's size, log 2: 64 MiB (GPU-COMPOSE.md knob 20).
+/// The deck's kernel's words (gpu_deck.rs, 2^16 bytes of room).
+pub const D_AT: usize = 512 << 10;
+/// The block's size, log 2, for the compose's buffers alone (64 MiB, GPU-COMPOSE.md knob 20): the block grows past it to hold the deck's layers (`deck_layout`).
 pub const BLOCK_LOG2: u32 = 26;
+
+/// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up) and the wallpaper with its record, in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
+pub const DECK_LAYERS: usize = 3;
+
+/// Where the deck's layers lie and how big the block must be, from the screen (no constant: a larger glass or another layer makes the block larger):
+/// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
+/// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
+/// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
+/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 154 MiB, the block 2^28, 256 MiB.
+#[derive(Clone, Copy)]
+pub struct DeckLayout {
+    pub canvas: usize,
+    pub text: usize,
+    pub wall: usize,
+    pub layer: usize,
+    pub log2: u32,
+}
+
+pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
+    let frame = 1usize << 21;
+    let layer = (width * height * 8 + extra).next_multiple_of(frame);
+    let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
+    let end = base + DECK_LAYERS * layer;
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
+}
+
 
 /// A front pixel with nothing in front of the scene: the scene goes out as it came, its own no-dither bit kept (main.rs `glass_front`'s early return).
 pub const PASS: u64 = 0x7FFF << 49;
@@ -65,6 +93,28 @@ pub mod slot {
     pub const SET: u8 = PCODE + 1;
     pub const SET_ABS: u8 = SET + super::SET_SLOTS;
     pub const RESERVED: u8 = SET_ABS + super::SET_SLOTS;
+}
+
+/// The deck's kernel's uniform slots (gpu_deck.rs, step 6).
+pub mod dslot {
+    /// As the step 2 kernel's: the phase, the front layer, the thresholds, the owed rect, the grid, the screen word.
+    pub const PHASE: u8 = 0;
+    pub const FRONT: u8 = 1;
+    pub const BLUE: u8 = 2;
+    pub const RECT: u8 = 3;
+    pub const GRID: u8 = 4;
+    pub const SCREEN: u8 = 5;
+    /// The deck's layers' pixel 0: the canvas, an open circle's text, the wallpaper.
+    pub const CANVAS: u8 = 6;
+    pub const TEXT: u8 = 7;
+    pub const WALL: u8 = 8;
+    /// [bit 0 the text is up, bit 1 the wallpaper is there][0].
+    pub const LAYERS: u8 = 9;
+    /// The present, the room's set alone (`set_words`).
+    pub const PLIGHT: u8 = 10;
+    pub const PCODE: u8 = 11;
+    pub const SET: u8 = 12;
+    pub const RESERVED: u8 = SET + super::SET_SLOTS;
 }
 
 /// The layered window's kernel's uniform slots (gpu_layers.rs, step 4).
