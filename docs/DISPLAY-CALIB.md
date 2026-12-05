@@ -142,6 +142,94 @@ The owner sees the HK3's emission at roughly 94-97 % duty at every brightness, A
 
 **Measured (owner, 2026-11-08, a BPW34 on line in, tools/lightscope, over a 1 cm white square from tools/dbv-slider): full duty down to DBV 1246; below it the duty degrades.** The same at 120 and 60 Hz and with high brightness mode on or off. By eye on 2026-11-03 (in Android): about 95 % at 1490, about 85 % at 1236, under half at 983, so the knee was known to lie between 1236 and 1490; the photodiode puts it at 1246. ferros still floors DBV at 3307; moving the floor to 1246 gives the darkest settings more codes at the same duty (the owner's call).
 
+## Emission duty, 2026-12-05
+
+The question (owner): the panel turns its emission off twice a frame (the TMD3719's blank sweep, SENSORS.md steps 2 and 3: two dips 4166 µs apart, 0.82 ms wide at half depth, at 3.9 to 4.05 ms and 8.1 ms after VSYNC; about 96 % duty on the BPW34 above).
+Can ferros keep it lit, or set the duty itself?
+Desk research only: Google's HK3 driver (`panel-google-hk3.c`, cited HK3:line; `panel-gs-hk3.c` the unbound port), its siblings in `google-modules/display/samsung/panel/` and `devices/google/*/display/`, the October oracle (data/oracle/display/husky-hk3) and ferros's own panel code.
+Byte notation as DISPLAY-HK3.md: `@RR+oo: RR …` is `B0 00 oo RR` then `RR …`; U and L the level-2 keys `F0 5A 5A` and `F0 A5 A5`; LATCH `F7 0F`.
+
+### 0. What sets the EM duty or the dimming frequency
+
+No command in HK3's driver names EM, AOR, PWM or duty, and none is sent per DBV: across the oracle's brightness states (2, 140 and 1000 nits, HBM on, 3700, off, dimming on and off) Android sends only `51`, `53` and the `hk3_set_panel_feat` block (and the thermal `@67+03` once).
+HK3's driver opens only level 2 (`F0`); it never sends the level-3 key `FC 5A 5A` or `F1`, so nothing it does touches a level-3 page.
+The EM timing lives in the DDIC's own tables, loaded from its OTP at reset.
+Three things in the sources do bear on it.
+
+**The HBM switch in G#BD is a cycle-count switch (inferred, strong).**
+`hk3_set_panel_feat` (HK3:675-712) sends `BD 21 X 83 03 Y` with X = 00 / 01 (bit 0 clear in HBM), Y = 01 in HBM and 03 otherwise, then the frame-count table `@BD+1E` (HS) or `@BD+4E` (NS): HBM `00 00 00 01 00 03 00 0B 00 17 00 77`, normal `00 00 00 02 00 06 00 16 00 2E 00 EE`, and the auto-rate targets and steps likewise (1 Hz: G#77 = 119 in HBM, G#EE = 238 normal; HK3:739-829).
+In HBM the entries are 120/f − 1 for f = 60, 30, 10, 5, 1 Hz: ticks of 120 Hz.
+In normal luminance every entry is doubled, 240/f − 2: ticks of 240 Hz.
+NS (60 Hz op mode) counts the same ticks (HBM 118 for 1 Hz, normal 236), so the tick rate follows the luminance mode, not the op mode.
+The DDIC's internal tick, the thing it counts while it holds a frame, is therefore 240 Hz in normal luminance and 120 Hz in HBM, and the two dips 4166 µs apart are that 240 Hz.
+The reading (Samsung's usual design, not stated in the source): the tick is the EM (AOR) cycle, two per 120 Hz frame in normal luminance and one in HBM.
+The sibling s6e3fc3 does the same openly on its PROTO1.1: `s6e3fc3_1_pwm` in HBM, `s6e3fc3_4_pwm` otherwise (`@65+1F2`, `@65+1D2`, `@65+233`, `@65+238`).
+Which of X bit 0 and Y selects the cycle count is not known; the driver always changes them together with the halved tables.
+
+**ferros's HBM is half of Android's.**
+ferros's `set_panel` (payloads/display/src/main.rs) sends `U 53 E0 51 0F FF L` and TE2, and leaves G#BD in its normal form (IDLE_10 or REFRESH_120, `BD 21 01 83 03 03` and the doubled table); tools/dbv-slider's `h` is `53 E0` alone.
+Android's `BR_HBM_on` sends `BD 21 00 83 03 01` and the halved tables before `53 E0`.
+So every ferros measurement "with high brightness mode on" (the BPW34 2026-11-08, the blank sweeps of 2026-12-05) was HBM luminance on the normal-mode tick: the two dips per frame are what ferros asked for, not necessarily what the panel does in Android's HBM.
+The October test that sent the HBM-style G#BD block in normal mode was judged by eye, which cannot tell 120 Hz from 240 Hz, so it did not decide this.
+
+**The EM registers of the sibling DDICs, never written on HK3.**
+s6e3fc3-p10 and lynx's s6e3fc3-l10 write `@66+DF: 66 71` or `66 4C`, "EM off setting", per refresh rate.
+comet's ct3c (panel-gs-ct3c.c `ct3c_freq_change_command`) writes "EM Off Change", `@65+1B4` (120 Hz) or `@65+1D4` (60 Hz), sixteen 16-bit values falling from G#990 to G#A4 (the 60 Hz ones about twice as large): a per-brightness-band off length, longest at the bottom, short but not zero at the top; the AOR shape that DISPLAY-CALIB.md measured as the duty falling below DBV 1246.
+HK3's driver never writes G#65 or G#66; whether the HK3 DDIC has the same block at the same offsets is unknown until it is read (experiment 0).
+One more candidate in HK3 itself: "Delete Toggle", `@94+58: 94 0B F0 0B F0` for panels before EVT1.1 only (HK3:1627-1629); the Pixel 7 Pro's s6e3hc4 sends `94 0C 60 0C 60` under the same name.
+G#BF0 = 3056 is past HK3's last line (vtotal 3030 = G#BD6) and G#C60 = 3168 past s6e3hc4's, so the two words read as a start and end line placed off the frame: a mid-frame toggle switched off by moving it out of the scan.
+What the toggle toggles is not stated; production panels (EVT1.1 and later) get no write, so their OTP value is either already deleted or a toggle Google wanted.
+
+### 1. Is 100 % there?
+
+Nothing in the driver or its siblings shows a 100 % duty or a "no dimming" state.
+`53` bit G#08 ("dimming") is Samsung's smooth DBV transition, not PWM (tested 2026-10-23: no change); ACL (`55`) limits current, IRC (`@92+200`, `@68+2F3`) compensates the panel's IR drop, ZA attenuates zones, OPEC saves power on still images: none is EM.
+HBM is the closest Google ships: one cycle a frame instead of two (the tick above), still with its off slice; ct3c's table keeps a non-zero off length in its brightest band.
+The AoC's DisplayInfo message carries a "PWM mode" field, −1 on husky (SENSORS.md), so Google's sensor stack knows panels with PWM modes; husky's driver has none to report.
+So the measured 96 % is not a dimming setting left on; at most the second cycle is.
+
+### 2. What the off slice is for
+
+In the HK3's LTPO pixel (a 7T1C-class Samsung circuit, by type, not from a schematic) each row's EM line opens the path from the drive transistor to the OLED.
+Once a frame, as the scan reaches the row, EM must be off while the gate and anode are reset, the drive transistor's threshold is sampled (diode-connected) and the data is written; with EM on the OLED would conduct an uncompensated current during programming and the threshold sample would be wrong.
+That slice is structural: removing it breaks the scan and the compensation, not just the dimming, and its timing is the gate driver's (the "LTPS" block, G#CB in the siblings; HK3 writes only `@CB+23F` and `@CB+245` for its E7 material).
+Its necessary length is a few to some tens of line times (2.75 µs a line at 120 Hz), well under the 0.82 ms the sensor sees; the sensor's dip is wide because the off band moves down the panel row by row thru the sensor's field (SENSORS.md step 3).
+The second cycle in each frame programs nothing: rows are written once a frame.
+It is the AOR's second pulse (flicker at 240 Hz rather than 120 for the same off ratio) and, in an LTPO panel holding a frame at 10 or 1 Hz, the cycle that keeps the drive transistors' bias refreshed between writes; that the auto rate counts in these ticks fits.
+So the second cycle is removable in principle (HBM does without it), at the risk of 120 Hz flicker at low DBV and of luminance drift or steps while the panel idles at low rates; the first is not removable.
+Which dip is which (inferred): the sensor sits at the top of the panel, which the scan reaches just after VSYNC, so the dip at 8.1 ms, whose tail runs past the edge, is the programming slice and the one at 4 ms the inserted cycle.
+
+### 3. The experiment (for the owner's approval; nothing sent yet)
+
+All through the display server's ops (tools/akita-profile.sh's way): op 9 a raw DCS write (each packet its own op, the unlock sent as a packet), op 10 a read (it brackets with U and L), op 7 120 manual 120 Hz, op 8 the idle scripts, op 52 mode 8 the white patch.
+Measure with the 2026-12-05 setup: the patch at raw 10-bit 1020 over the whole panel, brightness preference 62 with white absolute (so paper's ambient loop does not re-send `53` and `51`), the `tmd3719-sweep` feature's coarse sweep (0.3 ms windows, 0 to 8072 µs; it runs at the sensors process's start, so set the panel first), and the BPW34 with tools/lightscope for the duty and the fundamental (240 or 120 Hz).
+Record per run: the dips per 8333 µs, each dip's bottom and width, the plateau count (a light change).
+Run at manual 120 Hz (op 7 120) so every frame is a full frame and the sensor integrates 120 times a second; the baseline sweep first.
+
+Experiment 0, reads only (changes nothing).
+For each: op 9 `F0 5A 5A`, op 9 `B0 hh ll RR`, op 10 `RR n`, twice, keeping the second (akita's DDIC answered a read with the previous one's result).
+`BD` at G#01, 4 bytes (expect `81 83 03 03` or `01 83 03 03`); `BD` at G#1E, 12; `94` at G#58, 4 (the toggle: a pair at or past G#BD6 is deleted, a pair inside the frame is a live toggle); `65` at G#1B4 and G#1D4, 15 at a time to 32 (a falling sixteen-entry table like ct3c's would be the AOR table); `66` at G#DF, 1; `CB` at G#23F and G#245, 1.
+Then op 9 `F0 A5 A5`.
+
+Experiment 1, Android's HBM block (the tick at 120 Hz).
+Op 9 each, in order: `F0 5A 5A`; `BD 21 00 83 03 01`; `B0 00 10 BD`; `BD 22`; `B0 00 82 BD`; `BD 22 22 22 22`; `B0 00 1E BD`; `BD 00 00 00 01 00 03 00 0B 00 17 00 77`; `BD 21`; `60 00`; `F7 0F`; `53 E0`; `51 0F FF`; `F0 A5 A5`.
+(HK3's `hk3_set_panel_feat` with HBM, early exit and manual 120 Hz, HS, as the oracle's `BR_HBM_on` sends it, `53` after the block.)
+Expected if section 0 holds: one dip a frame, the fundamental at 120 Hz, the duty about 98 % if each cycle keeps its off length (or 96 % in one wider dip if the DDIC keeps the off ratio).
+Either way the light sensor gets one dark slot a VSYNC, which suits its one integration per VSYNC.
+Then 1b, the same block with `53 20` and `51 0C EB` (DBV 3307): whether one cycle holds outside HBM, and whether the light changes (the normal-mode tables may assume two cycles); watch for flicker.
+
+Experiment 2, the toggle (only if experiment 0 reads a pair inside the frame).
+Op 9: `F0 5A 5A`; `B0 00 58 94`; `94 0B F0 0B F0` (Google's own bytes for this panel); `F7 0F`; `F0 A5 A5`.
+Sweep: if the 4 ms dip goes, the toggle was the inserted cycle.
+Restore by writing the read-back bytes the same way.
+
+Experiment 3, G#65 (only if experiment 0 finds an AOR-shaped table): shortening its top band is the direct duty control; the sequence to be written once the table is read, and brought to the owner first.
+
+Restore, any experiment: op 7 120 then op 8 10 (ferros's REFRESH_120 and IDLE_10 send the normal G#BD block back), and a brightness preference change (re-sends `53`, `51` and TE2).
+Fully: the screen off and on with the power key; the kernel's panel switch pulses the reset, the DDIC reloads its OTP, and the display's `panel_on` sends its init (payloads/display/src/modeset.rs).
+Every write here is to volatile level-2 registers; none is an MTP or flash write, and level 3 is never opened.
+If experiment 1 gives one cycle, the follow-up for ferros is to send the whole HBM block in `set_panel` (as Android does) whenever it sets `53 E0` (and the normal block when it clears it); 1b says whether normal luminance can have one cycle too.
+
 ## The ODT: VSF RGB → the panel (2026-10-24)
 
 Until today the present stage had no gamut matrix: VSF RGB went straight to the panel's primaries, with only per-channel gains putting the white at E. Greys were right (the gains are the white), colour was close but off on the red-green axis (greens leaned yellow, reds orange); blue was already right.
