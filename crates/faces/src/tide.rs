@@ -1,8 +1,8 @@
 //! The tide puck's face (PUCKS.md "The tide puck"), the owner's tide widget on the deck (owner, 2026-11-24: "the tide one, the inksurf/tide android apk/widget is what the tides should look like on ferros"): inksurf's tide-widget/src/render.rs ported to the puck's circle, drawn per pixel into its square as the clock draws its own.
 //!
 //! What it shows, both at rest and in focus (the widget draws one chart at every size, and so does this):
-//! - **The sky and the water over time**, now at the centre: a day across the middle half of the chart, tapering to half a year either side at its ends (the widget's `TimeAxis`).
-//!   The chart is as wide as the circle's chord at now's water height, so the water's surface meets the rim at both ends and the chart breathes with the tide (owner, 2026-12-03: "left-right need to squish circular on the actual water height. right now it trims vertically"); the face past the chord's ends, above and below the water where the circle is wider, holds the ends' columns.
+//! - **The sky and the water over time**, now at the centre: a day across the middle half of the width, tapering to half a year either side at the rim (the widget's `TimeAxis`).
+//!   Every height is squished to the circle: at the column u (−1 to 1 across the face) the water's height from the centreline, and the sun's and the moon's, is scaled by √(1 − u²), the circle's half height there, so the highest tide touches the rim at every column and the lowest the rim below, and nothing is trimmed (owner, 2026-12-03: "left-right need to squish circular on the actual water height. right now it trims vertically"; 2026-12-04: "you're sure you multiplied the wave height by (1-x^2)^.5?").
 //!   Each column of the face averages its span of time in linear light: near now a crisp chart, months out the tide's density and the curves' glow.
 //!   The sun up lights the sky's red and green, the moon up its blue: yellow day, white day with the moon up, blue moonlit night, black night.
 //!   The water is cyan under its waterline, on the station's scale (the lowest and the highest its tide ever reaches, `scale`: the circle's bottom and top at the centre), so a day's water is read against the station's range.
@@ -82,54 +82,39 @@ const NODAL_CYCLE: f64 = 18.61 * 365.25 * DAY;
 const SCAN_LOG2: i32 = 12;
 const SCAN_FRAME_LOG2: i32 = 4;
 
-/// Half a day either side of now across the middle half of the chart, half a year either side at its ends (the widget's).
+/// Half a day either side of now across the middle half of the width, half a year either side at the rim (the widget's).
 const CENTRE_HALF: f64 = DAY / 2.;
 const EDGE: f64 = 182.5 * DAY;
 
-/// The horizontal time axis (the widget's `TimeAxis`): with u = −1..1 across the chart, t − now = k·u / √(c − u²), nearly linear around now and steepening like a circle's edge toward the ends; t = ±half a day at u = ±½ and ±half a year at u = ±1 fix c and k in closed form.
-/// The chart is centred on the face and `half` pixels to either end: the circle's chord at now's water height (`chord`).
+/// The horizontal time axis (the widget's `TimeAxis`): with u = −1..1 across the face, t − now = k·u / √(c − u²), nearly linear around now and steepening like a circle's edge toward the rim; t = ±half a day at u = ±½ and ±half a year at u = ±1 fix c and k in closed form.
 struct Axis {
     now: f64,
-    mid: f64,
     half: f64,
     k: f64,
     c: f64,
 }
 
 impl Axis {
-    fn new(now: f64, d: usize, half: f64) -> Axis {
+    fn new(now: f64, d: usize) -> Axis {
         let r2 = (EDGE / CENTRE_HALF) * (EDGE / CENTRE_HALF);
         let c = (r2 - 1.) / (r2 - 4.);
-        Axis { now, mid: d as f64 * 0.5, half, k: 2. * CENTRE_HALF * sqrt(c - 0.25), c }
+        Axis { now, half: d as f64 * 0.5, k: 2. * CENTRE_HALF * sqrt(c - 0.25), c }
     }
     /// The time at face x (pixels from the left, 0 to d).
     fn t(&self, x: f64) -> f64 {
-        let v = x - self.mid;
-        // WHY the bounds: past the chord's ends (the face above and below the water's row, where the circle is wider) the axis has no time of its own, and its formula past u = √c takes the root of a negative; those columns hold the ends' time, half a year out.
-        let u = if v <= -self.half {
-            -1.
-        } else if v >= self.half {
-            1.
-        } else {
-            v / self.half
-        };
+        let u = (x - self.half) / self.half;
         self.now + self.k * u / sqrt(self.c - u * u)
     }
     /// The face x of time t: the exact inverse, u = s·√(c / (1 + s²)) with s = (t − now) / k.
     fn x(&self, t: f64) -> f64 {
         let s = (t - self.now) / self.k;
-        self.mid + s * sqrt(self.c / (1. + s * s)) * self.half
+        self.half + s * sqrt(self.c / (1. + s * s)) * self.half
     }
     /// Pixels per second at time t: dx/dt = (half / k)·√c·(1 + s²)^(−3/2).
     fn rate(&self, t: f64) -> f64 {
         let s = (t - self.now) / self.k;
         let q = 1. + s * s;
         self.half / self.k * sqrt(self.c) / (q * sqrt(q))
-    }
-    /// The first and last columns the chart reaches (each holding one of its ends); the columns outside them copy these.
-    /// Both lie on the face: `half` is at most the radius (the chord at the centre row, √(r²) = r exactly), so mid − half ≥ 0 and mid + half ≤ d.
-    fn ends(&self) -> (usize, usize) {
-        (floor(self.mid - self.half) as usize, libm::ceil(self.mid + self.half) as usize - 1)
     }
     /// Seconds a pixel spans at the centre.
     fn centre_px(&self) -> f64 {
@@ -391,12 +376,12 @@ fn column(slices: &[Slice], d: usize, hair: f32, fill: &mut [[f32; 3]], full: &m
     }
 }
 
-/// A slice at instant t: the tide from frame `fr`, the sun and moon at the place.
-fn slice_at(c: &Chart, fr: &Frame, t: f64, geo: &Geo, sun_max: f32, moon_max: f32) -> Slice {
+/// A slice at instant t: the tide from frame `fr`, the sun and moon at the place, in a column squished by `k`.
+fn slice_at(c: &Chart, fr: &Frame, t: f64, geo: &Geo, sun_max: f32, moon_max: f32, k: f32) -> Slice {
     let h = c.tide.height_in(fr, t) as f32;
     let sun = ferros_sky::altitude(Body::Sun, t, c.place) as f32;
     let moon = ferros_sky::altitude(Body::Moon, t, c.place) as f32;
-    geo.slice(h, sun, moon, sun_max, moon_max)
+    geo.slice(h, sun, moon, sun_max, moon_max, k)
 }
 
 /// The face's vertical geometry: the diameter, the scale, the centreline.
@@ -408,30 +393,22 @@ struct Geo {
 }
 
 impl Geo {
-    /// The waterline's row for a height on the station's scale.
-    fn water_y(&self, h: f32) -> f32 {
-        self.d * (1. - (h - self.lo) / (self.hi - self.lo))
+    /// The circle's half height at the column whose centre is `cx` (face pixels), as a share of the radius: √(1 − u²), the squish every height in that column takes.
+    /// u is within (−1, 1) for every column of the face (the last column's centre is half a pixel inside the rim), so the root is of a positive.
+    fn squish(&self, cx: f32) -> f32 {
+        let u = (cx - self.d * 0.5) / (self.d * 0.5);
+        sqrtf(1. - u * u)
     }
-    fn slice(&self, h: f32, sun: f32, moon: f32, sun_max: f32, moon_max: f32) -> Slice {
+    /// A slice of the column squished by `k`: the waterline's row, with the height from the centreline (mid-tide, the scale's middle) scaled by it, and the curves' rows the same.
+    fn slice(&self, h: f32, sun: f32, moon: f32, sun_max: f32, moon_max: f32, k: f32) -> Slice {
         let mid = self.d * 0.5;
-        let y = self.water_y(h);
+        let y = mid - (h - 0.5 * (self.lo + self.hi)) / (self.hi - self.lo) * self.d * k;
         let up = |a: f32| if a > 0. { 1. } else { 0. };
         let (su, mu) = (if sun > SUNRISE as f32 { 1. } else { 0. }, up(moon));
         let sky = core::array::from_fn(|k| su * SKY_SUN[k] + mu * SKY_MOON[k]);
-        let alt_y = |a: f32, max: f32| mid - a / max * (mid - self.hair);
+        let alt_y = |a: f32, max: f32| mid - a / max * (mid - self.hair) * k;
         Slice { y, sky, sun_y: alt_y(sun, sun_max), moon_y: alt_y(moon, moon_max) }
     }
-}
-
-/// Half the circle's chord at now's water height, pixels: how far the chart reaches either side of the centre.
-fn chord(c: &Chart, d: usize) -> f64 {
-    let geo = Geo { d: d as f32, lo: c.scale.0, hi: c.scale.1, hair: 0. };
-    let h = c.tide.height_in(&Frame::at(c.now), c.now) as f32;
-    let r = d as f64 * 0.5;
-    let dy = geo.water_y(h) as f64 - r;
-    let w2 = r * r - dy * dy;
-    // WHY the bound: a height past the station's scale (a nodal factor above one carries a constituent past its listed amplitude) puts the waterline off the face, where the circle has no chord and the root would be of a negative; the chart then keeps one column's width, half a pixel either side (the least a column holds, and never past the face: half a pixel is within any face's radius), and every other column shows its ends.
-    if w2 > 0.25 { sqrt(w2) } else { 0.5 }
 }
 
 /// Columns spanning less than this are sampled directly (2^13 s, 2.3 hours), wider ones from the year's grid.
@@ -589,7 +566,7 @@ fn straddle(runs: &mut Vec<Run>, tm: &Time, bar: f32, cy: f32, size: f32, air: f
 pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &mut Cache, glyphs: &mut Glyphs) {
     let (r, df) = (d as f32 * 0.5, d as f32);
     let (hair, em) = (hair(d), em(d));
-    let axis = Axis::new(c.now, d, chord(c, d));
+    let axis = Axis::new(c.now, d);
     if !cache.year.as_ref().is_some_and(|y| y.fresh(c.tide, c.place, c.now)) {
         cache.year = Some(Year::build(c.tide, c.place, c.now));
     }
@@ -608,9 +585,9 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
     let mut slices: Vec<Slice> = Vec::new();
     let step = (1u64 << STEP_LOG2) as f64;
     let mid = d / 2;
-    let (first, last) = axis.ends();
-    for x in first..=last {
+    for x in 0..d {
         let (a, b) = (axis.t(x as f64), axis.t(x as f64 + 1.));
+        let k = geo.squish(x as f32 + 0.5);
         slices.clear();
         if b - a < (1u64 << DIRECT_LOG2) as f64 {
             // The widget's floor on a column's samples: a column near now spans a few minutes, and eight instants still share a waterline crossing it out smoothly.
@@ -618,12 +595,12 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
             let fr = Frame::at(0.5 * (a + b));
             for i in 0..n {
                 let t = a + (b - a) * (i as f64 + 0.5) / n as f64;
-                slices.push(slice_at(c, &fr, t, &geo, year.sun_max, year.moon_max));
+                slices.push(slice_at(c, &fr, t, &geo, year.sun_max, year.moon_max, k));
             }
         } else {
             let (i0, i1) = (libm::ceil((a - year.first) / step) as usize, libm::ceil((b - year.first) / step) as usize);
             for i in i0..i1 {
-                slices.push(geo.slice(year.h[i], year.sun[i], year.moon[i], year.sun_max, year.moon_max));
+                slices.push(geo.slice(year.h[i], year.sun[i], year.moon[i], year.sun_max, year.moon_max, k));
             }
         }
         column(&slices, d, hair, &mut fill, &mut full, &mut sky_d, &mut water_d);
@@ -645,24 +622,12 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
             cache.full[row * d + x] = pack(full[row]);
         }
     }
-    // Past the chord's ends the face holds the ends' columns: the same months' glow, as far as the circle reaches there.
-    for row in 0..d {
-        for x in 0..first {
-            cache.fill[row * d + x] = cache.fill[row * d + first];
-            cache.full[row * d + x] = cache.full[row * d + first];
-        }
-        for x in last + 1..d {
-            cache.fill[row * d + x] = cache.fill[row * d + last];
-            cache.full[row * d + x] = cache.full[row * d + last];
-        }
-    }
 
     // The hours: each line a fixed span of time (a hair at the centre), so it narrows with the axis toward the rim and the ink per hour stays the same; each column's coverage the sum of the lines' C¹ bands at its centre.
     let line_s = hair as f64 * axis.centre_px();
     let (mut hours, mut nights) = (vec![0f32; d], vec![0f32; d]);
     {
         let (from, to) = (axis.t(0.), axis.t(df as f64));
-        // The ends' times are the chart's own ends, half a year out, whatever the chord.
         let hstep = hour_step(c.base);
         let mut day = midnight_before(from, c.zone);
         while day < to {
@@ -815,7 +780,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
 
 /// When the face next changes (Eagle seconds): now moving half a pixel along the axis at the centre, or now's words turning over, whichever is first.
 pub fn deadline(c: &Chart, d: usize) -> f64 {
-    let axis = Axis::new(c.now, d, chord(c, d));
+    let axis = Axis::new(c.now, d);
     let half_px = 0.5 * axis.centre_px();
     let w = word_step(c.base);
     let local = c.now + (EAGLE_EPOCH_UNIX_SECS + c.zone) as f64;
