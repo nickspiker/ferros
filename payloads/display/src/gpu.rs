@@ -1,4 +1,4 @@
-//! The compose on the GPU (docs/GPU-COMPOSE.md, step 2, 2026-11-21; the owner: "build the GPU path, whilst we are we can tweak and adjust"): whole frames of today's windows composed, presented and packed into a phase by a GPU job, behind the development switch op 86 ("GPU compose"), off at every start.
+//! The compose on the GPU (docs/GPU-COMPOSE.md, step 2, 2026-11-21; the owner: "build the GPU path, whilst we are we can tweak and adjust"): whole frames of today's windows composed, presented and packed into a phase by a GPU job; on at every start since 2026-12-04 (owner: "GPU compose on by default, yes."), on husky and akita alike, op 86 ("GPU compose") the developer's override. With no GPU service at the display's start (after a jump: its GPU slots empty) the setup fails and every frame is NEON's, as below the crossover.
 //!
 //! The display is a GPU client like any other (GPU-COMPOSE.md 1.2): its own block (slot 28, grown to 64 MiB), its own queue there, its kernel recorded on the host (gpu_kernel.rs, build.rs). The kernel stamps its calls on `gpu` with its view (the phases read-write, the windows it names read-only), so its GPU space maps nothing of anyone's it does not compose, and nothing writable but its block and the phases.
 //! Two threads: the render thread composes (`compose`: one job a phase, waited for, so the phases' rules are NEON's: a phase is written only while it is neither on the glass nor armed); the GPU thread (`gpu_thread`) makes the calls (the block, the queue, the kernel, the view), so a call never holds the render thread.
@@ -21,8 +21,8 @@ mod kernel {
     include!(concat!(env!("OUT_DIR"), "/compose.rs"));
 }
 
-/// The switch (op 86).
-static ON: AtomicBool = AtomicBool::new(false);
+/// The switch (op 86): on from the start (owner, 2026-12-04: "GPU compose on by default, yes."); op 86 turns it off or on again.
+static ON: AtomicBool = AtomicBool::new(true);
 /// Where the GPU side stands: `NONE` not started, `READY` serving, `FAILED` (no GPU service, or it refused): the switch then does nothing until the display starts again.
 const NONE: u64 = 0;
 const READY: u64 = 2;

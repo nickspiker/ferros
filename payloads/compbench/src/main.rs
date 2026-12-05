@@ -1399,7 +1399,7 @@ fn par_check(gpu: &mut Gpu) {
 
 /// Mode 23 (GPU-COMPOSE.md step 2's bench client, 2026-11-21): a full-screen app window of `BAKED` pixels scrolled at up to 120 a second for `seconds`, the way a fluor app on the ring scrolls (op 22's 50-byte form: the surface filled once, each show a new origin of its ring and the whole screen changed), so the display composes a whole frame a show (on NEON, or on the GPU with op 86 on). Grants past the bench's: 3 use display, 4 a surface (`--use display --dma surface`).
 /// Its pattern: each row its own colour (a slow ramp down the surface) with a band every 2^6 rows and a stripe every 2^5 columns, so a frame shifted by a row or a column is plain to see.
-/// A third input byte (2026-12-03, docs/GPU.md "GPU-cached buffers"): the display's op 86 with it first (5 the phases GPU-cached, 6 coherent), then op 86's 1 (the GPU compose on) for the run, and its 0 (off, as at every start) after it.
+/// A third input byte (2026-12-03, docs/GPU.md "GPU-cached buffers"): the display's op 86 with it first (5 the phases GPU-cached, 6 coherent), then op 86's 1 (the GPU compose on) for the run, and the state it found put back after it.
 fn window(grants: u64, seconds: u64, op86: Option<u8>) -> ! {
     let (display, surf) = (cap(grants, 3), cap(grants, 4));
     let base = ferros_sys::dma(surf);
@@ -1423,6 +1423,8 @@ fn window(grants: u64, seconds: u64, op86: Option<u8>) -> ! {
         ferros_sys::call(display, &[86, what], &mut r);
         r
     };
+    // The state before the run, put back after it (the compose is on at every display start since 2026-12-04).
+    let was = gpu_compose(3)[1];
     if let Some(p) = op86 {
         let a = gpu_compose(p);
         let b = gpu_compose(1);
@@ -1468,7 +1470,7 @@ fn window(grants: u64, seconds: u64, op86: Option<u8>) -> ! {
     }
     say!("compbench window: A#{frames} shows in A#{} ms, A#{late} past their slot\n", us(ferros_sys::now() - start) / 1000);
     if op86.is_some() {
-        gpu_compose(0);
+        gpu_compose(was);
     }
     exit(0);
 }
