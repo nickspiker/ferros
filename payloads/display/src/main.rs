@@ -38,6 +38,7 @@
 //! - 27 `whose point` and 41 `what of the system's` read the hit map (hit.rs: a u16 a pixel, the owner the compose wrote there, front to back); 58 `hit view [0 off, 1 on, 2 toggle, 3 ask]` → [0][on]: the map shown in the fourth temporal phase, a new palette each redraw (development builds; status 1 on a release build).
 //! - 24 `frame wait`: returns once the panel's next frame has started, or after a hundred-and-twentieth of a second when no frame is in flight (a command-mode panel starts a frame only when one is armed); the reply is the frame-start count, u32. A client that draws once per return is locked to the panel's refresh: it reads its input right after a frame starts and its update is ready for the next one (the map, while a finger is down).
 //! - 73 `puck bind [count u8][count x (developer 32, option 32)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
+//! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving relative.
 //! - 90 `puck drag [scene index u8][x u16][y u16][phase u8]`: a finger dragged on the centred puck's circle (phase 0 where it landed, 1 each frame it moves, 2 where it lifted), passed thru to the puck's held watch in the face's own frame as op 74's taps are (puck.rs `drag`); the system's alone.
 //! The scene is retained here so a frame costs the client three numbers rather than one call per circle: nothing on the map ever moves, so between scene changes only the camera does.
 //! fluor's order holds inside a frame: what a client sends first is on top.
@@ -1626,6 +1627,75 @@ fn panel_for(nits: f32) -> (bool, u16, f32) {
         }
     }
     (false, 3307, DBV_NITS[6].1)
+}
+
+/// The present's parameters as the render thread last set them (`present_take`), and what a pass owes the console and the glass for them.
+struct PresentState {
+    bright: u8,
+    white_mode: u8,
+    applied: ambient::Target,
+    /// The panel's setting last sent (HBM, DBV): a change of the present that keeps it sends nothing to the panel.
+    panel: (bool, u16),
+    /// The phase current when the last change was taken: a frame published since carried it.
+    phase: usize,
+    /// The last change this pass, a person's own among them (`said`), and how many were taken in all and between calls.
+    last: Option<PresentSet>,
+    said: bool,
+    steps: u32,
+    in_calls: u32,
+}
+
+/// One change of the present (`present_take`), for the console.
+#[derive(Clone, Copy)]
+struct PresentSet {
+    said: bool,
+    b: u8,
+    wm: u8,
+    want: ambient::Target,
+    white: f32,
+    peak_e: f32,
+    hbm: bool,
+    dbv: u16,
+    set_us: u64,
+}
+
+/// The brightness (preference 3) and the display's white (preference 11, ambient.rs) as the present stage's parameters (present.rs), taken when either or the room's target moved: the room's roll-off for the white, the ODT after the room's adaptation, the absolute windows' own set (the set stop thru the ODT alone) while the white is not absolute; the panel's setting when it moved; every phase owed the whole screen. Nothing is baked again and no window is told. About a millisecond (a new light table when the white moved); the publish is the caller's, once a shown frame. The render thread's, before each call and at the pass's end.
+fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<PresentSet> {
+    let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
+    let wm = ferros_sys::pref(ferros_sys::PREF_WHITE);
+    let want = ambient::target(wm, b);
+    if b == st.bright && wm == st.white_mode && want == st.applied {
+        return None;
+    }
+    // A change of the person's own (the slider, the preference) says its line; the room's moves say theirs on the ambient thread's line.
+    let said = b != st.bright || wm != st.white_mode;
+    st.bright = b;
+    st.white_mode = wm;
+    st.applied = want;
+    st.steps += 1;
+    let t0 = now();
+    let (white, peak_e, hbm, dbv) = brightness_f(want.v);
+    // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The relative white sets the slider aside (`ambient::target`), so in a dim room the panel's peak (never under an eighth of HBM) can be under a bright set stop's white: the roll-off then holds their white at the peak (`odt::roll_off`), its headroom gone until the room's white rises.
+    let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
+    let o = odt::odt();
+    let ad = want.adapt();
+    // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
+    let m: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| o[r][0] * ad[0][c] + o[r][1] * ad[1][c] + o[r][2] * ad[2][c]));
+    present::set(odt::roll_off(white, peak_e), m, abs);
+    ambient::PANEL_NITS.store((peak_e / e_light()).to_bits(), Ordering::Release);
+    // The panel's own setting, by the panel thread, only when it moved.
+    if (hbm, dbv) != st.panel {
+        st.panel = (hbm, dbv);
+        PANEL_BRIGHT.store((hbm as u64) << 16 | dbv as u64, Ordering::Release);
+        PANEL_SEQ.fetch_add(1, Ordering::AcqRel);
+        ferros_sys::wake(&PANEL_SEQ, 1);
+    }
+    let full = draw::Rect::full(width, height);
+    unsafe {
+        PHASE_DIRTY = [full; PHASES];
+        clean_reset_all();
+    }
+    Some(PresentSet { said, b, wm, want, white, peak_e, hbm, dbv, set_us: ferros_sys::us_since(t0) })
 }
 
 /// Brightness (32nds of a stop below the brightest white, preference 3) to (white, the E peak the table lands on, the panel setting): the brightest white is half the E peak at the panel's top (owner: max white one stop under max); every 32 halve it, continuously between (owner, 2026-11-08: a continuous slider); the panel's own brightness comes down once its peak would be more than 16× white (the working format's headroom), so the codes are never wasted on light no value can reach.
@@ -8462,6 +8532,13 @@ extern "C" fn receive(grants: u64) -> ! {
             continue;
         }
         // 90 `puck drag [scene index u8][x u16][y u16][phase u8]`: a finger dragged on the centred puck's circle (phase 0 where it landed, 1 each frame it moves, 2 where it lifted), passed thru to the puck as a tap is (puck.rs `drag`; owner, 2026-11-28: a drag is the puck's own only while it is centred, else it moves the puck as before). The system's alone, as 74: [4] (`NOT_YOURS`) from anyone else.
+        // 92 `white` → [0][v f32]: the white in force, in 32nds of a stop below the brightest (ambient.rs `WHITE_V`), answered at once to anyone (the panel's brightness is no secret). The map reads it as the person leaves relative and sets the brightness slider there, so the white does not step (owner, 2026-12-04).
+        if op == 92 {
+            let mut out = [0u8; 5];
+            out[1..5].copy_from_slice(&ambient::WHITE_V.load(Ordering::Acquire).to_le_bytes());
+            ferros_sys::reply(&tok, &out);
+            continue;
+        }
         if op == 90 {
             let r = if system(h) { puck::drag(&m[1..n]) } else { NOT_YOURS };
             ferros_sys::reply(&tok, &[r]);
@@ -8905,13 +8982,14 @@ fn server(grants: u64) -> ! {
     // The present stage's table and its 8-bit slice, built before the mark so they live for the process.
     let t_lut = now();
     let lut: &'static mut [u16] = alloc::vec![0u16; 65536].leak();
-    let mut bright = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
+    let bright = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
     // The white preference and the room's target the present was last set for (ambient.rs): absolute and the set stop at start, so a start with another white sets its present at the first pass.
-    let mut white_mode = ferros_sys::WHITE_ABSOLUTE;
-    let mut applied = ambient::target(white_mode, bright);
+    let white_mode = ferros_sys::WHITE_ABSOLUTE;
+    let applied = ambient::target(white_mode, bright);
+    ambient::WHITE_V.store(applied.v.to_bits(), Ordering::Release);
     // The panel setting last sent (HBM, DBV): a change of the present that keeps it sends nothing to the panel.
     let (white0, peak0, hbm0, dbv0) = brightness(bright);
-    let mut panel_applied = (hbm0, dbv0);
+    let mut pst = PresentState { bright, white_mode, applied, panel: (hbm0, dbv0), phase: usize::MAX, last: None, said: false, steps: 0, in_calls: 0 };
     build_lut(lut, white0, peak0);
     unsafe { LUT_FOR = bright };
     // The display's own bake, the identity (bake.rs): working values to g2t codes, set before anything is drawn (the icons below are converted as they are built), and never again.
@@ -11317,6 +11395,15 @@ fn server(grants: u64) -> ! {
             RING_HEAD.store(head + 1, Ordering::Release);
             ferros_sys::wake(&RING_HEAD, 1);
             let m = msg.get(n);
+            // The brightness and the white taken before each call (`present_take`): a slider's live writes (SYS_SET_PREF with its live bit, every 32nd of a stop under the finger) reach the next frame the map sends, not the pass's end, which a finger keeps away.
+            if ten {
+                if let Some(t) = present_take(&mut pst, width, height) {
+                    pst.said = pst.said || t.said;
+                    pst.phase = unsafe { CUR_PHASE };
+                    pst.in_calls += 1;
+                    pst.last = Some(t);
+                }
+            }
             let mut out = [0u8; 16];
             let t_call = now();
             ncalls += 1;
@@ -11720,77 +11807,59 @@ fn server(grants: u64) -> ! {
         pipe.settle(&mut armed, false);
         // Brightness (preference 3) and the display's white (preference 11, ambient.rs): the present stage's parameters (present.rs), taken by this pass's frames: the room's roll-off for the white, the ODT after the room's adaptation, and the absolute windows' own set (the set stop thru the ODT alone) while the white is not absolute; the panel's setting when it moved. Nothing is baked again (the canvas, the wallpaper, the icons, the console and every window hold working values), no window is told; every phase is owed the whole screen and presented again.
         // The room's estimate moves the target as each light sample lands (the ambient thread rings the bell at each one); every change is taken, the newest sample in the next composed frame, nothing animated (owner, 2026-12-04).
-        let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
-        let wm = ferros_sys::pref(ferros_sys::PREF_WHITE);
-        let want = ambient::target(wm, b);
-        if (b != bright || wm != white_mode || want != applied) && ten {
-            // A change of the person's own (the slider, the preference) says its line; the room's moves say theirs on the ambient thread's line.
-            let said = b != bright || wm != white_mode;
-            bright = b;
-            white_mode = wm;
-            applied = want;
-            let (white, peak_e, hbm, dbv) = brightness_f(want.v);
-            let t_rb = now();
-            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The relative white sets the slider aside (`ambient::target`), so in a dim room the panel's peak (never under an eighth of HBM) can be under a bright set stop's white: the roll-off then holds their white at the peak (`odt::roll_off`), its headroom gone until the room's white rises.
-            let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
-            let o = odt::odt();
-            let ad = want.adapt();
-            // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
-            let m: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| o[r][0] * ad[0][c] + o[r][1] * ad[1][c] + o[r][2] * ad[2][c]));
-            present::set(odt::roll_off(white, peak_e), m, abs);
-            ambient::PANEL_NITS.store((peak_e / e_light()).to_bits(), Ordering::Release);
-            let set_us = ferros_sys::us_since(t_rb);
-            // The panel's own setting, by the panel thread, only when it moved.
-            if (hbm, dbv) != panel_applied {
-                panel_applied = (hbm, dbv);
-                PANEL_BRIGHT.store((hbm as u64) << 16 | dbv as u64, Ordering::Release);
-                PANEL_SEQ.fetch_add(1, Ordering::AcqRel);
-                ferros_sys::wake(&PANEL_SEQ, 1);
-            }
-            let full = draw::Rect::full(width, height);
-            unsafe {
-                PHASE_DIRTY = [full; PHASES];
-                clean_reset_all();
-            }
+        // A change taken here, or by a call this pass (`present_take` in the calls' loop: a slider under a finger keeps the map's calls coming, and the pass would not end until the finger lifts), is published into the next phase here unless a frame of this pass already went into one since (that frame carried it whole: every phase was owed the whole screen): one publish a shown frame, never one a 32nd of a stop.
+        let took = if ten { present_take(&mut pst, width, height) } else { None };
+        if let Some(t) = took {
+            pst.said = pst.said || t.said;
+            pst.phase = unsafe { CUR_PHASE };
+            pst.last = Some(t);
+        }
+        if let Some(t) = pst.last.take() {
             let mut pub_us = 0u64;
-            if unsafe { TEMPORAL } && client_owned {
+            if unsafe { TEMPORAL } && client_owned && unsafe { CUR_PHASE } == pst.phase {
                 pipe.settle(&mut armed, true);
                 let t_p = now();
                 // The deck's next phase now; with an app in front the idle fill brings the phases round (as a change of the channels, `DEV_GEN`).
-                publish_next(pixels, width, height, &tabs, full);
+                publish_next(pixels, width, height, &tabs, draw::Rect::full(width, height));
                 pub_us = ferros_sys::us_since(t_p);
                 ferros_sys::dma_barrier();
                 pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                 armed = Some(pipe.arm(win));
             }
-            if said {
+            if core::mem::take(&mut pst.said) {
                 log.s(b"display: present set in ");
-                log.dec(set_us);
-                log.s(b" us; full publish ");
+                log.dec(t.set_us);
+                log.s(b" us (A#");
+                log.dec(pst.steps as u64);
+                log.s(b" this pass, A#");
+                log.dec(pst.in_calls as u64);
+                log.s(b" between calls); full publish ");
                 log.dec(pub_us);
                 log.s(b" us; brightness ");
-                log.dec(b as u64);
-                if wm != ferros_sys::WHITE_ABSOLUTE {
+                log.dec(t.b as u64);
+                if t.wm != ferros_sys::WHITE_ABSOLUTE {
                     // The room's part: the white in 32nds of a stop (Q4), the cone gains in 2^-10.
-                    log.s(if wm == ferros_sys::WHITE_RELATIVE { b", relative at " } else { b", colour at " });
-                    log.dec((want.v * (1 << 4) as f32) as u64);
+                    log.s(if t.wm == ferros_sys::WHITE_RELATIVE { b", relative at " } else { b", colour at " });
+                    log.dec((t.want.v * (1 << 4) as f32) as u64);
                     log.s(b" Q4, gains ");
-                    for g in want.gains {
+                    for g in t.want.gains {
                         log.dec((g * (1 << 10) as f32) as u64);
                         log.s(b" ");
                     }
                 }
                 log.s(b": white ");
-                log.dec(white as u64);
+                log.dec(t.white as u64);
                 log.s(b" cd/m2, E peak ");
-                log.dec(peak_e as u64);
-                log.s(if hbm { b" (HBM)\n" } else { b" (DBV " });
-                if !hbm {
-                    log.dec(dbv as u64);
+                log.dec(t.peak_e as u64);
+                log.s(if t.hbm { b" (HBM)\n" } else { b" (DBV " });
+                if !t.hbm {
+                    log.dec(t.dbv as u64);
                     log.s(b")\n");
                 }
                 log.flush();
             }
+            pst.steps = 0;
+            pst.in_calls = 0;
         }
         // The panel's channels or the look switched (ops 59, 60; development builds): every pixel published again from the back buffer (the present masks the channels, `neon::Chans`), so no phase keeps the old channels or the orange. With an app in front the idle fill brings the phases round.
         let g = DEV_GEN.load(Ordering::Acquire);
