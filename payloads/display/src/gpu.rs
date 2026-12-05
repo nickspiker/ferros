@@ -266,8 +266,9 @@ fn present_update(c: &mut Ctx) {
     }
     let p = crate::present::now();
     let words = |s: &crate::present::Set| {
-        let gain = if PRESENT_EXACT && !s.roll.clip { s.roll.kk } else { s.roll.cq };
-        set_words(&s.m, s.roll.clip, gain, s.roll.k, &s.roll.c, crate::odt::f32_to_f16)
+        let exact = PRESENT_EXACT && !s.roll.clip;
+        let (gain, k) = if exact { (s.roll.kk, [crate::odt::F16_SCALE as f32; 3]) } else { (s.roll.cq, s.roll.k) };
+        set_words(&s.m, s.roll.clip, gain, k, &s.roll.c, crate::odt::f32_to_f16)
     };
     c.sets = [words(p.room), words(p.abs)];
     // SAFETY: the tables lie in the block (gpu_layout.rs: `present::LIN_LEN` u16 from `P_LIGHT_AT`, 2^16 u16 from `P_CODE_AT`, `SET_SLOTS` u64 from `P_SETS_AT`, each under the next and all under `SHARED_AT`).

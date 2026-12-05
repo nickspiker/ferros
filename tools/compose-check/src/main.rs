@@ -74,8 +74,8 @@ struct Win {
 struct PSet {
     m: [[f32; 3]; 3],
     clip: bool,
-    cq: f32,
-    kk: f32,
+    cq: [f32; 3],
+    kk: [f32; 3],
     k: [f32; 3],
     c: [f32; 7],
 }
@@ -100,13 +100,15 @@ fn pset(m: [[f32; 3]; 3], k: f64, clip: Option<f32>) -> PSet {
     let v = libm::atanh(65535. / 65536.);
     let span = (0..3).map(|r| (0..3).map(|c| mn[r][c].abs()).sum::<f32>()).fold(0., f32::max) as f64 * v * v;
     match clip {
-        Some(sc) => PSet { m: mn, clip: true, cq: 1. / LIN_SCALE, kk: 0., k: core::array::from_fn(|r| sc * w[r] * 16384.), c: [0.; 7] },
+        Some(sc) => PSet { m: mn, clip: true, cq: core::array::from_fn(|r| sc * w[r] / LIN_SCALE), kk: [0.; 3], k: [16384.; 3], c: [0.; 7] },
         None => {
-            let (c, worst, rel) = rollfit::fit(k * k / 4. * span);
-            println!("the roll-off at k {k:.3}: degree 6, worst error {worst:.1e} of the peak ({rel:.1e} relative) over q to {:.1}", k * k / 4. * span);
-            let k = k as f32;
-            let cq = k * k / (4. * LIN_SCALE);
-            PSet { m: mn, clip: false, cq, kk: k / LIN_SCALE.sqrt(), k: core::array::from_fn(|r| w[r] * 16384.), c: c.map(|x| x * cq) }
+            let t = (k as f32).tanh();
+            let ki: [f32; 3] = core::array::from_fn(|r| ((w[r] * t * t).min(0.999) as f64).sqrt().atanh() as f32);
+            let kmax = ki.iter().fold(0f32, |a, &b| a.max(b)) as f64;
+            let (c, worst, rel) = rollfit::fit(kmax * kmax / 4. * span);
+            println!("the roll-off at k {k:.3} (channels {:.3} {:.3} {:.3}): degree 6, worst error {worst:.1e} of the peak ({rel:.1e} relative)", ki[0], ki[1], ki[2]);
+            let cq: [f32; 3] = core::array::from_fn(|r| ki[r] * ki[r] / (4. * LIN_SCALE));
+            PSet { m: mn, clip: false, cq, kk: ki.map(|x| x / LIN_SCALE.sqrt()), k: core::array::from_fn(|r| 16384. * cq[r]), c }
         }
     }
 }
@@ -151,22 +153,23 @@ impl Pres {
         let green = fma(m[1][2], l[2], fma(m[1][1], l[1], h(m[1][0] * l[0])));
         let (p0, p1) = (h(m[2][0] * l[0]), h(m[2][1] * l[1]));
         let blue = fma(m[2][2], l[2], h(p0 + p1));
-        let roll = |p: f32, k: f32| -> f32 {
+        let roll = |p: f32, ch: usize| -> f32 {
+            let k = st.k[ch];
             if st.clip {
-                return (p * st.cq).min(1.) * k;
+                return (p * st.cq[ch]).min(1.) * k;
             }
             let a = p.max(-p);
             if gpu_layout::PRESENT_EXACT {
                 let s = if a > 0. { a * (1. / (a as f64).sqrt()) as f32 } else { a };
-                let z = s * st.kk;
+                let z = s * st.kk[ch];
                 let arg = z * (2. * core::f32::consts::LOG2_E);
                 let fixed = (arg * (1u32 << 24) as f32) as i32;
                 let e = ((fixed as f64) / (1u32 << 24) as f64).exp2() as f32;
                 let th = 1. - (1. / (e + 1.) as f64) as f32 * 2.;
-                let mg = th * th * k;
+                let mg = th * th * 16384.;
                 f32::from_bits(mg.to_bits() | (p.to_bits() & 0x8000_0000))
             } else {
-                let q = a * st.cq;
+                let q = a * st.cq[ch];
                 let t = (1. / (q + 1.) as f64) as f32;
                 let r = q * t;
                 let mut acc = st.c[6];
@@ -176,7 +179,7 @@ impl Pres {
                 p * t * acc * k
             }
         };
-        let o = [roll(red, st.k[0]), roll(green, st.k[1]), roll(blue, st.k[2])];
+        let o = [roll(red, 0), roll(green, 1), roll(blue, 2)];
         let code = |v: f32| self.code16[valhall::f32_to_f16(v) as usize] as u64;
         let q = [code(o[0]), code(o[1]), code(o[2])];
         let th = if flag == 1 { 0 } else { (BLUE_T[y & 15][x & 15] ^ TURN[phase]) as u64 };
@@ -201,8 +204,9 @@ impl Pres {
     /// A set's words (gpu_layout.rs `set_words`), as gpu.rs `present_update` makes them.
     fn words(&self, s: usize) -> [u64; gpu_layout::SET_SLOTS as usize] {
         let st = &self.sets[s];
-        let gain = if gpu_layout::PRESENT_EXACT && !st.clip { st.kk } else { st.cq };
-        gpu_layout::set_words(&st.m, st.clip, gain, st.k, &st.c, valhall::f32_to_f16)
+        let exact = gpu_layout::PRESENT_EXACT && !st.clip;
+        let (gain, k) = if exact { (st.kk, [16384.; 3]) } else { (st.cq, st.k) };
+        gpu_layout::set_words(&st.m, st.clip, gain, k, &st.c, valhall::f32_to_f16)
     }
 }
 

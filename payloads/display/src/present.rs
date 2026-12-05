@@ -4,7 +4,8 @@
 //! A canvas code c goes to the panel in five steps, all here and nowhere else, in this order since 2026-12-05 (owner: "we have something out of order in the display pipeline. Highlights are smashed."):
 //! - the light: v² of v = atanh(c / 2^16), the working value's light (white 1), by one table indexed by the code (`lin`, exact: the code is discrete, nothing is interpolated);
 //! - the matrix: the ODT (odt.rs, the panel's primaries) after the room's adaptation (ambient.rs, a diagonal in front of it), one 3 by 3 (`Set::m`), each panel row over its own white (`Set::w`, the row's sum), so a working white is 1 on every panel channel;
-//! - the roll-off, per panel channel, on the panel's own light: w · tanh²(k · √p) for absolute and ambient (k = atanh(√(white / peak)), so a neutral lands where it always has, white at its share of the peak), or paper's clip at the room's white, s · w · min(p, 1); a channel the matrix pushes past the panel's gamut keeps its sign (negative lights code 0);
+//! - the roll-off, per panel channel, on the panel's own light p (white 1): tanh²(k_i · √p) for absolute and ambient, its asymptote the channel's top and white at its share w_i of it (the row's sum times white over the E peak), k_i = atanh(√w_i); or paper's linear light to the channel's top, min(w_i · p, 1), white's brightest channel at the top (owner, 2026-12-05: no headroom above white for white itself, no cap on a primary below the panel's own top); a channel the matrix pushes past the panel's gamut keeps its sign (negative lights code 0);
+//! - a grey lands on white exactly; below and above white each channel follows its own k_i, so a grey's channels part by the curves' shapes (at the brightest white, half the peak, the darkest greys' green 13 % and blue 11 % under the old order's, nothing at the dimmer settings where tanh² is near its square law); in paper a light past white is held on the brightest channel only.
 //! - the panel's power law: its code, p^(1/γ) of the panel's top (`neon::Odt`'s code tables on NEON, `code16` on the GPU);
 //! - the dither (neon.rs `present_pack`, the four phases' blue noise), unchanged.
 //! Until 2026-12-05 the roll-off ran per VSF channel before the matrix: the matrix has gain (husky's red row 1.36 R − 0.37 G), so a saturated red rolled to the peak in VSF red came out at 1.36 of the panel's top and the code table clipped it (the smashed highlights in reds, oranges, yellows and magentas; paper's illuminant overshot the same way).
@@ -40,7 +41,7 @@ pub struct Set {
     pub how: Light,
     /// Panel rows by VSF columns: the ODT after the adaptation, each row over its white (`w`).
     pub m: [[f32; 3]; 3],
-    /// Each panel channel's light for the working white, a share of the panel's E peak: the matrix's row sums before they were taken out.
+    /// Each panel channel's light for the working white at the E peak, a share of the channel's top: the matrix's row sums before they were taken out.
     pub w: [f32; 3],
     /// The fit's worst error over the set's range, of the peak, and relative (0 for a clip).
     pub worst: (f32, f32),
@@ -49,9 +50,9 @@ pub struct Set {
 /// A set's roll-off: how a panel channel's light p (white 1 on every channel, `Set::m`) goes to the panel, as a share of that channel's white at the E peak.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Light {
-    /// The roll-off (absolute and ambient): tanh²(k · √p), white at its share of the peak, the highlights above it rolled into the headroom.
+    /// The roll-off (absolute and ambient): white at tanh²(k) of the E peak, each panel channel rolling into its own top (`build`).
     Tanh(f32),
-    /// No headroom (paper; owner, 2026-12-04: "Should be no highlight headroom either"): s · min(p, 1), white at s of the E peak (one over the white's brightest panel channel where the panel reaches the room's white, so that channel is at full code; less below the panel's dimmest), held at white's on each panel channel: values above white clip.
+    /// No headroom for white (paper; owner, 2026-12-04: "Should be no highlight headroom either"): white at s of the E peak (one over the white's brightest panel channel where the panel reaches the room's white, so that channel is at full code; less below the panel's dimmest), each panel channel linear to its own top and held there (owner, 2026-12-05).
     Clip(f32),
 }
 
@@ -131,14 +132,20 @@ unsafe fn build(s: usize, how: Light, m: [[f32; 3]; 3]) {
         let peak = odt::F16_SCALE as f32;
         let (k, roll, worst) = match how {
             Light::Tanh(k) => {
-                let q_max = (k as f64 * k as f64 / 4.) * span;
+                // Each panel channel's own roll-off (2026-12-05, the owner's correction): its asymptote the channel's top, white at its share of it, w_i = the row's sum times white over the E peak (tanh²(k)), so k_i = atanh(√w_i) (odt.rs `roll_off`, which holds a share at 0.999 of the top).
+                let t = libm::tanhf(k);
+                let ki: [f32; 3] = core::array::from_fn(|r| odt::roll_off(w[r] * t * t, 1.));
+                let kmax = ki.iter().fold(0f32, |a, &b| a.max(b));
+                // One polynomial for the three channels, fitted over the widest channel's range (a narrower range is inside it).
+                let q_max = (kmax as f64 * kmax as f64 / 4.) * span;
                 let (c, worst, rel) = rollfit::fit(q_max);
-                // q = (k/2)² · p, p = the matrix's light over `LIN_SCALE`: q's gain on the matrix's output, folded into P (out = K · p' · t · P̃).
-                let cq = k * k / (4. * LIN_SCALE);
-                let roll = neon::Roll { k: core::array::from_fn(|r| w[r] * peak), cq, kk: k / libm::sqrtf(LIN_SCALE), c: c.map(|x| x * cq), clip: false };
+                // q_i = (k_i/2)² · p, p the matrix's light over `LIN_SCALE`; out = 2^14 · cq_i · p' · t · P(r).
+                let cq: [f32; 3] = core::array::from_fn(|r| ki[r] * ki[r] / (4. * LIN_SCALE));
+                let roll = neon::Roll { k: core::array::from_fn(|r| peak * cq[r]), cq, kk: ki.map(|x| x / libm::sqrtf(LIN_SCALE)), c, clip: false };
                 (k, roll, (worst, rel))
             }
-            Light::Clip(sc) => (odt::roll_off(sc, 1.), neon::Roll { k: core::array::from_fn(|r| sc * w[r] * peak), cq: 1. / LIN_SCALE, kk: 0., c: [0.; DEG + 1], clip: true }, (0., 0.)),
+            // Paper: each channel linear to its top, white at its share (s times the row's sum: the brightest at the top), a light past the top held there.
+            Light::Clip(sc) => (odt::roll_off(sc, 1.), neon::Roll { k: [peak; 3], cq: core::array::from_fn(|r| sc * w[r] / LIN_SCALE), kk: [0.; 3], c: [0.; DEG + 1], clip: true }, (0., 0.)),
         };
         // The code's tables and the matrix in NEON's gains-and-K form: k is unused there now (the light is the table's, the roll-off `roll`'s).
         *slot = Some(Set { odt: odt::odt_tables_kmg(k, mn, 1. / odt::panel_gamma()), roll, k, how, m: mn, w, worst });

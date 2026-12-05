@@ -49,10 +49,9 @@ fn stage(w: &Words, lrg: H, lb: H) -> [F; 3] {
     let pb = brg * lrg;
     let b = b22.mul_add(lb, pb + pb.hi());
     let clip = w.word(5).ne(U::splat(0));
-    let g = F::from_bits(w.word(6));
-    let c: [F; 7] = core::array::from_fn(|i| F::from_bits(w.word(10 + i as u8)));
+    let c: [F; 7] = core::array::from_fn(|i| F::from_bits(w.word(12 + i as u8)));
     let p = [rg.lo_f(), rg.hi_f(), b.lo_f()];
-    core::array::from_fn(|ch| roll(p[ch], clip, g, F::from_bits(w.word(7 + ch as u8)), &c))
+    core::array::from_fn(|ch| roll(p[ch], clip, F::from_bits(w.word(6 + ch as u8)), F::from_bits(w.word(9 + ch as u8)), &c))
 }
 
 /// A panel channel's light p' (present.rs `LIN_SCALE` units) rolled off: paper's clip, K · min(g · p', 1) (WHY the min: the owner's rule, values above the room's white held at white's), or the roll-off, K · sgn(p') · tanh²(k · √(p' / LIN_SCALE)):
@@ -77,6 +76,7 @@ fn roll(p: F, clip: M, g: F, k: F, c: &[F; 7]) -> F {
         }
         p * t * acc * k
     };
+    // The literal tanh²'s scale is the channel's top (2^14) and its gain kk_i; the polynomial's scale carries cq_i (neon.rs `Roll`): gpu.rs `present_update` writes the words for the build.
     let clipped = (p * g).min(F::splat(1.)) * k;
     F::select(clip, clipped, rolled)
 }
