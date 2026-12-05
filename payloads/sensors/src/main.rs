@@ -258,6 +258,7 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     // The five AoC blocks and, after them, the chip's own (ferros_sys::mailbox::light `CHIP_AT`).
     let mut light_w = [0u64; ferros_sys::mailbox::light::ALL_WORDS];
     let mut chip_publishes = 0u32;
+    let mut ir = tmd3719::IrSecond::new();
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
         ferros_sys::pet();
@@ -290,6 +291,9 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                     out.push_str(&tmd3719::line(&f));
                 }
                 chip_publishes = chip_publishes.wrapping_add(1);
+                if let Some(l) = ir.add(&f) {
+                    out.push_str(&l);
+                }
             }
             if fresh && counts == light_seen {
                 w.publish(ferros_sys::mailbox::light::KIND, &light_w);

@@ -33,8 +33,9 @@ const ADATA: u8 = 0xC0;
 
 const PON: u8 = 1;
 const AEN: u8 = 1 << 4;
-/// MEAS_MODE0: ALS diodes on (bit 0), diode set A (bit 1 clear), the proximity diodes on (bits 3:2, which put IR1 and IR2 into the FIFO: with them off it held six entries an integration, ADATA0 to ADATA5, measured 2026-12-05), CL_APF_VSYNC (bit 6, Google's).
-const MEAS_ALS: u8 = 1 | 3 << 2 | 1 << 6;
+/// MEAS_MODE0 G#4F, Google's: ALS diodes on (bit 0), diode set B (bit 1), the proximity diodes on (bits 3:2, which put IR1 and IR2 into the FIFO: with them off it held six entries an integration, ADATA0 to ADATA5), CL_APF_VSYNC (bit 6).
+/// IR1 and IR2 read 0 under the room's light with set A or B and at every gain to 4096x (2026-12-05); the datasheet names no other diode selection, so this stays for the test under a tungsten lamp.
+const MEAS_ALS: u8 = 1 | 1 << 1 | 3 << 2 | 1 << 6;
 /// MEAS_MODE1: FIFO_MODE 1, 32-bit entries.
 const FIFO_32: u8 = 1;
 /// TRIGGER_MODE: MOD_TRIGGER_TIMING 5, the modulators started by VSYNC; proximity off.
@@ -48,10 +49,11 @@ const AZ_EVERY: u8 = 1;
 /// CONTROL's FIFO_CLR.
 const FIFO_CLR: u8 = 1 << 1;
 
-/// The integration ferros starts with: Google's own, ATIME 0 and ASTEP 588 (589 × 2.7127 µs = 1.6 ms a frame), 124 oscillator cycles after VSYNC (the registry's `sync_delay_ns` 338136).
-pub const START: Window = Window { atime: 0, astep: 588, sync_delay: 124 };
-/// The gains ferros starts with, MOD_GAIN codes by channel: colour and wideband 10 (2048x) and leakage 5 (64x) as Google had them, IR1 and IR2 8 (512x) so the infrared reads (Google left them at 0, 2x, and they read 0).
-pub const GAINS: [u8; CHIP_CHANNELS] = [10, 10, 10, 10, 5, 10, 8, 8];
+/// The production window (2026-12-05, the fine sweep: docs/SENSORS.md "ferros drives the TMD3719" step 3): the panel's emission dips once each half frame, and the first dip's flat bottom, as a 0.1 ms window saw it, runs from 3841 to 4266 µs after the VSYNC edge; the window sits in it, 1420 cycles (3852 µs) after the edge, ATIME 0 and ASTEP 140 (141 × 2.7127 µs = 382 µs), ending at 4234 µs.
+/// Google's was ATIME 0, ASTEP 588 (1.6 ms) at 124 cycles (the registry's `sync_delay_ns` 338136), across the edge's own dip and the lit plateau after it.
+pub const START: Window = Window { atime: 0, astep: 140, sync_delay: 1420 };
+/// The gains, MOD_GAIN codes by channel: colour, leakage and wideband 10 (2048x), which puts clear near 50 counts in this window at about 20 lux (an estimate from Google's lux beside ferros's counts, no meter: docs/SENSORS.md), under the window's analog full scale, 4 × 141 = 564, to about 200 lux; IR1 and IR2 11 (4096x), the chip's most, for the infrared test.
+pub const GAINS: [u8; CHIP_CHANNELS] = [10, 10, 10, 10, 10, 10, 11, 11];
 
 /// The FIFO read at most this often, on the loop's wakes: a 2^5th of a second, four frames at 120 Hz, half the FIFO.
 const READ_EVERY_LOG2: u32 = 5;
@@ -223,23 +225,28 @@ pub fn line(f: &Frame) -> String {
     s
 }
 
-/// The blank sweep (owner, 2026-12-05; development, the feature `tmd3719-sweep`): a 0.3 ms window (ATIME 0, ASTEP 110: 111 × 2.7127 µs = 301 µs) moved thru a 120 Hz frame in 32 steps of 96 oscillator cycles (260 µs), 16 integrations summed at each, the clear count per integration on the console, so the panel's dark slot shows as the minimum.
+/// The blank sweep (owner, 2026-12-05; development, the feature `tmd3719-sweep`): a window moved thru the panel's frame from the VSYNC edge, 16 integrations summed at each step, the clear count per integration on the console, so the panel's dark slot shows as the minimum.
 /// Paced by the I2C server's replies (the FIFO read again as soon as the last read answers), not by a timer; a step gives up after 2^12 reads.
 /// The settings the run found (the brightness and white preferences) are said first, so they can be put back.
+/// The coarse sweep (2026-12-05, 07c2ebab): a 0.3 ms window (ASTEP 110) from 0 in 32 steps of 96 cycles at gain code 6; it found two dark slots, at 3.9 and 8.1 ms, narrower than its window.
+/// This one, the fine sweep: a 0.1 ms window (ATIME 0, ASTEP 36: 37 × 2.7127 µs = 100 µs, whose analog full scale is 4 × 37 = 148 counts) across one half-frame period, 4166 µs, centred on the first slot: from 672 cycles (1823 µs) in 64 steps of 24 cycles (65 µs), every gain code 7 (256x), which puts the white plateau near 75, under the full scale.
 #[cfg(feature = "tmd3719-sweep")]
-const SWEEP_GAIN: u8 = 6;
+const SWEEP_GAIN: u8 = 7;
+#[cfg(feature = "tmd3719-sweep")]
+const SWEEP_ASTEP: u16 = 36;
+#[cfg(feature = "tmd3719-sweep")]
+const SWEEP_FROM: u16 = 672;
 
 #[cfg(feature = "tmd3719-sweep")]
 pub fn sweep(t: &mut Tmd3719, out: &mut String) {
-    // Code 6 (128x) on every channel: at the start's 2048x the panel's white at its top code saturated clear and red at every delay and green and blue between the dark slots, and at 16x the clear read 5 to 14 an integration (2026-12-05).
     let gains = [SWEEP_GAIN; CHIP_CHANNELS];
     let g = t.set_gains(gains);
-    let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{SWEEP_GAIN} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
-    const STEPS: u16 = 1 << 5;
-    const STEP: u16 = 96;
+    let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{SWEEP_GAIN}, ASTEP A#{SWEEP_ASTEP} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
+    const STEPS: u16 = 1 << 6;
+    const STEP: u16 = 24;
     const WANT: u32 = 1 << 4;
     for k in 0..STEPS {
-        let w = Window { atime: 0, astep: 110, sync_delay: k * STEP };
+        let w = Window { atime: 0, astep: SWEEP_ASTEP, sync_delay: SWEEP_FROM + k * STEP };
         let st = t.set_window(w);
         let (mut frames, mut sums, mut reads) = (0u32, [0u32; CHIP_CHANNELS], 0u32);
         while frames < WANT && reads < 1 << 12 {
@@ -252,8 +259,39 @@ pub fn sweep(t: &mut Tmd3719, out: &mut String) {
             }
         }
         let sat = t.read(ADATA, 1).map(|a| a[0]).unwrap_or(0xFF);
-        let us = k as u32 * STEP as u32 * 27127 / 10000;
+        let us = (SWEEP_FROM + k * STEP) as u32 * 27127 / 10000;
         let per = |c: usize| if frames == 0 { 0 } else { sums[c] / frames };
         let _ = writeln!(out, "tmd3719: blank sweep delay A#{us} clear A#{} (summed A#{}, A#{frames} integrations in A#{reads} reads, ASTATUS G#{sat:02X}, writes {st:?}; per integration red A#{} green A#{} blue A#{} leakage A#{} wideband A#{} ir1 A#{} ir2 A#{})", per(0), sums[0], per(1), per(2), per(3), per(4), per(5), per(6), per(7));
+    }
+}
+
+/// The infrared channels on the console once a second (owner, 2026-12-05: the tungsten test, the lamp held to the glass): the second's integrations, IR1, IR2, wideband and clear summed over them.
+pub struct IrSecond {
+    from: u64,
+    frames: u32,
+    sums: [u32; CHIP_CHANNELS],
+}
+
+impl IrSecond {
+    pub const fn new() -> IrSecond {
+        IrSecond { from: 0, frames: 0, sums: [0; CHIP_CHANNELS] }
+    }
+
+    /// A frame added; the line when a second has gathered.
+    pub fn add(&mut self, f: &Frame) -> Option<String> {
+        if self.from == 0 {
+            self.from = f.at;
+        }
+        self.frames += f.frames;
+        for c in 0..CHIP_CHANNELS {
+            self.sums[c] = self.sums[c].wrapping_add(f.sums[c]);
+        }
+        if f.at.wrapping_sub(self.from) < freq() {
+            return None;
+        }
+        let s = &self.sums;
+        let line = alloc::format!("tmd3719: ir A#{} integrations: ir1 A#{} ir2 A#{} (code A#{} A#{}) wideband A#{} clear A#{} leakage A#{}\n", self.frames, s[6], s[7], f.gains[6], f.gains[7], s[5], s[0], s[4]);
+        *self = IrSecond { from: f.at, frames: 0, sums: [0; CHIP_CHANNELS] };
+        Some(line)
     }
 }
