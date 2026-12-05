@@ -12,3 +12,5 @@ Decided 2026-12-04 after the ambient display build showed its cost: since 2026-1
 
 **Why:** the bake was the right trade while NEON composed every frame; with the GPU composing, a 3 by 3 on the way to the panel costs nothing and the bake only costs.
 **How to apply:** the ODT and any colour adaptation live in the present stage; never add a baked path back. See [[ambient-display-modes]] and [[display-frame-costs]].
+
+**GPU compose on by default (owner, 2026-12-04: "GPU compose on by default, yes"):** op 86's on state is the default at every display start on husky and akita, with the measured crossover; op 86 stays the developer's override; NEON remains the fallback below the crossover and when the GPU is not up (a jumped session). The b1293 freeze that night was Lumis's ranger loop storming the camera driver (4434 opens in a millisecond at a FOCUS tap), not the present stage: the rerun on a cold boot was clean, paper mode included.
