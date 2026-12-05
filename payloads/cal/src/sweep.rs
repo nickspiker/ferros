@@ -207,19 +207,25 @@ fn eagle_ns() -> i64 {
     (ferros_sys::eagle_now() as i128 * 1_000_000_000 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128) as i64
 }
 
-/// The white field (version 10; owner, 2026-12-04, the i1 Pro on the glass measuring the panel's white and greys): the whole window white at the full code (all three primaries, as the sweep's white reference), nothing else drawn, held until a finger lands anywhere in the window (or it goes behind). The caller draws the working window again after.
+/// The held fields (version 10, white alone; version 12, the primaries after it; owner, 2026-12-04, the i1 Pro on the glass reading the panel's white and primaries at several brightness stops): the whole window white at the full code, nothing else drawn; each finger landing anywhere in the window moves to the next field, red, green, blue, each alone at the full code, and the fifth releases (as does the window going behind). Each field logged as `cal: hold <field>`, the end as `cal: hold released`. The caller draws the working window again after.
 pub fn white(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) {
     let mut sw = Sweep::new(grants, display, base, w, h, view);
-    sw.show_box(0, 0, w as i64, h as i64, WHITE);
-    sw.say("cal: white held\n");
-    loop {
-        let seen = BELL.load(Ordering::Acquire);
-        if STOP.load(Ordering::Acquire) || BEHIND.load(Ordering::Acquire) {
-            break;
+    'fields: for (name, code) in [("white", WHITE), ("red", PRIMARIES[0].1), ("green", PRIMARIES[1].1), ("blue", PRIMARIES[2].1)] {
+        STOP.store(false, Ordering::Release);
+        sw.show_box(0, 0, w as i64, h as i64, code);
+        sw.say(&alloc::format!("cal: hold {name}\n"));
+        loop {
+            let seen = BELL.load(Ordering::Acquire);
+            if BEHIND.load(Ordering::Acquire) {
+                break 'fields;
+            }
+            if STOP.swap(false, Ordering::AcqRel) {
+                continue 'fields;
+            }
+            ferros_sys::wait_world(&BELL, seen, 0);
         }
-        ferros_sys::wait_world(&BELL, seen, 0);
     }
-    sw.say("cal: white released\n");
+    sw.say("cal: hold released\n");
 }
 
 /// Capture `k` (version 9; owner, 2026-12-04, the illuminant calibration against a Sekonic: RGB panels and tungsten): the whole window black (the meter and the buttons gone, nothing lit), the light box read until the gain settles (`settle`, as the sweep's floor), then two lines each for the raw block, the light block (type 9) and the rear spectral block (type 12, the VD6282, which faces the table), and `cal: capture A#<k> done`. `k` counts from 0 since Cal started, so the owner's Sekonic scans match by order. The caller draws the working window again after.

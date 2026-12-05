@@ -1,6 +1,6 @@
 //! Cal, the light sensors' calibration kist (owner, 2026-12-03: calibrated lights and a Sekonic spectrometer on the bench, the device's light sensors read beside them; then "Need readouts too and likely a cute auto expose would be fine too. I'm not super keen on flying blind. you can make them scale with the RU's and keep them near the bottom buttons.").
 //!
-//! - **The screen**: the upper two thirds black, always (the front sensor sits under the top of the panel), the meter in a band at the bottom, and under it three buttons, "capture", "sweep" (version 9) and "white" (version 10: the whole window white at full code until a tap anywhere, for the i1 Pro on the glass), in fluor's look (a squircle in fluor's button fill, lit in its held fill while a finger is down on it; owner, 2026-12-04: "why do I have two buttons?", so the capture button went, the sweep's floor and full fields logging what a capture did).
+//! - **The screen**: the upper two thirds black, always (the front sensor sits under the top of the panel), the meter in a band at the bottom, and under it three buttons, "capture", "sweep" (version 9) and "white" (version 10: the whole window white at full code until a tap anywhere, for the i1 Pro on the glass; version 12: each tap then the next field, red, green, blue, the fifth releasing), in fluor's look (a squircle in fluor's button fill, lit in its held fill while a finger is down on it; owner, 2026-12-04: "why do I have two buttons?", so the capture button went, the sweep's floor and full fields logging what a capture did).
 //!   Every size is in the RU: the span (2wh/(w+h)) over 2^6, times the person's app scale (preference 14, 2^(s/64), as fluor's).
 //!   The button sits inside the app's circle (`window::circle`), where nothing of the system's covers it.
 //! - **The meter**: each block's newest floats, small and dim, a row or two a block (raw light, light, the fusion's info, proximity, the spectral counts and the rest), the raw report's named by the measured map (`RAW_NAMES`: lux, clear, red, green, blue, IR, wide), then the exposure row: its gain word and integration time and which values sit at their full scale (`sat`).
@@ -461,7 +461,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             ferros_sys::console(grants, b"cal: a thread did not start\n");
         }
     }
-    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds a white field until the next tap\n");
+    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each\n");
     let mut lit = 0u8;
     let (mut swept, mut captured, mut whited) = (0u32, 0u32, 0u32);
     // The sequence the meter shows (none yet, and none again after the window was behind or a sweep: drawn whole then).
