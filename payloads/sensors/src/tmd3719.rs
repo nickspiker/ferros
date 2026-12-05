@@ -439,7 +439,7 @@ pub fn line(f: &Frame) -> String {
 /// The settings the run found (the brightness and white preferences) are said first, so they can be put back.
 /// The coarse sweep (2026-12-05, 07c2ebab): a 0.3 ms window (ASTEP 110) from 0 in 32 steps of 96 cycles at gain code 6; it found two dark slots, at 3.9 and 8.1 ms, narrower than its window.
 /// The fine sweep: a 0.1 ms window (ATIME 0, ASTEP 36: 37 × 2.7127 µs = 100 µs, whose analog full scale is 4 × 37 = 148 counts) in steps of 24 cycles (65 µs).
-/// Since the emission duty runs (DISPLAY-CALIB.md "Emission duty, 2026-12-05"): across the whole 8333 µs frame from the VSYNC edge, 2^7 steps (0 to 8268 µs), so both slots and their shapes are in one sweep.
+/// Since the emission duty runs (DISPLAY-CALIB.md "Emission duty, 2026-12-05"): across the whole frame from the VSYNC edge, 2^8 steps (0 to 16578 µs, a 60 Hz frame; 2026-12-05 the rate runs), so every slot and its shape are in one sweep.
 /// The gain is measured, not guessed (the floor run of 2026-12-05 at a code from the brightness put the plateau at 127 of the window's 148, near the analog limit): from code 7 (256x) at a lit delay (2 ms after the edge, lit in every state swept), one code up while twice the clear count per integration stays at or under 96, so the plateau lands between 48 and 96 (`sweep_gain`).
 #[cfg(feature = "tmd3719-sweep")]
 const SWEEP_GAIN: u8 = 7;
@@ -494,7 +494,7 @@ pub fn sweep(t: &mut Tmd3719, out: &mut String) {
     let code = sweep_gain(t, out);
     let g = t.set_gains([code; CHIP_CHANNELS]);
     let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{code}, ASTEP A#{SWEEP_ASTEP} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
-    const STEPS: u16 = 1 << 7;
+    const STEPS: u16 = 1 << 8;
     const STEP: u16 = 24;
     for k in 0..STEPS {
         let (frames, sums, reads, clear, st) = sweep_step(t, Window { atime: 0, astep: SWEEP_ASTEP, sync_delay: SWEEP_FROM + k * STEP });

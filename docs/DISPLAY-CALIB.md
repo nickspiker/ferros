@@ -331,6 +331,41 @@ This is not the November duty drop: DBV 1577 is above the knee (1213 in G#66's b
 - **Not measured yet:** flicker by eye at the floor and while the panel holds at 10 or 1 Hz in one-cycle mode; NS (60 Hz op mode).
 - **Built (2026-12-05, the display):** every G#BD block in crates/dsi hk3.rs is Google's HBM form (X bit 0 clear, Y 01, the `@BD+1E` table, the auto rate's targets and steps in 120 Hz ticks), so every latch carries one cycle, the power-on's features and a screen on's IDLE_10 among them; `te2()` chooses fixed (G#51, both edge pairs) when the floor is 10 or 1 Hz and changeable otherwise (`PANEL_FLOOR`, set by the rate and idle scripts; op 7 and op 8 send it after their scripts). Read back on the Pro after the store: `BD` from G#00 `A3 00 83 03` (X G#00), `B9` `51 51` (TE and TE2 fixed). The blank sweep with it is the sensors side's to run.
 
+### 8. The slot against TE2 at each rate (2026-12-05, after the display's one-cycle and TE2-by-state build)
+
+The question (coordinator): the sensors process's dark window (149 µs from 366 µs after TE2's rise) still caught lit integrations now and then under a full white panel; every earlier sweep ran on a static patch with the panel idling, so does the slot sit elsewhere at an active rate, and which TE2 setting holds it still?
+Run on the Pro as before: reads first, the display's own ops (op 8 10, op 7 60, op 7 120) and TE2 written by op 9 in its two forms (fixed: `B0 00 01 B9` `B9 51` `B0 00 22 B9` `B9 00 10 00 30 00 10 00 30`; changeable: `B9 04` at G#01 and `B9 00 10 00 30` at G#1E, each with `B0 00 42 F2` `F2 0D` and the keys), white absolute at brightness 62 (HBM), the whole-panel white patch.
+The sweep (the sensors source as committed, its feature build) widened to 256 steps, 0 to 16578 µs after the rise, so a 60 Hz TE2 period fits; the reference is the sweep's own reading at 2000 µs (the lit window's place), 73 to 76 counts in every state.
+Only the first TE2 period is one frame's: past it (beyond 8333 µs when TE2 runs at 120 Hz) the chip's window lands after the next edge, so those rows are not read here.
+Start and end below are the delays whose 0.1 ms window reads under 15 % of the 2 ms reading (the window then lies wholly in the dark), and the depth that slot's lowest reading (the room under the glass is about 3).
+The files are steps 30 to 35 in keys/husky/cal-2026-12-05/duty-sweeps/.
+
+| State | TE2 | TE2 edges a second | Dark slot (window starts) | Depth | Other slot in the period |
+|---|---|---|---|---|---|
+| Idle floor as the deck rests (op 8 10: auto rate, 10 Hz floor, early exit) | fixed | 120 | 260 to 555 µs | 5 % | 4362 to 4722 µs, 7 % |
+| the same | changeable | about 85, wandering (from the read rate) | none: 3776 to 4396 µs at 42 to 46 %, 8007 to 8433 µs at 25 % | 25 % at best | |
+| Manual 60 Hz (op 7 60) | changeable | 60 | 7942 to 8238 µs | 7 % | 16211 to 16506 µs, 6 % |
+| the same | fixed | 120 | 260 to 555 µs | 5 % | none |
+| Manual 120 Hz (op 7 120) | changeable | 120 | 260 to 555 µs | 7 % | none |
+| the same | fixed | 120 | 260 to 555 µs | 5 % | none |
+
+**TE2 fixed holds the slot at one place in every state: 260 to 555 µs after the rise, dark to 5 %.**
+The sensors' dark window (366 to 515 µs) sits inside it at all three rates; the lit window at 2000 µs is clear of every slot.
+TE2 changeable does not: at manual 120 Hz it agrees with fixed (the frames are regular), at manual 60 Hz TE2 runs at 60 Hz and the slot moves to 7.9 to 8.2 ms after its rise (the window at 366 µs then reads the panel lit), and at the idle floor the edges follow the panel's own frame starts and the slot smears to a quarter to a half of the plateau.
+So the lit integrations in the dark window are the changeable states: the display's `te2()` writes changeable whenever the floor is not 10 or 1 Hz (Google's rule), which includes the active 60 Hz rate and the moments the idle floor is left.
+**Proposal (for the display agent):** TE2 fixed in every state ferros uses (60 Hz, 120 Hz, the idle floors), departing from Google's rule here on the measurement; then the sensors process keeps one delay for every rate and nothing needs to publish the rate.
+Google's changeable states served its own AoC's delays per mode; ferros's sensor wants the slot still.
+If changeable is kept anywhere, the slot's place by rate is: 120 Hz 260 to 555 µs; 60 Hz 7942 to 8238 µs after a 60 Hz TE2 rise; the idle floor none usable.
+
+**Two more things the run showed.**
+- The idle floor runs two emission cycles a frame even with the display's one-cycle block latched (`BD` reads `A3 00 83 03 01`): the second slot at 4362 to 4722 µs is there in auto-rate mode, while manual 60 and 120 Hz show one.
+  So X bit 0 clear gives one cycle in manual mode only; the auto rate keeps its 240 Hz cycle (section 4's bisection was all at manual 120 Hz).
+  For the sensor this is harmless (one integration per edge, at 366 µs); for the owner's "consistently lit" it means the resting deck still has two slots a frame.
+- Manual 60 Hz (REFRESH_60, HS) scans at 120 Hz: one slot every 8333 µs, as at 120 Hz.
+
+Restored after: op 7 120 and op 8 10 (the display's own TE2, read back `B9 51 51`, `BD A3 00 83`), the patch released, white paper at 62, the sensors capsule that was stored before the run put back (compared alike) and the process restarted.
+Nothing misbehaved; no display code was changed or stored.
+
 ## The ODT: VSF RGB → the panel (2026-10-24)
 
 Until today the present stage had no gamut matrix: VSF RGB went straight to the panel's primaries, with only per-channel gains putting the white at E. Greys were right (the gains are the white), colour was close but off on the red-green axis (greens leaned yellow, reds orange); blue was already right.
