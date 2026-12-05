@@ -48,9 +48,10 @@ const AZ_EVERY: u8 = 1;
 /// CONTROL's FIFO_CLR.
 const FIFO_CLR: u8 = 1 << 1;
 
-/// The production window (2026-12-05, the fine sweep: docs/SENSORS.md "ferros drives the TMD3719" step 3): the panel's emission dips once each half frame, and the first dip's flat bottom, as a 0.1 ms window saw it, runs from 3841 to 4266 µs after the VSYNC edge; the window sits in it, 1420 cycles (3852 µs) after the edge, ATIME 0 and ASTEP 140 (141 × 2.7127 µs = 382 µs), ending at 4234 µs.
-/// Google's was ATIME 0, ASTEP 588 (1.6 ms) at 124 cycles (the registry's `sync_delay_ns` 338136), across the edge's own dip and the lit plateau after it.
-pub const START: Window = Window { atime: 0, astep: 140, sync_delay: 1420 };
+/// The production window (2026-12-05, the sweeps with TE2 fixed, docs/SENSORS.md "ferros drives the TMD3719" step 5): the panel's slot after TE2's rise reads the black floor, a 0.1 ms window starting anywhere from 260 to 455 µs at brightness 62 (high brightness mode) and from 325 to 455 µs at the floor, so dark from 325 to 555 µs in both.
+/// The window sits in that with 40 µs either side: 135 cycles (366 µs) after the edge, ATIME 0 and ASTEP 54 (55 × 2.7127 µs = 149 µs), ending at 515 µs.
+/// Earlier windows: 1420 cycles with ASTEP 140 (3852 µs, 382 µs: the smeared mid-frame dip while TE2 was changeable), and Google's ASTEP 588 (1.6 ms) at 124 cycles (the registry's `sync_delay_ns` 338136), across the slot and the lit frame after it.
+pub const START: Window = Window { atime: 0, astep: 54, sync_delay: 135 };
 /// The starting gains, MOD_GAIN codes by channel, which the gain control (`steer`) moves from there: colour, leakage and wideband 10 (2048x), which puts clear near 50 counts in this window at about 20 lux (an estimate from Google's lux beside ferros's counts, no meter: docs/SENSORS.md); IR1 and IR2 11, unmeasured (not in the FIFO with the proximity diodes off).
 /// MOD_GAIN's top code, 4096x (12 to 15 reserved).
 const GAIN_TOP: u8 = 11;
@@ -251,7 +252,7 @@ impl Tmd3719 {
         Some(frame)
     }
 
-    /// The count at which an integration of this window is full (measured 2026-12-05: green and blue stopped at 444 under the panel's white with ASTEP 110, 4 × 111; at ASTEP 588 the clear read 1400, past the 589 the datasheet's CFG10 calls full scale), so 4 × (ATIME + 1) × (ASTEP + 1): 564 for the production window.
+    /// The count at which an integration of this window is full (measured 2026-12-05: green and blue stopped at 444 under the panel's white with ASTEP 110, 4 × 111; at ASTEP 588 the clear read 1400, past the 589 the datasheet's CFG10 calls full scale), so 4 × (ATIME + 1) × (ASTEP + 1): 220 for the production window.
     /// A channel past its analog range reads G#FF_FFFF, the 24-bit word's top (clear and red under the same white at 2048x), which is above any full scale.
     pub fn full_scale(&self) -> u32 {
         4 * (self.window.atime as u32 + 1) * (self.window.astep as u32 + 1)

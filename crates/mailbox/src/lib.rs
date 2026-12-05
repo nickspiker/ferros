@@ -645,6 +645,7 @@ pub mod light {
 
     /// The chip's block as published: the counts of `frames` integrations summed, with the settings they were taken at.
     /// The gain codes are the sensors process's own control (a channel steps down two codes above three quarters of full scale, up two under a sixty-fourth), so a reader scales each sum by its code: a count is 2^(code + 1) times the light at unity.
+    /// The window sits in the panel's dark slot after TE2's rise (2026-12-05: 366 to 515 µs), where the panel's own white at its top code adds about 2 % of its lit level to a count.
     /// IR1 and IR2 read 0 on husky (their diodes' routing is not in the datasheet; the proximity diodes are off): wideband less clear, each at its own gain, is the infrared estimate.
     /// Words: 0 `total` | `frames` << 32; 1 `at`; 2 `astep` | `atime` << 16 | `sync_delay` << 32 | `lost` << 48; 3 the eight gain codes, channel k in bits 4k to 4k+3; 4 to 7 the sums, channel 2k in the low half.
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
