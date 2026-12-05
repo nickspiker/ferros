@@ -87,6 +87,15 @@ const DISPLAY_HZ: u32 = 120;
 
 /// The panel's DBV as the display sets it (owner, 2026-12-04: the AoC picks the light sensor's integration time and gain by it, its registry's itime_table_brightness 624 855 1063 1550 3307 4096, so a dark room integrates 1.6 s at its top gain only when it is told a low DBV; until then a fixed 1353 kept it at 200 ms and gain 10 whatever the panel did, and the colour channels read one to four quarter counts in a dim room).
 /// No channel from the display reaches this process, so it works the DBV out by the display's own law (panel.rs) from the same preferences: the brightness's in absolute and colour, and in relative (husky) the room's white, the AoC's lux over π (`lux`, raw float 0 of the newest raw report; the display takes the panel's own light off it first, a few percent in a dim room, and lifts the panel for a coloured white's brightest channel, which this leaves at E's), the slider's before any sample.
+/// The AoC's brightness buckets (its registry's itime_table_brightness on husky): the DBV picks the light sensor's integration time and gain only by which of these it falls under.
+const DBV_BUCKETS: [u32; 6] = [624, 855, 1063, 1550, 3307, 4096];
+
+/// Whether DBV `now` is worth telling the AoC over `told` (coordinator, 2026-12-04: in relative the lux jitters and the DBV with it, 389, 390, 398, each a DisplayInfo and a console line): another bucket, or a move of more than a sixteenth.
+fn dbv_moved(now: u32, told: u32) -> bool {
+    let bucket = |d: u32| DBV_BUCKETS.iter().filter(|&&t| d >= t).count();
+    bucket(now) != bucket(told) || now.abs_diff(told) << 4 > told
+}
+
 fn panel_dbv(lux: Option<f32>) -> u32 {
     let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
     let relative = ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_RELATIVE && !ferros_sys::akita();
@@ -265,13 +274,16 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         let off = ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1;
         let lux = ferros_sys::mailbox::light::decode(&light_w).map(|b| b[ferros_sys::mailbox::light::RAW]).filter(|r| r.samples > 0).map(|r| r.raw[0]);
         let dbv = panel_dbv(lux);
-        if off != screen_off || dbv != dbv_told {
-            if dbv != dbv_told {
+        let moved = dbv_moved(dbv, dbv_told);
+        if off != screen_off || moved {
+            if moved {
                 out.push_str(&alloc::format!("sensors: the AoC told DBV A#{dbv} (was A#{dbv_told})\n"));
             }
             screen_off = off;
-            dbv_told = dbv;
-            usf::display_info(dbv, !off, DISPLAY_HZ, &mut out);
+            if moved {
+                dbv_told = dbv;
+            }
+            usf::display_info(dbv_told, !off, DISPLAY_HZ, &mut out);
         }
         let sc = ferros_sys::pref(ferros_sys::PREF_SCOPE);
         if sc != scope {
