@@ -321,21 +321,39 @@ pub fn line(f: &Frame) -> String {
 /// Paced by the I2C server's replies (the FIFO read again as soon as the last read answers), not by a timer; a step gives up after 2^12 reads.
 /// The settings the run found (the brightness and white preferences) are said first, so they can be put back.
 /// The coarse sweep (2026-12-05, 07c2ebab): a 0.3 ms window (ASTEP 110) from 0 in 32 steps of 96 cycles at gain code 6; it found two dark slots, at 3.9 and 8.1 ms, narrower than its window.
-/// This one, the fine sweep: a 0.1 ms window (ATIME 0, ASTEP 36: 37 × 2.7127 µs = 100 µs, whose analog full scale is 4 × 37 = 148 counts) across one half-frame period, 4166 µs, centred on the first slot: from 672 cycles (1823 µs) in 64 steps of 24 cycles (65 µs), every gain code 7 (256x), which puts the white plateau near 75, under the full scale.
+/// The fine sweep: a 0.1 ms window (ATIME 0, ASTEP 36: 37 × 2.7127 µs = 100 µs, whose analog full scale is 4 × 37 = 148 counts) in steps of 24 cycles (65 µs).
+/// Since the emission duty runs (DISPLAY-CALIB.md "Emission duty, 2026-12-05"): across the whole 8333 µs frame from the VSYNC edge, 2^7 steps (0 to 8268 µs), so both slots and their shapes are in one sweep.
+/// Gain code 7 (256x) puts the white plateau near 75 in high brightness mode (1472 cd/m2 native); at a dimmer panel the code climbs one per halving of the native light the brightness preference sets (`sweep_gain`), so the plateau stays near 40 to 75.
 #[cfg(feature = "tmd3719-sweep")]
 const SWEEP_GAIN: u8 = 7;
 #[cfg(feature = "tmd3719-sweep")]
 const SWEEP_ASTEP: u16 = 36;
 #[cfg(feature = "tmd3719-sweep")]
-const SWEEP_FROM: u16 = 672;
+const SWEEP_FROM: u16 = 0;
+
+/// The sweep's gain code for the panel's native white at the brightness preference, as the display sets it with white absolute: code 7 at the panel's peak, one more per whole halving below it.
+#[cfg(feature = "tmd3719-sweep")]
+fn sweep_gain() -> u8 {
+    let (_, peak_e, _, _) = crate::panel::brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
+    let native = peak_e / crate::panel::e_light();
+    let mut g = SWEEP_GAIN;
+    let mut n = native * 2.;
+    // WHY the bound: MOD_GAIN's top code is 11; the panel's floor (an eighth of its peak) needs 10.
+    while n <= crate::panel::HBM_NITS && g < GAIN_TOP {
+        g += 1;
+        n *= 2.;
+    }
+    g
+}
 
 #[cfg(feature = "tmd3719-sweep")]
 pub fn sweep(t: &mut Tmd3719, out: &mut String) {
     t.auto = false;
-    let gains = [SWEEP_GAIN; CHIP_CHANNELS];
+    let code = sweep_gain();
+    let gains = [code; CHIP_CHANNELS];
     let g = t.set_gains(gains);
-    let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{SWEEP_GAIN}, ASTEP A#{SWEEP_ASTEP} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
-    const STEPS: u16 = 1 << 6;
+    let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{code}, ASTEP A#{SWEEP_ASTEP} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
+    const STEPS: u16 = 1 << 7;
     const STEP: u16 = 24;
     const WANT: u32 = 1 << 4;
     for k in 0..STEPS {

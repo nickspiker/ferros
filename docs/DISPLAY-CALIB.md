@@ -199,7 +199,7 @@ It is the AOR's second pulse (flicker at 240 Hz rather than 120 for the same off
 So the second cycle is removable in principle (HBM does without it), at the risk of 120 Hz flicker at low DBV and of luminance drift or steps while the panel idles at low rates; the first is not removable.
 Which dip is which (inferred): the sensor sits at the top of the panel, which the scan reaches just after VSYNC, so the dip at 8.1 ms, whose tail runs past the edge, is the programming slice and the one at 4 ms the inserted cycle.
 
-### 3. The experiment (for the owner's approval; nothing sent yet)
+### 3. The experiment (as planned; run below)
 
 All through the display server's ops (tools/akita-profile.sh's way): op 9 a raw DCS write (each packet its own op, the unlock sent as a packet), op 10 a read (it brackets with U and L), op 7 120 manual 120 Hz, op 8 the idle scripts, op 52 mode 8 the white patch.
 Measure with the 2026-12-05 setup: the patch at raw 10-bit 1020 over the whole panel, brightness preference 62 with white absolute (so paper's ambient loop does not re-send `53` and `51`), the `tmd3719-sweep` feature's coarse sweep (0.3 ms windows, 0 to 8072 µs; it runs at the sensors process's start, so set the panel first), and the BPW34 with tools/lightscope for the duty and the fundamental (240 or 120 Hz).
@@ -229,6 +229,59 @@ Restore, any experiment: op 7 120 then op 8 10 (ferros's REFRESH_120 and IDLE_10
 Fully: the screen off and on with the power key; the kernel's panel switch pulses the reset, the DDIC reloads its OTP, and the display's `panel_on` sends its init (payloads/display/src/modeset.rs).
 Every write here is to volatile level-2 registers; none is an MTP or flash write, and level 3 is never opened.
 If experiment 1 gives one cycle, the follow-up for ferros is to send the whole HBM block in `set_panel` (as Android does) whenever it sets `53 E0` (and the normal block when it clears it); 1b says whether normal luminance can have one cycle too.
+
+### 4. Run on the Pro (owner's go, 2026-12-05)
+
+The door was there: the display server's op 9 (a raw DCS write) and op 10 (a read, bracketed by U and L) thru capture.bin, with `B0` offsets sent as their own op 9 packets; no kernel change and no reload.
+The instrument: the `tmd3719-sweep` feature, widened for this run to the whole frame (0.1 ms window, 128 steps of 65 µs from the VSYNC edge, 0 to 8268 µs) with its gain code picked from the brightness preference (7 at the peak, one more per halving of the native white).
+The sweeps, the reads and a summary line each are in keys/husky/cal-2026-12-05/duty-sweeps/ (steps 00 to 19, in the order run).
+"Duty" below is the sensor's view: the area of the dips against the plateau, a frame; it reads lower than the BPW34's 96 % (the window's own 0.1 ms and the band of rows the sensor sees), so compare the states with each other, not with the photodiode.
+
+**The reads (experiment 0).**
+`@94+58` reads `0B F0 0B F0`: Google's "Delete Toggle" is already in this panel's OTP, so experiment 2 had nothing to delete and was not run.
+G#65 reads zero at G#1B4 to G#1FF and G#233 (no ct3c-style table there).
+G#66 holds, from G#0E, twelve big-endian DBV breakpoints: 196, 298, 408, 559, 766, 1050, 1213, 2181, 2989, 3306, 3308, 4095, and the same twelve again from G#24; 196 is the normal minimum, 3307/3308 the HBM edge, 766 the AOD low bin, and 1213 the duty knee measured on 2026-11-08 (1219 to 1246).
+So G#66 is the DDIC's brightness-band table (inferred: the bands the AOR follows); its values after G#3C (16-bit words near G#1C00 to G#2500, then 14-step byte ramps) are not decoded, and nothing was written there.
+`66@DF` reads G#4C, the same byte as s6e3fc3's "EM off setting", but here it is one step of a ramp (G#D0 onward climbs by 14), so it is not that setting.
+G#55 (ACL) reads 0.
+
+**The selector is G#BD's second byte, bit 0.**
+Bisected on the panel at DBV 4095, manual 120 Hz, everything else as REFRESH_120 left it, one write and a latch (`F7 0F`) at a time:
+- `BD 21 01 83 03 03` (ferros's, Google's normal mode): two dark slots a frame, 4166 µs apart (steps 10 to 15).
+- `BD 21 01 83 03 01` (only Y to the HBM value): still two (step 15).
+- `BD 21 00 83 03 03` (only X bit 0 cleared): one slot a frame (step 16).
+- The frame-count table alone (`@BD+1E`), early exit off (X = 81 and E = 00), the fixed TE (`B9 51`): no change (steps 11, 12, 14).
+So X bit 0 set means two emission cycles a 120 Hz frame and clear means one; Y and the halved tables are the auto rate's counts, which follow it (section 0's reading of the tables held, its guess at Y did not).
+Android clears the bit with HBM; ferros's `53 E0` never did.
+
+**Each state (white, the whole panel; depth as the dip's floor over the plateau, the black floor 2 to 3 counts).**
+- ferros as it runs (auto rate with a 10 Hz floor, early exit, TE2 changeable), steps 00 to 03:
+  DBV 1577 (brightness 200): dips at 3.9 and 8.2 ms to 61 % and 45 % with a shoulder after each, and the light 16 % lower from 5.6 to 7.7 ms, about 88 % (gain code 10 put the plateau at 127 of the window's 148, near its analog limit, so this one is to be repeated at a lower code);
+  DBV 2609 (138): two dips at 3.9 and 8.1 ms, each to 35 %, 0.72 ms below half depth, a shoulder on the way up, 88.8 %;
+  DBV 3294 (115): the same shape, to 30 to 37 %, 87.0 %;
+  HBM as ferros sends it (62, DBV 4095): the same, to 30 %, 0.72 ms below half depth, 87.4 %.
+- Manual 120 Hz, two cycles (step 05): the dips move to 0.33 and 4.49 ms and go dark, to 1 % of the plateau (4 counts against the floor's 3), 0.52 ms below half depth, 86.2 %.
+- Android's HBM block, X bit 0 clear (steps 06 to 08): at DBV 4095 one dip at 0.39 ms to 3 %, 0.52 ms below half depth, the mid-frame slot gone, 92.9 %; at DBV 3307 in normal mode the same (one dip to 2 %, 92.9 %) at the same plateau as two cycles at DBV 3294 (47 against 46 counts: no change of light); at DBV 1577 one dip to 41 % and the light 14 % lower in the frame's second half, 89.0 % (the same caution on the gain).
+- The shape of a dark slot (step 05, the second slot; each point a 0.1 ms window): 66, 57, 42, 21, 9 counts from 4101 to 4362 µs; 6, 4, 4, 6 to 4622 µs; then 14, 32, 51, 64 to 4817 µs.
+  The fall and the rise are alike, about 0.2 ms each as the window sees them, so about 0.1 ms of the panel's own beyond the window's 0.1 ms; the flat dark part about 0.2 ms, the slot about 0.45 ms in all.
+  The owner's capacitive tail is in that 0.1 ms each side; it is symmetric, so the turn-on is as slow as the turn-off.
+
+**Why ferros's own state looked shallow.**
+The dips in ferros's running state (and in SENSORS.md steps 2 and 3) are not partly dark: the TMD3719 integrates once per TE2 edge, and with TE2 changeable the edge follows the panel's own frame starts under the auto rate and early exit, so its phase against the emission cycle wanders and the 16 summed integrations smear each slot to a third of the plateau and 0.72 ms.
+With TE2 fixed (option G#51) the same auto rate gives dark slots (step 18: 5 to 7 %, at 0.33 and 4.49 ms); with ferros's changeable TE2 put back, the shallow pair at 3.9 and 8.2 ms returned (step 19, matching step 03).
+ferros's IDLE_10 script sets TE2 fixed as Google does (`hk3_get_te2_option`: fixed whenever early exit is on and the auto floor is under 30 Hz), but `te2()` in payloads/display/src/main.rs writes changeable (`B9 04` at G#01) after every brightness change and display on, so in practice ferros runs changeable.
+Section 2's inference (the band of rows passing thru the sensor's view) does not explain the shallow dips; the phase does.
+
+**Restore.**
+A screen off and on (power key) does not restore the latched state: the panel only sleeps (power mode G#08 to G#9D), the shadow registers read back the OTP's defaults (`BD 21 01 83 03 03 03`, `@BD+1E` `… 00 16 00 16 00 16`, `@BD+10` G#24, B9 zeros), but the panel kept the last latched behaviour: one cycle after the HBM block (step 09), two after the normal block (step 13).
+Restored instead with ferros's own scripts (op 7 120, op 8 10, the fixed TE, ferros's `te2()` bytes, `53 E0`): step 19 matches step 03.
+Then the patch released, white paper and brightness 62, and the sensors capsule stored before the run put back (`store get` compared alike) and the process restarted.
+Nothing misbehaved: no flicker or brightness change was reported by the sensor, every packet was acknowledged, no reload and no restart of anything but the sensors process.
+
+**For the owner to decide.**
+- One cycle a frame: send `BD 21 00 83 03 03` (or the full HBM-style block) wherever ferros sends the G#BD block (REFRESH_120, the IDLE scripts, the power-on features), in HBM and in normal mode alike; it removes the mid-frame slot at no measured change of light at DBV 3307 and 4095. Not yet measured: flicker at the floor and while the panel idles at 10 Hz, and the floor's own odd shape.
+- TE2 fixed in ferros's idle mode (as Google): `te2()` to write G#51 when early exit is on, which makes the light sensor's slot dark and fixed at 0.33 ms (one cycle) instead of smeared; the sensors process's production window (3852 µs) would move with it.
+- Neither gives 100 %: the programming slot, about 0.45 ms a frame at the sensor, stays.
 
 ## The ODT: VSF RGB → the panel (2026-10-24)
 
