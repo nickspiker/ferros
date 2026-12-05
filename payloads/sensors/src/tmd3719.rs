@@ -18,7 +18,6 @@ const ENABLE: u8 = 0x80;
 const MEAS_MODE0: u8 = 0x81;
 #[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
 const ATIME: u8 = 0x84;
-#[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
 const MOD_GAIN: u8 = 0x89;
 const ID: u8 = 0x92;
 const SYNC_DELAY: u8 = 0x4F;
@@ -33,9 +32,9 @@ const ADATA: u8 = 0xC0;
 
 const PON: u8 = 1;
 const AEN: u8 = 1 << 4;
-/// MEAS_MODE0 G#4F, Google's: ALS diodes on (bit 0), diode set B (bit 1), the proximity diodes on (bits 3:2, which put IR1 and IR2 into the FIFO: with them off it held six entries an integration, ADATA0 to ADATA5), CL_APF_VSYNC (bit 6).
-/// IR1 and IR2 read 0 under the room's light with set A or B and at every gain to 4096x (2026-12-05); the datasheet names no other diode selection, so this stays for the test under a tungsten lamp.
-const MEAS_ALS: u8 = 1 | 1 << 1 | 3 << 2 | 1 << 6;
+/// MEAS_MODE0 G#43: ALS diodes on (bit 0), diode set B (bit 1, Google's), CL_APF_VSYNC (bit 6, Google's); the proximity diodes off (bits 3:2).
+/// With the proximity diodes on the FIFO also carries IR1 and IR2, eight entries an integration instead of six, but both read 0 under room LEDs and under the owner's tungsten lamp at 4096x (2026-12-05) while wideband read 190 to clear's 115: their routing is not in DS000748, so they stay off and wideband is the infrared term.
+const MEAS_ALS: u8 = 1 | 1 << 1 | 1 << 6;
 /// MEAS_MODE1: FIFO_MODE 1, 32-bit entries.
 const FIFO_32: u8 = 1;
 /// TRIGGER_MODE: MOD_TRIGGER_TIMING 5, the modulators started by VSYNC; proximity off.
@@ -52,7 +51,9 @@ const FIFO_CLR: u8 = 1 << 1;
 /// The production window (2026-12-05, the fine sweep: docs/SENSORS.md "ferros drives the TMD3719" step 3): the panel's emission dips once each half frame, and the first dip's flat bottom, as a 0.1 ms window saw it, runs from 3841 to 4266 µs after the VSYNC edge; the window sits in it, 1420 cycles (3852 µs) after the edge, ATIME 0 and ASTEP 140 (141 × 2.7127 µs = 382 µs), ending at 4234 µs.
 /// Google's was ATIME 0, ASTEP 588 (1.6 ms) at 124 cycles (the registry's `sync_delay_ns` 338136), across the edge's own dip and the lit plateau after it.
 pub const START: Window = Window { atime: 0, astep: 140, sync_delay: 1420 };
-/// The gains, MOD_GAIN codes by channel: colour, leakage and wideband 10 (2048x), which puts clear near 50 counts in this window at about 20 lux (an estimate from Google's lux beside ferros's counts, no meter: docs/SENSORS.md), under the window's analog full scale, 4 × 141 = 564, to about 200 lux; IR1 and IR2 11 (4096x), the chip's most, for the infrared test.
+/// The starting gains, MOD_GAIN codes by channel, which the gain control (`steer`) moves from there: colour, leakage and wideband 10 (2048x), which puts clear near 50 counts in this window at about 20 lux (an estimate from Google's lux beside ferros's counts, no meter: docs/SENSORS.md); IR1 and IR2 11, unmeasured (not in the FIFO with the proximity diodes off).
+/// MOD_GAIN's top code, 4096x (12 to 15 reserved).
+const GAIN_TOP: u8 = 11;
 pub const GAINS: [u8; CHIP_CHANNELS] = [10, 10, 10, 10, 10, 10, 11, 11];
 
 /// The FIFO read at most this often, on the loop's wakes: a 2^5th of a second, four frames at 120 Hz, half the FIFO.
@@ -75,6 +76,12 @@ pub struct Tmd3719 {
     total: u32,
     lost: u16,
     raw_said: u32,
+    /// Whether ferros's gain control runs (`steer`): off for the sweep, which holds its own gains.
+    pub auto: bool,
+    /// Whether IR1 and IR2 have read anything yet: until they do they stay at code 11 and out of the gain control.
+    ir_seen: bool,
+    /// The ALS just started again (a gain change): its first integration is dropped, neither published nor steered by; 0 none, 1 before that integration's first entry, 2 inside it.
+    dropping: u8,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -108,7 +115,7 @@ impl Tmd3719 {
             out.push_str("tmd3719: the AoC's I2C server did not answer Get server: no light sensor\n");
             return None;
         };
-        let mut t = Tmd3719 { server, window, gains, last_read: 0, total: 0, lost: 0, raw_said: 0 };
+        let mut t = Tmd3719 { server, window, gains, last_read: 0, total: 0, lost: 0, raw_said: 0, auto: true, ir_seen: false, dropping: 0 };
         match t.read(ID, 1) {
             Some(id) if id[0] == 0x40 => {}
             r => {
@@ -147,12 +154,12 @@ impl Tmd3719 {
         alloc::format!("G#80: [{}], G#4F: [{}], G#B7: [{}]", a.as_deref().map(hex).unwrap_or_default(), s.as_deref().map(hex).unwrap_or_default(), st.as_deref().map(hex).unwrap_or_default())
     }
 
-    /// New gains (MOD_GAIN codes by channel), the ALS stopped and started again around the write. The servers' statuses, in order.
-    #[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
-    pub fn set_gains(&mut self, g: [u8; CHIP_CHANNELS]) -> [u32; 3] {
+    /// New gains (MOD_GAIN codes by channel): the ALS stopped, the codes and a FIFO clear written, the ALS started, so every integration after it is at the new codes, the first of them dropped (`dropping`). The servers' statuses, in order.
+    pub fn set_gains(&mut self, g: [u8; CHIP_CHANNELS]) -> [u32; 4] {
         self.gains = g;
+        self.dropping = 1;
         let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
-        [self.write(ENABLE, &[PON]), self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]), self.write(ENABLE, &[PON | AEN])]
+        [self.write(ENABLE, &[PON]), self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]), self.write(CONTROL, &[FIFO_CLR]), self.write(ENABLE, &[PON | AEN])]
     }
 
     /// A new window: the ALS stopped, the timing and the delay written, the FIFO cleared, the ALS started again. The servers' statuses, in order.
@@ -196,10 +203,24 @@ impl Tmd3719 {
         // An entry is four bytes: the count in the low three, little-endian as ADATA reads, and a tag, 8 × channel, plus 4 under diode set B (measured on the Pro, 2026-12-05: G#00, G#08, ... G#38 under set A), so each entry is summed into its own channel whatever entry a read starts on.
         // An integration is counted at each ADATA0 entry.
         let mut sums = [0u32; CHIP_CHANNELS];
+        let mut peak = [0u32; CHIP_CHANNELS];
         let mut frames = 0usize;
+        // After a restart the FIFO's first integration is dropped: measured 2026-12-05, the first integration after AEN read G#FF_FFFF or a lit count where the windows after it read the dip's, and the gain control stepped on it and back at once (11 to 9 to 11 on blue under the shell).
         for e in d.chunks_exact(4) {
             let c = (e[3] >> 3) as usize & (CHIP_CHANNELS - 1);
-            sums[c] = sums[c].wrapping_add(e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16);
+            // `dropping`: 1 waits for the dropped integration's ADATA0, 2 is inside it until the next ADATA0, which is kept.
+            match (self.dropping, c == 0) {
+                (0, _) => {}
+                (1, true) => {
+                    self.dropping = 2;
+                    continue;
+                }
+                (2, true) => self.dropping = 0,
+                _ => continue,
+            }
+            let n = e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16;
+            sums[c] = sums[c].wrapping_add(n);
+            peak[c] = peak[c].max(n);
             frames += (c == 0) as usize;
         }
         if self.raw_said < RAW_SAID {
@@ -211,7 +232,48 @@ impl Tmd3719 {
             return None;
         }
         self.total = self.total.wrapping_add(frames as u32);
-        Some(Frame { total: self.total, frames: frames as u32, at: t, astep: self.window.astep, atime: self.window.atime, sync_delay: self.window.sync_delay, lost: self.lost, gains: self.gains, sums })
+        // The frame carries the codes its integrations were taken at; a change `steer` makes applies to the integrations after it (the FIFO cleared with it).
+        let frame = Frame { total: self.total, frames: frames as u32, at: t, astep: self.window.astep, atime: self.window.atime, sync_delay: self.window.sync_delay, lost: self.lost, gains: self.gains, sums };
+        if self.auto {
+            self.steer(&peak, out);
+        }
+        Some(frame)
+    }
+
+    /// The count at which an integration of this window is full (measured 2026-12-05: green and blue stopped at 444 under the panel's white with ASTEP 110, 4 × 111; at ASTEP 588 the clear read 1400, past the 589 the datasheet's CFG10 calls full scale), so 4 × (ATIME + 1) × (ASTEP + 1): 564 for the production window.
+    /// A channel past its analog range reads G#FF_FFFF, the 24-bit word's top (clear and red under the same white at 2048x), which is above any full scale.
+    pub fn full_scale(&self) -> u32 {
+        4 * (self.window.atime as u32 + 1) * (self.window.astep as u32 + 1)
+    }
+
+    /// ferros's gain control (coordinator, 2026-12-05; the chip's own AGC stays off): per channel, from the largest count any integration of this read gave, the code down by two when it is above three quarters of full scale, up by two when it is under a sixty-fourth, one change a read at most, so at most one an integration.
+    /// A step rule on a register, not a curve: the code is the chip's MOD_GAIN field and moves in whole codes, each a doubling, and the published codes tell a reader what each sum was taken at; nothing drawn follows the code itself.
+    /// The up threshold was a sixteenth at first and the codes oscillated under the panel's own white in high brightness mode (2026-12-05): clear read 544 at code 8 and 20 at code 6, green 564 at 10 and 24 at 8, far more than the fourfold the two codes are, because the window's edges catch the lit panel and the analog front end saturates on that peak, which the integrated count does not scale with; so a channel stepped down at three quarters is stepped up only once it reads under a sixty-fourth, a 48-fold gap against the 4-fold step.
+    /// IR1 and IR2 stay at code 11 until either reads anything.
+    fn steer(&mut self, peak: &[u32; CHIP_CHANNELS], out: &mut String) {
+        if peak[6] | peak[7] != 0 {
+            self.ir_seen = true;
+        }
+        let full = self.full_scale();
+        let mut g = self.gains;
+        for c in 0..CHIP_CHANNELS {
+            if c >= 6 && !self.ir_seen {
+                continue;
+            }
+            let was = g[c];
+            // WHY the two bounds: MOD_GAIN's field holds codes 0 (2x) to 11 (4096x), 12 to 15 reserved (DS000748 Figure 46): there is no code past either end to write, so at an end the channel stays (saturated at 0, near no count at 11) rather than a value being clipped.
+            if peak[c] > full - (full >> 2) {
+                g[c] = was.saturating_sub(2);
+            } else if peak[c] < full >> 6 {
+                g[c] = (was + 2).min(GAIN_TOP);
+            }
+            if g[c] != was {
+                let _ = writeln!(out, "tmd3719: gain {} code A#{was} to A#{} at count A#{}", CHIP_NAMES[c], g[c], peak[c]);
+            }
+        }
+        if g != self.gains {
+            self.set_gains(g);
+        }
     }
 }
 
@@ -239,6 +301,7 @@ const SWEEP_FROM: u16 = 672;
 
 #[cfg(feature = "tmd3719-sweep")]
 pub fn sweep(t: &mut Tmd3719, out: &mut String) {
+    t.auto = false;
     let gains = [SWEEP_GAIN; CHIP_CHANNELS];
     let g = t.set_gains(gains);
     let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{SWEEP_GAIN}, ASTEP A#{SWEEP_ASTEP} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
@@ -265,7 +328,7 @@ pub fn sweep(t: &mut Tmd3719, out: &mut String) {
     }
 }
 
-/// The infrared channels on the console once a second (owner, 2026-12-05: the tungsten test, the lamp held to the glass): the second's integrations, IR1, IR2, wideband and clear summed over them.
+/// A summary line every 2^4 s (2026-12-05; once a second for the tungsten test, which IR1 and IR2 failed): the period's integrations and wideband, clear and leakage summed over them, wideband less clear being the infrared estimate.
 pub struct IrSecond {
     from: u64,
     frames: u32,
@@ -286,11 +349,11 @@ impl IrSecond {
         for c in 0..CHIP_CHANNELS {
             self.sums[c] = self.sums[c].wrapping_add(f.sums[c]);
         }
-        if f.at.wrapping_sub(self.from) < freq() {
+        if f.at.wrapping_sub(self.from) < freq() << 4 {
             return None;
         }
         let s = &self.sums;
-        let line = alloc::format!("tmd3719: ir A#{} integrations: ir1 A#{} ir2 A#{} (code A#{} A#{}) wideband A#{} clear A#{} leakage A#{}\n", self.frames, s[6], s[7], f.gains[6], f.gains[7], s[5], s[0], s[4]);
+        let line = alloc::format!("tmd3719: ir A#{} integrations: wideband A#{} (code A#{}) clear A#{} (code A#{}) leakage A#{} (code A#{})\n", self.frames, s[5], f.gains[5], s[0], f.gains[0], s[4], f.gains[4]);
         *self = IrSecond { from: f.at, frames: 0, sums: [0; CHIP_CHANNELS] };
         Some(line)
     }

@@ -224,6 +224,7 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         tmd3719::sweep(c, &mut out);
         c.set_window(tmd3719::START);
         c.set_gains(tmd3719::GAINS);
+        c.auto = true;
     }
     say(&out);
     out.clear();
