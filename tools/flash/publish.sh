@@ -82,7 +82,13 @@ fi
 BASES=("akita cp2a.260805.005 https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip b143bf4128968df345dfb8ae51d09598084249606ae222a7bfd7c2c54f8c1a0c 3960523466")
 for b in akita husky; do
     known=
-    for base in "${BASES[@]}"; do
+    # husky's, when the owner names it by hand: keys/husky/images/husky-base.txt, one line "url sha256 size build" (Google's factory zip for the Pro's validated build).
+HUSKY_BASE=/mnt/Harbor/Code/keys/husky/images/husky-base.txt
+if [ -r "$HUSKY_BASE" ]; then
+    read -r url sha size build < "$HUSKY_BASE"
+    BASES+=("husky ${build,,} $url $sha $size")
+fi
+for base in "${BASES[@]}"; do
         read -r board build url sha size <<< "$base"
         [ "$board" = "$b" ] || continue
         known=$build

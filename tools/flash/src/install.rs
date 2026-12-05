@@ -206,8 +206,13 @@ pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release
     match &out {
         Android::Ready { board, validated, .. } => {
             r.ev(Ev::info("android", "a {}; the base build: {}").t(&board.model).t(if *validated { "yes" } else { "no" }).flag("validated", *validated));
-            a.reboot_bootloader().map_err(|e| Stop::Phone { step: "android", why: e.to_string() })?;
-            r.ev(Ev::info("android", "sent reboot:bootloader"));
+            match a.reboot_bootloader() {
+                Ok(how) => r.ev(Ev::info("android", "reboot:bootloader taken: {}").t(&how)),
+                Err(e) => {
+                    r.ev(Ev::error("android", "reboot:bootloader: {}").t(&e.to_string()));
+                    return Err(Stop::Phone { step: "android", why: e.to_string() });
+                }
+            }
         }
         Android::NotABoard { device } => r.ev(Ev::warn("android", "not a board ferros runs on: {}").t(device)),
         Android::UnlockOff { .. } => r.ev(Ev::warn("android", "OEM unlocking is off")),

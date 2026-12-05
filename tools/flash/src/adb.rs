@@ -359,22 +359,26 @@ impl<T: Transport> Adb<T> {
         let mut out = Vec::new();
         loop {
             let m = recv(&mut self.t, WAIT)?;
+            // Only this stream's messages: one for an earlier stream is passed over (2026-12-04, the Pro: after getprop's stream closed, adbd answered our OKAY for its last write with CLSE(0, 1), and the reboot's stream took that for a refusal of its own OPEN).
+            if m.arg1 != local {
+                if !matches!(m.cmd, A_OKAY | A_WRTE | A_CLSE) {
+                    return Err(Error::Garbled(format!("G#{:08X} inside `{service}`", m.cmd)));
+                }
+                continue;
+            }
             match m.cmd {
-                A_OKAY if m.arg1 == local => remote = m.arg0,
-                A_WRTE if m.arg1 == local => {
+                A_OKAY => remote = m.arg0,
+                A_WRTE => {
                     remote = m.arg0;
                     out.extend_from_slice(&m.data);
                     send(&mut self.t, &Message::new(A_OKAY, local, remote, &[]))?;
                 }
-                A_CLSE if m.arg1 == local || remote == 0 => {
-                    if remote == 0 {
-                        return Err(Error::Refused(format!("`{service}`")));
-                    }
+                // CLSE before OKAY: the OPEN refused (adbd's handle_open_packet: send_close(0, our id)).
+                A_CLSE if remote == 0 => return Err(Error::Refused(format!("`{service}`: closed without being opened"))),
+                A_CLSE => {
                     send(&mut self.t, &Message::new(A_CLSE, local, remote, &[]))?;
                     return Ok(out);
                 }
-                // A message for another stream (none is open but this one): passed over.
-                A_OKAY | A_WRTE | A_CLSE => {}
                 c => return Err(Error::Garbled(format!("G#{c:08X} inside `{service}`"))),
             }
         }
@@ -385,14 +389,47 @@ impl<T: Transport> Adb<T> {
         self.service("shell:getprop").map(|b| Props::parse(&String::from_utf8_lossy(&b)))
     }
 
-    /// Restart into the bootloader. The phone drops off the bus as it goes, so a pipe that breaks after the request is the request taken.
-    pub fn reboot_bootloader(&mut self) -> Result<(), Error> {
-        match self.service("reboot:bootloader") {
-            Ok(_) | Err(Error::Pipe(_)) => Ok(()),
-            Err(e) => Err(e),
+    /// Restart into the bootloader, as adb's own client does it (AOSP commandline.cpp: `reboot:` reads nothing and takes a closed stream as done; adbd's reboot_service in daemon/services.cpp sets sys.powerctl and writes only when that fails, "reboot (…) failed"). After the OPEN: the stream closed, the link dropping, or nothing within `REBOOT_WAIT` is the request taken (the bootloader appearing on USB is the proof, the next station's); anything the phone writes on the stream is its refusal, kept verbatim. The words say which, for the log.
+    pub fn reboot_bootloader(&mut self) -> Result<String, Error> {
+        let service = "reboot:bootloader";
+        let local = self.next_id;
+        self.next_id += 1;
+        let mut name = service.as_bytes().to_vec();
+        name.push(0);
+        send(&mut self.t, &Message::new(A_OPEN, local, 0, &name))?;
+        let (mut opened, mut text, mut passed) = (false, Vec::new(), 0u32);
+        let refused = |text: &[u8]| Error::Refused(format!("`{service}`: {}", String::from_utf8_lossy(text).trim_end()));
+        let how = |what: String, opened: bool, passed: u32| format!("{what}{}{}", if opened { "" } else { " (before it acknowledged the stream)" }, if passed > 0 { format!("; A#{passed} messages of an earlier stream passed over") } else { String::new() });
+        loop {
+            let m = match recv(&mut self.t, REBOOT_WAIT) {
+                Ok(m) => m,
+                Err(Error::Pipe(e)) if text.is_empty() => return Ok(how(format!("the link went down or went quiet ({e})"), opened, passed)),
+                Err(Error::Pipe(_)) => return Err(refused(&text)),
+                Err(e) => return Err(e),
+            };
+            if m.arg1 != local {
+                passed += 1;
+                continue;
+            }
+            match m.cmd {
+                A_OKAY => opened = true,
+                A_WRTE => {
+                    opened = true;
+                    text.extend_from_slice(&m.data);
+                    // The phone may already be going down: an acknowledgement that cannot go is no matter.
+                    let _ = send(&mut self.t, &Message::new(A_OKAY, local, m.arg0, &[]));
+                }
+                A_CLSE if !opened => return Err(Error::Refused(format!("`{service}`: closed without being opened"))),
+                A_CLSE if text.is_empty() => return Ok(how("the phone closed the stream".into(), opened, passed)),
+                A_CLSE => return Err(refused(&text)),
+                c => return Err(Error::Garbled(format!("G#{c:08X} inside `{service}`"))),
+            }
         }
     }
 }
+
+/// How long the reboot's stream is watched after its OPEN for the phone's refusal: a phone going down closes it or drops off the bus well within this.
+pub const REBOOT_WAIT: Duration = Duration::from_secs(1 << 3);
 
 #[cfg(test)]
 mod tests {
@@ -551,10 +588,47 @@ mod tests {
         assert_eq!(p.get("ro.boot.flash.locked"), Some("1"));
         assert_eq!(p.get("sys.oem_unlock_allowed"), Some("0"));
         assert_eq!(p.0.len(), 4);
-        a.reboot_bootloader().unwrap();
+        assert!(a.reboot_bootloader().unwrap().contains("went down"));
         let sent: Vec<&[u8]> = a.t.sent.iter().map(|v| v.as_slice()).collect();
         assert!(sent.contains(&&b"shell:getprop\0"[..]));
         assert!(sent.contains(&&b"reboot:bootloader\0"[..]));
+    }
+
+    fn connected(after: Vec<Vec<Vec<u8>>>) -> Adb<Script> {
+        let mut all = vec![msg(A_CNXN, VERSION, 4096, b"device::\0")];
+        all.extend(after);
+        Adb::connect(script(all), &key(), "x", WAIT_PERSON, || {}).unwrap()
+    }
+
+    /// The Pro's run of 2026-12-04: getprop's stream closed, then adbd's CLSE(0, 1) for our acknowledgement of its last write; the reboot's own stream opened and closed. Taken, the stale message passed over.
+    #[test]
+    fn reboot_after_a_stale_close() {
+        let mut a = connected(vec![
+            msg(A_OKAY, 9, 1, &[]),
+            msg(A_WRTE, 9, 1, b"[ro.product.device]: [husky]\n"),
+            msg(A_CLSE, 9, 1, &[]),
+            msg(A_CLSE, 0, 1, &[]),
+            msg(A_OKAY, 10, 2, &[]),
+            msg(A_CLSE, 10, 2, &[]),
+        ]);
+        assert_eq!(a.getprop().unwrap().get("ro.product.device"), Some("husky"));
+        let how = a.reboot_bootloader().unwrap();
+        assert!(how.contains("closed the stream") && how.contains("A#1 messages"), "{how}");
+    }
+
+    /// adbd's refusal: the reason written on the stream, kept verbatim; and an OPEN refused outright.
+    #[test]
+    fn reboot_refused() {
+        let mut a = connected(vec![msg(A_OKAY, 10, 1, &[]), msg(A_WRTE, 10, 1, b"reboot (reboot,bootloader) failed\n"), msg(A_CLSE, 10, 1, &[])]);
+        match a.reboot_bootloader() {
+            Err(Error::Refused(t)) => assert!(t.ends_with("reboot (reboot,bootloader) failed"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+        let mut a = connected(vec![msg(A_CLSE, 0, 1, &[])]);
+        assert!(matches!(a.reboot_bootloader(), Err(Error::Refused(_))));
+        // The reason written, then the link gone: still the refusal.
+        let mut a = connected(vec![msg(A_OKAY, 10, 1, &[]), msg(A_WRTE, 10, 1, b"no\n")]);
+        assert!(matches!(a.reboot_bootloader(), Err(Error::Refused(_))));
     }
 
     #[test]
