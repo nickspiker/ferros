@@ -39,19 +39,20 @@ pub const D_AT: usize = 512 << 10;
 /// The block's size, log 2, for the compose's buffers alone (64 MiB, GPU-COMPOSE.md knob 20): the block grows past it to hold the deck's layers (`deck_layout`).
 pub const BLOCK_LOG2: u32 = 26;
 
-/// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up) and the wallpaper with its record, in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
-pub const DECK_LAYERS: usize = 3;
+/// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record and a scrolled page's ring (6.14), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
+pub const DECK_LAYERS: usize = 4;
 
 /// Where the deck's layers lie and how big the block must be, from the screen (no constant: a larger glass or another layer makes the block larger):
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
 /// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
-/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 154 MiB, the block 2^28, 256 MiB.
+/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 186 MiB, the block 2^28, 256 MiB.
 #[derive(Clone, Copy)]
 pub struct DeckLayout {
     pub canvas: usize,
     pub text: usize,
     pub wall: usize,
+    pub ring: usize,
     pub layer: usize,
     pub log2: u32,
 }
@@ -61,7 +62,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
     let layer = (width * height * 8 + extra).next_multiple_of(frame);
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
     let end = base + DECK_LAYERS * layer;
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
@@ -108,12 +109,15 @@ pub mod dslot {
     pub const CANVAS: u8 = 6;
     pub const TEXT: u8 = 7;
     pub const WALL: u8 = 8;
-    /// [bit 0 the text is up, bit 1 the wallpaper is there][0].
+    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is][0].
     pub const LAYERS: u8 = 9;
+    /// The scrolled page's ring (6.14): its pixel 0, and [its rows y0 | y1 << 16][the scroll's place in it, 0 to y1 − y0].
+    pub const RING: u8 = 10;
+    pub const RINGB: u8 = 11;
     /// The present, the room's set alone (`set_words`).
-    pub const PLIGHT: u8 = 10;
-    pub const PCODE: u8 = 11;
-    pub const SET: u8 = 12;
+    pub const PLIGHT: u8 = 12;
+    pub const PCODE: u8 = 13;
+    pub const SET: u8 = 14;
     pub const RESERVED: u8 = SET + super::SET_SLOTS;
 }
 

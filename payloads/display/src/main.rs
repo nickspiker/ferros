@@ -174,6 +174,75 @@ fn trigger_masked(t: u32) -> u32 {
     if PANEL_HOLDS.load(Ordering::Acquire) == 1 { (t & !HW_TRIG_EN) | HW_TRIG_MASK } else { t }
 }
 static mut VSYNC_STACK: [u8; 16384] = [0; 16384];
+static mut FRAME_WAIT_STACK: [u8; 16384] = [0; 16384];
+
+/// Op 24's callers waiting for a frame start (2026-12-05): the receive thread no longer holds itself in their wait, which held every other client's call behind it for up to a refresh (the map's page frames came every other refresh while the input injector waited on op 24: its op 15 call took 8.3 ms). Each entry 48 bytes: the reply token, the frame starts when it called, its deadline (a refresh period on); appended by the receive thread, answered by the frame-wait thread (`frame_waiter`), under `WAIT24_LOCK`. Grown as callers come (a calling thread has one call at a time).
+static mut WAIT24: Room = NO_ROOM;
+static mut WAIT24_N: usize = 0;
+static WAIT24_LOCK: AtomicU64 = AtomicU64::new(0);
+static WAIT24_BELL: AtomicU64 = AtomicU64::new(0);
+const WAIT24_E: usize = 48;
+
+fn wait24_lock() {
+    while WAIT24_LOCK.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        ferros_sys::wait(&WAIT24_LOCK, 1, 0);
+    }
+}
+fn wait24_unlock() {
+    WAIT24_LOCK.store(0, Ordering::Release);
+    ferros_sys::wake(&WAIT24_LOCK, 1);
+}
+
+/// The frame-wait thread: op 24 as the receive thread answered it until 2026-12-05 (a caller answered at the first frame start after its call, or a refresh period on with none), for every waiting caller at once, so the receive thread takes the next call at once.
+extern "C" fn frame_waiter(_: u64) -> ! {
+    loop {
+        let bell = WAIT24_BELL.load(Ordering::Acquire);
+        wait24_lock();
+        let n = unsafe { WAIT24_N };
+        // The earliest deadline among the waiting.
+        let mut due = u64::MAX;
+        let mut seen = u64::MAX;
+        for i in 0..n {
+            let e = unsafe { (*(&raw const WAIT24)).get((i + 1) * WAIT24_E) };
+            let e = &e[i * WAIT24_E..];
+            due = due.min(u64::from_le_bytes(e[40..48].try_into().unwrap()));
+            seen = seen.min(u64::from_le_bytes(e[32..40].try_into().unwrap()));
+        }
+        wait24_unlock();
+        if n == 0 {
+            ferros_sys::wait(&WAIT24_BELL, bell, 0);
+            continue;
+        }
+        // The oldest caller's frame start count: any later start answers it; or its deadline. A new caller rings the bell, which this wait does not see: it is answered at this wake or the next.
+        while FRAME_STARTS.load(Ordering::Acquire) == seen && now() < due {
+            ferros_sys::wait(&FRAME_STARTS, seen, due);
+        }
+        let starts = FRAME_STARTS.load(Ordering::Acquire);
+        let t = now();
+        wait24_lock();
+        let room = unsafe { &mut *(&raw mut WAIT24) };
+        let n = unsafe { WAIT24_N };
+        let mut kept = 0;
+        for i in 0..n {
+            let (tok, at, dl) = {
+                let e = &room.get((i + 1) * WAIT24_E)[i * WAIT24_E..];
+                let mut tok = [0u8; 32];
+                tok.copy_from_slice(&e[..32]);
+                (tok, u64::from_le_bytes(e[32..40].try_into().unwrap()), u64::from_le_bytes(e[40..48].try_into().unwrap()))
+            };
+            if starts != at || t >= dl {
+                ferros_sys::reply(&tok, &(starts as u32).to_le_bytes());
+            } else {
+                if kept != i {
+                    room.get_mut(n * WAIT24_E).copy_within(i * WAIT24_E..(i + 1) * WAIT24_E, kept * WAIT24_E);
+                }
+                kept += 1;
+            }
+        }
+        unsafe { WAIT24_N = kept };
+        wait24_unlock();
+    }
+}
 
 /// The frame-start thread: each start of a frame at DECON clears its pending bit, counts it and wakes whoever waits for it.
 extern "C" fn vsync(grants: u64) -> ! {
@@ -1906,7 +1975,9 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
         return;
     }
     let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
-    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, wall) {
+    // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
+    let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
+    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, wall, ring) {
         // The phases written hold the frame, not the background alone: NEON's block skip (`CLEAN`) must not take them for it.
         let clean_w = unsafe { CLEAN_W };
         let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
@@ -2879,8 +2950,211 @@ fn front_frame(front: &mut [Px], width: usize, height: usize) -> draw::Rect {
 }
 
 /// The region ends (a camera op with no region op before it: the flight out, the plane): the canvas is the map's again and every phase owes the whole screen once.
+/// The scrolled page (op 93, 2026-12-05, GPU-COMPOSE.md 6.14): the ops a scroll band holds, in the page's own coordinates (the scroll mod 2^14 added by the map, `Batch::scroll_band`), this frame's and last frame's; the band and scroll this frame asked (`SCROLL_REQ`) and the ring as drawn (`PAGE_RING`); whether the ops being received are in the band (`SCROLLED`).
+static mut RING_NEW: FrontOps = FrontOps::EMPTY;
+static mut RING_OLD: FrontOps = FrontOps::EMPTY;
+static mut SCROLL_REQ: Option<(i32, i32, i32)> = None;
+static mut SCROLLED: bool = false;
+/// The ring layer as drawn: its rows (the band on the glass) and the scroll it holds; None when it holds nothing to show.
+static mut PAGE_RING: Option<(i32, i32, i32)> = None;
+/// The ring layer's pixels (a deck layer in the GPU block, `gpu_layout::deck_layout`), 0 with no block: then the scroll band's ops go into the front layer at the scroll, as before.
+static mut RING_BUF: usize = 0;
+/// The ring's working lists (`ring_frame`): which of last frame's ops this frame matched, the owed rows, an op moved.
+static mut RING_MATCHED: Room = NO_ROOM;
+static mut RING_ROWS: Room = NO_ROOM;
+static mut RING_OP: Room = NO_ROOM;
+
+/// Op `m` with its rows moved by `dy` into `out` (a page op's y: bytes 3 and 4, signed, for text, discs, turned text, buttons, marks, icons, the logo and dials; the slider's at 5 and 6; a rectangle's, unsigned, cut first to the rows `keep` so it never goes negative): None for an op that has none of these, or no room.
+/// No overflow: a scroll band's ops are in the page's rows mod 2^14 plus the glass's (under 2^15), and the rows they move to are the glass's.
+fn op_moved<'a>(m: &[u8], dy: i32, keep: (i32, i32), out: &'a mut Room) -> Option<&'a [u8]> {
+    if !out.fit(m.len()) {
+        return None;
+    }
+    let o = out.get_mut(m.len());
+    o.copy_from_slice(m);
+    let mv = |o: &mut [u8], at: usize| {
+        let v = i16::from_le_bytes([o[at], o[at + 1]]) as i32 + dy;
+        o[at..at + 2].copy_from_slice(&(v as i16).to_le_bytes());
+    };
+    match m[0] {
+        2 | 16 | 19 | 47 | 49 | 50 | 77 | 91 | 92 if m.len() >= 5 => mv(o, 3),
+        48 if m.len() >= 7 => mv(o, 5),
+        3 if m.len() >= 9 => {
+            let (t, h) = (u16::from_le_bytes([m[3], m[4]]) as i32, u16::from_le_bytes([m[7], m[8]]) as i32);
+            // WHY the cut: the rectangle's fields are unsigned; the part outside the rows drawn is not drawn anyway (the clip), and moved whole its top could go under 0 and wrap.
+            let (a, b) = (t.max(keep.0), (t + h).min(keep.1));
+            if a >= b {
+                return None;
+            }
+            o[3..5].copy_from_slice(&((a + dy) as u16).to_le_bytes());
+            o[7..9].copy_from_slice(&((b - a) as u16).to_le_bytes());
+        }
+        _ => return None,
+    }
+    Some(out.get(m.len()))
+}
+
+/// The ring brought to this frame (GPU-COMPOSE.md 6.14): the scroll band's rows on the glass hold the page as a ring of rows, page row Y at ring row y0 + (Y − y0) mod (y1 − y0), so a scroll moves no pixel: the GPU reads row y of the glass at the page's row y + s (`gpu::deck`'s ring). Drawn anew: the rows coming into view (the window's move), and the rows of ops that came, went or changed (`front_frame`'s diff); everything when the band moved or nothing was drawn. Returns the glass's damage: the band when anything moved or was drawn.
+fn ring_frame(width: usize, height: usize) -> draw::Rect {
+    let (old, new) = unsafe { (&mut *(&raw mut RING_OLD), &mut *(&raw mut RING_NEW)) };
+    let was = unsafe { PAGE_RING };
+    let Some((b0, b1, sc)) = (unsafe { SCROLL_REQ }) else {
+        // No scroll band this frame: the ring shows nothing, and the band it showed is owed.
+        unsafe { PAGE_RING = None };
+        core::mem::swap(old, new);
+        new.k = 0;
+        new.n = 0;
+        return was.map_or(draw::Rect::EMPTY, |(y0, y1, _)| draw::Rect { x0: 0, y0, x1: width as i32, y1 });
+    };
+    // WHY the clamp: the band is the client's rows; the ring holds the glass's rows, so the band is cut to them.
+    let (y0, y1) = (b0.clamp(0, height as i32), b1.clamp(0, height as i32));
+    let h = y1 - y0;
+    let band = draw::Rect { x0: 0, y0, x1: width as i32, y1 };
+    if h <= 0 {
+        unsafe { PAGE_RING = None };
+        core::mem::swap(old, new);
+        return was.map_or(draw::Rect::EMPTY, |(a, b, _)| draw::Rect { x0: 0, y0: a, x1: width as i32, y1: b });
+    }
+    let ring = unsafe { core::slice::from_raw_parts_mut(RING_BUF as *mut Px, width * height) };
+    let win = (y0 + sc, y1 + sc);
+    let (rows, matched, opr) = unsafe { (&mut *(&raw mut RING_ROWS), &mut *(&raw mut RING_MATCHED), &mut *(&raw mut RING_OP)) };
+    let pair = core::mem::size_of::<(i32, i32)>();
+    // The owed page rows, a pair each: at most one a changed op and the window's move.
+    if !rows.fit((old.k + new.k + 1) * pair) || !matched.fit(old.k) {
+        // Refused by the arc: nothing drawn; the ring stays as it was and the next frame draws it whole.
+        unsafe { PAGE_RING = None };
+        core::mem::swap(old, new);
+        return band;
+    }
+    // SAFETY: the room's run starts on a page, aligned for the pairs, and holds old.k + new.k + 1 of them (fitted above).
+    let owed = unsafe { core::slice::from_raw_parts_mut(rows.get_mut((old.k + new.k + 1) * pair).as_mut_ptr() as *mut (i32, i32), old.k + new.k + 1) };
+    let mut n = 0usize;
+    let cut = |r: (i32, i32)| (r.0.max(win.0), r.1.min(win.1));
+    match was {
+        Some((a, b, s0)) if (a, b) == (y0, y1) => {
+            // The rows coming into view.
+            let shown = (y0 + s0, y1 + s0);
+            let fresh = if sc > s0 { (shown.1.max(win.0), win.1) } else { (win.0, shown.0.min(win.1)) };
+            if fresh.0 < fresh.1 {
+                owed[n] = fresh;
+                n += 1;
+            }
+            // The ops that came, went or changed: their rows in the window.
+            let mt = matched.get_mut(old.k);
+            mt.fill(0);
+            for i in 0..new.k {
+                match (0..old.k).find(|&j| mt[j] == 0 && old.op(j) == new.op(i)) {
+                    Some(j) => mt[j] = 1,
+                    None => {
+                        let r = new.ops()[i].r;
+                        owed[n] = cut((r.y0, r.y1));
+                        n += 1;
+                    }
+                }
+            }
+            for j in 0..old.k {
+                if mt[j] == 0 {
+                    let r = old.ops()[j].r;
+                    owed[n] = cut((r.y0, r.y1));
+                    n += 1;
+                }
+            }
+        }
+        _ => {
+            owed[0] = win;
+            n = 1;
+        }
+    }
+    // The owed rows merged until disjoint (each merge takes one away, so this ends), the empty ones dropped.
+    let mut i = 0;
+    while i < n {
+        if owed[i].0 >= owed[i].1 {
+            owed[i] = owed[n - 1];
+            n -= 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut grew = false;
+        while j < n {
+            if owed[j].0 < owed[j].1 && owed[j].0 <= owed[i].1 && owed[i].0 <= owed[j].1 {
+                owed[i] = (owed[i].0.min(owed[j].0), owed[i].1.max(owed[j].1));
+                owed[j] = owed[n - 1];
+                n -= 1;
+                grew = true;
+            } else {
+                j += 1;
+            }
+        }
+        if !grew {
+            i += 1;
+        }
+    }
+    for &(a, b) in &owed[..n] {
+        // Each run of page rows that lands on consecutive ring rows (a run ends where the ring wraps).
+        let mut y = a;
+        while y < b {
+            let r = y0 + (y - y0).rem_euclid(h);
+            let len = (b - y).min(y1 - r);
+            let dy = r - y;
+            let rows_r = draw::Rect { x0: 0, y0: r, x1: width as i32, y1: r + len };
+            draw::clear(ring, width, rows_r);
+            for k in 0..new.k {
+                let o = new.ops()[k].r;
+                if o.y1 <= y || o.y0 >= y + len {
+                    continue;
+                }
+                if let Some(mv) = op_moved(new.op(k), dy, (y, y + len), opr) {
+                    unsafe { draw::CLIP = rows_r };
+                    page_op(mv, Some(&mut *ring), width, height);
+                }
+            }
+            y += len;
+        }
+    }
+    unsafe {
+        draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX };
+        PAGE_RING = Some((y0, y1, sc));
+    }
+    core::mem::swap(old, new);
+    if n > 0 || was != unsafe { PAGE_RING } { band } else { draw::Rect::EMPTY }
+}
+
+/// The ring shows nothing from now (the GPU stopped serving): the band it showed is owed, its lists start over.
+fn ring_frame_off(width: usize) -> draw::Rect {
+    unsafe {
+        let was = core::mem::replace(&mut *(&raw mut PAGE_RING), None);
+        RING_OLD.k = 0;
+        RING_OLD.n = 0;
+        was.map_or(draw::Rect::EMPTY, |(y0, y1, _)| draw::Rect { x0: 0, y0, x1: width as i32, y1 })
+    }
+}
+
+/// Without a ring (no GPU block, or the GPU not serving): the scroll band's ops into this frame's front list at the scroll, as the page's ops went before op 93 (op 20 first, then each op moved up by the scroll and cut to the band).
+fn ring_into_front(width: usize) {
+    let Some((y0, y1, sc)) = (unsafe { SCROLL_REQ }) else { return };
+    let (new, front, opr) = unsafe { (&*(&raw const RING_NEW), &mut *(&raw mut FRONT_NEW), &mut *(&raw mut RING_OP)) };
+    let band = draw::Rect { x0: 0, y0, x1: width as i32, y1 };
+    let mut b20 = [20u8, 0, 0, 0, 0];
+    b20[1..3].copy_from_slice(&(y0 as i16).to_le_bytes());
+    b20[3..5].copy_from_slice(&(y1 as i16).to_le_bytes());
+    let _ = front.push(&b20, band);
+    for k in 0..new.k {
+        let r = new.ops()[k].r;
+        let moved = draw::Rect { x0: r.x0, y0: r.y0 - sc, x1: r.x1, y1: r.y1 - sc }.intersect(band);
+        if moved.is_empty() {
+            continue;
+        }
+        if let Some(mv) = op_moved(new.op(k), -sc, (y0 + sc, y1 + sc), opr) {
+            let _ = front.push(mv, moved);
+        }
+    }
+}
+
 fn region_off(width: usize, height: usize) {
     unsafe {
+        PAGE_RING = None;
+        RING_OLD.k = 0;
+        RING_OLD.n = 0;
         REGION_ON = false;
         hit::region_gone();
         CLEAN_KEY = None;
@@ -8807,9 +9081,26 @@ extern "C" fn receive(grants: u64) -> ! {
             continue;
         }
         if op == 24 {
-            // Answered here, never queued: the wait is the reply (op 24 above). Another client's call waits behind it at most a refresh.
+            // Handed to the frame-wait thread (`frame_waiter`), never queued and never waited on here: the next call is taken at once. With no room for the entry (the arc refused), answered here as before, the wait the reply.
             let seen = FRAME_STARTS.load(Ordering::Acquire);
             let deadline = now() + freq() / 120;
+            wait24_lock();
+            let n = unsafe { WAIT24_N };
+            let room = unsafe { &mut *(&raw mut WAIT24) };
+            let kept = room.fit_keep((n + 1) * WAIT24_E, n * WAIT24_E);
+            if kept {
+                let e = &mut room.get_mut((n + 1) * WAIT24_E)[n * WAIT24_E..];
+                e[..32].copy_from_slice(&tok);
+                e[32..40].copy_from_slice(&seen.to_le_bytes());
+                e[40..48].copy_from_slice(&deadline.to_le_bytes());
+                unsafe { WAIT24_N = n + 1 };
+            }
+            wait24_unlock();
+            if kept {
+                WAIT24_BELL.fetch_add(1, Ordering::Release);
+                ferros_sys::wake(&WAIT24_BELL, 1);
+                continue;
+            }
             while FRAME_STARTS.load(Ordering::Acquire) == seen && now() < deadline {
                 ferros_sys::wait(&FRAME_STARTS, seen, deadline);
             }
@@ -9028,7 +9319,10 @@ fn server(grants: u64) -> ! {
     // The back buffer: the 16-bit canvas in its own region (8 bytes a pixel); the heap keeps its whole region.
     // With a GPU block at the start (GPU-COMPOSE.md step 6; owner, 2026-12-05: "don't put the CPU in the final compose path"), the canvas, the sprite arena (an open circle's text) and the wallpaper live in it, where the GPU composes and presents them (gpu.rs `deck`); without one (no GPU service at the start, after a jump) in the display's own regions, and NEON presents every frame for the display's life. Chosen here, once.
     let gblock = gpu::block_early(grants, width, height, core::mem::size_of::<WallHeld>());
-    unsafe { DECK_BLOCK = gblock.map_or(0, |b| b.0) };
+    unsafe {
+        DECK_BLOCK = gblock.map_or(0, |b| b.0);
+        RING_BUF = gblock.map_or(0, |(b, d)| b + d.ring);
+    }
     log.s(if gblock.is_some() { &b"display: the deck's frames: composed and presented on the GPU (its layers in the GPU block), NEON only until the GPU is ready\n"[..] } else { &b"display: the deck's frames: NEON (no GPU block at the start: no GPU service, as after a jump, or the pool too full)\n"[..] });
     log.flush();
     let back = match gblock {
@@ -9391,6 +9685,11 @@ fn server(grants: u64) -> ! {
         log.s(b"display: no vsync thread\n");
         log.flush();
     }
+    // Op 24's waits, off the receive thread (`frame_waiter`).
+    if ferros_sys::thread_spawn(frame_waiter, unsafe { &mut *(&raw mut FRAME_WAIT_STACK) }, 0) != 0 {
+        log.s(b"display: no frame-wait thread\n");
+        log.flush();
+    }
     if ferros_sys::thread_spawn(panel, unsafe { &mut *(&raw mut PANEL_STACK) }, grants) != 0 {
         log.s(b"display: no panel thread\n");
         log.flush();
@@ -9480,6 +9779,8 @@ fn server(grants: u64) -> ! {
                         REGION_REQ = None;
                         CLEAN_KEY = None;
                         PAGE_BAND = NO_BAND;
+                        SCROLL_REQ = None;
+                        SCROLLED = false;
                     }
                     // Only what the last frame drew needs clearing; the rest of the back buffer is still empty. Between frames (the clock's redraw), only the clip.
                     unsafe {
@@ -9496,9 +9797,21 @@ fn server(grants: u64) -> ! {
                 }
                 // The page's drawing ops (2 text, 3 rect, 16 disc, 19 turned text, 47 button, 48 slider, 49 radio, 50 checkbox; `page_op`): after a region op, kept for the front layer and drawn at the camera op, only where they changed (`front_frame`); otherwise drawn into the canvas now.
                 // A band op (20) sets the rows the ops after it are drawn in: kept in the front list in its place (its rectangle the band, so a band that moved redraws it), and the ops after it kept with their rectangles cut to it, one wholly outside it not kept at all.
+                // 93 `scroll band [y0 i16][y1 i16][scroll i32]` (2026-12-05, GPU-COMPOSE.md 6.14): a band as op 20 whose ops are in the page's own rows, the scroll added (the map's `Batch::scroll_band`); after a region op they are the ring's (`ring_frame`), drawn only where rows come into view.
+                Some(93) if m.len() >= 9 => {
+                    let band = band_of(m, width);
+                    unsafe {
+                        PAGE_BAND = band;
+                        SCROLL_REQ = Some((band.y0, band.y1, i32::from_le_bytes([m[5], m[6], m[7], m[8]])));
+                        SCROLLED = true;
+                    }
+                }
                 Some(20) if m.len() >= 5 => {
                     let band = band_of(m, width);
-                    unsafe { PAGE_BAND = band };
+                    unsafe {
+                        PAGE_BAND = band;
+                        SCROLLED = false;
+                    }
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     if collect && !unsafe { &mut *(&raw mut FRONT_NEW) }.push(m, band) {
                         out[0] = 2;
@@ -9507,7 +9820,14 @@ fn server(grants: u64) -> ! {
                 Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91) => {
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     let band = unsafe { PAGE_BAND };
-                    if collect {
+                    if collect && unsafe { SCROLLED } {
+                        // A scroll band's op: kept for the ring in the page's rows (`ring_frame`), its rectangle the page's.
+                        match page_op(m, None, width, height) {
+                            Some(r) if unsafe { &mut *(&raw mut RING_NEW) }.push(m, r) => {}
+                            Some(_) => out[0] = 2,
+                            None => out[0] = 1,
+                        }
+                    } else if collect {
                         let f = unsafe { &mut *(&raw mut FRONT_NEW) };
                         match page_op(m, None, width, height).map(|r| r.intersect(band)) {
                             // Wholly outside the band: nothing of it is ever drawn.
@@ -9534,9 +9854,16 @@ fn server(grants: u64) -> ! {
                         // An op wholly outside the band (or the clip) is skipped, as the front path does not keep it.
                         if !c.is_empty() {
                             unsafe { draw::CLIP = c };
-                            match page_op(m, Some(&mut *pixels), width, height) {
-                                Some(r) => unsafe { CUR_DMG = CUR_DMG.union(r.intersect(band).clip(width, height)) },
-                                None => out[0] = 1,
+                            // A scroll band's op drawn straight: moved up by the scroll first (none left of it in the band: nothing drawn).
+                            let moved = match unsafe { (SCROLLED, SCROLL_REQ) } {
+                                (true, Some((_, _, sc))) => op_moved(m, -sc, (c.y0 + sc, c.y1 + sc), unsafe { &mut *(&raw mut RING_OP) }),
+                                _ => Some(m),
+                            };
+                            if let Some(m) = moved {
+                                match page_op(m, Some(&mut *pixels), width, height) {
+                                    Some(r) => unsafe { CUR_DMG = CUR_DMG.union(r.intersect(band).clip(width, height)) },
+                                    None => out[0] = 1,
+                                }
                             }
                             unsafe { draw::CLIP = held };
                         }
@@ -9552,6 +9879,10 @@ fn server(grants: u64) -> ! {
                         REGION_REQ = Some(q);
                         FRONT_NEW.k = 0;
                         FRONT_NEW.n = 0;
+                        RING_NEW.k = 0;
+                        RING_NEW.n = 0;
+                        SCROLL_REQ = None;
+                        SCROLLED = false;
                         CANVAS_CAM = None;
                         PAGE_BAND = NO_BAND;
                     }
@@ -9853,7 +10184,18 @@ fn server(grants: u64) -> ! {
                                 remade = true;
                             }
                             let t_front = now();
-                            front_dmg = front_frame(front, width, height);
+                            // The scroll band's rows: a ring the GPU reads at the scroll when it composes the deck (`ring_frame`), else into the front at the scroll as before (`ring_into_front`). A change between the two: the ring's lists start over, and the front's diff clears what the front held of the page.
+                            let ring = RING_BUF != 0 && gpu::serving();
+                            if !ring {
+                                ring_into_front(width);
+                                if { PAGE_RING }.is_some() {
+                                    front_dmg = ring_frame_off(width);
+                                }
+                            }
+                            front_dmg = front_dmg.union(front_frame(front, width, height));
+                            if ring {
+                                front_dmg = front_dmg.union(ring_frame(width, height));
+                            }
                             front_us = ferros_sys::us_since(t_front);
                         },
                         (Some(q), None) => {
@@ -11042,7 +11384,15 @@ fn server(grants: u64) -> ! {
                                 for x in 0..width {
                                     let c = if x >= cl && x < cr { bw[x] } else { CLEAR };
                                     // The canvas with the wallpaper under it, as publish_band puts it.
-                                    let canvas = if unsafe { REGION_ON } { draw::under(unsafe { *(ARENA as *const u64).add(y * width + x) }, pixels[y * width + x]) } else { pixels[y * width + x] };
+                                    // A scrolled page's ring in front of the canvas on its rows, read at the scroll (`ring_frame`), as the deck's kernel reads it.
+                                    let mut under_px = pixels[y * width + x];
+                                    if let (true, Some((y0, y1, sc))) = unsafe { (REGION_ON, PAGE_RING) } {
+                                        if (y as i32) >= y0 && (y as i32) < y1 {
+                                            let row = y0 + (y as i32 - y0 + sc).rem_euclid(y1 - y0);
+                                            under_px = draw::under(unsafe { *(RING_BUF as *const u64).add(row as usize * width + x) }, under_px);
+                                        }
+                                    }
+                                    let canvas = if unsafe { REGION_ON } { draw::under(unsafe { *(ARENA as *const u64).add(y * width + x) }, under_px) } else { under_px };
                                     let scene = if unsafe { WALL_ON } { draw::under(canvas, unsafe { *(WALL_BUF as *const u64).add(y * width + x) }) } else { canvas };
                                     s[y * width + x] = glass_front(x, g, edge_px, c, scene & ((1 << 48) - 1));
                                 }

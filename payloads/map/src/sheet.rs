@@ -130,7 +130,8 @@ impl Sheet {
     pub fn rect(&self, b: &mut Batch, x0: i64, y0: i64, x1: i64, y1: i64, colour: u32) {
         // WHY the bounds: op 3's fields are unsigned (u16); a page sliding off either edge or scrolled past the top has its rectangles past the screen, and only the part on it can be sent. PROOF: a negative x or y cast to u16 wraps to the far side of the screen and draws there.
         let (a, z) = (x0.max(0), x1.min(self.w));
-        let (t, u) = (y0.max(0), y1.min(self.h));
+        // In a scroll band (`Batch::scroll_band`) the rows are the page's own, `dy` added, never cut to the screen: a card's rectangle is then the same bytes frame after frame however far it is scrolled (cut to the screen it changed every frame and the display drew it again). The page's rows are at or below the band's top, so its coordinates are not negative; the top bound is the field's.
+        let (t, u) = if b.scrolled { ((y0 + b.dy).max(0), (y1 + b.dy).min(u16::MAX as i64)) } else { (y0.max(0), y1.min(self.h)) };
         if a >= z || t > u {
             return;
         }

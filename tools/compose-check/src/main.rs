@@ -574,7 +574,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let k = gpu_deck::record();
     println!("the deck's kernel: {} words, peak {} registers", k.words.len(), k.peak);
     let n = W * H;
-    let (front_at, blue_at, canvas_at, text_at, wall_at, phase_at) = (0usize, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 5 << 20);
+    let (front_at, blue_at, canvas_at, text_at, wall_at, phase_at, ring_at) = (0usize, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 5 << 20, 6 << 20);
     let (plight_at, pcode_at) = (8 << 20, (8 << 20) + (256 << 10));
     let mut mem = Memory { base: VA, bytes: vec![0; (8 << 20) + (512 << 10)] };
     pres.put(&mut mem, plight_at, pcode_at, (8 << 20) + (384 << 10));
@@ -607,6 +607,9 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let canvas: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
     let text: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
     let wall: Vec<u64> = (0..n).map(|_| pm(&mut s) | 0xFFFF << 48).collect();
+    let ring: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
+    // The ring's rows and the scroll's place in it.
+    let (ry0, ry1, ro) = (8usize, 30usize, 7usize);
     let put = |mem: &mut Memory, at: usize, v: &[u64]| {
         for (i, w) in v.iter().enumerate() {
             mem.bytes[at + 8 * i..at + 8 * i + 8].copy_from_slice(&w.to_le_bytes());
@@ -616,12 +619,13 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     put(&mut mem, canvas_at, &canvas);
     put(&mut mem, text_at, &text);
     put(&mut mem, wall_at, &wall);
+    put(&mut mem, ring_at, &ring);
     for y in 0..16 {
         mem.bytes[blue_at + 16 * y..blue_at + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
     }
     let (x0, y0, x1, y1) = (5usize, 2usize, 93usize, 37usize);
     let (mut wrong, mut far, mut outside) = (0usize, 0u32, 0usize);
-    for (layers, phase, cm) in [(0u64, 0usize, 0b111u32), (1, 1, 0b111), (2, 2, 0b110), (3, 3, 0b111)] {
+    for (layers, phase, cm) in [(0u64, 0usize, 0b111u32), (1, 1, 0b111), (2, 2, 0b110), (3, 3, 0b111), (4, 0, 0b111), (7, 1, 0b111)] {
         let marker = 0x5A5A_5A5Au32;
         for i in 0..n {
             mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
@@ -639,6 +643,8 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         u[ds::TEXT as usize] = VA + text_at as u64;
         u[ds::WALL as usize] = VA + wall_at as u64;
         u[ds::LAYERS as usize] = layers;
+        u[ds::RING as usize] = VA + ring_at as u64;
+        u[ds::RINGB as usize] = (ry0 as u64 | (ry1 as u64) << 16) | (ro as u64) << 32;
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
         let ns = gpu_layout::SET_SLOTS as usize;
@@ -656,12 +662,23 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                     outside += (got != marker) as usize;
                     continue;
                 }
-                let mut p = canvas[i];
-                if layers & 1 != 0 {
-                    p = under16(text[i], p);
-                }
-                if layers & 2 != 0 {
-                    p = under16(p, wall[i]);
+                // Front to back from an empty accumulator, each layer only while it is not opaque (the kernel's order and its early stops), nothing where the front covers the pixel whole.
+                let mut p = 0u64;
+                let open = |p: u64| p >> 48 < 0xFFFF;
+                if front[i] >> 49 != 0 {
+                    if layers & 1 != 0 {
+                        p = text[i];
+                    }
+                    if layers & 4 != 0 && y >= ry0 && y < ry1 && open(p) {
+                        let row = ry0 + (y - ry0 + ro) % (ry1 - ry0);
+                        p = under16(p, ring[row * W + x]);
+                    }
+                    if open(p) {
+                        p = under16(p, canvas[i]);
+                    }
+                    if layers & 2 != 0 && open(p) {
+                        p = under16(p, wall[i]);
+                    }
                 }
                 let f = front[i];
                 let t = f >> 49;

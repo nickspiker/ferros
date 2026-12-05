@@ -2,7 +2,7 @@
 //! The CPU still draws the deck's layers (the canvas: the circles, the pucks, the scene; an open circle's front layer, its text; the wallpaper), each in the display's GPU block (gpu_layout.rs `deck_layout`), and the GPU composes them and presents every frame the deck shows: no NEON in the final compose path.
 //! One invocation a pixel of the owed rect, 16 neighbouring pixels a warp, as the step 2 kernel. Each pixel, front to back:
 //! 0. The front layer (the glass's edge, the hole's knockout, the bars), as the step 2 kernel reads it (gpu.rs `front_row`).
-//! 1. The scene: an open circle's text (when one is up) in front of the canvas, the wallpaper (when there is one) under both, each `under` the accumulator (draw.rs `under`, neon.rs `under2`: each channel the front's plus the back's times what the front leaves, (65535 − α), over 65535, rounded as `under2` rounds, held at 65535 as its saturating add holds it).
+//! 1. The scene: an open circle's text (when one is up) in front of a scrolled page's ring (its rows read at the scroll, 6.14) in front of the canvas, the wallpaper (when there is one) under all, each `under` the accumulator (draw.rs `under`, neon.rs `under2`: each channel the front's plus the back's times what the front leaves, (65535 − α), over 65535, rounded as `under2` rounds, held at 65535 as its saturating add holds it).
 //! 2. The scene under the front, as the step 2 kernel: `PASS` sends the scene out whole; else each channel the front's plus the scene's by what still shows (Q14), the front's no-dither bit.
 //! 3. The present (gpu_kernel.rs `present`, the room's set alone): the light, the matrix, the roll-off on the pixel's norm, the code, the dither, the pack.
 //!
@@ -47,15 +47,31 @@ pub fn record() -> Compiled {
     let zero = U::splat(0);
     let text_on: M = (layers & U::splat(1)).ne(zero);
     let wall_on: M = (layers & U::splat(2)).ne(zero);
+    let ring_on: M = (layers & U::splat(4)).ne(zero);
+    let (rb, ro) = (ssa::uniform(slot::RINGB, 0), ssa::uniform(slot::RINGB, 1));
+    let (ry0, ry1) = (rb & low, rb >> 16);
     ssa::when(x.lt(x1), (), || {
         // 0. The front.
         let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
-        // 1. The scene: the canvas, the text in front of it, the wallpaper under both.
-        let canvas = (ssa::load(slot::CANVAS, at, 3, 0), ssa::load(slot::CANVAS, at, 3, 4));
-        let p = ssa::when(text_on, canvas, || under((ssa::load(slot::TEXT, at, 3, 0), ssa::load(slot::TEXT, at, 3, 4)), canvas));
-        let p = ssa::when(wall_on, p, || under(p, (ssa::load(slot::WALL, at, 3, 0), ssa::load(slot::WALL, at, 3, 4))));
-        // 2. Under the front: `PASS` sends the scene out whole (the canvas's fourth lane is its α, not flags: dithered); else each channel the front's plus the scene's by what shows (Q14), the front's no-dither bit.
+        // 1. The scene, front to back from an empty accumulator (AGENT.md "Compositing": opaque stops the walk): the text, the scrolled page's ring on its rows, the canvas, the wallpaper, each read only where what is in front of it still lets something thru (a warp whose pixels are all opaque reads nothing behind), and nothing of it where the front layer covers the pixel whole.
+        // The ring: glass row y reads ring row y0 + (y − y0 + o) mod (y1 − y0), o in [0, y1 − y0), so the sum is under twice the band and one subtraction wraps it.
         let t = fhi >> 17;
+        let empty = (zero, zero);
+        let open = |a: (U, U)| (a.1 >> 16).lt(low);
+        let in_ring: M = ring_on & y.ge(ry0) & y.lt(ry1);
+        let p = ssa::when(t.ne(zero), empty, || {
+            let acc = ssa::when(text_on, empty, || (ssa::load(slot::TEXT, at, 3, 0), ssa::load(slot::TEXT, at, 3, 4)));
+            let acc = ssa::when(in_ring & open(acc), acc, || {
+                let r = y - ry0 + ro;
+                let hh = ry1 - ry0;
+                let row = ry0 + U::select(r.ge(hh), r - hh, r);
+                let i = row.wrapping_mul(w) + x;
+                under(acc, (ssa::load(slot::RING, i, 3, 0), ssa::load(slot::RING, i, 3, 4)))
+            });
+            let acc = ssa::when(open(acc), acc, || under(acc, (ssa::load(slot::CANVAS, at, 3, 0), ssa::load(slot::CANVAS, at, 3, 4))));
+            ssa::when(wall_on & open(acc), acc, || under(acc, (ssa::load(slot::WALL, at, 3, 0), ssa::load(slot::WALL, at, 3, 4))))
+        });
+        // 2. Under the front: `PASS` sends the scene out whole (the canvas's fourth lane is its α, not flags: dithered); else each channel the front's plus the scene's by what shows (Q14), the front's no-dither bit.
         let pass = t.eq(U::splat(0x7FFF));
         let ch = |f: U, s: U| U::select(pass, s, f + (s.wrapping_mul(t) >> 14));
         let cr = ch(flo & low, p.0 & low);

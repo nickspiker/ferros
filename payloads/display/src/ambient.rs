@@ -123,11 +123,11 @@ const LEAK_TO_G8: f32 = 1. / (1 << 5) as f32;
 const LEAK_NITS: f32 = crate::HBM_NITS;
 /// The window the grid was read with: Google's 1.6 ms integration at SYNC_DELAY 124 (338 µs after VSYNC), on the panel's lit plateau, in nanoseconds (the AoC report's raw float 8 at HBM).
 const LEAK_ITIME: f32 = 1_600_000.;
-/// The panel's light at the sensor in the chip block's window as a share of the plateau's (2026-12-05, the sensors agent's fine sweep, keys/husky/cal-2026-12-05/blank-sweep-fine.txt, docs/SENSORS.md "ferros drives the TMD3719" step 3): the production window integrates 382 µs from 3852 µs after VSYNC (SYNC_DELAY 1420), inside the panel's emission dip, where a white panel gave 28 to 33 counts against 72 on the plateau and 5.5 black with a 0.1 ms window, three eighths.
+/// The panel's light at the sensor in the chip block's window as a share of the plateau's (2026-12-05, the sensors agent, commit c0a99edd, SENSORS.md "ferros drives the TMD3719"): the window integrates 149 µs from 135 oscillator cycles after TE2's rise (ASTEP 54), inside the panel's dark slot now that TE2 is fixed (DISPLAY-CALIB.md "Emission duty" section 5), where a white panel at the top code adds about 2 percent of its lit level (12 to 14 clear counts an integration at gain code 8 against black's 8.5 to 9.3, lit about 220). 1/64 (1.6 percent) is the nearest power of two to the 2 percent measured. Until then 3/8, the 382 µs window at 3852 µs in the wandering slot.
 /// It holds for that window only: a sensors process that moves the window (the block carries its SYNC_DELAY, said on the console at each change, `thread`) makes it wrong until it is measured again there.
-const DIP_SHARE: f32 = 3. / (1 << 3) as f32;
+const DIP_SHARE: f32 = 1. / (1 << 6) as f32;
 /// The sync delay `DIP_SHARE` was measured at, in oscillator cycles.
-const DIP_DELAY: u16 = 1420;
+const DIP_DELAY: u16 = 135;
 
 /// The counts' weight (`weight`): a channel's quanta (quarter counts at its own gain, after the leak) through ½(1 + tanh((q − `Q_MID`) / `Q_SCALE`)), each channel's weight multiplied. C∞, no clamp: 0.5 at 16 quanta (4 counts, a quantisation step of 6 percent), 0.98 at 32, 0.02 at 0 and nothing below. The product makes the weakest channel rule (blue, in a warm dim room).
 const Q_MID: f32 = (1 << 4) as f32;
@@ -341,7 +341,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
         if chip.sync_delay != delay_said {
             delay_said = chip.sync_delay;
             let mut l = Line { buf: [0; 1 << 9], n: 0 };
-            let _ = core::fmt::write(&mut l, format_args!("display: ambient: the chip's window at SYNC_DELAY A#{} ({} us after VSYNC), A#{} ns; the panel's leak taken at three eighths of its plateau, measured at SYNC_DELAY A#{}{}\n", chip.sync_delay, (chip.sync_delay as f32 * OSC_NS * (1. / 1000.)) as u32, itime as u32, DIP_DELAY, if chip.sync_delay == DIP_DELAY { "" } else { ": NOT this window, the leak is off until measured here" }));
+            let _ = core::fmt::write(&mut l, format_args!("display: ambient: the chip's window at SYNC_DELAY A#{} ({} us after VSYNC), A#{} ns; ASTEP A#{} ATIME A#{}; the panel's leak taken at 1/64 of its plateau, measured at SYNC_DELAY A#{}{}\n", chip.sync_delay, (chip.sync_delay as f32 * OSC_NS * (1. / 1000.)) as u32, itime as u32, chip.astep, chip.atime, DIP_DELAY, if chip.sync_delay == DIP_DELAY { "" } else { ": NOT this window, the leak is off until measured here" }));
             say(&l.buf[..l.n]);
         }
         let rgb: [f32; 3] = core::array::from_fn(|r| (0..4).map(|c| TO_VSF[r][c] * amb[c]).sum());

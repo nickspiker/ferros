@@ -867,12 +867,16 @@ impl Write for Line {
 /// It grows as a frame needs (founding rule 3; until 2026-11-24 it was 4 KiB and an op past that was dropped without a word), and the display takes it at its length (its `Room`s).
 struct Batch {
     b: Vec<u8>,
+    /// Added to every drawing op's y while a scroll band is open (`scroll_band`): the page's own coordinates, the scroll kept out of the ops so a scrolled page sends the same bytes frame after frame and the display draws only the rows coming into view (2026-12-05, GPU-COMPOSE.md 6.14).
+    dy: i64,
+    /// A scroll band is open (`scroll_band` to the next `band`).
+    scrolled: bool,
 }
 impl Batch {
     fn new() -> Batch {
         let mut b = Vec::with_capacity(1 << 12);
         b.push(15);
-        Batch { b }
+        Batch { b, dy: 0, scrolled: false }
     }
     fn op(&mut self, bytes: &[u8]) {
         // An op's length is the batch's u16 (an op is at most a line of text and its fields, hundreds of bytes).
@@ -883,6 +887,7 @@ impl Batch {
     fn text(&mut self, x: i64, y: i64, px: u16, colour: u32, align: u8, t: &str) {
         let mut m = [0u8; 1 << 8];
         m[0] = 2;
+        let y = y + self.dy;
         // Signed, as the display reads them (a page sliding off the left edge has its text at negative x); the clamp is the field's own range.
         m[1..3].copy_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
         m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
@@ -898,6 +903,7 @@ impl Batch {
     fn turned(&mut self, x: i64, y: i64, px: u16, colour: u32, alpha: u8, c: i16, s: i16, t: &str) {
         let mut m = [0u8; 1 << 8];
         m[0] = 19;
+        let y = y + self.dy;
         // Signed, as the display reads them; the clamps are the fields' own ranges (a title riding off the screen can have its centre past the edge).
         m[1..3].copy_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
         m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
@@ -924,6 +930,8 @@ impl Batch {
     }
     /// The rows the page ops after this are drawn in (display op 20): the open page's band under its titles, so the list scrolled up goes under the title band and is never drawn thru it (owner, 2026-11-28).
     fn band(&mut self, y0: i64, y1: i64) {
+        self.dy = 0;
+        self.scrolled = false;
         let mut m = [0u8; 5];
         m[0] = 20;
         // The clamps are the fields' own ranges, as for every op the display reads.
@@ -931,10 +939,24 @@ impl Batch {
         m[3..5].copy_from_slice(&(y1.clamp(-32768, 32767) as i16).to_le_bytes());
         self.op(&m);
     }
+    /// A scroll band (display op 93, 2026-12-05, GPU-COMPOSE.md 6.14): the rows `y0` to `y1` the ops after it are drawn in, as op 20, and the page's scroll `s` kept out of them: each op after it carries its y plus `s mod 2^14` (`dy`), the display drawing at that less the same, so a page scrolled by a finger sends the same ops frame after frame and the display keeps them drawn, only the rows coming into view drawn anew. Mod 2^14 so a long page's coordinates stay inside the ops' 16-bit fields (a jump of the base redraws the band once). Closed by the next `band`.
+    fn scroll_band(&mut self, y0: i64, y1: i64, s: i64) {
+        let rel = s.rem_euclid(1 << 14);
+        let mut m = [0u8; 9];
+        m[0] = 93;
+        // The clamps are the fields' own ranges, as for every op the display reads.
+        m[1..3].copy_from_slice(&(y0.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[3..5].copy_from_slice(&(y1.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[5..9].copy_from_slice(&(rel as i32).to_le_bytes());
+        self.op(&m);
+        self.dy = rel;
+        self.scrolled = true;
+    }
     /// The ferros logo (display op 91), upright, in a circle of radius `r` at (x, y): the page picker's head (owner, 2026-11-28: "at the top of the settings trunk/root/menu, whatever, just put the ferros logo up top, no words").
     fn logo(&mut self, x: i64, y: i64, r: i64) {
         let mut m = [0u8; 7];
         m[0] = 91;
+        let y = y + self.dy;
         m[1..3].copy_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
         m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
         m[5..7].copy_from_slice(&(r.clamp(0, 65535) as u16).to_le_bytes());
@@ -944,6 +966,7 @@ impl Batch {
     fn dial(&mut self, x: i64, y: i64, r: i64, list: &[u8]) {
         let mut m = Vec::with_capacity(7 + list.len());
         m.push(92);
+        let y = y + self.dy;
         // The clamps are the fields' own ranges, as for every op the display reads.
         m.extend_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
         m.extend_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
@@ -954,6 +977,7 @@ impl Batch {
     fn disc(&mut self, x: i64, y: i64, r: i64, colour: u32) {
         let mut m = [0u8; 11];
         m[0] = 16;
+        let y = y + self.dy;
         m[1..3].copy_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
         m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
         m[5..7].copy_from_slice(&(r.clamp(0, 65535) as u16).to_le_bytes());
@@ -965,6 +989,7 @@ impl Batch {
     fn button(&mut self, cx: i64, cy: i64, w: i64, h: i64, px: i64, look: [u32; 4], t: &str) {
         let mut m = [0u8; 1 << 8];
         m[0] = 47;
+        let cy = cy + self.dy;
         // The clamps are the fields' own ranges, as for every op the display reads (a page sliding off an edge has its buttons past it).
         m[1..3].copy_from_slice(&(cx.clamp(-32768, 32767) as i16).to_le_bytes());
         m[3..5].copy_from_slice(&(cy.clamp(-32768, 32767) as i16).to_le_bytes());
@@ -984,6 +1009,7 @@ impl Batch {
     fn slider(&mut self, x0: i64, x1: i64, y: i64, tr: i64, kr: i64, t: f64, left: u32, right: u32, knob: u32) {
         let mut m = [0u8; 25];
         m[0] = 48;
+        let y = y + self.dy;
         for (k, &v) in [x0, x1, y].iter().enumerate() {
             m[1 + 2 * k..3 + 2 * k].copy_from_slice(&(v.clamp(-32768, 32767) as i16).to_le_bytes());
         }
@@ -1001,6 +1027,7 @@ impl Batch {
     fn mark(&mut self, op: u8, cx: i64, cy: i64, px: i64, mark: i64, sw: i64, state: u8, colours: [u32; 4], t: &str) {
         let mut m = [0u8; 1 << 8];
         m[0] = op;
+        let cy = cy + self.dy;
         m[1..3].copy_from_slice(&(cx.clamp(-32768, 32767) as i16).to_le_bytes());
         m[3..5].copy_from_slice(&(cy.clamp(-32768, 32767) as i16).to_le_bytes());
         m[5..7].copy_from_slice(&(px.clamp(0, 65535) as u16).to_le_bytes());
@@ -1020,6 +1047,9 @@ impl Batch {
         call(display, &self.b, &mut r);
     }
 }
+
+/// An open page's frames while something moves (`Map::draw`): [frames, build ticks, call ticks, worst build, worst call].
+static mut PAGE_FRAMES: [u64; 5] = [0; 5];
 
 /// FERROS_MAP_START=crowd's extra circles (`Map::crowd`): x, y, r in world units, and how many.
 static mut CROWD: ([i64; 256], [i64; 256], [i64; 256], usize) = ([0; 256], [0; 256], [0; 256], 0);
@@ -3727,6 +3757,7 @@ impl Map {
     /// Draw the frame: the overlay for the view first (what is sent first is on top), then the scene under it through the camera. The one circle is the system's: the device's settings.
     /// Landed on an open circle, the frame is its region (COMPOSITOR.md "The open circle is an app's region"): the ground and the scene made once by the display, the page in front of them, only what changed drawn and published. Flying, or on the plane, every frame is drawn whole.
     fn draw(&mut self) {
+        let t_draw0 = ferros_sys::now();
         let mut b = Batch::new();
         // Off the permissions page, its "since you last looked" is let go: the next visit looks again.
         if !(matches!(self.view, View::Open(0)) && PAGES[self.page] == "permissions") {
@@ -3770,7 +3801,28 @@ impl Map {
         let mut cam = self.cam.op(true);
         cam[13] |= ((self.touching || self.settling) as u8) << 1;
         b.op(&cam);
+        let t_send = ferros_sys::now();
         b.send(self.display);
+        // Measuring an open page's frames while something moves (2026-12-05, GPU-COMPOSE.md 6.14): every 128, the page's build (layout and ops) and the display's call, mean and worst, µs.
+        if region && (self.touching || self.settling) {
+            let (build, call) = (t_send - t_draw0, ferros_sys::now() - t_send);
+            unsafe {
+                let m = &mut *(&raw mut PAGE_FRAMES);
+                m[0] += 1;
+                m[1] += build;
+                m[2] += call;
+                m[3] = m[3].max(build);
+                m[4] = m[4].max(call);
+                if m[0] == 128 {
+                    let f = ferros_sys::freq();
+                    let us = |t: u64| t * 1_000_000 / f;
+                    let mut l = Line::new();
+                    let _ = write!(l, "map: page, 128 moving frames: build {} us (worst {}), the display's call {} us (worst {})\n", us(m[1] / 128), us(m[3]), us(m[2] / 128), us(m[4]));
+                    console(self.grants, l.as_str().as_bytes());
+                    *m = [0; 5];
+                }
+            }
+        }
         // What the display's canvas holds now: this plane frame, or on an open circle no plane frame at all.
         self.plane_drawn = (self.view == View::Map).then_some(self.cam);
         // Development builds: the deck at rest under a camera not said before, said with the screen it is for and the circles' extent on it, so a deck that comes back in the wrong place says where it is (2026-11-22, the Pro's deck half a screen high after a jump).
@@ -3975,7 +4027,8 @@ impl Map {
         self.push_row(cx - span / 2, cx + span / 2, title_y - uu(2, 1), title_y + uu(1, 1), Choice::Picker);
         // The title band is the page's ground, opaque (owner, 2026-11-28: the permissions page's scrolled rows drew thru the title): the page's rows were laid out from its band's top less the scroll and sent whole wherever that put them, the titles' text the only thing over them and nothing between, so a row scrolled up drew in the title's rows and, past the circle's top, over the wallpaper. The display now draws what follows only from the band's top to the circle's foot (op 20), and a row's tap counts only there.
         let (_, band_top, _) = self.bands();
-        b.band(band_top, cy + r);
+        // The page's rows scroll in their band (op 93): what a vertical drag moves (`vscroll`) kept out of the ops.
+        b.scroll_band(band_top, cy + r, self.vscroll());
         let taps = self.rows.len();
         if self.picker {
             self.draw_picker(b, cx);
@@ -4011,6 +4064,9 @@ impl Map {
         if !region {
             b.band(-32768, 32767);
             b.disc(cx, cy, r, self.ground_now());
+        } else {
+            // The scroll band closed, its rows still the band (op 20): whatever is drawn after the page is clipped as before and not scrolled.
+            b.band(band_top, cy + r);
         }
     }
 

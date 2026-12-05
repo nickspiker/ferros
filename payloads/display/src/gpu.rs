@@ -464,7 +464,12 @@ pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Op
 
 /// The deck's frames on the GPU (GPU-COMPOSE.md step 6; owner, 2026-12-05: no CPU in the final compose path): rect `r` of the phases `mask` names composed from the front layer, an open circle's text (`text`, its pixel 0's address, or 0), the canvas (`canvas`) and the wallpaper (`wall`, or 0), and presented, one job a phase, waited for; the hit map's rows written on the CPU while the jobs run.
 /// False when the GPU is not serving (not yet ready at the display's start, after a jump, op 86 off, a failed job: the caller presents on NEON) or a layer lies outside the block (the display's start found no block). No crossover: the deck is the GPU's whenever it serves.
-pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, wall: usize) -> bool {
+/// Whether the GPU composes the deck now (`deck` would take a frame): the switch on, the service ready, the deck's kernel loaded and the layers in the block.
+pub fn serving() -> bool {
+    ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY && unsafe { (*(&raw const DECK)).is_some() && (*(&raw const CTX)).as_ref().is_some_and(|c| c.dkernel.is_some()) }
+}
+
+pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, wall: usize, ring: Option<(usize, i32, i32, i32)>) -> bool {
     if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || r.is_empty() {
         return false;
     }
@@ -474,7 +479,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // Each layer's GPU address: inside the block, or this frame is NEON's.
     let Some(d) = (unsafe { *(&raw const DECK) }) else { return false };
     let inside = |a: usize| a >= c.block && a + d.layer <= c.block + (1 << d.log2);
-    if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) {
+    if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) || ring.is_some_and(|g| !inside(g.0)) {
         return false;
     }
     let t0 = ferros_sys::now();
@@ -495,7 +500,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     u[dslot::CANVAS as usize] = gva(canvas);
     u[dslot::TEXT as usize] = gva(text);
     u[dslot::WALL as usize] = gva(wall);
-    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1;
+    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2;
+    if let Some((a, y0, y1, o)) = ring {
+        u[dslot::RING as usize] = gva(a);
+        u[dslot::RINGB as usize] = (y0 as u64 | (y1 as u64) << 16) | (o as u64) << 32;
+    }
     present_words(c, &mut u, dslot::PLIGHT, dslot::PCODE, Some(dslot::SET), None, None);
     let nu = dslot::RESERVED as usize + kernel::D_CONSTS.len();
     u[dslot::RESERVED as usize..nu].copy_from_slice(kernel::D_CONSTS);
@@ -515,7 +524,6 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             None => break,
         }
     }
-    let t_sub = ferros_sys::now();
     // The hit map's rows while the jobs run (main.rs `publish_band` wrote them with its first phase).
     hit::refresh(width, height, r);
     let t_hits = ferros_sys::now();
