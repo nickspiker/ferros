@@ -407,7 +407,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::DisplayWhite => "स्क्रीन का सफ़ेद",
         Msg::WhiteAbsolute => "निरपेक्ष",
         Msg::WhiteAmbient => "रंग",
-        Msg::WhitePaper => "काग़ज़",
+        Msg::WhiteRelative => "सापेक्ष",
         // ---- Developer ----
         Msg::TemporalDither => "टेम्पोरल डिदर",
         Msg::LightScope => "रोशनी स्कोप",

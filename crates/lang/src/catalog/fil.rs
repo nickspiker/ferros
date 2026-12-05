@@ -407,7 +407,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::DisplayWhite => "ang puti ng screen",
         Msg::WhiteAbsolute => "absoluto",
         Msg::WhiteAmbient => "kulay",
-        Msg::WhitePaper => "papel",
+        Msg::WhiteRelative => "relatibo",
         // ---- Developer ----
         Msg::TemporalDither => "temporal dither",
         Msg::LightScope => "light scope",

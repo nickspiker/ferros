@@ -407,7 +407,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::DisplayWhite => "ekranın beyazı",
         Msg::WhiteAbsolute => "mutlak",
         Msg::WhiteAmbient => "renk",
-        Msg::WhitePaper => "kâğıt",
+        Msg::WhiteRelative => "göreli",
         // ---- Developer ----
         Msg::TemporalDither => "zamansal dither",
         Msg::LightScope => "ışık skopu",

@@ -4393,11 +4393,11 @@ impl Map {
                 split(b, &mut y);
                 // Brightness: a typed setting (typed.rs), continuous, dimmest on the left, dragged or tapped (owner, 2026-11-08: "sliders (for brightness)", "why's brightness not continuous?"); the brightness ring's tap opens this page, and its drag down sets the same preference (QUICK.md "Quick pages").
                 typed_row(self, b, &mut y, typed::BRIGHTNESS);
-                // The display's white (preference 11; owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"): absolute (E at the set stop, the default), the room's white point, or its white point and brightness, as a sheet of paper in the room; estimated and applied by the display (its ambient.rs, SETTINGS.md "The display's white").
+                // The display's white (preference 11; owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"): absolute (E at the set stop, the default), the room's white point, or its white point and brightness (relative: as a sheet of paper in the room's light); estimated and applied by the display (its ambient.rs, SETTINGS.md "The display's white").
                 split(b, &mut y);
                 label(b, &mut y, tr(Msg::DisplayWhite));
                 let now_w = ferros_sys::pref(ferros_sys::PREF_WHITE) as usize;
-                radios(self, b, &mut y, &[tr(Msg::WhiteAbsolute), tr(Msg::WhiteAmbient), tr(Msg::WhitePaper)], now_w, &|i| Choice::White(i as u8));
+                radios(self, b, &mut y, &[tr(Msg::WhiteAbsolute), tr(Msg::WhiteAmbient), tr(Msg::WhiteRelative)], now_w, &|i| Choice::White(i as u8));
                 split(b, &mut y);
                 // The UI scale, half to twice, as a pinch on the page sets it.
                 row(self, b, &mut y, small, grey(), tr(Msg::Scale), None);

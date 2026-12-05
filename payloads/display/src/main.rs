@@ -1633,7 +1633,7 @@ fn brightness(v: u8) -> (f32, f32, bool, u16) {
     brightness_f(v as f32)
 }
 
-/// `brightness` for any number of 32nds of a stop, whole or not: the paper white's (ambient.rs `target`).
+/// `brightness` for any number of 32nds of a stop, whole or not: the relative white's (ambient.rs `target`).
 fn brightness_f(v: f32) -> (f32, f32, bool, u16) {
     // akita's AK3B by husky's law (owner, 2026-11-08: "Why are we restricting full power mode?"): the brightest white half the panel's peak (its high brightness mode, 1400 cd/m²), the panel following the brightness down to its floor, every finer step in the pixels.
     if ferros_sys::akita() {
@@ -11731,7 +11731,7 @@ fn server(grants: u64) -> ! {
             applied = want;
             let (white, peak_e, hbm, dbv) = brightness_f(want.v);
             let t_rb = now();
-            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The room's white is under the set stop only at the slider's bottom (`ambient::target`, paper with no floor), where the set stop's white (2.3 cd/m²) is far under the panel's floor peak (an eighth of HBM); elsewhere the panel's peak is at least the set stop's: either way their white keeps its headroom.
+            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The room's white is under the set stop only at the slider's bottom (`ambient::target`, the relative white with no floor), where the set stop's white (2.3 cd/m²) is far under the panel's floor peak (an eighth of HBM); elsewhere the panel's peak is at least the set stop's: either way their white keeps its headroom.
             let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
             let o = odt::odt();
             let ad = want.adapt();
@@ -11772,7 +11772,7 @@ fn server(grants: u64) -> ! {
                 log.dec(b as u64);
                 if wm != ferros_sys::WHITE_ABSOLUTE {
                     // The room's part: the white in 32nds of a stop (Q4), the cone gains in 2^-10.
-                    log.s(if wm == ferros_sys::WHITE_PAPER { b", paper at " } else { b", colour at " });
+                    log.s(if wm == ferros_sys::WHITE_RELATIVE { b", relative at " } else { b", colour at " });
                     log.dec((want.v * (1 << 4) as f32) as u64);
                     log.s(b" Q4, gains ");
                     for g in want.gains {

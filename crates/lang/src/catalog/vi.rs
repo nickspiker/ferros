@@ -407,7 +407,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::DisplayWhite => "màu trắng của màn hình",
         Msg::WhiteAbsolute => "tuyệt đối",
         Msg::WhiteAmbient => "màu",
-        Msg::WhitePaper => "giấy",
+        Msg::WhiteRelative => "tương đối",
         // ---- Developer ----
         Msg::TemporalDither => "dither theo thời gian",
         Msg::LightScope => "máy soi ánh sáng",

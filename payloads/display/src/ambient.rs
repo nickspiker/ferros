@@ -1,6 +1,6 @@
 //! The room's light and the display's white (owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"; SETTINGS.md "The display's white", COMPOSITOR.md "The room's white").
 //!
-//! Preference 11 (`PREF_WHITE`) picks one of three: absolute (E at the set stop, as always), the room's white point (a von Kries adaptation from E to the room's white in front of the ODT), or the white point and the white's level ("paper": the white at the illuminance over π, as a sheet of paper in the room, never below the stop the person set).
+//! Preference 11 (`PREF_WHITE`) picks one of three: absolute (E at the set stop, as always), the room's white point (a von Kries adaptation from E to the room's white in front of the ODT), or the white point and the white's level ("relative": the white at the illuminance over π, as a sheet of paper in the room, the brightness slider set aside).
 //!
 //! The estimate, on a thread of its own (`thread`), asleep on the light mailbox's sequence word (a push wake at each publish, never a timer): on each new raw sample of the TMD3719 under the glass (the AoC's report, USF type 54; docs/SENSORS.md "The light mailbox"), each channel to gain 8 by its gain, the panel's own light at the sensor taken off (`leak`: the measured leak kernel times what the panel shows in that square centimetre now, at its brightness), then the measured 3 by 4 matrix to VSF RGB (`TO_VSF`), with a weight (`weight`) that lets go toward E where the counts are too few to trust or the light is a filament's.
 //! The adaptation, in the render thread's pass (main.rs, where the brightness preference sets the present): the cone gains and the white from `target`, every change taken (present.rs: the present stage's matrix and roll-off, no bake and no app told), applied from the next composed frame; nothing animated, no ramp, no timer, no gate.
@@ -99,10 +99,8 @@ const Q_SCALE: f32 = (1 << 3) as f32;
 /// The infrared's weight: 1 / (1 + e^((ir − `IR_MID`) · `IR_SLOPE`)) on the AoC's IR ratio, raw float 11 counted from 0 (the owner's note said float 10, which is the report's second copy of the lux; float 11 is the one that rises under a filament). Measured 2026-12-04: 4.5 to 4.9 under the filament at full and its first steps down (2.5 and 0.54 to 0.61 at its dimmest), 1.3 to 1.5 under the fake tungsten LED, under 0.5 under every LED daylight, negative under the red and green panels. So 0.98 at 1.5, 0.5 at 2, 0.02 at 2.5: the matrix holds for every LED and gives way where a filament's IR would bend it, until the bus route gives the IR term. The dimmest filament steps read under it (the ratio is the AoC's, and falls with the light); the wide over clear ratio (2.1 to 6 under the filament, 0.44 to 0.56 under every LED) told them apart at every level and is logged beside it.
 const IR_MID: f32 = 2.;
 const IR_SLOPE: f32 = (1 << 3) as f32;
-/// The paper white's softness at the person's floor and at the top, in stops (`target`): the softplus (x + √(x² + h²)) / 2 that keeps it above the floor and under the top with no kink at either. It lifts the white h/2 (a 16th of a stop) over the floor where the paper white equals it: 500 lux over a floor of 147 cd/m² gives 161, against 159 for the paper alone.
+/// The relative white's softness at the top, in stops (`target`): the softplus (x + √(x² + h²)) / 2 that keeps it under the brightest white with no kink there (h/2, a 16th of a stop, under it where the room's white equals it).
 const PAPER_SOFT: f32 = 1. / (1 << 3) as f32;
-/// The brightness slider's bottom (preference 3's dimmest, 255): there paper has no floor and a dark room gives a dark screen (owner, 2026-12-04: "I set it to paper and going into a dark room the screen is not black").
-const BOTTOM: u8 = u8::MAX;
 /// The illuminance's softness at zero, in lux (`target`): a lux of 0 (a dark room) reads as 2^-5 lux (half the softness), a white of 0.01 cd/m², under the panel's lowest code at every brightness, and never 0 itself (the roll-off's gain is atanh of the white's share, which a white of 0 makes 0).
 const LUX_SOFT: f32 = 1. / (1 << 4) as f32;
 /// At most one console line in this many microseconds (2^20, about a second): the estimate for the Log page.
@@ -164,29 +162,21 @@ impl Target {
 /// The present's target for white preference `mode` and brightness `b` (preference 3) under the newest estimate:
 /// - absolute (0): the set stop, no adaptation;
 /// - colour (1): the set stop, the estimate's gains;
-/// - paper (2): the gains, and the white at the illuminance over π (500 lux about 160 cd/m²) all the way down, as a sheet of paper in the room (owner, 2026-12-04: "I set it to paper and going into a dark room the screen is not black"). The level is not weighted: the AoC's lux (raw float 0) reads in the dark where the channel counts are quarter-count noise, and only the colour tapers to E. The slider is a floor only where the person raised it above the bottom: s = s_set + softplus(s_paper − s_set) in stops, then under the brightest white by r · tanh(d / r), r the stops from the floor to the top, C∞ at both; at the bottom stop no floor, s = −softplus(−s_paper), under the top alone.
+/// - relative (2, paper until 2026-12-04): the gains, and the white at the illuminance over π (500 lux about 160 cd/m²), as a sheet of paper in the room, whatever the slider says (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"; the preference is kept, so leaving relative brings it back). The level is not weighted: the AoC's lux (raw float 0) reads in the dark where the channel counts are quarter-count noise, and only the colour tapers to E. Down to the panel's lowest code (a dark room gives a dark screen) and up to the brightest white the slider reaches, a stop under the panel's peak, by s = −softplus(−s_paper) in stops: C∞, no floor.
 pub fn target(mode: u8, b: u8) -> Target {
     if mode == ferros_sys::WHITE_ABSOLUTE {
         return Target { v: b as f32, gains: [1.; 3] };
     }
     let e = est();
-    if mode != ferros_sys::WHITE_PAPER {
+    if mode != ferros_sys::WHITE_RELATIVE {
         return Target { v: b as f32, gains: e.gains };
     }
     let top = crate::brightness_f(0.).0;
     // WHY the smooth positive part: the lux less the panel's own light can be under 0 (the leak's model over the AoC's), which has no logarithm; (x + √(x² + h²)) / 2 is the lux where it is well above `LUX_SOFT` and goes toward 0 smoothly under it, never reaching it.
     let lux = (e.lux + libm::sqrtf(e.lux * e.lux + LUX_SOFT * LUX_SOFT)) * 0.5;
     let s_paper = libm::log2f(lux * (1. / core::f32::consts::PI) / top);
-    let soft = |x: f32| (x + libm::sqrtf(x * x + PAPER_SOFT * PAPER_SOFT)) * 0.5;
-    if b == BOTTOM {
-        return Target { v: soft(-s_paper) * (1 << 5) as f32, gains: e.gains };
-    }
-    let s_set = -(b as f32) * (1. / (1 << 5) as f32);
-    let d = soft(s_paper - s_set);
-    let room = -s_set;
-    // WHY the test: at the top stop there is no room above it (r = 0, a division by zero); r · tanh(d / r) goes to 0 there, which is what this gives.
-    let up = if room > 0. { room * libm::tanhf(d / room) } else { 0. };
-    Target { v: -(s_set + up) * (1 << 5) as f32, gains: e.gains }
+    let x = -s_paper;
+    Target { v: (x + libm::sqrtf(x * x + PAPER_SOFT * PAPER_SOFT)) * 0.5 * (1 << 5) as f32, gains: e.gains }
 }
 
 /// The weight of an estimate: the counts' (`Q_MID`) and the infrared's (`IR_MID`), multiplied. Returns (the weight, the counts', the infrared's).
@@ -293,7 +283,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
         let y = (0..3).map(|k| LMS2PHOTOPIC[k] * lms[k]).sum::<f32>();
         let y_e: f32 = LMS2PHOTOPIC.iter().sum();
         let lux_matrix = LUX_PER_E * y / y_e;
-        // The illuminance paper's white follows: the AoC's own lux (raw float 0), which reads in the dark, less the panel's own light by its share of the clear channel, f0 · (1 − c · leak / (c² + 1)), c the clear count at gain 8: f0 · ambient / clear where the count is well above one, f0 itself where it is near none (a dark screen in a dark room), C∞ between (the reciprocal softened by a count).
+        // The illuminance the relative white follows: the AoC's own lux (raw float 0), which reads in the dark, less the panel's own light by its share of the clear channel, f0 · (1 − c · leak / (c² + 1)), c the clear count at gain 8: f0 · ambient / clear where the count is well above one, f0 itself where it is near none (a dark screen in a dark room), C∞ between (the reciprocal softened by a count).
         let lux = f[0] * (1. - at8[0] * lk[0] / (at8[0] * at8[0] + 1.));
         let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] * libm::exp2f(g[c] - 8.) * 4.);
         let (w, wc, wi) = weight(&quanta, f[11]);
@@ -316,7 +306,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
                 &mut l,
                 format_args!(
                     "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} (aoc {:.2}, matrix {:.1}) weight {:.3} (counts {:.3}, ir {:.3}) ir ratio {:.3} wide/clear {:.2} leak clear {:.2} of {:.2} gains {:.3} {:.3} {:.3} white {:.1} cd/m2 in A#{} us\n",
-                    if mode == ferros_sys::WHITE_PAPER { "paper" } else { "colour" },
+                    if mode == ferros_sys::WHITE_RELATIVE { "relative" } else { "colour" },
                     raw.samples,
                     rgb[0] / sum,
                     rgb[1] / sum,

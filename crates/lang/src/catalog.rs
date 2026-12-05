@@ -695,13 +695,13 @@ messages! {
     // ---- the Appearance page: the display's white (preference 11; owner, 2026-12-04) ----
     /// The row's title over its three choices.
     DisplayWhite,
-    /// The owner's names (2026-12-04: "There's absolute (no adjustments), colour, and then paper"; "colour" his British spelling, kept).
+    /// The owner's names (2026-12-04: "There's absolute (no adjustments), colour, and then paper"; "colour" his British spelling, kept); then "absolute to colour to relative, they should say those three", the third named relative).
     /// "absolute": E at the set stop, as always (the default).
     WhiteAbsolute,
     /// "colour": the white point follows the room's light.
     WhiteAmbient,
-    /// "paper": the white point and the white's level follow it.
-    WhitePaper,
+    /// "relative": the white point and the white's level follow it (the model: a sheet of paper in the room's light).
+    WhiteRelative,
 
     // ---- Developer ----
     TemporalDither,

@@ -407,7 +407,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::DisplayWhite => "il bianco dello schermo",
         Msg::WhiteAbsolute => "assoluto",
         Msg::WhiteAmbient => "colore",
-        Msg::WhitePaper => "carta",
+        Msg::WhiteRelative => "relativo",
         // ---- Developer ----
         Msg::TemporalDither => "dithering temporale",
         Msg::LightScope => "sonda di luce",

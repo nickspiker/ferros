@@ -3093,7 +3093,7 @@ impl FluorApp<G2t16> for Lumis {
         true
     }
 
-    /// The camera screen's colour is absolute (fluor `FluorApp::absolute`, ferros_sys `window::ABSOLUTE`; the owner, 2026-12-04: a camera's preview, a picture or a video shown thru identity, keeping its own white in the paper mode, while the UI around it follows the room): the display adapts the menu as it does every window, never the camera's image.
+    /// The camera screen's colour is absolute (fluor `FluorApp::absolute`, ferros_sys `window::ABSOLUTE`; the owner, 2026-12-04: a camera's preview, a picture or a video shown thru identity, keeping its own white in the relative mode, while the UI around it follows the room): the display adapts the menu as it does every window, never the camera's image.
     fn absolute(&self) -> bool {
         matches!(self.screen, Screen::Camera(_))
     }

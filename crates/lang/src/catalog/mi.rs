@@ -407,7 +407,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::DisplayWhite => "te mā o te mata",
         Msg::WhiteAbsolute => "pūmau",
         Msg::WhiteAmbient => "tae",
-        Msg::WhitePaper => "pepa",
+        Msg::WhiteRelative => "whakatairite",
         // ---- Developer ----
         Msg::TemporalDither => "dither ā-wā",
         Msg::LightScope => "tirohanga rama",
