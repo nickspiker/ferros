@@ -66,32 +66,46 @@ fn settle() -> u64 {
     ferros_sys::freq() >> 2
 }
 
+/// The chip's gain steps by channel as its count's share of gain code 8's for the same light, this unit's AoC registry (payloads/display ambient.rs `GAIN_SHARE`, the same numbers: keys/husky/vault-export-2026-11-24/aoc.reg.3), codes 6 to 11; below code 6 the nominal doubling from code 6's share; leakage, wideband, IR1 and IR2 take clear's column (not in the registry).
+const GAIN_SHARE: [[f32; 6]; 4] = [
+    [4.03185775961208, 2.01192204106987, 1., 0.493194253562113, 0.239671782885746, 0.112454043815857],
+    [4.04075479687336, 2.0144040858996, 1., 0.49237577488601, 0.238467073442303, 0.111048021355829],
+    [4.0429883978271, 2.01530710821323, 1., 0.491816334907285, 0.237599908234773, 0.110130416835213],
+    [4.03971141006614, 2.0141120183188, 1., 0.492338627586782, 0.238519151575129, 0.111121334215689],
+];
+/// A channel's count at gain code `g` to code 8 units (version 25: a capture or a sweep field no longer restarts at a code change; in the dark the gain control climbs one channel at a time every 128 integrations, so eight codes never held still for 64 and the owner's first capture ran past a minute, 2026-12-05).
+fn to_code8(c: usize, g: u8) -> f32 {
+    let col = if c < 4 { c } else { 0 };
+    let g = g as usize;
+    if (6..=11).contains(&g) {
+        GAIN_SHARE[col][g - 6]
+    } else {
+        GAIN_SHARE[col][0] * libm::exp2f(6. - g as f32)
+    }
+}
+
 /// The integrations each window sums for one sweep field or patch: 2^5, about a third of a second a window at 91 a second, the windows alternating by FIFO read.
 const SWEEP_SPAN: u32 = 1 << 5;
 
-/// One window's sums since the show at one set of gain codes.
+/// One window's sums since the show, each read brought to code 8 units by its own codes (`to_code8`), and the codes of the newest read.
 #[derive(Clone, Copy, Default)]
 struct Acc {
     from: u32,
     n: u32,
     codes: [u8; light::CHIP_CHANNELS],
-    sums: [u64; light::CHIP_CHANNELS],
+    sums: [f32; light::CHIP_CHANNELS],
 }
 impl Acc {
-    /// A read of this window taken: counted when it is new (its counter moved) and wholly after the show; a code change starts the sums again.
+    /// A read of this window taken: counted when it is new (its counter moved) and wholly after the show, each channel's count times its code's share, so a code change mid-way costs nothing.
     fn take(&mut self, c: &light::Chip, shown: u64) {
         if c.at <= shown || c.total == self.from || c.frames == 0 {
             return;
         }
-        if self.from == 0 || c.gains != self.codes {
-            self.n = 0;
-            self.sums = [0; light::CHIP_CHANNELS];
-            self.codes = c.gains;
-        }
         self.from = c.total;
         self.n += c.frames;
-        for (s, &v) in self.sums.iter_mut().zip(&c.sums) {
-            *s += v as u64;
+        self.codes = c.gains;
+        for (k, (s, &v)) in self.sums.iter_mut().zip(&c.sums).enumerate() {
+            *s += v as f32 * to_code8(k, c.gains[k]);
         }
     }
 }
@@ -230,9 +244,10 @@ impl Sweep {
                     for g in a.codes {
                         let _ = write!(line, " A#{g}");
                     }
-                    line.push_str(" sums");
+                    line.push_str(" sums at code 8");
                     for (ch, v) in light::CHIP_NAMES.iter().zip(&a.sums) {
-                        let _ = write!(line, " {ch} A#{v}");
+                        let _ = write!(line, " {ch} ");
+                        float(&mut line, *v, 6);
                     }
                     line.push('\n');
                     self.say(&line);
@@ -332,12 +347,12 @@ fn read_chip(view: &Option<View<S_VIEW>>) -> Result<light::Chip, &'static str> {
 /// The integrations a chip capture spans after the blank (the gain codes must hold over the last half of them): 2^6, about 0.7 s at 91 a second.
 const CHIP_SPAN: u32 = 1 << 6;
 
-/// Capture `k` on the chip's own block (version 21): the window black, then the chip's frames summed from the first one wholly after the blank until `CHIP_SPAN` integrations have passed, the gain codes watched over the second half (a change starts the count again, so the sums are at one setting), one line: the window (astep, atime, the sync delay), the codes, the summed counts of the eight channels and the integrations summed, in the chip's data order (`light::CHIP_NAMES`).
+/// Capture `k` on the chip's own block (version 21): the window black, then the chip's frames summed from the first one wholly after the blank until `CHIP_SPAN` integrations have passed, the gain codes watched over the second half (a change starts the count again, so the sums are at one setting), one line: the window (astep, atime, the sync delay), the codes of the newest read, the summed counts of the eight channels in code 8 units and the integrations summed, in the chip's data order (`light::CHIP_NAMES`).
 pub fn capture_chip(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>, k: u32) {
     let mut sw = Sweep::new(grants, display, base, w, h, view);
     sw.blank();
     let shown = sw.shown_at;
-    let (mut from, mut n, mut sums, mut codes, mut lost) = (0u32, 0u32, [0u64; light::CHIP_CHANNELS], [0u8; light::CHIP_CHANNELS], 0u32);
+    let (mut from, mut n, mut sums, mut codes, mut lost) = (0u32, 0u32, [0f32; light::CHIP_CHANNELS], [0u8; light::CHIP_CHANNELS], 0u32);
     loop {
         let seen = BELL.load(Ordering::Acquire);
         if STOP.load(Ordering::Acquire) || BEHIND.load(Ordering::Acquire) {
@@ -353,28 +368,23 @@ pub fn capture_chip(grants: u64, display: u64, base: u64, w: usize, h: usize, vi
         };
         // A frame read after the blank, with its counter past the last one taken; the first after the blank starts the count.
         if c.at > shown && c.total != from && c.frames > 0 {
-            if from == 0 || c.gains != codes {
-                // The first frame, or a gain change: the sums start again at this setting.
-                from = c.total;
-                n = 0;
-                sums = [0; light::CHIP_CHANNELS];
-                codes = c.gains;
-                lost = 0;
-            }
+            // Each read to code 8 units by its own codes (version 25): a code change mid-capture costs nothing, where restarting the sums at each change never let 64 integrations pass while the gain control climbed in the dark.
             from = c.total;
             n += c.frames;
             lost += c.lost as u32;
-            for (s, &v) in sums.iter_mut().zip(&c.sums) {
-                *s += v as u64;
+            codes = c.gains;
+            for (k, (s, &v)) in sums.iter_mut().zip(&c.sums).enumerate() {
+                *s += v as f32 * to_code8(k, c.gains[k]);
             }
             if n >= CHIP_SPAN {
                 let mut line = alloc::format!("cal: capture A#{k} eagle A#{} chip A#{n} integrations (A#{lost} lost) astep A#{} atime A#{} delay A#{} codes", eagle_ns(), c.astep, c.atime, c.sync_delay);
                 for g in codes {
                     let _ = write!(line, " A#{g}");
                 }
-                line.push_str(" sums");
+                line.push_str(" sums at code 8");
                 for (name, s) in light::CHIP_NAMES.iter().zip(&sums) {
-                    let _ = write!(line, " {name} A#{s}");
+                    let _ = write!(line, " {name} ");
+                    float(&mut line, *s, 6);
                 }
                 line.push('\n');
                 sw.say(&line);
