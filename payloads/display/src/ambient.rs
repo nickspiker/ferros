@@ -12,12 +12,31 @@ use ferros_sys::mailbox::{light, Got, Reader, LIGHT};
 /// The 3 by 4 matrix from the raw report's clear, red, green and blue (raw floats 1 to 4, each at gain 8: the count times 2^(8 - g)) to VSF RGB (W/m² per nm thru VSF's Stockman and Sharpe 10° observer), rows R, G, B.
 /// Measured 2026-12-04 against the Sekonic C-7000 (keys/husky/cal-2026-12-04/matrix-aoc-report-to-vsf-rgb.txt; docs/SENSORS.md "Illuminants against the Sekonic C-7000"), the least squares over every illuminant captured, each row weighted to unit luminance (2026-12-05, the owner: "a best fit solve for everything I captured"): an RGB panel's red, green and blue, its fake tungsten (2773 K) and fake daylight (7197 K) at full and the daylight at 390, 9069, 2385 and 743 lux, and a filament at 2163, 2165, 2081, 1970, 1809 and 1763 K.
 /// Held out one at a time, every white comes back within 0.07 of chromaticity (r, g), the LEDs about 0.04 greener than the meter and the filament within 0.05 in r down to 1970 K; the fit on the LED rows alone (until 2026-12-05) put those within 0.003 and the filament 0.1 to 0.2 off with its luminance 1.6 to 2.5 times the meter's.
-/// The knife edge no fit removes: blue's photodiode leaks infrared and the only infrared term the report offers is clear minus red minus green (the wide channel clips near 74 raw and the IR slot reads 0), so a 10 percent error on clear moves r by 0.17; the per-channel gain steps are the nominal doublings until the sensor's own registers give a table (the AoC's report cannot: SENSORS.md "The ladder's first runs"). Model tier, one unit; a per-unit matrix from the vault later.
+/// The knife edge no fit removes: blue's photodiode leaks infrared and the only infrared term the report offers is clear minus red minus green (the wide channel clips near 74 raw and the IR slot reads 0), so a 10 percent error on clear moves r by 0.17; the per-channel gain steps are the registry's (`GAIN_SHARE`). Model tier, one unit; a per-unit matrix from the vault later.
 const TO_VSF: [[f32; 4]; 3] = [
-    [6.1451780e-04, -3.1679235e-04, -4.0736149e-04, -6.3143977e-04],
-    [4.1100452e-04, -4.1894844e-04, 5.2001081e-04, -5.0419073e-04],
-    [1.0173209e-03, -1.0072732e-03, -1.6452730e-03, 1.2117825e-03],
+    [5.9765962e-04, -3.0958663e-04, -3.9553582e-04, -6.1022332e-04],
+    [4.1170321e-04, -4.1679643e-04, 5.0609090e-04, -4.9908212e-04],
+    [1.0470028e-03, -1.0356158e-03, -1.6642336e-03, 1.1676672e-03],
 ];
+
+/// The sensor's gain steps by channel (clear, red, green, blue), each gain's count as a share of gain 8's for the same light, from this unit's AoC registry (keys/husky/vault-export-2026-11-24/aoc.reg.3, `<channel>_gain<n>_ratio`, Google's own per-unit calibration; found 2026-12-05 after a night of trying to measure them from the report, SENSORS.md "The ladder's first runs"): gain 6 to 11, gain 8 one by definition; below gain 6 the nominal doubling from gain 6's measured share.
+/// The steps are near the nominal doubling but not it (gain 10 reads 4.17 times gain 8, gain 11 8.9 times), and the four channels agree within a percent; `TO_VSF` was fitted with these.
+/// A read of the registry at run time, for a unit whose numbers differ, belongs to the sensors process (it holds the registry text for its overrides) and the light mailbox: later.
+const GAIN_SHARE: [[f32; 6]; 4] = [
+    [4.03185775961208, 2.01192204106987, 1., 0.493194253562113, 0.239671782885746, 0.112454043815857],
+    [4.04075479687336, 2.0144040858996, 1., 0.49237577488601, 0.238467073442303, 0.111048021355829],
+    [4.0429883978271, 2.01530710821323, 1., 0.491816334907285, 0.237599908234773, 0.110130416835213],
+    [4.03971141006614, 2.0141120183188, 1., 0.492338627586782, 0.238519151575129, 0.111121334215689],
+];
+/// A channel's count at gain `g` to gain 8: times its share (`GAIN_SHARE`, gains 6 to 11), or below gain 6 the nominal doubling from gain 6.
+fn to_gain8(c: usize, g: f32) -> f32 {
+    let g = g as usize;
+    if g >= 6 && g <= 11 {
+        GAIN_SHARE[c][g - 6]
+    } else {
+        GAIN_SHARE[c][0] * libm::exp2f(6. - g as f32)
+    }
+}
 
 /// The integration time `TO_VSF` and the leak were measured at, in microseconds (raw float 8 then): counts at another are scaled to it.
 const ITIME_REF: f32 = 200000.;
@@ -273,9 +292,9 @@ pub extern "C" fn thread(grants: u64) -> ! {
         if f[8] <= 0. {
             continue;
         }
-        // Each count to gain 8 and to the matrix's 200 ms (the AoC integrates 1.6 s at a low DBV since the sensors process tells it the panel's, 2026-12-04): times 2^(8 − g) and 200000 / itime.
+        // Each count to gain 8 by the registry's measured share of its gain (`to_gain8`, the nominal doubling until 2026-12-05) and to the matrix's 200 ms (the AoC integrates 1.6 s at a low DBV since the sensors process tells it the panel's, 2026-12-04): times the share and 200000 / itime.
         let rate = ITIME_REF / f[8];
-        let at8: [f32; 4] = core::array::from_fn(|c| f[1 + c] * libm::exp2f(8. - g[c]) * rate);
+        let at8: [f32; 4] = core::array::from_fn(|c| f[1 + c] * to_gain8(c, g[c]) * rate);
         let lk = leak(&lights, width, height);
         let amb: [f32; 4] = core::array::from_fn(|c| at8[c] - lk[c]);
         let rgb: [f32; 3] = core::array::from_fn(|r| (0..4).map(|c| TO_VSF[r][c] * amb[c]).sum());
@@ -284,7 +303,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
         let lux_matrix = LUX_PER_E * y;
         // The illuminance the relative white follows: the AoC's own lux (raw float 0), which reads in the dark, less the panel's own light by its share of the clear channel, f0 · (1 − c · leak / (c² + 1)), c the clear count at gain 8: f0 · ambient / clear where the count is well above one, f0 itself where it is near none (a dark screen in a dark room), C∞ between (the reciprocal softened by a count).
         let lux = f[0] * (1. - at8[0] * lk[0] / (at8[0] * at8[0] + 1.));
-        let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] * libm::exp2f(g[c] - 8.) * 4. / rate);
+        let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] / to_gain8(c, g[c]) * 4. / rate);
         let w = weight(&quanta);
         // The illuminant's VSF RGB at unit luminance (its colour, the display's own space), its chromaticity blended toward E's (1, 1, 1) by the counts' weight: a blend of two unit-luminance triples keeps unit luminance. WHY the smooth positive part: the luminance of an estimate the leak overshot is under 0, where the weight is near 0 anyway; (x + √(x² + ε²)) / 2 keeps the ratio finite (ε 2^-24 W/m² per nm, under a hundredth of a lux) with no kink.
         let pos = |x: f32| (x + libm::sqrtf(x * x + (1. / (1u32 << 24) as f32) * (1. / (1u32 << 24) as f32))) * 0.5;
