@@ -1,11 +1,15 @@
 //! The present stage (owner, 2026-12-04: "Cool. Build it!"; COMPOSITOR.md "The present"): the finished canvas, composed front to back in working values, turned into the panel's codes once a frame.
 //!
 //! The canvas holds g2t codes (bake.rs, the display's own bake, now the identity): each channel 2^16 · tanh(v) of its working value v (VSF RGB, gamma 2, white 1), premultiplied over black, the fourth lane the canvas's α or a surface's flags.
-//! A canvas code c goes to the panel in four steps, all here and nowhere else:
-//! - the roll-off: its light tanh²(k · atanh(c / 2^16)), k = atanh(√(white / peak)), white at its share of the panel's E peak (`light`, a table a white);
-//! - the matrix: the ODT (odt.rs, the panel's primaries) after the room's adaptation (ambient.rs, a von Kries 3 by 3 in cone space), one 3 by 3 (`Set::m`);
+//! A canvas code c goes to the panel in five steps, all here and nowhere else, in this order since 2026-12-05 (owner: "we have something out of order in the display pipeline. Highlights are smashed."):
+//! - the light: v² of v = atanh(c / 2^16), the working value's light (white 1), by one table indexed by the code (`lin`, exact: the code is discrete, nothing is interpolated);
+//! - the matrix: the ODT (odt.rs, the panel's primaries) after the room's adaptation (ambient.rs, a diagonal in front of it), one 3 by 3 (`Set::m`), each panel row over its own white (`Set::w`, the row's sum), so a working white is 1 on every panel channel;
+//! - the roll-off, per panel channel, on the panel's own light: w · tanh²(k · √p) for absolute and ambient (k = atanh(√(white / peak)), so a neutral lands where it always has, white at its share of the peak), or paper's clip at the room's white, s · w · min(p, 1); a channel the matrix pushes past the panel's gamut keeps its sign (negative lights code 0);
 //! - the panel's power law: its code, p^(1/γ) of the panel's top (`neon::Odt`'s code tables on NEON, `code16` on the GPU);
 //! - the dither (neon.rs `present_pack`, the four phases' blue noise), unchanged.
+//! Until 2026-12-05 the roll-off ran per VSF channel before the matrix: the matrix has gain (husky's red row 1.36 R − 0.37 G), so a saturated red rolled to the peak in VSF red came out at 1.36 of the panel's top and the code table clipped it (the smashed highlights in reds, oranges, yellows and magentas; paper's illuminant overshot the same way).
+//! The roll-off's curve: on the GPU the literal tanh² (gpu_kernel.rs, `gpu_layout::PRESENT_EXACT`) or the fit below; on NEON the fit, never a table over a continuous value (owner, 2026-12-05): with q = (k · √p / 2)² and r = q / (1 + q), tanh² = r · P(r), P a polynomial of degree `DEG` least-squares fitted (Lawson's weights, so near minimax in relative error) at each set's build for its own k over the panel's whole range (the canvas's top code thru the matrix), C∞, its worst error said on the console.
+//! A plain polynomial in √p (degree 8) misses tanh² by 1.5 % at the brightest white over that range (the curve is flat for most of it); r = q / (1 + q) maps it into [0, 1) and needs one reciprocal, no root.
 //! Two sets live side by side: the room's (every pixel) and the absolute windows' (ferros_sys `window::ABSOLUTE`: the ODT alone at the person's set stop, on the panel setting the room's white chose), chosen per pixel by the window it shows.
 //! A change of the brightness, the white preference or the room's light is a new set, taken by the next composed frame; nothing is baked again anywhere (no rebake, no `EV_BAKE`), the phases are owed the whole screen and presented again.
 //!
@@ -13,28 +17,41 @@
 
 use crate::neon;
 use crate::odt;
+use crate::rollfit;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+/// The light table's scale: v² · 2^6 in f16, so the canvas's top (v² 34.7) thru a matrix row of gain up to about 2^10 stays inside f16 and the dimmest code's light is a subnormal f16 at most (code 1: 2^-31 of white, under a thousandth of an 8-bit code at any brightness).
+pub const LIN_SCALE: f32 = (1 << 6) as f32;
+/// The light table's entries: every 16-bit code, then 2^4 more holding the top's light (the GPU's composed codes can pass 2^16 − 1 by a rounding in the front's sum, gpu_kernel.rs).
+pub const LIN_LEN: usize = (1 << 16) + (1 << 4);
+/// The roll-off polynomial's degree: 6 holds the worst error under 2^-13 of the peak at every brightness (2026-12-05, the host's fit: 8.3e-5 relative over the brightest set's whole range).
+pub const DEG: usize = neon::ROLL_TERMS - 1;
+const _: () = assert!(rollfit::TERMS == neon::ROLL_TERMS);
 
 /// One white's and one matrix's present.
 pub struct Set {
-    /// Each canvas code's light (f16 bits, the E peak at 2^14, as neon.rs `bake16_lights` takes it): tanh²(k · atanh(c / 2^16)) · 2^14, every code.
-    pub light: *const u16,
-    /// The matrix and the panel's code as NEON's tables (`neon::Odt`: c0 and c1 the matrix as E's gains and K, the nudge and scale tables the code); its light lanes are unused (the light comes from `light`).
+    /// The matrix (`m`) and the panel's code as NEON's tables (`neon::Odt`: c0 and c1 the matrix as E's gains and K, the nudge and scale tables the code).
     pub odt: neon::Odt,
+    /// The roll-off's constants (`neon::Roll`).
+    pub roll: neon::Roll,
     /// The roll-off's gain (for `Light::Clip`, the gain whose white share is its scale: the degauss's reference).
     pub k: f32,
-    /// How the light was made (`Light`).
+    /// How the light rolls off (`Light`).
     pub how: Light,
-    /// Panel rows by VSF columns: the ODT after the adaptation.
+    /// Panel rows by VSF columns: the ODT after the adaptation, each row over its white (`w`).
     pub m: [[f32; 3]; 3],
+    /// Each panel channel's light for the working white, a share of the panel's E peak: the matrix's row sums before they were taken out.
+    pub w: [f32; 3],
+    /// The fit's worst error over the set's range, of the peak, and relative (0 for a clip).
+    pub worst: (f32, f32),
 }
 
-/// A set's light from a canvas code's working value v (atanh of the code over 2^16; gamma 2, white 1), as a share of the panel's E peak.
+/// A set's roll-off: how a panel channel's light p (white 1 on every channel, `Set::m`) goes to the panel, as a share of that channel's white at the E peak.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Light {
-    /// The roll-off (absolute and colour): tanh²(k · v), white at its share of the peak, the highlights above it rolled into the headroom.
+    /// The roll-off (absolute and ambient): tanh²(k · √p), white at its share of the peak, the highlights above it rolled into the headroom.
     Tanh(f32),
-    /// No headroom (paper; owner, 2026-12-04: "Should be no highlight headroom either"): s · v², white at s of the E peak (one over the white's brightest panel channel where the panel reaches the room's white, so that channel is at full code; less below the panel's dimmest), held at white's: values above white clip.
+    /// No headroom (paper; owner, 2026-12-04: "Should be no highlight headroom either"): s · min(p, 1), white at s of the E peak (one over the white's brightest panel channel where the panel reaches the room's white, so that channel is at full code; less below the panel's dimmest), held at white's on each panel channel: values above white clip.
     Clip(f32),
 }
 
@@ -47,33 +64,30 @@ pub struct Pair {
 
 /// Slots 0 and 1 the room's, 2 and 3 the absolute windows'; each pair the one in use and the one the next change is built in.
 static mut SETS: [Option<Set>; 4] = [None, None, None, None];
-/// Each slot's light table (2^16 u16 each, allocated at `init` for the process).
-static mut LIGHTS: [usize; 4] = [0; 4];
-/// atanh(c / 2^16) for every canvas code (f32), made once: a new white's table is then one tanh a code.
-static mut ATANH: usize = 0;
+/// Each canvas code's light (f16 bits, v² · `LIN_SCALE`), made once: the code's meaning never changes.
+static mut LIN: usize = 0;
 /// The panel's code by a light's f16 bits (the GPU's, `code16`), made once: the gamma does not change.
 static mut CODE16: usize = 0;
 static ROOM: AtomicUsize = AtomicUsize::new(0);
 static ABS: AtomicUsize = AtomicUsize::new(2);
 /// Whether the absolute windows have a set of their own (the white preference not absolute); else they take the room's, which is then theirs.
 static ABS_ON: AtomicBool = AtomicBool::new(false);
-/// Counts every change: the GPU copies the tables and matrices again when it moved (gpu.rs `present_update`).
+/// Counts every change: the GPU copies the words again when it moved (gpu.rs `present_update`).
 static GEN: AtomicU32 = AtomicU32::new(0);
 
 /// The baked code at the panel's top (bake.rs `TOP`): Q16 of the 8-bit link's top code, `b >> 8` the code.
 const TOP: f32 = 65472.;
 
-/// The tables allocated and the fixed ones made: before the first `set`, at the render thread's start.
+/// The fixed tables made: before the first `set`, at the render thread's start.
 pub fn init() {
     unsafe {
-        for k in 0..4 {
-            LIGHTS[k] = alloc::vec![0u16; 1 << 16].leak().as_mut_ptr() as usize;
+        let l = alloc::vec![0u16; LIN_LEN].leak();
+        for (c, e) in l.iter_mut().enumerate() {
+            // WHY the min: the entries past the field's top hold the top's light (`LIN_LEN`): a GPU code past 2^16 − 1 is the top by a rounding, never a light past it.
+            let v = libm::atanh((c.min(65535)) as f64 * (1. / 65536.));
+            *e = odt::f32_to_f16((v * v) as f32 * LIN_SCALE);
         }
-        let a = alloc::vec![0f32; 1 << 16].leak();
-        for (c, e) in a.iter_mut().enumerate() {
-            *e = libm::atanh(c as f64 * (1. / 65536.)) as f32;
-        }
-        ATANH = a.as_ptr() as usize;
+        LIN = l.as_ptr() as usize;
         let gm = 1. / odt::panel_gamma();
         let t = alloc::vec![0u16; 1 << 16].leak();
         for (h, e) in t.iter_mut().enumerate() {
@@ -100,44 +114,52 @@ fn f16_to_f32(h: u16) -> f32 {
     r
 }
 
-/// Slot `s` built for light `how` and matrix `m`; its light table made again only when its light is not `how` already (a change of the white point alone keeps the white: only the matrix moves).
+/// The light of the canvas's top code, v² (34.7): the most any channel of the canvas carries.
+fn top_light() -> f64 {
+    let v = libm::atanh(65535. / 65536.);
+    v * v
+}
+
+/// Slot `s` built for light `how` and matrix `m` (the ODT after the adaptation): each panel row over its sum, the roll-off's constants and, for a roll-off, its polynomial fitted over this set's range.
 unsafe fn build(s: usize, how: Light, m: [[f32; 3]; 3]) {
     unsafe {
         let slot = &mut (*(&raw mut SETS))[s];
-        let same = slot.as_ref().is_some_and(|o| o.how == how);
-        let k = match how {
-            Light::Tanh(k) => k,
-            Light::Clip(sc) => odt::roll_off(sc, 1.),
-        };
-        if !same {
-            let light = core::slice::from_raw_parts_mut(LIGHTS[s] as *mut u16, 1 << 16);
-            let a = core::slice::from_raw_parts(ATANH as *const f32, 1 << 16);
-            for (e, &at) in light.iter_mut().zip(a) {
-                let l = match how {
-                    Light::Tanh(k) => {
-                        let t = libm::tanhf(k * at);
-                        t * t
-                    }
-                    // WHY the min: the owner's rule, values above white clip at white (no headroom in paper).
-                    Light::Clip(sc) => sc * (at * at).min(1.),
-                };
-                *e = odt::f32_to_f16(l * odt::F16_SCALE as f32);
+        let w: [f32; 3] = core::array::from_fn(|r| m[r][0] + m[r][1] + m[r][2]);
+        let mn: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| m[r][c] / w[r]));
+        // The panel's whole range on this matrix: the canvas's top on every channel a row weighs, positive or negative (a negative light rolls off by its size and keeps its sign).
+        let span = (0..3).map(|r| (0..3).map(|c| libm::fabsf(mn[r][c])).sum::<f32>()).fold(0., f32::max) as f64 * top_light();
+        let peak = odt::F16_SCALE as f32;
+        let (k, roll, worst) = match how {
+            Light::Tanh(k) => {
+                let q_max = (k as f64 * k as f64 / 4.) * span;
+                let (c, worst, rel) = rollfit::fit(q_max);
+                // q = (k/2)² · p, p = the matrix's light over `LIN_SCALE`: q's gain on the matrix's output, folded into P (out = K · p' · t · P̃).
+                let cq = k * k / (4. * LIN_SCALE);
+                let roll = neon::Roll { k: core::array::from_fn(|r| w[r] * peak), cq, kk: k / libm::sqrtf(LIN_SCALE), c: c.map(|x| x * cq), clip: false };
+                (k, roll, (worst, rel))
             }
-        }
-        *slot = Some(Set { light: LIGHTS[s] as *const u16, odt: odt::odt_tables_kmg(k, m, 1. / odt::panel_gamma()), k, how, m });
+            Light::Clip(sc) => (odt::roll_off(sc, 1.), neon::Roll { k: core::array::from_fn(|r| sc * w[r] * peak), cq: 1. / LIN_SCALE, kk: 0., c: [0.; DEG + 1], clip: true }, (0., 0.)),
+        };
+        // The code's tables and the matrix in NEON's gains-and-K form: k is unused there now (the light is the table's, the roll-off `roll`'s).
+        *slot = Some(Set { odt: odt::odt_tables_kmg(k, mn, 1. / odt::panel_gamma()), roll, k, how, m: mn, w, worst });
     }
 }
 
-/// A new present: the room's set for gain `k` and matrix `m` (the ODT after the adaptation), and the absolute windows' own (`abs`: their gain and the ODT alone) or None while they take the room's. The render thread's, at start (before anything is presented) and at each change of the brightness, the white preference or the room's light; taken by the next composed frame.
-pub fn set(k: Light, m: [[f32; 3]; 3], abs: Option<(f32, [[f32; 3]; 3])>) {
+/// A new present: the room's set for light `k` and matrix `m` (the ODT after the adaptation), and the absolute windows' own (`abs`: their gain and the ODT alone) or None while they take the room's. The render thread's, at start (before anything is presented) and at each change of the brightness, the white preference or the room's light; taken by the next composed frame.
+/// Answers the room's fit and the absolute windows' (their worst error of the peak and relative; None for a clip or no set of their own), for the console.
+pub fn set(k: Light, m: [[f32; 3]; 3], abs: Option<(f32, [[f32; 3]; 3])>) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
     unsafe {
         let first = (*(&raw const SETS))[0].is_none();
         let s = if first { 0 } else { ROOM.load(Ordering::Acquire) ^ 1 };
         build(s, k, m);
+        let room = (*(&raw const SETS))[s].as_ref().unwrap_unchecked();
+        let room_fit = (!room.roll.clip).then_some(room.worst);
+        let mut abs_fit = None;
         match abs {
             Some((ka, ma)) => {
                 let a = if (*(&raw const SETS))[2].is_none() { 2 } else { ABS.load(Ordering::Acquire) ^ 1 };
                 build(a, Light::Tanh(ka), ma);
+                abs_fit = Some((*(&raw const SETS))[a].as_ref().unwrap_unchecked().worst);
                 ABS.store(a, Ordering::Release);
                 ABS_ON.store(true, Ordering::Release);
             }
@@ -145,6 +167,7 @@ pub fn set(k: Light, m: [[f32; 3]; 3], abs: Option<(f32, [[f32; 3]; 3])>) {
         }
         ROOM.store(s, Ordering::Release);
         GEN.fetch_add(1, Ordering::AcqRel);
+        (room_fit, abs_fit)
     }
 }
 
@@ -166,12 +189,10 @@ pub fn generation() -> u32 {
     GEN.load(Ordering::Acquire)
 }
 
-impl Set {
-    /// The light table (2^16 f16 bits).
-    pub fn light(&self) -> &[u16] {
-        // SAFETY: `init` allocated 2^16 entries here for the process.
-        unsafe { core::slice::from_raw_parts(self.light, 1 << 16) }
-    }
+/// Each canvas code's light (`LIN_LEN` f16 bits, v² · `LIN_SCALE`): the GPU's copy of it.
+pub fn lin() -> &'static [u16] {
+    // SAFETY: `init` made `LIN_LEN` entries here for the process.
+    unsafe { core::slice::from_raw_parts(LIN as *const u16, LIN_LEN) }
 }
 
 /// The panel's code by a light's f16 bits (2^16 u16, the E peak's light at 2^14): the GPU's power law, one load a channel.
@@ -180,7 +201,7 @@ pub fn code16() -> &'static [u16] {
     unsafe { core::slice::from_raw_parts(CODE16 as *const u16, 1 << 16) }
 }
 
-/// 16 canvas pixels at `src` into the panel's codes at `dst` (which may be `src`), each pixel's fourth lane kept: each channel's light by the room's table (the absolute windows' where bit j of `abs` is set for pixel j), the matrix and the panel's code (neon.rs `bake16_lights`). Sixteen black pixels are black codes without the tables (the deck's black, most of a dark screen).
+/// 16 canvas pixels at `src` into the panel's codes at `dst` (which may be `src`), each pixel's fourth lane kept: each channel's light by the code's table, then the room's matrix, roll-off and code (the absolute windows' where bit j of `abs` is set for pixel j; neon.rs `present16_lights`). Sixteen black pixels are black codes without the tables (the deck's black, most of a dark screen).
 #[inline(always)]
 pub unsafe fn panel16(p: &Pair, src: *const u64, dst: *mut u64, abs: u32) {
     use core::arch::aarch64::*;
@@ -199,24 +220,17 @@ pub unsafe fn panel16(p: &Pair, src: *const u64, dst: *mut u64, abs: u32) {
             vst1q_u16(q.as_mut_ptr().add(8 * i), v);
         }
         let mut l = [0u16; 48];
-        let rl = p.room.light;
-        // A canvas code is a u16: every index is inside the table's 2^16 entries.
-        if abs == 0 {
-            for i in 0..48 {
-                l[i] = *rl.add(q[i] as usize);
-            }
-        } else {
-            let al = p.abs.light;
-            for i in 0..48 {
-                l[i] = *(if abs >> (i & 15) & 1 != 0 { al } else { rl }).add(q[i] as usize);
-            }
+        let lt = LIN as *const u16;
+        // A canvas code is a u16: every index is inside the table's `LIN_LEN` entries.
+        for i in 0..48 {
+            l[i] = *lt.add(q[i] as usize);
         }
         let lv = |i: usize| vld1q_u16(l.as_ptr().add(8 * i));
         let ls = [lv(0), lv(1), lv(2), lv(3), lv(4), lv(5)];
-        neon::bake16_lights(&p.room.odt, ls, v0.3, v1.3, dst);
+        neon::present16_lights(&p.room.odt, &p.room.roll, ls, v0.3, v1.3, dst);
         if abs != 0 {
             let mut a = [0u64; 16];
-            neon::bake16_lights(&p.abs.odt, ls, v0.3, v1.3, a.as_mut_ptr());
+            neon::present16_lights(&p.abs.odt, &p.abs.roll, ls, v0.3, v1.3, a.as_mut_ptr());
             for j in 0..16 {
                 if abs >> j & 1 != 0 {
                     *dst.add(j) = a[j];

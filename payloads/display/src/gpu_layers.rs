@@ -224,7 +224,7 @@ pub fn record() -> Compiled {
             let cb = under(fhi & low, acc[2]);
             let flag = U::select(pass, zero, fhi >> 16) & U::splat(1);
             // 3. The present (gpu_kernel.rs `present`), the room's set alone.
-            let pr = crate::gpu_kernel::Present { light: slot::PLIGHT, code: slot::PCODE, mat: slot::MAT, mat_abs: None, blue: slot::BLUE, screen: slot::SCREEN };
+            let pr = crate::gpu_kernel::Present { light: slot::PLIGHT, code: slot::PCODE, set: crate::gpu_kernel::Words::Memory(slot::PSET), set_abs: None, blue: slot::BLUE, screen: slot::SCREEN };
             let word = crate::gpu_kernel::present(&pr, [cr, cg, cb], flag, M::splat(false), x, y);
             ssa::store_at(slot::PHASE, at, 2, 0, word);
         });

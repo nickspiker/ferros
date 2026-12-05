@@ -63,6 +63,7 @@ mod modeset;
 mod neon;
 mod odt;
 mod present;
+mod rollfit;
 mod quick;
 mod beads;
 mod indicators;
@@ -1614,6 +1615,8 @@ struct PresentState {
     said: bool,
     steps: u32,
     in_calls: u32,
+    /// When the roll-off's fit was last said (`fit_line`): with a person's change, else at most once a second as the room moves.
+    fit_said: u64,
 }
 
 /// One change of the present (`present_take`), for the console.
@@ -1628,6 +1631,8 @@ struct PresentSet {
     hbm: bool,
     dbv: u16,
     set_us: u64,
+    /// The roll-off polynomials' worst errors (present.rs `set`): the room's and the absolute windows', of the peak and relative; None for paper's clip or no set of their own.
+    fit: (Option<(f32, f32)>, Option<(f32, f32)>),
 }
 
 /// The brightness (preference 3) and the display's white (preference 11, ambient.rs) as the present stage's parameters (present.rs), taken when either or the room's target moved: the room's roll-off for the white, the ODT after the room's adaptation, the absolute windows' own set (the set stop thru the ODT alone) while the white is not absolute; the panel's setting when it moved; every phase owed the whole screen. Nothing is baked again and no window is told. About a millisecond (a new light table when the white moved); the publish is the caller's, once a shown frame. The render thread's, before each call and at the pass's end.
@@ -1665,7 +1670,7 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     let ad = want.adapt();
     // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
     let m: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| o[r][0] * ad[0][c] + o[r][1] * ad[1][c] + o[r][2] * ad[2][c]));
-    present::set(how, m, abs);
+    let fit = present::set(how, m, abs);
     ambient::PANEL_NITS.store((peak_e / e_light()).to_bits(), Ordering::Release);
     ambient::WHITE_V.store(want.v.to_bits(), Ordering::Release);
     // The panel's own setting, by the panel thread, only when it moved.
@@ -1680,7 +1685,21 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
         PHASE_DIRTY = [full; PHASES];
         clean_reset_all();
     }
-    Some(PresentSet { said, b, wm, want, white, peak_e, hbm, dbv, set_us: ferros_sys::us_since(t0) })
+    Some(PresentSet { said, b, wm, want, white, peak_e, hbm, dbv, set_us: ferros_sys::us_since(t0), fit })
+}
+
+/// The roll-off's fit on the console (present.rs `fit`, owner 2026-12-05): its degree and worst error over the set's range, of the peak and relative, the room's and the absolute windows'.
+fn fit_line(log: &mut Log, fit: (Option<(f32, f32)>, Option<(f32, f32)>)) {
+    let one = |f: Option<(f32, f32)>| match f {
+        Some((w, r)) => alloc::format!("worst error {w:.1e} of the peak ({r:.1e} relative)"),
+        None => alloc::string::String::from("a clip at white, no curve"),
+    };
+    let abs = match fit.1 {
+        Some(_) => one(fit.1),
+        None => alloc::string::String::from("the room's"),
+    };
+    log.s(alloc::format!("display: present roll-off poly: degree A#{}, the room's {}; the absolute windows' {}\n", present::DEG, one(fit.0), abs).as_bytes());
+    log.flush();
 }
 
 /// The old present's dither, kept for the ramps (op 21) and the start-up bench's "before" (the present's own since 2026-11-12 is neon.rs `BLUE` and `TURN`: a 16 × 16 blue-noise field of every 256th of a code, its two low bits turned each phase). The ordered 4×4 dither (Bayer), in sixteenths. The table's Q4 10-bit code is a Q6 8-bit code; the threshold (×4, in 64ths) is added before the six fraction bits are dropped, so each 4×4 cell (0.2 mm at 489 ppi) carries four bits below the 8-bit code the link takes: 12 bits effective. The DQE's own dither is in shift mode (kernel `start_home`), passing these 8 bits thru untouched: two ordered dithers stacked partly cancelled into visible steps (owner's eyes, 2026-10-22).
@@ -4052,6 +4071,82 @@ fn raw_green(width: usize, height: usize, spans: &[(usize, usize, usize)], white
             }
         }
     }
+}
+/// The present stage's colour ramps (op 52's 9, development; owner, 2026-12-05: "Highlights are smashed"): seven columns, red, green, blue, yellow, magenta, cyan and white, each its canvas code from 0 at the top to the field's top (65535, past white's 49911, the whole headroom) at the bottom, presented by the room's set (`present::panel16`, NEON) undithered into every phase.
+/// Said on the console: each column's panel codes (16 bits, the top 65472) at its centre down the rows: where its channels first reach the top and for how many rows, how often a channel falls from one row to the next (a ramp's panel codes never fall: 0 is the bar), and the codes at a quarter, a half, three quarters and the last row.
+fn raw_present_ramps(width: usize, height: usize) -> alloc::string::String {
+    use core::fmt::Write;
+    const NAMES: [&str; 7] = ["red", "green", "blue", "yellow", "magenta", "cyan", "white"];
+    // Each column's channels on (bit 0 red, 1 green, 2 blue).
+    const ON: [u64; 7] = [1, 2, 4, 3, 5, 6, 7];
+    let pr = present::now();
+    let col = width / 7;
+    let zero = unsafe { core::arch::aarch64::vdupq_n_u16(0) };
+    let cm = neon::Chans::new(7);
+    let mut row = alloc::vec![0u32; width];
+    // Per column: the previous row's codes, the first row at the top, rows at the top, falls per channel, the codes at the four rows said.
+    let mut prev = [[0u16; 3]; 7];
+    let mut first = [usize::MAX; 7];
+    let mut top = [0usize; 7];
+    let mut falls = [[0u32; 3]; 7];
+    let mut at = [[[0u16; 3]; 4]; 7];
+    for y in 0..height {
+        let c = (y as u64 * 65535 / (height as u64 - 1)) as u64;
+        for x0 in (0..width & !15).step_by(16) {
+            let mut src = [0u64; 16];
+            for (j, p) in src.iter_mut().enumerate() {
+                // WHY the min: the width is not a multiple of seven (1344 = 7 · 192, 1080 is not), and the few pixels past the seventh column's end are the seventh column's.
+                let k = ((x0 + j) / col).min(6);
+                *p = (0..3).fold(0u64, |a, ch| a | if ON[k] >> ch & 1 != 0 { c << (16 * ch) } else { 0 });
+            }
+            let mut panel = [0u64; 16];
+            unsafe {
+                present::panel16(&pr, src.as_ptr(), panel.as_mut_ptr(), 0);
+                neon::present16(panel.as_ptr(), row.as_mut_ptr().add(x0), zero, zero, cm);
+            }
+            for j in 0..16 {
+                let x = x0 + j;
+                // WHY the min: as above, the pixels past the seventh column's end.
+                let k = (x / col).min(6);
+                if x != k * col + col / 2 {
+                    continue;
+                }
+                let p: [u16; 3] = core::array::from_fn(|ch| (panel[j] >> (16 * ch)) as u16);
+                for ch in 0..3 {
+                    falls[k][ch] += (y > 0 && p[ch] < prev[k][ch]) as u32;
+                }
+                if p.iter().any(|&v| v >= 65472) {
+                    top[k] += 1;
+                    first[k] = first[k].min(y);
+                }
+                for (q, &r) in [height / 4, height / 2, height * 3 / 4, height - 1].iter().enumerate() {
+                    if y == r {
+                        at[k][q] = p;
+                    }
+                }
+                prev[k] = p;
+            }
+        }
+        for k in 0..PHASES {
+            phase_slice(k, width * height)[y * width..(y + 1) * width].copy_from_slice(&row);
+        }
+    }
+    let mut s = alloc::string::String::new();
+    let _ = writeln!(s, "display: op 52 present ramps, A#{height} rows, white at row A#{}, phase 0 at G#{:X}", 49911 * (height - 1) / 65535, unsafe { PHASE_BASE[0] });
+    for k in 0..7 {
+        let _ = write!(s, "display: ramp {}: top from row ", NAMES[k]);
+        if first[k] == usize::MAX {
+            let _ = write!(s, "none");
+        } else {
+            let _ = write!(s, "A#{}", first[k]);
+        }
+        let _ = write!(s, " (A#{} rows), falls A#{} A#{} A#{}; codes at 1/4 1/2 3/4 end:", top[k], falls[k][0], falls[k][1], falls[k][2]);
+        for q in 0..4 {
+            let _ = write!(s, " {}/{}/{}", at[k][q][0], at[k][q][1], at[k][q][2]);
+        }
+        let _ = writeln!(s);
+    }
+    s
 }
 /// A measurement patch (op 52 mode 8; the panel profiled with the i1 Pro, docs/DISPLAY-CALIB.md, owner 2026-11-08): a disc of radius `r` pixels at the panel's centre in 10-bit codes `fg` on `bg`, whole pixels (a pixel is the disc's when its centre is inside), or the whole panel in `fg` when `r` is 0. Raw codes, past the present table: the panel's own response is what is measured.
 fn raw_patch(width: usize, height: usize, fg: (u32, u32, u32), bg: (u32, u32, u32), r: usize) {
@@ -8940,7 +9035,7 @@ fn server(grants: u64) -> ! {
     ambient::WHITE_V.store(applied.v.to_bits(), Ordering::Release);
     // The panel setting last sent (HBM, DBV): a change of the present that keeps it sends nothing to the panel.
     let (white0, peak0, hbm0, dbv0) = brightness(bright);
-    let mut pst = PresentState { bright, white_mode, applied, panel: (hbm0, dbv0), phase: usize::MAX, last: None, said: false, steps: 0, in_calls: 0 };
+    let mut pst = PresentState { bright, white_mode, applied, panel: (hbm0, dbv0), phase: usize::MAX, last: None, said: false, steps: 0, in_calls: 0, fit_said: 0 };
     build_lut(lut, white0, peak0);
     unsafe { LUT_FOR = bright };
     // The display's own bake, the identity (bake.rs): working values to g2t codes, set before anything is drawn (the icons below are converted as they are built), and never again.
@@ -8949,7 +9044,8 @@ fn server(grants: u64) -> ! {
     let tabs = bake::now().odt;
     // The present stage (present.rs): the canvas's g2t codes to the panel's codes, the roll-off for this white, the ODT, the power law; set before anything is presented, and again at each change of the brightness, the white preference or the room's light.
     present::init();
-    present::set(present::Light::Tanh(odt::roll_off(white0, peak0)), odt::odt(), None);
+    let fit0 = present::set(present::Light::Tanh(odt::roll_off(white0, peak0)), odt::odt(), None);
+    fit_line(&mut log, fit0);
     ambient::PANEL_NITS.store((peak0 / e_light()).to_bits(), Ordering::Release);
     // The f16 app light against the f32 one, over every value, once (neon.rs `light_check`), at this white's roll-off.
     {
@@ -10288,7 +10384,7 @@ fn server(grants: u64) -> ! {
                         out[0] = 3;
                     }
                 }
-                // 52 (development, tools/akita-glass.sh): the glass's own measures drawn raw into every phase, and nothing else published until released: `[52, 1, g u16]` the corners at glass radius g (16ths of a pixel, `raw_corners`); `[52, 2, cx u16, cy u16, r u16]` the cutout's ring (16ths, `raw_cutout`); `[52, 0]` back to the shell, every phase owed whole. Replies 0; the console says what was drawn.
+                // 52 (development, tools/akita-glass.sh): the glass's own measures drawn raw into every phase, and nothing else published until released: `[52, 1, g u16]` the corners at glass radius g (16ths of a pixel, `raw_corners`); `[52, 2, cx u16, cy u16, r u16]` the cutout's ring (16ths, `raw_cutout`); `[52, 9]` the present stage's colour ramps (`raw_present_ramps`); `[52, 0]` back to the shell, every phase owed whole. Replies 0; the console says what was drawn.
                 Some(52) if m.len() >= 2 && option_env!("FERROS_PRODUCTION").is_none() && ten && unsafe { TEMPORAL } => {
                     // WHY `get`: the message is the client's, of any length; a value it did not send reads 0 rather than past its bytes.
                     let v = |i: usize| m.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as f32 * (1. / (1 << 4) as f32)).unwrap_or(0.);
@@ -10303,9 +10399,16 @@ fn server(grants: u64) -> ! {
                             }
                             log.s(b"display: op 52 released: the shell again\n");
                         }
-                        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 => {
+                        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
                             RAW_HOLD.store(1, Ordering::Release);
-                            if m[1] == 8 {
+                            if m[1] == 9 {
+                                // [9]: the present stage's colour ramps (`raw_present_ramps`), what each column's panel codes did said on the console.
+                                let said = raw_present_ramps(width, height);
+                                for line in said.split_inclusive('\n') {
+                                    log.s(line.as_bytes());
+                                    log.flush();
+                                }
+                            } else if m[1] == 8 {
                                 // [8][fg r, g, b u16][bg r, g, b u16][radius u16]: 10-bit codes, the radius in pixels (0 the whole panel).
                                 let w = |i: usize| m.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32).unwrap_or(0);
                                 raw_patch(width, height, (w(2), w(4), w(6)), (w(8), w(10), w(12)), w(14) as usize);
@@ -11777,6 +11880,7 @@ fn server(grants: u64) -> ! {
                 pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                 armed = Some(pipe.arm(win));
             }
+            let said_now = pst.said;
             if core::mem::take(&mut pst.said) {
                 log.s(b"display: present set in ");
                 log.dec(t.set_us);
@@ -11808,6 +11912,10 @@ fn server(grants: u64) -> ! {
                     log.s(b")\n");
                 }
                 log.flush();
+            }
+            if said_now || ferros_sys::us_since(pst.fit_said) >= 1 << 20 {
+                pst.fit_said = now();
+                fit_line(&mut log, t.fit);
             }
             pst.steps = 0;
             pst.in_calls = 0;

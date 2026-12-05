@@ -48,9 +48,9 @@ struct Ctx {
     block: usize,
     /// The bake's generation whose tables lie in the block (`tables_update`).
     tables: u32,
-    /// The present's generation whose tables lie in the block, and its matrices as the kernels' uniforms, the room's and the absolute windows' (`present_update`).
+    /// The present's generation whose tables and room's words lie in the block, and its sets' words as the kernels' uniforms, the room's and the absolute windows' (`present_update`, gpu_layout.rs `set_words`).
     present: u32,
-    mats: [[u64; 3]; 2],
+    sets: [[u64; SET_SLOTS as usize]; 2],
 }
 static mut CTX: Option<Ctx> = None;
 /// Frames composed here and their GPU µs, since the stats line last said them (`stats`).
@@ -222,7 +222,7 @@ fn setup(grants: u64) -> bool {
     if lk.is_none() {
         l.s(b"display: GPU compose: the layered kernel was not loaded (layered windows stay on NEON)\n");
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, block: base, tables: u32::MAX, present: u32::MAX, mats: [[0; 3]; 2] }) };
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
     l.dec(1 << (BLOCK_LOG2 - 20));
     l.s(b" MiB, kernel A#");
@@ -258,31 +258,41 @@ impl Wn {
     }
 }
 
-/// The present's tables in the block (`P_LIGHT_AT`: the room's lights then the absolute windows', `P_CODE_AT`: the code by a light's f16 bits) and its matrices in `mats`, when the present changed since they were copied (present.rs `set`: a brightness, a white preference or the room's light). No job reads them while the render thread writes: each job is waited for.
+/// The present's tables in the block (`P_LIGHT_AT`: each canvas code's light, `P_CODE_AT`: the code by a light's f16 bits) and its sets' words (`set_words`: in `sets` for the uniforms, and the room's at `P_SETS_AT` for the layered kernel), when the present changed since they were copied (present.rs `set`: a brightness, a white preference or the room's light). No job reads them while the render thread writes: each job is waited for.
 fn present_update(c: &mut Ctx) {
     let g = crate::present::generation();
     if c.present == g {
         return;
     }
     let p = crate::present::now();
-    // SAFETY: the tables lie in the block (gpu_layout.rs: 2 × 2^16 u16 from `P_LIGHT_AT`, 2^16 u16 from `P_CODE_AT`, under `SHARED_AT`).
+    let words = |s: &crate::present::Set| {
+        let gain = if PRESENT_EXACT && !s.roll.clip { s.roll.kk } else { s.roll.cq };
+        set_words(&s.m, s.roll.clip, gain, s.roll.k, &s.roll.c, crate::odt::f32_to_f16)
+    };
+    c.sets = [words(p.room), words(p.abs)];
+    // SAFETY: the tables lie in the block (gpu_layout.rs: `present::LIN_LEN` u16 from `P_LIGHT_AT`, 2^16 u16 from `P_CODE_AT`, `SET_SLOTS` u64 from `P_SETS_AT`, each under the next and all under `SHARED_AT`).
     unsafe {
-        core::slice::from_raw_parts_mut((c.block + P_LIGHT_AT) as *mut u16, 1 << 16).copy_from_slice(p.room.light());
-        core::slice::from_raw_parts_mut((c.block + P_LIGHT_AT + (2 << 16)) as *mut u16, 1 << 16).copy_from_slice(p.abs.light());
+        core::slice::from_raw_parts_mut((c.block + P_LIGHT_AT) as *mut u16, crate::present::LIN_LEN).copy_from_slice(crate::present::lin());
         core::slice::from_raw_parts_mut((c.block + P_CODE_AT) as *mut u16, 1 << 16).copy_from_slice(crate::present::code16());
+        core::slice::from_raw_parts_mut((c.block + P_SETS_AT) as *mut u64, SET_SLOTS as usize).copy_from_slice(&c.sets[0]);
     }
-    c.mats = [matrix_words(&p.room.m, crate::odt::f32_to_f16), matrix_words(&p.abs.m, crate::odt::f32_to_f16)];
     c.present = g;
 }
 
-/// The present's uniforms (gpu_layout.rs `slot::PLIGHT` to `MAT_ABS`) into `u`.
-fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, mat: u8, mat_abs: Option<u8>) {
+/// The present's uniforms into `u`: the light table and the code table at slots `light` and `code`, then the room's set's words at `set` and the absolute windows' at `set_abs` (the step 2 kernel), or the room's words' address at `mem` (the layered kernel, gpu_layout.rs `lslot::PSET`).
+fn present_words(c: &Ctx, u: &mut [u64; 64], light: u8, code: u8, set: Option<u8>, set_abs: Option<u8>, mem: Option<u8>) {
     let va = ferros_sys::gpu::ARENA_VA;
     u[light as usize] = va + P_LIGHT_AT as u64;
     u[code as usize] = va + P_CODE_AT as u64;
-    u[mat as usize..mat as usize + 3].copy_from_slice(&c.mats[0]);
-    if let Some(a) = mat_abs {
-        u[a as usize..a as usize + 3].copy_from_slice(&c.mats[1]);
+    let n = SET_SLOTS as usize;
+    if let Some(s) = set {
+        u[s as usize..s as usize + n].copy_from_slice(&c.sets[0]);
+    }
+    if let Some(a) = set_abs {
+        u[a as usize..a as usize + n].copy_from_slice(&c.sets[1]);
+    }
+    if let Some(m) = mem {
+        u[m as usize] = va + P_SETS_AT as u64;
     }
 }
 
@@ -374,7 +384,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         let s = slot::WIN as usize + 4 * i;
         u[s..s + 4].copy_from_slice(&w.words());
     }
-    present_words(c, &mut u, slot::PLIGHT, slot::PCODE, slot::MAT, Some(slot::MAT_ABS));
+    present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
     u[slot::RESERVED as usize..nu].copy_from_slice(kernel::CONSTS);
     for k in 0..crate::PHASES {
@@ -564,7 +574,7 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
         let s = slot::WIN as usize + 4 * i;
         u[s..s + 4].copy_from_slice(&w.words());
     }
-    present_words(c, &mut u, slot::PLIGHT, slot::PCODE, slot::MAT, Some(slot::MAT_ABS));
+    present_words(c, &mut u, slot::PLIGHT, slot::PCODE, Some(slot::SET), Some(slot::SET_ABS), None);
     let nu = slot::RESERVED as usize + kernel::CONSTS.len();
     u[slot::RESERVED as usize..nu].copy_from_slice(kernel::CONSTS);
     let j = c.q.submit(&Job { kernel: c.kernel, groups: (height as u32 * blocks, 1), uniforms: &u[..nu] })?;
@@ -795,7 +805,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
         u[b + 2] = pair(p.ring.x0 as u64 | (p.ring.x1 as u64) << 16, p.ring.y0 as u64 | (p.ring.y1 as u64) << 16);
         u[b + 3] = p.ring.o as u64 | (p.opaque as u64) << 32;
     }
-    present_words(c, &mut u, ls::PLIGHT, ls::PCODE, ls::MAT, None);
+    present_words(c, &mut u, ls::PLIGHT, ls::PCODE, None, None, Some(ls::PSET));
     let nu = ls::RESERVED as usize + kernel::L_CONSTS.len();
     u[ls::RESERVED as usize..nu].copy_from_slice(kernel::L_CONSTS);
     let mut jobs = [0u64; crate::PHASES];

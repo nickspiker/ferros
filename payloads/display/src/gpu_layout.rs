@@ -21,9 +21,16 @@ pub const L_AT: usize = 256 << 10;
 /// The bake's tables for the layered kernel's noise (bake.rs `Bake::tables`): 2^16 f16, then 2^12 + 2 f32.
 pub const LIGHT_AT: usize = 49 << 20;
 pub const CODE_AT: usize = (49 << 20) + (128 << 10);
-/// The present's tables (present.rs): each canvas code's light, the room's set then the absolute windows' (2^16 f16 each, so an absolute pixel's index is its code plus 2^16), and the panel's code by a light's f16 bits (2^16 u16).
+/// The present's tables (present.rs): each canvas code's light (`present::lin`, 2^16 + 2^4 f16, both sets'), and the panel's code by a light's f16 bits (2^16 u16).
 pub const P_LIGHT_AT: usize = (49 << 20) + (256 << 10);
 pub const P_CODE_AT: usize = (49 << 20) + (512 << 10);
+/// The room's set's words (`set_words`) where the layered kernel reads them (it has no uniform slots to spare).
+pub const P_SETS_AT: usize = (49 << 20) + (768 << 10);
+
+/// The roll-off on the GPU (present.rs, gpu_kernel.rs `present`): the literal tanh² (sqrt, exp, a reciprocal: three special-function ops a channel) when built with FERROS_PRESENT_EXACT, else the set's polynomial in r = q / (1 + q) as NEON runs it (one reciprocal and FMAs).
+pub const PRESENT_EXACT: bool = option_env!("FERROS_PRESENT_EXACT").is_some();
+/// The uniform slots a set's words take (`set_words`).
+pub const SET_SLOTS: u8 = 9;
 /// The layered kernel's workgroup storage, 2^`SHARED_ROOM_LOG2` bytes set aside (as compbench's, for every core's workgroups: about 3.2 MiB on the Pro).
 pub const SHARED_AT: usize = 50 << 20;
 pub const SHARED_ROOM_LOG2: u8 = 23;
@@ -52,12 +59,12 @@ pub mod slot {
     pub const SCREEN: u8 = 5;
     /// Window w's four slots from `WIN + 4 w`: its pixel 0's address, [x0 | y0 << 16][x1 | y1 << 16] its rect, [x0 | x1 << 16][y0 | y1 << 16] its ring's rect, [the ring's origin][bit 0 opaque, bit 1 absolute (ferros_sys `window::ABSOLUTE`), bit 2 fluor's G2t16 (α and darkness) rather than g2t codes].
     pub const WIN: u8 = 6;
-    /// The present (present.rs, gpu_kernel.rs `Present`): the light tables (`P_LIGHT_AT`), the code table (`P_CODE_AT`), the room's matrix in three slots and the absolute windows' in three (`matrix_words`).
+    /// The present (present.rs, gpu_kernel.rs `Present`): the light table (`P_LIGHT_AT`), the code table (`P_CODE_AT`), the room's set's words and the absolute windows' (`set_words`, `SET_SLOTS` each).
     pub const PLIGHT: u8 = WIN + 4 * super::WINDOWS as u8;
     pub const PCODE: u8 = PLIGHT + 1;
-    pub const MAT: u8 = PCODE + 1;
-    pub const MAT_ABS: u8 = MAT + 3;
-    pub const RESERVED: u8 = MAT_ABS + 3;
+    pub const SET: u8 = PCODE + 1;
+    pub const SET_ABS: u8 = SET + super::SET_SLOTS;
+    pub const RESERVED: u8 = SET_ABS + super::SET_SLOTS;
 }
 
 /// The layered window's kernel's uniform slots (gpu_layers.rs, step 4).
@@ -87,15 +94,22 @@ pub mod lslot {
     pub const ODT: u8 = 16;
     /// Pixel layer l's four slots from `LAYER + 4 l`, as the step 2 kernel's windows: its pixel 0, its rect, its ring's rect, [origin][bit 0 opaque].
     pub const LAYER: u8 = 21;
-    /// The present, as the step 2 kernel's (the room's set alone).
+    /// The present, as the step 2 kernel's (the room's set alone), its set's words read from the block (`P_SETS_AT`): the kernel's constants fill the slots past these.
     pub const PLIGHT: u8 = LAYER + 4 * 4;
     pub const PCODE: u8 = PLIGHT + 1;
-    pub const MAT: u8 = PCODE + 1;
-    pub const RESERVED: u8 = MAT + 3;
+    pub const PSET: u8 = PCODE + 1;
+    pub const RESERVED: u8 = PSET + 1;
 }
 
 /// A 3 by 3 matrix (panel rows by VSF columns) as the present's three uniform slots (gpu_kernel.rs `Present`), each an f16 pair (lane 0 low): [(m00, m10) | (m01, m11) << 32], [(m02, m12) | (m20, m21) << 32], [(m22, 0)].
 pub fn matrix_words(m: &[[f32; 3]; 3], to_f16: impl Fn(f32) -> u16) -> [u64; 3] {
     let h = |lo: f32, hi: f32| (to_f16(hi) as u64) << 16 | to_f16(lo) as u64;
     [h(m[0][0], m[1][0]) | h(m[0][1], m[1][1]) << 32, h(m[0][2], m[1][2]) | h(m[2][0], m[2][1]) << 32, h(m[2][2], 0.)]
+}
+
+/// One set of the present as `SET_SLOTS` slots (u32 words, two a slot, word 0 low): words 0 to 4 the matrix (`matrix_words`, each row over its white), word 5 the kind (0 a roll-off, 1 paper's clip), word 6 the gain on the light (cq: q = cq · |p'| for the polynomial and the clip; kk: z = kk · √|p'| for the literal tanh²), words 7 to 9 each channel's scale K (f32), words 10 to 16 the polynomial's coefficients, lowest first, cq folded in (f32), word 17 0.
+pub fn set_words(m: &[[f32; 3]; 3], clip: bool, gain: f32, k: [f32; 3], c: &[f32; 7], to_f16: impl Fn(f32) -> u16) -> [u64; SET_SLOTS as usize] {
+    let mw = matrix_words(m, to_f16);
+    let f = |x: f32| x.to_bits() as u64;
+    [mw[0], mw[1], mw[2] | (clip as u64) << 32, f(gain) | f(k[0]) << 32, f(k[1]) | f(k[2]) << 32, f(c[0]) | f(c[1]) << 32, f(c[2]) | f(c[3]) << 32, f(c[4]) | f(c[5]) << 32, f(c[6])]
 }

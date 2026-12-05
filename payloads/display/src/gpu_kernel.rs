@@ -4,51 +4,99 @@
 //! 0. The front layer (the glass's edge, the hole's knockout, the bars), made on the CPU (gpu.rs `front_row`, the same arithmetic as main.rs `glass_front` and `bars_front` up to the scene): the channels so far and what of the scene still shows, Q14.
 //! 1. The scene: the window covering the pixel (step 2's windows never overlap, gpu.rs `eligible`), read thru its ring as main.rs `src_row` reads it; a see-through pixel of a window that is not opaque is black, as `clear_mark` leaves it; a fluor window (G2t16) taken as α less each darkness (bake.rs `g2t_identity`); no window, black.
 //! 2. The scene under the front (`under_pm` with the scene opaque: each channel the front's plus the scene's by what still shows), integer, as NEON's.
-//! 3. The present (`present`, present.rs's stage on the GPU, 2026-12-04): each channel's light by the table for its white (the absolute windows' own where the pixel shows one with nothing in front), the 3 by 3 (the ODT after the room's adaptation, or the ODT alone) in f16 pairs, the panel's code by the light's f16 bits, then the dither (BLUE ^ the phase's turn, 0 for a pixel with the no-dither bit), saturating, its high byte, the channels' masks, packed B[31:22] G[21:12] R[11:2] A[1:0].
+//! 3. The present (`present`, present.rs's stage on the GPU, 2026-12-04; its order since 2026-12-05): each channel's light by the code's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for a pixel of an absolute window with nothing in front) in f16 pairs, the roll-off on each panel channel in f32 (`roll`), the panel's code by the light's f16 bits, then the dither (BLUE ^ the phase's turn, 0 for a pixel with the no-dither bit), saturating, its high byte, the channels' masks, packed B[31:22] G[21:12] R[11:2] A[1:0].
 //!
 //! No Porter-Duff over: `under` only, front to back (AGENT.md "Compositing"). Each phase word is written once by one job (feedback_painters_needs_proof).
 
 use crate::gpu_layout::{slot, WINDOWS};
 use valhall::ssa::{self, Compiled, F, H, M, U};
 
-/// Where a kernel's present finds its parts: the uniform slots of the light tables, the code table, the room's matrix (three slots), the absolute windows' (three, or none: the layered kernel's windows are the room's), the thresholds and the screen word ([width][turn | the channels' masks << 8]).
+/// Where a set's words are (gpu_layout.rs `set_words`): in uniform slots from this one, or in the block at the address in this uniform slot (the layered kernel's, which has no slots to spare).
+#[derive(Clone, Copy)]
+pub enum Words {
+    Uniform(u8),
+    Memory(u8),
+}
+
+impl Words {
+    /// Word `i` of the set (two a slot, word 0 low).
+    fn word(&self, i: u8) -> U {
+        match *self {
+            Words::Uniform(s) => ssa::uniform(s + i / 2, i % 2),
+            Words::Memory(s) => ssa::load(s, U::splat(0), 2, 4 * i as i16),
+        }
+    }
+}
+
+/// Where a kernel's present finds its parts: the uniform slots of the light table and the code table, the room's set's words and the absolute windows' (or none: the layered kernel's windows are the room's), the thresholds and the screen word ([width][turn | the channels' masks << 8]).
 pub struct Present {
     pub light: u8,
     pub code: u8,
-    pub mat: u8,
-    pub mat_abs: Option<u8>,
+    pub set: Words,
+    pub set_abs: Option<Words>,
     pub blue: u8,
     pub screen: u8,
 }
 
+/// One set's matrix and roll-off on a pixel's lights (f16 pairs: (red, green), blue), as present.rs orders them: the panel's three lights (f16 by v2f16 fused multiply-adds, gpu_layout.rs `matrix_words`, each row over its white), then each widened to f32 and rolled off (`roll`), the panel channel's light at the E peak's scale (2^14).
+fn stage(w: &Words, lrg: H, lb: H) -> [F; 3] {
+    let (cr, cg) = (H::from_bits(w.word(0)), H::from_bits(w.word(1)));
+    let (cb, brg) = (H::from_bits(w.word(2)), H::from_bits(w.word(3)));
+    let b22 = H::from_bits(w.word(4));
+    // The panel's red and green: column by column, each light broadcast to both lanes.
+    let rg = cb.mul_add(lb.lo(), cg.mul_add(lrg.hi(), cr * lrg.lo()));
+    // The panel's blue in lane 0: (m20 lr, m21 lg) summed across, plus m22 lb.
+    let pb = brg * lrg;
+    let b = b22.mul_add(lb, pb + pb.hi());
+    let clip = w.word(5).ne(U::splat(0));
+    let g = F::from_bits(w.word(6));
+    let c: [F; 7] = core::array::from_fn(|i| F::from_bits(w.word(10 + i as u8)));
+    let p = [rg.lo_f(), rg.hi_f(), b.lo_f()];
+    core::array::from_fn(|ch| roll(p[ch], clip, g, F::from_bits(w.word(7 + ch as u8)), &c))
+}
+
+/// A panel channel's light p' (present.rs `LIN_SCALE` units) rolled off: paper's clip, K · min(g · p', 1) (WHY the min: the owner's rule, values above the room's white held at white's), or the roll-off, K · sgn(p') · tanh²(k · √(p' / LIN_SCALE)):
+/// - with `PRESENT_EXACT` the literal curve: z = g · √|p'|, tanh z = 1 − 2 / (2^(2 z log2 e) + 1), squared, the sign of p' put back (a light past the gamut codes 0);
+/// - else the set's polynomial (NEON's, neon.rs `Roll`): q = g · |p'|, t = 1 / (1 + q), r = q · t, K · p' · t · P̃(r).
+/// Both ways are worked out and the set's kind selects (branch free: a set is one or the other for every pixel).
+fn roll(p: F, clip: M, g: F, k: F, c: &[F; 7]) -> F {
+    let a = p.abs();
+    let rolled = if crate::gpu_layout::PRESENT_EXACT {
+        let z = a.sqrt() * g;
+        let e = (z * (2. * core::f32::consts::LOG2_E)).exp2_hw();
+        let th = F::splat(1.) - (e + 1.).rcp() * 2.;
+        let m = th * th * k;
+        F::from_bits(m.to_bits() | (p.to_bits() & U::splat(0x8000_0000)))
+    } else {
+        let q = a * g;
+        let t = (q + 1.).rcp();
+        let r = q * t;
+        let mut acc = c[6];
+        for i in (0..6).rev() {
+            acc = acc.mul_add(r, c[i]);
+        }
+        p * t * acc * k
+    };
+    let clipped = (p * g).min(F::splat(1.)) * k;
+    F::select(clip, clipped, rolled)
+}
+
 /// A composed pixel's g2t codes `c` (red, green, blue, each at most 2^16 − 1 plus a rounding), its no-dither bit `flag` (0 or 1), whether it shows an absolute window (`abs`), at (x, y): the phase's word.
-/// The light: one 16-bit load a channel from the set's table (the absolute windows' 2^16 entries after the room's). The matrix: the light as f16 pairs, (red, green) in one register and blue in another, the panel's red and green rows in three v2f16 fused multiply-adds and its blue row in three more (gpu_layout.rs `matrix_words`). The code: one 16-bit load a channel, the table indexed by the panel light's own f16 bits (present.rs `code16`: negative 0, the peak 65472). Then the dither and the pack as before.
+/// The light: one 16-bit load a channel from the code's table (`present::lin`, its entries past 2^16 − 1 the top's).
+/// Then the set's matrix and roll-off (`stage`), the absolute windows' set where the pixel shows one (a block a warp runs only when one of its pixels does).
+/// The code: one 16-bit load a channel, the table indexed by the panel light's own f16 bits (present.rs `code16`: negative 0, the peak 65472).
+/// Then the dither and the pack as before.
 pub fn present(p: &Present, c: [U; 3], flag: U, abs: M, x: U, y: U) -> U {
     let low = U::splat(0xFFFF);
-    // An absolute pixel reads the second table: its code plus 2^16. A code past 2^16 − 1 (a rounding in the front's sum) reads the next table's first entries or the code table's, inside the block, never past it.
-    let off = match p.mat_abs {
-        Some(_) => U::from_mask(abs) & U::splat(1 << 16),
-        None => U::splat(0),
-    };
-    let l: [U; 3] = core::array::from_fn(|i| ssa::load16(p.light, c[i] + off, 1, 0));
+    let l: [U; 3] = core::array::from_fn(|i| ssa::load16(p.light, c[i], 1, 0));
     let lrg = H::from_bits(l[0] | (l[1] << 16));
     let lb = H::from_bits(l[2]);
-    let mat = |s: u8| -> (H, H) {
-        let (cr, cg) = (H::from_bits(ssa::uniform(s, 0)), H::from_bits(ssa::uniform(s, 1)));
-        let (cb, brg) = (H::from_bits(ssa::uniform(s + 1, 0)), H::from_bits(ssa::uniform(s + 1, 1)));
-        let b22 = H::from_bits(ssa::uniform(s + 2, 0));
-        // The panel's red and green: column by column, each light broadcast to both lanes.
-        let rg = cb.mul_add(lb.lo(), cg.mul_add(lrg.hi(), cr * lrg.lo()));
-        // The panel's blue in lane 0: (m20 lr, m21 lg) summed across, plus m22 lb.
-        let pb = brg * lrg;
-        (rg, b22.mul_add(lb, pb + pb.hi()))
+    let o = stage(&p.set, lrg, lb);
+    let o = match p.set_abs {
+        Some(w) => ssa::when(abs, o, || stage(&w, lrg, lb)),
+        None => o,
     };
-    let (rg, b) = mat(p.mat);
-    let (rg, b) = match p.mat_abs {
-        Some(s) => ssa::when(abs, (rg, b), || mat(s)),
-        None => (rg, b),
-    };
-    let (rgb, bb) = (rg.to_bits(), b.to_bits());
+    let (rgb, bb) = (H::pack(o[0], o[1]).to_bits(), H::pack(o[2], o[2]).to_bits());
     let code = |h: U| ssa::load16(p.code, h, 1, 0);
     let (cr, cg, cb) = (code(rgb & low), code(rgb >> 16), code(bb & low));
     let sc = ssa::uniform(p.screen, 1);
@@ -120,7 +168,7 @@ pub fn record() -> Compiled {
         let cb = ch(fhi & low, p.1 & low);
         let flag = U::select(pass, p.1 >> 16, fhi >> 16) & U::splat(1);
         // 3. The present: an absolute window's own set only where nothing stands in front of it (the glass and the bars are the room's).
-        let pr = Present { light: slot::PLIGHT, code: slot::PCODE, mat: slot::MAT, mat_abs: Some(slot::MAT_ABS), blue: slot::BLUE, screen: slot::SCREEN };
+        let pr = Present { light: slot::PLIGHT, code: slot::PCODE, set: Words::Uniform(slot::SET), set_abs: Some(Words::Uniform(slot::SET_ABS)), blue: slot::BLUE, screen: slot::SCREEN };
         let word = present(&pr, [cr, cg, cb], flag, p.2.as_mask() & pass, x, y);
         ssa::store_at(slot::PHASE, at, 2, 0, word);
     });

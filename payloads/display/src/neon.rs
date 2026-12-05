@@ -153,6 +153,95 @@ pub unsafe fn bake16_lights(o: &Odt, l: [uint16x8_t; 6], a0: uint16x8_t, a1: uin
     }
 }
 
+/// The present's roll-off polynomial's terms (present.rs `DEG` + 1).
+pub const ROLL_TERMS: usize = 7;
+
+/// The present's roll-off on a panel channel's light p' (f32, the matrix's output in present.rs `LIN_SCALE` units, white `LIN_SCALE` on every channel), present.rs builds it per set:
+/// - a roll-off: out = K · p' · t · P̃(r), q = cq · |p'|, t = 1 / (1 + q), r = q · t, P̃ the fitted polynomial with cq folded in, so out = K · sgn(p') · r · P(r) ≈ K · sgn(p') · tanh²(k · √(p' / LIN_SCALE));
+/// - a clip (paper): out = K · min(cq · p', 1), cq = 1 / LIN_SCALE;
+/// K each channel's white at the E peak's light (2^14, odt.rs `F16_SCALE`), times paper's scale.
+/// A negative light (a colour past the panel's gamut) keeps its sign, and the code table codes it 0.
+#[derive(Clone, Copy)]
+pub struct Roll {
+    pub k: [f32; 3],
+    pub cq: f32,
+    /// k / √LIN_SCALE: the GPU's literal tanh²'s gain on √p' (gpu_kernel.rs, `gpu_layout::PRESENT_EXACT`).
+    pub kk: f32,
+    pub c: [f32; ROLL_TERMS],
+    pub clip: bool,
+}
+
+/// Eight f16 lights (bits) as two f32 halves.
+#[inline(always)]
+unsafe fn widen_f16(h: uint16x8_t) -> (float32x4_t, float32x4_t) {
+    unsafe {
+        let (lo, hi): (float32x4_t, float32x4_t);
+        core::arch::asm!("fcvtl {lo:v}.4s, {h:v}.4h", "fcvtl2 {hi:v}.4s, {h:v}.8h", h = in(vreg) h, lo = out(vreg) lo, hi = out(vreg) hi, options(pure, nomem, nostack));
+        (lo, hi)
+    }
+}
+
+/// Two f32 halves as eight f16 lights (bits), rounded to nearest.
+#[inline(always)]
+unsafe fn narrow_f16(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
+    unsafe {
+        let out: uint16x8_t;
+        core::arch::asm!("fcvtn {o:v}.4h, {lo:v}.4s", "fcvtn2 {o:v}.8h, {hi:v}.4s", lo = in(vreg) lo, hi = in(vreg) hi, o = out(vreg) out, options(pure, nomem, nostack));
+        out
+    }
+}
+
+/// `Roll`'s roll-off on four lights, channel gain `kc`: the reciprocal by its estimate and two Newton steps (to f32's last bit or so, so the curve is the polynomial's, C∞, not the estimate's steps), P̃ by Horner in f32 (in f16 its rounding alone was a thousandth of the peak, 2026-12-05).
+#[inline(always)]
+unsafe fn roll4(r: &Roll, kc: f32, p: float32x4_t) -> float32x4_t {
+    unsafe {
+        let q = vmulq_n_f32(vabsq_f32(p), r.cq);
+        let d = vaddq_f32(vdupq_n_f32(1.), q);
+        let mut t = vrecpeq_f32(d);
+        t = vmulq_f32(t, vrecpsq_f32(d, t));
+        t = vmulq_f32(t, vrecpsq_f32(d, t));
+        let x = vmulq_f32(q, t);
+        let mut acc = vdupq_n_f32(r.c[ROLL_TERMS - 1]);
+        for i in (0..ROLL_TERMS - 1).rev() {
+            acc = vfmaq_f32(vdupq_n_f32(r.c[i]), acc, x);
+        }
+        vmulq_f32(vmulq_n_f32(vmulq_f32(p, t), kc), acc)
+    }
+}
+
+/// `Roll`'s clip on four lights (paper).
+/// WHY the min: the owner's rule (2026-12-04, "Should be no highlight headroom either"): a panel channel's light past the room's white is held at white's.
+#[inline(always)]
+unsafe fn clip4(r: &Roll, kc: f32, p: float32x4_t) -> float32x4_t {
+    unsafe { vmulq_n_f32(vminq_f32(vmulq_n_f32(p, r.cq), vdupq_n_f32(1.)), kc) }
+}
+
+/// 16 pixels' lights (f16 bits, present.rs `LIN_SCALE`, VSF RGB: red, green, blue, two halves each) thru the matrix, the roll-off on each panel channel (`Roll`) and the panel's code into baked pixels, `a0`, `a1` their fourth lanes (present.rs `panel16`).
+#[inline(always)]
+pub unsafe fn present16_lights(o: &Odt, r: &Roll, l: [uint16x8_t; 6], a0: uint16x8_t, a1: uint16x8_t, dst: *mut u64) {
+    unsafe {
+        let (r0, g0, b0) = matrix8(o, l[0], l[2], l[4]);
+        let (r1, g1, b1) = matrix8(o, l[1], l[3], l[5]);
+        let p = [r0, r1, g0, g1, b0, b1];
+        let mut out = [vdupq_n_u16(0); 6];
+        // One set's way for all sixteen (a set is a roll-off or a clip, never both).
+        if r.clip {
+            for i in 0..6 {
+                let (lo, hi) = widen_f16(p[i]);
+                let kc = r.k[i >> 1];
+                out[i] = narrow_f16(clip4(r, kc, lo), clip4(r, kc, hi));
+            }
+        } else {
+            for i in 0..6 {
+                let (lo, hi) = widen_f16(p[i]);
+                let kc = r.k[i >> 1];
+                out[i] = narrow_f16(roll4(r, kc, lo), roll4(r, kc, hi));
+            }
+        }
+        bake_store(o, out, a0, a1, dst);
+    }
+}
+
 /// Panel lights (red, green, blue, two halves each) to codes, ×4 saturating (`bake16`'s WHY), stored as 16 pixels with their fourth lanes.
 #[inline(always)]
 unsafe fn bake_store(o: &Odt, p: [uint16x8_t; 6], a0: uint16x8_t, a1: uint16x8_t, dst: *mut u64) {

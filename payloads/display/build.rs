@@ -62,6 +62,7 @@ fn compose_kernel() {
     use std::fmt::Write;
     println!("cargo:rerun-if-changed=src/gpu_kernel.rs");
     println!("cargo:rerun-if-changed=src/gpu_layout.rs");
+    println!("cargo:rerun-if-env-changed=FERROS_PRESENT_EXACT");
     let k = gpu_kernel::record();
     assert!(k.words.len() * 8 <= gpu_layout::K_ROOM, "the compose kernel's {} words pass its room", k.words.len());
     let mut s = String::new();

@@ -17,6 +17,8 @@ mod layout;
 #[path = "../../../payloads/compbench/src/tables.rs"]
 #[allow(dead_code)]
 mod tables;
+#[path = "../../../payloads/display/src/rollfit.rs"]
+mod rollfit;
 
 use gpu_layout::{slot, PASS, WINDOWS};
 use valhall::sim::{run, Memory};
@@ -68,20 +70,56 @@ struct Win {
     g2t: bool,
 }
 
-/// The present's tables and matrices (the display's present.rs, made the same way): each canvas code's light for the room's white and the absolute windows' (f16 bits), the code by a light's f16 bits, the two matrices.
+/// One set of the present as present.rs builds it: the matrix each row over its white, the roll-off's gain and scales, the fitted polynomial (rollfit.rs, the display's own file) or paper's clip.
+struct PSet {
+    m: [[f32; 3]; 3],
+    clip: bool,
+    cq: f32,
+    kk: f32,
+    k: [f32; 3],
+    c: [f32; 7],
+}
+
+/// The present's tables and sets (the display's present.rs, made the same way): each canvas code's light (f16 bits, v² · 2^6, its entries past 2^16 − 1 the top's), the code by a light's f16 bits, the two sets.
 struct Pres {
-    light: [Vec<u16>; 2],
+    lin: Vec<u16>,
     code16: Vec<u16>,
-    m: [[[f32; 3]; 3]; 2],
+    sets: [PSet; 2],
 }
 
 /// husky's ODT (odt.rs `ODT_HUSKY`).
 const ODT: [[f32; 3]; 3] = [[1.359550, -0.372458, 0.012909], [-0.098444, 0.863965, -0.026116], [0.001826, -0.001101, 0.816481]];
+/// present.rs `LIN_SCALE` and `LIN_LEN`.
+const LIN_SCALE: f32 = (1 << 6) as f32;
+const LIN_LEN: usize = (1 << 16) + (1 << 4);
+
+/// present.rs `build`: a roll-off at gain `k`, or paper's clip at scale `clip`.
+fn pset(m: [[f32; 3]; 3], k: f64, clip: Option<f32>) -> PSet {
+    let w: [f32; 3] = core::array::from_fn(|r| m[r][0] + m[r][1] + m[r][2]);
+    let mn: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| m[r][c] / w[r]));
+    let v = libm::atanh(65535. / 65536.);
+    let span = (0..3).map(|r| (0..3).map(|c| mn[r][c].abs()).sum::<f32>()).fold(0., f32::max) as f64 * v * v;
+    match clip {
+        Some(sc) => PSet { m: mn, clip: true, cq: 1. / LIN_SCALE, kk: 0., k: core::array::from_fn(|r| sc * w[r] * 16384.), c: [0.; 7] },
+        None => {
+            let (c, worst, rel) = rollfit::fit(k * k / 4. * span);
+            println!("the roll-off at k {k:.3}: degree 6, worst error {worst:.1e} of the peak ({rel:.1e} relative) over q to {:.1}", k * k / 4. * span);
+            let k = k as f32;
+            let cq = k * k / (4. * LIN_SCALE);
+            PSet { m: mn, clip: false, cq, kk: k / LIN_SCALE.sqrt(), k: core::array::from_fn(|r| w[r] * 16384.), c: c.map(|x| x * cq) }
+        }
+    }
+}
 
 impl Pres {
-    fn new() -> Pres {
+    fn new(paper: bool) -> Pres {
         let gm = 1. / tables::gamma(false);
-        let light = |wp: f64| -> Vec<u16> { (0..1 << 16).map(|c| tables::light_entry(tables::gain(wp), c, valhall::f32_to_f16)).collect() };
+        let lin = (0..LIN_LEN)
+            .map(|c| {
+                let v = libm::atanh(c.min(65535) as f64 / 65536.);
+                valhall::f32_to_f16((v * v) as f32 * LIN_SCALE)
+            })
+            .collect();
         let code16 = (0..1u32 << 16)
             .map(|h| {
                 let ex = h >> 10 & 31;
@@ -94,51 +132,77 @@ impl Pres {
                 }
             })
             .collect();
-        // The room's: the ODT after a warm adaptation (a 3 by 3 with every entry non-zero, as the cone space's makes); the absolute windows' the ODT alone.
+        // The room's: the ODT after a warm adaptation (a 3 by 3 with every entry non-zero); the absolute windows' the ODT alone.
         let ad = [[1.08, 0.03, -0.01], [0.02, 0.98, 0.01], [-0.02, -0.04, 0.82]];
         let room = core::array::from_fn(|r| core::array::from_fn(|c| (0..3).map(|k| ODT[r][k] * ad[k][c]).sum()));
-        Pres { light: [light(0.18), light(0.4)], code16, m: [room, ODT] }
+        let rs = if paper { pset(room, 0., Some(0.9)) } else { pset(room, tables::gain(0.18), None) };
+        Pres { lin, code16, sets: [rs, pset(ODT, tables::gain(0.4), None)] }
     }
 
-    /// A composed pixel's g2t codes to its word, as the kernel works it: the light by the table (f16), the matrix in f16 (each product and sum rounded as v2f16 rounds it), the code by the light's f16 bits, the dither and the pack.
+    /// A composed pixel's g2t codes to its word, as the kernel works it: the light by the table (f16), the matrix in f16 (each product and sum rounded as v2f16 rounds it), each panel light widened and rolled off in f32 (gpu_kernel.rs `roll`, the special function unit's results as valhall's emulator gives them), narrowed to f16, the code by its bits, the dither and the pack.
     fn word(&self, c: [u64; 3], flag: u64, abs: bool, x: usize, y: usize, phase: usize, cm: u32) -> u32 {
-        let s = abs as usize;
+        let st = &self.sets[abs as usize];
         let h = |v: f32| valhall::f16_to_f32(valhall::f32_to_f16(v));
-        // WHY the mask: a code past 2^16 − 1 (the front's sum rounded up) reads the next table's entries on the GPU; here the same entry.
-        let l: [f32; 3] = core::array::from_fn(|i| {
-            let at = c[i] as usize + (s << 16);
-            valhall::f16_to_f32(if at < 1 << 16 { self.light[0][at] } else if at < 2 << 16 { self.light[1][at - (1 << 16)] } else { 0 })
-        });
-        let m = self.m[s].map(|r| r.map(h));
+        // A code past 2^16 − 1 (the front's sum rounded up) reads the table's tail, the top's light.
+        let l: [f32; 3] = core::array::from_fn(|i| valhall::f16_to_f32(self.lin[c[i] as usize]));
+        let m = st.m.map(|r| r.map(h));
         let fma = |a: f32, b: f32, c: f32| h(a.mul_add(b, c));
         let red = fma(m[0][2], l[2], fma(m[0][1], l[1], h(m[0][0] * l[0])));
         let green = fma(m[1][2], l[2], fma(m[1][1], l[1], h(m[1][0] * l[0])));
         let (p0, p1) = (h(m[2][0] * l[0]), h(m[2][1] * l[1]));
         let blue = fma(m[2][2], l[2], h(p0 + p1));
+        let roll = |p: f32, k: f32| -> f32 {
+            if st.clip {
+                return (p * st.cq).min(1.) * k;
+            }
+            let a = p.max(-p);
+            if gpu_layout::PRESENT_EXACT {
+                let s = if a > 0. { a * (1. / (a as f64).sqrt()) as f32 } else { a };
+                let z = s * st.kk;
+                let arg = z * (2. * core::f32::consts::LOG2_E);
+                let fixed = (arg * (1u32 << 24) as f32) as i32;
+                let e = ((fixed as f64) / (1u32 << 24) as f64).exp2() as f32;
+                let th = 1. - (1. / (e + 1.) as f64) as f32 * 2.;
+                let mg = th * th * k;
+                f32::from_bits(mg.to_bits() | (p.to_bits() & 0x8000_0000))
+            } else {
+                let q = a * st.cq;
+                let t = (1. / (q + 1.) as f64) as f32;
+                let r = q * t;
+                let mut acc = st.c[6];
+                for i in (0..6).rev() {
+                    acc = acc.mul_add(r, st.c[i]);
+                }
+                p * t * acc * k
+            }
+        };
+        let o = [roll(red, st.k[0]), roll(green, st.k[1]), roll(blue, st.k[2])];
         let code = |v: f32| self.code16[valhall::f32_to_f16(v) as usize] as u64;
-        let q = [code(red), code(green), code(blue)];
+        let q = [code(o[0]), code(o[1]), code(o[2])];
         let th = if flag == 1 { 0 } else { (BLUE_T[y & 15][x & 15] ^ TURN[phase]) as u64 };
         let on = |b: u32| if cm >> b & 1 == 1 { 0xFFu32 } else { 0 };
         let code8 = |i: usize| (((q[i] + th).min(0xFFFF) >> 8) as u32) & on(i as u32);
         code8(2) << 24 | code8(1) << 14 | code8(0) << 4 | 3
     }
 
-    /// The tables into the emulator's memory at `light_at` (both sets) and `code_at`.
-    fn put(&self, mem: &mut Memory, light_at: usize, code_at: usize) {
-        for (t, tab) in self.light.iter().enumerate() {
-            for (c, &l) in tab.iter().enumerate() {
-                let at = light_at + (t << 17) + 2 * c;
-                mem.bytes[at..at + 2].copy_from_slice(&l.to_le_bytes());
-            }
+    /// The tables into the emulator's memory at `light_at` and `code_at`, and the room's set's words at `sets_at` (the layered kernel's).
+    fn put(&self, mem: &mut Memory, light_at: usize, code_at: usize, sets_at: usize) {
+        for (c, &l) in self.lin.iter().enumerate() {
+            mem.bytes[light_at + 2 * c..light_at + 2 * c + 2].copy_from_slice(&l.to_le_bytes());
         }
         for (i, &c) in self.code16.iter().enumerate() {
             mem.bytes[code_at + 2 * i..code_at + 2 * i + 2].copy_from_slice(&c.to_le_bytes());
         }
+        for (i, w) in self.words(0).iter().enumerate() {
+            mem.bytes[sets_at + 8 * i..sets_at + 8 * i + 8].copy_from_slice(&w.to_le_bytes());
+        }
     }
 
-    /// A set's matrix as its three uniform slots.
-    fn mat(&self, s: usize) -> [u64; 3] {
-        gpu_layout::matrix_words(&self.m[s], valhall::f32_to_f16)
+    /// A set's words (gpu_layout.rs `set_words`), as gpu.rs `present_update` makes them.
+    fn words(&self, s: usize) -> [u64; gpu_layout::SET_SLOTS as usize] {
+        let st = &self.sets[s];
+        let gain = if gpu_layout::PRESENT_EXACT && !st.clip { st.kk } else { st.cq };
+        gpu_layout::set_words(&st.m, st.clip, gain, st.k, &st.c, valhall::f32_to_f16)
     }
 }
 
@@ -148,13 +212,24 @@ fn codes_apart(a: u32, b: u32) -> u32 {
 }
 
 fn main() {
+    // The room's set a roll-off, then paper's clip; the absolute windows' a roll-off both times.
+    let mut bad = false;
+    for paper in [false, true] {
+        println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
+        bad |= check(&Pres::new(paper));
+    }
+    std::process::exit(bad as i32);
+}
+
+/// The step 2 kernel and the layered one against the reference for one present; true when a word is off by more than a code or written outside its rect.
+fn check(pres: &Pres) -> bool {
     let k = gpu_kernel::record();
     println!("the compose kernel: {} words, peak {} registers", k.words.len(), k.peak);
     const LIGHT: usize = 1 << 20;
     const CODE: usize = (1 << 20) + (256 << 10);
-    let mut mem = Memory { base: VA, bytes: vec![0; CODE + (128 << 10)] };
-    let pres = Pres::new();
-    pres.put(&mut mem, LIGHT, CODE);
+    const SETS: usize = (1 << 20) + (384 << 10);
+    let mut mem = Memory { base: VA, bytes: vec![0; SETS + (1 << 10)] };
+    pres.put(&mut mem, LIGHT, CODE, SETS);
     let mut s = 0x9E37_79B9_7F4A_7C15u64;
     // The front: a quarter nothing in front, an eighth the mask whole (with and without its no-dither bit), the rest partly covering with what of the scene shows from 0 to 2^14.
     let mut front = vec![0u64; W * H];
@@ -223,8 +298,9 @@ fn main() {
         }
         u[slot::PLIGHT as usize] = VA + LIGHT as u64;
         u[slot::PCODE as usize] = VA + CODE as u64;
-        u[slot::MAT as usize..slot::MAT as usize + 3].copy_from_slice(&pres.mat(0));
-        u[slot::MAT_ABS as usize..slot::MAT_ABS as usize + 3].copy_from_slice(&pres.mat(1));
+        let n = gpu_layout::SET_SLOTS as usize;
+        u[slot::SET as usize..slot::SET as usize + n].copy_from_slice(&pres.words(0));
+        u[slot::SET_ABS as usize..slot::SET_ABS as usize + n].copy_from_slice(&pres.words(1));
         assert!(wins.len() <= WINDOWS);
         let n = slot::RESERVED as usize + k.consts.len();
         u[slot::RESERVED as usize..n].copy_from_slice(&k.consts);
@@ -279,8 +355,8 @@ fn main() {
         }
     }
     println!("{wrong} of {total} words of the owed rects differ (the most by {far} 8-bit codes: f16's rounding order), {outside} written outside them");
-    let (_, lfar, lout) = layered(&pres);
-    std::process::exit((outside + lout != 0 || far > 1 || lfar > 1) as i32);
+    let (_, lfar, lout) = layered(pres);
+    outside + lout != 0 || far > 1 || lfar > 1
 }
 
 /// The layered kernel (gpu_layers.rs, step 4) in the emulator, a workgroup a half-row with its storage and barriers, against the same frame worked out on the CPU: the parallel noise by its scalar reference (compbench noise.rs `reference_row`), baked by compbench's scalar bake (tables.rs `bake_px`, the display's bake in the kernel's order), the pixel layers front to back in codes, the front layer and the present. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
@@ -292,9 +368,9 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
     let k = gpu_layers::record();
     println!("the layered kernel: {} words, peak {} registers, workgroup 2^{}, {} B of storage", k.words.len(), k.peak, k.wg_log2, k.shared_bytes);
     let (front_at, blue_at, light_at, code_at, lay_at, phase_at) = (0usize, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 6 << 20);
-    let (plight_at, pcode_at) = (8 << 20, (8 << 20) + (256 << 10));
-    let mut mem = Memory { base: VA, bytes: vec![0; (8 << 20) + (384 << 10)] };
-    pres.put(&mut mem, plight_at, pcode_at);
+    let (plight_at, pcode_at, psets_at) = (8 << 20, (8 << 20) + (256 << 10), (8 << 20) + (384 << 10));
+    let mut mem = Memory { base: VA, bytes: vec![0; (8 << 20) + (512 << 10)] };
+    pres.put(&mut mem, plight_at, pcode_at, psets_at);
     let mut s = 0x2545_F491_4F6C_DD1Du64;
     let put64 = |m: &mut Memory, at: usize, v: u64| m.bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
     // The bake: compbench's tables for white two stops under the E peak (as its bench), the Pro's ODT.
@@ -399,7 +475,7 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
         }
         u[ls::PLIGHT as usize] = VA + plight_at as u64;
         u[ls::PCODE as usize] = VA + pcode_at as u64;
-        u[ls::MAT as usize..ls::MAT as usize + 3].copy_from_slice(&pres.mat(0));
+        u[ls::PSET as usize] = VA + psets_at as u64;
         let n = ls::RESERVED as usize + k.consts.len();
         u[ls::RESERVED as usize..n].copy_from_slice(&k.consts);
         for g in 0..2 * rows {
