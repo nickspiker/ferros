@@ -29,35 +29,35 @@ const SETTLE_MOST: usize = 1 << 3;
 /// The grid reaches this many fine squares each side of the centre: 8, 168 px on the Pro, twice the measured reach (nothing above the noise past 84 px, 2026-12-03).
 const GRID_HALF: usize = 1 << 3;
 /// The panel's top code in a `BAKED` pixel's channel (the display's bake.rs `TOP`), and the no-dither bit.
-const TOP: u64 = 65472;
-const NO_DITHER: u64 = 1 << 48;
+pub(crate) const TOP: u64 = 65472;
+pub(crate) const NO_DITHER: u64 = 1 << 48;
 /// The primaries at the top code: red, green, blue (bits 0-15, 16-31, 32-47).
-const PRIMARIES: [(&str, u64); 3] = [("red", TOP), ("green", TOP << 16), ("blue", TOP << 32)];
-const WHITE: u64 = TOP | TOP << 16 | TOP << 32;
+pub(crate) const PRIMARIES: [(&str, u64); 3] = [("red", TOP), ("green", TOP << 16), ("blue", TOP << 32)];
+pub(crate) const WHITE: u64 = TOP | TOP << 16 | TOP << 32;
 /// fluor's white as a `WORKING` pixel: each channel Q14 of white (version 13's held field, thru the present stage as an app's).
 const WORKING_WHITE: u64 = 1 << 14 | 1 << 30 | 1 << 46;
 
 /// Why a sweep ended early: a finger or the window going behind (true), or the mailbox (false, said where it happened).
-struct Stopped(bool);
+pub(crate) struct Stopped(pub(crate) bool);
 
 /// The sweep's state: where it draws, which mailbox, how freshness is told.
-struct Sweep {
-    grants: u64,
-    display: u64,
-    base: u64,
-    w: usize,
-    h: usize,
-    view: Option<View<S_VIEW>>,
+pub(crate) struct Sweep {
+    pub(crate) grants: u64,
+    pub(crate) display: u64,
+    pub(crate) base: u64,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) view: Option<View<S_VIEW>>,
     /// The AoC's stamps are on ferros's counter (checked at the start).
-    stamped: bool,
+    pub(crate) stamped: bool,
     /// The patch on the glass now: its box.
-    lit: Option<(usize, usize, usize, usize)>,
+    pub(crate) lit: Option<(usize, usize, usize, usize)>,
     /// When it was shown, on the counter.
-    shown_at: u64,
+    pub(crate) shown_at: u64,
     /// The raw block's sample count last taken.
-    last: u32,
+    pub(crate) last: u32,
     /// The grid position under way (0 before the grid).
-    at: usize,
+    pub(crate) at: usize,
 }
 
 /// The integration a sample must lie wholly after the show by: 2^-2 s, over the 200 ms the raw report's float 8 is guessed to be.
@@ -66,12 +66,12 @@ fn settle() -> u64 {
 }
 
 impl Sweep {
-    fn say(&self, s: &str) {
+    pub(crate) fn say(&self, s: &str) {
         ferros_sys::console(self.grants, s.as_bytes());
     }
 
     /// The box [x0, x1) by [y0, y1) in `code`, the last one gone, shown; its centre once clipped to the glass, None when none of it is on the glass (nothing shown).
-    fn show_box(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, code: u64) -> Option<(usize, usize)> {
+    pub(crate) fn show_box(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, code: u64) -> Option<(usize, usize)> {
         if x1 <= 0 || y1 <= 0 || x0 >= self.w as i64 || y0 >= self.h as i64 {
             return None;
         }
@@ -94,13 +94,13 @@ impl Sweep {
     }
 
     /// The box `c` presented, the window as `BAKED` codes of the panel's own (`window::PANEL`: the display's present passes them thru untouched since 2026-12-04, when `BAKED` alone became working values).
-    fn present(&mut self, c: (usize, usize, usize, usize)) {
+    pub(crate) fn present(&mut self, c: (usize, usize, usize, usize)) {
         window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::APP, window::BAKED, (c.0 as u16, c.1 as u16, (c.2 - c.0) as u16, (c.3 - c.1) as u16), window::OPAQUE | window::PANEL);
         self.shown_at = ferros_sys::now();
     }
 
     /// The next `n` fresh raw samples (each with every block as the mailbox held it then), asleep on the bell between publishes; Stopped by a finger, the window going behind, or the mailbox gone.
-    fn fresh(&mut self, n: usize) -> Result<Vec<[light::Block; light::BLOCKS]>, Stopped> {
+    pub(crate) fn fresh(&mut self, n: usize) -> Result<Vec<[light::Block; light::BLOCKS]>, Stopped> {
         let mut got = Vec::new();
         let mut pass = !self.stamped;
         loop {
@@ -167,7 +167,7 @@ impl Sweep {
     }
 
     /// The sweep's state for a run: the stamps checked against the counter, the last raw sample taken as seen.
-    fn new(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) -> Sweep {
+    pub(crate) fn new(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) -> Sweep {
         let mut sw = Sweep { grants, display, base, w, h, view: *view, stamped: false, lit: None, shown_at: 0, last: 0, at: 0 };
         // The AoC's stamps on ferros's counter: the newest raw sample's within the last 2^2 s and not ahead of now by more than a second.
         let now = ferros_sys::now();
@@ -181,7 +181,7 @@ impl Sweep {
     }
 
     /// The whole window black, as panel codes.
-    fn blank(&mut self) {
+    pub(crate) fn blank(&mut self) {
         self.lit = None;
         Surf::fill64(window::PORCH, (self.w * self.h) as u64, 0);
         self.present((0, 0, self.w, self.h));
@@ -189,7 +189,7 @@ impl Sweep {
 }
 
 /// One console line: `head`, the block's sample number and stamp, then its floats with `sat` marks (block `k`'s full scale), then `tail`.
-fn block_line(head: &str, k: usize, b: &light::Block, tail: &str) -> String {
+pub(crate) fn block_line(head: &str, k: usize, b: &light::Block, tail: &str) -> String {
     let mut s = String::new();
     let _ = write!(s, "{head} A#{} aoc A#{}:", b.samples, b.aoc_ns);
     for (i, &f) in b.kept().iter().enumerate() {
@@ -205,7 +205,7 @@ fn block_line(head: &str, k: usize, b: &light::Block, tail: &str) -> String {
 }
 
 /// Eagle time now in nanoseconds (Eagle seconds are SI seconds; ferros_sys `eagle_now` counts hydrogen periods).
-fn eagle_ns() -> i64 {
+pub(crate) fn eagle_ns() -> i64 {
     (ferros_sys::eagle_now() as i128 * 1_000_000_000 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128) as i64
 }
 

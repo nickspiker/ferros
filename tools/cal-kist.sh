@@ -4,7 +4,7 @@
 # It declares no wants: everything it uses is the implicit set (display, touch, its surface), and the light mailbox opens with no proof, as the thermometer's (the thermometer puck declares only `puck`, its circle).
 # Then stowed, unless --no-stow (docs/KISTS.md "Stowing"): `ferros send` offers it to the device over USB, its stower checks and seals it, and the person attested there says Stow or Cancel on its screen.
 # The option is Cal's identity across versions (ORACLE.md §5): minted once on 2026-12-03 as blake3("ferros kist cal 2026-12-03"), kept; never change it.
-# The version is in the capsule's signed declaration; raise it with every capsule published ($VERSION, default 10: 0 the first stow, 1 the meter, 2 the sweep, 3 its find by bands, 4 the full fields, 5 the lux metric and 21 px fine patches, 6 the grid, 7 one button and the measured centre, 8 fields read once the gain settles, 9 capture back, 10 the sweep's patches marked as the panel's own codes, `window::PANEL`, for the display's present stage of 2026-12-04).
+# The version is in the capsule's signed declaration; raise it with every capsule published ($VERSION, default 14: 0 the first stow, 1 the meter, 2 the sweep, 3 its find by bands, 4 the full fields, 5 the lux metric and 21 px fine patches, 6 the grid, 7 one button and the measured centre, 8 fields read once the gain settles, 9 capture back, 10 the sweep's patches marked as the panel's own codes, `window::PANEL`, for the display's present stage of 2026-12-04, 11 to 13 the held fields, 14 the gain ladder).
 # The key: $FERROS_DEVELOPER_KEY (default the owner's), its public record beside it (.pub.vsf); the paths are passed, the key never leaves kistcat's process.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,7 +17,7 @@ out=target/kists/cal.capsule.vsf
 mkdir -p target/kists
 cargo run -q --release --manifest-path tools/kistcat/Cargo.toml -- kist --key "$key" --record "$record" \
     --masked $M/cal.bin --text-len "$(cat $M/cal.textlen)" \
-    --name Cal --option 740394985aef8bc8546a514c5bba88074e129def042dab78a2189e7bbd459006 --version "${VERSION:-13}" \
+    --name Cal --option 740394985aef8bc8546a514c5bba88074e129def042dab78a2189e7bbd459006 --version "${VERSION:-14}" \
     --out "$out"
 [ "${1:-}" = --no-stow ] && exit 0
 # Not -q: a build, or a wait on another build's lock, says so instead of looking like a silent device.
