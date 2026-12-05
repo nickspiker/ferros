@@ -872,6 +872,12 @@ mod publish {
                 r => die(format!("role `{r}`?")),
             };
             let bytes = read(&f[4]);
+            // A capsule a production kernel would refuse never goes into a release (ferros_kist::native: native code only when the ferros key signed it).
+            if role == Role::Capsule {
+                if let Err(why) = ferros_flash::release::capsule_of(&bytes) {
+                    die(format!("{}: {why}", f[4]));
+                }
+            }
             let dash = |s: &str| {
                 if s == "-" {
                     String::new()

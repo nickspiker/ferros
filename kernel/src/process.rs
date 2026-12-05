@@ -10610,12 +10610,12 @@ pub fn spawn_capsule(name: &[u8], capsule: &[u8], input: &[u8], grants: &[Grant]
 /// `spawn_capsule`, and with `once` only while no live process has that name, checked under the kernel lock as the process is made (`spawn_as`): the service loop's restart of a kept process at its death (docs/KERNEL.md "Restarts"), so it never starts a second beside one init's keeper started meanwhile.
 pub fn spawn_capsule_as(name: &[u8], capsule: &[u8], input: &[u8], grants: &[Grant], sealed: &[u8], once: bool) -> Result<Outcome, &'static str> {
     let g = crate::oracle::gate(capsule)?;
-    // Masked (sandboxed) code runs only if it was installed — its seal is in the vault's `sealed` list (`sealed`: 32-byte entries) — and then without re-checking: the checker ran once at install (SANDBOX.md, run and gun). Native dev code spawns unchecked here; a production build refuses it entirely.
+    // Masked (sandboxed) code runs only if it was installed — its seal is in the vault's `sealed` list (`sealed`: 32-byte entries) — and then without re-checking: the checker ran once at install (SANDBOX.md, run and gun). Native code runs by the ferros key's rule (`native_ok`): a production build only when the ferros key signed it, a development build whoever did, said on the console.
     if g.masked {
         // The address from the very bytes the process is built from.
         seal_ok(sealed, &g.developer_pubkey, &g.hp, &crate::oracle::modes_of(&g), blake3::hash(capsule).as_bytes(), &g.code)?;
-    } else if cfg!(ferros_production) {
-        return Err("gate: production refuses unmasked native code");
+    } else {
+        native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
     }
     let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
     spawn_as(name, &g.code, input, grants, Some(ihi), g.masked, g.text_len, g.fixed | (g.bti as u32) << 8, once)
@@ -10632,9 +10632,7 @@ pub fn spawn_capsule_in_place(name: &[u8], capsule: &mut [u8], input: &[u8], gra
         seal_ok(sealed, &g.developer_pubkey, &g.hp, &m, &address, &capsule[co..co + cl])?;
         (m.text_len, m.fixed | (m.bti as u32) << 8)
     } else {
-        if cfg!(ferros_production) {
-            return Err("gate: production refuses unmasked native code");
-        }
+        native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
         (cl, 0)
     };
     let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
@@ -10713,6 +10711,7 @@ pub fn spawn_capsule_staged(name: &[u8], arc: Arc, capsule_len: usize, code_offs
         }
         let capsule = unsafe { core::slice::from_raw_parts_mut((arc.base + CODE) as *mut u8, capsule_len) };
         let g = crate::oracle::gate_located(capsule, code_offset, code_len)?;
+        native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
         let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
         unsafe {
             core::ptr::copy((arc.base + CODE + code_offset) as *const u8, (arc.base + CODE) as *mut u8, code_len);
@@ -11749,7 +11748,7 @@ fn spawn_queued(name: &[u8], key: &[u8], objects: &[(Object, u32)], once: bool) 
     let read = unsafe { CAPSULES }.ok_or("spawn: no vault to read capsules from")?;
     let t0 = crate::platform::cntpct();
     // Read and checked with the lock let go: nothing here touches the kernel's tables (the vault has its own lock, the gate and the seal work on the heap's copies, and a seal still to move is queued under the kernel lock taken for that alone, `seal_ok`).
-    let checked = unlocked(|| -> Result<(Vec<u8>, crate::oracle::Gated, [u8; 32], u64), &'static str> {
+    let checked = unlocked(|| -> Result<(Vec<u8>, crate::oracle::Gated, [u8; 32], u64, Option<ferros_kist::native::Verdict>), &'static str> {
         spawn_step(1);
         let capsule = read(key).ok_or("spawn: no such capsule in the vault")?;
         spawn_step(2);
@@ -11759,17 +11758,17 @@ fn spawn_queued(name: &[u8], key: &[u8], objects: &[(Object, u32)], once: bool) 
         spawn_step(3);
         let g = crate::oracle::gate(&capsule)?;
         spawn_step(4);
-        let ihi = spawn_checked(&g, &capsule, &sealed)?;
-        Ok((capsule, g, ihi, t_read))
+        let (ihi, verdict) = spawn_checked(name, &g, &capsule, &sealed)?;
+        Ok((capsule, g, ihi, t_read, verdict))
     });
     let r = match &checked {
-        Ok((_, g, ihi, _)) => spawn_build(name, g, *ihi, objects, once),
+        Ok((_, g, ihi, _, _)) => spawn_build(name, g, *ihi, objects, once),
         Err(e) => Err(*e),
     };
     // What a spawn costs, by part, on the console (2026-11-12, measuring attest to the deck).
-    let (len, t_read) = match &checked {
-        Ok((c, _, _, t)) => (c.len(), *t),
-        Err(_) => (0, crate::platform::cntpct()),
+    let (len, t_read, verdict) = match &checked {
+        Ok((c, _, _, t, v)) => (c.len(), *t, *v),
+        Err(_) => (0, crate::platform::cntpct(), None),
     };
     let us = |a: u64, b: u64| b.wrapping_sub(a) * 1_000_000 / crate::platform::cntfrq();
     let t_end = crate::platform::cntpct();
@@ -11788,7 +11787,21 @@ fn spawn_queued(name: &[u8], key: &[u8], objects: &[(Object, u32)], once: bool) 
     push_dec(&mut kk.console, us(t0, t_read));
     kk.console.extend_from_slice(b" us, gate and build A#");
     push_dec(&mut kk.console, us(t_read, t_end));
-    kk.console.extend_from_slice(if r.is_ok() { b" us\n".as_slice() } else { b" us (refused)\n" });
+    // Which signature native code ran on (the ferros key's rule, `native_ok`); a refusal with its reason, which the flash log keeps too.
+    match (&r, verdict) {
+        (Ok(_), Some(v)) => {
+            kk.console.extend_from_slice(b" us, ");
+            kk.console.extend_from_slice(native_words(&v).as_bytes());
+            kk.console.push(b'\n');
+        }
+        (Ok(_), None) => kk.console.extend_from_slice(b" us\n"),
+        (Err(e), _) => {
+            kk.console.extend_from_slice(b" us (refused: ");
+            kk.console.extend_from_slice(e.as_bytes());
+            kk.console.extend_from_slice(b")\n");
+            crate::flashlog::line(&alloc::format!("spawn {} refused: {e}", core::str::from_utf8(name).unwrap_or("?")));
+        }
+    }
     r
 }
 
@@ -11807,18 +11820,42 @@ fn spawn_step(step: u64) {
     }
 }
 
-/// `spawn_queued` past the gate, with the kernel lock let go: the seal of a masked capsule, then the ihi.
-fn spawn_checked(g: &crate::oracle::Gated, capsule: &[u8], sealed: &[u8]) -> Result<[u8; 32], &'static str> {
-    if g.masked {
+/// `spawn_queued` past the gate, with the kernel lock let go: the seal of a masked capsule or the ferros key's rule for native code (`native_ok`, its verdict for the spawn's console line), then the ihi.
+fn spawn_checked(name: &[u8], g: &crate::oracle::Gated, capsule: &[u8], sealed: &[u8]) -> Result<([u8; 32], Option<ferros_kist::native::Verdict>), &'static str> {
+    let verdict = if g.masked {
         // The address of the capsule the gate just copied the code out of, in the kernel heap where nothing else writes.
         seal_ok(sealed, &g.developer_pubkey, &g.hp, &crate::oracle::modes_of(g), blake3::hash(capsule).as_bytes(), &g.code)?;
-    } else if cfg!(ferros_production) {
-        return Err("gate: production refuses unmasked native code");
-    }
+        None
+    } else {
+        Some(native_ok(name, &g.developer_pubkey, capsule)?)
+    };
     spawn_step(5);
     let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
     spawn_step(6);
-    Ok(ihi)
+    Ok((ihi, verdict))
+}
+
+/// The ferros key's rule for native code outside the kernel image (ferros_kist::native; owner, 2026-12-04; docs/FLASHER.md "Production images"), the gate having verified `developer`'s signature over these very bytes: a production build runs it only when `developer` is the ferros key and it is no kist; a development build runs any.
+/// A refusal is said on the console and in the flash log with the process's name, then returned for the caller's own words.
+pub fn native_ok(name: &[u8], developer: &[u8; 32], capsule: &[u8]) -> Result<ferros_kist::native::Verdict, &'static str> {
+    ferros_kist::native::rule(developer, capsule, cfg!(ferros_production)).inspect_err(|why| {
+        let line = alloc::format!("gate: {} refused: {why} (signed by {})", core::str::from_utf8(name).unwrap_or("?"), ferros_kist::native::key_words(developer));
+        crate::flashlog::line(&line);
+        push_console_any(alloc::format!("{line}\n").as_bytes());
+    })
+}
+
+/// A native capsule's verdict in words, for the console: which signature it ran on.
+pub fn native_words(v: &ferros_kist::native::Verdict) -> alloc::string::String {
+    match v {
+        ferros_kist::native::Verdict::Ferros => alloc::string::String::from("native, the ferros key's signature verified"),
+        ferros_kist::native::Verdict::Other(k) => alloc::format!("native, signed by {} and not the ferros key (a development build runs it)", ferros_kist::native::key_words(k)),
+    }
+}
+
+/// A launch's verdict on the console, one line (the spawns outside SYS_SPAWN, whose own line says it there: `spawn_queued`).
+fn native_said(name: &[u8], v: ferros_kist::native::Verdict) {
+    push_console_any(alloc::format!("gate: {}: {}\n", core::str::from_utf8(name).unwrap_or("?"), native_words(&v)).as_bytes());
 }
 
 /// Whether a live process (not ending) has this name. Under the kernel lock.
@@ -11894,15 +11931,13 @@ pub fn spawn_carried(name: &[u8], capsule: &'static [u8], input: &[u8], grants: 
     spawn(name, &g.code, input, grants, ihi, false, g.text_len, g.fixed | (g.bti as u32) << 8)
 }
 
-/// A signed native capsule spawned with no ihi, for a device that has no ira yet (akita, storage-off until its partitions are backed up: board.rs). The gate still proves the signature over the content; only the oracle's ihi is missing, since it needs the system secret the ira gives. Masked code is refused (its seal needs that secret too), and so is everything on a production build.
+/// A signed native capsule spawned with no ihi, for a device that has no ira yet (akita, storage-off until its partitions are backed up: board.rs). The gate still proves the signature over the content; only the oracle's ihi is missing, since it needs the system secret the ira gives. Masked code is refused (its seal needs that secret too); native code runs by the ferros key's rule (`native_ok`).
 pub fn spawn_capsule_no_ihi(name: &[u8], capsule: &[u8], input: &[u8], grants: &[Grant]) -> Result<Outcome, &'static str> {
     let g = crate::oracle::gate(capsule)?;
     if g.masked {
         return Err("gate: masked code needs the system secret (no ira here)");
     }
-    if cfg!(ferros_production) {
-        return Err("gate: production refuses unmasked native code");
-    }
+    native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
     spawn(name, &g.code, input, grants, None, false, g.text_len, g.fixed | (g.bti as u32) << 8)
 }
 

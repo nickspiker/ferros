@@ -904,6 +904,7 @@ dependencies = [
  "ferros-link",
  "ferros_ext4",
  "ferros_f2fs",
+ "ferros_kist",
  "flate2",
  "futures-core",
  "nusb",
@@ -947,6 +948,16 @@ name = "ferros_f2fs"
 version = "0.1.0"
 
 [[package]]
+name = "ferros_kist"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ferros_thing",
+ "tatau",
+ "vsf",
+]
+
+[[package]]
 name = "ferros_ledger"
 version = "0.1.0"
 dependencies = [
@@ -959,6 +970,14 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ferros_ledger",
+]
+
+[[package]]
+name = "ferros_thing"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "vsf",
 ]
 
 [[package]]
@@ -3188,6 +3207,10 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tatau"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

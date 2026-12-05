@@ -28,7 +28,7 @@ pub struct Gated {
     pub code: Vec<u8>,
     pub developer_pubkey: [u8; 32],
     pub hp: [u8; 32],
-    /// True if the code came from a `masked` section (sandboxed, SANDBOX.md): the kernel runs the checker on it. A plain `aarch64` section is native dev code, spawned unchecked (a production build refuses it).
+    /// True if the code came from a `masked` section (sandboxed, SANDBOX.md): the kernel runs the checker on it. A plain `aarch64` section is native code, run by the ferros key's rule (process.rs `native_ok`: a production build only when the ferros key signed it).
     pub masked: bool,
     /// For masked code: how many bytes from the start are instructions (`.text`); the rest is read-only data. The checker covers exactly this span, and W^X makes everything after it non-executable.
     pub text_len: usize,

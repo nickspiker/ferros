@@ -119,7 +119,7 @@ fn report(b: &Boot, exit: u8) {
     }
 }
 
-/// `ferros.dev.store` on the ira-keyed vault (every set/remove is sealed by commit_root, so it survives a reset). Responses start with a status byte: 0 ok, 1 key not found, 2 vault error, 3 bad request, 4 no vault open, 5 the kernel out of memory for the value (said on the console; until docs/NO-CEILINGS.md step 4 a value over 3 MiB, `STORE_VALUE_MAX`).
+/// `ferros.dev.store` on the ira-keyed vault (every set/remove is sealed by commit_root, so it survives a reset). Responses start with a status byte: 0 ok, 1 key not found, 2 vault error, 3 bad request, 4 no vault open, 5 the kernel out of memory for the value (said on the console; until docs/NO-CEILINGS.md step 4 a value over 3 MiB, `STORE_VALUE_MAX`), 6 a native capsule refused by the ferros key's rule (the reason follows; `native_store`).
 /// Write [keylen:2 BE][key][value] -> [0][object hash:32]. Read [key] -> [0][value]; an empty key lists every key, '\n'-separated. Exec [key] -> remove -> [0] or [1].
 /// Under the vault's lock alone (2026-11-22, kernlock): the kernel lock was held across the whole transfer, 126 ms for a 1.6 MB `store get` on the Pro (`diag lock`, service.rs `store_command` under `with_lock` and `vault`), and a camera stream died behind it. Nothing here is the kernel lock's: the vault's blocks and its in-memory identity are the vault lock's to read (kvault `id` and `bound` are written under both locks, read under either, and a set, get or remove writes neither), `note_old_put` and `zone::table_stale` are atomics. The one piece of kernel state, a settings document applied to the preferences, is applied by the caller once the vault's lock is let go (`store_host`), as the kernel lock ranks above it.
 fn store_command(store: Option<&mut ShimStore>, op: ferros_pt::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
@@ -219,6 +219,12 @@ fn store_command(store: Option<&mut ShimStore>, op: ferros_pt::Op, params: &[u8]
 /// A host store command on the kernel's own vault (`store_command`) with the kernel lock let go across the vault's transfer, then a settings document it set applied to the preferences at once, as a change on the device does (SYS_SET_PREF): every live process sees it on its next frame. The apply takes the kernel lock itself (`settings::apply` with `held` false).
 /// Between the store and the apply a process's own preference change may land (its document written at its trap's end, `keep_settings`); the apply then puts the stored document's values over it in memory, as a later change would. A development door's race, said here.
 fn store_host(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
+    // A native capsule put: the ferros key's rule first (`native_store`), with neither lock held, so its words reach the console.
+    if op == ferros_pt::Op::Write {
+        if let Some(refused) = native_store(params) {
+            return refused;
+        }
+    }
     // A get of a value in pieces: room for it in the kernel heap before the vault's lock is taken (the window cannot grow under it, kheap.rs); a value kept whole is at most a piece.
     if op == ferros_pt::Op::Read && !params.is_empty() {
         if let (Some(s), Ok(key)) = (store.as_mut(), core::str::from_utf8(params)) {
@@ -236,6 +242,33 @@ fn store_host(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u8]) -
         }
     }
     resp
+}
+
+/// A native capsule put into the kernel's vault ([key length u16 BE][key][value], `store_command`'s put), checked by the ferros key's rule (ferros_kist::native `check`; owner, 2026-12-04; docs/FLASHER.md "Production images"): the install door's put in a production build, which stores only native code the ferros key signed, its signature verified over every byte; every put in a development build, which stores native code signed by any key and says which. Said on the console and in the flash log either way.
+/// Some(the answer) when refused: status 6, the reason after it. None for anything else (not a capsule, a masked one, a request `store_command` refuses itself), which goes on to the vault. Takes the kernel lock for the console, so never under the vault's (which ranks below it).
+fn native_store(params: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let klen = u16::from_be_bytes([*params.first()?, *params.get(1)?]) as usize;
+    let key = core::str::from_utf8(params.get(2..2 + klen)?).ok()?;
+    let value = &params[2 + klen..];
+    if ferros_kist::native::kind(value) != ferros_kist::native::Kind::Native {
+        return None;
+    }
+    match ferros_kist::native::check(value, cfg!(ferros_production)) {
+        Ok(v) => {
+            let line = alloc::format!("store {key}: {}", crate::process::native_words(&v));
+            crate::flashlog::line(&line);
+            crate::process::push_console(alloc::format!("{line}\n").as_bytes());
+            None
+        }
+        Err(why) => {
+            let line = alloc::format!("store {key} refused: {why}");
+            crate::flashlog::line(&line);
+            crate::process::push_console(alloc::format!("{line}\n").as_bytes());
+            let mut r = alloc::vec![6u8];
+            r.extend_from_slice(why.as_bytes());
+            Some(r)
+        }
+    }
 }
 
 /// A bridge `store` command the vault process answers (VAULT-OUT.md: the names it holds), through the kernel's own channel (process.rs `vault_call`), a transfer a call. Its PT reply waits until the last call is answered: the USB process polls for a reply that is not ready yet (ptlink.rs).

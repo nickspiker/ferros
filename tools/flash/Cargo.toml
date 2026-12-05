@@ -14,7 +14,7 @@ default = ["usb"]
 # The fastboot transport on a real phone (usb.rs); off, the library is the host-tested protocol alone.
 usb = ["dep:nusb", "dep:tokio", "dep:futures-core", "dep:ferros-link"]
 # Signing a release (the publisher's side, keys from keys/, never in the tool people download).
-publish = ["vsf/crypto", "dep:ed25519-dalek", "dep:ferros_kist"]
+publish = ["vsf/crypto", "dep:ed25519-dalek"]
 
 [dependencies]
 blake3 = "1"
@@ -29,8 +29,8 @@ ed25519-dalek = { version = "2", optional = true }
 sha2 = "0.10"
 # `log send`: one HTTPS POST to fgtw.org/report (rustls and the web's roots: nothing of the system's to find on Windows).
 ureq = { version = "2", default-features = false, features = ["tls"] }
-# The signing key's one reader (keys/ferros.key.vsf), for `release make` only.
-ferros_kist = { path = "../../crates/kist", optional = true }
+# The ferros key and its rule for native capsules (`native`: the installer checks every capsule before it sends one, as the device does at the store and every launch); and the signing key's one reader (keys/ferros.key.vsf), for `release make`.
+ferros_kist = { path = "../../crates/kist", features = ["native"] }
 # ADB's auth (adb.rs): RSA-2048 is what adbd verifies with (PKCS#1 v1.5 over the token); the key kept as VSF (`kgr` + `kvr`), as tools/mkimg keeps the AVB key.
 rsa = "0.9"
 rand = "0.8"

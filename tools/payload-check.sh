@@ -2,7 +2,8 @@
 # A built payload image must carry ferros_rt's header ("ferrosRT" at offset 8) and its declared zeroed tail must reach the last byte of its memory: the kernel sizes the process's arc from the flat image plus that tail and puts the spawn input and the stack after it (process.rs build; owner 2026-11-09, after the display's and bt's stacks sat on their own statics). Run before storing a capsule.
 # Usage: tools/payload-check.sh [name ...]   (default every built payload); exits 1 if any fails, naming it.
 set -u
-R=/mnt/Harbor/Code/ferros/target/el0/aarch64-unknown-none/release
+# FERROS_EL0_RELEASE: another build's images (tools/production-capsules.sh builds into its own target directory).
+R=${FERROS_EL0_RELEASE:-/mnt/Harbor/Code/ferros/target/el0/aarch64-unknown-none/release}
 T=$(mktemp)
 trap 'rm -f "$T"' EXIT
 names=("$@")

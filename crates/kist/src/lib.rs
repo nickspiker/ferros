@@ -23,6 +23,8 @@ pub mod twin;
 pub mod seal;
 /// The kernel starting a system process again at its death: the crash-loop rule and the person's note (docs/KERNEL.md "Restarts").
 pub mod restart;
+/// Native code outside the kernel image: the ferros key's signature, the rule production runs it by (owner, 2026-12-04), for the kernel, the installer and the publish alike.
+pub mod native;
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -5,7 +5,7 @@
 # Files named by their BLAKE3 never change, so they are cached for good; the installers and the fixed-name executables change with every publish, so they go up with `no-cache` (an edge holding an old executable beside a new installer would fail every install's hash check).
 # Boot images: FERROS_FLASH_BOOT_<BOARD>=<whole signed boot partition image> adds one; the owner's rule (2026-11-24) is that only production builds are hosted, with every Android path compiled out, so the channel is `production` only when every image given is one, else `development`.
 # FERROS_FLASH_COMMIT names the commit when building outside a checkout (a scratch export).
-# The installer's files (docs/FLASHER.md "The installer"): each board's base (the Google build ferros is validated against: Google's URL, the SHA-256 Google's page lists, the size, checked here against what Google serves); the ferros AVB key's public blob for avb_custom_key, made from keys/avb.vsf by path (FERROS_AVB_KEY), never copied; FERROS_FLASH_VBMETA_<BOARD>=<vbmeta signed with the ferros key for the base build> (tools/mkimg avb-sign) when one is made; FERROS_FLASH_CAPSULES_<BOARD>=<a directory of <name>.capsule.vsf>, each stored under its name by the installer.
+# The installer's files (docs/FLASHER.md "The installer"): each board's base (the Google build ferros is validated against: Google's URL, the SHA-256 Google's page lists, the size, checked here against what Google serves); the ferros AVB key's public blob for avb_custom_key, made from keys/avb.vsf by path (FERROS_AVB_KEY), never copied; FERROS_FLASH_VBMETA_<BOARD>=<vbmeta signed with the ferros key for the base build> (tools/mkimg avb-sign) when one is made; FERROS_FLASH_CAPSULES_<BOARD>=<a directory of system process images, <name>.bin (tools/production-capsules.sh)>, each signed here into a capsule with the ferros key by path (the key FERROS_KEY names, the release's own; owner, 2026-12-04: a production kernel runs native code only when the ferros key signed it), and any <name>.capsule.vsf made already (a masked build, sealed thru the door) taken as it is; each stored under its name by the installer, `init` last. `release make` refuses any capsule a production kernel would refuse.
 # Usage: [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img] [FERROS_FLASH_VBMETA_AKITA=img] [FERROS_FLASH_CAPSULES_AKITA=dir] tools/flash/publish.sh [--upload]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -35,6 +35,8 @@ cargo build -q --release -p ferros-flash --target x86_64-pc-windows-gnu
 cargo build -q --release -p ferros-flash --target x86_64-unknown-linux-gnu
 mac cargo build -q --release -p ferros-flash --target aarch64-apple-darwin
 cargo build -q -p ferros-flash --features publish
+# The system capsules' signer (FERROS_FLASH_CAPSULES_<BOARD>).
+cargo build -q -p ferros-bridge
 # The GUI is its own crate (fluor's host build stays out of the workspace lock), built into the same target directory: named outright, since a crate with its own [workspace] otherwise builds into its own target/ (2026-11-28: the publish copied from the workspace's and found nothing).
 GUI=tools/flash-gui/Cargo.toml
 cargo build -q --release --manifest-path $GUI --target-dir "$T" --target x86_64-pc-windows-gnu
@@ -66,9 +68,21 @@ for b in akita husky; do
     [ -n "${!v:-}" ] && FILES+=(--file vbmeta "$b" - vbmeta "${!v}")
     v=FERROS_FLASH_CAPSULES_${b^^}
     if [ -n "${!v:-}" ]; then
+        # The system capsules signed here with the ferros key by path (ferros-bridge `capsule`, the one builder of a system capsule: one Ed25519 signature over the whole file, the key in its header).
+        C=$OUT/capsules-$b
+        mkdir -p "$C"
+        for c in "${!v}"/*.bin; do
+            [ -e "$c" ] || continue
+            FERROS_DEV_KEY="$KEY" "$T/debug/ferros-bridge" capsule "$c" "$C/$(basename "$c" .bin).capsule.vsf" >/dev/null
+        done
         for c in "${!v}"/*.capsule.vsf; do
+            [ -e "$c" ] && cp "$c" "$C/"
+        done
+        for c in "$C"/*.capsule.vsf; do
+            [ -e "$c" ] || { echo "FERROS_FLASH_CAPSULES_${b^^}=${!v} holds no <name>.bin or <name>.capsule.vsf"; exit 1; }
             FILES+=(--file capsule "$b" - "$(basename "$c" .capsule.vsf)" "$c")
         done
+        echo "== $b: $(ls "$C" | wc -l) capsules, the system's signed with the ferros key"
     fi
 done
 # The ferros AVB key's public blob (avb_custom_key), from the owner's key by path; the key itself never leaves keys/.

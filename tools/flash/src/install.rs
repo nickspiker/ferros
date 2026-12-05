@@ -651,7 +651,8 @@ pub fn ingest(door: &mut dyn Door, f: &mut Factory, persist: &[u8], r: &mut dyn 
     Ok(n)
 }
 
-/// Station 3e: the release's capsules for the board stored by their names (a capsule is a vault value under its process's name, as `ferros-bridge store put <name> @<capsule>`), each read back and installed (its seal into the vault's `sealed` list, which a production kernel requires before it runs one); `init` last, since the door shuts once the vault holds an `init`.
+/// Station 3e: the release's capsules for the board stored by their names (a capsule is a vault value under its process's name, as `ferros-bridge store put <name> @<capsule>`) in the release's order, each read back; `init` last, since the door shuts once the vault holds an `init`.
+/// Each is first checked as a production kernel checks it (release.rs `capsule_of`, ferros_kist::native; owner, 2026-12-04): native code only when the ferros key signed it, its signature verified over every byte here, then again by the device at the store and at every launch; masked code is also installed (its seal into the vault's `sealed` list, which a production kernel requires before it runs one).
 pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &Board, r: &mut dyn Report) -> Result<usize, Stop> {
     let mut arts: Vec<&Artefact> = release.artefacts.iter().filter(|a| a.role == Role::Capsule && (a.board == board.product || a.board.is_empty())).collect();
     if arts.is_empty() {
@@ -660,12 +661,20 @@ pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &
     arts.sort_by_key(|a| a.name == "init");
     for a in &arts {
         let bytes = crate::release::file(base_url, a).map_err(Stop::Computer)?;
-        door.put(&a.name, &bytes).map_err(door_stop("capsules"))?;
+        let kind = crate::release::capsule_of(&bytes).map_err(|why| Stop::Mismatch { step: "capsules", why: format!("{}: {why}", a.name) })?;
+        door.put(&a.name, &bytes).map_err(|e| door_stop("capsules")(about(e, &a.name)))?;
         if door.get(&a.name).map_err(door_stop("capsules"))?.as_deref() != Some(&bytes[..]) {
             return Err(Stop::Mismatch { step: "capsules", why: format!("{} does not read back as stored", a.name) });
         }
-        let seal = door.seal(&bytes).map_err(|e| door_stop("capsules")(about(e, &a.name)))?;
-        r.ev(Ev::info("capsules", "stored and sealed {}").t(&a.name).id("key", &a.name).u("bytes", a.size).hash("blake3", &a.blake3).hash("seal", &seal));
+        match kind {
+            crate::release::Capsule::Masked => {
+                let seal = door.seal(&bytes).map_err(|e| door_stop("capsules")(about(e, &a.name)))?;
+                r.ev(Ev::info("capsules", "stored and sealed {}").t(&a.name).id("key", &a.name).u("bytes", a.size).hash("blake3", &a.blake3).hash("seal", &seal));
+            }
+            crate::release::Capsule::Native => {
+                r.ev(Ev::info("capsules", "stored {}, native code signed by the ferros key").t(&a.name).id("key", &a.name).u("bytes", a.size).hash("blake3", &a.blake3).flag("ferros_signed", true));
+            }
+        }
     }
     Ok(arts.len())
 }
@@ -929,6 +938,37 @@ mod tests {
         assert!(matches!(carve(&mut d, &board, &mut q), Err(Stop::Mismatch { .. })));
         let p = status(&mut d, &mut q).unwrap();
         assert!(p.iter().all(|p| p.state == ProcState::Running) && p.len() == 2);
+    }
+
+    /// The capsules station checks each capsule as a production kernel does before it sends it: a masked one is stored and sealed; native code another key signed stops the station before it is stored, and `init` (last) is never reached.
+    #[test]
+    fn capsules_checked_before_stored() {
+        use vsf::{VsfBuilder, VsfSection, VsfType};
+        let cap = |section: &str, signer: [u8; 32]| {
+            let mut s = VsfSection::new(section);
+            s.add_field("code", VsfType::v(b'b', vec![section.len() as u8; 64]));
+            VsfBuilder::new().add_section_direct(s).signature_ed25519(signer, [0; 64]).build().unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("ferros-flash-test-capsules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [("init", cap("masked", [9; 32])), ("touch", cap("masked", [9; 32])), ("display", cap("aarch64", [9; 32]))];
+        let mut artefacts = Vec::new();
+        for (name, bytes) in &files {
+            let a = Artefact { role: Role::Capsule, name: name.to_string(), board: "akita".into(), platform: String::new(), size: bytes.len() as u64, blake3: *blake3::hash(bytes).as_bytes() };
+            std::fs::write(dir.join(a.file_name()), bytes).unwrap();
+            artefacts.push(a);
+        }
+        let release = Release { channel: "production".into(), made: 0, commit: [0; 20], artefacts, bases: vec![] };
+        let (img, first_usable, last_usable, alt) = disk();
+        let mut d = Mem { parts: vec![], disk: img, first_usable, last_usable, alt, vault: vec![], reboots: 0 };
+        let mut q = Quiet(vec![]);
+        let r = capsules(&mut d, &release, dir.to_str().unwrap(), &Board::akita(), &mut q);
+        std::fs::remove_dir_all(&dir).unwrap();
+        match r {
+            Err(Stop::Mismatch { step: "capsules", why }) => assert_eq!(why, "display: native code not signed by the ferros key"),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(d.vault.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["touch"]);
     }
 
     #[test]

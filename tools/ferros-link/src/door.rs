@@ -264,6 +264,7 @@ fn store_status(r: &[u8]) -> Result<bool, String> {
                 3 => "bad request",
                 4 => "no vault open on the device",
                 5 => "refused: over 3 MiB",
+                6 => "refused: a native capsule the ferros key did not sign",
                 _ => "unknown status",
             };
             Err(if r.len() > 1 { format!("{what}: {}", String::from_utf8_lossy(&r[1..])) } else { what.to_string() })

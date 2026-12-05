@@ -1069,8 +1069,8 @@ async fn cmd_store(args: &[String]) {
             std::process::exit(1);
         }
         Some(s) => {
-            eprintln!("{}", match s { 2 => "vault error", 3 => "bad request", 4 => "no vault open on the device", 5 => "refused: over 3 MiB (a put to the kernel's own vault, or a get, which the kernel answers whole)", _ => "unknown status" });
-            // Newer kernels follow status 2 with the vault's own error text.
+            eprintln!("{}", match s { 2 => "vault error", 3 => "bad request", 4 => "no vault open on the device", 5 => "refused: over 3 MiB (a put to the kernel's own vault, or a get, which the kernel answers whole)", 6 => "refused: a native capsule by the ferros key's rule", _ => "unknown status" });
+            // Newer kernels follow status 2 with the vault's own error text, and status 6 with the rule's reason.
             if r.len() > 1 {
                 eprintln!("  {}", String::from_utf8_lossy(&r[1..]));
             }

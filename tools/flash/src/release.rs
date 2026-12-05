@@ -6,11 +6,26 @@
 
 use vsf::{VsfBuilder, VsfHeader, VsfSection, VsfType};
 
-/// The key a release must be signed with: the ferros key (keys/ferros.pub), unless the build names another.
-pub const FERROS_PUB: [u8; 32] = [
-    0x3b, 0x47, 0x2b, 0x69, 0x72, 0x36, 0x9e, 0x17, 0x9f, 0x7d, 0xfe, 0x0e, 0x7b, 0xb9, 0xeb, 0xbf,
-    0x6d, 0xe0, 0xe8, 0xd4, 0x1b, 0xfd, 0x78, 0xbb, 0xce, 0xa4, 0x63, 0x24, 0xed, 0x3c, 0xb8, 0x0d,
-];
+/// The key a release must be signed with: the ferros key (keys/ferros.pub), the one the kernel pins for native capsules (ferros_kist::native `FERROS_KEY`).
+pub const FERROS_PUB: [u8; 32] = ferros_kist::native::FERROS_KEY;
+
+/// A release's capsule as a production kernel takes it (ferros_kist::native; owner, 2026-12-04): masked code is stored and then sealed thru the door; native code is stored only when the ferros key signed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capsule {
+    Masked,
+    /// The ferros key's signature verified over every byte, here as on the device (at the store thru the door and at every launch).
+    Native,
+}
+
+/// What a release's capsule is, checked as a production kernel checks it; the reason when it would be refused there.
+pub fn capsule_of(bytes: &[u8]) -> Result<Capsule, String> {
+    use ferros_kist::native::{check, kind, Kind};
+    match kind(bytes) {
+        Kind::Masked => Ok(Capsule::Masked),
+        Kind::Native => check(bytes, true).map(|_| Capsule::Native).map_err(String::from),
+        Kind::Other => Err("not a capsule (no code section)".into()),
+    }
+}
 
 /// Where people's releases are served (R2 bucket `ferros`, publish.sh `--upload`).
 pub const HOST: &str = "https://get.ferros.org";

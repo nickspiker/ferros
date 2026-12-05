@@ -22,6 +22,8 @@ ferros_sys = { path = "../sys", optional = true }
 fgtw = { path = "../../../fgtw", default-features = false, optional = true }
 
 [dev-dependencies]
+# The native rule's tests (`native`) sign a capsule with a test key as ferros-bridge signs one.
+ed25519-dalek = { version = "2", default-features = false }
 # The directory's tests sign with a test key, as kistcat signs with the project's; the fetch's test signs a capsule with every egg of a test release bundle and checks the streamed hashes against fgtw's own verifier.
 fgtw = { path = "../../../fgtw", default-features = false, features = ["sign"] }
 
@@ -31,3 +33,5 @@ process = ["dep:ferros_sys"]
 bundle = ["dep:fgtw"]
 # The kist directory (kists.fgtw.org/kists.vsf): its schema, built by tools/kistcat and read by the device's stower.
 directory = ["bundle"]
+# The ferros key's signature over a native capsule checked whole (`native::check`): vsf's Ed25519 verify, no_std. The kernel, the installer and the publish.
+native = ["vsf/crypto-verify"]
