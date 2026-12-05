@@ -631,6 +631,76 @@ pub mod light {
         }
         Some(core::array::from_fn(|k| Block::decode(&w[k * BLOCK_WORDS..(k + 1) * BLOCK_WORDS])))
     }
+
+    /// ferros's own frame of the TMD3719 (2026-12-05, docs/SENSORS.md "ferros drives the TMD3719"), after the five blocks: the sensors process drives the chip thru the AoC's I2C server and publishes its counts here.
+    /// A reader of `WORDS` words reads the five blocks as before and never this one; a reader of `ALL_WORDS` reads both.
+    pub const CHIP_AT: usize = WORDS;
+    /// The chip's block's words.
+    pub const CHIP_WORDS: usize = 1 << 3;
+    /// The payload's words with the chip's block.
+    pub const ALL_WORDS: usize = CHIP_AT + CHIP_WORDS;
+    /// The chip's channels in its data order (DS000748 Figure 82): ADATA0 to ADATA7.
+    pub const CHIP_CHANNELS: usize = 1 << 3;
+    pub const CHIP_NAMES: [&str; CHIP_CHANNELS] = ["clear", "red", "green", "blue", "leakage", "wideband", "ir1", "ir2"];
+
+    /// The chip's block as published: the counts of `frames` integrations summed, with the settings they were taken at.
+    /// Words: 0 `total` | `frames` << 32; 1 `at`; 2 `astep` | `atime` << 16 | `sync_delay` << 32 | `lost` << 48; 3 the eight gain codes, channel k in bits 4k to 4k+3; 4 to 7 the sums, channel 2k in the low half.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct Chip {
+        /// Integrations counted since the driver started; zero: none yet.
+        pub total: u32,
+        /// Integrations summed in `sums` (the ones the FIFO held at this read).
+        pub frames: u32,
+        /// The counter (CNTVCT) at the read.
+        pub at: u64,
+        /// ASTEP: an integration step is (astep + 1) oscillator cycles of 2.7127 µs.
+        pub astep: u16,
+        /// ATIME: an integration is (atime + 1) steps.
+        pub atime: u8,
+        /// SYNC_DELAY: the integration's start after the panel's VSYNC, in oscillator cycles.
+        pub sync_delay: u16,
+        /// FIFO overflows seen so far (integrations lost between reads).
+        pub lost: u16,
+        /// Each channel's MOD_GAIN code: 0 is 2x, doubling to 11, 4096x.
+        pub gains: [u8; CHIP_CHANNELS],
+        /// Each channel's count, summed over `frames` integrations.
+        pub sums: [u32; CHIP_CHANNELS],
+    }
+
+    impl Chip {
+        /// The block's words into `w` (`CHIP_WORDS` of them).
+        pub fn encode(&self, w: &mut [u64]) {
+            w[0] = self.total as u64 | (self.frames as u64) << 32;
+            w[1] = self.at;
+            w[2] = self.astep as u64 | (self.atime as u64) << 16 | (self.sync_delay as u64) << 32 | (self.lost as u64) << 48;
+            w[3] = self.gains.iter().enumerate().fold(0u64, |a, (k, &g)| a | ((g & 15) as u64) << (4 * k));
+            for k in 0..CHIP_CHANNELS / 2 {
+                w[4 + k] = self.sums[2 * k] as u64 | (self.sums[2 * k + 1] as u64) << 32;
+            }
+        }
+        /// A block from its words (`CHIP_WORDS` of them).
+        pub fn decode(w: &[u64]) -> Chip {
+            Chip {
+                total: w[0] as u32,
+                frames: (w[0] >> 32) as u32,
+                at: w[1],
+                astep: w[2] as u16,
+                atime: (w[2] >> 16) as u8,
+                sync_delay: (w[2] >> 32) as u16,
+                lost: (w[2] >> 48) as u16,
+                gains: core::array::from_fn(|k| ((w[3] >> (4 * k)) & 15) as u8),
+                sums: core::array::from_fn(|k| (w[4 + k / 2] >> (32 * (k % 2))) as u32),
+            }
+        }
+    }
+
+    /// The chip's block from a payload; None for one without it (a writer from before 2026-12-05, or a reader's buffer of `WORDS`).
+    pub fn chip(w: &[u64]) -> Option<Chip> {
+        if w.len() < ALL_WORDS {
+            return None;
+        }
+        Some(Chip::decode(&w[CHIP_AT..ALL_WORDS]))
+    }
 }
 
 #[cfg(test)]

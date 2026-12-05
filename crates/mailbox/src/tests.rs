@@ -280,3 +280,13 @@ fn mic_ring_busy_dead_and_other() {
     publish(&m, thermo::KIND, 0, &[1, 2]);
     assert_eq!(mic::read_by(|i| m[i].load(Ordering::Relaxed), 0, &mut out), mic::Read::Other);
 }
+
+#[test]
+fn light_chip_round_trip() {
+    let c = light::Chip { total: u32::MAX, frames: 4, at: 1 << 40, astep: 588, atime: 0, sync_delay: 124, lost: 3, gains: [10, 10, 10, 10, 5, 10, 8, 8], sums: [391, 271, 86, 52, 0, 272, 1 << 24, u32::MAX] };
+    let mut w = [0u64; light::ALL_WORDS];
+    c.encode(&mut w[light::CHIP_AT..]);
+    assert_eq!(light::chip(&w), Some(c));
+    assert_eq!(light::chip(&w[..light::WORDS]), None);
+    assert!(light::decode(&w).is_some());
+}

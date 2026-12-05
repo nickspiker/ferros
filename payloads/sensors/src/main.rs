@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+mod tmd3719;
 mod usf;
 /// The panel's brightness law, the display's own file (payloads/display panel.rs), so the DBV told to the AoC is the one the display sets.
 #[path = "../../display/src/panel.rs"]
@@ -214,6 +215,8 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     }
     #[cfg(feature = "tmd3719-probe")]
     usf::tmd3719_probe(&mut out);
+    // ferros's own driver on the front light sensor (owner, 2026-12-05; Google's is left out of the registry, usf.rs `KEEP_OFF`): its frames go into the light mailbox's chip block.
+    let mut chip = tmd3719::Tmd3719::start(tmd3719::START, tmd3719::GAINS, &mut out);
     say(&out);
     out.clear();
     // The block is valid from here: the kernel answers from it once the magic is written.
@@ -244,7 +247,9 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     let mut light_seen = 0u64;
     #[cfg(feature = "tmd3719-probe")]
     let mut probe_reads = 0u32;
-    let mut light_w = [0u64; ferros_sys::mailbox::light::WORDS];
+    // The five AoC blocks and, after them, the chip's own (ferros_sys::mailbox::light `CHIP_AT`).
+    let mut light_w = [0u64; ferros_sys::mailbox::light::ALL_WORDS];
+    let mut chip_publishes = 0u32;
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
         ferros_sys::pet();
@@ -267,7 +272,20 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             }
         }
         if let Some(w) = &light {
-            let counts = usf::light_words(&mut light_w);
+            let counts = usf::light_words((&mut light_w[..ferros_sys::mailbox::light::WORDS]).try_into().unwrap());
+            let mut fresh = false;
+            if let Some(f) = chip.as_mut().and_then(|c| c.poll(&mut out)) {
+                f.encode(&mut light_w[ferros_sys::mailbox::light::CHIP_AT..]);
+                fresh = true;
+                // The first four frames on the console, then one in 2^8 (some 8 s at a read every 2^-5 s).
+                if chip_publishes < 4 || chip_publishes & 0xFF == 0 {
+                    out.push_str(&tmd3719::line(&f));
+                }
+                chip_publishes = chip_publishes.wrapping_add(1);
+            }
+            if fresh && counts == light_seen {
+                w.publish(ferros_sys::mailbox::light::KIND, &light_w);
+            }
             if counts != light_seen {
                 light_seen = counts;
                 w.publish(ferros_sys::mailbox::light::KIND, &light_w);

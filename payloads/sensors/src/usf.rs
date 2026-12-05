@@ -849,7 +849,7 @@ fn request(handle: u32, ty: u32, body: Option<&[u8]>) -> Option<u32> {
 }
 
 /// Open a server by its 16-byte UUID (type 3 to handle 1): its handle.
-fn server(uuid: &[u8; 16]) -> Option<u32> {
+pub fn server(uuid: &[u8; 16]) -> Option<u32> {
     let txn = request(1, 3, Some(&fb(&[F::B(uuid)])))?;
     let (_, body) = reply(txn, 64)?;
     body_u32(&body, 0)
@@ -1075,13 +1075,11 @@ pub fn scope_follow(ch: u8, out: &mut String) {
 
 // ── The AoC's I2C server (docs/SENSORS.md "The AoC's i2c0 from the AP") ──
 /// The USF I2C server's UUID ("I2C bus", aoc.bin's constructor at G#7804_D178 copies it from G#400C_2AA8), in the byte order `REGISTRY` and `DISPLAY_INFO` are sent.
-#[cfg(feature = "tmd3719-probe")]
-const I2C_BUS: [u8; 16] = [0x4a, 0x8d, 0x10, 0x4b, 0xe9, 0x43, 0x13, 0x72, 0xb6, 0x3a, 0x6f, 0x9d, 0xa0, 0x13, 0xac, 0x2d];
+pub const I2C_BUS: [u8; 16] = [0x4a, 0x8d, 0x10, 0x4b, 0xe9, 0x43, 0x13, 0x72, 0xb6, 0x3a, 0x6f, 0x9d, 0xa0, 0x13, 0xac, 0x2d];
 
 /// One write-then-read on an AoC bus thru its I2C server (type 7): body {f0 the bus name with its NUL, f1 the clock, f2 the 7-bit address, f3 the bytes written, f4 how many to read}.
 /// The reply's status, its f0 (the bytes read) and its body's length; None when no reply came in 2^8 ms.
-#[cfg(feature = "tmd3719-probe")]
-fn i2c_transfer(server: u32, bus: &[u8], clock: u32, addr: u8, w: &[u8], n: u32) -> Option<(u32, Vec<u8>, usize)> {
+pub fn i2c_transfer(server: u32, bus: &[u8], clock: u32, addr: u8, w: &[u8], n: u32) -> Option<(u32, Vec<u8>, usize)> {
     let body = fb(&[F::B(bus), F::U(clock), F::U(addr as u32), F::B(w), F::U(n)]);
     let txn = request(server, 7, Some(&body))?;
     let (status, b) = reply(txn, 1 << 8)?;
