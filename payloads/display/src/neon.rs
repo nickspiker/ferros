@@ -155,18 +155,22 @@ pub unsafe fn bake16_lights(o: &Odt, l: [uint16x8_t; 6], a0: uint16x8_t, a1: uin
 
 /// The present's roll-off polynomial's terms (present.rs `DEG` + 1).
 pub const ROLL_TERMS: usize = 7;
+/// The present's light table's scale (present.rs `LIN_SCALE`, its home): v² · 2^6.
+pub const PRESENT_LIN_SCALE: f32 = (1 << 6) as f32;
 
-/// The present's roll-off on a panel channel's light p' (f32, the matrix's output in present.rs `LIN_SCALE` units, white `LIN_SCALE` on every channel), present.rs builds it per set:
-/// - a roll-off: out = K_i · p' · t · P(r), q = cq_i · |p'|, t = 1 / (1 + q), r = q · t, K_i = 2^14 · cq_i, so out = 2^14 · sgn(p') · r · P(r) ≈ 2^14 · sgn(p') · tanh²(k_i · √(p' / LIN_SCALE)), the channel's top at 2^14 (odt.rs `F16_SCALE`);
-/// - a clip (paper): out = K_i · min(cq_i · p', 1), cq_i = w_i / LIN_SCALE (white's share of the channel's top), K_i = 2^14.
-/// Each channel has its own gain; the polynomial is the three channels' one.
-/// A negative light (a colour past the panel's gamut) keeps its sign, and the code table codes it 0.
+/// The present's roll-off on a pixel (owner, 2026-12-05: a neutral stays neutral at every level), present.rs builds it per set: the panel's three lights p' (f32, the matrix's output, present.rs `LIN_SCALE` units), s = p' / LIN_SCALE, one norm t = (s_r^8 + s_g^8 + s_b^8)^(1/8) (an eighth-power norm, within 15 % of the largest channel, C∞ where a plain max kinks at every crossover), and every channel times one ratio of t:
+/// - a roll-off: ratio = A · u · P(r), q = cq · t, u = 1 / (1 + q), r = q · u: since tanh²(K √t) = r · P(r), A · u · P(r) = 2^14 · tanh²(K √t) / (t · LIN_SCALE), its limit at t = 0 finite (no 0/0), A = 2^14 · cq / LIN_SCALE, cq = K² / 4;
+/// - a clip (paper): ratio = B / max(t, t_w), B = 2^14 · s_paper · t_w / LIN_SCALE, t_w white's norm.
+/// A channel the matrix pushes negative keeps its sign (the norm is even), and the code table codes it 0.
 #[derive(Clone, Copy)]
 pub struct Roll {
-    pub k: [f32; 3],
-    pub cq: [f32; 3],
-    /// k_i / √LIN_SCALE: the GPU's literal tanh²'s gain on √p' (gpu_kernel.rs, `gpu_layout::PRESENT_EXACT`).
-    pub kk: [f32; 3],
+    pub cq: f32,
+    /// A for the roll-off, B for the clip.
+    pub scale: f32,
+    /// White's norm (the clip's knee).
+    pub tw: f32,
+    /// K: the GPU's literal tanh²'s gain on √t (gpu_kernel.rs, `gpu_layout::PRESENT_EXACT`).
+    pub kz: f32,
     pub c: [f32; ROLL_TERMS],
     pub clip: bool,
 }
@@ -191,51 +195,61 @@ unsafe fn narrow_f16(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
     }
 }
 
-/// `Roll`'s roll-off on four lights of channel `ch`: the reciprocal by its estimate and two Newton steps (to f32's last bit or so, so the curve is the polynomial's, C∞, not the estimate's steps), P̃ by Horner in f32 (in f16 its rounding alone was a thousandth of the peak, 2026-12-05).
+/// 1 / d by the estimate and two Newton steps (to f32's last bit or so, so the curve is the polynomial's, C∞, not the estimate's steps).
 #[inline(always)]
-unsafe fn roll4(r: &Roll, ch: usize, p: float32x4_t) -> float32x4_t {
+unsafe fn recip4(d: float32x4_t) -> float32x4_t {
     unsafe {
-        let kc = r.k[ch];
-        let q = vmulq_n_f32(vabsq_f32(p), r.cq[ch]);
-        let d = vaddq_f32(vdupq_n_f32(1.), q);
         let mut t = vrecpeq_f32(d);
         t = vmulq_f32(t, vrecpsq_f32(d, t));
-        t = vmulq_f32(t, vrecpsq_f32(d, t));
-        let x = vmulq_f32(q, t);
+        vmulq_f32(t, vrecpsq_f32(d, t))
+    }
+}
+
+/// Four pixels' ratio (`Roll`) from their three panel lights.
+#[inline(always)]
+unsafe fn ratio4(r: &Roll, pr: float32x4_t, pg: float32x4_t, pb: float32x4_t) -> float32x4_t {
+    unsafe {
+        let il = 1. / PRESENT_LIN_SCALE;
+        let e8 = |p: float32x4_t| {
+            let s = vmulq_n_f32(p, il);
+            let a = vmulq_f32(s, s);
+            let b = vmulq_f32(a, a);
+            vmulq_f32(b, b)
+        };
+        let t = vsqrtq_f32(vsqrtq_f32(vsqrtq_f32(vaddq_f32(vaddq_f32(e8(pr), e8(pg)), e8(pb)))));
+        if r.clip {
+            // WHY the max: the owner's rule (2026-12-04, "Should be no highlight headroom either"): a colour past white's norm is scaled back to it whole, its hue kept.
+            return vmulq_n_f32(recip4(vmaxq_f32(t, vdupq_n_f32(r.tw))), r.scale);
+        }
+        let q = vmulq_n_f32(t, r.cq);
+        let u = recip4(vaddq_f32(vdupq_n_f32(1.), q));
+        let x = vmulq_f32(q, u);
         let mut acc = vdupq_n_f32(r.c[ROLL_TERMS - 1]);
         for i in (0..ROLL_TERMS - 1).rev() {
             acc = vfmaq_f32(vdupq_n_f32(r.c[i]), acc, x);
         }
-        vmulq_f32(vmulq_n_f32(vmulq_f32(p, t), kc), acc)
+        vmulq_n_f32(vmulq_f32(u, acc), r.scale)
     }
 }
 
-/// `Roll`'s clip on four lights (paper).
-/// WHY the min: the owner's rule (2026-12-04, "Should be no highlight headroom either"): a panel channel's light past the room's white is held at white's.
-#[inline(always)]
-unsafe fn clip4(r: &Roll, ch: usize, p: float32x4_t) -> float32x4_t {
-    unsafe { vmulq_n_f32(vminq_f32(vmulq_n_f32(p, r.cq[ch]), vdupq_n_f32(1.)), r.k[ch]) }
-}
-
-/// 16 pixels' lights (f16 bits, present.rs `LIN_SCALE`, VSF RGB: red, green, blue, two halves each) thru the matrix, the roll-off on each panel channel (`Roll`) and the panel's code into baked pixels, `a0`, `a1` their fourth lanes (present.rs `panel16`).
+/// 16 pixels' lights (f16 bits, present.rs `LIN_SCALE`, VSF RGB: red, green, blue, two halves each) thru the matrix, the roll-off on each pixel's norm (`Roll`) and the panel's code into baked pixels, `a0`, `a1` their fourth lanes (present.rs `panel16`).
 #[inline(always)]
 pub unsafe fn present16_lights(o: &Odt, r: &Roll, l: [uint16x8_t; 6], a0: uint16x8_t, a1: uint16x8_t, dst: *mut u64) {
     unsafe {
         let (r0, g0, b0) = matrix8(o, l[0], l[2], l[4]);
         let (r1, g1, b1) = matrix8(o, l[1], l[3], l[5]);
         let p = [r0, r1, g0, g1, b0, b1];
+        let w: [(float32x4_t, float32x4_t); 6] = core::array::from_fn(|i| widen_f16(p[i]));
         let mut out = [vdupq_n_u16(0); 6];
-        // One set's way for all sixteen (a set is a roll-off or a clip, never both).
-        if r.clip {
-            for i in 0..6 {
-                let (lo, hi) = widen_f16(p[i]);
-                out[i] = narrow_f16(clip4(r, i >> 1, lo), clip4(r, i >> 1, hi));
-            }
-        } else {
-            for i in 0..6 {
-                let (lo, hi) = widen_f16(p[i]);
-                out[i] = narrow_f16(roll4(r, i >> 1, lo), roll4(r, i >> 1, hi));
-            }
+        // Each half: red, green and blue of eight pixels, four at a time.
+        for h in 0..2 {
+            let (rl, rh) = w[h];
+            let (gl, gh) = w[2 + h];
+            let (bl, bh) = w[4 + h];
+            let (fl, fh) = (ratio4(r, rl, gl, bl), ratio4(r, rh, gh, bh));
+            out[h] = narrow_f16(vmulq_f32(rl, fl), vmulq_f32(rh, fh));
+            out[2 + h] = narrow_f16(vmulq_f32(gl, fl), vmulq_f32(gh, fh));
+            out[4 + h] = narrow_f16(vmulq_f32(bl, fl), vmulq_f32(bh, fh));
         }
         bake_store(o, out, a0, a1, dst);
     }

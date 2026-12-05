@@ -38,7 +38,7 @@ pub struct Present {
     pub screen: u8,
 }
 
-/// One set's matrix and roll-off on a pixel's lights (f16 pairs: (red, green), blue), as present.rs orders them: the panel's three lights (f16 by v2f16 fused multiply-adds, gpu_layout.rs `matrix_words`, each row over its white), then each widened to f32 and rolled off (`roll`), the panel channel's light at the E peak's scale (2^14).
+/// One set's matrix and roll-off on a pixel's lights (f16 pairs: (red, green), blue), as present.rs orders them: the panel's three lights (f16 by v2f16 fused multiply-adds, gpu_layout.rs `matrix_words`), widened to f32, the pixel's eighth-power norm t of them over `LIN_SCALE` (three squarings and three roots), one ratio of t (`ratio`) times every channel: the panel's lights at the E peak's scale (2^14).
 fn stage(w: &Words, lrg: H, lb: H) -> [F; 3] {
     let (cr, cg) = (H::from_bits(w.word(0)), H::from_bits(w.word(1)));
     let (cb, brg) = (H::from_bits(w.word(2)), H::from_bits(w.word(3)));
@@ -48,36 +48,43 @@ fn stage(w: &Words, lrg: H, lb: H) -> [F; 3] {
     // The panel's blue in lane 0: (m20 lr, m21 lg) summed across, plus m22 lb.
     let pb = brg * lrg;
     let b = b22.mul_add(lb, pb + pb.hi());
-    let clip = w.word(5).ne(U::splat(0));
-    let c: [F; 7] = core::array::from_fn(|i| F::from_bits(w.word(12 + i as u8)));
     let p = [rg.lo_f(), rg.hi_f(), b.lo_f()];
-    core::array::from_fn(|ch| roll(p[ch], clip, F::from_bits(w.word(6 + ch as u8)), F::from_bits(w.word(9 + ch as u8)), &c))
+    let e8 = |x: F| {
+        let s = x * (1. / LIN_SCALE);
+        let a = s * s;
+        let b = a * a;
+        b * b
+    };
+    let t = (e8(p[0]) + e8(p[1]) + e8(p[2])).sqrt().sqrt().sqrt();
+    let c: [F; 7] = core::array::from_fn(|i| F::from_bits(w.word(9 + i as u8)));
+    let f = ratio(t, w.word(5).ne(U::splat(0)), F::from_bits(w.word(6)), F::from_bits(w.word(7)), F::from_bits(w.word(8)), &c);
+    p.map(|x| x * f)
 }
 
-/// A panel channel's light p' (present.rs `LIN_SCALE` units) rolled off: paper's clip, K · min(g · p', 1) (WHY the min: the owner's rule, values above the room's white held at white's), or the roll-off, K · sgn(p') · tanh²(k · √(p' / LIN_SCALE)):
-/// - with `PRESENT_EXACT` the literal curve: z = g · √|p'|, tanh z = 1 − 2 / (2^(2 z log2 e) + 1), squared, the sign of p' put back (a light past the gamut codes 0);
-/// - else the set's polynomial (NEON's, neon.rs `Roll`): q = g · |p'|, t = 1 / (1 + q), r = q · t, K · p' · t · P̃(r).
+/// present.rs `LIN_SCALE` (neon.rs `PRESENT_LIN_SCALE`): the light table's v² · 2^6.
+const LIN_SCALE: f32 = (1 << 6) as f32;
+
+/// The ratio every channel of a pixel is multiplied by, from its norm t (neon.rs `Roll`): paper's clip, scale / max(t, lim) (WHY the max: the owner's rule, a colour past white's norm t_w = lim scaled back to it whole, hue kept), or the roll-off, scale · tanh²(K √t) / t:
+/// - with `PRESENT_EXACT` the literal curve: z = g · √t, tanh z = 1 − 2 / (2^(2 z log2 e) + 1), squared, over t, its limit (`lim`) where t is 0;
+/// - else the set's polynomial (NEON's): q = g · t, u = 1 / (1 + q), r = q · u, scale · u · P(r), finite at t = 0 by its form.
 /// Both ways are worked out and the set's kind selects (branch free: a set is one or the other for every pixel).
-fn roll(p: F, clip: M, g: F, k: F, c: &[F; 7]) -> F {
-    let a = p.abs();
+fn ratio(t: F, clip: M, g: F, scale: F, lim: F, c: &[F; 7]) -> F {
     let rolled = if crate::gpu_layout::PRESENT_EXACT {
-        let z = a.sqrt() * g;
+        let z = t.sqrt() * g;
         let e = (z * (2. * core::f32::consts::LOG2_E)).exp2_hw();
         let th = F::splat(1.) - (e + 1.).rcp() * 2.;
-        let m = th * th * k;
-        F::from_bits(m.to_bits() | (p.to_bits() & U::splat(0x8000_0000)))
+        F::select(t.gt(F::splat(0.)), th * th * scale * t.rcp(), lim)
     } else {
-        let q = a * g;
-        let t = (q + 1.).rcp();
-        let r = q * t;
+        let q = t * g;
+        let u = (q + 1.).rcp();
+        let r = q * u;
         let mut acc = c[6];
         for i in (0..6).rev() {
             acc = acc.mul_add(r, c[i]);
         }
-        p * t * acc * k
+        u * acc * scale
     };
-    // The literal tanh²'s scale is the channel's top (2^14) and its gain kk_i; the polynomial's scale carries cq_i (neon.rs `Roll`): gpu.rs `present_update` writes the words for the build.
-    let clipped = (p * g).min(F::splat(1.)) * k;
+    let clipped = scale * t.max(lim).rcp();
     F::select(clip, clipped, rolled)
 }
 

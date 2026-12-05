@@ -3,13 +3,13 @@
 //! The canvas holds g2t codes (bake.rs, the display's own bake, now the identity): each channel 2^16 · tanh(v) of its working value v (VSF RGB, gamma 2, white 1), premultiplied over black, the fourth lane the canvas's α or a surface's flags.
 //! A canvas code c goes to the panel in five steps, all here and nowhere else, in this order since 2026-12-05 (owner: "we have something out of order in the display pipeline. Highlights are smashed."):
 //! - the light: v² of v = atanh(c / 2^16), the working value's light (white 1), by one table indexed by the code (`lin`, exact: the code is discrete, nothing is interpolated);
-//! - the matrix: the ODT (odt.rs, the panel's primaries) after the room's adaptation (ambient.rs, a diagonal in front of it), one 3 by 3 (`Set::m`), each panel row over its own white (`Set::w`, the row's sum), so a working white is 1 on every panel channel;
-//! - the roll-off, per panel channel, on the panel's own light p (white 1): tanh²(k_i · √p) for absolute and ambient, its asymptote the channel's top and white at its share w_i of it (the row's sum times white over the E peak), k_i = atanh(√w_i); or paper's linear light to the channel's top, min(w_i · p, 1), white's brightest channel at the top (owner, 2026-12-05: no headroom above white for white itself, no cap on a primary below the panel's own top); a channel the matrix pushes past the panel's gamut keeps its sign (negative lights code 0);
-//! - a grey lands on white exactly; below and above white each channel follows its own k_i, so a grey's channels part by the curves' shapes (at the brightest white, half the peak, the darkest greys' green 13 % and blue 11 % under the old order's, nothing at the dimmer settings where tanh² is near its square law); in paper a light past white is held on the brightest channel only.
+//! - the matrix: the ODT (odt.rs, the panel's primaries) after the room's adaptation (ambient.rs, a diagonal in front of it), one 3 by 3 (`Set::m`), into the panel's three lights;
+//! - the roll-off, one a pixel on the norm of its panel lights (owner, 2026-12-05: "a neutral must stay neutral at every level"): t = (p_r^8 + p_g^8 + p_b^8)^(1/8) (within 15 % of the largest channel, C∞ where a max kinks at every crossover), every channel times tanh²(K · √t) / t for absolute and ambient (K so white's norm lands on its share of the peak, tanh²(k) of it; a lone primary has t near its own light and rolls into its top), or for paper times s · t_w / max(t, t_w) (white's brightest channel at the top, a colour past white's norm scaled back to it whole, hue kept); a channel the matrix pushes past the panel's gamut keeps its sign (negative lights code 0);
+//! - a grey scales its three channels by one factor, so it keeps white's proportions at every level (the first build of the day rolled each channel on its own and tinted the greys), and above white climbs toward the panel's native white;
 //! - the panel's power law: its code, p^(1/γ) of the panel's top (`neon::Odt`'s code tables on NEON, `code16` on the GPU);
 //! - the dither (neon.rs `present_pack`, the four phases' blue noise), unchanged.
 //! Until 2026-12-05 the roll-off ran per VSF channel before the matrix: the matrix has gain (husky's red row 1.36 R − 0.37 G), so a saturated red rolled to the peak in VSF red came out at 1.36 of the panel's top and the code table clipped it (the smashed highlights in reds, oranges, yellows and magentas; paper's illuminant overshot the same way).
-//! The roll-off's curve: on the GPU the literal tanh² (gpu_kernel.rs, `gpu_layout::PRESENT_EXACT`) or the fit below; on NEON the fit, never a table over a continuous value (owner, 2026-12-05): with q = (k · √p / 2)² and r = q / (1 + q), tanh² = r · P(r), P a polynomial of degree `DEG` least-squares fitted (Lawson's weights, so near minimax in relative error) at each set's build for its own k over the panel's whole range (the canvas's top code thru the matrix), C∞, its worst error said on the console.
+//! The roll-off's curve: on the GPU the literal tanh² (gpu_kernel.rs, `gpu_layout::PRESENT_EXACT`) or the fit below; on NEON the fit, never a table over a continuous value (owner, 2026-12-05): with q = (K · √t / 2)² and r = q / (1 + q), tanh² = r · P(r) and the ratio tanh² / t = (K² / 4) · P(r) / (1 + q), finite at t = 0, P a polynomial of degree `DEG` least-squares fitted (Lawson's weights, so near minimax in relative error) at each set's build for its own k over the panel's whole range (the canvas's top code thru the matrix), C∞, its worst error said on the console.
 //! A plain polynomial in √p (degree 8) misses tanh² by 1.5 % at the brightest white over that range (the curve is flat for most of it); r = q / (1 + q) maps it into [0, 1) and needs one reciprocal, no root.
 //! Two sets live side by side: the room's (every pixel) and the absolute windows' (ferros_sys `window::ABSOLUTE`: the ODT alone at the person's set stop, on the panel setting the room's white chose), chosen per pixel by the window it shows.
 //! A change of the brightness, the white preference or the room's light is a new set, taken by the next composed frame; nothing is baked again anywhere (no rebake, no `EV_BAKE`), the phases are owed the whole screen and presented again.
@@ -22,7 +22,7 @@ use crate::rollfit;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// The light table's scale: v² · 2^6 in f16, so the canvas's top (v² 34.7) thru a matrix row of gain up to about 2^10 stays inside f16 and the dimmest code's light is a subnormal f16 at most (code 1: 2^-31 of white, under a thousandth of an 8-bit code at any brightness).
-pub const LIN_SCALE: f32 = (1 << 6) as f32;
+pub const LIN_SCALE: f32 = neon::PRESENT_LIN_SCALE;
 /// The light table's entries: every 16-bit code, then 2^4 more holding the top's light (the GPU's composed codes can pass 2^16 − 1 by a rounding in the front's sum, gpu_kernel.rs).
 pub const LIN_LEN: usize = (1 << 16) + (1 << 4);
 /// The roll-off polynomial's degree: 6 holds the worst error under 2^-13 of the peak at every brightness (2026-12-05, the host's fit: 8.3e-5 relative over the brightest set's whole range).
@@ -39,9 +39,9 @@ pub struct Set {
     pub k: f32,
     /// How the light rolls off (`Light`).
     pub how: Light,
-    /// Panel rows by VSF columns: the ODT after the adaptation, each row over its white (`w`).
+    /// Panel rows by VSF columns: the ODT after the adaptation.
     pub m: [[f32; 3]; 3],
-    /// Each panel channel's light for the working white at the E peak, a share of the channel's top: the matrix's row sums before they were taken out.
+    /// Each panel channel's light for the working white at the E peak, a share of the channel's top: the matrix's row sums.
     pub w: [f32; 3],
     /// The fit's worst error over the set's range, of the peak, and relative (0 for a clip).
     pub worst: (f32, f32),
@@ -121,34 +121,36 @@ fn top_light() -> f64 {
     v * v
 }
 
-/// Slot `s` built for light `how` and matrix `m` (the ODT after the adaptation): each panel row over its sum, the roll-off's constants and, for a roll-off, its polynomial fitted over this set's range.
+/// The eighth-power norm of three lights (`neon::Roll`).
+fn norm8(p: [f32; 3]) -> f32 {
+    libm::powf(p.iter().map(|&x| libm::powf(libm::fabsf(x), 8.)).sum::<f32>(), 1. / (1 << 3) as f32)
+}
+
+/// Slot `s` built for light `how` and matrix `m` (the ODT after the adaptation): the roll-off's constants on the pixel's norm and, for a roll-off, its polynomial fitted over this set's range.
 unsafe fn build(s: usize, how: Light, m: [[f32; 3]; 3]) {
     unsafe {
         let slot = &mut (*(&raw mut SETS))[s];
+        // White's light on each panel channel, a share of the channel's top at the E peak: the rows' sums; and its norm.
         let w: [f32; 3] = core::array::from_fn(|r| m[r][0] + m[r][1] + m[r][2]);
-        let mn: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| m[r][c] / w[r]));
-        // The panel's whole range on this matrix: the canvas's top on every channel a row weighs, positive or negative (a negative light rolls off by its size and keeps its sign).
-        let span = (0..3).map(|r| (0..3).map(|c| libm::fabsf(mn[r][c])).sum::<f32>()).fold(0., f32::max) as f64 * top_light();
+        let tw = norm8(w);
+        // The panel's whole range on this matrix: the canvas's top on every channel a row weighs, positive or negative, its largest row's, and the norm at most 3^(1/8) of the largest channel.
+        let span = libm::pow(3., 1. / 8.) * (0..3).map(|r| (0..3).map(|c| libm::fabsf(m[r][c])).sum::<f32>()).fold(0., f32::max) as f64 * top_light();
         let peak = odt::F16_SCALE as f32;
         let (k, roll, worst) = match how {
             Light::Tanh(k) => {
-                // Each panel channel's own roll-off (2026-12-05, the owner's correction): its asymptote the channel's top, white at its share of it, w_i = the row's sum times white over the E peak (tanh²(k)), so k_i = atanh(√w_i) (odt.rs `roll_off`, which holds a share at 0.999 of the top).
+                // One roll-off on the norm (owner, 2026-12-05: a neutral stays neutral at every level): tanh²(K √t) with white's norm landing on its share of the peak, tanh²(K √t_w) = tanh²(k) · t_w, and every channel times tanh²(K √t) / t (`neon::Roll`). odt.rs `roll_off` holds a share at 0.999 of the top.
                 let t = libm::tanhf(k);
-                let ki: [f32; 3] = core::array::from_fn(|r| odt::roll_off(w[r] * t * t, 1.));
-                let kmax = ki.iter().fold(0f32, |a, &b| a.max(b));
-                // One polynomial for the three channels, fitted over the widest channel's range (a narrower range is inside it).
-                let q_max = (kmax as f64 * kmax as f64 / 4.) * span;
-                let (c, worst, rel) = rollfit::fit(q_max);
-                // q_i = (k_i/2)² · p, p the matrix's light over `LIN_SCALE`; out = 2^14 · cq_i · p' · t · P(r).
-                let cq: [f32; 3] = core::array::from_fn(|r| ki[r] * ki[r] / (4. * LIN_SCALE));
-                let roll = neon::Roll { k: core::array::from_fn(|r| peak * cq[r]), cq, kk: ki.map(|x| x / libm::sqrtf(LIN_SCALE)), c, clip: false };
+                let kz = odt::roll_off(t * t * tw, 1.) / libm::sqrtf(tw);
+                let cq = kz * kz / 4.;
+                let (c, worst, rel) = rollfit::fit(cq as f64 * span);
+                let roll = neon::Roll { cq, scale: peak * cq / LIN_SCALE, tw, kz, c, clip: false };
                 (k, roll, (worst, rel))
             }
-            // Paper: each channel linear to its top, white at its share (s times the row's sum: the brightest at the top), a light past the top held there.
-            Light::Clip(sc) => (odt::roll_off(sc, 1.), neon::Roll { k: [peak; 3], cq: core::array::from_fn(|r| sc * w[r] / LIN_SCALE), kk: [0.; 3], c: [0.; DEG + 1], clip: true }, (0., 0.)),
+            // Paper: the light linear, white's brightest channel at the top (s), a colour past white's norm scaled back to it whole.
+            Light::Clip(sc) => (odt::roll_off(sc, 1.), neon::Roll { cq: 0., scale: peak * sc * tw / LIN_SCALE, tw, kz: 0., c: [0.; DEG + 1], clip: true }, (0., 0.)),
         };
         // The code's tables and the matrix in NEON's gains-and-K form: k is unused there now (the light is the table's, the roll-off `roll`'s).
-        *slot = Some(Set { odt: odt::odt_tables_kmg(k, mn, 1. / odt::panel_gamma()), roll, k, how, m: mn, w, worst });
+        *slot = Some(Set { odt: odt::odt_tables_kmg(k, m, 1. / odt::panel_gamma()), roll, k, how, m, w, worst });
     }
 }
 

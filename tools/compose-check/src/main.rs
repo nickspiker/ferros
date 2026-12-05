@@ -70,13 +70,13 @@ struct Win {
     g2t: bool,
 }
 
-/// One set of the present as present.rs builds it: the matrix each row over its white, the roll-off's gain and scales, the fitted polynomial (rollfit.rs, the display's own file) or paper's clip.
+/// One set of the present as present.rs builds it: the matrix, the roll-off on the pixel's norm (rollfit.rs, the display's own file) or paper's clip, as gpu.rs writes its words.
 struct PSet {
     m: [[f32; 3]; 3],
     clip: bool,
-    cq: [f32; 3],
-    kk: [f32; 3],
-    k: [f32; 3],
+    gain: f32,
+    scale: f32,
+    lim: f32,
     c: [f32; 7],
 }
 
@@ -93,22 +93,31 @@ const ODT: [[f32; 3]; 3] = [[1.359550, -0.372458, 0.012909], [-0.098444, 0.86396
 const LIN_SCALE: f32 = (1 << 6) as f32;
 const LIN_LEN: usize = (1 << 16) + (1 << 4);
 
-/// present.rs `build`: a roll-off at gain `k`, or paper's clip at scale `clip`.
+/// present.rs `norm8`.
+fn norm8(p: [f32; 3]) -> f32 {
+    p.iter().map(|&x| x.abs().powf(8.)).sum::<f32>().powf(1. / 8.)
+}
+
+/// present.rs `build` and gpu.rs `present_update`: a roll-off at gain `k`, or paper's clip at scale `clip`.
 fn pset(m: [[f32; 3]; 3], k: f64, clip: Option<f32>) -> PSet {
     let w: [f32; 3] = core::array::from_fn(|r| m[r][0] + m[r][1] + m[r][2]);
-    let mn: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| m[r][c] / w[r]));
+    let tw = norm8(w);
     let v = libm::atanh(65535. / 65536.);
-    let span = (0..3).map(|r| (0..3).map(|c| mn[r][c].abs()).sum::<f32>()).fold(0., f32::max) as f64 * v * v;
+    let span = 3f64.powf(1. / 8.) * (0..3).map(|r| (0..3).map(|c| m[r][c].abs()).sum::<f32>()).fold(0., f32::max) as f64 * v * v;
+    let top = 16384. / LIN_SCALE;
     match clip {
-        Some(sc) => PSet { m: mn, clip: true, cq: core::array::from_fn(|r| sc * w[r] / LIN_SCALE), kk: [0.; 3], k: [16384.; 3], c: [0.; 7] },
+        Some(sc) => PSet { m, clip: true, gain: 0., scale: 16384. * sc * tw / LIN_SCALE, lim: tw, c: [0.; 7] },
         None => {
             let t = (k as f32).tanh();
-            let ki: [f32; 3] = core::array::from_fn(|r| ((w[r] * t * t).min(0.999) as f64).sqrt().atanh() as f32);
-            let kmax = ki.iter().fold(0f32, |a, &b| a.max(b)) as f64;
-            let (c, worst, rel) = rollfit::fit(kmax * kmax / 4. * span);
-            println!("the roll-off at k {k:.3} (channels {:.3} {:.3} {:.3}): degree 6, worst error {worst:.1e} of the peak ({rel:.1e} relative)", ki[0], ki[1], ki[2]);
-            let cq: [f32; 3] = core::array::from_fn(|r| ki[r] * ki[r] / (4. * LIN_SCALE));
-            PSet { m: mn, clip: false, cq, kk: ki.map(|x| x / LIN_SCALE.sqrt()), k: core::array::from_fn(|r| 16384. * cq[r]), c }
+            let kz = ((t * t * tw).min(0.999) as f64).sqrt().atanh() as f32 / tw.sqrt();
+            let cq = kz * kz / 4.;
+            let (c, worst, rel) = rollfit::fit(cq as f64 * span);
+            println!("the roll-off at k {k:.3} (K {kz:.3} on the norm): degree 6, worst error {worst:.1e} of the peak ({rel:.1e} relative)");
+            if gpu_layout::PRESENT_EXACT {
+                PSet { m, clip: false, gain: kz, scale: top, lim: top * kz * kz, c }
+            } else {
+                PSet { m, clip: false, gain: cq, scale: 16384. * cq / LIN_SCALE, lim: 0., c }
+            }
         }
     }
 }
@@ -153,33 +162,37 @@ impl Pres {
         let green = fma(m[1][2], l[2], fma(m[1][1], l[1], h(m[1][0] * l[0])));
         let (p0, p1) = (h(m[2][0] * l[0]), h(m[2][1] * l[1]));
         let blue = fma(m[2][2], l[2], h(p0 + p1));
-        let roll = |p: f32, ch: usize| -> f32 {
-            let k = st.k[ch];
-            if st.clip {
-                return (p * st.cq[ch]).min(1.) * k;
-            }
-            let a = p.max(-p);
-            if gpu_layout::PRESENT_EXACT {
-                let s = if a > 0. { a * (1. / (a as f64).sqrt()) as f32 } else { a };
-                let z = s * st.kk[ch];
-                let arg = z * (2. * core::f32::consts::LOG2_E);
-                let fixed = (arg * (1u32 << 24) as f32) as i32;
-                let e = ((fixed as f64) / (1u32 << 24) as f64).exp2() as f32;
-                let th = 1. - (1. / (e + 1.) as f64) as f32 * 2.;
-                let mg = th * th * 16384.;
-                f32::from_bits(mg.to_bits() | (p.to_bits() & 0x8000_0000))
-            } else {
-                let q = a * st.cq[ch];
-                let t = (1. / (q + 1.) as f64) as f32;
-                let r = q * t;
-                let mut acc = st.c[6];
-                for i in (0..6).rev() {
-                    acc = acc.mul_add(r, st.c[i]);
-                }
-                p * t * acc * k
-            }
+        // The emulator's FRSQ is correctly rounded: F::sqrt is x · (1 / √x), x where x is 0.
+        let sqrt = |a: f32| if a > 0. { a * (1. / (a as f64).sqrt()) as f32 } else { a };
+        let rcp = |a: f32| (1. / a as f64) as f32;
+        let p = [red, green, blue];
+        let e8 = |x: f32| {
+            let s = x * (1. / LIN_SCALE);
+            let a = s * s;
+            let b = a * a;
+            b * b
         };
-        let o = [roll(red, 0), roll(green, 1), roll(blue, 2)];
+        let t = sqrt(sqrt(sqrt(e8(p[0]) + e8(p[1]) + e8(p[2]))));
+        let f = if st.clip {
+            st.scale * rcp(t.max(st.lim))
+        } else if gpu_layout::PRESENT_EXACT {
+            let z = sqrt(t) * st.gain;
+            let arg = z * (2. * core::f32::consts::LOG2_E);
+            let fixed = (arg * (1u32 << 24) as f32) as i32;
+            let e = ((fixed as f64) / (1u32 << 24) as f64).exp2() as f32;
+            let th = 1. - rcp(e + 1.) * 2.;
+            if t > 0. { th * th * st.scale * rcp(t) } else { st.lim }
+        } else {
+            let q = t * st.gain;
+            let u = rcp(q + 1.);
+            let r = q * u;
+            let mut acc = st.c[6];
+            for i in (0..6).rev() {
+                acc = acc.mul_add(r, st.c[i]);
+            }
+            u * acc * st.scale
+        };
+        let o = p.map(|x| x * f);
         let code = |v: f32| self.code16[valhall::f32_to_f16(v) as usize] as u64;
         let q = [code(o[0]), code(o[1]), code(o[2])];
         let th = if flag == 1 { 0 } else { (BLUE_T[y & 15][x & 15] ^ TURN[phase]) as u64 };
@@ -204,9 +217,7 @@ impl Pres {
     /// A set's words (gpu_layout.rs `set_words`), as gpu.rs `present_update` makes them.
     fn words(&self, s: usize) -> [u64; gpu_layout::SET_SLOTS as usize] {
         let st = &self.sets[s];
-        let exact = gpu_layout::PRESENT_EXACT && !st.clip;
-        let (gain, k) = if exact { (st.kk, [16384.; 3]) } else { (st.cq, st.k) };
-        gpu_layout::set_words(&st.m, st.clip, gain, k, &st.c, valhall::f32_to_f16)
+        gpu_layout::set_words(&st.m, st.clip, st.gain, st.scale, st.lim, &st.c, valhall::f32_to_f16)
     }
 }
 

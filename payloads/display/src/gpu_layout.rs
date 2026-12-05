@@ -30,7 +30,7 @@ pub const P_SETS_AT: usize = (49 << 20) + (768 << 10);
 /// The roll-off on the GPU (present.rs, gpu_kernel.rs `present`): the literal tanh² (sqrt, exp, a reciprocal: three special-function ops a channel) when built with FERROS_PRESENT_EXACT, else the set's polynomial in r = q / (1 + q) as NEON runs it (one reciprocal and FMAs).
 pub const PRESENT_EXACT: bool = option_env!("FERROS_PRESENT_EXACT").is_some();
 /// The uniform slots a set's words take (`set_words`).
-pub const SET_SLOTS: u8 = 10;
+pub const SET_SLOTS: u8 = 8;
 /// The layered kernel's workgroup storage, 2^`SHARED_ROOM_LOG2` bytes set aside (as compbench's, for every core's workgroups: about 3.2 MiB on the Pro).
 pub const SHARED_AT: usize = 50 << 20;
 pub const SHARED_ROOM_LOG2: u8 = 23;
@@ -107,9 +107,9 @@ pub fn matrix_words(m: &[[f32; 3]; 3], to_f16: impl Fn(f32) -> u16) -> [u64; 3] 
     [h(m[0][0], m[1][0]) | h(m[0][1], m[1][1]) << 32, h(m[0][2], m[1][2]) | h(m[2][0], m[2][1]) << 32, h(m[2][2], 0.)]
 }
 
-/// One set of the present as `SET_SLOTS` slots (u32 words, two a slot, word 0 low): words 0 to 4 the matrix (`matrix_words`, each row over its white), word 5 the kind (0 a roll-off, 1 paper's clip), words 6 to 8 each channel's gain on its light (cq_i: q = cq_i · |p'| for the polynomial and the clip; kk_i: z = kk_i · √|p'| for the literal tanh²), words 9 to 11 each channel's scale K_i (f32), words 12 to 18 the polynomial's coefficients, lowest first (f32), word 19 0.
-pub fn set_words(m: &[[f32; 3]; 3], clip: bool, gain: [f32; 3], k: [f32; 3], c: &[f32; 7], to_f16: impl Fn(f32) -> u16) -> [u64; SET_SLOTS as usize] {
+/// One set of the present as `SET_SLOTS` slots (u32 words, two a slot, word 0 low): words 0 to 4 the matrix (`matrix_words`), word 5 the kind (0 a roll-off, 1 paper's clip), word 6 the gain on the pixel's norm t (cq: q = cq · t for the polynomial; K: z = K · √t for the literal tanh²), word 7 the ratio's scale, word 8 its limit (the literal tanh²'s ratio at t = 0, or the clip's knee t_w), words 9 to 15 the polynomial's coefficients, lowest first (f32) (neon.rs `Roll`).
+pub fn set_words(m: &[[f32; 3]; 3], clip: bool, gain: f32, scale: f32, lim: f32, c: &[f32; 7], to_f16: impl Fn(f32) -> u16) -> [u64; SET_SLOTS as usize] {
     let mw = matrix_words(m, to_f16);
     let f = |x: f32| x.to_bits() as u64;
-    [mw[0], mw[1], mw[2] | (clip as u64) << 32, f(gain[0]) | f(gain[1]) << 32, f(gain[2]) | f(k[0]) << 32, f(k[1]) | f(k[2]) << 32, f(c[0]) | f(c[1]) << 32, f(c[2]) | f(c[3]) << 32, f(c[4]) | f(c[5]) << 32, f(c[6])]
+    [mw[0], mw[1], mw[2] | (clip as u64) << 32, f(gain) | f(scale) << 32, f(lim) | f(c[0]) << 32, f(c[1]) | f(c[2]) << 32, f(c[3]) | f(c[4]) << 32, f(c[5]) | f(c[6]) << 32]
 }
