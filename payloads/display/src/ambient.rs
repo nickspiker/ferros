@@ -10,12 +10,13 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ferros_sys::mailbox::{light, Got, Reader, LIGHT};
 
 /// The 3 by 4 matrix from the raw report's clear, red, green and blue (raw floats 1 to 4, each at gain 8: the count times 2^(8 - g)) to VSF RGB (W/m² per nm thru VSF's Stockman and Sharpe 10° observer), rows R, G, B.
-/// Measured 2026-12-04 against the Sekonic C-7000 (keys/husky/cal-2026-12-04/matrix-aoc-report-to-vsf-rgb.txt; docs/SENSORS.md "Illuminants against the Sekonic C-7000"): fitted on an RGB panel's red, green and blue, its fake tungsten (2773 K) and fake daylight (7197 K) and the daylight at 390, 9069, 2385 and 743 lux; the LED and daylight white points within 0.003 in r and g. Not a filament's (the wide channel clips near 74, so the IR term is unfit: the held-out filament at r,g 0.500,0.395 against 0.602,0.340). Model tier, one unit; a per-unit matrix from the vault later.
-/// The gain factor is the nominal doubling a step; the daylight series measured 0.21 at gain 8 against 0.25 and 0.09 at gain 7 against 0.125 (clear, relative to gain 10), not used yet.
+/// Measured 2026-12-04 against the Sekonic C-7000 (keys/husky/cal-2026-12-04/matrix-aoc-report-to-vsf-rgb.txt; docs/SENSORS.md "Illuminants against the Sekonic C-7000"), the least squares over every illuminant captured, each row weighted to unit luminance (2026-12-05, the owner: "a best fit solve for everything I captured"): an RGB panel's red, green and blue, its fake tungsten (2773 K) and fake daylight (7197 K) at full and the daylight at 390, 9069, 2385 and 743 lux, and a filament at 2163, 2165, 2081, 1970, 1809 and 1763 K.
+/// Held out one at a time, every white comes back within 0.07 of chromaticity (r, g), the LEDs about 0.04 greener than the meter and the filament within 0.05 in r down to 1970 K; the fit on the LED rows alone (until 2026-12-05) put those within 0.003 and the filament 0.1 to 0.2 off with its luminance 1.6 to 2.5 times the meter's.
+/// The knife edge no fit removes: blue's photodiode leaks infrared and the only infrared term the report offers is clear minus red minus green (the wide channel clips near 74 raw and the IR slot reads 0), so a 10 percent error on clear moves r by 0.17; the per-channel gain steps are the nominal doublings until the sensor's own registers give a table (the AoC's report cannot: SENSORS.md "The ladder's first runs"). Model tier, one unit; a per-unit matrix from the vault later.
 const TO_VSF: [[f32; 4]; 3] = [
-    [4.4253444e-04, -1.3862586e-04, -2.4777741e-04, -4.8675422e-04],
-    [-1.2370465e-04, 6.6848583e-05, 9.4128636e-04, 7.5440552e-05],
-    [8.8025956e-04, -8.6659061e-04, -1.6050687e-03, 1.5079989e-03],
+    [6.1451780e-04, -3.1679235e-04, -4.0736149e-04, -6.3143977e-04],
+    [4.1100452e-04, -4.1894844e-04, 5.2001081e-04, -5.0419073e-04],
+    [1.0173209e-03, -1.0072732e-03, -1.6452730e-03, 1.2117825e-03],
 ];
 
 /// The integration time `TO_VSF` and the leak were measured at, in microseconds (raw float 8 then): counts at another are scaled to it.
@@ -167,7 +168,7 @@ pub fn target(mode: u8, b: u8) -> Target {
     }
     let e = est();
     // Relative before any sample has landed (the display just started): the slider's white, the white in force the instant before, until the first sample moves it (owner, 2026-12-04: no near-black pass at the switch).
-    if mode != ferros_sys::WHITE_RELATIVE || EST_SEQ.load(Ordering::Acquire) == 0 {
+    if mode != ferros_sys::WHITE_PAPER || EST_SEQ.load(Ordering::Acquire) == 0 {
         return Target { v: b as f32, gains: e.gains };
     }
     let top = crate::brightness_f(0.).0;
@@ -304,7 +305,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
                 &mut l,
                 format_args!(
                     "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} (aoc {:.2}, matrix {:.1}) gains A#{} itime A#{} weight {:.3} ir ratio {:.3} wide/clear {:.2} leak clear {:.2} of {:.2} illuminant {:.3} {:.3} {:.3} white {:.1} cd/m2 in A#{} us\n",
-                    if mode == ferros_sys::WHITE_RELATIVE { "relative" } else { "colour" },
+                    if mode == ferros_sys::WHITE_PAPER { "paper" } else { "ambient" },
                     raw.samples,
                     rgb[0] / sum,
                     rgb[1] / sum,
