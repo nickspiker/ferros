@@ -1674,15 +1674,26 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     st.applied = want;
     st.steps += 1;
     let t0 = now();
-    let (white, peak_e, hbm, dbv) = brightness_f(want.v);
+    // Relative (owner, 2026-12-04: "Should be no highlight headroom either"): the panel set so its full code is the room's white (the illuminance over π, `ambient::target`), the working white at full code, values above it clipped (`present::Light::Clip`); under the panel's dimmest setting (DBV 196, 1.9 cd/m²) the rest is the pixels' share. Husky's DBV table: on akita relative is colour's. Absolute and colour keep the roll-off and October's headroom (`brightness_f`).
+    let (how, white, peak_e, hbm, dbv) = if wm == ferros_sys::WHITE_RELATIVE && !ferros_sys::akita() {
+        let w = brightness_f(want.v).0;
+        let (hbm, dbv, native) = panel_for(w / e_light());
+        let peak_e = native * e_light();
+        // WHY the min: a room brighter than the panel's top (high brightness mode, 1472 cd/m²) has nothing more to give; a scale past 1 would push the greys up to clip, changing the picture rather than its light.
+        (present::Light::Clip((w / peak_e).min(1.)), w, peak_e, hbm, dbv)
+    } else {
+        let (white, peak_e, hbm, dbv) = brightness_f(want.v);
+        (present::Light::Tanh(odt::roll_off(white, peak_e)), white, peak_e, hbm, dbv)
+    };
     // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The relative white sets the slider aside (`ambient::target`), so in a dim room the panel's peak (never under an eighth of HBM) can be under a bright set stop's white: the roll-off then holds their white at the peak (`odt::roll_off`), its headroom gone until the room's white rises.
     let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
     let o = odt::odt();
     let ad = want.adapt();
     // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
     let m: [[f32; 3]; 3] = core::array::from_fn(|r| core::array::from_fn(|c| o[r][0] * ad[0][c] + o[r][1] * ad[1][c] + o[r][2] * ad[2][c]));
-    present::set(odt::roll_off(white, peak_e), m, abs);
+    present::set(how, m, abs);
     ambient::PANEL_NITS.store((peak_e / e_light()).to_bits(), Ordering::Release);
+    ambient::WHITE_V.store(want.v.to_bits(), Ordering::Release);
     // The panel's own setting, by the panel thread, only when it moved.
     if (hbm, dbv) != st.panel {
         st.panel = (hbm, dbv);
@@ -8998,7 +9009,7 @@ fn server(grants: u64) -> ! {
     let tabs = bake::now().odt;
     // The present stage (present.rs): the canvas's g2t codes to the panel's codes, the roll-off for this white, the ODT, the power law; set before anything is presented, and again at each change of the brightness, the white preference or the room's light.
     present::init();
-    present::set(odt::roll_off(white0, peak0), odt::odt(), None);
+    present::set(present::Light::Tanh(odt::roll_off(white0, peak0)), odt::odt(), None);
     ambient::PANEL_NITS.store((peak0 / e_light()).to_bits(), Ordering::Release);
     // The f16 app light against the f32 one, over every value, once (neon.rs `light_check`), at this white's roll-off.
     {

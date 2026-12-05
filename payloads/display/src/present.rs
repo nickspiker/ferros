@@ -21,10 +21,21 @@ pub struct Set {
     pub light: *const u16,
     /// The matrix and the panel's code as NEON's tables (`neon::Odt`: c0 and c1 the matrix as E's gains and K, the nudge and scale tables the code); its light lanes are unused (the light comes from `light`).
     pub odt: neon::Odt,
-    /// The roll-off's gain.
+    /// The roll-off's gain (for `Light::Clip`, the gain whose white share is its scale: the degauss's reference).
     pub k: f32,
+    /// How the light was made (`Light`).
+    pub how: Light,
     /// Panel rows by VSF columns: the ODT after the adaptation.
     pub m: [[f32; 3]; 3],
+}
+
+/// A set's light from a canvas code's working value v (atanh of the code over 2^16; gamma 2, white 1), as a share of the panel's E peak.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Light {
+    /// The roll-off (absolute and colour): tanh²(k · v), white at its share of the peak, the highlights above it rolled into the headroom.
+    Tanh(f32),
+    /// No headroom (relative; owner, 2026-12-04: "Should be no highlight headroom either"): s · v², white at s of the peak (1 where the panel reaches the room's white, under 1 below the panel's dimmest), held at the peak: values above white clip.
+    Clip(f32),
 }
 
 /// The two sets a row is presented with.
@@ -89,25 +100,36 @@ fn f16_to_f32(h: u16) -> f32 {
     r
 }
 
-/// Slot `s` built for gain `k` and matrix `m`; its light table made again only when its gain is not `k` already (a change of the white point alone keeps the white: only the matrix moves).
-unsafe fn build(s: usize, k: f32, m: [[f32; 3]; 3]) {
+/// Slot `s` built for light `how` and matrix `m`; its light table made again only when its light is not `how` already (a change of the white point alone keeps the white: only the matrix moves).
+unsafe fn build(s: usize, how: Light, m: [[f32; 3]; 3]) {
     unsafe {
         let slot = &mut (*(&raw mut SETS))[s];
-        let same = slot.as_ref().is_some_and(|o| o.k == k);
+        let same = slot.as_ref().is_some_and(|o| o.how == how);
+        let k = match how {
+            Light::Tanh(k) => k,
+            Light::Clip(sc) => odt::roll_off(sc, 1.),
+        };
         if !same {
             let light = core::slice::from_raw_parts_mut(LIGHTS[s] as *mut u16, 1 << 16);
             let a = core::slice::from_raw_parts(ATANH as *const f32, 1 << 16);
             for (e, &at) in light.iter_mut().zip(a) {
-                let t = libm::tanhf(k * at);
-                *e = odt::f32_to_f16(t * t * odt::F16_SCALE as f32);
+                let l = match how {
+                    Light::Tanh(k) => {
+                        let t = libm::tanhf(k * at);
+                        t * t
+                    }
+                    // WHY the min: the owner's rule, values above white clip at the panel's top (no headroom in relative).
+                    Light::Clip(sc) => (sc * at * at).min(1.),
+                };
+                *e = odt::f32_to_f16(l * odt::F16_SCALE as f32);
             }
         }
-        *slot = Some(Set { light: LIGHTS[s] as *const u16, odt: odt::odt_tables_kmg(k, m, 1. / odt::panel_gamma()), k, m });
+        *slot = Some(Set { light: LIGHTS[s] as *const u16, odt: odt::odt_tables_kmg(k, m, 1. / odt::panel_gamma()), k, how, m });
     }
 }
 
 /// A new present: the room's set for gain `k` and matrix `m` (the ODT after the adaptation), and the absolute windows' own (`abs`: their gain and the ODT alone) or None while they take the room's. The render thread's, at start (before anything is presented) and at each change of the brightness, the white preference or the room's light; taken by the next composed frame.
-pub fn set(k: f32, m: [[f32; 3]; 3], abs: Option<(f32, [[f32; 3]; 3])>) {
+pub fn set(k: Light, m: [[f32; 3]; 3], abs: Option<(f32, [[f32; 3]; 3])>) {
     unsafe {
         let first = (*(&raw const SETS))[0].is_none();
         let s = if first { 0 } else { ROOM.load(Ordering::Acquire) ^ 1 };
@@ -115,7 +137,7 @@ pub fn set(k: f32, m: [[f32; 3]; 3], abs: Option<(f32, [[f32; 3]; 3])>) {
         match abs {
             Some((ka, ma)) => {
                 let a = if (*(&raw const SETS))[2].is_none() { 2 } else { ABS.load(Ordering::Acquire) ^ 1 };
-                build(a, ka, ma);
+                build(a, Light::Tanh(ka), ma);
                 ABS.store(a, Ordering::Release);
                 ABS_ON.store(true, Ordering::Release);
             }

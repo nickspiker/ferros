@@ -1,9 +1,9 @@
 //! The room's light and the display's white (owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"; SETTINGS.md "The display's white", COMPOSITOR.md "The room's white").
 //!
-//! Preference 11 (`PREF_WHITE`) picks one of three: absolute (E at the set stop, as always), the room's white point (a von Kries adaptation from E to the room's white in front of the ODT), or the white point and the white's level ("relative": the white at the illuminance over π, as a sheet of paper in the room, the brightness slider set aside).
+//! Preference 11 (`PREF_WHITE`) picks one of three: absolute (E at the set stop, as always), colour (the UI's working values taken as reflectances and multiplied, channel by channel, by the room's illuminant in VSF RGB, its white at the slider's stop), or relative (the same multiply, the white at the room's illuminance over π at the panel's full code, no headroom, the slider set aside: a sheet of paper in the room's light). Owner, 2026-12-04: "It's simple math. We calculate the colour in VSF RGB of the illuminant in the scene and multiply." No cone space, no von Kries, nothing compensating for the eye.
 //!
-//! The estimate, on a thread of its own (`thread`), asleep on the light mailbox's sequence word (a push wake at each publish, never a timer): on each new raw sample of the TMD3719 under the glass (the AoC's report, USF type 54; docs/SENSORS.md "The light mailbox"), each channel to gain 8 by its gain, the panel's own light at the sensor taken off (`leak`: the measured leak kernel times what the panel shows in that square centimetre now, at its brightness), then the measured 3 by 4 matrix to VSF RGB (`TO_VSF`), with a weight (`weight`) that lets go toward E where the counts are too few to trust or the light is a filament's.
-//! The adaptation, in the render thread's pass (main.rs, where the brightness preference sets the present): the cone gains and the white from `target`, every change taken (present.rs: the present stage's matrix and roll-off, no bake and no app told), applied from the next composed frame; nothing animated, no ramp, no timer, no gate.
+//! The estimate, on a thread of its own (`thread`), asleep on the light mailbox's sequence word (a push wake at each publish, never a timer): on each new raw sample of the TMD3719 under the glass (the AoC's report, USF type 54; docs/SENSORS.md "The light mailbox"), each channel to gain 8 by its gain, the panel's own light at the sensor taken off (`leak`: the measured leak kernel times what the panel shows in that square centimetre now, at its brightness), then the measured 3 by 4 matrix to VSF RGB (`TO_VSF`), the illuminant's colour, its chromaticity tapered toward E by a weight on the counts (`weight`) in a dark room.
+//! The multiply, in the render thread's pass (main.rs `present_take`, where the brightness preference sets the present): the illuminant and the white from `target`, every change taken (present.rs: the present stage's matrix and roll-off, no bake and no app told), applied from the next composed frame; nothing animated, no ramp, no timer, no gate.
 //! A window that declares its colour absolute (ferros_sys `window::ABSOLUTE`) keeps E at the set stop (present.rs, the absolute set): the camera's preview, a picture, a video.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -96,19 +96,17 @@ const LEAK_NITS: f32 = crate::HBM_NITS;
 /// The counts' weight (`weight`): a channel's quanta (quarter counts at its own gain, after the leak) through ½(1 + tanh((q − `Q_MID`) / `Q_SCALE`)), each channel's weight multiplied. C∞, no clamp: 0.5 at 16 quanta (4 counts, a quantisation step of 6 percent), 0.98 at 32, 0.02 at 0 and nothing below. The product makes the weakest channel rule (blue, in a warm dim room).
 const Q_MID: f32 = (1 << 4) as f32;
 const Q_SCALE: f32 = (1 << 3) as f32;
-/// The infrared's weight: 1 / (1 + e^((ir − `IR_MID`) · `IR_SLOPE`)) on the AoC's IR ratio, raw float 11 counted from 0 (the owner's note said float 10, which is the report's second copy of the lux; float 11 is the one that rises under a filament). Measured 2026-12-04: 4.5 to 4.9 under the filament at full and its first steps down (2.5 and 0.54 to 0.61 at its dimmest), 1.3 to 1.5 under the fake tungsten LED, under 0.5 under every LED daylight, negative under the red and green panels. So 0.98 at 1.5, 0.5 at 2, 0.02 at 2.5: the matrix holds for every LED and gives way where a filament's IR would bend it, until the bus route gives the IR term. The dimmest filament steps read under it (the ratio is the AoC's, and falls with the light); the wide over clear ratio (2.1 to 6 under the filament, 0.44 to 0.56 under every LED) told them apart at every level and is logged beside it.
-const IR_MID: f32 = 2.;
-const IR_SLOPE: f32 = (1 << 3) as f32;
-/// The relative white's softness at the top, in stops (`target`): the softplus (x + √(x² + h²)) / 2 that keeps it under the brightest white with no kink there (h/2, a 16th of a stop, under it where the room's white equals it).
-const PAPER_SOFT: f32 = 1. / (1 << 3) as f32;
+/// The AoC's IR ratio, raw float 11 counted from 0, logged and not used (its lean toward E went 2026-12-04, the owner: IR "not a big deal"): measured 2026-12-04 at 4.5 to 4.9 under the filament, 1.3 to 1.5 under the fake tungsten LED, under 0.5 under every LED daylight; the wide over clear ratio (2.1 to 6 under the filament, 0.44 to 0.56 under every LED) is logged beside it.
 /// The illuminance's softness at zero, in lux (`target`): a lux of 0 (a dark room) reads as 2^-5 lux (half the softness), a white of 0.01 cd/m², under the panel's lowest code at every brightness, and never 0 itself (the roll-off's gain is atanh of the white's share, which a white of 0 makes 0).
 const LUX_SOFT: f32 = 1. / (1 << 4) as f32;
 /// At most one console line in this many microseconds (2^20, about a second): the estimate for the Log page.
 const SAY_US: u64 = 1 << 20;
 
-/// The newest estimate, as f32 bits: the three cone gains already blended by the weight (L, M, S: the room's white over E's, luminance kept), the illuminance in lux (the AoC's, less the panel's own light; never weighted), the weight. Written by `thread` alone, under `EST_SEQ` (odd while it writes).
+/// The newest estimate, as f32 bits: the illuminant's VSF RGB at unit luminance, its chromaticity already blended toward E's by the weight, the illuminance in lux (the AoC's, less the panel's own light; never weighted), the weight. Written by `thread` alone, under `EST_SEQ` (odd while it writes).
 static EST: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 static EST_SEQ: AtomicU64 = AtomicU64::new(0);
+/// The white in force, in 32nds of a stop below the brightest (f32 bits; `Target::v`), set by the render thread with each change: display op 92, which the map reads when the person leaves relative, so the slider takes the white relative left (owner, 2026-12-04: no step leaving it).
+pub static WHITE_V: AtomicU32 = AtomicU32::new(0);
 /// The panel's native peak now (cd/m², f32 bits), set by the render thread with each present: the leak's scale.
 pub static PANEL_NITS: AtomicU32 = AtomicU32::new(0);
 
@@ -143,7 +141,7 @@ fn publish(e: &Est) {
     EST_SEQ.fetch_add(1, Ordering::AcqRel);
 }
 
-/// What the present is set for: the white in 32nds of a stop below the brightest (main.rs `brightness_f`) and the cone gains.
+/// What the present is set for: the white in 32nds of a stop below the brightest (main.rs `brightness_f`) and the illuminant's VSF RGB at unit luminance (`gains`).
 #[derive(Clone, Copy, PartialEq)]
 pub struct Target {
     pub v: f32,
@@ -151,39 +149,36 @@ pub struct Target {
 }
 
 impl Target {
-    /// The adaptation, VSF RGB to VSF RGB: into cones (vsf `VSF_RGB2LMS`), each cone scaled by its gain (the room's white over E's, von Kries), back (vsf `LMS2VSF_RGB`). Rows by columns. The identity at gains 1.
+    /// The room's light on the UI (owner, 2026-12-04: "It's simple math. We calculate the colour in VSF RGB of the illuminant in the scene and multiply."): the working values are reflectances (white 1, 1, 1), and each channel is multiplied by the illuminant's own VSF RGB at unit luminance (`gains`), nothing else: a diagonal, rows by columns. The identity at E.
     pub fn adapt(&self) -> [[f32; 3]; 3] {
-        use vsf::colour::{LMS2VSF_RGB, VSF_RGB2LMS};
-        // Both column-major: element (row r, column c) at c · 3 + r.
-        core::array::from_fn(|i| core::array::from_fn(|j| (0..3).map(|k| LMS2VSF_RGB[k * 3 + i] * self.gains[k] * VSF_RGB2LMS[j * 3 + k]).sum()))
+        core::array::from_fn(|i| core::array::from_fn(|j| if i == j { self.gains[i] } else { 0. }))
     }
 }
 
 /// The present's target for white preference `mode` and brightness `b` (preference 3) under the newest estimate:
 /// - absolute (0): the set stop, no adaptation;
-/// - colour (1): the set stop, the estimate's gains;
-/// - relative (2, paper until 2026-12-04): the gains, and the white at the illuminance over π (500 lux about 160 cd/m²), as a sheet of paper in the room, whatever the slider says (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"; the preference is kept, so leaving relative brings it back). The level is not weighted: the AoC's lux (raw float 0) reads in the dark where the channel counts are quarter-count noise, and only the colour tapers to E. Down to the panel's lowest code (a dark room gives a dark screen) and up to the brightest white the slider reaches, a stop under the panel's peak, by s = −softplus(−s_paper) in stops: C∞, no floor.
+/// - colour (1): the set stop and the illuminant at unit luminance, so the product's white has the stop's luminance;
+/// - relative (2): the illuminant, and the white at the room's illuminance over π (500 lux about 160 cd/m²) from the AoC's lux, whatever the slider says (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"; the preference is kept, so leaving relative brings it back), at the panel's full code with no headroom (owner: "Should be no highlight headroom either"); the level is not weighted, only the colour tapers to E.
 pub fn target(mode: u8, b: u8) -> Target {
     if mode == ferros_sys::WHITE_ABSOLUTE {
         return Target { v: b as f32, gains: [1.; 3] };
     }
     let e = est();
-    if mode != ferros_sys::WHITE_RELATIVE {
+    // Relative before any sample has landed (the display just started): the slider's white, the white in force the instant before, until the first sample moves it (owner, 2026-12-04: no near-black pass at the switch).
+    if mode != ferros_sys::WHITE_RELATIVE || EST_SEQ.load(Ordering::Acquire) == 0 {
         return Target { v: b as f32, gains: e.gains };
     }
     let top = crate::brightness_f(0.).0;
     // WHY the smooth positive part: the lux less the panel's own light can be under 0 (the leak's model over the AoC's), which has no logarithm; (x + √(x² + h²)) / 2 is the lux where it is well above `LUX_SOFT` and goes toward 0 smoothly under it, never reaching it.
     let lux = (e.lux + libm::sqrtf(e.lux * e.lux + LUX_SOFT * LUX_SOFT)) * 0.5;
     let s_paper = libm::log2f(lux * (1. / core::f32::consts::PI) / top);
-    let x = -s_paper;
-    Target { v: (x + libm::sqrtf(x * x + PAPER_SOFT * PAPER_SOFT)) * 0.5 * (1 << 5) as f32, gains: e.gains }
+    // The room's white straight, in the stops' encoding (`brightness_f`: 32nds of a stop under the brightest slider white, under 0 for a room brighter than it): no cap and no headroom here, the panel's setting and the light's scale follow from it (main.rs `present_take`).
+    Target { v: -s_paper * (1 << 5) as f32, gains: e.gains }
 }
 
-/// The weight of an estimate: the counts' (`Q_MID`) and the infrared's (`IR_MID`), multiplied. Returns (the weight, the counts', the infrared's).
-fn weight(quanta: &[f32; 4], ir: f32) -> (f32, f32, f32) {
-    let counts: f32 = quanta.iter().map(|&q| 0.5 * (1. + libm::tanhf((q - Q_MID) * (1. / Q_SCALE)))).product();
-    let irw = 1. / (1. + libm::expf((ir - IR_MID) * IR_SLOPE));
-    (counts * irw, counts, irw)
+/// The weight of an estimate's colour: the counts' (`Q_MID`), each channel's multiplied, the dark-room taper toward E the owner asked for; nothing else leans on it (the IR lean went 2026-12-04, the owner: IR "not a big deal", and a lean is a compensation he did not ask for).
+fn weight(quanta: &[f32; 4]) -> f32 {
+    quanta.iter().map(|&q| 0.5 * (1. + libm::tanhf((q - Q_MID) * (1. / Q_SCALE)))).product()
 }
 
 /// The panel's own light at the sensor now, by channel (clear, red, green, blue), in counts at gain 8: for each kept square of `LEAK`, the mean light of each primary over the square as the panel shows it (the 8-bit codes of the phase on the layer, (c/255)^γ), times the square's leak, by the primary's channel shares, scaled by the panel's native peak over the one the grid was read at. Zero with the screen off.
@@ -256,10 +251,8 @@ pub extern "C" fn thread(grants: u64) -> ! {
     let (mut last, mut said_at, mut rung) = (0u32, 0u64, Target { v: -1., gains: [1.; 3] });
     loop {
         seq = r.wait(seq, 0);
+        // The estimate is made in every mode, absolute too (owner, 2026-12-04: a switch into relative must not flash near black or wait for the next sample): the newest sample's lux and gains are in force the instant the mode changes. About 3 ms a sample, two samples a second.
         let mode = ferros_sys::pref(ferros_sys::PREF_WHITE);
-        if mode == ferros_sys::WHITE_ABSOLUTE {
-            continue;
-        }
         let Got::Fresh { kind: light::KIND, .. } = r.read(&mut words) else { continue };
         let Some(blocks) = light::decode(&words) else { continue };
         let raw = &blocks[light::RAW];
@@ -277,19 +270,16 @@ pub extern "C" fn thread(grants: u64) -> ! {
         let lk = leak(&lights, width, height);
         let amb: [f32; 4] = core::array::from_fn(|c| at8[c] - lk[c]);
         let rgb: [f32; 3] = core::array::from_fn(|r| (0..4).map(|c| TO_VSF[r][c] * amb[c]).sum());
-        use vsf::colour::{LMS2PHOTOPIC, VSF_RGB2LMS};
-        let lms: [f32; 3] = core::array::from_fn(|k| (0..3).map(|c| VSF_RGB2LMS[c * 3 + k] * rgb[c]).sum());
-        // E's cones are each 1 (VSF_RGB2LMS's columns sum to 1 by cone), so its luminance is the weights' sum.
-        let y = (0..3).map(|k| LMS2PHOTOPIC[k] * lms[k]).sum::<f32>();
-        let y_e: f32 = LMS2PHOTOPIC.iter().sum();
-        let lux_matrix = LUX_PER_E * y / y_e;
+        // The illuminant's VSF luminance (vsf's photopic weights, E's 1, 1, 1 at 1).
+        let y = vsf::colour::convert::vsf_rgb_to_photopic_f32(rgb[0], rgb[1], rgb[2]);
+        let lux_matrix = LUX_PER_E * y;
         // The illuminance the relative white follows: the AoC's own lux (raw float 0), which reads in the dark, less the panel's own light by its share of the clear channel, f0 · (1 − c · leak / (c² + 1)), c the clear count at gain 8: f0 · ambient / clear where the count is well above one, f0 itself where it is near none (a dark screen in a dark room), C∞ between (the reciprocal softened by a count).
         let lux = f[0] * (1. - at8[0] * lk[0] / (at8[0] * at8[0] + 1.));
         let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] * libm::exp2f(g[c] - 8.) * 4.);
-        let (w, wc, wi) = weight(&quanta, f[11]);
-        // The room's white over E's, cone by cone, at E's luminance; WHY the smooth positive parts: a cone or the luminance of an estimate the leak overshot is under 0, which no adaptation means, and where the weight is near 0 anyway; (x + √(x² + ε²)) / 2 keeps every ratio finite (ε 2^-24 W/m² per nm, under a hundredth of a lux) with no kink.
+        let w = weight(&quanta);
+        // The illuminant's VSF RGB at unit luminance (its colour, the display's own space), its chromaticity blended toward E's (1, 1, 1) by the counts' weight: a blend of two unit-luminance triples keeps unit luminance. WHY the smooth positive part: the luminance of an estimate the leak overshot is under 0, where the weight is near 0 anyway; (x + √(x² + ε²)) / 2 keeps the ratio finite (ε 2^-24 W/m² per nm, under a hundredth of a lux) with no kink.
         let pos = |x: f32| (x + libm::sqrtf(x * x + (1. / (1u32 << 24) as f32) * (1. / (1u32 << 24) as f32))) * 0.5;
-        let gains: [f32; 3] = core::array::from_fn(|k| 1. + w * (pos(lms[k]) / pos(y / y_e) - 1.));
+        let gains: [f32; 3] = core::array::from_fn(|k| 1. + w * (rgb[k] / pos(y) - 1.));
         let e = Est { gains, lux, weight: w };
         publish(&e);
         let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
@@ -298,14 +288,14 @@ pub extern "C" fn thread(grants: u64) -> ! {
             rung = t;
             crate::ring_bell();
         }
-        if said_at == 0 || ferros_sys::us_since(said_at) >= SAY_US {
+        if mode != ferros_sys::WHITE_ABSOLUTE && (said_at == 0 || ferros_sys::us_since(said_at) >= SAY_US) {
             said_at = ferros_sys::now().max(1);
             let sum = rgb[0] + rgb[1] + rgb[2];
             let mut l = Line { buf: [0; 256], n: 0 };
             let _ = core::fmt::write(
                 &mut l,
                 format_args!(
-                    "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} (aoc {:.2}, matrix {:.1}) weight {:.3} (counts {:.3}, ir {:.3}) ir ratio {:.3} wide/clear {:.2} leak clear {:.2} of {:.2} gains {:.3} {:.3} {:.3} white {:.1} cd/m2 in A#{} us\n",
+                    "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} (aoc {:.2}, matrix {:.1}) weight {:.3} ir ratio {:.3} wide/clear {:.2} leak clear {:.2} of {:.2} illuminant {:.3} {:.3} {:.3} white {:.1} cd/m2 in A#{} us\n",
                     if mode == ferros_sys::WHITE_RELATIVE { "relative" } else { "colour" },
                     raw.samples,
                     rgb[0] / sum,
@@ -314,8 +304,6 @@ pub extern "C" fn thread(grants: u64) -> ! {
                     f[0],
                     lux_matrix,
                     w,
-                    wc,
-                    wi,
                     f[11],
                     f[6] / f[1],
                     lk[0],

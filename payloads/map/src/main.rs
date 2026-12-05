@@ -7473,7 +7473,17 @@ impl Map {
                         self.send_scene();
                     }
                     Some(Choice::Layout(i)) => set(self, ferros_sys::PREF_LAYOUT, i),
-                    Some(Choice::White(i)) => set(self, ferros_sys::PREF_WHITE, i),
+                    Some(Choice::White(i)) => {
+                        // Leaving relative (owner, 2026-12-04: no step): the brightness slider set to the white relative left, as the display has it (op 92, 32nds of a stop below the brightest), before the mode changes. A white dimmer than the slider reaches lands at its bottom by the cast (an f32 to a u8 holds at 255); a display without op 92 answers short and the slider stays.
+                        if ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_RELATIVE && i != ferros_sys::WHITE_RELATIVE {
+                            let mut r = [0u8; 5];
+                            if call(self.display, &[92], &mut r) == 5 && r[0] == 0 {
+                                let v = f32::from_le_bytes([r[1], r[2], r[3], r[4]]);
+                                set(self, ferros_sys::PREF_BRIGHTNESS, (v + 0.5) as u8);
+                            }
+                        }
+                        set(self, ferros_sys::PREF_WHITE, i);
+                    }
                     Some(Choice::Helm(bit, on)) => {
                         let was = ferros_sys::pref(ferros_sys::PREF_HELM);
                         set(self, ferros_sys::PREF_HELM, if on { was | bit } else { was & !bit });
