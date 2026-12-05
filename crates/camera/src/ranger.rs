@@ -50,6 +50,16 @@ impl RangeFrame {
     }
 }
 
+/// What a RANGE_FRAME answered: a frame; `Busy`, another client's read is held (the driver holds one at a time: ask again later, never open again for it); `Gone`, no session or one from before the driver restarted (open again, once); `Failed`, the driver said it failed or answered short; `NoDriver`, no driver served the endpoint.
+#[cfg(target_os = "ferros")]
+pub enum Read {
+    Frame(RangeFrame),
+    Busy,
+    Gone,
+    Failed,
+    NoDriver,
+}
+
 /// A session open on the ranger: its generation names it in each frame asked and in the close.
 #[cfg(target_os = "ferros")]
 pub struct Ranging {
@@ -75,15 +85,24 @@ impl Ranging {
         self.generation
     }
 
-    /// The newest frame past the last read, held until one lands (ready mode: the read it causes); None when the session is gone (the driver restarted: open again) or the reply is short.
-    pub fn frame(&mut self) -> Option<RangeFrame> {
+    /// The newest frame past the last read, held until one lands (ready mode: the read it causes), or why none came (`Read`); each status its own answer, so a client never takes a held read or a lost session for a reason to open again at once (Lumis 0.2.106 on the Pro, 2026-12-04: 4434 opens in a millisecond against the Depth puck's held read).
+    pub fn frame(&mut self) -> Read {
         let mut m = [OP_RANGE_FRAME, 0, 0, 0, 0, self.generation];
         m[1..5].copy_from_slice(&self.after.to_le_bytes());
         let mut b = [0u8; RANGE_REPLY];
-        let n = self.endpoint.call_raw(&m, &mut b)?;
-        let f = RangeFrame::parse(&b[..n])?;
-        self.after = f.count;
-        Some(f)
+        let Some(n) = self.endpoint.call_raw(&m, &mut b) else { return Read::NoDriver };
+        match b[0] {
+            0 => match RangeFrame::parse(&b[..n]) {
+                Some(f) => {
+                    self.after = f.count;
+                    Read::Frame(f)
+                }
+                None => Read::Failed,
+            },
+            2 => Read::Busy,
+            3 | 6 => Read::Gone,
+            _ => Read::Failed,
+        }
     }
 
     /// The session closed; whether the driver answered.

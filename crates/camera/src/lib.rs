@@ -17,6 +17,6 @@ pub use list::{parse_list, Camera};
 pub use wire::*;
 pub use ranger::{RangeFrame, Zone};
 #[cfg(target_os = "ferros")]
-pub use ranger::Ranging;
+pub use ranger::{Ranging, Read as RangeRead};
 #[cfg(target_os = "ferros")]
 pub use stream::{Ask, Endpoint, Frame, Plane, Refused, Slit, Stream};

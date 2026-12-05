@@ -163,38 +163,61 @@ static RANGER_WANTED: AtomicBool = AtomicBool::new(false);
 static RANGER_BELL: std::sync::Condvar = std::sync::Condvar::new();
 static RANGER_WAIT: Mutex<()> = Mutex::new(());
 
-/// The ranger thread: frames while wanted, the centre distance from the four middle zones with a good range (the least of them: the nearest thing under the middle of the frame); none when no zone has one. A session the driver lost (its restart) is opened again.
+/// The ranger given up for this visit of the focus screen (`ranger_reads`: another client's read held, the driver failing, or a session lost twice): no more reads until the screen is left and shown again (`ranger_want`), so a read that cannot succeed is asked once, not at the pass rate (Lumis 0.2.106 on the Pro, 2026-12-04: 4434 opens in a millisecond against the Depth puck's held read).
+static RANGER_GIVEN_UP: AtomicBool = AtomicBool::new(false);
+
+/// The ranger thread: frames while wanted, the centre distance from the four middle zones with a good range (the least of them: the nearest thing under the middle of the frame); none when no zone has one. A session the driver lost (its restart, or another client's open in its place) is opened again once a visit; a held read of another client's, a failure, or a second loss ends the visit's reads, said once.
 fn ranger_reads() {
+    let mut reopened = false;
     loop {
         {
             let mut g = RANGER_WAIT.lock().unwrap();
             while !RANGER_WANTED.load(Ordering::Relaxed) {
+                reopened = false;
                 g = RANGER_BELL.wait(g).unwrap();
             }
         }
         let mut r = RANGER.lock().unwrap();
         let Some(session) = r.as_mut() else { return };
+        let give_up = |why: &str| {
+            lumis_core::platform::set_range_mm(None);
+            RANGER_GIVEN_UP.store(true, Ordering::Relaxed);
+            RANGER_WANTED.store(false, Ordering::Relaxed);
+            println!("lumis: the ranger: {why}: no distances until the focus screen is shown again");
+        };
         match session.frame() {
-            Some(f) => {
+            camera::RangeRead::Frame(f) => {
                 let side = f.side;
                 let mid = [(side / 2 - 1, side / 2 - 1), (side / 2 - 1, side / 2), (side / 2, side / 2 - 1), (side / 2, side / 2)];
                 let mm = mid.iter().map(|&(y, x)| f.zone(y, x)).filter(|z| z.good() && z.mm > 0).map(|z| z.mm as u16).min();
                 lumis_core::platform::set_range_mm(mm);
             }
-            None => {
-                lumis_core::platform::set_range_mm(None);
+            camera::RangeRead::Busy => give_up("another client's read is held"),
+            camera::RangeRead::Failed => give_up("a read failed"),
+            camera::RangeRead::NoDriver => give_up("no camera driver answers"),
+            camera::RangeRead::Gone if reopened => give_up("the session was lost twice"),
+            camera::RangeRead::Gone => {
+                reopened = true;
                 *r = camera::Endpoint::at_slot(CAMERA).range_open(0, 0);
-                println!("lumis: the ranger's session {}", if r.is_some() { "opened again" } else { "gone, and not opened again: no distances" });
-                if r.is_none() {
-                    return;
+                match r.as_ref() {
+                    Some(s) => println!("lumis: the ranger's session opened again (generation {})", s.generation()),
+                    None => {
+                        give_up("the session was lost and the driver refused another");
+                        return;
+                    }
                 }
             }
         }
     }
 }
 
-/// The ranger read while `wanted` (the focus screen): the thread rung when it turns on.
+/// The ranger read while `wanted` (the focus screen): the thread rung when it turns on; not rung again within a visit it gave up (`RANGER_GIVEN_UP`, cleared when the screen is left).
 fn ranger_want(wanted: bool) {
+    if !wanted {
+        RANGER_GIVEN_UP.store(false, Ordering::Relaxed);
+    } else if RANGER_GIVEN_UP.load(Ordering::Relaxed) {
+        return;
+    }
     if RANGER_WANTED.swap(wanted, Ordering::Relaxed) != wanted {
         if !wanted {
             lumis_core::platform::set_range_mm(None);
