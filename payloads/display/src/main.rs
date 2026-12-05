@@ -11772,7 +11772,7 @@ fn server(grants: u64) -> ! {
                 log.dec(b as u64);
                 if wm != ferros_sys::WHITE_ABSOLUTE {
                     // The room's part: the white in 32nds of a stop (Q4), the cone gains in 2^-10.
-                    log.s(if wm == ferros_sys::WHITE_PAPER { b", paper at " } else { b", white point at " });
+                    log.s(if wm == ferros_sys::WHITE_PAPER { b", paper at " } else { b", colour at " });
                     log.dec((want.v * (1 << 4) as f32) as u64);
                     log.s(b" Q4, gains ");
                     for g in want.gains {

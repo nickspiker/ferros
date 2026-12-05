@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "белый цвет экрана",
         Msg::WhiteAbsolute => "абсолютный",
-        Msg::WhiteAmbient => "точка белого окружения",
-        Msg::WhitePaper => "точка белого и яркость окружения",
+        Msg::WhiteAmbient => "цвет",
+        Msg::WhitePaper => "бумага",
         // ---- Developer ----
         Msg::TemporalDither => "временной дизеринг",
         Msg::LightScope => "осциллограф света",

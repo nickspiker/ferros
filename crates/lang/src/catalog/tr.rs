@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "ekranın beyazı",
         Msg::WhiteAbsolute => "mutlak",
-        Msg::WhiteAmbient => "ortamın beyaz noktası",
-        Msg::WhitePaper => "ortamın beyaz noktası ve parlaklığı",
+        Msg::WhiteAmbient => "renk",
+        Msg::WhitePaper => "kâğıt",
         // ---- Developer ----
         Msg::TemporalDither => "zamansal dither",
         Msg::LightScope => "ışık skopu",

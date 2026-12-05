@@ -695,11 +695,12 @@ messages! {
     // ---- the Appearance page: the display's white (preference 11; owner, 2026-12-04) ----
     /// The row's title over its three choices.
     DisplayWhite,
-    /// E at the set stop, as always (the default).
+    /// The owner's names (2026-12-04: "There's absolute (no adjustments), colour, and then paper"; "colour" his British spelling, kept).
+    /// "absolute": E at the set stop, as always (the default).
     WhiteAbsolute,
-    /// The white point follows the room's light.
+    /// "colour": the white point follows the room's light.
     WhiteAmbient,
-    /// The white point and the white's level follow it ("paper").
+    /// "paper": the white point and the white's level follow it.
     WhitePaper,
 
     // ---- Developer ----

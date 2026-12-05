@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "putih layar",
         Msg::WhiteAbsolute => "absolut",
-        Msg::WhiteAmbient => "titik putih sekitar",
-        Msg::WhitePaper => "titik putih dan kecerahan sekitar",
+        Msg::WhiteAmbient => "warna",
+        Msg::WhitePaper => "kertas",
         // ---- Developer ----
         Msg::TemporalDither => "dither temporal",
         Msg::LightScope => "pengamat cahaya",

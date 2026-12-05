@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "ang puti ng screen",
         Msg::WhiteAbsolute => "absoluto",
-        Msg::WhiteAmbient => "white point ng paligid",
-        Msg::WhitePaper => "white point at liwanag ng paligid",
+        Msg::WhiteAmbient => "kulay",
+        Msg::WhitePaper => "papel",
         // ---- Developer ----
         Msg::TemporalDither => "temporal dither",
         Msg::LightScope => "light scope",

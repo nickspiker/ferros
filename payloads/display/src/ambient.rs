@@ -307,7 +307,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
                 &mut l,
                 format_args!(
                     "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.1} weight {:.3} (counts {:.3}, ir {:.3}) ir ratio {:.3} wide/clear {:.2} leak clear {:.2} of {:.2} gains {:.3} {:.3} {:.3} white {:.1} cd/m2 in A#{} us\n",
-                    if mode == ferros_sys::WHITE_PAPER { "paper" } else { "white point" },
+                    if mode == ferros_sys::WHITE_PAPER { "paper" } else { "colour" },
                     raw.samples,
                     rgb[0] / sum,
                     rgb[1] / sum,

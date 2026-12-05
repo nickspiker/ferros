@@ -126,8 +126,8 @@ Measured on the phone, 2026-10-22:
 
 Owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT". One byte, preference 11 (ferros_sys `PREF_WHITE`), kept as `white`; set on the Appearance page as a row of three radios under the brightness, or from the host with `ferros-bridge diag "pref white <n>"`:
 - **0, absolute** (the default): E white at the set stop thru the panel's ODT, as always.
-- **1, ambient white point**: the room's white point. The display estimates the room's light from the TMD3719 under the glass and puts a von Kries adaptation from E to the room's white in front of the ODT (payloads/display ambient.rs; COMPOSITOR.md "The room's white").
-- **2, ambient white point and brightness** ("paper"): the same, and the white's level follows the illuminance as a sheet of paper's would, the illuminance over π (500 lux about 160 cd/m²), never below the stop the person set and never above the brightest.
+- **1, colour** (owner, 2026-12-04: "There's absolute (no adjustments), colour, and then paper"; until then "ambient white point"): the room's white point. The display estimates the room's light from the TMD3719 under the glass and puts a von Kries adaptation from E to the room's white in front of the ODT (payloads/display ambient.rs; COMPOSITOR.md "The room's white").
+- **2, paper** (until 2026-12-04 "ambient white point and brightness"): the same, and the white's level follows the illuminance as a sheet of paper's would, the illuminance over π (500 lux about 160 cd/m²), never below the stop the person set and never above the brightest.
 
 In a dark room, or under a filament, the estimate's weight falls and the white goes back to E at the set stop smoothly. A window that declares its colour absolute (the camera's preview, a picture, a video: WINDOWS.md "Absolute windows") keeps E at the set stop whatever this says.
 
