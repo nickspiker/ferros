@@ -923,7 +923,10 @@ pub fn registry(out: &mut String) -> bool {
 /// Registry nodes ferros does not hand the AoC: the touch controller (husky's FTM5 `/dev/ftm5`, akita's Goodix `/dev/gtx`) and the touch bus arbitration (`/tbn`): with them the AoC takes the touch IC's bus and ferros's touch goes dead (husky, 2026-10-24).
 /// akita's `/dev/gtx/0` is husky's node for its own controller: the AoC's SPI 2 at 10 MHz, chip select GPIO 67, the controller's interrupt as the AoC's line 14, `tbn_mode=2` beside it (zuma-common-touch.dtsi on both boards), so the same reason holds. It went out on 2026-11-12: kept until then, the AoC listed "Touch Single Tap Sensor" and "Touch Long Press Sensor" on the 8a, its driver live on the controller ferros reads (the owner had seen taps lost there).
 /// Left out (two cold boots on the 8a, 2026-11-12): 38 sensors listed instead of 40, the two touch sensors gone, Gravity at handle 44 instead of 46 (found by name, `subscribe_gravity`); the proximity-gated gestures are fusions and stay listed.
-const KEEP_OFF: &[&[u8]] = &[b"+/dev/ftm5", b"+/dev/gtx", b"+/tbn"];
+/// And the front light and proximity sensor (`/dev/tmd3719/0` with its `als` and `prox` children; owner, 2026-12-05: ferros drives the chip itself thru the AoC's I2C server, docs/SENSORS.md "ferros drives the TMD3719"): with the node the AoC's driver owns the chip, takes turns between its ALS and proximity, keeps IR1 and IR2 to itself and sets the gains.
+/// Its factory calibration (`/fac_cal/dev/tmd3719/0/...`) stays in as data.
+/// Without it the AoC lists no TMD3719 sensor, so the light mailbox's raw, light, fusion and proximity blocks and the power key's proximity rule (sensorlink.rs, failing open) go quiet.
+const KEEP_OFF: &[&[u8]] = &[b"+/dev/ftm5", b"+/dev/gtx", b"+/tbn", b"+/dev/tmd3719"];
 
 /// Registry properties ferros sets differently from Google's scripts: the rear spectral sensor reports every reading (`g_change_thresh=0 0`, `c1_…`), which the scope widget wants (owner, 2026-10-25).
 /// And the front light sensor at its highest gain in every brightness bucket (gain 11, eight times unity by its own gain ratios; Google capped it at unity and below while the panel is bright): the panel leak map (the Cal kist, 2026-12-03) lights patches too small to read at unity.
@@ -1136,6 +1139,11 @@ pub fn tmd3719_probe(out: &mut String) {
     unsafe { PROBE_CLOCK = clock };
     let r = i2c_transfer(h, bus, clock, 0x39, &[0x90], 3);
     said(out, "auxid revid id", clock, &r);
+    // Every register the datasheet lists outside the data and the FIFO, as the driver in charge left them: the sync, flicker and calibration blocks, the configuration and proximity blocks, the status and pin blocks.
+    for (from, n) in [(0x2Eu8, 0x12u32), (0x40, 0x18), (0x69, 5), (0x80, 0x37), (0xB7, 9), (0xF2, 10)] {
+        let r = i2c_transfer(h, bus, clock, 0x39, &[from], n);
+        said(out, &alloc::format!("dump G#{from:02X} A#{n}"), clock, &r);
+    }
     tmd3719_read(out);
 }
 
