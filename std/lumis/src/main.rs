@@ -181,6 +181,7 @@ fn ranger_reads() {
         let Some(session) = r.as_mut() else { return };
         let give_up = |why: &str| {
             lumis_core::platform::set_range_mm(None);
+            lumis_core::platform::set_range_zones(None);
             RANGER_GIVEN_UP.store(true, Ordering::Relaxed);
             RANGER_WANTED.store(false, Ordering::Relaxed);
             println!("lumis: the ranger: {why}: no distances until the focus screen is shown again");
@@ -191,6 +192,12 @@ fn ranger_reads() {
                 let mid = [(side / 2 - 1, side / 2 - 1), (side / 2 - 1, side / 2), (side / 2, side / 2 - 1), (side / 2, side / 2)];
                 let mm = mid.iter().map(|&(y, x)| f.zone(y, x)).filter(|z| z.good() && z.mm > 0).map(|z| z.mm as u16).min();
                 lumis_core::platform::set_range_mm(mm);
+                // Every zone for the focus screen's marks and taps: its millimetres where it has a good range, 0 where not.
+                let mut zones = lumis_core::platform::RangeZones { side, mm: [0; 64] };
+                for (k, z) in f.zones.iter().enumerate().take(side * side) {
+                    zones.mm[k] = if z.good() && z.mm > 0 { z.mm as u16 } else { 0 };
+                }
+                lumis_core::platform::set_range_zones(Some(zones));
             }
             camera::RangeRead::Busy => give_up("another client's read is held"),
             camera::RangeRead::Failed => give_up("a read failed"),
@@ -221,6 +228,7 @@ fn ranger_want(wanted: bool) {
     if RANGER_WANTED.swap(wanted, Ordering::Relaxed) != wanted {
         if !wanted {
             lumis_core::platform::set_range_mm(None);
+            lumis_core::platform::set_range_zones(None);
         }
         let _g = RANGER_WAIT.lock().unwrap();
         RANGER_BELL.notify_all();
@@ -1327,9 +1335,10 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         min_focus: focus_span(&cam).map_or(0., |s| s.2),
         initial_iso: seed_iso,
         initial_shutter_ns: seed_shutter,
-        focal_length_mm: 0.,
-        aperture_fnum: 0.,
-        sensor_diag_mm: 0.,
+        // The optics from the driver's list (2026-12-04: the focus screen places the ranger's zones by the camera's field, the diagonal field these two give): the lens's focal length, and the diagonal of the part of the sensor this readout images (`field_mm`, else the sensor's whole).
+        focal_length_mm: cam.focal_mm,
+        aperture_fnum: cam.f_number,
+        sensor_diag_mm: { let (a, b) = if cam.field_mm.0 > 0. { cam.field_mm } else { cam.sensor_mm }; (a * a + b * b).sqrt() },
         colour: SensorColour::CameraToDisplay(display_matrix(&cam)),
     };
     lumis_core::set_camera_identity(identity(&cam));
