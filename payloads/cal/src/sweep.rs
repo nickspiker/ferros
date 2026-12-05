@@ -34,6 +34,8 @@ const NO_DITHER: u64 = 1 << 48;
 /// The primaries at the top code: red, green, blue (bits 0-15, 16-31, 32-47).
 const PRIMARIES: [(&str, u64); 3] = [("red", TOP), ("green", TOP << 16), ("blue", TOP << 32)];
 const WHITE: u64 = TOP | TOP << 16 | TOP << 32;
+/// fluor's white as a `WORKING` pixel: each channel Q14 of white (version 13's held field, thru the present stage as an app's).
+const WORKING_WHITE: u64 = 1 << 14 | 1 << 30 | 1 << 46;
 
 /// Why a sweep ended early: a finger or the window going behind (true), or the mailbox (false, said where it happened).
 struct Stopped(bool);
@@ -207,12 +209,19 @@ fn eagle_ns() -> i64 {
     (ferros_sys::eagle_now() as i128 * 1_000_000_000 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128) as i64
 }
 
-/// The held fields (version 10, white alone; version 12, the primaries after it; owner, 2026-12-04, the i1 Pro on the glass reading the panel's white and primaries at several brightness stops): the whole window white at the full code, nothing else drawn; each finger landing anywhere in the window moves to the next field, red, green, blue, each alone at the full code, and the fifth releases (as does the window going behind). Each field logged as `cal: hold <field>`, the end as `cal: hold released`. The caller draws the working window again after.
+/// The held fields (version 10, white alone; version 12, the primaries after it; owner, 2026-12-04, the i1 Pro on the glass reading the panel's white and primaries at several brightness stops): the whole window white at the full code, nothing else drawn; each finger landing anywhere in the window moves to the next field, red, green, blue, each alone at the full code, then (version 13) the working white thru the present stage as any app's pixels, and the sixth releases (as does the window going behind). Each field logged as `cal: hold <field>`, the end as `cal: hold released`. The caller draws the working window again after.
 pub fn white(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>) {
     let mut sw = Sweep::new(grants, display, base, w, h, view);
-    'fields: for (name, code) in [("white", WHITE), ("red", PRIMARIES[0].1), ("green", PRIMARIES[1].1), ("blue", PRIMARIES[2].1)] {
+    'fields: for (name, code, panel) in [("white", WHITE, true), ("red", PRIMARIES[0].1, true), ("green", PRIMARIES[1].1, true), ("blue", PRIMARIES[2].1, true), ("white working", WORKING_WHITE, false)] {
         STOP.store(false, Ordering::Release);
-        sw.show_box(0, 0, w as i64, h as i64, code);
+        if panel {
+            sw.show_box(0, 0, w as i64, h as i64, code);
+        } else {
+            // The working white thru the present stage as any app's pixels (no `PANEL`): what the UI's white becomes at this brightness and mode.
+            sw.lit = None;
+            Surf::fill64(window::PORCH, (w * h) as u64, code);
+            window::show_full(display, base, 0, 0, w as u16, h as u16, window::APP, window::WORKING, (0, 0, w as u16, h as u16), window::OPAQUE);
+        }
         sw.say(&alloc::format!("cal: hold {name}\n"));
         loop {
             let seen = BELL.load(Ordering::Acquire);
