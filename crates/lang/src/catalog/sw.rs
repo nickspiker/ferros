@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "weupe wa skrini",
         Msg::WhiteAbsolute => "kamili",
-        Msg::WhiteAmbient => "rangi",
-        Msg::WhiteRelative => "linganishi",
+        Msg::WhiteAmbient => "mazingira",
+        Msg::WhitePaper => "karatasi",
         Msg::RoomSetsIt => "chumba kinaiweka",
         // ---- Developer ----
         Msg::TemporalDither => "dither ya muda",

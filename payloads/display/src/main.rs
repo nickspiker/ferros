@@ -38,7 +38,7 @@
 //! - 27 `whose point` and 41 `what of the system's` read the hit map (hit.rs: a u16 a pixel, the owner the compose wrote there, front to back); 58 `hit view [0 off, 1 on, 2 toggle, 3 ask]` → [0][on]: the map shown in the fourth temporal phase, a new palette each redraw (development builds; status 1 on a release build).
 //! - 24 `frame wait`: returns once the panel's next frame has started, or after a hundred-and-twentieth of a second when no frame is in flight (a command-mode panel starts a frame only when one is armed); the reply is the frame-start count, u32. A client that draws once per return is locked to the panel's refresh: it reads its input right after a frame starts and its update is ready for the next one (the map, while a finger is down).
 //! - 73 `puck bind [count u8][count x (developer 32, option 32)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
-//! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving relative.
+//! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving paper.
 //! - 90 `puck drag [scene index u8][x u16][y u16][phase u8]`: a finger dragged on the centred puck's circle (phase 0 where it landed, 1 each frame it moves, 2 where it lifted), passed thru to the puck's held watch in the face's own frame as op 74's taps are (puck.rs `drag`); the system's alone.
 //! The scene is retained here so a frame costs the client three numbers rather than one call per circle: nothing on the map ever moves, so between scene changes only the camera does.
 //! fluor's order holds inside a frame: what a client sends first is on top.
@@ -1645,8 +1645,8 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     st.applied = want;
     st.steps += 1;
     let t0 = now();
-    // Relative (owner, 2026-12-04: "Should be no highlight headroom either"): the panel set so its full code is the room's white (the illuminance over π, `ambient::target`), the working white at full code, values above it clipped (`present::Light::Clip`); under the panel's dimmest setting (DBV 196, 1.9 cd/m²) the rest is the pixels' share. Husky's DBV table: on akita relative is colour's. Absolute and colour keep the roll-off and October's headroom (`brightness_f`).
-    let (how, white, peak_e, hbm, dbv) = if wm == ferros_sys::WHITE_RELATIVE && !ferros_sys::akita() {
+    // Paper (owner, 2026-12-04: "Should be no highlight headroom either"): the panel set so its full code is the room's white (the illuminance over π, `ambient::target`), the working white at full code, values above it clipped (`present::Light::Clip`); under the panel's dimmest setting (DBV 196, 1.9 cd/m²) the rest is the pixels' share. Husky's DBV table: on akita paper is ambient's. Absolute and ambient keep the roll-off and October's headroom (`brightness_f`).
+    let (how, white, peak_e, hbm, dbv) = if wm == ferros_sys::WHITE_PAPER && !ferros_sys::akita() {
         let w = brightness_f(want.v).0;
         // The room's white on the panel is the ODT times the illuminant (unit luminance); its brightest channel, `pmax` of E's peak, is the one at full code (the others below it as the ODT and the illuminant give, so the panel emits the room's colour, not its native white), so the panel's E peak is the white's luminance times it.
         let o = odt::odt();
@@ -1659,7 +1659,7 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
         let (white, peak_e, hbm, dbv) = brightness_f(want.v);
         (present::Light::Tanh(odt::roll_off(white, peak_e)), white, peak_e, hbm, dbv)
     };
-    // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The relative white sets the slider aside (`ambient::target`), so in a dim room the panel's peak (never under an eighth of HBM) can be under a bright set stop's white: the roll-off then holds their white at the peak (`odt::roll_off`), its headroom gone until the room's white rises.
+    // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The paper white sets the slider aside (`ambient::target`), so in a dim room the panel's peak (never under an eighth of HBM) can be under a bright set stop's white: the roll-off then holds their white at the peak (`odt::roll_off`), its headroom gone until the room's white rises.
     let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
     let o = odt::odt();
     let ad = want.adapt();
@@ -8483,7 +8483,7 @@ extern "C" fn receive(grants: u64) -> ! {
             continue;
         }
         // 90 `puck drag [scene index u8][x u16][y u16][phase u8]`: a finger dragged on the centred puck's circle (phase 0 where it landed, 1 each frame it moves, 2 where it lifted), passed thru to the puck as a tap is (puck.rs `drag`; owner, 2026-11-28: a drag is the puck's own only while it is centred, else it moves the puck as before). The system's alone, as 74: [4] (`NOT_YOURS`) from anyone else.
-        // 92 `white` → [0][v f32]: the white in force, in 32nds of a stop below the brightest (ambient.rs `WHITE_V`), answered at once to anyone (the panel's brightness is no secret). The map reads it as the person leaves relative and sets the brightness slider there, so the white does not step (owner, 2026-12-04).
+        // 92 `white` → [0][v f32]: the white in force, in 32nds of a stop below the brightest (ambient.rs `WHITE_V`), answered at once to anyone (the panel's brightness is no secret). The map reads it as the person leaves paper and sets the brightness slider there, so the white does not step (owner, 2026-12-04).
         if op == 92 {
             let mut out = [0u8; 5];
             out[1..5].copy_from_slice(&ambient::WHITE_V.load(Ordering::Acquire).to_le_bytes());
@@ -11790,7 +11790,7 @@ fn server(grants: u64) -> ! {
                 log.dec(t.b as u64);
                 if t.wm != ferros_sys::WHITE_ABSOLUTE {
                     // The room's part: the white in 32nds of a stop (Q4), the cone gains in 2^-10.
-                    log.s(if t.wm == ferros_sys::WHITE_RELATIVE { b", relative at " } else { b", colour at " });
+                    log.s(if t.wm == ferros_sys::WHITE_PAPER { b", paper at " } else { b", ambient at " });
                     log.dec((t.want.v * (1 << 4) as f32) as u64);
                     log.s(b" Q4, gains ");
                     for g in t.want.gains {

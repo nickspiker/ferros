@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "biel ekranu",
         Msg::WhiteAbsolute => "bezwzględna",
-        Msg::WhiteAmbient => "kolor",
-        Msg::WhiteRelative => "względna",
+        Msg::WhiteAmbient => "otoczenia",
+        Msg::WhitePaper => "papier",
         Msg::RoomSetsIt => "ustala ją pokój",
         // ---- Developer ----
         Msg::TemporalDither => "dithering czasowy",

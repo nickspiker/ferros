@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "màu trắng của màn hình",
         Msg::WhiteAbsolute => "tuyệt đối",
-        Msg::WhiteAmbient => "màu",
-        Msg::WhiteRelative => "tương đối",
+        Msg::WhiteAmbient => "môi trường",
+        Msg::WhitePaper => "giấy",
         Msg::RoomSetsIt => "căn phòng quyết định",
         // ---- Developer ----
         Msg::TemporalDither => "dither theo thời gian",

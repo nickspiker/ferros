@@ -86,11 +86,11 @@ static G: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const DISPLAY_HZ: u32 = 120;
 
 /// The panel's DBV as the display sets it (owner, 2026-12-04: the AoC picks the light sensor's integration time and gain by it, its registry's itime_table_brightness 624 855 1063 1550 3307 4096, so a dark room integrates 1.6 s at its top gain only when it is told a low DBV; until then a fixed 1353 kept it at 200 ms and gain 10 whatever the panel did, and the colour channels read one to four quarter counts in a dim room).
-/// No channel from the display reaches this process, so it works the DBV out by the display's own law (panel.rs) from the same preferences: the brightness's in absolute and colour, and in relative (husky) the room's white, the AoC's lux over π (`lux`, raw float 0 of the newest raw report; the display takes the panel's own light off it first, a few percent in a dim room, and lifts the panel for a coloured white's brightest channel, which this leaves at E's), the slider's before any sample.
+/// No channel from the display reaches this process, so it works the DBV out by the display's own law (panel.rs) from the same preferences: the brightness's in absolute and ambient, and in paper (husky) the room's white, the AoC's lux over π (`lux`, raw float 0 of the newest raw report; the display takes the panel's own light off it first, a few percent in a dim room, and lifts the panel for a coloured white's brightest channel, which this leaves at E's), the slider's before any sample.
 /// The AoC's brightness buckets (its registry's itime_table_brightness on husky): the DBV picks the light sensor's integration time and gain only by which of these it falls under.
 const DBV_BUCKETS: [u32; 6] = [624, 855, 1063, 1550, 3307, 4096];
 
-/// Whether DBV `now` is worth telling the AoC over `told` (coordinator, 2026-12-04: in relative the lux jitters and the DBV with it, 389, 390, 398, each a DisplayInfo and a console line): another bucket, or a move of more than a sixteenth.
+/// Whether DBV `now` is worth telling the AoC over `told` (coordinator, 2026-12-04: in paper the lux jitters and the DBV with it, 389, 390, 398, each a DisplayInfo and a console line): another bucket, or a move of more than a sixteenth.
 fn dbv_moved(now: u32, told: u32) -> bool {
     let bucket = |d: u32| DBV_BUCKETS.iter().filter(|&&t| d >= t).count();
     bucket(now) != bucket(told) || now.abs_diff(told) << 4 > told
@@ -98,9 +98,9 @@ fn dbv_moved(now: u32, told: u32) -> bool {
 
 fn panel_dbv(lux: Option<f32>) -> u32 {
     let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
-    let relative = ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_RELATIVE && !ferros_sys::akita();
+    let paper = ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER && !ferros_sys::akita();
     match lux {
-        Some(l) if relative => {
+        Some(l) if paper => {
             // The display's smooth positive part (ambient.rs `LUX_SOFT`, 2^-4 lux): a lux of 0 is a dark room, never a logarithm of 0.
             let soft = 1. / (1 << 4) as f32;
             let l = (l + libm::sqrtf(l * l + soft * soft)) * 0.5;

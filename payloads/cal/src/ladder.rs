@@ -5,7 +5,7 @@
 //! - **Four ladders**: white, then red, green and blue alone, so each channel's gain steps are visited under a light that drives it.
 //! - **Settled**: a step is read once three raw samples in a row, each stamped by the AoC a whole integration time (raw float 8) after the step's show, carry the same gain word (raw float 7), agree on clear (raw float 1) within a quarter count or a 64th of it, and span at least one integration time between the first and the last of them, so the counts are from integrations wholly at this code with the gain settled (version 16: at HBM the AoC integrates 1.6 s and reports twice a second, so three agreeing reports in a row were a second of overlapping windows, and every step of the first run came out unsettled); at `MOST` samples the newest is taken and marked " (unsettled)".
 //! - **The line**: `cal: ladder <colour> A#k eagle A#t code A#c light L raw A#n aoc A#ns: f0 .. f13`, the floats as a capture prints them (`block_line`).
-//! - **The brightness**: Cal holds no Settings right, so it cannot set the brightness; it checks instead that the DBV the sensors process tells the AoC (by the display's own law, panel.rs, as payloads/sensors `panel_dbv`) is high brightness mode, DBV 4095, and that the white is not relative (which follows the room's lux, and so the ladder's own light), before the run and at every sample, and stops saying why when not, so the AoC's integration time never moves under the ladder.
+//! - **The brightness**: Cal holds no Settings right, so it cannot set the brightness; it checks instead that the DBV the sensors process tells the AoC (by the display's own law, panel.rs, as payloads/sensors `panel_dbv`) is high brightness mode, DBV 4095, and that the white is not paper (which follows the room's lux, and so the ladder's own light), before the run and at every sample, and stops saying why when not, so the AoC's integration time never moves under the ladder.
 //! - **The readout**: three rows where the buttons sit (the step, the gains and itime, the newest counts), redrawn at each sample.
 //!
 //! No timer: every wait is the sweep's, on the main thread's bell, which the mailbox's thread rings at each publish. A finger anywhere in the window, or the window going behind, stops it.
@@ -49,8 +49,8 @@ fn code(k: usize) -> u32 {
 
 /// The DBV the AoC is told now (payloads/sensors `panel_dbv`, by the display's law), when it holds the ladder still: high brightness mode, and a white that does not follow the room. Else why not.
 fn held() -> Result<u16, &'static str> {
-    if ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_RELATIVE && !ferros_sys::akita() {
-        return Err("the white is relative, so the DBV told to the AoC follows the room's lux and the ladder's own light: set absolute or ambient in settings");
+    if ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER && !ferros_sys::akita() {
+        return Err("the white is paper, so the DBV told to the AoC follows the room's lux and the ladder's own light: set absolute or ambient in settings");
     }
     let (_, _, _, dbv) = panel::brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
     // The AoC's 200 ms bucket (its registry's itime_table_brightness 624 855 1063 1550 3307 4096 and itime_table: 200 ms from DBV 1550 up to 3306; 1.6 s at HBM): at 1.6 s the AoC's gain control hunted every window at the ladder's light, its word flipping among four settings and the counts with it, and the word named a window other than the one it came with (versions 14 to 19 on the Pro, 2026-12-04 night); at 200 ms every calibration so far settled in two or three samples. Brightness 108 puts husky's panel near DBV 3000.

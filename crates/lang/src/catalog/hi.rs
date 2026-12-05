@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "स्क्रीन का सफ़ेद",
         Msg::WhiteAbsolute => "निरपेक्ष",
-        Msg::WhiteAmbient => "रंग",
-        Msg::WhiteRelative => "सापेक्ष",
+        Msg::WhiteAmbient => "परिवेश",
+        Msg::WhitePaper => "काग़ज़",
         Msg::RoomSetsIt => "कमरा इसे तय करता है",
         // ---- Developer ----
         Msg::TemporalDither => "टेम्पोरल डिदर",

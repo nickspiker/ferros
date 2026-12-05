@@ -4392,7 +4392,7 @@ impl Map {
                 y += uu(7, 1);
                 split(b, &mut y);
                 // Brightness: a typed setting (typed.rs), continuous, dimmest on the left, dragged or tapped (owner, 2026-11-08: "sliders (for brightness)", "why's brightness not continuous?"); the brightness ring's tap opens this page, and its drag down sets the same preference (QUICK.md "Quick pages").
-                // While the display's white is relative the room sets it (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): the name, the track and the knob drawn grey at the kept value, no tap target, and the note under it; the slider answers again the moment the mode changes (quick.rs `bright_inert`).
+                // While the display's white is paper the room sets it (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): the name, the track and the knob drawn grey at the kept value, no tap target, and the note under it; the slider answers again the moment the mode changes (quick.rs `bright_inert`).
                 if quick::bright_inert() {
                     let what = Choice::Typed(typed::BRIGHTNESS as u8);
                     sh.row(b, y);
@@ -4408,11 +4408,11 @@ impl Map {
                 } else {
                     typed_row(self, b, &mut y, typed::BRIGHTNESS);
                 }
-                // The display's white (preference 11; owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"): absolute (E at the set stop, the default), the room's white point, or its white point and brightness (relative: as a sheet of paper in the room's light); estimated and applied by the display (its ambient.rs, SETTINGS.md "The display's white").
+                // The display's white (preference 11; owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"): absolute (E at the set stop, the default), ambient (the room's white point), or its white point and brightness (paper: as a sheet of paper in the room's light); estimated and applied by the display (its ambient.rs, SETTINGS.md "The display's white").
                 split(b, &mut y);
                 label(b, &mut y, tr(Msg::DisplayWhite));
                 let now_w = ferros_sys::pref(ferros_sys::PREF_WHITE) as usize;
-                radios(self, b, &mut y, &[tr(Msg::WhiteAbsolute), tr(Msg::WhiteAmbient), tr(Msg::WhiteRelative)], now_w, &|i| Choice::White(i as u8));
+                radios(self, b, &mut y, &[tr(Msg::WhiteAbsolute), tr(Msg::WhiteAmbient), tr(Msg::WhitePaper)], now_w, &|i| Choice::White(i as u8));
                 split(b, &mut y);
                 // The UI scale, half to twice, as a pinch on the page sets it.
                 row(self, b, &mut y, small, grey(), tr(Msg::Scale), None);
@@ -7474,8 +7474,8 @@ impl Map {
                     }
                     Some(Choice::Layout(i)) => set(self, ferros_sys::PREF_LAYOUT, i),
                     Some(Choice::White(i)) => {
-                        // Leaving relative (owner, 2026-12-04: no step): the brightness slider set to the white relative left, as the display has it (op 92, 32nds of a stop below the brightest), before the mode changes. A white dimmer than the slider reaches lands at its bottom by the cast (an f32 to a u8 holds at 255); a display without op 92 answers short and the slider stays.
-                        if ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_RELATIVE && i != ferros_sys::WHITE_RELATIVE {
+                        // Leaving paper (owner, 2026-12-04: no step): the brightness slider set to the white the paper mode left, as the display has it (op 92, 32nds of a stop below the brightest), before the mode changes. A white dimmer than the slider reaches lands at its bottom by the cast (an f32 to a u8 holds at 255); a display without op 92 answers short and the slider stays.
+                        if ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER && i != ferros_sys::WHITE_PAPER {
                             let mut r = [0u8; 5];
                             if call(self.display, &[92], &mut r) == 5 && r[0] == 0 {
                                 let v = f32::from_le_bytes([r[1], r[2], r[3], r[4]]);
@@ -8483,7 +8483,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             theme_seen = tm;
             map.draw();
         }
-        // The display's white changed (preference 11, here or from the bridge): the brightness slider is greyed and inert while it is relative (`quick::bright_inert`), so the page is drawn again at once.
+        // The display's white changed (preference 11, here or from the bridge): the brightness slider is greyed and inert while it is paper (`quick::bright_inert`), so the page is drawn again at once.
         let wh = ferros_sys::pref(ferros_sys::PREF_WHITE);
         if wh != white_seen {
             white_seen = wh;

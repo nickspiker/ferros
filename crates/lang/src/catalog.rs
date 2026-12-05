@@ -695,14 +695,15 @@ messages! {
     // ---- the Appearance page: the display's white (preference 11; owner, 2026-12-04) ----
     /// The row's title over its three choices.
     DisplayWhite,
-    /// The owner's names (2026-12-04: "There's absolute (no adjustments), colour, and then paper"; "colour" his British spelling, kept); then "absolute to colour to relative, they should say those three", the third named relative).
+    /// The owner's names (2026-12-05: "Paper is the better word for the full mode, and ambient belongs to the middle one"): absolute, ambient, paper.
+    /// Mode 1 was named "colour" and mode 2 "relative" until 2026-12-05 (mode 2 "paper" until 2026-12-04).
     /// "absolute": E at the set stop, as always (the default).
     WhiteAbsolute,
-    /// "colour": the white point follows the room's light.
+    /// "ambient": the white point follows the room's light, the slider sets the level.
     WhiteAmbient,
-    /// "relative": the white point and the white's level follow it (the model: a sheet of paper in the room's light).
-    WhiteRelative,
-    /// Under the brightness slider while the white is relative, the slider greyed (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): the guide's voice, one line.
+    /// "paper": the white point and the white's level both follow the room, as a sheet of paper in the room's light would.
+    WhitePaper,
+    /// Under the brightness slider while the white is paper, the slider greyed (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): the guide's voice, one line.
     RoomSetsIt,
 
     // ---- Developer ----

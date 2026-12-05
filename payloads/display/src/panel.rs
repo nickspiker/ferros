@@ -40,7 +40,7 @@ pub fn brightness(v: u8) -> (f32, f32, bool, u16) {
     brightness_f(v as f32)
 }
 
-/// `brightness` for any number of 32nds of a stop, whole or not: the relative white's (ambient.rs `target`).
+/// `brightness` for any number of 32nds of a stop, whole or not: the paper white's (ambient.rs `target`).
 pub fn brightness_f(v: f32) -> (f32, f32, bool, u16) {
     // akita's AK3B by husky's law (owner, 2026-11-08: "Why are we restricting full power mode?"): the brightest white half the panel's peak (its high brightness mode, 1400 cd/m²), the panel following the brightness down to its floor, every finer step in the pixels.
     if ferros_sys::akita() {

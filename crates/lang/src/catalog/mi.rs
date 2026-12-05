@@ -406,8 +406,8 @@ pub fn text(m: Msg) -> &'static str {
         // ---- the Appearance page: the display's white ----
         Msg::DisplayWhite => "te mā o te mata",
         Msg::WhiteAbsolute => "pūmau",
-        Msg::WhiteAmbient => "tae",
-        Msg::WhiteRelative => "whakatairite",
+        Msg::WhiteAmbient => "taiao",
+        Msg::WhitePaper => "pepa",
         Msg::RoomSetsIt => "mā te rūma e whakarite",
         // ---- Developer ----
         Msg::TemporalDither => "dither ā-wā",

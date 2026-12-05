@@ -28,9 +28,9 @@ pub const SCREENCAP: usize = 6;
 /// How many circles the row has, and the hit map's id of the first (op 41: 32 + k).
 pub const N: u8 = 7;
 
-/// Whether the brightness controls are inert (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): while the display's white is relative the room sets the white, so this ring takes no pull and the Appearance page's slider no finger, both drawn greyed (the ring by the display, its quick.rs `look`); the kept value is untouched and both answer again the moment the mode changes.
+/// Whether the brightness controls are inert (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): while the display's white is paper the room sets the white, so this ring takes no pull and the Appearance page's slider no finger, both drawn greyed (the ring by the display, its quick.rs `look`); the kept value is untouched and both answer again the moment the mode changes.
 pub fn bright_inert() -> bool {
-    ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_RELATIVE
+    ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER
 }
 
 /// Whether quick circle k is a level (the two rings): a tap opens its page, a drag down sets it. Every other circle is a switch: a tap acts, a drag moves the row.

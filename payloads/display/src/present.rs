@@ -34,7 +34,7 @@ pub struct Set {
 pub enum Light {
     /// The roll-off (absolute and colour): tanh²(k · v), white at its share of the peak, the highlights above it rolled into the headroom.
     Tanh(f32),
-    /// No headroom (relative; owner, 2026-12-04: "Should be no highlight headroom either"): s · v², white at s of the E peak (one over the white's brightest panel channel where the panel reaches the room's white, so that channel is at full code; less below the panel's dimmest), held at white's: values above white clip.
+    /// No headroom (paper; owner, 2026-12-04: "Should be no highlight headroom either"): s · v², white at s of the E peak (one over the white's brightest panel channel where the panel reaches the room's white, so that channel is at full code; less below the panel's dimmest), held at white's: values above white clip.
     Clip(f32),
 }
 
@@ -118,7 +118,7 @@ unsafe fn build(s: usize, how: Light, m: [[f32; 3]; 3]) {
                         let t = libm::tanhf(k * at);
                         t * t
                     }
-                    // WHY the min: the owner's rule, values above white clip at white (no headroom in relative).
+                    // WHY the min: the owner's rule, values above white clip at white (no headroom in paper).
                     Light::Clip(sc) => sc * (at * at).min(1.),
                 };
                 *e = odt::f32_to_f16(l * odt::F16_SCALE as f32);
