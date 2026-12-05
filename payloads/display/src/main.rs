@@ -508,6 +508,9 @@ fn relink(grants: u64, pipe: &Pipe, win: u32) -> alloc::vec::Vec<u8> {
     pipe.wr(S_DECON, INT_PEND_EXTRA, !0);
     pipe.wr(S_DECON, INT_EN, 1 | INT_EN_FRAME_START);
     let (_, f1) = dsi.sequence(ferros_dsi::hk3::IDLE_10);
+    if f1.is_none() {
+        PANEL_FLOOR.store(10, Ordering::Release);
+    }
     let (_, f2) = dsi.sequence(ferros_dsi::hk3::TE_FIXED);
     let (_, _, hbm, dbv) = brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
     let b = set_panel(&dsi, hbm, dbv);
@@ -1587,17 +1590,28 @@ fn ak3b_wake(dsi: &ferros_dsi::Dsim<DsiGrant>, hbm: bool) -> bool {
 }
 
 /// The panel's TE2 output, the beat the under-display light and proximity sensor (TMD3719) times its bursts to: on, changeable, rising edge G#10 and falling G#30 lines into the frame (panel-google-hk3.c `hk3_update_te2_internal`; ABL leaves it off, and without it the sensor never measured, 2026-10-24). Sent with the brightness and after every display on.
+/// The panel's auto-rate floor as its scripts last set it (HK3's IDLE scripts: 30, 10 or 1 Hz), 0 for a manual rate (REFRESH_120, REFRESH_60, IDLE_EXIT): what `te2` chooses TE2's option by.
+static PANEL_FLOOR: AtomicU32 = AtomicU32::new(0);
+
+/// TE2 by the panel's state, as Google's `hk3_update_te2_internal` and `hk3_get_te2_option` choose it (DISPLAY-CALIB.md "Emission duty, 2026-12-05" section 5): fixed (G#51, both edge pairs at G#22) whenever early exit is on with an auto-rate floor under 30 Hz (`PANEL_FLOOR` 10 or 1, the IDLE scripts ferros runs), so TE2 marks the panel's own emission cycle at a fixed time and the light sensor's integration lands in the dark slot at a fixed delay; changeable (G#04, one pair at G#1E) for manual rates and the 30 Hz floor. The HS edges (rising G#10, falling G#30) in both. Until 2026-12-05 it always wrote changeable, which undid the IDLE scripts' fixed TE2 and let the sensor's trigger wander with the frame starts.
 fn te2(dsi: &ferros_dsi::Dsim<DsiGrant>) {
     if ferros_sys::akita() {
         return;
     }
+    let fixed = matches!(PANEL_FLOOR.load(Ordering::Acquire), 1 | 10);
     let _ = dsi.dcs(&[0xF0, 0x5A, 0x5A]);
     let _ = dsi.dcs(&[0xB0, 0x00, 0x42, 0xF2]);
     let _ = dsi.dcs(&[0xF2, 0x0D]);
     let _ = dsi.dcs(&[0xB0, 0x00, 0x01, 0xB9]);
-    let _ = dsi.dcs(&[0xB9, 0x04]);
-    let _ = dsi.dcs(&[0xB0, 0x00, 0x1E, 0xB9]);
-    let _ = dsi.dcs(&[0xB9, 0x00, 0x10, 0x00, 0x30]);
+    if fixed {
+        let _ = dsi.dcs(&[0xB9, 0x51]);
+        let _ = dsi.dcs(&[0xB0, 0x00, 0x22, 0xB9]);
+        let _ = dsi.dcs(&[0xB9, 0x00, 0x10, 0x00, 0x30, 0x00, 0x10, 0x00, 0x30]);
+    } else {
+        let _ = dsi.dcs(&[0xB9, 0x04]);
+        let _ = dsi.dcs(&[0xB0, 0x00, 0x1E, 0xB9]);
+        let _ = dsi.dcs(&[0xB9, 0x00, 0x10, 0x00, 0x30]);
+    }
     let _ = dsi.dcs(&[0xF0, 0xA5, 0xA5]);
 }
 
@@ -9242,6 +9256,7 @@ fn server(grants: u64) -> ! {
         dsi.set_cmd_te(120, hs_mbps, width as u32);
         if fail.is_none() {
             PANEL_HZ.store(120, Ordering::Release);
+            PANEL_FLOOR.store(0, Ordering::Release);
         }
         log.s(if fail.is_none() { b"display: the panel at 120 Hz\n" as &[u8] } else { b"display: the panel's 120 Hz script failed; left as it was\n" });
     }
@@ -9249,6 +9264,9 @@ fn server(grants: u64) -> ! {
     if dsi.alive() && !akita {
         log.at(b"panel idle + TE commands");
         let (_, f1) = dsi.sequence(ferros_dsi::hk3::IDLE_10);
+        if f1.is_none() {
+            PANEL_FLOOR.store(10, Ordering::Release);
+        }
         let (_, f2) = dsi.sequence(ferros_dsi::hk3::TE_FIXED);
         log.s(if f1.is_none() && f2.is_none() { b"display: panel idle floor 10 Hz, TE fixed 120\n" } else { b"display: idle floor / TE command stuck\n" });
         log.flush();
@@ -11112,6 +11130,9 @@ fn server(grants: u64) -> ! {
                         dsi.set_cmd_te(fps, hs_mbps, width as u32);
                         if fail.is_none() {
                             PANEL_HZ.store(fps, Ordering::Release);
+                            PANEL_FLOOR.store(0, Ordering::Release);
+                            // TE2 as the state wants it (REFRESH_60 ends with the fixed form; a manual rate is changeable).
+                            te2(&dsi);
                         }
                         out[0] = fail.is_some() as u8 * 3;
                     }
@@ -11130,7 +11151,16 @@ fn server(grants: u64) -> ! {
                         _ => None,
                     };
                     match script {
-                        Some(sc) => out[0] = dsi.sequence(sc).1.is_some() as u8 * 3,
+                        Some(sc) => {
+                            let fail = dsi.sequence(sc).1;
+                            if fail.is_none() {
+                                // IDLE_EXIT (0) is a manual rate; the IDLE scripts end with TE2 as `te2` chooses it for their floor.
+                                PANEL_FLOOR.store(m[1] as u32, Ordering::Release);
+                                // TE2 as the floor wants it (IDLE_30 ends with the fixed form, which Google sends only under 30 Hz).
+                                te2(&dsi);
+                            }
+                            out[0] = fail.is_some() as u8 * 3;
+                        }
                         None => out[0] = 1,
                     }
                 }

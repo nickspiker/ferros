@@ -329,6 +329,7 @@ This is not the November duty drop: DBV 1577 is above the knee (1213 in G#66's b
   So after a screen on, any latch (`F7 0F`, in any script) is a risk: it may commit the OTP defaults with it (inferred, not measured).
   Send the whole one-cycle block before the first latch after a display on, and after a reset (the power-on path's POWER_ON_FEATURES) always.
 - **Not measured yet:** flicker by eye at the floor and while the panel holds at 10 or 1 Hz in one-cycle mode; NS (60 Hz op mode).
+- **Built (2026-12-05, the display):** every G#BD block in crates/dsi hk3.rs is Google's HBM form (X bit 0 clear, Y 01, the `@BD+1E` table, the auto rate's targets and steps in 120 Hz ticks), so every latch carries one cycle, the power-on's features and a screen on's IDLE_10 among them; `te2()` chooses fixed (G#51, both edge pairs) when the floor is 10 or 1 Hz and changeable otherwise (`PANEL_FLOOR`, set by the rate and idle scripts; op 7 and op 8 send it after their scripts). Read back on the Pro after the store: `BD` from G#00 `A3 00 83 03` (X G#00), `B9` `51 51` (TE and TE2 fixed). The blank sweep with it is the sensors side's to run.
 
 ## The ODT: VSF RGB → the panel (2026-10-24)
 
