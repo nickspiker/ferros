@@ -11,6 +11,8 @@ path = "src/main.rs"
 [features]
 # The development probe of the TMD3719 thru the AoC's I2C server (usf.rs `tmd3719_probe`): reads only, off in every normal build.
 tmd3719-probe = []
+# The blank sweep of the TMD3719's window thru the panel's frame (tmd3719.rs `sweep`), run once at the start: development only.
+tmd3719-sweep = []
 
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }

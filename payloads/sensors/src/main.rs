@@ -217,6 +217,14 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     usf::tmd3719_probe(&mut out);
     // ferros's own driver on the front light sensor (owner, 2026-12-05; Google's is left out of the registry, usf.rs `KEEP_OFF`): its frames go into the light mailbox's chip block.
     let mut chip = tmd3719::Tmd3719::start(tmd3719::START, tmd3719::GAINS, &mut out);
+    #[cfg(feature = "tmd3719-sweep")]
+    if let Some(c) = chip.as_mut() {
+        say(&out);
+        out.clear();
+        tmd3719::sweep(c, &mut out);
+        c.set_window(tmd3719::START);
+        c.set_gains(tmd3719::GAINS);
+    }
     say(&out);
     out.clear();
     // The block is valid from here: the kernel answers from it once the magic is written.

@@ -16,7 +16,10 @@ const ADDR: u8 = 0x39;
 
 const ENABLE: u8 = 0x80;
 const MEAS_MODE0: u8 = 0x81;
+#[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
 const ATIME: u8 = 0x84;
+#[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
+const MOD_GAIN: u8 = 0x89;
 const ID: u8 = 0x92;
 const SYNC_DELAY: u8 = 0x4F;
 const VSYNC_CFG0: u8 = 0x53;
@@ -142,7 +145,16 @@ impl Tmd3719 {
         alloc::format!("G#80: [{}], G#4F: [{}], G#B7: [{}]", a.as_deref().map(hex).unwrap_or_default(), s.as_deref().map(hex).unwrap_or_default(), st.as_deref().map(hex).unwrap_or_default())
     }
 
+    /// New gains (MOD_GAIN codes by channel), the ALS stopped and started again around the write. The servers' statuses, in order.
+    #[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
+    pub fn set_gains(&mut self, g: [u8; CHIP_CHANNELS]) -> [u32; 3] {
+        self.gains = g;
+        let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
+        [self.write(ENABLE, &[PON]), self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]), self.write(ENABLE, &[PON | AEN])]
+    }
+
     /// A new window: the ALS stopped, the timing and the delay written, the FIFO cleared, the ALS started again. The servers' statuses, in order.
+    #[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
     pub fn set_window(&mut self, w: Window) -> [u32; 5] {
         self.window = w;
         [
@@ -160,6 +172,12 @@ impl Tmd3719 {
         if t.wrapping_sub(self.last_read) < freq() >> READ_EVERY_LOG2 {
             return None;
         }
+        self.read_fifo(out)
+    }
+
+    /// The FIFO read now, whatever the time: its integrations summed, or None (empty, or the server failed).
+    pub fn read_fifo(&mut self, out: &mut String) -> Option<Frame> {
+        let t = now();
         self.last_read = t;
         let st = self.read(FIFO_STATUS, 1)?[0];
         let level = (st & 0x7F) as usize;
@@ -203,4 +221,39 @@ pub fn line(f: &Frame) -> String {
     }
     s.push('\n');
     s
+}
+
+/// The blank sweep (owner, 2026-12-05; development, the feature `tmd3719-sweep`): a 0.3 ms window (ATIME 0, ASTEP 110: 111 × 2.7127 µs = 301 µs) moved thru a 120 Hz frame in 32 steps of 96 oscillator cycles (260 µs), 16 integrations summed at each, the clear count per integration on the console, so the panel's dark slot shows as the minimum.
+/// Paced by the I2C server's replies (the FIFO read again as soon as the last read answers), not by a timer; a step gives up after 2^12 reads.
+/// The settings the run found (the brightness and white preferences) are said first, so they can be put back.
+#[cfg(feature = "tmd3719-sweep")]
+const SWEEP_GAIN: u8 = 6;
+
+#[cfg(feature = "tmd3719-sweep")]
+pub fn sweep(t: &mut Tmd3719, out: &mut String) {
+    // Code 6 (128x) on every channel: at the start's 2048x the panel's white at its top code saturated clear and red at every delay and green and blue between the dark slots, and at 16x the clear read 5 to 14 an integration (2026-12-05).
+    let gains = [SWEEP_GAIN; CHIP_CHANNELS];
+    let g = t.set_gains(gains);
+    let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{SWEEP_GAIN} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
+    const STEPS: u16 = 1 << 5;
+    const STEP: u16 = 96;
+    const WANT: u32 = 1 << 4;
+    for k in 0..STEPS {
+        let w = Window { atime: 0, astep: 110, sync_delay: k * STEP };
+        let st = t.set_window(w);
+        let (mut frames, mut sums, mut reads) = (0u32, [0u32; CHIP_CHANNELS], 0u32);
+        while frames < WANT && reads < 1 << 12 {
+            reads += 1;
+            if let Some(f) = t.read_fifo(&mut String::new()) {
+                frames += f.frames;
+                for c in 0..CHIP_CHANNELS {
+                    sums[c] = sums[c].wrapping_add(f.sums[c]);
+                }
+            }
+        }
+        let sat = t.read(ADATA, 1).map(|a| a[0]).unwrap_or(0xFF);
+        let us = k as u32 * STEP as u32 * 27127 / 10000;
+        let per = |c: usize| if frames == 0 { 0 } else { sums[c] / frames };
+        let _ = writeln!(out, "tmd3719: blank sweep delay A#{us} clear A#{} (summed A#{}, A#{frames} integrations in A#{reads} reads, ASTATUS G#{sat:02X}, writes {st:?}; per integration red A#{} green A#{} blue A#{} leakage A#{} wideband A#{} ir1 A#{} ir2 A#{})", per(0), sums[0], per(1), per(2), per(3), per(4), per(5), per(6), per(7));
+    }
 }
