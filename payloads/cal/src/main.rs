@@ -132,13 +132,14 @@ struct Button {
 }
 
 impl Button {
-    /// Button `k` (capture, sweep, white, ladder, left to right) 10 RU wide and 4 high, 1 RU apart (12 and 2 until version 14 made them four: 43 RU, 1204 px of the Pro's 1344 at scale 0), the row centred, their bottoms 8 RU above the glass's bottom: inside the app's circle and above the helm's wedges on the Pro (they take the rows below 2825 of 2992).
+    /// Button `k` (capture, sweep, white, ladder, left to right), each a fifth of the window's width and 4 RU high, a twentieth of the width apart, the row centred (a fortieth each side), their bottoms 8 RU above the glass's bottom: inside the app's circle and above the helm's wedges on the Pro (they take the rows below 2825 of 2992).
+    /// The widths come from the window, not the RU (version 15): at the owner's scale the RU is 45 px and four buttons of 10 RU were 1935 px on a 1344 px glass, so the centring subtraction wrapped, the row drew off both edges and no tap ever hit (2026-12-04 night, the ladder run from the host).
     fn place(w: usize, h: usize, k: usize) -> Button {
         let span = 2 * w * h / (w + h);
         let ru = ((span >> 6) as f32 * libm::exp2f(ferros_sys::pref(ferros_sys::PREF_SCALE) as i8 as f32 / (1 << 6) as f32)) as usize;
-        let (bw, bh) = (ru * 10, ru << 2);
-        let row = LABELS.len() * bw + (LABELS.len() - 1) * ru;
-        let x0 = (w - row) / 2 + k * (bw + ru);
+        let (bw, bh) = (w / 5, ru << 2);
+        let gap = w / 20;
+        let x0 = w / 40 + k * (bw + gap);
         Button { x0, y0: h - (ru << 3) - bh, w: bw, h: bh, ru }
     }
     fn holds(&self, x: usize, y: usize) -> bool {
@@ -468,7 +469,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             ferros_sys::console(grants, b"cal: a thread did not start\n");
         }
     }
-    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 14)\n");
+    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 20)\n");
     let mut lit = 0u8;
     let (mut swept, mut captured, mut whited, mut laddered) = (0u32, 0u32, 0u32, 0u32);
     // The sequence the meter shows (none yet, and none again after the window was behind or a sweep: drawn whole then).
