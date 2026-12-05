@@ -11,6 +11,7 @@
 //! No timer: every wait is on the main thread's bell, which the mailbox's thread rings at each publish.
 
 use super::{float, light, read_box, saturated, Surf, View, BEHIND, BELL, S_VIEW, STOP};
+use ferros_sys::mailbox::Got;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -235,6 +236,78 @@ pub fn white(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Op
         }
     }
     sw.say("cal: hold released\n");
+}
+
+/// The chip's block read once (version 21: ferros drives the TMD3719 itself since 2026-12-05 and the AoC's raw report no longer updates): its newest frame, or what the mailbox said instead.
+fn read_chip(view: &Option<View<S_VIEW>>) -> Result<light::Chip, &'static str> {
+    let mut words = [0u64; light::ALL_WORDS];
+    let got = match view {
+        Some(v) => v.read(&mut words),
+        None => return Err("no light mailbox (a kernel from before 2026-12-03)"),
+    };
+    match got {
+        Got::Fresh { kind: light::KIND, .. } => light::chip(&words).ok_or("the light mailbox holds no chip block (a sensors process from before 2026-12-05)"),
+        Got::Dead { .. } => Err("the light mailbox has no writer (the sensors process ended)"),
+        Got::Never => Err("nothing published in the light mailbox yet"),
+        _ => Err("the light mailbox holds another layout"),
+    }
+}
+
+/// The integrations a chip capture spans after the blank (the gain codes must hold over the last half of them): 2^6, about 0.7 s at 91 a second.
+const CHIP_SPAN: u32 = 1 << 6;
+
+/// Capture `k` on the chip's own block (version 21): the window black, then the chip's frames summed from the first one wholly after the blank until `CHIP_SPAN` integrations have passed, the gain codes watched over the second half (a change starts the count again, so the sums are at one setting), one line: the window (astep, atime, the sync delay), the codes, the summed counts of the eight channels and the integrations summed, in the chip's data order (`light::CHIP_NAMES`).
+pub fn capture_chip(grants: u64, display: u64, base: u64, w: usize, h: usize, view: &Option<View<S_VIEW>>, k: u32) {
+    let mut sw = Sweep::new(grants, display, base, w, h, view);
+    sw.blank();
+    let shown = sw.shown_at;
+    let (mut from, mut n, mut sums, mut codes, mut lost) = (0u32, 0u32, [0u64; light::CHIP_CHANNELS], [0u8; light::CHIP_CHANNELS], 0u32);
+    loop {
+        let seen = BELL.load(Ordering::Acquire);
+        if STOP.load(Ordering::Acquire) || BEHIND.load(Ordering::Acquire) {
+            sw.say(&alloc::format!("cal: capture A#{k} stopped: a finger or the controls\n"));
+            return;
+        }
+        let c = match read_chip(&sw.view) {
+            Ok(c) => c,
+            Err(why) => {
+                sw.say(&alloc::format!("cal: capture A#{k} stopped: {why}\n"));
+                return;
+            }
+        };
+        // A frame read after the blank, with its counter past the last one taken; the first after the blank starts the count.
+        if c.at > shown && c.total != from && c.frames > 0 {
+            if from == 0 || c.gains != codes {
+                // The first frame, or a gain change: the sums start again at this setting.
+                from = c.total;
+                n = 0;
+                sums = [0; light::CHIP_CHANNELS];
+                codes = c.gains;
+                lost = 0;
+            }
+            from = c.total;
+            n += c.frames;
+            lost += c.lost as u32;
+            for (s, &v) in sums.iter_mut().zip(&c.sums) {
+                *s += v as u64;
+            }
+            if n >= CHIP_SPAN {
+                let mut line = alloc::format!("cal: capture A#{k} eagle A#{} chip A#{n} integrations (A#{lost} lost) astep A#{} atime A#{} delay A#{} codes", eagle_ns(), c.astep, c.atime, c.sync_delay);
+                for g in codes {
+                    let _ = write!(line, " A#{g}");
+                }
+                line.push_str(" sums");
+                for (name, s) in light::CHIP_NAMES.iter().zip(&sums) {
+                    let _ = write!(line, " {name} A#{s}");
+                }
+                line.push('\n');
+                sw.say(&line);
+                sw.say(&alloc::format!("cal: capture A#{k} done\n"));
+                return;
+            }
+        }
+        ferros_sys::wait_world(&BELL, seen, 0);
+    }
 }
 
 /// Capture `k` (version 9; owner, 2026-12-04, the illuminant calibration against a Sekonic: RGB panels and tungsten): the whole window black (the meter and the buttons gone, nothing lit), the light box read until the gain settles (`settle`, as the sweep's floor), then two lines each for the raw block, the light block (type 9) and the rear spectral block (type 12, the VD6282, which faces the table), and `cal: capture A#<k> done`. `k` counts from 0 since Cal started, so the owner's Sekonic scans match by order. The caller draws the working window again after.
