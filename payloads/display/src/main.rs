@@ -1659,28 +1659,23 @@ fn ak3b_wake(dsi: &ferros_dsi::Dsim<DsiGrant>, hbm: bool) -> bool {
 }
 
 /// The panel's TE2 output, the beat the under-display light and proximity sensor (TMD3719) times its bursts to: on, changeable, rising edge G#10 and falling G#30 lines into the frame (panel-google-hk3.c `hk3_update_te2_internal`; ABL leaves it off, and without it the sensor never measured, 2026-10-24). Sent with the brightness and after every display on.
-/// The panel's auto-rate floor as its scripts last set it (HK3's IDLE scripts: 30, 10 or 1 Hz), 0 for a manual rate (REFRESH_120, REFRESH_60, IDLE_EXIT): what `te2` chooses TE2's option by.
+/// The panel's auto-rate floor as its scripts last set it (HK3's IDLE scripts: 30, 10 or 1 Hz), 0 for a manual rate (REFRESH_120, REFRESH_60, IDLE_EXIT); `te2` chose TE2's option by it until TE2 went fixed in every state (2026-12-05).
 static PANEL_FLOOR: AtomicU32 = AtomicU32::new(0);
 
-/// TE2 by the panel's state, as Google's `hk3_update_te2_internal` and `hk3_get_te2_option` choose it (DISPLAY-CALIB.md "Emission duty, 2026-12-05" section 5): fixed (G#51, both edge pairs at G#22) whenever early exit is on with an auto-rate floor under 30 Hz (`PANEL_FLOOR` 10 or 1, the IDLE scripts ferros runs), so TE2 marks the panel's own emission cycle at a fixed time and the light sensor's integration lands in the dark slot at a fixed delay; changeable (G#04, one pair at G#1E) for manual rates and the 30 Hz floor. The HS edges (rising G#10, falling G#30) in both. Until 2026-12-05 it always wrote changeable, which undid the IDLE scripts' fixed TE2 and let the sensor's trigger wander with the frame starts.
+/// TE2 fixed in every state (G#51, both edge pairs at G#22, the HS edges rising G#10 and falling G#30), so TE2 marks the panel's own emission cycle at a fixed time and the light sensor's integration lands in the dark slot at a fixed delay.
+/// A deliberate departure from Google's rule (`hk3_get_te2_option`: fixed only with early exit and a floor under 30 Hz, changeable otherwise): their sensor window never used the slot; ours does. Measured by the duty agent (DISPLAY-CALIB.md section 8, commit 36413c4f): with TE2 fixed the dark slot sits 260 to 555 µs after the rise at the idle floor, at a manual 60 and at a manual 120 Hz, 5 percent deep each; with TE2 changeable it smeared to a quarter at the idle floor and moved to 7942 µs at 60 Hz, where the sensors' window (366 to 515 µs) caught lit integrations.
+/// Until 2026-12-05 it always wrote changeable (undoing the IDLE scripts' fixed TE2); that morning by the floor, as Google; since the measurement fixed always. The rate and idle ops send it after their scripts (`PANEL_FLOOR` is kept for them and the console).
 fn te2(dsi: &ferros_dsi::Dsim<DsiGrant>) {
     if ferros_sys::akita() {
         return;
     }
-    let fixed = matches!(PANEL_FLOOR.load(Ordering::Acquire), 1 | 10);
     let _ = dsi.dcs(&[0xF0, 0x5A, 0x5A]);
     let _ = dsi.dcs(&[0xB0, 0x00, 0x42, 0xF2]);
     let _ = dsi.dcs(&[0xF2, 0x0D]);
     let _ = dsi.dcs(&[0xB0, 0x00, 0x01, 0xB9]);
-    if fixed {
-        let _ = dsi.dcs(&[0xB9, 0x51]);
-        let _ = dsi.dcs(&[0xB0, 0x00, 0x22, 0xB9]);
-        let _ = dsi.dcs(&[0xB9, 0x00, 0x10, 0x00, 0x30, 0x00, 0x10, 0x00, 0x30]);
-    } else {
-        let _ = dsi.dcs(&[0xB9, 0x04]);
-        let _ = dsi.dcs(&[0xB0, 0x00, 0x1E, 0xB9]);
-        let _ = dsi.dcs(&[0xB9, 0x00, 0x10, 0x00, 0x30]);
-    }
+    let _ = dsi.dcs(&[0xB9, 0x51]);
+    let _ = dsi.dcs(&[0xB0, 0x00, 0x22, 0xB9]);
+    let _ = dsi.dcs(&[0xB9, 0x00, 0x10, 0x00, 0x30, 0x00, 0x10, 0x00, 0x30]);
     let _ = dsi.dcs(&[0xF0, 0xA5, 0xA5]);
 }
 
