@@ -212,6 +212,8 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             }
         }
     }
+    #[cfg(feature = "tmd3719-probe")]
+    usf::tmd3719_probe(&mut out);
     say(&out);
     out.clear();
     // The block is valid from here: the kernel answers from it once the magic is written.
@@ -240,6 +242,8 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         say("sensors: no light mailbox to publish in\n");
     }
     let mut light_seen = 0u64;
+    #[cfg(feature = "tmd3719-probe")]
+    let mut probe_reads = 0u32;
     let mut light_w = [0u64; ferros_sys::mailbox::light::WORDS];
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
@@ -267,6 +271,12 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             if counts != light_seen {
                 light_seen = counts;
                 w.publish(ferros_sys::mailbox::light::KIND, &light_w);
+                // The probe's chip state again with the first four light publishes, once Google's driver has the ALS running (at the start it had only proximity on).
+                #[cfg(feature = "tmd3719-probe")]
+                if probe_reads < 4 {
+                    probe_reads += 1;
+                    usf::tmd3719_read(&mut out);
+                }
             }
         }
         // The display's state follows the screen (the under-display sensor times its bursts to the panel), and the light scope follows its preference: both the kernel's to watch before the move.

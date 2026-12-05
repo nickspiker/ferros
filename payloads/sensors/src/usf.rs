@@ -1069,3 +1069,112 @@ pub fn scope_follow(ch: u8, out: &mut String) {
     vd_access(h, true, 3, Some(mask), out);
     unsafe { SCOPE_MASK = mask as u64 };
 }
+
+// ── The AoC's I2C server (docs/SENSORS.md "The AoC's i2c0 from the AP") ──
+/// The USF I2C server's UUID ("I2C bus", aoc.bin's constructor at G#7804_D178 copies it from G#400C_2AA8), in the byte order `REGISTRY` and `DISPLAY_INFO` are sent.
+#[cfg(feature = "tmd3719-probe")]
+const I2C_BUS: [u8; 16] = [0x4a, 0x8d, 0x10, 0x4b, 0xe9, 0x43, 0x13, 0x72, 0xb6, 0x3a, 0x6f, 0x9d, 0xa0, 0x13, 0xac, 0x2d];
+
+/// One write-then-read on an AoC bus thru its I2C server (type 7): body {f0 the bus name with its NUL, f1 the clock, f2 the 7-bit address, f3 the bytes written, f4 how many to read}.
+/// The reply's status, its f0 (the bytes read) and its body's length; None when no reply came in 2^8 ms.
+#[cfg(feature = "tmd3719-probe")]
+fn i2c_transfer(server: u32, bus: &[u8], clock: u32, addr: u8, w: &[u8], n: u32) -> Option<(u32, Vec<u8>, usize)> {
+    let body = fb(&[F::B(bus), F::U(clock), F::U(addr as u32), F::B(w), F::U(n)]);
+    let txn = request(server, 7, Some(&body))?;
+    let (status, b) = reply(txn, 1 << 8)?;
+    let data = root(&b).and_then(|t| field(&b, t, 0)).and_then(|f| vector(&b, f)).map(|v| v.to_vec()).unwrap_or_default();
+    Some((status, data, b.len()))
+}
+
+#[cfg(feature = "tmd3719-probe")]
+fn hex(b: &[u8]) -> String {
+    let mut s = String::new();
+    for (i, x) in b.iter().enumerate() {
+        let _ = write!(s, "{}G#{x:02X}", if i == 0 { "" } else { " " });
+    }
+    s
+}
+
+#[cfg(feature = "tmd3719-probe")]
+fn said(out: &mut String, what: &str, clock: u32, r: &Option<(u32, Vec<u8>, usize)>) {
+    match r {
+        Some((st, d, len)) => {
+            let _ = writeln!(out, "tmd3719: {what} (clock A#{clock}): status A#{st}, body A#{len} bytes, read [{}]", hex(d));
+        }
+        None => {
+            let _ = writeln!(out, "tmd3719: {what} (clock A#{clock}): no reply in 256 ms");
+        }
+    }
+}
+
+/// The bus clock the probe found the server takes (400000, or 400 when the field turned out to be kHz).
+#[cfg(feature = "tmd3719-probe")]
+static mut PROBE_CLOCK: u32 = 400_000;
+
+/// The development probe of the TMD3719 thru the AoC's I2C server (owner, 2026-12-05: the chip driven by ferros): reads only, Google's driver still running the chip.
+/// Its ID (G#92, the datasheet's G#40), then AUXID, REVID, ID in one transfer from G#90, then `tmd3719_read`.
+/// When the first transfer is refused or unanswered at 400000 the clock is tried once as 400, in case the field is kHz.
+#[cfg(feature = "tmd3719-probe")]
+pub fn tmd3719_probe(out: &mut String) {
+    let Some(h) = server(&I2C_BUS) else {
+        out.push_str("tmd3719: the I2C bus server: no answer to Get server\n");
+        return;
+    };
+    let _ = writeln!(out, "tmd3719: the I2C bus server is handle A#{h}");
+    let bus = b"i2c0\0";
+    let mut clock = 400_000;
+    let mut id = i2c_transfer(h, bus, clock, 0x39, &[0x92], 1);
+    said(out, "id", clock, &id);
+    if !matches!(&id, Some((0, d, _)) if d.len() == 1) {
+        clock = 400;
+        id = i2c_transfer(h, bus, clock, 0x39, &[0x92], 1);
+        said(out, "id", clock, &id);
+        if !matches!(&id, Some((0, d, _)) if d.len() == 1) {
+            return;
+        }
+    }
+    unsafe { PROBE_CLOCK = clock };
+    let r = i2c_transfer(h, bus, clock, 0x39, &[0x90], 3);
+    said(out, "auxid revid id", clock, &r);
+    tmd3719_read(out);
+}
+
+/// The chip's state as Google's driver has it: the configuration G#80 to G#8D (ENABLE, MEAS_MODE0/1, TRIGGER_MODE, ATIME, ASTEP, PTIME, WTIME, the four MOD_GAIN, AGC_ENABLE) and ASTATUS with the eight 24-bit channels from G#C0 (DS000748 Figure 82), decoded on the console.
+#[cfg(feature = "tmd3719-probe")]
+pub fn tmd3719_read(out: &mut String) {
+    let Some(h) = server(&I2C_BUS) else {
+        out.push_str("tmd3719: the I2C bus server: no answer to Get server\n");
+        return;
+    };
+    let bus = b"i2c0\0";
+    let clock = unsafe { PROBE_CLOCK };
+    let r = i2c_transfer(h, bus, clock, 0x39, &[0x80], 14);
+    said(out, "config G#80 to G#8D", clock, &r);
+    if let Some((0, c, _)) = &r {
+        if c.len() == 14 {
+            let atime = c[4] as u32;
+            let astep = c[5] as u32 | (c[6] as u32) << 8;
+            // Integration (ATIME+1) × (ASTEP+1) × 2.7127 µs, in µs.
+            let us = (atime + 1) as u64 * (astep + 1) as u64 * 27127 / 10000;
+            let mut gains = String::new();
+            for m in 0..8 {
+                let code = (c[9 + m / 2] >> (4 * (m % 2))) & 15;
+                let _ = write!(gains, " m{m} code A#{code} ({}x)", 2u32 << code);
+            }
+            let _ = writeln!(out, "tmd3719: ENABLE G#{:02X} MEAS_MODE0 G#{:02X} MEAS_MODE1 G#{:02X} TRIGGER_MODE G#{:02X}, ATIME A#{atime} ASTEP A#{astep}: A#{us} us, PTIME A#{} WTIME A#{}, AGC_ENABLE G#{:02X};{gains}", c[0], c[1], c[2], c[3], c[7], c[8], c[13]);
+        }
+    }
+    let r = i2c_transfer(h, bus, clock, 0x39, &[0xC0], 25);
+    said(out, "channels raw", clock, &r);
+    if let Some((0, d, _)) = &r {
+        if d.len() == 25 {
+            let mut line = alloc::format!("tmd3719: channels ASTATUS G#{:02X}", d[0]);
+            for (k, name) in ["clear", "red", "green", "blue", "leakage", "wideband", "ir1", "ir2"].iter().enumerate() {
+                let v = d[1 + 3 * k] as u32 | (d[2 + 3 * k] as u32) << 8 | (d[3 + 3 * k] as u32) << 16;
+                let _ = write!(line, " {name} A#{v}");
+            }
+            line.push('\n');
+            out.push_str(&line);
+        }
+    }
+}

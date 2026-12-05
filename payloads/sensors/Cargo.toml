@@ -8,6 +8,10 @@ license.workspace = true
 name = "sensors"
 path = "src/main.rs"
 
+[features]
+# The development probe of the TMD3719 thru the AoC's I2C server (usf.rs `tmd3719_probe`): reads only, off in every normal build.
+tmd3719-probe = []
+
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
 # The panel's brightness law, the display's panel.rs included by path (`panel`): its logarithms and powers.
