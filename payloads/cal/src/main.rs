@@ -469,7 +469,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             ferros_sys::console(grants, b"cal: a thread did not start\n");
         }
     }
-    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 21: capture reads the chip's own block)\n");
+    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 22: capture and sweep read the chip's own blocks, both windows)\n");
     let mut lit = 0u8;
     let (mut swept, mut captured, mut whited, mut laddered) = (0u32, 0u32, 0u32, 0u32);
     // The sequence the meter shows (none yet, and none again after the window was behind or a sweep: drawn whole then).

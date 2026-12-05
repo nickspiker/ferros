@@ -66,6 +66,54 @@ fn settle() -> u64 {
     ferros_sys::freq() >> 2
 }
 
+/// The integrations each window sums for one sweep field or patch: 2^5, about a third of a second a window at 91 a second, the windows alternating by FIFO read.
+const SWEEP_SPAN: u32 = 1 << 5;
+
+/// One window's sums since the show at one set of gain codes.
+#[derive(Clone, Copy, Default)]
+struct Acc {
+    from: u32,
+    n: u32,
+    codes: [u8; light::CHIP_CHANNELS],
+    sums: [u64; light::CHIP_CHANNELS],
+}
+impl Acc {
+    /// A read of this window taken: counted when it is new (its counter moved) and wholly after the show; a code change starts the sums again.
+    fn take(&mut self, c: &light::Chip, shown: u64) {
+        if c.at <= shown || c.total == self.from || c.frames == 0 {
+            return;
+        }
+        if self.from == 0 || c.gains != self.codes {
+            self.n = 0;
+            self.sums = [0; light::CHIP_CHANNELS];
+            self.codes = c.gains;
+        }
+        self.from = c.total;
+        self.n += c.frames;
+        for (s, &v) in self.sums.iter_mut().zip(&c.sums) {
+            *s += v as u64;
+        }
+    }
+}
+
+/// Both windows' blocks read once: the dark window's and the lit window's, or what the mailbox said instead.
+fn read_pair(view: &Option<View<S_VIEW>>) -> Result<(light::Chip, light::Chip), &'static str> {
+    let mut words = [0u64; light::PAIR_WORDS];
+    let got = match view {
+        Some(v) => v.read(&mut words),
+        None => return Err("no light mailbox (a kernel from before 2026-12-03)"),
+    };
+    match got {
+        Got::Fresh { kind: light::KIND, .. } => match (light::chip(&words), light::lit(&words)) {
+            (Some(d), Some(l)) => Ok((d, l)),
+            _ => Err("the light mailbox holds no chip blocks (a sensors process from before 2026-12-05)"),
+        },
+        Got::Dead { .. } => Err("the light mailbox has no writer (the sensors process ended)"),
+        Got::Never => Err("nothing published in the light mailbox yet"),
+        _ => Err("the light mailbox holds another layout"),
+    }
+}
+
 impl Sweep {
     pub(crate) fn say(&self, s: &str) {
         ferros_sys::console(self.grants, s.as_bytes());
@@ -157,14 +205,42 @@ impl Sweep {
         Ok(([before, last], true))
     }
 
-    /// The field on the glass now, settled (`settle`), its two raw samples logged as `name`'s, " (gain unsettled)" after each when it never settled.
+    /// The field on the glass now read on the chip's own block (version 22; ferros drives the TMD3719 since 2026-12-05, two windows a frame, SENSORS.md): both windows, the dark one and the lit one, each summed over `SWEEP_SPAN` integrations wholly after the show at one set of gain codes (a code change starts that window's sums again), one line a window: `cal: sweep <name> dark|lit A#n integrations codes c0..c7 sums clear A#.. red A#.. green A#.. blue A#.. leakage A#.. wideband A#.. ir1 A#.. ir2 A#..`, in the chip's data order.
     fn settled(&mut self, name: &str) -> Result<(), Stopped> {
-        let (two, unsettled) = self.settle()?;
-        let tail = if unsettled { " (gain unsettled)" } else { "" };
-        for b in &two {
-            self.line_with(name, &b[light::RAW], tail);
+        let shown = self.shown_at;
+        let mut acc = [Acc::default(); 2];
+        loop {
+            let seen = BELL.load(Ordering::Acquire);
+            if STOP.load(Ordering::Acquire) || BEHIND.load(Ordering::Acquire) {
+                return Err(Stopped(true));
+            }
+            let (dark, lit) = match read_pair(&self.view) {
+                Ok(p) => p,
+                Err(why) => {
+                    self.say(&alloc::format!("cal: {why}\n"));
+                    return Err(Stopped(false));
+                }
+            };
+            for (a, c) in acc.iter_mut().zip([dark, lit]) {
+                a.take(&c, shown);
+            }
+            if acc.iter().all(|a| a.n >= SWEEP_SPAN) {
+                for (a, which) in acc.iter().zip(["dark", "lit"]) {
+                    let mut line = alloc::format!("cal: sweep {name} {which} A#{} integrations codes", a.n);
+                    for g in a.codes {
+                        let _ = write!(line, " A#{g}");
+                    }
+                    line.push_str(" sums");
+                    for (ch, v) in light::CHIP_NAMES.iter().zip(&a.sums) {
+                        let _ = write!(line, " {ch} A#{v}");
+                    }
+                    line.push('\n');
+                    self.say(&line);
+                }
+                return Ok(());
+            }
+            ferros_sys::wait_world(&BELL, seen, 0);
         }
-        Ok(())
     }
 
     /// The sweep's state for a run: the stamps checked against the counter, the last raw sample taken as seen.
@@ -377,9 +453,7 @@ fn sweep(sw: &mut Sweep) -> Result<(), Stopped> {
             for &(name, code) in PRIMARIES.iter() {
                 let Some((x, y)) = sw.show_box(bx, by, bx + fine as i64, by + fine as i64, code) else { continue };
                 on_glass = true;
-                for b in sw.fresh(2)?.iter().map(|b| b[light::RAW]) {
-                    sw.line(&alloc::format!("{name} x A#{x} y A#{y} s A#{fine}"), &b);
-                }
+                sw.settled(&alloc::format!("{name} x A#{x} y A#{y} s A#{fine}"))?;
             }
             if on_glass {
                 positions += 1;
