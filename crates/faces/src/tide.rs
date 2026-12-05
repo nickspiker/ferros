@@ -5,7 +5,7 @@
 //!   The chart is as wide as the circle's chord at now's water height, so the water's surface meets the rim at both ends and the chart breathes with the tide (owner, 2026-12-03: "left-right need to squish circular on the actual water height. right now it trims vertically"); the face past the chord's ends, above and below the water where the circle is wider, holds the ends' columns.
 //!   Each column of the face averages its span of time in linear light: near now a crisp chart, months out the tide's density and the curves' glow.
 //!   The sun up lights the sky's red and green, the moon up its blue: yellow day, white day with the moon up, blue moonlit night, black night.
-//!   The water is cyan under its waterline, on the station's fixed scale (mean sea level plus and less the sum of its amplitudes, the most its tide can reach either way), so a day's water is read against the station's range.
+//!   The water is cyan under its waterline, on the station's scale (the lowest and the highest its tide ever reaches, `scale`: the circle's bottom and top at the centre), so a day's water is read against the station's range.
 //! - **The sun's and the moon's altitudes** as curves, the horizon on the centreline (which is also mid-tide), each at its year's highest at the top.
 //! - **The centreline**, every channel flipped.
 //! - **The now bar**, white with black edges, and now's time straddling it in the person's base.
@@ -36,11 +36,51 @@ use ferros_sky::{Body, Crossing, Place, DAY, EAGLE_EPOCH_UNIX_SECS, SUNRISE};
 use ferros_tide::{Extreme, Frame, Tide};
 use libm::{floor, floorf, sqrt, sqrtf, tanhf};
 
-/// The station's fixed scale: (lowest, highest) its tide can reach, metres above its datum.
+/// The station's scale: (lowest, highest) its tide ever reaches, metres above its datum, the circle's bottom and top at the centre (owner, 2026-12-04: "from center to circle on the y axis, the circle would represent max tide ever in that location, or min for bottom of circle").
+/// The prediction scanned over one nodal cycle (every nodal factor thru its range, so the king tide of the cycle is in it) at `SCAN_LOG2` steps, a frame serving 2^SCAN_FRAME_LOG2 samples, then each extreme refined within a step either side by a ternary search on the height (a high or a low is one hump hours wide).
+/// Once per station: 2^17 samples of the sum.
 pub fn scale(tide: &Tide) -> (f32, f32) {
-    let reach: f64 = tide.amp.iter().sum();
-    ((tide.z0 - reach) as f32, (tide.z0 + reach) as f32)
+    let step = (1u64 << SCAN_LOG2) as f64;
+    let n = (NODAL_CYCLE / step) as usize;
+    let mut fr = Frame::at(step * (1 << (SCAN_FRAME_LOG2 - 1)) as f64);
+    let first = tide.height_in(&fr, 0.);
+    let (mut lo, mut hi, mut t_lo, mut t_hi) = (first, first, 0., 0.);
+    for i in 1..n {
+        let t = i as f64 * step;
+        if i & ((1 << SCAN_FRAME_LOG2) - 1) == 0 {
+            fr = Frame::at(t + step * (1 << (SCAN_FRAME_LOG2 - 1)) as f64);
+        }
+        let h = tide.height_in(&fr, t);
+        if h > hi {
+            hi = h;
+            t_hi = t;
+        }
+        if h < lo {
+            lo = h;
+            t_lo = t;
+        }
+    }
+    let refine = |t0: f64, sign: f64| -> f64 {
+        let fr = Frame::at(t0);
+        let (mut a, mut b) = (t0 - step, t0 + step);
+        for _ in 0..(1 << 5) {
+            let (m0, m1) = (a + (b - a) * (1. / 3.), b - (b - a) * (1. / 3.));
+            if sign * tide.height_in(&fr, m0) < sign * tide.height_in(&fr, m1) {
+                a = m0;
+            } else {
+                b = m1;
+            }
+        }
+        tide.height_in(&fr, 0.5 * (a + b))
+    };
+    (refine(t_lo, -1.) as f32, refine(t_hi, 1.) as f32)
 }
+
+/// The nodal cycle the scale's scan covers, seconds: 18.61 years, the Moon's node's period.
+const NODAL_CYCLE: f64 = 18.61 * 365.25 * DAY;
+/// The scan's step, log2 seconds (2^12 s, 68 minutes: a high or a low is hours wide, so the nearest sample is on its hump and the refinement finds the top), and the samples one frame serves (2^4, 18 hours: the frame's arguments run on linearly).
+const SCAN_LOG2: i32 = 12;
+const SCAN_FRAME_LOG2: i32 = 4;
 
 /// Half a day either side of now across the middle half of the chart, half a year either side at its ends (the widget's).
 const CENTRE_HALF: f64 = DAY / 2.;
@@ -171,7 +211,7 @@ impl Default for Cache {
 /// What the face is drawn from.
 pub struct Chart<'a> {
     pub tide: &'a Tide,
-    /// The station's fixed scale (`scale`).
+    /// The station's scale (`scale`): the lowest and the highest its tide ever reaches.
     pub scale: (f32, f32),
     /// The place: the sun and the moon.
     pub place: Place,
