@@ -9,6 +9,8 @@ use core::fmt::Write;
 use ferros_sys::mailbox::light::{Chip as Frame, CHIP_CHANNELS, CHIP_NAMES};
 use ferros_sys::{freq, now};
 
+/// The reads that failed since the start (`read`).
+static FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const BUS: &[u8] = b"i2c0\0";
 /// The bus clock the server is asked for: the registry's `bus_freq_hz` and the chip's fastest (DS000748 Figure 11, 400 kHz).
 const CLOCK: u32 = 400_000;
@@ -52,6 +54,12 @@ const FIFO_CLR: u8 = 1 << 1;
 /// The window sits in that with 40 µs either side: 135 cycles (366 µs) after the edge, ATIME 0 and ASTEP 54 (55 × 2.7127 µs = 149 µs), ending at 515 µs.
 /// Earlier windows: 1420 cycles with ASTEP 140 (3852 µs, 382 µs: the smeared mid-frame dip while TE2 was changeable), and Google's ASTEP 588 (1.6 ms) at 124 cycles (the registry's `sync_delay_ns` 338136), across the slot and the lit frame after it.
 pub const START: Window = Window { atime: 0, astep: 54, sync_delay: 135 };
+/// The lit window (owner and coordinator, 2026-12-05: a highlight near the sensor adds three to four stops of panel light, and at 2 % of it in the dark window no leak model is good enough, so the panel is measured): the same length, 737 cycles (2000 µs) after TE2's rise, on the plateau well clear of both slots (260 to 555 µs and 4427 to 4557 µs).
+pub const LIT_WINDOW: Window = Window { atime: 0, astep: 54, sync_delay: 737 };
+/// The lit window's starting codes: 4 (32x) for the colour, leakage and wideband channels (the panel's white at its top code reads about 220 an integration at code 8 in this length, so about 14 at code 4); IR1 and IR2 11 as in the dark window. The gain control runs per window from there.
+pub const LIT_GAINS: [u8; CHIP_CHANNELS] = [4, 4, 4, 4, 4, 4, 11, 11];
+/// The share of the panel's light the dark window still sees (2026-12-05, step 5: 4.4 counts of a lit 220 at code 8, about 2 %): 2^-6.
+pub const DARK_SHARE: f32 = 1. / (1 << 6) as f32;
 /// The starting gains, MOD_GAIN codes by channel, which the gain control (`steer`) moves from there: colour, leakage and wideband 10 (2048x), which puts clear near 50 counts in this window at about 20 lux (an estimate from Google's lux beside ferros's counts, no meter: docs/SENSORS.md); IR1 and IR2 11, unmeasured (not in the FIFO with the proximity diodes off).
 /// MOD_GAIN's top code, 4096x (12 to 15 reserved).
 const GAIN_TOP: u8 = 11;
@@ -61,6 +69,8 @@ pub const GAINS: [u8; CHIP_CHANNELS] = [10, 10, 10, 10, 10, 10, 11, 11];
 const READ_EVERY_LOG2: u32 = 5;
 /// Raw FIFO reads put on the console after a start, to read the entries' format off the device.
 const RAW_SAID: u32 = 1 << 2;
+/// Switches said on the console after a start (`switch`), with the next batch's clear count by integration.
+const SWITCH_SAID: u32 = 1 << 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Window {
@@ -69,20 +79,15 @@ pub struct Window {
     pub sync_delay: u16,
 }
 
-pub struct Tmd3719 {
-    server: u32,
+/// One window's own state: its timing, its gain codes and its gain control's memory.
+#[derive(Clone, Copy)]
+pub struct Side {
     pub window: Window,
     pub gains: [u8; CHIP_CHANNELS],
-    last_read: u64,
+    /// Integrations counted for this window since the driver started.
     total: u32,
-    lost: u16,
-    raw_said: u32,
-    /// Whether ferros's gain control runs (`steer`): off for the sweep, which holds its own gains.
-    pub auto: bool,
     /// Whether IR1 and IR2 have read anything yet: until they do they stay at code 11 and out of the gain control.
     ir_seen: bool,
-    /// The ALS just started again (a gain change): its first integration is dropped, neither published nor steered by; 0 none, 1 before that integration's first entry, 2 inside it.
-    dropping: u8,
     /// Per channel, integrations in a row under an eighth of full scale (`steer`'s retry upward).
     quiet: [u32; CHIP_CHANNELS],
     /// Per channel, the quiet run a retry waits for, as a log2: `RETRY_FIRST_LOG2`, doubled each time a retry is stepped straight back down.
@@ -90,6 +95,40 @@ pub struct Tmd3719 {
     /// Per channel, whether the last change was a retry, so the next read can tell whether it held.
     retried: [bool; CHIP_CHANNELS],
 }
+
+impl Side {
+    pub const fn new(window: Window, gains: [u8; CHIP_CHANNELS]) -> Side {
+        Side { window, gains, total: 0, ir_seen: false, quiet: [0; CHIP_CHANNELS], wait_log2: [RETRY_FIRST_LOG2; CHIP_CHANNELS], retried: [false; CHIP_CHANNELS] }
+    }
+}
+
+pub struct Tmd3719 {
+    server: u32,
+    /// The window the chip integrates now.
+    pub side: Side,
+    /// The other window, programmed at the next switch (`pair`).
+    other: Side,
+    /// Which window `side` is: `DARK` or `LIT`.
+    pub which: u8,
+    /// Whether the two windows alternate (owner and coordinator, 2026-12-05: measure the panel instead of modelling it); off for the sweep, which holds one window.
+    pub pair: bool,
+    last_read: u64,
+    lost: u16,
+    raw_said: u32,
+    /// Reads in a row without a frame (`poll`).
+    empty: u32,
+    /// Switches said on the console with their cost and the batch after them, to read off the device whether the chip takes a new window for the next integration.
+    switch_said: u32,
+    /// Whether ferros's gain control runs (`steer`): off for the sweep, which holds its own gains.
+    pub auto: bool,
+    /// The ALS just started again (a gain change or a switch): its first integration is dropped, neither published nor steered by; 0 none, 1 before that integration's first entry, 2 inside it.
+    dropping: u8,
+}
+
+/// The dark window: in the panel's slot after TE2's rise.
+pub const DARK: u8 = 0;
+/// The lit window: on the panel's plateau.
+pub const LIT: u8 = 1;
 
 /// The retry upward's first wait: 2^7 integrations in a row under an eighth of full scale, about 1.4 s at the panel's 91 a second, the display's own estimate span.
 const RETRY_FIRST_LOG2: u8 = 7;
@@ -114,10 +153,18 @@ impl Tmd3719 {
     }
 
     /// `n` registers from `reg`: None when the server refused or did not answer, or answered short.
+    /// A failure is counted, and said on the console at the first and at each power of two after.
     fn read(&self, reg: u8, n: u32) -> Option<Vec<u8>> {
-        match crate::usf::i2c_transfer(self.server, BUS, CLOCK, ADDR, &[reg], n) {
+        let r = crate::usf::i2c_transfer(self.server, BUS, CLOCK, ADDR, &[reg], n);
+        match r {
             Some((0, d, _)) if d.len() == n as usize => Some(d),
-            _ => None,
+            _ => {
+                let k = FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                if k & (k - 1) == 0 {
+                    crate::say(&alloc::format!("tmd3719: read G#{reg:02X} A#{n} failed (A#{k} so far): {:?}\n", r.map(|(st, d, len)| (st, d.len(), len))));
+                }
+                None
+            }
         }
     }
 
@@ -127,7 +174,7 @@ impl Tmd3719 {
             out.push_str("tmd3719: the AoC's I2C server did not answer Get server: no light sensor\n");
             return None;
         };
-        let mut t = Tmd3719 { server, window, gains, last_read: 0, total: 0, lost: 0, raw_said: 0, auto: true, ir_seen: false, dropping: 0, quiet: [0; CHIP_CHANNELS], wait_log2: [RETRY_FIRST_LOG2; CHIP_CHANNELS], retried: [false; CHIP_CHANNELS] };
+        let mut t = Tmd3719 { server, side: Side::new(window, gains), other: Side::new(LIT_WINDOW, LIT_GAINS), which: DARK, pair: true, last_read: 0, lost: 0, raw_said: 0, empty: 0, switch_said: 0, auto: true, dropping: 0 };
         match t.read(ID, 1) {
             Some(id) if id[0] == 0x40 => {}
             r => {
@@ -142,8 +189,8 @@ impl Tmd3719 {
 
     /// The configuration in the datasheet's order (DS000748 "Power, Enable, and Operation"): everything off, every field set, PON, then AEN; the FIFO cleared before the ALS starts. The servers' statuses, in order.
     fn configure(&mut self) -> [u32; 8] {
-        let w = self.window;
-        let g = self.gains;
+        let w = self.side.window;
+        let g = self.side.gains;
         let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
         [
             self.write(ENABLE, &[0]),
@@ -168,7 +215,7 @@ impl Tmd3719 {
 
     /// New gains (MOD_GAIN codes by channel): the ALS stopped, the codes and a FIFO clear written, the ALS started, so every integration after it is at the new codes, the first of them dropped (`dropping`). The servers' statuses, in order.
     pub fn set_gains(&mut self, g: [u8; CHIP_CHANNELS]) -> [u32; 4] {
-        self.gains = g;
+        self.side.gains = g;
         self.dropping = 1;
         let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
         [self.write(ENABLE, &[PON]), self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]), self.write(CONTROL, &[FIFO_CLR]), self.write(ENABLE, &[PON | AEN])]
@@ -177,7 +224,7 @@ impl Tmd3719 {
     /// A new window: the ALS stopped, the timing and the delay written, the FIFO cleared, the ALS started again. The servers' statuses, in order.
     #[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
     pub fn set_window(&mut self, w: Window) -> [u32; 5] {
-        self.window = w;
+        self.side.window = w;
         [
             self.write(ENABLE, &[PON]),
             self.write(SYNC_DELAY, &[w.sync_delay as u8, (w.sync_delay >> 8) as u8 & 0x7F]),
@@ -187,13 +234,53 @@ impl Tmd3719 {
         ]
     }
 
-    /// On a loop wake: when 2^-5 s has passed since the last read, the FIFO's whole integrations read and summed. The frame, or None (too soon, nothing whole yet, or the server failed).
-    pub fn poll(&mut self, out: &mut String) -> Option<Frame> {
+    /// On a loop wake: when 2^-5 s has passed since the last read, the FIFO's integrations read and summed, then (pairing) the other window programmed, so the two alternate a read at a time, three or four frames each.
+    /// Which window the frame is and the frame, or None (too soon, nothing yet, or the server failed).
+    /// Alternating every frame is not reachable from here: the sensors process cannot see a frame start (the chip's interrupt is the AoC's) and each switch is five I2C transfers thru the AoC; so the windows take turns a FIFO read at a time, and the first integration after each switch is dropped.
+    pub fn poll(&mut self, out: &mut String) -> Option<(u8, Frame)> {
         let t = now();
         if t.wrapping_sub(self.last_read) < freq() >> READ_EVERY_LOG2 {
             return None;
         }
-        self.read_fifo(out)
+        let f = self.read_fifo(out).map(|f| (self.which, f));
+        // Reads in a row that gave no frame, said at each power of two from 2^5 (about a second) with the chip's state: a stall shows.
+        if f.is_none() {
+            self.empty += 1;
+            if self.empty >= 1 << 5 && self.empty & (self.empty - 1) == 0 {
+                let e = self.read(ENABLE, 14);
+                let st = self.read(STATUS, 9);
+                let fs = self.read(FIFO_STATUS, 1);
+                let _ = writeln!(out, "tmd3719: A#{} reads without a frame: the {} window, dropping A#{}, FIFO_STATUS {:?}, G#80 {:?}, G#B7 {:?}", self.empty, if self.which == DARK { "dark" } else { "lit" }, self.dropping, fs, e, st);
+            }
+        } else {
+            self.empty = 0;
+        }
+        if self.pair && (f.is_some() || self.dropping == 0) {
+            self.switch(out);
+        }
+        f
+    }
+
+    /// The other window programmed and started: the ALS stopped, its delay, its codes and a FIFO clear written, the ALS started, its first integration to be dropped.
+    fn switch(&mut self, out: &mut String) {
+        core::mem::swap(&mut self.side, &mut self.other);
+        self.which ^= 1;
+        let t0 = now();
+        let w = self.side.window;
+        let g = self.side.gains;
+        let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
+        let st = [
+            self.write(ENABLE, &[PON]),
+            self.write(SYNC_DELAY, &[w.sync_delay as u8, (w.sync_delay >> 8) as u8 & 0x7F]),
+            self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]),
+            self.write(CONTROL, &[FIFO_CLR]),
+            self.write(ENABLE, &[PON | AEN]),
+        ];
+        self.dropping = 1;
+        if self.switch_said < SWITCH_SAID {
+            self.switch_said += 1;
+            let _ = writeln!(out, "tmd3719: switch to the {} window (delay A#{}) took A#{} us, statuses {st:?}", if self.which == DARK { "dark" } else { "lit" }, w.sync_delay, ferros_sys::us_since(t0));
+        }
     }
 
     /// The FIFO read now, whatever the time: its integrations summed, or None (empty, or the server failed).
@@ -218,8 +305,12 @@ impl Tmd3719 {
         let mut peak = [0u32; CHIP_CHANNELS];
         let mut frames = 0usize;
         // After a restart the FIFO's first integration is dropped: measured 2026-12-05, the first integration after AEN read G#FF_FFFF or a lit count where the windows after it read the dip's, and the gain control stepped on it and back at once (11 to 9 to 11 on blue under the shell).
+        let mut clears = Vec::new();
         for e in d.chunks_exact(4) {
             let c = (e[3] >> 3) as usize & (CHIP_CHANNELS - 1);
+            if c == 0 {
+                clears.push(e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16);
+            }
             // `dropping`: 1 waits for the dropped integration's ADATA0, 2 is inside it until the next ADATA0, which is kept.
             match (self.dropping, c == 0) {
                 (0, _) => {}
@@ -240,12 +331,16 @@ impl Tmd3719 {
             let a = self.read(ADATA, 25);
             let _ = writeln!(out, "tmd3719: FIFO_STATUS G#{st:02X}, A#{frames} integrations: [{}]; ADATA now [{}]", hex(&d), a.as_deref().map(hex).unwrap_or_default());
         }
+        if self.pair && self.switch_said > 0 && self.switch_said <= SWITCH_SAID && self.raw_said < RAW_SAID + SWITCH_SAID {
+            self.raw_said += 1;
+            let _ = writeln!(out, "tmd3719: the {} window's batch, clear by integration (the first dropped): {:?} at codes {:?}", if self.which == DARK { "dark" } else { "lit" }, clears, self.side.gains);
+        }
         if frames == 0 {
             return None;
         }
-        self.total = self.total.wrapping_add(frames as u32);
+        self.side.total = self.side.total.wrapping_add(frames as u32);
         // The frame carries the codes its integrations were taken at; a change `steer` makes applies to the integrations after it (the FIFO cleared with it).
-        let frame = Frame { total: self.total, frames: frames as u32, at: t, astep: self.window.astep, atime: self.window.atime, sync_delay: self.window.sync_delay, lost: self.lost, gains: self.gains, sums };
+        let frame = Frame { total: self.side.total, frames: frames as u32, at: t, astep: self.side.window.astep, atime: self.side.window.atime, sync_delay: self.side.window.sync_delay, lost: self.lost, gains: self.side.gains, sums };
         if self.auto {
             self.steer(&peak, frames as u32, out);
         }
@@ -255,7 +350,7 @@ impl Tmd3719 {
     /// The count at which an integration of this window is full (measured 2026-12-05: green and blue stopped at 444 under the panel's white with ASTEP 110, 4 × 111; at ASTEP 588 the clear read 1400, past the 589 the datasheet's CFG10 calls full scale), so 4 × (ATIME + 1) × (ASTEP + 1): 220 for the production window.
     /// A channel past its analog range reads G#FF_FFFF, the 24-bit word's top (clear and red under the same white at 2048x), which is above any full scale.
     pub fn full_scale(&self) -> u32 {
-        4 * (self.window.atime as u32 + 1) * (self.window.astep as u32 + 1)
+        4 * (self.side.window.atime as u32 + 1) * (self.side.window.astep as u32 + 1)
     }
 
     /// ferros's gain control (coordinator, 2026-12-05; the chip's own AGC stays off): per channel, from the largest count any integration of this read gave, the code down by two when it is above three quarters of full scale, up by two when it is under a sixty-fourth, one change a read at most, so at most one an integration.
@@ -267,43 +362,48 @@ impl Tmd3719 {
     /// IR1 and IR2 stay at code 11 until either reads anything.
     fn steer(&mut self, peak: &[u32; CHIP_CHANNELS], frames: u32, out: &mut String) {
         if peak[6] | peak[7] != 0 {
-            self.ir_seen = true;
+            self.side.ir_seen = true;
         }
         let full = self.full_scale();
-        let mut g = self.gains;
+        let mut g = self.side.gains;
         for c in 0..CHIP_CHANNELS {
-            if c >= 6 && !self.ir_seen {
+            if c >= 6 && !self.side.ir_seen {
                 continue;
             }
             let was = g[c];
             // The quiet run: integrations in a row whose count stayed under an eighth of full scale, not counted at the top code, where there is nothing to retry, so it never runs past the longest wait and a read's frames.
             if peak[c] < full >> 3 && was < GAIN_TOP {
-                self.quiet[c] += frames;
+                self.side.quiet[c] += frames;
             } else {
-                self.quiet[c] = 0;
+                self.side.quiet[c] = 0;
             }
             // WHY the two bounds: MOD_GAIN's field holds codes 0 (2x) to 11 (4096x), 12 to 15 reserved (DS000748 Figure 46): there is no code past either end to write, so at an end the channel stays (saturated at 0, near no count at 11) rather than a value being clipped.
-            let retry = self.quiet[c] >> self.wait_log2[c] != 0;
+            let retry = self.side.quiet[c] >> self.side.wait_log2[c] != 0;
             if peak[c] > full - (full >> 2) {
                 g[c] = was.saturating_sub(2);
                 // A retry that the next read stepped back down: the light that pushed the code down is still there (the panel's own white in high brightness mode does it, its peak saturating the front end at a count far under full scale), so the next retry waits twice as long.
-                if self.retried[c] {
-                    self.wait_log2[c] = (self.wait_log2[c] + 1).min(RETRY_LAST_LOG2);
+                if self.side.retried[c] {
+                    self.side.wait_log2[c] = (self.side.wait_log2[c] + 1).min(RETRY_LAST_LOG2);
                 }
             } else if peak[c] < full >> 6 || retry {
                 g[c] = (was + 2).min(GAIN_TOP);
-                self.quiet[c] = 0;
-            } else if self.retried[c] {
+                self.side.quiet[c] = 0;
+            } else if self.side.retried[c] {
                 // A retry that held: the next one waits the first span again.
-                self.wait_log2[c] = RETRY_FIRST_LOG2;
+                self.side.wait_log2[c] = RETRY_FIRST_LOG2;
             }
-            self.retried[c] = retry && g[c] > was;
+            self.side.retried[c] = retry && g[c] > was;
             if g[c] != was {
-                let _ = writeln!(out, "tmd3719: gain {} code A#{was} to A#{} at count A#{}{}", CHIP_NAMES[c], g[c], peak[c], if self.retried[c] { " (retry)" } else { "" });
+                let _ = writeln!(out, "tmd3719: gain {} code A#{was} to A#{} at count A#{}{}", CHIP_NAMES[c], g[c], peak[c], if self.side.retried[c] { " (retry)" } else { "" });
             }
         }
-        if g != self.gains {
-            self.set_gains(g);
+        if g != self.side.gains {
+            if self.pair {
+                // The codes go to the chip with this window's next turn (`switch`).
+                self.side.gains = g;
+            } else {
+                self.set_gains(g);
+            }
         }
     }
 }
@@ -374,6 +474,7 @@ fn sweep_gain(t: &mut Tmd3719, out: &mut String) -> u8 {
 #[cfg(feature = "tmd3719-sweep")]
 pub fn sweep(t: &mut Tmd3719, out: &mut String) {
     t.auto = false;
+    t.pair = false;
     let code = sweep_gain(t, out);
     let g = t.set_gains([code; CHIP_CHANNELS]);
     let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{code}, ASTEP A#{SWEEP_ASTEP} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
@@ -417,4 +518,41 @@ impl IrSecond {
         *self = IrSecond { from: f.at, frames: 0, sums: [0; CHIP_CHANNELS] };
         Some(line)
     }
+}
+
+/// The pair solved, per channel, in counts per integration at code 8 (512x): `panel` the panel's own light at the sensor, `room` the room's; NaN for a channel either window had saturated (a mean past the window's full scale) or not read yet.
+/// lit = room + panel and dark = room + share × panel, so panel = (lit − dark) / (1 − share) and room = dark − share × panel.
+/// A code k is 2^(k + 1) times unity, so a count at code k is brought to code 8 by 2^(8 − k): nominal doublings (the registry's own per-unit shares differ by up to a twentieth, `<channel>_gain<n>_ratio`).
+pub fn solve(dark: &Frame, lit: &Frame) -> ([f32; CHIP_CHANNELS], [f32; CHIP_CHANNELS]) {
+    let at8 = |f: &Frame, c: usize| -> f32 {
+        let full = 4 * (f.atime as u32 + 1) * (f.astep as u32 + 1);
+        if f.frames == 0 || f.sums[c] > full * f.frames {
+            return f32::NAN;
+        }
+        let k = 8 - f.gains[c] as i32;
+        let scale = if k >= 0 { (1u32 << k) as f32 } else { 1. / (1u32 << -k) as f32 };
+        f.sums[c] as f32 / f.frames as f32 * scale
+    };
+    let mut room = [f32::NAN; CHIP_CHANNELS];
+    let mut panel = [f32::NAN; CHIP_CHANNELS];
+    for c in 0..CHIP_CHANNELS {
+        let (d, l) = (at8(dark, c), at8(lit, c));
+        panel[c] = (l - d) / (1. - DARK_SHARE);
+        room[c] = d - DARK_SHARE * panel[c];
+    }
+    (room, panel)
+}
+
+/// The pair's console line: the room and the panel by channel (counts per integration at code 8), with each window's codes.
+pub fn pair_line(solves: u32, room: &[f32; CHIP_CHANNELS], panel: &[f32; CHIP_CHANNELS], dark: &Frame, lit: &Frame) -> String {
+    let mut s = alloc::format!("tmd3719: pair A#{solves}: room");
+    for c in 0..6 {
+        let _ = write!(s, " {} {:.2}", CHIP_NAMES[c], room[c]);
+    }
+    s.push_str("; panel");
+    for c in 0..6 {
+        let _ = write!(s, " {} {:.2}", CHIP_NAMES[c], panel[c]);
+    }
+    let _ = writeln!(s, "; codes dark {:?} lit {:?}", &dark.gains[..6], &lit.gains[..6]);
+    s
 }

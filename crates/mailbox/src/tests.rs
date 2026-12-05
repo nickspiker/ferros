@@ -290,3 +290,18 @@ fn light_chip_round_trip() {
     assert_eq!(light::chip(&w[..light::WORDS]), None);
     assert!(light::decode(&w).is_some());
 }
+
+#[test]
+fn light_pair_round_trip() {
+    let dark = light::Chip { total: 7, frames: 2, at: 9, astep: 54, atime: 0, sync_delay: 135, lost: 0, gains: [10; 8], sums: [1, 2, 3, 4, 5, 6, 7, 8] };
+    let lit = light::Chip { sync_delay: 737, gains: [4; 8], ..dark };
+    let sol = light::Solve { solves: 3, share: 1. / 64., room: [1.5, -0.25, 3., 4., 5., 6., f32::INFINITY, 8.], panel: [0.; 8] };
+    let mut w = [0u64; light::PAIR_WORDS];
+    dark.encode(&mut w[light::CHIP_AT..]);
+    lit.encode(&mut w[light::LIT_AT..]);
+    sol.encode(&mut w[light::SOLVE_AT..]);
+    assert_eq!(light::chip(&w), Some(dark));
+    assert_eq!(light::lit(&w), Some(lit));
+    assert_eq!(light::solved(&w), Some(sol));
+    assert_eq!(light::lit(&w[..light::ALL_WORDS]), None);
+}

@@ -704,6 +704,56 @@ pub mod light {
         }
         Some(Chip::decode(&w[CHIP_AT..ALL_WORDS]))
     }
+
+    /// The lit window's block (2026-12-05, docs/SENSORS.md "ferros drives the TMD3719" step 6), after the chip's: the same layout as `Chip`, its integrations taken on the panel's plateau (its `sync_delay` says where) at its own gain codes, so the panel is measured, not modelled.
+    /// The chip block before it keeps the dark window's, where it always was.
+    pub const LIT_AT: usize = ALL_WORDS;
+    /// The pair's solution, after the lit block: word 0 the solves so far | the dark window's share of the panel as f32 bits << 32; words 1 to 4 the room by channel, words 5 to 8 the panel by channel, f32 two a word (channel 2k in the low half), counts per integration at gain code 8, NaN where a window was saturated or not read yet.
+    pub const SOLVE_AT: usize = LIT_AT + CHIP_WORDS;
+    pub const SOLVE_WORDS: usize = 1 + CHIP_CHANNELS;
+    /// The payload's words with the lit block and the solution.
+    pub const PAIR_WORDS: usize = SOLVE_AT + SOLVE_WORDS;
+
+    /// The pair solved: lit = room + panel, dark = room + share × panel.
+    #[derive(Clone, Copy, PartialEq, Debug, Default)]
+    pub struct Solve {
+        pub solves: u32,
+        pub share: f32,
+        pub room: [f32; CHIP_CHANNELS],
+        pub panel: [f32; CHIP_CHANNELS],
+    }
+
+    impl Solve {
+        /// The solution's words into `w` (`SOLVE_WORDS` of them).
+        pub fn encode(&self, w: &mut [u64]) {
+            w[0] = self.solves as u64 | (self.share.to_bits() as u64) << 32;
+            for k in 0..CHIP_CHANNELS / 2 {
+                w[1 + k] = self.room[2 * k].to_bits() as u64 | (self.room[2 * k + 1].to_bits() as u64) << 32;
+                w[1 + CHIP_CHANNELS / 2 + k] = self.panel[2 * k].to_bits() as u64 | (self.panel[2 * k + 1].to_bits() as u64) << 32;
+            }
+        }
+        /// A solution from its words (`SOLVE_WORDS` of them).
+        pub fn decode(w: &[u64]) -> Solve {
+            let f = |i: usize, c: usize| f32::from_bits((w[i + c / 2] >> (32 * (c % 2))) as u32);
+            Solve { solves: w[0] as u32, share: f32::from_bits((w[0] >> 32) as u32), room: core::array::from_fn(|c| f(1, c)), panel: core::array::from_fn(|c| f(1 + CHIP_CHANNELS / 2, c)) }
+        }
+    }
+
+    /// The lit window's block; None for a payload without it (a writer from before the pair).
+    pub fn lit(w: &[u64]) -> Option<Chip> {
+        if w.len() < PAIR_WORDS {
+            return None;
+        }
+        Some(Chip::decode(&w[LIT_AT..SOLVE_AT]))
+    }
+
+    /// The pair's solution; None for a payload without it.
+    pub fn solved(w: &[u64]) -> Option<Solve> {
+        if w.len() < PAIR_WORDS {
+            return None;
+        }
+        Some(Solve::decode(&w[SOLVE_AT..PAIR_WORDS]))
+    }
 }
 
 #[cfg(test)]

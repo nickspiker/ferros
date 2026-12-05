@@ -225,6 +225,7 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         c.set_window(tmd3719::START);
         c.set_gains(tmd3719::GAINS);
         c.auto = true;
+        c.pair = true;
     }
     say(&out);
     out.clear();
@@ -257,7 +258,10 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     #[cfg(feature = "tmd3719-probe")]
     let mut probe_reads = 0u32;
     // The five AoC blocks and, after them, the chip's own (ferros_sys::mailbox::light `CHIP_AT`).
-    let mut light_w = [0u64; ferros_sys::mailbox::light::ALL_WORDS];
+    let mut light_w = [0u64; ferros_sys::mailbox::light::PAIR_WORDS];
+    // The newest frame of each window, for the pair's solution.
+    let (mut last_dark, mut last_lit): (Option<ferros_sys::mailbox::light::Chip>, Option<ferros_sys::mailbox::light::Chip>) = (None, None);
+    let mut solves = 0u32;
     let mut chip_publishes = 0u32;
     let mut ir = tmd3719::IrSecond::new();
     loop {
@@ -284,16 +288,33 @@ pub extern "C" fn sensors_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         if let Some(w) = &light {
             let counts = usf::light_words((&mut light_w[..ferros_sys::mailbox::light::WORDS]).try_into().unwrap());
             let mut fresh = false;
-            if let Some(f) = chip.as_mut().and_then(|c| c.poll(&mut out)) {
-                f.encode(&mut light_w[ferros_sys::mailbox::light::CHIP_AT..]);
+            if let Some((which, f)) = chip.as_mut().and_then(|c| c.poll(&mut out)) {
+                use ferros_sys::mailbox::light as l;
                 fresh = true;
-                // The first four frames on the console, then one in 2^8 (some 8 s at a read every 2^-5 s).
-                if chip_publishes < 4 || chip_publishes & 0xFF == 0 {
-                    out.push_str(&tmd3719::line(&f));
+                if which == tmd3719::DARK {
+                    f.encode(&mut light_w[l::CHIP_AT..]);
+                    last_dark = Some(f);
+                    // The first four frames on the console, then one in 2^8 (some 16 s at a dark read every 2^-4 s).
+                    if chip_publishes < 4 || chip_publishes & 0xFF == 0 {
+                        out.push_str(&tmd3719::line(&f));
+                    }
+                    chip_publishes = chip_publishes.wrapping_add(1);
+                    if let Some(line) = ir.add(&f) {
+                        out.push_str(&line);
+                    }
+                } else if which == tmd3719::LIT {
+                    f.encode(&mut light_w[l::LIT_AT..]);
+                    last_lit = Some(f);
                 }
-                chip_publishes = chip_publishes.wrapping_add(1);
-                if let Some(l) = ir.add(&f) {
-                    out.push_str(&l);
+                // The pair solved with each new frame of either window, against the other's newest.
+                if let (Some(d), Some(li)) = (&last_dark, &last_lit) {
+                    let (room, panel) = tmd3719::solve(d, li);
+                    solves = solves.wrapping_add(1);
+                    l::Solve { solves, share: tmd3719::DARK_SHARE, room, panel }.encode(&mut light_w[l::SOLVE_AT..]);
+                    // One line in 2^7 solves, about 4 s.
+                    if solves & 0x7F == 1 {
+                        out.push_str(&tmd3719::pair_line(solves, &room, &panel, d, li));
+                    }
                 }
             }
             if fresh && counts == light_seen {
