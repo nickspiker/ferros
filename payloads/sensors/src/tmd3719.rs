@@ -58,7 +58,7 @@ pub const START: Window = Window { atime: 0, astep: 54, sync_delay: 135 };
 pub const LIT_WINDOW: Window = Window { atime: 0, astep: 54, sync_delay: 737 };
 /// The lit window's starting codes: 4 (32x) for the colour, leakage and wideband channels (the panel's white at its top code reads about 220 an integration at code 8 in this length, so about 14 at code 4); IR1 and IR2 11 as in the dark window. The gain control runs per window from there.
 pub const LIT_GAINS: [u8; CHIP_CHANNELS] = [4, 4, 4, 4, 4, 4, 11, 11];
-/// The share of the panel's light the dark window still sees (2026-12-05, step 5: 4.4 counts of a lit 220 at code 8, about 2 %): 2^-6.
+/// The share of the panel's light the dark window still sees (2026-12-05, step 5: 4.4 counts of a lit 220 at code 8, about 2 %): 2^-6, provisional until the owner's dark-room sweep measures it (docs/SENSORS.md step 7).
 pub const DARK_SHARE: f32 = 1. / (1 << 6) as f32;
 /// The starting gains, MOD_GAIN codes by channel, which the gain control (`steer`) moves from there: colour, leakage and wideband 10 (2048x), which puts clear near 50 counts in this window at about 20 lux (an estimate from Google's lux beside ferros's counts, no meter: docs/SENSORS.md); IR1 and IR2 11, unmeasured (not in the FIFO with the proximity diodes off).
 /// MOD_GAIN's top code, 4096x (12 to 15 reserved).
@@ -94,11 +94,15 @@ pub struct Side {
     wait_log2: [u8; CHIP_CHANNELS],
     /// Per channel, whether the last change was a retry, so the next read can tell whether it held.
     retried: [bool; CHIP_CHANNELS],
+    /// Per channel, reads in a row over three quarters of full scale: the code steps down at the second.
+    over: [u8; CHIP_CHANNELS],
+    /// Per channel, whether the last change was a step down: until a retry holds, only the retry (its wait) steps the code up again, not the sixty-fourth.
+    downed: [bool; CHIP_CHANNELS],
 }
 
 impl Side {
     pub const fn new(window: Window, gains: [u8; CHIP_CHANNELS]) -> Side {
-        Side { window, gains, total: 0, ir_seen: false, quiet: [0; CHIP_CHANNELS], wait_log2: [RETRY_FIRST_LOG2; CHIP_CHANNELS], retried: [false; CHIP_CHANNELS] }
+        Side { window, gains, total: 0, ir_seen: false, quiet: [0; CHIP_CHANNELS], wait_log2: [RETRY_FIRST_LOG2; CHIP_CHANNELS], retried: [false; CHIP_CHANNELS], over: [0; CHIP_CHANNELS], downed: [false; CHIP_CHANNELS] }
     }
 }
 
@@ -353,7 +357,7 @@ impl Tmd3719 {
         4 * (self.side.window.atime as u32 + 1) * (self.side.window.astep as u32 + 1)
     }
 
-    /// ferros's gain control (coordinator, 2026-12-05; the chip's own AGC stays off): per channel, from the largest count any integration of this read gave, the code down by two when it is above three quarters of full scale, up by two when it is under a sixty-fourth, one change a read at most, so at most one an integration.
+    /// ferros's gain control (coordinator, 2026-12-05; the chip's own AGC stays off): per channel, from the largest count any integration of this read gave, the code down by two when it is above three quarters of full scale on two reads in a row, up by two when it is under a sixty-fourth, one change a read at most, so at most one an integration.
     /// A step rule on a register, not a curve: the code is the chip's MOD_GAIN field and moves in whole codes, each a doubling, and the published codes tell a reader what each sum was taken at; nothing drawn follows the code itself.
     /// The up threshold was a sixteenth at first and the codes oscillated under the panel's own white in high brightness mode (2026-12-05): clear read 544 at code 8 and 20 at code 6, green 564 at 10 and 24 at 8, far more than the fourfold the two codes are, because the window's edges catch the lit panel and the analog front end saturates on that peak, which the integrated count does not scale with; so a channel stepped down at three quarters is stepped up only once it reads under a sixty-fourth, a 48-fold gap against the 4-fold step.
     /// The retry upward (coordinator, 2026-12-05: after bright light clear sat at code 6 reading about 15 in the room, never under the sixty-fourth): a channel whose count stayed under an eighth of full scale for `RETRY_FIRST_LOG2` integrations in a row steps up two codes, one such step a wait.
@@ -379,20 +383,32 @@ impl Tmd3719 {
             }
             // WHY the two bounds: MOD_GAIN's field holds codes 0 (2x) to 11 (4096x), 12 to 15 reserved (DS000748 Figure 46): there is no code past either end to write, so at an end the channel stays (saturated at 0, near no count at 11) rather than a value being clipped.
             let retry = self.side.quiet[c] >> self.side.wait_log2[c] != 0;
-            if peak[c] > full - (full >> 2) {
+            // WHY two reads in a row: one over-range integration in a read is the dark window catching lit panel on a stray frame (the panel's phase against TE2 slips now and then, step 5), not the room; stepping down on it cost the dark window two codes and its resolution (2026-12-05: clear at code 8 moved in steps of 4 against a room of 12), so a channel steps down only when the next read is over range too.
+            let over = peak[c] > full - (full >> 2);
+            self.side.over[c] = if over { self.side.over[c] + 1 } else { 0 };
+            // One read over range: held, the next read decides (a retry's outcome with it).
+            let held = over && self.side.over[c] < 2;
+            if held {
+            } else if over {
+                self.side.over[c] = 0;
+                self.side.downed[c] = true;
                 g[c] = was.saturating_sub(2);
                 // A retry that the next read stepped back down: the light that pushed the code down is still there (the panel's own white in high brightness mode does it, its peak saturating the front end at a count far under full scale), so the next retry waits twice as long.
                 if self.side.retried[c] {
                     self.side.wait_log2[c] = (self.side.wait_log2[c] + 1).min(RETRY_LAST_LOG2);
                 }
-            } else if peak[c] < full >> 6 || retry {
+            // WHY the sixty-fourth only when the last change was not a step down: under the panel's white the dark window's blue stepped 11 to 9 on two reads with stray lit integrations, read 0 on the next and stepped straight back up at the sixty-fourth, over and over (2026-12-05, the band over the sensor); after a step down the retry's wait decides.
+            } else if (peak[c] < full >> 6 && !self.side.downed[c]) || retry {
                 g[c] = (was + 2).min(GAIN_TOP);
                 self.side.quiet[c] = 0;
             } else if self.side.retried[c] {
-                // A retry that held: the next one waits the first span again.
+                // A retry that held: the next one waits the first span again, and the sixty-fourth may step the code up again.
                 self.side.wait_log2[c] = RETRY_FIRST_LOG2;
+                self.side.downed[c] = false;
             }
-            self.side.retried[c] = retry && g[c] > was;
+            if !held {
+                self.side.retried[c] = retry && g[c] > was;
+            }
             if g[c] != was {
                 let _ = writeln!(out, "tmd3719: gain {} code A#{was} to A#{} at count A#{}{}", CHIP_NAMES[c], g[c], peak[c], if self.side.retried[c] { " (retry)" } else { "" });
             }
