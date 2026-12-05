@@ -18,6 +18,8 @@ const TO_VSF: [[f32; 4]; 3] = [
     [8.8025956e-04, -8.6659061e-04, -1.6050687e-03, 1.5079989e-03],
 ];
 
+/// The integration time `TO_VSF` and the leak were measured at, in microseconds (raw float 8 then): counts at another are scaled to it.
+const ITIME_REF: f32 = 200000.;
 /// The illuminance of E at 1 W/m² per nm (VSF RGB 1, 1, 1): 683 lm/W times the photopic curve's integral, 106.857 nm (CIE 1924 V(λ) at 1 nm). Physics, not a knob. Against the Sekonic's own lux the fit's VSF RGB gives 68000 to 71400 a unit for daylight and LEDs and 80000 for the filament (the 10° observer against the meter's 2°).
 const LUX_PER_E: f32 = 683. * 106.857;
 
@@ -217,7 +219,7 @@ fn leak(lights: &[f32; 256], width: usize, height: usize) -> [f32; 4] {
 
 /// A console line in a buffer of its own: this thread never allocates (the display's heap is the render thread's bump, reset each pass).
 struct Line {
-    buf: [u8; 256],
+    buf: [u8; 1 << 9],
     n: usize,
 }
 impl core::fmt::Write for Line {
@@ -266,7 +268,13 @@ pub extern "C" fn thread(grants: u64) -> ! {
         // The gain word: the four channels' gains as decimal digit pairs (clear, red, green, blue), the AoC's packing; exact in an f32 (under 2^24).
         let word = f[7] as u32;
         let g = [word / 1_000_000 % 100, word / 10_000 % 100, word / 100 % 100, word % 100].map(|g| g as f32);
-        let at8: [f32; 4] = core::array::from_fn(|c| f[1 + c] * libm::exp2f(8. - g[c]));
+        // WHY the test: the integration time (raw float 8, microseconds) is the AoC's word, and a report without one has no rate to read its counts by.
+        if f[8] <= 0. {
+            continue;
+        }
+        // Each count to gain 8 and to the matrix's 200 ms (the AoC integrates 1.6 s at a low DBV since the sensors process tells it the panel's, 2026-12-04): times 2^(8 − g) and 200000 / itime.
+        let rate = ITIME_REF / f[8];
+        let at8: [f32; 4] = core::array::from_fn(|c| f[1 + c] * libm::exp2f(8. - g[c]) * rate);
         let lk = leak(&lights, width, height);
         let amb: [f32; 4] = core::array::from_fn(|c| at8[c] - lk[c]);
         let rgb: [f32; 3] = core::array::from_fn(|r| (0..4).map(|c| TO_VSF[r][c] * amb[c]).sum());
@@ -275,7 +283,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
         let lux_matrix = LUX_PER_E * y;
         // The illuminance the relative white follows: the AoC's own lux (raw float 0), which reads in the dark, less the panel's own light by its share of the clear channel, f0 · (1 − c · leak / (c² + 1)), c the clear count at gain 8: f0 · ambient / clear where the count is well above one, f0 itself where it is near none (a dark screen in a dark room), C∞ between (the reciprocal softened by a count).
         let lux = f[0] * (1. - at8[0] * lk[0] / (at8[0] * at8[0] + 1.));
-        let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] * libm::exp2f(g[c] - 8.) * 4.);
+        let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] * libm::exp2f(g[c] - 8.) * 4. / rate);
         let w = weight(&quanta);
         // The illuminant's VSF RGB at unit luminance (its colour, the display's own space), its chromaticity blended toward E's (1, 1, 1) by the counts' weight: a blend of two unit-luminance triples keeps unit luminance. WHY the smooth positive part: the luminance of an estimate the leak overshot is under 0, where the weight is near 0 anyway; (x + √(x² + ε²)) / 2 keeps the ratio finite (ε 2^-24 W/m² per nm, under a hundredth of a lux) with no kink.
         let pos = |x: f32| (x + libm::sqrtf(x * x + (1. / (1u32 << 24) as f32) * (1. / (1u32 << 24) as f32))) * 0.5;
@@ -291,11 +299,11 @@ pub extern "C" fn thread(grants: u64) -> ! {
         if mode != ferros_sys::WHITE_ABSOLUTE && (said_at == 0 || ferros_sys::us_since(said_at) >= SAY_US) {
             said_at = ferros_sys::now().max(1);
             let sum = rgb[0] + rgb[1] + rgb[2];
-            let mut l = Line { buf: [0; 256], n: 0 };
+            let mut l = Line { buf: [0; 1 << 9], n: 0 };
             let _ = core::fmt::write(
                 &mut l,
                 format_args!(
-                    "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} (aoc {:.2}, matrix {:.1}) weight {:.3} ir ratio {:.3} wide/clear {:.2} leak clear {:.2} of {:.2} illuminant {:.3} {:.3} {:.3} white {:.1} cd/m2 in A#{} us\n",
+                    "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} (aoc {:.2}, matrix {:.1}) gains A#{} itime A#{} weight {:.3} ir ratio {:.3} wide/clear {:.2} leak clear {:.2} of {:.2} illuminant {:.3} {:.3} {:.3} white {:.1} cd/m2 in A#{} us\n",
                     if mode == ferros_sys::WHITE_RELATIVE { "relative" } else { "colour" },
                     raw.samples,
                     rgb[0] / sum,
@@ -303,6 +311,8 @@ pub extern "C" fn thread(grants: u64) -> ! {
                     lux,
                     f[0],
                     lux_matrix,
+                    word,
+                    f[8] as u32,
                     w,
                     f[11],
                     f[6] / f[1],

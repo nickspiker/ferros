@@ -74,6 +74,9 @@ mod gpu_layout;
 mod layered;
 /// The room's light and the display's white (preference 11; owner, 2026-12-04).
 mod ambient;
+/// The panel's brightness law, shared with the sensors process.
+mod panel;
+use panel::{brightness, brightness_f, e_light, panel_for, HBM_NITS};
 use odt::{panel_gamma, pow};
 
 use core::alloc::{GlobalAlloc, Layout};
@@ -1501,9 +1504,6 @@ fn e_code_q15() -> [u32; 3] {
     // akita's from its own profile (tools/panel-white at DBV 3175, γ 2.23, 2026-11-08): E white keeps 81.1 % of its native white's light.
     if ferros_sys::akita() { [32768, 28858, 29589] } else { [32768, 28548, 29883] }
 }
-fn e_light() -> f32 {
-    if ferros_sys::akita() { 0.811 } else { 0.801 }
-}
 
 /// The present stage's one table: a 16-bit working value (gamma 2, white = 1.0 = Q14 16384, up to 4.0 = 16× white in light) to a 10-bit panel code with 4 fraction bits (Q4, 0..16368), before the white point. One entry folds the whole display transform: the roll-off, Y/peak = tanh²(a·v), always on, with infinity on the panel's peak and `a` solved so white lands exactly on its share of it, tanh²(a) = white ÷ peak, a = atanh(√(white/peak)) (owner, 2026-10-22: at the brightest setting white is half the peak); then the panel's 1/2.19. Shared by the three channels (their curves agree within the instrument's noise); E's per-channel gains come after it. Built once, here, with f32; everything per pixel is integer.
 /// The brightness (preference 3) the one table was last built for: a brightness change builds only the present stage's tables (`odt_tables`), and the ramps (op 21), the table's one reader, build it again when it is stale (owner, 2026-11-08: 65536 tanh and pow at every 32nd of a stop of the slider, for nothing).
@@ -1600,35 +1600,6 @@ fn te2(dsi: &ferros_dsi::Dsim<DsiGrant>) {
     let _ = dsi.dcs(&[0xF0, 0xA5, 0xA5]);
 }
 
-/// The panel's brightness (DBV) against its light, measured in the 1 cm window (DISPLAY-CALIB.md, 2026-10-22): normal mode to DBV 3307; above that, high brightness mode at its full 1472 cd/m² (native white).
-const DBV_NITS: [(f32, f32); 7] = [(196.0, 1.9), (400.0, 9.2), (853.0, 49.9), (1353.0, 136.2), (2000.0, 324.6), (2600.0, 588.5), (3307.0, 984.2)];
-const HBM_NITS: f32 = 1471.9;
-/// akita's AK3B, from Google's `ak3b_brightness_capability` (not measured on this unit): normal mode DBV 209-3175 for 2-800 cd/m², high brightness mode 3176-4095 for 800-1400. ABL leaves it at DBV 1437 (read back 2026-11-08). E's share of native white (E_LIGHT) is HK3's measured one until AK3B's spectra are measured.
-const AK3B_DBV_TOP: u16 = 3175;
-const AK3B_TOP_NITS: f32 = 800.0;
-/// akita's high brightness mode peak (Google's capability, 1400 cd/m² at DBV 4095; not measured on this unit): its brightest, and the floor's reference, as husky's measured peak is.
-const AK3B_HBM_NITS: f32 = 1400.0;
-/// akita's light against DBV in normal mode, a power law: 2.23 end to end on this unit (the i1 Pro, 1.86 cd/m² at DBV 209, 802 at 3175; docs/AK3B.md), Google's two ends both held.
-const AK3B_GAMMA: f32 = 2.23;
-
-/// The panel setting that gives a native peak as close to `nits` as it has: (high brightness mode, DBV, the native peak it gives). Between measured points, log-linear.
-fn panel_for(nits: f32) -> (bool, u16, f32) {
-    if nits > DBV_NITS[6].1 {
-        return (true, 4095, HBM_NITS);
-    }
-    if nits <= DBV_NITS[0].1 {
-        return (false, DBV_NITS[0].0 as u16, DBV_NITS[0].1);
-    }
-    for w in DBV_NITS.windows(2) {
-        let ((d0, n0), (d1, n1)) = (w[0], w[1]);
-        if nits <= n1 {
-            let t = libm::logf(nits / n0) / libm::logf(n1 / n0);
-            return (false, (d0 + (d1 - d0) * t) as u16, nits);
-        }
-    }
-    (false, 3307, DBV_NITS[6].1)
-}
-
 /// The present's parameters as the render thread last set them (`present_take`), and what a pass owes the console and the glass for them.
 struct PresentState {
     bright: u8,
@@ -1677,10 +1648,13 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     // Relative (owner, 2026-12-04: "Should be no highlight headroom either"): the panel set so its full code is the room's white (the illuminance over π, `ambient::target`), the working white at full code, values above it clipped (`present::Light::Clip`); under the panel's dimmest setting (DBV 196, 1.9 cd/m²) the rest is the pixels' share. Husky's DBV table: on akita relative is colour's. Absolute and colour keep the roll-off and October's headroom (`brightness_f`).
     let (how, white, peak_e, hbm, dbv) = if wm == ferros_sys::WHITE_RELATIVE && !ferros_sys::akita() {
         let w = brightness_f(want.v).0;
-        let (hbm, dbv, native) = panel_for(w / e_light());
+        // The room's white on the panel is the ODT times the illuminant (unit luminance); its brightest channel, `pmax` of E's peak, is the one at full code (the others below it as the ODT and the illuminant give, so the panel emits the room's colour, not its native white), so the panel's E peak is the white's luminance times it.
+        let o = odt::odt();
+        let pmax = (0..3).map(|r| (0..3).map(|c| o[r][c] * want.gains[c]).sum::<f32>()).fold(0., f32::max);
+        let (hbm, dbv, native) = panel_for(w * pmax / e_light());
         let peak_e = native * e_light();
-        // WHY the min: a room brighter than the panel's top (high brightness mode, 1472 cd/m²) has nothing more to give; a scale past 1 would push the greys up to clip, changing the picture rather than its light.
-        (present::Light::Clip((w / peak_e).min(1.)), w, peak_e, hbm, dbv)
+        // WHY the min: a room brighter than the panel's top (high brightness mode, 1472 cd/m²) has nothing more to give; a scale past 1/pmax would push the white's brightest channel past full code and the greys up toward it, changing the picture's colour rather than its light.
+        (present::Light::Clip((w / peak_e).min(1. / pmax)), w, peak_e, hbm, dbv)
     } else {
         let (white, peak_e, hbm, dbv) = brightness_f(want.v);
         (present::Light::Tanh(odt::roll_off(white, peak_e)), white, peak_e, hbm, dbv)
@@ -1707,40 +1681,6 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
         clean_reset_all();
     }
     Some(PresentSet { said, b, wm, want, white, peak_e, hbm, dbv, set_us: ferros_sys::us_since(t0) })
-}
-
-/// Brightness (32nds of a stop below the brightest white, preference 3) to (white, the E peak the table lands on, the panel setting): the brightest white is half the E peak at the panel's top (owner: max white one stop under max); every 32 halve it, continuously between (owner, 2026-11-08: a continuous slider); the panel's own brightness comes down once its peak would be more than 16× white (the working format's headroom), so the codes are never wasted on light no value can reach.
-fn brightness(v: u8) -> (f32, f32, bool, u16) {
-    brightness_f(v as f32)
-}
-
-/// `brightness` for any number of 32nds of a stop, whole or not: the relative white's (ambient.rs `target`).
-fn brightness_f(v: f32) -> (f32, f32, bool, u16) {
-    // akita's AK3B by husky's law (owner, 2026-11-08: "Why are we restricting full power mode?"): the brightest white half the panel's peak (its high brightness mode, 1400 cd/m²), the panel following the brightness down to its floor, every finer step in the pixels.
-    if ferros_sys::akita() {
-        let top_e = AK3B_HBM_NITS * e_light();
-        let white = top_e * 0.5 * libm::exp2f(-v * (1. / (1 << 5) as f32));
-        // WHY the floor (owner, 2026-11-08: "guess it goes the same for both"): never under an eighth of the panel's peak light (AK3B_HBM_NITS / 8, 175 cd/m², about DBV 1590), as husky; the emission duty drops below about DBV 1280 (photodiode, about 108 cd/m², where husky's drops too). An eighth of the normal top (100 cd/m², DBV 1234) would be under it.
-        let want = (white * 16.0).min(top_e) / e_light();
-        let floor = AK3B_HBM_NITS * (1. / (1 << 3) as f32);
-        let nits = if want > floor { want } else { floor };
-        // Google's curves (panel-google-ak3b.c): normal mode a 2.2 power law to 800 cd/m² at DBV 3175; high brightness mode linear from 800 at DBV 3176 to 1400 at 4095.
-        let hbm = nits > AK3B_TOP_NITS;
-        let dbv = if hbm {
-            (AK3B_DBV_TOP as f32 + 1. + (nits - AK3B_TOP_NITS) * ((4095 - AK3B_DBV_TOP - 1) as f32 / (AK3B_HBM_NITS - AK3B_TOP_NITS))) as u16
-        } else {
-            (AK3B_DBV_TOP as f32 * libm::powf(nits / AK3B_TOP_NITS, 1. / AK3B_GAMMA)) as u16
-        };
-        return (white, nits * e_light(), hbm, dbv);
-    }
-    let top_e = HBM_NITS * e_light();
-    let white = top_e * 0.5 * libm::exp2f(-v * (1. / (1 << 5) as f32));
-    // (Until 2026-11-08 the panel never went below the normal-mode top, owner 2026-11-03; now never below an eighth of its peak, below.) Below about DBV 1246 the DDIC dims by lengthening each frame's dark window (95 % emission duty at DBV 1490 and above, about 85 % at 1236, under half at 983, measured by eye in Android), so every step under it is the pixel values' (the table and the 12-bit dither), the light's duty staying at the panel's 95 %. High brightness mode only for the steps that need more than DBV 3307 gives.
-    let want = (white * 16.0).min(top_e) / e_light();
-    // WHY the floor (the owner's, 2026-11-08: "let's be conservative ... 12.5% we cap the dim"): the panel never under an eighth of its peak light (HBM_NITS / 8, 184 cd/m², about DBV 1549), three stops under the top; below DBV 1219-1246 (108-114 cd/m²) the HK3 cuts its emission duty (measured with a photodiode, DISPLAY-CALIB.md), so every dimmer step stays in the pixels at full duty. Was DBV 3307 (984 cd/m²).
-    let floor = HBM_NITS * (1. / (1 << 3) as f32);
-    let (hbm, dbv, native) = panel_for(if want > floor { want } else { floor });
-    (white, native * e_light(), hbm, dbv)
 }
 
 /// The old present's dither, kept for the ramps (op 21) and the start-up bench's "before" (the present's own since 2026-11-12 is neon.rs `BLUE` and `TURN`: a 16 × 16 blue-noise field of every 256th of a code, its two low bits turned each phase). The ordered 4×4 dither (Bayer), in sixteenths. The table's Q4 10-bit code is a Q6 8-bit code; the threshold (×4, in 64ths) is added before the six fraction bits are dropped, so each 4×4 cell (0.2 mm at 489 ppi) carries four bits below the 8-bit code the link takes: 12 bits effective. The DQE's own dither is in shift mode (kernel `start_home`), passing these 8 bits thru untouched: two ordered dithers stacked partly cancelled into visible steps (owner's eyes, 2026-10-22).
