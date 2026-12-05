@@ -408,6 +408,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::WhiteAbsolute => "абсолютний",
         Msg::WhiteAmbient => "колір",
         Msg::WhiteRelative => "відносний",
+        Msg::RoomSetsIt => "її задає кімната",
         // ---- Developer ----
         Msg::TemporalDither => "часовий дизеринг",
         Msg::LightScope => "осцилограф світла",

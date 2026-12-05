@@ -302,7 +302,8 @@ fn look(k: usize, s: &Now) -> (f32, bool, Option<f32>, u64) {
     let off = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF);
     let sound = ferros_sys::pref(ferros_sys::PREF_SOUND);
     let (on, grey) = match ITEMS[k] {
-        Item::Brightness => (true, LIT_GREY),
+        // Greyed and off while the display's white is relative (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): the room sets the white then, and the map takes no pull on this ring (its quick.rs `bright_inert`).
+        Item::Brightness => if ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_RELATIVE { (false, OFF_GREY) } else { (true, LIT_GREY) },
         Item::Torch => match s.torch {
             None => (false, OFF_GREY * stop),
             Some(0) => (false, OFF_GREY),

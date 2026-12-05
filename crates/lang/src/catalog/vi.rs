@@ -408,6 +408,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::WhiteAbsolute => "tuyệt đối",
         Msg::WhiteAmbient => "màu",
         Msg::WhiteRelative => "tương đối",
+        Msg::RoomSetsIt => "căn phòng quyết định",
         // ---- Developer ----
         Msg::TemporalDither => "dither theo thời gian",
         Msg::LightScope => "máy soi ánh sáng",

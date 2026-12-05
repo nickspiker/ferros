@@ -702,6 +702,8 @@ messages! {
     WhiteAmbient,
     /// "relative": the white point and the white's level follow it (the model: a sheet of paper in the room's light).
     WhiteRelative,
+    /// Under the brightness slider while the white is relative, the slider greyed (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): the guide's voice, one line.
+    RoomSetsIt,
 
     // ---- Developer ----
     TemporalDither,

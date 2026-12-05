@@ -4392,7 +4392,22 @@ impl Map {
                 y += uu(7, 1);
                 split(b, &mut y);
                 // Brightness: a typed setting (typed.rs), continuous, dimmest on the left, dragged or tapped (owner, 2026-11-08: "sliders (for brightness)", "why's brightness not continuous?"); the brightness ring's tap opens this page, and its drag down sets the same preference (QUICK.md "Quick pages").
-                typed_row(self, b, &mut y, typed::BRIGHTNESS);
+                // While the display's white is relative the room sets it (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): the name, the track and the knob drawn grey at the kept value, no tap target, and the note under it; the slider answers again the moment the mode changes (quick.rs `bright_inert`).
+                if quick::bright_inert() {
+                    let what = Choice::Typed(typed::BRIGHTNESS as u8);
+                    sh.row(b, y);
+                    b.text(gut, y, small as u16, grey(), 0, tr(typed::ALL[typed::BRIGHTNESS].name));
+                    y += uu(2, 1);
+                    sh.more(b, y);
+                    let (a, z) = self.track(cx);
+                    let kr = uq >> 1;
+                    b.slider(a, z, y, kr >> 2, kr, self.slider_t(what, cx), grey(), 0, grey());
+                    sh.at(y + uu(1, 2));
+                    y += uu(4, 1);
+                    notes(b, &mut y, tr(Msg::RoomSetsIt));
+                } else {
+                    typed_row(self, b, &mut y, typed::BRIGHTNESS);
+                }
                 // The display's white (preference 11; owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"): absolute (E at the set stop, the default), the room's white point, or its white point and brightness (relative: as a sheet of paper in the room's light); estimated and applied by the display (its ambient.rs, SETTINGS.md "The display's white").
                 split(b, &mut y);
                 label(b, &mut y, tr(Msg::DisplayWhite));
@@ -8263,6 +8278,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut labels = ferros_sys::pref(ferros_sys::PREF_LABELS);
     let mut theme_seen = ferros_sys::pref(ferros_sys::PREF_THEME);
     let mut scale_seen = ferros_sys::pref(ferros_sys::PREF_SCALE);
+    let mut white_seen = ferros_sys::pref(ferros_sys::PREF_WHITE);
     let mut unlock_boot_seen = ferros_sys::pref(ferros_sys::PREF_UNLOCK_AT_BOOT);
     // The Android page's state as last drawn (allowed, accepted, what the device starts into, and Android's recovery request waiting): it changes under the keyboard (the disclaimer's agreement) and from the bridge.
     #[cfg(not(ferros_production))]
@@ -8455,6 +8471,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let tm = ferros_sys::pref(ferros_sys::PREF_THEME);
         if tm != theme_seen {
             theme_seen = tm;
+            map.draw();
+        }
+        // The display's white changed (preference 11, here or from the bridge): the brightness slider is greyed and inert while it is relative (`quick::bright_inert`), so the page is drawn again at once.
+        let wh = ferros_sys::pref(ferros_sys::PREF_WHITE);
+        if wh != white_seen {
+            white_seen = wh;
             map.draw();
         }
         // A new UI scale (preference 14, from a pinch here or from the bridge): the page laid out again at it.

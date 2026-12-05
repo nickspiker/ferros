@@ -408,6 +408,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::WhiteAbsolute => "bezwzględna",
         Msg::WhiteAmbient => "kolor",
         Msg::WhiteRelative => "względna",
+        Msg::RoomSetsIt => "ustala ją pokój",
         // ---- Developer ----
         Msg::TemporalDither => "dithering czasowy",
         Msg::LightScope => "sonda światła",

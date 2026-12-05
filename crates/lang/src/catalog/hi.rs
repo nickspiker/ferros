@@ -408,6 +408,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::WhiteAbsolute => "निरपेक्ष",
         Msg::WhiteAmbient => "रंग",
         Msg::WhiteRelative => "सापेक्ष",
+        Msg::RoomSetsIt => "कमरा इसे तय करता है",
         // ---- Developer ----
         Msg::TemporalDither => "टेम्पोरल डिदर",
         Msg::LightScope => "रोशनी स्कोप",

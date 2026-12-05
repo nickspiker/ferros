@@ -408,6 +408,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::WhiteAbsolute => "absolu",
         Msg::WhiteAmbient => "couleur",
         Msg::WhiteRelative => "relatif",
+        Msg::RoomSetsIt => "la pièce la règle",
         // ---- Developer ----
         Msg::TemporalDither => "tramage temporel",
         Msg::LightScope => "sonde de lumière",

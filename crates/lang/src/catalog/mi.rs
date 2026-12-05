@@ -408,6 +408,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::WhiteAbsolute => "pūmau",
         Msg::WhiteAmbient => "tae",
         Msg::WhiteRelative => "whakatairite",
+        Msg::RoomSetsIt => "mā te rūma e whakarite",
         // ---- Developer ----
         Msg::TemporalDither => "dither ā-wā",
         Msg::LightScope => "tirohanga rama",
