@@ -926,7 +926,14 @@ pub fn registry(out: &mut String) -> bool {
 const KEEP_OFF: &[&[u8]] = &[b"+/dev/ftm5", b"+/dev/gtx", b"+/tbn"];
 
 /// Registry properties ferros sets differently from Google's scripts: the rear spectral sensor reports every reading (`g_change_thresh=0 0`, `c1_…`), which the scope widget wants (owner, 2026-10-25).
-const OVERRIDE: &[(&[u8], &[u8])] = &[(b"  g_change_thresh=100 0.1", b"  g_change_thresh=0 0"), (b"  c1_change_thresh=100 0.1", b"  c1_change_thresh=0 0")];
+/// And the front light sensor at its highest gain in every brightness bucket (gain 11, eight times unity by its own gain ratios; Google capped it at unity and below while the panel is bright): the panel leak map (the Cal kist, 2026-12-03) lights patches too small to read at unity.
+/// The tables come in two lengths across the board scripts (five and six brightness buckets); both are rewritten.
+const OVERRIDE: &[(&[u8], &[u8])] = &[
+    (b"  g_change_thresh=100 0.1", b"  g_change_thresh=0 0"),
+    (b"  c1_change_thresh=100 0.1", b"  c1_change_thresh=0 0"),
+    (b"  max_gain_table=11 10 10 9 8 8", b"  max_gain_table=11 11 11 11 11 11"),
+    (b"  max_gain_table=11 10 10 9 8", b"  max_gain_table=11 11 11 11 11"),
+];
 
 fn replace_lines(text: &[u8], pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
