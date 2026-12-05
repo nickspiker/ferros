@@ -11731,7 +11731,7 @@ fn server(grants: u64) -> ! {
             applied = want;
             let (white, peak_e, hbm, dbv) = brightness_f(want.v);
             let t_rb = now();
-            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The room's white is never under the set stop (`ambient::target`), so the panel's peak is at least the set stop's and their white keeps its headroom.
+            // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The room's white is under the set stop only at the slider's bottom (`ambient::target`, paper with no floor), where the set stop's white (2.3 cd/m²) is far under the panel's floor peak (an eighth of HBM); elsewhere the panel's peak is at least the set stop's: either way their white keeps its headroom.
             let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
             let o = odt::odt();
             let ad = want.adapt();
