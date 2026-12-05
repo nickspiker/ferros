@@ -323,56 +323,67 @@ pub fn line(f: &Frame) -> String {
 /// The coarse sweep (2026-12-05, 07c2ebab): a 0.3 ms window (ASTEP 110) from 0 in 32 steps of 96 cycles at gain code 6; it found two dark slots, at 3.9 and 8.1 ms, narrower than its window.
 /// The fine sweep: a 0.1 ms window (ATIME 0, ASTEP 36: 37 × 2.7127 µs = 100 µs, whose analog full scale is 4 × 37 = 148 counts) in steps of 24 cycles (65 µs).
 /// Since the emission duty runs (DISPLAY-CALIB.md "Emission duty, 2026-12-05"): across the whole 8333 µs frame from the VSYNC edge, 2^7 steps (0 to 8268 µs), so both slots and their shapes are in one sweep.
-/// Gain code 7 (256x) puts the white plateau near 75 in high brightness mode (1472 cd/m2 native); at a dimmer panel the code climbs one per halving of the native light the brightness preference sets (`sweep_gain`), so the plateau stays near 40 to 75.
+/// The gain is measured, not guessed (the floor run of 2026-12-05 at a code from the brightness put the plateau at 127 of the window's 148, near the analog limit): from code 7 (256x) at a lit delay (2 ms after the edge, lit in every state swept), one code up while twice the clear count per integration stays at or under 96, so the plateau lands between 48 and 96 (`sweep_gain`).
 #[cfg(feature = "tmd3719-sweep")]
 const SWEEP_GAIN: u8 = 7;
 #[cfg(feature = "tmd3719-sweep")]
 const SWEEP_ASTEP: u16 = 36;
 #[cfg(feature = "tmd3719-sweep")]
 const SWEEP_FROM: u16 = 0;
-
-/// The sweep's gain code for the panel's native white at the brightness preference, as the display sets it with white absolute: code 7 at the panel's peak, one more per whole halving below it.
+/// The probe's delay, 737 cycles (2000 µs after the VSYNC edge).
 #[cfg(feature = "tmd3719-sweep")]
-fn sweep_gain() -> u8 {
-    let (_, peak_e, _, _) = crate::panel::brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
-    let native = peak_e / crate::panel::e_light();
-    let mut g = SWEEP_GAIN;
-    let mut n = native * 2.;
-    // WHY the bound: MOD_GAIN's top code is 11; the panel's floor (an eighth of its peak) needs 10.
-    while n <= crate::panel::HBM_NITS && g < GAIN_TOP {
-        g += 1;
-        n *= 2.;
+const SWEEP_PROBE: u16 = 737;
+/// 2^4 integrations summed at each step and at each probe.
+#[cfg(feature = "tmd3719-sweep")]
+const SWEEP_WANT: u32 = 1 << 4;
+
+/// The clear count per integration at window `w` and the sums by channel, `SWEEP_WANT` integrations summed; 0 when none came in 2^12 reads.
+#[cfg(feature = "tmd3719-sweep")]
+fn sweep_step(t: &mut Tmd3719, w: Window) -> (u32, [u32; CHIP_CHANNELS], u32, u32, [u32; 5]) {
+    let st = t.set_window(w);
+    let (mut frames, mut sums, mut reads) = (0u32, [0u32; CHIP_CHANNELS], 0u32);
+    while frames < SWEEP_WANT && reads < 1 << 12 {
+        reads += 1;
+        if let Some(f) = t.read_fifo(&mut String::new()) {
+            frames += f.frames;
+            for c in 0..CHIP_CHANNELS {
+                sums[c] = sums[c].wrapping_add(f.sums[c]);
+            }
+        }
     }
-    g
+    (frames, sums, reads, if frames == 0 { 0 } else { sums[0] / frames }, st)
+}
+
+/// The sweep's gain code: up from `SWEEP_GAIN` while the probe's clear count would stay at or under 96 at the next code.
+#[cfg(feature = "tmd3719-sweep")]
+fn sweep_gain(t: &mut Tmd3719, out: &mut String) -> u8 {
+    let mut g = SWEEP_GAIN;
+    loop {
+        t.set_gains([g; CHIP_CHANNELS]);
+        let (_, _, _, clear, _) = sweep_step(t, Window { atime: 0, astep: SWEEP_ASTEP, sync_delay: SWEEP_PROBE });
+        let _ = writeln!(out, "tmd3719: blank sweep probe: code A#{g} clear A#{clear} at A#2000 us");
+        // WHY the bound: MOD_GAIN's top code is 11 (12 to 15 reserved).
+        if clear * 2 > 96 || g >= GAIN_TOP {
+            return g;
+        }
+        g += 1;
+    }
 }
 
 #[cfg(feature = "tmd3719-sweep")]
 pub fn sweep(t: &mut Tmd3719, out: &mut String) {
     t.auto = false;
-    let code = sweep_gain();
-    let gains = [code; CHIP_CHANNELS];
-    let g = t.set_gains(gains);
+    let code = sweep_gain(t, out);
+    let g = t.set_gains([code; CHIP_CHANNELS]);
     let _ = writeln!(out, "tmd3719: blank sweep: brightness preference A#{}, white preference A#{}, every gain code A#{code}, ASTEP A#{SWEEP_ASTEP} (writes {g:?})", ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS), ferros_sys::pref(ferros_sys::PREF_WHITE));
     const STEPS: u16 = 1 << 7;
     const STEP: u16 = 24;
-    const WANT: u32 = 1 << 4;
     for k in 0..STEPS {
-        let w = Window { atime: 0, astep: SWEEP_ASTEP, sync_delay: SWEEP_FROM + k * STEP };
-        let st = t.set_window(w);
-        let (mut frames, mut sums, mut reads) = (0u32, [0u32; CHIP_CHANNELS], 0u32);
-        while frames < WANT && reads < 1 << 12 {
-            reads += 1;
-            if let Some(f) = t.read_fifo(&mut String::new()) {
-                frames += f.frames;
-                for c in 0..CHIP_CHANNELS {
-                    sums[c] = sums[c].wrapping_add(f.sums[c]);
-                }
-            }
-        }
+        let (frames, sums, reads, clear, st) = sweep_step(t, Window { atime: 0, astep: SWEEP_ASTEP, sync_delay: SWEEP_FROM + k * STEP });
         let sat = t.read(ADATA, 1).map(|a| a[0]).unwrap_or(0xFF);
         let us = (SWEEP_FROM + k * STEP) as u32 * 27127 / 10000;
         let per = |c: usize| if frames == 0 { 0 } else { sums[c] / frames };
-        let _ = writeln!(out, "tmd3719: blank sweep delay A#{us} clear A#{} (summed A#{}, A#{frames} integrations in A#{reads} reads, ASTATUS G#{sat:02X}, writes {st:?}; per integration red A#{} green A#{} blue A#{} leakage A#{} wideband A#{} ir1 A#{} ir2 A#{})", per(0), sums[0], per(1), per(2), per(3), per(4), per(5), per(6), per(7));
+        let _ = writeln!(out, "tmd3719: blank sweep delay A#{us} clear A#{clear} (summed A#{}, A#{frames} integrations in A#{reads} reads, ASTATUS G#{sat:02X}, writes {st:?}; per integration red A#{} green A#{} blue A#{} leakage A#{} wideband A#{} ir1 A#{} ir2 A#{})", sums[0], per(1), per(2), per(3), per(4), per(5), per(6), per(7));
     }
 }
 

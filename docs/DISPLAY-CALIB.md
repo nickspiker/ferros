@@ -283,6 +283,53 @@ Nothing misbehaved: no flicker or brightness change was reported by the sensor, 
 - TE2 fixed in ferros's idle mode (as Google): `te2()` to write G#51 when early exit is on, which makes the light sensor's slot dark and fixed at 0.33 ms (one cycle) instead of smeared; the sensors process's production window (3852 µs) would move with it.
 - Neither gives 100 %: the programming slot, about 0.45 ms a frame at the sensor, stays.
 
+### 5. TE2: what Google sends, what ferros sends, a proposal (desk, 2026-12-05)
+
+**Google's bytes** (`hk3_update_te2_internal`, HK3:429-490), one form for every brightness:
+U · `B0 00 42 F2` · `F2 0D` · `B0 00 01 B9` · `B9 opt` · then for opt = G#51 (fixed) `B0 00 22 B9` · `B9 0r rr 0f ff 0r rr 0f ff`, for opt = G#04 (changeable) `B0 00 1E B9` · `B9 0r rr 0f ff` · L.
+No latch (`F7 0F`) of its own; inside `hk3_set_panel_feat` (an op-mode change) the block's own latch follows.
+The edges are the mode's `te2_timing`: rising G#10 and falling G#30 in every HS mode (60 and 120 Hz) and both AOD bins, falling G#25 in NS (60 Hz op mode); nothing changes with the DBV or the brightness band (the oracle's 2, 140, 1000 nits, HBM, 3700 and dimming states all send `B9 00 10 00 30 00 10 00 30`), and `te2_timing` in sysfs is the only other writer.
+The option (`hk3_get_te2_option`, HK3:414-427): fixed in AOD, and whenever early exit is on with an auto-rate floor under 30 Hz; changeable otherwise (manual rates, the 30 Hz floor, `force_changeable_te2`).
+The oracle agrees: fixed (8 bytes at G#22) in W120_idle, IDLE_MIN10, the brightness and dimming states, AOD and ON; changeable (4 bytes at G#1E) in W60_noidle, F60_noidle, OPHZ120_HS and IDLE_MIN30; OPHZ60_NS sends `B9 00 10 00 25 00 10 00 25`.
+Read as lines (2.75 µs at 120 Hz), TE2 rises 16 lines and falls 48 lines into the panel's frame, about 44 and 132 µs.
+**The AoC's side** (SENSORS.md, husky_dvt.reg): `te2_alignment=1` (the rising edge), `sync_delay_ns=338136` for HS and `sync_delay_2_ns=828143` for NS: the light sensor's integration starts 338 µs after TE2's rise at 120 Hz.
+Measured on 2026-12-05 with TE2 fixed (steps 18 and 21), the programming slot is dark from about 260 to 490 µs after the rise: Google's 338 µs lands in it.
+So Google aligns by keeping TE2 fixed (tied to the panel's own 120 Hz cycle, not to the frames DECON sends) and starting the integration a fixed 338 µs after it; the AoC moves that delay by its own rules (its "Sync delay shouldn't be less than 0 after adjustment"), not the panel.
+**ferros's `te2()`** (payloads/display/src/main.rs, read, not changed): U · `B0 00 42 F2` · `F2 0D` · `B0 00 01 B9` · `B9 04` · `B0 00 1E B9` · `B9 00 10 00 30` · L, after every brightness change and display on; changeable always, the HS edges always.
+Its IDLE scripts set TE2 fixed as Google does, and the next `te2()` undoes it, so ferros runs its 10 Hz floor with early exit and a changeable TE2, a pairing Google never sends; that is why the slots wandered (section 4).
+
+**Proposed `te2()`** (for the display agent; one form, the option and edges by state):
+- Early exit on with a floor under 30 Hz (ferros's IDLE_10 and IDLE_1), or AOD: U · `B0 00 42 F2` · `F2 0D` · `B0 00 01 B9` · `B9 51` · `B0 00 22 B9` · `B9 00 10 00 30 00 10 00 30` · L (NS: `00 10 00 25` twice).
+- Manual rates and the 30 Hz floor: Google's changeable form, as today.
+- Sent where `te2()` is sent now, and never after an IDLE script with the other option.
+With it the slot sits at a fixed delay from TE2's rise in every state measured (0.26 to 0.49 ms at DBV 1577, 3307 and 4095, one cycle or two).
+**The sensor's sync delay** should then be a fixed value, not 0: 0 lands on TE2's rise, 0.26 ms before the slot.
+At 120 Hz: SYNC_DELAY 96 to 124 cycles (260 to 336 µs, Google's 124 at the late end), with the window inside the dark part, ASTEP up to about 70 (0.19 ms); at NS, Google's 828 µs (305 cycles), to be swept before it is used.
+tmd3719.rs `START` (1420 cycles, 3852 µs) was fitted to the wandering phase and is wrong once TE2 is fixed; the two move together.
+
+### 6. The floor again, at a lower gain (2026-12-05)
+
+The sweep now measures its gain first (a probe at 2 ms, one code up while the plateau would stay at or under 96).
+At DBV 1577 (brightness 200, normal mode, ferros's two cycles) it chose code 9: plateau 72 to 73, flat across the frame.
+The dimmer mid-frame stretch of steps 00 and 08 is gone: it was code 10 near the window's analog limit (127 of 148), not the panel.
+TE2 changeable (step 20): the same wandering pair as at every brightness, at 4.1 and 8.1 ms, to 56 %.
+TE2 fixed (step 21): two slots at 0.26 to 0.62 ms and 4.43 to 4.69 ms, flat bottoms of 29 to 30 counts, 0.52 ms below half depth, fall and rise alike as at HBM.
+Black at the same place (step 22) read 27 at code 9 in the probe (58 at code 10 across the frame: the room was lit), so the slot's 29 to 30 is the room plus at most about 3 counts of panel, 4 % of the lit level: the dark slot survives at the floor.
+This is not the November duty drop: DBV 1577 is above the knee (1213 in G#66's band table, 1219 to 1246 by photodiode), and ferros never sets the panel below about 1549; the drop itself (below the knee) was not swept.
+
+### 7. The second slice, for the display's init (for the display agent, after its step 6)
+
+- **The command:** G#BD's second byte with bit 0 clear, on the level-2 page (U `F0 5A 5A` before, L `F0 A5 A5` after, a latch `F7 0F` before L).
+  Measured alone, `BD 21 00 83 03 03` gives one cycle; the combination measured in normal mode and at HBM (steps 06 and 07) is Google's HBM set, which is the one to ship:
+  `BD 21 00 83 03 01` (early exit on) or `BD 21 80 83 03 01` (off) · `@BD+10: BD 22` (or `00`) · `@BD+82: BD 22 22 22 22` (or `00 ×4`) · `@BD+1E: BD 00 00 00 01 00 03 00 0B 00 17 00 77` (HS; NS `@BD+4E: BD 00 00 00 02 00 04 00 0A 00 16 00 76`), and in the auto-rate scripts the HBM targets and steps (HK3:739-829: 10 Hz target `@BD+12: BD 00 00 0B`, step `@BD+9E: BD 00 01 00 03 00 0B`, and the rest by HK3's HBM branches).
+  The tables come with the bit because the auto rate counts emission cycles: with one cycle a frame the normal tables would double every hold (a 10 Hz floor would come out at 5 Hz).
+- **Where:** in every script that writes `BD 21 X 83 03 Y`: POWER_ON_FEATURES, REFRESH_120 and REFRESH_60, IDLE_30, IDLE_10, IDLE_1 and IDLE_EXIT (crates/dsi/src/hk3.rs), so no latch ever carries the two-cycle value back.
+- **After a modeset:** with the feature block (DISPLAY-MODESET.md step 7, the panel's `hk3_set_panel_feat` enforce) and before the first frame; the resolution change itself (`C3`, `F2`) does not touch it.
+- **A screen off and on:** the panel only sleeps; the latched behaviour survives it (step 09: one cycle kept after a power-key off and on), while the readable registers return to the OTP's defaults (X = 01, `@BD+10` G#24, a different `@BD+1E`).
+  So after a screen on, any latch (`F7 0F`, in any script) is a risk: it may commit the OTP defaults with it (inferred, not measured).
+  Send the whole one-cycle block before the first latch after a display on, and after a reset (the power-on path's POWER_ON_FEATURES) always.
+- **Not measured yet:** flicker by eye at the floor and while the panel holds at 10 or 1 Hz in one-cycle mode; NS (60 Hz op mode).
+
 ## The ODT: VSF RGB → the panel (2026-10-24)
 
 Until today the present stage had no gamut matrix: VSF RGB went straight to the panel's primaries, with only per-channel gains putting the white at E. Greys were right (the gains are the white), colour was close but off on the red-green axis (greens leaned yellow, reds orange); blue was already right.
