@@ -596,11 +596,6 @@ fn mode_of(rate: u64, hz: u64) -> Mode {
 /// A cycle's stages, µs summed since the last line and how many: the wake, the start, the frame's wait, the stop and the sleep; said every 2^4 cycles.
 static mut CYCLE_US: [u64; 6] = [0; 6];
 
-/// The rate byte the session runs at (or was asked for).
-pub fn rate() -> u64 {
-    RATE.load(Ordering::Acquire)
-}
-
 /// Whether the session is ready (asleep until asked): a RANGE_FRAME then asks a read (`ask`).
 pub fn ready() -> bool {
     live() && mode_of(RATE.load(Ordering::Acquire), 1) == Mode::Ready
@@ -652,11 +647,6 @@ pub fn power_give(g: u64, who: u64) -> bool {
         }
     }
     false
-}
-
-/// Whether a camera open holds the module's power (the session then uses it, and keeps the switch on after the camera closes while it lives).
-pub fn camera_holds() -> bool {
-    POWER.load(Ordering::Acquire) & HOLDER_CAMERA != 0
 }
 
 /// RANGE_OPEN: the session started (its thread spawned) in the mode `hz` names, with `integration`, unless one runs or boots already: then its mode changed in place, the session and its generation kept. False when a thread could not be started.
