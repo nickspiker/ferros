@@ -686,3 +686,95 @@ pub fn dot(n: u32) {
     }
     p.present_nowait();
 }
+
+// ---------------------------------------------------------------------------
+// The install door on the glass (doorwords.rs; docs/FLASHER.md "The door on the glass"; the owner, 2026-12-06: "would be nice to show the user something in all cases if the screen is under our control. Just makes me think the phone is off."): while the door is open the kernel keeps its ring up and writes one line under it, the station the installer is at, changed by the door's events and never by a timer; on the first boot after the install, "starting ferros" until the display server takes the panel.
+
+/// The door's line, from the boot that found the door open (`door_open`) or the first boot after the install (`door_starting`); None on every other boot.
+/// The service loop's alone (the door's commands and `start_home` run there), never from an IRQ.
+static mut DOOR: Option<crate::doorwords::Screen> = None;
+
+/// The words in the ring's own colour: its amber stop.
+const WORDS_RGB: u32 = RAMP[2];
+
+/// The report page's word that says the last session stored `init` thru the open door (`door`), tagged as the ring's length is, so the boot after the install knows it is the first with `init`: DRAM, so it survives the installer's restart and not a power-on.
+const INSTALLED_AT: usize = crate::platform::RAMOOPS_RESULT + 0x2D8;
+/// "DOORSHUT", little endian.
+const INSTALLED_TAG: u64 = 0x5455_4853_524F_4F44;
+
+/// The band the line is written in, from the panel and the ring (no fixed pixels): its height a 64th of the panel's (the Pro's 2992 rows give 46, the atlas's own size; the 8a's 2400 give 37), its top one line below the ring's outer edge.
+fn words_band(p: &Panel) -> (usize, usize) {
+    let g = ring(p);
+    let h = p.rows >> 6;
+    ((g.cy + g.lanes[1].1) as usize + h, h)
+}
+
+/// The line drawn and pushed, the numbers in the device's base (tatau, as the glass console writes them), unless the display server holds the panel (a development build's FERROS_DOOR_OPEN on an installed device: the server's screen is the person's) or there is no panel.
+fn door_draw(s: &crate::doorwords::Screen) {
+    let Some(c) = (unsafe { (*CHECKLIST.0.get()).as_ref() }) else {
+        return;
+    };
+    if crate::process::running(b"display") {
+        return;
+    }
+    let f = tatau::Fmt::current(tatau::Style::Glyphs);
+    let t = core::cell::RefCell::new(alloc::string::String::new());
+    s.say(&mut |w: &str| t.borrow_mut().push_str(w), &mut |n: u32| {
+        let _ = ferros_glass::Num::Index(n as u64).person(&mut *t.borrow_mut(), f);
+    });
+    let (top, h) = words_band(&c.panel);
+    surface(&c.panel).centred(top, h, &[t.borrow().as_str()], WORDS_RGB, 0);
+    c.panel.present_nowait();
+}
+
+/// The door found open at boot (service.rs `start_home`, no `init` in the vault): "ferros is installing; leave it plugged in", or "ferros's vault, started" when the vault opened (the boot after the carve).
+pub fn door_open(vault: bool) {
+    let mut s = crate::doorwords::Screen::new(crate::doorwords::Station::Installing);
+    s.event(crate::doorwords::Event::Open { vault });
+    unsafe { *(&raw mut DOOR) = Some(s) };
+    door_draw(&s);
+}
+
+/// Whether the door's line is up and still moving (open and `init` not yet in): the store's commands are read as its events only then.
+pub fn door_up() -> bool {
+    use crate::doorwords::Station::{Installed, Starting};
+    unsafe { (*(&raw const DOOR)).is_some_and(|s| s.station != Installed && s.station != Starting) }
+}
+
+/// A door event (install.rs `command`, and the store's commands while the door is open, service.rs): the line redrawn when it changed; `init`'s put leaves the report page's mark for the next boot's "starting ferros".
+pub fn door(e: crate::doorwords::Event) {
+    if !door_up() {
+        return;
+    }
+    let Some(s) = (unsafe { (*(&raw mut DOOR)).as_mut() }) else { return };
+    if !s.event(e) {
+        return;
+    }
+    if s.station == crate::doorwords::Station::Installed {
+        unsafe {
+            core::ptr::write_volatile(INSTALLED_AT as *mut u64, INSTALLED_TAG);
+            core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) INSTALLED_AT as u64);
+        }
+    }
+    let s = *s;
+    door_draw(&s);
+}
+
+/// Whether the last session stored `init` thru the open door, read once and cleared (service.rs `start_home`, every boot), so only the first boot after the install says "starting ferros".
+pub fn installed_take() -> bool {
+    unsafe {
+        let yes = core::ptr::read_volatile(INSTALLED_AT as *const u64) == INSTALLED_TAG;
+        if yes {
+            core::ptr::write_volatile(INSTALLED_AT as *mut u64, 0);
+            core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) INSTALLED_AT as u64);
+        }
+        yes
+    }
+}
+
+/// The first boot after the install, init about to start: "starting ferros" under the ring, left there for the display server to draw over (it takes the panel at its start; nothing clears the ring before it).
+pub fn door_starting() {
+    let s = crate::doorwords::Screen::new(crate::doorwords::Station::Starting);
+    unsafe { *(&raw mut DOOR) = Some(s) };
+    door_draw(&s);
+}

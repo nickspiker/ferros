@@ -756,6 +756,10 @@ pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &
         return Err(Stop::Release(format!("capsules for {}", board.product)));
     }
     arts.sort_by_key(|a| a.name == "init");
+    // The count first, for the device's line under its ring ("storing ferros's programs: 12 of 21"); a kernel before the op refuses it, and the line then counts the puts so far: words on the device's glass, never a reason to stop.
+    if let Err(e) = door.programs(arts.len() as u32) {
+        r.ev(Ev::info("capsules", "the device's screen counts the programs as they come: {}").t(&door_stop("capsules")(e).to_string()));
+    }
     for a in &arts {
         let bytes = crate::release::file(base_url, a).map_err(Stop::Computer)?;
         let kind = crate::release::capsule_of(&bytes).map_err(|why| Stop::Mismatch { step: "capsules", why: format!("{}: {why}", a.name) })?;

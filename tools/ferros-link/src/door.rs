@@ -270,6 +270,14 @@ pub async fn threads(link: &UsbLink) -> Result<String, Error> {
     call(link, Op::Read, &[7]).await.map(|w| String::from_utf8_lossy(&w).into_owned())
 }
 
+/// Write [13]: how many capsules are about to be stored, so the device's line under its ring counts them as "storing ferros's programs: 12 of 21" (docs/FLASHER.md "The door on the glass").
+/// A kernel before the op answers that it does not take it (status 3), which the caller lets pass: the line then counts the puts so far.
+pub async fn programs(link: &UsbLink, n: u32) -> Result<(), Error> {
+    let mut p = vec![13u8];
+    p.extend_from_slice(&n.to_le_bytes());
+    call(link, Op::Write, &p).await.map(|_| ())
+}
+
 /// The bytes of a boot image one update piece carries (Write [9]): 1 MiB, inside the kernel's large-command region (6 MiB, ptlink.rs `BIG`) with room to spare, about a third of a second on the wire.
 pub const UPDATE_PIECE: usize = 1 << 20;
 

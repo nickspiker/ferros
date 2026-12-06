@@ -148,6 +148,10 @@ pub trait Door {
     fn update_state(&mut self) -> Result<UpdateState, DoorError> {
         Err("this door has no A/B updater".into())
     }
+    /// How many capsules are about to be stored (Write [13]), for the device's line under its ring; a door without it (a kernel before the op, a test door) takes it as said.
+    fn programs(&mut self, _n: u32) -> Result<(), DoorError> {
+        Ok(())
+    }
 }
 
 /// The door over USB (ferros-link), one session held for the station; every exchange under ferros-link's `door::DEADLINE`.
@@ -229,5 +233,8 @@ impl Door for LinkDoor {
     fn update_state(&mut self) -> Result<UpdateState, DoorError> {
         let s = self.rt.block_on(ferros_link::door::update_state(&self.link)).map_err(link_err)?;
         Ok(UpdateState { phase: s.phase, got: s.got, size: s.size, release: s.release, running: s.running, arg: s.arg, booted: s.booted, image: s.image, words: s.words })
+    }
+    fn programs(&mut self, n: u32) -> Result<(), DoorError> {
+        self.rt.block_on(ferros_link::door::programs(&self.link, n)).map_err(link_err)
     }
 }

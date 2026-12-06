@@ -1867,7 +1867,13 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
     // With `init` stored, the path below.
     // husky too since 2026-11-18 (the owner's fresh start of both devices): before, a husky vault without init came up with no USB at all.
     let bare = vault(|| store.as_mut().and_then(|s| s.get_by_key("init").ok().flatten())).is_none();
+    // The last session stored `init` thru the open door (checklist.rs `installed_take`, read and cleared every boot): this is the first boot after the install.
+    let after_install = crate::checklist::installed_take();
     if bare {
+        // The install door open (install.rs `State::open`): its line under the ring until init is in (checklist.rs `door_open`; docs/FLASHER.md "The door on the glass").
+        if crate::install::State::read(store).open() {
+            crate::checklist::door_open(store.is_some());
+        }
         #[cfg(ferros_usb_capsule)]
         // Without a vault there is no ira and so no oracle secret: the capsule is checked by its signature and runs without an ihi (spawn_capsule would refuse it: "no ira: no system secret, no ihi", the first akita boots, 2026-11-06).
         // In a production build too (`spawn_carried`, docs/FLASHER.md "Production images", 2026-12-04): this is the install door's USB on a fresh device.
@@ -1922,6 +1928,10 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
         return true;
     };
     let sealed = seals_for_launch(store);
+    // The first boot after the install: "starting ferros" under the ring until the display server, which init starts, takes the panel (checklist.rs `door_starting`).
+    if after_install {
+        crate::checklist::door_starting();
+    }
     // The vault process first (VAULT-OUT.md, decision 0), so it is serving when the processes init starts ask for what they keep; until it is, the kernel's vault answers them. From the capsule the kernel image carries (FERROS_VAULT_CAPSULE at build), else the `vault` entry of the kernel's own vault (kept by the kernel: never forwarded, never moved). Neither: every store call is the kernel's vault's, as before.
     let mut vault_up = false;
     if !VAULT_CARRIED.is_empty() {
@@ -4330,6 +4340,17 @@ pub fn run(mut b: Boot) -> ! {
             // And the install door (install.rs, docs/FLASHER.md "The install door"): its own ops, which answer their state always and act only while the door is open, and the store's put, get, list and remove while it is open.
             let door = cmd.cap == cap_door || (cfg!(ferros_production) && cmd.cap == cap_store && store_door_op(cmd.op, cmd.params) && crate::install::State::read(&mut store).open());
             let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door;
+            // The install door's line under the ring (checklist.rs `door`, doorwords.rs): a store command taken while it is up is the installer's firmware or programs station, said as it arrives.
+            if open && cmd.cap == cap_store && crate::checklist::door_up() {
+                let sop = match cmd.op {
+                    ferros_pt::Op::Read => crate::doorwords::StoreOp::Read,
+                    ferros_pt::Op::Write => crate::doorwords::StoreOp::Write,
+                    ferros_pt::Op::Exec => crate::doorwords::StoreOp::Exec,
+                };
+                if let Some(e) = crate::doorwords::store_event(sop, cmd.params) {
+                    crate::checklist::door(e);
+                }
+            }
             if !open {
                 queue_pt_response(&mut pt_out_data, b"closed: a production build answers only a reboot, a plain DIAG, a kist offered to stow and, while the device is not installed, the install door over USB\n");
             } else if cmd.cap == cap_door {

@@ -343,7 +343,8 @@ pub fn adopt(cntfrq: u64, rep: &mut alloc::vec::Vec<u8>) -> Option<Panel> {
     const BG: u32 = 0x0000_0000;
     let contig_rows = contig / (stride * 4);
     // Already black (the hv's gate cleared it and drew only what ready.rs `erase` takes off): the clear is skipped. It is 16 MB of uncached word writes, ~420 ms of the press-to-ring time on the hv path (`diag boot`, 2026-10-27).
-    let keep = KEEP_PIXELS.load(core::sync::atomic::Ordering::Relaxed);
+    // Never when the layer was just re-pointed at ferros's own framebuffer: the hv's gate cleared ABL's splash, not that one, which holds whatever DRAM held.
+    let keep = KEEP_PIXELS.load(core::sync::atomic::Ordering::Relaxed) && own == 0;
     for i in 0..if keep { 0 } else { contig_rows * stride } {
         wr(phys0 as usize + i * 4, BG);
     }

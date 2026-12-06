@@ -173,6 +173,9 @@ mod ready;
 // Bring-up checklist on the panel: red until done, green once done.
 #[cfg(feature = "pixel8")]
 mod checklist;
+// The install door's line under the ring: its words and the events that move it, host-tested (docs/FLASHER.md "The door on the glass").
+#[cfg(feature = "pixel8")]
+mod doorwords;
 mod text;
 
 // UFS-backed vault Device (windowed onto the ferros partition), used by shim::entry_genesis.
@@ -2211,9 +2214,9 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     board::detect(dtb_addr);
     platform::pstore(if board::akita() { b"ferros: board akita\n" as &[u8] } else { b"ferros: board husky\n" });
     // akita's ABL leaves its splash at G#FAC0_0000, outside the regions the display engine's fence lets it read (s2mpu::fence_dpu: display-fb and display-phases, one GiB lower): fenced at the service's start, every scan-out read of it was refused and the panel went black a few frames into the boot (2026-11-06). So akita draws into ferros's own framebuffer from the first adoption (the layer re-pointed at display-fb; translation is off on a cold boot).
-    if board::akita() {
-        display::use_own_fb(true);
-    }
+    // husky's ABL leaves its splash at the same G#FAC0_0000, outside the fence too: its HK3 panel holds the last frame it was sent, so nothing went black at the fence, but every frame sent after it (the ring's wedges drawn on the service core, BOOT.md "The boot ring"; the install door's words) was refused and never reached the glass.
+    // Both boards now draw into ferros's own framebuffer from the first adoption (2026-12-06).
+    display::use_own_fb(true);
     board::probe(1);
     platform::pstore_prev_handoff();
     platform::mark_trail(0);

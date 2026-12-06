@@ -19,6 +19,11 @@ pub fn ascent() -> i32 {
     u16at(4) as i32
 }
 
+/// A line's height as the atlas was rasterised (ascent less descent, build.rs `text_atlas`): what `Surface::centred` scales from.
+pub fn line_height() -> i32 {
+    u16at(6) as i32
+}
+
 struct Glyph {
     advance: i32,
     xmin: i32,
@@ -116,15 +121,93 @@ impl Surface {
                     }
                 }
             }
-            // Then the ground under the whole row, and the row onto the surface: light over the ground is α less darkness, back to 8 bits.
-            let p = unsafe { self.fb.add((top as usize + by) * self.stride + x as usize) };
-            for (bx, &a) in acc.iter().enumerate() {
-                let px = under(a, ground);
-                let light = |s: u32| (((px >> (3 * D)) - ((px >> s) & ONE)) >> 8) << (s / 2);
-                // SAFETY: the box lies inside the surface (asserted above), so (top + by, x + bx) is a pixel of the framebuffer.
-                unsafe { core::ptr::write_volatile(p.add(bx), (light(2 * D) | light(D) | light(0)) as u32) };
-            }
+            // SAFETY: the box lies inside the surface (asserted above).
+            unsafe { self.row_out(x as usize, top as usize + by, &acc, ground) };
         }
         pen
+    }
+
+    /// The ground under a composed row `acc`, and the row onto the surface from (`x`, `y`): light over the ground is α less darkness, back to 8 bits.
+    /// SAFETY: the caller has the row inside the surface: `x + acc.len()` at most the width, `y` below the height.
+    unsafe fn row_out(&self, x: usize, y: usize, acc: &[u64], ground: u64) {
+        let p = unsafe { self.fb.add(y * self.stride + x) };
+        for (bx, &a) in acc.iter().enumerate() {
+            let px = under(a, ground);
+            let light = |s: u32| (((px >> (3 * D)) - ((px >> s) & ONE)) >> 8) << (s / 2);
+            // SAFETY: (y, x + bx) is a pixel of the framebuffer, by the caller's promise.
+            unsafe { core::ptr::write_volatile(p.add(bx), (light(2 * D) | light(D) | light(0)) as u32) };
+        }
+    }
+
+    /// A line of text `h` pixels tall across the whole width of the surface from row `top`, centred: the strings `runs` in `rgb` over the opaque `ground`, the atlas scaled from its own line height (`line_height`) to `h`, so the caller sizes text from the panel and never in fixed pixels (AGENT.md "Dimensional Units").
+    /// Every pixel of the band is written once, so a shorter line drawn over a longer one leaves nothing of it; the glyphs front to back as `line`, each pixel's coverage sampled bilinearly from the atlas.
+    /// The band must lie inside the surface (`top + h` at most its height): outside it is the caller's bug and panics.
+    pub fn centred(&self, top: usize, h: usize, runs: &[&str], rgb: u32, ground: u32) {
+        assert!(h > 0 && top + h <= self.height, "text band outside the surface");
+        let w = self.width;
+        // Q16 atlas pixels per surface pixel: the atlas's line height over the band's.
+        let step = ((line_height() as i64) << 16) / h as i64;
+        let mut glyphs = alloc::vec::Vec::new();
+        let mut pen = 0i32;
+        for s in runs {
+            for c in s.chars() {
+                let Some(g) = glyph(c).or_else(|| glyph('?')) else {
+                    continue;
+                };
+                // Its bitmap's left column and top row in the atlas's own line, the pen at 0.
+                let (gx0, gy0) = (pen + g.xmin, ascent() - g.h as i32 - g.ymin);
+                pen += g.advance;
+                glyphs.push((gx0, gy0, g));
+            }
+        }
+        // The line's width on the surface; centred in the band (a line wider than the band starts left of it, and its ends are cut by the column check below).
+        let lw = ((pen as i64) << 16) / step;
+        let left = (w as i64 - lw) / 2;
+        // The atlas's coverage at (x, y) of a glyph's bitmap: nothing outside it.
+        let cov = |g: &Glyph, x: i64, y: i64| -> i64 {
+            // WHY: the bilinear sample reaches one atlas pixel past each edge of the glyph's bitmap, and the sampled point can fall anywhere in the band's row.
+            // PROOF: without it `g.off + y * g.w + x` would read another glyph's coverage, or past the atlas's end for the last glyph.
+            if x < 0 || y < 0 || x >= g.w as i64 || y >= g.h as i64 {
+                return 0;
+            }
+            ATLAS[g.off + y as usize * g.w + x as usize] as i64
+        };
+        let ground = layer(ground, ONE);
+        let mut acc = alloc::vec![0u64; w];
+        for by in 0..h {
+            acc.fill(0);
+            // The band's row centre in the atlas's line, Q16, less half an atlas pixel so the sample sits between the pixel centres around it.
+            let sy = ((2 * by as i64 + 1) * step >> 1) - (1 << 15);
+            for (gx0, gy0, g) in &glyphs {
+                let gy = sy - ((*gy0 as i64) << 16);
+                // WHY: a glyph's rows come from the font's metrics, not from the band, so a row of the band can fall wholly above or below a glyph.
+                // PROOF: skipped here, every sample of the row would be read and come out 0 (the `cov` check): the skip only saves the work.
+                if gy < -(1 << 16) || gy >= (g.h as i64) << 16 {
+                    continue;
+                }
+                let (y0, fy) = (gy >> 16, gy & 0xFFFF);
+                // The band's columns the glyph's bitmap covers, one more each side for the sample's reach.
+                let c0 = left + (((*gx0 as i64 - 1) << 16) / step);
+                let c1 = left + (((*gx0 as i64 + g.w as i64 + 1) << 16) / step) + 1;
+                for bx in c0..c1 {
+                    // WHY: a glyph near the band's ends can reach past them (a line wider than the panel, a glyph's negative xmin at the left).
+                    // PROOF: without it `acc[bx]` panics on a negative column cast to usize, or on one past the width.
+                    if bx < 0 || bx >= w as i64 {
+                        continue;
+                    }
+                    let gx = ((2 * (bx - left) + 1) * step >> 1) - (1 << 15) - ((*gx0 as i64) << 16);
+                    let (x0, fx) = (gx >> 16, gx & 0xFFFF);
+                    let top_row = cov(g, x0, y0) * ((1 << 16) - fx) + cov(g, x0 + 1, y0) * fx;
+                    let bottom_row = cov(g, x0, y0 + 1) * ((1 << 16) - fx) + cov(g, x0 + 1, y0 + 1) * fx;
+                    // Coverage 0..255 in Q32, back to 0..255 and widened by 257 so 255 is ONE.
+                    let a = ((top_row * ((1 << 16) - fy) + bottom_row * fy) >> 32) as u64 * 257;
+                    if a != 0 {
+                        acc[bx as usize] = under(acc[bx as usize], layer(rgb, a));
+                    }
+                }
+            }
+            // SAFETY: the band lies inside the surface (asserted above) and `acc` is its width.
+            unsafe { self.row_out(0, top + by, &acc, ground) };
+        }
     }
 }

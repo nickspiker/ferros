@@ -4,7 +4,7 @@
 //! A development build follows the same rule and keeps its full bridge besides; FERROS_DOOR_OPEN=1 at build (development only, refused with FERROS_PRODUCTION) opens it whatever the device holds, to test the ops on an installed device.
 //!
 //! The ops (PT cap `ferros.install.door`, ferros_pt::command::caps::DOOR), each answered [status][...]: 0 done, 1 the door is shut, 2 refused (words follow), 3 a request not as below, 4 the flash refused a read or a write.
-//! - Read [0]: the door's state, answered whatever it is: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita)][words].
+//! - Read [0]: the door's state, answered whatever it is: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita), 6-7 the bootloader's lock as ABL told this boot (0 not known, 1 locked, 2 unlocked, 3 not understood)][words].
 //! - Read [1][name]: a partition by its GPT name, on any LU → [0][LU u8][first LBA u64 LE][last LBA u64 LE].
 //! - Read [2][first block u64 LE][blocks u32 LE][name]: blocks of a partition by name, from its own block `first`, at most `READ_MOST` → [0][the bytes].
 //! - Read [3]: LU 0's GPT, both ends → [0][head blocks u32 LE][tail's first LBA u64 LE][head: LBA 0 to the first usable][tail: past the last usable to the backup header].
@@ -13,6 +13,7 @@
 //! - Exec [5][capsule]: install a masked capsule (the gate and the sandbox checker once, its seal into the vault's `sealed` list), as the development SEAL does with a staged one → [0][seal 32].
 //! - Read [6]: the processes, typed (process.rs `status_records`) → [0][per process: state u8 (0 alive, not petting its watchdog; 1 running, petting it; 2 ending; 3 held), flags u8 (bit 0 a kist), name length u8, name].
 //! - Read [7]: the processes and their threads in words, as `diag threads` → [0][words].
+//! - Write [13][capsules u32 LE]: how many capsules the installer is about to store, for the line under the ring (docs/FLASHER.md "The door on the glass": "storing ferros's programs: 12 of 21") → [0]; without it the line counts the puts so far.
 //! The development `store` op (put, get, list, remove) is also answered while the door is open (service.rs), for the release's capsules and values.
 //!
 //! The update ops (the A/B updater, update.rs; docs/FLASHER.md "Updating while locked" (a)) are answered whatever the door's state, an installed device's above all: they take only a release the ferros key signed and the boot image it names, and nothing is written before the person's approve on the device's attest screen.
@@ -120,7 +121,12 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
     let which = params.first().copied();
     if op == ferros_pt::Op::Read && which == Some(0) {
         let board = if crate::board::akita() { 2u8 } else { 1 };
-        let bits = state.partition as u8 | (state.vault as u8) << 1 | (state.init as u8) << 2 | (cfg!(ferros_door_open) as u8) << 3 | board << 4;
+        // The bootloader's lock as ABL told this boot (bootlock.rs `STATE`, its device byte: 1 locked, 2 unlocked, 3 not understood), 0 when no bootconfig was read (a reload): the installer tells an installed device still unlocked to lock (ferros-link `State::locked`).
+        let lock = match crate::bootlock::STATE.load(core::sync::atomic::Ordering::Relaxed) {
+            s if s == crate::process::FACT_UNKNOWN => 0u8,
+            s => (s & 3) as u8,
+        };
+        let bits = state.partition as u8 | (state.vault as u8) << 1 | (state.init as u8) << 2 | (cfg!(ferros_door_open) as u8) << 3 | board << 4 | lock << 6;
         let mut r = alloc::vec![if state.open() { 0 } else { 1 }, bits];
         r.extend_from_slice(if cfg!(ferros_door_open) {
             b"open: the development override (FERROS_DOOR_OPEN)".as_slice()
@@ -141,6 +147,10 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
     }
     if !state.open() {
         return say(SHUT, "the install door is shut: this device is installed");
+    }
+    // The line under the ring (checklist.rs `door`, doorwords.rs): the station this command belongs to, said as it arrives.
+    if let Some(e) = screen_event(op, which, rest) {
+        crate::checklist::door(e);
     }
     match (op, which) {
         (ferros_pt::Op::Read, Some(1)) => {
@@ -204,7 +214,25 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
             crate::process::threads_report(&mut r);
             r
         }
+        // The count was taken as the line's event above (`screen_event`); the answer only says so.
+        (ferros_pt::Op::Write, Some(13)) if rest.len() == 4 => alloc::vec![DONE],
+        (ferros_pt::Op::Write, Some(13)) => say(MALFORMED, "[13][capsules u32 LE]"),
         _ => say(MALFORMED, "not one of the door's ops"),
+    }
+}
+
+/// A door op as the line's event (doorwords.rs): a partition by name (Read [1], [2]), the table (Read [3], Write [4]), a seal (Exec [5]), the installer's count (Write [13]); None for the rest, and for a request not as the op takes it (its own arm answers that).
+fn screen_event(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<crate::doorwords::Event<'_>> {
+    use crate::doorwords::Event;
+    use ferros_pt::Op::{Exec, Read, Write};
+    match (op, which) {
+        (Read, Some(1)) => Some(Event::Partition(rest)),
+        // WHY: the name follows the block and the count; a shorter request is refused by its own arm.
+        (Read, Some(2)) if rest.len() >= 12 => Some(Event::Partition(&rest[12..])),
+        (Read, Some(3)) | (Write, Some(4)) => Some(Event::Table),
+        (Exec, Some(5)) => Some(Event::Seal),
+        (Write, Some(13)) if rest.len() == 4 => Some(Event::Programs(u32::from_le_bytes(rest.try_into().unwrap()))),
+        _ => None,
     }
 }
 
