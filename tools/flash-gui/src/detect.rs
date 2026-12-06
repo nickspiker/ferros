@@ -74,7 +74,7 @@ fn bootloader_model(f: &usb::Found) -> String {
     let open = HOLD.lock();
     if open.as_deref().copied().unwrap_or(false) {
         let last = LAST.lock().map(|l| l.clone()).unwrap_or_default();
-        return if last.is_empty() { "a bootloader".into() } else { last };
+        return if last.is_empty() { "a Pixel".into() } else { last };
     }
     let product = Usb::open(f)
         .ok()
@@ -83,7 +83,7 @@ fn bootloader_model(f: &usb::Found) -> String {
     let product = product.trim();
     let model = match Board::for_product(product) {
         Some(b) => b.model,
-        None if product.is_empty() => "a bootloader".into(),
+        None if product.is_empty() => "a Pixel".into(),
         None => product.to_string(),
     };
     if let Ok(mut l) = LAST.lock() {

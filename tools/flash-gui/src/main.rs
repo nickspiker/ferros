@@ -186,8 +186,8 @@ const REPLUG: &str = "Unplug the device and plug it back in when that's done.";
 const AWAY: &str = "Put it back on the cable in its bootloader when it's up (power off, then hold power and volume down).";
 /// The unlock's own warning, the guide's words.
 /// The device's own prompts at the unlock and the lock (Google's bootloader on the Pixel 8: the choice moved with the volume keys, taken with power; the owner at the unlock station, 2026-12-06).
-const UNLOCK_KEYS: &str = "The device restarts into its bootloader and asks on its own screen. Press Volume Up until it says Unlock the bootloader, then press Power. It wipes and restarts; leave it plugged in.";
-const LOCK_KEYS: &str = "The device asks on its own screen. Press Volume Up until it says Lock the bootloader, then press Power. It wipes once more and starts ferros; leave it plugged in.";
+const UNLOCK_KEYS: &str = "The device restarts into its bootloader and will ask on its own screen. Press Volume Up until it says Unlock the bootloader, then press Power. It wipes and restarts; leave it plugged in.";
+const LOCK_KEYS: &str = "The device will ask on its own screen once it restarts. Press Volume Up until it says Lock the bootloader, then press Power. It wipes once more and starts ferros; leave it plugged in.";
 const DONE: &str = "ferros is on. The device boots to its attest screen.";
 /// The update road's words: the approve, what follows it, the restart.
 const APPROVE: &str = "Approve the update on the device's screen: type your handle there.";
