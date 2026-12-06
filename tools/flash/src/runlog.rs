@@ -90,7 +90,7 @@ impl Ev {
         self
     }
 
-    /// How severe: the GUI sends a consented report at a failure (tools/flash-gui).
+    /// How severe: the level the reader shows; the window sends the whole run at its end when the box is ticked (tools/flash-gui), never by level.
     pub fn level(&self) -> Level {
         self.level
     }
