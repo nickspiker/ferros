@@ -165,7 +165,7 @@ const UNLOCK_KEYS: &str = "The device restarts into its bootloader and asks on i
 const LOCK_KEYS: &str = "The device asks on its own screen. Press Volume Up until it says Lock the bootloader, then press Power. It wipes once more and starts ferros; leave it plugged in.";
 const DONE: &str = "ferros is on. The device boots to its attest screen.";
 /// The erase, said on the welcome above "Install ferros", whose press is the consent (the owner, 2026-12-05 night).
-const ERASE_WARNING: &str = "Everything on the device is erased. Make sure anything you want to keep is off it before you press Install.";
+const ERASE_WARNING: &str = "Installing erases the device: every app, photo and file on it goes. Copy off anything you want to keep, then press Install.";
 
 /// The box as it stands, read by the panic hook as well as the window: true while it is ticked, and then the whole run is sent at its end.
 static CONSENT: AtomicBool = AtomicBool::new(false);

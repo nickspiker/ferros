@@ -13,6 +13,8 @@ pub trait Transport {
 }
 
 /// The only partitions the tool ever writes thru fastboot: the two boot slots and the custom AVB key the lock needs (ferros's own files, from the signed release), and the base from Google's factory image (docs/FLASHER.md "The installer": the bootloader and radio bundles, the partitions the bootloader hands ferros its device tree and bootconfig from, the verified-boot chain, and `super` with vendor). Never userdata, never a calibration partition.
+/// The writable partitions a Pixel keeps in two slots, flashed as `<name>_a` or `<name>_b`.
+pub const SLOTTED: &[&str] = &["init_boot", "dtbo", "vendor_kernel_boot", "pvmfw", "vendor_boot", "vbmeta", "vbmeta_system", "vbmeta_vendor"];
 pub const WRITABLE: &[&str] = &[
     "boot_a",
     "boot_b",
@@ -231,7 +233,9 @@ impl<T: Transport> Fastboot<T> {
 
     /// Flash what was downloaded to `part`, one of `WRITABLE`.
     pub fn flash(&mut self, part: &str) -> Result<Okay, Error> {
-        if !WRITABLE.contains(&part) {
+        // A slotted partition is named with `_a` or `_b` (the base station names them so since 2026-12-06, as Google's client does from has-slot): allowed for the names a Pixel slots (`SLOTTED`), never for bootloader, radio, super or the key, which have no slot and would be a stranger's name with a suffix.
+        let bare = part.strip_suffix("_a").or_else(|| part.strip_suffix("_b")).filter(|b| SLOTTED.contains(b)).unwrap_or(part);
+        if !WRITABLE.contains(&bare) {
             return Err(Error::Refused(format!(
                 "`{part}` is not a partition this tool writes"
             )));
@@ -434,8 +438,9 @@ mod tests {
         for p in [
             "userdata",
             "metadata",
-            "vendor_boot_a",
             "bootloader_a",
+            "super_a",
+            "userdata_a",
             "persist",
             "efs",
         ] {

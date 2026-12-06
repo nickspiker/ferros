@@ -109,7 +109,7 @@ fn say(log: &Log, ev: Ev, words: &str) {
 }
 
 /// The erase warning, said once at the start before the run's one typed yes (the window says the same above its Install ferros).
-const ERASE_WARNING: &str = "Everything on the device is erased. Make sure anything you want to keep is off it before you type yes.";
+const ERASE_WARNING: &str = "Installing erases the device: every app, photo and file on it goes. Copy off anything you want to keep, then type yes.";
 
 fn ask(question: &str) -> bool {
     print!("{question} Type yes to go on: ");
