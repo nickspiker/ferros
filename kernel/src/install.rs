@@ -14,6 +14,13 @@
 //! - Read [6]: the processes, typed (process.rs `status_records`) → [0][per process: state u8 (0 alive, not petting its watchdog; 1 running, petting it; 2 ending; 3 held), flags u8 (bit 0 a kist), name length u8, name].
 //! - Read [7]: the processes and their threads in words, as `diag threads` → [0][words].
 //! The development `store` op (put, get, list, remove) is also answered while the door is open (service.rs), for the release's capsules and values.
+//!
+//! The update ops (the A/B updater, update.rs; docs/FLASHER.md "Updating while locked" (a)) are answered whatever the door's state, an installed device's above all: they take only a release the ferros key signed and the boot image it names, and nothing is written before the person's approve on the device's attest screen.
+//! - Write [8][the release document]: offered (checked against the ferros key, read for this board) → [0][words] or [2][why].
+//! - Write [9][byte u64 LE][bytes]: a piece of its boot image, in order → [0][bytes taken so far u64 LE] or [2][why]. The last piece makes it whole, and the kernel checks it before it answers (Read [11] then says READY or REFUSED and why).
+//! - Exec [10]: ask for the approve on the attest screen, once the image is checked (only while a person is present on a bound device) → [0][words] or [2][why]. The write, the read back and the switch follow the attest; the restart is a reboot after.
+//! - Read [11]: the update's state (update.rs `state`) → [0][the record].
+//! - Exec [12]: the stage dropped → [0], or [2] while it is being checked or written.
 
 use alloc::vec::Vec;
 
@@ -128,10 +135,13 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
         });
         return r;
     }
+    let rest = &params[params.len().min(1)..];
+    if let Some(r) = update_op(op, which, rest) {
+        return r;
+    }
     if !state.open() {
         return say(SHUT, "the install door is shut: this device is installed");
     }
-    let rest = &params[params.len().min(1)..];
     match (op, which) {
         (ferros_pt::Op::Read, Some(1)) => {
             let Some(name) = core::str::from_utf8(rest).ok().filter(|n| !n.is_empty() && n.len() <= 36) else { return say(MALFORMED, "a partition's name, ASCII, up to 36 bytes") };
@@ -196,6 +206,54 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
         }
         _ => say(MALFORMED, "not one of the door's ops"),
     }
+}
+
+/// The update ops 8 to 12 (module docs), answered whatever the door's state; None for any other op.
+fn update_op(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<Vec<u8>> {
+    use ferros_pt::Op::{Exec, Read, Write};
+    Some(match (op, which) {
+        (Write, Some(8)) => match crate::process::with_lock(|| crate::update::offer(rest)) {
+            Ok(words) => say(DONE, &words),
+            Err(why) => say(REFUSED, why),
+        },
+        (Write, Some(9)) => {
+            // WHY: the request is the host's (external input).
+            if rest.len() < 8 {
+                return Some(say(MALFORMED, "[9][byte u64][bytes]"));
+            }
+            let at = u64::from_le_bytes(rest[0..8].try_into().unwrap());
+            match crate::process::with_lock(|| crate::update::piece(at, &rest[8..])) {
+                Ok(n) => {
+                    // The last piece: the image checked now, off the kernel lock, so this answer's sender reads the check's end in the state next (Read [11]).
+                    crate::update::check_staged();
+                    let mut r = alloc::vec![DONE];
+                    r.extend_from_slice(&n.to_le_bytes());
+                    r
+                }
+                Err(why) => say(REFUSED, why),
+            }
+        }
+        (Exec, Some(10)) => match crate::process::with_lock(|| match crate::update::ready_arg() {
+            Some(arg) => ahau_core::approve::Request::new(ahau_core::approve::UPDATE, arg).ok_or("no request of that number").and_then(crate::process::approve_ask_belled),
+            None => Err("no checked update waits for an approve (read its state: Read [11])"),
+        }) {
+            Ok(()) => say(DONE, "asked: the device locks and its attest screen asks to approve the update; the write and the switch follow the attest"),
+            Err(why) => say(REFUSED, why),
+        },
+        (Read, Some(11)) => {
+            let mut r = alloc::vec![DONE];
+            crate::process::with_lock(|| crate::update::state(&mut r));
+            r
+        }
+        (Exec, Some(12)) => {
+            if crate::process::with_lock(crate::update::drop_stage) {
+                say(DONE, "dropped")
+            } else {
+                say(REFUSED, "the update is being checked or written")
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// Op 4: the carve's table checked against the flash's, and with mode 1 written, read back and the new partition's fresh regions zeroed; modes 2 and 3 the same for an uncarve, nothing zeroed.

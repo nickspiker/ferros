@@ -66,12 +66,46 @@ fn main() {
         println!("cargo:rustc-cfg=ferros_no_ufs_wp");
     }
     println!("cargo:rerun-if-env-changed=FERROS_PRODUCTION");
+    commit();
     println!("cargo:rerun-if-changed=kernel/aarch64.ld");
     println!("cargo:rerun-if-changed=kernel/aarch64-shim.ld");
     println!("cargo:rerun-if-changed=kernel/aarch64-pixel8.ld");
     println!("cargo:rerun-if-env-changed=FERROS_SHIM_HANDOFF");
     println!("cargo:rerun-if-env-changed=FERROS_SHIM_ENTRY");
     text_atlas();
+}
+
+/// The commit this kernel is built from, for the A/B updater's words (update.rs `COMMIT`, docs/FLASHER.md "Updating while locked"): FERROS_COMMIT, else FERROS_FLASH_COMMIT (publish.sh's, a clean export's), as 40 hex digits; else, for a production build, the checkout's HEAD (git rev-parse), watched so a commit rebuilds it, and a production build that finds none does not build. A development build that names none says zeros (not stamped): the bench rebuilds the kernel all day, and following HEAD would rebuild it at every commit.
+fn commit() {
+    println!("cargo:rerun-if-env-changed=FERROS_COMMIT");
+    println!("cargo:rerun-if-env-changed=FERROS_FLASH_COMMIT");
+    let named = std::env::var("FERROS_COMMIT").or_else(|_| std::env::var("FERROS_FLASH_COMMIT")).ok();
+    let production = std::env::var("FERROS_PRODUCTION").is_ok();
+    let repo = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("..");
+    let hex = named.or_else(|| {
+        if !production {
+            return None;
+        }
+        let git = repo.join(".git");
+        println!("cargo:rerun-if-changed={}", git.join("HEAD").display());
+        println!("cargo:rerun-if-changed={}", git.join("packed-refs").display());
+        if let Ok(head) = std::fs::read_to_string(git.join("HEAD")) {
+            if let Some(r) = head.trim().strip_prefix("ref: ") {
+                println!("cargo:rerun-if-changed={}", git.join(r).display());
+            }
+        }
+        let out = std::process::Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "HEAD"]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    });
+    let bytes: Vec<u8> = match &hex {
+        Some(h) if h.len() == 40 && h.bytes().all(|c| c.is_ascii_hexdigit()) => (0..20).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect(),
+        Some(h) => panic!("FERROS_COMMIT (or FERROS_FLASH_COMMIT) {h:?} is not a commit's 40 hex digits"),
+        None if production => panic!("a production kernel names its commit: set FERROS_COMMIT, or build in a git checkout"),
+        None => vec![0; 20],
+    };
+    let list: Vec<String> = bytes.iter().map(|b| format!("{b}")).collect();
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("commit.rs");
+    std::fs::write(out, format!("[{}]", list.join(", "))).unwrap();
 }
 
 /// The kernel's text (text.rs): Oxanium Regular with the dozenal digit glyphs (`+glyphs`, U+0010-U+001B, where tatau puts them) rasterised anti-aliased at the boot screen's line height, with every glyph's advance, so the kernel draws proportional text by blending alpha, no rasteriser at boot. ASCII, the twelve digits, and tatau's radix point and sign arrows.

@@ -27,6 +27,9 @@ aarch64-linux-gnu-objcopy -O binary $R/usb $R/usb.bin
 aarch64-linux-gnu-objcopy -O binary $R/vault $R/vault.bin
 "$BRIDGE" capsule $R/usb.bin target/akita-usb.capsule.vsf >/dev/null
 "$BRIDGE" capsule $R/vault.bin $P/vault.capsule.vsf >/dev/null
+# The commit the kernel names (its A/B updater's words, kernel/build.rs): FERROS_COMMIT, else publish.sh's FERROS_FLASH_COMMIT, else the checkout's HEAD; a clean export without .git names it by one of the two.
+C=${FERROS_COMMIT:-${FERROS_FLASH_COMMIT:-$(git -C "$REPO" rev-parse HEAD 2>/dev/null || true)}}
+[ -n "$C" ] && export FERROS_COMMIT=$C
 # Its own target directory: a production build never mixes with the development kernel's.
 FERROS_PRODUCTION=1 FERROS_VAULT_CAPSULE=$REPO/$P/vault.capsule.vsf cargo build -q -p ferros_kernel --target aarch64-unknown-none --release --target-dir $P
 ELF=$P/aarch64-unknown-none/release/ferros_kernel

@@ -25,6 +25,8 @@ pub mod seal;
 pub mod restart;
 /// Native code outside the kernel image: the ferros key's signature, the rule production runs it by (owner, 2026-12-04), for the kernel, the installer and the publish alike.
 pub mod native;
+/// The A/B updater's checks (docs/FLASHER.md "Updating while locked" (a)): the release against the ferros key, the boot image against the release, its AVB rollback index against the running image's, for the kernel, the installer and the bridge alike.
+pub mod update;
 
 use alloc::string::String;
 use alloc::vec::Vec;

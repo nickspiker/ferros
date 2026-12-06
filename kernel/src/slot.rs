@@ -79,6 +79,24 @@ fn read_devinfo(ufs: &UfsController) -> Option<alloc::vec::Vec<u8>> {
     None
 }
 
+/// The slot this boot came from, as ABL's bootconfig names it (`remember_booted`): 0 a, 1 b, G#FF not known (a RELOAD, a hot handoff, no bootconfig). The A/B updater writes only the other slot (update.rs).
+static BOOTED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+
+/// Read and keep the slot this boot came from (main.rs, on a real ABL boot, before the marking). `dtb_addr` as `mark_booted_slot` takes it.
+pub fn remember_booted(dtb_addr: u64) {
+    if let Ok(s) = booted_slot(dtb_addr) {
+        BOOTED.store(s as u8, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The slot this boot came from: Some(0) a, Some(1) b, None not known.
+pub fn booted() -> Option<u8> {
+    match BOOTED.load(core::sync::atomic::Ordering::Acquire) {
+        s @ (0 | 1) => Some(s),
+        _ => None,
+    }
+}
+
 /// Mark the slot this boot came from as successful. `dtb_addr` must be ABL's DTB pointer (a real boot, not a RELOAD); the UFS link must be up.
 pub fn mark_booted_slot(dtb_addr: u64) -> SlotMark {
     // Every devinfo read and write here holds the UFS lock (process.rs `UFS`): the controller is one command at a time, and these use its data block between commands.
@@ -248,6 +266,61 @@ fn set_active_held(slot: usize) -> u32 {
         return VERIFY_FAILED;
     }
     // The part devinfo alone cannot do (measured 2026-10-17, bootloader log): the ROM boots the bootloader chain from the Boot LU named by the UFS attribute bBootLunEn (1 = A, 2 = B), and the bootloader boots the Android slot of that letter — its log prints "boot slot: b" before it reads devinfo, and then writes the active flag back onto that slot ("AB Decision: active slot boot ok"). Three devinfo-only writes were undone that way. So the hand-off switches the Boot LU as well, as `fastboot --set-active` does.
+    let lun_en = slot as u32 + 1;
+    if ufs.read_attribute(0x00, 0) != Some(lun_en) && (!ufs.write_attribute(0x00, 0, lun_en) || ufs.read_attribute(0x00, 0) != Some(lun_en)) {
+        return BOOTLUN_FAILED;
+    }
+    MARKED
+}
+
+/// Whether an update may switch away from `running` now: its word active and successful (this boot marked, so the fallback ABL takes is onto a slot that booted), the other slot not active. Ok(()) or why not, in words.
+pub fn update_ready(running: usize) -> Result<(), &'static str> {
+    let w = words().ok_or("devinfo unreadable")?;
+    let (mine, other) = ((w[running] >> 8) as u8, (w[1 - running] >> 8) as u8);
+    if mine & !FLAG_KNOWN != 0 || other & !FLAG_KNOWN != 0 {
+        return Err("devinfo carries a slot flag this kernel does not know");
+    }
+    if mine & FLAG_ACTIVE == 0 || other & FLAG_ACTIVE != 0 {
+        return Err("devinfo does not name the running slot active and the other not");
+    }
+    if mine & FLAG_SUCCESSFUL == 0 {
+        return Err("the running slot is not marked successful yet (this boot has not marked it): an update waits for that");
+    }
+    Ok(())
+}
+
+/// Make `slot` (0 a, 1 b), just written by the A/B updater (update.rs), the one ABL boots next, with the old slot left as the fallback ABL takes when the new one does not boot.
+/// What `set_active` writes, but for two bits, each because of the A/B fallback test (BOOT.md, 2026-10-28: ABL tried a slot with retries left and not successful until its retries ran out, then booted the other slot, which was successful and not de-activated):
+/// - the new slot's successful flag is cleared (and its unbootable flag): a slot marked successful is never counted down, so a bad image there would never fall back;
+/// - the old slot is not marked de-activated (bit 3): ABL refuses a slot carrying it (measured 2026-10-17 and 2026-10-23), and the fallback is proven only onto a slot without it; its successful flag and retries stay as they are.
+/// The new slot gets 3 retries and the active flag, the old slot loses the active flag; then the UFS boot LU (bBootLunEn) is switched as `set_active` does, without which ABL boots the old letter and writes devinfo back. Everything else in the block byte for byte, read back. A result code as `set_active`'s.
+pub fn switch_for_update(slot: usize) -> u32 {
+    crate::process::UFS.with(|| switch_for_update_held(slot))
+}
+fn switch_for_update_held(slot: usize) -> u32 {
+    if slot > 1 {
+        return BAD_FORMAT;
+    }
+    let ufs = UfsController::new(UFS_BASE);
+    let Some(block) = read_devinfo(&ufs) else { return READ_FAILED };
+    if &block[0..4] != b"DEVI" || u16::from_le_bytes([block[4], block[5]]) != 3 {
+        return BAD_FORMAT;
+    }
+    let flags = [block[SLOT_WORDS + 1], block[SLOT_WORDS + 5]];
+    if flags.iter().any(|f| f & !FLAG_KNOWN != 0) {
+        return UNKNOWN_FLAGS;
+    }
+    let mut want = block.clone();
+    want[SLOT_WORDS + 4 * slot] = 3;
+    want[SLOT_WORDS + 4 * slot + 1] = FLAG_ACTIVE;
+    want[SLOT_WORDS + 4 * (1 - slot) + 1] &= !(FLAG_ACTIVE | FLAG_DEACTIVATED);
+    ufs.data_buffer_mut().copy_from_slice(&want);
+    if ufs.write_block_lun(DEVINFO_LUN, DEVINFO_LBA) != 0 || ufs.last_response_status() != 0 || !ufs.sync_cache_lun(DEVINFO_LUN) {
+        return WRITE_FAILED;
+    }
+    if !matches!(read_devinfo(&ufs), Some(back) if back == want) {
+        return VERIFY_FAILED;
+    }
     let lun_en = slot as u32 + 1;
     if ufs.read_attribute(0x00, 0) != Some(lun_en) && (!ufs.write_attribute(0x00, 0, lun_en) || ufs.read_attribute(0x00, 0) != Some(lun_en)) {
         return BOOTLUN_FAILED;

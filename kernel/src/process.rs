@@ -5693,23 +5693,10 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
     match f.x[1] {
         16 if settings && !p.kist => {
             let Some(req) = Request::from_word(f.x[2]) else { return ERR };
-            let fits = match req.kind {
-                approve::CHARGE_CAP => charge_cv_ok(req.arg),
-                approve::START_INTO => req.arg == 0 || crate::service::ANDROID_ALLOWED.load(Acquire) == 2,
-                _ => true,
-            };
-            // A person present on a bound device: the approve is that person's handle typed, and only the device's own identity opens it.
-            let state = unlock(0, None).unwrap_or(0);
-            if !fits || state & 3 != 3 || APPROVAL.compare_exchange(0, req.word(), AcqRel, Acquire).is_err() {
-                return ERR;
+            match approve_ask(req) {
+                Ok(()) => 0,
+                Err(_) => ERR,
             }
-            APPROVED.store(0, Release);
-            let _ = unlock(2, None);
-            APPROVE_RESTART.store(true, Release);
-            crate::flashlog::line(&alloc::format!("approve: asked (kind A#{}, A#{}); the identity locked, the attest screen comes up to approve it", req.kind, req.arg));
-            // The service loop starts the attest screen again (`approve_restart_take`).
-            unsafe { core::arch::asm!("sev") };
-            0
         }
         // 21, lock (fgtw::security, the Security page's lock; owner, 2026-11-24): the identity locked at once and the attest screen started again over everything, as an approve's ask does, with nothing asked. It only tightens, so it needs no approve. Only while a person is present (and so no request waits).
         21 if settings && !p.kist => {
@@ -5756,6 +5743,46 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
     }
 }
 
+/// Ask for `req` to be approved on the attest screen (SYS_UNLOCK op 16's work; the install door's update ask, update.rs): taken only while a person is present on a bound device and no request waits, with what only the kernel knows checked (a cap the battery takes, Android allowed here for starting into it, the update's image the one checked and waiting). The identity is locked at once and the attest screen started again over everything, which shows what is asked. Under the kernel lock. Ok, or why not in words.
+/// The caller rings the identity's bell after (`identity_bell`: the lock), as SYS_UNLOCK's route does; `approve_ask_belled` does both.
+pub fn approve_ask(req: ahau_core::approve::Request) -> Result<(), &'static str> {
+    use ahau_core::approve;
+    use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+    let Some(unlock) = (unsafe { UNLOCK }) else { return Err("no vault") };
+    let fits = match req.kind {
+        approve::CHARGE_CAP => charge_cv_ok(req.arg),
+        approve::START_INTO => req.arg == 0 || crate::service::ANDROID_ALLOWED.load(Acquire) == 2,
+        // An update's approve names the image checked and waiting (update.rs), never one to come.
+        approve::UPDATE => crate::update::ready_arg() == Some(req.arg),
+        _ => true,
+    };
+    if !fits {
+        return Err("the request is not one the kernel takes now");
+    }
+    // A person present on a bound device: the approve is that person's handle typed, and only the device's own identity opens it.
+    let state = unlock(0, None).unwrap_or(0);
+    if state & 3 != 3 {
+        return Err("nobody is present on a bound device: the approve is the person's attest");
+    }
+    if APPROVAL.compare_exchange(0, req.word(), AcqRel, Acquire).is_err() {
+        return Err("another approve waits on the attest screen");
+    }
+    APPROVED.store(0, Release);
+    let _ = unlock(2, None);
+    APPROVE_RESTART.store(true, Release);
+    crate::flashlog::line(&alloc::format!("approve: asked (kind A#{}, A#{}); the identity locked, the attest screen comes up to approve it", req.kind, req.arg));
+    // The service loop starts the attest screen again (`approve_restart_take`).
+    unsafe { core::arch::asm!("sev") };
+    Ok(())
+}
+
+/// `approve_ask` and the identity's bell after it (the lock), from outside a syscall (the install door). Under the kernel lock.
+pub fn approve_ask_belled(req: ahau_core::approve::Request) -> Result<(), &'static str> {
+    let r = approve_ask(req);
+    identity_bell();
+    r
+}
+
 /// The approve's unlock settled (SYS_UNLOCK op 1 with a request waiting): opened, the request is applied, exactly it and once; refused (a handle not this device's identity's, no vault), it is dropped and nothing is applied, the device staying locked on the attest screen. Under the kernel lock.
 /// Applied by the kernel itself (ahau_core::approve `kernel`): attest at boot (the unlock kept or did not keep the seed, service.rs ops 20 and 21; the setting written here), Android on (service.rs op 22), a guard off, the charge cap, what the device starts into. The rest is held for the process that carries it out (`APPROVED`).
 fn approve_settle(r: Result<u64, ()>, unlock: fn(u8, Option<&[u8; 32]>) -> Result<u64, ()>) {
@@ -5791,6 +5818,8 @@ fn approve_settle(r: Result<u64, ()>, unlock: fn(u8, Option<&[u8; 32]>) -> Resul
             crate::frp::want(req.arg == 1);
             true
         }
+        // An update (update.rs): written by the service loop on its next pass, outside the kernel lock (the image to the other slot, read back, the switch); only when the approve names the image that waits.
+        approve::UPDATE => crate::update::approved(req.arg),
         _ if !req.kernel() => {
             APPROVED.store(req.word(), Release);
             true
@@ -5798,6 +5827,64 @@ fn approve_settle(r: Result<u64, ()>, unlock: fn(u8, Option<&[u8; 32]>) -> Resul
         _ => false,
     };
     crate::flashlog::line(&alloc::format!("approve: kind A#{} (A#{}) approved by the person's attest: {}", req.kind, req.arg, if !req.kernel() { "held for the process that carries it out" } else if done { "applied" } else { "not applied (refused or not kept)" }));
+}
+
+/// The A/B updater (update.rs; docs/FLASHER.md "Updating while locked" (a)), SYS_UNLOCK ops 24 to 28. Under the kernel lock.
+/// 24 the update's state (Settings, Unlock or Stow): its record (update.rs `state`) into the buffer at x2, x3 its room → the record's whole length (what fits is written).
+/// 25 a release offered (the Stow right, never a kist: the stower's fetch, payloads/kists): x2 the document, x3 its length → 0, ERR refused (said on the flash log).
+/// 26 a piece of its boot image (the Stow right): x2 the bytes, x3 their length, x4 the byte it starts at → the bytes taken so far, ERR refused. The last one is checked before the answer (update.rs `check_staged`, the kernel lock let go).
+/// 27 the stage dropped (the Stow right or Settings) → 0, ERR while it is being checked or written.
+/// 28 restart into a written update (Settings, never a kist, a person present) → 0, ERR when no update is written or nobody is present. Asking for the approve is op 16 with ahau_core::approve::UPDATE.
+fn update_syscall(p: &Process, f: &Frame) -> u64 {
+    let token = p.read(f.x[0], 32);
+    let (settings, unlock_right, stow) = match p.lookup(&token).map(|i| (p.cspace[i].object, p.cspace[i].rights)) {
+        Some((Object::Settings, r)) => (r & RIGHT_SEND != 0, false, false),
+        Some((Object::Unlock, r)) => (false, r & RIGHT_SEND != 0, false),
+        Some((Object::Stow, r)) => (false, false, r & RIGHT_SEND != 0),
+        _ => (false, false, false),
+    };
+    match f.x[1] {
+        24 if settings || unlock_right || stow => {
+            let mut r = alloc::vec::Vec::new();
+            crate::update::state(&mut r);
+            // WHY the min: x3 is the caller's room; only what it holds is written, and the whole length is returned.
+            let n = r.len().min(f.x[3] as usize);
+            p.write(f.x[2], &r[..n]);
+            r.len() as u64
+        }
+        // WHY the bound: the length is the caller's; a release is a few KiB (A#8595 bytes published 2026-12-05), and a call's message is at most what one store call carries.
+        25 if stow && !p.kist && f.x[3] as usize <= STORE_MAX => match crate::update::offer(&p.read(f.x[2], f.x[3] as usize)) {
+            Ok(_) => 0,
+            Err(_) => ERR,
+        },
+        // The last piece: the image checked before the answer, with the kernel lock let go (partition reads and a hash of the running slot, about a second), so the stower hears READY or REFUSED in the state it reads next.
+        26 if stow && !p.kist && f.x[3] as usize <= STORE_MAX => match crate::update::piece(f.x[4], &p.read(f.x[2], f.x[3] as usize)) {
+            Ok(n) => {
+                if crate::update::whole() {
+                    unlocked(crate::update::check_staged);
+                }
+                n
+            }
+            Err(_) => ERR,
+        },
+        27 if (stow || settings) && !p.kist => {
+            if crate::update::drop_stage() {
+                0
+            } else {
+                ERR
+            }
+        }
+        28 if settings && !p.kist => {
+            let present = unsafe { UNLOCK }.is_some_and(|u| u(0, None).is_ok_and(|s| s & 1 == 1));
+            if present && crate::update::restart() {
+                crate::flashlog::line("update: the person asked to restart into the update (the Settings page)");
+                0
+            } else {
+                ERR
+            }
+        }
+        _ => ERR,
+    }
 }
 
 fn tag_syscall(p: &Process, f: &Frame) -> u64 {
@@ -7400,6 +7487,11 @@ fn el0_trap(f: &mut Frame) -> u64 {
             f.x[0] = approve_syscall(p, f);
             // An ask locked the identity.
             identity_bell();
+            0
+        }
+        // The A/B updater, ops 24 to 28 (`update_syscall`; docs/FLASHER.md "Updating while locked" (a)).
+        SYS_UNLOCK if (24..=28).contains(&f.x[1]) => {
+            f.x[0] = update_syscall(p, f);
             0
         }
         // Op 15, remove this device from its identity (AUTH.md "Remove this device"; owner, 2026-11-22: press remove, type the handle, unbind; the fleet told at once, then the identity's data erased and the killswitch's power off). Only the identity service (`fgtw` by name, never a kist), which tells the fleet before it asks.

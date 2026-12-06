@@ -3873,6 +3873,92 @@ pub mod approve {
     }
 }
 
+/// The A/B updater (SYS_UNLOCK ops 24 to 28; the kernel's update.rs, docs/FLASHER.md "Updating while locked" (a)): a release and its boot image handed to the kernel, which checks them, writes the boot slot not running after the person's approve on the attest screen (`approve::ask` with ahau_core::approve::UPDATE and `State::arg`), reads it back and switches to it; the restart into it is asked after.
+pub mod update {
+    use super::{nr, off, svc, ERR};
+
+    /// The phases, `State::phase`.
+    pub const NONE: u8 = 0;
+    /// The release taken, the image coming in pieces.
+    pub const STAGING: u8 = 1;
+    /// Whole: the kernel checks it.
+    pub const CHECKING: u8 = 2;
+    /// Checked: an approve may be asked, its number `State::arg`.
+    pub const READY: u8 = 3;
+    /// Approved: the kernel writes it, reads it back and switches.
+    pub const WRITING: u8 = 4;
+    /// Written and switched to: the next boot starts it (`restart`).
+    pub const DONE: u8 = 5;
+    /// A check or the write refused: `State::words` says why; nothing switched.
+    pub const REFUSED: u8 = 6;
+
+    /// The record's fixed part (the kernel's update.rs `state`): phase, bytes taken, bytes in all, the release's commit, the running kernel's commit, the request number, the slot booted, the image's BLAKE3; the words follow.
+    pub const HEAD: usize = 1 + 8 + 8 + 20 + 20 + 8 + 1 + 32;
+
+    /// The update's state as the kernel holds it.
+    pub struct State {
+        pub phase: u8,
+        pub got: u64,
+        pub size: u64,
+        /// The release's commit (zeros before one is offered).
+        pub release: [u8; 20],
+        /// The running kernel's commit (zeros: a development build that named none).
+        pub running: [u8; 20],
+        /// The approve's number while READY (ahau_core::approve `image_arg`), else 0.
+        pub arg: u64,
+        /// The slot this boot came from: 0 a, 1 b, G#FF not known.
+        pub booted: u8,
+        /// The boot image's BLAKE3 as the release gives it (its name on the host), zeros before one is offered.
+        pub image: [u8; 32],
+        /// The kernel's words for the last step, the first `words_len` bytes of `words`.
+        pub words: [u8; 1 << 9],
+        pub words_len: usize,
+    }
+
+    impl State {
+        pub fn words(&self) -> &str {
+            core::str::from_utf8(&self.words[..self.words_len]).unwrap_or("")
+        }
+    }
+
+    /// Op 24 (the Settings, the Unlock or the Stow right): the state; None without the right or from a kernel without the updater.
+    pub fn state(cap: u64) -> Option<State> {
+        let mut b = [0u8; HEAD + (1 << 9)];
+        let n = svc(nr::UNLOCK, cap, 24, off(b.as_mut_ptr()), b.len() as u64, 0);
+        if n == ERR || (n as usize) < HEAD {
+            return None;
+        }
+        // WHY the min: the record's words may run past the buffer; what was written is what fits.
+        let n = (n as usize).min(b.len());
+        let mut st = State { phase: b[0], got: u64::from_le_bytes(b[1..9].try_into().unwrap()), size: u64::from_le_bytes(b[9..17].try_into().unwrap()), release: b[17..37].try_into().unwrap(), running: b[37..57].try_into().unwrap(), arg: u64::from_le_bytes(b[57..65].try_into().unwrap()), booted: b[65], image: b[66..98].try_into().unwrap(), words: [0; 1 << 9], words_len: n - HEAD };
+        st.words[..n - HEAD].copy_from_slice(&b[HEAD..n]);
+        Some(st)
+    }
+
+    /// Op 25 (the Stow right): a release offered; true when taken (signed by the ferros key, naming this board's boot image).
+    pub fn offer(stow: u64, doc: &[u8]) -> bool {
+        svc(nr::UNLOCK, stow, 25, off(doc.as_ptr()), doc.len() as u64, 0) == 0
+    }
+
+    /// Op 26 (the Stow right): a piece of the image at byte `at`, in order; the bytes taken so far, None refused.
+    pub fn piece(stow: u64, at: u64, bytes: &[u8]) -> Option<u64> {
+        match svc(nr::UNLOCK, stow, 26, off(bytes.as_ptr()), bytes.len() as u64, at) {
+            ERR => None,
+            n => Some(n),
+        }
+    }
+
+    /// Op 27 (the Stow or the Settings right): the stage dropped; false while it is being checked or written.
+    pub fn drop_stage(cap: u64) -> bool {
+        svc(nr::UNLOCK, cap, 27, 0, 0, 0) == 0
+    }
+
+    /// Op 28 (the Settings right, a person present): the restart into a written update; false when none is written.
+    pub fn restart(settings: u64) -> bool {
+        svc(nr::UNLOCK, settings, 28, 0, 0, 0) == 0
+    }
+}
+
 /// The unlocked identity's own entries on this device as one VSF document (section `identity_export`, an `entry` field per vault name: the name and its stored bytes), written into `buf`, for saving them to the fleet before a departure. The document's length, or None while locked or when it does not fit. Read a transfer at a time from offsets (op 5's x4): the document is built at offset 0 and kept until read to its end, and each call answers one transfer (4096 bytes) at most.
 pub fn export_identity(cap: u64, buf: &mut [u8]) -> Option<usize> {
     let mut at = 0;

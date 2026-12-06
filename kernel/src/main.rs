@@ -181,6 +181,8 @@ mod ufs_device;
 mod frp;
 // The install door (docs/FLASHER.md "The install door"): what an installer needs over USB while the device is not yet installed, in a production build too.
 mod install;
+// The A/B updater (docs/FLASHER.md "Updating while locked" (a)): a release's boot image checked, written to the slot not running, read back and switched to, in a production build too.
+mod update;
 
 
 // ---------------------------------------------------------------------------
@@ -2498,6 +2500,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // On akita only through the hv's gate, which shares Android's slot (b) as husky's does: there an unmarked slot loses a retry at every ferros boot, and ABL retires Android's slot with it. A bare ferros (tools/akita-boot.sh, slot a) stays unmarked, so ABL falls back to slot b's Android (the way out) when it does not boot.
     let through_hv = ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed) != 0;
     // A production build marks on akita too, bare (no hv) as it is hosted: there is no Android slot to fall back to (owner, 2026-11-24: pure ferros), and the A/B updater needs the booted slot marked so a bad update falls back to the last good one (docs/FLASHER.md "Updating while locked").
+    // The slot this boot came from, kept for the A/B updater (update.rs: it writes only the other one), whether or not this boot marks it.
+    if dtb_addr != 0 && dtb_addr & 1 == 0 {
+        slot::remember_booted(dtb_addr);
+    }
     let mark = if dtb_addr != 0 && dtb_addr & 1 == 0 && store.is_some() && (!board::akita() || through_hv || cfg!(ferros_production)) {
         let m = slot::mark_booted_slot(dtb_addr);
         if m.result == slot::MARKED || m.result == slot::ALREADY {
@@ -2508,6 +2514,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         slot::SlotMark { slot: 0xFF, before: 0, after: 0, result: 0xFF }
     };
     checklist::step(checklist::Step::Slot);
+    // An update the last boots wrote and switched to (update.rs): judged by the slot this boot came from, said on the ledger (started, or failed and fallen back), its record removed.
+    if let Some(s) = store.as_mut() {
+        update::boot_check(s);
+    }
 
     // The device's settings (SETTINGS.md, settings.rs): one VSF document under `device`, loaded here so everything drawn from now on reads in them. Defaults first (DMS, tatau's house base; brightness two stops down (64 32nds), white about 147 cd/m²; Dvorak; everything else 0), then whatever the document carries. An identity's preferences replace them when that identity attests; nothing here ever writes them back to an identity.
     base::load(tatau::base().code(), 0, false, false);

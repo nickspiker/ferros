@@ -317,6 +317,28 @@ messages! {
     /// Two lines in the guide's voice: what off means, what on means.
     AllowUnlockingNote,
 
+    // ---- Update (docs/FLASHER.md "Updating while locked" (a), the About page): ferros and get.ferros.org are names and stay ----
+    /// The section's heading (`Update` is a kist card's button).
+    SystemUpdate,
+    /// The running kernel's commit when it names none (a development build).
+    UpdateDevBuild,
+    /// The button: fetch the release and this board's boot image (the stower).
+    UpdateFetch,
+    /// The kernel checks the image made whole.
+    UpdateChecking,
+    /// The button once it is checked: asks for the approve on the attest screen (`AllowUnlockingAsks` under it).
+    UpdateInstall,
+    /// The kernel writes it, after the approve.
+    UpdateWriting,
+    /// Written and switched to.
+    UpdateWritten,
+    /// The button once written: the restart into it.
+    UpdateRestart,
+    /// A refusal's heading; the kernel's own words follow it.
+    UpdateNotInstalled,
+    /// Two lines in the guide's voice: where it comes from, what is checked, the fallback.
+    UpdateNote,
+
     // ---- the Android page (owner, 2026-11-21: Android starts only when the attested identity chose it; docs/BOOT.md "Android only by the identity's choice"); "ferros" and "Android" are names and stay ----
     /// The heading over the choice of what this device starts into: ferros or Android.
     StartInto,
@@ -812,6 +834,8 @@ messages! {
     /// "Allow unlocking" on and off (ahau_core::approve::ALLOW_UNLOCK, its number 1 or 0): two lines each, as the others.
     ApproveAllowUnlockingOn,
     ApproveAllowUnlockingOff,
+    /// An update (ahau_core::approve::UPDATE): two lines, as the others.
+    ApproveUpdate,
     /// The attest screen while an approved shred runs: the person's data erased here, then the restart.
     ShreddingDevice,
     /// The button while a network is being joined.
@@ -1003,6 +1027,9 @@ pub enum Say<'a> {
     ChargeCapDefault(&'a str),
     /// The attest screen's approve of a guarded charge cap: the cap, written already in the person's base (mV).
     ApproveChargeCap(&'a str),
+    /// The About page's update rows: the running kernel's commit, and the release's, each written already (G# and its first four bytes).
+    UpdateRunning(&'a str),
+    UpdateRelease(&'a str),
     /// Above the default: the share of the default's charge cycles (written already) and the default voltage (written already, with its unit).
     ChargeCapCycles { share: &'a str, mv: &'a str },
     /// The chip's temperature (written already, with its unit) while its clock is held down for heat.

@@ -25,6 +25,7 @@
 //! - 7 [developer 32][option 32]: what that kist kept for itself, its own vault domain (`ferros_sys::kist_domain_size`) → [0][bytes u64 LE][values u64 LE], or [1] refused (nobody present, no vault process).
 //! - 5 [capsule 32][1 Stow, 0 Cancel]: the person's answer to the offer on the glass → [0 taken, 1 no such offer waiting on them].
 //! - 6 [capsule 32]: the offer as the page shows it (`offer_reply`) → [0][length u64 LE][flags, bit 0 native][developer 32][version parts u8, each u64 LE][name length, name][developer's name length, name][wants n][per want: right, reason length, reason], or [1] when that capsule is no offer waiting on the person.
+//! - 9: fetch the system update (docs/FLASHER.md "Updating while locked" (a)): the release from get.ferros.org and this board's boot image by its BLAKE3, handed to the kernel as they come (`fetch_update`), which checks both; the page reads the kernel's state (ferros_sys::update::state) → [0 queued, 1 refused: only the system's settings ask]. The doorbell rings as the image comes and when the kernel's check ends.
 //! - 8 [1 on, 0 off]: developer mode as the map has it (its Developer page there: always on a development build, after the twelve taps on a release build) → a VSF document in the reply form (ferros_kist::offer::developer: `error`, `why`, `on` as the stower has it now). Only a caller holding the Settings capability and not a kist is taken (SYS_CALLER); anyone else is answered `error` true and changes nothing.
 //!
 //! **Auto-stow** (docs/KISTS.md "Stowing"; owner, 2026-11-17: "Should be a way to auto-stow in developer mode, just sayin'"): in developer mode (`developer_mode`: a development build, or the map said so), an offer over USB that passes every check is stowed without the person's tap, on the tap's own path (`answer`), its end told to the kernel as STOWED with `offer::AUTO`, and a console and flash-log line naming the kist and its version. A refusal is a refusal as before. The decision is the stower's: no host asks for it.
@@ -212,6 +213,8 @@ struct State {
     dir_gen: u32,
     dir_wanted: bool,
     restore_wanted: bool,
+    /// The system update asked for (op 9): the worker fetches it next.
+    update_wanted: bool,
     jobs: Vec<Job>,
     /// The fleet's ask for a capsule's first piece, made on its own thread while the worker asks the web (`fleet_probe`).
     probe: Probe,
@@ -443,7 +446,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     GRANTS.store(grants, Ordering::Relaxed);
-    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false }) };
+    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false }) };
     ferros_sys::thread_spawn(worker, unsafe { &mut *WORKER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(space_watch, unsafe { &mut *WATCHER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(offer_watch, unsafe { &mut *OFFER_STACK.0.get() }, grants);
@@ -571,6 +574,16 @@ fn serve(grants: u64) -> ! {
                 let r = with(|s| offer_reply(s, &capsule));
                 reply(&tok, &r);
             }
+            // The system update (`fetch_update`): only the system's settings ask (the map: the Settings capability, never a kist).
+            9 => {
+                let h = ferros_sys::caller(&tok).unwrap_or(0);
+                let settings = h & ferros_sys::CALLER_SETTINGS != 0 && h & ferros_sys::CALLER_KIST == 0;
+                if settings {
+                    with(|s| s.update_wanted = true);
+                    kick();
+                }
+                reply(&tok, &[!settings as u8]);
+            }
             // What a stowed kist kept for itself, for its unstow sheet: its own domain sized by the vault process, which the kernel stamps for the Stow right (the stower never holds its keys). Answered here: the vault sums the heads, no value is read.
             7 if got >= 65 => {
                 let (developer, option): ([u8; 32], [u8; 32]) = (m[1..33].try_into().unwrap(), m[33..65].try_into().unwrap());
@@ -674,6 +687,7 @@ enum Task {
     Directory,
     Job(usize),
     Restore,
+    Update,
 }
 
 extern "C" fn worker(grants: u64) -> ! {
@@ -692,17 +706,84 @@ extern "C" fn worker(grants: u64) -> ! {
                 s.restore_wanted = false;
                 return Some(Task::Restore);
             }
+            if s.update_wanted {
+                s.update_wanted = false;
+                return Some(Task::Update);
+            }
             None
         });
         match task {
             Some(Task::Directory) => fetch_directory(grants),
             Some(Task::Job(i)) => run(grants, i),
             Some(Task::Restore) => restore_pass(grants),
+            Some(Task::Update) => fetch_update(grants),
             None => {
                 ferros_sys::wait_world(&WORK, w, 0);
             }
         }
     }
+}
+
+/// Where system releases are served (tools/flash release.rs `HOST`, publish.sh `--upload`): plain HTTP, as every fetch here, since ferros speaks no TLS yet and the kernel checks every byte against the ferros key's signature and the release's BLAKE3 (get.ferros.org answers port 80 with the same files, measured 2026-12-06).
+const UPDATE_HOST: &str = "get.ferros.org";
+
+/// The system update (op 9; docs/FLASHER.md "Updating while locked" (a)): the release fetched whole (a few KiB) and offered to the kernel, which checks its signature against the ferros key and finds this board's boot image in it; then that image, named on the host by its BLAKE3, streamed to the kernel a receive at a time (never held here), which checks it whole and waits for the person's approve. Each end on the console and the flash log; the doorbell rings as the image comes, so the page's About rows follow it.
+fn fetch_update(grants: u64) {
+    let stow = cap(grants, S_STOW);
+    let _ = ferros_sys::update::drop_stage(stow);
+    let mut doc: Vec<u8> = Vec::new();
+    // WHY the cap: the release is read whole in the heap; one past 1 MiB is no release (A#8595 bytes published 2026-12-05).
+    let url = alloc::format!("http://{UPDATE_HOST}/release.vsf");
+    if let Err(e) = net::get(cap(grants, S_UDP), &url, |_| Ok(()), |b| if doc.len() + b.len() > 1 << 20 { Err("the release is too large") } else { Ok(doc.extend_from_slice(b)) }) {
+        keep(&alloc::format!("kists: update: the release not fetched from {url}: {e:?}"));
+        ring();
+        return;
+    }
+    if !ferros_sys::update::offer(stow, &doc) {
+        keep("kists: update: the kernel refused the release (its words are on the flash log)");
+        ring();
+        return;
+    }
+    let Some(st) = ferros_sys::update::state(stow) else {
+        keep("kists: update: the kernel's state unread after the offer");
+        ring();
+        return;
+    };
+    let name: String = st.image.iter().map(|b| alloc::format!("{b:02x}")).collect();
+    let url = alloc::format!("http://{UPDATE_HOST}/{name}");
+    let size = st.size;
+    let mut at = 0u64;
+    // The doorbell rings about every MiB, so the page follows the download without a ring per receive.
+    let mut rung = 0u64;
+    let r = net::get(
+        cap(grants, S_UDP),
+        &url,
+        |resp| match resp.body {
+            Some(Body::Length(n)) if n != size => Err("the host's length is not the release's"),
+            _ => Ok(()),
+        },
+        |b| {
+            // WHY the bound: the host's body may run past the release's length; the kernel refuses past it anyway, and the stream stops here first.
+            if b.len() as u64 > size - at {
+                return Err("the host sent more than the release's length");
+            }
+            match ferros_sys::update::piece(stow, at, b) {
+                Some(n) => at = n,
+                None => return Err("the kernel refused a piece"),
+            }
+            if at >> 20 != rung {
+                rung = at >> 20;
+                ring();
+            }
+            Ok(())
+        },
+    );
+    match r {
+        Ok(()) if at == size => keep(&alloc::format!("kists: update: the boot image (A#{size} bytes) handed to the kernel, which checked it (its state says how)")),
+        Ok(()) => keep(&alloc::format!("kists: update: the host ended the image at A#{at} of A#{size} bytes")),
+        Err(e) => keep(&alloc::format!("kists: update: the boot image not fetched from {url}: {e:?} (A#{at} of A#{size} bytes)")),
+    }
+    ring();
 }
 
 /// The directory fetched, checked when the project key is pinned, and kept for the page.

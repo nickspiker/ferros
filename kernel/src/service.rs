@@ -4051,6 +4051,9 @@ pub fn run(mut b: Boot) -> ! {
         if now.wrapping_sub(t_boot) > 2 * cntfrq() {
             crate::frp::step();
         }
+        // The A/B updater (update.rs): an image made whole checked, an approved one written, read back and switched to, a restart into it asked; off the kernel lock, as frp's write.
+        #[cfg(not(shim_handoff))]
+        crate::update::step(&mut store);
         // The heap's second region, 2 s in (main.rs heap2_join: its line invalidation kept off the boot path).
         #[cfg(not(shim_handoff))]
         if now.wrapping_sub(t_boot) > 2 * cntfrq() {

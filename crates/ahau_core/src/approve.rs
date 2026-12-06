@@ -36,6 +36,14 @@ pub const REINSTATE: u8 = 12;
 /// "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b), the Security page): the number is 1 for on, 0 for off. The OEM-unlocking flag the bootloader reads, kept in `frp`; applied by the kernel (ferros_kernel frp.rs), which writes it once the approve settles.
 pub const ALLOW_UNLOCK: u8 = 13;
 
+/// Install an update (docs/FLASHER.md "Updating while locked" (a)): the boot image the kernel holds checked (the release signed by the ferros key, the image's BLAKE3 the release's, its rollback index not below the running one) written to the slot not running, read back and made the slot the next boot starts. The number is the image's (`image_arg`), so an approve given for one image never writes another. Applied by the kernel (ferros_kernel update.rs), off the kernel lock once the approve settles; the restart into it is a separate request after.
+pub const UPDATE: u8 = 14;
+
+/// An image's request number: the first seven bytes of its BLAKE3, big-endian, as a device's is of its key (`device_arg`). Seven bytes tell two images apart but by a 2^-56 chance a pair, and the kernel checks the whole BLAKE3 against the release besides.
+pub const fn image_arg(blake3: &[u8; 32]) -> u64 {
+    device_arg(blake3)
+}
+
 /// A device's request number: the first seven bytes of its key, big-endian, which fit a request's number (`ARG_MAX`). Seven bytes name one device among a fleet's members (a collision among them is a 2^-56 chance a pair); the identity service matches it against the fold and acts only on a single match.
 pub const fn device_arg(key: &[u8; 32]) -> u64 {
     u64::from_be_bytes([0, key[0], key[1], key[2], key[3], key[4], key[5], key[6]])
@@ -85,7 +93,7 @@ impl Request {
     pub const fn new(kind: u8, arg: u64) -> Option<Request> {
         let ok = match kind {
             ATTEST_AT_BOOT_ON | ATTEST_AT_BOOT_OFF | ANDROID_ON | REMOVE_DEVICE | DEVELOPER | FLEET_ADD | SHRED => arg == 0,
-            REVOKE | REINSTATE => arg <= ARG_MAX,
+            REVOKE | REINSTATE | UPDATE => arg <= ARG_MAX,
             GUARD_OFF => guard::known(arg),
             // A cap in mV: the battery's own range is the kernel's check (process.rs `charge_cv_ok`); here only that it is a number a word carries.
             CHARGE_CAP => arg != 0 && arg <= ARG_MAX,
@@ -163,6 +171,7 @@ mod tests {
             Request { kind: REINSTATE, arg: ARG_MAX },
             Request { kind: ALLOW_UNLOCK, arg: 0 },
             Request { kind: ALLOW_UNLOCK, arg: 1 },
+            Request { kind: UPDATE, arg: image_arg(&[G; 32]) },
         ];
         for r in all {
             assert_eq!(Request::new(r.kind, r.arg), Some(r));
@@ -174,7 +183,7 @@ mod tests {
     #[test]
     fn refused() {
         assert_eq!(Request::from_word(0), None);
-        for kind in [NONE, 14, 255] {
+        for kind in [NONE, 15, 255] {
             assert_eq!(Request::new(kind, 0), None, "{kind}");
         }
         assert_eq!(Request::new(ATTEST_AT_BOOT_ON, 1), None);
@@ -186,6 +195,7 @@ mod tests {
         assert_eq!(Request::new(GUARD_OFF, u64::MAX), None);
         assert_eq!(Request::new(START_INTO, 2), None);
         assert_eq!(Request::new(ALLOW_UNLOCK, 2), None);
+        assert_eq!(Request::new(UPDATE, ARG_MAX + 1), None);
         assert_eq!(Request::new(CHARGE_CAP, 0), None);
         assert_eq!(Request::new(CHARGE_CAP, ARG_MAX + 1), None);
     }
@@ -221,5 +231,6 @@ mod tests {
         assert!(Request::new(START_INTO, 1).unwrap().kernel());
         assert!(Request::new(GUARD_OFF, 1).unwrap().kernel());
         assert!(Request::new(ALLOW_UNLOCK, 1).unwrap().kernel());
+        assert!(Request::new(UPDATE, 1).unwrap().kernel());
     }
 }

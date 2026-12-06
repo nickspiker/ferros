@@ -1237,6 +1237,10 @@ enum Choice {
     SecUnbind,
     /// The Security page's "Allow unlocking" (docs/FLASHER.md "Updating while locked" (b)): the value asked for, an approve on the attest screen either way (ahau_core::approve::ALLOW_UNLOCK).
     AllowUnlocking(bool),
+    /// The About page's system update (docs/FLASHER.md "Updating while locked" (a)): fetch the release (the stower's op 9), install the checked image (an approve on the attest screen, ahau_core::approve::UPDATE with its number), restart into the written one (SYS_UNLOCK op 28).
+    UpdateFetch,
+    UpdateInstall(u64),
+    UpdateRestart,
     /// The Fleet page's add flow (fgtw::sponsor through payloads/fgtw ops 8-15): open it, pick a device heard nearby (its row), type the newcomer's words (on the attest screen's keyboard, ahau), confirm a nearby pick turned green, close it.
     FleetAdd,
     FleetPick(u8),
@@ -5675,6 +5679,53 @@ impl Map {
                     None => Msg::BootloaderNotRead,
                 };
                 row(self, b, &mut y, note, grey(), tr(lock), None);
+                // The system update (docs/FLASHER.md "Updating while locked" (a), docs/SETTINGS.md "About"): the running kernel's commit and the release's as the kernel holds them (SYS_UNLOCK op 24), the fetch on a tap (the stower, which hands the release and the image to the kernel as they come), the approve on the attest screen once the kernel has checked the image, the restart once it is written. The kernel's own words under a refusal (its reason, in the ledger's English).
+                split(b, &mut y);
+                label(b, &mut y, tr(Msg::SystemUpdate));
+                let st = ferros_sys::update::state(cap(self.grants, S_SETTINGS));
+                let commit = |c: &[u8; 20]| {
+                    let mut l = Line::new();
+                    let _ = write!(l, "G#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3]);
+                    l
+                };
+                let size = |bytes: u64| {
+                    let mut l = Line::new();
+                    let _ = tatau::size_bits(&mut l, f, bytes << 3, 1);
+                    l
+                };
+                use ferros_sys::update as up;
+                match &st {
+                    Some(st) if st.running != [0; 20] => row(self, b, &mut y, small, white(), say(Say::UpdateRunning(commit(&st.running).as_str())).as_str(), None),
+                    _ => row(self, b, &mut y, small, white(), tr(Msg::UpdateDevBuild), None),
+                }
+                if let Some(st) = st.as_ref().filter(|st| st.release != [0; 20]) {
+                    row(self, b, &mut y, small, white(), say(Say::UpdateRelease(commit(&st.release).as_str())).as_str(), None);
+                }
+                match st.as_ref().map(|st| st.phase) {
+                    Some(up::STAGING) => {
+                        let st = st.as_ref().unwrap();
+                        row(self, b, &mut y, small, grey(), say(Say::FetchingOf { name: "ferros", got: size(st.got).as_str(), total: size(st.size).as_str() }).as_str(), None);
+                    }
+                    Some(up::CHECKING) => row(self, b, &mut y, small, grey(), tr(Msg::UpdateChecking), None),
+                    Some(up::READY) => {
+                        let arg = st.as_ref().unwrap().arg;
+                        button(self, b, &mut y, tr(Msg::UpdateInstall), false, Some(Choice::UpdateInstall(arg)));
+                        notes(b, &mut y, tr(Msg::AllowUnlockingAsks));
+                    }
+                    Some(up::WRITING) => row(self, b, &mut y, small, grey(), tr(Msg::UpdateWriting), None),
+                    Some(up::DONE) => {
+                        row(self, b, &mut y, small, white(), tr(Msg::UpdateWritten), None);
+                        button(self, b, &mut y, tr(Msg::UpdateRestart), false, Some(Choice::UpdateRestart));
+                    }
+                    Some(up::REFUSED) => {
+                        let st = st.as_ref().unwrap();
+                        row(self, b, &mut y, small, white(), tr(Msg::UpdateNotInstalled), None);
+                        rows(self, b, &mut y, note, dim(), st.words());
+                        button(self, b, &mut y, tr(Msg::UpdateFetch), false, Some(Choice::UpdateFetch));
+                    }
+                    _ => button(self, b, &mut y, tr(Msg::UpdateFetch), false, Some(Choice::UpdateFetch)),
+                }
+                notes(b, &mut y, tr(Msg::UpdateNote));
             }
             "log" => {
                 // The kernel's console as it keeps it (owner, 2026-12-03: "we do need to show the log in settings"; what `diag console kept` shows), the newest line last, each line wrapped as a row's words are, a line's height apart, on one card of its own.
@@ -7638,6 +7689,18 @@ impl Map {
                     Some(c @ (Choice::SecLock | Choice::SecRevoke(_) | Choice::SecReinstate(_) | Choice::SecShred | Choice::SecUnbind)) => self.sec_press(c),
                     // "Allow unlocking": the approve asked (the device locks at once and the attest screen says what is asked); the kernel applies it itself at the approve's unlock, so nothing is held for the map to take (ahau_core::approve::Request::kernel), and the page follows op 23 in the main loop.
                     Some(Choice::AllowUnlocking(v)) => self.approve_ask(ahau_core::approve::ALLOW_UNLOCK, v as u64),
+                    // The system update (the About page): the stower fetches (it serves once a person has attested), the approve names the checked image, the restart is the kernel's once the image is written.
+                    Some(Choice::UpdateFetch) => {
+                        if stower::ask(self.grants, &[9]) != Some(0) {
+                            console(self.grants, b"map: update: the stower did not take the fetch (not serving yet, or refused)\n");
+                        }
+                    }
+                    Some(Choice::UpdateInstall(arg)) => self.approve_ask(ahau_core::approve::UPDATE, arg),
+                    Some(Choice::UpdateRestart) => {
+                        if !ferros_sys::update::restart(cap(self.grants, S_SETTINGS)) {
+                            console(self.grants, b"map: update: the kernel did not take the restart (no update written, or nobody present)\n");
+                        }
+                    }
                     Some(Choice::Version) => {
                         // WHY the stop at twelve: the count means nothing past it, and held there an endless run of taps cannot wrap the u8 back under the hint.
                         if self.taps < DEV_TAPS {
@@ -8351,6 +8414,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut android_seen = u64::MAX;
     // "Allow unlocking" as the Security page was last drawn with it.
     let mut unlocking_seen: Option<bool> = None;
+    // The About page's update rows as last drawn: the phase and the MiB taken (`update_seen` below).
+    let mut update_seen: (u8, u64) = (0, 0);
     // The guards and the charge cap as their pages were last drawn with them.
     // Whether a person was present at the last pass (the Deck button follows a change).
     let mut present_seen = true;
@@ -8596,6 +8661,14 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
         }
 
+        // The About page follows the system update while it shows (the stower rings as the image comes; the kernel checks it, and writes it after the approve, off the kernel lock): read at a wake, never on a timer.
+        if matches!(map.view, View::Open(_)) && PAGES[map.page] == "about" && !map.settling {
+            let u = ferros_sys::update::state(cap(map.grants, S_SETTINGS)).map_or((0xFF, 0), |st| (st.phase, st.got >> 20));
+            if u != update_seen {
+                update_seen = u;
+                map.draw();
+            }
+        }
         // The identity service's copy, when its doorbell has rung (`fgtw_poller`): taken in, and the Fleet page drawn again while it shows. Nothing here asks fgtw anything.
         if let Some((seq, s)) = fleet_take(fleet_seen) {
             fleet_seen = seq;

@@ -1,0 +1,259 @@
+//! The A/B updater's checks (docs/FLASHER.md "Updating while locked" (a); the owner, 2026-12-06: "Updates with the locked bootloader, we got that handled? OTA would be nice"): what the kernel checks before it writes the boot slot not running, one code for the kernel, the installer and the bridge.
+//!
+//! - **The release** (tools/flash release.rs, the published shape): one VSF document Ed25519-signed with the ferros key, its signer `ke` in the header; section `release` (`channel`, `commit` the git SHA-1 as `hs`); one `artefact` section a file (`role`, `name`, `board`, `size`, `hash` the BLAKE3 as `hb`). The boot image is the artefact of role 2 for the board, exactly one.
+//! - **The image**: the whole boot partition as published, the AVB footer in its last 64 bytes (libavb `AvbFooter`: magic "AVBf", the vbmeta's offset at byte 20 and its size at 28, big-endian), the vbmeta there (libavb `AvbVBMetaImageHeader`: magic "AVB0", the rollback index at byte 112, big-endian u64, the rollback index location at byte 124, big-endian u32). Its length is the release's size and the partition's, its BLAKE3 the release's.
+//! - **The rollback index**: never below what the bootloader stored. That store is not readable from ferros (on Titan M2 Pixels the bootloader keeps it in the secure element's AVB app, reached only thru GSA's mailbox, which ferros does not speak), so the check is against a bound proven from what is readable: the running boot image's own index. A locked bootloader boots an image only when its index is at least the stored one, so the running image's index is at least the stored one, and an image at or above the running one is at or above the stored one. An unlocked bootloader enforces no index, and the same check holds the update to no downgrade. The running image's index unreadable is a refusal, never a guess.
+//! - **The approve** names the image: its request number is the first seven bytes of the image's BLAKE3 (ahau_core::approve `UPDATE`), so an approve given for one image never writes another.
+
+/// The release's role number for the whole boot partition (tools/flash release.rs `Role::Boot`).
+pub const ROLE_BOOT: u64 = 2;
+
+/// What a release offers this board: the commit it was built from and its boot image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    /// The ferros commit (git SHA-1, 20 bytes).
+    pub commit: [u8; 20],
+    /// The channel was `production`.
+    pub production: bool,
+    /// The boot image's length in bytes and its BLAKE3.
+    pub size: u64,
+    pub blake3: [u8; 32],
+}
+
+/// The release checked against the ferros key (`native::FERROS_KEY`) and read for `board`'s boot image (`husky`, `akita`). A production build takes only the production channel.
+#[cfg(feature = "native")]
+pub fn release(doc: &[u8], board: &str, production: bool) -> Result<Offer, &'static str> {
+    release_for(doc, board, production, &crate::native::FERROS_KEY)
+}
+
+/// `release` with `key` as the one trusted (the tests stand a key of their own in for the ferros key, whose seed they never hold).
+#[cfg(feature = "native")]
+pub fn release_for(doc: &[u8], board: &str, production: bool, key: &[u8; 32]) -> Result<Offer, &'static str> {
+    use vsf::file_format::VsfHeader;
+    use vsf::types::VsfType;
+    let (h, end) = VsfHeader::decode_strict(doc).map_err(|_| "the release's header does not decode")?;
+    match &h.signer_pubkey {
+        Some(VsfType::ke(k)) if k.as_slice() == key => {}
+        Some(_) => return Err("the release is signed by another key than the ferros key"),
+        None => return Err("the release is not signed"),
+    }
+    if vsf::verification::verify_file_signature(doc) != Ok(true) {
+        return Err("the release's signature does not verify over its bytes");
+    }
+    let sections = h.sections(doc, end).map_err(|_| "the release's sections do not decode")?;
+    let r = sections.iter().find(|s| s.name == "release").ok_or("the release has no `release` section")?;
+    let commit: [u8; 20] = r.bytes("commit").and_then(|b| b.try_into().ok()).ok_or("the release has no 20-byte `commit`")?;
+    let is_production = r.text("channel") == Some("production");
+    if production && !is_production {
+        return Err("a release not of the production channel: a production build takes only those");
+    }
+    let mut boot = sections.iter().filter(|s| s.name == "artefact" && s.uint("role") == Some(ROLE_BOOT) && s.text("board") == Some(board));
+    let a = boot.next().ok_or("the release has no boot image for this board")?;
+    if boot.next().is_some() {
+        return Err("the release names two boot images for this board");
+    }
+    let size = a.uint("size").ok_or("the boot image's artefact has no `size`")?;
+    let blake3 = a.bytes32("hash").ok_or("the boot image's artefact has no 32-byte `hash`")?;
+    Ok(Offer { commit, production: is_production, size, blake3 })
+}
+
+/// An AVB vbmeta's rollback index and the location the bootloader keeps it under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rollback {
+    pub index: u64,
+    pub location: u32,
+}
+
+/// The rollback index of a vbmeta image (its header first): libavb's header, its magic checked.
+pub fn vbmeta_rollback(vb: &[u8]) -> Result<Rollback, &'static str> {
+    // WHY the bound: the bytes are a partition's or a release's (external input); the header is 256 bytes and the fields read lie inside it.
+    if vb.len() < 256 || &vb[0..4] != b"AVB0" {
+        return Err("no AVB vbmeta header");
+    }
+    let index = u64::from_be_bytes(vb[112..120].try_into().unwrap());
+    let location = u32::from_be_bytes(vb[124..128].try_into().unwrap());
+    Ok(Rollback { index, location })
+}
+
+/// The rollback index of a whole partition image: its AVB footer in the last 64 bytes, the vbmeta where the footer says.
+pub fn image_rollback(image: &[u8]) -> Result<Rollback, &'static str> {
+    // WHY each bound: the footer's numbers are the image's (external input), read before anything trusts them; an offset or size outside the image would slice past it.
+    if image.len() < 64 {
+        return Err("shorter than an AVB footer");
+    }
+    let f = &image[image.len() - 64..];
+    if &f[0..4] != b"AVBf" {
+        return Err("no AVB footer in the image's last 64 bytes");
+    }
+    let off = u64::from_be_bytes(f[20..28].try_into().unwrap());
+    let size = u64::from_be_bytes(f[28..36].try_into().unwrap());
+    let len = image.len() as u64;
+    if off >= len || size > len - off {
+        return Err("the AVB footer names a vbmeta outside the image");
+    }
+    vbmeta_rollback(&image[off as usize..(off + size) as usize])
+}
+
+/// The image checked against the release's offer, the partition it goes to and the running image's rollback index: its length the release's and the partition's (the footer sits at the partition's end), its BLAKE3 the release's, its rollback index at the same location and not below the running one. Its rollback index when it passes.
+pub fn check(offer: &Offer, image: &[u8], partition_bytes: u64, running: Rollback) -> Result<Rollback, &'static str> {
+    if image.len() as u64 != offer.size {
+        return Err("the image is not the length the release gives");
+    }
+    if partition_bytes != offer.size {
+        return Err("the image is not the boot partition's length");
+    }
+    if blake3::hash(image).as_bytes() != &offer.blake3 {
+        return Err("the image's BLAKE3 is not the release's");
+    }
+    let new = image_rollback(image)?;
+    if new.location != running.location {
+        return Err("the image's rollback index location is not the running image's");
+    }
+    if new.index < running.index {
+        return Err("the image's rollback index is below the running image's (a downgrade the bootloader would refuse)");
+    }
+    Ok(new)
+}
+
+/// The boot partition of the slot not running (0 a, 1 b).
+pub fn other_boot(running: u8) -> Option<&'static str> {
+    match running {
+        0 => Some("boot_b"),
+        1 => Some("boot_a"),
+        _ => None,
+    }
+}
+
+/// A commit's first four bytes, G# hex, for the words the console and the page say.
+pub fn commit_words(c: &[u8; 20]) -> alloc::string::String {
+    alloc::format!("G#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3])
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use vsf::file_format::VsfSection;
+    use vsf::types::VsfType;
+
+    const TEST_SEED: [u8; 32] = [9; 32];
+    const COMMIT: [u8; 20] = [0xC0; 20];
+
+    fn key() -> [u8; 32] {
+        ed25519_dalek::SigningKey::from_bytes(&TEST_SEED).verifying_key().to_bytes()
+    }
+
+    fn a(s: &str) -> VsfType {
+        VsfType::a(vsf::Ascii::checked("text", s))
+    }
+
+    /// A release as tools/flash release.rs writes one: `release` (channel, commit), one `artefact` a file, signed over the whole file.
+    fn release_doc(seed: &[u8; 32], channel: &str, files: &[(u64, &str, &[u8])]) -> Vec<u8> {
+        let public = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes();
+        let mut s = VsfSection::new("release");
+        s.add_field("channel", a(channel));
+        s.add_field("commit", VsfType::hs(COMMIT.to_vec()));
+        let mut b = vsf::VsfBuilder::new().add_section_direct(s).signature_ed25519(public, [0; 64]);
+        for (role, board, bytes) in files {
+            let mut s = VsfSection::new("artefact");
+            s.set_uint("role", *role);
+            s.add_field("name", a("boot"));
+            if !board.is_empty() {
+                s.add_field("board", a(board));
+            }
+            s.set_uint("size", bytes.len() as u64);
+            s.add_field("hash", VsfType::hb(blake3::hash(bytes).as_bytes().to_vec()));
+            b = b.add_section_direct(s);
+        }
+        vsf::verification::sign_file(b.build().unwrap(), seed).unwrap()
+    }
+
+    /// A partition image of `blocks` 4 KiB blocks with a vbmeta at the start of its last block's predecessor and the footer in its last 64 bytes, as avb-footer lays one out.
+    fn image(blocks: usize, index: u64, location: u32, fill: u8) -> Vec<u8> {
+        let mut img = alloc::vec![fill; blocks << 12];
+        let off = (blocks - 2) << 12;
+        let vb = &mut img[off..off + 256];
+        vb.fill(0);
+        vb[0..4].copy_from_slice(b"AVB0");
+        vb[112..120].copy_from_slice(&index.to_be_bytes());
+        vb[124..128].copy_from_slice(&location.to_be_bytes());
+        let n = img.len();
+        let f = &mut img[n - 64..];
+        f.fill(0);
+        f[0..4].copy_from_slice(b"AVBf");
+        f[20..28].copy_from_slice(&(off as u64).to_be_bytes());
+        f[28..36].copy_from_slice(&256u64.to_be_bytes());
+        img
+    }
+
+    #[test]
+    fn a_release_read_for_its_board() {
+        let img = image(4, 7, 1, 0x11);
+        let doc = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img), (ROLE_BOOT, "akita", b"other"), (0, "", b"tool")]);
+        let o = release_for(&doc, "husky", true, &key()).unwrap();
+        assert_eq!(o, Offer { commit: COMMIT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes() });
+        assert_eq!(release_for(&doc, "akita", true, &key()).unwrap().size, 5);
+        assert_eq!(release_for(&doc, "shiba", true, &key()), Err("the release has no boot image for this board"));
+    }
+
+    /// Another key, the ferros key claimed over another's signature, a changed byte, a development release on a production build, two images for a board: each refused.
+    #[test]
+    fn releases_refused() {
+        let img = image(4, 7, 1, 0x11);
+        let doc = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)]);
+        assert_eq!(release(&doc, "husky", true), Err("the release is signed by another key than the ferros key"));
+        let mut bad = doc.clone();
+        let at = bad.len() - 3;
+        bad[at] ^= 1;
+        assert_eq!(release_for(&bad, "husky", true, &key()), Err("the release's signature does not verify over its bytes"));
+        let dev = release_doc(&TEST_SEED, "development", &[(ROLE_BOOT, "husky", &img)]);
+        assert_eq!(release_for(&dev, "husky", true, &key()), Err("a release not of the production channel: a production build takes only those"));
+        assert_eq!(release_for(&dev, "husky", false, &key()).unwrap().production, false);
+        let two = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img), (ROLE_BOOT, "husky", &img)]);
+        assert_eq!(release_for(&two, "husky", true, &key()), Err("the release names two boot images for this board"));
+        assert_eq!(release_for(b"not a release", "husky", true, &key()), Err("the release's header does not decode"));
+    }
+
+    #[test]
+    fn rollback_read() {
+        let img = image(4, 0x1234, 2, 0);
+        assert_eq!(image_rollback(&img), Ok(Rollback { index: 0x1234, location: 2 }));
+        let mut no_footer = img.clone();
+        let n = no_footer.len();
+        no_footer[n - 64] = b'X';
+        assert_eq!(image_rollback(&no_footer), Err("no AVB footer in the image's last 64 bytes"));
+        let mut far = img.clone();
+        far[n - 64 + 20..n - 64 + 28].copy_from_slice(&(n as u64).to_be_bytes());
+        assert_eq!(image_rollback(&far), Err("the AVB footer names a vbmeta outside the image"));
+        let mut long = img.clone();
+        long[n - 64 + 28..n - 64 + 36].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(image_rollback(&long), Err("the AVB footer names a vbmeta outside the image"));
+        assert_eq!(image_rollback(&[0; 63]), Err("shorter than an AVB footer"));
+        assert_eq!(vbmeta_rollback(&[0; 256]), Err("no AVB vbmeta header"));
+    }
+
+    /// The image's checks: length, partition, BLAKE3, location, the index against the running one (equal passes, higher passes, lower is refused).
+    #[test]
+    fn image_checks() {
+        let img = image(4, 7, 1, 0x22);
+        let offer = Offer { commit: COMMIT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes() };
+        let part = img.len() as u64;
+        assert_eq!(check(&offer, &img, part, Rollback { index: 7, location: 1 }), Ok(Rollback { index: 7, location: 1 }));
+        assert_eq!(check(&offer, &img, part, Rollback { index: 3, location: 1 }), Ok(Rollback { index: 7, location: 1 }));
+        assert_eq!(check(&offer, &img, part, Rollback { index: 8, location: 1 }), Err("the image's rollback index is below the running image's (a downgrade the bootloader would refuse)"));
+        assert_eq!(check(&offer, &img, part, Rollback { index: 7, location: 0 }), Err("the image's rollback index location is not the running image's"));
+        assert_eq!(check(&offer, &img, part + 4096, Rollback { index: 7, location: 1 }), Err("the image is not the boot partition's length"));
+        assert_eq!(check(&offer, &img[..img.len() - 1], part, Rollback { index: 7, location: 1 }), Err("the image is not the length the release gives"));
+        let mut changed = img.clone();
+        changed[5] ^= 1;
+        assert_eq!(check(&offer, &changed, part, Rollback { index: 7, location: 1 }), Err("the image's BLAKE3 is not the release's"));
+    }
+
+    #[test]
+    fn slots_and_words() {
+        assert_eq!(other_boot(0), Some("boot_b"));
+        assert_eq!(other_boot(1), Some("boot_a"));
+        assert_eq!(other_boot(0xFF), None);
+        assert_eq!(commit_words(&[0xAB; 20]), "G#ABABABAB");
+    }
+}
