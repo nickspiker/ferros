@@ -121,6 +121,10 @@ pub struct Tmd3719 {
     raw_said: u32,
     /// Reads in a row without a frame (`poll`).
     empty: u32,
+    /// A write of the last programming failed, or the chip was found with the ALS off: `poll` programs the window again.
+    unstarted: bool,
+    /// Programmings repeated so far (`unstarted`), said at each power of two.
+    restarts: u32,
     /// Switches said on the console with their cost and the batch after them, to read off the device whether the chip takes a new window for the next integration.
     switch_said: u32,
     /// Whether ferros's gain control runs (`steer`): off for the sweep, which holds its own gains.
@@ -178,7 +182,7 @@ impl Tmd3719 {
             out.push_str("tmd3719: the AoC's I2C server did not answer Get server: no light sensor\n");
             return None;
         };
-        let mut t = Tmd3719 { server, side: Side::new(window, gains), other: Side::new(LIT_WINDOW, LIT_GAINS), which: DARK, pair: true, last_read: 0, lost: 0, raw_said: 0, empty: 0, switch_said: 0, auto: true, dropping: 0 };
+        let mut t = Tmd3719 { server, side: Side::new(window, gains), other: Side::new(LIT_WINDOW, LIT_GAINS), which: DARK, pair: true, last_read: 0, lost: 0, raw_said: 0, empty: 0, unstarted: false, restarts: 0, switch_said: 0, auto: true, dropping: 0 };
         match t.read(ID, 1) {
             Some(id) if id[0] == 0x40 => {}
             r => {
@@ -217,25 +221,37 @@ impl Tmd3719 {
         alloc::format!("G#80: [{}], G#4F: [{}], G#B7: [{}]", a.as_deref().map(hex).unwrap_or_default(), s.as_deref().map(hex).unwrap_or_default(), st.as_deref().map(hex).unwrap_or_default())
     }
 
-    /// New gains (MOD_GAIN codes by channel): the ALS stopped, the codes and a FIFO clear written, the ALS started, so every integration after it is at the new codes, the first of them dropped (`dropping`). The servers' statuses, in order.
-    pub fn set_gains(&mut self, g: [u8; CHIP_CHANNELS]) -> [u32; 4] {
+    /// New gains (MOD_GAIN codes by channel) for the window the chip runs now, programmed whole (`program`). The servers' statuses, in order.
+    pub fn set_gains(&mut self, g: [u8; CHIP_CHANNELS]) -> [u32; 6] {
         self.side.gains = g;
-        self.dropping = 1;
-        let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
-        [self.write(ENABLE, &[PON]), self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]), self.write(CONTROL, &[FIFO_CLR]), self.write(ENABLE, &[PON | AEN])]
+        self.program()
     }
 
-    /// A new window: the ALS stopped, the timing and the delay written, the FIFO cleared, the ALS started again. The servers' statuses, in order.
+    /// A new window (its timing and delay) for the window the chip runs now, programmed whole (`program`). The servers' statuses, in order.
     #[cfg_attr(not(feature = "tmd3719-sweep"), allow(dead_code))]
-    pub fn set_window(&mut self, w: Window) -> [u32; 5] {
+    pub fn set_window(&mut self, w: Window) -> [u32; 6] {
         self.side.window = w;
-        [
+        self.program()
+    }
+
+    /// The window the chip runs now written whole and the ALS started: ENABLE to PON alone, SYNC_DELAY, ATIME and ASTEP, the four MOD_GAIN pairs, a FIFO clear, ENABLE to PON and AEN; the first integration after it dropped. The servers' statuses, in order.
+    /// Every write is a transfer of its own thru the AoC's I2C server, and one can fail; a failed one marks the chip `unstarted`, and `poll` programs it again on its next turn.
+    /// Measured 2026-12-05 (t22315191): after a gain change the chip read ENABLE G#01, the ALS left off, and never integrated again until the process was restarted, 16384 reads without a frame; the statuses were never looked at, and a window with its drop pending never switched, so nothing wrote ENABLE again.
+    fn program(&mut self) -> [u32; 6] {
+        let w = self.side.window;
+        let g = self.side.gains;
+        let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
+        let st = [
             self.write(ENABLE, &[PON]),
             self.write(SYNC_DELAY, &[w.sync_delay as u8, (w.sync_delay >> 8) as u8 & 0x7F]),
             self.write(ATIME, &[w.atime, w.astep as u8, (w.astep >> 8) as u8]),
+            self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]),
             self.write(CONTROL, &[FIFO_CLR]),
             self.write(ENABLE, &[PON | AEN]),
-        ]
+        ];
+        self.dropping = 1;
+        self.unstarted = st.iter().any(|&x| x != 0);
+        st
     }
 
     /// On a loop wake: when 2^-5 s has passed since the last read, the FIFO's integrations read and summed, then (pairing) the other window programmed, so the two alternate a read at a time, three or four frames each.
@@ -246,15 +262,28 @@ impl Tmd3719 {
         if t.wrapping_sub(self.last_read) < freq() >> READ_EVERY_LOG2 {
             return None;
         }
+        if self.unstarted {
+            let st = self.program();
+            self.restarts += 1;
+            if self.restarts & (self.restarts - 1) == 0 {
+                let _ = writeln!(out, "tmd3719: the {} window programmed again (A#{} so far): statuses {st:?}", if self.which == DARK { "dark" } else { "lit" }, self.restarts);
+            }
+            return None;
+        }
         let f = self.read_fifo(out).map(|f| (self.which, f));
-        // Reads in a row that gave no frame, said at each power of two from 2^5 (about a second) with the chip's state: a stall shows.
+        // Reads in a row that gave no frame: every 2^5 (about a second) ENABLE is read, and an ALS found off is programmed again; said at each power of two with the chip's state.
         if f.is_none() {
             self.empty += 1;
-            if self.empty >= 1 << 5 && self.empty & (self.empty - 1) == 0 {
+            if self.empty & ((1 << 5) - 1) == 0 {
                 let e = self.read(ENABLE, 14);
-                let st = self.read(STATUS, 9);
-                let fs = self.read(FIFO_STATUS, 1);
-                let _ = writeln!(out, "tmd3719: A#{} reads without a frame: the {} window, dropping A#{}, FIFO_STATUS {:?}, G#80 {:?}, G#B7 {:?}", self.empty, if self.which == DARK { "dark" } else { "lit" }, self.dropping, fs, e, st);
+                if e.as_ref().is_some_and(|e| e[0] & AEN == 0) {
+                    self.unstarted = true;
+                }
+                if self.empty & (self.empty - 1) == 0 {
+                    let st = self.read(STATUS, 9);
+                    let fs = self.read(FIFO_STATUS, 1);
+                    let _ = writeln!(out, "tmd3719: A#{} reads without a frame: the {} window, dropping A#{}, FIFO_STATUS {:?}, G#80 {:?}, G#B7 {:?}", self.empty, if self.which == DARK { "dark" } else { "lit" }, self.dropping, fs, e, st);
+                }
             }
         } else {
             self.empty = 0;
@@ -271,16 +300,7 @@ impl Tmd3719 {
         self.which ^= 1;
         let t0 = now();
         let w = self.side.window;
-        let g = self.side.gains;
-        let pair = |a: u8, b: u8| a & 15 | (b & 15) << 4;
-        let st = [
-            self.write(ENABLE, &[PON]),
-            self.write(SYNC_DELAY, &[w.sync_delay as u8, (w.sync_delay >> 8) as u8 & 0x7F]),
-            self.write(MOD_GAIN, &[pair(g[0], g[1]), pair(g[2], g[3]), pair(g[4], g[5]), pair(g[6], g[7])]),
-            self.write(CONTROL, &[FIFO_CLR]),
-            self.write(ENABLE, &[PON | AEN]),
-        ];
-        self.dropping = 1;
+        let st = self.program();
         if self.switch_said < SWITCH_SAID {
             self.switch_said += 1;
             let _ = writeln!(out, "tmd3719: switch to the {} window (delay A#{}) took A#{} us, statuses {st:?}", if self.which == DARK { "dark" } else { "lit" }, w.sync_delay, ferros_sys::us_since(t0));
@@ -456,7 +476,7 @@ const SWEEP_WANT: u32 = 1 << 4;
 
 /// The clear count per integration at window `w` and the sums by channel, `SWEEP_WANT` integrations summed; 0 when none came in 2^12 reads.
 #[cfg(feature = "tmd3719-sweep")]
-fn sweep_step(t: &mut Tmd3719, w: Window) -> (u32, [u32; CHIP_CHANNELS], u32, u32, [u32; 5]) {
+fn sweep_step(t: &mut Tmd3719, w: Window) -> (u32, [u32; CHIP_CHANNELS], u32, u32, [u32; 6]) {
     let st = t.set_window(w);
     let (mut frames, mut sums, mut reads) = (0u32, [0u32; CHIP_CHANNELS], 0u32);
     while frames < SWEEP_WANT && reads < 1 << 12 {
