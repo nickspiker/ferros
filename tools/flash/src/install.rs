@@ -660,7 +660,7 @@ pub fn read_backup(doc: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 pub fn check_slots(door: &mut dyn Door, release: &Release, board: &Board, r: &mut dyn Report) -> Result<(), Stop> {
     let boot = release.find(Role::Boot, &board.product, "").ok_or_else(|| Stop::Release(format!("boot image for {}", board.product)))?;
     for slot in ["boot_a", "boot_b"] {
-        let what = format!("reading {slot} back");
+        let what = format!("Verifying the write took and every bit of {slot} is intact");
         let got = door.read_part(slot, &mut |d, t| r.progress(&what, d, t)).map_err(door_stop("slots"))?;
         let h = *blake3::hash(&got).as_bytes();
         r.ev(Ev::info("slots", "{} read back").t(slot).id("part", slot).u("bytes", got.len() as u64).hash("blake3", &h));
@@ -759,8 +759,14 @@ pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &
     for a in &arts {
         let bytes = crate::release::file(base_url, a).map_err(Stop::Computer)?;
         let kind = crate::release::capsule_of(&bytes).map_err(|why| Stop::Mismatch { step: "capsules", why: format!("{}: {why}", a.name) })?;
+        // init goes last and shuts the door the moment it is in (the door's rule: open while the vault holds no init), so the device's status is read before it, and init's own read-back cannot be asked thru the door: the kernel's write-verify-then-mirror answered Ok only after reading it back itself (the owner's install on the Pro, 2026-12-06, stopped on exactly that read-back).
+        if a.name == "init" {
+            status(door, r)?;
+        }
         door.put(&a.name, &bytes).map_err(|e| door_stop("capsules")(about(e, &a.name)))?;
-        if door.get(&a.name).map_err(door_stop("capsules"))?.as_deref() != Some(&bytes[..]) {
+        if a.name == "init" {
+            r.ev(Ev::info("capsules", "init stored last; the device verified the write itself and shut its install door: installed"));
+        } else if door.get(&a.name).map_err(door_stop("capsules"))?.as_deref() != Some(&bytes[..]) {
             return Err(Stop::Mismatch { step: "capsules", why: format!("{} does not read back as stored", a.name) });
         }
         match kind {
@@ -778,7 +784,15 @@ pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &
 
 /// Station 3f: the device's processes after the capsules, read as the door's typed records (Read [6]), each into the log by its fields; the same in the device's words (Read [7]) into the log only; and the door's state, which reads shut once `init` is in the vault.
 pub fn status(door: &mut dyn Door, r: &mut dyn Report) -> Result<Vec<Process>, Stop> {
-    let procs = door.processes().map_err(door_stop("status"))?;
+    // A shut door (init already in: the device is installed) answers words, not records; the status was read before init went in, so nothing is missing.
+    let procs = match door.processes() {
+        Ok(p) => p,
+        Err(DoorError::Said(why)) if why.starts_with("closed") => {
+            r.ev(Ev::info("status", "the install door is shut: the device is installed"));
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(door_stop("status")(e)),
+    };
     for p in &procs {
         let code = match p.state {
             ProcState::Alive => 0,

@@ -359,6 +359,8 @@ fn store_status(r: &[u8]) -> Result<bool, String> {
     match r.first().copied() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
+        // The kernel's words, not a status: a shut door answers a sentence ("closed: a production build answers only ..."), whose first byte is a letter; a status is a small number (the owner's install on the Pro, 2026-12-06: the init store's read-back after the door shut on init came out as "unknown status: losed").
+        Some(s) if s >= b' ' => Err(String::from_utf8_lossy(r).into_owned()),
         Some(s) => {
             let what = match s {
                 2 => "vault error",
