@@ -18,6 +18,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: a handle is not a password](feedback_handle_not_password.md) - never mask a handle; minting asks twice, visibly
 - [Threat model: harm, not observation](threat_model_harm_not_observation.md) - design against harm and swaps, not watchers
 - [Feedback: a fixed size needs a proof](feedback_fixed_size_needs_proof.md) - no-ceilings = no fixed size without a proof it never binds (u16 hit ids, u16 TCP handle)
+- [Feedback: console single reader](feedback_console_single_reader.md) - the diag console drains; one reader at a time; a stow relaunches a kist behind the deck
 - [Feedback: measure before fixing](feedback_measure_before_fixing.md) - surface diagnostics first; never fix from a theory
 - [Feedback: single egg rule](feedback_single_egg_rule.md) - critical inputs (entropy) from several independent sources
 - [Feedback: NO TIMERS](feedback_no_animations.md) - no waits/delays (dev Ready? 1 s only); post-lift motion = shown-frame physics
@@ -28,6 +29,8 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: no needless writes](feedback_no_needless_writes.md) - destroy = destroy keys (renew device secret), never delete/overwrite sealed data; "sand on a beach"
 - [Feedback: stop is immediate](feedback_stop_is_immediate.md) - stopping an app or puck is OP_STOP at once; no close message, no grace, no shutdown
 - [Feedback: hot paths branchless, bit tricks](feedback_hot_paths_branchless_bits.md) - one branchless path; owner picks
+- [Feedback: cache the page buffer](feedback_cache_page_buffer.md) - 2026-12-05: a page drawn once, moved by the GPU; live parts in their own layers
+- [Feedback: GPU final compose](feedback_gpu_final_compose.md) - 2026-12-05: ALL of the final compose on the GPU; CPU layers fine, CPU never in the final path
 - [Feedback: darkness space](feedback_darkness_space.md) - alpha + premultiplied darkness, front to back `under` only
 - [Feedback: painter's needs a proof](feedback_painters_needs_proof.md) - any last-writer-wins write (pixels or hits) needs WHY/PROOF, else front to back
 - [Feedback: VSF RGB only](feedback_vsf_rgb_only.md) - no sRGB/OKLab/709; photopic match via VSF's LMS function
@@ -56,6 +59,8 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 
 ## Vocabulary
 - [ferros vocabulary](ferros_vocabulary.md) - photon, beam, kist, stow, puck, the deck (Deck/Back), the hold, pandok, GPS
+- [Owner decision: TMD3719 direct](owner_decision_tmd3719_direct.md) - 2026-12-05: not Google's AoC driver (IR kept for proximity, wideband clipped, gain hunting); ferros drives the chip over its bus
+- [Front sensor state 2026-12-05](front_sensor_state_2026_12_05.md) - ferros drives the TMD3719, two windows a frame, the two-piece estimate live within 0.004 of the meter, Cal keeps captures in the vault; open items listed
 - [Front sensor calibration plan](front_sensor_calibration_plan.md) - 2026-12-03: Sekonic truth, tungsten for IR, RGB panels for the matrix, Cal kist captures, later the per-pixel panel leak map
 - [Display frame costs](display_frame_costs.md) - 2026-12-03: full scene ~40 ms, a puck box 2 to 5 ms, a region call 11 to 28 ms, a pan a shift; the deck idles at 9 to 10 fps with pucks
 - [Pucks draw squares](pucks_draw_squares.md) - on the 8a; deck = settings, kists, pucks only (display widgets deleted); basecalc dial
