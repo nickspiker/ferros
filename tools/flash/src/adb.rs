@@ -79,6 +79,16 @@ impl Message {
     }
 }
 
+/// A command word for the words: G# hex as it reads as a little-endian number, and its four letters when they are printable (G#45534C43 is `CLSE`).
+pub fn word(c: u32) -> String {
+    let b = c.to_le_bytes();
+    if b.iter().all(|x| x.is_ascii_graphic()) {
+        format!("G#{c:08X} `{}`", String::from_utf8_lossy(&b))
+    } else {
+        format!("G#{c:08X}")
+    }
+}
+
 fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
@@ -260,6 +270,8 @@ pub struct Adb<T: Transport> {
     /// What the device said of itself in its CNXN (`device::ro.product.name=…;ro.product.device=…;features=…`).
     pub banner: String,
     next_id: u32,
+    /// Stream messages that named no stream of ours, passed over since the caller last took them (`take_passed`), for the log.
+    passed: Vec<Message>,
 }
 
 /// Android's system properties, as `getprop` lists them.
@@ -312,7 +324,10 @@ fn recv<T: Transport>(t: &mut T, wait: Duration) -> Result<Message, Error> {
 
 impl<T: Transport> Adb<T> {
     /// Connect: CNXN, then the AUTH exchange; `name` is what the device's Allow prompt shows for this computer. When the device does not know the key, `on_prompt` is called once (the person must tap Allow now) and the answer is awaited up to `wait_person`.
-    pub fn connect(mut t: T, key: &Key, name: &str, wait_person: Duration, mut on_prompt: impl FnMut()) -> Result<Adb<T>, Error> {
+    /// No stream is ours until the device's CNXN, so every stream message before it (OKAY, WRTE, CLSE, OPEN) belongs to an earlier host and is passed over unanswered, as adb's own handle_packet does while the transport is not online; `on_passed` sees each one, for the log.
+    /// Where they come from: on our CNXN adbd's handle_new_connection takes the link offline and closes every stream the earlier host had open (an adb server killed moments before, its streams still open on the device), and each close goes out as a CLSE ahead of the AUTH or CNXN that answers ours (the owner's run of 2026-12-05, run log 23b16b85361617ec: a CLSE stopped the station).
+    /// Our CNXN is not sent again: adbd answers it after the closes, and a second one would only take the link offline anew and restart the exchange.
+    pub fn connect(mut t: T, key: &Key, name: &str, wait_person: Duration, mut on_prompt: impl FnMut(), mut on_passed: impl FnMut(&Message)) -> Result<Adb<T>, Error> {
         send(&mut t, &Message::new(A_CNXN, VERSION, MAX_DATA, b"host::\0"))?;
         let (mut signed, mut offered) = (false, false);
         loop {
@@ -323,7 +338,7 @@ impl<T: Transport> Adb<T> {
             match (m.cmd, m.arg0) {
                 (A_CNXN, _) => {
                     let banner = String::from_utf8_lossy(&m.data).trim_end_matches('\0').to_string();
-                    return Ok(Adb { t, banner, next_id: 1 });
+                    return Ok(Adb { t, banner, next_id: 1, passed: Vec::new() });
                 }
                 (A_AUTH, AUTH_TOKEN) if !signed => {
                     let sig = key.sign(&m.data).map_err(Error::Garbled)?;
@@ -337,9 +352,15 @@ impl<T: Transport> Adb<T> {
                 }
                 // A token after the key was offered: the person said no, or the prompt went away.
                 (A_AUTH, AUTH_TOKEN) => return Err(Error::NotAllowed),
-                (c, a) => return Err(Error::Garbled(format!("G#{c:08X} ({a}) while connecting"))),
+                (A_OKAY | A_WRTE | A_CLSE | A_OPEN, _) => on_passed(&m),
+                (c, a) => return Err(Error::Garbled(format!("{} ({a}) while connecting", word(c)))),
             }
         }
+    }
+
+    /// The stream messages passed over since the last call (each named no stream of ours), for the log.
+    pub fn take_passed(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.passed)
     }
 
     /// The banner's value for `name` (`ro.product.device`, `features`).
@@ -360,10 +381,12 @@ impl<T: Transport> Adb<T> {
         loop {
             let m = recv(&mut self.t, WAIT)?;
             // Only this stream's messages: one for an earlier stream is passed over (2026-12-04, the Pro: after getprop's stream closed, adbd answered our OKAY for its last write with CLSE(0, 1), and the reboot's stream took that for a refusal of its own OPEN).
-            if m.arg1 != local {
+            // Once the device has named its end, a message from another of its ends is not ours either (adb's handle_packet: "Invalid A_OKAY" when the peer id differs); a WRTE passed over gets no OKAY, as adb sends none for a stream it does not have.
+            if m.arg1 != local || (remote != 0 && m.arg0 != remote) {
                 if !matches!(m.cmd, A_OKAY | A_WRTE | A_CLSE) {
-                    return Err(Error::Garbled(format!("G#{:08X} inside `{service}`", m.cmd)));
+                    return Err(Error::Garbled(format!("{} inside `{service}`", word(m.cmd))));
                 }
+                self.passed.push(m);
                 continue;
             }
             match m.cmd {
@@ -379,7 +402,7 @@ impl<T: Transport> Adb<T> {
                     send(&mut self.t, &Message::new(A_CLSE, local, remote, &[]))?;
                     return Ok(out);
                 }
-                c => return Err(Error::Garbled(format!("G#{c:08X} inside `{service}`"))),
+                c => return Err(Error::Garbled(format!("{} inside `{service}`", word(c)))),
             }
         }
     }
@@ -409,6 +432,7 @@ impl<T: Transport> Adb<T> {
             };
             if m.arg1 != local {
                 passed += 1;
+                self.passed.push(m);
                 continue;
             }
             match m.cmd {
@@ -422,7 +446,7 @@ impl<T: Transport> Adb<T> {
                 A_CLSE if !opened => return Err(Error::Refused(format!("`{service}`: closed without being opened"))),
                 A_CLSE if text.is_empty() => return Ok(how("the device closed the stream".into(), opened, passed)),
                 A_CLSE => return Err(refused(&text)),
-                c => return Err(Error::Garbled(format!("G#{c:08X} inside `{service}`"))),
+                c => return Err(Error::Garbled(format!("{} inside `{service}`", word(c)))),
             }
         }
     }
@@ -499,7 +523,7 @@ mod tests {
         let banner = b"device::ro.product.name=akita;ro.product.model=Pixel 8a;ro.product.device=akita;features=shell_v2\0";
         let s = script(vec![msg(A_AUTH, AUTH_TOKEN, 0, &token), msg(A_CNXN, VERSION, 4096, banner)]);
         let mut prompted = false;
-        let a = Adb::connect(s, &k, "test@host", WAIT_PERSON, || prompted = true).unwrap();
+        let a = Adb::connect(s, &k, "test@host", WAIT_PERSON, || prompted = true, |_| {}).unwrap();
         assert!(!prompted);
         assert_eq!(a.banner_value("ro.product.device"), Some("akita"));
         assert_eq!(a.banner_value("ro.product.model"), Some("Pixel 8a"));
@@ -520,7 +544,7 @@ mod tests {
         let t = [1u8; 20];
         let s = script(vec![msg(A_AUTH, AUTH_TOKEN, 0, &t), msg(A_AUTH, AUTH_TOKEN, 0, &t), msg(A_CNXN, VERSION, 4096, b"device::ro.product.device=akita\0")]);
         let mut prompted = 0;
-        let a = Adb::connect(s, &k, "ferros-flash@pc", WAIT_PERSON, || prompted += 1).unwrap();
+        let a = Adb::connect(s, &k, "ferros-flash@pc", WAIT_PERSON, || prompted += 1, |_| {}).unwrap();
         assert_eq!(prompted, 1);
         // The offered key: base64 of the 524-byte Android layout, a space, the name, NUL.
         let offer = &a.t.sent[5];
@@ -529,10 +553,10 @@ mod tests {
         assert_eq!(offer.iter().position(|&b| b == b' ').unwrap(), 524usize.div_ceil(3) * 4);
         // The person does not tap: the pipe times out while the prompt waits.
         let s = script(vec![msg(A_AUTH, AUTH_TOKEN, 0, &t), msg(A_AUTH, AUTH_TOKEN, 0, &t)]);
-        assert_eq!(Adb::connect(s, &k, "x", WAIT_PERSON, || {}).err(), Some(Error::NotAllowed));
+        assert_eq!(Adb::connect(s, &k, "x", WAIT_PERSON, || {}, |_| {}).err(), Some(Error::NotAllowed));
         // The person taps Deny: another token comes.
         let s = script(vec![msg(A_AUTH, AUTH_TOKEN, 0, &t), msg(A_AUTH, AUTH_TOKEN, 0, &t), msg(A_AUTH, AUTH_TOKEN, 0, &t)]);
-        assert_eq!(Adb::connect(s, &k, "x", WAIT_PERSON, || {}).err(), Some(Error::NotAllowed));
+        assert_eq!(Adb::connect(s, &k, "x", WAIT_PERSON, || {}, |_| {}).err(), Some(Error::NotAllowed));
     }
 
     #[test]
@@ -582,7 +606,7 @@ mod tests {
             // reboot:bootloader: the device opens the stream, then is gone.
             msg(A_OKAY, 10, 2, &[]),
         ]);
-        let mut a = Adb::connect(s, &key(), "x", WAIT_PERSON, || {}).unwrap();
+        let mut a = Adb::connect(s, &key(), "x", WAIT_PERSON, || {}, |_| {}).unwrap();
         let p = a.getprop().unwrap();
         assert_eq!(p.get("ro.build.id"), Some("CP2A.260805.005"));
         assert_eq!(p.get("ro.boot.flash.locked"), Some("1"));
@@ -597,7 +621,7 @@ mod tests {
     fn connected(after: Vec<Vec<Vec<u8>>>) -> Adb<Script> {
         let mut all = vec![msg(A_CNXN, VERSION, 4096, b"device::\0")];
         all.extend(after);
-        Adb::connect(script(all), &key(), "x", WAIT_PERSON, || {}).unwrap()
+        Adb::connect(script(all), &key(), "x", WAIT_PERSON, || {}, |_| {}).unwrap()
     }
 
     /// The Pro's run of 2026-12-04: getprop's stream closed, then adbd's CLSE(0, 1) for our acknowledgement of its last write; the reboot's own stream opened and closed. Taken, the stale message passed over.
@@ -631,10 +655,68 @@ mod tests {
         assert!(matches!(a.reboot_bootloader(), Err(Error::Refused(_))));
     }
 
+    /// The owner's run of 2026-12-05 (run log 23b16b85361617ec): an adb server killed moments before left a stream open on the device, and adbd closed it with a CLSE ahead of its answer to our CNXN. Passed over unanswered, seen by `on_passed`; then the AUTH and CNXN connect as ever, and getprop runs.
+    #[test]
+    fn earlier_hosts_streams_while_connecting() {
+        let s = script(vec![
+            msg(A_CLSE, 2, 1, &[]),
+            msg(A_WRTE, 3, 7, b"left over"),
+            msg(A_OKAY, 4, 9, &[]),
+            msg(A_CLSE, 0, 9, &[]),
+            msg(A_AUTH, AUTH_TOKEN, 0, &[0; 20]),
+            msg(A_CLSE, 5, 2, &[]),
+            msg(A_CNXN, VERSION, 4096, b"device::ro.product.device=husky\0"),
+            msg(A_OKAY, 9, 1, &[]),
+            msg(A_WRTE, 9, 1, b"[ro.product.device]: [husky]\n"),
+            msg(A_CLSE, 9, 1, &[]),
+        ]);
+        let mut seen = Vec::new();
+        let mut a = Adb::connect(s, &key(), "x", WAIT_PERSON, || {}, |m| seen.push((m.cmd, m.arg0, m.arg1))).unwrap();
+        assert_eq!(seen, vec![(A_CLSE, 2, 1), (A_WRTE, 3, 7), (A_OKAY, 4, 9), (A_CLSE, 0, 9), (A_CLSE, 5, 2)]);
+        // Sent: CNXN and AUTH(SIGNATURE), each a header and a payload; nothing for the passed-over messages (no OKAY for the stray WRTE, no CLSE back).
+        assert_eq!(a.t.sent.len(), 4);
+        assert_eq!(&a.t.sent[0][0..4], b"CNXN");
+        assert_eq!(&a.t.sent[2][0..4], b"AUTH");
+        assert_eq!(a.banner_value("ro.product.device"), Some("husky"));
+        assert_eq!(a.getprop().unwrap().get("ro.product.device"), Some("husky"));
+        assert!(a.take_passed().is_empty());
+    }
+
+    /// A word ADB does not have still stops the connect, named in hex and in letters.
+    #[test]
+    fn a_word_adb_does_not_have_stops() {
+        let s = script(vec![msg(u32::from_le_bytes(*b"WHAT"), 2, 0, &[])]);
+        match Adb::connect(s, &key(), "x", WAIT_PERSON, || {}, |_| panic!("passed over")) {
+            Err(Error::Garbled(t)) => assert_eq!(t, "G#54414857 `WHAT` (2) while connecting"),
+            other => panic!("{:?}", other.err()),
+        }
+        assert_eq!(word(A_CLSE), "G#45534C43 `CLSE`");
+        assert_eq!(word(1), "G#00000001");
+    }
+
+    /// Inside a stream: a message from another of the device's ends is passed over, kept for the log, and a stray WRTE gets no OKAY.
+    #[test]
+    fn a_stray_inside_a_stream() {
+        let mut a = connected(vec![
+            msg(A_OKAY, 9, 1, &[]),
+            msg(A_WRTE, 8, 1, b"not ours\n"),
+            msg(A_WRTE, 9, 1, b"[ro.product.device]: [akita]\n"),
+            msg(A_CLSE, 9, 1, &[]),
+        ]);
+        let p = a.getprop().unwrap();
+        assert_eq!(p.0.len(), 1);
+        let passed = a.take_passed();
+        assert_eq!(passed.len(), 1);
+        assert_eq!((passed[0].cmd, passed[0].arg0), (A_WRTE, 8));
+        // OPEN, OKAY for the one write, CLSE: no OKAY to end 8.
+        let okays: Vec<u32> = a.t.sent.iter().filter(|h| h.len() == HEADER && &h[0..4] == b"OKAY").map(|h| le32(h, 8)).collect();
+        assert_eq!(okays, vec![9]);
+    }
+
     #[test]
     fn a_refused_service() {
         let s = script(vec![msg(A_CNXN, VERSION, 4096, b"device::\0"), msg(A_CLSE, 0, 1, &[])]);
-        let mut a = Adb::connect(s, &key(), "x", WAIT_PERSON, || {}).unwrap();
+        let mut a = Adb::connect(s, &key(), "x", WAIT_PERSON, || {}, |_| {}).unwrap();
         assert!(matches!(a.service("shell:nothing"), Err(Error::Refused(_))));
     }
 }

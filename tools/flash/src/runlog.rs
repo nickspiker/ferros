@@ -13,6 +13,7 @@ use vsf::{VsfBuilder, VsfSection, VsfType};
 /// Severity, the same numbers as vsf::logging::LogLevel (the on-disk `lvl`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
+    Debug = 1,
     Info = 2,
     Warn = 3,
     Error = 4,
@@ -43,6 +44,9 @@ impl Ev {
             vals: Vec::new(),
             fields: Vec::new(),
         }
+    }
+    pub fn debug(step: &str, msg: &str) -> Ev {
+        Ev::new(Level::Debug, step, msg)
     }
     pub fn info(step: &str, msg: &str) -> Ev {
         Ev::new(Level::Info, step, msg)

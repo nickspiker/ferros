@@ -194,9 +194,14 @@ pub fn judge(facts: AndroidFacts, release: &Release) -> Android {
     Android::Ready { facts, board, validated }
 }
 
+/// The debug record of an ADB stream message that named no stream of ours, passed over (adb.rs `connect`: an earlier host's streams closing as ours connects).
+fn passed_ev(m: &adb::Message, during: &str) -> Ev {
+    Ev::debug("android", "passed over {} for a stream not ours, during {}").t(&adb::word(m.cmd)).t(during).u("device_end", m.arg0 as u64).u("host_end", m.arg1 as u64)
+}
+
 /// Station 0: connect over ADB (the Allow prompt, when this computer is new to the device: `on_prompt` says so), read the facts, judge them, and when they are ready send the device to its bootloader.
 pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release, on_prompt: impl FnMut(), r: &mut dyn Report) -> Result<Android, Stop> {
-    let mut a = match Adb::connect(t, key, name, adb::WAIT_PERSON, on_prompt) {
+    let mut a = match Adb::connect(t, key, name, adb::WAIT_PERSON, on_prompt, |m| r.ev(passed_ev(m, "connecting"))) {
         Ok(a) => a,
         Err(adb::Error::NotAllowed) => {
             r.ev(Ev::warn("android", "the device has not allowed this computer"));
@@ -205,14 +210,22 @@ pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release
         Err(e) => return Err(Stop::Phone { step: "android", why: e.to_string() }),
     };
     r.ev(Ev::info("android", "connected over ADB").words("banner", &a.banner));
-    let props = a.getprop().map_err(|e| Stop::Phone { step: "android", why: e.to_string() })?;
+    let props = a.getprop();
+    for m in a.take_passed() {
+        r.ev(passed_ev(&m, "shell:getprop"));
+    }
+    let props = props.map_err(|e| Stop::Phone { step: "android", why: e.to_string() })?;
     let facts = AndroidFacts::from_props(&props);
     r.ev(facts.ev());
     let out = judge(facts, release);
     match &out {
         Android::Ready { board, validated, .. } => {
             r.ev(Ev::info("android", "a {}; the base build: {}").t(&board.model).t(if *validated { "yes" } else { "no" }).flag("validated", *validated));
-            match a.reboot_bootloader() {
+            let rebooted = a.reboot_bootloader();
+            for m in a.take_passed() {
+                r.ev(passed_ev(&m, "reboot:bootloader"));
+            }
+            match rebooted {
                 Ok(how) => r.ev(Ev::info("android", "reboot:bootloader taken: {}").t(&how)),
                 Err(e) => {
                     r.ev(Ev::error("android", "reboot:bootloader: {}").t(&e.to_string()));

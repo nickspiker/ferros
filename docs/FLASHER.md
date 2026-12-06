@@ -148,6 +148,10 @@ An adb server claims ADB interfaces only, so a held fastboot interface (`Usb::op
 Every claim names the interface by its protocol (ADB or fastboot).
 On Windows the scan's driver check reads a held ADB interface as a driver bound, not as a missing one.
 The claim itself is untested without a phone and a running adb server; the reading of a refused claim and the words are unit-tested (usb.rs).
+The earlier host's streams outlive it on the device: on our CNXN adbd takes the link offline and closes each one with a CLSE ahead of its answer (the owner's run, 2026-12-05, run log 23b16b85361617ec: "an answer ADB does not have: G#45534C43 (2) while connecting", that CLSE stopping the station).
+`Adb::connect` passes over every stream message before the device's CNXN (OKAY, WRTE, CLSE, OPEN: no stream is ours yet), unanswered, as adb's own handle_packet does while offline; inside a stream, a message for another stream, or from another of the device's ends, is passed over the same way, a WRTE with no OKAY.
+Each is logged as a debug record ("passed over G#45534C43 `CLSE` for a stream not ours"); a word ADB does not have still stops the station, named in hex and in letters.
+CNXN is not sent again: adbd answers ours after the closes, and a second would only restart the exchange.
 
 **The release's new fields (release.rs).** A `base` section per board: `board`, `build` (Google's id, lower case), `url` (Google's own), `sha256` (`hs`, as Google's page lists it), `size`; `Release::base(board)`.
 akita's is cp2a.260805.005, the build the bench validated (BOARDS.md, tools/akita-aoc.sh): https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip, SHA-256 b143bf4128968df345dfb8ae51d09598084249606ae222a7bfd7c2c54f8c1a0c, A#3960523466 bytes.
