@@ -1186,8 +1186,9 @@ impl FluorApp<G2t16> for App {
 
     fn on_event(&mut self, event: &Event, ctx: &mut Context) -> EventResponse {
         match event {
-            Event::CursorMoved { x, y } => {
-                let hit = self.ui.chrome.hit_at(*x, *y);
+            Event::CursorMoved { .. } => {
+                // The hit under the pointer from the window-relative cursor (`ctx.cursor_x`), as a press reads it: the event carries the surface-local position, which on fluor's full-screen surface is off by the window's place on it (owner, 2026-12-05 night: "No button brighten on hover"; every hover read no hit).
+                let hit = self.ui.chrome.hit_at(ctx.cursor_x, ctx.cursor_y);
                 if self.ui.chrome.set_hover(hit) {
                     apply_hover(&mut self.ui, hit);
                     ctx.window.request_redraw();
