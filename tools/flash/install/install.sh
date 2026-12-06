@@ -28,7 +28,8 @@ esac
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/ferros-flash.XXXXXXXX")
 chmod 700 "$TMP"
 trap 'rm -rf "$TMP"' EXIT
-NAME=$(printf '%s' "$PLATFORM" | tr '_' '-')
+# The file is named <os>-<arch> with the arch as uname gives it: only the first underscore becomes a hyphen (`tr` turned x86_64 into x86-64 and every Linux install got a 404, the owner's first run, 2026-12-05).
+NAME=$(printf '%s' "$PLATFORM" | sed 's/_/-/')
 echo "Downloading..."
 if command -v curl >/dev/null 2>&1; then curl -sSfL "$BASE/ferros-flash-gui-$NAME" -o "$TMP/ferros-flash-gui"
 else wget -q "$BASE/ferros-flash-gui-$NAME" -O "$TMP/ferros-flash-gui"; fi
