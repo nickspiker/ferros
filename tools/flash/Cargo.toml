@@ -43,3 +43,7 @@ ferros_ext4 = { path = "../../crates/ext4" }
 ferros_f2fs = { path = "../../crates/f2fs" }
 # The install door (door.rs): the host's link to a ferros device, shared with ferros-bridge and ferros-send.
 ferros-link = { path = "../ferros-link", optional = true }
+
+# The free space where Google's file goes (factory.rs `free`): statvfs. libc is already in the tree (nusb, tokio); Windows asks kernel32 directly.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

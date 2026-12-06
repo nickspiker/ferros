@@ -849,6 +849,7 @@ dependencies = [
  "ferros_kist",
  "flate2",
  "futures-core",
+ "libc",
  "nusb",
  "rand",
  "rsa",

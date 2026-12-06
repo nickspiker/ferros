@@ -1,6 +1,6 @@
 //! A fastboot client (docs/FLASHER.md step 2), so the executable needs no Android platform-tools: the protocol over any bulk transport (usb.rs over nusb on the device; a script in the tests).
 //! The protocol: the host sends one command in ASCII; the bootloader answers packets beginning `INFO` or `TEXT` (words on the way), `DATA` (send this many bytes now), `OKAY` (done) or `FAIL` (refused, with its reason).
-//! What this client will not send, whoever asks: `flashing lock_critical` and `oem lock`; `flashing lock` except thru `lock`, which takes a `LockYes` that only the person's own typed yes (or the window's button) makes, and the device asks again on its own screen (owner, 2026-12-04: "Ships fully locked"; no agent ever sends it to a bench device: "Claude memories/feedback_lock_prep_not_lock.md"); `set_active` on a board that forbids it (husky); a flash of any partition outside `WRITABLE`, an erase of any but `avb_custom_key`.
+//! What this client will not send, whoever asks: `flashing lock_critical` and `oem lock`; `flashing lock` except thru `lock`, which takes a `LockYes` that only the person makes (the CLI's one typed yes at its start, or the window's Install ferros pressed), and the device asks again on its own screen (owner, 2026-12-04: "Ships fully locked"; no agent ever sends it to a bench device: "Claude memories/feedback_lock_prep_not_lock.md"); `set_active` on a board that forbids it (husky); a flash of any partition outside `WRITABLE`, an erase of any but `avb_custom_key`.
 
 use crate::board::Board;
 use std::time::Duration;
@@ -30,16 +30,17 @@ pub const WRITABLE: &[&str] = &[
     "super",
 ];
 
-/// The person's yes to the lock: made only from their own typed word or the window's button, never by the tool on its own.
+/// The person's yes to the lock: made only from their own act at the run's start, never by the tool on its own.
+/// One go covers the whole road, the erase, the install and the lock (the owner, 2026-12-05: "they already started the installer, they have been warned"); the device still asks on its own screen before it locks.
 pub struct LockYes(());
 
 impl LockYes {
-    /// The CLI's typed answer: exactly `yes`, any case, nothing else.
+    /// The CLI's one typed answer, at its start after the erase warning: exactly `yes`, any case, nothing else.
     pub fn typed(answer: &str) -> Option<LockYes> {
         answer.trim().eq_ignore_ascii_case("yes").then_some(LockYes(()))
     }
-    /// The window's button, pressed by the person (tools/flash-gui).
-    pub fn button() -> LockYes {
+    /// The window's Install ferros, pressed by the person under the erase warning (tools/flash-gui).
+    pub fn install_pressed() -> LockYes {
         LockYes(())
     }
 }

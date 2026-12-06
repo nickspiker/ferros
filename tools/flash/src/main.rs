@@ -108,6 +108,9 @@ fn say(log: &Log, ev: Ev, words: &str) {
     note(log, ev);
 }
 
+/// The erase warning, said once at the start before the run's one typed yes (the window says the same above its Install ferros).
+const ERASE_WARNING: &str = "Everything on the device is erased. Make sure anything you want to keep is off it before you type yes.";
+
 fn ask(question: &str) -> bool {
     print!("{question} Type yes to go on: ");
     let _ = std::io::stdout().flush();
@@ -122,7 +125,7 @@ mod phone {
     use ferros_flash::adb;
     use ferros_flash::door::{Door, LinkDoor};
     use ferros_flash::factory::{self, Factory};
-    use ferros_flash::fastboot::Fastboot;
+    use ferros_flash::fastboot::{Fastboot, LockYes};
     use ferros_flash::install::{self, Android, Bootloader, Lock, Report, Resume, Stop};
     use ferros_flash::usb::{self, Usb};
 
@@ -457,12 +460,9 @@ mod phone {
             }
             Bootloader::Locked { board, able: true } => {
                 println!("This is a {}. Its bootloader is locked.", board.model);
-                println!("Unlocking WIPES THE DEVICE: every app, photo and file on it is erased.");
-                println!("The device will ask you itself: choose with the volume keys and press power. The tool only sends the request.");
-                if !ask("Send the unlock request to the device?") {
-                    say(&cli.log, Ev::info("lock", "the person chose not to unlock"), "Stopped. Nothing was written.");
-                    return None;
-                }
+                // The yes was the run's own, typed at its start under the erase warning (`guide`): the request goes now, and the device asks on its own screen.
+                println!("Sending the unlock request.");
+                println!("{}", install::UNLOCK_ASKS);
                 note(&cli.log, Ev::info("lock", "sent flashing unlock"));
                 fb.unlock().unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "lock", why: e.to_string() }));
                 if fb.unlocked().unwrap_or(false) {
@@ -481,17 +481,35 @@ mod phone {
         let log = open_log("guide");
         let mut cli = Cli { log: log.clone(), last: Default::default() };
         println!("ferros-flash {VERSION}: put ferros on a Pixel.");
-        println!("Each step says what it will do before it does it. Nothing is written to the device without your yes.");
+        println!("It unlocks the device's bootloader, puts Google's base and ferros on it, and locks it back to ferros; the device asks you itself before it unlocks and before it locks.");
         println!("Everything this run does is kept in the log named above; you can send it to us at any point (ferros-flash log send).");
-        println!();
         let base_url = release_base(args);
         let release = ferros_flash::release::fetch(&base_url).unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(format!("the release at {base_url}: {e}"))));
         note(&log, Ev::info("release", "the release from {}: {}, commit {}").t(&base_url).t(&release.channel).t(&hex(&release.commit)));
+        println!();
+        // The one typed yes of the run (the owner, 2026-12-05 night: "they already started the installer, they have been warned"): it covers the erase, the install and the lock; the device's own screen still asks before the unlock and the lock.
+        // Before it, what the download costs and whether this computer has the room (the device not named yet: the larger of the release's bases), so nothing is erased for a download that cannot land.
+        println!("{ERASE_WARNING}");
+        if let Some(w) = install::space_words(&release, None) {
+            println!("{w}");
+        }
+        install::space_check(&release, None, &mut cli).unwrap_or_else(|s| stopped(&mut cli, s));
+        print!("Erase and install? Type yes to go on: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        let Some(yes) = LockYes::typed(&line) else {
+            say(&log, Ev::info("consent", "the person chose not to install"), "Stopped. Nothing was written.");
+            offer_send(&log);
+            return;
+        };
+        note(&log, Ev::info("consent", "the person typed yes: erase and install").flag("erase", true));
+        println!();
 
         // A device already running ferros: where it stands in the install.
         let seen = usb::scan().unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(e)));
         if seen.iter().any(|s| matches!(s, usb::Seen::Ferros { .. })) {
-            return from_ferros(&mut cli, &release, &base_url, board_arg(args), "", None);
+            return from_ferros(&mut cli, &release, &base_url, board_arg(args), "", None, yes);
         }
 
         say(&log, Ev::info("find", "looking for a device"), "Step 0: the device. In Android with USB debugging on, or already in its bootloader, plugged in.");
@@ -522,12 +540,6 @@ mod phone {
         println!("  ferros starts, and the device's own calibration (persist, efs and the rest) is copied to this computer before anything else changes.");
         println!("  userdata shrinks to A#{} MiB and a new partition, ferros, takes the rest of the flash.", board.userdata_floor >> 20);
         println!("  Last, the lock, which you confirm on the device.");
-        if !ask("Erase and install?") {
-            say(&log, Ev::info("consent", "the person chose not to install"), "Stopped. Nothing was written.");
-            offer_send(&log);
-            return;
-        }
-        note(&log, Ev::info("consent", "erase and install: yes"));
 
         println!();
         println!("Step 3: Google's factory image.");
@@ -545,7 +557,7 @@ mod phone {
         println!();
         println!("Step 4: ferros on both boot slots, then it starts.");
         install::ferros(fb, &release, &base_url, &mut r).unwrap_or_else(|s| stopped(&mut cli, s));
-        from_ferros(&mut cli, &release, &base_url, Some(board), &serial, Some(&mut f));
+        from_ferros(&mut cli, &release, &base_url, Some(board), &serial, Some(&mut f), yes);
     }
 
     /// `--board <product>`: the board of a device found already running ferros, needed only when its door does not name it (a kernel from before 2026-12-04).
@@ -554,7 +566,7 @@ mod phone {
     }
 
     /// The stations thru the door, from wherever the device stands; the board the door names, else the one the run knows (`--board`, or the bootloader's).
-    fn from_ferros(cli: &mut Cli, release: &Release, base_url: &str, known: Option<Board>, serial: &str, given: Option<&mut Factory>) {
+    fn from_ferros(cli: &mut Cli, release: &Release, base_url: &str, known: Option<Board>, serial: &str, given: Option<&mut Factory>, yes: LockYes) {
         let log = cli.log.clone();
         let mut r = Cli { log: log.clone(), last: Default::default() };
         println!();
@@ -573,7 +585,7 @@ mod phone {
         match at {
             Resume::Installed => {
                 say(&log, Ev::info("door", "the device is installed"), &format!("This device runs ferros and is installed ({}).", st.words));
-                return lock_step(cli, release, board, &mut door);
+                return lock_step(cli, release, board, &mut door, yes);
             }
             Resume::NoVault => stopped(cli, Stop::Mismatch { step: "door", why: format!("the device has its ferros partition but no vault open ({}): restart it and run this again", st.words) }),
             Resume::Backup | Resume::Firmware => {}
@@ -624,11 +636,11 @@ mod phone {
         for p in &procs {
             println!("  {} {}{}", p.name, p.state.words(), if p.kist { " (a kist)" } else { "" });
         }
-        lock_step(cli, release, board, &mut door);
+        lock_step(cli, release, board, &mut door, yes);
     }
 
-    /// The lock: said in full, asked, sent from the bootloader.
-    fn lock_step(cli: &mut Cli, release: &Release, board: &Board, door: &mut LinkDoor) {
+    /// The lock: said in full and sent from the bootloader on the run's one yes, with how to answer the device's own screen.
+    fn lock_step(cli: &mut Cli, release: &Release, board: &Board, door: &mut LinkDoor, yes: LockYes) {
         let log = cli.log.clone();
         println!();
         println!("Step 10: the lock.");
@@ -637,23 +649,16 @@ mod phone {
             offer_send(&log);
             return;
         }
+        // No second yes: the run's own, typed at its start, is the go (the owner's road ships locked); the device's own screen asks before it locks.
         println!("{}", install::LOCK_WORDS);
-        print!("Lock the device? Type yes to go on: ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut line);
-        let Some(yes) = ferros_flash::fastboot::LockYes::typed(&line) else {
-            say(&log, Ev::info("lock", "the person chose not to lock"), "Not locked. The device runs ferros unlocked; run this again to lock it.");
-            offer_send(&log);
-            return;
-        };
         door.reboot_bootloader().unwrap_or_else(|e| stopped(cli, install::door_stop("lock")(e)));
         let found = usb::wait_fastboot("", install::COME_BACK).unwrap_or_else(|why| stopped(cli, Stop::Gone { step: "lock", why }));
         let mut fb = Fastboot::new(Usb::open(&found).unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "lock", why: e })), board.clone());
         let mut r = Cli { log: log.clone(), last: Default::default() };
+        println!("{}", install::LOCK_ASKS);
         match install::lock(&mut fb, release, yes, &mut r).unwrap_or_else(|s| stopped(cli, s)) {
             Lock::Locked => say(&log, Ev::info("lock", "locked"), "Locked. The device starts ferros, and only ferros."),
-            Lock::StillUnlocked => say(&log, Ev::info("lock", "still unlocked"), "Still unlocked (declined on the device's screen)."),
+            Lock::StillUnlocked => say(&log, Ev::info("lock", "still unlocked"), "Still unlocked (declined on the device's screen). The device runs ferros unlocked; run this again to lock it."),
             Lock::NotReady(why) => say(&log, Ev::warn("lock", "not ready"), &why),
         }
         let _ = fb.reboot();

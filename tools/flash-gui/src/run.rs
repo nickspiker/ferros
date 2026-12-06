@@ -1,5 +1,5 @@
 //! The installer's stations driven for the window (docs/FLASHER.md "The installer", "The agreed road"): each job a thread on tools/flash's install.rs, telling the window what happened as `Up` and writing every record into the run's own log as it goes.
-//! No job waits on the person: a job reads, or acts on a yes the window already holds, and ends; the window starts the next one when the person answers or when the device changes on the cable (detect.rs), so the phone's state is the button.
+//! No job waits on the person: a job reads, or acts on the one go the window holds (the person's press of "Install ferros"), and ends; the window starts the next one when the person answers or when the device changes on the cable (detect.rs), so the phone's state is the button.
 //! While a job holds the phone the detector opens nothing (detect.rs `hold`), so the two never claim the same interface.
 
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub enum Up {
     Prompt,
     /// Station 0's outcome and its words for the person.
     Android(Android, String),
-    /// Station 1's outcome, read without writing anything.
+    /// Station 1's outcome, the bootloader named and its lock read before anything is written.
     Bootloader(Bootloader),
     /// The unlock request is on the phone's screen.
     Unlocking,
@@ -43,8 +43,10 @@ pub enum Up {
     NeedBoard,
     /// Everything thru the door is done (the device's own words are in the log, from `install::status`).
     Installed,
-    /// The release can lock this board: the window asks for the yes.
+    /// The release can lock this board: the window sends the lock when this job ends.
     LockOffer(Board),
+    /// The lock request is on the device's own screen.
+    Locking,
     /// It cannot, and why: the phone stays unlocked.
     LockNotReady(String),
     Lock(Lock),
@@ -103,6 +105,16 @@ impl Report for Wire {
     }
 }
 
+/// The library's `Report` for a check the window makes itself (install.rs `space_check`): each record into the run's log, no progress.
+pub struct Note(pub Log);
+
+impl Report for Note {
+    fn ev(&mut self, ev: Ev) {
+        note(&self.0, ev);
+    }
+    fn progress(&mut self, _: &str, _: u64, _: u64) {}
+}
+
 /// Tells the window the job ended and lets the detector open devices again, however the job ended (a panic included).
 struct End(Tell);
 
@@ -155,25 +167,16 @@ pub fn android(j: Job, refused: bool) {
     });
 }
 
-/// Station 1, read only: the phone in its bootloader named and its lock read; nothing is written.
-pub fn bootloader(j: Job) {
-    spawn("bootloader", j, |j| {
-        let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("name"))?;
-        let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("name"))?, Board::akita());
-        let out = install::bootloader(&mut fb, &f.serial, &mut Wire::of(j))?;
-        (j.tell)(Up::Bootloader(out));
-        Ok(())
-    });
-}
-
-/// After the person's typed yes ("Erase and install"): the bootloader read again, the unlock request when it is locked, then everything that writes, in order, to the lock's offer.
+/// After the person's press of "Install ferros": the bootloader read and told to the window, the unlock request when it is locked, then everything that writes, in order, to the lock's offer.
 pub fn erase_and_install(j: Job) {
     spawn("install", j, |j| {
         let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("name"))?;
         let serial = f.serial.clone();
         let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("name"))?, Board::akita());
         let mut w = Wire::of(j);
-        let board = match install::bootloader(&mut fb, &serial, &mut w)? {
+        let out = install::bootloader(&mut fb, &serial, &mut w)?;
+        (j.tell)(Up::Bootloader(out.clone()));
+        let board = match out {
             // A board this release has no Google base for stops here, before the unlock's wipe: nothing is written.
             Bootloader::Locked { board, .. } | Bootloader::Unlocked { board } if j.release.base(&board.product).is_none() => return Err(install::base_of(&j.release, &board).unwrap_err()),
             Bootloader::Locked { board, able: true } => {
@@ -211,11 +214,8 @@ pub fn erase_and_install(j: Job) {
                 board
             }
             Bootloader::Unlocked { board } => board,
-            // Locked with unlocking off, or not a board: nothing is written; the window says why.
-            other => {
-                (j.tell)(Up::Bootloader(other));
-                return Ok(());
-            }
+            // Locked with unlocking off, or not a board: nothing is written; the window says why (told above).
+            Bootloader::Locked { able: false, .. } | Bootloader::NotABoard { .. } => return Ok(()),
         };
         (j.tell)(Up::Installing);
         let mut f = fetch(j, &mut w, &board)?;
@@ -240,12 +240,9 @@ pub fn resume(j: Job, board: Option<Board>) {
     });
 }
 
-/// The lock, after the person's typed yes: the phone restarted into its bootloader thru the door (or found there, a lock declined before), `flashing lock`, the person confirming on the phone, the lock read back; then it starts.
-pub fn lock(j: Job, board: Board, word: String) {
+/// The lock, on the person's press of "Install ferros" (`yes`): the device restarted into its bootloader thru the door (or found there), `flashing lock`, the person confirming on the device's own screen, the lock read back; then it starts.
+pub fn lock(j: Job, board: Board, yes: LockYes) {
     spawn("lock", j, move |j| {
-        let Some(yes) = LockYes::typed(&word) else {
-            return Ok(());
-        };
         let mut w = Wire::of(j);
         let seen = usb::scan().map_err(Stop::Computer)?;
         if seen.iter().any(|s| matches!(s, Seen::Ferros { .. })) {
@@ -256,6 +253,7 @@ pub fn lock(j: Job, board: Board, word: String) {
         let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("lock"))?;
         let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("lock"))?, board);
         w.step("Confirm on the device");
+        (j.tell)(Up::Locking);
         let out = install::lock(&mut fb, &j.release, yes, &mut w)?;
         (j.tell)(Up::Lock(out));
         let _ = fb.reboot();

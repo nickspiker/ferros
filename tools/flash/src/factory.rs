@@ -103,6 +103,66 @@ pub fn fetch(base: &Base, dir: &Path, progress: &mut dyn FnMut(u8, u64, u64)) ->
     Ok((path, Fetched::Downloaded { resumed_from }))
 }
 
+/// What the install leaves on this computer beyond Google's file: the device's calibration backup (install.rs `backup`: persist, efs, efs_backup, modem_userdata and devinfo) and the run logs, with room to spare.
+/// Nothing of Google's file is unpacked to disk: its image zip is stored and read in place (`Factory::open`), each partition image read into memory as it goes on, and the cut download becomes the kept file by a rename in the same folder, so the disk holds the file once.
+/// The rule: the need is what of Google's file is not here yet, plus this.
+pub const ROOM: u64 = 1 << 30;
+
+/// The bytes the install still needs where the download goes (`dir`): what of Google's file for `base` is not on this computer yet (none for a kept file of the right size, the rest for a cut download), plus `ROOM`.
+pub fn need(base: &Base, dir: &Path) -> u64 {
+    let name = hex(&base.sha256);
+    let len = |p: PathBuf| std::fs::metadata(p).map(|m| m.len()).ok();
+    // WHY: a file on disk the tool did not just write can be longer than Google's file (fetch removes such a cut download); kept as here, `base.size - here` would wrap. PROOF: `fetch` checks the same before it resumes.
+    let here = len(dir.join(format!("{name}.zip"))).filter(|&n| n == base.size).or_else(|| len(dir.join(format!("{name}.zip.part"))).filter(|&n| n <= base.size)).unwrap_or(0);
+    base.size - here + ROOM
+}
+
+/// The bytes free to this user on the disk that holds `dir`, asked of its nearest folder that exists (the cache is made at the first download).
+pub fn free(dir: &Path) -> Result<u64, String> {
+    let mut at = dir;
+    while !at.exists() {
+        at = at.parent().ok_or_else(|| format!("{}: no folder of it exists", dir.display()))?;
+    }
+    free_at(at)
+}
+
+/// statvfs thru libc (already in the tool's tree under nusb and tokio): the blocks free to an unprivileged user times the fragment size.
+#[cfg(unix)]
+fn free_at(at: &Path) -> Result<u64, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(at.as_os_str().as_bytes()).map_err(|e| format!("{}: {e}", at.display()))?;
+    // SAFETY: statvfs is plain data; the call below fills every field it reads back.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a NUL-terminated path alive across the call, and `s` is a statvfs the call writes.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return Err(format!("{}: {}", at.display(), std::io::Error::last_os_error()));
+    }
+    Ok(s.f_bavail as u64 * s.f_frsize as u64)
+}
+
+/// GetDiskFreeSpaceExW from kernel32, which every Windows program links: the bytes free to this user (quotas counted).
+#[cfg(windows)]
+fn free_at(at: &Path) -> Result<u64, String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
+    }
+    let w: Vec<u16> = at.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `w` is a NUL-terminated UTF-16 path alive across the call; the one out pointer is a live u64, the other two null (the call allows it).
+    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(format!("{}: {}", at.display(), std::io::Error::last_os_error()));
+    }
+    Ok(free)
+}
+
+/// Bytes in the person's units: GB of 2^30 bytes (what Windows shows as GB), one decimal, the nearest tenth.
+pub fn gb(bytes: u64) -> String {
+    let tenths = (bytes as u128 * 10 + (1 << 29)) >> 30;
+    format!("A#{}.{} GB", tenths / 10, tenths % 10)
+}
+
 /// A range of a file as a file of its own (the stored image zip inside the factory zip).
 struct Sub {
     f: File,
@@ -500,6 +560,31 @@ pub fn vault_values(aoc: &Aoc, calibration: &[(String, Vec<u8>)]) -> Vec<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_space_a_download_needs() {
+        assert_eq!(gb(0), "A#0.0 GB");
+        assert_eq!(gb(1 << 30), "A#1.0 GB");
+        assert_eq!(gb((1 << 30) * 38 / 10 + 1), "A#3.8 GB");
+        let dir = std::env::temp_dir().join(format!("ferros-flash-test-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = Base { board: "akita".into(), build: "cp2a.260805.005".into(), url: String::new(), sha256: [7; 32], size: 1 << 12 };
+        let name = hex(&base.sha256);
+        // Nothing here: the whole file and the room.
+        assert_eq!(need(&base, &dir), (1 << 12) + ROOM);
+        // A cut download: its remainder.
+        std::fs::write(dir.join(format!("{name}.zip.part")), vec![0u8; 1 << 10]).unwrap();
+        assert_eq!(need(&base, &dir), (1 << 12) - (1 << 10) + ROOM);
+        // One longer than Google's file counts as nothing kept.
+        std::fs::write(dir.join(format!("{name}.zip.part")), vec![0u8; 1 << 13]).unwrap();
+        assert_eq!(need(&base, &dir), (1 << 12) + ROOM);
+        // The kept file: the room alone.
+        std::fs::write(dir.join(format!("{name}.zip")), vec![0u8; 1 << 12]).unwrap();
+        assert_eq!(need(&base, &dir), ROOM);
+        // The free space is read for a folder not made yet, from the one above it.
+        assert!(free(&dir.join("not").join("made")).unwrap() > 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The factory image of akita's base (cp2a.260805.005), when it is on this computer: FERROS_FLASH_TEST_FACTORY=<the zip>.
     fn factory() -> Option<PathBuf> {
