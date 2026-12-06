@@ -21,6 +21,7 @@ mod fetch;
 mod mark;
 mod run;
 mod wall;
+mod whole;
 mod snap;
 mod tick;
 
@@ -50,6 +51,7 @@ use fluor::widgets::Button;
 use mark::{Glow, Mark};
 use wall::Wall;
 use tick::Tick;
+use whole::Whole;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The mark as the repo keeps it (assets/logo.vsf, tools/logo-vsf from assets/logo.svg): the orb and the front page's mark from the first frame, with no release reached yet; the release's own copy takes over when it comes.
@@ -436,12 +438,16 @@ struct App {
     refused: bool,
     /// What the station last said for the person (the outcome's words), and whether it asks for attention.
     status: Option<(String, bool)>,
-    /// The install step running, in the guide's words, and its progress: what, and how far (ZERO to ONE).
+    /// The install step running, in the guide's words, the station it is (its line of what to do, `Station::hint`), and its progress: what, and how far (ZERO to ONE).
     step: String,
+    station: Option<run::Station>,
     what: String,
     progress: f32,
     /// The bar as drawn, 0 to `MOVE_ONE`: each shown frame half the remaining way to `progress` (`halve`), so it moves smoothly with no clock.
     shown: i32,
+    /// The whole run's bar (whole.rs) from the install's (or the update's) start, and as drawn, eased as `shown` is.
+    whole: Option<Whole>,
+    run_shown: i32,
     /// The run stopped: the Stop's words.
     stop: Option<String>,
     /// The done screen's second line (the lock not offered, and why).
@@ -550,9 +556,12 @@ impl App {
             refused: false,
             status: None,
             step: String::new(),
+            station: None,
             what: String::new(),
             progress: 0.,
             shown: 0,
+            whole: None,
+            run_shown: 0,
             stop: None,
             note_done: None,
             need_board: false,
@@ -860,15 +869,31 @@ impl App {
             Up::Away => self.status = Some((AWAY.into(), true)),
             Up::Installing => {
                 self.status = None;
+                // One bar for the whole run: a second start of the install job (the board answered after the door named none) keeps it where it stands.
+                if !self.whole.as_ref().is_some_and(|w| w.is_install()) {
+                    self.whole = Some(Whole::install());
+                }
+                self.weigh_base();
                 self.go_to(Screen::Install);
             }
-            Up::Step(words) => {
+            Up::Step(station, words) => {
                 self.step = words;
+                self.station = Some(station);
                 self.what.clear();
                 self.progress = 0.;
                 self.shown = 0;
+                if let Some(w) = &mut self.whole {
+                    w.step(station);
+                }
             }
             Up::Progress { what, done, total } => {
+                // A new element's bar starts empty, not eased back from the last one's end.
+                if what != self.what {
+                    self.shown = 0;
+                }
+                if let Some(w) = &mut self.whole {
+                    w.progress(&what, done, total);
+                }
                 self.what = what;
                 // WHY: a total of zero (nothing to move) would divide by zero. PROOF: run.rs passes the library's totals through, zero for an empty step.
                 self.progress = if total == 0 { 1. } else { done as f32 / total as f32 };
@@ -880,17 +905,27 @@ impl App {
                     self.ui.husky.on = b.product == "husky";
                     self.board = Some(b);
                 }
+                self.weigh_base();
+                if let Some(w) = &mut self.whole {
+                    w.resume(&at);
+                }
                 if at == Resume::Installed {
                     self.step = format!("This device runs ferros and is installed ({}).", st.words);
+                    self.station = None;
                 }
             }
             Up::NeedBoard => {
                 self.need_board = true;
                 self.step = "Which device is this? The ferros on it does not say over USB.".into();
+                self.station = None;
             }
             Up::Installed => {
                 self.step = "ferros is installed.".into();
+                self.station = None;
                 self.what.clear();
+                if let Some(w) = &mut self.whole {
+                    w.all_done();
+                }
             }
             // The lock goes as soon as the install's job ends (`drive`).
             Up::LockOffer(board) => {
@@ -925,6 +960,7 @@ impl App {
             }
             Up::Updating => {
                 self.status = None;
+                self.whole = Some(Whole::update());
                 self.go_to(Screen::Update);
             }
             Up::Approve => {
@@ -956,6 +992,17 @@ impl App {
                 self.drive();
                 self.look();
             }
+        }
+    }
+
+    /// Google's image for the board the run knows, told to the whole run's bar: its size from the release, and whether a whole copy is on this computer already (factory.rs `fetch` keeps it under its SHA-256), so the bar weighs no download for it.
+    fn weigh_base(&mut self) {
+        let Some(b) = self.board.as_ref().and_then(|b| self.release.as_ref()?.base(&b.product)) else { return };
+        let name: String = b.sha256.iter().map(|x| format!("{x:02x}")).collect();
+        let kept = std::fs::metadata(ferros_flash::factory::cache_dir().join(format!("{name}.zip"))).is_ok_and(|m| m.len() == b.size);
+        let size = b.size;
+        if let Some(w) = &mut self.whole {
+            w.base(size, kept);
         }
     }
 
@@ -996,10 +1043,8 @@ impl App {
                     v.push(para(format!("Then the installer puts Google's base for the {model} on it and ferros on both boot slots, copies the device's own calibration to this computer, and gives ferros the rest of the flash."), BODY));
                 }
             }
-            Screen::Install if self.stop.is_none() => v.push(para("Leave the device on the cable. It stays in its bootloader while Google's image downloads and is checked, which can take a while; that is normal.", BODY)),
-            Screen::Install => {}
-            Screen::Update if self.stop.is_none() => v.push(para("Nothing to answer here yet. Leave the device on the cable while the update goes to it.", BODY)),
-            Screen::Update => {}
+            // The install's and the update's words follow the station running (the step block under these: its title, its line of what to do, its bar and the whole run's).
+            Screen::Install | Screen::Update => {}
             Screen::Approve => {
                 v.push(para(APPROVE, TITLE));
                 v.push(para(APPROVE_THEN, BODY));
@@ -1045,8 +1090,19 @@ impl App {
             "install" | "stop" => {
                 self.screen = Screen::Install;
                 self.step = "Google's base: its bootloader, its radio and the parts ferros reads from it".into();
+                self.station = Some(run::Station::Base);
                 self.what = "sending vendor_boot".into();
                 self.progress = 0.4;
+                // The whole run's bar as a real one would stand there: Google's image kept and checked, the base past its first partitions.
+                let mut w = Whole::install();
+                w.base(3_790_300_209, true);
+                w.step(run::Station::Fetch);
+                w.step(run::Station::Base);
+                w.progress("sending init_boot_a", 8_388_608, 8_388_608);
+                w.progress("sending dtbo_a", 16_777_216, 16_777_216);
+                w.progress("sending vendor_kernel_boot_a", 67_108_864, 67_108_864);
+                w.progress("sending vendor_boot", 26_843_545, 67_108_864);
+                self.whole = Some(w);
                 if stage == "stop" {
                     self.stop = Some(Stop::Gone { step: "base", why: "nothing came back on USB in A#128 s".into() }.to_string());
                     self.offer_send();
@@ -1061,8 +1117,14 @@ impl App {
                 self.updating = true;
                 self.screen = Screen::Update;
                 self.step = "Handing it to ferros on the device".into();
+                self.station = Some(run::Station::Hand);
                 self.what = "sending the boot image".into();
                 self.progress = 0.4;
+                let mut w = Whole::update();
+                w.step(run::Station::Image);
+                w.step(run::Station::Hand);
+                w.progress("sending the boot image", 26_843_545, 67_108_864);
+                self.whole = Some(w);
             }
             "approve" => {
                 self.updating = true;
@@ -1679,6 +1741,10 @@ impl FluorApp<G2t16> for App {
         // The bar eases toward the progress told: half the remaining way each shown frame.
         moving |= halve(&mut self.shown, (self.progress * MOVE_ONE as f32) as i32);
         let shown = self.shown as f32 * (1. / MOVE_ONE as f32);
+        // The whole run's bar the same way, toward its target (whole.rs).
+        let run_target = self.whole.as_ref().map_or(0., |w| w.target);
+        moving |= halve(&mut self.run_shown, (run_target * MOVE_ONE as f32) as i32);
+        let run_shown = self.run_shown as f32 * (1. / MOVE_ONE as f32);
         let paras = self.paras();
         let log_line = self.log_line();
         let Ui { chrome, install, restart, consent, akita, husky, send } = &mut self.ui;
@@ -1825,13 +1891,21 @@ impl FluorApp<G2t16> for App {
                     }
                     y = row + bh * 0.5 + l.body;
                 }
-                // The install's (or the update's) one progress line: the step running, its bar, what it is moving.
-                if matches!(self.screen, Screen::Install | Screen::Update) && self.stop.is_none() && !self.step.is_empty() {
+                // The install's (or the update's) words and bars: the station running by its title, its line of what to do, its own bar with what it is moving, and the whole run's bar; a stop keeps the title and both bars where they stood (the stop's words above them).
+                if matches!(self.screen, Screen::Install | Screen::Update) && !self.step.is_empty() {
                     let style = TextStyle::new(l.body, TITLE);
                     for line in wrap(text, &self.step, &style, max) {
                         text.draw_text_center(&mut canvas, &line, l.cx(), y, &style, None, None);
                         y += l.body * 1.5;
                     }
+                    if let (Some(st), None) = (self.station, &self.stop) {
+                        let style = TextStyle::new(l.body, BODY);
+                        for line in wrap(text, st.hint(), &style, max) {
+                            text.draw_text_center(&mut canvas, &line, l.cx(), y, &style, None, None);
+                            y += l.body * 1.5;
+                        }
+                    }
+                    y += l.body * 0.4;
                     if self.need_board {
                         let q = l.quiet;
                         let radio = TextStyle::new(q, BODY);
@@ -1841,16 +1915,21 @@ impl FluorApp<G2t16> for App {
                         akita.draw(&mut canvas, text, rx0, y, side, gap, "Pixel 8a", &radio, 1., Some(&mut hit_map[..]));
                         husky.draw(&mut canvas, text, rx0 + side + gap + aw + between, y, side, gap, "Pixel 8 Pro", &radio, 1., Some(&mut hit_map[..]));
                         y += q * 2.;
-                    } else if !self.what.is_empty() {
-                        // The bar: the filled part in front, the track under it; the fill starts as a dot the track's height and grows to the whole track, so its rounded ends never fold.
+                    } else {
+                        // Two bars, always both so nothing shifts between stations: the element the station is moving (empty while it moves none), then the whole run.
+                        // A bar: the filled part in front, the track under it; the fill starts as a dot the track's height and grows to the whole track, so its rounded ends never fold.
                         let (bw, bh) = (max * 0.8, l.body * 0.5);
-                        let (x0, y0) = (l.cx() - bw * 0.5, y);
-                        let fill = bh + (bw - bh) * shown;
-                        draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, fill as isize, bh as isize, WARM, [bh * 0.5; 4], 2);
-                        draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, bw as isize, bh as isize, BUTTON, [bh * 0.5; 4], 2);
-                        y += bh + l.body * 1.2;
-                        text.draw_text_center(&mut canvas, &self.what, l.cx(), y, &TextStyle::new(l.quiet * 0.9, QUIET), None, None);
-                        y += l.body * 1.2;
+                        let caption = TextStyle::new(l.quiet * 0.9, QUIET);
+                        let whole_words = if self.screen == Screen::Update { "the whole update" } else { "the whole install" };
+                        for (at, words, colour) in [(shown, self.what.as_str(), WARM), (run_shown, whole_words, GLOW)] {
+                            let (x0, y0) = (l.cx() - bw * 0.5, y);
+                            let fill = bh + (bw - bh) * at;
+                            draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, fill as isize, bh as isize, colour, [bh * 0.5; 4], 2);
+                            draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, bw as isize, bh as isize, BUTTON, [bh * 0.5; 4], 2);
+                            y += bh + l.body * 1.2;
+                            text.draw_text_center(&mut canvas, words, l.cx(), y, &caption, None, None);
+                            y += l.body * 1.2;
+                        }
                     }
                 }
                 // The device ring fills what is left under the words, down to nine tenths of the height.
@@ -1891,38 +1970,36 @@ impl FluorApp<G2t16> for App {
             canvas.damage.add_bounds(x0, y0, x0 + side, y0 + side);
         }
 
-        // The one glow, held at one peak (`GLOW_PEAK`), nothing in it moving: behind the big mark on the front page, behind the title on the steps screen.
+        // The glows, held at one peak (`GLOW_PEAK`), nothing in them moving: the mark's red one behind the mark on every screen (the owner, 2026-12-06: "needs to be on all steps"), and on the step screens the warm one behind the title as well.
         let peak = GLOW_PEAK;
-        match self.screen {
-            // The glow behind the mark: its own coverage spread (Mark::glow, a sixteenth of the side a pass), VSF red, its peak three times the warm one's, 9/16.
-            Screen::Welcome => {
-                if let Some(m) = &self.mark {
-                    if self.mark_glow.as_ref().is_none_or(|g| g.side != m.side) {
-                        self.mark_glow = Some(m.glow((m.side / (1 << 4)).max(1)));
-                    }
-                }
-                if let Some(g) = &self.mark_glow {
-                    let n = g.side + 2 * g.pad;
-                    let (x0, y0) = (mark_cx - n as f32 * 0.5, mark_cy - n as f32 * 0.5);
-                    let light = G2t16::from_g2t8(MARK_GLOW).rgb();
-                    let gain = peak * 3. * G2t16::ONE as f32;
-                    let (xa, ya) = (x0.max(0.) as usize, y0.max(0.) as usize);
-                    let (xb, yb) = (((x0 + n as f32) as usize).min(w), ((y0 + n as f32) as usize).min(h));
-                    canvas.damage.add_bounds(xa, ya, xb, yb);
-                    for y in ya..yb {
-                        let gy = (y as f32 - y0) as usize;
-                        for x in xa..xb {
-                            let gx = (x as f32 - x0) as usize;
-                            let a = (g.field[gy * n + gx] * gain) as u32;
-                            if a != 0 {
-                                let i = y * w + x;
-                                canvas.pixels[i] = canvas.pixels[i].under(light.with_alpha(a), BlendMode::Normal);
-                            }
-                        }
+        // The mark's glow: its own coverage spread (Mark::glow, a sixteenth of the side a pass, so on the steps' smaller mark it keeps the welcome's proportion), VSF red, its peak three times the warm one's, 9/16.
+        if let Some(m) = &self.mark {
+            if self.mark_glow.as_ref().is_none_or(|g| g.side != m.side) {
+                self.mark_glow = Some(m.glow((m.side / (1 << 4)).max(1)));
+            }
+        }
+        if let Some(g) = &self.mark_glow {
+            let n = g.side + 2 * g.pad;
+            let (x0, y0) = (mark_cx - n as f32 * 0.5, mark_cy - n as f32 * 0.5);
+            let light = G2t16::from_g2t8(MARK_GLOW).rgb();
+            let gain = peak * 3. * G2t16::ONE as f32;
+            let (xa, ya) = (x0.max(0.) as usize, y0.max(0.) as usize);
+            let (xb, yb) = (((x0 + n as f32) as usize).min(w), ((y0 + n as f32) as usize).min(h));
+            canvas.damage.add_bounds(xa, ya, xb, yb);
+            for y in ya..yb {
+                let gy = (y as f32 - y0) as usize;
+                for x in xa..xb {
+                    let gx = (x as f32 - x0) as usize;
+                    let a = (g.field[gy * n + gx] * gain) as u32;
+                    if a != 0 {
+                        let i = y * w + x;
+                        canvas.pixels[i] = canvas.pixels[i].under(light.with_alpha(a), BlendMode::Normal);
                     }
                 }
             }
-            _ => glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW),
+        }
+        if self.screen != Screen::Welcome {
+            glow(&mut canvas, l.cx(), title_cy, l.w * 0.3, title_size * 2., peak, GLOW);
         }
 
         // The ground, last: the veil, the wallpaper under it where it has landed (a size behind the window's is stretched to it until the new one comes), then the canvas colour, opaque, so every pixel is finished.

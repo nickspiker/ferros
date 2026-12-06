@@ -35,8 +35,8 @@ pub enum Up {
     Away,
     /// The writing has begun: the install screen.
     Installing,
-    /// An install step begins, in the guide's words.
-    Step(String),
+    /// An install step begins: which station, and its title in the guide's words.
+    Step(Station, String),
     Progress { what: String, done: u64, total: u64 },
     /// A device running ferros and where it stands.
     Door(DoorState, Resume),
@@ -71,6 +71,69 @@ pub enum Up {
     End,
 }
 
+/// The stations a job names as it starts each (`Wire::step`): the install screen says the station's title and the one line of what the person does during it (`hint`), and the whole run's bar weighs it (whole.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Station {
+    /// Google's factory image: downloaded (or found on this computer) and checked.
+    Fetch,
+    /// Google's base flashed: its bootloader, its radio, the partitions ferros reads.
+    Base,
+    /// The ferros key and the signed boot image on both slots, then the restart into ferros.
+    Ferros,
+    /// The device away while it starts ferros, until ferros is on USB.
+    WaitFerros,
+    /// The install door's state read.
+    Ask,
+    /// The device's own partitions read whole and kept on this computer.
+    Backup,
+    /// Both boot slots read back and checked.
+    Slots,
+    /// The carve, then the device's restart.
+    Carve,
+    /// The device away while ferros makes its vault, until it is on USB again.
+    WaitVault,
+    /// The firmware and the calibration stored in the vault.
+    Firmware,
+    /// The release's programs stored in the vault.
+    Capsules,
+    /// The device's own status read into the log.
+    Status,
+    /// The lock's restart into the bootloader thru the door.
+    ToBootloader,
+    /// The lock request answered on the device's own screen.
+    Confirm,
+    /// The update's boot image fetched and checked here.
+    Image,
+    /// The update handed thru the door.
+    Hand,
+}
+
+impl Station {
+    /// What the person does while the station runs, said under its title on the install (or update) screen; each station its own (the owner, 2026-12-06: the download's line read wrong once the download was past).
+    pub fn hint(self) -> &'static str {
+        match self {
+            Station::Fetch => "Leave the device on the cable. It stays in its bootloader while Google's image downloads and is checked, which can take a while; that is normal.",
+            Station::Base | Station::Ferros => "Leave the device on the cable; it restarts by itself.",
+            Station::WaitFerros => "The device is starting ferros for the first time. The ring below says restarting until it is back on the cable, then shows the ferros mark.",
+            Station::Ask => "ferros says over the cable whether the device has its partition, its vault and its programs yet.",
+            Station::Backup => "Leave the device on the cable. These partitions are the device's own (its radio's identity, its sensors' factory calibration), kept on this computer before anything on the device changes.",
+            Station::Slots => "Leave the device on the cable. Each boot slot is read back from the device and checked against the release's image.",
+            Station::Carve => "Leave the device on the cable. It writes its new partition table, reads it back, and restarts by itself.",
+            Station::WaitVault => "The device is restarting into ferros, which makes its vault on the new partition. The ring below says restarting until it is back on the cable.",
+            Station::Firmware => "Leave the device on the cable. Each piece goes into ferros's vault and is read back.",
+            Station::Capsules => "Leave the device on the cable. Each program is checked against the ferros key here, and again by the device as it is stored.",
+            Station::Status => "The device's answer goes into this run's log.",
+            Station::ToBootloader => "The device restarts into its bootloader by itself.",
+            Station::Confirm => "Answer on the device's own screen.",
+            Station::Image => "The release's boot image is fetched and checked against its BLAKE3 here.",
+            Station::Hand => "Leave the device on the cable while the update goes to it.",
+        }
+    }
+}
+
+/// The download's progress words, which the whole run's bar reads to tell the download from the check (whole.rs).
+pub const DOWNLOADING: &str = "downloading from Google";
+
 /// The window's end of a job: where its words go.
 pub type Tell = Arc<dyn Fn(Up) + Send + Sync>;
 
@@ -94,9 +157,9 @@ impl Wire {
     fn of(j: &Job) -> Wire {
         Wire { log: j.log.clone(), tell: j.tell.clone(), last: (String::new(), u64::MAX) }
     }
-    fn step(&mut self, words: &str) {
+    fn step(&mut self, station: Station, words: &str) {
         note(&self.log, Ev::info("step", "{}").t(words));
-        (self.tell)(Up::Step(words.to_string()));
+        (self.tell)(Up::Step(station, words.to_string()));
     }
 }
 
@@ -232,14 +295,14 @@ pub fn erase_and_install(j: Job) {
         };
         (j.tell)(Up::Installing);
         let mut f = fetch(j, &mut w, &board)?;
-        w.step("Google's base: its bootloader, its radio and the parts ferros reads from it");
+        w.step(Station::Base, "Google's base: its bootloader, its radio and the parts ferros reads from it");
         let mut reopen = || -> Result<Fastboot<Usb>, String> {
             let found = usb::wait_fastboot(&serial, install::COME_BACK)?;
             Ok(Fastboot::new(Usb::open(&found)?, Board::akita()))
         };
         let (fb, done) = install::base(fb, &mut reopen, &mut f, &j.release, &j.base, &mut w)?;
         note(&j.log, Ev::info("base", "the base is on: bootloader {}, radio {}").t(&done.bootloader).t(&done.baseband));
-        w.step("ferros on both boot slots");
+        w.step(Station::Ferros, "ferros on both boot slots");
         install::ferros(fb, &j.release, &j.base, &mut w)?;
         thru_door(j, &mut w, Some(board), &serial, Some(f))
     });
@@ -259,13 +322,13 @@ pub fn lock(j: Job, board: Board, yes: LockYes) {
         let mut w = Wire::of(j);
         let seen = usb::scan().map_err(Stop::Computer)?;
         if seen.iter().any(|s| matches!(s, Seen::Ferros { .. })) {
-            w.step("Restarting into the bootloader");
+            w.step(Station::ToBootloader, "Restarting into the bootloader");
             let mut door = LinkDoor::open().map_err(install::door_stop("lock"))?;
             door.reboot_bootloader().map_err(install::door_stop("lock"))?;
         }
         let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("lock"))?;
         let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("lock"))?, board);
-        w.step("Confirm on the device");
+        w.step(Station::Confirm, "Confirm on the device");
         (j.tell)(Up::Locking);
         let out = install::lock(&mut fb, &j.release, yes, &mut w)?;
         (j.tell)(Up::Lock(out));
@@ -277,18 +340,18 @@ pub fn lock(j: Job, board: Board, yes: LockYes) {
 /// Google's factory image for the board, from this computer when it is here (checked again) or from Google's own URL, opened in place.
 fn fetch(j: &Job, w: &mut Wire, board: &Board) -> Result<Factory, Stop> {
     let base = install::base_of(&j.release, board)?.clone();
-    w.step(&format!("Google's factory image for the {} ({})", board.model, base.build.to_uppercase()));
-    let (path, how) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| w.progress(if stage == 0 { "downloading from Google" } else { "checking it against Google's SHA-256" }, d, t)).map_err(Stop::Computer)?;
+    w.step(Station::Fetch, &format!("Google's factory image for the {} ({})", board.model, base.build.to_uppercase()));
+    let (path, how) = factory::fetch(&base, &factory::cache_dir(), &mut |stage, d, t| w.progress(if stage == 0 { DOWNLOADING } else { "checking it against Google's SHA-256" }, d, t)).map_err(Stop::Computer)?;
     note(&j.log, Ev::info("base", "Google's factory image ({}) at {}").t(&format!("{how:?}")).t(&path.display().to_string()).id("build", &base.build).u("bytes", base.size));
     Factory::open(&path).map_err(Stop::Computer)
 }
 
 /// Station 3 from wherever the device stands: the backup, both slots read back and the carve (a device with no ferros partition), the firmware and the capsules (one with a vault and no init), the status; then the lock's offer.
 fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: Option<Factory>) -> Result<(), Stop> {
-    w.step("Waiting for ferros on USB");
+    w.step(Station::WaitFerros, "Waiting for ferros on USB");
     usb::wait_ferros(install::COME_BACK * 2).map_err(gone("door"))?;
     let mut door = LinkDoor::open().map_err(install::door_stop("door"))?;
-    w.step("Asking ferros where the install stands");
+    w.step(Station::Ask, "Asking ferros where the install stands");
     let st = door.state().map_err(install::door_stop("door"))?;
     let mut ev = Ev::info("door", "the install door: {}").t(&st.words).flag("open", st.open).flag("ferros_partition", st.ferros_partition).flag("vault", st.vault).flag("init", st.init);
     if let Some(b) = &st.board {
@@ -316,15 +379,15 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
         None => fetch(j, w, &board)?,
     };
     let persist = if at == Resume::Backup {
-        w.step("Copying the device's calibration data to this computer");
+        w.step(Station::Backup, "Copying the device's calibration data to this computer");
         let (b, persist) = install::backup(&mut door, &board, serial, &install::backup_dir(), w)?;
         note(&j.log, Ev::info("backup", "kept: {}, A#{} partitions").t(&b.path.display().to_string()).n(b.parts.len() as u64));
-        w.step("Both boot slots read back");
+        w.step(Station::Slots, "Both boot slots read back");
         install::check_slots(&mut door, &j.release, &board, w)?;
-        w.step("The carve: userdata shrinks, ferros takes the rest");
+        w.step(Station::Carve, "The carve: userdata shrinks, ferros takes the rest");
         install::carve(&mut door, &board, w)?;
         drop(door);
-        w.step("Waiting for ferros to make its vault");
+        w.step(Station::WaitVault, "Waiting for ferros to make its vault");
         usb::wait_ferros(install::COME_BACK * 2).map_err(gone("carve"))?;
         door = LinkDoor::open().map_err(install::door_stop("door"))?;
         persist
@@ -334,11 +397,11 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
         note(&j.log, Ev::info("backup", "persist from {}").t(&p.display().to_string()));
         parts.into_iter().find(|(n, _)| n == "persist").map(|(_, b)| b).ok_or_else(|| Stop::Computer(format!("{} holds no persist", p.display())))?
     };
-    w.step("The firmware ferros takes from Google's image and the device's calibration");
+    w.step(Station::Firmware, "The firmware ferros takes from Google's image and the device's calibration");
     install::ingest(&mut door, &mut f, &persist, w)?;
-    w.step("ferros's programs, into its vault");
+    w.step(Station::Capsules, "ferros's programs, into its vault");
     install::capsules(&mut door, &j.release, &j.base, &board, w)?;
-    w.step("Asking the device how it is");
+    w.step(Station::Status, "Asking the device how it is");
     install::status(&mut door, w)?;
     (j.tell)(Up::Installed);
     drop(door);
@@ -392,10 +455,10 @@ pub fn update(j: Job, doc: Vec<u8>, board: Board) {
     spawn("update", j, move |j| {
         (j.tell)(Up::Updating);
         let mut w = Wire::of(j);
-        w.step(&format!("The release's boot image for the {}", board.model));
+        w.step(Station::Image, &format!("The release's boot image for the {}", board.model));
         let image = update::image_for(&j.base, &doc, &board.product).map_err(Stop::Computer)?;
         note(&j.log, Ev::info("update", "the boot image for {}: A#{} bytes").t(&board.product).n(image.len() as u64).id("product", &board.product).hash("image", blake3::hash(&image).as_bytes()));
-        w.step("Handing it to ferros on the device");
+        w.step(Station::Hand, "Handing it to ferros on the device");
         let mut door = LinkDoor::open().map_err(install::door_stop("update"))?;
         let st = update::send(&mut door, &doc, &image, &board.product, &mut |a, b| w.progress("sending the boot image", a, b)).map_err(update_stop)?;
         let words = update::words(&st);
