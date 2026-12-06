@@ -92,17 +92,18 @@ if [ -r "$AVB_KEY" ]; then
     FILES+=(--file avbkey - - avb_custom_key "$OUT/avb_custom_key.bin")
 fi
 # Each board's base, as Google publishes it (developers.google.com/android/images): board, build, URL, SHA-256, size. akita's is the build the bench validated (BOARDS.md, tools/akita-aoc.sh: cp2a.260805.005).
-# husky has none: Google's images page lists nothing without its script, so its URL and SHA-256 cannot be read off the page here; the release carries only the bases known, and the installer stops on a board with none ("no base for this board in this release", install.rs `base_of`) before anything is written.
+# husky's is not here: Google's images page lists nothing without its script, so its line is the owner's file below. The release carries only the bases known, and the installer stops on a board with none ("no base for this board in this release", install.rs `base_of`) before anything is written.
 BASES=("akita cp2a.260805.005 https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip b143bf4128968df345dfb8ae51d09598084249606ae222a7bfd7c2c54f8c1a0c 3960523466")
-for b in akita husky; do
-    known=
-    # husky's, when the owner names it by hand: keys/husky/images/husky-base.txt, one line "url sha256 size build" (Google's factory zip for the Pro's validated build).
+# husky's, when the owner names it by hand: keys/husky/images/husky-base.txt, one line "url sha256 size build" (Google's factory zip for the Pro's validated build).
+# Read once, before the board loop: inside it the line was added once a board and the 2026-12-05 release would have named husky's base twice.
 HUSKY_BASE=/mnt/Harbor/Code/keys/husky/images/husky-base.txt
 if [ -r "$HUSKY_BASE" ]; then
     read -r url sha size build < "$HUSKY_BASE"
     BASES+=("husky ${build,,} $url $sha $size")
 fi
-for base in "${BASES[@]}"; do
+for b in akita husky; do
+    known=
+    for base in "${BASES[@]}"; do
         read -r board build url sha size <<< "$base"
         [ "$board" = "$b" ] || continue
         known=$build
