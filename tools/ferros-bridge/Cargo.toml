@@ -20,8 +20,8 @@ nunc-time = "0.0.0"
 # signed capsules for `spawn` (the kernel gate verifies them with vsf crypto-verify)
 vsf = { path = "../../../vsf", features = ["crypto"] }
 ed25519-dalek = "2"
-# kists (KISTS.md): a capsule's declaration when it is signed (`bundle`: built the one way kistcat builds it, with its developer's bundle), the person's list when one is stowed
-ferros_kist = { path = "../../crates/kist", features = ["bundle"] }
+# kists (KISTS.md): a capsule's declaration when it is signed (`bundle`: built the one way kistcat builds it, with its developer's bundle), the person's list when one is stowed; `native`: an update's release and boot image checked here as the kernel checks them (ferros_kist::update, `update`)
+ferros_kist = { path = "../../crates/kist", features = ["bundle", "native"] }
 # the hold (docs/STORE.md): `items`, the same calls a kist makes (ferros_items `kist::Hold`) over the bench's STORE job
 ferros_items = { path = "../../crates/items" }
 # `icon seed`: a decoded icon checked (ferros_kept::icon) and stored under its `hp` (ferros_thing).

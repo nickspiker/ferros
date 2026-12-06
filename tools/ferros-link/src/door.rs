@@ -262,6 +262,98 @@ pub async fn threads(link: &UsbLink) -> Result<String, Error> {
     call(link, Op::Read, &[7]).await.map(|w| String::from_utf8_lossy(&w).into_owned())
 }
 
+/// The bytes of a boot image one update piece carries (Write [9]): 1 MiB, inside the kernel's large-command region (6 MiB, ptlink.rs `BIG`) with room to spare, about a third of a second on the wire.
+pub const UPDATE_PIECE: usize = 1 << 20;
+
+/// The update's phases (the kernel's update.rs; `UpdateState::phase`).
+pub mod phase {
+    pub const NONE: u8 = 0;
+    pub const STAGING: u8 = 1;
+    pub const CHECKING: u8 = 2;
+    pub const READY: u8 = 3;
+    pub const WRITING: u8 = 4;
+    pub const DONE: u8 = 5;
+    pub const REFUSED: u8 = 6;
+}
+
+/// The A/B updater's state as the device holds it (Read [11]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateState {
+    pub phase: u8,
+    pub got: u64,
+    pub size: u64,
+    /// The release's commit, zeros before one is offered.
+    pub release: [u8; 20],
+    /// The running kernel's commit, zeros for a development build that named none.
+    pub running: [u8; 20],
+    /// The approve's number while READY.
+    pub arg: u64,
+    /// The slot the device booted from: 0 a, 1 b, G#FF not known.
+    pub booted: u8,
+    /// The boot image's BLAKE3 as the release gives it.
+    pub image: [u8; 32],
+    /// The kernel's words for its last step.
+    pub words: String,
+}
+
+impl UpdateState {
+    /// The phase in words.
+    pub fn phase_words(&self) -> &'static str {
+        match self.phase {
+            phase::NONE => "nothing offered",
+            phase::STAGING => "taking the image",
+            phase::CHECKING => "checking the image",
+            phase::READY => "checked, waiting for the approve on the device",
+            phase::WRITING => "approved, writing the other slot",
+            phase::DONE => "written and switched to: a restart starts it",
+            phase::REFUSED => "refused",
+            _ => "a phase this tool does not know",
+        }
+    }
+}
+
+/// Read [11]'s answer: [phase][got u64][size u64][release commit 20][running commit 20][number u64][booted u8][image BLAKE3 32][words].
+pub fn parse_update_state(r: &[u8]) -> Result<UpdateState, String> {
+    const HEAD: usize = 1 + 8 + 8 + 20 + 20 + 8 + 1 + 32;
+    if r.len() < HEAD {
+        return Err(format!("an update state of A#{} bytes: a kernel without the A/B updater", r.len()));
+    }
+    let u = |a: usize| u64::from_le_bytes(r[a..a + 8].try_into().unwrap());
+    Ok(UpdateState { phase: r[0], got: u(1), size: u(9), release: r[17..37].try_into().unwrap(), running: r[37..57].try_into().unwrap(), arg: u(57), booted: r[65], image: r[66..98].try_into().unwrap(), words: String::from_utf8_lossy(&r[HEAD..]).into_owned() })
+}
+
+/// Write [8][the release]: offered to the A/B updater (answered whatever the door's state); the device's words.
+pub async fn update_offer(link: &UsbLink, release: &[u8]) -> Result<String, Error> {
+    let mut p = vec![8u8];
+    p.extend_from_slice(release);
+    call(link, Op::Write, &p).await.map(|w| String::from_utf8_lossy(&w).into_owned()).map_err(|e| e.about("the release"))
+}
+
+/// Write [9][byte u64][bytes]: a piece of the boot image, in order; the bytes the device holds after it. The last piece is checked before the answer.
+pub async fn update_piece(link: &UsbLink, at: u64, bytes: &[u8]) -> Result<u64, Error> {
+    let mut p = Vec::with_capacity(9 + bytes.len());
+    p.push(9u8);
+    p.extend_from_slice(&at.to_le_bytes());
+    p.extend_from_slice(bytes);
+    let r = call(link, Op::Write, &p).await.map_err(|e| e.about(&format!("the image at byte A#{at}")))?;
+    r.as_slice().try_into().map(u64::from_le_bytes).map_err(|_| Error::Said(format!("a piece's answer of A#{} bytes", r.len())))
+}
+
+/// Exec [10]: the approve asked on the device's attest screen (a person present there); the device's words.
+pub async fn update_ask(link: &UsbLink) -> Result<String, Error> {
+    call(link, Op::Exec, &[10]).await.map(|w| String::from_utf8_lossy(&w).into_owned()).map_err(|e| e.about("the approve"))
+}
+
+/// Read [11]: the update's state.
+pub async fn update_state(link: &UsbLink) -> Result<UpdateState, Error> {
+    parse_update_state(&call(link, Op::Read, &[11]).await?).map_err(Error::Said)
+}
+
+/// Exec [12]: the update dropped (refused while it is being checked or written).
+pub async fn update_drop(link: &UsbLink) -> Result<(), Error> {
+    call(link, Op::Exec, &[12]).await.map(|_| ())
+}
+
 /// The store's answer: 0 done, 1 not found, else the vault's refusal.
 fn store_status(r: &[u8]) -> Result<bool, String> {
     match r.first().copied() {
@@ -344,6 +436,23 @@ mod tests {
         assert_eq!(store_status(&[0]), Ok(true));
         assert_eq!(store_status(&[1]), Ok(false));
         assert!(store_status(&[2, b'x']).unwrap_err().contains("vault error: x"));
+    }
+
+    #[test]
+    fn update_state_read() {
+        let mut r = vec![phase::READY];
+        r.extend_from_slice(&5u64.to_le_bytes());
+        r.extend_from_slice(&6u64.to_le_bytes());
+        r.extend_from_slice(&[0xAA; 20]);
+        r.extend_from_slice(&[0xBB; 20]);
+        r.extend_from_slice(&77u64.to_le_bytes());
+        r.push(1);
+        r.extend_from_slice(&[0xCC; 32]);
+        r.extend_from_slice(b"checked");
+        let s = parse_update_state(&r).unwrap();
+        assert_eq!((s.phase, s.got, s.size, s.release, s.running, s.arg, s.booted, s.image, s.words.as_str()), (phase::READY, 5, 6, [0xAA; 20], [0xBB; 20], 77, 1, [0xCC; 32], "checked"));
+        assert!(s.phase_words().contains("approve"));
+        assert!(parse_update_state(&r[..97]).unwrap_err().contains("without the A/B updater"));
     }
 
     #[test]

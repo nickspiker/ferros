@@ -62,6 +62,31 @@ impl ProcState {
     }
 }
 
+/// The A/B updater's state as the device holds it (the door's Read [11]; the kernel's update.rs): its phase (`ferros_link::door::phase`'s numbers, mirrored in `phase` here), the bytes taken and in all, the release's and the running kernel's commits, the approve's number while it waits, the slot booted, the image's BLAKE3 and the kernel's words.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateState {
+    pub phase: u8,
+    pub got: u64,
+    pub size: u64,
+    pub release: [u8; 20],
+    pub running: [u8; 20],
+    pub arg: u64,
+    pub booted: u8,
+    pub image: [u8; 32],
+    pub words: String,
+}
+
+/// The update's phases (the kernel's update.rs).
+pub mod phase {
+    pub const NONE: u8 = 0;
+    pub const STAGING: u8 = 1;
+    pub const CHECKING: u8 = 2;
+    pub const READY: u8 = 3;
+    pub const WRITING: u8 = 4;
+    pub const DONE: u8 = 5;
+    pub const REFUSED: u8 = 6;
+}
+
 /// Why a door call ended without its answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DoorError {
@@ -105,6 +130,22 @@ pub trait Door {
     fn reboot(&mut self) -> Result<(), DoorError>;
     /// A restart into the bootloader (the lock request is sent there).
     fn reboot_bootloader(&mut self) -> Result<(), DoorError>;
+    /// The A/B updater (answered whatever the door's state; docs/FLASHER.md "Updating while locked" (a)): a release offered (Write [8]), the device's words. A door without it (a device before the updater, a test door) refuses each.
+    fn update_offer(&mut self, _release: &[u8]) -> Result<String, DoorError> {
+        Err("this door has no A/B updater".into())
+    }
+    /// A piece of the boot image at byte `at`, in order (Write [9]): the bytes the device holds after it. The last piece is checked before the answer.
+    fn update_piece(&mut self, _at: u64, _bytes: &[u8]) -> Result<u64, DoorError> {
+        Err("this door has no A/B updater".into())
+    }
+    /// The approve asked on the device's attest screen (Exec [10]), the device's words.
+    fn update_ask(&mut self) -> Result<String, DoorError> {
+        Err("this door has no A/B updater".into())
+    }
+    /// The update's state (Read [11]).
+    fn update_state(&mut self) -> Result<UpdateState, DoorError> {
+        Err("this door has no A/B updater".into())
+    }
 }
 
 /// The door over USB (ferros-link), one session held for the station; every exchange under ferros-link's `door::DEADLINE`.
@@ -173,5 +214,18 @@ impl Door for LinkDoor {
     }
     fn reboot_bootloader(&mut self) -> Result<(), DoorError> {
         self.rt.block_on(ferros_link::door::reboot_bootloader(&self.link)).map_err(link_err)
+    }
+    fn update_offer(&mut self, release: &[u8]) -> Result<String, DoorError> {
+        self.rt.block_on(ferros_link::door::update_offer(&self.link, release)).map_err(link_err)
+    }
+    fn update_piece(&mut self, at: u64, bytes: &[u8]) -> Result<u64, DoorError> {
+        self.rt.block_on(ferros_link::door::update_piece(&self.link, at, bytes)).map_err(link_err)
+    }
+    fn update_ask(&mut self) -> Result<String, DoorError> {
+        self.rt.block_on(ferros_link::door::update_ask(&self.link)).map_err(link_err)
+    }
+    fn update_state(&mut self) -> Result<UpdateState, DoorError> {
+        let s = self.rt.block_on(ferros_link::door::update_state(&self.link)).map_err(link_err)?;
+        Ok(UpdateState { phase: s.phase, got: s.got, size: s.size, release: s.release, running: s.running, arg: s.arg, booted: s.booted, image: s.image, words: s.words })
     }
 }
