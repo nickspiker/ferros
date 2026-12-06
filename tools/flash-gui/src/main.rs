@@ -962,6 +962,10 @@ fn wrap(text: &mut TextRenderer, words: &str, style: &TextStyle, max: f32) -> Ve
         } else {
             line = trial;
         }
+        // A sentence ends its line (the owner, 2026-12-06: "needs a couple line returns ... they wrap weird otherwise due to the window width at the default RU"): a full stop, a semicolon or a colon closing a word starts the next sentence on a line of its own, and each sentence then wraps to the width by itself.
+        if word.ends_with('.') || word.ends_with(';') || word.ends_with(':') {
+            lines.push(std::mem::take(&mut line));
+        }
     }
     if !line.is_empty() {
         lines.push(line);
