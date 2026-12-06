@@ -1317,13 +1317,15 @@ fn fitted(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, word: &str, cx: f
 
 /// The device silhouette: a soft squircle outline, `stroke` wide, in `colour`, with what runs on the device inside it (owner, 2026-12-03: "the android logo in the device rectangle, or the ferros one if ferros is on it, or fastboot, or whatever options we may encounter", "? if it's not plugged in") and the device's name and state below it ("put the device name below the rectangle").
 /// Front to back: the words, the inside's picture, the inside in the canvas colour (so the outline is a ring), then the outline.
-fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, h: f32, device: &Device, colour: u32, badge: Option<&mut Mark>, name_size: f32, shape: (f32, f32)) {
+/// `waiting`: a station is live and the device is off the cable because the station restarted it, so the words say so instead of asking for a plug (the owner, 2026-12-06: "it says 'plug in your pixel 8a or 8 pro' when it's plugged in, it's just waiting to reboot").
+fn silhouette(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, h: f32, device: &Device, waiting: bool, colour: u32, badge: Option<&mut Mark>, name_size: f32, shape: (f32, f32)) {
     let w = h * shape.0;
     let stroke = h / (1 << 6) as f32;
     let room = w - stroke * 8.;
     // Below the ring: the name at `name_size` and the state under it, each fitted to twice the ring's width (owner, 2026-12-03: "ixel 8 Pr is all that shows since the words don't wrap inside the device").
     let (name, under) = match device {
         Device::Failed { .. } => ("", ""),
+        Device::None if waiting => ("restarting", "waiting for it to come back"),
         _ => (device.word(), device.under()),
     };
     let name_y = cy + h * 0.5 + name_size * 1.2;
@@ -1741,7 +1743,7 @@ impl FluorApp<G2t16> for App {
                 // The device's height from the span too, eased to the room and to the third's width over its own proportion.
                 let sh = eased(eased(l.span * 0.21, band_room), (l.w / 3. - l.margin) / shape.0);
                 // The state's word inside at the body size, eased to a seventh of the outline's height so a small outline keeps it inside.
-                silhouette(&mut canvas, text, x_r, band_cy, sh, &self.device, colour, self.badge.as_mut(), eased(l.body, sh / 7.), shape);
+                silhouette(&mut canvas, text, x_r, band_cy, sh, &self.device, matches!(self.screen, Screen::Unlock | Screen::Install | Screen::Lock) && self.stop.is_none(), colour, self.badge.as_mut(), eased(l.body, sh / 7.), shape);
             }
             _ => {
                 let max = l.w - 2. * l.margin;
@@ -1856,7 +1858,7 @@ impl FluorApp<G2t16> for App {
                 let sh = soft_height(l.y(0.9) - top, l.body * 2.);
                 // The ring takes the room less the name and its line below it (three and a half body sizes), kept positive the same way.
                 let ring = soft_height(sh - l.body * 3.4, l.body);
-                silhouette(&mut canvas, text, l.cx(), top + ring * 0.5, ring, &self.device, colour, self.badge.as_mut(), l.body, shape_of(&self.device));
+                silhouette(&mut canvas, text, l.cx(), top + ring * 0.5, ring, &self.device, matches!(self.screen, Screen::Unlock | Screen::Install | Screen::Lock) && self.stop.is_none(), colour, self.badge.as_mut(), l.body, shape_of(&self.device));
             }
         }
 

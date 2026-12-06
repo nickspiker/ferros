@@ -316,7 +316,7 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
         None => fetch(j, w, &board)?,
     };
     let persist = if at == Resume::Backup {
-        w.step("The device's own calibration, copied to this computer");
+        w.step("Copying the device's calibration data to this computer");
         let (b, persist) = install::backup(&mut door, &board, serial, &install::backup_dir(), w)?;
         note(&j.log, Ev::info("backup", "kept: {}, A#{} partitions").t(&b.path.display().to_string()).n(b.parts.len() as u64));
         w.step("Both boot slots read back");
