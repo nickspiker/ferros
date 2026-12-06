@@ -178,7 +178,8 @@ pub fn running(door: &mut dyn Door, r: &mut dyn Report) -> Result<Running, Stop>
         Some(false) => "unlocked",
         None => "not said",
     };
-    let mut ev = Ev::info("version", "the ferros on the device: commit {}, {}; its bootloader: {}; the door: {}").t(&commit_words(&up.running)).t(if installed { "installed" } else { "not installed" }).t(lock).t(&st.words).commit("commit", &up.running).flag("installed", installed).u("phase", up.phase as u64);
+    let board_word = st.board.as_ref().map_or("board not said".to_string(), |b| b.product.clone());
+    let mut ev = Ev::info("version", "the ferros on the device: commit {} ({}), {}; its bootloader: {}; the door: {}").t(&commit_words(&up.running)).t(&board_word).t(if installed { "installed" } else { "not installed" }).t(lock).t(&st.words).commit("commit", &up.running).flag("installed", installed).u("phase", up.phase as u64);
     if let Some(l) = st.locked {
         ev = ev.flag("locked", l);
     }
@@ -201,11 +202,18 @@ pub enum Standing {
 pub fn standing(r: &Running, release: &Release) -> Standing {
     if r.commit == [0; 20] {
         Standing::Unnamed
-    } else if r.commit == image_commit(release, r.board.as_ref()) {
+    } else if same_commit(&r.commit, &image_commit(release, r.board.as_ref())) || release.artefacts.iter().filter(|a| a.role == Role::Boot).filter_map(|a| a.built).any(|b| same_commit(&r.commit, &b)) {
+        // The board's own boot image first; else any boot image of the release built at the running commit (a door whose state named no board, as the owner's Pro answered on 2026-12-06 and was offered its own image as an update: an image's commit says which build it is whatever the board word).
         Standing::Current
     } else {
         Standing::Other
     }
+}
+
+/// Two commits the same: equal over the bytes the device stamped (a kernel that stamps a shorter hash leaves zeros after it; at least four bytes must be there to say anything).
+fn same_commit(device: &[u8; 20], built: &[u8; 20]) -> bool {
+    let n = device.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    n >= 4 && device[..n] == built[..n]
 }
 
 /// What the welcome offers an installed device.
