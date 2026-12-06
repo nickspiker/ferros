@@ -344,8 +344,10 @@ struct App {
     screen: Screen,
     device: Device,
     mark: Option<Mark>,
-    /// The mark again, drawn at the orb's size for the chrome (one Mark holds one size).
+    /// The mark again, drawn fitted inside the chrome's orb circle (one Mark holds one size).
     orb: Option<Mark>,
+    /// The orb's circle as the chrome's corner rule lays it, `(cx, cy, r)` in the frame's pixels: where the small mark is drawn into the page.
+    orb_at: Option<(isize, isize, isize)>,
     /// The mark inside the device's ring when the device already runs ferros.
     badge: Option<Mark>,
     /// The glow behind the front page's mark, made once a size.
@@ -446,7 +448,7 @@ impl App {
     fn new(base: String, snap: Option<String>, screen: Screen, device: Device, log: Log) -> App {
         let mut hits = HIT_NONE;
         let mut chrome = DefaultChrome::with_depth(Viewport::new(1, 1), "ferros flashey tool", None, None, &mut hits);
-        // The orb's disc the canvas colour, not the focus white (owner, 2026-11-30: "the white looks like ass"); the mark sits on it.
+        // A Custom tint keeps the orb's slot in the chrome's layout (the title starts past it) with no icon handed in; the chrome draws no disc there (`place_orb`), the mark is drawn into the page instead.
         chrome.set_orb_tint(fluor::host::chrome::OrbTint::Custom { ring: BG, brighten: false });
         let consent = Tick::new(&mut hits, false, false);
         let akita = Tick::new(&mut hits, true, false);
@@ -461,6 +463,7 @@ impl App {
             device,
             mark: Mark::read(LOGO).ok(),
             orb: Mark::read(LOGO).ok(),
+            orb_at: None,
             badge: Mark::read(LOGO).ok(),
             mark_glow: None,
             wall: None,
@@ -870,36 +873,33 @@ impl App {
         });
     }
 
-    /// The chrome's orb from the mark at the orb's own size (owner, 2026-11-30: "use the ferros logo for the top left orb"): the slot is laid out once an icon is there, so a one-pixel icon opens it first, then the mark is drawn at the radius the chrome gives and handed in.
+    /// The chrome's orb (owner, 2026-11-30: "use the ferros logo for the top left orb"), as the logo fitted inside the orb's circle with no cut, no disc and no glow (owner, 2026-12-06: "the logo fit to circle and a transparent alpha for the inside sections and no glow. The round cut looks bad otherwise").
+    /// fluor's orb draws its icon opaque inside a disc of the ring colour (`chrome::draw_app_icon` sets the icon's α to the disc's coverage), so the mark's open sections could never show the window thru it there.
+    /// So the chrome keeps the slot and draws nothing in it: its place is moved to a one-pixel orb at the same right edge and centre line, which `draw_app_icon` passes over (its `r < 2` contract) while the title still starts where it did (it starts past `cx + r`); the mark is then drawn into the page at the corner rule's circle, under the chrome, its own α where it has no ink.
     fn place_orb(&mut self) {
+        self.ui.chrome.set_orb_place(None);
+        let Some((cx, cy, r)) = self.ui.chrome.orb_geometry() else { return };
+        self.ui.chrome.set_orb_place(Some(((cx + r - 1) as Coord, cy as Coord, 1.)));
+        self.orb_at = Some((cx, cy, r));
         let Some(m) = &mut self.orb else { return };
-        if self.ui.chrome.app_icon.is_none() {
-            self.ui.chrome.app_icon = Some(fluor::host::icon::Icon { width: 1, height: 1, pixels: vec![0] });
-            self.ui.chrome.resize(self.viewport);
+        let fit = 2 * r as usize;
+        // Fitted by the mark's own ink: drawn at the circle's diameter, the farthest inked pixel's outer corner from the box's centre is measured, and the mark drawn again at the side that puts that ink a sixteenth of the radius inside the circle, so nothing reaches the edge.
+        m.draw(fit);
+        let c = fit as f32 * 0.5;
+        let mut reach = 0f32;
+        for y in 0..fit {
+            for x in 0..fit {
+                if m.pixels[y * fit + x].alpha() != 0 {
+                    let (dx, dy) = ((x as f32 + 0.5 - c).abs() + 0.5, (y as f32 + 0.5 - c).abs() + 0.5);
+                    reach = reach.max((dx * dx + dy * dy).sqrt());
+                }
+            }
         }
-        let Some((_, _, r)) = self.ui.chrome.orb_geometry() else { return };
-        let side = (2 * r) as usize;
-        if side == 0 || self.ui.chrome.app_icon.as_ref().is_some_and(|i| i.width as usize == side) {
-            return;
+        // WHY/PROOF: the release's logo document is outside input, and one with no ink inside the box leaves `reach` at 0, which the scale divides by; nothing is drawn then.
+        if reach > 0. {
+            let room = r as f32 * (1. - 1. / (1 << 4) as f32);
+            m.draw((fit as f32 * room / reach) as usize);
         }
-        m.draw(side);
-        // The icon: the mark in front, its red glow under it (the same spread as the page's, a sixteenth of the side a pass), the disc colour last, opaque; the bytes α and the three darknesses at 8 bits from the 16.
-        let g = m.glow((side / (1 << 4)).max(1));
-        let light = G2t16::from_g2t8(MARK_GLOW).rgb();
-        let ground = G2t16::from_g2t8(BG);
-        let one = G2t16::ONE as f32;
-        let pixels = (0..side * side)
-            .map(|i| {
-                let (x, y) = (i % side, i / side);
-                let a = (g.field[(y + g.pad) * (g.side + 2 * g.pad) + x + g.pad] * one * 0.5) as u32;
-                // From empty: the mark's pixel is a paint (straight darkness at its coverage), never an accumulator.
-                let p = G2t16::EMPTY.under(m.pixels[i], BlendMode::Normal).under(light.with_alpha(a), BlendMode::Normal).under(ground, BlendMode::Normal);
-                let c = p.channels();
-                (p.alpha() >> 8) << 24 | (c[0] >> 8) << 16 | (c[1] >> 8) << 8 | (c[2] >> 8)
-            })
-            .collect();
-        self.ui.chrome.app_icon = Some(fluor::host::icon::Icon { width: side as u32, height: side as u32, pixels });
-        self.ui.chrome.resize(self.viewport);
     }
 
     /// The silhouette's colour for the device's state.
@@ -1312,7 +1312,6 @@ impl FluorApp<G2t16> for App {
                                 // The orb too, drawn again at its size from the release's copy.
                                 self.orb = f.logo.as_deref().and_then(|b| Mark::read(b).ok());
                                 self.badge = f.logo.as_deref().and_then(|b| Mark::read(b).ok());
-                                self.ui.chrome.app_icon = None;
                                 self.place_orb();
                             }
                             Some(Err(e)) => note(&self.log, Ev::warn("release", "the mark does not read: {}").t(&e)),
@@ -1588,6 +1587,20 @@ impl FluorApp<G2t16> for App {
             m.draw(side);
             // Inside the frame by the layout's own numbers: the side is span/8 and span is at most twice the shorter edge, so half of it is at most an eighth of the height, and the centre sits at the strip (a sixteenth of the span) plus 8.5 % of what is under it, at half the width.
             let (x0, y0) = ((mark_cx - side as f32 * 0.5) as usize, (mark_cy - side as f32 * 0.5) as usize);
+            for y in 0..side {
+                for x in 0..side {
+                    let i = (y0 + y) * w + x0 + x;
+                    canvas.pixels[i] = canvas.pixels[i].under(m.pixels[y * side + x], BlendMode::Normal);
+                }
+            }
+            canvas.damage.add_bounds(x0, y0, x0 + side, y0 + side);
+        }
+
+        // The small mark in the chrome's corner, at the orb's circle (`place_orb`): under the chrome's title and edge, its open sections the page behind it, no glow.
+        if let (Some(m), Some((cx, cy, _))) = (&self.orb, self.orb_at) {
+            let side = m.side;
+            // Inside the frame: the corner rule puts the orb's centre at least its radius in from the top and left, and the mark is no wider than the circle.
+            let (x0, y0) = ((cx - side as isize / 2) as usize, (cy - side as isize / 2) as usize);
             for y in 0..side {
                 for x in 0..side {
                     let i = (y0 + y) * w + x0 + x;
