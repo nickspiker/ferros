@@ -2032,6 +2032,22 @@ fn usb_rescue(why: &str, glass: bool) {
     }
 }
 
+/// FERROS_USB_RESCUE=1, a development build for `fastboot boot` tests on a host port that may never enumerate the device (never in production): when no host has reached the USB process within 2^5 s of the link's first readying (ptlink.rs `FIRST_ON`), the kernel resets itself into the bootloader, so each test returns the device to fastboot with no hands.
+/// Reached means a command came over the link (ptlink.rs `CAME`), not only a SET_CONFIGURATION: a host that configured the device but cannot carry PT (a test build at another speed) cannot send the bridge's `reboot fastboot` either, so the rescue still fires.
+#[cfg(all(ferros_usb_rescue, not(ferros_production)))]
+fn usb_rescue_to_fastboot() {
+    use core::sync::atomic::Ordering::Relaxed;
+    static FIRED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let on = crate::ptlink::FIRST_ON.load(Relaxed);
+    if crate::ptlink::CAME.load(Relaxed) || FIRED.load(Relaxed) || on == 0 || cntpct().wrapping_sub(on) < cntfrq() << 5 {
+        return;
+    }
+    FIRED.store(true, Relaxed);
+    crate::flashlog::line("usb rescue (development): no command came over USB in 2^5 s; to the bootloader");
+    let r = platform::reboot_to_bootloader();
+    crate::flashlog::line(&alloc::format!("usb rescue (development): the reset to the bootloader did not come (G#{r:X})"));
+}
+
 /// The USB link as of the service loop's last pass, for the facts.
 static USB_LINK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The last battery sample and when it was taken: the gauge is read at most every two seconds, however often a dashboard asks.
@@ -3489,6 +3505,8 @@ pub fn run(mut b: Boot) -> ! {
         if crate::glass::boot_watch() && !crate::process::running(b"init") {
             usb_rescue(&alloc::format!("init is not running and no usb is up A#{} s after init started", 1u32 << crate::glass::BOOT_DEADLINE_SHIFT), true);
         }
+        #[cfg(all(ferros_usb_rescue, not(ferros_production)))]
+        usb_rescue_to_fastboot();
         // The vault process ended having served, or was killed with no successor (process.rs `vault_ended`, `VAULT_ON`): started again from its capsule at once, the store calls queued for it waiting meanwhile, never answered by the kernel's vault, which no longer holds what it keeps. One that will not start leaves the vault gone, its waiting calls refused.
         if crate::process::vault_wanted() && crate::process::with_lock(|| crate::process::named_alive_locked(&[b"vault"])) == 0 {
             let mut rep = alloc::vec::Vec::new();

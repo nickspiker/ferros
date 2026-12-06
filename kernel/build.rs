@@ -41,6 +41,12 @@ fn main() {
     if std::env::var("FERROS_INIT_REFUSE").map(|v| v == "1").unwrap_or(false) {
         println!("cargo:rustc-cfg=ferros_init_refuse");
     }
+    // FERROS_USB_RESCUE=1: a development build that resets into the bootloader when no command came over its USB within 2^5 s (service.rs `usb_rescue_to_fastboot`), for `fastboot boot` tests on a port that may never enumerate it. Never with FERROS_PRODUCTION (compiled out there).
+    println!("cargo:rustc-check-cfg=cfg(ferros_usb_rescue)");
+    println!("cargo:rerun-if-env-changed=FERROS_USB_RESCUE");
+    if std::env::var("FERROS_USB_RESCUE").map(|v| v == "1").unwrap_or(false) {
+        println!("cargo:rustc-cfg=ferros_usb_rescue");
+    }
     // akita's USB process (board.rs: no vault there yet, so no init and no stored capsule): the kernel carries a native usb capsule when target/akita-usb.capsule.vsf exists (tools/akita-boot.sh makes it from the current usb build), and starts it at home.
     println!("cargo:rustc-check-cfg=cfg(ferros_usb_capsule)");
     let usb_capsule = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../target/akita-usb.capsule.vsf");

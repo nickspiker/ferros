@@ -11,6 +11,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 /// A submitted command waits in the inbox: read without the lock by the service loop, which then neither sleeps nor hands out a time slice before running it.
 pub static INBOX_FULL: AtomicBool = AtomicBool::new(false);
+/// A command has come over the link this boot: the host reached the device all the way (the development rescue's sign of a working link, service.rs `usb_rescue_to_fastboot`).
+pub static CAME: AtomicBool = AtomicBool::new(false);
 
 /// Commands up to 1 MiB are copied to the heap; larger ones, up to 6 MiB, into a fixed region outside it, so a large store put cannot run the heap out by fragmentation.
 const SMALL: usize = 1 << 20;
@@ -83,6 +85,7 @@ pub fn submit(len: usize, act: bool, fill: impl FnOnce(&mut [u8])) -> bool {
     };
     l.inbox = Some(Submitted { payload, act });
     INBOX_FULL.store(true, Ordering::Relaxed);
+    CAME.store(true, Ordering::Relaxed);
     l.busy = true;
     true
 }
@@ -158,6 +161,8 @@ pub fn power(on: bool) -> bool {
         crate::checklist::dot(5);
         crate::board::probe(85);
         crate::flashlog::line_once(crate::flashlog::once::USB_LINK, "usb: the link readied for the USB process");
+        // The first readying this boot, on the counter, for the development rescue (service.rs `usb_rescue_to_fastboot`).
+        let _ = FIRST_ON.compare_exchange(0, crate::platform::cntpct(), Ordering::Relaxed, Ordering::Relaxed);
         crate::board::probe_log(8);
     }
     true
@@ -172,6 +177,9 @@ fn reset() {
     l.epoch += 1;
     INBOX_FULL.store(false, Ordering::Relaxed);
 }
+
+/// When the `usb` switch first readied the link this boot, on the counter (0 before): the development rescue counts from it (service.rs `usb_rescue_to_fastboot`).
+pub static FIRST_ON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// When the USB process last said a transfer is moving (`SYS_PT` op 2), on the counter: the clock policy counts it as activity, (service.rs `clock_policy`). Without it a transfer through the process ran at the rest clocks, the workers' cluster at 402 MHz (2026-10-31).
 pub static MOVING_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

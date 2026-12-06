@@ -122,6 +122,45 @@ The 16 s is the driver's watchdog for a kernel that never answers, and no answer
 - **Measured on the 8a (2026-11-13, Photon's 91,739,949-byte capsule, the same address the vault already held, so the last part's put also drops the old value):** before, `ferros-bridge kist stow` sent 21 parts in about 0.6 s of kernel time each (one stalled 14.4 s), and the last part ran on for 46.5 s in the vault (the console's "vault: wrote" 46.5 s after it came); the USB driver gave it up at 16 s and the stow failed, the list never written. With this kernel (RAM-reloaded) the same stow ended in 71 s, exit 0: two commands answered STILL at 8 s (a part whose work took 16.1 s, the last part 39.6 s), each end read held, and Photon's entry written back with every answer (be you and people granted). `ferros send` of the same capsule: its last part 20.8 s, answered STILL at 8 s and its end read held, then offered, checked and asking the person in 38 s from the start (the offer then cancelled on the Deck).
 - **Not a timer:** the lease is bookkeeping checked on the service loop's passes that run anyway (the event stream wakes it every 2.7 ms); nothing is armed for it. The kernel answers STILL again only when a held read's own lease ends with the work still going, the same check.
 
+## Port classes and the full-speed fallback (2026-12-06)
+
+The owner: "This must work: a first-time user's laptop has only ordinary USB 3 ports."
+Until this day ferros's USB had only ever enumerated thru a hub (the PCIe card's ASM1074, port 1-2.2 on the dev box) or, in October and early November, a motherboard port with a USB 2 cable.
+On the dev box's own USB-C root port (AMD Matisse xHCI, bus 5/6 port 4) with a C-to-C cable it never did, while fastboot and Android enumerate there at SuperSpeed.
+
+**What the host saw.** A storm of "usb5-port4: Cannot enable. Maybe the USB cable is bad?", from the usb process's start, one round per 4 s re-init, until the process gave up.
+With the host's dynamic debug on (hub.c, xhci-hub.c): every reset ended with PORTSC G#200E03 (connected, enabled, high speed, U0), and 12 ms later the port read G#2206E1 (connected, not enabled, full speed, connect change); Linux retried the reset five times and gave the port up.
+
+**What the device saw** (a trace build: the DWC3's device events with DSTS, link state change events on):
+- every host reset ended in a ConnectDone at high speed (the chirp handshake completes both ways);
+- the frame number synced to the host's about 0.2 ms after the reset's end, then advanced only by the controller's own interpolation (one step each 157 us, a 125 us microframe on the reference clock's default period): one SOF reached the device, no more;
+- 3 ms later early suspend, 3 ms after that suspend, and so the full-speed pull-up again, which is the host's connect change.
+
+So the host drops the port at its first SOF: its high-speed disconnect detector trips at that SOF's end.
+
+**Ruled out, one at a time on the device, each with what Google's drivers or ABL write** (none changed the result):
+- the eUSB2 repeater's tune: Google's table, ABL's values, and the squelch and RX registers stepped thru their range;
+- the repeater taken thru Android's idle (REG_DISABLE_P1 set and cleared) and its 3.3 V rail (LDO19M) off and on;
+- the repeater's pin gpp21-3 (already Android's input, no pull);
+- BC1.2: the port is a plain SDP; detection switched off before the data switch closes, as Android does;
+- the plug's orientation told to the TCPC (ROLE_CONTROL, TCPC_CONTROL) as Android does, and the plug turned over by the owner (CC2, then CC1): the same in both;
+- forced full speed enumerated at once, every time.
+
+A sweep of repeater TX values outside Google's and ABL's once froze the SoC, and so did a diagnostic read of DWC3 and eUSB PHY registers Google's drivers never read: neither is in the tree, and test builds write only what Google's drivers or ABL write.
+
+Every device-side setting on the USB 2 path now matches Google's, and Android and the bootloader never run high speed on this port (they go SuperSpeed), so whether Android would fail the same way at high speed is not known.
+
+**The fix (the owner's decision A).** The usb process (payloads/usb) tries high speed first.
+A high-speed connect that the host ends with another reset before any setup packet is a drop: an enumerating host sends a setup packet within its reset recovery.
+At the second drop in a row the process says "usb: high speed dropped twice by the host; full speed", brings the controller up again at full speed (ferros_hal::usb `set_full_speed`, DCFG speed 1) at once, and keeps it so for its life; the drops are the host's own resets, no wait of ours.
+At full speed the bulk endpoints take 64-byte packets (DEPCFG and a full-speed configuration descriptor, `CONFIG_DESC_FS`); bMaxPacketSize0 stays 64, the BOS (msos) is answered as before, and PT's 512-byte packets go as eight full-speed packets each, so nothing else changes.
+A hub's port, where high speed works, never drops the device and stays at high speed.
+Measured on the motherboard port (dev gate image, `fastboot boot`): full speed 0.37 s after the process started, 1209:4665 at 12 Mbit/s, `diag` in 39 ms, a 512 KiB read in 0.59 s, a 4 MiB `store put` on the wire in 4.8 s (about 0.9 MB/s each way, against about 29 MB/s at high speed).
+
+**(B), the follow-up project: SuperSpeed**, as Android and the bootloader use on these ports: the USB3/DP combo PHY brought up (it stays down under ferros), the DWC3 at SuperSpeed, and SuperSpeed descriptors.
+
+**Testing without hands.** FERROS_USB_RESCUE=1 builds a development kernel that resets itself into the bootloader when no command has come over USB 2^5 s after the link was first readied (service.rs `usb_rescue_to_fastboot`; never in production), so each `fastboot boot` of a test image returns the device to fastboot by itself.
+
 ## Facts
 
 | What | Value |

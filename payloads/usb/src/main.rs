@@ -200,6 +200,11 @@ fn serve(grants: u64) -> ! {
     let mut attempts = 1u64;
     // What the host did on the bus since this driver started: resets, connects done, disconnects, setup packets. Said when the driver gives up unconfigured, with the controller's registers (the jump of 2026-11-13 gave up four times a minute and said nothing of why).
     let mut bus_seen = [0u32; 4];
+    // A high-speed connect with no setup packet since, and how many such connects in a row the host ended with another reset: the host dropping the port right after the chirp (ferros_hal::usb `FULL_SPEED`, docs/USB.md "Port classes and the full-speed fallback").
+    // An enumerating host sends a setup packet within its reset recovery, so a reset in its place is the host's retry.
+    // At the second, the controller comes up again at full speed, for this driver's life.
+    let mut hs_pending = false;
+    let mut hs_dropped = 0u32;
     // Timing of the last command: its SPEC, its last packet, its reply from the kernel, and the reply's length.
     let (mut t_spec, mut t_whole, mut t_reply, mut reply_len) = (0u64, 0u64, 0u64, 0usize);
     // CPU time in the packet loops: decoding what came in, framing what goes out.
@@ -217,6 +222,8 @@ fn serve(grants: u64) -> ! {
             UsbEvent::None | UsbEvent::TransferNotReady { .. } => {}
             UsbEvent::Reset => {
                 bus_seen[0] += 1;
+                hs_dropped = if hs_pending { hs_dropped + 1 } else { 0 };
+                hs_pending = false;
                 usb.handle_reset();
                 inbound = None;
                 out = None;
@@ -228,6 +235,7 @@ fn serve(grants: u64) -> ! {
             UsbEvent::ConnectDone { .. } => {
                 bus_seen[1] += 1;
                 usb.handle_connect_done();
+                hs_pending = usb.connected_speed() == 0;
                 usb.ep0_start_setup();
                 usb.bulk_out_arm();
             }
@@ -242,6 +250,8 @@ fn serve(grants: u64) -> ! {
             }
             UsbEvent::Ep0Setup { request } => {
                 bus_seen[3] += 1;
+                hs_pending = false;
+                hs_dropped = 0;
                 if !usb.handle_setup(&request) {
                     usb.ep0_stall();
                 }
@@ -291,6 +301,22 @@ fn serve(grants: u64) -> ! {
                 }
             }
             UsbEvent::TransferComplete { .. } => {}
+        }
+        // High speed dropped twice by the host: the controller up again at full speed, at once, with the four tries afresh (the drops are the host's own resets; no wait of ours).
+        if hs_dropped >= 2 && !ferros_hal::usb::full_speed() {
+            ferros_hal::usb::set_full_speed(true);
+            say!(grants, "usb: high speed dropped twice by the host; full speed (resets {}, connects {})\n", bus_seen[0], bus_seen[1]);
+            ferros_sys::power(power, true);
+            if let Some(u) = Dwc3Dev::init() {
+                usb = u;
+            }
+            inbound = None;
+            out = None;
+            armed_run = 0;
+            attempts = 1;
+            hs_dropped = 0;
+            t_init = ferros_sys::now();
+            continue;
         }
         // A SPEC held while the kernel finished a gone host's command: taken now that the kernel is free, as if it had just come.
         let resumed = if packets.is_empty() && !waiting { held_spec.take() } else { None };

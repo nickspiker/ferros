@@ -126,6 +126,8 @@ const DCTL_CSFTRST: u32 = 1 << 30;
 const DCFG_SPEED_MASK: u32 = 0x7;
 #[allow(dead_code)] const DCFG_SPEED_SS: u32 = 4;
 const DCFG_SPEED_HS: u32 = 0;
+/// Full speed on a USB 2.0 PHY (12 Mbit/s): the fallback when a host keeps dropping the device right after the high-speed chirp (`set_full_speed`).
+const DCFG_SPEED_FS: u32 = 1;
 /// Device address [10:3].
 const DCFG_DEVADDR_SHIFT: u32 = 3;
 const DCFG_DEVADDR_MASK: u32 = 0x7F << 3;
@@ -272,6 +274,20 @@ static SESSION_REQUEST: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 /// Whether a host started a session since the last ask, once.
 pub fn take_session_request() -> bool {
     SESSION_REQUEST.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The speed the next `init` asks for: false high speed (the default), true full speed.
+/// WHY a full-speed fallback (2026-12-06, the Pro on the dev box's motherboard port, a USB-C root port of an AMD xHCI): every high-speed attach ended at the host's first SOF; the host enabled the port at high speed (PORTSC G#200E03), its disconnect detector tripped at that SOF's end, and the device, hearing nothing more, fell back to full speed as USB 2.0 has it, which the host read as a connect change (G#2206E1) until it gave the port up ("Cannot enable").
+/// A hub's port, and full speed on the same port, both work (docs/USB.md "Port classes and the full-speed fallback").
+/// The driver process asks for full speed once a host has dropped it so twice (payloads/usb).
+static FULL_SPEED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Set the speed the next `init` asks for (`FULL_SPEED`).
+pub fn set_full_speed(on: bool) {
+    FULL_SPEED.store(on, core::sync::atomic::Ordering::Relaxed)
+}
+/// Whether `init` asks for full speed.
+pub fn full_speed() -> bool {
+    FULL_SPEED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Vendor debug readout request (bmRequestType G#C0, device-to-host vendor).
@@ -883,7 +899,7 @@ impl Dwc3Dev {
         // Set speed to High-Speed
         unsafe {
             let dcfg = mmio::read32(dwc3_base() + DCFG);
-            mmio::write32(dwc3_base() + DCFG, (dcfg & !DCFG_SPEED_MASK) | DCFG_SPEED_HS);
+            mmio::write32(dwc3_base() + DCFG, (dcfg & !DCFG_SPEED_MASK) | if full_speed() { DCFG_SPEED_FS } else { DCFG_SPEED_HS });
         }
 
         let dsts_now = unsafe { mmio::read32(dwc3_base() + DSTS) };
@@ -1025,7 +1041,7 @@ impl Dwc3Dev {
         // Set device speed to High-Speed (USB2) — SS PHY may be torn down by ABL
         unsafe {
             let dcfg = mmio::read32(dwc3_base() + DCFG);
-            mmio::write32(dwc3_base() + DCFG, (dcfg & !DCFG_SPEED_MASK) | DCFG_SPEED_HS);
+            mmio::write32(dwc3_base() + DCFG, (dcfg & !DCFG_SPEED_MASK) | if full_speed() { DCFG_SPEED_FS } else { DCFG_SPEED_HS });
         }
 
         let dsts_now = unsafe { mmio::read32(dwc3_base() + DSTS) };
@@ -1136,18 +1152,20 @@ impl Dwc3Dev {
         // DEPSTARTCFG with XferRscIdx=2 to preserve EP0 config. XferRscIdx goes in DEPCMD[22:16], issued on EP0.
         self.ep_cmd(0, DEPCMD_DEPSTARTCFG | (2 << 16), 0, 0, 0);
 
-        // EP1 OUT (physical EP 2) — Bulk, 512B MPS
+        // A bulk endpoint's packet is 512 bytes at high speed and 64 at full speed (USB 2.0 5.8.3); PT's 512-byte packets then go as eight each, whole, so a run's transfer still ends only when it is full.
+        let mps: u32 = if self.connected_speed == 1 { 64 } else { 512 };
+        // EP1 OUT (physical EP 2) — Bulk
         let par0 = (EP_TYPE_BULK << DEPCFGPAR0_EPTYPE_SHIFT)
-            | (512 << DEPCFGPAR0_MPS_SHIFT);
+            | (mps << DEPCFGPAR0_MPS_SHIFT);
         let par1 = (2 << DEPCFGPAR1_EPNUM_SHIFT)
             | DEPCFGPAR1_XFER_CMPL_EN
             | DEPCFGPAR1_XFER_NRDY_EN;
         self.ep_cmd(2, DEPCMD_SETEPCONFIG, par0, par1, 0);
         self.ep_cmd(2, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0);
 
-        // EP1 IN (physical EP 3) — Bulk, 512B MPS, FIFO 1
+        // EP1 IN (physical EP 3) — Bulk, FIFO 1
         let par0 = (EP_TYPE_BULK << DEPCFGPAR0_EPTYPE_SHIFT)
-            | (512 << DEPCFGPAR0_MPS_SHIFT)
+            | (mps << DEPCFGPAR0_MPS_SHIFT)
             | (1 << DEPCFGPAR0_FIFONUM_SHIFT); // FIFO 1 (FIFO 0 = EP0 IN)
         let par1 = (3 << DEPCFGPAR1_EPNUM_SHIFT)
             | DEPCFGPAR1_XFER_CMPL_EN
@@ -2006,6 +2024,7 @@ impl Dwc3Dev {
     fn handle_get_descriptor(&mut self, desc_type: u8, desc_idx: u8, max_len: u16) -> bool {
         let desc: &[u8] = match desc_type {
             USB_DT_DEVICE => &DEVICE_DESC,
+            USB_DT_CONFIGURATION if self.connected_speed == 1 => &CONFIG_DESC_FS,
             USB_DT_CONFIGURATION => &CONFIG_DESC,
             USB_DT_STRING => {
                 // String descriptors are packed into a single static to avoid the compiler generating a lookup table of absolute pointers. ABL loads the kernel at a different address than the linker assumes, so absolute pointers in .rodata tables are wrong. Using a single base (resolved via PC-relative `adr`) plus integer offsets is position-independent.
@@ -2117,6 +2136,18 @@ static CONFIG_DESC: [u8; 32] = [
     0x00, 0x02,         // wMaxPacketSize = 512
     0x00,               // bInterval
 ];
+
+/// The configuration at full speed: the same, with the bulk endpoints' 64-byte packets (`set_full_speed`).
+static CONFIG_DESC_FS: [u8; 32] = {
+    let mut d = CONFIG_DESC;
+    // The two endpoint descriptors' wMaxPacketSize, after the configuration (9) and interface (9) descriptors and each endpoint's first four bytes.
+    assert!(d[18] == 7 && d[19] == USB_DT_ENDPOINT && d[22] == 0 && d[23] == 2 && d[25] == 7 && d[26] == USB_DT_ENDPOINT && d[29] == 0 && d[30] == 2);
+    d[22] = 64;
+    d[23] = 0;
+    d[29] = 64;
+    d[30] = 0;
+    d
+};
 
 /// Device qualifier descriptor (for HS hosts asking about other speeds).
 static DEVICE_QUALIFIER_DESC: [u8; 10] = [
