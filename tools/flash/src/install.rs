@@ -859,6 +859,7 @@ mod tests {
             channel: "production".into(),
             made: 0,
             commit: [0; 20],
+            ordinal: None,
             artefacts: vec![],
             bases: vec![Base { board: "akita".into(), build: "cp2a.260805.005".into(), url: String::new(), sha256: [0; 32], size: 0 }],
         }
@@ -1070,7 +1071,7 @@ mod tests {
             std::fs::write(dir.join(a.file_name()), bytes).unwrap();
             artefacts.push(a);
         }
-        let release = Release { channel: "production".into(), made: 0, commit: [0; 20], artefacts, bases: vec![] };
+        let release = Release { channel: "production".into(), made: 0, commit: [0; 20], ordinal: None, artefacts, bases: vec![] };
         let (img, first_usable, last_usable, alt) = disk();
         let mut d = Mem { parts: vec![], disk: img, first_usable, last_usable, alt, vault: vec![], reboots: 0 };
         let mut q = Quiet(vec![]);

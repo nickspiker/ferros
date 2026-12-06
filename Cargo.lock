@@ -854,6 +854,7 @@ dependencies = [
  "rand",
  "rsa",
  "sha2",
+ "tatau",
  "tokio",
  "ureq",
  "vsf 0.11.0",

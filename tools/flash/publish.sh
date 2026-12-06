@@ -6,7 +6,7 @@
 # Boot images: FERROS_FLASH_BOOT_<BOARD>=<whole signed boot partition image> adds one; the owner's rule (2026-11-24) is that only production builds are hosted, with every Android path compiled out, so the channel is `production` only when every image given is one, else `development`.
 # FERROS_FLASH_COMMIT names the commit when building outside a checkout (a scratch export).
 # The installer's files (docs/FLASHER.md "The installer"): each board's base (the Google build ferros is validated against: Google's URL, the SHA-256 Google's page lists, the size, checked here against what Google serves); the ferros AVB key's public blob for avb_custom_key, made from keys/avb.vsf by path (FERROS_AVB_KEY), never copied; FERROS_FLASH_VBMETA_<BOARD>=<vbmeta signed with the ferros key for the base build> (tools/mkimg avb-sign) when one is made; FERROS_FLASH_CAPSULES_<BOARD>=<a directory of system process images, <name>.bin (tools/production-capsules.sh)>, each signed here into a capsule with the ferros key by path (the key FERROS_KEY names, the release's own; owner, 2026-12-04: a production kernel runs native code only when the ferros key signed it), and any <name>.capsule.vsf made already (a masked build, sealed thru the door) taken as it is; each stored under its name by the installer, `init` last. `release make` refuses any capsule a production kernel would refuse.
-# Usage: [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img] [FERROS_FLASH_VBMETA_AKITA=img] [FERROS_FLASH_CAPSULES_AKITA=dir] tools/flash/publish.sh [--upload]
+# Usage: [FERROS_FLASH_ORDINAL=n] [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img] [FERROS_FLASH_VBMETA_AKITA=img] [FERROS_FLASH_CAPSULES_AKITA=dir] tools/flash/publish.sh [--upload]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 BASE=${FERROS_FLASH_BASE:-https://get.ferros.org}
@@ -117,7 +117,15 @@ for b in akita husky; do
         echo "== $b: no base known; the release carries none, and the installer stops on a $b with \"no base for this board in this release\""
     fi
 done
-$FF release make --channel "$CHANNEL" --commit "${FERROS_FLASH_COMMIT:-$(git rev-parse HEAD)}" --key "$KEY" --out "$OUT/release.vsf" "${FILES[@]}"
+# The release's number (the owner, 2026-12-06: "a number, no release names"), counted from zero, in the release section's `ordinal`: FERROS_FLASH_ORDINAL when it is named, else one past the release published at $BASE (`release next-ordinal`); a host that cannot be reached, or a published release with no number (2026-12-05's, from before the field), needs it named.
+if [ -n "${FERROS_FLASH_ORDINAL:-}" ]; then
+    ORDINAL=$FERROS_FLASH_ORDINAL
+    echo "== ordinal $ORDINAL, named by FERROS_FLASH_ORDINAL"
+else
+    ORDINAL=$($FF release next-ordinal "$BASE") || { echo "name this release's number: FERROS_FLASH_ORDINAL=<n>"; exit 1; }
+    echo "== ordinal $ORDINAL, one past the release published at $BASE"
+fi
+$FF release make --channel "$CHANNEL" --commit "${FERROS_FLASH_COMMIT:-$(git rev-parse HEAD)}" --ordinal "$ORDINAL" --key "$KEY" --out "$OUT/release.vsf" "${FILES[@]}"
 $FF release verify "$OUT/release.vsf"
 
 sha() { sha256sum "$1" | cut -c1-64; }

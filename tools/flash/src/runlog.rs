@@ -88,6 +88,11 @@ impl Ev {
         self.fields.push((name.into(), VsfType::x(v.to_string())));
         self
     }
+    /// A named git commit (SHA-1, 20 bytes), as the release document carries it (`hs`).
+    pub fn commit(mut self, name: &str, c: &[u8; 20]) -> Ev {
+        self.fields.push((name.into(), VsfType::hs(c.to_vec())));
+        self
+    }
     /// A named flag.
     pub fn flag(mut self, name: &str, v: bool) -> Ev {
         self.fields.push((name.into(), VsfType::u0(v)));
@@ -254,6 +259,28 @@ pub fn report(run: &[u8], tool: &str, made: i64) -> Result<Vec<u8>, String> {
 /// Where a person's report goes (docs/FLASHER.md "Submitting"): fgtw.org's `/report`, which keeps it 2^5 days and never the sender's address.
 pub const REPORT_URL: &str = "https://fgtw.org/report";
 
+/// The releases this computer's runs have read, by commit and ordinal (each run's `release` records: the signed release's `commit` and `ordinal`, typed): the number of a release a device was installed or updated from here, when the door names only its commit (update.rs `named`).
+/// A release with no ordinal is left out; the newest run's word for a commit comes last.
+pub fn releases_known(dir: &Path) -> Vec<([u8; 20], u64)> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut runs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.to_string_lossy().ends_with(".log.vsf")).collect();
+    runs.sort();
+    let mut out = Vec::new();
+    for p in runs {
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        for r in read(&bytes).0.into_iter().filter(|r| r.step == "release") {
+            let Ok((_, end)) = vsf::VsfHeader::decode(&r.raw) else { continue };
+            let mut at = end;
+            let Ok(sec) = VsfSection::parse(&r.raw, &mut at) else { continue };
+            if let (Some(c), Some(n)) = (sec.bytes("commit").and_then(|b| <[u8; 20]>::try_from(b).ok()), sec.uint("ordinal")) {
+                out.retain(|(k, _)| k != &c);
+                out.push((c, n));
+            }
+        }
+    }
+    out
+}
+
 /// The newest run on this computer, the one a person most likely means.
 pub fn newest(dir: &Path) -> Option<PathBuf> {
     let mut runs: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -349,6 +376,20 @@ mod tests {
             std::env::temp_dir().join(format!("ferros-flash-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn releases_read_by_earlier_runs() {
+        let d = scratch("known");
+        let mut l = RunLog::create(&d, 1 << 40, Ev::info("start", "x")).unwrap();
+        l.append(&Ev::info("release", "the release is signed").commit("commit", &[1; 20]).u("ordinal", 2)).unwrap();
+        // A release published before the ordinal: not known by number.
+        l.append(&Ev::info("release", "the release is signed").commit("commit", &[2; 20])).unwrap();
+        l.append(&Ev::info("version", "x").commit("commit", &[3; 20]).u("ordinal", 9)).unwrap();
+        let mut m = RunLog::create(&d, (1 << 40) + 1, Ev::info("start", "y")).unwrap();
+        m.append(&Ev::info("release", "the release is signed").commit("commit", &[4; 20]).u("ordinal", 0)).unwrap();
+        assert_eq!(releases_known(&d), vec![([1; 20], 2), ([4; 20], 0)]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -3,8 +3,11 @@
 //! Checked here first exactly as the kernel checks it (ferros_kist::update: the release against the ferros key, the board's boot image against the release, its AVB footer read), so a wrong file stops before 64 MiB cross the cable; the device checks it all again and more (the running slot, the rollback index against the running image's, devinfo), and only the device's check counts.
 //! Nothing here writes anything on the device: the write follows the person's approve there, and the restart into it is a reboot the caller asks after (`Door::reboot`).
 
+use crate::board::Board;
 use crate::door::{phase, Door, DoorError, UpdateState};
-use crate::release::{self, Role};
+use crate::install::{self, Report, Resume};
+use crate::release::{self, Release, Role};
+use crate::runlog::Ev;
 
 /// The bytes one piece carries (ferros-link `door::UPDATE_PIECE`).
 pub const PIECE: usize = 1 << 20;
@@ -40,10 +43,15 @@ impl From<DoorError> for Stop {
 /// The release and the board's boot image from a release host (a URL, or a staged directory as publish.sh leaves one): the document checked against the ferros key, the image against the document's BLAKE3.
 pub fn fetch(base: &str, board: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     let doc = release::get(base, "release.vsf")?;
-    let r = release::Release::verify(&doc, &release::FERROS_PUB)?;
-    let a = r.find(Role::Boot, board, "").ok_or_else(|| format!("the release has no boot image for {board}"))?;
-    let image = release::file(base, a)?;
+    let image = image_for(base, &doc, board)?;
     Ok((doc, image))
+}
+
+/// The board's boot image for a release document already fetched (the window holds the one it showed, so the image is that release's and no other): the document checked against the ferros key again, the image fetched by its BLAKE3 as the capsules are and checked against it.
+pub fn image_for(base: &str, doc: &[u8], board: &str) -> Result<Vec<u8>, String> {
+    let r = release::Release::verify(doc, &release::FERROS_PUB)?;
+    let a = r.find(Role::Boot, board, "").ok_or_else(|| format!("the release has no boot image for {board}"))?;
+    release::file(base, a)
 }
 
 /// The release and its boot image handed to the device behind `door` (running ferros, on `board`): checked here, offered, sent a piece at a time (`progress(bytes sent, bytes in all)`), the device's check read, then its approve asked on the attest screen.
@@ -108,6 +116,272 @@ pub fn words(st: &UpdateState) -> String {
     format!("update: {what}; the release {}, the device runs {} from slot {slot}{}{}", c(&st.release), c(&st.running), if st.words.is_empty() { "" } else { "; the device says: " }, st.words)
 }
 
+/// A release's number as this window shows it (the owner, 2026-12-06: "a number, no release names"): its dozenal name, every digit named as tatau names them (Zil, Zila, Zilor, Ter, Tera, Teror, Lun, Luna, Lunor, Stel, Stela, Stelor; twelve is "Zila Zil"), then the number in the house form: `Ter (A#3)`.
+/// The device's own screens say a number in the person's base; this computer has none chosen, so the house prefix stands beside the name.
+pub fn ordinal_words(n: u64) -> String {
+    let mut s = String::new();
+    tatau::dozenal_whole(&mut s, tatau::Style::Words, n).expect("a String takes every write");
+    format!("{s} (A#{n})")
+}
+
+/// A commit's first eight hex digits, `G#` and four bytes (ferros_kist::update `commit_words`, the device's own About page's words): the version said when no number is known, and the one every log record keeps.
+pub fn commit_words(c: &[u8; 20]) -> String {
+    ferros_kist::update::commit_words(c)
+}
+
+/// A release's version: its ordinal (the release section's `ordinal`, release.rs), or its commit's words for a release published before the field.
+pub fn version(r: &Release) -> String {
+    match r.ordinal {
+        Some(n) => ordinal_words(n),
+        None => commit_words(&r.commit),
+    }
+}
+
+/// The version of the ferros a device runs, from the commit its door names: the door says only the commit (the kernel's build stamps COMMIT; the ordinal is given at the publish, after the kernel is built, so the kernel cannot name it until the publish's number goes into its build), so the commit is matched against the fetched release's and then against the releases this computer's runs have read (runlog `releases_known`: the one the device was installed or updated from here), and said as a commit when no number is known.
+pub fn named(running: &[u8; 20], release: &Release, known: &[([u8; 20], u64)]) -> String {
+    if running == &release.commit {
+        return version(release);
+    }
+    match known.iter().rev().find(|(c, _)| c == running) {
+        Some((_, n)) => ordinal_words(*n),
+        None => commit_words(running),
+    }
+}
+
+/// What the ferros on the cable says of itself thru its door: the commit it was built from, whether it is installed (the door shut), the board it names, the door's words, and an update's phase if one is staged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Running {
+    /// Zeros for a development build that named none (kernel build.rs).
+    pub commit: [u8; 20],
+    pub installed: bool,
+    pub board: Option<Board>,
+    pub words: String,
+    pub phase: u8,
+}
+
+/// The ferros on the cable read thru its door (Read [0], then the updater's Read [11], whose record carries the running kernel's commit whatever the phase); a record into the run's log.
+/// A door without the updater (a kernel before 2026-12-06) names no commit: that is its refusal, said back.
+pub fn running(door: &mut dyn Door, r: &mut dyn Report) -> Result<Running, Stop> {
+    let st = door.state()?;
+    let installed = install::resume(&st) == Resume::Installed;
+    let up = door.update_state()?;
+    r.ev(Ev::info("version", "the ferros on the device: commit {}, {}; the door: {}").t(&commit_words(&up.running)).t(if installed { "installed" } else { "not installed" }).t(&st.words).commit("commit", &up.running).flag("installed", installed).u("phase", up.phase as u64));
+    Ok(Running { commit: up.running, installed, board: st.board, words: st.words, phase: up.phase })
+}
+
+/// Where the ferros on the device stands against the release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Standing {
+    /// The release's own commit: nothing to update.
+    Current,
+    /// Another commit: the release is offered.
+    /// Commits do not order, so this says other, never older; the device's own check refuses an image whose rollback index is below the running one's.
+    Other,
+    /// A development build that names no commit: the release is offered.
+    Unnamed,
+}
+
+pub fn standing(running: &[u8; 20], release: &Release) -> Standing {
+    if running == &[0; 20] {
+        Standing::Unnamed
+    } else if running == &release.commit {
+        Standing::Current
+    } else {
+        Standing::Other
+    }
+}
+
+/// The release's version with its channel when it has no number (a commit alone does not say which channel built it).
+fn version_channel(release: &Release) -> String {
+    match release.ordinal {
+        Some(_) => version(release),
+        None => format!("{} ({})", version(release), release.channel),
+    }
+}
+
+/// The welcome's line for a device running ferros: up to date, or what it runs and what the release is (`named` for the running one, `known` the releases this computer's runs have read).
+pub fn standing_words(running: &[u8; 20], release: &Release, known: &[([u8; 20], u64)]) -> String {
+    match standing(running, release) {
+        Standing::Current => format!("ferros {} is on this device, up to date.", version_channel(release)),
+        Standing::Other => format!("ferros {} is on this device; this release is {}.", named(running, release, known), version(release)),
+        Standing::Unnamed => format!("A development build of ferros that names no commit is on this device; this release is {}.", version(release)),
+    }
+}
+
+/// The button in place of "Install ferros" when the release is offered.
+pub fn update_label(release: &Release) -> String {
+    format!("Update to {}", version(release))
+}
+
+/// The device back on USB after the restart, read again: the release's commit running, its words; any other, the device fell back to the slot it had (its bootloader found the new one would not start), and that is said.
+pub fn after_words(running: &[u8; 20], release: &Release, known: &[([u8; 20], u64)]) -> Result<String, String> {
+    match standing(running, release) {
+        Standing::Current => Ok(format!("ferros {} is running on this device.", version_channel(release))),
+        _ => Err(format!("the device came back running {}, not this release's {}: the new slot did not start, and the device went back to the slot it had", named(running, release, known), version(release))),
+    }
+}
+
+/// What a press of Restart found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Restart {
+    /// The update is written and switched to: the restart was sent.
+    Restarting,
+    /// Not written yet: what the device is waiting for, in words; nothing was sent.
+    NotYet(String),
+}
+
+/// The restart into a written update, on the person's press: the update's state read once (the kernel rings no doorbell at the write's end, so nothing here waits on it), the restart sent only when it is DONE.
+pub fn restart(door: &mut dyn Door) -> Result<Restart, Stop> {
+    let st = door.update_state()?;
+    match st.phase {
+        phase::DONE => {
+            door.reboot()?;
+            Ok(Restart::Restarting)
+        }
+        phase::READY => Ok(Restart::NotYet("The device is still waiting for the approve: type your handle on its screen, then press Restart.".into())),
+        phase::WRITING => Ok(Restart::NotYet("The device is still writing the update. Press Restart again when its screen says it is written.".into())),
+        phase::REFUSED => Err(Stop::Device(st.words)),
+        p => Err(Stop::Device(format!("the device holds no written update (its update is at phase A#{p}: it restarted, or the update was dropped)"))),
+    }
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::*;
+    use crate::door::{DoorState, GptEnds, Process};
+
+    struct Quiet(Vec<String>);
+    impl Report for Quiet {
+        fn ev(&mut self, ev: Ev) {
+            self.0.push(ev.step().to_string());
+        }
+        fn progress(&mut self, _: &str, _: u64, _: u64) {}
+    }
+
+    fn release(commit: [u8; 20]) -> Release {
+        Release { channel: "production".into(), made: 0, commit, ordinal: Some(3), artefacts: vec![], bases: vec![] }
+    }
+
+    /// An installed device's door made of memory: shut, naming husky, its updater answering `phase` and this kernel's commit; `rebooted` set by a restart.
+    struct Shut {
+        commit: [u8; 20],
+        phase: u8,
+        updater: bool,
+        rebooted: bool,
+    }
+
+    impl Door for Shut {
+        fn state(&mut self) -> Result<DoorState, DoorError> {
+            Ok(DoorState { open: false, ferros_partition: true, vault: true, init: true, board: Some(Board::husky()), words: "shut: installed".into() })
+        }
+        fn read_part(&mut self, _: &str, _: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, DoorError> {
+            Err("not here".into())
+        }
+        fn read_gpt(&mut self) -> Result<GptEnds, DoorError> {
+            Err("not here".into())
+        }
+        fn carve(&mut self, _: &GptEnds, _: bool) -> Result<String, DoorError> {
+            Err("not here".into())
+        }
+        fn put(&mut self, _: &str, _: &[u8]) -> Result<(), DoorError> {
+            Err("not here".into())
+        }
+        fn get(&mut self, _: &str) -> Result<Option<Vec<u8>>, DoorError> {
+            Err("not here".into())
+        }
+        fn remove(&mut self, _: &str) -> Result<bool, DoorError> {
+            Err("not here".into())
+        }
+        fn seal(&mut self, _: &[u8]) -> Result<[u8; 32], DoorError> {
+            Err("not here".into())
+        }
+        fn processes(&mut self) -> Result<Vec<Process>, DoorError> {
+            Ok(vec![])
+        }
+        fn threads(&mut self) -> Result<String, DoorError> {
+            Ok(String::new())
+        }
+        fn reboot(&mut self) -> Result<(), DoorError> {
+            self.rebooted = true;
+            Ok(())
+        }
+        fn reboot_bootloader(&mut self) -> Result<(), DoorError> {
+            Err("not here".into())
+        }
+        fn update_state(&mut self) -> Result<UpdateState, DoorError> {
+            if !self.updater {
+                return Err("this door has no A/B updater".into());
+            }
+            Ok(UpdateState { phase: self.phase, running: self.commit, words: if self.phase == phase::REFUSED { "the image's rollback index is below the running image's".into() } else { String::new() }, ..Default::default() })
+        }
+    }
+
+    fn shut(commit: [u8; 20], phase: u8) -> Shut {
+        Shut { commit, phase, updater: true, rebooted: false }
+    }
+
+    /// The running commit read thru the door, installed, its board named, a version record in the log.
+    #[test]
+    fn running_read() {
+        let mut q = Quiet(vec![]);
+        let r = running(&mut shut([0xAB; 20], phase::NONE), &mut q).unwrap();
+        assert_eq!((r.commit, r.installed, r.board.map(|b| b.product)), ([0xAB; 20], true, Some("husky".to_string())));
+        assert_eq!(q.0, vec!["version"]);
+        assert_eq!(commit_words(&r.commit), "G#ABABABAB");
+        let old = &mut Shut { updater: false, ..shut([0; 20], phase::NONE) };
+        assert_eq!(running(old, &mut q), Err(Stop::Door(DoorError::Said("this door has no A/B updater".into()))));
+    }
+
+    /// The number's words: tatau's digit names, every digit named, and the house form beside them.
+    #[test]
+    fn ordinal_named() {
+        assert_eq!(ordinal_words(0), "Zil (A#0)");
+        assert_eq!(ordinal_words(2), "Zilor (A#2)");
+        assert_eq!(ordinal_words(3), "Ter (A#3)");
+        assert_eq!(ordinal_words(11), "Stelor (A#11)");
+        assert_eq!(ordinal_words(12), "Zila Zil (A#12)");
+        assert_eq!(ordinal_words(157), "Zila Zila Zila (A#157)");
+    }
+
+    /// The compare and the welcome's words: the release's own commit is up to date, another commit and a development build's zeros are offered the release, the button names its number; a running commit takes the number of a release this computer has read, else it is said as a commit; a release with no number is said by its commit and channel.
+    #[test]
+    fn standing_and_words() {
+        let mut c = [0x5A; 20];
+        c[..4].copy_from_slice(&[0x10, 0x2E, 0xCF, 0x13]);
+        let rel = release(c);
+        assert_eq!(standing(&c, &rel), Standing::Current);
+        assert_eq!(standing_words(&c, &rel, &[]), "ferros Ter (A#3) is on this device, up to date.");
+        assert_eq!(standing(&[0x11; 20], &rel), Standing::Other);
+        assert_eq!(standing_words(&[0x11; 20], &rel, &[]), "ferros G#11111111 is on this device; this release is Ter (A#3).");
+        assert_eq!(standing_words(&[0x11; 20], &rel, &[([0x22; 20], 1), ([0x11; 20], 2)]), "ferros Zilor (A#2) is on this device; this release is Ter (A#3).");
+        assert_eq!(standing(&[0; 20], &rel), Standing::Unnamed);
+        assert!(standing_words(&[0; 20], &rel, &[]).ends_with("this release is Ter (A#3)."));
+        assert_eq!(update_label(&rel), "Update to Ter (A#3)");
+        assert_eq!(after_words(&c, &rel, &[]), Ok("ferros Ter (A#3) is running on this device.".into()));
+        assert!(after_words(&[0x11; 20], &rel, &[]).unwrap_err().starts_with("the device came back running G#11111111, not this release's Ter (A#3)"));
+        let old = Release { ordinal: None, ..rel };
+        assert_eq!(standing_words(&c, &old, &[]), "ferros G#102ECF13 (production) is on this device, up to date.");
+        assert_eq!(update_label(&old), "Update to G#102ECF13");
+    }
+
+    /// The restart is sent only once the update is written (DONE); while it waits for the approve or is writing, the words say so and nothing is sent; a refused update stops with the device's words.
+    #[test]
+    fn restart_only_when_written() {
+        let mut d = shut([1; 20], phase::READY);
+        assert!(matches!(restart(&mut d), Ok(Restart::NotYet(w)) if w.contains("approve")));
+        d.phase = phase::WRITING;
+        assert!(matches!(restart(&mut d), Ok(Restart::NotYet(w)) if w.contains("writing")));
+        assert!(!d.rebooted);
+        d.phase = phase::DONE;
+        assert_eq!(restart(&mut d), Ok(Restart::Restarting));
+        assert!(d.rebooted);
+        let mut r = shut([1; 20], phase::REFUSED);
+        assert_eq!(restart(&mut r), Err(Stop::Device("the image's rollback index is below the running image's".into())));
+        assert!(matches!(restart(&mut shut([1; 20], phase::NONE)), Err(Stop::Device(w)) if w.contains("no written update")));
+        assert!(!r.rebooted);
+    }
+}
+
 #[cfg(all(test, feature = "publish"))]
 mod tests {
     use super::*;
@@ -142,6 +416,7 @@ mod tests {
             channel: "production".into(),
             made: vsf::eagle_time_oscillations(),
             commit: [0x5A; 20],
+            ordinal: Some(2),
             artefacts: vec![Artefact { role: Role::Boot, name: "boot".into(), board: "husky".into(), platform: String::new(), size: image.len() as u64, blake3: *blake3::hash(image).as_bytes() }],
             bases: vec![],
         }

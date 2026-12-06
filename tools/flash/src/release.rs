@@ -158,6 +158,9 @@ pub struct Release {
     pub made: i64,
     /// The ferros commit it was built from (git SHA-1, 20 bytes).
     pub commit: [u8; 20],
+    /// The release's number, counted from zero, one more each publish (the owner, 2026-12-06: "a number, no release names"): the version a person is shown, in the house form and its dozenal name (update.rs `version`).
+    /// None in a release published before the field (2026-12-05's).
+    pub ordinal: Option<u64>,
     pub artefacts: Vec<Artefact>,
     pub bases: Vec<Base>,
 }
@@ -172,6 +175,9 @@ impl Release {
         let mut s = VsfSection::new(RELEASE);
         s.add_field("channel", a(&self.channel));
         s.add_field("commit", VsfType::hs(self.commit.to_vec()));
+        if let Some(n) = self.ordinal {
+            s.set_uint("ordinal", n);
+        }
         let mut b = VsfBuilder::new()
             .creation_time_oscillations(self.made)
             .add_section_direct(s)
@@ -276,6 +282,7 @@ impl Release {
                 .and_then(|v| v.as_eagle())
                 .unwrap_or(0),
             commit,
+            ordinal: r.uint("ordinal"),
             artefacts,
             bases,
         })
@@ -304,6 +311,7 @@ mod tests {
             channel: "production".into(),
             made: vsf::eagle_time_oscillations(),
             commit: [0xAB; 20],
+            ordinal: Some(0),
             artefacts: vec![
                 Artefact {
                     role: Role::Boot,

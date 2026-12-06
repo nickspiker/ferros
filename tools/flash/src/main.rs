@@ -485,7 +485,12 @@ mod phone {
         println!("Everything this run does is kept in the log named above; you can send it to us at any point (ferros-flash log send).");
         let base_url = release_base(args);
         let release = ferros_flash::release::fetch(&base_url).unwrap_or_else(|e| stopped(&mut cli, Stop::Computer(format!("the release at {base_url}: {e}"))));
-        note(&log, Ev::info("release", "the release from {}: {}, commit {}").t(&base_url).t(&release.channel).t(&hex(&release.commit)));
+        let mut ev = Ev::info("release", "the release from {}: {}, commit {}").t(&base_url).t(&release.channel).t(&hex(&release.commit)).commit("commit", &release.commit);
+        // The number, typed, so a later run here can name a device's commit by it (runlog `releases_known`).
+        if let Some(n) = release.ordinal {
+            ev = ev.u("ordinal", n);
+        }
+        note(&log, ev);
         println!();
         // The one typed yes of the run (the owner, 2026-12-05 night: "they already started the installer, they have been warned"): it covers the erase, the install and the lock; the device's own screen still asks before the unlock and the lock.
         // Before it, what the download costs and whether this computer has the room (the device not named yet: the larger of the release's bases), so nothing is erased for a download that cannot land.
@@ -791,7 +796,8 @@ fn release_cmd(a: &[String]) {
     match a.get(2).map(String::as_str) {
         Some("verify") if a.len() >= 4 => {
             let r = Release::verify(&read(&a[3]), &FERROS_PUB).unwrap_or_else(|e| die(e));
-            println!("channel {}, commit {}", r.channel, hex(&r.commit));
+            let ordinal = if r.ordinal.is_some() { ferros_flash::update::version(&r) } else { "none (published before the field)".into() };
+            println!("channel {}, commit {}, ordinal {ordinal}", r.channel, hex(&r.commit));
             for f in &r.artefacts {
                 println!(
                     "  {:?}\t{}\t{}\t{}\tA#{}\t{}",
@@ -807,9 +813,17 @@ fn release_cmd(a: &[String]) {
                 println!("  base\t{}\t{}\tA#{}\t{}\tSHA-256 {}", b.board, b.build, b.size, b.url, hex(&b.sha256));
             }
         }
+        // The next release's ordinal (publish.sh): the one published at `base` plus one, printed as A#n; a release there that carries none, or no release reachable, is a refusal, and the publisher names it (FERROS_FLASH_ORDINAL).
+        Some("next-ordinal") if a.len() >= 4 => {
+            let r = ferros_flash::release::fetch(&a[3]).unwrap_or_else(|e| die(format!("the published release at {}: {e}", a[3])));
+            match r.ordinal {
+                Some(n) => println!("A#{}", n + 1),
+                None => die(format!("the release published at {} carries no ordinal (published before the field, commit {}): name this one's with FERROS_FLASH_ORDINAL", a[3], hex(&r.commit))),
+            }
+        }
         #[cfg(feature = "publish")]
         Some("make") => publish::make(&a[3..]),
-        _ => die("release verify <release.vsf> | release make (built with --features publish)"),
+        _ => die("release verify <release.vsf> | release next-ordinal <base> | release make (built with --features publish)"),
     }
 }
 
@@ -818,10 +832,10 @@ mod publish {
     use super::*;
     use ferros_flash::release::{Artefact, Role};
 
-    /// `release make --channel <c> --commit <hex40> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --base <board> <build> <url> <sha256 hex> <size> ...`
+    /// `release make --channel <c> --commit <hex40> --ordinal <A#n> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --base <board> <build> <url> <sha256 hex> <size> ...`
     /// Each file is hashed here and copied to `<out dir>/<blake3 hex>`, the name the host serves it under.
     pub fn make(a: &[String]) {
-        let (mut channel, mut commit, mut key, mut out) = (None, None, None, None);
+        let (mut channel, mut commit, mut ordinal, mut key, mut out) = (None, None, None, None, None);
         let mut files = Vec::new();
         let mut bases = Vec::new();
         let mut i = 0;
@@ -829,6 +843,7 @@ mod publish {
             match a[i].as_str() {
                 "--channel" => channel = a.get(i + 1).cloned(),
                 "--commit" => commit = a.get(i + 1).cloned(),
+                "--ordinal" => ordinal = a.get(i + 1).map(|n| num(n.strip_prefix("A#").unwrap_or(n))),
                 "--key" => key = a.get(i + 1).cloned(),
                 "--out" => out = a.get(i + 1).cloned(),
                 "--file" if i + 5 < a.len() => {
@@ -854,9 +869,9 @@ mod publish {
             }
             i += 2;
         }
-        let (Some(channel), Some(commit), Some(key), Some(out)) = (channel, commit, key, out)
+        let (Some(channel), Some(commit), Some(ordinal), Some(key), Some(out)) = (channel, commit, ordinal, key, out)
         else {
-            die("release make needs --channel --commit --key --out")
+            die("release make needs --channel --commit --ordinal --key --out")
         };
         let commit: [u8; 20] = (0..20)
             .map(|k| {
@@ -915,6 +930,7 @@ mod publish {
             channel,
             made: vsf::eagle_time_oscillations(),
             commit,
+            ordinal: Some(ordinal),
             artefacts,
             bases,
         };

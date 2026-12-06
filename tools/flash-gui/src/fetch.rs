@@ -6,10 +6,14 @@ use ferros_flash::release::{FERROS_PUB, Release, Role};
 /// What the fetch found.
 pub struct Fetched {
     pub release: Release,
+    /// The signed document itself, as fetched: an update hands this one to the device (update.rs `send`), so the device is offered the release the window showed.
+    pub doc: Vec<u8>,
     /// The mark's VSF document, when the release carries one.
     pub logo: Option<Vec<u8>>,
     /// What became of the command line tool beside the window (`sibling`): the words for the log, or why not.
     pub tool: Result<String, String>,
+    /// The releases this computer's earlier runs read, by commit and number (runlog `releases_known`): a device's commit named by its number when the door says only the commit.
+    pub known: Vec<([u8; 20], u64)>,
 }
 
 /// The release's name for this platform (tools/flash/publish.sh: windows-x86_64, linux-x86_64, macos-arm64).
@@ -75,7 +79,8 @@ pub fn release(base: &str) -> Result<Fetched, String> {
         None => None,
     };
     let tool = sibling(base, &release);
-    Ok(Fetched { release, logo, tool })
+    let known = ferros_flash::runlog::releases_known(&ferros_flash::runlog::default_dir());
+    Ok(Fetched { release, doc, logo, tool, known })
 }
 
 /// The fetch on its own thread; `deliver` gets the result once.

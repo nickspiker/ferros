@@ -3,14 +3,15 @@
 //! Screen 0 is the welcome: the mark, "Consent.", three dim lines, the box that sends this run's log (unticked; ticking it unfolds the plain facts under it), the device silhouette that is the live detector, the honest wipe line.
 //! The welcome says the erase above "Install ferros" and what Google's download costs this computer; the press is the person's one go for the whole road, the erase, the install and the lock (the owner, 2026-12-05 night: "they already started the installer, they have been warned"), its free space checked before anything happens.
 //! After it, the steps of the agreed road (docs/FLASHER.md, owner 2026-12-04), each a screen driving tools/flash's stations (run.rs) with nothing typed: turn on unlocking (the device in Android, the screen moving on by itself when the device is ready), unlock (the request sent, the device's own screen answered as the words say), install (one progress line), lock it back (the request sent, confirmed on the device's own screen), done.
-//! A device found already running ferros goes to the station it stands at (install.rs `resume`).
+//! A device found already running ferros goes to the station it stands at (install.rs `resume`); one installed has the release it runs read thru its door, and the welcome says it is up to date (no button) or offers "Update to" the release's number, whose press runs the update station (update.rs): the release's boot image handed thru the door, the approve on the device's own screen, the restart on the person's press of Restart (or the device's own), and the done screen naming the ferros the device came back with.
 //! The box is one choice (the owner, 2026-12-05: "it's the whole thing or no log"): ticked, the whole run's report goes to fgtw.org once, at the run's end (the done screen, a stop, a crash, or the window closed before either); unticked, nothing is sent from this window.
 //! A run that ticked it and never reached fgtw.org (a crash whose send failed, a kill, a power cut) is sent at the next start, its own log marked once taken.
 //! The end screens (done, stopped) carry one line, "Log sent to fgtw.org" or "Log not sent"; a stopped run whose box was off has the one send button there is, "Send log", beside it.
 //! Everything is drawn front to back into one frame (fluor's `under`): the words first, then the shapes, the glow behind the title, and the near-black canvas last.
 //! Nothing is driven by the clock (the owner, 2026-12-06: "let's not use timers and things for animations. Simple half of last for motion like ferros does is fine but nothing else"): the glow holds one peak, a value that moves (the unfold, the progress bar) goes half its remaining way each shown frame, and a frame is drawn only when something asks for one: an event (a press, a hover, a resize, a thread's word) or a value not yet at its target.
 //! The silhouette changes on USB events (nusb's hotplug stream, detect.rs), never on a poll.
-//! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>]
+//! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop|update|approve|restarting|updated>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>] [--running <same|commit hex>]
+//! `--running` (with `--pretend ferros`) is the commit the pretended device runs, installed: `same` is the fetched release's (the welcome says up to date), any other hex another commit (the welcome offers the update).
 //! `--snap` writes the first settled frame as a VSF visual (snap.rs) and keeps running; `--stage` opens on a step screen with a made-up outcome on it (`--steps` is `--stage unlocking`) and `--pretend` shows a device state in place of the detector (which is not started), both for looking at the screens without a device on the cable; either one runs no station.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
@@ -32,6 +33,7 @@ use ferros_flash::fastboot::LockYes;
 use ferros_flash::install::{self, Android, Bootloader, Lock, Resume, Stop};
 use ferros_flash::release::Release;
 use ferros_flash::runlog::{self, Ev, RunLog};
+use ferros_flash::update::{self, Running, Standing};
 use fluor::canvas::Canvas;
 use fluor::coord::Coord;
 use fluor::event::{CursorIcon, ElementState, Event, ModifiersState, MouseButton};
@@ -121,20 +123,29 @@ enum Screen {
     Install,
     /// The lock request, confirmed on the device's own screen.
     Lock,
+    /// The update road (a device already running ferros, installed): the release's boot image going to the device, one progress line.
+    Update,
+    /// The approve on the device's own screen, and Restart.
+    Approve,
+    /// The device restarting into the new ferros.
+    Restarting,
     Done,
 }
 
 /// The steps as the strip under each step screen's title names them (docs/BRAND.md "The steps", plug in being the welcome's).
 const STEPS: [&str; 5] = ["turn on unlocking", "unlock", "install", "lock it back", "done"];
+/// The update road's steps, the same strip.
+const UPDATE_STEPS: [&str; 4] = ["send", "approve on the device", "restart", "done"];
 
 impl Screen {
-    /// The screen's place in `STEPS`.
-    fn index(self) -> usize {
+    /// The screen's place in its road's steps: `STEPS`, or `UPDATE_STEPS` on the update road (`updating`).
+    fn index(self, updating: bool) -> usize {
         match self {
-            Screen::Welcome | Screen::Unlocking => 0,
-            Screen::Unlock => 1,
-            Screen::Install => 2,
+            Screen::Welcome | Screen::Unlocking | Screen::Update => 0,
+            Screen::Unlock | Screen::Approve => 1,
+            Screen::Install | Screen::Restarting => 2,
             Screen::Lock => 3,
+            Screen::Done if updating => 3,
             Screen::Done => 4,
         }
     }
@@ -145,6 +156,9 @@ impl Screen {
             Screen::Unlock => "Unlock",
             Screen::Install => "Install",
             Screen::Lock => "Lock it back",
+            Screen::Update => "Update",
+            Screen::Approve => "Approve on the device",
+            Screen::Restarting => "Restart",
             Screen::Done => "Done",
         }
     }
@@ -173,6 +187,12 @@ const AWAY: &str = "Put it back on the cable in its bootloader when it's up (pow
 const UNLOCK_KEYS: &str = "The device restarts into its bootloader and asks on its own screen. Press Volume Up until it says Unlock the bootloader, then press Power. It wipes and restarts; leave it plugged in.";
 const LOCK_KEYS: &str = "The device asks on its own screen. Press Volume Up until it says Lock the bootloader, then press Power. It wipes once more and starts ferros; leave it plugged in.";
 const DONE: &str = "ferros is on. The device boots to its attest screen.";
+/// The update road's words: the approve, what follows it, the restart.
+const APPROVE: &str = "Approve the update on the device's screen: type your handle there.";
+const APPROVE_THEN: &str = "The device writes the update to its other boot slot and reads it back. When its screen says the update is written, press Restart. Restarting it from its own screen does the same.";
+const RESTARTING: &str = "Restarting into the new ferros. Leave the device on the cable.";
+/// The welcome's sentence when the update is offered, in place of the install's.
+const UPDATE_SENTENCE: &str = "An update writes ferros's other boot slot only: nothing on the device is erased.";
 /// The erase, said on the welcome above "Install ferros", whose press is the consent (the owner, 2026-12-05 night).
 const ERASE_WARNING: &str = "Installing erases the device: every app, photo and file on it goes. Copy off anything you want to keep, then press Install.";
 
@@ -196,11 +216,25 @@ const FACTS: [&str; 3] = [
     "fgtw.org deletes it after 32 days and never keeps your computer's address.",
 ];
 
+/// What the welcome says and offers for the device as seen.
+enum Welcome {
+    /// The install (or its resume): the erase and download lines, "Install ferros".
+    Install,
+    /// A device running ferros whose release is being read thru its door: no button live yet.
+    Reading,
+    /// Up to date: the line, no button.
+    Current(String),
+    /// Another release on the device: the line, and the button's label.
+    Update { line: String, label: String },
+}
+
 /// Everything that takes a click: the chrome's own controls and this window's buttons and boxes.
 struct Ui {
     chrome: DefaultChrome<G2t16>,
-    /// "Install ferros", present only while a device is seen on the welcome.
+    /// "Install ferros" (or "Update to ..."), on the welcome, live while a device is seen; absent when the device is up to date.
     install: Option<Button<G2t16>>,
+    /// "Restart", on the approve screen.
+    restart: Option<Button<G2t16>>,
     /// The box on screen 0, unticked at the start of every run.
     consent: Tick,
     /// Which device a ferros device is, asked only when the door must know and the run does not (the door does not name its board).
@@ -217,6 +251,9 @@ impl Container for Ui {
             f(b);
         }
         if let Some(b) = &mut self.send {
+            f(b);
+        }
+        if let Some(b) = &mut self.restart {
             f(b);
         }
         for t in [&mut self.consent, &mut self.akita, &mut self.husky] {
@@ -415,6 +452,24 @@ struct App {
     lock_board: Option<Board>,
     /// Where "Send log" was last placed, for the same reason.
     send_at: [f32; 2],
+    /// Where "Restart" was last placed.
+    restart_at: [f32; 2],
+    /// The welcome button's width, for its glow.
+    install_w: f32,
+    /// The signed release document as fetched: the update hands this one to the device.
+    release_doc: Option<Vec<u8>>,
+    /// The releases this computer's runs have read, by commit and number (runlog `releases_known`).
+    known: Vec<([u8; 20], u64)>,
+    /// What the ferros on the cable runs, read thru its door on the welcome, or why it could not be read; None until read.
+    running: Option<Result<Running, String>>,
+    /// The run is on the update road.
+    updating: bool,
+    /// The device left the cable while the approve was waiting (restarted from its own screen): when it comes back, it is read again.
+    away: bool,
+    /// The done screen's line after an update: the ferros the device came back with.
+    update_done: Option<String>,
+    /// `--running`: the pretended device's commit, `None` within for the release's own.
+    pretend_running: Option<Option<[u8; 20]>>,
 }
 
 /// Where everything sits, from the window's size alone: fractions of the height under the chrome's strip, sizes from the span and the width, never a pixel count.
@@ -461,7 +516,7 @@ impl App {
         let akita = Tick::new(&mut hits, true, false);
         let husky = Tick::new(&mut hits, true, false);
         App {
-            ui: Ui { chrome, install: None, consent, akita, husky, send: None },
+            ui: Ui { chrome, install: None, restart: None, consent, akita, husky, send: None },
             hits,
             proxy: None,
             log,
@@ -503,6 +558,15 @@ impl App {
             need_board: false,
             lock_board: None,
             send_at: [0.; 2],
+            restart_at: [0.; 2],
+            install_w: 0.,
+            release_doc: None,
+            known: Vec::new(),
+            running: None,
+            updating: false,
+            away: false,
+            update_done: None,
+            pretend_running: None,
         }
     }
 
@@ -511,16 +575,36 @@ impl App {
         let l = Layout::of(self.viewport);
         let bh = l.body * 2.4;
         // Present from the start and live once a device is seen (owner, 2026-11-30: the page says what it is for before they plug in; a missing button left them wondering).
-        self.ui.install = (self.screen == Screen::Welcome).then(|| {
-            let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.845), l.body * 10., bh, l.body * 1.1, "Install ferros");
+        // "Update to ..." is as wide as its letters ask (a number's dozenal name grows with it), "Install ferros" ten body sizes as before.
+        let (label, live, wide) = match self.welcome() {
+            Welcome::Install => (Some("Install ferros".to_string()), self.device.seen(), 10.),
+            Welcome::Reading => (Some("Install ferros".to_string()), false, 10.),
+            Welcome::Current(_) => (None, false, 10.),
+            Welcome::Update { label, .. } => {
+                let wide = label.len() as f32 * 0.55 + 2.;
+                (Some(label), true, wide)
+            }
+        };
+        self.install_w = l.body * wide;
+        self.ui.install = (self.screen == Screen::Welcome).then_some(label).flatten().map(|label| {
+            let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.845), self.install_w, bh, l.body * 1.1, &label);
             b.set_fill(Some(BUTTON));
             // Its hovered and held fills named outright, lighter than the fill (owner's Windows run, 2026-12-03: "mouse hover does not lighten the button", and "sporadic thin speckly bright ringing just at the button edge"): fluor derives them from a custom fill by scaling its darkness up, which on this dark fill lands on black, and the host's overlay then adds that step mod 2^depth to every pixel the button claims, its anti-aliased rim included, where a blend with the near-black ground wraps to a bright speckle. A lightening step wraps only on a pixel brighter than the step, and nothing under the rim is.
             b.set_hover_fill(Some(BUTTON_HOVER));
             b.set_held_fill(Some(BUTTON_HELD));
-            b.set_enabled(self.device.seen());
+            b.set_enabled(live);
             // Not focused: fluor's focused fill is the theme's own active colour, a dark step from this fill through the same overlay. The live glow is drawn here instead (`button_glow`), the same four smears.
             b
         });
+        // "Restart" on the approve screen, placed under the words as they are drawn (`render`).
+        self.ui.restart = (self.screen == Screen::Approve).then(|| {
+            let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.6), l.body * 6., bh, l.body * 1.1, "Restart");
+            b.set_fill(Some(BUTTON));
+            b.set_hover_fill(Some(BUTTON_HOVER));
+            b.set_held_fill(Some(BUTTON_HELD));
+            b
+        });
+        self.restart_at = [0.; 2];
         // "Send log" made again at the new sizes, as live as it was.
         if let Some(live) = self.ui.send.take().map(|b| b.is_enabled()) {
             self.offer_send();
@@ -546,6 +630,84 @@ impl App {
             Device::Android { model, .. } | Device::Bootloader { model } => Board::builtin().into_iter().find(|b| &b.model == model),
             _ => None,
         })
+    }
+
+    /// What the welcome says and offers: a device running ferros and installed, its release read, is up to date or offered the update; one being read has no live button; everything else is the install's.
+    fn welcome(&self) -> Welcome {
+        if self.device != Device::Ferros {
+            return Welcome::Install;
+        }
+        match (&self.running, &self.release) {
+            (Some(Ok(r)), Some(rel)) if r.installed => match update::standing(&r.commit, rel) {
+                Standing::Current => Welcome::Current(update::standing_words(&r.commit, rel, &self.known)),
+                Standing::Other | Standing::Unnamed => Welcome::Update { line: update::standing_words(&r.commit, rel, &self.known), label: update::update_label(rel) },
+            },
+            (None, Some(_)) if !self.pretend => Welcome::Reading,
+            _ => Welcome::Install,
+        }
+    }
+
+    /// Whether the welcome's button takes a press.
+    fn button_live(&self) -> bool {
+        match self.welcome() {
+            Welcome::Install => self.device.seen(),
+            Welcome::Update { .. } => true,
+            Welcome::Reading | Welcome::Current(_) => false,
+        }
+    }
+
+    /// What the update road does with the device as it now is, once per change on the cable: on the welcome, a device running ferros has its release read thru its door (nothing written); on the approve screen, a device that left the cable (restarted from its own screen) and came back is read again.
+    fn look(&mut self) {
+        if self.pretend || self.job || self.stop.is_some() {
+            return;
+        }
+        match self.screen {
+            Screen::Welcome if !self.pressed && self.device == Device::Ferros && self.running.is_none() && self.release.is_some() => {
+                if let Some(j) = self.job() {
+                    run::version(j, false);
+                }
+            }
+            Screen::Approve if self.away && self.device == Device::Ferros => {
+                self.away = false;
+                self.status = None;
+                self.go_to(Screen::Restarting);
+                if let Some(j) = self.job() {
+                    run::version(j, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The person pressed "Update to ...": recorded, then the update station on the board the door named, with the release document the window showed.
+    fn start_update(&mut self) {
+        let label = self.release.as_ref().map(update::update_label).unwrap_or_default();
+        note(&self.log, Ev::info("consent", "the person pressed {}").t(&label).flag("update", true));
+        self.updating = true;
+        self.go_to(Screen::Update);
+        if self.pretend {
+            return;
+        }
+        let board = self.running.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.board.clone()).or_else(|| self.board.clone());
+        let Some(board) = board else {
+            self.stopped(Stop::Mismatch { step: "update", why: "the ferros on this device does not name its board over USB, so its boot image cannot be chosen".into() });
+            return;
+        };
+        if let (Some(doc), Some(j)) = (self.release_doc.clone(), self.job()) {
+            run::update(j, doc, board);
+        }
+    }
+
+    /// The person pressed Restart: the device's update read once, the restart sent only when it is written (run.rs `restart`).
+    fn restart_pressed(&mut self) {
+        note(&self.log, Ev::info("press", "the person pressed Restart"));
+        if self.pretend || self.job {
+            return;
+        }
+        self.status = Some(("Asking the device whether the update is written.".into(), false));
+        if let Some(j) = self.job() {
+            run::restart(j);
+        }
     }
 
     /// The welcome's download line, worked out again for the device as now seen.
@@ -754,12 +916,45 @@ impl App {
                     self.finish();
                 }
             },
+            Up::Version(r) => {
+                if let Ok(Some(b)) = r.as_ref().map(|r| r.board.clone()) {
+                    self.board = Some(b);
+                }
+                self.running = Some(r);
+                self.place_buttons();
+            }
+            Up::Updating => {
+                self.status = None;
+                self.go_to(Screen::Update);
+            }
+            Up::Approve => {
+                self.status = None;
+                self.go_to(Screen::Approve);
+            }
+            Up::NotYet(words) => self.status = Some((words, true)),
+            Up::Restarting => {
+                self.status = None;
+                self.go_to(Screen::Restarting);
+            }
+            Up::Updated(r) => {
+                let after = self.release.as_ref().map(|rel| update::after_words(&r.commit, rel, &self.known));
+                self.running = Some(Ok(r));
+                match after {
+                    Some(Ok(words)) => {
+                        self.update_done = Some(words);
+                        self.finish();
+                    }
+                    Some(Err(why)) => self.stopped(Stop::Mismatch { step: "update", why }),
+                    None => {}
+                }
+            }
             Up::Stop(s) => self.stopped(s),
             // An error is in the log already (run.rs `Wire`); nothing is sent until the run's end.
             Up::Error => {}
             Up::End => {
                 self.job = false;
                 self.drive();
+                self.look();
             }
         }
     }
@@ -803,12 +998,19 @@ impl App {
             }
             Screen::Install if self.stop.is_none() => v.push(para("Nothing to answer here. Leave the device on the cable. It stays in its bootloader while Google's image downloads and is checked, which can take a while; that is normal.", BODY)),
             Screen::Install => {}
+            Screen::Update if self.stop.is_none() => v.push(para("Nothing to answer here yet. Leave the device on the cable while the update goes to it.", BODY)),
+            Screen::Update => {}
+            Screen::Approve => {
+                v.push(para(APPROVE, TITLE));
+                v.push(para(APPROVE_THEN, BODY));
+            }
+            Screen::Restarting => v.push(para(RESTARTING, TITLE)),
             Screen::Lock => {
                 v.push(para(install::LOCK_WORDS, TITLE));
                 v.push(para(LOCK_KEYS, TITLE));
             }
             Screen::Done => {
-                v.push(para(DONE, TITLE));
+                v.push(para(self.update_done.clone().unwrap_or_else(|| DONE.into()), TITLE));
                 if let Some(n) = &self.note_done {
                     v.push(para(n.clone(), BODY));
                 }
@@ -829,7 +1031,7 @@ impl App {
     fn pretend_stage(&mut self, stage: &str) {
         self.pretend = true;
         self.board = Some(Board::akita());
-        let release = Release { channel: String::new(), made: 0, commit: [0; 20], artefacts: vec![], bases: vec![] };
+        let release = Release { channel: String::new(), made: 0, commit: [0; 20], ordinal: None, artefacts: vec![], bases: vec![] };
         match stage {
             "unlocking" => {
                 self.screen = Screen::Unlocking;
@@ -855,12 +1057,32 @@ impl App {
                 self.lock_board = self.board.clone();
                 self.status = Some((install::LOCK_ASKS.into(), true));
             }
+            "update" => {
+                self.updating = true;
+                self.screen = Screen::Update;
+                self.step = "Handing it to ferros on the device".into();
+                self.what = "sending the boot image".into();
+                self.progress = 0.4;
+            }
+            "approve" => {
+                self.updating = true;
+                self.screen = Screen::Approve;
+            }
+            "restarting" => {
+                self.updating = true;
+                self.screen = Screen::Restarting;
+            }
+            "updated" => {
+                self.updating = true;
+                self.screen = Screen::Done;
+                self.update_done = Some(format!("ferros {} is running on this device.", update::ordinal_words(3)));
+            }
             "done" => {
                 self.screen = Screen::Done;
                 self.note_done = Some("This release cannot lock the device yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked.".into());
             }
             x => {
-                eprintln!("ferros-flash-gui: `--stage {x}`? unlocking, unlock, install, lock, done or stop");
+                eprintln!("ferros-flash-gui: `--stage {x}`? unlocking, unlock, install, lock, done, stop, update, approve, restarting or updated");
                 std::process::exit(2)
             }
         }
@@ -1017,21 +1239,21 @@ fn shape_of(d: &Device) -> (f32, f32) {
 }
 
 /// The strip of steps under a step screen's title: the steps done in the body colour, this one in the title's colour and weight, the ones ahead quiet, the whole eased to the room (`eased`) so a narrow window shrinks it smoothly.
-fn strip(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, size: f32, room: f32, at: usize) {
+fn strip(canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, cx: f32, cy: f32, size: f32, room: f32, steps: &[&str], at: usize) {
     const SEP: &str = "  \u{00B7}  ";
     let style = |i: usize, size: f32| {
         let colour = if i < at { BODY } else if i == at { TITLE } else { QUIET };
         TextStyle::new(size, colour).weight(if i == at { 600 } else { 400 })
     };
-    let width = |text: &mut TextRenderer, size: f32| STEPS.iter().enumerate().map(|(i, s)| text.measure_text(s, &style(i, size))).sum::<f32>() + (STEPS.len() - 1) as f32 * text.measure_text(SEP, &style(STEPS.len(), size));
+    let width = |text: &mut TextRenderer, size: f32| steps.iter().enumerate().map(|(i, s)| text.measure_text(s, &style(i, size))).sum::<f32>() + (steps.len() - 1) as f32 * text.measure_text(SEP, &style(steps.len(), size));
     let size = eased(size, size * room / width(text, size));
     let mut x = cx - width(text, size) * 0.5;
-    for (i, name) in STEPS.iter().enumerate() {
+    for (i, name) in steps.iter().enumerate() {
         let st = style(i, size);
         text.draw_text_left(canvas, name, x, cy, &st, None, None);
         x += text.measure_text(name, &st);
-        if i + 1 < STEPS.len() {
-            let sep = style(STEPS.len(), size);
+        if i + 1 < steps.len() {
+            let sep = style(steps.len(), size);
             text.draw_text_left(canvas, SEP, x, cy, &sep, None, None);
             x += text.measure_text(SEP, &sep);
         }
@@ -1243,8 +1465,14 @@ impl FluorApp<G2t16> for App {
 
     fn on_activate(&mut self, hit: HitId, x: Coord, y: Coord, mods: ModifiersState, _ctx: &mut Context) -> EventResponse {
         let r = dispatch_release(&mut self.ui, hit, x, y, mods);
-        if self.ui.install.as_mut().is_some_and(|b| b.take_click()) && self.device.seen() {
-            self.start();
+        if self.ui.install.as_mut().is_some_and(|b| b.take_click()) && self.button_live() {
+            match self.welcome() {
+                Welcome::Update { .. } => self.start_update(),
+                _ => self.start(),
+            }
+        }
+        if self.ui.restart.as_mut().is_some_and(|b| b.take_click()) {
+            self.restart_pressed();
         }
         // Which device a ferros device is, asked only when its door names no board (a kernel from before 2026-12-04) and the step must know.
         for (picked, board) in [(self.ui.akita.take_click(), Board::akita()), (self.ui.husky.take_click(), Board::husky())] {
@@ -1298,19 +1526,33 @@ impl FluorApp<G2t16> for App {
                     Device::Failed { why } => Ev::error("device", "USB cannot be read: {}").t(why),
                 };
                 note(&self.log, ev);
+                // Another device, or none, on the welcome: the release read off a ferros device is its own, and the next one is read afresh.
+                if self.screen == Screen::Welcome && d != Device::Ferros {
+                    self.running = None;
+                }
+                // Off the cable while the approve waits: the device restarting from its own screen (`look` reads it when it is back).
+                if self.screen == Screen::Approve && d == Device::None {
+                    self.away = true;
+                }
                 self.device = d;
                 self.size_space();
-                if let Some(b) = &mut self.ui.install {
-                    b.set_enabled(self.device.seen());
+                if self.screen == Screen::Welcome {
+                    self.place_buttons();
                 }
                 self.fresh = true;
                 self.drive();
+                self.look();
             }
             UserEvent::Release(r) => {
                 match r {
                     Ok(f) => {
                         let commit: String = f.release.commit.iter().map(|b| format!("{b:02x}")).collect();
-                        note(&self.log, Ev::info("release", "the release is signed: channel {}, commit {}, A#{} files").t(&f.release.channel).t(&commit).n(f.release.artefacts.len() as u64).id("channel", &f.release.channel).id("commit", &commit));
+                        let mut ev = Ev::info("release", "the release is signed: channel {}, commit {}, A#{} files, version {}").t(&f.release.channel).t(&commit).n(f.release.artefacts.len() as u64).t(&update::version(&f.release)).id("channel", &f.release.channel).commit("commit", &f.release.commit);
+                        // The number, typed, so a later run here names a device's commit by it (runlog `releases_known`).
+                        if let Some(n) = f.release.ordinal {
+                            ev = ev.u("ordinal", n);
+                        }
+                        note(&self.log, ev);
                         match f.logo.as_deref().map(Mark::read) {
                             Some(Ok(m)) => {
                                 self.mark = Some(m);
@@ -1327,8 +1569,15 @@ impl FluorApp<G2t16> for App {
                             Ok(w) => note(&self.log, Ev::info("tool", "{}").t(w)),
                             Err(e) => note(&self.log, Ev::warn("tool", "the command line tool: {}").t(e)),
                         }
+                        // `--running` stands in for the door's answer: the pretended device installed, on husky, running the release's commit or the one named.
+                        if let (true, Device::Ferros, Some(c)) = (self.pretend, &self.device, self.pretend_running) {
+                            self.running = Some(Ok(Running { commit: c.unwrap_or(f.release.commit), installed: true, board: Some(Board::husky()), words: "pretended".into(), phase: 0 }));
+                        }
                         self.release = Some(f.release);
+                        self.release_doc = Some(f.doc);
+                        self.known = f.known;
                         self.size_space();
+                        self.place_buttons();
                     }
                     Err(e) => {
                         note(&self.log, Ev::warn("release", "no release: {}").t(&e));
@@ -1337,6 +1586,7 @@ impl FluorApp<G2t16> for App {
                 }
                 self.release_settled = true;
                 self.drive();
+                self.look();
             }
             UserEvent::Wall(k) => {
                 self.wall = Some(k);
@@ -1391,11 +1641,24 @@ impl FluorApp<G2t16> for App {
         let label_step = l.quiet * 1.4;
         let label_below = label_step * (label_lines.len() - 1) as f32;
         // The erase warning, then what the download costs this computer, plain body lines just above "Install ferros" (the owner, 2026-12-05 night: the warning before the press, no typed yes after it), wrapped to the text column; the box and everything above it sit over them.
+        // A device running ferros, installed: its release said in their place (up to date, or the release offered), and no erase, since an update erases nothing.
         let warn_style = TextStyle::new(l.body, BODY);
-        let mut warn_lines = wrap(text, ERASE_WARNING, &warn_style, l.w - 2. * l.margin);
-        if let Some(s) = &self.space {
+        let welcome = self.welcome();
+        let mut warn_lines = match &welcome {
+            Welcome::Install => wrap(text, ERASE_WARNING, &warn_style, l.w - 2. * l.margin),
+            Welcome::Reading => wrap(text, "Asking the ferros on this device which release it runs.", &warn_style, l.w - 2. * l.margin),
+            Welcome::Current(line) | Welcome::Update { line, .. } => wrap(text, line, &warn_style, l.w - 2. * l.margin),
+        };
+        if let (Welcome::Install, Some(s)) = (&welcome, &self.space) {
             warn_lines.extend(wrap(text, s, &warn_style, l.w - 2. * l.margin));
         }
+        let sentence = match welcome {
+            Welcome::Install => Some("This replaces all things Android, including any data you may have."),
+            Welcome::Update { .. } => Some(UPDATE_SENTENCE),
+            Welcome::Reading | Welcome::Current(_) => None,
+        };
+        let live = self.button_live();
+        let install_w = self.install_w;
         let warn_step = l.body * 1.5;
         let warn_last = l.y(0.845) - l.body * 1.2 - l.body * 1.6;
         let warn_first = warn_last - warn_step * (warn_lines.len() - 1) as f32;
@@ -1416,7 +1679,7 @@ impl FluorApp<G2t16> for App {
         let shown = self.shown as f32 * (1. / MOVE_ONE as f32);
         let paras = self.paras();
         let log_line = self.log_line();
-        let Ui { chrome, install, consent, akita, husky, send } = &mut self.ui;
+        let Ui { chrome, install, restart, consent, akita, husky, send } = &mut self.ui;
         let hit_map = &mut chrome.hit_test_map;
 
         let title_size = match self.screen {
@@ -1445,7 +1708,9 @@ impl FluorApp<G2t16> for App {
                     text.draw_text_center(&mut canvas, line, l.cx(), warn_first + warn_step * i as f32, &warn_style, None, None);
                 }
                 let sentence_y = box_y - q * 2.2;
-                text.draw_text_center(&mut canvas, "This replaces all things Android, including any data you may have.", l.cx(), sentence_y, &TextStyle::new(l.body, TITLE), None, None);
+                if let Some(words) = sentence {
+                    text.draw_text_center(&mut canvas, words, l.cx(), sentence_y, &TextStyle::new(l.body, TITLE), None, None);
+                }
 
                 let lw = label_lines.iter().map(|w| text.measure_text(w, &style)).fold(0., f32::max);
                 let x0 = l.cx() - (side + gap + lw) * 0.5;
@@ -1460,8 +1725,8 @@ impl FluorApp<G2t16> for App {
                     let id = b.hit_id();
                     b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
                     // Pressed, it glows as Photon's buttons do: fluor's own four smears, under the button, while the pointer holds it (owner, 2026-12-03: "lighten upon hover and do the Photon style glow when pressed"); hover is its lighter fill.
-                    if ctx.pressed_hit == id && self.device.seen() {
-                        button_glow(&mut canvas, l.cx(), l.y(0.845), l.body * 10., l.body * 2.4, l.body * 1.1);
+                    if ctx.pressed_hit == id && live {
+                        button_glow(&mut canvas, l.cx(), l.y(0.845), install_w, l.body * 2.4, l.body * 1.1);
                     }
                 }
                 // The band (owner, 2026-11-30: "the big ferros logo on the left third with the ferros text below it, then a green arrow pointing to the right with the device on the right third"): the mark's word under it, the arrow across the middle third, the device in the right third, all on one centre line in the room above the sentence.
@@ -1482,7 +1747,8 @@ impl FluorApp<G2t16> for App {
                 let max = l.w - 2. * l.margin;
                 // The step's name, eased to the width, and the strip of steps under it with this one lit.
                 fitted(&mut canvas, text, self.screen.title(), l.cx(), title_cy, title_size, max, TITLE, 600);
-                strip(&mut canvas, text, l.cx(), l.y(0.215), l.quiet * 0.9, max, self.screen.index());
+                let steps: &[&str] = if self.updating { &UPDATE_STEPS } else { &STEPS };
+                strip(&mut canvas, text, l.cx(), l.y(0.215), l.quiet * 0.9, max, steps, self.screen.index(self.updating));
                 let mut y = l.y(0.27);
                 for p in &paras {
                     let style = TextStyle::new(l.body, p.colour);
@@ -1542,8 +1808,23 @@ impl FluorApp<G2t16> for App {
                         }
                     }
                 }
-                // The install's one progress line: the step running, its bar, what it is moving.
-                if self.screen == Screen::Install && self.stop.is_none() && !self.step.is_empty() {
+                // "Restart" under the approve screen's words, centred.
+                if let Some(b) = restart.as_mut() {
+                    let (bw, bh) = (l.body * 6., l.body * 2.4);
+                    let row = y + bh * 0.5;
+                    if [l.cx(), row] != self.restart_at {
+                        b.set_rect(l.cx(), row, bw, bh);
+                        self.restart_at = [l.cx(), row];
+                    }
+                    let id = b.hit_id();
+                    b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
+                    if ctx.pressed_hit == id {
+                        button_glow(&mut canvas, l.cx(), row, bw, bh, l.body * 1.1);
+                    }
+                    y = row + bh * 0.5 + l.body;
+                }
+                // The install's (or the update's) one progress line: the step running, its bar, what it is moving.
+                if matches!(self.screen, Screen::Install | Screen::Update) && self.stop.is_none() && !self.step.is_empty() {
                     let style = TextStyle::new(l.body, TITLE);
                     for line in wrap(text, &self.step, &style, max) {
                         text.draw_text_center(&mut canvas, &line, l.cx(), y, &style, None, None);
@@ -1673,7 +1954,7 @@ impl FluorApp<G2t16> for App {
     fn cursor_for(&self, x: Coord, y: Coord, _ctx: &Context) -> CursorIcon {
         let hit = self.ui.chrome.hit_at(x, y);
         // The inert button (no device seen) takes no pointer (owner, 2026-12-03: "hovering over the install ferros button whilst the device is not plugged in turns it to a hand").
-        let inert_button = self.ui.install.as_ref().is_some_and(|b| hit == b.hit_id()) && !self.device.seen();
+        let inert_button = self.ui.install.as_ref().is_some_and(|b| hit == b.hit_id()) && !self.button_live();
         if hit != HIT_NONE && !inert_button {
             CursorIcon::Pointer
         } else {
@@ -1696,6 +1977,7 @@ fn main() {
     let mut snap = None;
     let mut stage: Option<String> = None;
     let mut device = Device::None;
+    let mut running: Option<Option<[u8; 20]>> = None;
     let mut i = 1;
     while i < a.len() {
         match a[i].as_str() {
@@ -1716,8 +1998,18 @@ fn main() {
                     _ => Device::None,
                 }
             }
+            // The pretended device's commit, hex, its missing digits zeros (a pretend's input, for looking at the welcome only).
+            "--running" if i + 1 < a.len() => {
+                running = Some(match a[i + 1].as_str() {
+                    "same" => None,
+                    h => Some(core::array::from_fn(|k| h.get(2 * k..2 * k + 2).map_or(0, |d| u8::from_str_radix(d, 16).unwrap_or_else(|_| {
+                        eprintln!("ferros-flash-gui: `--running {h}`? same, or a commit in hex");
+                        std::process::exit(2)
+                    })))),
+                })
+            }
             x => {
-                eprintln!("ferros-flash-gui: `{x}`? usage: ferros-flash-gui [--release <base>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop>] [--pretend <none|noaccess|android|bootloader|ferros>]");
+                eprintln!("ferros-flash-gui: `{x}`? usage: ferros-flash-gui [--release <base>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop|update|approve|restarting|updated>] [--pretend <none|noaccess|android|bootloader|ferros>] [--running <same|commit hex>]");
                 std::process::exit(2)
             }
         }
@@ -1745,6 +2037,7 @@ fn main() {
     }
     let mut app = App::new(base, snap, Screen::Welcome, device, log);
     app.pretend = pretend;
+    app.pretend_running = running;
     if let Some(st) = &stage {
         app.pretend_stage(st);
     }

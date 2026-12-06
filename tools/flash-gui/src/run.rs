@@ -12,6 +12,7 @@ use ferros_flash::fastboot::{self, Fastboot, LockYes};
 use ferros_flash::install::{self, Android, Bootloader, Lock, Report, Resume, Stop};
 use ferros_flash::release::{Release, Role};
 use ferros_flash::runlog::{self, Ev, Level};
+use ferros_flash::update::{self, Restart, Running};
 use ferros_flash::usb::{self, Seen, Usb};
 
 use crate::{Log, detect, note};
@@ -50,6 +51,18 @@ pub enum Up {
     /// It cannot, and why: the phone stays unlocked.
     LockNotReady(String),
     Lock(Lock),
+    /// What the ferros on the cable runs, read thru its door on the welcome (update.rs `running`), or why it could not be read.
+    Version(Result<Running, String>),
+    /// The update road began: its screen.
+    Updating,
+    /// The release and its image are on the device, checked there, and its approve asked on its screen (the device's words are in the log).
+    Approve,
+    /// Restart was pressed before the update was written: what the device waits for.
+    NotYet(String),
+    /// The restart into the written update was sent.
+    Restarting,
+    /// The device back on USB after the restart, read again.
+    Updated(Running),
     /// The job stopped here: nothing after it was done.
     Stop(Stop),
     /// A record of level error went into the log (the consent box's "only when something fails").
@@ -345,4 +358,74 @@ fn offer_lock(j: &Job, board: Option<Board>) -> Result<(), Stop> {
         None => (j.tell)(Up::LockNotReady(CANNOT_LOCK.into())),
     }
     Ok(())
+}
+
+/// The update station's stop as the window's: refused here or by the device (its words), or the door's own error.
+fn update_stop(e: update::Stop) -> Stop {
+    match e {
+        update::Stop::Door(d) => install::door_stop("update")(d),
+        e => Stop::Mismatch { step: "update", why: e.to_string() },
+    }
+}
+
+/// The ferros on the cable read thru its door (update.rs `running`): on the welcome, before anything is pressed, and again when it comes back after an update's restart (`after`).
+/// Nothing is written; a door that cannot say is told as words, not as a stop, and the welcome stays the install's.
+pub fn version(j: Job, after: bool) {
+    spawn("version", j, move |j| {
+        let r = LinkDoor::open().map_err(install::door_stop("version")).and_then(|mut d| update::running(&mut d, &mut Wire::of(j)).map_err(update_stop));
+        match (r, after) {
+            (Ok(r), true) => (j.tell)(Up::Updated(r)),
+            (Err(s), true) => return Err(s),
+            (r, false) => {
+                if let Err(s) = &r {
+                    note(&j.log, Ev::warn("version", "the ferros on the device did not say its version: {}").t(&s.to_string()));
+                }
+                (j.tell)(Up::Version(r.map_err(|s| s.to_string())))
+            }
+        }
+        Ok(())
+    });
+}
+
+/// The update, on the person's press of "Update to G#...": the board's boot image for the release the window showed (`doc`, fetched by its BLAKE3), checked here and handed thru the door a piece at a time, the device's own check read, the approve asked on its screen (update.rs `send`).
+pub fn update(j: Job, doc: Vec<u8>, board: Board) {
+    spawn("update", j, move |j| {
+        (j.tell)(Up::Updating);
+        let mut w = Wire::of(j);
+        w.step(&format!("The release's boot image for the {}", board.model));
+        let image = update::image_for(&j.base, &doc, &board.product).map_err(Stop::Computer)?;
+        note(&j.log, Ev::info("update", "the boot image for {}: A#{} bytes").t(&board.product).n(image.len() as u64).id("product", &board.product).hash("image", blake3::hash(&image).as_bytes()));
+        w.step("Handing it to ferros on the device");
+        let mut door = LinkDoor::open().map_err(install::door_stop("update"))?;
+        let st = update::send(&mut door, &doc, &image, &board.product, &mut |a, b| w.progress("sending the boot image", a, b)).map_err(update_stop)?;
+        let words = update::words(&st);
+        note(&j.log, Ev::info("update", "{}").t(&words).u("phase", st.phase as u64).hash("image", &st.image));
+        (j.tell)(Up::Approve);
+        Ok(())
+    });
+}
+
+/// Restart pressed: the update's state read once and the restart sent only when it is written (update.rs `restart`); then the device waited for off the cable and back on in the new ferros, and read again.
+pub fn restart(j: Job) {
+    spawn("restart", j, |j| {
+        let mut door = LinkDoor::open().map_err(install::door_stop("restart"))?;
+        match update::restart(&mut door).map_err(update_stop)? {
+            Restart::NotYet(words) => {
+                note(&j.log, Ev::info("update", "restart pressed before the update was written: {}").t(&words));
+                (j.tell)(Up::NotYet(words));
+                return Ok(());
+            }
+            Restart::Restarting => {
+                note(&j.log, Ev::info("update", "written and switched to; the restart sent"));
+                (j.tell)(Up::Restarting);
+            }
+        }
+        drop(door);
+        usb::wait(install::COME_BACK, |seen| (!seen.iter().any(|s| matches!(s, Seen::Ferros { .. }))).then_some(())).map_err(gone("restart"))?;
+        usb::wait_ferros(install::COME_BACK * 2).map_err(gone("restart"))?;
+        let mut door = LinkDoor::open().map_err(install::door_stop("restart"))?;
+        let r = update::running(&mut door, &mut Wire::of(j)).map_err(update_stop)?;
+        (j.tell)(Up::Updated(r));
+        Ok(())
+    });
 }
