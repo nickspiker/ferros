@@ -40,18 +40,28 @@ impl Tick {
     /// With a hit map it claims its box and its words' line (the gaps between the letters included), front to back as everything else: only what nothing in front already holds.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, x0: f32, cy: f32, side: f32, gap: f32, words: &str, style: &TextStyle, grow: f32, hits: Option<&mut [HitId]>) {
+        self.draw_lines(canvas, text, x0, cy, side, gap, &[words.to_string()], 0., style, grow, hits);
+    }
+
+    /// As `draw`, with words wrapped to several lines `step` apart, each left-aligned beside the box, the box on the first line's centre; the claim takes every line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_lines(&mut self, canvas: &mut Canvas<G2t16>, text: &mut TextRenderer, x0: f32, cy: f32, side: f32, gap: f32, lines: &[String], step: f32, style: &TextStyle, grow: f32, hits: Option<&mut [HitId]>) {
         let (w, h) = (canvas.width, canvas.height);
         let lx = x0 + side + gap;
-        let lw = text.measure_text(words, style);
+        let lw = lines.iter().map(|l| text.measure_text(l, style)).fold(0., f32::max);
+        // `lines` is never empty (`draw` passes one, and a wrap of words gives at least one), so the count less one is the lines under the first.
+        let below = step * (lines.len() - 1) as f32;
         let reach = side;
         if hits.is_some() {
             // The reach is a box side round the box and the words, cut to the canvas by reach_rect (the layout may put either past an edge in a narrow window).
-            let r = paint::reach_rect((x0 - reach) as isize, (cy - side - reach) as isize, (lx + lw + reach) as isize, (cy + side + reach) as isize, w, h);
+            let r = paint::reach_rect((x0 - reach) as isize, (cy - side - reach) as isize, (lx + lw + reach) as isize, (cy + below + side + reach) as isize, w, h);
             self.shown.before(canvas.pixels, w, h, r);
         }
 
         // The words first: they are in front.
-        text.draw_text_left(canvas, words, lx, cy, style, None, None);
+        for (i, line) in lines.iter().enumerate() {
+            text.draw_text_left(canvas, line, lx, cy + step * i as f32, style, None, None);
+        }
 
         // The box, about its centre, each edge placed from the centre in floats and cast once (silhouette's rule: a ring the same width on every side).
         let (bx, s) = (x0 + side * 0.5, side * grow);
@@ -80,7 +90,7 @@ impl Tick {
         if let Some(map) = hits {
             self.shown.settle(canvas.pixels);
             let (bx0, by0, bx1, by1) = (x0, cy - side * 0.5, x0 + side, cy + side * 0.5);
-            let (tx1, ty0, ty1) = (lx + lw, cy - side * 0.7, cy + side * 0.7);
+            let (tx1, ty0, ty1) = (lx + lw, cy - side * 0.7, cy + below + side * 0.7);
             self.shown.claim_shape(map, self.id, |x, y| {
                 let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
                 (x >= bx0 && x < bx1 && y >= by0 && y < by1) || (x >= bx1 && x < tx1 && y >= ty0 && y < ty1)

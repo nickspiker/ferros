@@ -1,9 +1,11 @@
 //! ferros-flash-gui: the ferros installer as people see it (docs/FLASHER.md "The GUI", docs/BRAND.md).
 //! A fluor window on the same library as the ferros-flash CLI: the same detection over nusb, the same signed release, the same VSF run log.
-//! Screen 0 is the welcome: the mark, "Consent.", three dim lines, the box that sends this run's log (unticked; ticking it unfolds its two choices and the plain facts), the device silhouette that is the live detector, the honest wipe line.
-//! After "Install ferros", the steps of the agreed road (docs/FLASHER.md, owner 2026-12-04), each a screen driving tools/flash's stations (run.rs): turn on unlocking (the phone in Android, the screen moving on by itself when the phone is ready), unlock (the wipe said, one typed yes), install (one progress line, nothing to answer), lock it back (one typed yes, confirmed on the phone), done.
+//! Screen 0 is the welcome: the mark, "Consent.", three dim lines, the box that sends this run's log (unticked; ticking it unfolds the plain facts under it), the device silhouette that is the live detector, the honest wipe line.
+//! After "Install ferros", the steps of the agreed road (docs/FLASHER.md, owner 2026-12-04), each a screen driving tools/flash's stations (run.rs): turn on unlocking (the device in Android, the screen moving on by itself when the device is ready), unlock (the wipe said, one typed yes), install (one progress line, nothing to answer), lock it back (one typed yes, confirmed on the device), done.
 //! A device found already running ferros goes to the station it stands at (install.rs `resume`).
-//! Nothing is sent unless the box is ticked: then the run's report goes to fgtw.org at a failure ("only when something fails") or at the run's end ("the whole run", the done screen or a stop), and the answer shows in a small line at the bottom of whatever screen is up.
+//! The box is one choice (the owner, 2026-12-05: "it's the whole thing or no log"): ticked, the whole run's report goes to fgtw.org once, at the run's end (the done screen, a stop, a crash, or the window closed before either); unticked, nothing is sent from this window.
+//! A run that ticked it and never reached fgtw.org (a crash whose send failed, a kill, a power cut) is sent at the next start, its own log marked once taken.
+//! The end screens (done, stopped) carry one line, "Log sent to fgtw.org" or "Log not sent"; a stopped run whose box was off has the one send button there is, "Send log", beside it.
 //! Everything is drawn front to back into one frame (fluor's `under`): the words first, then the shapes, the glow behind the title, and the near-black canvas last.
 //! The glow breathes and the choices unfold with the shown frames (one step a frame, no clock), the silhouette changes on USB events (no poll), and nothing happens on a timer.
 //! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>]
@@ -19,7 +21,7 @@ mod wall;
 mod snap;
 mod tick;
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -27,7 +29,7 @@ use detect::Device;
 use ferros_flash::board::Board;
 use ferros_flash::install::{self, Android, Bootloader, Lock, Resume, Stop};
 use ferros_flash::release::Release;
-use ferros_flash::runlog::{self, Ev, Level, RunLog};
+use ferros_flash::runlog::{self, Ev, RunLog};
 use fluor::canvas::Canvas;
 use fluor::coord::Coord;
 use fluor::event::{CursorIcon, ElementState, Event, Key, ModifiersState, MouseButton, NamedKey};
@@ -150,62 +152,36 @@ fn para(words: impl Into<String>, colour: u32) -> Para {
 }
 
 /// The Allow prompt, as the CLI says it.
-const ALLOW: &str = "The phone is asking \"Allow USB debugging?\": tap Allow (tick \"Always allow from this computer\").";
+const ALLOW: &str = "The device is asking \"Allow USB debugging?\": tap Allow (tick \"Always allow from this computer\").";
 /// What a phone in Android needs to be asked again after a switch changed nothing on the cable.
-const REPLUG: &str = "Unplug the phone and plug it back in when that's done.";
+const REPLUG: &str = "Unplug the device and plug it back in when that's done.";
 /// While the phone is away after the unlock request (the coordinator's words, 2026-12-04).
 const AWAY: &str = "Put it back on the cable in its bootloader when it's up (power off, then hold power and volume down).";
 /// The unlock's own warning, the guide's words.
-const WIPE: &str = "Unlocking WIPES THE PHONE: every app, photo and file on it is erased.";
-const ASKS: &str = "The phone asks you itself: volume keys, then power.";
-const DONE: &str = "ferros is on. The phone boots to its attest screen.";
+const WIPE: &str = "Unlocking WIPES THE DEVICE: every app, photo and file on it is erased.";
+const ASKS: &str = "The device asks you itself: volume keys, then power.";
+const DONE: &str = "ferros is on. The device boots to its attest screen.";
 /// The typed word every irreversible step takes, checked exactly.
 const YES: &str = "yes";
 
-/// The box's two choices (the owner, 2026-11-28): send at each failure, or once at the run's end.
-#[derive(Clone, Copy, PartialEq)]
-enum When {
-    Fails,
-    Whole,
-}
+/// The box as it stands, read by the panic hook as well as the window: true while it is ticked, and then the whole run is sent at its end.
+static CONSENT: AtomicBool = AtomicBool::new(false);
 
-impl When {
-    fn words(self) -> &'static str {
-        match self {
-            When::Fails => "only when something fails",
-            When::Whole => "the whole run",
-        }
-    }
-    fn id(self) -> &'static str {
-        match self {
-            When::Fails => "fails",
-            When::Whole => "whole",
-        }
-    }
-}
-
-/// The person's consent as it stands, read by the panic hook as well as the window: SEND_NONE unless the box is ticked.
-static CONSENT: AtomicU8 = AtomicU8::new(SEND_NONE);
-const SEND_NONE: u8 = 0;
-const SEND_FAILS: u8 = 1;
-const SEND_WHOLE: u8 = 2;
-
-/// The last send's state, shown in a small line at the bottom of whatever screen is up.
+/// The last send's state, shown in the end screens' log line.
 enum Answer {
     Sending,
-    Sent([u8; 32]),
+    /// Taken; its name (the report's BLAKE3) is in the run's log.
+    Sent,
     NotSent(String),
 }
 
-/// The words the box says next to it, on screen 0.
-const CONSENT_WORDS: &str = "Send this run's log if something breaks";
-/// The plain facts under the two choices, one short dim line each (docs/BRAND.md "The voice": what it holds and where it goes, said in full).
-const FACTS: [&str; 5] = [
-    "It goes to fgtw.org/report: one document of what this tool did and what the device answered.",
-    "It never holds a handle, a key, a location or your files.",
-    "The device's serial is replaced by a short hash.",
-    "fgtw.org keeps it 32 days.",
-    "Your computer's address is not kept.",
+/// The words the box says next to it, on screen 0: what is sent and when (the owner's sentence, 2026-12-05).
+const CONSENT_WORDS: &str = "Send this run's log to fgtw.org when the run ends, when I close this, or at the next start if it crashed.";
+/// The plain facts under the box, one short dim line each (docs/BRAND.md "The voice": what it holds and where it goes, said in full).
+const FACTS: [&str; 3] = [
+    "One document of what this tool did and what the device answered.",
+    "No handle, key, location or file of yours; the device's serial becomes a 32-bit hash.",
+    "fgtw.org deletes it after 32 days and never keeps your computer's address.",
 ];
 
 /// Everything that takes a click: the chrome's own controls and this window's buttons and boxes.
@@ -215,9 +191,6 @@ struct Ui {
     install: Option<Button<G2t16>>,
     /// The box on screen 0, unticked at the start of every run.
     consent: Tick,
-    /// Its two choices, unfolded under it while it is ticked; they take hits only then.
-    fails: Tick,
-    whole: Tick,
     /// The typed yes on the unlock and lock screens: a plain text box, the word checked exactly.
     typed: Textbox<G2t16>,
     /// The step's button ("Erase and install", "Lock it back"), live once the box holds the word.
@@ -225,6 +198,8 @@ struct Ui {
     /// Which device a ferros device is, asked only when the door must know and the run does not (the door does not name its board).
     akita: Tick,
     husky: Tick,
+    /// "Send log", beside the stopped screen's log line when the box was off: the only send button there is.
+    send: Option<Button<G2t16>>,
 }
 
 impl Container for Ui {
@@ -236,8 +211,11 @@ impl Container for Ui {
         if let Some(b) = &mut self.go {
             f(b);
         }
+        if let Some(b) = &mut self.send {
+            f(b);
+        }
         f(&mut self.typed);
-        for t in [&mut self.consent, &mut self.fails, &mut self.whole, &mut self.akita, &mut self.husky] {
+        for t in [&mut self.consent, &mut self.akita, &mut self.husky] {
             f(t);
         }
     }
@@ -268,16 +246,10 @@ fn open_log() -> Log {
             let _ = l.append(&Ev::error("crash", "the window crashed at {}: {}").t(&at).t(&msg));
             eprintln!("ferros-flash-gui crashed ({msg} at {at}); the log is {}", l.path().display());
         }
-        // A crash is a failure and the run's end at once, so either choice covers it.
+        // A crash is the run's end, so a ticked box sends the run.
         // Sent here, on the crashing thread and before the process ends, since no thread outlives the window.
-        if CONSENT.load(Ordering::Relaxed) != SEND_NONE {
-            let r = post_report(&path);
-            if let Ok(mut l) = hook.lock() {
-                let _ = l.append(&match &r {
-                    Ok(h) => Ev::info("send", "fgtw.org took it").hash("report", h),
-                    Err(e) => Ev::error("send", "not sent: {}").t(e),
-                });
-            }
+        if CONSENT.load(Ordering::Relaxed) {
+            answered(&hook, &post_report(&path));
         }
     }));
     log
@@ -295,8 +267,65 @@ fn post_report(path: &std::path::Path) -> Result<[u8; 32], String> {
     runlog::reply(&out)
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
+/// A send's answer into the run's log, on the disk before anyone is told: the taken record (step `send`, its `report` hash) is what marks a run as sent (`taken`).
+fn answered(log: &Log, r: &Result<[u8; 32], String>) {
+    note(
+        log,
+        match r {
+            Ok(h) => Ev::info("send", "fgtw.org took it").hash("report", h),
+            Err(e) => Ev::error("send", "not sent: {}").t(e),
+        },
+    );
+}
+
+/// A record's own section, for its typed fields.
+fn section(raw: &[u8]) -> Option<vsf::VsfSection> {
+    let (_, end) = vsf::VsfHeader::decode(raw).ok()?;
+    let mut p = end;
+    vsf::VsfSection::parse(raw, &mut p).ok()
+}
+
+/// Whether a run is owed its send: its last word on sending (the last record with a `send` flag: a tick, an untick, a close, the "Send log" button, the CLI's yes or no) was yes, and its last `send` step record is not fgtw.org's taken answer (the one with the `report` hash).
+/// Fields, never the records' words: a record's kind is its `step`, the person's word its `send` flag, and the hash is there only on a taken send.
+fn owed(run: &[u8]) -> bool {
+    let (recs, _) = runlog::read(run);
+    let secs: Vec<(&str, Option<vsf::VsfSection>)> = recs.iter().map(|r| (r.step.as_str(), section(&r.raw))).collect();
+    let yes = secs.iter().rev().find_map(|(_, s)| s.as_ref()?.get_field("send").map(|f| matches!(f.values.first(), Some(vsf::VsfType::u0(true)))));
+    let taken = secs.iter().rev().find(|(step, _)| *step == "send").is_some_and(|(_, s)| s.as_ref().is_some_and(|s| s.get_field("report").is_some()));
+    yes == Some(true) && !taken
+}
+
+/// Every earlier run on this computer owed its send (`owed`), oldest first; `own` (this run) left out.
+fn unsent_runs(own: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(dir) = std::fs::read_dir(runlog::default_dir()) else { return Vec::new() };
+    let mut runs: Vec<std::path::PathBuf> = dir.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p != own && p.to_string_lossy().ends_with(".log.vsf")).collect();
+    // The names are the runs' start times in hex, all the same width: their order is the runs' order.
+    runs.sort();
+    runs.retain(|p| std::fs::read(p).is_ok_and(|b| owed(&b)));
+    runs
+}
+
+/// At the start, the earlier runs owed their send (the box ticked, then a crash whose own send failed, a kill or a power cut), sent one after another on their own thread: each taken one marked on its own log first, then named in this run's.
+/// The first that fails ends the sweep (fgtw.org or the link is down, and every later one would wait out the same deadline); the rest stay owed for the next start.
+fn send_earlier(log: Log) {
+    let own = log.lock().map(|l| l.path().to_path_buf()).unwrap();
+    std::thread::spawn(move || {
+        for p in unsent_runs(&own) {
+            let id = p.file_name().map(|n| n.to_string_lossy().trim_end_matches(".log.vsf").to_string()).unwrap_or_default();
+            match post_report(&p) {
+                Ok(h) => {
+                    if let Ok(mut l) = RunLog::append_to(&p) {
+                        let _ = l.append(&Ev::info("send", "fgtw.org took it").hash("report", &h));
+                    }
+                    note(&log, Ev::info("send", "an earlier run's log sent: {}").t(&id).id("run", &id).hash("report", &h));
+                }
+                Err(e) => {
+                    note(&log, Ev::warn("send", "an earlier run's log not sent: {}: {}").t(&id).t(&e).id("run", &id));
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// `c` at a fraction `f` (ZERO to ONE) of its opacity: fluor's `under` takes a colour's darkness and its α apart, so scaling the α alone is the same colour, fainter.
@@ -335,12 +364,12 @@ struct App {
     frame: u32,
     /// The VSF capture still to write, and whether a frame has been drawn since the release settled.
     snap: Option<String>,
-    /// The box's choice; it counts only while the box is ticked.
-    when: When,
-    /// How far the choices under the box have unfolded, ZERO folded to ONE open: each shown frame halves what is left of the way.
+    /// This run's end was sent (the done screen or a stop, the box ticked): a close after it sends nothing more.
+    sent_end: bool,
+    /// Sends under way: a close waits for them, each bounded by `post_report`'s own deadline (2^4 s).
+    sending: Vec<std::thread::JoinHandle<()>>,
+    /// How far the facts under the box have unfolded, ZERO folded to ONE open: each shown frame halves what is left of the way.
     unfold: f32,
-    /// A failure was logged while no consent covered it: ticking "only when something fails" sends the run then.
-    unsent_fail: bool,
     answer: Option<Answer>,
     viewport: Viewport,
     /// The signed release once fetched, or why not: every station reads it.
@@ -376,6 +405,8 @@ struct App {
     lock_board: Option<Board>,
     /// Where the typed box and the step's button were last placed, so their caches are redrawn only when that changes.
     typed_at: [f32; 5],
+    /// Where "Send log" was last placed, for the same reason.
+    send_at: [f32; 2],
 }
 
 /// Where everything sits, from the window's size alone: fractions of the height under the chrome's strip, sizes from the span and the width, never a pixel count.
@@ -419,13 +450,11 @@ impl App {
         // The orb's disc the canvas colour, not the focus white (owner, 2026-11-30: "the white looks like ass"); the mark sits on it.
         chrome.set_orb_tint(fluor::host::chrome::OrbTint::Custom { ring: BG, brighten: false });
         let consent = Tick::new(&mut hits, false, false);
-        let fails = Tick::new(&mut hits, true, true);
-        let whole = Tick::new(&mut hits, true, false);
         let typed = Textbox::with_depth(&mut hits, 0., 0., 1., 1., 12.);
         let akita = Tick::new(&mut hits, true, false);
         let husky = Tick::new(&mut hits, true, false);
         App {
-            ui: Ui { chrome, install: None, consent, fails, whole, typed, go: None, akita, husky },
+            ui: Ui { chrome, install: None, consent, typed, go: None, akita, husky, send: None },
             hits,
             proxy: None,
             log,
@@ -441,9 +470,9 @@ impl App {
             release_settled: false,
             frame: 0,
             snap,
-            when: When::Fails,
+            sent_end: false,
+            sending: Vec::new(),
             unfold: 0.,
-            unsent_fail: false,
             answer: None,
             viewport: Viewport::new(1, 1),
             release: None,
@@ -464,6 +493,7 @@ impl App {
             need_board: false,
             lock_board: None,
             typed_at: [0.; 5],
+            send_at: [0.; 2],
         }
     }
 
@@ -497,6 +527,14 @@ impl App {
             b
         });
         self.typed_at = [0.; 5];
+        // "Send log" made again at the new sizes, as live as it was.
+        if let Some(live) = self.ui.send.take().map(|b| b.is_enabled()) {
+            self.offer_send();
+            if let Some(b) = &mut self.ui.send {
+                b.set_enabled(live);
+            }
+        }
+        self.send_at = [0.; 2];
     }
 
     /// The typed box takes the keyboard, its cursor shown steady (no blink timer).
@@ -567,7 +605,7 @@ impl App {
         match self.device.clone() {
             Device::Android { adb: true, .. } => {
                 self.go_to(Screen::Unlocking);
-                self.status = Some(("Reading the phone.".into(), false));
+                self.status = Some(("Reading the device.".into(), false));
                 if let Some(j) = self.job() {
                     run::android(j);
                 }
@@ -601,9 +639,9 @@ impl App {
             }
             Device::NoAccess { why } => {
                 let words = if cfg!(windows) {
-                    format!("Windows cannot open the phone yet: it has no driver for it ({why}). Install Google's USB driver (ferros-flash guide offers it), then plug the phone back in.")
+                    format!("Windows cannot open the device yet: it has no driver for it ({why}). Install Google's USB driver (ferros-flash guide offers it), then plug the device back in.")
                 } else {
-                    format!("This computer sees the phone but cannot open it ({why}). On Linux, reaching it without root needs a udev rule for USB vendor 18d1 (most distributions' android-udev package has it).")
+                    format!("This computer sees the device but cannot open it ({why}). On Linux, reaching it without root needs a udev rule for USB vendor 18d1 (most distributions' android-udev package has it).")
                 };
                 self.status = Some((words, true));
             }
@@ -621,14 +659,16 @@ impl App {
             Up::Android(out, words) => match out {
                 Android::Ready { board, .. } => {
                     self.board = Some(board);
-                    self.status = Some((format!("{words} The phone is restarting into its bootloader."), false));
+                    self.status = Some((format!("{words} The device is restarting into its bootloader."), false));
                 }
                 Android::NotABoard { .. } => self.stopped(Stop::Mismatch { step: "android", why: words }),
-                Android::UnlockOff { .. } | Android::NotAllowed => self.status = Some((format!("{} {REPLUG}", words.lines().next().unwrap_or("")), true)),
+                // The library's words for OEM unlocking already end on the replug (install.rs `UNLOCK_OFF`), so they stand alone; the Allow question's do not, so the replug follows them.
+                Android::UnlockOff { .. } => self.status = Some((words, true)),
+                Android::NotAllowed => self.status = Some((format!("{words} {REPLUG}"), true)),
                 Android::DebuggingOff => self.status = Some((words, true)),
             },
             Up::Bootloader(out) => match out {
-                Bootloader::NotABoard { product } => self.stopped(Stop::Mismatch { step: "name", why: format!("this phone answers `{product}`: ferros runs on the Pixel 8a (akita) and the Pixel 8 Pro (husky) only; nothing was written") }),
+                Bootloader::NotABoard { product } => self.stopped(Stop::Mismatch { step: "name", why: format!("this device answers `{product}`: ferros runs on the Pixel 8a (akita) and the Pixel 8 Pro (husky) only; nothing was written") }),
                 Bootloader::Locked { board, able: false } => {
                     self.go_to(Screen::Unlocking);
                     self.status = Some((format!("This is a {}. Its bootloader is locked and OEM unlocking is off. Start it into Android and turn it on as above.", board.model), true));
@@ -648,11 +688,11 @@ impl App {
                 }
             },
             Up::Unlocking => self.status = Some((ASKS.into(), true)),
-            Up::Unlocked => self.status = Some(("Unlocked. The phone erased itself.".into(), false)),
+            Up::Unlocked => self.status = Some(("Unlocked. The device erased itself.".into(), false)),
             Up::StillLocked(why) => {
                 self.erase_yes = false;
                 self.ui.typed.clear();
-                self.status = Some((format!("The phone is still locked ({why}). Type yes again to ask once more."), true));
+                self.status = Some((format!("The device is still locked ({why}). Type yes again to ask once more."), true));
             }
             Up::Away => self.status = Some((AWAY.into(), true)),
             Up::Installing => {
@@ -702,7 +742,7 @@ impl App {
                 Lock::Locked => self.finish(),
                 Lock::StillUnlocked => {
                     self.ui.typed.clear();
-                    self.status = Some(("Still unlocked (declined on the phone's screen). Type yes to ask again.".into(), true));
+                    self.status = Some(("Still unlocked (declined on the device's screen). Type yes to ask again.".into(), true));
                 }
                 Lock::NotReady(why) => {
                     self.note_done = Some(why);
@@ -710,7 +750,8 @@ impl App {
                 }
             },
             Up::Stop(s) => self.stopped(s),
-            Up::Error => self.failed(),
+            // An error is in the log already (run.rs `Wire`); nothing is sent until the run's end.
+            Up::Error => {}
             Up::End => {
                 self.job = false;
                 self.drive();
@@ -745,7 +786,7 @@ impl App {
             }
             Screen::Lock => {
                 note(&self.log, Ev::info("consent", "the person typed yes: lock").flag("lock", true));
-                self.status = Some(("Confirm on the phone.".into(), true));
+                self.status = Some(("Confirm on the device.".into(), true));
                 if self.pretend {
                     return;
                 }
@@ -757,40 +798,44 @@ impl App {
         }
     }
 
-    /// The run's end: the done screen, and the whole run's log sent when the person chose that.
+    /// The run's end: the done screen, and the whole run's log sent when the box is ticked.
     fn finish(&mut self) {
         self.status = None;
         self.go_to(Screen::Done);
-        if self.consent() == Some(When::Whole) {
+        if self.ui.consent.on {
+            self.sent_end = true;
             self.send_log("the run's end");
         }
     }
 
-    /// A station stopped: its words on the screen and in the log, nothing after it done; the run ends here, so either choice of the box sends.
+    /// A station stopped: its words on the screen and in the log, nothing after it done; the run ends here, so a ticked box sends it.
     fn stopped(&mut self, s: Stop) {
         self.stop = Some(s.to_string());
-        self.record(Ev::error("stop", "{}").t(&s.to_string()));
-        if self.consent() == Some(When::Whole) {
+        note(&self.log, Ev::error("stop", "{}").t(&s.to_string()));
+        if self.ui.consent.on {
+            self.sent_end = true;
             self.send_log("the run's end, at a stop");
+        } else {
+            self.offer_send();
         }
     }
 
     /// What the step screen says, in order: the step's own words, then what the station last said, then a stop.
     fn paras(&self) -> Vec<Para> {
         let mut v = Vec::new();
-        let model = self.board.as_ref().map(|b| b.model.clone()).unwrap_or_else(|| "phone".into());
+        let model = self.board.as_ref().map(|b| b.model.clone()).unwrap_or_else(|| "device".into());
         match self.screen {
             Screen::Welcome => {}
             // The approved words, verbatim (docs/FLASHER.md "The agreed road", install.rs `FIRST_STEP`).
             Screen::Unlocking => v.extend(install::FIRST_STEP.iter().map(|w| Para { words: w.to_string(), colour: TITLE, bullet: true })),
             Screen::Unlock => {
                 if let Some(locked) = self.locked {
-                    v.push(if locked { para(WIPE, TITLE) } else { para(format!("This {model}'s bootloader is already unlocked. Installing still erases the phone: every app, photo and file on it is erased."), TITLE) });
-                    v.push(para(format!("Then the installer puts Google's base for the {model} on it and ferros on both boot slots, copies the phone's own calibration to this computer, and gives ferros the rest of the flash. Nothing more to answer until the lock."), BODY));
+                    v.push(if locked { para(WIPE, TITLE) } else { para(format!("This {model}'s bootloader is already unlocked. Installing still erases the device: every app, photo and file on it is erased."), TITLE) });
+                    v.push(para(format!("Then the installer puts Google's base for the {model} on it and ferros on both boot slots, copies the device's own calibration to this computer, and gives ferros the rest of the flash. Nothing more to answer until the lock."), BODY));
                     v.push(para(if locked { format!("Type yes and press Erase and install. {ASKS}") } else { "Type yes and press Erase and install.".into() }, BODY));
                 }
             }
-            Screen::Install if self.stop.is_none() => v.push(para("Nothing to answer here. Leave the phone on the cable.", BODY)),
+            Screen::Install if self.stop.is_none() => v.push(para("Nothing to answer here. Leave the device on the cable.", BODY)),
             Screen::Install => {}
             Screen::Lock => {
                 v.push(para(install::LOCK_WORDS, TITLE));
@@ -822,7 +867,7 @@ impl App {
         match stage {
             "unlocking" => {
                 self.screen = Screen::Unlocking;
-                self.status = Some((format!("{} {REPLUG}", Android::UnlockOff { facts: Default::default() }.words(&release).lines().next().unwrap_or("")), true));
+                self.status = Some((Android::UnlockOff { facts: Default::default() }.words(&release), true));
             }
             "unlock" => {
                 self.screen = Screen::Unlock;
@@ -835,6 +880,7 @@ impl App {
                 self.progress = 0.4;
                 if stage == "stop" {
                     self.stop = Some(Stop::Gone { step: "base", why: "nothing came back on USB in A#128 s".into() }.to_string());
+                    self.offer_send();
                 }
             }
             "lock" => {
@@ -843,20 +889,12 @@ impl App {
             }
             "done" => {
                 self.screen = Screen::Done;
-                self.note_done = Some("This release cannot lock the phone yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked.".into());
+                self.note_done = Some("This release cannot lock the device yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked.".into());
             }
             x => {
                 eprintln!("ferros-flash-gui: `--stage {x}`? unlocking, unlock, install, lock, done or stop");
                 std::process::exit(2)
             }
-        }
-    }
-
-    /// A failure already in the log: sent now under "only when something fails", else kept for when that choice is made.
-    fn failed(&mut self) {
-        match self.consent() {
-            Some(When::Fails) => self.send_log("a failure"),
-            _ => self.unsent_fail = true,
         }
     }
 
@@ -915,45 +953,45 @@ impl App {
         }
     }
 
-    /// The consent as it stands: none unless the box is ticked, else its choice.
-    fn consent(&self) -> Option<When> {
-        self.ui.consent.on.then_some(self.when)
-    }
-
-    /// A record into the run's log, and a failure (an error of any step but the send's own, so a send that fails does not send again) sent when the person chose "only when something fails".
-    fn record(&mut self, ev: Ev) {
-        let fail = ev.level() == Level::Error && ev.step() != "send";
-        note(&self.log, ev);
-        if fail {
-            self.failed();
-        }
-    }
-
-    /// The box or a choice changed: the radio buttons follow it, the panic hook sees it, and a failure no consent covered yet goes now if the choice is the failures.
-    fn consent_changed(&mut self) {
-        self.ui.fails.on = self.when == When::Fails;
-        self.ui.whole.on = self.when == When::Whole;
-        let c = match self.consent() {
-            None => SEND_NONE,
-            Some(When::Fails) => SEND_FAILS,
-            Some(When::Whole) => SEND_WHOLE,
-        };
-        CONSENT.store(c, Ordering::Relaxed);
-        if self.unsent_fail && self.consent() == Some(When::Fails) {
-            self.send_log("a failure before the box was ticked");
-        }
-    }
-
     /// The report sent to fgtw.org on its own thread, the answer coming back as a user event; why it is sent goes into the run's own log first.
+    /// The stopped screen's "Send log", when the box was off: the only send button there is.
+    fn offer_send(&mut self) {
+        if self.ui.send.is_some() {
+            return;
+        }
+        let l = Layout::of(self.viewport);
+        let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(0.6), l.body * 6., l.body * 2.4, l.body * 1.1, "Send log");
+        b.set_fill(Some(BUTTON));
+        b.set_hover_fill(Some(BUTTON_HOVER));
+        b.set_held_fill(Some(BUTTON_HELD));
+        self.ui.send = Some(b);
+    }
+
+    /// The end screens' one line on the log (done, or stopped): sent, being sent, or not, and why not when a send failed.
+    fn log_line(&self) -> Option<String> {
+        if self.screen != Screen::Done && self.stop.is_none() {
+            return None;
+        }
+        Some(match &self.answer {
+            Some(Answer::Sending) => "Sending the log to fgtw.org.".into(),
+            Some(Answer::Sent) => "Log sent to fgtw.org.".into(),
+            Some(Answer::NotSent(e)) => format!("Log not sent: {}.", e.trim_end_matches('.')),
+            None => "Log not sent.".into(),
+        })
+    }
+
+    /// The answer goes into the log on the sending thread, so a close that waits for it leaves it on the disk.
     fn send_log(&mut self, why: &str) {
         let path = self.log.lock().map(|l| l.path().to_path_buf()).unwrap();
-        note(&self.log, Ev::info("send", "sending this run's log to fgtw.org: {}").t(why).id("when", self.when.id()));
-        self.unsent_fail = false;
+        note(&self.log, Ev::info("send", "sending this run's log to fgtw.org: {}").t(why));
         let Some(proxy) = self.proxy.clone() else { return };
         self.answer = Some(Answer::Sending);
-        std::thread::spawn(move || {
-            let _ = proxy.send(UserEvent::Sent(post_report(&path)));
-        });
+        let log = self.log.clone();
+        self.sending.push(std::thread::spawn(move || {
+            let r = post_report(&path);
+            answered(&log, &r);
+            let _ = proxy.send(UserEvent::Sent(r));
+        }));
     }
 }
 
@@ -1146,6 +1184,23 @@ impl FluorApp<G2t16> for App {
         "ferros"
     }
 
+    /// The window closed (its X, the system's close): recorded, then a ticked box whose run's end was not sent yet sends it here, on the closing thread, before the process ends.
+    /// A send already under way is waited for first; each is bounded by `post_report`'s own deadline (2^4 s), so a close waits at most that a send.
+    /// The sweep of earlier runs is not waited for: a run it did not reach stays unsent on the disk and goes at the next tick.
+    fn on_close_requested(&mut self) -> bool {
+        note(&self.log, Ev::info("close", "closed by the person").flag("send", self.ui.consent.on && !self.sent_end));
+        for h in self.sending.drain(..) {
+            let _ = h.join();
+        }
+        if self.ui.consent.on && !self.sent_end {
+            self.sent_end = true;
+            let path = self.log.lock().map(|l| l.path().to_path_buf()).unwrap();
+            note(&self.log, Ev::info("send", "sending this run's log to fgtw.org: {}").t("the run's end, at the window's close"));
+            answered(&self.log, &post_report(&path));
+        }
+        false
+    }
+
     fn initial_size(&self, monitor: (u32, u32)) -> (u32, u32) {
         // A tall card: three quarters of the screen's height, nine tenths as wide as tall.
         let h = monitor.1 * 3 / 4;
@@ -1261,25 +1316,27 @@ impl FluorApp<G2t16> for App {
                 }
             }
         }
-        // The consent, each tick and untick recorded in the run's own log as it happens.
+        // "Send log": the person's yes recorded (its `send` flag, so a crash before the answer leaves the run owed), the run's log sent from the disk as it is.
+        if self.ui.send.as_mut().is_some_and(|b| b.take_click()) && !matches!(self.answer, Some(Answer::Sending)) {
+            note(&self.log, Ev::info("consent", "the person pressed Send log").flag("send", true));
+            if let Some(b) = &mut self.ui.send {
+                b.set_enabled(false);
+            }
+            self.sent_end = true;
+            self.send_log("the person pressed Send log");
+        }
+        // The consent, each tick and untick recorded in the run's own log as it happens, and handed to the panic hook.
         if self.ui.consent.take_click() {
             self.ui.consent.on = !self.ui.consent.on;
             note(
                 &self.log,
                 if self.ui.consent.on {
-                    Ev::info("consent", "the person ticked the box: send this run's log {}").t(self.when.words()).flag("send", true).id("when", self.when.id())
+                    Ev::info("consent", "the person ticked the box: the whole run's log is sent at its end").flag("send", true)
                 } else {
                     Ev::info("consent", "the person unticked the box: nothing is sent").flag("send", false)
                 },
             );
-            self.consent_changed();
-        }
-        for (picked, when) in [(self.ui.fails.take_click(), When::Fails), (self.ui.whole.take_click(), When::Whole)] {
-            if picked && self.when != when {
-                self.when = when;
-                note(&self.log, Ev::info("consent", "the person chose to send this run's log {}").t(when.words()).flag("send", true).id("when", when.id()));
-                self.consent_changed();
-            }
+            CONSENT.store(self.ui.consent.on, Ordering::Relaxed);
         }
         r
     }
@@ -1295,7 +1352,7 @@ impl FluorApp<G2t16> for App {
                     Device::Ferros => Ev::info("device", "a device running ferros"),
                     Device::Failed { why } => Ev::error("device", "USB cannot be read: {}").t(why),
                 };
-                self.record(ev);
+                note(&self.log, ev);
                 self.device = d;
                 if let Some(b) = &mut self.ui.install {
                     b.set_enabled(self.device.seen());
@@ -1343,13 +1400,17 @@ impl FluorApp<G2t16> for App {
             }
             UserEvent::Run(up) => self.on_up(up),
             UserEvent::Sent(r) => {
+                // Already in the log: the sending thread wrote it (`send_log`).
+                // Taken, the button goes; not, it stays live for another try, the line saying why.
                 self.answer = Some(match r {
-                    Ok(h) => {
-                        self.record(Ev::info("send", "fgtw.org took it").hash("report", &h));
-                        Answer::Sent(h)
+                    Ok(_) => {
+                        self.ui.send = None;
+                        Answer::Sent
                     }
                     Err(e) => {
-                        self.record(Ev::error("send", "not sent: {}").t(&e));
+                        if let Some(b) = &mut self.ui.send {
+                            b.set_enabled(true);
+                        }
                         Answer::NotSent(e)
                     }
                 });
@@ -1381,13 +1442,18 @@ impl FluorApp<G2t16> for App {
         let text = &mut *ctx.text;
         let mut canvas = Canvas::new(target, w, h, &mut *ctx.damage);
         let colour = self.device_colour();
-        // The choices under the box unfold while it is ticked and fold while it is not: each shown frame halves what is left of the way, so the motion is smooth and needs no clock.
+        // The facts under the box unfold while it is ticked and fold while it is not: each shown frame halves what is left of the way, so the motion is smooth and needs no clock.
         let target_unfold = if self.ui.consent.on { 1. } else { 0. };
         self.unfold += (target_unfold - self.unfold) * 0.5;
         let u = self.unfold;
-        // The welcome's band: its centre line and the room it has above the sentence (less as the box's choices unfold), the mark's side the harmonic mean of a third of the width and that room, smooth and biased to the smaller.
-        let unfolded_now = u * (l.quiet * 1.9 + l.quiet * 1.6 + 5. * l.quiet * 0.85 * 1.45);
-        let band_room = (l.y(0.775) - unfolded_now - l.quiet * 2.2 - l.body * 1.6 - l.y(0.06)) - l.body * 2.4;
+        // The welcome's band: its centre line and the room it has above the sentence (less as the box's facts unfold), the mark's side the harmonic mean of a third of the width and that room, smooth and biased to the smaller.
+        let unfolded_now = u * (l.quiet * 1.9 + FACTS.len() as f32 * l.quiet * 0.85 * 1.45);
+        // The box's sentence wrapped beside it to the text column less the box, each line under the first lifting the box and the sentence above it by a line.
+        let label = TextStyle::new(l.quiet, BODY);
+        let label_lines = wrap(text, CONSENT_WORDS, &label, l.w - 2. * l.margin - l.quiet * 1.7);
+        let label_step = l.quiet * 1.4;
+        let label_below = label_step * (label_lines.len() - 1) as f32;
+        let band_room = (l.y(0.775) - unfolded_now - label_below - l.quiet * 2.2 - l.body * 1.6 - l.y(0.06)) - l.body * 2.4;
         let band_cy = l.y(0.06) + band_room * 0.5;
         let (mark_side, mark_cy) = match self.screen {
             // The mark's side a sixth of the effective span, so the zoom scales it with the words (owner, 2026-11-30: "the logo, device and arrow need to scale with the UI stuff"; "half the size"), eased to the third's width and to the room (`eased`) so it never leaves the surface.
@@ -1401,32 +1467,15 @@ impl FluorApp<G2t16> for App {
         // The bar eases toward the progress told: half the remaining way each shown frame.
         self.shown += (self.progress - self.shown) * 0.5;
         let paras = self.paras();
-        let Ui { chrome, install, consent, fails, whole, typed, go, akita, husky } = &mut self.ui;
+        let log_line = self.log_line();
+        let Ui { chrome, install, consent, typed, go, akita, husky, send } = &mut self.ui;
         let hit_map = &mut chrome.hit_test_map;
-
-        // The send's answer, in front, a small line at the bottom of whatever screen is up.
-        if let Some(a) = &self.answer {
-            let words = match a {
-                Answer::Sending => "Sending this run's log.".to_string(),
-                Answer::Sent(h) => format!("Sent. Its name at fgtw.org: {}. Quote it to us.", hex(h)),
-                Answer::NotSent(e) => format!("Not sent. {}. The log stays on this computer.", e.trim_end_matches('.')),
-            };
-            let style = TextStyle::new(l.quiet * 0.8, BODY);
-            let lines = wrap(text, &words, &style, l.w - 2. * l.margin);
-            let step = l.quiet * 0.8 * 1.4;
-            // The last line sits a quiet size above the window's bottom edge and the others stack up from it; `words` is never empty, so `lines` is not.
-            let mut y = h as f32 - l.quiet * 1.1 - step * (lines.len() as f32 - 1.);
-            for line in &lines {
-                text.draw_text_center(&mut canvas, line, l.cx(), y, &style, None, None);
-                y += step;
-            }
-        }
 
         let title_size = match self.screen {
             Screen::Welcome => l.title_size(),
             _ => l.title_size() * 0.6,
         };
-        // Unfolding lifts the title and its lines by a thirty-second of the height, linear in the unfold, to give the choices room.
+        // Unfolding lifts the title and its lines by a thirty-second of the height, linear in the unfold, to give the facts room.
         let lift = l.hh * (1. / (1 << 5) as f32) * u;
         let title_cy = match self.screen {
             Screen::Welcome => l.y(0.26) - lift,
@@ -1438,26 +1487,19 @@ impl FluorApp<G2t16> for App {
                 let q = l.quiet;
                 let (side, gap) = (q * 1.1, q * 0.6);
                 let style = TextStyle::new(q, BODY);
-                let radio = TextStyle::new(q * 0.95, fade(BODY, u));
                 let fact = TextStyle::new(q * 0.85, fade(QUIET, u));
                 let max = l.w - 2. * l.margin;
-                // The choices and the facts under the box rise out of it as it unfolds, lifting the sentence and the box by their height, linear in the unfold; the silhouette gives way above them.
+                // The facts under the box rise out of it as it unfolds, lifting the sentence and the box by their height, linear in the unfold; the silhouette gives way above them.
                 let fact_lines: Vec<String> = FACTS.iter().flat_map(|words| wrap(text, words, &fact, max)).collect();
-                let unfolded = u * (q * 1.9 + q * 1.6 + fact_lines.len() as f32 * q * 0.85 * 1.45);
-                let box_y = l.y(0.775) - unfolded;
+                let unfolded = u * (q * 1.9 + fact_lines.len() as f32 * q * 0.85 * 1.45);
+                let box_y = l.y(0.775) - unfolded - label_below;
                 let sentence_y = box_y - q * 2.2;
                 text.draw_text_center(&mut canvas, "This replaces all things Android, including any data you may have.", l.cx(), sentence_y, &TextStyle::new(l.body, TITLE), None, None);
 
-                let x0 = l.cx() - (side + gap + text.measure_text(CONSENT_WORDS, &style)) * 0.5;
-                consent.draw(&mut canvas, text, x0, box_y, side, gap, CONSENT_WORDS, &style, 1., Some(&mut hit_map[..]));
-                let (fw, ww) = (text.measure_text(When::Fails.words(), &radio), text.measure_text(When::Whole.words(), &radio));
-                let between = q * 2.;
-                let rx0 = l.cx() - (2. * (side + gap) + fw + between + ww) * 0.5;
-                let radio_y = box_y + u * q * 1.9;
-                let ticked = consent.on;
-                fails.draw(&mut canvas, text, rx0, radio_y, side, gap, When::Fails.words(), &radio, u, ticked.then_some(&mut hit_map[..]));
-                whole.draw(&mut canvas, text, rx0 + side + gap + fw + between, radio_y, side, gap, When::Whole.words(), &radio, u, ticked.then_some(&mut hit_map[..]));
-                let mut fy = radio_y + u * q * 1.6;
+                let lw = label_lines.iter().map(|w| text.measure_text(w, &style)).fold(0., f32::max);
+                let x0 = l.cx() - (side + gap + lw) * 0.5;
+                consent.draw_lines(&mut canvas, text, x0, box_y, side, gap, &label_lines, label_step, &style, 1., Some(&mut hit_map[..]));
+                let mut fy = box_y + label_below + u * q * 1.9;
                 for line in &fact_lines {
                     text.draw_text_center(&mut canvas, line, l.cx(), fy, &fact, None, None);
                     fy += u * q * 0.85 * 1.45;
@@ -1511,6 +1553,42 @@ impl FluorApp<G2t16> for App {
                             y += l.body * 1.5;
                         }
                         y += l.body * 0.6;
+                    }
+                }
+                // The end screens' log line, "Send log" beside it when offered: the words left of the button, the pair centred, the button on the first line's centre.
+                if let Some(words) = &log_line {
+                    let style = TextStyle::new(l.body, BODY);
+                    let (bw, bh, gap) = (l.body * 6., l.body * 2.4, l.body);
+                    let room = if send.is_some() { max - bw - gap } else { max };
+                    let lines = wrap(text, words, &style, room);
+                    let lw = lines.iter().map(|w| text.measure_text(w, &style)).fold(0., f32::max);
+                    let row = y + (bh - l.body) * 0.5;
+                    match send.as_mut() {
+                        Some(b) => {
+                            let left = l.cx() - (lw + gap + bw) * 0.5;
+                            for (i, line) in lines.iter().enumerate() {
+                                text.draw_text_left(&mut canvas, line, left, row + l.body * 1.5 * i as f32, &style, None, None);
+                            }
+                            let bx = left + lw + gap + bw * 0.5;
+                            if [bx, row] != self.send_at {
+                                b.set_rect(bx, row, bw, bh);
+                                self.send_at = [bx, row];
+                            }
+                            let id = b.hit_id();
+                            b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
+                            if ctx.pressed_hit == id && b.is_enabled() {
+                                button_glow(&mut canvas, bx, row, bw, bh, l.body * 1.1);
+                            }
+                            // Under both the last line and the button: the lines under the first, then the button's lower half and a body size.
+                            y = row + l.body * 1.5 * (lines.len() - 1) as f32 + bh * 0.5 + l.body;
+                        }
+                        None => {
+                            for line in &lines {
+                                text.draw_text_center(&mut canvas, line, l.cx(), y, &style, None, None);
+                                y += l.body * 1.5;
+                            }
+                            y += l.body * 0.6;
+                        }
                     }
                 }
                 // The typed yes and the step's button side by side, live once the box holds the word exactly.
@@ -1723,6 +1801,10 @@ fn main() {
         }
     }
     let pretend = device != Device::None;
+    // The earlier runs owed their send go first, on their own thread; not from a pretended window, which is for looking.
+    if !pretend {
+        send_earlier(log.clone());
+    }
     let mut app = App::new(base, snap, Screen::Welcome, device, log);
     app.pretend = pretend;
     if let Some(st) = &stage {

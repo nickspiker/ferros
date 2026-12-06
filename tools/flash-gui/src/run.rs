@@ -182,7 +182,7 @@ pub fn erase_and_install(j: Job) {
                 match fb.unlock() {
                     Ok(_) => {}
                     Err(fastboot::Error::Pipe(why)) => {
-                        note(&j.log, Ev::warn("lock", "the phone left the cable after the unlock request: {}").t(&why));
+                        note(&j.log, Ev::warn("lock", "the device left the cable after the unlock request: {}").t(&why));
                         (j.tell)(Up::Away);
                         return Ok(());
                     }
@@ -203,7 +203,7 @@ pub fn erase_and_install(j: Job) {
                         return Ok(());
                     }
                     Err(e) => {
-                        note(&j.log, Ev::warn("lock", "the phone left the cable after the unlock request: {}").t(&e.to_string()));
+                        note(&j.log, Ev::warn("lock", "the device left the cable after the unlock request: {}").t(&e.to_string()));
                         (j.tell)(Up::Away);
                         return Ok(());
                     }
@@ -255,7 +255,7 @@ pub fn lock(j: Job, board: Board, word: String) {
         }
         let f = usb::wait_fastboot("", install::COME_BACK).map_err(gone("lock"))?;
         let mut fb = Fastboot::new(Usb::open(&f).map_err(phone("lock"))?, board);
-        w.step("Confirm on the phone");
+        w.step("Confirm on the device");
         let out = install::lock(&mut fb, &j.release, yes, &mut w)?;
         (j.tell)(Up::Lock(out));
         let _ = fb.reboot();
@@ -305,7 +305,7 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
         None => fetch(j, w, &board)?,
     };
     let persist = if at == Resume::Backup {
-        w.step("The phone's own calibration, copied to this computer");
+        w.step("The device's own calibration, copied to this computer");
         let (b, persist) = install::backup(&mut door, &board, serial, &install::backup_dir(), w)?;
         note(&j.log, Ev::info("backup", "kept: {}, A#{} partitions").t(&b.path.display().to_string()).n(b.parts.len() as u64));
         w.step("Both boot slots read back");
@@ -318,12 +318,12 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
         door = LinkDoor::open().map_err(install::door_stop("door"))?;
         persist
     } else {
-        let p = install::latest_backup(&install::backup_dir(), &board.product).ok_or_else(|| Stop::Computer("no backup of this phone on this computer: its calibration is needed for the sensors".into()))?;
+        let p = install::latest_backup(&install::backup_dir(), &board.product).ok_or_else(|| Stop::Computer("no backup of this device on this computer: its calibration is needed for the sensors".into()))?;
         let parts = install::read_backup(&std::fs::read(&p).map_err(|e| Stop::Computer(format!("{}: {e}", p.display())))?).map_err(Stop::Computer)?;
         note(&j.log, Ev::info("backup", "persist from {}").t(&p.display().to_string()));
         parts.into_iter().find(|(n, _)| n == "persist").map(|(_, b)| b).ok_or_else(|| Stop::Computer(format!("{} holds no persist", p.display())))?
     };
-    w.step("The firmware ferros takes from Google's image and the phone's calibration");
+    w.step("The firmware ferros takes from Google's image and the device's calibration");
     install::ingest(&mut door, &mut f, &persist, w)?;
     w.step("ferros's programs, into its vault");
     install::capsules(&mut door, &j.release, &j.base, &board, w)?;
@@ -335,7 +335,7 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
 }
 
 /// The CLI's words when the release cannot lock the board.
-const CANNOT_LOCK: &str = "This release cannot lock the phone yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked.";
+const CANNOT_LOCK: &str = "This release cannot lock the device yet (it carries no ferros-signed vbmeta for this build), so it stays unlocked.";
 
 /// The lock is offered only when the release carries a ferros-signed vbmeta for the board (install.rs `lock` refuses it otherwise); a board the run does not know is asked for only when some board has one.
 fn offer_lock(j: &Job, board: Option<Board>) -> Result<(), Stop> {

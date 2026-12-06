@@ -717,6 +717,7 @@ fn log_cmd(a: &[String]) {
 }
 
 /// A run's report sent to fgtw.org, only on the person's typed yes, said in full first; the consent and the answer are added to that run's own log.
+/// One yes or no (the owner, 2026-12-05: "it's the whole thing or no log"): the whole run, once, at its end, or nothing.
 fn send(path: &std::path::Path) {
     let run = std::fs::read(path).unwrap_or_else(|e| die(format!("{}: {e}", path.display())));
     let (recs, _) = runlog::read(&run);
@@ -726,11 +727,14 @@ fn send(path: &std::path::Path) {
         vsf::eagle_time_oscillations(),
     )
     .unwrap_or_else(|e| die(e));
-    println!("Send this run's log to the ferros developers?");
-    println!("  It goes to {} as one document of A#{} bytes: A#{} records of what the tool did and what the device answered.", runlog::REPORT_URL, doc.len(), recs.len());
-    println!("  It never holds a handle, a key, a location or your files. The device's serial is replaced by a short hash.");
-    println!("  fgtw.org keeps it 32 days and does not keep your computer's address. `ferros-flash log show {}` shows every line of it.", path.display());
+    println!("Send this whole run's log to the ferros developers?");
+    println!("  The whole run, once: one document of A#{} bytes to {}, A#{} records of what the tool did and what the device answered.", doc.len(), runlog::REPORT_URL, recs.len());
+    println!("  No handle, key, location or file of yours; the device's serial becomes a 32-bit hash.");
+    println!("  fgtw.org deletes it after 32 days and never keeps your computer's address. `ferros-flash log show {}` shows every line of it.", path.display());
     if !ask("Send it?") {
+        if let Ok(mut l) = runlog::RunLog::append_to(path) {
+            let _ = l.append(&Ev::info("send", "the person chose not to send this run's log").flag("send", false));
+        }
         println!(
             "Not sent. You can send it later: ferros-flash log send {}",
             path.display()
@@ -741,7 +745,8 @@ fn send(path: &std::path::Path) {
     if let Some(l) = log.as_mut() {
         let _ = l.append(
             &Ev::info("send", "the person chose to send this run's log")
-                .u("bytes", doc.len() as u64),
+                .u("bytes", doc.len() as u64)
+                .flag("send", true),
         );
     }
     let answer = post(runlog::REPORT_URL, &doc).and_then(|b| runlog::reply(&b));
