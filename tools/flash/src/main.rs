@@ -11,7 +11,9 @@
 //!   ferros-flash release make ...              (built with `publish`) a release signed with a key from keys/
 //!   ferros-flash show  <head> <tail> <tail-lba> [block]
 //!   ferros-flash carve <head> <tail> <tail-lba> <userdata-GiB> <out-dir> [block]
+//!   ferros-flash uncarve <head> <tail> <tail-lba> <out-dir> [block]
 //! `carve` writes <out-dir>/head.bin and tail.bin (the images with the new table), reads them back as a disk would, and prints the block ranges to write as `write <first-lba> <blocks>` lines, the primary's first.
+//! `uncarve` the same for the carve undone (lib.rs `uncarve`: the ferros entry gone, userdata to the end, the count back), for giving a phone back to Google's own table thru the door (`ferros-bridge door uncarve-check|uncarve-write`).
 //! Every command that talks to a phone keeps a run log (runlog.rs) from its first step, and a panic is logged before the tool ends.
 
 use ferros_flash::board::Board;
@@ -954,6 +956,22 @@ fn main() {
                 println!("write {} {}", w.lba, w.bytes.len() / block);
             }
         }
-        _ => die("usage: guide | devices | getvar <name|all> [serial] | board <product> <out.vsf> | log show|report ... | release verify|make ... | show ... | carve ..."),
+        Some("uncarve") if a.len() >= 6 => {
+            let block = a.get(6).map_or(4096, |s| num(s) as usize);
+            let (mut head, mut tail, tail_lba) = (read(&a[2]), read(&a[3]), num(&a[4]));
+            let mut g = Gpt::read(block, &head, &tail, tail_lba).unwrap_or_else(|e| die(e));
+            g.uncarve().unwrap_or_else(|e| die(e));
+            g.apply(&mut head, &mut tail, tail_lba);
+            let back = Gpt::read(block, &head, &tail, tail_lba).unwrap_or_else(|e| die(format!("the new table does not read back: {e}")));
+            let out = &a[5];
+            std::fs::create_dir_all(out).unwrap_or_else(|e| die(e));
+            std::fs::write(format!("{out}/head.bin"), &head).unwrap_or_else(|e| die(e));
+            std::fs::write(format!("{out}/tail.bin"), &tail).unwrap_or_else(|e| die(e));
+            eprint!("{}", back.table());
+            for w in g.writes() {
+                println!("write {} {}", w.lba, w.bytes.len() / block);
+            }
+        }
+        _ => die("usage: guide | devices | getvar <name|all> [serial] | board <product> <out.vsf> | log show|report ... | release verify|make ... | show ... | carve ... | uncarve ..."),
     }
 }

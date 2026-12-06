@@ -209,6 +209,15 @@ pub async fn carve(link: &UsbLink, head: &[u8], tail: &[u8], write: bool) -> Res
     call(link, Op::Write, &p).await.map(|w| String::from_utf8_lossy(&w).into_owned())
 }
 
+/// Write [4][mode 2 or 3][head blocks u32][head][tail]: an uncarved LU 0 table (ferros-flash lib.rs `uncarve`: the ferros entry gone, userdata to the end) checked by the kernel against the flash's, and with `write` written and read back. The device's words on success.
+pub async fn uncarve(link: &UsbLink, head: &[u8], tail: &[u8], write: bool) -> Result<String, Error> {
+    let mut p = vec![4u8, 2 | write as u8];
+    p.extend_from_slice(&((head.len() / BLOCK) as u32).to_le_bytes());
+    p.extend_from_slice(head);
+    p.extend_from_slice(tail);
+    call(link, Op::Write, &p).await.map(|w| String::from_utf8_lossy(&w).into_owned())
+}
+
 /// Exec [5][capsule]: a masked capsule installed (the gate and the sandbox checker once, its seal into the vault's `sealed` list); its seal.
 pub async fn seal(link: &UsbLink, capsule: &[u8]) -> Result<[u8; 32], Error> {
     let mut p = vec![5u8];

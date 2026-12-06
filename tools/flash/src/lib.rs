@@ -359,6 +359,50 @@ impl Gpt {
         Ok(())
     }
 
+    /// The carve undone, to give a phone back to Google's own table (docs/FLASHER.md): the `ferros` entry emptied and userdata run to ferros's last LBA, the last usable one; every other entry, both headers' other fields and the A/B attributes as they are.
+    /// The entry count goes back too when the carve grew it: a count of `GROWN_COUNT` whose every slot below ferros's is used and every slot above it empty is the carve's growth of a full table (Pixels ship 34, all used), and returns to ferros's slot.
+    /// A table that shipped with `GROWN_COUNT` slots and had ferros put in its first free one would be shrunk the same way; no Pixel ships so.
+    /// Refused unless there is a `ferros` of ferros's type running to the last usable LBA and userdata is the last partition before it.
+    pub fn uncarve(&mut self) -> Result<(), Error> {
+        let f = self
+            .find("ferros")
+            .ok_or(Error::Plan("there is no ferros partition".into()))?;
+        let u = self
+            .find("userdata")
+            .ok_or(Error::Plan("no userdata partition".into()))?;
+        let (fe, ud) = (&self.entries[f], &self.entries[u]);
+        if fe.type_guid() != FERROS_TYPE || fe.last() != self.primary.last_usable {
+            return Err(Error::Plan(format!(
+                "the ferros entry is not of ferros's type running to the last usable LBA A#{} (it ends at A#{})",
+                self.primary.last_usable,
+                fe.last()
+            )));
+        }
+        if ud.last() >= fe.first()
+            || self
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != f && !e.empty() && e.first() > ud.first())
+        {
+            return Err(Error::Plan(
+                "userdata is not the last partition before ferros".into(),
+            ));
+        }
+        let last = fe.last();
+        self.entries[u].set_last(last);
+        self.entries[f].raw.fill(0);
+        let grown = self.entries.len() == GROWN_COUNT as usize
+            && self.entries[..f].iter().all(|e| !e.empty())
+            && self.entries[f..].iter().all(|e| e.empty());
+        if grown {
+            self.entries.truncate(f);
+            self.primary.count = f as u32;
+            self.backup.count = f as u32;
+        }
+        Ok(())
+    }
+
     fn array(&self) -> Vec<u8> {
         let mut a: Vec<u8> = self
             .entries
@@ -454,6 +498,76 @@ mod tests {
     #[test]
     fn crc_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// The two ends of a small disk (2^20 blocks of 4 KiB) whose 34 entry slots are all used and end with userdata, as Pixels ship: entries at LBA 2 with room for 128 before LBA 6, the backup's 5 blocks at the end.
+    fn disk() -> (Vec<u8>, Vec<u8>, u64) {
+        const B: usize = 4096;
+        let last: u64 = (1 << 20) - 1;
+        let (first_usable, last_usable) = (6u64, last - 5);
+        let mut arr = Vec::new();
+        let mut at = first_usable;
+        for i in 0..33u8 {
+            let attrs = if i == 3 { 1u64 << 54 } else { 0 };
+            let mut e = Entry::new(128, [i + 1; 16], [0x40 + i; 16], at, at + 7, "boot_a");
+            e.raw[48..56].copy_from_slice(&attrs.to_le_bytes());
+            arr.extend(e.raw);
+            at += 8;
+        }
+        arr.extend(Entry::new(128, [0xEB; 16], [0x99; 16], at, last_usable, "userdata").raw);
+        let crc = crc32(&arr);
+        let hdr = |my: u64, alt: u64, entries: u64| {
+            let mut h = vec![0u8; B];
+            h[..8].copy_from_slice(b"EFI PART");
+            h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            h[12..16].copy_from_slice(&92u32.to_le_bytes());
+            h[24..32].copy_from_slice(&my.to_le_bytes());
+            h[32..40].copy_from_slice(&alt.to_le_bytes());
+            h[40..48].copy_from_slice(&first_usable.to_le_bytes());
+            h[48..56].copy_from_slice(&last_usable.to_le_bytes());
+            h[56..72].fill(0x5A);
+            h[72..80].copy_from_slice(&entries.to_le_bytes());
+            h[80..84].copy_from_slice(&34u32.to_le_bytes());
+            h[84..88].copy_from_slice(&128u32.to_le_bytes());
+            h[88..92].copy_from_slice(&crc.to_le_bytes());
+            let c = crc32(&h[..92]);
+            h[16..20].copy_from_slice(&c.to_le_bytes());
+            h
+        };
+        let mut head = vec![0u8; first_usable as usize * B];
+        head[B..2 * B].copy_from_slice(&hdr(1, last, 2));
+        head[2 * B..2 * B + arr.len()].copy_from_slice(&arr);
+        let tail_lba = last_usable + 1;
+        let mut tail = vec![0u8; (last - tail_lba + 1) as usize * B];
+        tail[..arr.len()].copy_from_slice(&arr);
+        let n = tail.len();
+        tail[n - B..].copy_from_slice(&hdr(last, 1, tail_lba));
+        (head, tail, tail_lba)
+    }
+
+    /// A carve undone gives back the table it was made from, byte for byte: userdata's end, the entry count, both headers and both arrays.
+    #[test]
+    fn carve_then_uncarve_is_the_original() {
+        let (head, tail, tl) = disk();
+        let mut g = Gpt::read(4096, &head, &tail, tl).unwrap();
+        let ud_last = g.entries[g.find("userdata").unwrap()].last();
+        g.carve(1 << 30).unwrap();
+        let (mut ch, mut ct) = (head.clone(), tail.clone());
+        g.apply(&mut ch, &mut ct, tl);
+        let mut c = Gpt::read(4096, &ch, &ct, tl).unwrap();
+        assert_eq!(c.entries.len(), GROWN_COUNT as usize);
+        assert_eq!(c.find("ferros"), Some(34));
+        c.uncarve().unwrap();
+        let (mut uh, mut ut) = (ch.clone(), ct.clone());
+        c.apply(&mut uh, &mut ut, tl);
+        let u = Gpt::read(4096, &uh, &ut, tl).unwrap();
+        assert_eq!(u.find("ferros"), None);
+        assert_eq!(u.entries[u.find("userdata").unwrap()].last(), ud_last);
+        assert_eq!(u.primary.count, 34);
+        assert!(uh == head && ut == tail, "the uncarved ends are the original's bytes");
+        // Twice: refused, there is no ferros.
+        let mut again = u.clone();
+        assert!(again.uncarve().is_err());
     }
 
     #[test]

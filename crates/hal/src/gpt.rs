@@ -1,5 +1,6 @@
 //! The GPT a carve may write (docs/FLASHER.md "The install door"): the kernel's own check of a table the installer planned (tools/flash lib.rs `carve`) before a block of it reaches the flash.
 //! The rule: every byte of both ends of the disk stays as it is, except userdata's last LBA (made smaller), one empty entry slot becoming `ferros` (from past userdata's new end to the last usable LBA), the entry count growing into the room the table already reserves, and the CRCs those changes make.
+//! Its inverse, `check_uncarve`, takes a table that gives a device back to Google's own (tools/flash lib.rs `uncarve`): the `ferros` slot emptied, userdata run to the last usable LBA again, the count back to ferros's slot when the carve grew it, and the CRCs.
 //! Portable and allocation-free (the images are the caller's), so it is host-tested against the installer's own `carve`.
 
 /// GPT type of a ferros partition: BLAKE3("ferros") truncated to 128 bits (RING.md), in GPT's on-disk order, as tools/flash `FERROS_TYPE`.
@@ -254,6 +255,85 @@ pub fn check_carve(block: usize, old_head: &[u8], old_tail: &[u8], new_head: &[u
     Ok(carve)
 }
 
+/// What an uncarve the check took does: the `ferros` slot emptied and the extent it had, userdata's slot and its new last LBA, the entry count after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uncarve {
+    pub slot: usize,
+    pub ferros_first: u64,
+    pub ferros_last: u64,
+    pub userdata: usize,
+    pub userdata_last: u64,
+    pub count: u32,
+}
+
+/// The kernel's check of an uncarve (tools/flash lib.rs `uncarve`: a device given back to Google's own table): `old_*` the table on the flash, `new_*` the table to write, as `check_carve` takes them.
+/// Taken only when both tables are whole and consistent, the old has one `ferros` (its type, running to the last usable LBA) with userdata the last partition before it, and the new differs from it only by the `ferros` slot emptied, userdata's end run to the last usable LBA, the count kept or returned to ferros's slot (every slot from it up empty in the old but ferros, the bytes past the new count zero), and the CRCs; every other byte of both ends the same.
+pub fn check_uncarve(block: usize, old_head: &[u8], old_tail: &[u8], new_head: &[u8], new_tail: &[u8], tail_lba: u64) -> Result<Uncarve, &'static str> {
+    let old = Table::read(block, old_head, old_tail, tail_lba)?;
+    if new_head.len() != old_head.len() || new_tail.len() != old_tail.len() {
+        return Err("the new table's ends are not the same blocks as the old's");
+    }
+    let new = Table::read(block, new_head, new_tail, tail_lba)?;
+    let (oc, nc, es) = (old.primary.count as usize, new.primary.count as usize, old.primary.esize as usize);
+    let f = old.find("ferros").ok_or("there is no ferros partition")?;
+    let u = old.find("userdata").ok_or("no userdata partition")?;
+    let (f_first, f_last) = (u64_at(old.entry(f), 32), u64_at(old.entry(f), 40));
+    let (u_first, u_last) = (u64_at(old.entry(u), 32), u64_at(old.entry(u), 40));
+    if old.entry(f)[..16] != FERROS_TYPE || f_last != old.primary.last_usable {
+        return Err("the ferros entry is not of ferros's type running to the last usable LBA");
+    }
+    if (0..oc).any(|i| i != f && old.entry(i)[..16] == FERROS_TYPE) {
+        return Err("more than one ferros partition");
+    }
+    if u_last >= f_first || (0..oc).any(|i| i != f && !empty(old.entry(i)) && u64_at(old.entry(i), 32) > u_first) {
+        return Err("userdata is not the last partition before ferros");
+    }
+    // The count: kept, or returned to ferros's slot when every old slot from it up is empty but ferros (the carve's growth undone).
+    if nc != oc && !(nc == f && (f + 1..oc).all(|i| empty(old.entry(i)))) {
+        return Err("the entry count changed other than back to ferros's slot");
+    }
+    // The headers: the same bytes but the count, the entry array's CRC and the header's own CRC, and the rest of each header's block the same.
+    let bo = (old.primary.alt_lba - tail_lba) as usize * block;
+    let same_header = |o: &[u8], n: &[u8]| (0..block).all(|i| o[i] == n[i] || (16..20).contains(&i) || (80..84).contains(&i) || (88..92).contains(&i));
+    if !same_header(&old_head[block..2 * block], &new_head[block..2 * block]) || !same_header(&old_tail[bo..bo + block], &new_tail[bo..bo + block]) {
+        return Err("a GPT header field other than the count and the CRCs changed");
+    }
+    // Every other byte of both ends: the same, outside the two entry arrays as the old count lays them; inside them past the new count, zero.
+    let pa = old.primary.entries_lba as usize * block;
+    let ba = (old.backup.entries_lba - tail_lba) as usize * block;
+    let outside = |o: &[u8], n: &[u8], arr: usize, hdr: usize| {
+        (0..o.len()).all(|i| {
+            if (hdr..hdr + block).contains(&i) || (arr..arr + nc * es).contains(&i) {
+                // The header (checked above) and the entries below the new count (checked slot by slot below).
+                true
+            } else if (arr + nc * es..arr + oc * es).contains(&i) {
+                n[i] == 0
+            } else {
+                o[i] == n[i]
+            }
+        })
+    };
+    if !outside(old_head, new_head, pa, block) || !outside(old_tail, new_tail, ba, bo) {
+        return Err("a byte of the GPT's ends outside its headers and entries changed, or one past the new count is not zero");
+    }
+    // The entries, slot by slot: userdata run to the end, ferros emptied, nothing else.
+    for i in 0..nc {
+        let (o, n) = (old.entry(i), new.entry(i));
+        if i == u {
+            if (0..es).any(|k| o[k] != n[k] && !(40..48).contains(&k)) || u64_at(n, 40) != old.primary.last_usable {
+                return Err("userdata changed other than its last LBA run to the last usable LBA");
+            }
+        } else if i == f {
+            if n.iter().any(|&b| b != 0) {
+                return Err("the ferros slot is not emptied");
+            }
+        } else if o != n {
+            return Err("an entry other than userdata's end and ferros's slot changed");
+        }
+    }
+    Ok(Uncarve { slot: f, ferros_first: f_first, ferros_last: f_last, userdata: u, userdata_last: old.primary.last_usable, count: nc as u32 })
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -418,6 +498,73 @@ mod tests {
         }
     }
 
+    /// The installer's uncarve (tools/flash lib.rs), applied to copies of the ends.
+    fn uncarved(head: &[u8], tail: &[u8], tail_lba: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut g = ferros_flash::Gpt::read(B, head, tail, tail_lba).unwrap();
+        g.uncarve().unwrap();
+        let (mut h, mut t) = (head.to_vec(), tail.to_vec());
+        g.apply(&mut h, &mut t, tail_lba);
+        (h, t)
+    }
+
+    #[test]
+    fn the_installers_uncarve_is_taken() {
+        let (h, t, tl) = disk();
+        let (ch, ct) = carved(&h, &t, tl, 1 << 30);
+        let (uh, ut) = uncarved(&ch, &ct, tl);
+        assert!(uh == h && ut == t, "the uncarve gives back the original ends");
+        let u = check_uncarve(B, &ch, &ct, &uh, &ut, tl).unwrap();
+        assert_eq!((u.slot, u.count, u.userdata, u.userdata_last, u.ferros_last), (34, 34, 33, LAST_USABLE, LAST_USABLE));
+        // The count kept (64), ferros's slot emptied: taken too.
+        let mut g = ferros_flash::Gpt::read(B, &ch, &ct, tl).unwrap();
+        let f = g.find("ferros").unwrap();
+        let ud = g.find("userdata").unwrap();
+        g.entries[ud].set_last(LAST_USABLE);
+        g.entries[f].raw.fill(0);
+        let (mut kh, mut kt) = (ch.clone(), ct.clone());
+        g.apply(&mut kh, &mut kt, tl);
+        assert_eq!(check_uncarve(B, &ch, &ct, &kh, &kt, tl).unwrap().count, 64);
+    }
+
+    #[test]
+    fn an_uncarve_not_as_the_rule_has_it_is_refused() {
+        let (h, t, tl) = disk();
+        let (ch, ct) = carved(&h, &t, tl, 1 << 30);
+        // No ferros on the flash: refused.
+        assert_eq!(check_uncarve(B, &h, &t, &h, &t, tl), Err("there is no ferros partition"));
+        // The same table: ferros not emptied.
+        assert!(check_uncarve(B, &ch, &ct, &ch, &ct, tl).is_err());
+        // Another entry changed with every CRC made right, userdata short of the end, or ferros left: refused.
+        for what in ["another", "short", "ferros kept"] {
+            let mut g = ferros_flash::Gpt::read(B, &ch, &ct, tl).unwrap();
+            g.uncarve().unwrap();
+            match what {
+                "another" => g.entries[3].raw[48 + 6] ^= 1,
+                "short" => {
+                    let u = g.find("userdata").unwrap();
+                    g.entries[u].set_last(LAST_USABLE - 1)
+                }
+                _ => {
+                    let c = ferros_flash::Gpt::read(B, &ch, &ct, tl).unwrap();
+                    g.entries.push(c.entries[34].clone());
+                    g.primary.count = 35;
+                    g.backup.count = 35;
+                }
+            }
+            let (mut h2, mut t2) = (ch.clone(), ct.clone());
+            g.apply(&mut h2, &mut t2, tl);
+            assert!(check_uncarve(B, &ch, &ct, &h2, &t2, tl).is_err(), "{what}");
+        }
+        // The protective MBR.
+        let (uh, ut) = uncarved(&ch, &ct, tl);
+        let mut h3 = uh.clone();
+        h3[446] ^= 1;
+        assert!(check_uncarve(B, &ch, &ct, &h3, &ut, tl).is_err());
+        // A carve is not an uncarve, nor the other way round.
+        assert!(check_carve(B, &ch, &ct, &uh, &ut, tl, 1).is_err());
+        assert!(check_uncarve(B, &h, &t, &ch, &ct, tl).is_err());
+    }
+
     /// The real tables (tools/ferros-bridge `part gpt` of LU 0, kept under keys/<device>/, never in the repo): `FERROS_GPT=<primary> <backup>`. The installer's carve of a table with no ferros is taken; of one with ferros, refused.
     #[test]
     #[ignore]
@@ -444,6 +591,11 @@ mod tests {
             let (nh, nt) = carved(&bh, &bt, tl, ud);
             let c = check_carve(B, &bh, &bt, &nh, &nt, tl, 1).unwrap();
             std::println!("re-carved: {c:?}; today ferros starts at A#{}", was.0);
+            // The installer's uncarve of today's table: taken, and the table before its carve.
+            let (uh, ut) = uncarved(&head, &tail, tl);
+            std::println!("uncarved: {:?}", check_uncarve(B, &head, &tail, &uh, &ut, tl).unwrap());
+            let back = Table::read(B, &uh, &ut, tl).unwrap();
+            assert!(back.find("ferros").is_none());
         } else {
             let (nh, nt) = carved(&head, &tail, tl, 1 << 30);
             std::println!("{:?}", check_carve(B, &head, &tail, &nh, &nt, tl, 1).unwrap());

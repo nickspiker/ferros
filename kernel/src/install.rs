@@ -9,6 +9,7 @@
 //! - Read [2][first block u64 LE][blocks u32 LE][name]: blocks of a partition by name, from its own block `first`, at most `READ_MOST` → [0][the bytes].
 //! - Read [3]: LU 0's GPT, both ends → [0][head blocks u32 LE][tail's first LBA u64 LE][head: LBA 0 to the first usable][tail: past the last usable to the backup header].
 //! - Write [4][mode u8: 0 check only, 1 write][head blocks u32 LE][head][tail]: a new LU 0 table, the same blocks as op 3 gives, checked against the one on the flash (ferros_hal gpt `check_carve`): with 1, written (the primary first, the backup last), the cache flushed, read back, and the new partition's fresh regions zeroed (the flash log's ring, the kernel vault's mirrors, the vault process's mirrors), so its vault is made at the next boot → [0][words] or [2][why].
+//!   Modes 2 (check only) and 3 (write) take an uncarve instead (ferros_hal gpt `check_uncarve`: the device given back to Google's own table, the ferros entry gone and userdata to the end), written and read back the same way with nothing zeroed; the ferros partition this kernel runs on is userdata's from then on, so the next step is the bootloader and Google's wipe.
 //! - Exec [5][capsule]: install a masked capsule (the gate and the sandbox checker once, its seal into the vault's `sealed` list), as the development SEAL does with a staged one → [0][seal 32].
 //! - Read [6]: the processes, typed (process.rs `status_records`) → [0][per process: state u8 (0 alive, not petting its watchdog; 1 running, petting it; 2 ending; 3 held), flags u8 (bit 0 a kist), name length u8, name].
 //! - Read [7]: the processes and their threads in words, as `diag threads` → [0][words].
@@ -197,12 +198,13 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
     }
 }
 
-/// Op 4: the carve's table checked against the flash's, and with mode 1 written, read back and the new partition's fresh regions zeroed.
+/// Op 4: the carve's table checked against the flash's, and with mode 1 written, read back and the new partition's fresh regions zeroed; modes 2 and 3 the same for an uncarve, nothing zeroed.
 fn carve(rest: &[u8]) -> Vec<u8> {
-    if rest.len() < 5 || rest[0] > 1 {
-        return say(MALFORMED, "[4][mode 0 or 1][head blocks u32][head][tail]");
+    if rest.len() < 5 || rest[0] > 3 {
+        return say(MALFORMED, "[4][mode 0 to 3][head blocks u32][head][tail]");
     }
-    let write = rest[0] == 1;
+    let write = rest[0] & 1 == 1;
+    let uncarve = rest[0] & 2 == 2;
     let hn = u32::from_le_bytes(rest[1..5].try_into().unwrap()) as usize;
     let (old_head, old_tail, tail_lba) = match gpt_ends() {
         Ok(e) => e,
@@ -214,6 +216,9 @@ fn carve(rest: &[u8]) -> Vec<u8> {
         return say(MALFORMED, "the new table's ends are not the blocks op 3 gives");
     }
     let (new_head, new_tail) = body.split_at(old_head.len());
+    if uncarve {
+        return uncarve_table(write, &old_head, &old_tail, new_head, new_tail, tail_lba);
+    }
     let c = match ferros_hal::gpt::check_carve(BLOCK, &old_head, &old_tail, new_head, new_tail, tail_lba, least_blocks()) {
         Ok(c) => c,
         Err(why) => {
@@ -227,24 +232,8 @@ fn carve(rest: &[u8]) -> Vec<u8> {
     }
     crate::flashlog::line(&alloc::format!("install door: writing the carve: {what}"));
     let t0 = crate::platform::cntpct();
-    // The blocks that change, the head's in order (the primary header, then its entries), then the tail's (the backup's entries, then its header last): a write torn anywhere leaves one whole table for the bootloader.
-    for (img, old, base) in [(new_head, &old_head, 0u64), (new_tail, &old_tail, tail_lba)] {
-        for (i, (nb, ob)) in img.chunks(BLOCK).zip(old.chunks(BLOCK)).enumerate() {
-            if nb != ob && !crate::process::ufs_write_run(0, (base + i as u64) as u32, nb) {
-                crate::flashlog::line(&alloc::format!("install door: the carve's write refused at LBA A#{}", base + i as u64));
-                return say(IO, "the flash refused a write of the table");
-            }
-        }
-    }
-    if !crate::process::ufs_sync(0) {
-        return say(IO, "the flash did not flush the table");
-    }
-    match gpt_ends() {
-        Ok((h, t, _)) if h == new_head && t == new_tail => {}
-        _ => {
-            crate::flashlog::line("install door: the carve's table did not read back as written");
-            return say(IO, "the table did not read back as written");
-        }
+    if let Err(r) = write_table(&old_head, &old_tail, new_head, new_tail, tail_lba) {
+        return r;
     }
     // The new partition's fresh regions, zeroed, so the next boot's vault, flash log and vault process start blank (manifestus refuses to make a vault over sealed blocks it cannot open: an earlier install's, left in the blocks userdata gave up).
     let first = c.ferros_first;
@@ -258,6 +247,52 @@ fn carve(rest: &[u8]) -> Vec<u8> {
     let ms = crate::platform::cntpct().wrapping_sub(t0) * 1000 / crate::platform::cntfrq();
     crate::flashlog::line(&alloc::format!("install door: the carve written, read back and its fresh regions zeroed in A#{ms} ms; the vault is made at the next boot"));
     say(DONE, &alloc::format!("written, read back, the fresh regions zeroed in A#{ms} ms: {what}; reboot to make the vault"))
+}
+
+/// The changed blocks of a checked table written, the head's in order (the primary header, then its entries), then the tail's (the backup's entries, then its header last): a write torn anywhere leaves one whole table for the bootloader.
+/// Then the cache flushed and both ends read back.
+fn write_table(old_head: &[u8], old_tail: &[u8], new_head: &[u8], new_tail: &[u8], tail_lba: u64) -> Result<(), Vec<u8>> {
+    for (img, old, base) in [(new_head, old_head, 0u64), (new_tail, old_tail, tail_lba)] {
+        for (i, (nb, ob)) in img.chunks(BLOCK).zip(old.chunks(BLOCK)).enumerate() {
+            if nb != ob && !crate::process::ufs_write_run(0, (base + i as u64) as u32, nb) {
+                crate::flashlog::line(&alloc::format!("install door: the table's write refused at LBA A#{}", base + i as u64));
+                return Err(say(IO, "the flash refused a write of the table"));
+            }
+        }
+    }
+    if !crate::process::ufs_sync(0) {
+        return Err(say(IO, "the flash did not flush the table"));
+    }
+    match gpt_ends() {
+        Ok((h, t, _)) if h == new_head && t == new_tail => Ok(()),
+        _ => {
+            crate::flashlog::line("install door: the table did not read back as written");
+            Err(say(IO, "the table did not read back as written"))
+        }
+    }
+}
+
+/// Op 4 modes 2 and 3: an uncarve checked against the flash's table, and with mode 3 written and read back.
+fn uncarve_table(write: bool, old_head: &[u8], old_tail: &[u8], new_head: &[u8], new_tail: &[u8], tail_lba: u64) -> Vec<u8> {
+    let c = match ferros_hal::gpt::check_uncarve(BLOCK, old_head, old_tail, new_head, new_tail, tail_lba) {
+        Ok(c) => c,
+        Err(why) => {
+            crate::flashlog::line(&alloc::format!("install door: an uncarve refused: {why}"));
+            return say(REFUSED, why);
+        }
+    };
+    let what = alloc::format!("ferros (LBA A#{}..=A#{}) gone from slot A#{}, userdata to LBA A#{}, A#{} entries", c.ferros_first, c.ferros_last, c.slot, c.userdata_last, c.count);
+    if !write {
+        return say(DONE, &alloc::format!("taken (not written): {what}"));
+    }
+    crate::flashlog::line(&alloc::format!("install door: writing the uncarve: {what}"));
+    let t0 = crate::platform::cntpct();
+    if let Err(r) = write_table(old_head, old_tail, new_head, new_tail, tail_lba) {
+        return r;
+    }
+    let ms = crate::platform::cntpct().wrapping_sub(t0) * 1000 / crate::platform::cntfrq();
+    crate::flashlog::line(&alloc::format!("install door: the uncarve written and read back in A#{ms} ms"));
+    say(DONE, &alloc::format!("written and read back in A#{ms} ms: {what}; this device's ferros partition is userdata's now: to the bootloader and Google's wipe next"))
 }
 
 /// Op 5: a masked capsule installed, its seal added to the vault's `sealed` list.

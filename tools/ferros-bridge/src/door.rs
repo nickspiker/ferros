@@ -23,13 +23,15 @@ async fn call(link: &UsbLink, op: ferros_pt::Op, params: &[u8]) -> Result<Vec<u8
 }
 
 fn usage() -> ! {
-    eprintln!("Usage: ferros-bridge door state | find <name> | read <name> <out> | gpt <head-out> <tail-out> | carve-check <head> <tail> | carve-write <head> <tail> | seal <capsule> | procs | threads");
+    eprintln!("Usage: ferros-bridge door state | find <name> | read <name> <out> | gpt <head-out> <tail-out> | carve-check <head> <tail> | carve-write <head> <tail> | uncarve-check <head> <tail> | uncarve-write <head> <tail> | seal <capsule> | procs | threads");
     eprintln!("  state        the door's state (open or shut, and why)");
     eprintln!("  find         a partition by name: LU, first and last LBA");
     eprintln!("  read         a whole partition by name into <out>, A#256 blocks a command");
     eprintln!("  gpt          LU 0's GPT ends: <head-out> LBA 0 to the first usable, <tail-out> past the last usable to the backup header");
     eprintln!("  carve-check  a carved table (the two ends, as gpt writes them) checked by the kernel, nothing written");
     eprintln!("  carve-write  the same, then written, read back, the new partition's fresh regions zeroed (a device that is not installed only)");
+    eprintln!("  uncarve-check  an uncarved table (ferros gone, userdata to the end: ferros-flash uncarve) checked by the kernel, nothing written");
+    eprintln!("  uncarve-write  the same, then written and read back; the ferros partition is userdata's from then on (the bootloader and Google's wipe next)");
     eprintln!("  seal         a masked capsule installed: its seal into the vault's sealed list");
     eprintln!("  procs        the processes, as the typed records an installer reads (state, kist, name)");
     eprintln!("  threads      the processes and their threads, in words");
@@ -50,8 +52,10 @@ pub async fn cmd(args: &[String]) {
         ("find", 2) => find(&link, &args[1]).await.map(|(lu, f, l)| println!("{} LU A#{lu} LBA A#{f}..=A#{l} A#{} KiB", args[1], (l + 1 - f) * BLOCK >> 10)),
         ("read", 3) => read(&link, &args[1], &args[2]).await,
         ("gpt", 3) => gpt(&link, &args[1], &args[2]).await,
-        ("carve-check", 3) => carve(&link, &args[1], &args[2], false).await,
-        ("carve-write", 3) => carve(&link, &args[1], &args[2], true).await,
+        ("carve-check", 3) => carve(&link, &args[1], &args[2], 0).await,
+        ("carve-write", 3) => carve(&link, &args[1], &args[2], 1).await,
+        ("uncarve-check", 3) => carve(&link, &args[1], &args[2], 2).await,
+        ("uncarve-write", 3) => carve(&link, &args[1], &args[2], 3).await,
         ("seal", 2) => seal(&link, &args[1]).await,
         ("threads", 1) => call(&link, ferros_pt::Op::Read, &[7]).await.map(|t| print!("{}", String::from_utf8_lossy(&t))),
         ("procs", 1) => procs(&link).await,
@@ -137,10 +141,11 @@ async fn gpt(link: &UsbLink, head_out: &str, tail_out: &str) -> Result<(), Strin
     Ok(())
 }
 
-async fn carve(link: &UsbLink, head: &str, tail: &str, write: bool) -> Result<(), String> {
+/// Write [4][mode][head blocks u32][head][tail]: mode 0 a carve checked, 1 written; 2 an uncarve checked, 3 written (the kernel's install.rs).
+async fn carve(link: &UsbLink, head: &str, tail: &str, mode: u8) -> Result<(), String> {
     let h = std::fs::read(head).map_err(|e| format!("{head}: {e}"))?;
     let t = std::fs::read(tail).map_err(|e| format!("{tail}: {e}"))?;
-    let mut p = vec![4u8, write as u8];
+    let mut p = vec![4u8, mode];
     p.extend_from_slice(&((h.len() as u64 / BLOCK) as u32).to_le_bytes());
     p.extend_from_slice(&h);
     p.extend_from_slice(&t);
