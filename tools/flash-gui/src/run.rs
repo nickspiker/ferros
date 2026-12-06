@@ -435,7 +435,7 @@ fn update_stop(e: update::Stop) -> Stop {
 /// Nothing is written; a door that cannot say is told as words, not as a stop, and the welcome stays the install's.
 pub fn version(j: Job, after: bool) {
     spawn("version", j, move |j| {
-        let r = LinkDoor::open().map_err(install::door_stop("version")).and_then(|mut d| update::running(&mut d, &mut Wire::of(j)).map_err(update_stop));
+        let r = LinkDoor::open().map_err(install::door_stop("version")).and_then(|mut d| update::running(&mut d, &mut Wire::of(j)).map_err(update_stop)).map(|r| lock_from_runs(j, r));
         match (r, after) {
             (Ok(r), true) => (j.tell)(Up::Updated(r)),
             (Err(s), true) => return Err(s),
@@ -448,6 +448,18 @@ pub fn version(j: Job, after: bool) {
         }
         Ok(())
     });
+}
+
+/// A door that does not say the bootloader's lock (a kernel before its state bits 6-7) has it filled from this computer's runs (runlog `lock_seen`): how they last left a device of this board, recorded as such.
+fn lock_from_runs(j: &Job, mut r: Running) -> Running {
+    if let (None, Some(b)) = (r.locked, &r.board) {
+        r.locked = runlog::lock_seen(&runlog::default_dir(), &b.product);
+        match r.locked {
+            Some(l) => note(&j.log, Ev::info("version", "the device's door does not say its bootloader's lock; this computer's runs last saw a {} {}").t(&b.product).t(if l { "locked" } else { "unlocked" }).flag("locked", l).flag("from_runs", true)),
+            None => note(&j.log, Ev::info("version", "the device's door does not say its bootloader's lock, and no run here saw a {}'s").t(&b.product)),
+        }
+    }
+    r
 }
 
 /// The update, on the person's press of "Update to G#...": the board's boot image for the release the window showed (`doc`, fetched by its BLAKE3), checked here and handed thru the door a piece at a time, the device's own check read, the approve asked on its screen (update.rs `send`).

@@ -3,15 +3,15 @@
 //! Screen 0 is the welcome: the mark, "Consent.", three dim lines, the box that sends this run's log (unticked; ticking it unfolds the plain facts under it), the device silhouette that is the live detector, the honest wipe line.
 //! The welcome says the erase above "Install ferros" and what Google's download costs this computer; the press is the person's one go for the whole road, the erase, the install and the lock (the owner, 2026-12-05 night: "they already started the installer, they have been warned"), its free space checked before anything happens.
 //! After it, the steps of the agreed road (docs/FLASHER.md, owner 2026-12-04), each a screen driving tools/flash's stations (run.rs) with nothing typed: turn on unlocking (the device in Android, the screen moving on by itself when the device is ready), unlock (the request sent, the device's own screen answered as the words say), install (one progress line), lock it back (the request sent, confirmed on the device's own screen), done.
-//! A device found already running ferros goes to the station it stands at (install.rs `resume`); one installed has the release it runs read thru its door, and the welcome says it is up to date (no button) or offers "Update to" the release's number, whose press runs the update station (update.rs): the release's boot image handed thru the door, the approve on the device's own screen, the restart on the person's press of Restart (or the device's own), and the done screen naming the ferros the device came back with.
+//! A device found already running ferros goes to the station it stands at (install.rs `resume`); one installed has the release it runs read thru its door (and its bootloader's lock), and the welcome says it is up to date (no button), offers "Lock the bootloader" when it runs the release's own image still unlocked (the lock station the install ends with), or offers "Update to" the release's number, whose press runs the update station (update.rs): the release's boot image handed thru the door, the approve on the device's own screen, the restart on the person's press of Restart (or the device's own), and the done screen naming the ferros the device came back with.
 //! The box is one choice (the owner, 2026-12-05: "it's the whole thing or no log"): ticked, the whole run's report goes to fgtw.org once, at the run's end (the done screen, a stop, a crash, or the window closed before either); unticked, nothing is sent from this window.
 //! A run that ticked it and never reached fgtw.org (a crash whose send failed, a kill, a power cut) is sent at the next start, its own log marked once taken.
 //! The end screens (done, stopped) carry one line, "Log sent to fgtw.org" or "Log not sent"; a stopped run whose box was off has the one send button there is, "Send log", beside it.
 //! Everything is drawn front to back into one frame (fluor's `under`): the words first, then the shapes, the glow behind the title, and the near-black canvas last.
 //! Nothing is driven by the clock (the owner, 2026-12-06: "let's not use timers and things for animations. Simple half of last for motion like ferros does is fine but nothing else"): the glow holds one peak, a value that moves (the unfold, the progress bar) goes half its remaining way each shown frame, and a frame is drawn only when something asks for one: an event (a press, a hover, a resize, a thread's word) or a value not yet at its target.
 //! The silhouette changes on USB events (nusb's hotplug stream, detect.rs), never on a poll.
-//! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop|update|approve|restarting|updated>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>] [--running <same|commit hex>]
-//! `--running` (with `--pretend ferros`) is the commit the pretended device runs, installed: `same` is the fetched release's (the welcome says up to date), any other hex another commit (the welcome offers the update).
+//! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop|update|approve|restarting|updated>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>] [--running <same|commit hex>] [--lock <locked|unlocked|unknown>]
+//! `--running` (with `--pretend ferros`) is the commit the pretended device runs, installed: `same` is the one the fetched release's husky boot image was built at (up to date), any other hex another commit (the welcome offers the update); `--lock` is its bootloader as its door says it (unlocked and up to date: the lock offered).
 //! `--snap` writes the first settled frame as a VSF visual (snap.rs) and keeps running; `--stage` opens on a step screen with a made-up outcome on it (`--steps` is `--stage unlocking`) and `--pretend` shows a device state in place of the detector (which is not started), both for looking at the screens without a device on the cable; either one runs no station.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
@@ -32,9 +32,9 @@ use detect::Device;
 use ferros_flash::board::Board;
 use ferros_flash::fastboot::LockYes;
 use ferros_flash::install::{self, Android, Bootloader, Lock, Resume, Stop};
-use ferros_flash::release::Release;
+use ferros_flash::release::{Release, Role};
 use ferros_flash::runlog::{self, Ev, RunLog};
-use ferros_flash::update::{self, Running, Standing};
+use ferros_flash::update::{self, Offer, Running};
 use fluor::canvas::Canvas;
 use fluor::coord::Coord;
 use fluor::event::{CursorIcon, ElementState, Event, ModifiersState, MouseButton};
@@ -195,6 +195,10 @@ const APPROVE_THEN: &str = "The device writes the update to its other boot slot 
 const RESTARTING: &str = "Restarting into the new ferros. Leave the device on the cable.";
 /// The welcome's sentence when the update is offered, in place of the install's.
 const UPDATE_SENTENCE: &str = "An update writes ferros's other boot slot only: nothing on the device is erased.";
+/// The welcome's sentence when the lock is offered (install.rs `LOCK_WORDS`, shorter): what the lock does, and the erase that comes with it.
+const LOCK_SENTENCE: &str = "Locking makes the device start only ferros signed with the ferros key; the device erases itself once more as it locks.";
+/// The done screen's line after the lock alone.
+const LOCKED: &str = "The bootloader is locked. The device starts only ferros, signed with the ferros key.";
 /// The erase, said on the welcome above "Install ferros", whose press is the consent (the owner, 2026-12-05 night).
 const ERASE_WARNING: &str = "Installing erases the device: every app, photo and file on it goes. Copy off anything you want to keep, then press Install.";
 
@@ -228,6 +232,8 @@ enum Welcome {
     Current(String),
     /// Another release on the device: the line, and the button's label.
     Update { line: String, label: String },
+    /// The release's own image on the device, its bootloader still unlocked: the line, and "Lock the bootloader" (update.rs `Offer::Lock`).
+    Lock(String),
 }
 
 /// Everything that takes a click: the chrome's own controls and this window's buttons and boxes.
@@ -472,8 +478,12 @@ struct App {
     updating: bool,
     /// The device left the cable while the approve was waiting (restarted from its own screen): when it comes back, it is read again.
     away: bool,
-    /// The done screen's line after an update: the ferros the device came back with.
+    /// The done screen's line in place of `DONE`: after an update, the ferros the device came back with; after the lock alone, that it is locked.
     update_done: Option<String>,
+    /// The run is the lock alone, pressed on the welcome of an installed device still unlocked.
+    lock_only: bool,
+    /// `--lock`: the pretended device's bootloader, `None` not said.
+    pretend_locked: Option<bool>,
     /// `--running`: the pretended device's commit, `None` within for the release's own.
     pretend_running: Option<Option<[u8; 20]>>,
 }
@@ -575,6 +585,8 @@ impl App {
             updating: false,
             away: false,
             update_done: None,
+            lock_only: false,
+            pretend_locked: None,
             pretend_running: None,
         }
     }
@@ -593,6 +605,7 @@ impl App {
                 let wide = label.len() as f32 * 0.55 + 2.;
                 (Some(label), true, wide)
             }
+            Welcome::Lock(_) => (Some(update::LOCK_LABEL.to_string()), true, update::LOCK_LABEL.len() as f32 * 0.55 + 2.),
         };
         self.install_w = l.body * wide;
         self.ui.install = (self.screen == Screen::Welcome).then_some(label).flatten().map(|label| {
@@ -647,10 +660,14 @@ impl App {
             return Welcome::Install;
         }
         match (&self.running, &self.release) {
-            (Some(Ok(r)), Some(rel)) if r.installed => match update::standing(&r.commit, rel) {
-                Standing::Current => Welcome::Current(update::standing_words(&r.commit, rel, &self.known)),
-                Standing::Other | Standing::Unnamed => Welcome::Update { line: update::standing_words(&r.commit, rel, &self.known), label: update::update_label(rel) },
-            },
+            (Some(Ok(r)), Some(rel)) if r.installed => {
+                let line = update::offer_words(r, rel, &self.known);
+                match update::offer(r, rel) {
+                    Offer::Current => Welcome::Current(line),
+                    Offer::Lock => Welcome::Lock(line),
+                    Offer::Update => Welcome::Update { line, label: update::update_label(rel) },
+                }
+            }
             (None, Some(_)) if !self.pretend => Welcome::Reading,
             _ => Welcome::Install,
         }
@@ -660,7 +677,7 @@ impl App {
     fn button_live(&self) -> bool {
         match self.welcome() {
             Welcome::Install => self.device.seen(),
-            Welcome::Update { .. } => true,
+            Welcome::Update { .. } | Welcome::Lock(_) => true,
             Welcome::Reading | Welcome::Current(_) => false,
         }
     }
@@ -704,6 +721,27 @@ impl App {
         };
         if let (Some(doc), Some(j)) = (self.release_doc.clone(), self.job()) {
             run::update(j, doc, board);
+        }
+    }
+
+    /// The person pressed "Lock the bootloader" on the welcome of an installed device still unlocked: recorded, then the lock station the install ends with (run.rs `lock`: the restart into the bootloader thru the door, the request, the person's answer on the device's own screen, the read-back), on the board the door named.
+    fn start_lock(&mut self) {
+        note(&self.log, Ev::info("consent", "the person pressed {}").t(update::LOCK_LABEL).flag("lock", true));
+        self.lock_only = true;
+        let board = self.running.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.board.clone()).or_else(|| self.board.clone());
+        self.lock_board = board.clone();
+        self.go_to(Screen::Lock);
+        if self.pretend {
+            self.status = Some((install::LOCK_ASKS.into(), true));
+            return;
+        }
+        let Some(board) = board else {
+            self.stopped(Stop::Mismatch { step: "lock", why: "the ferros on this device does not name its board over USB, so its lock cannot be asked".into() });
+            return;
+        };
+        self.status = Some(("Restarting the device into its bootloader.".into(), false));
+        if let Some(j) = self.job() {
+            run::lock(j, board, LockYes::lock_pressed());
         }
     }
 
@@ -940,7 +978,12 @@ impl App {
                 self.finish();
             }
             Up::Lock(out) => match out {
-                Lock::Locked => self.finish(),
+                Lock::Locked => {
+                    if self.lock_only {
+                        self.update_done = Some(LOCKED.into());
+                    }
+                    self.finish()
+                }
                 // A no on the device's own screen is the person's answer: the run ends there, unlocked, as the CLI's does; another run asks again.
                 Lock::StillUnlocked => {
                     self.note_done = Some("Still unlocked: the lock was declined on the device's screen. ferros runs unlocked; run the installer again to lock it.".into());
@@ -973,7 +1016,7 @@ impl App {
                 self.go_to(Screen::Restarting);
             }
             Up::Updated(r) => {
-                let after = self.release.as_ref().map(|rel| update::after_words(&r.commit, rel, &self.known));
+                let after = self.release.as_ref().map(|rel| update::after_words(&r, rel, &self.known));
                 self.running = Some(Ok(r));
                 match after {
                     Some(Ok(words)) => {
@@ -1532,6 +1575,7 @@ impl FluorApp<G2t16> for App {
         if self.ui.install.as_mut().is_some_and(|b| b.take_click()) && self.button_live() {
             match self.welcome() {
                 Welcome::Update { .. } => self.start_update(),
+                Welcome::Lock(_) => self.start_lock(),
                 _ => self.start(),
             }
         }
@@ -1616,6 +1660,10 @@ impl FluorApp<G2t16> for App {
                         if let Some(n) = f.release.ordinal {
                             ev = ev.u("ordinal", n);
                         }
+                        // Each boot image's own commit, typed, so a device running one is named by this release's number too (runlog `releases_known`).
+                        for c in f.release.artefacts.iter().filter(|a| a.role == Role::Boot).filter_map(|a| a.built) {
+                            ev = ev.commit("built", &c);
+                        }
                         note(&self.log, ev);
                         match f.logo.as_deref().map(Mark::read) {
                             Some(Ok(m)) => {
@@ -1633,9 +1681,10 @@ impl FluorApp<G2t16> for App {
                             Ok(w) => note(&self.log, Ev::info("tool", "{}").t(w)),
                             Err(e) => note(&self.log, Ev::warn("tool", "the command line tool: {}").t(e)),
                         }
-                        // `--running` stands in for the door's answer: the pretended device installed, on husky, running the release's commit or the one named.
+                        // `--running` stands in for the door's answer: the pretended device installed, on husky, running the commit its boot image in this release was built at (`same`) or the one named, its lock as `--lock` says.
                         if let (true, Device::Ferros, Some(c)) = (self.pretend, &self.device, self.pretend_running) {
-                            self.running = Some(Ok(Running { commit: c.unwrap_or(f.release.commit), installed: true, board: Some(Board::husky()), words: "pretended".into(), phase: 0 }));
+                            let same = update::image_commit(&f.release, Some(&Board::husky()));
+                            self.running = Some(Ok(Running { commit: c.unwrap_or(same), installed: true, board: Some(Board::husky()), words: "pretended".into(), phase: 0, locked: self.pretend_locked }));
                         }
                         self.release = Some(f.release);
                         self.release_doc = Some(f.doc);
@@ -1711,7 +1760,7 @@ impl FluorApp<G2t16> for App {
         let mut warn_lines = match &welcome {
             Welcome::Install => wrap(text, ERASE_WARNING, &warn_style, l.w - 2. * l.margin),
             Welcome::Reading => wrap(text, "Asking the ferros on this device which release it runs.", &warn_style, l.w - 2. * l.margin),
-            Welcome::Current(line) | Welcome::Update { line, .. } => wrap(text, line, &warn_style, l.w - 2. * l.margin),
+            Welcome::Current(line) | Welcome::Update { line, .. } | Welcome::Lock(line) => wrap(text, line, &warn_style, l.w - 2. * l.margin),
         };
         if let (Welcome::Install, Some(s)) = (&welcome, &self.space) {
             warn_lines.extend(wrap(text, s, &warn_style, l.w - 2. * l.margin));
@@ -1719,6 +1768,7 @@ impl FluorApp<G2t16> for App {
         let sentence = match welcome {
             Welcome::Install => Some("This replaces all things Android, including any data you may have."),
             Welcome::Update { .. } => Some(UPDATE_SENTENCE),
+            Welcome::Lock(_) => Some(LOCK_SENTENCE),
             Welcome::Reading | Welcome::Current(_) => None,
         };
         let live = self.button_live();
@@ -2057,6 +2107,7 @@ fn main() {
     let mut stage: Option<String> = None;
     let mut device = Device::None;
     let mut running: Option<Option<[u8; 20]>> = None;
+    let mut locked: Option<bool> = None;
     let mut i = 1;
     while i < a.len() {
         match a[i].as_str() {
@@ -2087,8 +2138,20 @@ fn main() {
                     })))),
                 })
             }
+            // The pretended device's bootloader, as its door would say it.
+            "--lock" if i + 1 < a.len() => {
+                locked = match a[i + 1].as_str() {
+                    "locked" => Some(true),
+                    "unlocked" => Some(false),
+                    "unknown" => None,
+                    x => {
+                        eprintln!("ferros-flash-gui: `--lock {x}`? locked, unlocked or unknown");
+                        std::process::exit(2)
+                    }
+                }
+            }
             x => {
-                eprintln!("ferros-flash-gui: `{x}`? usage: ferros-flash-gui [--release <base>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop|update|approve|restarting|updated>] [--pretend <none|noaccess|android|bootloader|ferros>] [--running <same|commit hex>]");
+                eprintln!("ferros-flash-gui: `{x}`? usage: ferros-flash-gui [--release <base>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop|update|approve|restarting|updated>] [--pretend <none|noaccess|android|bootloader|ferros>] [--running <same|commit hex>] [--lock <locked|unlocked|unknown>]");
                 std::process::exit(2)
             }
         }
@@ -2117,6 +2180,7 @@ fn main() {
     let mut app = App::new(base, snap, Screen::Welcome, device, log);
     app.pretend = pretend;
     app.pretend_running = running;
+    app.pretend_locked = locked;
     if let Some(st) = &stage {
         app.pretend_stage(st);
     }

@@ -45,6 +45,10 @@ impl LockYes {
     pub fn install_pressed() -> LockYes {
         LockYes(())
     }
+    /// The window's Lock the bootloader, pressed by the person on the welcome of an installed device running the release's own image with its bootloader still unlocked (update.rs `Offer::Lock`): the lock the install ends with, owed since.
+    pub fn lock_pressed() -> LockYes {
+        LockYes(())
+    }
 }
 
 /// How long an ordinary command may take.

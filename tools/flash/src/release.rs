@@ -105,6 +105,9 @@ pub struct Artefact {
     pub platform: String,
     pub size: u64,
     pub blake3: [u8; 32],
+    /// The ferros commit the file was built at (git SHA-1, 20 bytes, `hs` as the release's own `commit`), when the publisher names it: a boot image's is the commit its kernel stamps (kernel build.rs) and its door reports, so a device running exactly this image is told apart from one behind it (update.rs `standing`); the release's own commit is the tools', which a publish of new tools moves past an image built earlier.
+    /// None for a file the publisher named none for, and in a release published before the field.
+    pub built: Option<[u8; 20]>,
 }
 
 impl Artefact {
@@ -194,6 +197,9 @@ impl Release {
             }
             s.set_uint("size", f.size);
             s.add_field("hash", VsfType::hb(f.blake3.to_vec()));
+            if let Some(c) = f.built {
+                s.add_field("built", VsfType::hs(c.to_vec()));
+            }
             b = b.add_section_direct(s);
         }
         for base in &self.bases {
@@ -251,6 +257,11 @@ impl Release {
                     platform: s.text("platform").unwrap_or("").to_string(),
                     size: s.uint("size").ok_or("artefact: no `size`")?,
                     blake3: s.bytes32("hash").ok_or("artefact: no 32-byte `hash`")?,
+                    built: match s.get_field("built").and_then(|f| f.values.first()) {
+                        None => None,
+                        Some(VsfType::hs(b)) if b.len() == 20 => Some(<[u8; 20]>::try_from(&b[..]).unwrap()),
+                        Some(_) => return Err("artefact: `built` is not a 20-byte commit (`hs`)".to_string()),
+                    },
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -320,6 +331,7 @@ mod tests {
                     platform: String::new(),
                     size: boot.len() as u64,
                     blake3: *blake3::hash(&boot).as_bytes(),
+                    built: Some([0x10; 20]),
                 },
                 Artefact {
                     role: Role::Tool,
@@ -328,6 +340,7 @@ mod tests {
                     platform: "windows-x86_64".into(),
                     size: 3,
                     blake3: *blake3::hash(b"exe").as_bytes(),
+                    built: None,
                 },
             ],
             bases: vec![Base {
@@ -361,6 +374,9 @@ mod tests {
             .check(&[8u8; 1 << 12])
             .is_err());
         assert!(back.find(Role::Boot, "husky", "").is_none());
+        // The boot image's commit, typed, apart from the release's own; a file named with none reads none.
+        assert_eq!(back.find(Role::Boot, "akita", "").unwrap().built, Some([0x10; 20]));
+        assert_eq!(back.find(Role::Tool, "", "windows-x86_64").unwrap().built, None);
         let base = back.base("akita").unwrap();
         assert!(base.is_build("CP2A.260805.005"));
         assert!(!base.is_build("CP3A.261005.005"));

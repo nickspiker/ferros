@@ -272,13 +272,51 @@ pub fn releases_known(dir: &Path) -> Vec<([u8; 20], u64)> {
             let Ok((_, end)) = vsf::VsfHeader::decode(&r.raw) else { continue };
             let mut at = end;
             let Ok(sec) = VsfSection::parse(&r.raw, &mut at) else { continue };
-            if let (Some(c), Some(n)) = (sec.bytes("commit").and_then(|b| <[u8; 20]>::try_from(b).ok()), sec.uint("ordinal")) {
+            let Some(n) = sec.uint("ordinal") else { continue };
+            // The release's own commit and each boot image's (`built`, one field an image: the commit a device running that image reports).
+            let built = sec.get_fields("built").into_iter().filter_map(|f| f.values.first()).filter_map(|v| v.as_bytes());
+            for c in sec.bytes("commit").into_iter().chain(built).filter_map(|b| <[u8; 20]>::try_from(b).ok()) {
                 out.retain(|(k, _)| k != &c);
                 out.push((c, n));
             }
         }
     }
     out
+}
+
+/// The bootloader's lock as this computer's runs last saw it on a device of `product`, for a ferros whose door does not say it (a kernel before the door's lock bits): Some(true) locked, Some(false) unlocked, None when no run here saw one.
+/// Read from the `lock` records (install.rs: the bootloader's `unlocked: yes` before the install, the lock station's read-back after the request), each for the product it names or, in a record from before the product rode on them, the product the run last named (the bootloader's `name` record).
+/// What it reads is a device of that board seen from this computer, not this device by its serial (the door gives none): the window says so when it acts on it.
+pub fn lock_seen(dir: &Path, product: &str) -> Option<bool> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return None };
+    let mut runs: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.to_string_lossy().ends_with(".log.vsf")).collect();
+    // The names are the runs' start times in hex, all the same width: their order is the runs' order.
+    runs.sort();
+    let mut seen = None;
+    for p in runs {
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let mut named = String::new();
+        for r in read(&bytes).0 {
+            let Ok((_, end)) = vsf::VsfHeader::decode(&r.raw) else { continue };
+            let mut at = end;
+            let Ok(sec) = VsfSection::parse(&r.raw, &mut at) else { continue };
+            if let Some(p) = sec.text("product") {
+                named = p.to_string();
+            }
+            if r.step != "lock" || named != product {
+                continue;
+            }
+            // A flag field present with its value: `unlocked` (the bootloader's getvar) or `locked` (the lock's read-back); one absent says nothing.
+            let has = |name: &str| sec.get_field(name).and_then(|f| f.values.first()).and_then(|v| v.as_u64()).map(|v| v != 0);
+            if let Some(u) = has("unlocked") {
+                seen = Some(!u);
+            }
+            if let Some(l) = has("locked") {
+                seen = Some(l);
+            }
+        }
+    }
+    seen
 }
 
 /// The newest run on this computer, the one a person most likely means.
@@ -389,6 +427,28 @@ mod tests {
         let mut m = RunLog::create(&d, (1 << 40) + 1, Ev::info("start", "y")).unwrap();
         m.append(&Ev::info("release", "the release is signed").commit("commit", &[4; 20]).u("ordinal", 0)).unwrap();
         assert_eq!(releases_known(&d), vec![([1; 20], 2), ([4; 20], 0)]);
+        // A release record naming its boot images' commits: each known by the release's number.
+        let mut n = RunLog::create(&d, (1 << 40) + 2, Ev::info("start", "z")).unwrap();
+        n.append(&Ev::info("release", "the release is signed").commit("commit", &[5; 20]).u("ordinal", 1).commit("built", &[6; 20]).commit("built", &[7; 20])).unwrap();
+        assert_eq!(releases_known(&d), vec![([1; 20], 2), ([4; 20], 0), ([5; 20], 1), ([6; 20], 1), ([7; 20], 1)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The lock as runs here last saw it a board: the bootloader's `unlocked` before an install (product from the run's `name` record, as 2026-12-06's run logged it), then the lock station's read-back naming its product; another board's records never count.
+    #[test]
+    fn lock_seen_by_earlier_runs() {
+        let d = scratch("lock");
+        assert_eq!(lock_seen(&d, "husky"), None);
+        let mut l = RunLog::create(&d, 1 << 40, Ev::info("start", "x")).unwrap();
+        l.append(&Ev::info("name", "found a Pixel 8 Pro").id("product", "husky")).unwrap();
+        l.append(&Ev::info("lock", "unlocked: yes").flag("unlocked", true)).unwrap();
+        assert_eq!(lock_seen(&d, "husky"), Some(false));
+        assert_eq!(lock_seen(&d, "akita"), None);
+        let mut m = RunLog::create(&d, (1 << 40) + 1, Ev::info("start", "y")).unwrap();
+        m.append(&Ev::info("lock", "unlocked after the request: no").flag("locked", true).id("product", "husky")).unwrap();
+        assert_eq!(lock_seen(&d, "husky"), Some(true));
+        m.append(&Ev::info("lock", "unlocked: no").flag("unlocked", false).id("product", "akita")).unwrap();
+        assert_eq!((lock_seen(&d, "husky"), lock_seen(&d, "akita")), (Some(true), Some(true)));
         let _ = std::fs::remove_dir_all(&d);
     }
 

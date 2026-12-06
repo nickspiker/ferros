@@ -126,10 +126,13 @@ pub struct State {
     pub development: bool,
     /// The board, when the door names it (a kernel from 2026-12-04 on always does).
     pub board: Option<Board>,
+    /// The bootloader's lock as ABL told this boot (state bits 6-7, the kernel's bootlock.rs `androidboot.vbmeta.device_state`): Some(true) locked, Some(false) unlocked.
+    /// None when the device does not know (a reload, no bootconfig) or does not say (a kernel before the bits, which sends zeros there).
+    pub locked: Option<bool>,
     pub words: String,
 }
 
-/// Read [0]'s answer: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita)][words].
+/// Read [0]'s answer: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita), 6-7 the bootloader's lock (0 not known, 1 locked, 2 unlocked, 3 not understood)][words].
 pub fn parse_state(r: &[u8]) -> Result<State, String> {
     if r.len() < 2 {
         return Err(format!("an answer of A#{} bytes: a kernel without the install door", r.len()));
@@ -140,7 +143,12 @@ pub fn parse_state(r: &[u8]) -> Result<State, String> {
         2 => Some(Board::Akita),
         _ => None,
     };
-    Ok(State { open: r[0] == 0, ferros_partition: b & 1 != 0, vault: b & 2 != 0, init: b & 4 != 0, development: b & 8 != 0, board, words: String::from_utf8_lossy(&r[2..]).into_owned() })
+    let locked = match b >> 6 {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    };
+    Ok(State { open: r[0] == 0, ferros_partition: b & 1 != 0, vault: b & 2 != 0, init: b & 4 != 0, development: b & 8 != 0, board, locked, words: String::from_utf8_lossy(&r[2..]).into_owned() })
 }
 
 /// Read [0]: answered whatever the door's state.
@@ -465,6 +473,11 @@ mod tests {
         let s = parse_state(&[1, 0b0001_0111]).unwrap();
         assert_eq!((s.open, s.init, s.board), (false, true, Some(Board::Husky)));
         assert_eq!(parse_state(&[0, 0b0010_0000]).unwrap().board, Some(Board::Akita));
+        // The lock in bits 6-7: a kernel before them sends zeros (not said), 1 locked, 2 unlocked, 3 a value ABL gave that the kernel did not understand.
+        assert_eq!(parse_state(&[1, 0b0001_0111]).unwrap().locked, None);
+        assert_eq!(parse_state(&[1, 0b0101_0111]).unwrap().locked, Some(true));
+        assert_eq!(parse_state(&[1, 0b1001_0111]).unwrap().locked, Some(false));
+        assert_eq!(parse_state(&[1, 0b1101_0111]).unwrap().locked, None);
         let p = parse_processes(&[1, 0, 3, b'u', b's', b'b', 3, 1, 1, b'x']).unwrap();
         assert_eq!(p, [Process { state: 1, kist: false, name: "usb".into() }, Process { state: 3, kist: true, name: "x".into() }]);
         assert!(parse_processes(&[1, 0, 4, b'u']).is_err());

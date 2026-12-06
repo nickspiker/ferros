@@ -5,8 +5,10 @@
 # Files named by their BLAKE3 never change, so they are cached for good; the installers and the fixed-name executables change with every publish, so they go up with `no-cache` (an edge holding an old executable beside a new installer would fail every install's hash check).
 # Boot images: FERROS_FLASH_BOOT_<BOARD>=<whole signed boot partition image> adds one; the owner's rule (2026-11-24) is that only production builds are hosted, with every Android path compiled out, so the channel is `production` only when every image given is one, else `development`.
 # FERROS_FLASH_COMMIT names the commit when building outside a checkout (a scratch export).
+# Each boot image's own commit goes into the release as its artefact's `built` (the window's "up to date" compares the device's running commit with it, never with the release's commit, which is the tools'; the owner's run, 2026-12-06: a release at f06ae541 offered its own 10ecf136 image to a device running it): FERROS_FLASH_BOOT_<BOARD>_COMMIT when it is named, else the image's directory, keys/<board>/images/production-<commit>/, read for it; either resolved to the full 40 hex digits with git (a full commit taken as it is outside a checkout).
+# `release make` checks the image carries that commit's stamp and stops when it does not.
 # The installer's files (docs/FLASHER.md "The installer"): each board's base (the Google build ferros is validated against: Google's URL, the SHA-256 Google's page lists, the size, checked here against what Google serves); the ferros AVB key's public blob for avb_custom_key, made from keys/avb.vsf by path (FERROS_AVB_KEY), never copied; FERROS_FLASH_VBMETA_<BOARD>=<vbmeta signed with the ferros key for the base build> (tools/mkimg avb-sign) when one is made; FERROS_FLASH_CAPSULES_<BOARD>=<a directory of system process images, <name>.bin (tools/production-capsules.sh)>, each signed here into a capsule with the ferros key by path (the key FERROS_KEY names, the release's own; owner, 2026-12-04: a production kernel runs native code only when the ferros key signed it), and any <name>.capsule.vsf made already (a masked build, sealed thru the door) taken as it is; each stored under its name by the installer, `init` last. `release make` refuses any capsule a production kernel would refuse.
-# Usage: [FERROS_FLASH_ORDINAL=n] [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img] [FERROS_FLASH_VBMETA_AKITA=img] [FERROS_FLASH_CAPSULES_AKITA=dir] tools/flash/publish.sh [--upload]
+# Usage: [FERROS_FLASH_ORDINAL=n] [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img [FERROS_FLASH_BOOT_AKITA_COMMIT=commit]] [FERROS_FLASH_VBMETA_AKITA=img] [FERROS_FLASH_CAPSULES_AKITA=dir] tools/flash/publish.sh [--upload]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 BASE=${FERROS_FLASH_BASE:-https://get.ferros.org}
@@ -63,7 +65,26 @@ FILES=(--file tool - windows-x86_64 ferros-flash.exe "$OUT/ferros-flash-windows-
        --file logo - - logo assets/logo.vsf)
 for b in akita husky; do
     v=FERROS_FLASH_BOOT_${b^^}
-    [ -n "${!v:-}" ] && FILES+=(--file boot "$b" - boot "${!v}")
+    if [ -n "${!v:-}" ]; then
+        FILES+=(--file boot "$b" - boot "${!v}")
+        cv=FERROS_FLASH_BOOT_${b^^}_COMMIT
+        built=${!cv:-}
+        how="named by $cv"
+        if [ -z "$built" ]; then
+            dir=$(basename "$(dirname "$(readlink -f "${!v}")")")
+            case $dir in
+                production-*) built=${dir#production-}; how="read from its directory $dir" ;;
+                *) echo "the $b boot image ${!v} is not in a production-<commit> directory: name the commit it was built at with $cv"; exit 1 ;;
+            esac
+        fi
+        full=$(git rev-parse --verify -q "$built^{commit}" 2>/dev/null || true)
+        if [ -z "$full" ]; then
+            [[ $built =~ ^[0-9a-fA-F]{40}$ ]] || { echo "the $b boot image's commit $built ($how) is not a commit of this checkout: name the full 40 hex digits with $cv"; exit 1; }
+            full=${built,,}
+        fi
+        FILES+=(--built "$b" "$full")
+        echo "== $b: boot image built at $full ($how)"
+    fi
     v=FERROS_FLASH_VBMETA_${b^^}
     [ -n "${!v:-}" ] && FILES+=(--file vbmeta "$b" - vbmeta "${!v}")
     v=FERROS_FLASH_CAPSULES_${b^^}

@@ -17,6 +17,8 @@ pub struct DoorState {
     pub init: bool,
     /// The board the door names (its state bits 4-5), so a device found running ferros needs no question; None from a door that names none.
     pub board: Option<crate::board::Board>,
+    /// The bootloader's lock as the device's bootloader told this boot (state bits 6-7): Some(true) locked, Some(false) unlocked, None not known or not said (a kernel before the bits).
+    pub locked: Option<bool>,
     pub words: String,
 }
 
@@ -178,7 +180,7 @@ impl Door for LinkDoor {
     fn state(&mut self) -> Result<DoorState, DoorError> {
         let s = self.rt.block_on(ferros_link::door::state(&self.link)).map_err(link_err)?;
         let board = s.board.and_then(|b| crate::board::Board::for_product(b.product()));
-        Ok(DoorState { open: s.open, ferros_partition: s.ferros_partition, vault: s.vault, init: s.init, board, words: format!("{}{}", s.words, if s.development { " (the development override)" } else { "" }) })
+        Ok(DoorState { open: s.open, ferros_partition: s.ferros_partition, vault: s.vault, init: s.init, board, locked: s.locked, words: format!("{}{}", s.words, if s.development { " (the development override)" } else { "" }) })
     }
     fn read_part(&mut self, name: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, DoorError> {
         self.rt.block_on(ferros_link::door::read_part(&self.link, name, progress)).map_err(link_err)

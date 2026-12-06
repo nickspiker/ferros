@@ -800,13 +800,14 @@ fn release_cmd(a: &[String]) {
             println!("channel {}, commit {}, ordinal {ordinal}", r.channel, hex(&r.commit));
             for f in &r.artefacts {
                 println!(
-                    "  {:?}\t{}\t{}\t{}\tA#{}\t{}",
+                    "  {:?}\t{}\t{}\t{}\tA#{}\t{}{}",
                     f.role,
                     f.name,
                     f.board,
                     f.platform,
                     f.size,
-                    f.file_name()
+                    f.file_name(),
+                    f.built.map_or(String::new(), |c| format!("\tbuilt at {}", hex(&c)))
                 );
             }
             for b in &r.bases {
@@ -832,12 +833,21 @@ mod publish {
     use super::*;
     use ferros_flash::release::{Artefact, Role};
 
-    /// `release make --channel <c> --commit <hex40> --ordinal <A#n> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --base <board> <build> <url> <sha256 hex> <size> ...`
+    /// `release make --channel <c> --commit <hex40> --ordinal <A#n> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --built <board> <hex40> ... --base <board> <build> <url> <sha256 hex> <size> ...`
     /// Each file is hashed here and copied to `<out dir>/<blake3 hex>`, the name the host serves it under.
     pub fn make(a: &[String]) {
+        // A git commit, the full 40 hex digits: the release's own, and each boot image's.
+        fn commit_of(h: &str, what: &str) -> [u8; 20] {
+            // WHY: the argument is the publisher's typing; slicing it two bytes at a time needs 40 ASCII bytes, and anything else is refused by name rather than by a panic.
+            if h.len() != 40 || !h.is_ascii() {
+                die(format!("{what} {h}: the full 40 hex git SHA-1"));
+            }
+            core::array::from_fn(|k| u8::from_str_radix(&h[2 * k..2 * k + 2], 16).unwrap_or_else(|_| die(format!("{what} {h}: the full 40 hex git SHA-1"))))
+        }
         let (mut channel, mut commit, mut ordinal, mut key, mut out) = (None, None, None, None, None);
         let mut files = Vec::new();
         let mut bases = Vec::new();
+        let mut built: Vec<(String, [u8; 20])> = Vec::new();
         let mut i = 0;
         while i < a.len() {
             match a[i].as_str() {
@@ -849,6 +859,12 @@ mod publish {
                 "--file" if i + 5 < a.len() => {
                     files.push(a[i + 1..i + 6].to_vec());
                     i += 6;
+                    continue;
+                }
+                // The commit a board's boot image was built at (publish.sh: FERROS_FLASH_BOOT_<BOARD>_COMMIT, or its production-<commit> directory), set on that board's boot artefact as `built`.
+                "--built" if i + 2 < a.len() => {
+                    built.push((a[i + 1].clone(), commit_of(&a[i + 2], "--built")));
+                    i += 3;
                     continue;
                 }
                 "--base" if i + 5 < a.len() => {
@@ -873,19 +889,14 @@ mod publish {
         else {
             die("release make needs --channel --commit --ordinal --key --out")
         };
-        let commit: [u8; 20] = (0..20)
-            .map(|k| {
-                u8::from_str_radix(commit.get(2 * k..2 * k + 2).unwrap_or("zz"), 16)
-                    .unwrap_or_else(|_| die("--commit is the full 40 hex git SHA-1"))
-            })
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        let commit = commit_of(&commit, "--commit");
         let dir = std::path::Path::new(&out)
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_default();
         let mut artefacts = Vec::new();
+        // Each artefact's source path, beside it, for the `--built` check.
+        let mut paths: Vec<String> = Vec::new();
         for f in files {
             let role = match f[0].as_str() {
                 "tool" => Role::Tool,
@@ -918,11 +929,22 @@ mod publish {
                 name: f[3].clone(),
                 size: bytes.len() as u64,
                 blake3: *blake3::hash(&bytes).as_bytes(),
+                built: None,
             };
             let to = dir.join(art.file_name());
             std::fs::write(&to, &bytes).unwrap_or_else(|e| die(format!("{}: {e}", to.display())));
             println!("{}\t{}", art.file_name(), art.name);
             artefacts.push(art);
+            paths.push(f[4].clone());
+        }
+        // Each named commit checked against the image itself: a production kernel stamps its commit's 20 bytes into its image (kernel build.rs, update.rs `COMMIT`), so an image not carrying them was built at another commit (a directory named wrong), and the publish stops.
+        for (board, c) in &built {
+            let Some((f, path)) = artefacts.iter_mut().zip(&paths).find(|(f, _)| f.role == Role::Boot && &f.board == board) else { die(format!("--built {board}: the release has no boot image for {board}")) };
+            if !read(path).windows(20).any(|w| w == c) {
+                die(format!("--built {board} {}: {path} does not carry that commit's stamp, so its kernel was built at another commit", hex(c)));
+            }
+            f.built = Some(*c);
+            println!("{}\tboot for {board}, built at {} (its stamp found in the image)", f.file_name(), hex(c));
         }
         let (_label, mut seed) =
             ferros_kist::secret::read(&read(&key)).unwrap_or_else(|e| die(format!("{key}: {e}")));

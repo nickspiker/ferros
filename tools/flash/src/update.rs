@@ -137,14 +137,20 @@ pub fn version(r: &Release) -> String {
     }
 }
 
-/// The version of the ferros a device runs, from the commit its door names: the door says only the commit (the kernel's build stamps COMMIT; the ordinal is given at the publish, after the kernel is built, so the kernel cannot name it until the publish's number goes into its build), so the commit is matched against the fetched release's and then against the releases this computer's runs have read (runlog `releases_known`: the one the device was installed or updated from here), and said as a commit when no number is known.
-pub fn named(running: &[u8; 20], release: &Release, known: &[([u8; 20], u64)]) -> String {
-    if running == &release.commit {
+/// The commit the release's boot image for `board` was built at, the one a device running that image reports thru its door: the boot artefact's `built` (publish.sh, release.rs), else the release's own commit for a release published before the field.
+/// The release's commit is the tools' (the owner's run, 2026-12-06: a release at f06ae541 carried the image built at 10ecf136), so the fallback can offer a device the image it runs; the device's own check then refuses it as the image it runs, and nothing is written.
+pub fn image_commit(release: &Release, board: Option<&Board>) -> [u8; 20] {
+    board.and_then(|b| release.find(Role::Boot, &b.product, "")).and_then(|a| a.built).unwrap_or(release.commit)
+}
+
+/// The version of the ferros a device runs, from the commit its door names: the door says only the commit (the kernel's build stamps COMMIT; the ordinal is given at the publish, after the kernel is built, so the kernel cannot name it until the publish's number goes into its build), so the commit is matched against the fetched release's boot image for the device's board (`image_commit`) and then against the releases this computer's runs have read (runlog `releases_known`: the one the device was installed or updated from here, by its own commit and its boot images'), and said as a commit when no number is known.
+pub fn named(r: &Running, release: &Release, known: &[([u8; 20], u64)]) -> String {
+    if r.commit == image_commit(release, r.board.as_ref()) {
         return version(release);
     }
-    match known.iter().rev().find(|(c, _)| c == running) {
+    match known.iter().rev().find(|(c, _)| c == &r.commit) {
         Some((_, n)) => ordinal_words(*n),
-        None => commit_words(running),
+        None => commit_words(&r.commit),
     }
 }
 
@@ -157,6 +163,8 @@ pub struct Running {
     pub board: Option<Board>,
     pub words: String,
     pub phase: u8,
+    /// The bootloader's lock: the door's word (its state bits 6-7) when it says, else what this computer's runs last saw of a device of this board (runlog `lock_seen`, filled in by the window), else None.
+    pub locked: Option<bool>,
 }
 
 /// The ferros on the cable read thru its door (Read [0], then the updater's Read [11], whose record carries the running kernel's commit whatever the phase); a record into the run's log.
@@ -165,14 +173,23 @@ pub fn running(door: &mut dyn Door, r: &mut dyn Report) -> Result<Running, Stop>
     let st = door.state()?;
     let installed = install::resume(&st) == Resume::Installed;
     let up = door.update_state()?;
-    r.ev(Ev::info("version", "the ferros on the device: commit {}, {}; the door: {}").t(&commit_words(&up.running)).t(if installed { "installed" } else { "not installed" }).t(&st.words).commit("commit", &up.running).flag("installed", installed).u("phase", up.phase as u64));
-    Ok(Running { commit: up.running, installed, board: st.board, words: st.words, phase: up.phase })
+    let lock = match st.locked {
+        Some(true) => "locked",
+        Some(false) => "unlocked",
+        None => "not said",
+    };
+    let mut ev = Ev::info("version", "the ferros on the device: commit {}, {}; its bootloader: {}; the door: {}").t(&commit_words(&up.running)).t(if installed { "installed" } else { "not installed" }).t(lock).t(&st.words).commit("commit", &up.running).flag("installed", installed).u("phase", up.phase as u64);
+    if let Some(l) = st.locked {
+        ev = ev.flag("locked", l);
+    }
+    r.ev(ev);
+    Ok(Running { commit: up.running, installed, board: st.board, words: st.words, phase: up.phase, locked: st.locked })
 }
 
 /// Where the ferros on the device stands against the release.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Standing {
-    /// The release's own commit: nothing to update.
+    /// The commit the release's boot image for its board was built at (`image_commit`): nothing to update.
     Current,
     /// Another commit: the release is offered.
     /// Commits do not order, so this says other, never older; the device's own check refuses an image whose rollback index is below the running one's.
@@ -181,13 +198,47 @@ pub enum Standing {
     Unnamed,
 }
 
-pub fn standing(running: &[u8; 20], release: &Release) -> Standing {
-    if running == &[0; 20] {
+pub fn standing(r: &Running, release: &Release) -> Standing {
+    if r.commit == [0; 20] {
         Standing::Unnamed
-    } else if running == &release.commit {
+    } else if r.commit == image_commit(release, r.board.as_ref()) {
         Standing::Current
     } else {
         Standing::Other
+    }
+}
+
+/// What the welcome offers an installed device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Offer {
+    /// Up to date and locked (or its lock not known, or this release unable to lock its board): the line, no button.
+    Current,
+    /// Up to date and its bootloader unlocked, the release carrying the ferros-signed vbmeta its lock needs: "Lock the bootloader", the lock station the install ends with.
+    /// Offered only on the release's own image: that image is signed with the ferros key, so the locked bootloader starts it; an image this computer cannot vouch for (another commit, a development build) is updated first, and the lock is offered on the release's image after.
+    Lock,
+    /// Behind the release (or a development build): "Update to ...".
+    Update,
+}
+
+/// The welcome's choice for an installed device (`r`, its lock filled in): the lock first when it is up to date and still unlocked, else up to date, else the update.
+pub fn offer(r: &Running, release: &Release) -> Offer {
+    let can_lock = r.board.as_ref().is_some_and(|b| release.find(Role::Vbmeta, &b.product, "").is_some());
+    match standing(r, release) {
+        Standing::Current if r.locked == Some(false) && can_lock => Offer::Lock,
+        Standing::Current => Offer::Current,
+        Standing::Other | Standing::Unnamed => Offer::Update,
+    }
+}
+
+/// The button the lock is offered under.
+pub const LOCK_LABEL: &str = "Lock the bootloader";
+
+/// The welcome's line for the choice (`offer`): the standing's words, and for a device still unlocked, that it is.
+pub fn offer_words(r: &Running, release: &Release, known: &[([u8; 20], u64)]) -> String {
+    match offer(r, release) {
+        Offer::Lock => format!("ferros {} is on this device; its bootloader is still unlocked.", version_channel(release)),
+        Offer::Update if r.locked == Some(false) => format!("{} Its bootloader is still unlocked; the lock is offered once this release runs.", standing_words(r, release, known)),
+        Offer::Current | Offer::Update => standing_words(r, release, known),
     }
 }
 
@@ -200,10 +251,10 @@ fn version_channel(release: &Release) -> String {
 }
 
 /// The welcome's line for a device running ferros: up to date, or what it runs and what the release is (`named` for the running one, `known` the releases this computer's runs have read).
-pub fn standing_words(running: &[u8; 20], release: &Release, known: &[([u8; 20], u64)]) -> String {
-    match standing(running, release) {
+pub fn standing_words(r: &Running, release: &Release, known: &[([u8; 20], u64)]) -> String {
+    match standing(r, release) {
         Standing::Current => format!("ferros {} is on this device, up to date.", version_channel(release)),
-        Standing::Other => format!("ferros {} is on this device; this release is {}.", named(running, release, known), version(release)),
+        Standing::Other => format!("ferros {} is on this device; this release is {}.", named(r, release, known), version(release)),
         Standing::Unnamed => format!("A development build of ferros that names no commit is on this device; this release is {}.", version(release)),
     }
 }
@@ -214,10 +265,10 @@ pub fn update_label(release: &Release) -> String {
 }
 
 /// The device back on USB after the restart, read again: the release's commit running, its words; any other, the device fell back to the slot it had (its bootloader found the new one would not start), and that is said.
-pub fn after_words(running: &[u8; 20], release: &Release, known: &[([u8; 20], u64)]) -> Result<String, String> {
-    match standing(running, release) {
+pub fn after_words(r: &Running, release: &Release, known: &[([u8; 20], u64)]) -> Result<String, String> {
+    match standing(r, release) {
         Standing::Current => Ok(format!("ferros {} is running on this device.", version_channel(release))),
-        _ => Err(format!("the device came back running {}, not this release's {}: the new slot did not start, and the device went back to the slot it had", named(running, release, known), version(release))),
+        _ => Err(format!("the device came back running {}, not this release's {}: the new slot did not start, and the device went back to the slot it had", named(r, release, known), version(release))),
     }
 }
 
@@ -262,17 +313,32 @@ mod standing_tests {
         Release { channel: "production".into(), made: 0, commit, ordinal: Some(3), artefacts: vec![], bases: vec![] }
     }
 
-    /// An installed device's door made of memory: shut, naming husky, its updater answering `phase` and this kernel's commit; `rebooted` set by a restart.
+    fn artefact(role: Role, board: &str, built: Option<[u8; 20]>) -> crate::release::Artefact {
+        crate::release::Artefact { role, name: "x".into(), board: board.into(), platform: String::new(), size: 1, blake3: [0; 32], built }
+    }
+
+    /// A release as publish.sh now makes one: its own commit the tools' (`tools`), husky's boot image built at `image`, and husky's ferros-signed vbmeta (so the lock can be offered).
+    fn release_built(tools: [u8; 20], image: [u8; 20]) -> Release {
+        Release { artefacts: vec![artefact(Role::Boot, "husky", Some(image)), artefact(Role::Vbmeta, "husky", None)], ..release(tools) }
+    }
+
+    /// What the door read of an installed husky running `commit`, its lock as given.
+    fn ran(commit: [u8; 20], locked: Option<bool>) -> Running {
+        Running { commit, installed: true, board: Some(Board::husky()), words: String::new(), phase: phase::NONE, locked }
+    }
+
+    /// An installed device's door made of memory: shut, naming husky and its lock, its updater answering `phase` and this kernel's commit; `rebooted` set by a restart.
     struct Shut {
         commit: [u8; 20],
         phase: u8,
         updater: bool,
         rebooted: bool,
+        locked: Option<bool>,
     }
 
     impl Door for Shut {
         fn state(&mut self) -> Result<DoorState, DoorError> {
-            Ok(DoorState { open: false, ferros_partition: true, vault: true, init: true, board: Some(Board::husky()), words: "shut: installed".into() })
+            Ok(DoorState { open: false, ferros_partition: true, vault: true, init: true, board: Some(Board::husky()), locked: self.locked, words: "shut: installed".into() })
         }
         fn read_part(&mut self, _: &str, _: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, DoorError> {
             Err("not here".into())
@@ -317,7 +383,7 @@ mod standing_tests {
     }
 
     fn shut(commit: [u8; 20], phase: u8) -> Shut {
-        Shut { commit, phase, updater: true, rebooted: false }
+        Shut { commit, phase, updater: true, rebooted: false, locked: None }
     }
 
     /// The running commit read thru the door, installed, its board named, a version record in the log.
@@ -325,8 +391,11 @@ mod standing_tests {
     fn running_read() {
         let mut q = Quiet(vec![]);
         let r = running(&mut shut([0xAB; 20], phase::NONE), &mut q).unwrap();
-        assert_eq!((r.commit, r.installed, r.board.map(|b| b.product)), ([0xAB; 20], true, Some("husky".to_string())));
+        assert_eq!((r.commit, r.installed, r.board.map(|b| b.product), r.locked), ([0xAB; 20], true, Some("husky".to_string()), None));
         assert_eq!(q.0, vec!["version"]);
+        // The lock as the door says it (state bits 6-7).
+        let r = running(&mut Shut { locked: Some(false), ..shut([0xAB; 20], phase::NONE) }, &mut q).unwrap();
+        assert_eq!(r.locked, Some(false));
         assert_eq!(commit_words(&r.commit), "G#ABABABAB");
         let old = &mut Shut { updater: false, ..shut([0; 20], phase::NONE) };
         assert_eq!(running(old, &mut q), Err(Stop::Door(DoorError::Said("this door has no A/B updater".into()))));
@@ -349,19 +418,71 @@ mod standing_tests {
         let mut c = [0x5A; 20];
         c[..4].copy_from_slice(&[0x10, 0x2E, 0xCF, 0x13]);
         let rel = release(c);
-        assert_eq!(standing(&c, &rel), Standing::Current);
-        assert_eq!(standing_words(&c, &rel, &[]), "ferros Ter (A#3) is on this device, up to date.");
-        assert_eq!(standing(&[0x11; 20], &rel), Standing::Other);
-        assert_eq!(standing_words(&[0x11; 20], &rel, &[]), "ferros G#11111111 is on this device; this release is Ter (A#3).");
-        assert_eq!(standing_words(&[0x11; 20], &rel, &[([0x22; 20], 1), ([0x11; 20], 2)]), "ferros Zilor (A#2) is on this device; this release is Ter (A#3).");
-        assert_eq!(standing(&[0; 20], &rel), Standing::Unnamed);
-        assert!(standing_words(&[0; 20], &rel, &[]).ends_with("this release is Ter (A#3)."));
+        let at = |c: [u8; 20]| ran(c, None);
+        assert_eq!(standing(&at(c), &rel), Standing::Current);
+        assert_eq!(standing_words(&at(c), &rel, &[]), "ferros Ter (A#3) is on this device, up to date.");
+        assert_eq!(standing(&at([0x11; 20]), &rel), Standing::Other);
+        assert_eq!(standing_words(&at([0x11; 20]), &rel, &[]), "ferros G#11111111 is on this device; this release is Ter (A#3).");
+        assert_eq!(standing_words(&at([0x11; 20]), &rel, &[([0x22; 20], 1), ([0x11; 20], 2)]), "ferros Zilor (A#2) is on this device; this release is Ter (A#3).");
+        assert_eq!(standing(&at([0; 20]), &rel), Standing::Unnamed);
+        assert!(standing_words(&at([0; 20]), &rel, &[]).ends_with("this release is Ter (A#3)."));
         assert_eq!(update_label(&rel), "Update to Ter (A#3)");
-        assert_eq!(after_words(&c, &rel, &[]), Ok("ferros Ter (A#3) is running on this device.".into()));
-        assert!(after_words(&[0x11; 20], &rel, &[]).unwrap_err().starts_with("the device came back running G#11111111, not this release's Ter (A#3)"));
+        assert_eq!(after_words(&at(c), &rel, &[]), Ok("ferros Ter (A#3) is running on this device.".into()));
+        assert!(after_words(&at([0x11; 20]), &rel, &[]).unwrap_err().starts_with("the device came back running G#11111111, not this release's Ter (A#3)"));
         let old = Release { ordinal: None, ..rel };
-        assert_eq!(standing_words(&c, &old, &[]), "ferros G#102ECF13 (production) is on this device, up to date.");
+        assert_eq!(standing_words(&at(c), &old, &[]), "ferros G#102ECF13 (production) is on this device, up to date.");
         assert_eq!(update_label(&old), "Update to G#102ECF13");
+    }
+
+    /// The owner's run, 2026-12-06: a release whose own commit (the tools', f06ae541) is past its boot image's (10ecf136), the device running that image. Compared with the image's commit it is up to date; with the release's, as before the field, it was offered its own image and the device refused it.
+    #[test]
+    fn up_to_date_by_the_image_not_the_release() {
+        let (tools, image) = ([0xF0; 20], [0x10; 20]);
+        let rel = release_built(tools, image);
+        assert_eq!(image_commit(&rel, Some(&Board::husky())), image);
+        assert_eq!(standing(&ran(image, Some(true)), &rel), Standing::Current);
+        assert_eq!(standing(&ran(tools, Some(true)), &rel), Standing::Other);
+        assert_eq!(offer_words(&ran(image, Some(true)), &rel, &[]), "ferros Ter (A#3) is on this device, up to date.");
+        assert_eq!(after_words(&ran(image, None), &rel, &[]), Ok("ferros Ter (A#3) is running on this device.".into()));
+        // A board the release has no image for, or none named, falls back to the release's commit; so does a release before the field.
+        assert_eq!(image_commit(&rel, Some(&Board::akita())), tools);
+        assert_eq!(image_commit(&rel, None), tools);
+        assert_eq!(image_commit(&release(tools), Some(&Board::husky())), tools);
+        // A run here that read this release names the image's commit by its number (runlog `releases_known` keeps both).
+        let newer = release_built([0xF1; 20], [0x20; 20]);
+        assert_eq!(named(&ran(image, None), &newer, &[(tools, 3), (image, 3)]), "Ter (A#3)");
+    }
+
+    /// The choice: up to date and unlocked is offered the lock (when the release can lock the board), up to date and locked or not known shows the line alone, behind is offered the update whatever its lock, the lock then offered on the release's own image.
+    #[test]
+    fn the_choice() {
+        let (tools, image) = ([0xF0; 20], [0x10; 20]);
+        let rel = release_built(tools, image);
+        assert_eq!(offer(&ran(image, Some(false)), &rel), Offer::Lock);
+        assert_eq!(offer_words(&ran(image, Some(false)), &rel, &[]), "ferros Ter (A#3) is on this device; its bootloader is still unlocked.");
+        assert_eq!(offer(&ran(image, Some(true)), &rel), Offer::Current);
+        assert_eq!(offer(&ran(image, None), &rel), Offer::Current);
+        assert_eq!(offer(&ran([0x11; 20], Some(true)), &rel), Offer::Update);
+        assert_eq!(offer(&ran([0x11; 20], Some(false)), &rel), Offer::Update);
+        assert_eq!(offer_words(&ran([0x11; 20], Some(false)), &rel, &[]), "ferros G#11111111 is on this device; this release is Ter (A#3). Its bootloader is still unlocked; the lock is offered once this release runs.");
+        assert_eq!(offer(&ran([0; 20], Some(false)), &rel), Offer::Update);
+        // A release with no ferros-signed vbmeta for the board cannot lock it: the line alone.
+        let no_vbmeta = Release { artefacts: vec![artefact(Role::Boot, "husky", Some(image))], ..release(tools) };
+        assert_eq!(offer(&ran(image, Some(false)), &no_vbmeta), Offer::Current);
+        assert_eq!(LOCK_LABEL, "Lock the bootloader");
+    }
+
+    /// The choice from the mock door: its state's lock bits and its updater's commit read thru `running`, then offered.
+    #[test]
+    fn the_choice_thru_the_door() {
+        let rel = release_built([0xF0; 20], [0x10; 20]);
+        let mut q = Quiet(vec![]);
+        let mut d = Shut { locked: Some(false), ..shut([0x10; 20], phase::NONE) };
+        assert_eq!(offer(&running(&mut d, &mut q).unwrap(), &rel), Offer::Lock);
+        d.locked = Some(true);
+        assert_eq!(offer(&running(&mut d, &mut q).unwrap(), &rel), Offer::Current);
+        d.commit = [0x0F; 20];
+        assert_eq!(offer(&running(&mut d, &mut q).unwrap(), &rel), Offer::Update);
     }
 
     /// The restart is sent only once the update is written (DONE); while it waits for the approve or is writing, the words say so and nothing is sent; a refused update stops with the device's words.
@@ -417,7 +538,7 @@ mod tests {
             made: vsf::eagle_time_oscillations(),
             commit: [0x5A; 20],
             ordinal: Some(2),
-            artefacts: vec![Artefact { role: Role::Boot, name: "boot".into(), board: "husky".into(), platform: String::new(), size: image.len() as u64, blake3: *blake3::hash(image).as_bytes() }],
+            artefacts: vec![Artefact { role: Role::Boot, name: "boot".into(), board: "husky".into(), platform: String::new(), size: image.len() as u64, blake3: *blake3::hash(image).as_bytes(), built: Some([0x5A; 20]) }],
             bases: vec![],
         }
         .sign(seed)

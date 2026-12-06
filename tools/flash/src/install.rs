@@ -332,7 +332,7 @@ pub fn bootloader<T: Transport>(fb: &mut Fastboot<T>, serial: &str, r: &mut dyn 
     }
     r.ev(ev);
     let unlocked = fb.unlocked().map_err(phone("lock"))?;
-    r.ev(Ev::info("lock", "unlocked: {}").t(if unlocked { "yes" } else { "no" }).flag("unlocked", unlocked));
+    r.ev(Ev::info("lock", "unlocked: {}").t(if unlocked { "yes" } else { "no" }).flag("unlocked", unlocked).id("product", &board.product));
     if unlocked {
         return Ok(Bootloader::Unlocked { board });
     }
@@ -844,13 +844,16 @@ pub fn lock<T: Transport>(fb: &mut Fastboot<T>, release: &Release, yes: fastboot
         r.ev(Ev::warn("lock", "{}").t(&why));
         return Ok(Lock::NotReady(why));
     }
+    // Each record names the board's product, so a later run here knows how it left a device of this board (runlog `lock_seen`).
+    let product = fb.board.product.clone();
     if !fb.unlocked().map_err(phone("lock"))? {
+        r.ev(Ev::info("lock", "the bootloader is locked already: nothing sent").flag("locked", true).id("product", &product));
         return Ok(Lock::Locked);
     }
-    r.ev(Ev::info("lock", "the person said yes: sent flashing lock"));
+    r.ev(Ev::info("lock", "the person said yes: sent flashing lock").id("product", &product));
     fb.lock(yes).map_err(phone("lock"))?;
     let locked = !fb.unlocked().map_err(phone("lock"))?;
-    r.ev(Ev::info("lock", "unlocked after the request: {}").t(if locked { "no" } else { "yes" }).flag("locked", locked));
+    r.ev(Ev::info("lock", "unlocked after the request: {}").t(if locked { "no" } else { "yes" }).flag("locked", locked).id("product", &product));
     Ok(if locked { Lock::Locked } else { Lock::StillUnlocked })
 }
 
@@ -1081,7 +1084,7 @@ mod tests {
         let files = [("init", cap("masked", [9; 32])), ("touch", cap("masked", [9; 32])), ("display", cap("aarch64", [9; 32]))];
         let mut artefacts = Vec::new();
         for (name, bytes) in &files {
-            let a = Artefact { role: Role::Capsule, name: name.to_string(), board: "akita".into(), platform: String::new(), size: bytes.len() as u64, blake3: *blake3::hash(bytes).as_bytes() };
+            let a = Artefact { role: Role::Capsule, name: name.to_string(), board: "akita".into(), platform: String::new(), size: bytes.len() as u64, blake3: *blake3::hash(bytes).as_bytes(), built: None };
             std::fs::write(dir.join(a.file_name()), bytes).unwrap();
             artefacts.push(a);
         }
@@ -1261,7 +1264,7 @@ mod tests {
         assert!(matches!(lock(&mut f, &release(), fastboot::LockYes::install_pressed(), &mut q).unwrap(), Lock::NotReady(_)));
         assert!(f.t.1.is_empty());
         let mut rel = release();
-        rel.artefacts.push(Artefact { role: Role::Vbmeta, name: "vbmeta".into(), board: "akita".into(), platform: String::new(), size: 1, blake3: [0; 32] });
+        rel.artefacts.push(Artefact { role: Role::Vbmeta, name: "vbmeta".into(), board: "akita".into(), platform: String::new(), size: 1, blake3: [0; 32], built: None });
         // Unlocked, the person says yes on the device: locked, read back.
         let mut f = fb(&[b"OKAYyes", b"INFOlocking", b"OKAY", b"OKAYno"]);
         assert_eq!(lock(&mut f, &rel, fastboot::LockYes::typed("yes").unwrap(), &mut q).unwrap(), Lock::Locked);
