@@ -277,13 +277,26 @@ impl<T: Transport> Fastboot<T> {
         Ok(v.trim().eq_ignore_ascii_case("yes"))
     }
 
-    /// Whether the device allows unlocking (Android's "OEM unlocking" switch, or ferros's "Allow unlocking"): `flashing get_unlock_ability` answers 1 or 0 in an INFO line.
+    /// Whether the device allows unlocking (Android's "OEM unlocking" switch, or ferros's "Allow unlocking"): the authority, since the bootloader is what refuses `flashing unlock`.
+    /// `flashing get_unlock_ability` answers 1 or 0 in an INFO line (`get_unlock_ability: 1`, as AOSP's fastboot documents it).
+    /// A bootloader that refuses the command is asked for the variable `unlock_ability` instead (an older form; not seen on the Pixel 8 family).
+    /// An answer with neither 1 nor 0 in it is an error, never a no: a misread here would tell the person their switch is off when it is on.
     pub fn unlock_ability(&mut self) -> Result<bool, Error> {
-        let o = self.command("flashing get_unlock_ability", WAIT)?;
-        Ok(o.info
+        let o = match self.command("flashing get_unlock_ability", WAIT) {
+            Ok(o) => o,
+            Err(first @ Error::Fail { .. }) => {
+                return match self.getvar("unlock_ability") {
+                    Ok(v) => bit(&v).ok_or_else(|| Error::Garbled(format!("`getvar:unlock_ability`: {v}"))),
+                    Err(_) => Err(first),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        o.info
             .iter()
             .chain(core::iter::once(&o.text))
-            .any(|l| l.split(':').nth(1).is_some_and(|v| v.trim() == "1")))
+            .find_map(|l| bit(l))
+            .ok_or_else(|| Error::Garbled(format!("`flashing get_unlock_ability`: no 1 or 0 in {:?} {:?}", o.info, o.text)))
     }
 
     /// Ask the device to unlock: it shows its own screen, the person chooses with its keys, and the device wipes itself if they say yes.
@@ -309,6 +322,15 @@ impl<T: Transport> Fastboot<T> {
 }
 
 /// A bootloader's number: `0x` hex (fastboot's own form) or plain decimal.
+/// A line's last `:`-separated part as a bit: `get_unlock_ability: 1`, or a variable's bare `0`.
+fn bit(line: &str) -> Option<bool> {
+    match line.rsplit(':').next().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
 pub fn parse_num(s: &str) -> Option<u64> {
     let s = s.trim();
     match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -450,6 +472,16 @@ mod tests {
         assert!(f.unlock_ability().unwrap());
         let mut f = fb(&[b"INFOget_unlock_ability: 0", b"OKAY"], Board::akita());
         assert!(!f.unlock_ability().unwrap());
+        // The command refused: the variable read instead.
+        let mut f = fb(&[b"FAILunknown command", b"OKAY1"], Board::akita());
+        assert!(f.unlock_ability().unwrap());
+        assert_eq!(f.t.sent, vec![b"flashing get_unlock_ability".to_vec(), b"getvar:unlock_ability".to_vec()]);
+        // Neither answers: the command's refusal, never a no.
+        let mut f = fb(&[b"FAILunknown command", b"FAILGetVar Variable Not found"], Board::akita());
+        assert!(matches!(f.unlock_ability(), Err(Error::Fail { command, .. }) if command == "flashing get_unlock_ability"));
+        // An answer with no bit in it is an error, not a no.
+        let mut f = fb(&[b"INFOsomething else", b"OKAY"], Board::akita());
+        assert!(matches!(f.unlock_ability(), Err(Error::Garbled(_))));
     }
 
     #[test]

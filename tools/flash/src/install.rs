@@ -95,13 +95,21 @@ pub struct AndroidFacts {
     pub device: String,
     /// `ro.boot.flash.locked`: whether the bootloader is locked.
     pub locked: Option<bool>,
-    /// `sys.oem_unlock_allowed`: Developer options' OEM unlocking switch.
+    /// `sys.oem_unlock_allowed`: Developer options' OEM unlocking switch, a hint only.
+    /// Thru Android 15 PersistentDataBlockService sets it at boot, 1 or 0 (AOSP frameworks/base android15-release, services/core/java/com/android/server/pdb/PersistentDataBlockService.java: `OEM_UNLOCK_PROP`).
+    /// android16-release's copy of that file no longer sets it, and the Pro on Android 16 (CP1A.260505.005, the owner's run 23b16d122e498389, 2026-12-05) had none with the switch on: absent says nothing.
+    /// The bootloader is the authority (`Fastboot::unlock_ability`).
     pub unlock_allowed: Option<bool>,
     /// `ro.boot.verifiedbootstate` (green on a locked device running Google's build, orange when unlocked).
     pub verified_boot: String,
 }
 
 impl AndroidFacts {
+    /// Whether Android itself shows the bootloader may be unlocked: unlocked already, or the property reads 1.
+    pub fn unlock_shown(&self) -> bool {
+        self.locked == Some(false) || self.unlock_allowed == Some(true)
+    }
+
     pub fn from_props(p: &Props) -> AndroidFacts {
         let flag = |n: &str| p.get(n).and_then(|v| match v.trim() {
             "1" => Some(true),
@@ -142,7 +150,8 @@ pub enum Android {
     NotAllowed,
     /// Not a device ferros runs on.
     NotABoard { device: String },
-    /// OEM unlocking is off: the first step screen's words (greyed out means it has not been online since setup, or it is carrier-locked).
+    /// The bootloader refused unlocking earlier in this run (`Bootloader::Locked { able: false }`, which sent the device back to Android) and Android still does not show it allowed: the switch's words, and the replug after them asks the bootloader again.
+    /// Never judged from Android's property alone: absent or 0, the device goes to its bootloader and that is asked.
     UnlockOff { facts: AndroidFacts },
     /// Ready for the bootloader. `validated`: its build is the release's base for the board (the base is flashed whatever it runs; this is said, not acted on).
     Ready { facts: AndroidFacts, board: Board, validated: bool },
@@ -157,8 +166,13 @@ pub const FIRST_STEP: [&str; 5] = [
     "Plug the device in. When it asks whether to allow this computer, tick Always allow, then Allow.",
 ];
 
-/// The words when OEM unlocking is off (owner, 2026-12-05, who read "OEM unlocking is off on the phone" as being told to unlock it himself): what the switch is, that only the person can flip it, and that the unlock itself is the installer's; one line, as the window shows the first line.
-pub const UNLOCK_OFF: &str = "OEM unlocking is off. That is the switch in Developer options that lets a bootloader unlock happen; only you can turn it on: Settings › System › Developer options › OEM unlocking. If it is greyed out, connect once (mobile or Wi-Fi) and it lights within a minute. Then unplug the device and plug it back in; the unlock itself is done here.";
+/// The words when OEM unlocking is off (owner, 2026-12-05, who read "OEM unlocking is off on the phone" as being told to unlock it himself): who said so (the bootloader, so the person knows it is the switch, not a misread), what the switch is, that only the person can flip it, and that the unlock itself is the installer's; one line, as the window shows the first line.
+pub const UNLOCK_OFF: &str = "The device's bootloader says unlocking is not allowed: OEM unlocking is off. That is the switch in Developer options that lets a bootloader unlock happen; only you can turn it on: Settings › System › Developer options › OEM unlocking. If it is greyed out, connect once (mobile or Wi-Fi) and it lights within a minute. Then unplug the device and plug it back in; the unlock itself is done here.";
+
+/// The words when the bootloader refuses unlocking (`Bootloader::Locked { able: false }`): the station has sent the device back to Android, where the switch is.
+pub fn refused_words(model: &str) -> String {
+    format!("This is a {model}. Its bootloader is locked and says unlocking is not allowed: OEM unlocking is off. The device is restarting into Android (if it stays on the bootloader's screen, press power on Start). There, Settings › System › Developer options › turn on OEM unlocking; if it is greyed out, connect once (mobile or Wi-Fi) and it lights within a minute. Then unplug the device and plug it back in; the unlock itself is done here.")
+}
 
 impl Android {
     /// The words for the person.
@@ -175,19 +189,21 @@ impl Android {
                 } else {
                     format!("Android {} ({}). ferros is checked against {base}: the installer puts that build's bootloader, radio and firmware on first, whatever the device runs now.", facts.version, facts.build)
                 };
-                format!("This is a {}. {build}", board.model)
+                let ask = if facts.unlock_shown() { "" } else { " Android does not say whether OEM unlocking is on, so its bootloader is asked." };
+                format!("This is a {}. {build}{ask}", board.model)
             }
         }
     }
 }
 
 /// Judge the facts: which outcome they make.
-pub fn judge(facts: AndroidFacts, release: &Release) -> Android {
+/// `refused`: the bootloader refused unlocking earlier in this run and this is the device back in Android since; unless Android now shows the switch on, the person is given the switch's words and the bootloader is asked again only after their replug (else the station would send the device straight back to its bootloader before the switch can be turned on).
+pub fn judge(facts: AndroidFacts, release: &Release, refused: bool) -> Android {
     let Some(board) = Board::for_product(facts.device.trim()) else {
         return Android::NotABoard { device: facts.device };
     };
-    // An unlocked bootloader needs no switch: the person unlocked it before.
-    if facts.locked != Some(false) && facts.unlock_allowed != Some(true) {
+    // The property is a hint (absent on Android 16): anything short of a refusal goes to the bootloader, which answers for the switch.
+    if refused && !facts.unlock_shown() {
         return Android::UnlockOff { facts };
     }
     let validated = release.base(&board.product).is_some_and(|b| b.is_build(&facts.build));
@@ -199,8 +215,8 @@ fn passed_ev(m: &adb::Message, during: &str) -> Ev {
     Ev::debug("android", "passed over {} for a stream not ours, during {}").t(&adb::word(m.cmd)).t(during).u("device_end", m.arg0 as u64).u("host_end", m.arg1 as u64)
 }
 
-/// Station 0: connect over ADB (the Allow prompt, when this computer is new to the device: `on_prompt` says so), read the facts, judge them, and when they are ready send the device to its bootloader.
-pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release, on_prompt: impl FnMut(), r: &mut dyn Report) -> Result<Android, Stop> {
+/// Station 0: connect over ADB (the Allow prompt, when this computer is new to the device: `on_prompt` says so), read the facts, judge them (`refused`: see `judge`), and when they are ready send the device to its bootloader.
+pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release, refused: bool, on_prompt: impl FnMut(), r: &mut dyn Report) -> Result<Android, Stop> {
     let mut a = match Adb::connect(t, key, name, adb::WAIT_PERSON, on_prompt, |m| r.ev(passed_ev(m, "connecting"))) {
         Ok(a) => a,
         Err(adb::Error::NotAllowed) => {
@@ -217,10 +233,14 @@ pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release
     let props = props.map_err(|e| Stop::Phone { step: "android", why: e.to_string() })?;
     let facts = AndroidFacts::from_props(&props);
     r.ev(facts.ev());
-    let out = judge(facts, release);
+    let out = judge(facts, release, refused);
     match &out {
-        Android::Ready { board, validated, .. } => {
+        Android::Ready { facts, board, validated } => {
             r.ev(Ev::info("android", "a {}; the base build: {}").t(&board.model).t(if *validated { "yes" } else { "no" }).flag("validated", *validated));
+            if !facts.unlock_shown() {
+                let prop = if facts.unlock_allowed.is_some() { "reads 0" } else { "absent" };
+                r.ev(Ev::info("android", "Android does not show OEM unlocking on (sys.oem_unlock_allowed {}): the bootloader is asked").t(prop).id("unlock_allowed_prop", prop));
+            }
             let rebooted = a.reboot_bootloader();
             for m in a.take_passed() {
                 r.ev(passed_ev(&m, "reboot:bootloader"));
@@ -234,7 +254,7 @@ pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release
             }
         }
         Android::NotABoard { device } => r.ev(Ev::warn("android", "not a board ferros runs on: {}").t(device)),
-        Android::UnlockOff { .. } => r.ev(Ev::warn("android", "OEM unlocking is off")),
+        Android::UnlockOff { .. } => r.ev(Ev::warn("android", "OEM unlocking is off: the bootloader refused it earlier in this run, and Android still does not show it on")),
         _ => {}
     }
     Ok(out)
@@ -246,7 +266,7 @@ pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release
 #[derive(Clone, Debug, PartialEq)]
 pub enum Bootloader {
     NotABoard { product: String },
-    /// Locked: `able` is whether OEM unlocking lets it unlock (`flashing get_unlock_ability`).
+    /// Locked: `able` is whether OEM unlocking lets it unlock (`flashing get_unlock_ability`, the authority). Not able, the station has sent the device back to Android, where the switch is (`refused_words`).
     Locked { board: Board, able: bool },
     Unlocked { board: Board },
 }
@@ -274,8 +294,16 @@ pub fn bootloader<T: Transport>(fb: &mut Fastboot<T>, serial: &str, r: &mut dyn 
     if unlocked {
         return Ok(Bootloader::Unlocked { board });
     }
-    let able = fb.unlock_ability().unwrap_or(false);
+    // Unreadable is a stop, never a no: a misread would send the person to a switch that is already on (the owner, 2026-12-05).
+    let able = fb.unlock_ability().map_err(phone("lock"))?;
     r.ev(Ev::info("lock", "unlock allowed: {}").t(if able { "yes" } else { "no" }).flag("unlock_ability", able));
+    if !able {
+        // The switch lives in Android: the device is started there, the words say so (`refused_words`), and a restart refused or lost leaves only the words.
+        match fb.reboot() {
+            Ok(_) => r.ev(Ev::info("lock", "unlocking not allowed: the device is restarting into Android for the switch")),
+            Err(e) => r.ev(Ev::warn("lock", "unlocking not allowed; the restart into Android was not taken: {}").t(&e.to_string())),
+        }
+    }
     Ok(Bootloader::Locked { board, able })
 }
 
@@ -786,20 +814,28 @@ mod tests {
     #[test]
     fn android_judged() {
         let r = release();
-        assert!(matches!(judge(facts("shiba", "X", Some(true), Some(true)), &r), Android::NotABoard { .. }));
-        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(false)), &r), Android::UnlockOff { .. }));
-        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), None), &r), Android::UnlockOff { .. }));
-        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(true)), &r), Android::Ready { validated: true, .. }));
-        assert!(matches!(judge(facts("akita", "CP4A.261205.008", Some(false), Some(false)), &r), Android::Ready { validated: false, .. }));
+        assert!(matches!(judge(facts("shiba", "X", Some(true), Some(true)), &r, false), Android::NotABoard { .. }));
+        // The property 0 or absent (Android 16) is no refusal: the bootloader is asked.
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(false)), &r, false), Android::Ready { validated: true, .. }));
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), None), &r, false), Android::Ready { validated: true, .. }));
+        // The bootloader refused earlier in this run: the switch's words, until Android shows it on or the person replugs.
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(false)), &r, true), Android::UnlockOff { .. }));
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), None), &r, true), Android::UnlockOff { .. }));
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(true)), &r, true), Android::Ready { .. }));
+        assert!(matches!(judge(facts("akita", "CP2A.260805.005", Some(true), Some(true)), &r, false), Android::Ready { validated: true, .. }));
+        assert!(matches!(judge(facts("akita", "CP4A.261205.008", Some(false), Some(false)), &r, true), Android::Ready { validated: false, .. }));
         // Husky has no base in this release: ready, not validated.
-        assert!(matches!(judge(facts("husky", "CP2A.260805.005", Some(true), Some(true)), &r), Android::Ready { validated: false, .. }));
+        assert!(matches!(judge(facts("husky", "CP2A.260805.005", Some(true), Some(true)), &r, false), Android::Ready { validated: false, .. }));
         // And the install stops on it, in words, before anything is written.
         let s = base_of(&r, &Board::husky()).unwrap_err();
         assert!(s.to_string().starts_with("no base for this board in this release"), "{s}");
         assert!(base_of(&r, &Board::akita()).is_ok());
-        let w = judge(facts("akita", "CP4A.261205.008", Some(false), None), &r).words(&r);
-        assert!(w.contains("CP2A.260805.005"), "{w}");
-        assert!(Android::UnlockOff { facts: Default::default() }.words(&r).contains("greyed out"));
+        let w = judge(facts("akita", "CP4A.261205.008", Some(false), None), &r, false).words(&r);
+        assert!(w.contains("CP2A.260805.005") && !w.contains("bootloader is asked"), "{w}");
+        let w = judge(facts("akita", "CP2A.260805.005", Some(true), None), &r, false).words(&r);
+        assert!(w.contains("bootloader is asked"), "{w}");
+        let w = Android::UnlockOff { facts: Default::default() }.words(&r);
+        assert!(w.contains("greyed out") && w.starts_with("The device's bootloader says"), "{w}");
     }
 
     #[test]
@@ -1052,6 +1088,97 @@ mod tests {
 
     fn fb(answers: &[&[u8]]) -> Fastboot<Script> {
         Fastboot::new(Script(answers.iter().map(|a| a.to_vec()).collect(), vec![]), Board::akita())
+    }
+
+    /// A device in Android played from a script, connected (no AUTH: the key known), answering getprop with `props`, then taking `reboot:bootloader` (the stream closed).
+    fn in_android(props: &str) -> Script {
+        let msg = |cmd: u32, a0: u32, a1: u32, d: &[u8]| {
+            let m = adb::Message::new(cmd, a0, a1, d);
+            let mut v = vec![m.header().to_vec()];
+            if !d.is_empty() {
+                v.push(d.to_vec());
+            }
+            v
+        };
+        let all = [
+            msg(adb::A_CNXN, adb::VERSION, 4096, b"device::ro.product.device=husky;\0"),
+            msg(adb::A_OKAY, 9, 1, &[]),
+            msg(adb::A_WRTE, 9, 1, props.as_bytes()),
+            msg(adb::A_CLSE, 9, 1, &[]),
+            msg(adb::A_OKAY, 10, 2, &[]),
+            msg(adb::A_CLSE, 10, 2, &[]),
+        ];
+        Script(all.into_iter().flatten().collect(), vec![])
+    }
+
+    /// A locked bootloader answering by the command: its product, `get_unlock_ability` as `able`, every other variable unknown; what was sent is kept.
+    struct Locked(&'static str, &'static str, std::collections::VecDeque<Vec<u8>>, Vec<String>);
+    impl Transport for Locked {
+        fn write(&mut self, d: &[u8]) -> Result<(), String> {
+            let c = String::from_utf8_lossy(d).into_owned();
+            let a: &[&str] = match c.as_str() {
+                "getvar:product" => &[self.0],
+                "getvar:unlocked" => &["OKAYno"],
+                "flashing get_unlock_ability" => &[self.1, "OKAY"],
+                "reboot" => &["OKAY"],
+                _ => &["FAILunknown"],
+            };
+            self.2.extend(a.iter().map(|x| x.as_bytes().to_vec()));
+            self.3.push(c);
+            Ok(())
+        }
+        fn read(&mut self, _: usize, _: std::time::Duration) -> Result<Vec<u8>, String> {
+            self.2.pop_front().ok_or_else(|| "timed out".into())
+        }
+    }
+
+    fn locked(product: &'static str, able: &'static str) -> Fastboot<Locked> {
+        Fastboot::new(Locked(product, able, Default::default(), vec![]), Board::akita())
+    }
+
+    /// The owner's run of 2026-12-05 (run log 23b16d122e498389): the Pro on Android 16 sets no `sys.oem_unlock_allowed` with the switch on. Absent, the device goes to its bootloader, which allows it: locked, able, the unlock the caller's next send.
+    #[test]
+    fn property_absent_the_bootloader_allows() {
+        let key = adb::Key::generate().unwrap().0;
+        let r = release();
+        let mut q = Quiet(vec![]);
+        let props = "[ro.build.version.release]: [16]\n[ro.build.id]: [CP1A.260505.005]\n[ro.product.device]: [husky]\n[ro.boot.flash.locked]: [1]\n[ro.boot.verifiedbootstate]: [green]\n";
+        let out = android(in_android(props), &key, "x", &r, false, || {}, &mut q).unwrap();
+        match &out {
+            Android::Ready { facts, .. } => assert_eq!((facts.locked, facts.unlock_allowed, facts.unlock_shown()), (Some(true), None, false)),
+            o => panic!("{o:?}"),
+        }
+        assert!(out.words(&r).contains("bootloader is asked"));
+        let mut f = locked("OKAYhusky", "INFOget_unlock_ability: 1");
+        assert!(matches!(bootloader(&mut f, "s", &mut q).unwrap(), Bootloader::Locked { able: true, .. }));
+        // Allowed: nothing sent after the question (no restart; the unlock is the caller's, after the person's yes).
+        assert_eq!(f.t.3.last().unwrap(), "flashing get_unlock_ability");
+    }
+
+    /// The property 0 (Android 15) still asks the bootloader; it refuses: the device is sent back to Android, and the words say the bootloader refused. Back in Android, the same run gives the switch's words and does not bounce it to the bootloader again.
+    #[test]
+    fn property_off_the_bootloader_refuses() {
+        let key = adb::Key::generate().unwrap().0;
+        let r = release();
+        let mut q = Quiet(vec![]);
+        let props = "[ro.build.id]: [CP2A.260805.005]\n[ro.product.device]: [akita]\n[ro.boot.flash.locked]: [1]\n[sys.oem_unlock_allowed]: [0]\n";
+        assert!(matches!(android(in_android(props), &key, "x", &r, false, || {}, &mut q).unwrap(), Android::Ready { .. }));
+        let mut f = locked("OKAYakita", "INFOget_unlock_ability: 0");
+        match bootloader(&mut f, "s", &mut q).unwrap() {
+            Bootloader::Locked { board, able: false } => assert!(refused_words(&board.model).contains("says unlocking is not allowed")),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(f.t.3.last().unwrap(), "reboot");
+        // A bootloader whose answer has no bit in it: a stop, not a refusal.
+        let mut f = locked("OKAYakita", "INFOmaybe");
+        assert!(matches!(bootloader(&mut f, "s", &mut q), Err(Stop::Phone { step: "lock", .. })));
+        assert!(!f.t.3.contains(&"reboot".to_string()));
+        // Back in Android after the refusal: the words, no reboot:bootloader sent.
+        let mut t = in_android(props);
+        t.0.truncate(t.0.len() - 2);
+        let mut a = android(t, &key, "x", &r, true, || {}, &mut q);
+        assert!(matches!(a.as_mut().unwrap(), Android::UnlockOff { .. }));
+        assert!(a.unwrap().words(&r).starts_with("The device's bootloader says"));
     }
 
     #[test]

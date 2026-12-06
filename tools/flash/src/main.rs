@@ -418,7 +418,8 @@ mod phone {
         let log = cli.log.clone();
         let u = Usb::open_noting(&f, &mut |ev| note(&log, ev)).unwrap_or_else(|e| stopped(cli, e.stop("android")));
         let mut r = Cli { log: cli.log.clone(), last: Default::default() };
-        let out = install::android(u, &key, &computer_name(), release, || println!("The device is asking \"Allow USB debugging?\": tap Allow (tick \"Always allow from this computer\")."), &mut r)
+        // Each CLI run is the person's own go: never a refusal remembered from an earlier one, so the bootloader is asked every time.
+        let out = install::android(u, &key, &computer_name(), release, false, || println!("The device is asking \"Allow USB debugging?\": tap Allow (tick \"Always allow from this computer\")."), &mut r)
             .unwrap_or_else(|s| stopped(cli, s));
         println!("{}", out.words(release));
         match out {
@@ -451,10 +452,7 @@ mod phone {
                 Some((fb, f.serial))
             }
             Bootloader::Locked { board, able: false } => {
-                say(&cli.log, Ev::warn("lock", "unlocking is not allowed on this device yet"), &format!("This is a {}. Its bootloader is locked and OEM unlocking is off. Start it into Android and:", board.model));
-                for l in install::FIRST_STEP {
-                    println!("  {l}");
-                }
+                say(&cli.log, Ev::warn("lock", "the bootloader says unlocking is not allowed"), &install::refused_words(&board.model));
                 None
             }
             Bootloader::Locked { board, able: true } => {

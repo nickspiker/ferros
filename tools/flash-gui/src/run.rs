@@ -140,15 +140,15 @@ fn phone(step: &'static str) -> impl Fn(String) -> Stop {
     move |why| Stop::Phone { step, why }
 }
 
-/// Station 0: the phone in Android over ADB (the Allow prompt when this computer is new to it), its facts, and when it is ready, the restart into its bootloader.
-pub fn android(j: Job) {
-    spawn("android", j, |j| {
+/// Station 0: the phone in Android over ADB (the Allow prompt when this computer is new to it), its facts, and when it is ready, the restart into its bootloader; `refused`: the bootloader refused unlocking earlier in this run (install.rs `judge`).
+pub fn android(j: Job, refused: bool) {
+    spawn("android", j, move |j| {
         let f = usb::wait_adb(install::COME_BACK).map_err(gone("android"))?;
         let key = adb::Key::load_or_make(&runlog::tool_dir().join("adb.key.vsf")).map_err(Stop::Computer)?;
         let u = Usb::open_noting(&f, &mut |ev| note(&j.log, ev)).map_err(|e| e.stop("android"))?;
         let mut w = Wire::of(j);
         let tell = j.tell.clone();
-        let out = install::android(u, &key, &computer_name(), &j.release, || tell(Up::Prompt), &mut w)?;
+        let out = install::android(u, &key, &computer_name(), &j.release, refused, || tell(Up::Prompt), &mut w)?;
         let words = out.words(&j.release);
         (j.tell)(Up::Android(out, words));
         Ok(())

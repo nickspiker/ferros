@@ -387,6 +387,8 @@ struct App {
     erase_yes: bool,
     /// The unlock screen's bootloader as read: `Some(true)` locked, `Some(false)` already unlocked, `None` not read yet.
     locked: Option<bool>,
+    /// The bootloader refused unlocking (it sent the device back to Android) and the Android station has not run since: its next run gives the switch's words instead of sending the device straight back to its bootloader; the run after, a replug, asks the bootloader again.
+    refused: bool,
     /// What the station last said for the person (the outcome's words), and whether it asks for attention.
     status: Option<(String, bool)>,
     /// The install step running, in the guide's words, and its progress: what, and how far (ZERO to ONE).
@@ -483,6 +485,7 @@ impl App {
             board: None,
             erase_yes: false,
             locked: None,
+            refused: false,
             status: None,
             step: String::new(),
             what: String::new(),
@@ -606,8 +609,9 @@ impl App {
             Device::Android { adb: true, .. } => {
                 self.go_to(Screen::Unlocking);
                 self.status = Some(("Reading the device.".into(), false));
+                let refused = std::mem::take(&mut self.refused);
                 if let Some(j) = self.job() {
-                    run::android(j);
+                    run::android(j, refused);
                 }
             }
             Device::Android { adb: false, .. } => {
@@ -671,7 +675,8 @@ impl App {
                 Bootloader::NotABoard { product } => self.stopped(Stop::Mismatch { step: "name", why: format!("this device answers `{product}`: ferros runs on the Pixel 8a (akita) and the Pixel 8 Pro (husky) only; nothing was written") }),
                 Bootloader::Locked { board, able: false } => {
                     self.go_to(Screen::Unlocking);
-                    self.status = Some((format!("This is a {}. Its bootloader is locked and OEM unlocking is off. Start it into Android and turn it on as above.", board.model), true));
+                    self.status = Some((install::refused_words(&board.model), true));
+                    self.refused = true;
                     self.board = Some(board);
                 }
                 Bootloader::Locked { board, able: true } => {
