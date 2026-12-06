@@ -25,7 +25,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] [--development] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
+    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--makes KIND REASON]... [--opens KIND REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] [--development] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
     exit(2)
 }
 
@@ -717,6 +717,7 @@ mod tests {
 /// - The capsule is built by ferros_kist::capsule (the bridge's builder too): the declaration, the developer's whole public bundle (`kb`), the code, an egg per scheme; then checked as the device's stower checks it before it is written.
 /// - `--entry <out> --about TEXT --host <base URL>...`: the developer's signed entry for this capsule (KIST-DISTRIBUTION.md 1.0), written beside it with the same key (`make_entry`).
 /// - `--development`: a development build, said in the signed declaration (`channel`, docs/KISTS.md "The development channel"), as the bridge's `capsule --development` says it.
+/// - `--makes KIND REASON`, `--opens KIND REASON`: the kinds of the hold the kist makes and opens (its capsule's `items` section, docs/HOLD-API.md), each by its first phrasing (ferros_items `kinds`, `ferros-bridge items kinds`), as the bridge's `capsule` takes them; they count only where the kist also wants `items`.
 fn kist(args: &[String]) {
     let mut key: Option<PathBuf> = None;
     let mut image: Option<PathBuf> = None;
@@ -731,6 +732,7 @@ fn kist(args: &[String]) {
     let mut bti = false;
     let mut chan = ferros_kist::channel::RELEASE;
     let mut wants: Vec<(u8, String)> = Vec::new();
+    let mut items = ferros_kist::ItemsDecl::default();
     // `--entry <out> --about TEXT --host <base>...`: the developer's signed entry written beside the capsule, with the same key, in the same run (KIST-DISTRIBUTION.md 1.0).
     let (mut entry_out, mut about, mut hosts) = (None::<PathBuf>, None::<String>, Vec::<String>::new());
     let mut it = args.iter();
@@ -758,6 +760,16 @@ fn kist(args: &[String]) {
                 }
                 wants.push((c, reason));
             }
+            "--makes" | "--opens" => {
+                let k = val();
+                let reason = val();
+                let kind = ferros_items::kinds::by_phrasing(&k).unwrap_or_else(|| fail(format!("{flag} {k}: not one of the project's kinds (`ferros-bridge items kinds`)")));
+                let list = if flag == "--makes" { &mut items.makes } else { &mut items.opens };
+                if list.iter().any(|(id, _)| *id == kind) {
+                    fail(format!("{flag} {k} twice"));
+                }
+                list.push((kind, reason));
+            }
             "--entry" => entry_out = Some(val().into()),
             "--about" => about = Some(val()),
             "--host" => hosts.push(val()),
@@ -774,8 +786,11 @@ fn kist(args: &[String]) {
         }
     };
     ascii("the name", &name);
-    for (_, r) in &wants {
+    for r in wants.iter().map(|w| &w.1).chain(items.makes.iter().chain(&items.opens).map(|k| &k.1)) {
         ascii("a reason", r);
+    }
+    if !(items.makes.is_empty() && items.opens.is_empty()) && !wants.iter().any(|w| w.0 == ferros_kist::ITEMS) {
+        fail("--makes and --opens need --want items");
     }
     let (label, signer) = devkey::read_secret(&key_path).unwrap_or_else(|e| fail(e));
     let public = signer.public();
@@ -803,7 +818,7 @@ fn kist(args: &[String]) {
     });
     let decl = ferros_kist::Decl { name, wants };
     let c = ferros_kist::capsule::Code { image: &code, masked: true, text: Some(text), fixed, bti };
-    let unsigned = ferros_kist::capsule::unsigned_with_items(&decl, &ferros_kist::ItemsDecl::default(), option, Some(&version), chan, developer.as_deref(), icon.as_ref(), &public, &c, vsf::eagle_time_oscillations()).unwrap_or_else(|e| fail(e));
+    let unsigned = ferros_kist::capsule::unsigned_with_items(&decl, &items, option, Some(&version), chan, developer.as_deref(), icon.as_ref(), &public, &c, vsf::eagle_time_oscillations()).unwrap_or_else(|e| fail(e));
     let capsule = fgtw::release::sign_release(unsigned, &signer).unwrap_or_else(|e| fail(e));
     // The entry with the same key, before it is dropped; checked against the capsule just built.
     let entry = entry_out.as_ref().map(|_| {

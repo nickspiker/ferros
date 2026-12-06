@@ -317,6 +317,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros_items"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ferros_store",
+ "ferros_thing",
+ "manifestus",
+ "vsf",
+]
+
+[[package]]
 name = "ferros_kist"
 version = "0.1.0"
 dependencies = [
@@ -324,6 +335,16 @@ dependencies = [
  "ferros_thing",
  "fgtw",
  "tatau",
+ "vsf",
+]
+
+[[package]]
+name = "ferros_store"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "manifestus",
  "vsf",
 ]
 
@@ -427,6 +448,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
+
+[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -485,6 +512,15 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+dependencies = [
+ "foldhash",
 ]
 
 [[package]]
@@ -579,6 +615,7 @@ name = "kistcat"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ferros_items",
  "ferros_kist",
  "fgtw",
  "ureq",
@@ -608,6 +645,16 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "manifestus"
+version = "0.0.5"
+dependencies = [
+ "blake3",
+ "hashbrown",
+ "libc",
+ "vsf",
+]
 
 [[package]]
 name = "num-bigint"

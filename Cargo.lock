@@ -970,8 +970,10 @@ name = "ferros-payload-cal"
 version = "0.1.0"
 dependencies = [
  "ferros_heap",
+ "ferros_items",
  "ferros_sys",
  "libm",
+ "vsf 0.11.0",
 ]
 
 [[package]]

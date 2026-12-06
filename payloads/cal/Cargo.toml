@@ -13,3 +13,6 @@ path = "src/main.rs"
 ferros_sys = { path = "../../crates/sys" }
 ferros_heap = { path = "../../crates/heap", features = ["process"] }
 libm = "0.2"
+# The hold's calls as a kist makes them (`kist::Hold` over `kist::Sys`, the `items` grant) and the kinds: each capture and sweep step kept as it is read (keep.rs).
+ferros_items = { path = "../../crates/items" }
+vsf = { path = "../../../vsf", default-features = false }

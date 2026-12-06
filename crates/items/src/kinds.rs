@@ -17,6 +17,7 @@ pub const KINDS: &[(&str, [u8; 32])] = &[
     ("Sega Genesis save state", GENESIS_SAVE_STATE),
     ("Sega Genesis battery RAM", GENESIS_BATTERY_RAM),
     ("Sega Genesis cartridge", GENESIS_CARTRIDGE),
+    ("light sensor calibration", LIGHT_SENSOR_CALIBRATION),
 ];
 
 pub const PHOTO: [u8; 32] = [120, 231, 226, 216, 3, 15, 249, 204, 92, 249, 221, 138, 187, 28, 21, 71, 191, 2, 222, 64, 2, 5, 75, 244, 127, 53, 247, 80, 67, 133, 138, 81];
@@ -33,6 +34,8 @@ pub const COLLECTION: [u8; 32] = [55, 37, 163, 136, 32, 31, 148, 0, 129, 191, 83
 pub const GENESIS_SAVE_STATE: [u8; 32] = [185, 51, 235, 74, 73, 115, 233, 253, 83, 242, 127, 49, 199, 15, 71, 31, 157, 96, 133, 90, 74, 42, 56, 168, 113, 99, 41, 243, 144, 183, 56, 28];
 pub const GENESIS_BATTERY_RAM: [u8; 32] = [197, 171, 9, 230, 54, 152, 168, 156, 51, 173, 95, 43, 227, 254, 233, 226, 117, 94, 100, 122, 21, 62, 178, 102, 76, 18, 92, 113, 52, 175, 14, 236];
 pub const GENESIS_CARTRIDGE: [u8; 32] = [233, 5, 46, 90, 205, 60, 246, 22, 233, 167, 175, 152, 126, 11, 205, 144, 189, 105, 49, 60, 178, 23, 148, 147, 83, 64, 95, 77, 158, 75, 193, 145];
+/// One reading of the light sensors kept by Cal (payloads/cal keep.rs, 2026-12-05): a capture or a sweep step, its counts and what the panel showed as one complete VSF file.
+pub const LIGHT_SENSOR_CALIBRATION: [u8; 32] = [56, 29, 65, 225, 54, 204, 120, 215, 47, 237, 140, 152, 45, 108, 62, 128, 114, 157, 210, 101, 218, 48, 164, 33, 8, 225, 174, 75, 27, 10, 9, 15];
 
 /// A kind's first phrasing, for a bench tool to name it (a person reads the idea's phrasing in their language once sheets carry them).
 pub fn phrasing(kind: &[u8; 32]) -> Option<&'static str> {

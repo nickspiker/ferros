@@ -1,11 +1,13 @@
 //! `items`: the hold on the device, as the person (docs/STORE.md, docs/HOLD-API.md), for the bench: find, card, get by range into a file, put a file as an item (a RAW clip as a single-copy body), remove.
 //!
+//! `pull` brings every item of a kind into a directory, one file a body, for readings a kist keeps as it takes them (Cal's, tools/cal-pull.sh).
+//!
 //! Each call is one STORE command, job G#F9 (service.rs `VaultJob::Items`): [G#F9][the call as ferros_items `wire` makes it], answered [0][the value u64 LE][the bytes]; the kernel stamps it as the person (process.rs `vault_stamp_items`), who may open every kind.
 //! The calls are ferros_items `kist::Hold`'s, the same a kist makes, over this transport.
 //! A handle is the vault process's token for an item to the person; it lasts while that vault process runs and the person stays unlocked, so `find` again after a reboot or a lock.
 
 use ferros_items::kist::{Hold, Transport, ERR};
-use ferros_items::{kinds, Card, Find, Proposed, ORDER_LARGEST, ORDER_NEWEST, ORDER_OLDEST, ORDER_TITLE};
+use ferros_items::{kinds, Card, Find, Proposed, FIND_MAX, ORDER_LARGEST, ORDER_NEWEST, ORDER_OLDEST, ORDER_TITLE};
 
 use crate::usb;
 
@@ -69,6 +71,19 @@ fn handle_of(s: &str) -> [u8; 32] {
     h
 }
 
+/// `--option HEX64`: a kist's option (its identity with its developer key, as its capsule script names it).
+fn option_of(s: &str) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        eprintln!("--option {s}: the kist's option, 64 hex digits");
+        std::process::exit(1)
+    }
+    for (k, b) in o.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * k..2 * k + 2], 16).unwrap();
+    }
+    o
+}
+
 fn kind_of(p: &str) -> [u8; 32] {
     kinds::by_phrasing(p).unwrap_or_else(|| {
         eprintln!("{p}: not one of the project's kinds; `items kinds` lists them");
@@ -114,6 +129,7 @@ fn usage() -> ! {
     eprintln!("  get <handle> <out> [--from N] [--bytes N]   The body (or a range of it) streamed into out, a MiB a command");
     eprintln!("  put <kind> <file> [--title T] [--clip]      A file kept as an item; --clip: a single-copy body (a RAW clip), written once, never mirrored");
     eprintln!("  rm <handle>                             Removed, gone at once (no bin)");
+    eprintln!("  pull <kind> <dir> [--option HEX64]      Every item of the kind (made by the kist of that option) into dir, one file a body: <made, Eagle oscillations, 16 hex digits>-<the item's id, first 8 bytes>.vsf; a file already there with the card's BLAKE3 is left as it is");
     eprintln!("  usage                                   What is on the device: the hold by kind, the clips area, each stowed kist's own domain");
     std::process::exit(1)
 }
@@ -236,6 +252,73 @@ pub async fn cmd_items(args: &[String]) {
                     _ => String::from("not sized"),
                 };
                 println!("  {:16} {size}, its clips A#{} blocks", if k.name.is_empty() { "(not in the list)" } else { k.name.as_str() }, k.clip_blocks);
+            }
+        }
+        "pull" if args.len() >= 3 => {
+            let kind = kind_of(&args[1]);
+            let dir = std::path::PathBuf::from(&args[2]);
+            let option = flag(args, "--option").map(option_of);
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| {
+                eprintln!("{}: {e}", dir.display());
+                std::process::exit(1)
+            });
+            let t = std::time::Instant::now();
+            let (mut skip, mut matched, mut pulled, mut there, mut bad) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let mut buf = vec![0u8; ferros_items::wire::TRANSFER];
+            loop {
+                // Oldest first, a page at a time: an item kept while the pull runs lands after the pages already read, so none is passed over.
+                let r = hold.find(&Find { kinds: vec![kind], order: ORDER_OLDEST, skip, count: FIND_MAX as u64, ..Default::default() }).unwrap_or_else(|e| fail(e));
+                if r.items.is_empty() {
+                    break;
+                }
+                skip += r.items.len() as u64;
+                for (h, c) in &r.items {
+                    if option.is_some_and(|o| o != c.kist.option) {
+                        continue;
+                    }
+                    matched += 1;
+                    let name = format!("{:016X}-{}.vsf", c.made, hex(&c.id.as_bytes()[..8]));
+                    let path = dir.join(&name);
+                    if std::fs::read(&path).is_ok_and(|b| *blake3::hash(&b).as_bytes() == c.body) {
+                        there += 1;
+                        continue;
+                    }
+                    // Into a file beside it, renamed only once its BLAKE3 is the card's: a pull cut short leaves no partial file under a reading's name.
+                    let part = dir.join(format!("{name}.part"));
+                    let mut file = std::fs::File::create(&part).unwrap_or_else(|e| {
+                        eprintln!("{}: {e}", part.display());
+                        std::process::exit(1)
+                    });
+                    let mut hasher = blake3::Hasher::new();
+                    let mut at = 0u64;
+                    while at < c.size {
+                        // WHY: the last read asks only for what is left of the body.
+                        let k = ((c.size - at) as usize).min(buf.len());
+                        let (n, _) = hold.read(h, at, &mut buf[..k]).unwrap_or_else(|e| fail(e));
+                        if n == 0 {
+                            break;
+                        }
+                        std::io::Write::write_all(&mut file, &buf[..n]).unwrap();
+                        hasher.update(&buf[..n]);
+                        at += n as u64;
+                    }
+                    drop(file);
+                    if at != c.size || *hasher.finalize().as_bytes() != c.body {
+                        eprintln!("{name}: A#{at} of A#{} bytes came, or their BLAKE3 is not the card's; left as {}", c.size, part.display());
+                        bad += 1;
+                        continue;
+                    }
+                    std::fs::rename(&part, &path).unwrap();
+                    pulled += 1;
+                    println!("{name}  {}", c.title.as_deref().unwrap_or(""));
+                }
+                if skip >= r.total {
+                    break;
+                }
+            }
+            println!("A#{matched} items of {:?}{}: A#{pulled} pulled into {}, A#{there} already there, A#{bad} not whole, in A#{} ms", args[1], if option.is_some() { " by that kist" } else { "" }, dir.display(), t.elapsed().as_millis());
+            if bad != 0 {
+                std::process::exit(1);
             }
         }
         "rm" if args.len() >= 2 => {

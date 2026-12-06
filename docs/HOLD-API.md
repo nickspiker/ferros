@@ -40,6 +40,7 @@ The bench and a capsule's `--makes` and `--opens` name a kind by that phrasing (
 | Sega Genesis save state | `GENESIS_SAVE_STATE` | a state as one complete VSF file (GENESIS.md "Saves") | Aemulus | Aemulus, Kūaha |
 | Sega Genesis battery RAM | `GENESIS_BATTERY_RAM` | a cartridge's battery RAM as one complete VSF file | Aemulus | Aemulus, Kūaha |
 | Sega Genesis cartridge | `GENESIS_CARTRIDGE` (G#E9052E5ACD3CF616..., 2026-11-21) | the ROM exactly as the person's file holds it (an ingest, nothing converted) | the person, from the bench (`items put`) | Aemulus |
+| light sensor calibration | `LIGHT_SENSOR_CALIBRATION` (G#381D41E136CC78D7..., 2026-12-05) | one reading of the light sensors as one complete VSF file: a capture or a sweep step, its counts by channel and what the panel showed (SENSORS.md "Every reading kept in the hold") | Cal | the person, from the bench (`items pull`, tools/cal-pull.sh) |
 
 A kind made by no kist yet is minted so every kist means the same by it; the person (the bench) may keep any kind.
 
@@ -156,6 +157,12 @@ Aemulus (GENESIS.md) declares `items` with `--makes` "Sega Genesis save state" a
 - **A load**: the same find, then `read` the body whole; the battery RAM so found goes to the core at start.
 
 Host-tested against `serve::Server` over a RAM vault (genesis-kist `hold.rs` tests); not yet run on a device.
+
+## Cal
+
+Cal (payloads/cal, SENSORS.md "Every reading kept in the hold") declares `items` with `--makes` "light sensor calibration" (tools/cal-kist.sh, kistcat's `--makes`); its grant is slot 7.
+Each capture and each sweep step is one `keep_verified` the moment it is read, before the next step: no find, no keep again, nothing opened.
+The host pulls them with `ferros-bridge items pull "light sensor calibration" <dir> --option <Cal's option>` (tools/cal-pull.sh): the kind found oldest first a page at a time, each body read into `<dir>` and kept under its name only once its BLAKE3 is the card's.
 
 ## The bench
 

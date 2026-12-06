@@ -8,9 +8,10 @@
 //! - **Auto exposure** is the AoC driver's own (its gain table and ASTEP/ATIME, which ferros cannot write yet), so the meter shows its state instead of setting it.
 //! - **A tap on sweep** maps the panel's own light at the sensor, whole, with no further taps (sweep.rs; owner, 2026-12-03, a dark room at the brightest): the floor, the full fields, then a grid of red, green and blue squares about the sensor's measured centre. A finger anywhere stops it.
 //!   The floats are the AoC's, in its order, unnamed: what each is the calibration establishes; a whole number is written whole (the raw counts, exact up to 2^24), any other at 6 significant digits, a value at its full scale followed by `sat`.
+//! - **Kept** (version 26, keep.rs): each capture and each sweep step is one item in the person's hold the moment it is read, a complete VSF file of typed fields with the console line beside, so the console (256 KiB shared with every process, about six minutes of lines) is the live readout only; tools/cal-pull.sh brings them to the host.
 //! - **No timer, no polling**: three threads each held in one wait (the touch server's op 0 with its `WAIT` byte, the display's window events, the mailbox's sequence) ring the main thread's bell, and the main thread draws only what changed.
 //!
-//! Grant slots (ferros_kist `slots` for a capsule that declares nothing): 0 console, 1 display, 2 touch, 3 its surface, 4 to 6 its key, its domain and entropy, 7 to 9 the GPU's, 10 sound; the light mailbox's view at 11, the first pair past them (the kernel writes it at the open, `mbox_open`).
+//! Grant slots (ferros_kist `slots` for a capsule that declares one asked want, since version 26): 0 console, 1 display, 2 touch, 3 its surface, 4 to 6 its key, its domain and entropy, 7 the person's things (`items`, keep.rs), 8 to 10 the GPU's, 11 sound; the light mailbox's view at 12, the first pair past them (the kernel writes it at the open, `mbox_open`).
 //! Stow: tools/cal-kist.sh.
 #![no_std]
 #![no_main]
@@ -23,14 +24,15 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use ferros_sys::mailbox::{light, Got, View, LIGHT};
 use ferros_sys::{call, cap, kist, window};
 
+mod keep;
 mod ladder;
 mod sweep;
 /// The panel's brightness law, the display's own file (payloads/display panel.rs), as the sensors process includes it: the DBV the AoC is told, which the ladder checks.
 #[path = "../../display/src/panel.rs"]
 mod panel;
 
-/// Where the kernel puts the light mailbox's view: the first pair past the slots the build wrote (sound, `kist::audio(0)`, is the last).
-const S_VIEW: u64 = kist::audio(0) + 1;
+/// Where the kernel puts the light mailbox's view: the first pair past the slots the build wrote (sound, `kist::audio(1)` after the one asked want, is the last).
+const S_VIEW: u64 = kist::audio(1) + 1;
 /// The surface, reached thru its handle (masked code reaches a granted region no other way).
 type Surf = ferros_sys::Handle<{ kist::SURFACE }>;
 
@@ -469,7 +471,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             ferros_sys::console(grants, b"cal: a thread did not start\n");
         }
     }
-    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 25: capture and sweep in code 8 units, no restart at a gain change)\n");
+    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 26: each capture and sweep step kept in the hold as it is read)\n");
+    let mut keeper = keep::Keeper::new(grants);
+    // The sweeps run since Cal started, counted from 0 (what each kept step names).
+    let mut runs = 0u32;
     let mut lit = 0u8;
     let (mut swept, mut captured, mut whited, mut laddered) = (0u32, 0u32, 0u32, 0u32);
     // The sequence the meter shows (none yet, and none again after the window was behind or a sweep: drawn whole then).
@@ -490,10 +495,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 STOP.store(false, Ordering::Release);
                 SWEEPING.store(true, Ordering::Release);
                 match k {
-                    Some(k) => sweep::capture_chip(grants, display, base, w, h, &view, k),
+                    Some(k) => sweep::capture_chip(grants, display, base, w, h, &view, k, &mut keeper),
                     None if white => sweep::white(grants, display, base, w, h, &view),
                     None if ladder => ladder::run(grants, display, base, w, h, &view, &buttons[CAPTURE]),
-                    None => sweep::run(grants, display, base, w, h, &view),
+                    None => {
+                        sweep::run(grants, display, base, w, h, &view, &mut keeper, runs);
+                        runs += 1;
+                    }
                 }
                 SWEEPING.store(false, Ordering::Release);
                 lit = LIT.load(Ordering::Acquire);
