@@ -145,13 +145,13 @@ pub enum Android {
     Ready { facts: AndroidFacts, board: Board, validated: bool },
 }
 
-/// The first step screen's words (docs/FLASHER.md, owner 2026-12-04), one line each.
+/// The first step screen's words (docs/FLASHER.md, owner 2026-12-04; the connect and allow lines 2026-12-05: an eSIM survives the wipe and the phone offers its mobile network, either way online once is all Google needs for OEM unlocking; the allow prompt comes the moment USB debugging is on, and Always allow so it never asks again), one line each.
 pub const FIRST_STEP: [&str; 5] = [
-    "Set the phone up only as far as the home screen. Skip the Google account and everything else it offers. Leave Wi-Fi off.",
+    "Set the phone up only as far as the home screen. Skip the Google account and everything else it offers. When it asks to connect, use your mobile network if it offers it, or Wi-Fi: it only needs to be online once. If it offers a system update, not now.",
     "Settings › About phone › tap Build number seven times.",
     "Settings › System › Developer options › turn on OEM unlocking and USB debugging.",
-    "If OEM unlocking is greyed out, join Wi-Fi once; the switch lights up within a minute. Then turn Wi-Fi off again. If it stays grey, the phone is carrier-locked and this stops here.",
-    "Plug the phone in and tap Allow when it asks.",
+    "If OEM unlocking is greyed out, connect once (mobile or Wi-Fi); the switch lights up within a minute. If it stays grey, the phone is carrier-locked and this stops here.",
+    "Plug the phone in. When it asks whether to allow this computer, tick Always allow, then Allow.",
 ];
 
 impl Android {
