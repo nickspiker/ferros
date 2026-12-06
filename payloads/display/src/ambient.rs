@@ -2,22 +2,32 @@
 //!
 //! Preference 11 (`PREF_WHITE`) picks one of three: absolute (E at the set stop, as always), colour (the UI's working values taken as reflectances and multiplied, channel by channel, by the room's illuminant in VSF RGB, its white at the slider's stop), or relative (the same multiply, the white at the room's illuminance over π at the panel's full code, no headroom, the slider set aside: a sheet of paper in the room's light). Owner, 2026-12-04: "It's simple math. We calculate the colour in VSF RGB of the illuminant in the scene and multiply." No cone space, no von Kries, nothing compensating for the eye.
 //!
-//! The estimate, on a thread of its own (`thread`), asleep on the light mailbox's sequence word (a push wake at each publish, never a timer): on each new frame of the TMD3719 under the glass (ferros's own driver's block since 2026-12-05, ferros_sys::mailbox::light `Chip`; docs/SENSORS.md "ferros drives the TMD3719"; the AoC's report, USF type 54, until Google's driver went), each channel to gain 8 by its gain code, the panel's own light at the sensor taken off (`leak`: the measured leak kernel times what the panel shows in that square centimetre now, at its brightness), then the measured 3 by 4 matrix to VSF RGB (`TO_VSF`), the illuminant's colour, its chromaticity tapered toward E by a weight on the counts (`weight`) in a dark room.
+//! The estimate, on a thread of its own (`thread`), asleep on the light mailbox's sequence word (a push wake at each publish, never a timer): on each new frame of the TMD3719 under the glass (ferros's own driver's block since 2026-12-05, ferros_sys::mailbox::light `Chip`; docs/SENSORS.md "ferros drives the TMD3719"; the AoC's report, USF type 54, until Google's driver went), each channel to gain 8 by its gain code, the panel's own light at the sensor taken off (`leak`: the measured leak kernel times what the panel shows in that square centimetre now, at its brightness), then the fitted pieces to VSF RGB (`TO_VSF` for LEDs and the sky, `fil_rg` and `FIL_SUM` for a filament, blended by wideband over clear), the illuminant's colour, its chromaticity tapered toward E by a weight on the counts (`weight`) in a dark room.
 //! The multiply, in the render thread's pass (main.rs `present_take`, where the brightness preference sets the present): the illuminant and the white from `target`, every change taken (present.rs: the present stage's matrix and roll-off, no bake and no app told), applied from the next composed frame; nothing animated, no ramp, no timer, no gate.
 //! A window that declares its colour absolute (ferros_sys `window::ABSOLUTE`) keeps E at the set stop (present.rs, the absolute set): the camera's preview, a picture, a video.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use ferros_sys::mailbox::{light, Got, Reader, LIGHT};
 
-/// The 3 by 4 matrix from clear, red, green and blue (the AoC report's raw floats 1 to 4 when measured, the chip's counts over four; each at gain 8 and the 0.2 ms of `ITIME_REF`) to VSF RGB (W/m² per nm thru VSF's Stockman and Sharpe 10° observer), rows R, G, B.
-/// Measured 2026-12-04 against the Sekonic C-7000 (keys/husky/cal-2026-12-04/matrix-aoc-report-to-vsf-rgb.txt; docs/SENSORS.md "Illuminants against the Sekonic C-7000"), the least squares over every illuminant captured, each row weighted to unit luminance (2026-12-05, the owner: "a best fit solve for everything I captured"): an RGB panel's red, green and blue, its fake tungsten (2773 K) and fake daylight (7197 K) at full and the daylight at 390, 9069, 2385 and 743 lux, and a filament at 2163, 2165, 2081, 1970, 1809 and 1763 K.
-/// Held out one at a time, every white comes back within 0.07 of chromaticity (r, g), the LEDs about 0.04 greener than the meter and the filament within 0.05 in r down to 1970 K; the fit on the LED rows alone (until 2026-12-05) put those within 0.003 and the filament 0.1 to 0.2 off with its luminance 1.6 to 2.5 times the meter's.
-/// The knife edge no fit removes: blue's photodiode leaks infrared and the only infrared term the report offers is clear minus red minus green (the wide channel clips near 74 raw and the IR slot reads 0), so a 10 percent error on clear moves r by 0.17; the per-channel gain steps are the registry's (`GAIN_SHARE`). Model tier, one unit; a per-unit matrix from the vault later.
-const TO_VSF: [[f32; 4]; 3] = [
-    [5.9765962e-04, -3.0958663e-04, -3.9553582e-04, -6.1022332e-04],
-    [4.1170321e-04, -4.1679643e-04, 5.0609090e-04, -4.9908212e-04],
-    [1.0470028e-03, -1.0356158e-03, -1.6642336e-03, 1.1676672e-03],
+/// The room's light from the chip's own counts (2026-12-05 evening, the coordinator's fit of the owner's calibration: the chip's dark-window captures against the Sekonic C-7000 thru VSF's Stockman and Sharpe 10° observer; keys/husky/cal-2026-12-05/illuminants.txt and sekonic/, the pairs and the fit in the coordinator's scratch, pairs.txt and cal5-fit.py). Units: the dark window's sums per integration, each channel to gain code 8 (`to_gain8`, wideband by clear's column as Cal takes it), at the window the fit was read with (`ITIME_REF`), the panel's leak off (`DIP_SHARE`).
+/// Two pieces, blended by wideband over clear (`blend`):
+/// - the LEDs and the sky (`TO_VSF`): a 3 by 5 over clear, red, green, blue and wideband to VSF RGB, rows R, G, B; held out one at a time, mean 0.010 and worst 0.037 in chromaticity over the overcast sky, the fake daylight and the fake tungsten at three levels each, both passes; the sky exact;
+/// - the filament (`fil_rg`, `FIL_SUM`): its chromaticity as a quadratic in wideband over clear thru the three temperatures captured (2170, 1919, 1678 K at 3.40, 4.34, 6.18): exact at those three, nothing held out; its luminance a share of clear.
+/// Model tier, one unit; a per-unit fit from the vault later.
+const TO_VSF: [[f32; 5]; 3] = [
+    [2.823e-4, -1.482e-4, -6.953e-4, 3.926e-4, -4.7e-6],
+    [2.376e-4, -1.871e-4, -5.069e-4, 4.112e-4, 1.41e-5],
+    [1.691e-4, -2.036e-4, -5.34e-4, 8.127e-4, 3.26e-5],
 ];
+/// The filament's chromaticity (r, g) at wideband over clear `w` (see `TO_VSF`).
+fn fil_rg(w: f32) -> (f32, f32) {
+    (-0.00447 * w * w + 0.07743 * w + 0.38947, -0.00028 * w * w - 0.01401 * w + 0.39177)
+}
+/// The filament's VSF RGB sum (R + G + B, the fit's luminance unit) per clear count at code 8 an integration: 7.15e-5 and 6.99e-5 at the two brighter levels, the dimmest (at 10 counts) 28 percent lower; its photopic luminance follows from its colour (about 2.7e-5 a count at 2170 K).
+const FIL_SUM: f32 = 7e-5;
+/// The blend's centre and width in wideband over clear: ½(1 + tanh((w − 2) / ½)), 0.002 at the LEDs' 0.5, 0.04 at the sky's 1.2, 0.996 at the bulb's 3.4; C∞, no clamp.
+const BLEND_MID: f32 = 2.;
+const BLEND_SCALE: f32 = 0.5;
 
 /// The sensor's gain steps by channel (clear, red, green, blue), each gain's count as a share of gain 8's for the same light, from this unit's AoC registry (keys/husky/vault-export-2026-11-24/aoc.reg.3, `<channel>_gain<n>_ratio`, Google's own per-unit calibration; found 2026-12-05 after a night of trying to measure them from the report, SENSORS.md "The ladder's first runs"): gain 6 to 11, gain 8 one by definition; below gain 6 the nominal doubling from gain 6's measured share.
 /// The steps are near the nominal doubling but not it (gain 10 reads 4.17 times gain 8, gain 11 8.9 times), and the four channels agree within a percent; `TO_VSF` was fitted with these.
@@ -38,10 +48,10 @@ fn to_gain8(c: usize, g: f32) -> f32 {
     }
 }
 
-/// The integration time `TO_VSF` and the leak were measured at, in nanoseconds (the AoC report's raw float 8 then, 0.2 ms): counts at another are scaled to it.
-const ITIME_REF: f32 = 200000.;
 /// The chip's oscillator period in nanoseconds (2.7127 µs; ferros_sys::mailbox::light `Chip`): an integration is (ATIME + 1) · (ASTEP + 1) of them.
 const OSC_NS: f32 = 2712.7;
+/// The window `TO_VSF` and the filament were fitted at, in nanoseconds as the block's ATIME and ASTEP give it: ATIME 0, ASTEP 54, 55 cycles, 149 µs (the sensors' dark window, c0a99edd); counts in another window are scaled to it.
+const ITIME_REF: f32 = 55. * OSC_NS;
 /// The present's cadence (2026-12-05, the coordinator for the owner): the estimate is published, and the render thread rung, only when the room moved by a visible step, a 32nd of a stop in the paper white or 2^-7 in an illuminant gain; the chip frames 91 a second and a present's republish costs the map's NEON path some 20 ms. A cadence of updates, not a curve: the step is where an update is sent, and each update is applied whole.
 const STEP_V: f32 = 1.;
 /// The integrations one estimate sums (2^7, about 1.4 s at the 91 a second the panel's TE2 gave): measured 2026-12-05 in paper on the desk, one chip frame (3 to 5 integrations, blue about 23 counts each) moved the illuminant's blue gain between 0.27 and 0.74 from frame to frame, every frame past `STEP_GAIN`, and the present was set 27 to 28 times a second at rest; shot noise, which only more counts take down. A count of integrations, not a timer: a window or gain change starts the sum again.
@@ -294,7 +304,8 @@ pub extern "C" fn thread(grants: u64) -> ! {
     // The chip window's sync delay last said (`DIP_SHARE` holds for one).
     let mut delay_said = u16::MAX;
     // The integrations summed toward the next estimate, and the window and gains they were taken at.
-    let (mut acc, mut acc_frames, mut acc_setting) = ([0u64; 4], 0u32, None::<(u16, u8, [u8; light::CHIP_CHANNELS])>);
+    // Clear, red, green, blue and wideband (the chip's channels 0 to 3 and 5).
+    let (mut acc, mut acc_frames, mut acc_setting) = ([0u64; 5], 0u32, None::<(u16, u8, [u8; light::CHIP_CHANNELS])>);
     loop {
         seq = r.wait(seq, 0);
         // The estimate is made in every mode, absolute too (owner, 2026-12-04: a switch into relative must not flash near black or wait for the next sample): the newest sample's lux and gains are in force the instant the mode changes.
@@ -314,46 +325,66 @@ pub extern "C" fn thread(grants: u64) -> ! {
         let setting = (chip.astep, chip.atime, chip.gains);
         if acc_setting != Some(setting) {
             acc_setting = Some(setting);
-            acc = [0; 4];
+            acc = [0; 5];
             acc_frames = 0;
         }
-        for c in 0..4 {
-            acc[c] += chip.sums[c] as u64;
+        for (c, &k) in [0usize, 1, 2, 3, 5].iter().enumerate() {
+            acc[c] += chip.sums[k] as u64;
         }
         acc_frames += chip.frames;
         if acc_frames < SUM_INTEGRATIONS {
             continue;
         }
         let (sums, frames) = (acc, acc_frames);
-        acc = [0; 4];
+        acc = [0; 5];
         acc_frames = 0;
         let t0 = ferros_sys::now();
         // ferros's own frame of the TMD3719 (docs/SENSORS.md "ferros drives the TMD3719"): each channel's sum over the estimate's integrations (`SUM_INTEGRATIONS`), over four (the AoC's report was the chip's count over four, so these are its units) and over the integrations, to gain 8 by the registry's share of its gain code (`to_gain8`: code 8 the table's 1) and to the matrix's integration (`ITIME_REF`) from the window's, (ATIME + 1) · (ASTEP + 1) oscillator cycles (1.6 ms at the driver's start).
         let itime = (chip.atime as f32 + 1.) * (chip.astep as f32 + 1.) * OSC_NS;
         let rate = ITIME_REF / itime;
-        let per = 1. / (4 * frames) as f32;
-        let g8: [f32; 4] = core::array::from_fn(|c| sums[c] as f32 * per * to_gain8(c, chip.gains[c] as f32));
-        let at8: [f32; 4] = core::array::from_fn(|c| g8[c] * rate);
-        // The panel's own light at the sensor in this window, in the same counts (gain 8, one integration): the grid's (`leak`, read with a 1.6 ms window on the lit plateau) times the window's length over that one, times the dip's share (`DIP_SHARE`, measured for the production window alone); then taken off before the counts go to the matrix's integration.
+        // Each channel (clear, red, green, blue, wideband) per integration at gain code 8 (wideband by clear's share, as Cal takes it).
+        let gcode = [chip.gains[0], chip.gains[1], chip.gains[2], chip.gains[3], chip.gains[5]];
+        let share = |c: usize| to_gain8(if c == 4 { 0 } else { c }, gcode[c] as f32);
+        let per = 1. / frames as f32;
+        let g8: [f32; 5] = core::array::from_fn(|c| sums[c] as f32 * per * share(c));
+        let at8: [f32; 5] = core::array::from_fn(|c| g8[c] * rate);
+        // The panel's own light at the sensor in this window, in the same counts (gain 8, one integration): the grid's (`leak`, in the AoC report's quarter counts, so times four, read with a 1.6 ms window on the lit plateau) times the window's length over that one, times the dip's share (`DIP_SHARE`); none for wideband (the grid had no wideband column). Then taken off before the counts go to the fit's window.
+        // The sensors' two-window solve (the pair lines' room) replaces this term once its dark window holds its codes in a dim room; not used yet.
         let lk1 = leak(&lights, width, height);
-        let lk: [f32; 4] = core::array::from_fn(|c| lk1[c] * (itime / LEAK_ITIME) * DIP_SHARE);
-        let amb: [f32; 4] = core::array::from_fn(|c| (g8[c] - lk[c]) * rate);
+        let lk: [f32; 5] = core::array::from_fn(|c| if c < 4 { 4. * lk1[c] * (itime / LEAK_ITIME) * DIP_SHARE } else { 0. });
+        let amb: [f32; 5] = core::array::from_fn(|c| (g8[c] - lk[c]) * rate);
         if chip.sync_delay != delay_said {
             delay_said = chip.sync_delay;
             let mut l = Line { buf: [0; 1 << 9], n: 0 };
             let _ = core::fmt::write(&mut l, format_args!("display: ambient: the chip's window at SYNC_DELAY A#{} ({} us after VSYNC), A#{} ns; ASTEP A#{} ATIME A#{}; the panel's leak taken at 1/64 of its plateau, measured at SYNC_DELAY A#{}{}\n", chip.sync_delay, (chip.sync_delay as f32 * OSC_NS * (1. / 1000.)) as u32, itime as u32, chip.astep, chip.atime, DIP_DELAY, if chip.sync_delay == DIP_DELAY { "" } else { ": NOT this window, the leak is off until measured here" }));
             say(&l.buf[..l.n]);
         }
-        let rgb: [f32; 3] = core::array::from_fn(|r| (0..4).map(|c| TO_VSF[r][c] * amb[c]).sum());
-        // The illuminant's VSF luminance (vsf's photopic weights, E's 1, 1, 1 at 1), and the illuminance the paper white follows: the matrix's, with the panel's light already off (the AoC's own lux, raw float 0, went with Google's driver).
-        let y = vsf::colour::convert::vsf_rgb_to_photopic_f32(rgb[0], rgb[1], rgb[2]);
+        // WHY the smooth positive part: a luminance the leak overshot is under 0, where the counts' weight is near 0 anyway; (x + √(x² + ε²)) / 2 keeps a ratio finite (ε 2^-24 W/m² per nm, under a hundredth of a lux) with no kink.
+        let pos = |x: f32| (x + libm::sqrtf(x * x + (1. / (1u32 << 24) as f32) * (1. / (1u32 << 24) as f32))) * 0.5;
+        let lum = |v: [f32; 3]| vsf::colour::convert::vsf_rgb_to_photopic_f32(v[0], v[1], v[2]);
+        // Wideband over clear, C∞ thru a clear of nothing: w · c / (c² + 1) is w / c where clear is many counts and 0 where it is none (a dark room, where the counts' weight is near 0).
+        let wc = amb[4] * amb[0] / (amb[0] * amb[0] + 1.);
+        let beta = 0.5 * (1. + libm::tanhf((wc - BLEND_MID) / BLEND_SCALE));
+        // The LEDs' and the sky's piece: VSF RGB, its luminance, its colour at unit luminance.
+        let rgb_led: [f32; 3] = core::array::from_fn(|r| (0..5).map(|c| TO_VSF[r][c] * amb[c]).sum());
+        let y_led = lum(rgb_led);
+        let unit_led: [f32; 3] = core::array::from_fn(|k| rgb_led[k] / pos(y_led));
+        // The filament's piece: its chromaticity at this wideband over clear, its VSF RGB with the sum `FIL_SUM` a clear count, its luminance and its colour at unit luminance.
+        let (fr, fg) = fil_rg(wc);
+        let fil = [fr, fg, 1. - fr - fg].map(|v| v * FIL_SUM * amb[0]);
+        let y_fil = lum(fil);
+        let unit_fil: [f32; 3] = core::array::from_fn(|k| fil[k] / pos(y_fil));
+        // The blend: the colour at unit luminance and the luminance, each the two pieces' by the blend's weight.
+        let unit: [f32; 3] = core::array::from_fn(|k| (1. - beta) * unit_led[k] + beta * unit_fil[k]);
+        let y = (1. - beta) * y_led + beta * y_fil;
+        let rgb: [f32; 3] = core::array::from_fn(|k| unit[k] * y);
+        // The illuminance the paper white follows: the blend's, with the panel's light already off.
         let lux = LUX_PER_E * y;
         // The quanta the weight reads: each channel's counts after the leak at its own gain, summed over the estimate's integrations (the chip's whole counts).
-        let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] / to_gain8(c, chip.gains[c] as f32) / rate * (4 * frames) as f32);
+        let quanta: [f32; 4] = core::array::from_fn(|c| amb[c] / share(c) / rate * frames as f32);
         let w = weight(&quanta);
-        // The illuminant's VSF RGB at unit luminance (its colour, the display's own space), its chromaticity blended toward E's (1, 1, 1) by the counts' weight: a blend of two unit-luminance triples keeps unit luminance. WHY the smooth positive part: the luminance of an estimate the leak overshot is under 0, where the weight is near 0 anyway; (x + √(x² + ε²)) / 2 keeps the ratio finite (ε 2^-24 W/m² per nm, under a hundredth of a lux) with no kink.
-        let pos = |x: f32| (x + libm::sqrtf(x * x + (1. / (1u32 << 24) as f32) * (1. / (1u32 << 24) as f32))) * 0.5;
-        let gains: [f32; 3] = core::array::from_fn(|k| 1. + w * (rgb[k] / pos(y) - 1.));
+        // The illuminant's VSF RGB at unit luminance, its chromaticity blended toward E's (1, 1, 1) by the counts' weight: a blend of two unit-luminance triples keeps unit luminance.
+        let gains: [f32; 3] = core::array::from_fn(|k| 1. + w * (unit[k] - 1.));
         let pv = paper_v(lux);
         // Published and rung only on a visible step (`STEP_V`, `STEP_GAIN`), in every mode, so a switch into paper or ambient finds the room as it is to that step.
         let moved = match held {
@@ -373,7 +404,7 @@ pub extern "C" fn thread(grants: u64) -> ! {
             let _ = core::fmt::write(
                 &mut l,
                 format_args!(
-                    "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} gains G#{:X} window A#{} ns of A#{} weight {:.3} wide/clear {:.2} ir A#{} A#{} leak clear {:.2} of {:.2} illuminant {:.3} {:.3} {:.3} white {:.1} cd/m2, moved A#{} times in A#{} us\n",
+                    "display: ambient {} A#{}: r {:.4} g {:.4} lux {:.2} gains G#{:X} window A#{} ns of A#{} weight {:.3} wide/clear {:.2} blend {:.3} ir A#{} A#{} leak clear {:.2} of {:.2} illuminant {:.3} {:.3} {:.3} white {:.1} cd/m2, moved A#{} times in A#{} us\n",
                     if mode == ferros_sys::WHITE_PAPER { "paper" } else { "ambient" },
                     chip.total,
                     rgb[0] / sum,
@@ -383,7 +414,8 @@ pub extern "C" fn thread(grants: u64) -> ! {
                     itime as u32,
                     frames,
                     w,
-                    chip.sums[5] as f32 / chip.sums[0] as f32,
+                    wc,
+                    beta,
                     chip.sums[6],
                     chip.sums[7],
                     lk[0] * rate,
