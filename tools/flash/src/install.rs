@@ -39,6 +39,8 @@ pub enum Stop {
     Silent { step: &'static str, secs: u64 },
     /// Another program on this computer holds the device's interface at `step` (an adb server, another flasher): the computer's doing, not the device's answer.
     Held { step: &'static str, why: String },
+    /// Too little free space where Google's file goes (factory.rs `need`, `free`), found before anything is downloaded or written.
+    Space { free: u64, need: u64, at: String },
 }
 
 impl core::fmt::Display for Stop {
@@ -52,6 +54,7 @@ impl core::fmt::Display for Stop {
             Stop::NoBase { model } => write!(f, "no base for this board in this release: the {model} has no Google build ferros is validated against yet"),
             Stop::Silent { step, secs } => write!(f, "{step}: the device did not answer thru its install door in A#{secs} s; unplug it and plug it back in"),
             Stop::Held { step, why } => write!(f, "{step}: {why}"),
+            Stop::Space { free, need, at } => write!(f, "this computer has {} free where the download goes ({at}); it needs about {}", factory::gb(*free), factory::gb(*need)),
         }
     }
 }
@@ -63,6 +66,45 @@ fn phone(step: &'static str) -> impl Fn(fastboot::Error) -> Stop {
 /// The release's base for the board, or the stop that says it has none: asked before anything is written (the CLI before its "Erase and install?", the window before the unlock).
 pub fn base_of<'a>(release: &'a Release, board: &Board) -> Result<&'a crate::release::Base, Stop> {
     release.base(&board.product).ok_or_else(|| Stop::NoBase { model: board.model.clone() })
+}
+
+/// The base the download is sized for: the board's when it is known, else the release's largest (the device not named yet: the larger need is the one that must fit).
+fn sized_base<'a>(release: &'a Release, board: Option<&Board>) -> Option<&'a crate::release::Base> {
+    match board {
+        Some(b) => release.base(&b.product),
+        None => release.bases.iter().max_by_key(|b| b.size),
+    }
+}
+
+/// What the download costs, said before anything is erased (the owner, 2026-12-05 night: "let them know how much free space they will need on their box and how much interwebs that will take"): Google's file for the board (or for "your device" while it is not named, the largest the release has) and the free space it needs (factory.rs `need`).
+/// None when the release has no base to size (the stop that follows says why).
+pub fn space_words(release: &Release, board: Option<&Board>) -> Option<String> {
+    let base = sized_base(release, board)?;
+    let whose = board.map(|b| format!("the {}", b.model)).unwrap_or_else(|| "your device".into());
+    let need = factory::need(base, &factory::cache_dir());
+    Some(if need == factory::ROOM {
+        format!("Google's image for {whose} is already on this computer; the install needs about {} free on it.", factory::gb(need))
+    } else {
+        format!("This downloads Google's {} image for {whose} once and keeps it; it needs about {} free on this computer.", factory::gb(base.size), factory::gb(need))
+    })
+}
+
+/// The free space where Google's file goes, checked before anything is downloaded or erased: short, the run stops here (`Stop::Space`).
+/// A space that cannot be read is said in the log and passes: the download itself then says what the disk refused.
+pub fn space_check(release: &Release, board: Option<&Board>, r: &mut dyn Report) -> Result<(), Stop> {
+    let Some(base) = sized_base(release, board) else { return Ok(()) };
+    let dir = factory::cache_dir();
+    let need = factory::need(base, &dir);
+    match factory::free(&dir) {
+        Ok(free) => {
+            r.ev(Ev::info("space", "{} free where the download goes ({}), about {} needed").t(&factory::gb(free)).t(&dir.display().to_string()).u("free", free).u("need", need));
+            if free < need {
+                return Err(Stop::Space { free, need, at: dir.display().to_string() });
+            }
+        }
+        Err(e) => r.ev(Ev::warn("space", "the free space where the download goes cannot be read: {}").t(&e)),
+    }
+    Ok(())
 }
 
 /// A door call's error as the stop at `step`: the device's words, or its silence past the deadline.
@@ -364,7 +406,8 @@ pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Resul
     let board = fb.board.clone();
     let reqs = f.requires().map_err(Stop::Computer)?;
     let want_board = require(&reqs, "board")?;
-    if want_board != board.product {
+    // Google's android-info.txt lists alternatives with a bar, as fastboot reads them: "require board=ripcurrent|husky|shiba" names three boards the image fits (the owner's run on the Pro, 2026-12-05: the whole string against "husky" was a mismatch).
+    if !want_board.split('|').any(|b| b == board.product) {
         return Err(Stop::Mismatch { step: "base", why: format!("the factory image is for {want_board}, the device is {}", board.product) });
     }
     let (want_bl, want_bb) = (require(&reqs, "version-bootloader")?, require(&reqs, "version-baseband")?);
@@ -763,8 +806,15 @@ pub enum Lock {
     NotReady(String),
 }
 
-/// What the person is told before they say yes.
-pub const LOCK_WORDS: &str = "Locking makes the device start only ferros, signed with the ferros key, and erases the device once more. The device asks you itself: choose with the volume keys and press power. The tool only sends the request.";
+/// What the person is told as the lock request goes (their yes was given once, at the run's start).
+pub const LOCK_WORDS: &str = "Locking makes the device start only ferros, signed with the ferros key, and erases the device once more. The tool only sends the request.";
+
+/// How to answer the device's own unlock screen, said while the request is out (the owner, 2026-12-05 night: "tell them how to get past the one on the phone").
+/// The Pixel bootloader's screen offers "Do not unlock the bootloader" (chosen first) and "Unlock the bootloader": the volume buttons move between them and the power button takes the one shown.
+pub const UNLOCK_ASKS: &str = "The device now asks on its own screen. Press a volume button until it says Unlock the bootloader, then press the power button. It erases itself and may restart; leave it plugged in.";
+
+/// How to answer the device's own lock screen, the same shape: "Do not lock the bootloader" (chosen first) and "Lock the bootloader".
+pub const LOCK_ASKS: &str = "The device now asks on its own screen. Press a volume button until it says Lock the bootloader, then press the power button. It erases itself and restarts into ferros; leave it plugged in.";
 
 /// Station 4: the lock request, sent only with the person's yes (`LockYes`), and only when the device's top vbmeta is the release's (a locked device with Google's vbmeta over ferros's boot would refuse to start); then `getvar unlocked` read back.
 pub fn lock<T: Transport>(fb: &mut Fastboot<T>, release: &Release, yes: fastboot::LockYes, r: &mut dyn Report) -> Result<Lock, Stop> {
@@ -1186,7 +1236,7 @@ mod tests {
         let mut q = Quiet(vec![]);
         // No ferros vbmeta in the release: refused before anything is sent.
         let mut f = fb(&[]);
-        assert!(matches!(lock(&mut f, &release(), fastboot::LockYes::button(), &mut q).unwrap(), Lock::NotReady(_)));
+        assert!(matches!(lock(&mut f, &release(), fastboot::LockYes::install_pressed(), &mut q).unwrap(), Lock::NotReady(_)));
         assert!(f.t.1.is_empty());
         let mut rel = release();
         rel.artefacts.push(Artefact { role: Role::Vbmeta, name: "vbmeta".into(), board: "akita".into(), platform: String::new(), size: 1, blake3: [0; 32] });
@@ -1196,12 +1246,12 @@ mod tests {
         assert_eq!(f.t.1, vec![b"getvar:unlocked".to_vec(), b"flashing lock".to_vec(), b"getvar:unlocked".to_vec()]);
         // The person declines on the device: still unlocked.
         let mut f = fb(&[b"OKAYyes", b"FAILdeclined", b"OKAYyes"]);
-        assert!(matches!(lock(&mut f, &rel, fastboot::LockYes::button(), &mut q), Err(Stop::Phone { .. })));
+        assert!(matches!(lock(&mut f, &rel, fastboot::LockYes::install_pressed(), &mut q), Err(Stop::Phone { .. })));
         let mut f = fb(&[b"OKAYyes", b"OKAY", b"OKAYyes"]);
-        assert_eq!(lock(&mut f, &rel, fastboot::LockYes::button(), &mut q).unwrap(), Lock::StillUnlocked);
+        assert_eq!(lock(&mut f, &rel, fastboot::LockYes::install_pressed(), &mut q).unwrap(), Lock::StillUnlocked);
         // Already locked: nothing sent but the read.
         let mut f = fb(&[b"OKAYno"]);
-        assert_eq!(lock(&mut f, &rel, fastboot::LockYes::button(), &mut q).unwrap(), Lock::Locked);
+        assert_eq!(lock(&mut f, &rel, fastboot::LockYes::install_pressed(), &mut q).unwrap(), Lock::Locked);
         assert_eq!(f.t.1.len(), 1);
     }
 
@@ -1341,5 +1391,18 @@ mod tests {
         assert_eq!(c.userdata_bytes, 1 << 30);
         assert!(c.ferros_first <= bench_first, "the installer's 1 GiB floor starts ferros at A#{} (the bench's at A#{bench_first})", c.ferros_first);
         assert_eq!(planned.entries.len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod board_alternatives {
+    /// Google's `require board=` names alternatives with a bar; the device matches any one of them.
+    #[test]
+    fn a_bar_names_alternatives() {
+        let want = "ripcurrent|husky|shiba";
+        assert!(want.split('|').any(|b| b == "husky"));
+        assert!(want.split('|').any(|b| b == "shiba"));
+        assert!(!want.split('|').any(|b| b == "akita"));
+        assert!("akita".split('|').any(|b| b == "akita"));
     }
 }
