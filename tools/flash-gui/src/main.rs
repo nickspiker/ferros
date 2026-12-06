@@ -996,7 +996,7 @@ impl App {
                     v.push(para(format!("Then the installer puts Google's base for the {model} on it and ferros on both boot slots, copies the device's own calibration to this computer, and gives ferros the rest of the flash."), BODY));
                 }
             }
-            Screen::Install if self.stop.is_none() => v.push(para("Nothing to answer here. Leave the device on the cable. It stays in its bootloader while Google's image downloads and is checked, which can take a while; that is normal.", BODY)),
+            Screen::Install if self.stop.is_none() => v.push(para("Leave the device on the cable. It stays in its bootloader while Google's image downloads and is checked, which can take a while; that is normal.", BODY)),
             Screen::Install => {}
             Screen::Update if self.stop.is_none() => v.push(para("Nothing to answer here yet. Leave the device on the cable while the update goes to it.", BODY)),
             Screen::Update => {}
