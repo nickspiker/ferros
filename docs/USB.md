@@ -146,9 +146,11 @@ So the host drops the port at its first SOF: its high-speed disconnect detector 
 - the plug's orientation told to the TCPC (ROLE_CONTROL, TCPC_CONTROL) as Android does, and the plug turned over by the owner (CC2, then CC1): the same in both;
 - forced full speed enumerated at once, every time.
 
-A sweep of repeater TX values outside Google's and ABL's once froze the SoC, and so did a diagnostic read of DWC3 and eUSB PHY registers Google's drivers never read: neither is in the tree, and test builds write only what Google's drivers or ABL write.
+A sweep of repeater TX values outside Google's and ABL's, and once a diagnostic read of DWC3 and eUSB PHY registers Google's drivers never read, left ferros running with no USB and no way back by itself (the development rescue never fired); the killswitch (both volume keys) still answered each time, with a faint flicker as it killed, then Power and Volume Down into fastboot (the owner, 2026-12-06).
+Neither is in the tree, and test builds write only what Google's drivers or ABL write.
 
-Every device-side setting on the USB 2 path now matches Google's, and Android and the bootloader never run high speed on this port (they go SuperSpeed), so whether Android would fail the same way at high speed is not known.
+Every device-side setting on the USB 2 path now matches Google's, and Android and the bootloader run SuperSpeed on this port.
+Once, after a `reboot fastboot`, the bootloader came up at high speed instead, and the host dropped it the same way ("Cannot enable", then the port given up, fastboot invisible until a replug, which brought it back at SuperSpeed): Google's own USB 2 path fails on this port at high speed too, so the drop is the Pro's USB 2 path against this host port, not a setting of ferros's.
 
 **The fix (the owner's decision A).** The usb process (payloads/usb) tries high speed first.
 A high-speed connect that the host ends with another reset before any setup packet is a drop: an enumerating host sends a setup packet within its reset recovery.
@@ -156,6 +158,7 @@ At the second drop in a row the process says "usb: high speed dropped twice by t
 At full speed the bulk endpoints take 64-byte packets (DEPCFG and a full-speed configuration descriptor, `CONFIG_DESC_FS`); bMaxPacketSize0 stays 64, the BOS (msos) is answered as before, and PT's 512-byte packets go as eight full-speed packets each, so nothing else changes.
 A hub's port, where high speed works, never drops the device and stays at high speed.
 Measured on the motherboard port (dev gate image, `fastboot boot`): full speed 0.37 s after the process started, 1209:4665 at 12 Mbit/s, `diag` in 39 ms, a 512 KiB read in 0.59 s, a 4 MiB `store put` on the wire in 4.8 s (about 0.9 MB/s each way, against about 29 MB/s at high speed).
+The production image built from 10ecf136 (keys/husky/images/production-10ecf136/boot.img, blake3 1fdab853...), `fastboot boot` on the same port: 1209:4665 at 12 Mbit/s with no "Cannot enable" at all, `diag` answering, `door state` "open (open: no ferros partition)", a 4 MiB put on the wire in 4.9 s.
 
 **(B), the follow-up project: SuperSpeed**, as Android and the bootloader use on these ports: the USB3/DP combo PHY brought up (it stays down under ferros), the DWC3 at SuperSpeed, and SuperSpeed descriptors.
 
