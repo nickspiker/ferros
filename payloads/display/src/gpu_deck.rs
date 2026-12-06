@@ -48,6 +48,9 @@ pub fn record() -> Compiled {
     let text_on: M = (layers & U::splat(1)).ne(zero);
     let wall_on: M = (layers & U::splat(2)).ne(zero);
     let ring_on: M = (layers & U::splat(4)).ne(zero);
+    let (cox, coy) = (ssa::uniform(slot::CANVAS_OFF, 0), ssa::uniform(slot::CANVAS_OFF, 1));
+    // The screen's height: the canvas ring's rows.
+    let hgt = ssa::uniform(slot::LAYERS, 1);
     let (rb, ro) = (ssa::uniform(slot::RINGB, 0), ssa::uniform(slot::RINGB, 1));
     let (ry0, ry1) = (rb & low, rb >> 16);
     ssa::when(x.lt(x1), (), || {
@@ -68,7 +71,14 @@ pub fn record() -> Compiled {
                 let i = row.wrapping_mul(w) + x;
                 under(acc, (ssa::load(slot::RING, i, 3, 0), ssa::load(slot::RING, i, 3, 4)))
             });
-            let acc = ssa::when(open(acc), acc, || under(acc, (ssa::load(slot::CANVAS, at, 3, 0), ssa::load(slot::CANVAS, at, 3, 4))));
+            // The canvas a ring at an offset (6.15): screen (x, y) reads canvas ((x + ox) mod W, (y + oy) mod H), each sum under twice its side, so one subtraction wraps it.
+            let acc = ssa::when(open(acc), acc, || {
+                let (cx, cy) = (x + cox, y + coy);
+                let cx = U::select(cx.ge(w), cx - w, cx);
+                let cy = U::select(cy.ge(hgt), cy - hgt, cy);
+                let ci = cy.wrapping_mul(w) + cx;
+                under(acc, (ssa::load(slot::CANVAS, ci, 3, 0), ssa::load(slot::CANVAS, ci, 3, 4)))
+            });
             ssa::when(wall_on & open(acc), acc, || under(acc, (ssa::load(slot::WALL, at, 3, 0), ssa::load(slot::WALL, at, 3, 4))))
         });
         // 2. Under the front: `PASS` sends the scene out whole (the canvas's fourth lane is its α, not flags: dithered); else each channel the front's plus the scene's by what shows (Q14), the front's no-dither bit.

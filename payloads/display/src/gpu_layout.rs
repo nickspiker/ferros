@@ -109,15 +109,17 @@ pub mod dslot {
     pub const CANVAS: u8 = 6;
     pub const TEXT: u8 = 7;
     pub const WALL: u8 = 8;
-    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is][0].
+    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is][the screen's height, the canvas ring's rows].
     pub const LAYERS: u8 = 9;
     /// The scrolled page's ring (6.14): its pixel 0, and [its rows y0 | y1 << 16][the scroll's place in it, 0 to y1 − y0].
     pub const RING: u8 = 10;
     pub const RINGB: u8 = 11;
+    /// The canvas as a ring (6.15): [ox][oy], screen pixel (x, y) at canvas pixel ((x + ox) mod W, (y + oy) mod H), each in [0, W) and [0, H).
+    pub const CANVAS_OFF: u8 = 12;
     /// The present, the room's set alone (`set_words`).
-    pub const PLIGHT: u8 = 12;
-    pub const PCODE: u8 = 13;
-    pub const SET: u8 = 14;
+    pub const PLIGHT: u8 = 13;
+    pub const PCODE: u8 = 14;
+    pub const SET: u8 = 15;
     pub const RESERVED: u8 = SET + super::SET_SLOTS;
 }
 

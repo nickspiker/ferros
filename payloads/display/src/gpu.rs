@@ -469,7 +469,7 @@ pub fn serving() -> bool {
     ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY && unsafe { (*(&raw const DECK)).is_some() && (*(&raw const CTX)).as_ref().is_some_and(|c| c.dkernel.is_some()) }
 }
 
-pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, wall: usize, ring: Option<(usize, i32, i32, i32)>) -> bool {
+pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32)) -> bool {
     if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || r.is_empty() {
         return false;
     }
@@ -498,9 +498,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     u[dslot::RECT as usize] = xy(r.x0, r.y0) | xy(r.x1, r.y1) << 32;
     u[dslot::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
     u[dslot::CANVAS as usize] = gva(canvas);
+    u[dslot::CANVAS_OFF as usize] = canvas_off.0 as u64 | (canvas_off.1 as u64) << 32;
     u[dslot::TEXT as usize] = gva(text);
     u[dslot::WALL as usize] = gva(wall);
-    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2;
+    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (height as u64) << 32;
     if let Some((a, y0, y1, o)) = ring {
         u[dslot::RING as usize] = gva(a);
         u[dslot::RINGB as usize] = (y0 as u64 | (y1 as u64) << 16) | (o as u64) << 32;

@@ -1972,7 +1972,7 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
     // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
     let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
-    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, wall, ring) {
+    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, wall, ring, unsafe { CANVAS_OFF }) {
         // The phases written hold the frame, not the background alone: NEON's block skip (`CLEAN`) must not take them for it.
         let clean_w = unsafe { CLEAN_W };
         let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
@@ -1987,6 +1987,14 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
         fps_dot(mask, width, height);
         return;
     }
+    // NEON reads the canvas as the screen: a ring's offset (`CANVAS_OFF`, a GPU job that failed mid-pan) undone first, the whole screen owed.
+    let r = if unsafe { CANVAS_OFF } != (0, 0) {
+        // SAFETY: `back` is the canvas, the display's own, only this thread's; nothing else holds it across this call.
+        canvas_home(unsafe { core::slice::from_raw_parts_mut(back.as_ptr() as *mut Px, width * height) }, width, height, true);
+        draw::Rect::full(width, height)
+    } else {
+        r
+    };
     let workers = PUB_UP.load(Ordering::Acquire) as usize;
     if r.y1 - r.y0 < PUB_SPLIT_ROWS || workers == 0 {
         publish_band(back, width, height, tabs, mask, r);
@@ -3170,8 +3178,67 @@ static mut PAN: Option<([u8; 18], u8, u32, (i64, i64))> = None;
 static mut CLEAR_PENDING: bool = false;
 /// Measuring pans: frames shifted, their µs summed (the shift, the strips), the worst.
 static mut PAN_US: [u64; 4] = [0; 4];
+/// Measuring why a moving frame is or is not a pan: 0 a puck with no ring, 1 no begin's clear pending, 2 something drawn over the scene, 3 a region or a flight, 4 the keep flag off, 5 no anchor, 6 the theme or scene moved, 7 the zoom or turn moved, 8 a pan (or past the bound).
+static mut PAN_WHY: [u32; 9] = [0; 9];
 /// Measuring frames drawn while something moves: count, the scene µs and the publish µs summed, the worst whole frame.
 static mut MOVE_US: [u64; 4] = [0; 4];
+
+/// The canvas as a ring the GPU reads at an offset (GPU-COMPOSE.md 6.15, 2026-12-05; owner: "CPU layers the GPU composes, drawn only when they change"): screen pixel (x, y) is canvas pixel ((x + ox) mod W, (y + oy) mod H). A pan moves the offset and draws only the strips it uncovers (into `plane_image`, copied into the ring, `ring_put`); no pixel of the canvas moves. (0, 0) whenever anything else draws into the canvas or reads it as the screen (`canvas_home`).
+static mut CANVAS_OFF: (i32, i32) = (0, 0);
+
+/// Screen rectangle `r` of `src` (screen coordinates) into the canvas ring at its offset, a row at a time, each row in one or two runs where it wraps.
+fn ring_put(src: &[Px], canvas: &mut [Px], width: usize, height: usize, r: draw::Rect) {
+    let r = r.clip(width, height);
+    if r.is_empty() {
+        return;
+    }
+    let (ox, oy) = unsafe { CANVAS_OFF };
+    let (w, h) = (width as i32, height as i32);
+    for y in r.y0..r.y1 {
+        let cy = (y + oy).rem_euclid(h) as usize;
+        let cx = (r.x0 + ox).rem_euclid(w) as usize;
+        let len = (r.x1 - r.x0) as usize;
+        let first = len.min(width - cx);
+        let s0 = y as usize * width + r.x0 as usize;
+        canvas[cy * width + cx..cy * width + cx + first].copy_from_slice(&src[s0..s0 + first]);
+        if first < len {
+            canvas[cy * width..cy * width + len - first].copy_from_slice(&src[s0 + first..s0 + len]);
+        }
+    }
+}
+
+/// The canvas back to the screen's own coordinates (offset (0, 0)), before anything draws into it or reads it as the screen: its pixels unrolled thru `plane_image` when `keep`, else cleared (a whole frame draws everything again). Every phase is owed nothing by it: the screen shows the same.
+fn canvas_home(canvas: &mut [Px], width: usize, height: usize, keep: bool) {
+    let (ox, oy) = unsafe { CANVAS_OFF };
+    if (ox, oy) == (0, 0) {
+        return;
+    }
+    if keep {
+        // The plane image is the flights' and the capture's scratch; a flight's is made again at its next start.
+        unsafe {
+            if let Some(f) = (*(&raw mut FLIGHT)).as_mut() {
+                f.plane = None;
+            }
+        }
+        let tmp = plane_image(width, height);
+        let (w, h) = (width as i32, height as i32);
+        for y in 0..h {
+            let cy = (y + oy).rem_euclid(h) as usize;
+            let cx = ox.rem_euclid(w) as usize;
+            let row = &canvas[cy * width..(cy + 1) * width];
+            let out = &mut tmp[y as usize * width..(y as usize + 1) * width];
+            out[..width - cx].copy_from_slice(&row[cx..]);
+            out[width - cx..].copy_from_slice(&row[..cx]);
+        }
+        canvas.copy_from_slice(&tmp[..width * height]);
+    } else {
+        canvas.fill(0);
+    }
+    unsafe {
+        CANVAS_OFF = (0, 0);
+        PREV_DMG = draw::Rect::full(width, height);
+    }
+}
 
 /// The canvas moved by (dx, dy) whole pixels in place (a pixel at (x, y) goes to (x + dx, y + dy)); what nothing moves into is cleared. Rows in the order that never reads a row already written.
 fn canvas_shift(px: &mut [Px], width: usize, height: usize, dx: i64, dy: i64) {
@@ -9780,7 +9847,9 @@ fn server(grants: u64) -> ! {
                     // Only what the last frame drew needs clearing; the rest of the back buffer is still empty. Between frames (the clock's redraw), only the clip.
                     unsafe {
                         if { CLIP_PHASE }.is_some() {
-                            draw::clear(pixels, width, draw::CLIP.clip(width, height));
+                            // A box redrawn between frames: on the canvas, or while the canvas is a ring (`CANVAS_OFF`) on the scratch it is drawn on and copied from (the camera op).
+                            let target = if CANVAS_OFF != (0, 0) { plane_image(width, height) } else { &mut *pixels };
+                            draw::clear(target, width, draw::CLIP.clip(width, height));
                         } else {
                             // A frame begun: the canvas holds no finished plane frame until its camera op.
                             CANVAS_CAM = None;
@@ -9838,6 +9907,8 @@ fn server(grants: u64) -> ! {
                             if { CLIP_PHASE }.is_none() {
                                 CANVAS_CAM = None;
                             }
+                            // Drawn into at the screen's own coordinates: a ring's offset undone first (`canvas_home`).
+                            canvas_home(pixels, width, height, true);
                             if CLEAR_PENDING {
                                 draw::clear(pixels, width, PREV_DMG.clip(width, height));
                                 CLEAR_PENDING = false;
@@ -9891,6 +9962,8 @@ fn server(grants: u64) -> ! {
                     }
                 }
                 Some(4) => {
+                    // The canvas as the screen: a ring's offset undone first.
+                    canvas_home(pixels, width, height, true);
                     unsafe {
                         if CLEAR_PENDING {
                             draw::clear(pixels, width, PREV_DMG.clip(width, height));
@@ -10079,8 +10152,22 @@ fn server(grants: u64) -> ! {
                     cam_key[..m.len().min(18)].copy_from_slice(&m[..m.len().min(18)]);
                     cam_key[13] = 0;
                     let theme_now = ferros_sys::theme::index() as u8;
-                    let plain = clip_k.is_none() && pre == 0 && unsafe { CLEAR_PENDING && { CUR_DMG }.is_empty() && (*(&raw const REGION_REQ)).is_none() && !REGION_ON && (*(&raw const FLIGHT_FRAME)).is_none() } && m.get(13).copied().unwrap_or(0) & 1 == 1 && unsafe { (&*(&raw const SCENE))[..SCENE_N].iter().all(|c| !puck::is_puck(c.icon)) };
+                    // The canvas a ring the GPU reads at an offset (`CANVAS_OFF`, GPU-COMPOSE.md 6.15): a pan moves the offset and draws only its strips, pucks and all (their boxes between frames go thru the ring too); else a pan shifts the canvas's pixels and is taken only with no puck on the plane (a puck's square changes under the shift).
+                    let ring_pan = unsafe { DECK_BLOCK != 0 } && gpu::serving();
+                    let plain = clip_k.is_none() && pre == 0 && unsafe { CLEAR_PENDING && { CUR_DMG }.is_empty() && (*(&raw const REGION_REQ)).is_none() && !REGION_ON && (*(&raw const FLIGHT_FRAME)).is_none() } && m.get(13).copied().unwrap_or(0) & 1 == 1 && (ring_pan || unsafe { (&*(&raw const SCENE))[..SCENE_N].iter().all(|c| !puck::is_puck(c.icon)) });
                     let moving = m.get(13).copied().unwrap_or(0) & 2 != 0;
+                    // Measuring (2026-12-05): why a moving frame is not a pan, said with the moving frames' line.
+                    if moving && clip_k.is_none() && pre == 0 {
+                        let why = unsafe {
+                            if !CLEAR_PENDING { 1 } else if !{ CUR_DMG }.is_empty() { 2 } else if (*(&raw const REGION_REQ)).is_some() || REGION_ON || (*(&raw const FLIGHT_FRAME)).is_some() { 3 } else if m.get(13).copied().unwrap_or(0) & 1 == 0 { 4 } else if !plain { 0 } else {
+                                match *(&raw const PAN) {
+                                    None => 5,
+                                    Some((a, at, ag, _)) => if at != theme_now || ag != SCENE_GEN { 6 } else if a[9..13] != cam_key[9..13] || a[14..18] != cam_key[14..18] { 7 } else { 8 },
+                                }
+                            }
+                        };
+                        unsafe { PAN_WHY[why] += 1 };
+                    }
                     let shift = match unsafe { *(&raw const PAN) } {
                         Some((a, at, ag, prev)) if plain && moving && at == theme_now && ag == unsafe { SCENE_GEN } && a[9..13] == cam_key[9..13] && a[14..18] == cam_key[14..18] => {
                             let (ax, ay) = (i32::from_le_bytes([a[1], a[2], a[3], a[4]]) as i64, i32::from_le_bytes([a[5], a[6], a[7], a[8]]) as i64);
@@ -10089,8 +10176,9 @@ fn server(grants: u64) -> ! {
                             let q38 = (1u64 << 38) as f64;
                             let (fx, fy) = (-(rc as f64 * ddx - rs as f64 * ddy) * z as f64 / q38, -(rs as f64 * ddx + rc as f64 * ddy) * z as f64 / q38);
                             let d = (libm::round(fx) as i64, libm::round(fy) as i64);
-                            // WHY the bound: a shift of half the screen or more uncovers more than it keeps; the frame is drawn whole.
-                            if d.0.abs() < (width as i64) / 2 && d.1.abs() < (height as i64) / 2 { Some((a, ax, ay, d, prev)) } else { None }
+                            // WHY the bound: a shift of half the screen or more uncovers more than it keeps; the frame is drawn whole. On the ring only this frame's move counts (the offset wraps, so the shift from the anchor may grow without end).
+                            let step = if ring_pan { (d.0 - prev.0, d.1 - prev.1) } else { d };
+                            if step.0.abs() < (width as i64) / 2 && step.1.abs() < (height as i64) / 2 { Some((a, ax, ay, d, prev)) } else { None }
                         }
                         _ => None,
                     };
@@ -10099,7 +10187,15 @@ fn server(grants: u64) -> ! {
                     let mut nstrips = 1usize;
                     if let Some((a, _, _, d, prev)) = shift {
                         let (dx, dy) = (d.0 - prev.0, d.1 - prev.1);
-                        canvas_shift(pixels, width, height, dx, dy);
+                        if ring_pan {
+                            // The ring's offset moves the other way: screen (x, y) now shows what (x − dx, y − dy) showed.
+                            unsafe {
+                                let (ox, oy) = CANVAS_OFF;
+                                CANVAS_OFF = ((ox - dx as i32).rem_euclid(width as i32), (oy - dy as i32).rem_euclid(height as i32));
+                            }
+                        } else {
+                            canvas_shift(pixels, width, height, dx, dy);
+                        }
                         let (w, h) = (width as i32, height as i32);
                         let (dx, dy) = (dx as i32, dy as i32);
                         let rows = if dy > 0 { draw::Rect { x0: 0, y0: 0, x1: w, y1: dy } } else { draw::Rect { x0: 0, y0: h + dy, x1: w, y1: h } };
@@ -10119,6 +10215,10 @@ fn server(grants: u64) -> ! {
                         }
                     } else {
                         unsafe {
+                            // Not a pan: a box between frames draws on the ring (below); a whole frame on the screen's own coordinates, the ring's pixels cleared (it draws everything again).
+                            if clip_k.is_none() {
+                                canvas_home(pixels, width, height, false);
+                            }
                             if CLEAR_PENDING {
                                 draw::clear(pixels, width, PREV_DMG.clip(width, height));
                                 CLEAR_PENDING = false;
@@ -10127,6 +10227,25 @@ fn server(grants: u64) -> ! {
                             PAN = if plain { Some((cam_key, theme_now, SCENE_GEN, (0, 0))) } else { None };
                         }
                     }
+                    // On the ring (`CANVAS_OFF`): a pan's strips and a box between frames are drawn on the scratch (`plane_image`) at the screen's own coordinates and copied into the ring after the scene (`ring_put`); the canvas itself is never drawn on at an offset.
+                    let canvas_at = pixels.as_mut_ptr() as usize;
+                    let ringed = (ring_pan && shift.is_some()) || (clip_k.is_some() && unsafe { CANVAS_OFF } != (0, 0));
+                    let pixels: &mut [Px] = if ringed {
+                        unsafe {
+                            if let Some(f) = (*(&raw mut FLIGHT)).as_mut() {
+                                f.plane = None;
+                            }
+                        }
+                        let sc = plane_image(width, height);
+                        if shift.is_some() {
+                            for &r in &strips[..nstrips] {
+                                draw::clear(sc, width, r.clip(width, height));
+                            }
+                        }
+                        sc
+                    } else {
+                        pixels
+                    };
                     // Shifted: the scene at the anchor's camera, every centre moved by the whole shift (Q8).
                     let (cx, cy, (ox, oy)) = match shift {
                         Some((_, ax, ay, d, _)) => (ax, ay, (d.0 << 8, d.1 << 8)),
@@ -10444,7 +10563,7 @@ fn server(grants: u64) -> ! {
                             PAN_US[1] += us;
                             PAN_US[2] = PAN_US[2].max(us);
                             if PAN_US[0] == 64 {
-                                log.s(b"display: pans, 64 frames shifted: the shift and its strips ");
+                                log.s(if ring_pan { b"display: pans, 64 frames on the ring: the strips drawn and copied in " } else { b"display: pans, 64 frames shifted: the shift and its strips " });
                                 log.dec(PAN_US[1] / 64);
                                 log.s(b" us a frame, worst ");
                                 log.dec(PAN_US[2]);
@@ -10454,6 +10573,21 @@ fn server(grants: u64) -> ! {
                             }
                         }
                     }
+                    // The ring's strips (or the box) from the scratch into the canvas at its offset; from here on `pixels` is the canvas again (the publishes read it).
+                    let pixels: &mut [Px] = if ringed {
+                        // SAFETY: `canvas_at` is the canvas this op was handed (a full screen of the display's own, only this thread's); the scratch borrow above ends here.
+                        let canvas = unsafe { core::slice::from_raw_parts_mut(canvas_at as *mut Px, width * height) };
+                        if shift.is_some() {
+                            for &r in &strips[..nstrips] {
+                                ring_put(pixels, canvas, width, height, r);
+                            }
+                        } else {
+                            ring_put(pixels, canvas, width, height, unsafe { draw::CLIP }.clip(width, height));
+                        }
+                        canvas
+                    } else {
+                        pixels
+                    };
                     unsafe { PHASE_US[0] = ferros_sys::us_since(t_phase) };
                     t_phase = now();
                     unsafe { PHASE_US[1] = 0 };
@@ -10547,7 +10681,13 @@ fn server(grants: u64) -> ! {
                                     log.dec(MOVE_US[2] / 64);
                                     log.s(b" us a frame; worst whole frame ");
                                     log.dec(MOVE_US[3]);
-                                    log.s(b" us\n");
+                                    log.s(b" us; not pans by why ");
+                                    for k in 0..9 {
+                                        log.dec(PAN_WHY[k] as u64);
+                                        log.s(b" ");
+                                    }
+                                    PAN_WHY = [0; 9];
+                                    log.s(b"\n");
                                     log.flush();
                                     MOVE_US = [0; 4];
                                 }
@@ -10599,6 +10739,8 @@ fn server(grants: u64) -> ! {
                 // 45 `flight [way u8: 1 opening, 0 closing][the plane image's camera op, 18 bytes][the page image's camera op, 18 bytes]`, then the ops that make a missing image (COMPOSITOR.md "The flight, prerendered"): this header decides what they make (`FLIGHT_PRE`); the batch runner runs them after it. Status 3: no flight here (an app in front, no front layer, no temporal phases, or the page image not on the screen to close from); the map flies the old way.
                 // Form 2, `flight [2][the camera op it starts at, 18 bytes][the camera op it lands at, 18 bytes]` and nothing after (COMPOSITOR.md "The flight on the plane"): a flight between two scenes. The image it starts from is the canvas as it stands, taken only when it holds a whole plane frame at the start camera (`CANVAS_CAM`); the image it lands on is the scene at the landing camera, drawn by the batch runner into `PLANE` with this header's own landing camera op. Status 3 as above, or the canvas not at the start camera.
                 Some(45) if m.len() >= 38 => {
+                    // A flight takes the canvas as the screen (its plane image, its samples): the ring's offset undone first.
+                    canvas_home(pixels, width, height, true);
                     let t45 = now();
                     let (mut plane, mut page) = ([0u8; 18], [0u8; 18]);
                     plane.copy_from_slice(&m[2..20]);
@@ -10674,6 +10816,7 @@ fn server(grants: u64) -> ! {
                 // 46 `flight frame [camera op, 18 bytes][α u16]`: one frame of the flight, the camera now and the page image's opacity (65535 whole). Nothing is drawn: the publish samples the two images (`flight_publish_row`). Without both images it does nothing (status 3).
                 // An optional byte 21 of 2 marks a frame of a flight between two scenes (op 45's form 2): the batch runner makes its landing image again first when the scene or the theme moved since it was made, and draws the frame whole the old way from its camera op when it still has no images (status 3 here).
                 Some(46) if m.len() >= 21 => {
+                    canvas_home(pixels, width, height, true);
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
                     last_interaction = now();
@@ -11315,6 +11458,8 @@ fn server(grants: u64) -> ! {
                     l.flush();
                 }
                 Some(30) => {
+                    // The capture reads the canvas as the screen: the ring's offset undone first (`canvas_home`, which takes the plane image as its scratch before the capture does).
+                    canvas_home(pixels, width, height, true);
                     // Into the plane image's buffer (`PLANE`): a flight's plane image is made again at its next flight.
                     if let Some(f) = unsafe { (*(&raw mut FLIGHT)).as_mut() } {
                         f.plane = None;

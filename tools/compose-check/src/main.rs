@@ -642,7 +642,10 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         u[ds::CANVAS as usize] = VA + canvas_at as u64;
         u[ds::TEXT as usize] = VA + text_at as u64;
         u[ds::WALL as usize] = VA + wall_at as u64;
-        u[ds::LAYERS as usize] = layers;
+        u[ds::LAYERS as usize] = layers | (H as u64) << 32;
+        // The canvas as a ring at an offset (6.15) in the runs with the ring: (37, 11).
+        let (cox, coy) = if layers & 4 != 0 { (37usize, 11usize) } else { (0, 0) };
+        u[ds::CANVAS_OFF as usize] = cox as u64 | (coy as u64) << 32;
         u[ds::RING as usize] = VA + ring_at as u64;
         u[ds::RINGB as usize] = (ry0 as u64 | (ry1 as u64) << 16) | (ro as u64) << 32;
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
@@ -674,7 +677,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                         p = under16(p, ring[row * W + x]);
                     }
                     if open(p) {
-                        p = under16(p, canvas[i]);
+                        p = under16(p, canvas[((y + coy) % H) * W + (x + cox) % W]);
                     }
                     if layers & 2 != 0 && open(p) {
                         p = under16(p, wall[i]);
