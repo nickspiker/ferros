@@ -264,6 +264,16 @@ ABL (Google's, immovable)
 - ABL's A/B rollback (observed working) = hardware-enforced fallback between our two copies — write-verify-then-mirror implemented by the bootloader itself.
 - Slot updates follow the vault protocol literally: write slot B, verify, only then slot A. Never both dirty at once.
 
+### A/B updates (built 2026-12-06; docs/FLASHER.md "Updating while locked" (a))
+
+The kernel's one writer of a boot partition (kernel update.rs), in a production build too: only `boot_a` or `boot_b`, the slot this boot did not come from, and only the boot image a release signed by the ferros key names for this board, after the person's approve on the attest screen. Not yet run on a device.
+- **Which slot runs:** ABL's bootconfig (`androidboot.slot_suffix`, the last one), kept at every real ABL boot before the marking (slot.rs `remember_booted`, `booted`); a RELOAD or a handoff knows none, and the updater refuses there.
+- **Before the write:** devinfo must name the running slot active and successful and the other not active (slot.rs `update_ready`): an update waits for this boot's own mark, so the fallback is onto a slot that booted.
+- **The write:** a run at a time to the other slot's partition by its GPT name (LU 0 on both boards, never power-on write protected: only LU1 and LU2 are), the flash's cache flushed, read back whole and its BLAKE3 checked against the release's again. Then the pending record into the kernel's vault (`\0update.pending`: the slot it came from, the slot written, the release's commit, the image's BLAKE3, the boot's number; read back), then the switch.
+- **The switch (slot.rs `switch_for_update`):** `set_active`'s write but for two bits, each from the A/B fallback test (2026-10-28, above): the new slot gets 3 retries and the active flag and nothing else (its successful flag cleared, since a slot marked successful is never counted down and a bad image there would never fall back); the old slot loses the active flag only (it is not marked de-activated, since ABL refuses a slot carrying bit 3 and the fallback is proven onto one without it; its successful flag and retries stay). Then bBootLunEn to the new letter, as `set_active` does. A switch refused leaves the record removed and the running slot the one that boots.
+- **The restart** is a separate request (the door's reboot, the Settings page's Restart, SYS_UNLOCK op 28).
+- **The next boot:** a good boot of the new slot marks itself successful where every boot does (`mark_booted_slot`, which also leaves the old slot armed); a bad one burns its 3 retries and ABL falls back to the old slot. Either way `update::boot_check` (main.rs, after the marking) reads the record, says on the ledger "update: release G#… started from slot x" or "update FAILED: release G#… written to slot x did not boot; the bootloader fell back to slot y, the one it came from, which runs now", and removes it (read back gone). A boot that knows no slot keeps the record for a later one.
+
 ### Android as managed guest
 
 - Graphene/Android is **left alone** — its boot images are not modified, they are *relocated*: `boot.img`/`vendor_boot` contents live as staged payloads in the ferros partition (vault objects, BLAKE3-verified like everything else).
