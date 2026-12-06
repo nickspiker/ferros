@@ -1,4 +1,4 @@
-//! `super` as ferros needs it, flashed from the bootloader: vendor alone, written once and named for the slot the phone runs, the other slot's logical partitions left out as Google's `fastboot update` leaves them (docs/FLASHER.md "Which slot's vendor": the kernel takes the modem and vendor of the slot whose `vendor` super lists, partfs.rs `firmware_slot`, which is then the slot the base flash wrote).
+//! `super` as ferros needs it, flashed from the bootloader: vendor alone, written once and named for the slot the device runs, the other slot's logical partitions left out as Google's `fastboot update` leaves them (docs/FLASHER.md "Which slot's vendor": the kernel takes the modem and vendor of the slot whose `vendor` super lists, partfs.rs `firmware_slot`, which is then the slot the base flash wrote).
 //! Google's `fastboot update` flashes super's logical partitions from fastbootd, which runs in Android's recovery ramdisk out of `boot`; ferros is in `boot`, so the installer builds the whole of super on this computer (liblp's metadata, metadata_format.h) and sends it to the bootloader as Android sparse images, as AOSP's fastboot does when it flashes super in the bootloader ("optimized flashing").
 //! The metadata starts from the build's own `super_empty.img` (its groups, its partition names and attributes, its block device): every partition is kept and empty but vendor's two names, which share one linear extent at the first logical sector. Nothing ferros never reads (system, product, vendor_dlkm) is written.
 //! Sparse images (libsparse's format): a header, then chunks of raw blocks or don't-care; each piece sent covers the whole partition, its own bytes raw and the rest don't-care, so the bootloader writes only what each piece carries.
@@ -124,7 +124,7 @@ impl Metadata {
         m.with_one_image(&[name], bytes, super_bytes)
     }
 
-    /// The metadata with every partition empty but `names`, which all get one linear extent of `bytes` at the first logical sector, and the block device sized to the phone's `super` (`getvar partition-size:super`).
+    /// The metadata with every partition empty but `names`, which all get one linear extent of `bytes` at the first logical sector, and the block device sized to the device's `super` (`getvar partition-size:super`).
     pub fn with_one_image(&self, names: &[&str], bytes: u64, super_bytes: u64) -> Result<Metadata, String> {
         let mut m = self.clone();
         let (first, _) = m.device()?;

@@ -1,8 +1,8 @@
-//! The fastboot transport on a real phone: nusb (plain Rust on Linux, macOS and Windows, no libusb), the crate the bridge already uses.
+//! The fastboot transport on a real device: nusb (plain Rust on Linux, macOS and Windows, no libusb), the crate the bridge already uses.
 //! A bootloader in fastboot shows one interface of class G#FF, subclass G#42, protocol G#03 with a bulk endpoint each way; that triple finds it, whatever its USB ids.
 //! On Windows nusb needs the WinUSB driver bound to that interface; when it is not, the guide installs Google's own USB driver package (the CLI's driver.rs).
-//! `watch` is the live detector (the GUI's device silhouette): nusb's hotplug stream, a scan on each arrival or departure, never a poll; `wait` is the same stream with a deadline, for a phone the tool has just restarted.
-//! The same pipe carries ADB (adb.rs): a phone in Android shows an interface of class G#FF, subclass G#42, protocol G#01 when USB debugging is on.
+//! `watch` is the live detector (the GUI's device silhouette): nusb's hotplug stream, a scan on each arrival or departure, never a poll; `wait` is the same stream with a deadline, for a device the tool has just restarted.
+//! The same pipe carries ADB (adb.rs): a device in Android shows an interface of class G#FF, subclass G#42, protocol G#01 when USB debugging is on.
 
 use crate::fastboot::Transport;
 use crate::runlog::Ev;
@@ -14,7 +14,7 @@ const CLASS: u8 = 0xFF;
 const SUBCLASS: u8 = 0x42;
 const PROTOCOL: u8 = 0x03;
 
-/// A phone in fastboot as the computer lists it, before it is opened.
+/// A device in fastboot as the computer lists it, before it is opened.
 #[derive(Clone, Debug)]
 pub struct Found {
     pub vid: u16,
@@ -34,7 +34,7 @@ pub enum Seen {
     Fastboot(Found),
     /// A Google device this computer cannot open (on Windows: no WinUSB driver bound to it; on Linux: no udev rule), with the system's own words.
     NoDriver { vid: u16, pid: u16, why: String },
-    /// A Google device that is not in fastboot (the device in Android): its USB ids, the product its descriptor names ("Pixel 8a"), and its ADB interface when USB debugging is on (absent: debugging is off, or the phone is set to charge only and shows no ADB).
+    /// A Google device that is not in fastboot (the device in Android): its USB ids, the product its descriptor names ("Pixel 8a"), and its ADB interface when USB debugging is on (absent: debugging is off, or the device is set to charge only and shows no ADB).
     Other { vid: u16, pid: u16, product: String, adb: Option<Found> },
     /// A device already running ferros (its own USB ids).
     Ferros { product: String },
@@ -44,7 +44,7 @@ const GOOGLE: u16 = 0x18D1;
 /// ferros's own USB ids (pid.codes, docs/FLASHER.md).
 pub const FERROS_VID: u16 = 0x1209;
 pub const FERROS_PID: u16 = 0x4665;
-/// The ADB interface (G#FF, G#42, G#01) of a phone in Android, checked on Windows so the driver goes on before the phone is even in its bootloader.
+/// The ADB interface (G#FF, G#42, G#01) of a device in Android, checked on Windows so the driver goes on before the device is even in its bootloader.
 const ADB_PROTOCOL: u8 = 0x01;
 
 fn found(d: &nusb::DeviceInfo, interface: u8, protocol: u8) -> Found {
@@ -72,7 +72,7 @@ fn interface_in(dev: &nusb::Device, protocol: u8) -> Option<u8> {
     None
 }
 
-/// Every phone in fastboot on this computer, and every other Google device with why it is not one.
+/// Every device in fastboot on this computer, and every other Google device with why it is not one.
 /// Windows lists no interfaces for a device with one interface (nusb reads them only from a composite device's children), so a Google device listed with none is opened and its configuration read: a bootloader without the WinUSB driver fails that open, which is how a missing driver shows.
 pub fn scan() -> Result<Vec<Seen>, String> {
     let all = nusb::list_devices().map_err(|e| format!("listing USB devices: {e}"))?;
@@ -112,7 +112,7 @@ pub fn scan() -> Result<Vec<Seen>, String> {
             }
             continue;
         }
-        // A phone in Android: on Windows, whether its ADB interface has a driver (the same package covers it and the bootloader).
+        // A device in Android: on Windows, whether its ADB interface has a driver (the same package covers it and the bootloader).
         let adb = d
             .interfaces()
             .find(|i| {
@@ -172,7 +172,7 @@ pub fn watch(mut seen: impl FnMut(Result<Vec<Seen>, String>) -> bool) -> Result<
     }
 }
 
-/// Wait for what `pick` finds among the devices on this computer, rescanning on each USB arrival or departure (nusb's hotplug stream, as `watch`), never on a timer; `deadline` is the one bound, how long a person is told the phone has to come back before the tool says it has not (a phone restarting into its bootloader or into ferros reappears within about a minute).
+/// Wait for what `pick` finds among the devices on this computer, rescanning on each USB arrival or departure (nusb's hotplug stream, as `watch`), never on a timer; `deadline` is the one bound, how long a person is told the device has to come back before the tool says it has not (a device restarting into its bootloader or into ferros reappears within about a minute).
 pub fn wait<T>(deadline: std::time::Duration, mut pick: impl FnMut(&[Seen]) -> Option<T>) -> Result<T, String> {
     use std::task::{Context, Poll};
     let end = std::time::Instant::now() + deadline;
@@ -201,7 +201,7 @@ pub fn wait<T>(deadline: std::time::Duration, mut pick: impl FnMut(&[Seen]) -> O
     }
 }
 
-/// The phone in fastboot with this serial, once it is there (after a `reboot-bootloader` or an ADB `reboot:bootloader`).
+/// The device in fastboot with this serial, once it is there (after a `reboot-bootloader` or an ADB `reboot:bootloader`).
 pub fn wait_fastboot(serial: &str, deadline: std::time::Duration) -> Result<Found, String> {
     wait(deadline, |seen| {
         seen.iter().find_map(|s| match s {
@@ -211,7 +211,7 @@ pub fn wait_fastboot(serial: &str, deadline: std::time::Duration) -> Result<Foun
     })
 }
 
-/// A phone in Android with its ADB interface up: the first one seen.
+/// A device in Android with its ADB interface up: the first one seen.
 pub fn wait_adb(deadline: std::time::Duration) -> Result<Found, String> {
     wait(deadline, |seen| {
         seen.iter().find_map(|s| match s {
@@ -226,7 +226,7 @@ pub fn wait_ferros(deadline: std::time::Duration) -> Result<(), String> {
     wait(deadline, |seen| seen.iter().any(|s| matches!(s, Seen::Ferros { .. })).then_some(()))
 }
 
-/// Every phone in fastboot on this computer.
+/// Every device in fastboot on this computer.
 pub fn list() -> Result<Vec<Found>, String> {
     Ok(scan()?
         .into_iter()
@@ -240,7 +240,7 @@ pub fn list() -> Result<Vec<Found>, String> {
         .collect())
 }
 
-/// An opened phone: its claimed interface and bulk endpoints.
+/// An opened device: its claimed interface and bulk endpoints.
 pub struct Usb {
     rt: tokio::runtime::Runtime,
     interface: nusb::Interface,
@@ -248,7 +248,7 @@ pub struct Usb {
     ep_in: u8,
 }
 
-/// Why a phone's interface could not be opened.
+/// Why a device's interface could not be opened.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpenError {
     /// Another program on this computer holds the interface (the claim was refused as busy), in words that say what usually holds it.
@@ -258,7 +258,7 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    /// The station's stop: a held interface is this computer's doing, not the phone's answer.
+    /// The station's stop: a held interface is this computer's doing, not the device's answer.
     pub fn stop(self, step: &'static str) -> crate::install::Stop {
         match self {
             OpenError::Held(why) => crate::install::Stop::Held { step, why },
@@ -299,7 +299,7 @@ pub fn held_words(protocol: u8) -> String {
         PROTOCOL => "fastboot, or another flasher",
         _ => "another flasher",
     };
-    format!("another program on this computer holds the phone's {} interface ({who}): close it and run this again", interface_name(protocol))
+    format!("another program on this computer holds the device's {} interface ({who}): close it and run this again", interface_name(protocol))
 }
 
 /// The same device listed again after another program let it go: by its bus and address, else by its serial and USB ids should it have enumerated anew.
@@ -329,7 +329,7 @@ fn stop_adb_server() -> bool {
 
 /// One open and claim of `interface`, or why not: a busy claim apart from every other failure.
 fn claim(info: &nusb::DeviceInfo, f: &Found) -> Result<(nusb::Device, nusb::Interface), OpenError> {
-    let device = info.open().map_err(|e| OpenError::Failed(format!("opening the phone: {e}")))?;
+    let device = info.open().map_err(|e| OpenError::Failed(format!("opening the device: {e}")))?;
     match device.claim_interface(f.interface) {
         Ok(i) => Ok((device, i)),
         Err(e) if busy(&e) => Err(OpenError::Held(held_words(f.protocol))),
@@ -338,19 +338,19 @@ fn claim(info: &nusb::DeviceInfo, f: &Found) -> Result<(nusb::Device, nusb::Inte
 }
 
 impl Usb {
-    /// The phone's interface opened and claimed; one another program holds is said so in `held_words`, with no attempt to free it.
+    /// The device's interface opened and claimed; one another program holds is said so in `held_words`, with no attempt to free it.
     pub fn open(f: &Found) -> Result<Usb, String> {
         let (device, interface) = claim(&f.info, f)?;
         Self::bind(device, interface, f)
     }
 
-    /// As `open`, and when the phone's ADB interface is held, the adb server is stopped once (a running adb server claims every ADB interface it sees, and only those), noted as a record, and the claim made again once the interface is free.
+    /// As `open`, and when the device's ADB interface is held, the adb server is stopped once (a running adb server claims every ADB interface it sees, and only those), noted as a record, and the claim made again once the interface is free.
     /// Still held after that, or no `adb` on PATH to stop, it is `OpenError::Held`.
     pub fn open_noting(f: &Found, note: &mut dyn FnMut(Ev)) -> Result<Usb, OpenError> {
         let mut got = claim(&f.info, f);
         if matches!(got, Err(OpenError::Held(_))) && f.protocol == ADB_PROTOCOL && stop_adb_server() {
-            note(Ev::info("usb", "a running adb server held the phone; stopped it"));
-            // WHY a bound: this waits on another process (the exiting adb server) to let go of the interface, not on the phone or the person, and a process that never lets go is a stop, never a wait without end.
+            note(Ev::info("usb", "a running adb server held the device; stopped it"));
+            // WHY a bound: this waits on another process (the exiting adb server) to let go of the interface, not on the device or the person, and a process that never lets go is a stop, never a wait without end.
             // PROOF of its size: the server is already exiting when kill-server returns and its claim goes with its file handles within milliseconds; A#16 tries A#128 ms apart (about two seconds) is ample, and an adb another program restarts (an IDE) holds it past any bound, which is the stop.
             for _ in 0..1 << 4 {
                 std::thread::sleep(Duration::from_millis(1 << 7));
@@ -404,7 +404,7 @@ impl Transport for Usb {
         self.rt.block_on(async {
             tokio::select! {
                 c = i.bulk_out(ep, data.to_vec()) => c.status.map(|_| ()).map_err(|e| e.to_string()),
-                _ = tokio::time::sleep(crate::fastboot::WAIT) => Err("the phone took no data for A#16 s".into()),
+                _ = tokio::time::sleep(crate::fastboot::WAIT) => Err("the device took no data for A#16 s".into()),
             }
         })
     }
@@ -425,7 +425,7 @@ mod tests {
     use super::*;
     use crate::install::Stop;
 
-    // The claim and the adb server's stop need a phone on the cable and a running adb server; what is tested here is the reading of a refused claim and the words.
+    // The claim and the adb server's stop need a device on the cable and a running adb server; what is tested here is the reading of a refused claim and the words.
     #[test]
     fn a_busy_claim_is_held() {
         assert!(busy(&std::io::Error::from(std::io::ErrorKind::ResourceBusy)));
@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(interface_name(PROTOCOL), "fastboot");
         assert_eq!(
             held_words(ADB_PROTOCOL),
-            "another program on this computer holds the phone's ADB interface (an adb server, or another flasher): close it and run this again"
+            "another program on this computer holds the device's ADB interface (an adb server, or another flasher): close it and run this again"
         );
         assert!(held_words(PROTOCOL).contains("fastboot interface"));
     }
@@ -450,8 +450,8 @@ mod tests {
         let s = OpenError::Held(held_words(ADB_PROTOCOL)).stop("android");
         assert!(matches!(s, Stop::Held { step: "android", .. }));
         assert_eq!(s.to_string(), format!("android: {}", held_words(ADB_PROTOCOL)));
-        assert!(!s.to_string().contains("the phone answered"));
-        let f = OpenError::Failed("opening the phone: gone".into()).stop("android");
-        assert_eq!(f, Stop::Phone { step: "android", why: "opening the phone: gone".into() });
+        assert!(!s.to_string().contains("the device answered"));
+        let f = OpenError::Failed("opening the device: gone".into()).stop("android");
+        assert_eq!(f, Stop::Phone { step: "android", why: "opening the device: gone".into() });
     }
 }

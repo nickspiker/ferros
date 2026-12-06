@@ -134,7 +134,7 @@ impl Artefact {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Base {
     pub board: String,
-    /// Google's build id, lower case as in its file names (`cp2a.260805.005`); a phone's `ro.build.id` is the same in upper case.
+    /// Google's build id, lower case as in its file names (`cp2a.260805.005`); a device's `ro.build.id` is the same in upper case.
     pub build: String,
     /// Google's download URL (developers.google.com/android/images), never one of ours.
     pub url: String,
@@ -144,7 +144,7 @@ pub struct Base {
 }
 
 impl Base {
-    /// Whether a phone's `ro.build.id` is this build.
+    /// Whether a device's `ro.build.id` is this build.
     pub fn is_build(&self, build_id: &str) -> bool {
         build_id.trim().eq_ignore_ascii_case(&self.build)
     }

@@ -1,6 +1,6 @@
-//! A fastboot client (docs/FLASHER.md step 2), so the executable needs no Android platform-tools: the protocol over any bulk transport (usb.rs over nusb on the phone; a script in the tests).
+//! A fastboot client (docs/FLASHER.md step 2), so the executable needs no Android platform-tools: the protocol over any bulk transport (usb.rs over nusb on the device; a script in the tests).
 //! The protocol: the host sends one command in ASCII; the bootloader answers packets beginning `INFO` or `TEXT` (words on the way), `DATA` (send this many bytes now), `OKAY` (done) or `FAIL` (refused, with its reason).
-//! What this client will not send, whoever asks: `flashing lock_critical` and `oem lock`; `flashing lock` except thru `lock`, which takes a `LockYes` that only the person's own typed yes (or the window's button) makes, and the phone asks again on its own screen (owner, 2026-12-04: "Ships fully locked"; no agent ever sends it to a bench device: "Claude memories/feedback_lock_prep_not_lock.md"); `set_active` on a board that forbids it (husky); a flash of any partition outside `WRITABLE`, an erase of any but `avb_custom_key`.
+//! What this client will not send, whoever asks: `flashing lock_critical` and `oem lock`; `flashing lock` except thru `lock`, which takes a `LockYes` that only the person's own typed yes (or the window's button) makes, and the device asks again on its own screen (owner, 2026-12-04: "Ships fully locked"; no agent ever sends it to a bench device: "Claude memories/feedback_lock_prep_not_lock.md"); `set_active` on a board that forbids it (husky); a flash of any partition outside `WRITABLE`, an erase of any but `avb_custom_key`.
 
 use crate::board::Board;
 use std::time::Duration;
@@ -46,7 +46,7 @@ impl LockYes {
 
 /// How long an ordinary command may take.
 pub const WAIT: Duration = Duration::from_secs(1 << 4);
-/// How long `flashing unlock` waits for the person to choose on the phone's own screen.
+/// How long `flashing unlock` waits for the person to choose on the device's own screen.
 pub const WAIT_PERSON: Duration = Duration::from_secs(1 << 9);
 /// The bulk write size within one download: small pieces, so a failing cable fails on a piece the log names.
 pub const PIECE: usize = 1 << 20;
@@ -87,7 +87,7 @@ impl core::fmt::Display for Error {
     }
 }
 
-/// The client, bound to the board the phone said it is.
+/// The client, bound to the board the device said it is.
 pub struct Fastboot<T: Transport> {
     pub t: T,
     pub board: Board,
@@ -98,7 +98,7 @@ pub struct Fastboot<T: Transport> {
 fn forbidden(cmd: &str) -> Option<&'static str> {
     let c = cmd.trim().to_ascii_lowercase();
     if c.starts_with("flashing lock") || c.starts_with("oem lock") {
-        return Some("locking is the person's own act on the phone, never the tool's");
+        return Some("locking is the person's own act on the device, never the tool's");
     }
     None
 }
@@ -246,7 +246,7 @@ impl<T: Transport> Fastboot<T> {
         self.command(&format!("erase:{part}"), WAIT * 4)
     }
 
-    /// The lock request, the person's own act: the phone shows its own screen and the person chooses with its keys; the bootloader then wipes userdata and locks. Only with their yes.
+    /// The lock request, the person's own act: the device shows its own screen and the person chooses with its keys; the bootloader then wipes userdata and locks. Only with their yes.
     pub fn lock(&mut self, _yes: LockYes) -> Result<Okay, Error> {
         let cmd = "flashing lock";
         self.t.write(cmd.as_bytes()).map_err(|e| Error::Pipe(format!("sending `{cmd}`: {e}")))?;
@@ -261,7 +261,7 @@ impl<T: Transport> Fastboot<T> {
     pub fn set_active(&mut self, slot: &str) -> Result<Okay, Error> {
         if !self.board.slot_switch {
             return Err(Error::Refused(format!(
-                "no slot switch on {}: it strands the phone in fastboot",
+                "no slot switch on {}: it strands the device in fastboot",
                 self.board.model
             )));
         }
@@ -277,7 +277,7 @@ impl<T: Transport> Fastboot<T> {
         Ok(v.trim().eq_ignore_ascii_case("yes"))
     }
 
-    /// Whether the phone allows unlocking (Android's "OEM unlocking" switch, or ferros's "Allow unlocking"): `flashing get_unlock_ability` answers 1 or 0 in an INFO line.
+    /// Whether the device allows unlocking (Android's "OEM unlocking" switch, or ferros's "Allow unlocking"): `flashing get_unlock_ability` answers 1 or 0 in an INFO line.
     pub fn unlock_ability(&mut self) -> Result<bool, Error> {
         let o = self.command("flashing get_unlock_ability", WAIT)?;
         Ok(o.info
@@ -286,7 +286,7 @@ impl<T: Transport> Fastboot<T> {
             .any(|l| l.split(':').nth(1).is_some_and(|v| v.trim() == "1")))
     }
 
-    /// Ask the phone to unlock: it shows its own screen, the person chooses with its keys, and the phone wipes itself if they say yes.
+    /// Ask the device to unlock: it shows its own screen, the person chooses with its keys, and the device wipes itself if they say yes.
     pub fn unlock(&mut self) -> Result<Okay, Error> {
         self.command("flashing unlock", WAIT_PERSON)
     }

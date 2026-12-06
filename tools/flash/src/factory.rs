@@ -1,7 +1,7 @@
 //! Google's factory image for a board's base build (docs/FLASHER.md "The agreed road": the base comes from Google), and what the installer reads out of it.
 //! The file is fetched from Google's own URL into the tool's state (`<data>/ferros-flash/google/<its SHA-256>.zip`, never hosted by us), resumed when a download was cut, and checked against the SHA-256 Google publishes before anything is read out of it.
 //! Its layout (akita-cp2a.260805.005, read 2026-12-04): one folder holding the bootloader bundle (`bootloader-*.img`), the radio bundle (`radio-*.img`), Google's flash scripts, and the image zip (`image-*.zip`, stored, so it is read in place: no copy of 3.9 GB) holding every partition image and `android-info.txt` (the bootloader and baseband versions the images require).
-//! The firmware ingest (what tools/akita-aoc.sh did by script): vendor's ext4 read with ferros_ext4 (the kernel's own reader; Windows has no debugfs), `/firmware/aoc.bin` and the sensor registry's scripts in the order the AoC expects them, then the phone's factory calibration out of its persist backup with ferros_f2fs (the kernel's own reader, as tools/f2fs-cat).
+//! The firmware ingest (what tools/akita-aoc.sh did by script): vendor's ext4 read with ferros_ext4 (the kernel's own reader; Windows has no debugfs), `/firmware/aoc.bin` and the sensor registry's scripts in the order the AoC expects them, then the device's factory calibration out of its persist backup with ferros_f2fs (the kernel's own reader, as tools/f2fs-cat).
 
 use crate::release::Base;
 use sha2::{Digest, Sha256};
@@ -452,14 +452,14 @@ struct F2fsMem<'a>(&'a [u8]);
 
 impl ferros_f2fs::Disk for F2fsMem<'_> {
     fn read_block(&mut self, block: u64, buf: &mut [u8; ferros_f2fs::BLOCK]) -> Result<(), ferros_f2fs::Error> {
-        // Checked because the block numbers come from the partition's own structures (read off the phone): one past its end is a damaged filesystem.
+        // Checked because the block numbers come from the partition's own structures (read off the device): one past its end is a damaged filesystem.
         let at = (block as usize).checked_mul(ferros_f2fs::BLOCK).ok_or(ferros_f2fs::Error::Io)?;
         buf.copy_from_slice(self.0.get(at..at + ferros_f2fs::BLOCK).ok_or(ferros_f2fs::Error::Io)?);
         Ok(())
     }
 }
 
-/// The phone's own factory calibration: persist's `/sensors/registry` `.reg` files in their directory's entry order (the order f2fs's readdir gives Android), each with its name.
+/// The device's own factory calibration: persist's `/sensors/registry` `.reg` files in their directory's entry order (the order f2fs's readdir gives Android), each with its name.
 pub fn calibration(persist: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut fs = ferros_f2fs::Fs::mount(F2fsMem(persist)).map_err(|e| format!("persist: {e:?}"))?;
     let dir = fs.open(CALIBRATION.as_bytes()).map_err(|e| format!("persist {CALIBRATION}: {e:?}"))?;
@@ -485,10 +485,10 @@ pub fn calibration(persist: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// The vault's piece of the AoC firmware: 2 MiB (tools/husky-aoc-fw.sh: a PT transfer over 1 MiB lands in the kernel's 6 MiB big-transfer region, and a 4 MiB piece reset the phone on 2026-10-23).
+/// The vault's piece of the AoC firmware: 2 MiB (tools/husky-aoc-fw.sh: a PT transfer over 1 MiB lands in the kernel's 6 MiB big-transfer region, and a 4 MiB piece reset the device on 2026-10-23).
 pub const AOC_PIECE: usize = 1 << 21;
 
-/// Every vault value the ingest stores, by the keys the scripts used: `aoc.fw.0`.. (the firmware in 2 MiB pieces), then `aoc.reg.0`.. (the board's scripts, then the phone's calibration).
+/// Every vault value the ingest stores, by the keys the scripts used: `aoc.fw.0`.. (the firmware in 2 MiB pieces), then `aoc.reg.0`.. (the board's scripts, then the device's calibration).
 pub fn vault_values(aoc: &Aoc, calibration: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     let mut v: Vec<(String, Vec<u8>)> = aoc.firmware.chunks(AOC_PIECE).enumerate().map(|(i, c)| (format!("aoc.fw.{i}"), c.to_vec())).collect();
     for (i, (_, b)) in aoc.registry.iter().chain(calibration.iter()).enumerate() {
@@ -569,7 +569,7 @@ mod tests {
         }
     }
 
-    /// The phone's calibration out of a persist backup (FERROS_FLASH_TEST_PERSIST=<persist.img>, the bench's in keys/akita/): the five files BOARDS.md names.
+    /// The device's calibration out of a persist backup (FERROS_FLASH_TEST_PERSIST=<persist.img>, the bench's in keys/akita/): the five files BOARDS.md names.
     #[test]
     fn akita_persist_calibration() {
         let Some(p) = std::env::var_os("FERROS_FLASH_TEST_PERSIST") else { return };

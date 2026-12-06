@@ -1,8 +1,8 @@
 //! ADB, natively (docs/FLASHER.md "The agreed road": in Android first), so the executable needs no platform-tools: Android's own wire protocol over any bulk pipe (usb.rs over nusb, as fastboot is; a script in the tests).
-//! What it is used for, and nothing else: the facts of the phone in Android (`shell:getprop`) and `reboot:bootloader`.
+//! What it is used for, and nothing else: the facts of the device in Android (`shell:getprop`) and `reboot:bootloader`.
 //! The wire: every message is a 24-byte header (command, two arguments, the payload's length and byte sum, the command's complement), little-endian, then its payload.
-//! A connection opens with CNXN; a phone that wants proof answers AUTH with a 20-byte token, which the host signs with its RSA key (PKCS#1 v1.5 over the token as if it were a SHA-1 digest, as adb does); a phone that does not know the key gets the public key and shows the person its Allow prompt, and the person's tap answers.
-//! The key is this tool's own, RSA-2048 (adbd takes no other size), kept with the tool's state as one VSF document (`adb_key`: `signing` the primes p ‖ q as `kgr`, `verification` the modulus as `kvr`, as tools/mkimg keeps the AVB key), so the phone asks once per computer.
+//! A connection opens with CNXN; a device that wants proof answers AUTH with a 20-byte token, which the host signs with its RSA key (PKCS#1 v1.5 over the token as if it were a SHA-1 digest, as adb does); a device that does not know the key gets the public key and shows the person its Allow prompt, and the person's tap answers.
+//! The key is this tool's own, RSA-2048 (adbd takes no other size), kept with the tool's state as one VSF document (`adb_key`: `signing` the primes p ‖ q as `kgr`, `verification` the modulus as `kvr`, as tools/mkimg keeps the AVB key), so the device asks once per computer.
 
 use crate::fastboot::Transport;
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
@@ -33,23 +33,23 @@ pub const WAIT_PERSON: Duration = Duration::from_secs(1 << 7);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
-    /// The phone did not take the key: the person has not tapped Allow (or tapped Deny) in the time given.
+    /// The device did not take the key: the person has not tapped Allow (or tapped Deny) in the time given.
     NotAllowed,
     /// The USB pipe failed.
     Pipe(String),
     /// A message the protocol does not have, or one out of turn.
     Garbled(String),
-    /// The phone refused a service (`shell:`, `reboot:`).
+    /// The device refused a service (`shell:`, `reboot:`).
     Refused(String),
 }
 
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         match self {
-            Error::NotAllowed => write!(f, "the phone has not allowed this computer (tap Allow on its screen)"),
+            Error::NotAllowed => write!(f, "the device has not allowed this computer (tap Allow on its screen)"),
             Error::Pipe(s) => write!(f, "USB: {s}"),
             Error::Garbled(s) => write!(f, "an answer ADB does not have: {s}"),
-            Error::Refused(s) => write!(f, "the phone refused {s}"),
+            Error::Refused(s) => write!(f, "the device refused {s}"),
         }
     }
 }
@@ -93,7 +93,7 @@ pub fn parse_header(h: &[u8]) -> Result<(u32, u32, u32, usize), Error> {
         return Err(Error::Garbled(format!("a header whose check word is not its command's complement (G#{cmd:08X})")));
     }
     let len = le32(h, 12);
-    // Checked because the length comes off the wire: a phone may send no more than this host said it takes (MAX_DATA, in CNXN), and a larger number would size the read from a stranger's word.
+    // Checked because the length comes off the wire: a device may send no more than this host said it takes (MAX_DATA, in CNXN), and a larger number would size the read from a stranger's word.
     if len > MAX_DATA {
         return Err(Error::Garbled(format!("a payload of A#{len} bytes, more than the A#{MAX_DATA} asked for")));
     }
@@ -254,10 +254,10 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
-/// A connected phone in Android.
+/// A connected device in Android.
 pub struct Adb<T: Transport> {
     pub t: T,
-    /// What the phone said of itself in its CNXN (`device::ro.product.name=…;ro.product.device=…;features=…`).
+    /// What the device said of itself in its CNXN (`device::ro.product.name=…;ro.product.device=…;features=…`).
     pub banner: String,
     next_id: u32,
 }
@@ -294,7 +294,7 @@ fn send<T: Transport>(t: &mut T, m: &Message) -> Result<(), Error> {
 }
 
 fn recv<T: Transport>(t: &mut T, wait: Duration) -> Result<Message, Error> {
-    let h = t.read(HEADER, wait).map_err(|e| Error::Pipe(format!("waiting for the phone: {e}")))?;
+    let h = t.read(HEADER, wait).map_err(|e| Error::Pipe(format!("waiting for the device: {e}")))?;
     let (cmd, arg0, arg1, len) = parse_header(&h)?;
     let mut data = Vec::with_capacity(len);
     while data.len() < len {
@@ -311,7 +311,7 @@ fn recv<T: Transport>(t: &mut T, wait: Duration) -> Result<Message, Error> {
 }
 
 impl<T: Transport> Adb<T> {
-    /// Connect: CNXN, then the AUTH exchange; `name` is what the phone's Allow prompt shows for this computer. When the phone does not know the key, `on_prompt` is called once (the person must tap Allow now) and the answer is awaited up to `wait_person`.
+    /// Connect: CNXN, then the AUTH exchange; `name` is what the device's Allow prompt shows for this computer. When the device does not know the key, `on_prompt` is called once (the person must tap Allow now) and the answer is awaited up to `wait_person`.
     pub fn connect(mut t: T, key: &Key, name: &str, wait_person: Duration, mut on_prompt: impl FnMut()) -> Result<Adb<T>, Error> {
         send(&mut t, &Message::new(A_CNXN, VERSION, MAX_DATA, b"host::\0"))?;
         let (mut signed, mut offered) = (false, false);
@@ -348,7 +348,7 @@ impl<T: Transport> Adb<T> {
         rest.split(';').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v))
     }
 
-    /// Open `service` (`shell:getprop`), read all it writes until the phone closes it.
+    /// Open `service` (`shell:getprop`), read all it writes until the device closes it.
     pub fn service(&mut self, service: &str) -> Result<Vec<u8>, Error> {
         let local = self.next_id;
         self.next_id += 1;
@@ -389,7 +389,7 @@ impl<T: Transport> Adb<T> {
         self.service("shell:getprop").map(|b| Props::parse(&String::from_utf8_lossy(&b)))
     }
 
-    /// Restart into the bootloader, as adb's own client does it (AOSP commandline.cpp: `reboot:` reads nothing and takes a closed stream as done; adbd's reboot_service in daemon/services.cpp sets sys.powerctl and writes only when that fails, "reboot (…) failed"). After the OPEN: the stream closed, the link dropping, or nothing within `REBOOT_WAIT` is the request taken (the bootloader appearing on USB is the proof, the next station's); anything the phone writes on the stream is its refusal, kept verbatim. The words say which, for the log.
+    /// Restart into the bootloader, as adb's own client does it (AOSP commandline.cpp: `reboot:` reads nothing and takes a closed stream as done; adbd's reboot_service in daemon/services.cpp sets sys.powerctl and writes only when that fails, "reboot (…) failed"). After the OPEN: the stream closed, the link dropping, or nothing within `REBOOT_WAIT` is the request taken (the bootloader appearing on USB is the proof, the next station's); anything the device writes on the stream is its refusal, kept verbatim. The words say which, for the log.
     pub fn reboot_bootloader(&mut self) -> Result<String, Error> {
         let service = "reboot:bootloader";
         let local = self.next_id;
@@ -416,11 +416,11 @@ impl<T: Transport> Adb<T> {
                 A_WRTE => {
                     opened = true;
                     text.extend_from_slice(&m.data);
-                    // The phone may already be going down: an acknowledgement that cannot go is no matter.
+                    // The device may already be going down: an acknowledgement that cannot go is no matter.
                     let _ = send(&mut self.t, &Message::new(A_OKAY, local, m.arg0, &[]));
                 }
                 A_CLSE if !opened => return Err(Error::Refused(format!("`{service}`: closed without being opened"))),
-                A_CLSE if text.is_empty() => return Ok(how("the phone closed the stream".into(), opened, passed)),
+                A_CLSE if text.is_empty() => return Ok(how("the device closed the stream".into(), opened, passed)),
                 A_CLSE => return Err(refused(&text)),
                 c => return Err(Error::Garbled(format!("G#{c:08X} inside `{service}`"))),
             }
@@ -428,7 +428,7 @@ impl<T: Transport> Adb<T> {
     }
 }
 
-/// How long the reboot's stream is watched after its OPEN for the phone's refusal: a phone going down closes it or drops off the bus well within this.
+/// How long the reboot's stream is watched after its OPEN for the device's refusal: a device going down closes it or drops off the bus well within this.
 pub const REBOOT_WAIT: Duration = Duration::from_secs(1 << 3);
 
 #[cfg(test)]
@@ -436,7 +436,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    /// A phone played from a script: each read returns the next chunk; what was sent is kept.
+    /// A device played from a script: each read returns the next chunk; what was sent is kept.
     struct Script {
         answers: VecDeque<Vec<u8>>,
         sent: Vec<Vec<u8>>,
@@ -579,7 +579,7 @@ mod tests {
             msg(A_WRTE, 9, 1, &text[..40]),
             msg(A_WRTE, 9, 1, &text[40..]),
             msg(A_CLSE, 9, 1, &[]),
-            // reboot:bootloader: the phone opens the stream, then is gone.
+            // reboot:bootloader: the device opens the stream, then is gone.
             msg(A_OKAY, 10, 2, &[]),
         ]);
         let mut a = Adb::connect(s, &key(), "x", WAIT_PERSON, || {}).unwrap();

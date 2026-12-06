@@ -129,7 +129,7 @@ pub fn default_dir() -> PathBuf {
     tool_dir().join("runs")
 }
 
-/// The tool's own state on this computer, under the person's application data: the runs (`runs/`), the ADB key (`adb.key.vsf`), Google's fetched factory images (`google/`) and the phones' calibration backups (`backups/`).
+/// The tool's own state on this computer, under the person's application data: the runs (`runs/`), the ADB key (`adb.key.vsf`), Google's fetched factory images (`google/`) and the devices' calibration backups (`backups/`).
 pub fn tool_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")

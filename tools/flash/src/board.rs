@@ -1,16 +1,16 @@
-//! Board manifests (docs/FLASHER.md step 1): everything the flasher knows about one phone model, as one VSF document.
+//! Board manifests (docs/FLASHER.md step 1): everything the flasher knows about one device model, as one VSF document.
 //! The tool carries the manifests it was built with (`akita`, `husky`) and takes a newer one only from a signed release (release.rs), so a board fix ships without a new executable.
 //! The owner, 2026-11-24: pure ferros only, no Android beside it ("Default pure ferros, we do not support Android dual boot. Period.").
 //! So a manifest names no Android option: the carve gives ferros everything past userdata's floor.
 
 use vsf::{VsfBuilder, VsfHeader, VsfSection, VsfType};
 
-/// Where a firmware or calibration file comes from today and where it lives on the phone (the survey of 2026-11-24, docs/FLASHER.md "Firmware from the phone").
+/// Where a firmware or calibration file comes from today and where it lives on the device (the survey of 2026-11-24, docs/FLASHER.md "Firmware from the device").
 #[derive(Clone, Debug, PartialEq)]
 pub struct Firmware {
     /// The name the driver asks for (a vault name today, `wifi.fw`), or the file's own name where the driver already reads the partition.
     pub name: String,
-    /// The partition it lives on: `vendor` (the slot's, inside super), `persist`, `efs`, `modem`, `modem_userdata`; empty when it is on no partition of the phone.
+    /// The partition it lives on: `vendor` (the slot's, inside super), `persist`, `efs`, `modem`, `modem_userdata`; empty when it is on no partition of the device.
     pub part: String,
     /// Its path inside that partition.
     pub path: String,
@@ -20,11 +20,11 @@ pub struct Firmware {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Source {
-    /// Read from the phone's own partition by the kernel's partfs (nothing to provision).
+    /// Read from the device's own partition by the kernel's partfs (nothing to provision).
     Partition = 0,
     /// A copy stored in the vault by a host script (to be moved to `Partition`).
     Vault = 1,
-    /// Not a file on the phone at all: an oracle capture or the owner's own measurement, shipped with ferros.
+    /// Not a file on the device at all: an oracle capture or the owner's own measurement, shipped with ferros.
     Ferros = 2,
 }
 
@@ -55,7 +55,7 @@ pub struct Board {
     /// The flash's logical block size and the LU holding userdata and ferros.
     pub block: u64,
     pub lun: u64,
-    /// Whether `set_active` may be sent (husky: never, it strands the phone in fastboot, BOOT.md 2026-10-23).
+    /// Whether `set_active` may be sent (husky: never, it strands the device in fastboot, BOOT.md 2026-10-23).
     pub slot_switch: bool,
     /// The boot partition's size: images are flashed whole, with their own AVB footer at its end.
     pub boot_bytes: u64,
@@ -70,7 +70,7 @@ pub struct Board {
     pub ferros_last_lba: u64,
     /// The per-unit partitions backed up to the computer before anything is written, every one, never optional.
     pub backup: Vec<String>,
-    /// Where each firmware and calibration file lives on the phone.
+    /// Where each firmware and calibration file lives on the device.
     pub firmware: Vec<Firmware>,
     /// What is known to go wrong on this board, in words, shown before the step it concerns.
     pub traps: Vec<String>,
@@ -150,7 +150,7 @@ impl Board {
                 fw("BCM.hcd", "vendor", "/firmware/brcm/BCM.hcd", Source::Partition),
                 fw("wifi.fw", "vendor", "/firmware/fw_bcmdhd.bin_4383_a3", Source::Vault),
                 fw("wifi.clm", "vendor", "/firmware/bcmdhd_clm.blob_4383_a3", Source::Vault),
-                // The board's calibration file is a `bcmdhd.cal_*`: its exact name on the 8a is not yet read from the phone.
+                // The board's calibration file is a `bcmdhd.cal_*`: its exact name on the 8a is not yet read from the device.
                 fw("wifi.nvram", "vendor", "/firmware/bcmdhd.cal_*", Source::Vault),
                 fw("aoc.fw", "vendor", "/firmware/aoc.bin", Source::Vault),
                 fw("aoc.reg", "vendor", "/etc/sensors/registry", Source::Vault),
@@ -165,8 +165,8 @@ impl Board {
             ],
             traps: vec![
                 "Boot images are flashed whole with their own AVB footer: a bare image buries Google's vbmeta and the bootloader refuses the slot.".into(),
-                "If fastboot shows the phone but stops answering, the bootloader is wedged: hold power and volume down until it restarts.".into(),
-                "A USB port or cable that drops the phone within seconds of enumerating looks like a phone fault: try another port or cable first.".into(),
+                "If fastboot shows the device but stops answering, the bootloader is wedged: hold power and volume down until it restarts.".into(),
+                "A USB port or cable that drops the device within seconds of enumerating looks like a device fault: try another port or cable first.".into(),
             ],
         }
     }
@@ -256,7 +256,7 @@ impl Board {
             fw("cam.husky", "", "", Source::Ferros),
         ];
         b.traps = vec![
-            "Never switch slots on this phone from fastboot: it boots the UFS boot LU's slot and strands itself in fastboot when told otherwise.".into(),
+            "Never switch slots on this device from fastboot: it boots the UFS boot LU's slot and strands itself in fastboot when told otherwise.".into(),
             "A whole 64 MiB send can fail with \"Write to device failed\" on some cables and hubs: the tool retries, and another cable or a USB 3 port is the cure.".into(),
             "Boot images are flashed whole with their own AVB footer.".into(),
         ];

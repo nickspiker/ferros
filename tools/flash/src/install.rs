@@ -25,9 +25,9 @@ pub trait Report {
 pub enum Stop {
     /// On this computer: a file, the network, Google's download.
     Computer(String),
-    /// The phone refused, or the cable dropped, at `step`.
+    /// The device refused, or the cable dropped, at `step`.
     Phone { step: &'static str, why: String },
-    /// The phone did not come back after a restart.
+    /// The device did not come back after a restart.
     Gone { step: &'static str, why: String },
     /// The release has no file this step needs.
     Release(String),
@@ -35,9 +35,9 @@ pub enum Stop {
     Mismatch { step: &'static str, why: String },
     /// The release names no Google base for the board (publish.sh says per board which it knows), so nothing of Google's can go on and ferros has no build it was validated against there.
     NoBase { model: String },
-    /// The phone said nothing thru its install door within the door's deadline (ferros-link `door::DEADLINE`, its seconds here): the window never waits on it longer.
+    /// The device said nothing thru its install door within the door's deadline (ferros-link `door::DEADLINE`, its seconds here): the window never waits on it longer.
     Silent { step: &'static str, secs: u64 },
-    /// Another program on this computer holds the phone's interface at `step` (an adb server, another flasher): the computer's doing, not the phone's answer.
+    /// Another program on this computer holds the device's interface at `step` (an adb server, another flasher): the computer's doing, not the device's answer.
     Held { step: &'static str, why: String },
 }
 
@@ -45,12 +45,12 @@ impl core::fmt::Display for Stop {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         match self {
             Stop::Computer(s) => write!(f, "on this computer: {s}"),
-            Stop::Phone { step, why } => write!(f, "{step}: the phone answered: {why}"),
-            Stop::Gone { step, why } => write!(f, "{step}: the phone did not come back ({why}). Unplug it, plug it back in, and run this again: every step already done is checked and passed over"),
+            Stop::Phone { step, why } => write!(f, "{step}: the device answered: {why}"),
+            Stop::Gone { step, why } => write!(f, "{step}: the device did not come back ({why}). Unplug it, plug it back in, and run this again: every step already done is checked and passed over"),
             Stop::Release(s) => write!(f, "the release has no {s}"),
             Stop::Mismatch { step, why } => write!(f, "{step}: {why}"),
             Stop::NoBase { model } => write!(f, "no base for this board in this release: the {model} has no Google build ferros is validated against yet"),
-            Stop::Silent { step, secs } => write!(f, "{step}: the phone did not answer thru its install door in A#{secs} s; unplug it and plug it back in"),
+            Stop::Silent { step, secs } => write!(f, "{step}: the device did not answer thru its install door in A#{secs} s; unplug it and plug it back in"),
             Stop::Held { step, why } => write!(f, "{step}: {why}"),
         }
     }
@@ -83,7 +83,7 @@ fn about(e: DoorError, what: &str) -> DoorError {
 
 // ==================== 0. In Android ====================
 
-/// What the phone said of itself over ADB (`getprop`).
+/// What the device said of itself over ADB (`getprop`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AndroidFacts {
     /// `ro.build.version.release` (Android's version, "16").
@@ -97,7 +97,7 @@ pub struct AndroidFacts {
     pub locked: Option<bool>,
     /// `sys.oem_unlock_allowed`: Developer options' OEM unlocking switch.
     pub unlock_allowed: Option<bool>,
-    /// `ro.boot.verifiedbootstate` (green on a locked phone running Google's build, orange when unlocked).
+    /// `ro.boot.verifiedbootstate` (green on a locked device running Google's build, orange when unlocked).
     pub verified_boot: String,
 }
 
@@ -133,14 +133,14 @@ impl AndroidFacts {
     }
 }
 
-/// Where the phone in Android stands, and so what the next screen says.
+/// Where the device in Android stands, and so what the next screen says.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Android {
-    /// A Pixel in Android with no ADB interface: USB debugging is off (or the phone is set to charge only).
+    /// A Pixel in Android with no ADB interface: USB debugging is off (or the device is set to charge only).
     DebuggingOff,
-    /// The phone has not allowed this computer (Allow not tapped, or tapped Deny).
+    /// The device has not allowed this computer (Allow not tapped, or tapped Deny).
     NotAllowed,
-    /// Not a phone ferros runs on.
+    /// Not a device ferros runs on.
     NotABoard { device: String },
     /// OEM unlocking is off: the first step screen's words (greyed out means it has not been online since setup, or it is carrier-locked).
     UnlockOff { facts: AndroidFacts },
@@ -148,29 +148,32 @@ pub enum Android {
     Ready { facts: AndroidFacts, board: Board, validated: bool },
 }
 
-/// The first step screen's words (docs/FLASHER.md, owner 2026-12-04; the connect and allow lines 2026-12-05: an eSIM survives the wipe and the phone offers its mobile network, either way online once is all Google needs for OEM unlocking; the allow prompt comes the moment USB debugging is on, and Always allow so it never asks again), one line each.
+/// The first step screen's words (docs/FLASHER.md, owner 2026-12-04; the connect and allow lines 2026-12-05: an eSIM survives the wipe and the device offers its mobile network, either way online once is all Google needs for OEM unlocking; the allow prompt comes the moment USB debugging is on, and Always allow so it never asks again), one line each.
 pub const FIRST_STEP: [&str; 5] = [
-    "Set the phone up only as far as the home screen. Skip the Google account and everything else it offers. When it asks to connect, use your mobile network if it offers it, or Wi-Fi: it only needs to be online once. If it offers a system update, not now.",
+    "Set the device up only as far as the home screen. Skip the Google account and everything else it offers. When it asks to connect, use your mobile network if it offers it, or Wi-Fi: it only needs to be online once. If it offers a system update, not now.",
     "Settings › About phone › tap Build number seven times.",
     "Settings › System › Developer options › turn on OEM unlocking and USB debugging.",
-    "If OEM unlocking is greyed out, connect once (mobile or Wi-Fi); the switch lights up within a minute. If it stays grey, the phone is carrier-locked and this stops here.",
-    "Plug the phone in. When it asks whether to allow this computer, tick Always allow, then Allow.",
+    "If OEM unlocking is greyed out, connect once (mobile or Wi-Fi); the switch lights up within a minute. If it stays grey, the device is carrier-locked and this stops here.",
+    "Plug the device in. When it asks whether to allow this computer, tick Always allow, then Allow.",
 ];
+
+/// The words when OEM unlocking is off (owner, 2026-12-05, who read "OEM unlocking is off on the phone" as being told to unlock it himself): what the switch is, that only the person can flip it, and that the unlock itself is the installer's; one line, as the window shows the first line.
+pub const UNLOCK_OFF: &str = "OEM unlocking is off. That is the switch in Developer options that lets a bootloader unlock happen; only you can turn it on: Settings › System › Developer options › OEM unlocking. If it is greyed out, connect once (mobile or Wi-Fi) and it lights within a minute. Then unplug the device and plug it back in; the unlock itself is done here.";
 
 impl Android {
     /// The words for the person.
     pub fn words(&self, release: &Release) -> String {
         match self {
-            Android::DebuggingOff => format!("The phone is in Android, but USB debugging is off.\n  {}\n  {}", FIRST_STEP[1], FIRST_STEP[2]),
-            Android::NotAllowed => "The phone has not allowed this computer yet. Unlock its screen and tap Allow on the question \"Allow USB debugging?\".".into(),
-            Android::NotABoard { device } => format!("This phone answers `{device}`: ferros runs on the Pixel 8a and the Pixel 8 Pro only. Nothing was changed."),
-            Android::UnlockOff { .. } => format!("OEM unlocking is off on the phone.\n  {}\n  {}", FIRST_STEP[2], FIRST_STEP[3]),
+            Android::DebuggingOff => format!("The device is in Android, but USB debugging is off.\n  {}\n  {}", FIRST_STEP[1], FIRST_STEP[2]),
+            Android::NotAllowed => "The device has not allowed this computer yet. Unlock its screen and tap Allow on the question \"Allow USB debugging?\".".into(),
+            Android::NotABoard { device } => format!("This device answers `{device}`: ferros runs on the Pixel 8a and the Pixel 8 Pro only. Nothing was changed."),
+            Android::UnlockOff { .. } => UNLOCK_OFF.into(),
             Android::Ready { facts, board, validated } => {
                 let base = release.base(&board.product).map(|b| b.build.to_uppercase()).unwrap_or_default();
                 let build = if *validated {
                     format!("Android {} ({}), the build ferros is checked against.", facts.version, facts.build)
                 } else {
-                    format!("Android {} ({}). ferros is checked against {base}: the installer puts that build's bootloader, radio and firmware on first, whatever the phone runs now.", facts.version, facts.build)
+                    format!("Android {} ({}). ferros is checked against {base}: the installer puts that build's bootloader, radio and firmware on first, whatever the device runs now.", facts.version, facts.build)
                 };
                 format!("This is a {}. {build}", board.model)
             }
@@ -191,12 +194,12 @@ pub fn judge(facts: AndroidFacts, release: &Release) -> Android {
     Android::Ready { facts, board, validated }
 }
 
-/// Station 0: connect over ADB (the Allow prompt, when this computer is new to the phone: `on_prompt` says so), read the facts, judge them, and when they are ready send the phone to its bootloader.
+/// Station 0: connect over ADB (the Allow prompt, when this computer is new to the device: `on_prompt` says so), read the facts, judge them, and when they are ready send the device to its bootloader.
 pub fn android<T: Transport>(t: T, key: &adb::Key, name: &str, release: &Release, on_prompt: impl FnMut(), r: &mut dyn Report) -> Result<Android, Stop> {
     let mut a = match Adb::connect(t, key, name, adb::WAIT_PERSON, on_prompt) {
         Ok(a) => a,
         Err(adb::Error::NotAllowed) => {
-            r.ev(Ev::warn("android", "the phone has not allowed this computer"));
+            r.ev(Ev::warn("android", "the device has not allowed this computer"));
             return Ok(Android::NotAllowed);
         }
         Err(e) => return Err(Stop::Phone { step: "android", why: e.to_string() }),
@@ -235,11 +238,11 @@ pub enum Bootloader {
     Unlocked { board: Board },
 }
 
-/// Station 1: name the phone in fastboot, log its variables, read its lock. The unlock itself (`Fastboot::unlock`) is sent by the caller after the person's yes.
+/// Station 1: name the device in fastboot, log its variables, read its lock. The unlock itself (`Fastboot::unlock`) is sent by the caller after the person's yes.
 pub fn bootloader<T: Transport>(fb: &mut Fastboot<T>, serial: &str, r: &mut dyn Report) -> Result<Bootloader, Stop> {
     let product = fb.getvar("product").map_err(phone("name"))?;
     let Some(board) = Board::for_product(product.trim()) else {
-        r.ev(Ev::error("name", "{} is not a phone ferros runs on").t(&product).id("product", &product));
+        r.ev(Ev::error("name", "{} is not a device ferros runs on").t(&product).id("product", &product));
         return Ok(Bootloader::NotABoard { product });
     };
     fb.board = board.clone();
@@ -276,15 +279,15 @@ pub const BASE_IMAGES: [(&str, &str); 7] = [
     ("vbmeta_vendor", "chained from the top vbmeta: kept from the same build"),
 ];
 
-/// How long a restarted phone has to come back on USB.
+/// How long a restarted device has to come back on USB.
 pub const COME_BACK: std::time::Duration = std::time::Duration::from_secs(1 << 7);
 
-/// What the base flash left on the phone.
+/// What the base flash left on the device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BaseDone {
     pub bootloader: String,
     pub baseband: String,
-    /// The top vbmeta is the release's, signed with the ferros key (else Google's: the phone boots ferros only unlocked).
+    /// The top vbmeta is the release's, signed with the ferros key (else Google's: the device boots ferros only unlocked).
     pub vbmeta_ferros: bool,
 }
 
@@ -298,7 +301,7 @@ fn flash_bytes<T: Transport>(fb: &mut Fastboot<T>, part: &str, bytes: &[u8], ste
     Ok(())
 }
 
-/// A restart into the bootloader and the phone found again.
+/// A restart into the bootloader and the device found again.
 fn restart<T: Transport>(fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Result<Fastboot<T>, String>, step: &'static str, r: &mut dyn Report) -> Result<Fastboot<T>, Stop> {
     let mut fb = fb;
     let board = fb.board.clone();
@@ -315,21 +318,21 @@ fn require(reqs: &[(String, String)], name: &str) -> Result<String, Stop> {
     reqs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).ok_or_else(|| Stop::Mismatch { step: "base", why: format!("the factory image's android-info.txt requires no {name}") })
 }
 
-/// Station 2: Google's base in Google's order (its flash-all.sh and fastboot-info.txt): the bootloader bundle, a restart, the radio bundle, a restart, then the partitions ferros needs from the image zip (`BASE_IMAGES`, the top vbmeta, and `super` with vendor alone, named for the running slot only); all on the slot the phone runs, never switched; never boot, never userdata. A bundle whose version the bootloader already reports is passed over, so a run cut short is run again from the start.
+/// Station 2: Google's base in Google's order (its flash-all.sh and fastboot-info.txt): the bootloader bundle, a restart, the radio bundle, a restart, then the partitions ferros needs from the image zip (`BASE_IMAGES`, the top vbmeta, and `super` with vendor alone, named for the running slot only); all on the slot the device runs, never switched; never boot, never userdata. A bundle whose version the bootloader already reports is passed over, so a run cut short is run again from the start.
 pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Result<Fastboot<T>, String>, f: &mut Factory, release: &Release, base_url: &str, r: &mut dyn Report) -> Result<(Fastboot<T>, BaseDone), Stop> {
     let board = fb.board.clone();
     let reqs = f.requires().map_err(Stop::Computer)?;
     let want_board = require(&reqs, "board")?;
     if want_board != board.product {
-        return Err(Stop::Mismatch { step: "base", why: format!("the factory image is for {want_board}, the phone is {}", board.product) });
+        return Err(Stop::Mismatch { step: "base", why: format!("the factory image is for {want_board}, the device is {}", board.product) });
     }
     let (want_bl, want_bb) = (require(&reqs, "version-bootloader")?, require(&reqs, "version-baseband")?);
     if !fb.unlocked().map_err(phone("base"))? {
         return Err(Stop::Phone { step: "base", why: "the bootloader is locked: it must be unlocked before anything is written".into() });
     }
-    // The slot the phone runs: every partition below is written on it (the bootloader's own suffix, no `set_active`), and super names vendor for it alone.
+    // The slot the device runs: every partition below is written on it (the bootloader's own suffix, no `set_active`), and super names vendor for it alone.
     let slot = current_slot(&mut fb)?;
-    r.ev(Ev::info("base", "the phone runs slot {}: the base goes on it").t(&slot.to_string()).id("slot", &slot.to_string()));
+    r.ev(Ev::info("base", "the device runs slot {}: the base goes on it").t(&slot.to_string()).id("slot", &slot.to_string()));
     // An Android update half applied keeps the bootloader from writing super: cancelled first, as Google's fastboot does.
     if let Ok(s) = fb.getvar("snapshot-update-status") {
         let s = s.trim().to_string();
@@ -375,7 +378,7 @@ pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Resul
         }
         None => {
             let b = f.image("vbmeta.img").map_err(Stop::Computer)?;
-            r.ev(Ev::warn("base", "the release has no ferros vbmeta for this build: Google's goes on, and the phone runs ferros only unlocked"));
+            r.ev(Ev::warn("base", "the release has no ferros vbmeta for this build: Google's goes on, and the device runs ferros only unlocked"));
             flash_bytes(&mut fb, "vbmeta", &b, "base", r)?;
             false
         }
@@ -442,7 +445,7 @@ pub fn ferros<T: Transport>(mut fb: Fastboot<T>, release: &Release, base_url: &s
 
 // ==================== 3. Thru the door ====================
 
-/// Where the backups of the phones' own partitions are kept on this computer.
+/// Where the backups of the devices' own partitions are kept on this computer.
 pub fn backup_dir() -> PathBuf {
     crate::runlog::tool_dir().join("backups")
 }
@@ -462,7 +465,7 @@ pub struct Backup {
     pub parts: Vec<Backed>,
 }
 
-/// Station 3a: every calibration partition the board names read whole thru the door and kept on this computer before anything on the phone changes (one VSF document: section `backup` with the product and serial, a `part` section each with its name, size, BLAKE3 and bytes), read back from the disk and checked. Returns persist's bytes for the calibration ingest.
+/// Station 3a: every calibration partition the board names read whole thru the door and kept on this computer before anything on the device changes (one VSF document: section `backup` with the product and serial, a `part` section each with its name, size, BLAKE3 and bytes), read back from the disk and checked. Returns persist's bytes for the calibration ingest.
 pub fn backup(door: &mut dyn Door, board: &Board, serial: &str, dir: &Path, r: &mut dyn Report) -> Result<(Backup, Vec<u8>), Stop> {
     use vsf::{VsfBuilder, VsfSection, VsfType};
     let mut head = VsfSection::new("backup");
@@ -495,7 +498,7 @@ pub fn backup(door: &mut dyn Door, board: &Board, serial: &str, dir: &Path, r: &
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| Stop::Computer(format!("{}: {e}", path.display())))?;
         f.write_all(&doc).and_then(|_| f.sync_all()).map_err(|e| Stop::Computer(format!("{}: {e}", path.display())))?;
     }
-    // Read back from the disk and every part checked against what came off the phone.
+    // Read back from the disk and every part checked against what came off the device.
     let back = read_backup(&std::fs::read(&path).map_err(|e| Stop::Computer(format!("{}: {e}", path.display())))?).map_err(Stop::Computer)?;
     if back.len() != parts.len() {
         return Err(Stop::Mismatch { step: "backup", why: format!("{} holds A#{} partitions of A#{}", path.display(), back.len(), parts.len()) });
@@ -513,7 +516,7 @@ pub fn backup(door: &mut dyn Door, board: &Board, serial: &str, dir: &Path, r: &
     Ok((Backup { path, parts }, persist))
 }
 
-/// The newest backup of a board's phone on this computer (the run that carved it may have ended before the firmware went in).
+/// The newest backup of a board's device on this computer (the run that carved it may have ended before the firmware went in).
 pub fn latest_backup(dir: &Path, product: &str) -> Option<PathBuf> {
     let mut b: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{product}-")) && n.to_string_lossy().ends_with(".backup.vsf"))).collect();
     // The names carry the Eagle time in fixed-width hex: their order is the backups' order.
@@ -583,7 +586,7 @@ pub struct Carved {
     pub ferros_last: u64,
 }
 
-/// The carve planned on a GPT read off the phone (lib.rs `carve`): the new table, and the blocks to write. Refused when there is a `ferros` partition already.
+/// The carve planned on a GPT read off the device (lib.rs `carve`): the new table, and the blocks to write. Refused when there is a `ferros` partition already.
 pub fn plan(board: &Board, ends: &crate::door::GptEnds) -> Result<(Gpt, Carved), String> {
     let mut g = Gpt::read(board.block as usize, &ends.head, &ends.tail, ends.tail_lba).map_err(|e| e.to_string())?;
     let u = g.find("userdata").ok_or("no userdata partition")?;
@@ -713,19 +716,19 @@ pub fn status(door: &mut dyn Door, r: &mut dyn Report) -> Result<Vec<Process>, S
 pub enum Lock {
     /// `getvar unlocked` reads no: locked to the ferros key.
     Locked,
-    /// The person chose not to lock on the phone's screen (it reads unlocked still).
+    /// The person chose not to lock on the device's screen (it reads unlocked still).
     StillUnlocked,
     /// Refused before anything was sent: why.
     NotReady(String),
 }
 
 /// What the person is told before they say yes.
-pub const LOCK_WORDS: &str = "Locking makes the phone start only ferros, signed with the ferros key, and erases the phone once more. The phone asks you itself: choose with the volume keys and press power. The tool only sends the request.";
+pub const LOCK_WORDS: &str = "Locking makes the device start only ferros, signed with the ferros key, and erases the device once more. The device asks you itself: choose with the volume keys and press power. The tool only sends the request.";
 
-/// Station 4: the lock request, sent only with the person's yes (`LockYes`), and only when the phone's top vbmeta is the release's (a locked phone with Google's vbmeta over ferros's boot would refuse to start); then `getvar unlocked` read back.
+/// Station 4: the lock request, sent only with the person's yes (`LockYes`), and only when the device's top vbmeta is the release's (a locked device with Google's vbmeta over ferros's boot would refuse to start); then `getvar unlocked` read back.
 pub fn lock<T: Transport>(fb: &mut Fastboot<T>, release: &Release, yes: fastboot::LockYes, r: &mut dyn Report) -> Result<Lock, Stop> {
     if release.find(Role::Vbmeta, &fb.board.product, "").is_none() {
-        let why = format!("the release has no ferros-signed vbmeta for the {}'s base build, so a locked phone would refuse to start: it stays unlocked", fb.board.model);
+        let why = format!("the release has no ferros-signed vbmeta for the {}'s base build, so a locked device would refuse to start: it stays unlocked", fb.board.model);
         r.ev(Ev::warn("lock", "{}").t(&why));
         return Ok(Lock::NotReady(why));
     }
@@ -1047,11 +1050,11 @@ mod tests {
         assert!(f.t.1.is_empty());
         let mut rel = release();
         rel.artefacts.push(Artefact { role: Role::Vbmeta, name: "vbmeta".into(), board: "akita".into(), platform: String::new(), size: 1, blake3: [0; 32] });
-        // Unlocked, the person says yes on the phone: locked, read back.
+        // Unlocked, the person says yes on the device: locked, read back.
         let mut f = fb(&[b"OKAYyes", b"INFOlocking", b"OKAY", b"OKAYno"]);
         assert_eq!(lock(&mut f, &rel, fastboot::LockYes::typed("yes").unwrap(), &mut q).unwrap(), Lock::Locked);
         assert_eq!(f.t.1, vec![b"getvar:unlocked".to_vec(), b"flashing lock".to_vec(), b"getvar:unlocked".to_vec()]);
-        // The person declines on the phone: still unlocked.
+        // The person declines on the device: still unlocked.
         let mut f = fb(&[b"OKAYyes", b"FAILdeclined", b"OKAYyes"]);
         assert!(matches!(lock(&mut f, &rel, fastboot::LockYes::button(), &mut q), Err(Stop::Phone { .. })));
         let mut f = fb(&[b"OKAYyes", b"OKAY", b"OKAYyes"]);

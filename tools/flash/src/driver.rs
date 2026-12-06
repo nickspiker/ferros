@@ -1,5 +1,5 @@
 //! Google's USB driver on Windows, installed by the guide itself (the coordinator, 2026-11-24, for the first real user: no Android Studio, no platform-tools, no adb).
-//! Windows opens a phone's bootloader (and its ADB interface) for nusb only thru WinUSB, and the Pixel's bootloader does not ask Windows for it, so a bare Windows sees an unknown device.
+//! Windows opens a device's bootloader (and its ADB interface) for nusb only thru WinUSB, and the Pixel's bootloader does not ask Windows for it, so a bare Windows sees an unknown device.
 //! Google's own package (an INF binding WinUSB, signed by Google) comes straight from Google's SDK repository, never rehosted: the URL as Google's manifest names it (addon2-*.xml, `extras;google;usb_driver`, revision 13), its SHA-256 pinned here and checked by publish.sh against Google's file at every publish.
 //! It is checked before anything is unpacked, unpacked into the temp folder, and installed with Windows' own pnputil, elevated with one UAC prompt.
 
@@ -167,8 +167,8 @@ pub fn install(
 /// What a person does by hand when the tool cannot (Google's file gone, or the install refused).
 pub const BY_HAND: &str = "To install the driver by hand instead (no Android tools needed):
   - Settings, Windows Update, Advanced options, Optional updates, Driver updates: tick \"Google, Inc. - Android Bootloader Interface\" (or any Google Android ADB or Bootloader driver), then Download and install.
-  - Or Device Manager: find the phone (under \"Other devices\", perhaps named Android), right-click it, Update driver, Search automatically for drivers.
-Then unplug the phone, plug it back in, and run ferros-flash again.";
+  - Or Device Manager: find the device (under \"Other devices\", perhaps named Android), right-click it, Update driver, Search automatically for drivers.
+Then unplug the device, plug it back in, and run ferros-flash again.";
 
 #[cfg(test)]
 mod tests {
