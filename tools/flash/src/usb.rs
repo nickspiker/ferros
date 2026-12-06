@@ -5,6 +5,7 @@
 //! The same pipe carries ADB (adb.rs): a phone in Android shows an interface of class G#FF, subclass G#42, protocol G#01 when USB debugging is on.
 
 use crate::fastboot::Transport;
+use crate::runlog::Ev;
 use nusb::transfer::{Direction, EndpointType, RequestBuffer};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,8 @@ pub struct Found {
     pub serial: String,
     pub bus: u8,
     pub interface: u8,
+    /// The interface's protocol: G#03 fastboot, G#01 ADB (both class G#FF, subclass G#42), so it is named as it is.
+    pub protocol: u8,
     pub info: nusb::DeviceInfo,
 }
 
@@ -44,13 +47,14 @@ pub const FERROS_PID: u16 = 0x4665;
 /// The ADB interface (G#FF, G#42, G#01) of a phone in Android, checked on Windows so the driver goes on before the phone is even in its bootloader.
 const ADB_PROTOCOL: u8 = 0x01;
 
-fn found(d: &nusb::DeviceInfo, interface: u8) -> Found {
+fn found(d: &nusb::DeviceInfo, interface: u8, protocol: u8) -> Found {
     Found {
         vid: d.vendor_id(),
         pid: d.product_id(),
         serial: d.serial_number().unwrap_or("").to_string(),
         bus: d.bus_number(),
         interface,
+        protocol,
         info: d.clone(),
     }
 }
@@ -78,7 +82,7 @@ pub fn scan() -> Result<Vec<Seen>, String> {
             .interfaces()
             .find(|i| i.class() == CLASS && i.subclass() == SUBCLASS && i.protocol() == PROTOCOL)
         {
-            out.push(Seen::Fastboot(found(&d, i.interface_number())));
+            out.push(Seen::Fastboot(found(&d, i.interface_number(), PROTOCOL)));
             continue;
         }
         // A device already running ferros (its own USB ids): not in its bootloader either.
@@ -99,9 +103,9 @@ pub fn scan() -> Result<Vec<Seen>, String> {
                     why: e.to_string(),
                 }),
                 Ok(dev) => match interface_in(&dev, PROTOCOL) {
-                    Some(n) => out.push(Seen::Fastboot(found(&d, n))),
+                    Some(n) => out.push(Seen::Fastboot(found(&d, n, PROTOCOL))),
                     None => {
-                        let adb = interface_in(&dev, ADB_PROTOCOL).map(|n| found(&d, n));
+                        let adb = interface_in(&dev, ADB_PROTOCOL).map(|n| found(&d, n, ADB_PROTOCOL));
                         out.push(Seen::Other { vid, pid, product, adb })
                     }
                 },
@@ -118,15 +122,17 @@ pub fn scan() -> Result<Vec<Seen>, String> {
         match adb {
             Some(n) if cfg!(windows) => {
                 match d.open().and_then(|dev| dev.claim_interface(n).map(|_| ())) {
+                    // Held by another program (an adb server): a driver is bound, or nothing could hold it; the Android station frees it when it opens it.
+                    Err(e) if busy(&e) => out.push(Seen::Other { vid, pid, product, adb: Some(found(&d, n, ADB_PROTOCOL)) }),
                     Err(e) => out.push(Seen::NoDriver {
                         vid,
                         pid,
                         why: e.to_string(),
                     }),
-                    Ok(()) => out.push(Seen::Other { vid, pid, product, adb: Some(found(&d, n)) }),
+                    Ok(()) => out.push(Seen::Other { vid, pid, product, adb: Some(found(&d, n, ADB_PROTOCOL)) }),
                 }
             }
-            Some(n) => out.push(Seen::Other { vid, pid, product, adb: Some(found(&d, n)) }),
+            Some(n) => out.push(Seen::Other { vid, pid, product, adb: Some(found(&d, n, ADB_PROTOCOL)) }),
             None => out.push(Seen::Other { vid, pid, product, adb: None }),
         }
     }
@@ -242,15 +248,125 @@ pub struct Usb {
     ep_in: u8,
 }
 
+/// Why a phone's interface could not be opened.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OpenError {
+    /// Another program on this computer holds the interface (the claim was refused as busy), in words that say what usually holds it.
+    Held(String),
+    /// Anything else, in the system's own words.
+    Failed(String),
+}
+
+impl OpenError {
+    /// The station's stop: a held interface is this computer's doing, not the phone's answer.
+    pub fn stop(self, step: &'static str) -> crate::install::Stop {
+        match self {
+            OpenError::Held(why) => crate::install::Stop::Held { step, why },
+            OpenError::Failed(why) => crate::install::Stop::Phone { step, why },
+        }
+    }
+}
+
+impl From<OpenError> for String {
+    fn from(e: OpenError) -> String {
+        match e {
+            OpenError::Held(s) | OpenError::Failed(s) => s,
+        }
+    }
+}
+
+/// Whether a refused claim means another program holds the interface.
+/// Linux says EBUSY (std's ResourceBusy); nusb on macOS turns IOKit's exclusive-access refusal into an error of kind Other whose words are its only mark; Windows refuses a WinUSB interface another process has open with ERROR_ACCESS_DENIED (A#5).
+pub fn busy(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::ResourceBusy
+        || (cfg!(target_os = "macos") && e.to_string().contains("exclusive access"))
+        || (cfg!(windows) && e.raw_os_error() == Some(5))
+}
+
+/// The interface as a person is told it, from its protocol.
+pub fn interface_name(protocol: u8) -> &'static str {
+    match protocol {
+        PROTOCOL => "fastboot",
+        ADB_PROTOCOL => "ADB",
+        _ => "USB",
+    }
+}
+
+/// The words when another program still holds the interface, naming what usually does.
+pub fn held_words(protocol: u8) -> String {
+    let who = match protocol {
+        ADB_PROTOCOL => "an adb server, or another flasher",
+        PROTOCOL => "fastboot, or another flasher",
+        _ => "another flasher",
+    };
+    format!("another program on this computer holds the phone's {} interface ({who}): close it and run this again", interface_name(protocol))
+}
+
+/// The same device listed again after another program let it go: by its bus and address, else by its serial and USB ids should it have enumerated anew.
+fn listed_again(f: &Found) -> Option<nusb::DeviceInfo> {
+    let all: Vec<_> = nusb::list_devices().ok()?.collect();
+    let same = |d: &&nusb::DeviceInfo| d.vendor_id() == f.vid && d.product_id() == f.pid;
+    all.iter()
+        .filter(same)
+        .find(|d| d.bus_number() == f.bus && d.device_address() == f.info.device_address())
+        .or_else(|| all.iter().filter(same).find(|d| !f.serial.is_empty() && d.serial_number() == Some(f.serial.as_str())))
+        .cloned()
+}
+
+/// Stops the adb server on this computer when an `adb` is on PATH: true when one ran and succeeded (no `adb` on PATH is a failed spawn, so false).
+/// `adb kill-server` returns once the server has closed its end of the socket, so the server is exiting by then and its claim goes with it.
+fn stop_adb_server() -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("adb")
+        .arg("kill-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// One open and claim of `interface`, or why not: a busy claim apart from every other failure.
+fn claim(info: &nusb::DeviceInfo, f: &Found) -> Result<(nusb::Device, nusb::Interface), OpenError> {
+    let device = info.open().map_err(|e| OpenError::Failed(format!("opening the phone: {e}")))?;
+    match device.claim_interface(f.interface) {
+        Ok(i) => Ok((device, i)),
+        Err(e) if busy(&e) => Err(OpenError::Held(held_words(f.protocol))),
+        Err(e) => Err(OpenError::Failed(format!("claiming its {} interface: {e}", interface_name(f.protocol)))),
+    }
+}
+
 impl Usb {
+    /// The phone's interface opened and claimed; one another program holds is said so in `held_words`, with no attempt to free it.
     pub fn open(f: &Found) -> Result<Usb, String> {
-        let device = f
-            .info
-            .open()
-            .map_err(|e| format!("opening the phone: {e}"))?;
-        let interface = device
-            .claim_interface(f.interface)
-            .map_err(|e| format!("claiming its fastboot interface: {e}"))?;
+        let (device, interface) = claim(&f.info, f)?;
+        Self::bind(device, interface, f)
+    }
+
+    /// As `open`, and when the phone's ADB interface is held, the adb server is stopped once (a running adb server claims every ADB interface it sees, and only those), noted as a record, and the claim made again once the interface is free.
+    /// Still held after that, or no `adb` on PATH to stop, it is `OpenError::Held`.
+    pub fn open_noting(f: &Found, note: &mut dyn FnMut(Ev)) -> Result<Usb, OpenError> {
+        let mut got = claim(&f.info, f);
+        if matches!(got, Err(OpenError::Held(_))) && f.protocol == ADB_PROTOCOL && stop_adb_server() {
+            note(Ev::info("usb", "a running adb server held the phone; stopped it"));
+            // WHY a bound: this waits on another process (the exiting adb server) to let go of the interface, not on the phone or the person, and a process that never lets go is a stop, never a wait without end.
+            // PROOF of its size: the server is already exiting when kill-server returns and its claim goes with its file handles within milliseconds; A#16 tries A#128 ms apart (about two seconds) is ample, and an adb another program restarts (an IDE) holds it past any bound, which is the stop.
+            for _ in 0..1 << 4 {
+                std::thread::sleep(Duration::from_millis(1 << 7));
+                let Some(info) = listed_again(f) else { continue };
+                got = claim(&info, f);
+                if !matches!(got, Err(OpenError::Held(_))) {
+                    break;
+                }
+            }
+        }
+        let (device, interface) = got?;
+        Self::bind(device, interface, f).map_err(OpenError::Failed)
+    }
+
+    /// The claimed interface's bulk endpoints and the runtime its transfers run on.
+    fn bind(device: nusb::Device, interface: nusb::Interface, f: &Found) -> Result<Usb, String> {
         let config = device
             .active_configuration()
             .map_err(|e| format!("reading its configuration: {e}"))?;
@@ -301,5 +417,41 @@ impl Transport for Usb {
                 _ = tokio::time::sleep(wait) => Err(format!("no answer in A#{} s", wait.as_secs())),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::install::Stop;
+
+    // The claim and the adb server's stop need a phone on the cable and a running adb server; what is tested here is the reading of a refused claim and the words.
+    #[test]
+    fn a_busy_claim_is_held() {
+        assert!(busy(&std::io::Error::from(std::io::ErrorKind::ResourceBusy)));
+        assert!(!busy(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+        #[cfg(target_os = "linux")]
+        assert!(busy(&std::io::Error::from_raw_os_error(16)));
+    }
+
+    #[test]
+    fn the_interface_is_named_as_it_is() {
+        assert_eq!(interface_name(ADB_PROTOCOL), "ADB");
+        assert_eq!(interface_name(PROTOCOL), "fastboot");
+        assert_eq!(
+            held_words(ADB_PROTOCOL),
+            "another program on this computer holds the phone's ADB interface (an adb server, or another flasher): close it and run this again"
+        );
+        assert!(held_words(PROTOCOL).contains("fastboot interface"));
+    }
+
+    #[test]
+    fn a_held_interface_stops_as_the_computers() {
+        let s = OpenError::Held(held_words(ADB_PROTOCOL)).stop("android");
+        assert!(matches!(s, Stop::Held { step: "android", .. }));
+        assert_eq!(s.to_string(), format!("android: {}", held_words(ADB_PROTOCOL)));
+        assert!(!s.to_string().contains("the phone answered"));
+        let f = OpenError::Failed("opening the phone: gone".into()).stop("android");
+        assert_eq!(f, Stop::Phone { step: "android", why: "opening the phone: gone".into() });
     }
 }

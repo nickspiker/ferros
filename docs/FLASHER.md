@@ -139,6 +139,14 @@ The key is kept once per computer as `<data>/ferros-flash/adb.key.vsf` (section 
 The facts read: `ro.build.version.release`, `ro.build.id`, `ro.build.fingerprint`, `ro.product.device`, `ro.boot.flash.locked`, `sys.oem_unlock_allowed`, `ro.boot.verifiedbootstate`.
 OEM unlocking off gives the first step screen's words (`install::FIRST_STEP`, above); a carrier lock and a phone never online both grey the switch, and the words say both, since no property tells them apart.
 USB debugging off shows as a Pixel in Android with no ADB interface (`usb::Seen::Other { adb: None }`).
+A running adb server holds the phone's ADB interface (found at the owner's run on the dev box, 2026-12-05, run log 23b1687ca7a58d16: "claiming its fastboot interface: Device or resource busy (os error 16)", the interface misnamed and the run stopped).
+A first-time user's computer has none; any developer's does.
+The station opens the interface with `usb::Usb::open_noting`: a claim refused as busy (EBUSY on Linux, IOKit's exclusive access on macOS, ERROR_ACCESS_DENIED on Windows; `usb::busy`) runs `adb kill-server` once when an `adb` is on PATH, logs the info record "a running adb server held the phone; stopped it", and claims again as the device is listed anew, at most A#16 tries A#128 ms apart (a wait on another process letting go, not a timer the person sees).
+Still held, or no adb to stop, it stops with `Stop::Held`: "android: another program on this computer holds the phone's ADB interface (an adb server, or another flasher): close it and run this again".
+An adb server claims ADB interfaces only, so a held fastboot interface (`Usb::open`) is said the same way, naming fastboot, with nothing stopped.
+Every claim names the interface by its protocol (ADB or fastboot).
+On Windows the scan's driver check reads a held ADB interface as a driver bound, not as a missing one.
+The claim itself is untested without a phone and a running adb server; the reading of a refused claim and the words are unit-tested (usb.rs).
 
 **The release's new fields (release.rs).** A `base` section per board: `board`, `build` (Google's id, lower case), `url` (Google's own), `sha256` (`hs`, as Google's page lists it), `size`; `Release::base(board)`.
 akita's is cp2a.260805.005, the build the bench validated (BOARDS.md, tools/akita-aoc.sh): https://dl.google.com/dl/android/aosp/akita-cp2a.260805.005-factory-b143bf41.zip, SHA-256 b143bf4128968df345dfb8ae51d09598084249606ae222a7bfd7c2c54f8c1a0c, A#3960523466 bytes.

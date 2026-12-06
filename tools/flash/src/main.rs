@@ -415,7 +415,8 @@ mod phone {
             return false;
         };
         let key = adb::Key::load_or_make(&runlog::tool_dir().join("adb.key.vsf")).unwrap_or_else(|e| stopped(cli, Stop::Computer(e)));
-        let u = Usb::open(&f).unwrap_or_else(|e| stopped(cli, Stop::Phone { step: "android", why: e }));
+        let log = cli.log.clone();
+        let u = Usb::open_noting(&f, &mut |ev| note(&log, ev)).unwrap_or_else(|e| stopped(cli, e.stop("android")));
         let mut r = Cli { log: cli.log.clone(), last: Default::default() };
         let out = install::android(u, &key, &computer_name(), release, || println!("The phone is asking \"Allow USB debugging?\": tap Allow (tick \"Always allow from this computer\")."), &mut r)
             .unwrap_or_else(|s| stopped(cli, s));

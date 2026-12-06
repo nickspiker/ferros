@@ -145,7 +145,7 @@ pub fn android(j: Job) {
     spawn("android", j, |j| {
         let f = usb::wait_adb(install::COME_BACK).map_err(gone("android"))?;
         let key = adb::Key::load_or_make(&runlog::tool_dir().join("adb.key.vsf")).map_err(Stop::Computer)?;
-        let u = Usb::open(&f).map_err(phone("android"))?;
+        let u = Usb::open_noting(&f, &mut |ev| note(&j.log, ev)).map_err(|e| e.stop("android"))?;
         let mut w = Wire::of(j);
         let tell = j.tell.clone();
         let out = install::android(u, &key, &computer_name(), &j.release, || tell(Up::Prompt), &mut w)?;

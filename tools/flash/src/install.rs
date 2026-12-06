@@ -37,6 +37,8 @@ pub enum Stop {
     NoBase { model: String },
     /// The phone said nothing thru its install door within the door's deadline (ferros-link `door::DEADLINE`, its seconds here): the window never waits on it longer.
     Silent { step: &'static str, secs: u64 },
+    /// Another program on this computer holds the phone's interface at `step` (an adb server, another flasher): the computer's doing, not the phone's answer.
+    Held { step: &'static str, why: String },
 }
 
 impl core::fmt::Display for Stop {
@@ -49,6 +51,7 @@ impl core::fmt::Display for Stop {
             Stop::Mismatch { step, why } => write!(f, "{step}: {why}"),
             Stop::NoBase { model } => write!(f, "no base for this board in this release: the {model} has no Google build ferros is validated against yet"),
             Stop::Silent { step, secs } => write!(f, "{step}: the phone did not answer thru its install door in A#{secs} s; unplug it and plug it back in"),
+            Stop::Held { step, why } => write!(f, "{step}: {why}"),
         }
     }
 }
