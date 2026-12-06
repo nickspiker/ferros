@@ -471,7 +471,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             ferros_sys::console(grants, b"cal: a thread did not start\n");
         }
     }
-    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 26: each capture and sweep step kept in the hold as it is read)\n");
+    ferros_sys::console(grants, b"cal: shown; a tap on capture reads the light sensors with the glass black, a tap on sweep maps the panel's own light at the sensor, a tap on white holds white, red, green and blue fields in turn, a tap each, a tap on ladder steps a square at the sensor down a quarter stop at a time, white then each primary, for the gain steps (version 27: each capture and sweep step kept in the hold as it is read, a capture's lost the driver's counter's growth)\n");
     let mut keeper = keep::Keeper::new(grants);
     // The sweeps run since Cal started, counted from 0 (what each kept step names).
     let mut runs = 0u32;

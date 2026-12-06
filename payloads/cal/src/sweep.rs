@@ -366,7 +366,9 @@ pub fn capture_chip(grants: u64, display: u64, base: u64, w: usize, h: usize, vi
     let mut sw = Sweep::new(grants, display, base, w, h, view);
     sw.blank();
     let shown = sw.shown_at;
-    let (mut from, mut n, mut sums, mut codes, mut lost) = (0u32, 0u32, [0f32; light::CHIP_CHANNELS], [0u8; light::CHIP_CHANNELS], 0u32);
+    let (mut from, mut n, mut sums, mut codes) = (0u32, 0u32, [0f32; light::CHIP_CHANNELS], [0u8; light::CHIP_CHANNELS]);
+    // The driver's FIFO overflow counter at the first read summed (`Chip::lost` counts since the driver started, so a capture's losses are its growth; versions 21 to 26 summed it at every read).
+    let mut lost0: Option<u16> = None;
     loop {
         let seen = BELL.load(Ordering::Acquire);
         if STOP.load(Ordering::Acquire) || BEHIND.load(Ordering::Acquire) {
@@ -385,7 +387,8 @@ pub fn capture_chip(grants: u64, display: u64, base: u64, w: usize, h: usize, vi
             // Each read to code 8 units by its own codes (version 25): a code change mid-capture costs nothing, where restarting the sums at each change never let 64 integrations pass while the gain control climbed in the dark.
             from = c.total;
             n += c.frames;
-            lost += c.lost as u32;
+            // WHY wrapping: the driver counts with wrapping_add (payloads/sensors tmd3719.rs), so its growth is the wrapping difference.
+            let lost = c.lost.wrapping_sub(*lost0.get_or_insert(c.lost));
             codes = c.gains;
             for (k, (s, &v)) in sums.iter_mut().zip(&c.sums).enumerate() {
                 *s += v as f32 * to_code8(k, c.gains[k]);
