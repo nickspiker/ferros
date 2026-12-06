@@ -448,22 +448,29 @@ pub fn base<T: Transport>(mut fb: Fastboot<T>, reopen: &mut dyn FnMut() -> Resul
     } else {
         r.ev(Ev::info("base", "the radio is already {}").t(&want_bb));
     }
+    // A slotted partition is named with the running slot's suffix, as Google's fastboot client names it from `has-slot` (the owner's run on the Pro, 2026-12-06: the bootloader refused `flash:init_boot`, "partition (init_boot) not found"; the device has init_boot_a and init_boot_b).
+    let named = |fb: &mut Fastboot<T>, part: &str| -> String {
+        if fb.getvar(&format!("has-slot:{part}")).ok().as_deref() == Some("yes") { format!("{part}_{slot}") } else { part.to_string() }
+    };
     for (part, why) in BASE_IMAGES {
         let b = f.image(&format!("{part}.img")).map_err(Stop::Computer)?;
-        r.ev(Ev::info("base", "{}: {}").t(part).t(why));
-        flash_bytes(&mut fb, part, &b, "base", r)?;
+        let name = named(&mut fb, part);
+        r.ev(Ev::info("base", "{}: {}").t(&name).t(why));
+        flash_bytes(&mut fb, &name, &b, "base", r)?;
     }
     // The top vbmeta: the release's, signed with the ferros key for this build, when it has one; else Google's own.
     let vbmeta_ferros = match release.find(Role::Vbmeta, &board.product, "") {
         Some(art) => {
             let b = crate::release::file(base_url, art).map_err(Stop::Computer)?;
-            flash_bytes(&mut fb, "vbmeta", &b, "base", r)?;
+            let name = named(&mut fb, "vbmeta");
+            flash_bytes(&mut fb, &name, &b, "base", r)?;
             true
         }
         None => {
             let b = f.image("vbmeta.img").map_err(Stop::Computer)?;
             r.ev(Ev::warn("base", "the release has no ferros vbmeta for this build: Google's goes on, and the device runs ferros only unlocked"));
-            flash_bytes(&mut fb, "vbmeta", &b, "base", r)?;
+            let name = named(&mut fb, "vbmeta");
+            flash_bytes(&mut fb, &name, &b, "base", r)?;
             false
         }
     };
@@ -1283,6 +1290,7 @@ mod tests {
                 "getvar:unlocked" => "OKAYyes".into(),
                 "getvar:snapshot-update-status" => "OKAYnone".into(),
                 "getvar:current-slot" => "OKAYa".into(),
+                c if c.starts_with("getvar:has-slot:") => if matches!(&c[16..], "bootloader" | "radio" | "super") { "OKAYno".into() } else { "OKAYyes".into() },
                 "getvar:partition-size:super" => "OKAY0x1fc800000".into(),
                 "flash:bootloader" => {
                     bl.pending = Some(("bl".into(), self.3.clone()));
@@ -1341,7 +1349,7 @@ mod tests {
         let sent = st.borrow().sent.clone();
         let flashes: Vec<&str> = sent.iter().filter_map(|c| c.strip_prefix("flash:")).collect();
         let order: Vec<&str> = flashes.iter().copied().filter(|p| *p != "super").collect();
-        assert_eq!(order, ["bootloader", "radio", "init_boot", "dtbo", "vendor_kernel_boot", "pvmfw", "vendor_boot", "vbmeta_system", "vbmeta_vendor", "vbmeta"]);
+        assert_eq!(order, ["bootloader", "radio", "init_boot_a", "dtbo_a", "vendor_kernel_boot_a", "pvmfw_a", "vendor_boot_a", "vbmeta_system_a", "vbmeta_vendor_a", "vbmeta_a"]);
         assert!(flashes.iter().filter(|p| **p == "super").count() >= 4);
         // The running slot read before anything is written: super names vendor for it alone (the kernel's `firmware_slot`).
         assert!(sent.iter().position(|c| c == "getvar:current-slot").unwrap() < sent.iter().position(|c| c.starts_with("flash:")).unwrap());

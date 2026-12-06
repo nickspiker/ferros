@@ -160,7 +160,9 @@ const REPLUG: &str = "Unplug the device and plug it back in when that's done.";
 /// While the phone is away after the unlock request (the coordinator's words, 2026-12-04).
 const AWAY: &str = "Put it back on the cable in its bootloader when it's up (power off, then hold power and volume down).";
 /// The unlock's own warning, the guide's words.
-const WIPE: &str = "Unlocking WIPES THE DEVICE: every app, photo and file on it is erased.";
+/// The device's own prompts at the unlock and the lock (Google's bootloader on the Pixel 8: the choice moved with the volume keys, taken with power; the owner at the unlock station, 2026-12-06).
+const UNLOCK_KEYS: &str = "The device restarts into its bootloader and asks on its own screen. Press Volume Up until it says Unlock the bootloader, then press Power. It wipes and restarts; leave it plugged in.";
+const LOCK_KEYS: &str = "The device asks on its own screen. Press Volume Up until it says Lock the bootloader, then press Power. It wipes once more and starts ferros; leave it plugged in.";
 const DONE: &str = "ferros is on. The device boots to its attest screen.";
 /// The erase, said on the welcome above "Install ferros", whose press is the consent (the owner, 2026-12-05 night).
 const ERASE_WARNING: &str = "Everything on the device is erased. Make sure anything you want to keep is off it before you press Install.";
@@ -785,14 +787,16 @@ impl App {
             Screen::Unlocking => v.extend(install::FIRST_STEP.iter().map(|w| Para { words: w.to_string(), colour: TITLE, bullet: true })),
             Screen::Unlock => {
                 if let Some(locked) = self.locked {
-                    v.push(if locked { para(WIPE, TITLE) } else { para(format!("This {model}'s bootloader is already unlocked. Installing still erases the device: every app, photo and file on it is erased."), TITLE) });
+                    // The erase was said on the welcome (the owner, 2026-12-06: "which we already said earlier"); here the keys for the device's own prompt, which the window cannot press (the owner: "no instructions about pressing the vol, then pow").
+                    v.push(if locked { para(UNLOCK_KEYS, TITLE) } else { para(format!("This {model}'s bootloader is already unlocked; nothing to confirm on it."), TITLE) });
                     v.push(para(format!("Then the installer puts Google's base for the {model} on it and ferros on both boot slots, copies the device's own calibration to this computer, and gives ferros the rest of the flash."), BODY));
                 }
             }
-            Screen::Install if self.stop.is_none() => v.push(para("Nothing to answer here. Leave the device on the cable.", BODY)),
+            Screen::Install if self.stop.is_none() => v.push(para("Nothing to answer here. Leave the device on the cable. It stays in its bootloader while Google's image downloads and is checked, which can take a while; that is normal.", BODY)),
             Screen::Install => {}
             Screen::Lock => {
                 v.push(para(install::LOCK_WORDS, TITLE));
+                v.push(para(LOCK_KEYS, TITLE));
             }
             Screen::Done => {
                 v.push(para(DONE, TITLE));
