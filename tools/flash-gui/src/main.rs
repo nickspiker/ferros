@@ -8,7 +8,8 @@
 //! A run that ticked it and never reached fgtw.org (a crash whose send failed, a kill, a power cut) is sent at the next start, its own log marked once taken.
 //! The end screens (done, stopped) carry one line, "Log sent to fgtw.org" or "Log not sent"; a stopped run whose box was off has the one send button there is, "Send log", beside it.
 //! Everything is drawn front to back into one frame (fluor's `under`): the words first, then the shapes, the glow behind the title, and the near-black canvas last.
-//! The glow breathes and the choices unfold with the shown frames (one step a frame, no clock), the silhouette changes on USB events (no poll), and nothing happens on a timer.
+//! Nothing is driven by the clock (the owner, 2026-12-06: "let's not use timers and things for animations. Simple half of last for motion like ferros does is fine but nothing else"): the glow holds one peak, a value that moves (the unfold, the progress bar) goes half its remaining way each shown frame, and a frame is drawn only when something asks for one: an event (a press, a hover, a resize, a thread's word) or a value not yet at its target.
+//! The silhouette changes on USB events (nusb's hotplug stream, detect.rs), never on a poll.
 //! Usage: ferros-flash-gui [--release <https base or a staged directory>] [--snap <out.vsf>] [--stage <unlocking|unlock|install|lock|done|stop>] [--steps] [--pretend <none|noaccess|android|bootloader|ferros>]
 //! `--snap` writes the first settled frame as a VSF visual (snap.rs) and keeps running; `--stage` opens on a step screen with a made-up outcome on it (`--steps` is `--stage unlocking`) and `--pretend` shows a device state in place of the detector (which is not started), both for looking at the screens without a device on the cable; either one runs no station.
 
@@ -24,7 +25,6 @@ mod tick;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use detect::Device;
 use ferros_flash::board::Board;
@@ -86,8 +86,17 @@ const VEIL: u32 = (((3 << 6) as u32) << 24) | 0x00FF_FFFF;
 /// The dot of a ticked box or a chosen radio button: the warm light's own colour, as a fill.
 const TICK: u32 = GLOW;
 
-/// The glow's breathing period in shown frames: 2^9 frames, a slow breath at a desktop's rate.
-const BREATH_FRAMES: u32 = 1 << 9;
+/// The warm glow's one peak, 3/16 of ONE (the mean of the breath it replaced, which ran between 1/8 and 1/4 on the clock); the mark's red glow is three times it.
+const GLOW_PEAK: f32 = 3. / (1 << 4) as f32;
+
+/// The grid a moving value steps on: ONE is 2^16, so a step of the last unit is under a pixel on any window, and halving the remainder by integer division lands on the target exactly (the remainder 1 halves to 0), as the ferros deck's pages do.
+const MOVE_ONE: i32 = 1 << 16;
+
+/// One shown frame of motion: `at` goes half its remaining way to `target`, the half truncated toward zero so it arrives; whether it is still moving after the step.
+fn halve(at: &mut i32, target: i32) -> bool {
+    *at = target - (target - *at) / 2;
+    *at != target
+}
 
 /// What the window's threads send it: a detector change, the release, the answer to a sent log.
 enum UserEvent {
@@ -357,16 +366,14 @@ struct App {
     wall_at: Option<(usize, usize)>,
     /// The release fetch has answered, one way or the other.
     release_settled: bool,
-    /// Shown frames, the glow's phase.
-    frame: u32,
     /// The VSF capture still to write, and whether a frame has been drawn since the release settled.
     snap: Option<String>,
     /// This run's end was sent (the done screen or a stop, the box ticked): a close after it sends nothing more.
     sent_end: bool,
     /// Sends under way: a close waits for them, each bounded by `post_report`'s own deadline (2^4 s).
     sending: Vec<std::thread::JoinHandle<()>>,
-    /// How far the facts under the box have unfolded, ZERO folded to ONE open: each shown frame halves what is left of the way.
-    unfold: f32,
+    /// How far the facts under the box have unfolded, 0 folded to `MOVE_ONE` open: each shown frame halves what is left of the way (`halve`).
+    unfold: i32,
     answer: Option<Answer>,
     viewport: Viewport,
     /// The signed release once fetched, or why not: every station reads it.
@@ -396,8 +403,8 @@ struct App {
     step: String,
     what: String,
     progress: f32,
-    /// The bar as drawn: each shown frame half the remaining way to `progress`, so it moves smoothly with no clock.
-    shown: f32,
+    /// The bar as drawn, 0 to `MOVE_ONE`: each shown frame half the remaining way to `progress` (`halve`), so it moves smoothly with no clock.
+    shown: i32,
     /// The run stopped: the Stop's words.
     stop: Option<String>,
     /// The done screen's second line (the lock not offered, and why).
@@ -469,11 +476,10 @@ impl App {
             wall: None,
             wall_at: None,
             release_settled: false,
-            frame: 0,
             snap,
             sent_end: false,
             sending: Vec::new(),
-            unfold: 0.,
+            unfold: 0,
             answer: None,
             viewport: Viewport::new(1, 1),
             release: None,
@@ -491,7 +497,7 @@ impl App {
             step: String::new(),
             what: String::new(),
             progress: 0.,
-            shown: 0.,
+            shown: 0,
             stop: None,
             note_done: None,
             need_board: false,
@@ -698,7 +704,7 @@ impl App {
                 self.step = words;
                 self.what.clear();
                 self.progress = 0.;
-                self.shown = 0.;
+                self.shown = 0;
             }
             Up::Progress { what, done, total } => {
                 self.what = what;
@@ -1280,7 +1286,7 @@ impl FluorApp<G2t16> for App {
         r
     }
 
-    fn on_user_event(&mut self, event: UserEvent, _ctx: &mut Context) -> EventResponse {
+    fn on_user_event(&mut self, event: UserEvent, ctx: &mut Context) -> EventResponse {
         match event {
             UserEvent::Device(d) => {
                 let ev = match &d {
@@ -1356,21 +1362,13 @@ impl FluorApp<G2t16> for App {
                 });
             }
         }
+        // Every word from a thread (a device change, the release, the wallpaper, a station, a send's answer) may change what is shown: one frame for it.
+        ctx.window.request_redraw();
         EventResponse::Handled
-    }
-
-    /// Every shown frame: the glow's phase.
-    fn wake_at(&self) -> Option<Instant> {
-        Some(Instant::now())
-    }
-
-    fn tick(&mut self, _ctx: &mut Context) -> bool {
-        true
     }
 
     fn render(&mut self, target: &mut [G2t16], ctx: &mut Context) {
         let (w, h) = (ctx.viewport.width_px as usize, ctx.viewport.height_px as usize);
-        self.frame = self.frame.wrapping_add(1);
         let l = Layout::of(ctx.viewport);
         // The chrome first: the window's edge, then its strip and controls, which take their hits before anything of ours.
         self.ui.chrome.rasterize_perimeter(target, w, h, ctx.clip_mask);
@@ -1383,9 +1381,8 @@ impl FluorApp<G2t16> for App {
         let mut canvas = Canvas::new(target, w, h, &mut *ctx.damage);
         let colour = self.device_colour();
         // The facts under the box unfold while it is ticked and fold while it is not: each shown frame halves what is left of the way, so the motion is smooth and needs no clock.
-        let target_unfold = if self.ui.consent.on { 1. } else { 0. };
-        self.unfold += (target_unfold - self.unfold) * 0.5;
-        let u = self.unfold;
+        let mut moving = halve(&mut self.unfold, if self.ui.consent.on { MOVE_ONE } else { 0 });
+        let u = self.unfold as f32 * (1. / MOVE_ONE as f32);
         // The welcome's band: its centre line and the room it has above the sentence (less as the box's facts unfold), the mark's side the harmonic mean of a third of the width and that room, smooth and biased to the smaller.
         let unfolded_now = u * (l.quiet * 1.9 + FACTS.len() as f32 * l.quiet * 0.85 * 1.45);
         // The box's sentence wrapped beside it to the text column less the box, each line under the first lifting the box and the sentence above it by a line.
@@ -1415,7 +1412,8 @@ impl FluorApp<G2t16> for App {
             _ => l.cx(),
         };
         // The bar eases toward the progress told: half the remaining way each shown frame.
-        self.shown += (self.progress - self.shown) * 0.5;
+        moving |= halve(&mut self.shown, (self.progress * MOVE_ONE as f32) as i32);
+        let shown = self.shown as f32 * (1. / MOVE_ONE as f32);
         let paras = self.paras();
         let log_line = self.log_line();
         let Ui { chrome, install, consent, akita, husky, send } = &mut self.ui;
@@ -1564,7 +1562,7 @@ impl FluorApp<G2t16> for App {
                         // The bar: the filled part in front, the track under it; the fill starts as a dot the track's height and grows to the whole track, so its rounded ends never fold.
                         let (bw, bh) = (max * 0.8, l.body * 0.5);
                         let (x0, y0) = (l.cx() - bw * 0.5, y);
-                        let fill = bh + (bw - bh) * self.shown;
+                        let fill = bh + (bw - bh) * shown;
                         draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, fill as isize, bh as isize, WARM, [bh * 0.5; 4], 2);
                         draw_squircle_rrect(&mut canvas, x0 as isize, y0 as isize, bw as isize, bh as isize, BUTTON, [bh * 0.5; 4], 2);
                         y += bh + l.body * 1.2;
@@ -1581,7 +1579,7 @@ impl FluorApp<G2t16> for App {
             }
         }
 
-        // The mark, under the words, from the release's own logo document: on the front page the centrepiece, as the attest screen's orb is, a third of the span wide with the warm glow breathing behind it; on the steps screen small at the top.
+        // The mark, under the words, from the release's own logo document: on the front page the centrepiece, as the attest screen's orb is, a third of the span wide with the red glow behind it; on the steps screen small at the top.
         if let Some(m) = &mut self.mark {
             let side = mark_side;
             m.draw(side);
@@ -1610,11 +1608,10 @@ impl FluorApp<G2t16> for App {
             canvas.damage.add_bounds(x0, y0, x0 + side, y0 + side);
         }
 
-        // The one warm glow, breathing with the shown frames (its peak between 1/8 and 1/4 on a sine of the frame count, C∞ in time as in space): behind the big mark on the front page, behind the title on the steps screen.
-        let phase = self.frame as f32 * (core::f32::consts::TAU / BREATH_FRAMES as f32);
-        let peak = (1. / (1 << 3) as f32) * (1.5 + 0.5 * phase.sin());
+        // The one glow, held at one peak (`GLOW_PEAK`), nothing in it moving: behind the big mark on the front page, behind the title on the steps screen.
+        let peak = GLOW_PEAK;
         match self.screen {
-            // The glow behind the mark: its own coverage spread (Mark::glow, a sixteenth of the side a pass), VSF red, its peak breathing between 3/8 and 1/2.
+            // The glow behind the mark: its own coverage spread (Mark::glow, a sixteenth of the side a pass), VSF red, its peak three times the warm one's, 9/16.
             Screen::Welcome => {
                 if let Some(m) = &self.mark {
                     if self.mark_glow.as_ref().is_none_or(|g| g.side != m.side) {
@@ -1666,6 +1663,10 @@ impl FluorApp<G2t16> for App {
                     Err(e) => eprintln!("ferros-flash-gui: {e}"),
                 }
             }
+        }
+        // A value not yet at its target asks for the next frame, so the motion steps once a shown frame (the present paces it); when everything has arrived, no frame is asked for and the window waits for an event.
+        if moving {
+            ctx.window.request_redraw();
         }
     }
 

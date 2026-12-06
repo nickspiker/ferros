@@ -1,6 +1,6 @@
 //! The installer's checkbox and radio button: a small squircle ring, a filled inner squircle in the one warm colour when it is on, its words to its right (docs/BRAND.md "The likeness").
 //! fluor's own Checkbox draws in the platform look (fluor's action blue and a stroked tick) and fluor has no radio button, so these two draw in the installer's palette and take hits and presses as fluor's widgets do.
-//! Hover and press are drawn into the paint (the window draws every shown frame), so there is no overlay tint and `tint_delta` stays zero.
+//! Hover and press are drawn into the paint (each hover change, press and release asks the window for a frame), so there is no overlay tint and `tint_delta` stays zero.
 
 use fluor::canvas::Canvas;
 use fluor::coord::Coord;
