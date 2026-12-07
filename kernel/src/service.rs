@@ -1300,9 +1300,21 @@ fn store_tag_held(op: crate::process::TagOp) -> Result<u64, ()> {
                 Err(())
             }
         },
+        TagOp::Look(uid, shown) => {
+            let (here, id) = st.tag_look(uid).map_err(|_| ())?;
+            *shown = id;
+            Ok(here as u64)
+        }
         TagOp::Forget(which) => {
             let n = st.tag_forget(which).map_err(|_| ())?;
             crate::flashlog::line(&alloc::format!("{n} kept tags forgotten"));
+            Ok(n as u64)
+        }
+        TagOp::ForgetUid(uid) => {
+            let n = st.tag_forget_uid(uid).map_err(|_| ())?;
+            if n > 0 {
+                crate::flashlog::line("a kept tag forgotten here, as the person's list says");
+            }
             Ok(n as u64)
         }
         TagOp::List(out) => {

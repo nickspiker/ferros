@@ -386,6 +386,15 @@ messages! {
     TagNote,
     /// A kept tag's button.
     TagRemove,
+    /// Under a kept tag of the person's (AUTH.md "A tag is the person's"): this device holds its own wrap for it, or not yet (made at the next sync while the person is attested here).
+    TagOpensHere,
+    TagNotYetHere,
+    /// Under a wrap this device kept before the tags were the person's, which their list does not name.
+    TagThisDeviceOnly,
+    /// What the last add did, when the person's list could not take it yet (before the fleet's first answer): kept here, the other devices follow.
+    TagKeptOwed,
+    /// In place of the list until the person's space has answered.
+    TagListWaits,
 
     // ---- Fleet: ferros's own lines (the fleet's and the identity's words are fgtw's, shared with Photon: fgtw::text) ----
     FleetServiceNotRunning,

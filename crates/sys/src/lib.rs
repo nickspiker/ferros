@@ -4007,6 +4007,23 @@ pub fn keep_tag(cap: u64, uid: &[u8]) -> Option<bool> {
     }
 }
 
+/// Whether this device holds a wrap for the tag whose UID this is that opens to the person present (SYS_UNLOCK op 7 looking only, the Unlock right or Settings; AUTH.md "A tag is the person's"), and the start of its id here as `kept_tags` lists it.
+/// Nothing kept.
+/// None refused (nobody present, or not a UID's length).
+pub fn tag_here(cap: u64, uid: &[u8]) -> Option<(bool, [u8; TAG_SHOWN])> {
+    let mut shown = [0u8; TAG_SHOWN];
+    match svc(nr::UNLOCK, cap, 7, off(uid.as_ptr()), uid.len() as u64, off(shown.as_mut_ptr())) {
+        ERR => None,
+        n => Some((n == 1, shown)),
+    }
+}
+
+/// Forget this device's wrap for the tag whose UID this is (SYS_UNLOCK op 8 with a UID): 1 forgotten, 0 none here (nothing written), None refused.
+pub fn forget_tag_uid(cap: u64, uid: &[u8]) -> Option<u64> {
+    let r = svc(nr::UNLOCK, cap, 8, off(uid.as_ptr()), uid.len() as u64, 0);
+    (r != ERR).then_some(r)
+}
+
 /// Forget the kept tag whose id starts so, or every kept tag (None) (SYS_UNLOCK op 8): how many went, None refused.
 pub fn forget_tag(cap: u64, which: Option<&[u8; TAG_SHOWN]>) -> Option<u64> {
     let r = match which {

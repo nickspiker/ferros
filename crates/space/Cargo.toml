@@ -15,6 +15,8 @@ vsf = { path = "../../../vsf", default-features = false }
 ferros_kist = { path = "../kist" }
 # The device copy's documents (the map's places and view), one definition with the map.
 ferros_kept = { path = "../kept" }
+# A kept tag's name on the NFC page (`tag_name`), the same on every device of the person's.
+blake3 = { version = "1", default-features = false }
 
 [dev-dependencies]
 # The map's old forms (EWE runs) built exactly as the old map wrote them, for the tests that an old copy never reads as a removal.

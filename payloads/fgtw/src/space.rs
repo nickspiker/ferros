@@ -9,6 +9,9 @@
 //! - **The person's language** (the registry's "language"), as the zone: chosen on the language page of a device that follows it (op 23), written to the kernel (SYS_LANG op 2) at every join where it changed, never read back.
 //! - **Do not disturb** (the registry's "do not disturb"; owner, 2026-11-11: "a fleet/identity preference so it follows the person"): switched on the quick row of any device (op 24), written to the kernel (preference 40) at every join where it changed, never read back. No device keeps its own.
 
+//! - **The person's kept tags** (the registry's "kept NFC tag"; docs/AUTH.md "A tag is the person's"; owner, 2026-12-06: "my glasses should likely unlock my phone unless I re-register"): kept from the NFC page of any device (op 42), forgotten there (op 44), listed with whether each opens this device (op 43).
+//! At each join this device's kernel makes its own wrap for every tag in the list it has none for (SYS_UNLOCK op 7, the same `tag_keep` as the page's add) and lets its wrap go for every tag forgotten (op 8 by UID), so a tag kept on one device opens every device of the person's after that device's first attest.
+
 //! - **The person key** (docs/FACETS.md D0, D1; fgtw::person): opened from the space with the fleet key at each join once the first pull is done, minted here when the identity has none (its first device to run this), sealed again under a new fleet key after a shrink, and handed to the kernel (SYS_UNLOCK op 10), which derives each kist's alias from it. Held in RAM only; in the space it is only ever sealed under the fleet key.
 
 use super::*;
@@ -99,11 +102,18 @@ pub struct SpaceSync {
     misses: u8,
     /// A change the person made on this device (a map op: the base, the language, the zone, do not disturb, the deck switch, a person or a kist's people) owes fgtw.org a push: made at the next pass, after the caller has its answer (`space_seed_soon`).
     pub seed_owed: bool,
+    /// The person's kept tags followed here (`space_tags`): which wraps the kernel was asked for this session.
+    /// Gone with the lock, as the rest.
+    tags: ferros_space::TagFollow,
+    /// Tags kept on this device's page before the space could take them (before the first pull): their wraps made, their facts written at the first join.
+    tags_owed: Vec<Vec<u8>>,
+    /// The kernel refused a wrap: said once a session.
+    said_tags: bool,
 }
 
 impl SpaceSync {
     pub fn new() -> SpaceSync {
-        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false }
+        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false }
     }
 }
 
@@ -777,6 +787,156 @@ impl Client {
                 }
             }
         }
+        self.space_tags();
+    }
+
+    /// The person's kept tags followed on this device (docs/AUTH.md "A tag is the person's"), at each join: a tag kept here before the first pull written into the list, then this device's wrap made for every tag in the list it was not yet asked for this session and let go for every tag forgotten (`ferros_space::TagFollow`, the kernel's SYS_UNLOCK op 7 and op 8 by UID).
+    /// One kernel call a tag a session; nothing written where the kernel holds a wrap that opens already.
+    fn space_tags(&mut self) {
+        let Some(kk) = self.kind_key() else { return };
+        let unlock = cap(self.log.grants, crate::S_UNLOCK);
+        let me = self.me;
+        let owed = core::mem::take(&mut self.space.tags_owed);
+        let mut listed = 0u64;
+        for uid in &owed {
+            listed += ferros_space::keep_tag(&mut self.space.space, &kk, &me, uid, eagle()) as u64;
+        }
+        if listed > 0 {
+            self.log.put(b"fgtw: space: A#");
+            self.log.dec(listed);
+            self.log.put(b" tag(s) kept here before the first pull, into the person's list and to the fleet");
+            self.log.line();
+            self.space_keep();
+            self.space_to_fleet();
+            self.space_seed_soon();
+        }
+        let s = self.space.tags.step(&self.space.space, &kk, |uid| ferros_sys::keep_tag(unlock, uid), |uid| ferros_sys::forget_tag_uid(unlock, uid));
+        if s.made > 0 || s.removed > 0 {
+            self.log.put(b"fgtw: space: the person's kept tags on this device: A#");
+            self.log.dec(s.made as u64);
+            self.log.put(b" wrap(s) made, A#");
+            self.log.dec(s.removed as u64);
+            self.log.put(b" let go, A#");
+            self.log.dec(s.had as u64);
+            self.log.put(b" here already");
+            self.log.line();
+        }
+        if s.refused > 0 && !self.space.said_tags {
+            self.space.said_tags = true;
+            self.log.put(b"fgtw: space: the kernel refused A#");
+            self.log.dec(s.refused as u64);
+            self.log.put(b" of the person's kept tags here; asked again at the next join");
+            self.log.line();
+        }
+    }
+
+    /// Whether the person's list of tags can be read and written here: the first pull done, under a fleet key held.
+    fn tags_ready(&self) -> Option<KindKey> {
+        if self.space_ready().is_none() || !self.space.settled {
+            return None;
+        }
+        self.kind_key()
+    }
+
+    /// Op 42 [the tag's UID]: the NFC page kept a tag held to this device (the tap on the page is the consent, AUTH.md).
+    /// This device's wrap made by the kernel (SYS_UNLOCK op 7), and the tag written into the person's list for every device of theirs.
+    /// → [0 kept, 1 kept here, into the list once the first pull is done, 2 kept already here and in the list, 3 not kept: not a UID, or the kernel refused].
+    pub fn space_tag_keep(&mut self, uid: &[u8]) -> u8 {
+        // WHY: the UID is the map's (and before it the radio's); the kernel takes only an NFC-A UID's lengths, and the list holds nothing else.
+        if !ferros_space::tag_uid_len(uid) {
+            return 3;
+        }
+        let unlock = cap(self.log.grants, crate::S_UNLOCK);
+        let Some(made) = ferros_sys::keep_tag(unlock, uid) else {
+            self.log.put(b"fgtw: space: the kernel did not keep the tag held to the NFC page");
+            self.log.line();
+            return 3;
+        };
+        self.space.tags.did(uid, true);
+        let Some(kk) = self.tags_ready() else {
+            if !self.space.tags_owed.iter().any(|u| u == uid) {
+                self.space.tags_owed.push(uid.to_vec());
+            }
+            self.log.put(b"fgtw: space: a tag kept here; into the person's list once the first pull is done");
+            self.log.line();
+            return 1;
+        };
+        let me = self.me;
+        let listed = ferros_space::keep_tag(&mut self.space.space, &kk, &me, uid, eagle());
+        if listed {
+            self.log.put(b"fgtw: space: a tag kept here, into the person's list and to the fleet");
+            self.log.line();
+            self.space_keep();
+            self.space_to_fleet();
+            self.space_seed_soon();
+        }
+        if made || listed { 0 } else { 2 }
+    }
+
+    /// Op 43 [skip u32 LE]: the NFC page's rows → [the person's list read u8][rows in all u32 LE][from `skip`, at most `TAG_ROWS` rows: kind u8 (0 the person's, 1 a wrap of this device's that the list does not name: kept here before the list was the person's), its name 8 (the person's: `ferros_space::tag_name`; this device's: the start of its id here, as SYS_UNLOCK op 9 lists it), when it was kept i64 LE, opens this device u8].
+    /// The page reads as many as it takes; the kernel is asked once a tag for each read (its look, op 7, writes nothing).
+    pub fn space_tag_rows(&mut self, skip: usize) -> Vec<u8> {
+        const TAG_ROWS: usize = 1 << 6;
+        let unlock = cap(self.log.grants, crate::S_UNLOCK);
+        let ready = self.tags_ready();
+        let mut rows: Vec<[u8; 18]> = Vec::new();
+        let mut named: Vec<[u8; ferros_sys::TAG_SHOWN]> = Vec::new();
+        if let Some(kk) = ready {
+            for (uid, added) in ferros_space::tags(&self.space.space, &kk) {
+                let (opens, here) = ferros_sys::tag_here(unlock, &uid).unwrap_or((false, [0; ferros_sys::TAG_SHOWN]));
+                named.push(here);
+                rows.push(tag_row(0, &ferros_space::tag_name(&uid), added, opens));
+            }
+        }
+        // WHY 2^4: `kept_tags` reads one page of the kernel's list; a device's own wraps from before the list are the few kept by hand on it.
+        let mut local = [ferros_sys::KeptTag::default(); 1 << 4];
+        if let Some((_, took)) = ferros_sys::kept_tags(unlock, &mut local) {
+            for t in &local[..took] {
+                if !named.contains(&t.id) {
+                    rows.push(tag_row(1, &t.id, t.added, true));
+                }
+            }
+        }
+        let mut r = Vec::with_capacity(5 + TAG_ROWS * 18);
+        r.push(ready.is_some() as u8);
+        r.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for row in rows.iter().skip(skip).take(TAG_ROWS) {
+            r.extend_from_slice(row);
+        }
+        r
+    }
+
+    /// Op 44 [kind u8][name 8]: a tag forgotten on the NFC page.
+    /// The person's (kind 0): a tombstone in their list, so every device lets its wrap go, and this device's wrap let go at once (SYS_UNLOCK op 8 by UID).
+    /// This device's own, from before the list (kind 1): its wrap here forgotten by the start of its id (op 8), as before.
+    /// → [0 forgotten, 1 not yet: before the first pull, 2 no such tag, 3 the kernel refused].
+    pub fn space_tag_forget(&mut self, kind: u8, name: &[u8; ferros_sys::TAG_SHOWN]) -> u8 {
+        let unlock = cap(self.log.grants, crate::S_UNLOCK);
+        if kind == 1 {
+            return match ferros_sys::forget_tag(unlock, Some(name)) {
+                Some(0) => 2,
+                Some(_) => 0,
+                None => 3,
+            };
+        }
+        let Some(kk) = self.tags_ready() else { return 1 };
+        let Some((uid, _)) = ferros_space::tags(&self.space.space, &kk).into_iter().find(|(u, _)| ferros_space::tag_name(u) == *name) else { return 2 };
+        let me = self.me;
+        if ferros_space::forget_tag(&mut self.space.space, &kk, &me, &uid, eagle()) {
+            self.log.put(b"fgtw: space: a tag forgotten here, out of the person's list and to the fleet");
+            self.log.line();
+            self.space_keep();
+            self.space_to_fleet();
+            self.space_seed_soon();
+        }
+        match ferros_sys::forget_tag_uid(unlock, &uid) {
+            Some(_) => {
+                self.space.tags.did(&uid, false);
+                0
+            }
+            // Its tombstone stands: the next join asks the kernel again.
+            None => 3,
+        }
     }
 
     /// This device's departure request into the space and out to the fleet and fgtw.org at once, so a member approves it wherever it is, on any network (owner, 2026-11-09: "broadcast to the devices like a regular message"); the hand-over on this network (depart.rs) stays the fast path.
@@ -1300,6 +1460,16 @@ impl Client {
 
 /// The eggs a new person key is minted from (`fgtw::person::settle` asks only when the identity has none), each its own source: the kernel's entropy (KOHI's: the firmware TRNG, RNDR and the kernel's timing jitter under a health test), this process's own timing jitter, and the fleet key (minted by whichever device founded this epoch's key, often another device).
 /// No eggs at all when the kernel gives no entropy, so settle mints nothing: never minted from fewer.
+/// One row of op 43: kind, name, when it was kept, opens this device.
+fn tag_row(kind: u8, name: &[u8; 8], added: i64, opens: bool) -> [u8; 18] {
+    let mut r = [0u8; 18];
+    r[0] = kind;
+    r[1..9].copy_from_slice(name);
+    r[9..17].copy_from_slice(&added.to_le_bytes());
+    r[17] = opens as u8;
+    r
+}
+
 fn person_eggs(grants: u64, fleet_key: &[u8; 32]) -> Vec<Vec<u8>> {
     let mut kernel = alloc::vec![0u8; 64];
     if ferros_sys::entropy(cap(grants, crate::S_ENTROPY), &mut kernel) != kernel.len() as u64 {

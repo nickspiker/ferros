@@ -20,6 +20,7 @@
 //! | kist people | developer `ke`, option `hp` | all `u` (1) or chosen (0); all while unset | none: the kist's card |
 //! | chosen person | developer, option, the person's handle proof `hP` | `u` 1 while picked, a tombstone once unpicked | none: the kist's card's chooser |
 //! | person key (fgtw::person) | the person key's id `hb` | when it was minted `e`, the fleet key's fingerprint `hb`, the key sealed under the fleet key `v'X'` | none: the identity service's own (payloads/fgtw), opened at attest and handed to the kernel (docs/FACETS.md D0) |
+//! | kept NFC tag | the tag's UID `vb` (4, 7 or 10 bytes) | when it was kept `e`; a tombstone once forgotten | none: the kernel's own wrap on each device (SYS_UNLOCK op 7), made by the identity service for every tag in the list (docs/AUTH.md "A tag is the person's") |
 //!
 //! Every kind is fgtw's registry's (`fgtw::space::kinds`): its id in the space the BLAKE3 keyed hash of its words under the person's kind key, derived one way from the fleet key (owner, 2026-12-01: no numbered kinds), so every reader and writer here takes the kind key ([`KindKey`]) the identity service derives where it holds the fleet key.
 //!
@@ -365,6 +366,311 @@ pub fn people_for(space: &Space, key: &KindKey, developer: &[u8; 32], option: &[
     }
     let picked = chosen(space, key, developer, option);
     all.into_iter().filter(|p| picked.contains(&p.handle_proof)).collect()
+}
+
+// ── The person's kept tags (docs/AUTH.md "A tag is the person's"; owner, 2026-12-06: "my glasses should likely unlock my phone unless I re-register") ──
+
+/// The context a kept tag's name on the NFC page is derived under (`tag_name`).
+pub const TAG_NAME_CONTEXT: &str = "ferros 2026-12-06 kept NFC tag name";
+
+/// A kept tag's id: its UID, raw bytes (`vb`).
+pub fn tag_id(uid: &[u8]) -> Vec<VsfType> {
+    vec![VsfType::v(b'b', uid.to_vec())]
+}
+
+/// Whether `uid` is the length of an NFC-A UID (ISO/IEC 14443-3: 4, 7 or 10 bytes), the only ones the kernel takes.
+pub fn tag_uid_len(uid: &[u8]) -> bool {
+    matches!(uid.len(), 4 | 7 | 10)
+}
+
+/// A tag fact's UID, read back from its id; None for anything that is not one (another build's form, a length no NFC-A UID has).
+fn tag_uid(id: &[VsfType]) -> Option<Vec<u8>> {
+    match id.first()? {
+        VsfType::v(b'b', u) if tag_uid_len(u) => Some(u.clone()),
+        _ => None,
+    }
+}
+
+/// A kept tag's name as the NFC page shows it and a forget names it: the first 8 bytes of a BLAKE3 derive_key over its UID, the same on every device of the person's (the page shows the first four).
+/// WHY a hash and not the UID: the page and the logs never show the UID itself, as before (AUTH.md); a UID is no secret, so this is no protection, only the one name every device agrees on.
+pub fn tag_name(uid: &[u8]) -> [u8; 8] {
+    let h = blake3::derive_key(TAG_NAME_CONTEXT, uid);
+    let mut n = [0u8; 8];
+    n.copy_from_slice(&h[..8]);
+    n
+}
+
+/// The person kept a tag on `by`, one of their devices (the NFC page's add): a fact of the space with when it was kept, stamped past a forget of the same tag, so keeping it again after a forget wins.
+/// False for a length no NFC-A UID has, or a tag the space keeps already.
+/// Whether the space changed.
+pub fn keep_tag(space: &mut Space, key: &KindKey, by: &[u8; 32], uid: &[u8], now: i64) -> bool {
+    if !tag_uid_len(uid) {
+        return false;
+    }
+    let id = tag_id(uid);
+    if space.get(&kinds::KEPT_NFC_TAG.id(key), &id).is_some_and(|e| !e.gone) {
+        return false;
+    }
+    let updated = stamp(space, key, &kinds::KEPT_NFC_TAG, &id, now);
+    space.put(kinds::KEPT_NFC_TAG.entry(key, id, vec![VsfType::e(vsf::EtType::e6(now))], updated, *by, false))
+}
+
+/// The person forgot a tag on `by` (the NFC page's remove): a tombstone, so every device lets its wrap go and the forget sticks.
+/// Whether the space changed.
+pub fn forget_tag(space: &mut Space, key: &KindKey, by: &[u8; 32], uid: &[u8], now: i64) -> bool {
+    let id = tag_id(uid);
+    let Some(e) = space.get(&kinds::KEPT_NFC_TAG.id(key), &id) else { return false };
+    if e.gone {
+        return false;
+    }
+    let updated = now.max(e.updated + 1);
+    space.put(kinds::KEPT_NFC_TAG.entry(key, id, Vec::new(), updated, *by, true))
+}
+
+/// The person's kept tags in the space's order (the same on every device): each UID and when it was kept (Eagle time, 0 when the fact does not say).
+pub fn tags(space: &Space, key: &KindKey) -> Vec<(Vec<u8>, i64)> {
+    space
+        .live(&kinds::KEPT_NFC_TAG.id(key))
+        .filter_map(|e| {
+            let added = e.value.iter().find_map(|v| match v {
+                VsfType::e(vsf::EtType::e6(t)) => Some(*t),
+                _ => None,
+            });
+            Some((tag_uid(&e.id)?, added.unwrap_or(0)))
+        })
+        .collect()
+}
+
+/// The tags the person forgot (the space's tombstones), each UID.
+pub fn forgotten_tags(space: &Space, key: &KindKey) -> Vec<Vec<u8>> {
+    let kind = kinds::KEPT_NFC_TAG.id(key);
+    space.entries().iter().filter(|e| e.kind == kind && e.gone).filter_map(|e| tag_uid(&e.id)).collect()
+}
+
+/// One device following the person's kept tags (the identity service, at each join while the person is present): a wrap made here for every tag in the list this device has not yet made or found one for this session, and its wrap let go for every tag forgotten.
+/// The wraps are the kernel's (SYS_UNLOCK op 7, the same `tag_keep` the NFC page's add uses; op 8 by UID); this keeps what was done, so each tag costs the kernel one call a session, and starts empty at every attest (the identity service's state goes with the lock).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TagFollow {
+    /// The UIDs the kernel has a wrap for here, made or found.
+    wrapped: Vec<Vec<u8>>,
+    /// The forgotten UIDs whose wrap here the kernel let go (or never had).
+    unwrapped: Vec<Vec<u8>>,
+}
+
+/// What one pass of `TagFollow::step` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TagStep {
+    /// Wraps made here.
+    pub made: usize,
+    /// Wraps found here already.
+    pub had: usize,
+    /// Wraps let go here.
+    pub removed: usize,
+    /// Calls the kernel refused (nobody present, no ira): tried again at the next pass.
+    pub refused: usize,
+}
+
+impl TagFollow {
+    /// One pass: `keep` asks the kernel for a wrap (Some(true) made, Some(false) one that opens was here, None refused), `forget` for a wrap let go (Some(n) how many went, None refused).
+    pub fn step(&mut self, space: &Space, key: &KindKey, mut keep: impl FnMut(&[u8]) -> Option<bool>, mut forget: impl FnMut(&[u8]) -> Option<u64>) -> TagStep {
+        let mut s = TagStep::default();
+        for (uid, _) in tags(space, key) {
+            if self.wrapped.contains(&uid) {
+                continue;
+            }
+            match keep(&uid) {
+                Some(made) => {
+                    if made {
+                        s.made += 1;
+                    } else {
+                        s.had += 1;
+                    }
+                    self.unwrapped.retain(|u| *u != uid);
+                    self.wrapped.push(uid);
+                }
+                None => s.refused += 1,
+            }
+        }
+        for uid in forgotten_tags(space, key) {
+            if self.unwrapped.contains(&uid) {
+                continue;
+            }
+            match forget(&uid) {
+                Some(n) => {
+                    s.removed += n as usize;
+                    self.wrapped.retain(|u| *u != uid);
+                    self.unwrapped.push(uid);
+                }
+                None => s.refused += 1,
+            }
+        }
+        s
+    }
+
+    /// A wrap made or let go outside a pass (the NFC page's add or remove, thru the identity service): the next pass need not ask the kernel again.
+    pub fn did(&mut self, uid: &[u8], wrapped: bool) {
+        self.wrapped.retain(|u| u != uid);
+        self.unwrapped.retain(|u| u != uid);
+        if wrapped {
+            self.wrapped.push(uid.to_vec());
+        } else {
+            self.unwrapped.push(uid.to_vec());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    const PRO: [u8; 32] = [1; 32];
+    const AKITA: [u8; 32] = [2; 32];
+    const GLASSES: [u8; 7] = [4, 0x8A, 0x21, 0x5C, 0x7E, 0x31, 0x90];
+    const RING: [u8; 10] = [0x80, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+    fn kk() -> KindKey {
+        kind_key(&[0x46; 32])
+    }
+
+    /// A space as another device holds it: thru its document, as the fleet carries it.
+    fn hand_over(s: &Space) -> Space {
+        Space::from_doc(&s.to_doc(0).unwrap()).unwrap()
+    }
+
+    /// The kernel of one device, as far as tags go: the UIDs it holds a wrap for, and every call it took.
+    #[derive(Default)]
+    struct Kernel {
+        wraps: Vec<Vec<u8>>,
+        keeps: usize,
+        forgets: usize,
+        locked: bool,
+    }
+
+    impl Kernel {
+        fn follow(&mut self, f: &mut TagFollow, space: &Space) -> TagStep {
+            let k = core::cell::RefCell::new(self);
+            f.step(
+                space,
+                &kk(),
+                |uid| {
+                    let mut k = k.borrow_mut();
+                    k.keeps += 1;
+                    if k.locked {
+                        return None;
+                    }
+                    if k.wraps.iter().any(|w| w == uid) {
+                        return Some(false);
+                    }
+                    k.wraps.push(uid.to_vec());
+                    Some(true)
+                },
+                |uid| {
+                    let mut k = k.borrow_mut();
+                    k.forgets += 1;
+                    if k.locked {
+                        return None;
+                    }
+                    let before = k.wraps.len();
+                    k.wraps.retain(|w| w != uid);
+                    Some((before - k.wraps.len()) as u64)
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn the_fact_is_the_uid_and_when_it_was_kept_and_nothing_of_a_device() {
+        let k = kk();
+        let mut s = Space::new();
+        assert!(keep_tag(&mut s, &k, &PRO, &GLASSES, 5000));
+        assert!(!keep_tag(&mut s, &k, &PRO, &GLASSES, 5001), "kept already");
+        assert!(!keep_tag(&mut s, &k, &PRO, &[1, 2, 3, 4, 5, 6, 7, 8], 5002), "no NFC-A UID is 8 bytes");
+        let e = &s.entries()[0];
+        assert_eq!(e.kind, kinds::KEPT_NFC_TAG.id(&k));
+        assert_eq!(e.what, "kept NFC tag");
+        assert_eq!(e.id, vec![VsfType::v(b'b', GLASSES.to_vec())]);
+        assert_eq!(e.value, vec![VsfType::e(vsf::EtType::e6(5000))]);
+        assert!(!e.gone);
+        // Its document carries it whole to another device, under the same kind key only.
+        let b = hand_over(&s);
+        assert_eq!(tags(&b, &k), vec![(GLASSES.to_vec(), 5000)]);
+        assert!(tags(&b, &kind_key(&[0x47; 32])).is_empty(), "another fleet key names another kind");
+        // The name is the UID's alone: the same on every device, and not the UID.
+        assert_eq!(tag_name(&GLASSES), tag_name(&GLASSES.to_vec()));
+        assert_ne!(tag_name(&GLASSES), tag_name(&RING));
+        assert_ne!(&tag_name(&GLASSES)[..7], &GLASSES[..]);
+    }
+
+    #[test]
+    fn a_device_makes_its_wrap_once_and_a_new_device_gets_every_tag_at_its_first_join() {
+        let k = kk();
+        let mut pro = Space::new();
+        assert!(keep_tag(&mut pro, &k, &PRO, &GLASSES, 5000));
+        // The Pro kept it from its page: its wrap made there, said to its follower.
+        let (mut pro_kernel, mut pro_follow) = (Kernel::default(), TagFollow::default());
+        pro_kernel.wraps.push(GLASSES.to_vec());
+        pro_follow.did(&GLASSES, true);
+        assert_eq!(pro_kernel.follow(&mut pro_follow, &pro), TagStep::default(), "nothing asked of the kernel again");
+        // A reinstalled device (a fresh vault, no wraps): its first join after the typed attest makes the wrap, once.
+        let akita_space = hand_over(&pro);
+        let (mut akita, mut follow) = (Kernel::default(), TagFollow::default());
+        assert_eq!(akita.follow(&mut follow, &akita_space), TagStep { made: 1, ..TagStep::default() });
+        assert_eq!(akita.wraps, vec![GLASSES.to_vec()]);
+        for _ in 0..3 {
+            assert_eq!(akita.follow(&mut follow, &akita_space), TagStep::default());
+        }
+        assert_eq!(akita.keeps, 1, "one kernel call a session");
+        // The next session (the lock wiped the follower): the kernel says it holds one already, and nothing is written.
+        let mut next = TagFollow::default();
+        assert_eq!(akita.follow(&mut next, &akita_space), TagStep { had: 1, ..TagStep::default() });
+        assert_eq!(akita.wraps.len(), 1);
+        // A second tag kept on the other device arrives in a merge: only it is wrapped.
+        let mut akita_space = akita_space;
+        assert!(keep_tag(&mut pro, &k, &PRO, &RING, 6000));
+        akita_space.merge(hand_over(&pro));
+        assert_eq!(akita.follow(&mut next, &akita_space), TagStep { made: 1, ..TagStep::default() });
+        assert_eq!(akita.wraps, vec![GLASSES.to_vec(), RING.to_vec()]);
+    }
+
+    #[test]
+    fn a_refused_wrap_is_asked_again_at_the_next_pass() {
+        let k = kk();
+        let mut s = Space::new();
+        assert!(keep_tag(&mut s, &k, &PRO, &GLASSES, 5000));
+        let (mut kernel, mut f) = (Kernel { locked: true, ..Kernel::default() }, TagFollow::default());
+        assert_eq!(kernel.follow(&mut f, &s), TagStep { refused: 1, ..TagStep::default() });
+        kernel.locked = false;
+        assert_eq!(kernel.follow(&mut f, &s), TagStep { made: 1, ..TagStep::default() });
+    }
+
+    #[test]
+    fn a_forget_on_one_device_lets_every_wrap_go_and_a_keep_again_wins() {
+        let k = kk();
+        let mut pro = Space::new();
+        assert!(keep_tag(&mut pro, &k, &PRO, &GLASSES, 5000));
+        let mut akita_space = hand_over(&pro);
+        let (mut akita, mut follow) = (Kernel::default(), TagFollow::default());
+        akita.follow(&mut follow, &akita_space);
+        assert_eq!(akita.wraps.len(), 1);
+        // Forgotten on the Pro, whose clock runs behind: the tombstone still wins, and reaches the other device.
+        assert!(forget_tag(&mut pro, &k, &PRO, &GLASSES, 100));
+        assert!(!forget_tag(&mut pro, &k, &PRO, &GLASSES, 101), "forgotten already");
+        assert!(tags(&pro, &k).is_empty());
+        assert_eq!(forgotten_tags(&pro, &k), vec![GLASSES.to_vec()]);
+        akita_space.merge(hand_over(&pro));
+        assert_eq!(akita.follow(&mut follow, &akita_space), TagStep { removed: 1, ..TagStep::default() });
+        assert!(akita.wraps.is_empty());
+        assert_eq!(akita.follow(&mut follow, &akita_space), TagStep::default(), "the forget asked once a session");
+        // A device that never had a wrap: the kernel says none went, and nothing more is asked.
+        let (mut fresh, mut ff) = (Kernel::default(), TagFollow::default());
+        assert_eq!(fresh.follow(&mut ff, &akita_space), TagStep::default());
+        assert_eq!(fresh.forgets, 1);
+        // Kept again on the other device: stamped past the tombstone, so it wins on every device, and the wrap is made again.
+        assert!(keep_tag(&mut akita_space, &k, &AKITA, &GLASSES, 50));
+        pro.merge(hand_over(&akita_space));
+        assert_eq!(tags(&pro, &k).len(), 1);
+        assert_eq!(akita.follow(&mut follow, &akita_space), TagStep { made: 1, ..TagStep::default() });
+    }
 }
 
 // ── The map's own copy (payloads/map: `save_deck`, `save_view`; the documents are ferros_kept's, the one definition) ──

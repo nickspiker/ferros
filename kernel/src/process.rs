@@ -2325,7 +2325,7 @@ const SYS_LIGHT: u64 = 21;
 const SYS_POWER: u64 = 22;
 /// ira_key(cap, domain, domain len, out): x0 the Ira capability's token offset, x1/x2 a domain string in the caller's arc (1-64 bytes), x3 a 32-byte buffer that receives `blake3::derive_key("ferros process ira v1 " ‖ domain, ira)`. Returns 32, or ERR (no ira this boot, no capability, bad domain).
 const SYS_IRA: u64 = 23;
-/// unlock(cap, op, seed): x0 the Unlock capability, x1 the op: 0 the state (bit 0 an identity is unlocked, bit 1 the device is bound to one, bit 2 the person key held), 1 unlock the identity whose 32-byte seed is at x2 (the number of entries it has on this device; NOTHING: the device is bound to another identity; ERR: no vault or no ira), 2 lock, 3 bind the device to the unlocked identity, 4 release the device (every identity entry deleted) (0, or ERR), 5 the person's export, 6-9 attest with a tag (`tag_syscall`: unlock by a tag, keep, forget, list), 10 the person key, 11 the identity's doorbell (x2 a word: the state and a change count, rung at every change, `identity_ring`), 13 Android (Settings), 15 remove this device (the identity service, with an approve held), 16-21 attest to approve and lock (`approve_syscall`), 23 "Allow unlocking"'s flag (frp.rs). AUTH.md.
+/// unlock(cap, op, seed): x0 the Unlock capability, x1 the op: 0 the state (bit 0 an identity is unlocked, bit 1 the device is bound to one, bit 2 the person key held), 1 unlock the identity whose 32-byte seed is at x2 (the number of entries it has on this device; NOTHING: the device is bound to another identity; ERR: no vault or no ira), 2 lock, 3 bind the device to the unlocked identity, 4 release the device (every identity entry deleted) (0, or ERR), 5 the person's export, 6-9 attest with a tag (`tag_syscall`: unlock by a tag, keep or look, forget by id or by UID, list), 10 the person key, 11 the identity's doorbell (x2 a word: the state and a change count, rung at every change, `identity_ring`), 13 Android (Settings), 15 remove this device (the identity service, with an approve held), 16-21 attest to approve and lock (`approve_syscall`), 23 "Allow unlocking"'s flag (frp.rs). AUTH.md.
 const SYS_UNLOCK: u64 = 24;
 /// pt(cap, op, ptr, len, offset): the kernel's PT commands for the USB driver process (ptlink.rs). `ptr` is an offset in the arc, or `DMA_ADDR | address` inside a DMA region the caller holds. Op 0 hands over a command of `len` bytes at `ptr` (op 3: the same command again, to act once its reply is out) → 0 or ERR (one is already in, or too large). Op 2 says a transfer is moving (the clock policy counts it as activity) → 0. Op 1 copies its reply from `offset` into `len` bytes at `ptr` → the reply's full length, plus bit 32 when the command waits to act and bit 33 when it gave no reply at all; NOTHING while it runs; ERR when none was handed over.
 const SYS_PT: u64 = 25;
@@ -4987,8 +4987,12 @@ pub enum TagOp<'a> {
     Unlock(&'a [u8], &'a mut [u8; 32]),
     /// Keep the tag whose UID this is for the unlocked identity.
     Keep(&'a [u8]),
+    /// Whether a wrap for the tag whose UID this is opens to the person present here, and the start of its id here into the second.
+    Look(&'a [u8], &'a mut [u8; crate::kvault::TAG_SHOWN]),
     /// Forget the tag whose id starts so, or every tag.
     Forget(Option<[u8; crate::kvault::TAG_SHOWN]>),
+    /// Forget this device's wrap for the tag whose UID this is.
+    ForgetUid(&'a [u8]),
     /// The kept tags, `TAG_ENTRY` bytes each, into the vector.
     List(&'a mut Vec<u8>),
 }
@@ -5913,13 +5917,30 @@ fn tag_syscall(p: &Process, f: &Frame) -> u64 {
             crate::keys::wipe_to_dram(&mut uid);
             r.unwrap_or(ERR)
         }
+        // x4 0: keep. x4 a buffer (never 0: the arc's start is its handle table): look only (AUTH.md "A tag is the person's"), whether a wrap here opens to the person present (1) or not (0), the start of the tag's id here (`TAG_SHOWN` bytes, as op 9 lists it) written there; nothing kept.
         7 if uid_len(f.x[3]) => {
             let mut uid = p.read(f.x[2], f.x[3] as usize);
-            let r = tag(TagOp::Keep(&uid));
+            let r = if f.x[4] == 0 {
+                tag(TagOp::Keep(&uid))
+            } else {
+                let mut shown = [0u8; crate::kvault::TAG_SHOWN];
+                let r = tag(TagOp::Look(&uid, &mut shown));
+                if r.is_ok() {
+                    p.write(f.x[4], &shown);
+                }
+                r
+            };
             crate::keys::wipe_to_dram(&mut uid);
             r.unwrap_or(ERR)
         }
         8 if f.x[3] == 0 => tag(TagOp::Forget(None)).unwrap_or(ERR),
+        // A UID's length (4, 7 or 10; never `TAG_SHOWN`'s 8): this device's wrap for that tag forgotten, as the person's list says (the identity service).
+        8 if uid_len(f.x[3]) => {
+            let mut uid = p.read(f.x[2], f.x[3] as usize);
+            let r = tag(TagOp::ForgetUid(&uid));
+            crate::keys::wipe_to_dram(&mut uid);
+            r.unwrap_or(ERR)
+        }
         8 if f.x[3] == crate::kvault::TAG_SHOWN as u64 => {
             let mut which = [0u8; crate::kvault::TAG_SHOWN];
             which.copy_from_slice(&p.read(f.x[2], crate::kvault::TAG_SHOWN));

@@ -1978,6 +1978,7 @@ dependencies = [
 name = "ferros_space"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ferros_kept",
  "ferros_kist",
  "ferros_ledger",

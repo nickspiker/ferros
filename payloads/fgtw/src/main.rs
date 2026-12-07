@@ -2555,6 +2555,27 @@ impl Client {
                     svc(ferros_sys::nr::REPLY, tok.as_ptr() as u64 - self.udp.base, r.as_ptr() as u64 - self.udp.base, r.len() as u64, 0, 0);
                     continue;
                 }
+                // The person's kept tags (space.rs; docs/AUTH.md "A tag is the person's"): 42 [the UID] a tag kept on the NFC page → [0 kept, 1 kept here and into the list after the first pull, 2 kept already, 3 not kept]; 43 [skip u32 LE] → the page's rows (`space_tag_rows`); 44 [kind][name 8] a tag forgotten → [0 forgotten, 1 before the first pull, 2 no such tag, 3 the kernel refused].
+                // WHY the lengths: another process's message, sliced below by fixed offsets.
+                if got >= 2 && req[0] == 42 {
+                    let r = [self.space_tag_keep(&req[1..got])];
+                    req[1..got].fill(0);
+                    self.reply(&tok, &r);
+                    continue;
+                }
+                if got >= 5 && req[0] == 43 {
+                    let skip = u32::from_le_bytes([req[1], req[2], req[3], req[4]]) as usize;
+                    let r = self.space_tag_rows(skip);
+                    self.reply(&tok, &r);
+                    continue;
+                }
+                if got >= 10 && req[0] == 44 {
+                    let mut name = [0u8; ferros_sys::TAG_SHOWN];
+                    name.copy_from_slice(&req[2..10]);
+                    let r = [self.space_tag_forget(req[1], &name)];
+                    self.reply(&tok, &r);
+                    continue;
+                }
                 // The person's people a page at a time (facets.rs `people_page`, docs/NO-CEILINGS.md step 7): 36 [skip u32 LE] → the People page's, 37 [developer][option][skip u32 LE] → a kist's card's; every person in as many calls as it takes.
                 if got >= 5 && req[0] == 36 {
                     let skip = u32::from_le_bytes([req[1], req[2], req[3], req[4]]) as usize;

@@ -1187,13 +1187,50 @@ impl KVault {
         }
     }
 
-    /// Keep a tag for the unlocked identity (settings' "add a tag", AUTH.md): its seed sealed under the tag's key, the record stored in the device class under the tag's id, stamped with the Eagle time. Ok(true) kept, Ok(false) this tag is kept already (its record left as it is); `Locked` while nobody is present.
+    /// The seed a tag's record under `id` holds, opened with its seal key `key` (the caller's to wipe): None for no record here, or one that does not open (a record of another shape, or one sealed under a device-only secret since renewed).
+    /// The AEAD's check is what binds the record to the tag: a wrong one is a clean None, never a garbage seed (which, on a device not bound yet, would open and make a junk identity space).
+    fn tag_open(&mut self, id: &[u8; 32], key: &[u8; 32]) -> Result<Option<[u8; 32]>, KvError> {
+        let Some((_, mut sealed)) = self.get_addr(TAGS, id)?.and_then(|d| Self::tag_record(&d)) else {
+            return Ok(None);
+        };
+        // A cipher keeps its key by value and does not wipe it when dropped: wiped here once used.
+        let mut cipher = XChaCha20Poly1305::new(Key::from_slice(key));
+        let mut n = [0u8; 24];
+        n.copy_from_slice(&sealed[..24]);
+        sealed.drain(..24);
+        let opened = cipher.decrypt_in_place(XNonce::from_slice(&n), id, &mut sealed);
+        crate::keys::wipe_value_to_dram(&mut cipher);
+        if opened.is_err() {
+            crate::keys::wipe_to_dram(&mut sealed);
+            return Ok(None);
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&sealed);
+        crate::keys::wipe_to_dram(&mut sealed);
+        Ok(Some(seed))
+    }
+
+    /// Whether the record under `id` opens with `key` to the seed of the person present (compared in registers, `retype_matches`).
+    /// `Locked` while nobody is present.
+    fn tag_opens_here(&mut self, id: &[u8; 32], key: &[u8; 32]) -> Result<bool, KvError> {
+        let Some(mut seed) = self.tag_open(id, key)? else { return Ok(false) };
+        let same = self.retype_matches(&seed);
+        crate::keys::wipe_to_dram(&mut seed);
+        same
+    }
+
+    /// Keep a tag for the unlocked identity (settings' "add a tag", and the identity service for every tag in the person's list, AUTH.md "A tag is the person's"): its seed sealed under the tag's key, the record stored in the device class under the tag's id, stamped with the Eagle time.
+    /// Ok(true) kept, Ok(false) this tag is kept already (its record opens to the person present, and is left as it is); `Locked` while nobody is present.
+    /// A record under the id that does not open to the person present (sealed under a device-only secret since renewed: an unbind, a shred; or another identity's, kept on a device never bound) is written over by a fresh one, so the person's list makes a working wrap here and never stops at one that does not open.
     pub fn tag_keep(&mut self, uid: &[u8]) -> Result<bool, KvError> {
         self.id_keys()?;
         let (id, mut key) = self.tag_keys(uid)?;
-        if self.get_addr(TAGS, &id)?.is_some() {
-            crate::keys::wipe_to_dram(&mut key);
-            return Ok(false);
+        match self.tag_opens_here(&id, &key) {
+            Ok(false) => {}
+            here => {
+                crate::keys::wipe_to_dram(&mut key);
+                return here.map(|_| false);
+            }
         }
         // The seed opened into memory for this one seal (XChaCha20-Poly1305 does not run in registers yet; KEY_REGISTERS.md lists it), wiped below.
         let Some(mut seed) = crate::keys::held_open(&self.id_keys()?.seed) else {
@@ -1218,31 +1255,42 @@ impl KVault {
         Ok(true)
     }
 
+    /// Whether this device holds a wrap for the tag whose UID this is that opens to the person present, and the start of its id here (as op 9 lists it), for the NFC page's "opens this device" and its rows of this device's own.
+    /// Nothing written.
+    /// `Locked` while nobody is present.
+    pub fn tag_look(&mut self, uid: &[u8]) -> Result<(bool, [u8; TAG_SHOWN]), KvError> {
+        self.id_keys()?;
+        let (id, mut key) = self.tag_keys(uid)?;
+        let mut shown = [0u8; TAG_SHOWN];
+        shown.copy_from_slice(&id[..TAG_SHOWN]);
+        let here = self.tag_opens_here(&id, &key);
+        crate::keys::wipe_to_dram(&mut key);
+        Ok((here?, shown))
+    }
+
+    /// Forget this device's wrap for the tag whose UID this is (the person forgot it on one of their devices, and the identity service follows the list here): Ok(1) deleted, Ok(0) none here, nothing written.
+    /// `Locked` while nobody is present.
+    pub fn tag_forget_uid(&mut self, uid: &[u8]) -> Result<usize, KvError> {
+        self.id_keys()?;
+        let (id, mut key) = self.tag_keys(uid)?;
+        crate::keys::wipe_to_dram(&mut key);
+        // Looked up first: a delete of an address never written would write a tombstone for nothing (no needless writes).
+        if !self.addrs(TAGS)?.chunks_exact(32).any(|c| c == id) {
+            return Ok(0);
+        }
+        self.remove_addr(TAGS, &id)?;
+        Ok(1)
+    }
+
     /// Unlock by tag (the attest screen, AUTH.md): the record kept under the tag's id opened with its seal key, and its seed unlocked exactly as a typed handle's is (`unlock`, the same binding rule: a bound device opens only its own identity). The seed is returned for the attest screen to hand to the identity service, as it would the one it derived. `Open` for a tag kept for nothing here or a record that does not open (one refusal, no detail).
     /// A tag never keeps the seed for unlock at boot, whatever the setting (owner, 2026-11-18: "no tags"): the kept seed is written only by a typed attest with the setting on or approving it on (`unlock` with `keep`), from a handle typed on the glass.
     pub fn tag_unlock(&mut self, uid: &[u8]) -> Result<[u8; 32], KvError> {
         let (id, mut key) = self.tag_keys(uid)?;
-        let record = self.get_addr(TAGS, &id)?.and_then(|d| Self::tag_record(&d));
-        let Some((_, mut sealed)) = record else {
-            crate::keys::wipe_to_dram(&mut key);
+        let opened = self.tag_open(&id, &key);
+        crate::keys::wipe_to_dram(&mut key);
+        let Some(mut seed) = opened? else {
             return Err(KvError::Open);
         };
-        // Its key wiped once used, as `tag_keep`'s.
-        let mut cipher = XChaCha20Poly1305::new(Key::from_slice(&key));
-        crate::keys::wipe_to_dram(&mut key);
-        let mut n = [0u8; 24];
-        n.copy_from_slice(&sealed[..24]);
-        sealed.drain(..24);
-        let opened = cipher.decrypt_in_place(XNonce::from_slice(&n), &id, &mut sealed);
-        crate::keys::wipe_value_to_dram(&mut cipher);
-        // The AEAD's check is what binds the record to the tag: a wrong one is a clean refusal here, never a garbage seed (which, on a device not bound yet, would open and make a junk identity space).
-        if opened.is_err() {
-            crate::keys::wipe_to_dram(&mut sealed);
-            return Err(KvError::Open);
-        }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&sealed);
-        crate::keys::wipe_to_dram(&mut sealed);
         match self.unlock(&seed, false) {
             Ok(()) => Ok(seed),
             Err(e) => {

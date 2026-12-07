@@ -103,18 +103,106 @@ const S_NFC: u64 = 9;
 /// The torch (payloads/torch, docs/TORCH.md): its send right, which the kernel hands whoever it hands Settings, as the slot after the last (init's grants page is full); the quick row's torch circle calls it. An older kernel leaves the slot empty, a call on it fails, and the circle is drawn dimmed. 9 until init granted use nfc before it (2026-11-11), 10 until it granted use wlan before it (2026-11-18, `wifi::S_WLAN`; an init from before leaves 11 empty, and the torch circle is dimmed until init is stored too).
 const S_TORCH: u64 = 11;
 
-/// The NFC page's "add a tag", as the main loop sets it: 0 not adding, else which add this is (counted from 1), so a tag answered for an add that has since ended is never kept. `tag_add_thread` holds the NFC driver's TAG while it is set and keeps the tag it is answered with (SYS_UNLOCK op 7, under Settings), then writes the outcome to TAG_DONE: the add's count << 2, then 1 kept, 2 kept already, 3 not kept. The main loop reads TAG_DONE each pass (a word, no call), as it reads the GPS copy.
+/// The NFC page's "add a tag", as the main loop sets it: 0 not adding, else which add this is (counted from 1), so a tag answered for an add that has since ended is never kept.
+/// `tag_add_thread` holds the NFC driver's TAG while it is set and hands the tag it is answered with to the identity service (fgtw op 42: this device's wrap, SYS_UNLOCK op 7, and the person's list, AUTH.md "A tag is the person's"), then writes the outcome to TAG_DONE: the add's count << 3, then 1 kept, 2 kept already, 3 not kept, 4 kept here with the person's list to follow (before the fleet's first answer).
+/// The main loop reads TAG_DONE each pass (a word, no call), as it reads the GPS copy.
 static TAG_ADD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static TAG_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// One row of the NFC page (fgtw op 43): a tag of the person's list (`mine`) or a wrap of this device's own from before the list, its name (the person's: the same on every device; this device's: the start of its id here), when it was kept, and whether this device opens to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TagRow {
+    mine: bool,
+    name: [u8; 8],
+    added: i64,
+    opens: bool,
+}
+
+/// The NFC page's reads and forgets, counted: `tag_list_thread` asks the identity service (fgtw ops 43 and 44) on a thread of its own, so the main loop never waits on it.
+static TAG_ASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// A forget the page asked for, taken by `tag_list_thread` before it reads the list again: (kind, name) as op 44 takes them.
+static TAG_FORGET: ferros_heap::SpinLock<Option<(u8, [u8; 8])>> = ferros_heap::SpinLock::new(None);
+/// The rows as `tag_list_thread` last read them: whether the person's list could be read, and the rows.
+/// TAG_LISTED moves after each read.
+static TAG_ROWS: ferros_heap::SpinLock<(bool, Vec<TagRow>)> = ferros_heap::SpinLock::new((false, Vec::new()));
+static TAG_LISTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The page's list read again, after the forget `f` when there is one (`tag_list_thread`).
+fn tag_ask(f: Option<(u8, [u8; 8])>) {
+    use core::sync::atomic::Ordering;
+    if f.is_some() {
+        *TAG_FORGET.lock() = f;
+    }
+    let w = TAG_ASK.fetch_add(1, Ordering::AcqRel) + 1;
+    ferros_sys::wake(&TAG_ASK, w);
+}
+
+/// The NFC page's list (fgtw op 43, a page of rows at a time until every row is in) and its forgets (op 44), asleep on TAG_ASK between asks.
+/// A call fgtw does not answer leaves the rows as they were.
+extern "C" fn tag_list_thread(grants: u64) -> ! {
+    use core::sync::atomic::Ordering;
+    let svc = cap(grants, S_FGTW);
+    let mut done = 0u64;
+    let mut r: Vec<u8> = Vec::new();
+    r.resize(5 + (18 << 6), 0);
+    loop {
+        let v = TAG_ASK.load(Ordering::Acquire);
+        if v == done {
+            ferros_sys::wait_world(&TAG_ASK, v, 0);
+            continue;
+        }
+        done = v;
+        let forget = TAG_FORGET.lock().take();
+        if let Some((kind, name)) = forget {
+            let mut m = [0u8; 10];
+            m[0] = 44;
+            m[1] = kind;
+            m[2..].copy_from_slice(&name);
+            let mut a = [0u8; 1];
+            if ferros_sys::call_live(svc, &m, &mut a) != 1 || a[0] != 0 {
+                let mut l = Line::new();
+                let _ = write!(l, "map: a kept tag not forgotten (fgtw op 44: A#{})\n", a[0]);
+                console(grants, l.as_str().as_bytes());
+            }
+        }
+        let (mut ready, mut rows) = (false, Vec::new());
+        let mut whole = true;
+        loop {
+            let mut m = [43u8, 0, 0, 0, 0];
+            m[1..].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+            let n = ferros_sys::call_live(svc, &m, &mut r);
+            // WHY the checks: the length is fgtw's word, the rows sliced below by fixed offsets.
+            if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 5 || n as usize > r.len() {
+                whole = false;
+                break;
+            }
+            ready = r[0] != 0;
+            let total = u32::from_le_bytes([r[1], r[2], r[3], r[4]]) as usize;
+            let before = rows.len();
+            for e in r[5..n as usize].chunks_exact(18) {
+                let mut name = [0u8; 8];
+                name.copy_from_slice(&e[1..9]);
+                rows.push(TagRow { mine: e[0] == 0, name, added: i64::from_le_bytes(e[9..17].try_into().unwrap()), opens: e[17] != 0 });
+            }
+            if rows.len() >= total || rows.len() == before {
+                break;
+            }
+        }
+        if whole {
+            *TAG_ROWS.lock() = (ready, rows);
+            TAG_LISTED.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
 
 /// The add's thread (a held call never waits on the main loop's thread): asleep on TAG_ADD while not adding; adding, the NFC driver's TAG held until a tag is read (the person's tap on the page is the consent, AUTH.md "An NFC tap is consent") or the call is let go (op 10: the page went, or the add was cancelled).
 extern "C" fn tag_add_thread(grants: u64) -> ! {
     use core::sync::atomic::Ordering;
-    let (nfc, settings) = (cap(grants, S_NFC), cap(grants, S_SETTINGS));
+    let (nfc, svc) = (cap(grants, S_NFC), cap(grants, S_FGTW));
     let mut absent = freq() >> 6;
     loop {
         let w = TAG_ADD.load(Ordering::Acquire);
-        if w == 0 || TAG_DONE.load(Ordering::Acquire) >> 2 == w {
+        if w == 0 || TAG_DONE.load(Ordering::Acquire) >> 3 == w {
             ferros_sys::wait_world(&TAG_ADD, w, 0);
             continue;
         }
@@ -128,13 +216,22 @@ extern "C" fn tag_add_thread(grants: u64) -> ! {
                     uid.fill(0);
                     continue;
                 }
-                let r = match ferros_sys::keep_tag(settings, &uid[..n as usize]) {
-                    Some(true) => 1,
-                    Some(false) => 2,
-                    None => 3,
+                // Thru the identity service, on this thread (its pass may hold an exchange with fgtw.org: the main loop never waits on it).
+                let mut m = [0u8; 11];
+                m[0] = 42;
+                m[1..1 + n as usize].copy_from_slice(&uid[..n as usize]);
+                let mut a = [0u8; 1];
+                let r = match (ferros_sys::call_live(svc, &m[..1 + n as usize], &mut a), a[0]) {
+                    (1, 0) => 1,
+                    (1, 1) => 4,
+                    (1, 2) => 2,
+                    _ => 3,
                 };
                 uid.fill(0);
-                TAG_DONE.store(w << 2 | r, Ordering::Release);
+                m.fill(0);
+                TAG_DONE.store(w << 3 | r, Ordering::Release);
+                // The list read again for the page.
+                tag_ask(None);
             }
             // No driver behind the slot (NFC switched off and its driver gone, or an init without the slot): asked again after a doubling wait, as `fgtw_poller` does for a service not up, while the add stands.
             ferros_sys::ERR => {
@@ -2011,9 +2108,9 @@ struct Map {
     gps_claimed: bool,
     /// The driver as `gps_watch` last read it while the page holds its claim, at each ring of its doorbell: None not answering yet (starting, its session replaying), Some(None) no fix yet, Some(Some(fix)) the fix. On the page only, never logged, dropped as the page goes.
     gps_fix: Option<Option<GpsFix>>,
-    /// Attest with a tag (the NFC page, AUTH.md): the kept tags as the kernel last listed them (SYS_UNLOCK op 9, read as the page comes and after each change; never the UIDs, which the kernel never gives), how many, and what the last add said (0 nothing, else `TAG_DONE`'s outcome).
-    tags: [ferros_sys::KeptTag; 1 << 4],
-    ntags: usize,
+    /// Attest with a tag (the NFC page, AUTH.md "A tag is the person's"): the rows as the identity service last listed them (fgtw op 43, read as the page comes and after each change; never a UID), whether the person's list could be read, and what the last add said (0 nothing, else `TAG_DONE`'s outcome).
+    tag_rows: Vec<TagRow>,
+    tag_ready: bool,
     tag_said: u64,
     /// The WiFi page's picker (wifi.rs).
     wifi: wifi::Picker,
@@ -2172,9 +2269,10 @@ fn degrees_dms(l: &mut Line, f: tatau::Fmt, v: i32, pos: char, neg: char) {
 }
 
 impl Map {
-    /// The kept tags read again from the kernel (SYS_UNLOCK op 9, under Settings): as the NFC page comes, and after an add or a remove. None read (refused) lists none.
+    /// The kept tags read again (`tag_list_thread`, fgtw op 43): as the NFC page comes, and after an add or a remove.
+    /// The page shows the rows when they come.
     fn tags_read(&mut self) {
-        self.ntags = ferros_sys::kept_tags(cap(self.grants, S_SETTINGS), &mut self.tags).map_or(0, |(_, took)| took);
+        tag_ask(None);
     }
 
     /// An add that is waiting ended (cancelled, or its page gone): the NFC driver lets the held call go (op 10; a call to it from this thread is answered on the driver's next pass, a millisecond apart).
@@ -5142,11 +5240,11 @@ impl Map {
                 // Attest with a tag (AUTH.md; owner, 2026-11-11: "ideally something in settings to add a tag"): the tags kept to attest this device with, each by the start of its id (a keyed hash of its UID: the UID never comes back from the kernel) and when it was kept, each with its remove; "add a tag", which waits for the next tag held to the device while this page shows (the tap on the page is the consent, AUTH.md "An NFC tap is consent"); and what a kept tag means, warned as attest at boot is.
                 if k == 3 {
                     header(b, &mut y, tr(Msg::TagAttest));
-                    let tags = self.tags;
-                    for (i, t) in tags[..self.ntags].iter().enumerate() {
+                    let tags = self.tag_rows.clone();
+                    for (i, t) in tags.iter().enumerate() {
                         let mut name = Line::new();
                         name.s("G#");
-                        for byte in &t.id[..4] {
+                        for byte in &t.name[..4] {
                             let _ = write!(name, "{byte:02X}");
                         }
                         let mut when = Line::new();
@@ -5161,9 +5259,14 @@ impl Map {
                             let _ = tatau::date_time(&mut when, f, secs, ns, t.added);
                         }
                         fact(b, &mut y, name.as_str(), when.as_str());
+                        // Whether this device opens to it: its own wrap made here (at the first sync after an attest here), or not yet; a wrap of this device's own that the person's list does not name, said so.
+                        let here = if !t.mine { Msg::TagThisDeviceOnly } else if t.opens { Msg::TagOpensHere } else { Msg::TagNotYetHere };
+                        row(self, b, &mut y, small, grey(), tr(here), None);
                         button(self, b, &mut y, tr(Msg::TagRemove), false, Some(Choice::TagRemove(i as u8)));
                     }
-                    if self.ntags == 0 {
+                    if !self.tag_ready {
+                        row(self, b, &mut y, small, white(), tr(Msg::TagListWaits), None);
+                    } else if tags.is_empty() {
                         row(self, b, &mut y, small, white(), tr(Msg::NoneYet), None);
                     }
                     let adding = TAG_ADD.load(core::sync::atomic::Ordering::Acquire) != 0;
@@ -5173,6 +5276,7 @@ impl Map {
                         1 => Some(Msg::TagKeptNow),
                         2 => Some(Msg::TagKeptAlready),
                         3 => Some(Msg::TagNotKept),
+                        4 => Some(Msg::TagKeptOwed),
                         _ => None,
                     };
                     if let Some(m) = said {
@@ -7768,13 +7872,13 @@ impl Map {
                             ferros_sys::wake(&TAG_ADD, 1);
                         }
                     }
-                    // A kept tag forgotten (one tap: nothing of the identity goes with it, and the tag can be kept again).
+                    // A kept tag forgotten (one tap: nothing of the identity goes with it, and the tag can be kept again): the person's, from their list and so from every device of theirs; this device's own, here (`tag_list_thread`, fgtw op 44).
                     Some(Choice::TagRemove(i)) => {
-                        if ferros_sys::forget_tag(cap(self.grants, S_SETTINGS), Some(&self.tags[i as usize].id)).is_none() {
-                            console(self.grants, b"map: the kernel did not forget the tag\n");
+                        // WHY `get`: the rows are `tag_list_thread`'s, read again between the draw that made this choice and the tap (an add or a forget on another device), so a row the tap names may be gone.
+                        if let Some(t) = self.tag_rows.get(i as usize) {
+                            tag_ask(Some((!t.mine as u8, t.name)));
                         }
                         self.tag_said = 0;
-                        self.tags_read();
                     }
                     Some(Choice::Wifi(a)) => self.wifi_tap(a),
                     // A neighbour's title: that page, coming in from its side and settling as a swipe does.
@@ -8224,8 +8328,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         stower: stower::Stower::default(),
         gps_claimed: false,
         gps_fix: None,
-        tags: [ferros_sys::KeptTag::default(); 1 << 4],
-        ntags: 0,
+        tag_rows: Vec::new(),
+        tag_ready: false,
         tag_said: 0,
         wifi: wifi::Picker::new(),
         tests: devtest::Tests::new(),
@@ -8534,6 +8638,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // Whether the NFC page showed last pass (its kept tags read as it comes, an add ended as it goes), and TAG_DONE as last taken.
     let mut nfc_shown = false;
     let mut tag_done_seen = 0u64;
+    // The rows `tag_list_thread` last published, as taken.
+    let mut tag_listed_seen = 0u64;
     let mut last_pass = now();
     let mut draw_us = 0u64;
     let mut move_us = 0u64;
@@ -8566,6 +8672,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The NFC page's "add a tag" (`tag_add_thread`): asleep until an add starts.
     static mut TAG_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(tag_add_thread, unsafe { &mut *(&raw mut TAG_STACK) }, grants);
+    // The NFC page's list and forgets (`tag_list_thread`): asleep until the page asks.
+    static mut TAG_LIST_STACK: [u8; 1 << 14] = [0; 1 << 14];
+    ferros_sys::thread_spawn(tag_list_thread, unsafe { &mut *(&raw mut TAG_LIST_STACK) }, grants);
     // The WiFi page's list (`wifi::watch`, asleep while the page does not show) and its requests (`wifi::asker`).
     static mut WIFI_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(wifi::watch, unsafe { &mut *(&raw mut WIFI_STACK) }, grants);
@@ -8842,13 +8951,23 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let done = TAG_DONE.load(core::sync::atomic::Ordering::Acquire);
         if done != tag_done_seen {
             tag_done_seen = done;
-            if done >> 2 == TAG_ADD.load(core::sync::atomic::Ordering::Acquire) {
-                map.tag_said = done & 3;
+            if done >> 3 == TAG_ADD.load(core::sync::atomic::Ordering::Acquire) {
+                map.tag_said = done & 7;
                 TAG_ADD.store(0, core::sync::atomic::Ordering::Release);
-                map.tags_read();
                 if !map.settling {
                     map.draw();
                 }
+            }
+        }
+        // The NFC page's rows read again (`tag_list_thread`): taken in, and the page drawn again while it shows.
+        let listed = TAG_LISTED.load(core::sync::atomic::Ordering::Acquire);
+        if listed != tag_listed_seen {
+            tag_listed_seen = listed;
+            let (ready, rows) = TAG_ROWS.lock().clone();
+            map.tag_ready = ready;
+            map.tag_rows = rows;
+            if nfc_shown && !map.settling {
+                map.draw();
             }
         }
         // What the open page shows moved: drawn again once this pass, whichever of its doorbells rang (the GPS driver's and its link's together draw once). While the page settles it is drawn every frame anyway.
