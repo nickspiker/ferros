@@ -485,7 +485,7 @@ fn lock_from_runs(j: &Job, mut r: Running) -> Running {
     r
 }
 
-/// The update, on the person's press of "Update to G#...": the board's boot image for the release the window showed (`doc`, fetched by its BLAKE3), checked here and handed thru the door a piece at a time, the device's own check read, the approve asked on its screen (update.rs `send`).
+/// The update, on the person's press of "Update to G#...": the board's boot image for the release the window showed (`doc`, fetched by its BLAKE3), checked here and handed thru the door a piece at a time with the programs the device asks for (each fetched by its BLAKE3, the count on the progress line: "sending ferros's programs: A#12 of A#22"), the device's own check read, the approve asked on its screen (update.rs `send`; docs/FLASHER.md "The programs ride with the kernel").
 pub fn update(j: Job, doc: Vec<u8>, board: Board) {
     spawn("update", j, move |j| {
         (j.tell)(Up::Updating);
@@ -493,9 +493,12 @@ pub fn update(j: Job, doc: Vec<u8>, board: Board) {
         w.step(Station::Image, &format!("The release's boot image for the {}", board.model));
         let image = update::image_for(&j.base, &doc, &board.product).map_err(Stop::Computer)?;
         note(&j.log, Ev::info("update", "the boot image for {}: A#{} bytes").t(&board.product).n(image.len() as u64).id("product", &board.product).hash("image", blake3::hash(&image).as_bytes()));
-        w.step(Station::Hand, "Handing it to ferros on the device");
+        w.step(Station::Hand, "Handing it and ferros's programs to ferros on the device");
         let mut door = LinkDoor::open().map_err(install::door_stop("update"))?;
-        let st = update::send(&mut door, &doc, &image, &board.product, &mut |a, b| w.progress("sending the boot image", a, b)).map_err(update_stop)?;
+        let mut programs = update::programs_from(&j.base, &doc).map_err(Stop::Computer)?;
+        let sent = update::send(&mut door, &doc, &image, &board.product, &mut programs, &mut |what, a, b| w.progress(what, a, b)).map_err(update_stop)?;
+        note(&j.log, Ev::info("update", "{}").t(&update::carried_words(&sent.carried)));
+        let st = sent.state;
         let words = update::words(&st);
         note(&j.log, Ev::info("update", "{}").t(&words).u("phase", st.phase as u64).hash("image", &st.image));
         (j.tell)(Up::Approve);

@@ -1,10 +1,12 @@
 //! The update station (docs/FLASHER.md "Updating while locked" (a); the owner, 2026-12-06: "Updates with the locked bootloader, we got that handled? OTA would be nice"): a release's boot image handed to a device running ferros thru its door, whose kernel checks it, asks its person to approve on the attest screen, writes the boot slot not running, reads it back and switches to it. The window calls it later; ferros-bridge's `update` speaks the same door ops.
 //!
 //! Checked here first exactly as the kernel checks it (ferros_kist::update: the release against the ferros key, the board's boot image against the release, its AVB footer read), so a wrong file stops before 64 MiB cross the cable; the device checks it all again and more (the running slot, the rollback index against the running image's, devinfo), and only the device's check counts.
+//! The programs ride with the kernel (docs/FLASHER.md "The programs ride with the kernel", 2026-12-07): after the offer the device says which of the release's programs it lacks (Read [15]; the ones it holds by the same BLAKE3 are not sent), each is fetched by its BLAKE3, checked here and handed over a piece at a time (Write [16]), then the image. A kernel from before them (`NO_PROGRAMS`) takes the image alone: its device then runs the new kernel on its old programs until it is updated once more, which brings them.
 //! Nothing here writes anything on the device: the write follows the person's approve there, and the restart into it is a reboot the caller asks after (`Door::reboot`).
 
 use crate::board::Board;
-use crate::door::{phase, Door, DoorError, UpdateState};
+use crate::door::{phase, Door, DoorError, UpdateState, NO_PROGRAMS};
+use ferros_kist::update::Capsule;
 use crate::install::{self, Report, Resume};
 use crate::release::{self, Release, Role};
 use crate::runlog::Ev;
@@ -54,20 +56,82 @@ pub fn image_for(base: &str, doc: &[u8], board: &str) -> Result<Vec<u8>, String>
     release::file(base, a)
 }
 
-/// The release and its boot image handed to the device behind `door` (running ferros, on `board`): checked here, offered, sent a piece at a time (`progress(bytes sent, bytes in all)`), the device's check read, then its approve asked on the attest screen.
-/// The state after the ask: READY, the approve waiting on the device; the person types their handle there, and the device writes, reads back and switches (`status` reads how it went).
-pub fn send(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<UpdateState, Stop> {
-    send_for(door, doc, image, board, progress, &release::FERROS_PUB)
+/// The release's programs fetched one at a time by their BLAKE3 from `base` (a URL, or a staged directory), as the capsules station fetches them: `send`'s source of the ones the device asks for.
+pub fn programs_from<'a>(base: &'a str, doc: &[u8]) -> Result<impl FnMut(&Capsule) -> Result<Vec<u8>, String> + 'a, String> {
+    let r = release::Release::verify(doc, &release::FERROS_PUB)?;
+    Ok(move |c: &Capsule| {
+        let a = r.artefacts.iter().find(|a| a.role == Role::Capsule && a.blake3 == c.blake3).ok_or_else(|| format!("the release lists no file for the program {}", c.name))?;
+        release::file(base, a)
+    })
+}
+
+/// What an update carried.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Carried {
+    /// The programs: how many were sent, how many the device held already (not sent), of how many.
+    Programs { sent: u32, held: u32, all: u32 },
+    /// The boot image alone: the device's kernel is from before the programs rode with it (`NO_PROGRAMS`); once the new kernel runs, the same update again brings them.
+    ImageAlone,
+}
+
+/// What `send` leaves: the device's state after the ask, and what went.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub state: UpdateState,
+    pub carried: Carried,
+}
+
+/// The release, its programs and its boot image handed to the device behind `door` (running ferros, on `board`): checked here, offered, the programs the device asks for fetched (`program(capsule)`: its bytes) and sent a piece at a time, then the image, `progress(what, bytes sent, bytes in all)` as each goes; the device's check read, then its approve asked on the attest screen.
+/// The state after the ask: READY, the approve waiting on the device; the person types their handle there, and the device keeps the programs, writes, reads back and switches (`status` reads how it went).
+pub fn send(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, program: &mut dyn FnMut(&Capsule) -> Result<Vec<u8>, String>, progress: &mut dyn FnMut(&str, u64, u64)) -> Result<Sent, Stop> {
+    send_for(door, doc, image, board, program, progress, &release::FERROS_PUB)
 }
 
 /// `send` with `key` as the one trusted here (the tests stand a key of their own in for the ferros key).
-fn send_for(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, progress: &mut dyn FnMut(u64, u64), key: &[u8; 32]) -> Result<UpdateState, Stop> {
+fn send_for(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, program: &mut dyn FnMut(&Capsule) -> Result<Vec<u8>, String>, progress: &mut dyn FnMut(&str, u64, u64), key: &[u8; 32]) -> Result<Sent, Stop> {
     let o = ferros_kist::update::release_for(doc, board, false, key).map_err(|e| Stop::Here(e.into()))?;
     if image.len() as u64 != o.size || blake3::hash(image).as_bytes() != &o.blake3 {
         return Err(Stop::Here("the image is not the release's boot image for this board (its length or its BLAKE3)".into()));
     }
     ferros_kist::update::image_rollback(image).map_err(|e| Stop::Here(format!("the image's AVB footer: {e}")))?;
-    door.update_offer(doc)?;
+    door.update_offer(doc).map_err(|e| match e {
+        DoorError::Said(s) => Stop::Device(s),
+        e => Stop::Door(e),
+    })?;
+    let carried = match door.update_programs() {
+        Ok(p) => {
+            let (all, held) = (p.all, p.here);
+            let mut here = p.here;
+            let sent = p.wanted.len() as u32;
+            for w in &p.wanted {
+                let c = o.capsules.iter().find(|c| c.blake3 == w.blake3).ok_or_else(|| Stop::Device("the device asks for a program this release does not name".into()))?;
+                let bytes = program(c).map_err(|e| Stop::Here(format!("the program {}: {e}", c.name)))?;
+                if bytes.len() as u64 != c.size || blake3::hash(&bytes).as_bytes() != &c.blake3 {
+                    return Err(Stop::Here(format!("the program {} is not the release's (its length or its BLAKE3)", c.name)));
+                }
+                let what = format!("sending {}", ferros_kist::system::programs_words(here as u64, all as u64));
+                // The device's word for where to go on from (a piece cut short leaves it there); past the program's length it is no word this tool takes.
+                if w.got > c.size {
+                    return Err(Stop::Device(format!("the device says it holds A#{} bytes of {}, past its A#{}", w.got, c.name, c.size)));
+                }
+                let mut at = w.got;
+                progress(&what, at, c.size);
+                for piece in bytes[at as usize..].chunks(PIECE) {
+                    let held = door.update_program_piece(&c.blake3, at, piece)?;
+                    if held != at + piece.len() as u64 {
+                        return Err(Stop::Device(format!("the device holds A#{held} bytes of {} after a piece ending at A#{}", c.name, at + piece.len() as u64)));
+                    }
+                    at = held;
+                    progress(&what, at, c.size);
+                }
+                here += 1;
+            }
+            progress(&ferros_kist::system::programs_words(here as u64, all as u64), 1, 1);
+            Carried::Programs { sent, held, all }
+        }
+        Err(DoorError::Said(s)) if s == NO_PROGRAMS => Carried::ImageAlone,
+        Err(e) => return Err(Stop::Door(e)),
+    };
     let mut at = 0u64;
     for piece in image.chunks(PIECE) {
         let held = door.update_piece(at, piece)?;
@@ -75,7 +139,7 @@ fn send_for(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, progress
             return Err(Stop::Device(format!("the device holds A#{held} bytes after a piece ending at A#{}", at + piece.len() as u64)));
         }
         at = held;
-        progress(at, o.size);
+        progress("sending the boot image", at, o.size);
     }
     let st = door.update_state()?;
     match st.phase {
@@ -87,7 +151,15 @@ fn send_for(door: &mut dyn Door, doc: &[u8], image: &[u8], board: &str, progress
         DoorError::Said(s) => Stop::Device(s),
         e => Stop::Door(e),
     })?;
-    Ok(door.update_state()?)
+    Ok(Sent { state: door.update_state()?, carried })
+}
+
+/// What went, in words for the person and the log.
+pub fn carried_words(c: &Carried) -> String {
+    match c {
+        Carried::Programs { sent, held, all } => format!("{}: A#{sent} sent, A#{held} on the device already", ferros_kist::system::programs_words(*all as u64, *all as u64)),
+        Carried::ImageAlone => "the boot image alone: the ferros on the device is from before its programs rode with the kernel; once this release runs, update once more to bring them".into(),
+    }
 }
 
 /// The update's state as the device holds it now (after the person's approve there: WRITING, DONE or REFUSED).
@@ -165,6 +237,8 @@ pub struct Running {
     pub phase: u8,
     /// The bootloader's lock: the door's word (its state bits 6-7) when it says, else what this computer's runs last saw of a device of this board (runlog `lock_seen`, filled in by the window), else None.
     pub locked: Option<bool>,
+    /// The set of programs it runs (ferros_kist::system `set_id`; zeros on its plain names), None from a door that does not say (a kernel from before 2026-12-07).
+    pub set: Option<[u8; 32]>,
 }
 
 /// The ferros on the cable read thru its door (Read [0], then the updater's Read [11], whose record carries the running kernel's commit whatever the phase); a record into the run's log.
@@ -173,6 +247,8 @@ pub fn running(door: &mut dyn Door, r: &mut dyn Report) -> Result<Running, Stop>
     let st = door.state()?;
     let installed = install::resume(&st) == Resume::Installed;
     let up = door.update_state()?;
+    // The programs it runs, when its door says (Read [15]); a door before them says nothing, and the commit alone decides as before.
+    let set = door.update_programs().ok().map(|p| p.running);
     let lock = match st.locked {
         Some(true) => "locked",
         Some(false) => "unlocked",
@@ -184,7 +260,16 @@ pub fn running(door: &mut dyn Door, r: &mut dyn Report) -> Result<Running, Stop>
         ev = ev.flag("locked", l);
     }
     r.ev(ev);
-    Ok(Running { commit: up.running, installed, board: st.board, words: st.words, phase: up.phase, locked: st.locked })
+    if let Some(s) = &set {
+        r.ev(Ev::info("version", "its programs: {}").t(&if s == &[0; 32] { "by their plain names (no set bound to its slot)".to_string() } else { format!("the set G#{:02X}{:02X}{:02X}{:02X}", s[0], s[1], s[2], s[3]) }));
+    }
+    Ok(Running { commit: up.running, installed, board: st.board, words: st.words, phase: up.phase, locked: st.locked, set })
+}
+
+/// The set id (ferros_kist::system `set_id`) of the programs `release` carries for `board`: the device's running set is compared with it.
+pub fn release_set(release: &Release, board: &Board) -> [u8; 32] {
+    let caps: Vec<Capsule> = release.artefacts.iter().filter(|a| a.role == Role::Capsule && (a.board == board.product || a.board.is_empty())).map(|a| Capsule { name: a.name.clone(), size: a.size, blake3: a.blake3 }).collect();
+    ferros_kist::system::set_id(&caps)
 }
 
 /// Where the ferros on the device stands against the release.
@@ -197,6 +282,8 @@ pub enum Standing {
     Other,
     /// A development build that names no commit: the release is offered.
     Unnamed,
+    /// The release's kernel, running other programs than the release's (the first update from a kernel before the programs rode with it took the kernel alone, so the device runs its plain names): the release is offered again, and brings them.
+    Programs,
 }
 
 pub fn standing(r: &Running, release: &Release) -> Standing {
@@ -204,7 +291,11 @@ pub fn standing(r: &Running, release: &Release) -> Standing {
         Standing::Unnamed
     } else if same_commit(&r.commit, &image_commit(release, r.board.as_ref())) || release.artefacts.iter().filter(|a| a.role == Role::Boot).filter_map(|a| a.built).any(|b| same_commit(&r.commit, &b)) {
         // The board's own boot image first; else any boot image of the release built at the running commit (a door whose state named no board, as the owner's Pro answered on 2026-12-06 and was offered its own image as an update: an image's commit says which build it is whatever the board word).
-        Standing::Current
+        // Then its programs, when the door says them and the board is known: the release's set, or the release is offered again for them.
+        match (&r.set, &r.board) {
+            (Some(s), Some(b)) if s != &release_set(release, b) => Standing::Programs,
+            _ => Standing::Current,
+        }
     } else {
         Standing::Other
     }
@@ -234,7 +325,7 @@ pub fn offer(r: &Running, release: &Release) -> Offer {
     match standing(r, release) {
         Standing::Current if r.locked == Some(false) && can_lock => Offer::Lock,
         Standing::Current => Offer::Current,
-        Standing::Other | Standing::Unnamed => Offer::Update,
+        Standing::Other | Standing::Unnamed | Standing::Programs => Offer::Update,
     }
 }
 
@@ -264,6 +355,7 @@ pub fn standing_words(r: &Running, release: &Release, known: &[([u8; 20], u64)])
         Standing::Current => format!("ferros {} is on this device, up to date.", version_channel(release)),
         Standing::Other => format!("ferros {} is on this device; this release is {}.", named(r, release, known), version(release)),
         Standing::Unnamed => format!("A development build of ferros that names no commit is on this device; this release is {}.", version(release)),
+        Standing::Programs => format!("ferros {} is on this device, its programs not yet this release's.", version_channel(release)),
     }
 }
 
@@ -276,6 +368,8 @@ pub fn update_label(release: &Release) -> String {
 pub fn after_words(r: &Running, release: &Release, known: &[([u8; 20], u64)]) -> Result<String, String> {
     match standing(r, release) {
         Standing::Current => Ok(format!("ferros {} is running on this device.", version_channel(release))),
+        // The kernel came up; the ferros it was sent to took the kernel alone (`Carried::ImageAlone`).
+        Standing::Programs => Ok(format!("ferros {}'s kernel is running on this device; update once more to bring its programs.", version_channel(release))),
         _ => Err(format!("the device came back running {}, not this release's {}: the new slot did not start, and the device went back to the slot it had", named(r, release, known), version(release))),
     }
 }
@@ -332,7 +426,7 @@ mod standing_tests {
 
     /// What the door read of an installed husky running `commit`, its lock as given.
     fn ran(commit: [u8; 20], locked: Option<bool>) -> Running {
-        Running { commit, installed: true, board: Some(Board::husky()), words: String::new(), phase: phase::NONE, locked }
+        Running { commit, installed: true, board: Some(Board::husky()), words: String::new(), phase: phase::NONE, locked, set: None }
     }
 
     /// An installed device's door made of memory: shut, naming husky and its lock, its updater answering `phase` and this kernel's commit; `rebooted` set by a restart.
@@ -461,6 +555,25 @@ mod standing_tests {
         assert_eq!(named(&ran(image, None), &newer, &[(tools, 3), (image, 3)]), "Ter (A#3)");
     }
 
+    /// The programs in the compare (2026-12-07): the release's kernel on its plain names (the Pro after its first update, which took the kernel alone) is offered the release again, said as such, and its restart into the kernel alone is no fallback; on the release's set it is up to date; a door that does not say its set is judged by the commit alone.
+    #[test]
+    fn the_programs_decide_up_to_date_too() {
+        let (tools, image) = ([0xF0; 20], [0x10; 20]);
+        let mut rel = release_built(tools, image);
+        rel.artefacts.push(crate::release::Artefact { role: Role::Capsule, name: "init".into(), board: "husky".into(), platform: String::new(), size: 3, blake3: [7; 32], built: None });
+        let set = release_set(&rel, &Board::husky());
+        let plain = Running { set: Some([0; 32]), ..ran(image, Some(true)) };
+        assert_eq!(standing(&plain, &rel), Standing::Programs);
+        assert_eq!(offer(&plain, &rel), Offer::Update);
+        assert_eq!(standing_words(&plain, &rel, &[]), "ferros Ter (A#3) is on this device, its programs not yet this release's.");
+        assert_eq!(after_words(&plain, &rel, &[]), Ok("ferros Ter (A#3)'s kernel is running on this device; update once more to bring its programs.".into()));
+        assert_eq!(standing(&Running { set: Some(set), ..ran(image, Some(true)) }, &rel), Standing::Current);
+        assert_eq!(standing(&ran(image, Some(true)), &rel), Standing::Current);
+        // The set is the board's: another board's programs do not count.
+        rel.artefacts.push(crate::release::Artefact { role: Role::Capsule, name: "map".into(), board: "akita".into(), platform: String::new(), size: 3, blake3: [8; 32], built: None });
+        assert_eq!(release_set(&rel, &Board::husky()), set);
+    }
+
     /// The choice: up to date and unlocked is offered the lock (when the release can lock the board), up to date and locked or not known shows the line alone, behind is offered the update whatever its lock, the lock then offered on the release's own image.
     #[test]
     fn the_choice() {
@@ -539,18 +652,26 @@ mod tests {
         img
     }
 
-    /// The release as publish.sh signs one (release.rs), naming `image` as husky's boot image: the published shape the kernel reads.
+    /// The programs `release_doc` names for husky: (name, bytes).
+    fn progs() -> Vec<(&'static str, Vec<u8>)> {
+        vec![("init", vec![1u8; 3000]), ("gpu", vec![2u8; PIECE + 5]), ("pcie1", vec![3u8; 10])]
+    }
+
+    /// The release as publish.sh signs one (release.rs), naming `image` as husky's boot image and `progs` as its programs: the published shape the kernel reads.
     fn release_doc(image: &[u8], seed: &[u8; 32]) -> Vec<u8> {
-        Release {
-            channel: "production".into(),
-            made: vsf::eagle_time_oscillations(),
-            commit: [0x5A; 20],
-            ordinal: Some(2),
-            artefacts: vec![Artefact { role: Role::Boot, name: "boot".into(), board: "husky".into(), platform: String::new(), size: image.len() as u64, blake3: *blake3::hash(image).as_bytes(), built: Some([0x5A; 20]) }],
-            bases: vec![],
+        let mut artefacts = vec![Artefact { role: Role::Boot, name: "boot".into(), board: "husky".into(), platform: String::new(), size: image.len() as u64, blake3: *blake3::hash(image).as_bytes(), built: Some([0x5A; 20]) }];
+        for (n, b) in progs() {
+            artefacts.push(Artefact { role: Role::Capsule, name: n.into(), board: "husky".into(), platform: String::new(), size: b.len() as u64, blake3: *blake3::hash(&b).as_bytes(), built: None });
         }
-        .sign(seed)
-        .unwrap()
+        Release { channel: "production".into(), made: vsf::eagle_time_oscillations(), commit: [0x5A; 20], ordinal: Some(2), artefacts, bases: vec![] }.sign(seed).unwrap()
+    }
+
+    /// The programs' source a test hands `send`: by BLAKE3 from `progs`, counting each fetch.
+    fn source(fetched: &mut Vec<String>) -> impl FnMut(&Capsule) -> Result<Vec<u8>, String> + '_ {
+        move |c: &Capsule| {
+            fetched.push(c.name.clone());
+            progs().into_iter().find(|(_, b)| blake3::hash(b).as_bytes() == &c.blake3).map(|(_, b)| b).ok_or_else(|| "not here".to_string())
+        }
     }
 
     /// A device's update door made of memory, as the kernel's update.rs answers: the release checked against the test key, the pieces in order, the check when whole (its BLAKE3; `refuse` stands for a check the device fails, the rollback index say), the ask only when checked.
@@ -565,6 +686,12 @@ mod tests {
         asked: bool,
         refuse: Option<String>,
         pieces: u32,
+        /// The capsules the device holds already (by BLAKE3), and the programs the offer wants: (BLAKE3, length, bytes taken).
+        holds: Vec<[u8; 32]>,
+        wants: Vec<([u8; 32], u64, Vec<u8>)>,
+        all: u32,
+        /// A kernel from before the programs: Read [15] not answered.
+        old: bool,
     }
 
     impl Door for Dev {
@@ -606,8 +733,25 @@ mod tests {
         }
         fn update_offer(&mut self, doc: &[u8]) -> Result<String, DoorError> {
             let o = ferros_kist::update::release_for(doc, "husky", true, &key()).map_err(|e| DoorError::Said(format!("refused: {e}")))?;
-            *self = Dev { offered: true, size: o.size, hash: o.blake3, phase: phase::STAGING, refuse: self.refuse.take(), ..Default::default() };
+            let (holds, old) = (core::mem::take(&mut self.holds), self.old);
+            let wants = o.capsules.iter().filter(|c| !holds.contains(&c.blake3)).map(|c| (c.blake3, c.size, Vec::new())).collect();
+            *self = Dev { offered: true, size: o.size, hash: o.blake3, phase: phase::STAGING, refuse: self.refuse.take(), holds, wants, all: o.capsules.len() as u32, old, ..Default::default() };
             Ok("staging".into())
+        }
+        fn update_programs(&mut self) -> Result<crate::door::Programs, DoorError> {
+            if self.old {
+                return Err(NO_PROGRAMS.into());
+            }
+            let wanted: Vec<crate::door::Wanted> = self.wants.iter().filter(|w| (w.2.len() as u64) < w.1).map(|w| crate::door::Wanted { blake3: w.0, size: w.1, got: w.2.len() as u64 }).collect();
+            Ok(crate::door::Programs { phase: self.phase, all: self.all, here: self.all - wanted.len() as u32, wanted, ..Default::default() })
+        }
+        fn update_program_piece(&mut self, blake3: &[u8; 32], at: u64, bytes: &[u8]) -> Result<u64, DoorError> {
+            let w = self.wants.iter_mut().find(|w| &w.0 == blake3).ok_or("refused: not wanted")?;
+            if at != w.2.len() as u64 || at + bytes.len() as u64 > w.1 {
+                return Err("refused: a piece out of order".into());
+            }
+            w.2.extend_from_slice(bytes);
+            Ok(w.2.len() as u64)
         }
         fn update_piece(&mut self, at: u64, bytes: &[u8]) -> Result<u64, DoorError> {
             if self.phase != phase::STAGING || at != self.image.len() as u64 || at + bytes.len() as u64 > self.size {
@@ -615,7 +759,7 @@ mod tests {
             }
             self.image.extend_from_slice(bytes);
             self.pieces += 1;
-            if self.image.len() as u64 == self.size {
+            if self.image.len() as u64 == self.size && (self.old || self.wants.iter().all(|w| w.2.len() as u64 == w.1 && blake3::hash(&w.2).as_bytes() == &w.0)) {
                 (self.phase, self.words) = match (&self.refuse, blake3::hash(&self.image).as_bytes() == &self.hash) {
                     (Some(why), _) => (phase::REFUSED, why.clone()),
                     (None, false) => (phase::REFUSED, "the image's BLAKE3 is not the release's".into()),
@@ -636,20 +780,55 @@ mod tests {
         }
     }
 
-    /// A release and its image go thru: offered, a piece a MiB (the last one short), the device's check READY, the approve asked; the progress ends at the image's length.
+    /// A release and its image go thru: offered, the programs the device lacks sent (one held already is neither fetched nor sent; one past a MiB goes in two pieces), a piece a MiB of the image (the last one short), the device's check READY, the approve asked; the progress counts the programs and ends at the image's length.
     #[test]
     fn sent_checked_and_asked() {
         let img = image((PIECE >> 12) * 2 + 3);
         let doc = release_doc(&img, &SEED);
-        let mut d = Dev::default();
-        let mut last = (0, 0);
-        let st = send_for(&mut d, &doc, &img, "husky", &mut |a, b| last = (a, b), &key()).unwrap();
+        let mut d = Dev { holds: vec![*blake3::hash(&progs()[0].1).as_bytes()], ..Default::default() };
+        let mut last = (String::new(), 0, 0);
+        let mut said = Vec::new();
+        let mut fetched = Vec::new();
+        let sent = send_for(&mut d, &doc, &img, "husky", &mut source(&mut fetched), &mut |w, a, b| {
+            said.push(w.to_string());
+            last = (w.to_string(), a, b)
+        }, &key()).unwrap();
+        assert_eq!(fetched, ["gpu", "pcie1"]);
+        assert_eq!(sent.carried, Carried::Programs { sent: 2, held: 1, all: 3 });
+        assert!(said.contains(&"sending ferros's programs: A#1 of A#3".to_string()) && said.contains(&"sending ferros's programs: A#2 of A#3".to_string()) && said.contains(&"ferros's programs: A#3 of A#3".to_string()), "{said:?}");
+        assert!(d.wants.iter().all(|w| w.2.len() as u64 == w.1));
+        assert_eq!(carried_words(&sent.carried), "ferros's programs: A#3 of A#3: A#2 sent, A#1 on the device already");
+        let st = sent.state;
         assert_eq!(st.phase, phase::READY);
         assert!(d.asked);
         assert_eq!(d.pieces, 3);
-        assert_eq!(last, (img.len() as u64, img.len() as u64));
+        assert_eq!(last, ("sending the boot image".to_string(), img.len() as u64, img.len() as u64));
         assert!(words(&st).contains("approve it on the device"), "{}", words(&st));
         assert!(words(&st).contains("G#5A5A5A5A") && words(&st).contains("from slot a"), "{}", words(&st));
+    }
+
+    /// A kernel from before the programs rode with it (the Pro's first update): its door answers Read [15] as it never heard of it, the image goes alone, nothing is fetched, and the words say to update once more.
+    #[test]
+    fn a_kernel_before_programs_takes_the_image_alone() {
+        let img = image(4);
+        let doc = release_doc(&img, &SEED);
+        let mut d = Dev { old: true, ..Default::default() };
+        let mut fetched = Vec::new();
+        let sent = send_for(&mut d, &doc, &img, "husky", &mut source(&mut fetched), &mut |_, _, _| {}, &key()).unwrap();
+        assert_eq!((sent.carried.clone(), sent.state.phase), (Carried::ImageAlone, phase::READY));
+        assert!(fetched.is_empty());
+        assert!(carried_words(&sent.carried).contains("update once more"));
+    }
+
+    /// A program whose bytes are not the release's stops here, before a byte of it crosses the cable.
+    #[test]
+    fn a_wrong_program_stops_here() {
+        let img = image(4);
+        let doc = release_doc(&img, &SEED);
+        let mut d = Dev::default();
+        let r = send_for(&mut d, &doc, &img, "husky", &mut |_| Ok(vec![9u8; 3]), &mut |_, _, _| {}, &key());
+        assert!(matches!(r, Err(Stop::Here(s)) if s.contains("is not the release's")));
+        assert!(d.wants.iter().all(|w| w.2.is_empty()));
     }
 
     /// Refused on this computer, nothing offered: an image not the release's, an image with no AVB footer, a release another key signed, a board the release has no image for.
@@ -660,17 +839,17 @@ mod tests {
         let mut changed = img.clone();
         changed[9] ^= 1;
         let mut d = Dev::default();
-        assert!(matches!(send_for(&mut d, &doc, &changed, "husky", &mut |_, _| {}, &key()), Err(Stop::Here(s)) if s.contains("not the release's boot image")));
+        assert!(matches!(send_for(&mut d, &doc, &changed, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("not the release's boot image")));
         let mut bare = img.clone();
         let n = bare.len();
         bare[n - 64] = 0;
         let bare_doc = release_doc(&bare, &SEED);
-        assert!(matches!(send_for(&mut d, &bare_doc, &bare, "husky", &mut |_, _| {}, &key()), Err(Stop::Here(s)) if s.contains("AVB footer")));
+        assert!(matches!(send_for(&mut d, &bare_doc, &bare, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("AVB footer")));
         let other = release_doc(&img, &[22; 32]);
-        assert!(matches!(send_for(&mut d, &other, &img, "husky", &mut |_, _| {}, &key()), Err(Stop::Here(s)) if s.contains("another key")));
-        assert!(matches!(send_for(&mut d, &doc, &img, "akita", &mut |_, _| {}, &key()), Err(Stop::Here(s)) if s.contains("no boot image for this board")));
+        assert!(matches!(send_for(&mut d, &other, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("another key")));
+        assert!(matches!(send_for(&mut d, &doc, &img, "akita", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Here(s)) if s.contains("no boot image for this board")));
         // The real key: this test's release is not the ferros key's.
-        assert!(matches!(send(&mut d, &doc, &img, "husky", &mut |_, _| {}), Err(Stop::Here(s)) if s.contains("another key")));
+        assert!(matches!(send(&mut d, &doc, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}), Err(Stop::Here(s)) if s.contains("another key")));
         assert!(!d.offered);
     }
 
@@ -680,7 +859,8 @@ mod tests {
         let img = image(4);
         let doc = release_doc(&img, &SEED);
         let mut d = Dev { refuse: Some("the image's rollback index is below the running image's".into()), ..Default::default() };
-        let r = send_for(&mut d, &doc, &img, "husky", &mut |_, _| {}, &key());
+        let mut fetched = Vec::new();
+        let r = send_for(&mut d, &doc, &img, "husky", &mut source(&mut fetched), &mut |_, _, _| {}, &key()).map(|s| s.state);
         assert_eq!(r, Err(Stop::Device("the image's rollback index is below the running image's".into())));
         assert!(!d.asked);
         assert!(r.unwrap_err().to_string().starts_with("the device refused the update: "));
@@ -730,7 +910,7 @@ mod tests {
         }
         let img = image(4);
         let doc = release_doc(&img, &SEED);
-        assert_eq!(send_for(&mut Old, &doc, &img, "husky", &mut |_, _| {}, &key()), Err(Stop::Door(DoorError::Said("this door has no A/B updater".into()))));
+        assert_eq!(send_for(&mut Old, &doc, &img, "husky", &mut |_| Err("no".into()), &mut |_, _, _| {}, &key()), Err(Stop::Device("this door has no A/B updater".into())));
     }
 
     /// A staged release (publish.sh's directory) fetched for a board: the document verified against the ferros key, so this test's own release is refused there; the file named by its BLAKE3.

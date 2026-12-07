@@ -384,6 +384,68 @@ pub async fn update_drop(link: &UsbLink) -> Result<(), Error> {
     call(link, Op::Exec, &[12]).await.map(|_| ())
 }
 
+/// One of ferros's programs the device asks for (Read [15]): its capsule's BLAKE3, its length, the bytes the device holds of it already.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wanted {
+    pub blake3: [u8; 32],
+    pub size: u64,
+    pub got: u64,
+}
+
+/// The programs a release carries as the device holds them (Read [15]; the kernel's update.rs `programs`; docs/FLASHER.md "The programs ride with the kernel").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Programs {
+    pub phase: u8,
+    /// The set of programs the device runs (ferros_kist::system `set_id`), zeros when it runs them by their plain names.
+    pub running: [u8; 32],
+    /// The offered release's set, zeros before an offer.
+    pub release: [u8; 32],
+    pub all: u32,
+    /// Held already or taken whole.
+    pub here: u32,
+    /// The ones still to send.
+    pub wanted: Vec<Wanted>,
+}
+
+/// Read [15]'s answer: [phase][running set 32][release set 32][in all u32][here u32][wanted u32][per wanted: BLAKE3 32, length u64, taken u64].
+pub fn parse_programs(r: &[u8]) -> Result<Programs, String> {
+    const HEAD: usize = 1 + 32 + 32 + 4 + 4 + 4;
+    // WHY each check: the device's answer (external input).
+    if r.len() < HEAD {
+        return Err(format!("a programs record of A#{} bytes", r.len()));
+    }
+    let u = |a: usize| u32::from_le_bytes(r[a..a + 4].try_into().unwrap());
+    let n = u(73) as usize;
+    if r.len() != HEAD + n * 48 {
+        return Err(format!("a programs record of A#{} bytes for A#{n} wanted", r.len()));
+    }
+    let wanted = r[HEAD..].chunks_exact(48).map(|w| Wanted { blake3: w[..32].try_into().unwrap(), size: u64::from_le_bytes(w[32..40].try_into().unwrap()), got: u64::from_le_bytes(w[40..48].try_into().unwrap()) }).collect();
+    Ok(Programs { phase: r[0], running: r[1..33].try_into().unwrap(), release: r[33..65].try_into().unwrap(), all: u(65), here: u(69), wanted })
+}
+
+/// Read [15]: the programs. A kernel from before them (the updater wrote the boot image alone until 2026-12-07) answers its door shut, or the request not as it takes it: said as such.
+pub async fn update_programs(link: &UsbLink) -> Result<Programs, Error> {
+    let r = exchange(link, &pt::command(DOOR, Op::Read, &[15])).await?;
+    match r.first() {
+        Some(1) | Some(3) => Err(Error::Said(NO_PROGRAMS.into())),
+        _ => parse_programs(&answer(&r).map_err(Error::Said)?).map_err(Error::Said),
+    }
+}
+
+/// What a kernel from before the programs rode with it says, as the door's callers match it.
+pub const NO_PROGRAMS: &str = "the ferros on this device takes the boot image alone (a kernel from before 2026-12-07)";
+
+/// Write [16][BLAKE3 32][byte u64][bytes]: a piece of a wanted program, in order; the bytes of it the device holds after it. The last piece of the last thing wanted is checked before the answer.
+pub async fn update_program_piece(link: &UsbLink, blake3: &[u8; 32], at: u64, bytes: &[u8]) -> Result<u64, Error> {
+    let mut p = Vec::with_capacity(41 + bytes.len());
+    p.push(16u8);
+    p.extend_from_slice(blake3);
+    p.extend_from_slice(&at.to_le_bytes());
+    p.extend_from_slice(bytes);
+    let r = call(link, Op::Write, &p).await.map_err(|e| e.about(&format!("a program at byte A#{at}")))?;
+    r.as_slice().try_into().map(u64::from_le_bytes).map_err(|_| Error::Said(format!("a piece's answer of A#{} bytes", r.len())))
+}
+
 /// The store's answer: 0 done, 1 not found, else the vault's refusal.
 fn store_status(r: &[u8]) -> Result<bool, String> {
     match r.first().copied() {
@@ -487,6 +549,24 @@ mod tests {
         assert_eq!((s.phase, s.got, s.size, s.release, s.running, s.arg, s.booted, s.image, s.words.as_str()), (phase::READY, 5, 6, [0xAA; 20], [0xBB; 20], 77, 1, [0xCC; 32], "checked"));
         assert!(s.phase_words().contains("approve"));
         assert!(parse_update_state(&r[..97]).unwrap_err().contains("without the A/B updater"));
+    }
+
+    #[test]
+    fn programs_read() {
+        let mut r = vec![phase::STAGING];
+        r.extend_from_slice(&[0; 32]);
+        r.extend_from_slice(&[0xAA; 32]);
+        r.extend_from_slice(&22u32.to_le_bytes());
+        r.extend_from_slice(&19u32.to_le_bytes());
+        r.extend_from_slice(&1u32.to_le_bytes());
+        r.extend_from_slice(&[0xCC; 32]);
+        r.extend_from_slice(&700u64.to_le_bytes());
+        r.extend_from_slice(&5u64.to_le_bytes());
+        let p = parse_programs(&r).unwrap();
+        assert_eq!((p.phase, p.running, p.release, p.all, p.here), (phase::STAGING, [0; 32], [0xAA; 32], 22, 19));
+        assert_eq!(p.wanted, [Wanted { blake3: [0xCC; 32], size: 700, got: 5 }]);
+        assert!(parse_programs(&r[..r.len() - 1]).is_err());
+        assert!(parse_programs(&r[..76]).is_err());
     }
 
     #[test]

@@ -78,6 +78,28 @@ pub struct UpdateState {
     pub words: String,
 }
 
+/// One of ferros's programs the device asks for (the door's Read [15]): its capsule's BLAKE3, its length, the bytes the device holds of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wanted {
+    pub blake3: [u8; 32],
+    pub size: u64,
+    pub got: u64,
+}
+
+/// The programs a release carries as the device holds them (the door's Read [15]; the kernel's update.rs `programs`; docs/FLASHER.md "The programs ride with the kernel"): the running set's id (zeros on the plain names), the release's, how many in all and here, and the ones still to send.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Programs {
+    pub phase: u8,
+    pub running: [u8; 32],
+    pub release: [u8; 32],
+    pub all: u32,
+    pub here: u32,
+    pub wanted: Vec<Wanted>,
+}
+
+/// What a door from before the programs answers Read [15] with (ferros-link `door::NO_PROGRAMS`): the caller sends the boot image alone, the way that kernel takes an update.
+pub const NO_PROGRAMS: &str = "the ferros on this device takes the boot image alone (a kernel from before 2026-12-07)";
+
 /// The update's phases (the kernel's update.rs).
 pub mod phase {
     pub const NONE: u8 = 0;
@@ -147,6 +169,14 @@ pub trait Door {
     /// The update's state (Read [11]).
     fn update_state(&mut self) -> Result<UpdateState, DoorError> {
         Err("this door has no A/B updater".into())
+    }
+    /// The programs the offered release carries as the device holds them (Read [15]); a door without them (a kernel before 2026-12-07, a test door) answers `NO_PROGRAMS`.
+    fn update_programs(&mut self) -> Result<Programs, DoorError> {
+        Err(NO_PROGRAMS.into())
+    }
+    /// A piece of a wanted program (Write [16]) at byte `at` of it, in order: the bytes of it the device holds after it.
+    fn update_program_piece(&mut self, _blake3: &[u8; 32], _at: u64, _bytes: &[u8]) -> Result<u64, DoorError> {
+        Err(NO_PROGRAMS.into())
     }
     /// The person's device log (Read [14], devlog.rs): one VSF document, answered while a person is attested on the device; a door without it (a kernel before the read, a test door) refuses.
     fn log(&mut self, _entries: u32) -> Result<Vec<u8>, DoorError> {
@@ -240,6 +270,13 @@ impl Door for LinkDoor {
     }
     fn programs(&mut self, n: u32) -> Result<(), DoorError> {
         self.rt.block_on(ferros_link::door::programs(&self.link, n)).map_err(link_err)
+    }
+    fn update_programs(&mut self) -> Result<Programs, DoorError> {
+        let p = self.rt.block_on(ferros_link::door::update_programs(&self.link)).map_err(link_err)?;
+        Ok(Programs { phase: p.phase, running: p.running, release: p.release, all: p.all, here: p.here, wanted: p.wanted.into_iter().map(|w| Wanted { blake3: w.blake3, size: w.size, got: w.got }).collect() })
+    }
+    fn update_program_piece(&mut self, blake3: &[u8; 32], at: u64, bytes: &[u8]) -> Result<u64, DoorError> {
+        self.rt.block_on(ferros_link::door::update_program_piece(&self.link, blake3, at, bytes)).map_err(link_err)
     }
     fn log(&mut self, entries: u32) -> Result<Vec<u8>, DoorError> {
         self.rt.block_on(ferros_link::door::log(&self.link, entries)).map_err(link_err)

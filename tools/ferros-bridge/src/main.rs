@@ -77,7 +77,7 @@ fn usage() {
     eprintln!("  send <hex>   Send hex bytes via PT transfer");
     eprintln!("  log          Stream bulk IN data from device to stdout");
     eprintln!("  reboot [fastboot]  Reboot device (default: normal, 'fastboot' for bootloader)");
-    eprintln!("  update <release.vsf> <boot.img> | status | drop  The A/B updater (production builds too): checked here, sent, checked by the device, approved on its attest screen; then `reboot`");
+    eprintln!("  update <release.vsf> <boot.img> <programs-dir> | status | drop  The A/B updater (production builds too): the image and the programs the device lacks (found in the directory by BLAKE3) checked here, sent, checked by the device, approved on its attest screen; then `reboot`");
     eprintln!("  reload <kernel>   Hot-reload kernel binary (ELF path, runs mkimg internally)");
     eprintln!("  install <kernel.signed>  Install signed kernel to UFS + stem entry");
     eprintln!("  ping [count]      Raw USB ping-pong test (no PT, default 256)");
@@ -146,7 +146,7 @@ async fn main() {
         // part list | dump <name> <out> | gpt <lu> <primary> <backup>: Android's partitions read block for block thru the development `diag lun`, for the per-unit backups (part.rs).
         "part" => part::cmd(&args[2..]).await,
         "door" => door::cmd(&args[2..]).await,
-        // update <release.vsf> <boot.img> | status | drop: the A/B updater thru the door, a production build's too (update.rs, docs/FLASHER.md "Updating while locked" (a)).
+        // update <release.vsf> <boot.img> <programs-dir> | status | drop: the A/B updater thru the door, a production build's too (update.rs, docs/FLASHER.md "Updating while locked" (a)).
         "update" => update::cmd(&args[2..]).await,
         // input tap|hold|swipe|drag|pinch|rotate|key|idle|shot|script …: fingers and keys in shown frames (input.rs, docs/INPUT-INJECT.md).
         "input" => input::cmd(&args[2..]).await,

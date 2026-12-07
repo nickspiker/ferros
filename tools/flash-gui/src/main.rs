@@ -1752,7 +1752,7 @@ impl FluorApp<G2t16> for App {
                         // `--running` stands in for the door's answer: the pretended device installed, on husky, running the commit its boot image in this release was built at (`same`) or the one named, its lock as `--lock` says.
                         if let (true, Device::Ferros, Some(c)) = (self.pretend, &self.device, self.pretend_running) {
                             let same = update::image_commit(&f.release, Some(&Board::husky()));
-                            self.running = Some(Ok(Running { commit: c.unwrap_or(same), installed: true, board: Some(Board::husky()), words: "pretended".into(), phase: 0, locked: self.pretend_locked }));
+                            self.running = Some(Ok(Running { commit: c.unwrap_or(same), installed: true, board: Some(Board::husky()), words: "pretended".into(), phase: 0, locked: self.pretend_locked, set: None }));
                         }
                         self.release = Some(f.release);
                         self.release_doc = Some(f.doc);

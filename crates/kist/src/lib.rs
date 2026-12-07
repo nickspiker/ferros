@@ -27,6 +27,8 @@ pub mod restart;
 pub mod native;
 /// The A/B updater's checks (docs/FLASHER.md "Updating while locked" (a)): the release against the ferros key, the boot image against the release, its AVB rollback index against the running image's, for the kernel, the installer and the bridge alike.
 pub mod update;
+/// The system's programs bound to the kernel they were released with (docs/FLASHER.md "The programs ride with the kernel"): kept once by BLAKE3, a set per boot slot, the boot's choice, the drop, for the kernel and the host tools alike.
+pub mod system;
 
 use alloc::string::String;
 use alloc::vec::Vec;

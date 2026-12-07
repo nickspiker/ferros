@@ -3,21 +3,59 @@
 //! - **The release** (tools/flash release.rs, the published shape): one VSF document Ed25519-signed with the ferros key, its signer `ke` in the header; section `release` (`channel`, `commit` the git SHA-1 as `hs`); one `artefact` section a file (`role`, `name`, `board`, `size`, `hash` the BLAKE3 as `hb`). The boot image is the artefact of role 2 for the board, exactly one.
 //! - **The image**: the whole boot partition as published, the AVB footer in its last 64 bytes (libavb `AvbFooter`: magic "AVBf", the vbmeta's offset at byte 20 and its size at 28, big-endian), the vbmeta there (libavb `AvbVBMetaImageHeader`: magic "AVB0", the rollback index at byte 112, big-endian u64, the rollback index location at byte 124, big-endian u32). Its length is the release's size and the partition's, its BLAKE3 the release's.
 //! - **The rollback index**: never below what the bootloader stored. That store is not readable from ferros (most likely the secure element's AVB app on these Titan M2 Pixels, reached only thru GSA's mailbox, which ferros does not speak; not proven), so the check is against a bound proven from what is readable: the running boot image's own index. A locked bootloader boots an image only when its index is at least the stored one, so the running image's index is at least the stored one, and an image at or above the running one is at or above the stored one. An unlocked bootloader enforces no index, and the same check holds the update to no downgrade. The running image's index unreadable is a refusal, never a guess.
-//! - **The approve** names the image: its request number is the first seven bytes of the image's BLAKE3 (ahau_core::approve `UPDATE`), so an approve given for one image never writes another.
+//! - **The programs** (docs/FLASHER.md "The programs ride with the kernel", 2026-12-07): the release's capsules for the board (role 3, `name` the process's vault name, `size`, `hash` the BLAKE3), every one of them handed over with the image and bound to its kernel (`system`). The boot artefact must name `built`, the commit its kernel stamps, which the set is bound to; a release with no capsule for the board is refused, so an update of the kernel alone is no longer taken.
+//! - **The approve** names the image and its programs: its request number is the first seven bytes of `approve_id` (ahau_core::approve `UPDATE`), the image's BLAKE3 and the set's id together, so an approve given for one update never writes another.
+
+use alloc::string::String;
+use alloc::vec::Vec;
 
 /// The release's role number for the whole boot partition (tools/flash release.rs `Role::Boot`).
 pub const ROLE_BOOT: u64 = 2;
+/// The release's role number for a system capsule (tools/flash release.rs `Role::Capsule`).
+pub const ROLE_CAPSULE: u64 = 3;
 
-/// What a release offers this board: the commit it was built from and its boot image.
+/// One of ferros's programs as a release names it: the process's vault name, the capsule's length and its BLAKE3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capsule {
+    pub name: String,
+    pub size: u64,
+    pub blake3: [u8; 32],
+}
+
+/// What a release offers this board: the commit it was built from, its boot image and its programs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
-    /// The ferros commit (git SHA-1, 20 bytes).
+    /// The ferros commit (git SHA-1, 20 bytes): the release's own, the tools'.
     pub commit: [u8; 20],
+    /// The commit the boot image's kernel was built at (the artefact's `built`): what that kernel stamps and what its programs are bound to.
+    pub built: [u8; 20],
     /// The channel was `production`.
     pub production: bool,
     /// The boot image's length in bytes and its BLAKE3.
     pub size: u64,
     pub blake3: [u8; 32],
+    /// The board's programs, in the release's order.
+    pub capsules: Vec<Capsule>,
+}
+
+impl Offer {
+    /// The set's id (`system::set_id`) of the programs it carries.
+    pub fn set_id(&self) -> [u8; 32] {
+        crate::system::set_id(&self.capsules)
+    }
+
+    /// What the approve names (`approve_id`).
+    pub fn approve_id(&self) -> [u8; 32] {
+        approve_id(&self.blake3, &self.set_id())
+    }
+}
+
+/// The approve's subject: the image's BLAKE3 and its programs' set id hashed together, so one number names both (ahau_core::approve `image_arg` takes its first seven bytes).
+pub fn approve_id(image: &[u8; 32], set: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("ferros 2026-12-07 update approve");
+    h.update(image);
+    h.update(set);
+    *h.finalize().as_bytes()
 }
 
 /// The release checked against the ferros key (`native::FERROS_KEY`) and read for `board`'s boot image (`husky`, `akita`). A production build takes only the production channel.
@@ -54,7 +92,27 @@ pub fn release_for(doc: &[u8], board: &str, production: bool, key: &[u8; 32]) ->
     }
     let size = a.uint("size").ok_or("the boot image's artefact has no `size`")?;
     let blake3 = a.bytes32("hash").ok_or("the boot image's artefact has no 32-byte `hash`")?;
-    Ok(Offer { commit, production: is_production, size, blake3 })
+    let built: [u8; 20] = a.bytes("built").and_then(|b| b.try_into().ok()).ok_or("the boot image names no 20-byte `built` commit, so its programs cannot be bound to its kernel (a release published before 2026-12-06)")?;
+    let mut capsules: Vec<Capsule> = Vec::new();
+    for s in sections.iter().filter(|s| s.name == "artefact" && s.uint("role") == Some(ROLE_CAPSULE) && s.text("board").is_none_or(|b| b == board)) {
+        let name = s.text("name").ok_or("a program's artefact has no `name`")?;
+        if !crate::system::name_ok(name) {
+            return Err("a program's name is not a vault name (lowercase letters, digits, - and _, up to 96)");
+        }
+        let c = Capsule { name: String::from(name), size: s.uint("size").ok_or("a program's artefact has no `size`")?, blake3: s.bytes32("hash").ok_or("a program's artefact has no 32-byte `hash`")? };
+        // Each name once (the set names a program by its name) and each capsule once (a program is received and kept by its BLAKE3).
+        if capsules.iter().any(|o| o.name == c.name) {
+            return Err("the release names a program twice");
+        }
+        if capsules.iter().any(|o| o.blake3 == c.blake3) {
+            return Err("the release names the same capsule under two names");
+        }
+        capsules.push(c);
+    }
+    if capsules.is_empty() {
+        return Err("the release carries none of ferros's programs for this board: an update of the kernel alone is not taken (docs/FLASHER.md \"The programs ride with the kernel\")");
+    }
+    Ok(Offer { commit, built, production: is_production, size, blake3, capsules })
 }
 
 /// An AVB vbmeta's rollback index and the location the bootloader keeps it under.
@@ -138,6 +196,7 @@ mod tests {
 
     const TEST_SEED: [u8; 32] = [9; 32];
     const COMMIT: [u8; 20] = [0xC0; 20];
+    const BUILT: [u8; 20] = [0xB1; 20];
 
     fn key() -> [u8; 32] {
         ed25519_dalek::SigningKey::from_bytes(&TEST_SEED).verifying_key().to_bytes()
@@ -147,25 +206,43 @@ mod tests {
         VsfType::a(vsf::Ascii::checked("text", s))
     }
 
-    /// A release as tools/flash release.rs writes one: `release` (channel, commit), one `artefact` a file, signed over the whole file.
+    /// A release as tools/flash release.rs writes one: `release` (channel, commit), one `artefact` a file, signed over the whole file. A boot image (role 2) names `built`; `progs` adds each board's programs (role 3) as named.
     fn release_doc(seed: &[u8; 32], channel: &str, files: &[(u64, &str, &[u8])]) -> Vec<u8> {
+        release_with(seed, channel, files, &[("husky", "init", b"init code"), ("akita", "init", b"init code"), ("husky", "display", b"display code"), ("akita", "display", b"display code")])
+    }
+
+    fn release_with(seed: &[u8; 32], channel: &str, files: &[(u64, &str, &[u8])], progs: &[(&str, &str, &[u8])]) -> Vec<u8> {
         let public = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes();
         let mut s = VsfSection::new("release");
         s.add_field("channel", a(channel));
         s.add_field("commit", VsfType::hs(COMMIT.to_vec()));
         let mut b = vsf::VsfBuilder::new().add_section_direct(s).signature_ed25519(public, [0; 64]);
-        for (role, board, bytes) in files {
+        let art = |role: u64, name: &str, board: &str, bytes: &[u8]| {
             let mut s = VsfSection::new("artefact");
-            s.set_uint("role", *role);
-            s.add_field("name", a("boot"));
+            s.set_uint("role", role);
+            s.add_field("name", a(name));
             if !board.is_empty() {
                 s.add_field("board", a(board));
             }
             s.set_uint("size", bytes.len() as u64);
             s.add_field("hash", VsfType::hb(blake3::hash(bytes).as_bytes().to_vec()));
-            b = b.add_section_direct(s);
+            if role == ROLE_BOOT {
+                s.add_field("built", VsfType::hs(BUILT.to_vec()));
+            }
+            s
+        };
+        for (role, board, bytes) in files {
+            b = b.add_section_direct(art(*role, "boot", board, bytes));
+        }
+        for (board, name, bytes) in progs {
+            b = b.add_section_direct(art(ROLE_CAPSULE, name, board, bytes));
         }
         vsf::verification::sign_file(b.build().unwrap(), seed).unwrap()
+    }
+
+    /// The programs `release_doc` names for husky, as the offer reads them.
+    fn husky_programs() -> Vec<Capsule> {
+        [("init", &b"init code"[..]), ("display", &b"display code"[..])].iter().map(|(n, b)| Capsule { name: String::from(*n), size: b.len() as u64, blake3: *blake3::hash(b).as_bytes() }).collect()
     }
 
     /// A partition image of `blocks` 4 KiB blocks with a vbmeta at the start of its last block's predecessor and the footer in its last 64 bytes, as avb-footer lays one out.
@@ -191,8 +268,12 @@ mod tests {
         let img = image(4, 7, 1, 0x11);
         let doc = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img), (ROLE_BOOT, "akita", b"other"), (0, "", b"tool")]);
         let o = release_for(&doc, "husky", true, &key()).unwrap();
-        assert_eq!(o, Offer { commit: COMMIT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes() });
+        assert_eq!(o, Offer { commit: COMMIT, built: BUILT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes(), capsules: husky_programs() });
         assert_eq!(release_for(&doc, "akita", true, &key()).unwrap().size, 5);
+        // A program with no board is every board's, beside the board's own.
+        let doc = release_with(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)], &[("husky", "init", b"i"), ("", "ramps", b"r"), ("akita", "map", b"m")]);
+        let names: Vec<String> = release_for(&doc, "husky", true, &key()).unwrap().capsules.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["init", "ramps"]);
         assert_eq!(release_for(&doc, "shiba", true, &key()), Err("the release has no boot image for this board"));
     }
 
@@ -212,6 +293,27 @@ mod tests {
         let two = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img), (ROLE_BOOT, "husky", &img)]);
         assert_eq!(release_for(&two, "husky", true, &key()), Err("the release names two boot images for this board"));
         assert_eq!(release_for(b"not a release", "husky", true, &key()), Err("the release's header does not decode"));
+    }
+
+    /// The programs' refusals (2026-12-07): none for the board (an update of the kernel alone), a name twice, the same capsule under two names, a name that is not a vault name, a boot image naming no `built`. And the approve's subject moves with the image and with any program.
+    #[test]
+    fn programs_refused() {
+        let img = image(4, 7, 1, 0x11);
+        let none = release_with(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)], &[("akita", "init", b"i")]);
+        assert!(release_for(&none, "husky", true, &key()).unwrap_err().contains("an update of the kernel alone is not taken"));
+        let twice = release_with(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)], &[("husky", "init", b"i"), ("", "init", b"j")]);
+        assert_eq!(release_for(&twice, "husky", true, &key()), Err("the release names a program twice"));
+        let same = release_with(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)], &[("husky", "init", b"i"), ("husky", "map", b"i")]);
+        assert_eq!(release_for(&same, "husky", true, &key()), Err("the release names the same capsule under two names"));
+        let dotted = release_with(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)], &[("husky", "gpu.fw", b"i")]);
+        assert!(release_for(&dotted, "husky", true, &key()).unwrap_err().contains("not a vault name"));
+        let o = release_for(&release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)]), "husky", true, &key()).unwrap();
+        let mut other = o.clone();
+        other.capsules[1].blake3[0] ^= 1;
+        assert_ne!(o.approve_id(), other.approve_id());
+        let mut moved = o.clone();
+        moved.blake3[0] ^= 1;
+        assert_ne!(o.approve_id(), moved.approve_id());
     }
 
     #[test]
@@ -236,7 +338,7 @@ mod tests {
     #[test]
     fn image_checks() {
         let img = image(4, 7, 1, 0x22);
-        let offer = Offer { commit: COMMIT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes() };
+        let offer = Offer { commit: COMMIT, built: BUILT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes(), capsules: husky_programs() };
         let part = img.len() as u64;
         assert_eq!(check(&offer, &img, part, Rollback { index: 7, location: 1 }), Ok(Rollback { index: 7, location: 1 }));
         assert_eq!(check(&offer, &img, part, Rollback { index: 3, location: 1 }), Ok(Rollback { index: 7, location: 1 }));
