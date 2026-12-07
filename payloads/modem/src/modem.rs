@@ -1919,6 +1919,9 @@ fn ring_doorbell(v: u32) -> bool {
     true
 }
 
+/// Sends given up because the CP left AP2CP_WAKEUP unanswered for the whole second (`ap_wake`), for the service's state line and its line at a CP's crash.
+pub static WAKES_UNANSWERED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Before the AP sends: with the link down, AP2CP_WAKEUP high, the CP's CP2AP_WAKEUP awaited (up to a second: s5100_try_gpio_cp_wakeup and the CP's answer), and the link resumed. Then the send may ring the doorbell.
 fn ap_wake() -> Result<(), alloc::string::String> {
     if !LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) {
@@ -1928,6 +1931,7 @@ fn ap_wake() -> Result<(), alloc::string::String> {
     let t0 = now();
     while !CP2AP_WAKEUP.get() {
         if since_us(t0) > 1_000_000 {
+            WAKES_UNANSWERED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return Err(alloc::format!("the CP did not raise CP2AP_WAKEUP"));
         }
         nap();
@@ -2440,6 +2444,9 @@ struct Online {
     idle_since: Option<u64>,
     /// Link suspends (STATE).
     suspends: u32,
+    /// When the link was last suspended and last resumed, in counter ticks (None: not yet), for the line at a CP's crash.
+    suspended_at: Option<u64>,
+    resumed_at: Option<u64>,
     /// UL packets still to log by shape (TRACE sets both).
     ul_log: u32,
     /// The control block (docs/RADIO-CONTROLS.md), looked at every pass: its generation when last looked at (None: not yet), the re-register count last acted on (None: not yet seen, the first look only records it), and when the radio goes back on after a re-register's off.
@@ -3042,6 +3049,8 @@ impl Online {
             link_acks: 0,
             idle_since: None,
             suspends: 0,
+            suspended_at: None,
+            resumed_at: None,
             ul_log: 0,
             ctl_gen: None,
             rereg_seen: None,
@@ -3091,6 +3100,7 @@ impl Online {
             match resume() {
                 Ok(()) => {
                     self.link_acks += 1;
+                    self.resumed_at = Some(now());
                     if self.dl_log > 0 {
                         line(rep, alloc::format!("t={} ms: link resumed in A#{} us\n", since_us(self.t0) / 1000, since_us(t1)));
                     }
@@ -3117,6 +3127,7 @@ impl Online {
                 suspend();
                 self.idle_since = None;
                 self.suspends += 1;
+                self.suspended_at = Some(now());
                 if self.dl_log > 0 {
                     line(rep, alloc::format!("t={} ms: CP idle: link down\n", since_us(self.t0) / 1000));
                 }
@@ -3135,6 +3146,14 @@ impl Online {
                 line(rep, alloc::format!("  CRASH_EXIT: the CP gave up\n"));
                 return false;
             }
+        }
+        // PHONE_ACTIVE fallen while online is the CP's crash or its own reset, as Android's driver takes it (modem_ctrl_s5100.c `cp_active_handler`: the line low with the modem online is a crash exit), whatever cp2ap_msg says: the pass ends the service and main.rs brings the CP down and up again.
+        // The Pro, 2026-12-07, release Ter: the line fell A#22746 ms after the handshake with cp2ap_msg still G#83, the service stayed online with its call marked up, and every send of the next hour ended "the CP did not raise CP2AP_WAKEUP", so no packet left the device and a fresh install's restore brought no capsule.
+        // Outside the logged changes' count of 32, and in the flash log with what the link was doing, which the console of that boot no longer held: why the CP crashed is not known yet.
+        if self.last.2 && !now_s.2 {
+            let ago = |t: Option<u64>| t.map_or(alloc::string::String::from("never"), |t| alloc::format!("A#{} ms before", since_us(t) / 1000));
+            crate::hw::keep(&alloc::format!("modem: t={} ms: PHONE_ACTIVE fell with the service online: the CP crashed or reset itself; the service ends and the CP is brought up again. cp2ap_msg G#{:X} cp2ap_status G#{:X}; link down {}, CP2AP_WAKEUP {}, AP2CP_WAKEUP {}; link suspends A#{} (the last {}), acknowledgements A#{} (the last resume {}), sends the CP's wakeup line left unanswered A#{}, doorbells refused A#{}; DL packets A#{}, UL sent A#{}, refused full A#{}; raw rx A#{}/A#{} fmt rx A#{}/A#{} raw tx A#{}/A#{} fmt tx A#{}/A#{} (head/tail)", since_us(t0) / 1000, now_s.0, now_s.1, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) as u8, CP2AP_WAKEUP.get() as u8, AP2CP_WAKEUP.get() as u8, self.suspends, ago(self.suspended_at), self.link_acks, ago(self.resumed_at), WAKES_UNANSWERED.load(core::sync::atomic::Ordering::Relaxed), DOORBELLS_REFUSED.load(core::sync::atomic::Ordering::Relaxed), self.packets, self.ul_sent, self.ul_full, rd(RXQ_HEAD), rd(RXQ_TAIL), rd(FMT_RXQ_HEAD), rd(FMT_RXQ_TAIL), rd(TXQ_HEAD), rd(TXQ_TAIL), rd(FMT_TXQ_HEAD), rd(FMT_TXQ_TAIL)));
+            return false;
         }
         self.last = now_s;
         if probe == SERVICE {
@@ -3572,6 +3591,8 @@ fn up_phases(rep: &mut Vec<u8>, marks: &mut Vec<(&'static str, u64)>) -> bool {
     if !link(rep) || !endpoint(rep) {
         return false;
     }
+    // The link is this bring-up's own, trained just now: a service that ended with its link suspended (a CP that crashed while idle, a RESTART asked then) left `LINK_DOWN` set, which only `resume` cleared, and `ring_doorbell` would refuse the ROM stage's doorbell, the link cycle's acknowledgement and the handshake's commands, so no bring-up after it could end.
+    LINK_DOWN.store(false, core::sync::atomic::Ordering::Relaxed);
     marks.push(("link up", now()));
     rom_boot(rep);
     if rd(BOOT_STAGE) != 0x3FFF {
@@ -3732,7 +3753,7 @@ pub fn state(rep: &mut Vec<u8>) {
             Some(o) => {
                 let reg = |k: usize| o.reg_last[k].map(|s| hexs(&|i| s[i as usize], 4)).unwrap_or_else(|| alloc::string::String::from("unknown"));
                 line(rep, alloc::format!("up A#{} s; PS registration ch A#245 {}, ch A#246 {}\n", since_us(o.t0) / 1_000_000, reg(0), reg(1)));
-                line(rep, alloc::format!("lines: AP2CP_WAKEUP {} CP2AP_WAKEUP {} AP_ACTIVE {} PHONE_ACTIVE {}; link acknowledgements sent A#{}, link suspends A#{}, link down now {}, doorbells refused (the link not carrying them) A#{}\n", AP2CP_WAKEUP.get() as u8, CP2AP_WAKEUP.get() as u8, AP_ACTIVE.get() as u8, PHONE_ACTIVE.get() as u8, o.link_acks, o.suspends, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) as u8, DOORBELLS_REFUSED.load(core::sync::atomic::Ordering::Relaxed)));
+                line(rep, alloc::format!("lines: AP2CP_WAKEUP {} CP2AP_WAKEUP {} AP_ACTIVE {} PHONE_ACTIVE {}; link acknowledgements sent A#{}, link suspends A#{}, link down now {}, doorbells refused (the link not carrying them) A#{}, sends the CP's wakeup line left unanswered A#{}\n", AP2CP_WAKEUP.get() as u8, CP2AP_WAKEUP.get() as u8, AP_ACTIVE.get() as u8, PHONE_ACTIVE.get() as u8, o.link_acks, o.suspends, LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) as u8, DOORBELLS_REFUSED.load(core::sync::atomic::Ordering::Relaxed), WAKES_UNANSWERED.load(core::sync::atomic::Ordering::Relaxed)));
                 if !LINK_DOWN.load(core::sync::atomic::Ordering::Relaxed) {
                     line(rep, alloc::format!("link: ltssm G#{:X}, RC link control/status G#{:X}, msi status G#{:X}\n", rd(ELBI + 0x2C8), rd(DBI + 0x80), rd(DBI + 0x830)));
                 }

@@ -94,3 +94,22 @@ Today's fixes cover the capsule refetch, native kists by warrant, NFC tags, the 
 - The memory note identity_restores_the_device lists WiFi networks in the space; no kind carries them (fgtw space/kinds.rs `ALL`).
 - kernel notify.rs says a note follows the person and the fleet clears it on every device; nothing carries notes between devices.
 - IDENTITY-SPACE.md "Built" says fgtw-bootstrap's space slot is not deployed; the run of 2026-11-18 pulled 48 facts from fgtw.org, so it is.
+
+## The Pro, 2026-12-07, release Ter: A#14 capsules asked for, none back
+
+Read from the device's two logs, the code and the public host; nothing run on a device.
+
+- **The cause.** The cellular modem's CP crashed or reset itself A#22746 ms after its handshake, a few seconds into the first capsule's download (Kuaha, A#14175427 bytes): PHONE_ACTIVE fell and came back 4 s later with cp2ap_msg still G#83. The modem driver logged the line and went on: only CRASH_EXIT in cp2ap_msg ended its service. For the next hour every send ended "the CP did not raise CP2AP_WAKEUP", the call stayed marked up, ip kept routing to it, and no packet left the device ("tcp ... never opened", "DNS: AAAA no answer", "fgtw.org did not answer").
+- **The 65 to 90 s between failures** is the stower's own stall (payloads/kists net.rs `STALL_S`, 32 s) twice a capsule, once for its developer's entry and once for the capsule, each on a connection that never opened, plus ip's resolver giving up after 7 to 9 s when the cached address had aged.
+- **Fixed in the modem driver** (payloads/modem modem.rs): PHONE_ACTIVE fallen with the service online ends the service, as Android's driver takes that line, and main.rs brings the CP down and up again; the line is kept in the flash log with what the link was doing (suspends, the last suspend and resume, unanswered wakeups, the rings' cursors), since why the CP crashed is not known. A bring-up clears `LINK_DOWN`: a service that ended with its link suspended left it set, and every doorbell of the next bring-up would have been refused.
+- **Fixed in the stower** (net.rs `lost`, ferros_kist::fetch `ended`): a connection that never opened is "no network (why A#1)", not "the download broke off (why A#11)".
+- **Keep and Depth, "it is not where it is kept (why A#2)":** both of their fetches (the entry, the capsule by its BLAKE3) were answered with kists.fgtw.org's 404 page (A#27150 bytes of body, the A#27374 bytes ip counted); neither name is in `kists.vsf`. They were never published there, and the person's list names no other source that has them.
+- **The host is sound:** `kists.vsf` A#102459 bytes, Kuaha's capsule whole in 0.8 s with its BLAKE3 right, its entry A#10069 bytes, byte ranges answered (206), a reader held to 16 KiB/s still fed after 50 s.
+- **Not regressed since Zil:** payloads/modem, payloads/ip and the TCP and DNS crates are unchanged since 2026-11-27.
+
+Open, for the owner:
+
+0. **A failed restore is not tried again until the space moves or the page opens** (`restore_pass`'s rounds). A capsule lost to the network stays lost after the link returns. A doorbell exists (ip op 11's flags), but ip holds eight watches and answers the oldest when a ninth comes, so one more watcher needs the count of those held on a running device first; fgtw, which already watches, could ring the stower instead.
+1. **A broken download starts over.** The stower asks for no byte range and keeps nothing of a capsule that broke; the host answers ranges.
+2. **PHONE_ACTIVE has no interrupt line** in the driver's grants (the kernel adds the MSI and CP2AP_WAKEUP): the fall is seen at the next service pass, every 2 s with the screen on and up to 64 s in the dark, and a fall and rise inside that is missed. A wakeup the CP leaves unanswered is counted and said, and ends nothing.
+3. **Why the CP crashed.** The next one leaves "PHONE_ACTIVE fell with the service online" in the flash log: whether the link was suspended, how long after the last suspend or resume, and whether frames waited in the rings.

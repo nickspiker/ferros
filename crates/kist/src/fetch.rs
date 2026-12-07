@@ -367,6 +367,12 @@ impl Intake {
     }
 }
 
+/// How a connection that brought no whole response is told (payloads/kists net.rs `transfer`): None when it never opened, which is the network (no packet reached a server, or none came back) and no download at all; else `reason`, a transfer that broke.
+/// The Pro, 2026-12-07: its cellular modem had stopped carrying packets, every connection waited out its 32 s without opening, and each restore ended "the download broke off" where "no network" was the truth.
+pub fn ended(opened: bool, reason: &'static str) -> Option<&'static str> {
+    if opened { Some(reason) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -374,6 +380,15 @@ mod tests {
     use alloc::string::String;
     use alloc::vec;
     use fgtw::pq::FleetSigner;
+
+    /// A connection that never opened is the network's failure, not a broken download; one that opened and then fell silent or failed keeps its reason.
+    #[test]
+    fn a_connection_never_opened_is_the_network() {
+        assert_eq!(ended(false, "the server stopped sending"), None);
+        assert_eq!(ended(false, "the connection failed"), None);
+        assert_eq!(ended(true, "the server stopped sending"), Some("the server stopped sending"));
+        assert_eq!(ended(true, "the connection failed"), Some("the connection failed"));
+    }
 
     #[test]
     fn urls_split() {

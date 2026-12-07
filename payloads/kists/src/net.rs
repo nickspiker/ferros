@@ -14,12 +14,20 @@ const RECV_MOST: usize = 1 << 16;
 /// Why a GET did not bring its body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fail {
-    /// No address, no DNS server, the name not found, or no connection free.
+    /// No address, no DNS server, the name not found, no connection free, or a connection that never opened (`lost`).
     Network,
     /// The server answered without it (any status but 200: the status).
     Missing(u16),
     /// The transfer broke, or the caller stopped it (its reason).
     Broken(&'static str),
+}
+
+/// A connection that failed or fell silent: the network when it never opened, else a transfer that broke for `reason` (ferros_kist::fetch `ended`, tested on the host).
+fn lost(opened: bool, reason: &'static str) -> Fail {
+    match ferros_kist::fetch::ended(opened, reason) {
+        Some(r) => Fail::Broken(r),
+        None => Fail::Network,
+    }
 }
 
 fn ask(cap: u64, req: &[u8], out: &mut [u8]) -> u64 {
@@ -110,6 +118,8 @@ fn transfer(cap: u64, h: u16, host: &str, path: &str, head: &mut impl FnMut(&Res
     hold[4..8].copy_from_slice(&(RECV_MOST as u32).to_be_bytes());
     // The state ip answered last: a held receive is also answered when it changes (the connection opened).
     let mut was = 1u8;
+    // Whether the connection ever opened (ip's state 2 or 3, or data from it): one that never did reached no server.
+    let mut opened = false;
     loop {
         // What the send buffer has not taken yet, each pass until it is all out.
         if sent < total {
@@ -132,6 +142,7 @@ fn transfer(cap: u64, h: u16, host: &str, path: &str, head: &mut impl FnMut(&Res
         // WHY: the length is ip's, at most what the buffer took.
         let n = (n as usize).min(out.len());
         let state = out[0];
+        opened |= n > 1 || state == 2 || state == 3;
         if n > 1 {
             resp.feed(&out[1..n], body).map_err(|e| if resp.status != 0 && resp.status != 200 { Fail::Missing(resp.status) } else { Fail::Broken(e) })?;
             if !headed && resp.body.is_some() {
@@ -146,7 +157,7 @@ fn transfer(cap: u64, h: u16, host: &str, path: &str, head: &mut impl FnMut(&Res
         match state {
             // The peer closed and nothing is left: whole, or not.
             3 => return resp.closed().map_err(Fail::Broken),
-            4 => return Err(Fail::Broken("the connection failed")),
+            4 => return Err(lost(opened, "the connection failed")),
             5 => return Err(Fail::Broken("the connection is gone")),
             _ => {}
         }
@@ -156,7 +167,7 @@ fn transfer(cap: u64, h: u16, host: &str, path: &str, head: &mut impl FnMut(&Res
         }
         // Nothing came for the whole wait: the server stopped sending. With the request still going out (ip's send buffer full), a moment before more of it.
         if hold[3] != 0 {
-            return Err(Fail::Broken("the server stopped sending"));
+            return Err(lost(opened, "the server stopped sending"));
         }
         pause();
     }

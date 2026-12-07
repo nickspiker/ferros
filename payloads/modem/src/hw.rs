@@ -125,6 +125,11 @@ pub fn log(s: &str) {
     say(b"\n");
 }
 
+/// A line to the console and the flash log too (`ferros_sys::console_flash`): the few lines a reset or a full console must not take with them (a CP's crash).
+pub fn keep(s: &str) {
+    ferros_sys::console_flash(unsafe { GRANTS }, s.as_bytes());
+}
+
 /// Bytes to the console, a line at a time within the kernel's 4 KiB a call.
 pub fn say(b: &[u8]) {
     for c in b.chunks(1 << 11) {
