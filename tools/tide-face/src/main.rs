@@ -1,6 +1,7 @@
 //! tide-face: the tide puck's face rendered on the host (docs/PUCKS.md "The tide puck"), to look at it without a device and to set it beside the owner's tide widget (inksurf tide-widget).
 //! The square is drawn as the puck draws it (ferros_faces::tide::paint), then trimmed by the circle's C¹ edge over black, as the display trims it on the deck, and written as one Display plane, VSF RGB, gamma2tanh at 16 bits (tools/screencap's form; tools/vsf2web makes it a web image).
 //! Usage: tide-face <station.tide.vsf> <lat> <lon> <year> <month> <day> <hour> <minute> [--d 600] [--base 10|12|16] [--zone seconds east] [--large] [--turn degrees] --out <face.vsf>
+//! With `calendar` in place of the station: the calendar puck's face (ferros_faces::calendar::paint) at that place and moment instead.
 //! The moment is UTC on the command line and Eagle time from there on.
 
 use ferros_faces::tide::{paint, scale, Cache, Chart};
@@ -39,26 +40,33 @@ fn main() {
     let (Some(out), [station, lat, lon, y, mo, da, h, mi]) = (out, pos.as_slice()) else {
         die("usage: tide-face <station.tide.vsf> <lat> <lon> <year> <month> <day> <hour> <minute> [--d 600] [--base 12] [--zone seconds] [--large] [--turn degrees] --out <face.vsf>");
     };
-    let doc = std::fs::read(station).unwrap_or_else(|e| die(format!("{station}: {e}")));
-    let (s, _) = Station::parse(&doc).unwrap_or_else(|e| die(format!("{station}: {e:?}")));
-    let (tide, _) = s.tide();
     let place = ferros_sky::Place::deg(num(lat, "lat"), num(lon, "lon"));
     // UTC on the command line to Eagle seconds: days from 1970 by the civil calendar, then the Eagle epoch.
     let days = ferros_tide::days_from_civil(num(y, "year"), num(mo, "month"), num(da, "day"));
     let unix = days * 86400 + num::<i64>(h, "hour") * 3600 + num::<i64>(mi, "minute") * 60;
     let now = ferros_tide::eagle_from_unix(unix);
     let mut glyphs = ferros_glyphs::Glyphs::with_arena(ferros_glyphs::FONT, 1 << 15).unwrap_or_else(|| die("the typeface does not load"));
-    let chart = Chart { tide: &tide, scale: scale(&tide), place, now, zone, base, station: large.then_some((s.name.as_str(), 3200.)) };
     let mut px = vec![0u64; d * d];
-    let mut cache = Cache::new();
     let rad = turn.to_radians();
-    let t0 = Instant::now();
-    paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut cache, &mut glyphs);
-    let first = t0.elapsed();
-    px.fill(0);
-    let t1 = Instant::now();
-    paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut cache, &mut glyphs);
-    let again = t1.elapsed();
+    let (name, first, again) = if station == "calendar" {
+        let chart = ferros_faces::calendar::Chart { now, zone, base, place: Some(place) };
+        let t0 = Instant::now();
+        ferros_faces::calendar::paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut glyphs);
+        ("calendar".to_string(), t0.elapsed(), t0.elapsed())
+    } else {
+        let doc = std::fs::read(station).unwrap_or_else(|e| die(format!("{station}: {e}")));
+        let (s, _) = Station::parse(&doc).unwrap_or_else(|e| die(format!("{station}: {e:?}")));
+        let (tide, _) = s.tide();
+        let chart = Chart { tide: &tide, scale: scale(&tide), place, now, zone, base, station: large.then_some((s.name.as_str(), 3200.)) };
+        let mut cache = Cache::new();
+        let t0 = Instant::now();
+        paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut cache, &mut glyphs);
+        let first = t0.elapsed();
+        px.fill(0);
+        let t1 = Instant::now();
+        paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut cache, &mut glyphs);
+        (s.name.clone(), first, t1.elapsed())
+    };
     // Trimmed by the circle's edge over black: the light over black of an α + darkness pixel is α − darkness (memory feedback_darkness_space), a g2t code already.
     let r = d as f32 * 0.5;
     let mut samples = vec![0u16; 3 * d * d];
@@ -75,9 +83,9 @@ fn main() {
         }
     }
     let mut plane = Plane::encoded("display", "puck", d, d, Primaries::Vsf, Encoding::Gamma2Tanh, BitPackedTensor::pack(16, vec![3, d, d], &samples));
-    plane.name = "tide".into();
-    let v = Visual { title: "ferros tide puck".into(), text: "The tide puck's square, trimmed to its circle over black.".into(), planes: vec![plane], ..Default::default() };
+    plane.name = name.clone().into();
+    let v = Visual { title: format!("ferros {name} puck"), text: "The puck's square, trimmed to its circle over black.".into(), planes: vec![plane], ..Default::default() };
     let file = v.write().unwrap_or_else(|e| die(format!("visual: {e:?}")));
     std::fs::write(&out, &file).unwrap_or_else(|e| die(format!("{out}: {e}")));
-    println!("{out}: {} at {d} px, base {base}, the year and the face in {} ms, the face again in {} ms", s.name, first.as_millis(), again.as_millis());
+    println!("{out}: {name} at {d} px, base {base}, the year and the face in {} ms, the face again in {} ms", first.as_millis(), again.as_millis());
 }

@@ -45,6 +45,10 @@ path = "src/timer.rs"
 name = "puck_depth"
 path = "src/depth.rs"
 
+[[bin]]
+name = "puck_calendar"
+path = "src/calendar.rs"
+
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
 ferros_heap = { path = "../../crates/heap", features = ["process"] }

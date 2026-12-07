@@ -2,7 +2,7 @@
 # ferros's own pucks as kists (docs/PUCKS.md; owner, 2026-11-17: "plus a tide puck", "GPS, compass, shit that's useful! Pucks! I'm DOWN!"; 2026-11-20 the thermometer; 2026-11-28 the battery and the timer; 2026-12-02 the depth puck): tide, sun, moon, compass, GPS, weather, the thermometer, the battery, the timer and depth, each built masked (tools/ferros-masked-build.sh: the network stower refuses native code) and signed by the ferros project key with every egg (kistcat kist), since ferros is a commons and its own pucks are ferros's (memory kist_keys_follow_ownership; KISTS.md "Whose key signs a kist").
 # Each capsule declares `puck` (its circle: never asked) and `gps` (its place, asked once, default off); the weather `udp` as well; the thermometer `puck` alone (its mailbox is open to all: owner, 2026-11-20), the battery `puck` alone (the facts are anyone's), and the timer `puck` alone (its state is in its own vault domain). Written to $OUT/<name>.capsule.vsf.
 # Not stowed by this script: a device runs a puck only after its display, map, init, kists and kernel know pucks (PUCKS.md "What changes on the device"); stow each with `cargo run -p ferros-send -- send <capsule>` once those are on the device.
-# The options are each puck's identity across versions (ORACLE.md section 5: minted once, 2026-11-17, kept; the battery's 2026-11-28, blake3 of "ferros puck battery", and the timer's the same day, blake3 of "ferros puck timer"; the depth puck's 2026-12-02, blake3 of "ferros puck depth"); never change them. Raise --version with every capsule published.
+# The options are each puck's identity across versions (ORACLE.md section 5: minted once, 2026-11-17, kept; the battery's 2026-11-28, blake3 of "ferros puck battery", and the timer's the same day, blake3 of "ferros puck timer"; the depth puck's 2026-12-02, blake3 of "ferros puck depth"; the calendar's 2026-12-06, blake3 of "ferros puck calendar"); never change them. Raise --version with every capsule published.
 # Environment: FERROS_PROJECT_KEY (default keys/ferros.key.vsf, label FERROS_PROJECT; the path is passed, the key never leaves kistcat's process), OUT (default target/kists), and the masked build's FERROS_REPO, FERROS_MASKED_OUT and FERROS_MASK for a build from a worktree.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,6 +23,7 @@ pucks=(
     "Battery|puck_battery|bc974417c04be4f3ee7a8ca423a2492529cea089c2860ad2d4de7be4fbecfa9e"
     "Timer|puck_timer|8332ee5dc9f6cd5c529e4d73d3f10bc5770a49cd5b6b9969a2aebc5543fc0f65"
     "Depth|puck_depth|43b4900c2a3df4159958a84925c4bdb03b26480904408671a0abd7f35e60dee3|camera|the distances its laser ranger measures, while you look"
+    "Calendar|puck_calendar|dc0b6618960a1828c6161e37e25242eaa610cefda02770f82467f897b6e8c318|gps|the daylight on each day where you are"
 )
 for p in "${pucks[@]}"; do
     IFS='|' read -r name bin option rest <<< "$p"
