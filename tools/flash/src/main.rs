@@ -720,7 +720,18 @@ fn log_cmd(a: &[String]) {
             };
             send(&path);
         }
-        _ => die("log show <run.log.vsf> | log report <run.log.vsf> <out.vsf> | log send [run.log.vsf]"),
+        // The device's own log thru its door (a person attested on it), kept beside the runs (devlog.rs): the window's "Save device log".
+        #[cfg(feature = "usb")]
+        (Some("device"), n) => {
+            let n = n.map(|n| n.parse::<u32>().unwrap_or_else(|_| die("log device [entries]"))).unwrap_or(ferros_flash::devlog::ENTRIES);
+            let mut door = ferros_flash::door::LinkDoor::open().unwrap_or_else(|e| match e {
+                ferros_flash::door::DoorError::Said(why) => die(why),
+                ferros_flash::door::DoorError::Silent(secs) => die(format!("no ferros device answered in A#{secs} s")),
+            });
+            let s = ferros_flash::devlog::save(&mut door, &runlog::default_dir(), n, vsf::eagle_time_oscillations()).unwrap_or_else(|e| die(e));
+            println!("{}: the device's log, A#{} bytes (`ferros-bridge log-render` shows it)", s.path.display(), s.size);
+        }
+        _ => die("log show <run.log.vsf> | log report <run.log.vsf> <out.vsf> | log send [run.log.vsf] | log device [entries]"),
     }
 }
 

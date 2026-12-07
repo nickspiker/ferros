@@ -8,7 +8,8 @@
 //! - `death`: a process's end or the kernel's as typed fields (message, place, call chain), carried in the entry and in what `diag log` answers;
 //! - `ring`: the flash ring the kernel keeps it in, its head found by the chain, a torn last write skipped;
 //! - `preboot`: the RAM buffer that holds entries made before the ledger can seal them;
-//! - `view`: the documents `diag log` answers with (an entry opened, a finding, the ring's state) and their render.
+//! - `view`: the documents `diag log` answers with (an entry opened, a finding, the ring's state) and their render;
+//! - `devlog`: the device's own log for its person (the console and the system entries in one document, the person's words left out), what a production build answers over USB while a person is attested.
 
 #![no_std]
 
@@ -23,6 +24,8 @@ pub mod ewe;
 pub mod category;
 #[cfg(feature = "ring")]
 pub mod death;
+#[cfg(feature = "ring")]
+pub mod devlog;
 #[cfg(feature = "ring")]
 pub mod entry;
 #[cfg(feature = "ring")]

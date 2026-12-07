@@ -148,6 +148,10 @@ pub trait Door {
     fn update_state(&mut self) -> Result<UpdateState, DoorError> {
         Err("this door has no A/B updater".into())
     }
+    /// The person's device log (Read [14], devlog.rs): one VSF document, answered while a person is attested on the device; a door without it (a kernel before the read, a test door) refuses.
+    fn log(&mut self, _entries: u32) -> Result<Vec<u8>, DoorError> {
+        Err("this door has no log read".into())
+    }
     /// How many capsules are about to be stored (Write [13]), for the device's line under its ring; a door without it (a kernel before the op, a test door) takes it as said.
     fn programs(&mut self, _n: u32) -> Result<(), DoorError> {
         Ok(())
@@ -236,5 +240,8 @@ impl Door for LinkDoor {
     }
     fn programs(&mut self, n: u32) -> Result<(), DoorError> {
         self.rt.block_on(ferros_link::door::programs(&self.link, n)).map_err(link_err)
+    }
+    fn log(&mut self, entries: u32) -> Result<Vec<u8>, DoorError> {
+        self.rt.block_on(ferros_link::door::log(&self.link, entries)).map_err(link_err)
     }
 }

@@ -4,7 +4,7 @@
 //
 //   pt_send(link, data), pt_recv(link) → Vec<u8>: ferros-link's (tools/ferros-link, shared with ferros-send), the DATA blast each way
 //
-// ledger.rs ── the flash log: `diag log` rendered (`--raw` its VSF documents), log-render <file>, log-legacy <out> [--erase] (the old text log converted once)
+// ledger.rs ── the flash log: `diag log` rendered (`--raw` its VSF documents), log-render <file>, log-legacy <out> [--erase] (the old text log converted once), log kept [n] [out] (the person's device log thru the door)
 //
 // deaths.rs ── deaths [n]: the flash log's recent deaths (`diag "log deaths"`), each frame named from its process's ELF (addr2line)
 //
@@ -68,7 +68,8 @@ fn usage() {
     eprintln!("  status       Check if device is connected");
     eprintln!("  diag         Retrieve boot diagnostics from device");
     eprintln!("  diag log [--raw] | diag \"log <n>\"  The flash log's newest entries (256 or n) as lines; --raw writes its VSF documents");
-    eprintln!("  log-render <file.vsf>  A saved `diag log --raw` answer or a converted old log, as lines");
+    eprintln!("  log-render <file.vsf>  A saved `diag log --raw` answer, a converted old log or a device log, as lines");
+    eprintln!("  log kept [n] [out.vsf]  The device's own log thru the door (production builds too; a person attested on the device): the console as kept and the ledger's newest n (256) printed, the document written to out.vsf");
     eprintln!("  deaths [n]   The recent deaths in the flash log: message, file:line, thread, frames named from the ELFs (--elf name=path, --dir, --blocks)");
     eprintln!("  log-legacy <out.vsf> [--erase]  The old 2026-10-20 text log as ledger_legacy documents, once; --erase zeroes it on the device after the file checks");
     eprintln!("  read <addr> [len]  Read MMIO (hex addr, optional len, default 4)");
@@ -194,6 +195,8 @@ async fn main() {
             }
             cmd_send(&args[2]).await;
         }
+        // log kept [N] [out.vsf]: the person's device log thru the door (production builds too, a person attested): the console and the ledger's newest N, printed, and kept whole in out.vsf (ledger.rs).
+        "log" if args.get(2).map(String::as_str) == Some("kept") => ledger::cmd_kept(&args[3..]).await,
         "log" => cmd_log().await,
         "reboot" => {
             let mode = args.get(2).map(|s| s.as_str()).unwrap_or("normal");

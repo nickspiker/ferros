@@ -338,23 +338,33 @@ pub fn answer(n: usize, room: usize) -> Vec<u8> {
     crate::process::LOG.with(|| answer_locked(n, room))
 }
 
+/// The ring's state as every answer opens with it (view.rs `ledger_state`); the boot and the head zeros while no ring is open. Under the log's lock.
+fn view_state() -> view::State {
+    let person = unsafe { (*(&raw const PERSONAL)).is_some() };
+    let (boot, next_seq, block, half, write_fails) = match state() {
+        Some(s) => (s.boot, s.ring.next_seq(), s.ring.head_block(), HALF, WRITE_FAILS.load(Ordering::Relaxed)),
+        None => (0, 0, 0, 0, 0),
+    };
+    view::State { boot, next_seq, block, half, preboot_held: pre().len() as u64, preboot_lost: PRE_LOST.load(Ordering::Relaxed), personal_dropped: PERSONAL_DROPPED.load(Ordering::Relaxed), write_fails, person }
+}
+
+/// The person's device log's ledger part (ferros_ledger devlog.rs `entries`; install.rs Read [14]): the ring's state, then the newest `n` entries within `room` bytes, system entries as stored and opened with the person's words left out, personal entries left out whole and counted.
+pub fn device_log(n: usize, room: usize) -> ferros_ledger::devlog::Ledger {
+    crate::process::LOG.with(|| {
+        let now = time_at(crate::platform::cntpct());
+        let st = view_state();
+        match state() {
+            Some(s) => ferros_ledger::devlog::entries(&s.ring, &mut s.dev, n, room, system_key().as_ref(), &st, now),
+            None => ferros_ledger::devlog::Ledger { run: view::state(&st, now).unwrap_or_default(), personal: 0, redacted: 0 },
+        }
+    })
+}
+
 fn answer_locked(n: usize, room: usize) -> Vec<u8> {
     let now = time_at(crate::platform::cntpct());
-    let person = unsafe { (*(&raw const PERSONAL)).is_some() };
+    let st = view_state();
     let Some(s) = state() else {
-        let st = view::State { boot: 0, next_seq: 0, block: 0, half: 0, preboot_held: pre().len() as u64, preboot_lost: PRE_LOST.load(Ordering::Relaxed), personal_dropped: PERSONAL_DROPPED.load(Ordering::Relaxed), write_fails: 0, person };
         return view::state(&st, now).unwrap_or_default();
-    };
-    let st = view::State {
-        boot: s.boot,
-        next_seq: s.ring.next_seq(),
-        block: s.ring.head_block(),
-        half: HALF,
-        preboot_held: pre().len() as u64,
-        preboot_lost: PRE_LOST.load(Ordering::Relaxed),
-        personal_dropped: PERSONAL_DROPPED.load(Ordering::Relaxed),
-        write_fails: WRITE_FAILS.load(Ordering::Relaxed),
-        person,
     };
     let head = view::state(&st, now).unwrap_or_default();
     let (sys, per) = (system_key(), personal_key());

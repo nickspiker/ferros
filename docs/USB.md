@@ -88,7 +88,7 @@ The USB device controller (DWC3 on HSI0) and Photon Transport, the bridge's link
 
 The owner, 2026-11-11: "how do we install kists over USB? Can we make a standard method so the end user doesn't have to get them from the [catalog]", then "Just seems to me that we should just make a proper checked path and start using it", and "the proper term for installing a kist is stow".
 The one PT capability that is no development door: `ferros.kist.offer` (ferros_pt `caps::OFFER`; its hash is blake3 of the name, as every capability's).
-A production build answers it beside a reboot and a plain DIAG, because nothing it carries goes anywhere the person does not say Stow to on the glass (KISTS.md "Stowing").
+A production build answers it beside a reboot, a plain DIAG and the install door (FLASHER.md: its state, the update and the person's device log always, the rest while the device is not installed), because nothing it carries goes anywhere the person does not say Stow to on the glass (KISTS.md "Stowing").
 Its states and reasons are ferros_kist `offer`, shared by the kernel, the stower, the map and the host tool.
 
 | Op | Params | Answer |

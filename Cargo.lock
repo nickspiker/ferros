@@ -847,6 +847,7 @@ dependencies = [
  "ferros_ext4",
  "ferros_f2fs",
  "ferros_kist",
+ "ferros_ledger",
  "flate2",
  "futures-core",
  "libc",

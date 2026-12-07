@@ -628,3 +628,65 @@ fn an_older_reader_still_opens_a_death() {
     let o = vsf::schema::SectionBuilder::parse(old, &bytes).unwrap();
     assert_eq!(o.get_value::<String>(entry::WORDS).unwrap(), "w");
 }
+
+/// The person's device log (devlog.rs): one document holding the console from its first whole line and the newest system entries opened, the person's words left out (a join's pairing words, a fix's place, a network's name) and counted, personal entries left out whole and counted, read back as it was made.
+#[test]
+fn device_log_shape() {
+    use crate::devlog;
+    let mut m = Mem::new(16);
+    let (mut r, _) = Ring::open(&mut m, 16);
+    put(&mut r, &mut m, 0);
+    r.append(&mut m, 1, Some(1_000_100), Class::Personal, &person(), &Payload::new(category::PERSON_TEXT, "kists", "alias given to a kist")).unwrap();
+    r.append(&mut m, 1, Some(1_000_200), Class::System, &sys(), &Payload::new(category::TEXT, "kernel", "fgtw: pairing words - amber river stone")).unwrap();
+    put(&mut r, &mut m, 3);
+    let state = view::State { boot: 1, next_seq: 4, block: 0, half: 16, preboot_held: 0, preboot_lost: 0, personal_dropped: 0, write_fails: 0, person: true };
+    let ledger = devlog::entries(&r, &mut m, 1 << 8, 1 << 20, Some(&sys()), &state, Some(2_000_000));
+    assert_eq!((ledger.personal, ledger.redacted), (1, 1));
+    // The ring's state first, then three system entries, each as stored and opened: the personal one is not there at all.
+    let docs = view::split(&ledger.run).unwrap();
+    assert_eq!(docs.len(), 1 + 3 * 2);
+    assert!(docs.iter().all(|d| !d.windows(5).any(|w| w == b"alias")));
+    // The console as the ring keeps it after going round: its cut first line dropped, the three line classes' words left out, every other line whole.
+    let console = b"ut line\nkernel: spawned init\nfgtw: pairing words - amber river stone\ngps: first fix 812 ms after power-up, \xC2\xB15 m (lat 37.4 lon -122.1)\n5G ch 36 rssi -52 RSN \"Home Net\"\nip: lease 10.0.0.7\n";
+    let parts = devlog::Parts { kernel: [0xAB; 20], board: "husky", console, console_whole: false, ledger: &ledger, asked: 1 << 8, time: Some(2_000_000) };
+    let doc = devlog::document(&parts).unwrap();
+    let back = devlog::read(&doc).unwrap();
+    // The plus-minus sign is outside the text table: it stands as the marker, counted (entry.rs `lean`).
+    assert_eq!(back.console, "kernel: spawned init\nfgtw: pairing words - (left out of the device log)\ngps: first fix 812 ms after power-up, ?5 m (left out of the device log)\n5G ch 36 rssi -52 RSN (left out of the device log)\nip: lease 10.0.0.7\n");
+    assert_eq!((back.kernel, back.board.as_str(), back.console_whole, back.console_refused, back.redacted, back.asked, back.personal, back.time), ([0xAB; 20], "husky", false, 1, 3 + 1, 1 << 8, 1, Some(2_000_000)));
+    assert_eq!(back.run, ledger.run);
+    // Rendered as `diag log` renders: the state, then each entry opened, the pairing words left out there too.
+    let lines = view::render(&back.run, &|_| "T".to_string());
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(lines[2].ends_with("kernel: fgtw: pairing words - (left out of the device log)"), "{lines:?}");
+    assert!(!doc.windows(5).any(|w| w == b"amber") && !doc.windows(4).any(|w| w == b"Home"));
+    // Whole since boot: the first line kept; a document that is not a device log is named.
+    let parts = devlog::Parts { console: b"first line\n", console_whole: true, ..parts };
+    assert_eq!(devlog::read(&devlog::document(&parts).unwrap()).unwrap().console, "first line\n");
+    assert!(devlog::read(&back.run[..view::split(&back.run).unwrap()[0].len()]).unwrap_err().contains("not a device log"));
+    // One bit changed anywhere and it does not verify.
+    let mut bad = doc.clone();
+    let k = bad.len() / 2;
+    bad[k] ^= 1;
+    assert!(devlog::read(&bad).is_err());
+}
+
+/// The room: the newest entries kept whole while they fit, the oldest left out first.
+#[test]
+fn device_log_room() {
+    use crate::devlog;
+    let mut m = Mem::new(16);
+    let (mut r, _) = Ring::open(&mut m, 16);
+    for n in 0..32 {
+        put(&mut r, &mut m, n);
+    }
+    let state = view::State { boot: 1, next_seq: 32, block: 0, half: 16, preboot_held: 0, preboot_lost: 0, personal_dropped: 0, write_fails: 0, person: true };
+    let all = devlog::entries(&r, &mut m, 1 << 8, 1 << 20, Some(&sys()), &state, None);
+    assert_eq!(view::split(&all.run).unwrap().len(), 1 + 32 * 2);
+    let four = devlog::entries(&r, &mut m, 4, 1 << 20, Some(&sys()), &state, None);
+    let lines = view::render(&four.run, &|_| "T".to_string());
+    assert_eq!(lines.len(), 1 + 4);
+    assert!(lines[4].ends_with(&words(31)), "{lines:?}");
+    let small = devlog::entries(&r, &mut m, 1 << 8, all.run.len() / 2, Some(&sys()), &state, None);
+    assert!(small.run.len() <= all.run.len() / 2 && view::render(&small.run, &|_| "T".to_string()).last().unwrap().ends_with(&words(31)));
+}

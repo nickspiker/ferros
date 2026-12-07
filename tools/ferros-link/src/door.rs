@@ -1,5 +1,5 @@
 //! The install door (docs/FLASHER.md "The installer", station 3; the kernel's install.rs): what an installer asks of a device running ferros that is not yet installed (no `ferros` partition, or a vault with no `init`), answered by a production build too and refused once the device is installed.
-//! The wire is the kernel's capability `ferros.install.door` (ferros_pt caps::DOOR), every answer [status][...]: 0 done, 1 the door is shut, 2 refused (words), 3 a request not as the kernel takes it, 4 the flash refused. While the door is open the store capability's put, get and remove are answered too. One function an operation.
+//! The wire is the kernel's capability `ferros.install.door` (ferros_pt caps::DOOR), every answer [status][...]: 0 done, 1 the door is shut, 2 refused (words), 3 a request not as the kernel takes it, 4 the flash refused, 5 nobody present (the device log). While the door is open the store capability's put, get and remove are answered too. One function an operation.
 
 use crate::pt;
 use crate::usb::UsbLink;
@@ -68,6 +68,7 @@ fn answer(r: &[u8]) -> Result<Vec<u8>, String> {
         Some(2) => Err(format!("refused: {}", String::from_utf8_lossy(&r[1..]))),
         Some(3) => Err(format!("the device does not take the request as sent (an older or newer door): {}", String::from_utf8_lossy(&r[1..]))),
         Some(4) => Err(format!("the flash refused: {}", String::from_utf8_lossy(&r[1..]))),
+        Some(5) => Err(String::from_utf8_lossy(&r[1..]).into_owned()),
         Some(s) => Err(format!("status A#{s}: {}", String::from_utf8_lossy(&r[1..]))),
         None => Err("an empty answer".into()),
     }
@@ -278,6 +279,19 @@ pub async fn programs(link: &UsbLink, n: u32) -> Result<(), Error> {
     call(link, Op::Write, &p).await.map(|_| ())
 }
 
+/// Read [14][entries u32 LE]: the person's device log (docs/FLASHER.md "The device's own log"; the kernel's install.rs, ferros_ledger devlog.rs), one VSF document: the process console as kept and the ledger's newest `entries` system entries, opened, the person's words left out.
+/// Answered whatever the door's state, in a production build too, and only while a person is attested on the device (status 5 and the device's words otherwise).
+/// A kernel before the op answers its door shut (an installed device) or the request not as it takes it, said here as such.
+pub async fn log(link: &UsbLink, entries: u32) -> Result<Vec<u8>, Error> {
+    let mut p = vec![14u8];
+    p.extend_from_slice(&entries.to_le_bytes());
+    let r = exchange(link, &pt::command(DOOR, Op::Read, &p)).await?;
+    match r.first() {
+        Some(1) | Some(3) => Err(Error::Said("the ferros on this device has no log read over USB (a kernel from before 2026-12-06)".into())),
+        _ => answer(&r).map_err(Error::Said),
+    }
+}
+
 /// The bytes of a boot image one update piece carries (Write [9]): 1 MiB, inside the kernel's large-command region (6 MiB, ptlink.rs `BIG`) with room to spare, about a third of a second on the wire.
 pub const UPDATE_PIECE: usize = 1 << 20;
 
@@ -451,6 +465,8 @@ mod tests {
         assert!(answer(&[1]).unwrap_err().contains("shut"));
         assert!(answer(&[2, b'n', b'o']).unwrap_err().contains("refused: no"));
         assert!(answer(&[]).is_err());
+        // Nobody present for the device log: the device's own words, as they are.
+        assert_eq!(answer(&[5, b'a', b't']), Err("at".to_string()));
         assert_eq!(store_status(&[0]), Ok(true));
         assert_eq!(store_status(&[1]), Ok(false));
         assert!(store_status(&[2, b'x']).unwrap_err().contains("vault error: x"));

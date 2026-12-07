@@ -48,3 +48,7 @@ ferros-link = { path = "../ferros-link", optional = true }
 # The free space where Google's file goes (factory.rs `free`): statvfs. libc is already in the tree (nusb, tokio); Windows asks kernel32 directly.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# The device log as a device builds it (devlog.rs tests): the kernel's own document code, so the installer's check is tested against the real thing.
+ferros_ledger = { path = "../../crates/ledger", features = ["ring"] }

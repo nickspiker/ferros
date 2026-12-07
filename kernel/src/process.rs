@@ -10461,6 +10461,15 @@ pub fn console_kept(max: usize) -> Vec<u8> {
     v
 }
 
+/// The whole console as kept, without draining it, and whether it is every byte since boot (the ring has not gone round): the person's device log (install.rs Read [14]).
+pub fn console_all() -> (Vec<u8>, bool) {
+    lock();
+    let c = &k().console;
+    let v = (c.kept(ferros_console::RING), c.whole());
+    unlock();
+    v
+}
+
 /// End a process by name from outside (the service loop, `diag restart`), whatever it is doing: its arc freed, its calls still queued on any endpoint dropped, and every reply capability pointing at it removed from every other process — so a late reply can never reach whatever process takes its slot next. A server's queued callers stay queued on the endpoint for the next server. Returns whether a process of that name was found. Never call it for the process that is running (only from the kernel's own loop, where none is).
 pub fn kill(name: &[u8]) -> bool {
     lock();

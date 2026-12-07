@@ -2,6 +2,7 @@
 //!
 //! `diag log [n]` answers with VSF documents (ferros_ledger::view); they are shown as lines, `b<boot> <local wall time> <writer>: <words>`, the Eagle time turned into the host's local time for display only.
 //! `--raw` writes the answer's documents as they came, for a file to keep or `log-render` later.
+//! `log kept [n] [out.vsf]` reads the person's device log thru the door (ferros_ledger devlog.rs), the console and the system entries in one document, in a production build too while a person is attested.
 //!
 //! `log-legacy <out.vsf> [--erase]` reads the old log's raw blocks (`diag "log legacy"`), keeps every line as a `ledger_legacy` document (its boot, its counter milliseconds and its words as typed fields, chained), checks the file it wrote, and with `--erase` zeroes the old blocks on the device.
 //! It is the only reader of the old text encoding, and it runs once per device: nothing on the device or here parses that text again (AGENT.md: no compatibility reader for a text encoding).
@@ -44,13 +45,82 @@ pub fn show(data: &[u8], raw: bool) {
     }
 }
 
-/// `log-render <file.vsf>`: a saved answer or a converted old log, as lines.
+/// `log-render <file.vsf>`: a saved answer, a converted old log or a device log (`log kept`, the installer's "Save device log"), as lines.
 pub fn cmd_render(path: &str) {
     let data = std::fs::read(path).unwrap_or_else(|e| {
         eprintln!("{path}: {e}");
         std::process::exit(1);
     });
-    show(&data, false);
+    match ferros_ledger::devlog::read(&data) {
+        Ok(d) => show_device_log(&d),
+        Err(_) => show(&data, false),
+    }
+}
+
+/// A device log as `diag console` and `diag log` print theirs: its facts on a line, the console as it came, then the ledger's entries as lines.
+pub fn show_device_log(d: &ferros_ledger::devlog::DeviceLog) {
+    let mut out = io::stdout().lock();
+    let commit: String = d.kernel.iter().map(|b| format!("{b:02x}")).collect();
+    let made = d.time.map(wall).unwrap_or_else(|| "(no clock yet)".into());
+    let _ = writeln!(
+        out,
+        "device log of a {} running {commit}, made {made}: the console {}, A#{} characters outside the text table; A#{} entries asked, A#{} personal left out; A#{} lines with words left out",
+        d.board,
+        if d.console_whole { "whole since boot" } else { "from its first whole line" },
+        d.console_refused,
+        d.asked,
+        d.personal,
+        d.redacted
+    );
+    let _ = out.write_all(d.console.as_bytes());
+    if !d.console.ends_with('\n') {
+        let _ = writeln!(out);
+    }
+    for l in view::render(&d.run, &wall) {
+        let _ = writeln!(out, "{l}");
+    }
+}
+
+/// `log kept [n] [out.vsf]`: the person's device log thru the door (ferros-link `door::log`), answered by a production build too while a person is attested; printed, and written whole to `out.vsf` as `store get` writes a value.
+pub async fn cmd_kept(args: &[String]) {
+    let (n, out) = match args {
+        [] => (1 << 8, None),
+        [a] => match a.parse::<u32>() {
+            Ok(n) => (n, None),
+            Err(_) => (1 << 8, Some(a.as_str())),
+        },
+        [n, out] => (
+            n.parse::<u32>().unwrap_or_else(|_| {
+                eprintln!("log kept: `{n}` is not a count of entries");
+                std::process::exit(1)
+            }),
+            Some(out.as_str()),
+        ),
+        _ => {
+            eprintln!("Usage: ferros-bridge log kept [n] [out.vsf]");
+            std::process::exit(1);
+        }
+    };
+    let link = crate::usb::UsbLink::open().await.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    let doc = ferros_link::door::log(&link, n).await.unwrap_or_else(|e| {
+        eprintln!("log kept: {e}");
+        std::process::exit(1);
+    });
+    let d = ferros_ledger::devlog::read(&doc).unwrap_or_else(|e| {
+        eprintln!("log kept: the device's answer is not a whole device log: {e}");
+        std::process::exit(1);
+    });
+    if let Some(out) = out {
+        std::fs::write(out, &doc).unwrap_or_else(|e| {
+            eprintln!("Failed to write {out}: {e}");
+            std::process::exit(1);
+        });
+        eprintln!("Wrote {} bytes to {out}", doc.len());
+    }
+    show_device_log(&d);
 }
 
 /// One `diag` on an open link: its answer.

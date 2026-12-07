@@ -207,6 +207,11 @@ impl ConRing {
         out
     }
 
+    /// Whether the ring still holds every byte written since it was made (it has not gone round), so `kept` of the whole ring starts at a line's start.
+    pub fn whole(&self) -> bool {
+        self.w <= RING as u64
+    }
+
     /// Bytes overwritten before the draining read had them, not yet reported, all writers.
     pub fn dropped(&self) -> u64 {
         self.owners.iter().map(|e| e.dropped).sum()

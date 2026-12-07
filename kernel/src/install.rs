@@ -3,7 +3,7 @@
 //! The rule: the door is open while this device has no `ferros` partition, or while the kernel's vault (opened at boot on that partition) holds no `init`, the capsule the boot starts the system from. An installed device always has `init` (it would not run otherwise), so its door is shut; the installer stores `init` last, which shuts it.
 //! A development build follows the same rule and keeps its full bridge besides; FERROS_DOOR_OPEN=1 at build (development only, refused with FERROS_PRODUCTION) opens it whatever the device holds, to test the ops on an installed device.
 //!
-//! The ops (PT cap `ferros.install.door`, ferros_pt::command::caps::DOOR), each answered [status][...]: 0 done, 1 the door is shut, 2 refused (words follow), 3 a request not as below, 4 the flash refused a read or a write.
+//! The ops (PT cap `ferros.install.door`, ferros_pt::command::caps::DOOR), each answered [status][...]: 0 done, 1 the door is shut, 2 refused (words follow), 3 a request not as below, 4 the flash refused a read or a write, 5 nobody present (Read [14]).
 //! - Read [0]: the door's state, answered whatever it is: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita), 6-7 the bootloader's lock as ABL told this boot (0 not known, 1 locked, 2 unlocked, 3 not understood)][words].
 //! - Read [1][name]: a partition by its GPT name, on any LU → [0][LU u8][first LBA u64 LE][last LBA u64 LE].
 //! - Read [2][first block u64 LE][blocks u32 LE][name]: blocks of a partition by name, from its own block `first`, at most `READ_MOST` → [0][the bytes].
@@ -15,6 +15,10 @@
 //! - Read [7]: the processes and their threads in words, as `diag threads` → [0][words].
 //! - Write [13][capsules u32 LE]: how many capsules the installer is about to store, for the line under the ring (docs/FLASHER.md "The door on the glass": "storing ferros's programs: 12 of 21") → [0]; without it the line counts the puts so far.
 //! The development `store` op (put, get, list, remove) is also answered while the door is open (service.rs), for the release's capsules and values.
+//!
+//! The person's device log (docs/FLASHER.md "The device's own log"; the owner, 2026-12-06, on his locked production Pro: "no way to read why"), answered whatever the door's state, in a production build as in a development one:
+//! - Read [14][entries u32 LE]: while a person is attested (kvault `PERSON`) → [0][one VSF document, section `device_log`: the process console as kept (the whole ring, not drained) and the ledger's newest `entries`, counted from the newest, the system ones opened; ferros_ledger devlog.rs]; nobody present → [5][words].
+//!   No approve is asked, unlike the update's: it is a read, and the document holds no handle, key or place by construction (devlog.rs: the personal entries left out whole, the three console line classes that carry a person's words cut, the handle never on the device), the rule the installer's own run log follows; presence is the gate, so a cable on a device nobody has unlocked reads nothing.
 //!
 //! The update ops (the A/B updater, update.rs; docs/FLASHER.md "Updating while locked" (a)) are answered whatever the door's state, an installed device's above all: they take only a release the ferros key signed and the boot image it names, and nothing is written before the person's approve on the device's attest screen.
 //! - Write [8][the release document]: offered (checked against the ferros key, read for this board) → [0][words] or [2][why].
@@ -33,6 +37,12 @@ pub const SHUT: u8 = 1;
 pub const REFUSED: u8 = 2;
 pub const MALFORMED: u8 = 3;
 pub const IO: u8 = 4;
+/// Read [14] with nobody present on the device (no identity unlocked).
+pub const ABSENT: u8 = 5;
+
+/// The room the device log's ledger part takes at most (devlog.rs `entries`): the newest entries kept whole while their documents fit.
+/// WHY 2^21: the answer crosses the usb process's 6 MiB area whole (payloads/usb `AREA_LEN`; a longer reply is never sent) beside the console's 256 KiB; and the read holds about four times the room in the kernel heap at once (the blocks read back, each entry with its opening, the answer), 8 MiB.
+const LOG_ROOM: usize = 1 << 21;
 
 /// Blocks a partition read gives in one answer: one UFS run (ferros_hal `RUN_MAX`, 1 MiB), the reply built whole in the kernel heap.
 pub const READ_MOST: u64 = ferros_hal::ufs::RUN_MAX as u64;
@@ -144,6 +154,9 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
     let rest = &params[params.len().min(1)..];
     if let Some(r) = update_op(op, which, rest) {
         return r;
+    }
+    if op == ferros_pt::Op::Read && which == Some(14) {
+        return device_log(rest);
     }
     if !state.open() {
         return say(SHUT, "the install door is shut: this device is installed");
@@ -282,6 +295,40 @@ fn update_op(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<Vec<u8
         }
         _ => return None,
     })
+}
+
+/// Read [14]: the person's device log (module docs), only while a person is attested.
+fn device_log(rest: &[u8]) -> Vec<u8> {
+    // WHY: the request is the host's (external input).
+    let Ok(n) = <[u8; 4]>::try_from(rest).map(u32::from_le_bytes) else { return say(MALFORMED, "[14][entries u32 LE]") };
+    if !crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) {
+        crate::flashlog::line("device log: asked over USB with nobody present; refused");
+        return say(ABSENT, "nobody is present on this device: attest on its own screen first, then ask again");
+    }
+    let (console, whole) = crate::process::console_all();
+    let ledger = crate::flashlog::device_log(n as usize, LOG_ROOM);
+    let parts = ferros_ledger::devlog::Parts {
+        kernel: crate::update::COMMIT,
+        board: if crate::board::akita() { "akita" } else { "husky" },
+        console: &console,
+        console_whole: whole,
+        ledger: &ledger,
+        asked: n as u64,
+        time: match crate::settings::eagle_now() {
+            0 => None,
+            t => Some(t),
+        },
+    };
+    match ferros_ledger::devlog::document(&parts) {
+        Ok(doc) => {
+            crate::flashlog::line(&alloc::format!("device log: read over USB by the person present: A#{} bytes, the console's A#{} and A#{} entries asked, A#{} personal left out", doc.len(), console.len(), n, ledger.personal));
+            let mut r = Vec::with_capacity(1 + doc.len());
+            r.push(DONE);
+            r.extend_from_slice(&doc);
+            r
+        }
+        Err(e) => say(REFUSED, &alloc::format!("the device log did not build: {e}")),
+    }
 }
 
 /// Op 4: the carve's table checked against the flash's, and with mode 1 written, read back and the new partition's fresh regions zeroed; modes 2 and 3 the same for an uncarve, nothing zeroed.

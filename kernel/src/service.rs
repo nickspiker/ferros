@@ -4337,7 +4337,7 @@ pub fn run(mut b: Boot) -> ! {
             // Production builds (FERROS_PRODUCTION=1) close the development doors over USB, for the locked bootloader (BOOT.md): a cable must not be able to reload the kernel, run code, read or write memory or the vault, read the screen, spawn, or drive a diagnostic, since ABL checks only what it boots. Open: a reboot, and DIAG with no parameters (status, no secrets). The portal will grant the rest to the owner's identity (STATUS.md 7); until then they are closed outright.
             // And a kist offered to stow (`ferros.kist.offer`, docs/USB.md "Offering a kist"): the person checks it on the glass, so it is no door around them.
             // And the end of a long command (`ferros.pt.held`): only the host's own last command's answer, which an offer's part needs.
-            // And the install door (install.rs, docs/FLASHER.md "The install door"): its own ops, which answer their state always and act only while the door is open, and the store's put, get, list and remove while it is open.
+            // And the install door (install.rs, docs/FLASHER.md "The install door"): its own ops, which answer their state, the A/B update and the person's device log (Read [14], only while a person is attested) always and act on the flash only while the door is open, and the store's put, get, list and remove while it is open.
             let door = cmd.cap == cap_door || (cfg!(ferros_production) && cmd.cap == cap_store && store_door_op(cmd.op, cmd.params) && crate::install::State::read(&mut store).open());
             let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door;
             // The install door's line under the ring (checklist.rs `door`, doorwords.rs): a store command taken while it is up is the installer's firmware or programs station, said as it arrives.
@@ -4352,7 +4352,7 @@ pub fn run(mut b: Boot) -> ! {
                 }
             }
             if !open {
-                queue_pt_response(&mut pt_out_data, b"closed: a production build answers only a reboot, a plain DIAG, a kist offered to stow and, while the device is not installed, the install door over USB\n");
+                queue_pt_response(&mut pt_out_data, b"closed: a production build answers only a reboot, a plain DIAG, a kist offered to stow and the install door (its state, the update and, while a person is attested, the device's log; the rest while the device is not installed) over USB\n");
             } else if cmd.cap == cap_door {
                 // The install door's ops (install.rs): the kernel's own vault and the flash, never the vault process's channel, so a long command at work does not hold them.
                 let resp = crate::install::command(cmd.op, cmd.params, &mut store);

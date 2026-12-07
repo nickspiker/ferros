@@ -7,6 +7,7 @@
 //! The box is one choice (the owner, 2026-12-05: "it's the whole thing or no log"): ticked, the whole run's report goes to fgtw.org once, at the run's end (the done screen, a stop, a crash, or the window closed before either); unticked, nothing is sent from this window.
 //! A run that ticked it and never reached fgtw.org (a crash whose send failed, a kill, a power cut) is sent at the next start, its own log marked once taken.
 //! The end screens (done, stopped) carry one line, "Log sent to fgtw.org" or "Log not sent"; a stopped run whose box was off has the one send button there is, "Send log", beside it.
+//! The done screen, and the welcome of a device running ferros, carry "Save device log": the device's own log read thru its door while its person is attested and kept beside this computer's runs (ferros_flash devlog.rs, docs/FLASHER.md "The device's own log"), for the person to send with their report.
 //! Everything is drawn front to back into one frame (fluor's `under`): the words first, then the shapes, the glow behind the title, and the near-black canvas last.
 //! Nothing is driven by the clock (the owner, 2026-12-06: "let's not use timers and things for animations. Simple half of last for motion like ferros does is fine but nothing else"): the glow holds one peak, a value that moves (the unfold, the progress bar) goes half its remaining way each shown frame, and a frame is drawn only when something asks for one: an event (a press, a hover, a resize, a thread's word) or a value not yet at its target.
 //! The silhouette changes on USB events (nusb's hotplug stream, detect.rs), never on a poll.
@@ -189,6 +190,9 @@ const AWAY: &str = "Put it back on the cable in its bootloader when it's up (pow
 const UNLOCK_KEYS: &str = "The device restarts into its bootloader and will ask on its own screen. Press Volume Up until it says Unlock the bootloader, then press Power; when it shows Start, press Power again. It wipes and restarts; leave it plugged in.";
 const LOCK_KEYS: &str = "The device will ask on its own screen once it restarts. Press Volume Up until it says Lock the bootloader, then press Power; when it shows Start, press Power again. It wipes once more and starts ferros; leave it plugged in.";
 const DONE: &str = "ferros is on. The device boots to its attest screen.";
+/// The device log's button (docs/FLASHER.md "The device's own log"), and where it sits on the welcome: under the welcome's button, a height fraction under the strip.
+const DEVICE_LOG: &str = "Save device log";
+const DEVICE_LOG_Y: f32 = 0.92;
 /// The update road's words: the approve, what follows it, the restart.
 const APPROVE: &str = "Approve the update on the device's screen: type your handle there.";
 const APPROVE_THEN: &str = "The device writes the update to its other boot slot and reads it back. When its screen says the update is written, press Restart. Restarting it from its own screen does the same.";
@@ -250,6 +254,8 @@ struct Ui {
     husky: Tick,
     /// "Send log", beside the stopped screen's log line when the box was off: the only send button there is.
     send: Option<Button<G2t16>>,
+    /// "Save device log", on the done screen and on the welcome of a device running ferros: the device's own log kept beside this computer's runs (ferros_flash devlog.rs), live while ferros is on the cable and nothing else holds it.
+    device_log: Option<Button<G2t16>>,
 }
 
 impl Container for Ui {
@@ -262,6 +268,9 @@ impl Container for Ui {
             f(b);
         }
         if let Some(b) = &mut self.restart {
+            f(b);
+        }
+        if let Some(b) = &mut self.device_log {
             f(b);
         }
         for t in [&mut self.consent, &mut self.akita, &mut self.husky] {
@@ -486,6 +495,10 @@ struct App {
     pretend_locked: Option<bool>,
     /// `--running`: the pretended device's commit, `None` within for the release's own.
     pretend_running: Option<Option<[u8; 20]>>,
+    /// What "Save device log" last came to (the path, or why not), and whether it asks for attention.
+    device_log_said: Option<(String, bool)>,
+    /// Where "Save device log" was last placed on the done screen.
+    device_log_at: [f32; 2],
 }
 
 /// Where everything sits, from the window's size alone: fractions of the height under the chrome's strip, sizes from the span and the width, never a pixel count.
@@ -532,7 +545,7 @@ impl App {
         let akita = Tick::new(&mut hits, true, false);
         let husky = Tick::new(&mut hits, true, false);
         App {
-            ui: Ui { chrome, install: None, restart: None, consent, akita, husky, send: None },
+            ui: Ui { chrome, install: None, restart: None, consent, akita, husky, send: None, device_log: None },
             hits,
             proxy: None,
             log,
@@ -588,6 +601,8 @@ impl App {
             lock_only: false,
             pretend_locked: None,
             pretend_running: None,
+            device_log_said: None,
+            device_log_at: [0.; 2],
         }
     }
 
@@ -627,6 +642,17 @@ impl App {
             b
         });
         self.restart_at = [0.; 2];
+        // "Save device log" on the done screen and on the welcome of a device running ferros (the owner, 2026-12-06: a locked device's person reads its own log); on the welcome under the welcome's button, on the done screen placed under the words as they are drawn (`render`).
+        let shown = self.screen == Screen::Done || (self.screen == Screen::Welcome && self.device == Device::Ferros);
+        self.ui.device_log = shown.then(|| {
+            let mut b = Button::with_depth(&mut self.hits, l.cx(), l.y(DEVICE_LOG_Y), l.body * 9., l.body * 2., l.body * 0.95, DEVICE_LOG);
+            b.set_fill(Some(BUTTON));
+            b.set_hover_fill(Some(BUTTON_HOVER));
+            b.set_held_fill(Some(BUTTON_HELD));
+            b.set_enabled(self.device_log_live());
+            b
+        });
+        self.device_log_at = [0.; 2];
         // "Send log" made again at the new sizes, as live as it was.
         if let Some(live) = self.ui.send.take().map(|b| b.is_enabled()) {
             self.offer_send();
@@ -745,6 +771,32 @@ impl App {
         }
     }
 
+    /// Whether "Save device log" takes a press: ferros on the cable, and nothing else holding it (a station, an earlier read).
+    fn device_log_live(&self) -> bool {
+        self.device == Device::Ferros && !self.job
+    }
+
+    /// The person pressed "Save device log": recorded, then the device's log read thru its door and kept beside this computer's runs (run.rs `device_log`); the device refuses while nobody is attested on it, in its own words.
+    fn save_device_log(&mut self) {
+        note(&self.log, Ev::info("press", "the person pressed {}").t(DEVICE_LOG));
+        if self.pretend {
+            self.device_log_said = Some(("Pretended: no device to read.".into(), false));
+            return;
+        }
+        let Some(proxy) = self.proxy.clone() else { return };
+        self.job = true;
+        if let Some(b) = &mut self.ui.device_log {
+            b.set_enabled(false);
+        }
+        self.device_log_said = Some(("Reading the device's log.".into(), false));
+        run::device_log(
+            self.log.clone(),
+            Arc::new(move |u| {
+                let _ = proxy.send(UserEvent::Run(u));
+            }),
+        );
+    }
+
     /// The person pressed Restart: the device's update read once, the restart sent only when it is written (run.rs `restart`).
     fn restart_pressed(&mut self) {
         note(&self.log, Ev::info("press", "the person pressed Restart"));
@@ -777,6 +829,10 @@ impl App {
         let release = self.release.clone()?;
         let proxy = self.proxy.clone()?;
         self.job = true;
+        // A station holds the device: "Save device log" waits for its end (`Up::End`).
+        if let Some(b) = &mut self.ui.device_log {
+            b.set_enabled(false);
+        }
         Some(run::Job {
             log: self.log.clone(),
             release,
@@ -1027,11 +1083,20 @@ impl App {
                     None => {}
                 }
             }
+            Up::DeviceLog(r) => {
+                self.device_log_said = Some(match r {
+                    Ok(saved) => (format!("Device log saved: {}", saved.path.display()), false),
+                    Err(why) => (format!("Device log not saved: {why}"), true),
+                });
+            }
             Up::Stop(s) => self.stopped(s),
             // An error is in the log already (run.rs `Wire`); nothing is sent until the run's end.
             Up::Error => {}
             Up::End => {
                 self.job = false;
+                if let Some(b) = &mut self.ui.device_log {
+                    b.set_enabled(self.device == Device::Ferros);
+                }
                 self.drive();
                 self.look();
             }
@@ -1582,6 +1647,9 @@ impl FluorApp<G2t16> for App {
         if self.ui.restart.as_mut().is_some_and(|b| b.take_click()) {
             self.restart_pressed();
         }
+        if self.ui.device_log.as_mut().is_some_and(|b| b.take_click()) && self.device_log_live() {
+            self.save_device_log();
+        }
         // Which device a ferros device is, asked only when its door names no board (a kernel from before 2026-12-04) and the step must know.
         for (picked, board) in [(self.ui.akita.take_click(), Board::akita()), (self.ui.husky.take_click(), Board::husky())] {
             if picked && self.need_board && !self.job {
@@ -1644,7 +1712,7 @@ impl FluorApp<G2t16> for App {
                 }
                 self.device = d;
                 self.size_space();
-                if self.screen == Screen::Welcome {
+                if matches!(self.screen, Screen::Welcome | Screen::Done) {
                     self.place_buttons();
                 }
                 self.fresh = true;
@@ -1797,7 +1865,8 @@ impl FluorApp<G2t16> for App {
         let run_shown = self.run_shown as f32 * (1. / MOVE_ONE as f32);
         let paras = self.paras();
         let log_line = self.log_line();
-        let Ui { chrome, install, restart, consent, akita, husky, send } = &mut self.ui;
+        let device_log_said = self.device_log_said.clone();
+        let Ui { chrome, install, restart, consent, akita, husky, send, device_log } = &mut self.ui;
         let hit_map = &mut chrome.hit_test_map;
 
         let title_size = match self.screen {
@@ -1845,6 +1914,22 @@ impl FluorApp<G2t16> for App {
                     // Pressed, it glows as Photon's buttons do: fluor's own four smears, under the button, while the pointer holds it (owner, 2026-12-03: "lighten upon hover and do the Photon style glow when pressed"); hover is its lighter fill.
                     if ctx.pressed_hit == id && live {
                         button_glow(&mut canvas, l.cx(), l.y(0.845), install_w, l.body * 2.4, l.body * 1.1);
+                    }
+                }
+                // "Save device log" under it for a device running ferros, what it last came to in a quiet line under that.
+                if let Some(b) = device_log {
+                    let id = b.hit_id();
+                    b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
+                    if ctx.pressed_hit == id && b.is_enabled() {
+                        button_glow(&mut canvas, l.cx(), l.y(DEVICE_LOG_Y), l.body * 9., l.body * 2., l.body * 0.95);
+                    }
+                    if let Some((words, attention)) = &device_log_said {
+                        let style = TextStyle::new(l.quiet * 0.85, if *attention { WARM } else { QUIET });
+                        let mut y = l.y(DEVICE_LOG_Y) + l.body + l.quiet;
+                        for line in wrap(text, words, &style, l.w - 2. * l.margin) {
+                            text.draw_text_center(&mut canvas, &line, l.cx(), y, &style, None, None);
+                            y += l.quiet * 1.2;
+                        }
                     }
                 }
                 // The band (owner, 2026-11-30: "the big ferros logo on the left third with the ferros text below it, then a green arrow pointing to the right with the device on the right third"): the mark's word under it, the arrow across the middle third, the device in the right third, all on one centre line in the room above the sentence.
@@ -1940,6 +2025,29 @@ impl FluorApp<G2t16> for App {
                         button_glow(&mut canvas, l.cx(), row, bw, bh, l.body * 1.1);
                     }
                     y = row + bh * 0.5 + l.body;
+                }
+                // "Save device log" on the done screen, centred under the log line, what it last came to under it.
+                if let Some(b) = device_log.as_mut() {
+                    let (bw, bh) = (l.body * 9., l.body * 2.);
+                    let row = y + bh * 0.5;
+                    if [l.cx(), row] != self.device_log_at {
+                        b.set_rect(l.cx(), row, bw, bh);
+                        self.device_log_at = [l.cx(), row];
+                    }
+                    let id = b.hit_id();
+                    b.render_content_into(&mut canvas, 0., 0., text, None, Some(&mut hit_map[..]), id);
+                    if ctx.pressed_hit == id && b.is_enabled() {
+                        button_glow(&mut canvas, l.cx(), row, bw, bh, l.body * 0.95);
+                    }
+                    y = row + bh * 0.5 + l.body;
+                    if let Some((words, attention)) = &device_log_said {
+                        let style = TextStyle::new(l.quiet, if *attention { WARM } else { QUIET });
+                        for line in wrap(text, words, &style, max) {
+                            text.draw_text_center(&mut canvas, &line, l.cx(), y, &style, None, None);
+                            y += l.quiet * 1.4;
+                        }
+                        y += l.body * 0.4;
+                    }
                 }
                 // The install's (or the update's) words and bars: the station running by its title, its line of what to do, its own bar with what it is moving, and the whole run's bar; a stop keeps the title and both bars where they stood (the stop's words above them).
                 if matches!(self.screen, Screen::Install | Screen::Update) && !self.step.is_empty() {

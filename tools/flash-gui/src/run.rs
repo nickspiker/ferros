@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ferros_flash::adb;
 use ferros_flash::board::Board;
+use ferros_flash::devlog;
 use ferros_flash::door::{Door, DoorState, LinkDoor};
 use ferros_flash::factory::{self, Factory};
 use ferros_flash::fastboot::{self, Fastboot, LockYes};
@@ -63,6 +64,8 @@ pub enum Up {
     Restarting,
     /// The device back on USB after the restart, read again.
     Updated(Running),
+    /// "Save device log": the device's own log kept on this computer (ferros_flash devlog.rs), or why not in the device's or this computer's words.
+    DeviceLog(Result<devlog::Saved, String>),
     /// The job stopped here: nothing after it was done.
     Stop(Stop),
     /// A record of level error went into the log (the consent box's "only when something fails").
@@ -212,6 +215,26 @@ fn spawn(name: &str, j: Job, body: impl FnOnce(&Job) -> Result<(), Stop> + Send 
             }
         })
         .expect("a station's thread");
+}
+
+/// "Save device log" (docs/FLASHER.md "The device's own log"): the device's log read thru its door and kept beside this computer's runs, on its own thread as a station is, so nothing else opens the device meanwhile; the outcome in the run's own log first, then to the window.
+/// It needs no release, so it is not a `Job`: only the run's log and the window's ear.
+pub fn device_log(log: Log, tell: Tell) {
+    detect::hold(true);
+    std::thread::Builder::new()
+        .name("device log".into())
+        .spawn(move || {
+            let _end = End(tell.clone());
+            let r = LinkDoor::open()
+                .map_err(|e| install::door_stop("device log")(e).to_string())
+                .and_then(|mut d| devlog::save(&mut d, &runlog::default_dir(), devlog::ENTRIES, vsf::eagle_time_oscillations()));
+            match &r {
+                Ok(s) => note(&log, Ev::info("device_log", "the device's log kept: {}, A#{} bytes").t(&s.path.display().to_string()).n(s.size).u("size", s.size).hash("log", &s.blake3)),
+                Err(e) => note(&log, Ev::warn("device_log", "the device's log not kept: {}").t(e)),
+            }
+            tell(Up::DeviceLog(r));
+        })
+        .expect("the device log's thread");
 }
 
 /// The name this computer gives itself on the phone's Allow prompt (the CLI's).
