@@ -194,4 +194,6 @@ put release.vsf "$OUT/release.vsf" application/octet-stream no-cache
 # The installers as Photon's are served (text/plain, no charset). The Windows one is run as a file, never thru Invoke-Expression (docs/FLASHER.md "The first Windows test": two failures that way on 2026-11-24).
 put install.ps1 "$OUT/install.ps1" text/plain no-cache
 put install.sh "$OUT/install.sh" text/plain no-cache
+# The page at the root (the owner, 2026-12-06: "a nice dedicated pointed stupid simple easy copy/paste https://get.ferros.org/"): tools/flash/install/index.html as is; the zone's redirect rule "get.ferros.org root to the install page" (made 2026-12-06 with the cache-rules token, phase http_request_dynamic_redirect) sends / to it, since an R2 custom domain serves no index on its own.
+put index.html "$(dirname "$0")/install/index.html" "text/html; charset=utf-8" no-cache
 echo "== uploaded to $BUCKET ($BASE)"

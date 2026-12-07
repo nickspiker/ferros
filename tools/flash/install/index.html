@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ferros, the install</title>
+<meta name="description" content="One line puts ferros on a Pixel 8a or Pixel 8 Pro.">
+<style>
+  /* get.ferros.org: the one line, nothing else (the owner, 2026-12-06: "a nice dedicated pointed stupid simple easy copy/paste"). No scripts, no fonts fetched, no trackers, as ferros.org. */
+  :root { --ink: #1a1a1a; --paper: #f6f3ee; --quiet: #6b6560; --box: #ebe6de; --mark: #b8352a; }
+  @media (prefers-color-scheme: dark) { :root { --ink: #ece8e1; --paper: #15151a; --quiet: #9a948c; --box: #22222a; } }
+  html { background: var(--paper); color: var(--ink); font: 1.1rem/1.5 system-ui, sans-serif; }
+  body { max-width: 44rem; margin: 0 auto; padding: 8vh 1rem 6vh; }
+  h1 { font-size: 2rem; font-weight: 600; margin: 0 0 0.25rem; }
+  h1 span { color: var(--mark); }
+  p { margin: 0.75rem 0; }
+  .quiet { color: var(--quiet); }
+  h2 { font-size: 1rem; font-weight: 600; margin: 2rem 0 0.5rem; }
+  pre { background: var(--box); padding: 1rem 1.25rem; border-radius: 0.75rem; overflow-x: auto; margin: 0; }
+  code { font: 0.95rem/1.6 ui-monospace, monospace; user-select: all; }
+  ol { padding-left: 1.25rem; }
+  li { margin: 0.35rem 0; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+  <h1><span>ferros</span>, the install</h1>
+  <p class="quiet">For a Pixel 8a or a Pixel 8 Pro. It erases the device and puts ferros on it, signed and locked. Have the device set up only as far as its home screen, and a cable.</p>
+
+  <h2>Linux and macOS</h2>
+  <pre><code>curl -sSfL https://get.ferros.org/install.sh | sh</code></pre>
+
+  <h2>Windows, in PowerShell</h2>
+  <pre><code>irm https://get.ferros.org/install.ps1 -OutFile $env:TEMP\ferros-install.ps1
+powershell -ExecutionPolicy Bypass -File $env:TEMP\ferros-install.ps1</code></pre>
+  <p class="quiet">Two lines, run as a file; Windows may warn of an unknown publisher.</p>
+
+  <h2>What happens</h2>
+  <ol>
+    <li>A window opens and reads the device on the cable.</li>
+    <li>It tells you the four taps on the device that let a bootloader unlock happen.</li>
+    <li>It downloads Google's image for the device once, about 4 GB, and keeps it.</li>
+    <li>The device asks twice on its own screen, at the unlock and at the lock: Volume Up to the choice, Power to take it.</li>
+    <li>ferros starts, signed with the ferros key, the bootloader locked.</li>
+  </ol>
+  <p class="quiet">Everything the window does is in a log on your computer; it sends it to ferros.org only if you tick the box. <a href="https://ferros.org">ferros.org</a> says what ferros is.</p>
+</body>
+</html>
