@@ -9,6 +9,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: reload the Pro freely](feedback_pro_reload_freely.md) - reloads/restarts/stores need no ask; unplugged = hands off
 - [Feedback: no driver restart under a holder](feedback_no_driver_restart_under_a_holder.md) - a restart kills the holder's stream (Lumis died, 2026-12-04); check the log's camera on/off + arcs first; a store alone is safe
 - [Pro and 8a unlock at boot](pro_unlocks_at_boot.md) - since 2026-11-17 no handle after reloads/flashes on either; Pro overnight flashes OK
+- [The Pro is production since 2026-12-05](pro_is_production_2026_12_06.md) - locked signed release Zil on USB 5-4; no dev diag/stow; `ferros send` + the owner's tap; one USB user; ask the ferros release session first
 - [Feedback: Harbor tmp is scratch](feedback_harbor_tmp_is_scratch.md) - owner clears it at will; agents build in scratchpads; device data in keys/<device>/
 - [Feedback: deploy sites freely](feedback_deploy_sites_ok.md) - fgtw.org, passless.org, ferros.org deploys need no go; keys/handles rules hold
 - [Feedback: don't SSH](feedback_no_ssh.md) + [no Google connectors](feedback_no_google_connectors.md) - never SSH into another machine unless told; ignore Google auth notices
