@@ -97,11 +97,13 @@ pub struct SpaceSync {
     asking: Option<Asking>,
     /// fgtw.org's failures in a row (a pull or a fan-out read), since it last answered: the first pull's wait doubles with each (`retry_us`).
     misses: u8,
+    /// A change the person made on this device (a map op: the base, the language, the zone, do not disturb, the deck switch, a person or a kist's people) owes fgtw.org a push: made at the next pass, after the caller has its answer (`space_seed_soon`).
+    pub seed_owed: bool,
 }
 
 impl SpaceSync {
     pub fn new() -> SpaceSync {
-        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0 }
+        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false }
     }
 }
 
@@ -865,8 +867,8 @@ impl Client {
             } else {
                 Some(self.space.last_seed_us + self.retry_us())
             }
-        } else if self.space.copy_rang {
-            // A join due (the copy rang, or a copy merged in): at once; else fgtw.org's pull (`SEED_US`).
+        } else if self.space.copy_rang || self.space.seed_owed {
+            // A join due (the copy rang, or a copy merged in), or a person's change owed to fgtw.org: at once; else fgtw.org's pull (`SEED_US`).
             Some(0)
         } else {
             Some(self.space.last_seed_us + SEED_US)
@@ -926,11 +928,29 @@ impl Client {
             self.space_departures();
             self.space_person();
         }
+        // A person's change from a map op, owed since its call was answered (`space_seed_soon`): pushed now, its time said, so a device log shows how long the page would have waited.
+        if self.space.seed_owed {
+            self.space.seed_owed = false;
+            self.space.last_seed_us = t;
+            let t0 = now_us();
+            self.space_seed(true);
+            self.log.put(b"fgtw: space: a change made here, to fgtw.org after its page had the answer, in A#");
+            self.log.dec((now_us() - t0) / 1000);
+            self.log.put(b" ms");
+            self.log.line();
+        }
         if t - self.space.last_seed_us >= SEED_US {
             self.space.last_seed_us = t;
             self.space_seed(true);
             self.space_to_fleet();
         }
+    }
+
+    /// fgtw.org's push for a change the person made thru a map op, owed to the next pass (`space_step`) instead of made inside the call.
+    /// WHY: `space_seed` is up to three HTTP exchanges with fgtw.org (the resolve, the pull and the push, 16 s each at most) and a signature with SLH-DSA beside Ed25519 (seconds), and the map waits on the call with its whole loop: the owner's production Pro, 2026-12-06, "switching my unit of choice freezes the UI" (op 35), the page dead until fgtw.org had answered twice.
+    /// The space, the vault, the fleet and the kernel still take the change inside the call; only fgtw.org's copy follows a pass later.
+    pub(crate) fn space_seed_soon(&mut self) {
+        self.space.seed_owed = true;
     }
 
     /// The person key (docs/FACETS.md D0, D1), at each join once the first pull is done: opened from the space with the fleet key; sealed again under the current fleet key when this device holds it and the space has it under an earlier one (a shrink re-seals, never rotates); minted here when the identity has none yet (its first device to run this) and written into the space, so the person's other devices open the same one. Then handed to the kernel, which derives every kist's alias from it; this service derives no alias and holds none.
@@ -1130,7 +1150,7 @@ impl Client {
             self.log.line();
             self.space_keep();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
         }
         self.space_zone_to_kernel();
         0
@@ -1172,7 +1192,7 @@ impl Client {
             self.log.line();
             self.space_keep();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
         }
         self.space_lang_to_kernel();
         0
@@ -1218,7 +1238,7 @@ impl Client {
             self.log.line();
             self.space_keep();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
         }
         self.space_base_to_kernel();
         0
@@ -1254,7 +1274,7 @@ impl Client {
             self.log.line();
             self.space_keep();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
         }
         self.space_dnd_to_kernel();
         0
@@ -1272,7 +1292,7 @@ impl Client {
             self.space_keep();
             self.space_join();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
         }
         0
     }

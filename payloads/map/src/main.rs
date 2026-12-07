@@ -1631,6 +1631,69 @@ extern "C" fn fgtw_poller(grants: u64) -> ! {
 }
 
 
+/// A choice on a settings page that the person's identity rules (the zone, the language, the number base: fgtw ops 22, 23 and 35), counted: `choice_thread` sends it, so the main loop never waits on fgtw.
+/// WHY: the call waits as long as fgtw's pass, and fgtw's pass can hold HTTP exchanges with fgtw.org (16 s each at most) and an SLH-DSA signature; the owner's production Pro, 2026-12-06, "switching my unit of choice freezes the UI": the page made the call from the main loop, and nothing on the deck moved until fgtw answered.
+static CHOICE_ASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The choice's request as `choice_ask` left it: the newest wins, as the page shows only the newest.
+static CHOICE_REQ: ferros_heap::SpinLock<Vec<u8>> = ferros_heap::SpinLock::new(Vec::new());
+/// The answer to the newest choice sent: its count above bit 16, its op in bits 8-15, the outcome below (0 taken, 1 fgtw did not answer, 2 before its first pull, 3 refused); 0 none yet. The main loop takes it into the page's note (`choice_note`).
+static CHOICE_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Hand a choice to `choice_thread`.
+fn choice_ask(m: &[u8]) {
+    use core::sync::atomic::Ordering;
+    {
+        let mut r = CHOICE_REQ.lock();
+        r.clear();
+        r.extend_from_slice(m);
+    }
+    let w = CHOICE_ASK.fetch_add(1, Ordering::AcqRel) + 1;
+    ferros_sys::wake(&CHOICE_ASK, w);
+}
+
+/// The page's note for an answer `choice_thread` published (`CHOICE_DONE`).
+fn choice_note(done: u64) -> Option<Msg> {
+    match (done >> 8 & 0xFF, done & 0xFF) {
+        (_, 0) => None,
+        (_, 1) => Some(Msg::ServiceDidNotAnswer),
+        (_, 2) => Some(Msg::FleetNotAnsweredYet),
+        (22, _) => Some(Msg::NotAZone),
+        (23, _) => Some(Msg::NotALanguage),
+        _ => Some(Msg::KernelDidNotTake),
+    }
+}
+
+/// The settings choices fgtw takes (`CHOICE_ASK`), on a thread of their own: asleep on the count between them; each answer published with its time to the console, so a device log shows how long the page would have waited.
+extern "C" fn choice_thread(grants: u64) -> ! {
+    use core::sync::atomic::Ordering;
+    let svc = cap(grants, S_FGTW);
+    let mut done = 0u64;
+    loop {
+        let v = CHOICE_ASK.load(Ordering::Acquire);
+        if v == done {
+            ferros_sys::wait_world(&CHOICE_ASK, v, 0);
+            continue;
+        }
+        done = v;
+        let m = CHOICE_REQ.lock().clone();
+        let Some(&op) = m.first() else { continue };
+        let mut r = [0u8; 8];
+        let t0 = now();
+        let n = ferros_sys::call_live(svc, &m, &mut r);
+        let ms = (now() - t0) * 1000 / freq();
+        let outcome = match (n, r[0]) {
+            (ferros_sys::ERR | ferros_sys::NOTHING | 0, _) => 1,
+            (_, 0) => 0,
+            (_, 1) => 2,
+            _ => 3,
+        };
+        let mut l = Line::new();
+        let _ = write!(l, "map: settings choice, fgtw op A#{op}: outcome A#{outcome} in A#{ms} ms\n");
+        console(grants, l.as_str().as_bytes());
+        CHOICE_DONE.store(v << 16 | (op as u64) << 8 | outcome, Ordering::Release);
+    }
+}
+
 /// The person's copy written here (the deck, the view, the person's list), counted: `copy_bell_thread` tells the identity service (fgtw op 34), which joins the copy to the person's space then and only then (it read the copy every 4 s until 2026-11-22; owner, 2026-11-10: "No polling!").
 static COPY_BELL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -6532,14 +6595,7 @@ impl Map {
             m.push(22);
             m.push(auto as u8);
             m.extend_from_slice(id);
-            let mut r = [0u8; 8];
-            let n = ferros_sys::call_live(cap(self.grants, S_FGTW), &m, &mut r);
-            self.zone_note = match (n, r[0]) {
-                (ferros_sys::ERR | ferros_sys::NOTHING | 0, _) => Some(Msg::ServiceDidNotAnswer),
-                (_, 0) => None,
-                (_, 1) => Some(Msg::FleetNotAnsweredYet),
-                _ => Some(Msg::NotAZone),
-            };
+            choice_ask(&m);
         } else if !ferros_sys::zone::set_device(cap(self.grants, S_SETTINGS), auto, id) {
             self.zone_note = Some(Msg::KernelDidNotTake);
         }
@@ -6550,14 +6606,7 @@ impl Map {
         if ferros_sys::lang::follows() {
             let iso = l.iso();
             let m = [23, iso[0], iso[1], iso[2]];
-            let mut r = [0u8; 8];
-            let n = ferros_sys::call_live(cap(self.grants, S_FGTW), &m, &mut r);
-            self.zone_note = match (n, r[0]) {
-                (ferros_sys::ERR | ferros_sys::NOTHING | 0, _) => Some(Msg::ServiceDidNotAnswer),
-                (_, 0) => None,
-                (_, 1) => Some(Msg::FleetNotAnsweredYet),
-                _ => Some(Msg::NotALanguage),
-            };
+            choice_ask(&m);
         } else if !ferros_sys::lang::set_device(cap(self.grants, S_SETTINGS), Some(l.iso())) {
             self.zone_note = Some(Msg::KernelDidNotTake);
         }
@@ -6567,15 +6616,7 @@ impl Map {
     fn base_choose(&mut self, code: u8) {
         match ferros_sys::base::state() {
             Some(st) if st.follows => {
-                let m = [35, code];
-                let mut r = [0u8; 8];
-                let n = ferros_sys::call_live(cap(self.grants, S_FGTW), &m, &mut r);
-                self.zone_note = match (n, r[0]) {
-                    (ferros_sys::ERR | ferros_sys::NOTHING | 0, _) => Some(Msg::ServiceDidNotAnswer),
-                    (_, 0) => None,
-                    (_, 1) => Some(Msg::FleetNotAnsweredYet),
-                    _ => Some(Msg::KernelDidNotTake),
-                };
+                choice_ask(&[35, code]);
             }
             Some(_) => {
                 if !ferros_sys::base::set_device(cap(self.grants, S_SETTINGS), code) {
@@ -8404,6 +8445,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The device's number base, as every app reads it (SETTINGS.md): logged now and whenever it changes, which is the proof the preference reaches a running process.
     let mut base = ferros_sys::device_base();
     say_base(grants, base);
+    // The settings choice's answer last taken (`CHOICE_DONE`).
+    let mut choice_seen = 0u64;
     let mut labels = ferros_sys::pref(ferros_sys::PREF_LABELS);
     let mut theme_seen = ferros_sys::pref(ferros_sys::PREF_THEME);
     let mut scale_seen = ferros_sys::pref(ferros_sys::PREF_SCALE);
@@ -8505,6 +8548,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The person's copy written here, told to the identity service (`copy_bell_thread`).
     static mut COPY_STACK: [u8; 1 << 13] = [0; 1 << 13];
     ferros_sys::thread_spawn(copy_bell_thread, unsafe { &mut *(&raw mut COPY_STACK) }, grants);
+    // The settings choices the identity rules, sent to the identity service (`choice_thread`).
+    static mut CHOICE_STACK: [u8; 1 << 13] = [0; 1 << 13];
+    ferros_sys::thread_spawn(choice_thread, unsafe { &mut *(&raw mut CHOICE_STACK) }, grants);
     // The People page's and the cards' requests to the identity service (`people_thread`).
     static mut PEOPLE_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(people_thread, unsafe { &mut *(&raw mut PEOPLE_STACK) }, grants);
@@ -8668,6 +8714,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 update_seen = u;
                 map.draw();
             }
+        }
+        // A settings choice's answer from fgtw (`choice_thread`): its note on the page, drawn again; the choice itself shows when the kernel's preference moves (the base, the language and the zone are watched above).
+        let cd = CHOICE_DONE.load(core::sync::atomic::Ordering::Acquire);
+        if cd != choice_seen {
+            choice_seen = cd;
+            map.zone_note = choice_note(cd);
+            map.draw();
         }
         // The identity service's copy, when its doorbell has rung (`fgtw_poller`): taken in, and the Fleet page drawn again while it shows. Nothing here asks fgtw anything.
         if let Some((seq, s)) = fleet_take(fleet_seen) {

@@ -443,7 +443,7 @@ impl Client {
         if ferros_space::put_person(&mut self.space.space, &kk, &me, &p, eagle()) {
             self.space_keep();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
         }
         self.facets.state = add::ADDED;
         self.log.put(b"fgtw: people: added (their proof ");
@@ -499,7 +499,7 @@ impl Client {
         if ferros_space::drop_person(&mut self.space.space, &kk, &me, hp, eagle()) {
             self.space_keep();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
             self.log.put(b"fgtw: people: a person removed, to the fleet");
             self.log.line();
         }
@@ -536,7 +536,7 @@ impl Client {
         if changed {
             self.space_keep();
             self.space_to_fleet();
-            self.space_seed(true);
+            self.space_seed_soon();
         }
         0
     }
