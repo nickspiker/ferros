@@ -726,6 +726,90 @@ impl KVault {
         }
     }
 
+    /// Objects by content address (docs/VAULT.md "The system's programs by content address", 2026-12-07; ferros_kist::system): a value kept in pieces at the place of `prefix` and its BLAKE3, which is its address, so the manifest the pieces are held to names the same hash and a read proves the bytes are the address's.
+    /// Device class only, under a reserved prefix (a leading NUL: never listed with the names, never a process's); the addresses listed under the prefix's address list, as a scope's (`addrs`), for the drop.
+    /// The place's name is the prefix's bytes and the address's raw 32: no hex, and no name in the names list.
+    fn object_place(&self, prefix: &str, addr: &[u8; 32]) -> Result<(Vec<u8>, Class), KvError> {
+        // WHY: a programming error, not input: the callers pass `ferros_kist::system::OBJECTS`; an identity-class or unreserved prefix would put the objects where a wipe or a listing does not expect them.
+        if !reserved(prefix) || class_of(prefix) != Class::Device {
+            return Err(KvError::BadNames);
+        }
+        let mut name = Vec::with_capacity(prefix.len() + 32);
+        name.extend_from_slice(prefix.as_bytes());
+        name.extend_from_slice(addr);
+        Ok((name, Class::Device))
+    }
+
+    /// `value` kept as the object at its own BLAKE3 under `prefix`, in pieces (manifestus verifies each write by reading it back and keeps both mirrors); the address added to the prefix's list. Refused when `addr` is not the value's BLAKE3.
+    pub fn object_put(&mut self, prefix: &str, addr: &[u8; 32], value: &[u8]) -> Result<(), KvError> {
+        let (name, class) = self.object_place(prefix, addr)?;
+        if blake3::hash(value).as_bytes() != addr {
+            return Err(KvError::Pieces("an object's bytes are not its address"));
+        }
+        let place = ferros_pieces::Place::new(&self.addr_key, &name);
+        ferros_pieces::put(&mut Pieces { kv: self, class }, &place, value, now())?;
+        let mut list = self.addrs(prefix)?;
+        if !list.chunks_exact(32).any(|c| c == addr) {
+            list.extend_from_slice(addr);
+            self.put_addrs(class, prefix, &list)?;
+        }
+        Ok(())
+    }
+
+    /// The object's length, from its manifest, when its manifest names the address as its hash (the object is whole there); None when it is not kept.
+    pub fn object_len(&mut self, prefix: &str, addr: &[u8; 32]) -> Result<Option<usize>, KvError> {
+        let (name, class) = self.object_place(prefix, addr)?;
+        let place = ferros_pieces::Place::new(&self.addr_key, &name);
+        match ferros_pieces::manifest(&mut Pieces { kv: self, class }, &place)?.and_then(|m| m.value) {
+            Some(v) if &v.hash == addr => Ok(Some(v.length as usize)),
+            Some(_) => Err(KvError::Pieces("an object's manifest names another hash than its address")),
+            None => Ok(None),
+        }
+    }
+
+    /// The object handed to `sink(offset, bytes)` a piece at a time and held to its hash (`read_pieces`); None when it is not kept.
+    pub fn object_read(&mut self, prefix: &str, addr: &[u8; 32], sink: impl FnMut(usize, &[u8])) -> Result<Option<usize>, KvError> {
+        self.object_len(prefix, addr)?;
+        let (name, class) = self.object_place(prefix, addr)?;
+        let place = ferros_pieces::Place::new(&self.addr_key, &name);
+        Ok(ferros_pieces::read(&mut Pieces { kv: self, class }, &place, sink)?.map(|n| n as usize))
+    }
+
+    /// The object read whole into one buffer of its length; None when it is not kept.
+    pub fn object_get(&mut self, prefix: &str, addr: &[u8; 32]) -> Result<Option<Vec<u8>>, KvError> {
+        self.object_len(prefix, addr)?;
+        let (name, class) = self.object_place(prefix, addr)?;
+        let place = ferros_pieces::Place::new(&self.addr_key, &name);
+        Ok(ferros_pieces::read_whole(&mut Pieces { kv: self, class }, &place)?)
+    }
+
+    /// The object gone, its pieces and its manifest, and its address off the prefix's list; whether it was kept.
+    pub fn object_remove(&mut self, prefix: &str, addr: &[u8; 32]) -> Result<bool, KvError> {
+        let (name, class) = self.object_place(prefix, addr)?;
+        let place = ferros_pieces::Place::new(&self.addr_key, &name);
+        let existed = ferros_pieces::remove(&mut Pieces { kv: self, class }, &place, now())?;
+        let list = self.addrs(prefix)?;
+        if list.chunks_exact(32).any(|c| c == addr) {
+            let kept: Vec<u8> = list.chunks_exact(32).filter(|c| *c != addr).flatten().copied().collect();
+            self.put_addrs(class, prefix, &kept)?;
+        }
+        Ok(existed)
+    }
+
+    /// The BLAKE3 of the value under `name`: a value in pieces from its manifest (the hash its pieces are held to), one kept whole read and hashed; None when there is none.
+    pub fn value_blake3(&mut self, name: &str) -> Result<Option<[u8; 32]>, KvError> {
+        let class = class_of(name);
+        if let Some(mut v) = self.raw_get_in(class, name)? {
+            let h = *blake3::hash(&v).as_bytes();
+            v.fill(0);
+            return Ok(Some(h));
+        }
+        let mut place = self.place(class, name)?;
+        let m = ferros_pieces::manifest(&mut Pieces { kv: self, class }, &place);
+        place.wipe();
+        Ok(m?.and_then(|m| m.value).map(|v| v.hash))
+    }
+
     /// Every name stored, sorted: the device's, and the identity's while one is unlocked.
     pub fn keys(&mut self) -> Result<Vec<String>, KvError> {
         let mut names = self.names_in(Class::Device)?;

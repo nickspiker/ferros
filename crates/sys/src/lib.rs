@@ -3968,6 +3968,58 @@ pub mod update {
     pub fn restart(settings: u64) -> bool {
         svc(nr::UNLOCK, settings, 28, 0, 0, 0) == 0
     }
+
+    /// The programs' record's fixed part (the kernel's update.rs `programs`): phase, the running set's id, the release's set id, programs in all, here, wanted; then a `WANTED` record each.
+    pub const PROGRAMS_HEAD: usize = 1 + 32 + 32 + 4 + 4 + 4;
+    /// One wanted program in the record: its BLAKE3, its length, the bytes taken.
+    pub const WANTED: usize = 32 + 8 + 8;
+
+    /// The programs a release carries as the kernel holds them (docs/FLASHER.md "The programs ride with the kernel"): read from op 29's record, which `programs` writes into a caller's buffer.
+    pub struct Programs<'a> {
+        pub phase: u8,
+        /// The running set's id, zeros when the device runs its plain names.
+        pub running: [u8; 32],
+        /// The release's set id, zeros before an offer.
+        pub release: [u8; 32],
+        pub all: u32,
+        pub here: u32,
+        /// The wanted ones' records, `WANTED` bytes each (`wanted`).
+        rest: &'a [u8],
+    }
+
+    impl<'a> Programs<'a> {
+        /// The record read (None when it is shorter than its fixed part, or its wanted ones do not fit what was written).
+        pub fn read(b: &'a [u8]) -> Option<Programs<'a>> {
+            // WHY each bound: the record is the kernel's, but cut at the caller's room; what does not fit is not read.
+            if b.len() < PROGRAMS_HEAD {
+                return None;
+            }
+            let n = u32::from_le_bytes(b[73..77].try_into().unwrap()) as usize;
+            let rest = b.get(PROGRAMS_HEAD..PROGRAMS_HEAD + n * WANTED)?;
+            Some(Programs { phase: b[0], running: b[1..33].try_into().unwrap(), release: b[33..65].try_into().unwrap(), all: u32::from_le_bytes(b[65..69].try_into().unwrap()), here: u32::from_le_bytes(b[69..73].try_into().unwrap()), rest })
+        }
+
+        /// Each wanted program: (its BLAKE3, its length, the bytes the kernel holds of it).
+        pub fn wanted(&self) -> impl Iterator<Item = ([u8; 32], u64, u64)> + 'a {
+            self.rest.chunks_exact(WANTED).map(|w| (w[..32].try_into().unwrap(), u64::from_le_bytes(w[32..40].try_into().unwrap()), u64::from_le_bytes(w[40..48].try_into().unwrap())))
+        }
+    }
+
+    /// Op 29 (the Settings, the Unlock or the Stow right): the programs' record into `buf`; its whole length (what fits is written), None without the right or from a kernel without it.
+    pub fn programs(cap: u64, buf: &mut [u8]) -> Option<usize> {
+        match svc(nr::UNLOCK, cap, 29, off(buf.as_mut_ptr()), buf.len() as u64, 0) {
+            ERR => None,
+            n => Some(n as usize),
+        }
+    }
+
+    /// Op 30 (the Stow right): a piece of a wanted program at byte `at` of it, in order, `hashed` being [its BLAKE3 32][the bytes]; the bytes of it taken so far, None refused.
+    pub fn program_piece(stow: u64, at: u64, hashed: &[u8]) -> Option<u64> {
+        match svc(nr::UNLOCK, stow, 30, off(hashed.as_ptr()), hashed.len() as u64, at) {
+            ERR => None,
+            n => Some(n),
+        }
+    }
 }
 
 /// The unlocked identity's own entries on this device as one VSF document (section `identity_export`, an `entry` field per vault name: the name and its stored bytes), written into `buf`, for saving them to the fleet before a departure. The document's length, or None while locked or when it does not fit. Read a transfer at a time from offsets (op 5's x4): the document is built at offset 0 and kept until read to its end, and each call answers one transfer (4096 bytes) at most.

@@ -10,11 +10,18 @@
 //! 4. **Written** by the service loop, off the kernel lock: the image to the other slot's partition a run at a time, the flash's cache flushed, read back whole and its BLAKE3 checked against the release's again; the pending record kept in the kernel's vault (`PENDING_KEY`) and read back; then slot.rs `switch_for_update` (devinfo and the boot LU). DONE: the restart into it is a separate request (the door's reboot, the Settings page's Restart, SYS_UNLOCK op 28).
 //! 5. **At the next boot** (main.rs, `boot_check`): the record read and removed; the slot booted the new one, the update is logged as started; the old one, ABL fell back, and the failed update is logged with the slot it came from and the release's commit.
 //!
+//! **The programs ride with the kernel** (docs/FLASHER.md "The programs ride with the kernel", 2026-12-07; ferros_kist::system, system.rs): the release names the board's capsules, and the update carries them.
+//! - At the offer they are read against the vault (`resolve`, off the kernel lock): one kept as an object at its BLAKE3, or under its plain name with the same bytes, is held and not asked for; the rest are wanted, each sent in pieces in order (the door's Write [16], SYS_UNLOCK op 30). A release lacking a program the device runs is refused there, before anything is written.
+//! - The check (step 2) waits for the image and every wanted program whole; each is checked against the release's BLAKE3 and then as the vault's store checks a capsule (service.rs `native_store`): native code by the ferros key's rule, masked code by the gate and the sandbox checker, its seal kept for the write. The running image already this one is nothing to update only when the running set is the release's too (a device on its plain names takes the same image again, with its programs).
+//! - The write (step 4), after the approve: each wanted program kept as an object (kvault `object_put`, read back whole against its hash), a held plain one copied to its object, the seals added; then the image; then the set bound to the slot written (system.rs `bind`, read back); then the record and the switch. The running system reads none of it until the restart (system.rs `CHOSEN`).
+//! - The words count them as they go ("ferros's programs: A#12 of A#22"), in the state, on the flash log and on the glass.
+//!
 //! Every function but `step`, `check_staged` and `boot_check` runs under the kernel lock (a syscall, or `with_lock` from the service loop's door); those three take the lock only to move the stage in and out, and do their flash work without it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use ferros_kist::update::{Offer, Rollback};
+use ferros_kist::system::{Held, OBJECTS};
+use ferros_kist::update::{Capsule, Offer, Rollback};
 
 /// The commit this kernel was built from (build.rs: FERROS_COMMIT or FERROS_FLASH_COMMIT, else the checkout's HEAD for a production build; zeros a development build that named none).
 pub const COMMIT: [u8; 20] = include!(concat!(env!("OUT_DIR"), "/commit.rs"));
@@ -45,6 +52,55 @@ struct Stage {
     words: String,
     /// Checked: the partition it goes to and the slot (0 a, 1 b), the image's rollback index.
     target: Option<(&'static str, u8, Rollback)>,
+    /// The release's programs, each with what the device has of it, in the release's order.
+    programs: Vec<Program>,
+    /// The programs read against the vault (`resolve`): until then none is asked for and none taken.
+    resolved: bool,
+}
+
+/// One of the release's programs in the stage.
+struct Program {
+    c: Capsule,
+    have: Have,
+}
+
+/// What the device has of a program.
+enum Have {
+    /// Not yet read against the vault (`resolve`).
+    Unread,
+    /// Kept as the object at its BLAKE3, or under its plain name with the same bytes (the copy to its object is made at the write): not sent.
+    Held(Held),
+    /// Wanted: the bytes taken so far (room for the whole made at its first piece). Empty while the service loop holds it.
+    Coming(Vec<u8>),
+    /// Whole and checked, and for masked code its seal: kept at the write.
+    Checked(Vec<u8>, Option<[u8; 32]>),
+}
+
+impl Program {
+    /// Here: held, or taken whole.
+    fn here(&self) -> bool {
+        match &self.have {
+            Have::Unread => false,
+            Have::Held(_) | Have::Checked(..) => true,
+            Have::Coming(b) => b.len() as u64 == self.c.size,
+        }
+    }
+}
+
+impl Stage {
+    fn here(&self) -> u64 {
+        self.programs.iter().filter(|p| p.here()).count() as u64
+    }
+
+    /// The image and every wanted program whole: the check may run.
+    fn whole(&self) -> bool {
+        self.resolved && self.got == self.offer.size && self.programs.iter().all(Program::here)
+    }
+
+    /// The count in words, the state's and the flash log's.
+    fn count_words(&self) -> String {
+        ferros_kist::system::programs_words(self.here(), self.programs.len() as u64)
+    }
 }
 
 /// Under the kernel lock only.
@@ -81,10 +137,120 @@ pub fn offer(doc: &[u8]) -> Result<String, &'static str> {
     if image.try_reserve_exact(o.size as usize).is_err() {
         return Err("kernel out of memory for the image");
     }
-    let words = alloc::format!("release {} ({}) for {}: boot image A#{} bytes, BLAKE3 G#{:02X}{:02X}{:02X}{:02X}; staging", ferros_kist::update::commit_words(&o.commit), if o.production { "production" } else { "development" }, board(), o.size, o.blake3[0], o.blake3[1], o.blake3[2], o.blake3[3]);
+    let words = alloc::format!("release {} ({}) for {}: boot image A#{} bytes, BLAKE3 G#{:02X}{:02X}{:02X}{:02X}, its kernel {}; A#{} programs; staging", ferros_kist::update::commit_words(&o.commit), if o.production { "production" } else { "development" }, board(), o.size, o.blake3[0], o.blake3[1], o.blake3[2], o.blake3[3], ferros_kist::update::commit_words(&o.built), o.capsules.len());
     crate::flashlog::line(&alloc::format!("update: {words}"));
-    *stage() = Some(Stage { offer: o, image, got: 0, phase: STAGING, words: words.clone(), target: None });
+    let programs = o.capsules.iter().map(|c| Program { c: c.clone(), have: Have::Unread }).collect();
+    *stage() = Some(Stage { offer: o, image, got: 0, phase: STAGING, words: words.clone(), target: None, programs, resolved: false });
     Ok(words)
+}
+
+/// The offered release's programs read against the vault (module docs), off the kernel lock, right after the offer (the door's Write [8], SYS_UNLOCK op 25): which the device holds (an object at the BLAKE3, or a plain name of the same bytes) and which it wants; a release lacking a program the device runs refused here, before anything is written. The words, or the refusal's.
+pub fn resolve() -> Result<String, String> {
+    let take = crate::process::with_lock(|| match stage().as_ref() {
+        Some(s) if s.phase == STAGING && !s.resolved => Some((s.offer.blake3, s.offer.capsules.clone())),
+        _ => None,
+    });
+    let Some((image, capsules)) = take else { return Err(String::from("no release waits to be read against the vault")) };
+    let read = crate::service::with_store(|st| {
+        let needs = crate::system::needs(st);
+        let held: Vec<Option<Held>> = capsules
+            .iter()
+            .map(|c| {
+                if matches!(st.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size) {
+                    Some(Held::Object)
+                } else if matches!(st.value_blake3(&c.name), Ok(Some(h)) if h == c.blake3) {
+                    Some(Held::Plain(c.name.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (needs, held)
+    });
+    let refuse = |why: String| {
+        crate::flashlog::line(&alloc::format!("update: refused before anything was written: {why}"));
+        crate::process::with_lock(|| {
+            if let Some(s) = stage().as_mut().filter(|s| s.offer.blake3 == image) {
+                s.phase = REFUSED;
+                s.words = why.clone();
+            }
+        });
+        why
+    };
+    let Some((needs, held)) = read else { return Err(refuse(String::from("no vault open: the programs cannot be read against it"))) };
+    if let Some(n) = ferros_kist::system::missing(&capsules, needs.iter().map(String::as_str)) {
+        return Err(refuse(alloc::format!("the release lacks {n}, which this device runs")));
+    }
+    crate::process::with_lock(|| {
+        let Some(s) = stage().as_mut().filter(|s| s.offer.blake3 == image && s.phase == STAGING && !s.resolved) else { return Err(String::from("the release was dropped or replaced meanwhile")) };
+        for (p, h) in s.programs.iter_mut().zip(held) {
+            p.have = match h {
+                Some(h) => Have::Held(h),
+                None => Have::Coming(Vec::new()),
+            };
+        }
+        s.resolved = true;
+        let send = s.programs.iter().filter(|p| !p.here()).count();
+        s.words = alloc::format!("{}; A#{send} to send, the rest held", s.count_words());
+        crate::flashlog::line(&alloc::format!("update: read against the vault: {}", s.words));
+        if s.whole() {
+            s.phase = CHECKING;
+            unsafe { core::arch::asm!("sev") };
+        }
+        Ok(s.words.clone())
+    })
+}
+
+/// A piece of the program whose capsule is `blake3`, at byte `at`, in order (the door's Write [16], SYS_UNLOCK op 30): the bytes of it taken so far. The last piece of the last thing wanted makes the stage whole, and the service loop checks it.
+pub fn program_piece(blake3: &[u8; 32], at: u64, bytes: &[u8]) -> Result<u64, &'static str> {
+    let s = stage().as_mut().ok_or("no release offered")?;
+    if s.phase != STAGING || !s.resolved {
+        return Err("not taking programs: offer the release again");
+    }
+    let p = s.programs.iter_mut().find(|p| &p.c.blake3 == blake3).ok_or("the release names no program with that capsule")?;
+    let size = p.c.size;
+    let Have::Coming(b) = &mut p.have else { return Err("that program is held already: it is not sent") };
+    // WHY each check: `at` and the length are the sender's (USB or the stower's fetch); the size is the release's.
+    if at != b.len() as u64 {
+        return Err("a piece out of order");
+    }
+    if bytes.len() as u64 > size - at {
+        return Err("past the program's length");
+    }
+    if b.capacity() == 0 && size > 0 {
+        // WHY the bound: the size is the release's word for it (signed by the ferros key); a length no allocation can be is refused before the heap is asked.
+        if size > isize::MAX as u64 || !crate::kheap::room(size as usize) || b.try_reserve_exact(size as usize).is_err() {
+            return Err("kernel out of memory for the program");
+        }
+    }
+    b.extend_from_slice(bytes);
+    let n = b.len() as u64;
+    if n == size {
+        s.words = alloc::format!("{}; taking them", s.count_words());
+        if s.whole() {
+            s.phase = CHECKING;
+            unsafe { core::arch::asm!("sev") };
+        }
+    }
+    Ok(n)
+}
+
+/// The programs' record (the door's Read [15], SYS_UNLOCK op 29): [phase u8][the running set's id 32, zeros on the plain names][the release's set id 32, zeros before an offer][programs in all u32 LE][here u32 LE][wanted u32 LE][per wanted: its BLAKE3 32, its length u64 LE, the bytes taken u64 LE].
+pub fn programs(out: &mut Vec<u8>) {
+    let s = stage().as_ref();
+    out.push(s.map_or(NONE, |s| s.phase));
+    out.extend_from_slice(&crate::system::running_id());
+    out.extend_from_slice(&s.map_or([0; 32], |s| s.offer.set_id()));
+    out.extend_from_slice(&(s.map_or(0, |s| s.programs.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&(s.map_or(0, |s| s.here()) as u32).to_le_bytes());
+    let wanted: Vec<&Program> = s.map(|s| s.programs.iter().filter(|p| matches!(p.have, Have::Coming(_)) && !p.here()).collect()).unwrap_or_default();
+    out.extend_from_slice(&(wanted.len() as u32).to_le_bytes());
+    for p in wanted {
+        out.extend_from_slice(&p.c.blake3);
+        out.extend_from_slice(&p.c.size.to_le_bytes());
+        let got = if let Have::Coming(b) = &p.have { b.len() as u64 } else { 0 };
+        out.extend_from_slice(&got.to_le_bytes());
+    }
 }
 
 /// A piece of the image at byte `at`, in order: the bytes taken so far after it. The last piece makes it whole, and the service loop checks it.
@@ -103,8 +269,12 @@ pub fn piece(at: u64, bytes: &[u8]) -> Result<u64, &'static str> {
     s.image.extend_from_slice(bytes);
     s.got += bytes.len() as u64;
     if s.got == s.offer.size {
-        s.phase = CHECKING;
-        unsafe { core::arch::asm!("sev") };
+        if s.whole() {
+            s.phase = CHECKING;
+            unsafe { core::arch::asm!("sev") };
+        } else {
+            s.words = alloc::format!("the boot image whole; {}: waiting for the rest", s.count_words());
+        }
     }
     Ok(s.got)
 }
@@ -120,15 +290,15 @@ pub fn drop_stage() -> bool {
     }
 }
 
-/// The checked image's request number, while it waits for its approve.
+/// The checked update's request number, while it waits for its approve: its image and its programs together (ferros_kist::update `approve_id`).
 pub fn ready_arg() -> Option<u64> {
-    stage().as_ref().filter(|s| s.phase == READY).map(|s| ahau_core::approve::image_arg(&s.offer.blake3))
+    stage().as_ref().filter(|s| s.phase == READY).map(|s| ahau_core::approve::image_arg(&s.offer.approve_id()))
 }
 
 /// The approve settled for request number `arg` (process.rs `approve_settle`): the write goes ahead when it names the image that waits. Whether it did.
 pub fn approved(arg: u64) -> bool {
     match stage().as_mut() {
-        Some(s) if s.phase == READY && ahau_core::approve::image_arg(&s.offer.blake3) == arg => {
+        Some(s) if s.phase == READY && ahau_core::approve::image_arg(&s.offer.approve_id()) == arg => {
             s.phase = WRITING;
             unsafe { core::arch::asm!("sev") };
             true
@@ -167,21 +337,40 @@ pub fn state(out: &mut Vec<u8>) {
 /// An image made whole checked now (step 2), off the kernel lock: by the piece that made it whole (the door's Write [9] from the service loop, SYS_UNLOCK op 26 with the lock let go), so its sender hears the check in that answer; else by the service loop's next pass. Nothing when no whole image waits.
 pub fn check_staged() {
     let take = crate::process::with_lock(|| match stage().as_mut() {
-        Some(s) if s.phase == CHECKING && !s.image.is_empty() => Some((s.offer.clone(), core::mem::take(&mut s.image))),
+        Some(s) if s.phase == CHECKING && !s.image.is_empty() => {
+            let came: Vec<Vec<u8>> = s.programs.iter_mut().map(|p| if let Have::Coming(b) = &mut p.have { core::mem::take(b) } else { Vec::new() }).collect();
+            Some((s.offer.clone(), core::mem::take(&mut s.image), came))
+        }
         _ => None,
     });
-    let Some((offer, image)) = take else { return };
+    let Some((offer, image, came)) = take else { return };
     let r = check(&offer, &image);
+    // The programs checked only when the image passed: a refusal says one reason.
+    let progs = match &r {
+        Ok(_) => check_programs(&offer, came),
+        Err(_) => Ok(Vec::new()),
+    };
     crate::process::with_lock(|| {
         if let Some(s) = stage().as_mut() {
-            match r {
-                Ok((part, slot, rb, words)) => {
+            match (r, progs) {
+                (Ok((part, slot, rb, words)), Ok(checked)) => {
+                    for (p, c) in s.programs.iter_mut().zip(checked) {
+                        if let Some((bytes, seal)) = c {
+                            p.have = Have::Checked(bytes, seal);
+                        }
+                    }
                     s.phase = READY;
                     s.target = Some((part, slot, rb));
                     s.image = image;
-                    s.words = words;
+                    s.words = alloc::format!("{words}; {}, each checked", s.count_words());
                 }
-                Err(why) => {
+                (Err(why), _) | (_, Err(why)) => {
+                    // Nothing kept: a refused update is offered again whole.
+                    for p in s.programs.iter_mut() {
+                        if matches!(p.have, Have::Coming(_)) {
+                            p.have = Have::Coming(Vec::new());
+                        }
+                    }
                     s.phase = REFUSED;
                     s.words = why;
                 }
@@ -190,7 +379,40 @@ pub fn check_staged() {
     });
 }
 
-/// Whether the stage's image is whole and waits for its check (`check_staged`).
+/// Each program that came (`came`, in the release's order; empty for one held) checked as the vault's store checks a capsule: its BLAKE3 the release's, then native code by the ferros key's rule (ferros_kist::native `check`, as service.rs `native_store`), masked code thru the gate and the sandbox checker (process.rs `install_capsule`), whose seal the write adds. Some((the bytes, the seal)) for each that came, None for one held.
+fn check_programs(offer: &Offer, came: Vec<Vec<u8>>) -> Result<Vec<Option<(Vec<u8>, Option<[u8; 32]>)>>, String> {
+    let refuse = |name: &str, why: &str| {
+        let w = alloc::format!("the program {name}: {why}");
+        crate::flashlog::line(&alloc::format!("update: refused at the check: {w}"));
+        w
+    };
+    let mut out = Vec::with_capacity(came.len());
+    for (c, bytes) in offer.capsules.iter().zip(came) {
+        if bytes.is_empty() && c.size > 0 {
+            out.push(None);
+            continue;
+        }
+        crate::platform::pet_watchdogs();
+        if bytes.len() as u64 != c.size || blake3::hash(&bytes).as_bytes() != &c.blake3 {
+            return Err(refuse(&c.name, "its BLAKE3 is not the release's"));
+        }
+        let seal = match ferros_kist::native::kind(&bytes) {
+            ferros_kist::native::Kind::Native => match ferros_kist::native::check(&bytes, None, cfg!(ferros_production)) {
+                Ok(v) => {
+                    crate::flashlog::line(&alloc::format!("update: the program {}: {}", c.name, crate::process::native_words(&v)));
+                    None
+                }
+                Err(why) => return Err(refuse(&c.name, why)),
+            },
+            ferros_kist::native::Kind::Masked => Some(crate::process::install_capsule(&bytes).map_err(|why| refuse(&c.name, why))?),
+            ferros_kist::native::Kind::Other => return Err(refuse(&c.name, "not a capsule (no code section)")),
+        };
+        out.push(Some((bytes, seal)));
+    }
+    Ok(out)
+}
+
+/// Whether the stage is whole and waits for its check (`check_staged`).
 pub fn whole() -> bool {
     stage().as_ref().is_some_and(|s| s.phase == CHECKING && !s.image.is_empty())
 }
@@ -203,15 +425,19 @@ pub fn step(store: &mut Option<crate::vault_boot::ShimStore>) {
     }
     check_staged();
     let take = crate::process::with_lock(|| match stage().as_mut() {
-        Some(s) if s.phase == WRITING && !s.image.is_empty() => Some((s.offer.clone(), core::mem::take(&mut s.image), s.target)),
+        Some(s) if s.phase == WRITING && !s.image.is_empty() => {
+            let progs: Vec<(Capsule, Have)> = s.programs.iter_mut().map(|p| (p.c.clone(), core::mem::replace(&mut p.have, Have::Unread))).collect();
+            Some((s.offer.clone(), core::mem::take(&mut s.image), s.target, progs))
+        }
         _ => None,
     });
-    let Some((offer, image, target)) = take else { return };
+    let Some((offer, image, target, progs)) = take else { return };
     let r = match target {
-        Some((part, slot, rb)) => write(&offer, &image, part, slot, rb, store),
+        Some((part, slot, rb)) => write(&offer, &image, &progs, part, slot, rb, store),
         None => Err(String::from("no checked target")),
     };
     drop(image);
+    drop(progs);
     crate::process::with_lock(|| {
         if let Some(s) = stage().as_mut() {
             match r {
@@ -242,10 +468,11 @@ fn check(offer: &Offer, image: &[u8]) -> Result<(&'static str, u8, Rollback, Str
     let vb = crate::partfs::avb_vbmeta(mine).map_err(|e| refuse(&alloc::format!("the running image's AVB vbmeta unreadable ({e}): its rollback index cannot be read, so none is guessed")))?;
     let running_rb = ferros_kist::update::vbmeta_rollback(&vb).map_err(|e| refuse(&alloc::format!("the running image's vbmeta: {e}")))?;
     let rb = ferros_kist::update::check(offer, image, bytes, running_rb).map_err(refuse)?;
-    // The running image already this one: nothing to update (its partition read and hashed once, a run at a time).
+    // The running image already this one and the running set the release's: nothing to update (its partition read and hashed once, a run at a time). The same image with other programs (a device on its plain names, the first update that carries them) is written to the other slot again with its set, so the bootloader's fallback still has the slot it came from.
     let me = crate::partfs::find(mine).ok_or_else(|| refuse("no partition of the running slot's boot name"))?;
-    if (me.last - me.first + 1) * BLOCK as u64 == offer.size && hash_part(me.lun, me.first, me.last - me.first + 1).as_ref() == Some(&offer.blake3) {
-        return Err(refuse("the release's boot image is the one this device runs: nothing to update"));
+    let same_set = crate::system::running_id() == offer.set_id();
+    if same_set && (me.last - me.first + 1) * BLOCK as u64 == offer.size && hash_part(me.lun, me.first, me.last - me.first + 1).as_ref() == Some(&offer.blake3) {
+        return Err(refuse("the release's boot image and programs are the ones this device runs: nothing to update"));
     }
     crate::slot::update_ready(running as usize).map_err(refuse)?;
     let words = alloc::format!("checked: {target} (LU A#{} LBA A#{}..=A#{}), the image's BLAKE3 the release's, rollback index A#{} at location A#{} (the running image's A#{}); approve on the attest screen to write it", part.lun, part.first, part.last, rb.index, rb.location, running_rb.index);
@@ -271,8 +498,8 @@ fn hash_part(lun: u8, first: u64, blocks: u64) -> Option<[u8; 32]> {
     Some(*h.finalize().as_bytes())
 }
 
-/// Step 4 (module docs): the image written, read back and checked, the record kept, the slot switched. The words, or the refusal's.
-fn write(offer: &Offer, image: &[u8], target: &'static str, slot: u8, rb: Rollback, store: &mut Option<crate::vault_boot::ShimStore>) -> Result<String, String> {
+/// Step 4 (module docs): the programs kept, the image written, read back and checked, the set bound to the slot written, the record kept, the slot switched. The words, or the refusal's.
+fn write(offer: &Offer, image: &[u8], progs: &[(Capsule, Have)], target: &'static str, slot: u8, rb: Rollback, store: &mut Option<crate::vault_boot::ShimStore>) -> Result<String, String> {
     let fail = |why: String| {
         crate::flashlog::line(&alloc::format!("update: NOT written to the end: {why}"));
         why
@@ -292,7 +519,24 @@ fn write(offer: &Offer, image: &[u8], target: &'static str, slot: u8, rb: Rollba
     if p.last > u32::MAX as u64 {
         return Err(fail(alloc::format!("{target} lies past a 32-bit LBA")));
     }
-    crate::flashlog::line(&alloc::format!("update: approved by the person's attest; writing {target} (A#{blocks} blocks)"));
+    // The programs first, a program at a time under the vault's lock: kept as objects the running system does not read (it reads its own set, or its plain names, until the restart).
+    crate::flashlog::line(&alloc::format!("update: approved by the person's attest; keeping ferros's programs, then writing {target} (A#{blocks} blocks)"));
+    let t_p = crate::platform::cntpct();
+    let all = progs.len() as u64;
+    say_count(0, all);
+    for (k, (c, have)) in progs.iter().enumerate() {
+        crate::platform::pet_watchdogs();
+        // A plain name's copy is read whole: room for it in the kernel heap first, holding no lock, where the window can grow (kheap.rs `room`).
+        if matches!(have, Have::Held(Held::Plain(_))) {
+            crate::kheap::room(c.size as usize);
+        }
+        let r = crate::process::VAULT.with(|| match store.as_mut() {
+            Some(st) => keep_program(st, c, have),
+            None => Err("no vault open"),
+        });
+        r.map_err(|why| fail(alloc::format!("the program {}: {why}; the slot is not written, and the running slot stays the one that boots", c.name)))?;
+        say_count(k as u64 + 1, all);
+    }
     let t0 = crate::platform::cntpct();
     let run = ferros_hal::ufs::RUN_MAX as u64;
     let mut k = 0u64;
@@ -315,6 +559,13 @@ fn write(offer: &Offer, image: &[u8], target: &'static str, slot: u8, rb: Rollba
         None => return Err(fail(alloc::format!("{target} unreadable after the write; the slot is not switched"))),
     }
     let read = crate::platform::cntpct();
+    // The set bound to the slot just written (its kernel's commit and the release's programs), read back, before the switch: a boot of that slot always finds it.
+    let set = ferros_kist::system::Set { slot, kernel: offer.built, release: offer.commit, capsules: offer.capsules.clone() };
+    crate::process::VAULT.with(|| match store.as_mut() {
+        Some(st) => crate::system::bind(st, &set),
+        None => Err("no vault open"),
+    })
+    .map_err(|why| fail(alloc::format!("the programs' set for slot {}: {why}; the slot is not switched", if slot == 0 { 'a' } else { 'b' })))?;
     // The record for the next boot before the switch: a boot after the switch always finds it.
     let kept = crate::process::VAULT.with(|| store.as_mut().is_some_and(|s| keep(s, running, slot, offer)));
     if !kept {
@@ -329,7 +580,9 @@ fn write(offer: &Offer, image: &[u8], target: &'static str, slot: u8, rb: Rollba
     let f = crate::platform::cntfrq();
     let ms = |a: u64, b: u64| b.wrapping_sub(a) * 1000 / f;
     let words = alloc::format!(
-        "{target} written (A#{blocks} blocks in A#{} ms), read back in A#{} ms, its BLAKE3 the release's; release {} (rollback index A#{}) is slot {} and boots next; the slot this came from stays the fallback; restart to start it",
+        "{} kept in A#{} ms; {target} written (A#{blocks} blocks in A#{} ms), read back in A#{} ms, its BLAKE3 the release's; release {} (rollback index A#{}) is slot {} with its programs and boots next; the slot this came from stays the fallback with its own; restart to start it",
+        ferros_kist::system::programs_words(all, all),
+        ms(t_p, t0),
         ms(t0, written),
         ms(written, read),
         ferros_kist::update::commit_words(&offer.commit),
@@ -337,7 +590,49 @@ fn write(offer: &Offer, image: &[u8], target: &'static str, slot: u8, rb: Rollba
         if slot == 0 { 'a' } else { 'b' }
     );
     crate::flashlog::line(&alloc::format!("update: {words}"));
+    crate::process::with_lock(|| crate::glass::notice_update(crate::glass::Note::words("updating ferros: written; restart to start it")));
     Ok(words)
+}
+
+/// One program kept for the set (`write`), under the vault's lock: one checked kept as its object and read back whole against its hash, and its seal added when masked; one held under its plain name copied to its object the same way (read, its BLAKE3 the release's again); one held as an object, nothing.
+fn keep_program(st: &mut crate::vault_boot::ShimStore, c: &Capsule, have: &Have) -> Result<(), &'static str> {
+    let put = |st: &mut crate::vault_boot::ShimStore, bytes: &[u8]| -> Result<(), &'static str> {
+        if !matches!(st.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size) {
+            st.object_put(OBJECTS, &c.blake3, bytes).map_err(|_| "the vault did not keep it")?;
+        }
+        // Read back whole: every piece opened and the whole held to the hash its address is (kvault `object_read`).
+        match st.object_read(OBJECTS, &c.blake3, |_, _| {}) {
+            Ok(Some(n)) if n as u64 == c.size => Ok(()),
+            _ => Err("it did not read back as its BLAKE3"),
+        }
+    };
+    match have {
+        Have::Held(Held::Object) => Ok(()),
+        Have::Held(Held::Plain(name)) => match st.get_by_key(name) {
+            Ok(Some(v)) if blake3::hash(&v).as_bytes() == &c.blake3 => put(st, &v),
+            _ => Err("its plain name no longer holds the release's bytes"),
+        },
+        Have::Checked(bytes, seal) => {
+            put(st, bytes)?;
+            match seal {
+                Some(seal) => crate::service::seal_add(st, seal),
+                None => Ok(()),
+            }
+        }
+        Have::Unread | Have::Coming(_) => Err("neither held nor checked"),
+    }
+}
+
+/// The programs kept so far, said in the stage's words, on the flash log and on the glass (system.rs `programs_note`).
+fn say_count(done: u64, all: u64) {
+    let w = ferros_kist::system::programs_words(done, all);
+    crate::flashlog::line(&alloc::format!("update: {w}"));
+    crate::process::with_lock(|| {
+        if let Some(s) = stage().as_mut() {
+            s.words = alloc::format!("approved; keeping {w}, then the boot slot");
+        }
+        crate::glass::notice_update(crate::system::programs_note(done, all));
+    });
 }
 
 fn pending_schema() -> vsf::schema::SectionSchema {
@@ -364,11 +659,12 @@ fn keep(store: &mut crate::vault_boot::ShimStore, from: u8, to: u8, offer: &Offe
 }
 
 /// At a cold boot (main.rs, after the slot is marked): an update the last boots wrote and switched to, judged by the slot this boot came from, logged to the ledger and its record removed (read back gone). Nothing when there is none; kept for a later boot when the slot booted is not known.
-pub fn boot_check(store: &mut crate::vault_boot::ShimStore) {
-    let Some(doc) = store.get_by_key(PENDING_KEY).ok().flatten() else { return };
+/// True when this boot is the slot the update wrote, started and marked successful (`marked`): the old set may be dropped then (system.rs `boot`), and only then.
+pub fn boot_check(store: &mut crate::vault_boot::ShimStore, marked: bool) -> bool {
+    let Some(doc) = store.get_by_key(PENDING_KEY).ok().flatten() else { return false };
     let Some(booted) = crate::slot::booted() else {
         crate::flashlog::line("update: a pending update's record kept: this boot's slot is not known, so it is not judged");
-        return;
+        return false;
     };
     let read = vsf::schema::SectionBuilder::parse_document(pending_schema(), &doc, None).ok();
     let field = |name: &str| read.as_ref().and_then(|s| s.get_fields(name).first().and_then(|f| f.values.first()).cloned());
@@ -383,7 +679,8 @@ pub fn boot_check(store: &mut crate::vault_boot::ShimStore) {
         _ => '?',
     };
     let (from, to) = (num("from"), num("to"));
-    crate::flashlog::line(&if to == Some(booted as u64) {
+    let started = to == Some(booted as u64);
+    crate::flashlog::line(&if started {
         alloc::format!("update: release {commit} started from slot {} (written by boot b{}; the slot it came from, {}, stays the fallback)", letter(to), num("from_boot").unwrap_or(0), letter(from))
     } else if from == Some(booted as u64) {
         alloc::format!("update FAILED: release {commit} written to slot {} did not boot; the bootloader fell back to slot {}, the one it came from, which runs now", letter(to), letter(from))
@@ -394,4 +691,8 @@ pub fn boot_check(store: &mut crate::vault_boot::ShimStore) {
     if !gone {
         crate::flashlog::line("update: the pending record could not be removed; the next boot judges it again");
     }
+    if started && !marked {
+        crate::flashlog::line("update: this slot was not marked successful this boot, so the old programs are kept");
+    }
+    started && marked
 }

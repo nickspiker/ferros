@@ -884,6 +884,11 @@ fn vault<R>(f: impl FnOnce() -> R) -> R {
     crate::process::VAULT.with(f)
 }
 
+/// The kernel's vault under the vault's lock, for code outside the service loop's own (the A/B updater's reads and writes, update.rs): None when no vault is open. Never under the vault's lock already, as `vault`.
+pub(crate) fn with_store<R>(f: impl FnOnce(&mut ShimStore) -> R) -> Option<R> {
+    vault(|| unsafe { (*(&raw mut SPAWN_STORE)).as_mut() }.and_then(|s| s.as_mut()).map(f))
+}
+
 /// Android from within ferros, behind an attest (owner, 2026-11-01 and 2026-11-04: "launch Android from within ferros so it's gated behind an attest", from the deck). The device's opt-in, the vault's device-class `android.allowed` (one byte, 1), as the service loop read it at start: 2 allowed, 1 not, 0 not read yet (SYS_FACTS 82, so the map shows the Android circle only on a device that allows it). Written by the opt-in (the disclaimer, next) and for now from the host.
 pub static ANDROID_ALLOWED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The disclaimer text's number (ferros_lang `Msg::AndroidDisclaimer`; 0 the text of 2026-11-01 as shown from 2026-11-21): kept with the person's acceptance, so a changed text can be asked again.
@@ -1097,7 +1102,7 @@ fn store_scoped_held(key: &str, value: Option<&[u8]>) -> Result<Option<alloc::ve
 
 /// The length of the value under `key` when it is kept in pieces (process.rs `STORE_LEN`): what a whole read of it will take in the kernel heap, asked for before the read (kheap.rs `room`).
 fn store_len(key: &str) -> Option<usize> {
-    vault(|| unsafe { (*(&raw mut SPAWN_STORE)).as_mut() }.and_then(|s| s.as_mut()).and_then(|s| s.pieces_len(key).ok().flatten()))
+    vault(|| unsafe { (*(&raw mut SPAWN_STORE)).as_mut() }.and_then(|s| s.as_mut()).and_then(|s| crate::system::pieces_len(s, key).ok().flatten()))
 }
 
 /// The base of the device's vault domains (process.rs `domain_keys`, VAULT-OUT.md), from the ira, derived once.
@@ -1380,7 +1385,8 @@ fn read_capsule(key: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     if let Some(n) = store_len(k) {
         crate::kheap::room(n);
     }
-    match vault(|| unsafe { (*(&raw mut SPAWN_STORE)).as_mut()?.as_mut() }.map(|s| s.get_by_key(k)))? {
+    // A name the running set names from its object, any other by its plain name (system.rs).
+    match vault(|| unsafe { (*(&raw mut SPAWN_STORE)).as_mut()?.as_mut() }.map(|s| crate::system::get(s, k)))? {
         Ok(v) => v,
         Err(crate::kvault::KvError::Memory(n)) => {
             crate::kheap::refused(&alloc::format!("reading the capsule {k:?}"), n as usize);
@@ -1546,7 +1552,7 @@ pub fn wallgen_after_unlock(seed: [u8; 32]) {
 fn spawn_wallgen(store: &mut Option<ShimStore>, seed: &[u8; 32]) {
     // Under the vault's lock, each block under the UFS lock, as every UFS command must be: the vault process drives the same controller from the workers (SYS_BLOCK), and a read outside the lock collided with its moves at an attest and wedged the link (2026-11-07).
     // Each outcome in the flash log as well as the console: a production device has nobody at its console, and its kept log is the only record of why its deck shows the plain field (the Pro, 2026-12-06).
-    let Some(capsule) = vault(|| store.as_mut().and_then(|s| s.get_by_key("wallgen").ok().flatten())) else {
+    let Some(capsule) = vault(|| store.as_mut().and_then(|s| crate::system::get(s, "wallgen").ok().flatten())) else {
         crate::process::push_console(b"home: no wallgen capsule in the vault; no wallpaper is made (the display shows its plain field)\n");
         crate::flashlog::line("home: no wallgen capsule in the vault; no wallpaper is made (the display shows its plain field)");
         return;
@@ -1735,7 +1741,7 @@ pub fn seal_add(s: &mut ShimStore, seal: &[u8; 32]) -> Result<(), &'static str> 
 fn spawn_from_pieces(store: &mut Option<ShimStore>, name: &[u8], input: &[u8], grants: &[crate::process::Grant], sealed: &[u8], once: bool) -> Option<Result<crate::process::Outcome, &'static str>> {
     let key = core::str::from_utf8(name).ok()?;
     // Three holds, none of the kernel lock across a read (2026-11-18; one hold of the kernel lock from the length to the last piece before, 24 ms for pcie1's 633 KB and 148 ms at the most, `diag lock`): the length under the vault's lock, the staging arc under the kernel lock, the pieces into it under the vault's lock again.
-    let total = vault(|| store.as_mut()?.pieces_len(key).ok().flatten())?;
+    let total = vault(|| crate::system::pieces_len(store.as_mut()?, key).ok().flatten())?;
     let need = crate::process::CODE + total;
     crate::frames::prepare(crate::process::arc_frames(need, false));
     let Some(arc) = crate::process::with_lock(|| crate::process::arc_alloc_room(need, need, false)) else {
@@ -1747,7 +1753,7 @@ fn spawn_from_pieces(store: &mut Option<ShimStore>, name: &[u8], input: &[u8], g
     let mut over = false;
     let r = vault(|| {
         store.as_mut().map(|s| {
-            s.read_pieces(key, |off, bytes| {
+            crate::system::read_pieces(s, key, |off, bytes| {
                 if off + bytes.len() > total {
                     over = true;
                     return;
@@ -1848,7 +1854,7 @@ fn restart_with(store: &mut Option<ShimStore>, names: &[u8], input: &[u8], rep: 
             continue;
         }
         // The vault restarts from the stored capsule (the development loop pushes one), else from the one the kernel image carries (trusted as the kernel is, in a production build too: `spawn_carried`).
-        let stored = vault(|| store.as_mut().and_then(|s| s.get_by_key(core::str::from_utf8(name).unwrap_or("")).ok().flatten()));
+        let stored = vault(|| store.as_mut().and_then(|s| crate::system::get(s, core::str::from_utf8(name).unwrap_or("")).ok().flatten()));
         let carried = stored.is_none() && name == b"vault" && !VAULT_CARRIED.is_empty();
         let Some(capsule) = stored.or_else(|| carried.then(alloc::vec::Vec::new)) else {
             rep.extend_from_slice(b"no capsule in the vault for ");
@@ -1891,7 +1897,8 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
     // Any board without `init` in its vault (a fresh start, `vault fresh`, or akita's first boots): the USB process alone, from the native capsule this kernel carries (target/akita-usb.capsule.vsf, the usb payload whatever the board), so the bridge reaches the device and can store the shell.
     // With `init` stored, the path below.
     // husky too since 2026-11-18 (the owner's fresh start of both devices): before, a husky vault without init came up with no USB at all.
-    let bare = vault(|| store.as_mut().and_then(|s| s.get_by_key("init").ok().flatten())).is_none();
+    // A program by its plain name or the running set's (system.rs `holds`): the names list and the set, not the value.
+    let bare = !vault(|| store.as_mut().is_some_and(|s| crate::system::holds(s, "init")));
     // The last session stored `init` thru the open door (checklist.rs `installed_take`, read and cleared every boot): this is the first boot after the install.
     let after_install = crate::checklist::installed_take();
     if bare {
@@ -1947,7 +1954,7 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
         usb_rescue("off (vault home.off), no init this boot", false);
         return false;
     }
-    let Some(capsule) = vault(|| store.as_mut().and_then(|s| s.get_by_key("init").ok().flatten())) else {
+    let Some(capsule) = vault(|| store.as_mut().and_then(|s| crate::system::get(s, "init").ok().flatten())) else {
         crate::process::push_console(b"home: no init capsule in the vault\n");
         usb_rescue("no init capsule in the vault", true);
         return true;
@@ -1971,7 +1978,7 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
         }
     }
     if !vault_up {
-        if let Some(vc) = vault(|| store.as_mut().and_then(|s| s.get_by_key("vault").ok().flatten())) {
+        if let Some(vc) = vault(|| store.as_mut().and_then(|s| crate::system::get(s, "vault").ok().flatten())) {
             match crate::process::spawn_capsule(b"vault", &vc, b"", &vault_grants(), &sealed) {
                 Ok(o) => {
                     mark_ran(&o);
@@ -1983,7 +1990,7 @@ fn start_home(store: &mut Option<ShimStore>) -> bool {
     }
     // The GPU service, from its capsule in the vault, with its own grants (`gpu_grants`): before init, so it serves before the attest screen asks it. Only once the GPU came to its reset and was fenced (`GPU_FRESH`, every boot, after a jump too); otherwise none, and the attest screen draws on the CPU without it.
     if GPU_FRESH.load(core::sync::atomic::Ordering::Relaxed) {
-        match vault(|| store.as_mut().and_then(|s| s.get_by_key("gpu").ok().flatten())) {
+        match vault(|| store.as_mut().and_then(|s| crate::system::get(s, "gpu").ok().flatten())) {
             Some(gc) => match crate::process::spawn_capsule(b"gpu", &gc, b"", &gpu_grants(), &sealed) {
                 Ok(o) => {
                     mark_ran(&o);

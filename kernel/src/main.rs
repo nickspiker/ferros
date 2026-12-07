@@ -189,6 +189,8 @@ mod frp;
 mod install;
 // The A/B updater (docs/FLASHER.md "Updating while locked" (a)): a release's boot image checked, written to the slot not running, read back and switched to, in a production build too.
 mod update;
+// The system's programs bound to the kernel (docs/FLASHER.md "The programs ride with the kernel"): the set a boot starts, the reads by it, the drop after an update.
+mod system;
 
 
 // ---------------------------------------------------------------------------
@@ -2517,8 +2519,11 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     };
     checklist::step(checklist::Step::Slot);
     // An update the last boots wrote and switched to (update.rs): judged by the slot this boot came from, said on the ledger (started, or failed and fallen back), its record removed.
+    // Then the programs this boot starts (system.rs): the set bound to this slot when it names this kernel, else the plain names; after an update this slot started from and marked successful, the old set dropped.
     if let Some(s) = store.as_mut() {
-        update::boot_check(s);
+        let marked = mark.result == slot::MARKED || mark.result == slot::ALREADY;
+        let started = update::boot_check(s, marked);
+        system::boot(s, started);
     }
 
     // The device's settings (SETTINGS.md, settings.rs): one VSF document under `device`, loaded here so everything drawn from now on reads in them. Defaults first (DMS, tatau's house base; brightness two stops down (64 32nds), white about 147 cd/m²; Dvorak; everything else 0), then whatever the document carries. An identity's preferences replace them when that identity attests; nothing here ever writes them back to an identity.

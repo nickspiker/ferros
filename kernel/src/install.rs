@@ -26,6 +26,9 @@
 //! - Exec [10]: ask for the approve on the attest screen, once the image is checked (only while a person is present on a bound device) → [0][words] or [2][why]. The write, the read back and the switch follow the attest; the restart is a reboot after.
 //! - Read [11]: the update's state (update.rs `state`) → [0][the record].
 //! - Exec [12]: the stage dropped → [0], or [2] while it is being checked or written.
+//! - Read [15]: the programs the release carries (docs/FLASHER.md "The programs ride with the kernel"; update.rs `programs`) → [0][phase u8][the running set's id 32, zeros on the plain names][the release's set id 32][programs in all u32 LE][here u32 LE][wanted u32 LE][per wanted: its BLAKE3 32, its length u64 LE, the bytes taken u64 LE]. Read after the offer: the ones held (an object of that BLAKE3, or a plain name of the same bytes) are not asked for.
+//! - Write [16][BLAKE3 32][byte u64 LE][bytes]: a piece of a wanted program, in order → [0][its bytes taken so far u64 LE] or [2][why]. The last piece of the last thing wanted (a program or the image) makes the update whole, and the kernel checks it before it answers.
+//! Write [8]'s answer follows the programs' read against the vault (update.rs `resolve`): a release lacking a program the device runs is refused there, before anything is written.
 
 use alloc::vec::Vec;
 
@@ -64,8 +67,8 @@ impl State {
     pub fn read(store: &mut Option<ShimStore>) -> State {
         let partition = crate::ufs_device::part().is_some();
         let vault = store.is_some();
-        // The names list, not the value: one small document, read under the vault's lock as every vault read.
-        let init = crate::process::VAULT.with(|| store.as_mut().and_then(|s| s.keys().ok()).is_some_and(|k| k.iter().any(|n| n == "init")));
+        // The names list and the running set, not the value: one small document, read under the vault's lock as every vault read. A device whose plain names an update dropped holds `init` in its set (system.rs `holds`), and its door stays shut.
+        let init = crate::process::VAULT.with(|| store.as_mut().is_some_and(|s| crate::system::holds(s, "init")));
         State { partition, vault, init }
     }
 
@@ -249,14 +252,41 @@ fn screen_event(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<cra
     }
 }
 
-/// The update ops 8 to 12 (module docs), answered whatever the door's state; None for any other op.
+/// The update ops 8 to 12, 15 and 16 (module docs), answered whatever the door's state; None for any other op.
 fn update_op(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<Vec<u8>> {
     use ferros_pt::Op::{Exec, Read, Write};
     Some(match (op, which) {
+        // The offer under the kernel lock, then its programs read against the vault without it (update.rs `resolve`).
         (Write, Some(8)) => match crate::process::with_lock(|| crate::update::offer(rest)) {
-            Ok(words) => say(DONE, &words),
+            Ok(words) => match crate::update::resolve() {
+                Ok(more) => say(DONE, &alloc::format!("{words}; {more}")),
+                Err(why) => say(REFUSED, &why),
+            },
             Err(why) => say(REFUSED, why),
         },
+        (Read, Some(15)) => {
+            let mut r = alloc::vec![DONE];
+            crate::process::with_lock(|| crate::update::programs(&mut r));
+            r
+        }
+        (Write, Some(16)) => {
+            // WHY: the request is the host's (external input).
+            if rest.len() < 40 {
+                return Some(say(MALFORMED, "[16][BLAKE3 32][byte u64][bytes]"));
+            }
+            let blake3: [u8; 32] = rest[0..32].try_into().unwrap();
+            let at = u64::from_le_bytes(rest[32..40].try_into().unwrap());
+            match crate::process::with_lock(|| crate::update::program_piece(&blake3, at, &rest[40..])) {
+                Ok(n) => {
+                    // The last piece of the last thing wanted: checked now, off the kernel lock, as the image's last piece is.
+                    crate::update::check_staged();
+                    let mut r = alloc::vec![DONE];
+                    r.extend_from_slice(&n.to_le_bytes());
+                    r
+                }
+                Err(why) => say(REFUSED, why),
+            }
+        }
         (Write, Some(9)) => {
             // WHY: the request is the host's (external input).
             if rest.len() < 8 {

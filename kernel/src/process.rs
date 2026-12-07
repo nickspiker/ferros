@@ -5833,12 +5833,15 @@ fn approve_settle(r: Result<u64, ()>, unlock: fn(u8, Option<&[u8; 32]>) -> Resul
     crate::flashlog::line(&alloc::format!("approve: kind A#{} (A#{}) approved by the person's attest: {}", req.kind, req.arg, if !req.kernel() { "held for the process that carries it out" } else if done { "applied" } else { "not applied (refused or not kept)" }));
 }
 
-/// The A/B updater (update.rs; docs/FLASHER.md "Updating while locked" (a)), SYS_UNLOCK ops 24 to 28. Under the kernel lock.
+/// The A/B updater (update.rs; docs/FLASHER.md "Updating while locked" (a)), SYS_UNLOCK ops 24 to 30. Under the kernel lock.
 /// 24 the update's state (Settings, Unlock or Stow): its record (update.rs `state`) into the buffer at x2, x3 its room → the record's whole length (what fits is written).
 /// 25 a release offered (the Stow right, never a kist: the stower's fetch, payloads/kists): x2 the document, x3 its length → 0, ERR refused (said on the flash log).
 /// 26 a piece of its boot image (the Stow right): x2 the bytes, x3 their length, x4 the byte it starts at → the bytes taken so far, ERR refused. The last one is checked before the answer (update.rs `check_staged`, the kernel lock let go).
 /// 27 the stage dropped (the Stow right or Settings) → 0, ERR while it is being checked or written.
 /// 28 restart into a written update (Settings, never a kist, a person present) → 0, ERR when no update is written or nobody is present. Asking for the approve is op 16 with ahau_core::approve::UPDATE.
+/// 29 the programs' record (Settings, Unlock or Stow; update.rs `programs`, the door's Read [15]) into the buffer at x2, x3 its room → the record's whole length (what fits is written).
+/// 30 a piece of a wanted program (the Stow right, never a kist): x2 [its BLAKE3 32][the bytes], x3 their length, x4 the byte it starts at → the bytes of it taken so far, ERR refused. The last piece of the last thing wanted is checked before the answer (update.rs `check_staged`, the kernel lock let go).
+/// Op 25's answer follows the programs' read against the vault (update.rs `resolve`, the kernel lock let go): ERR when the release lacks a program the device runs.
 fn update_syscall(p: &Process, f: &Frame) -> u64 {
     let token = p.read(f.x[0], 32);
     let (settings, unlock_right, stow) = match p.lookup(&token).map(|i| (p.cspace[i].object, p.cspace[i].rights)) {
@@ -5858,7 +5861,10 @@ fn update_syscall(p: &Process, f: &Frame) -> u64 {
         }
         // WHY the bound: the length is the caller's; a release is a few KiB (A#8595 bytes published 2026-12-05), and a call's message is at most what one store call carries.
         25 if stow && !p.kist && f.x[3] as usize <= STORE_MAX => match crate::update::offer(&p.read(f.x[2], f.x[3] as usize)) {
-            Ok(_) => 0,
+            Ok(_) => match unlocked(crate::update::resolve) {
+                Ok(_) => 0,
+                Err(_) => ERR,
+            },
             Err(_) => ERR,
         },
         // The last piece: the image checked before the answer, with the kernel lock let go (partition reads and a hash of the running slot, about a second), so the stower hears READY or REFUSED in the state it reads next.
@@ -5871,6 +5877,28 @@ fn update_syscall(p: &Process, f: &Frame) -> u64 {
             }
             Err(_) => ERR,
         },
+        29 if settings || unlock_right || stow => {
+            let mut r = alloc::vec::Vec::new();
+            crate::update::programs(&mut r);
+            // WHY the min: x3 is the caller's room; only what it holds is written, and the whole length is returned.
+            let n = r.len().min(f.x[3] as usize);
+            p.write(f.x[2], &r[..n]);
+            r.len() as u64
+        }
+        // WHY the bounds: the length is the caller's: the BLAKE3 at least, at most what one store call carries.
+        30 if stow && !p.kist && f.x[3] as usize >= 32 && f.x[3] as usize <= STORE_MAX => {
+            let b = p.read(f.x[2], f.x[3] as usize);
+            let blake3: [u8; 32] = b[..32].try_into().unwrap();
+            match crate::update::program_piece(&blake3, f.x[4], &b[32..]) {
+                Ok(n) => {
+                    if crate::update::whole() {
+                        unlocked(crate::update::check_staged);
+                    }
+                    n
+                }
+                Err(_) => ERR,
+            }
+        }
         27 if (stow || settings) && !p.kist => {
             if crate::update::drop_stage() {
                 0
@@ -7510,8 +7538,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             identity_bell();
             0
         }
-        // The A/B updater, ops 24 to 28 (`update_syscall`; docs/FLASHER.md "Updating while locked" (a)).
-        SYS_UNLOCK if (24..=28).contains(&f.x[1]) => {
+        // The A/B updater, ops 24 to 30 (`update_syscall`; docs/FLASHER.md "Updating while locked" (a), "The programs ride with the kernel").
+        SYS_UNLOCK if (24..=30).contains(&f.x[1]) => {
             f.x[0] = update_syscall(p, f);
             0
         }

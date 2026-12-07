@@ -237,6 +237,8 @@ const NOTES_WORDS: usize = 1 << 11;
 /// Never over a panic's screen.
 /// Under the kernel lock (process.rs `end_process`, `boot_watch`).
 pub fn notice(note: Note, glass: bool) {
+    // SAFETY: under the kernel lock (as `NOTES`).
+    unsafe { LAST_UPDATE = false };
     let notes = unsafe { &mut *(&raw mut NOTES) };
     notes.push(note);
     let mut words: usize = notes.iter().map(Note::word_bytes).sum();
@@ -253,6 +255,20 @@ pub fn notice(note: Note, glass: bool) {
         }
         show(t.as_bytes(), Keep::Latest, &NOTICE);
     }
+}
+
+/// The newest notice is the update's line (`notice_update`), so its next line takes its place. Under the kernel lock.
+static mut LAST_UPDATE: bool = false;
+
+/// The A/B updater's line while it keeps the programs and writes the slot (update.rs `say_count`): drawn as a notice, even over a serving display, and each new count taking the place of the last, so the glass shows one line that counts, not one line a program.
+/// Under the kernel lock.
+pub fn notice_update(note: Note) {
+    // SAFETY: under the kernel lock (as `NOTES`).
+    if unsafe { LAST_UPDATE } {
+        unsafe { (*(&raw mut NOTES)).pop() };
+    }
+    notice(note, true);
+    unsafe { LAST_UPDATE = true };
 }
 
 /// When init was started (the counter), 0 until it has: `boot_watch`'s start (service.rs `start_home`).
