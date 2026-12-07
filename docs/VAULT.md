@@ -49,7 +49,19 @@ Capability state:   CSpace snapshots, part of boot snapshot
 VSF objects:        anything else that needs to persist
                     native VSF: stored as-is
                     non-VSF: wrapped, integrity-guaranteed
+
+System programs:    the release's capsules, once each by BLAKE3,
+                    a set per boot slot naming them (below)
 ```
+
+### The system's programs by content address (the kernel's vault, 2026-12-07)
+
+The capsules the boot and init start (init, display, map, gpu, pcie1, ...) are kept in the kernel's own vault (kvault.rs), device class, in two shapes (docs/FLASHER.md "The programs ride with the kernel"; ferros_kist system.rs, kernel system.rs):
+- **Plain names** (`init`, `display`, ...): as the install door stores them and the development loop's `store put` does. Every device was installed so, and a boot with no set for its slot starts these.
+- **Objects and sets** (an update since 2026-12-07): each capsule once, at the place of the reserved prefix `\0system.capsule.` followed by its BLAKE3's 32 raw bytes (kvault `object_put`, `object_get`, `object_read`, `object_len`, `object_remove`). An object is always kept in pieces (ferros_pieces), whose manifest holds the BLAKE3 of the whole, so the address and the manifest name the same hash and every read proves the bytes are the address's; a put whose bytes are not their address is refused. The addresses are listed under the prefix's address list (`\0addrs.` and the prefix), as a scope's are, for the drop. Each boot slot's set is one VSF document under `\0system.slot.a` or `\0system.slot.b`: a section `system_set` (`slot`, `kernel` the commit the slot's kernel was built at, `release`), then a section `program` each (`name`, `size`, `hash` the BLAKE3).
+- The leading NUL makes every one of these names reserved: never in the names list, never a process's, never the bridge's `store` (only the kernel reaches them). No hex in any name: the place is the prefix's bytes and the hash's own.
+- **Dropped means unreferenced**: an object goes once no set names it, a set once a boot of the other slot an update wrote has marked itself successful, a plain name once the running set replaces it. Nothing is overwritten in place: a new release's programs are new objects beside the old ones until the drop.
+- **Room:** a production set is about 14 MB (22 capsules, 2026-12-07); during an update the vault holds at most the plain names, the running set's objects and the new set's (an unchanged program counted once), well inside the kernel vault's 256 MiB a mirror.
 
 ---
 
