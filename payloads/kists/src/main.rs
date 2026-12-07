@@ -253,7 +253,7 @@ static GRANTS: AtomicU64 = AtomicU64::new(0);
 /// A development build (`FERROS_PRODUCTION` unset at build, as the map's and the display's `DEV`): developer mode always, as the map's Developer page is always there.
 const DEV: bool = option_env!("FERROS_PRODUCTION").is_none();
 /// A restore takes native code unchecked, on a development build only (owner, 2026-11-24: "Native, yes."; docs/KISTS.md "Restoring native kists"): Photon, Mahere, Aemulus and Kuaha are native until std apps build masked, and without it a reset device brings none of them back from the network.
-/// Only a restore, never a stow from the directory: the capsule is one the person's list already names by its blake3, and every egg checked against the bundle the person pins for its developer before the kernel sees it. A production build refuses native code whatever this says (the kernel's `native_ok` is a development build's alone).
+/// Only a restore, never a stow from the directory: the capsule is one the person's list already names by its blake3, and every egg checked against the bundle the person pins for its developer before the kernel sees it. A production build refuses native code whatever this says (the kernel's `native_ok` is a development build's alone), except a native kist the ferros key warranted (`warrant_by_hash`; the owner's interim choice of 2026-12-07), which either build checks and seals.
 const RESTORE_NATIVE: bool = DEV;
 
 /// Developer mode as the map last said it (op 8): on a release build, the twelve taps on About's version line made Developer a page (the map's `map.dev`, the person's, which only the map reads).
@@ -916,15 +916,56 @@ fn entry_by_hash(grants: u64, capsule: &[u8; 32], developer: &[u8; 32], option: 
     Some(e)
 }
 
+/// The ferros key's warrant for a native kist by its capsule's BLAKE3 from kists.fgtw.org (`http://kists.fgtw.org/capsules/<blake3>.warrant.vsf`, ferros_kist::native `warrant_path`; the owner's interim choice of 2026-12-07, docs/KISTS.md "Native kists warranted by the ferros key"): checked here as the kernel checks it (`warrant_check`: the ferros key's signature over it, and that it names this capsule), then handed to the kernel with the capsule. None when there is none or it does not check: the native kist is refused as before.
+/// The ferros project's own host alone: the warrant is the ferros key's word, so it is fetched where that key publishes, wherever the capsule came from.
+fn warrant_by_hash(grants: u64, capsule: &[u8; 32]) -> Option<Vec<u8>> {
+    let url = alloc::format!("http://{}{}", ferros_kist::directory::HOST, ferros_kist::native::warrant_path(capsule));
+    let mut doc: Vec<u8> = Vec::new();
+    // WHY the cap: a warrant is about 200 bytes (a header, one hash, one Ed25519 signature); a body past 4 KiB is no warrant, and is not read into the heap.
+    if net::get(cap(grants, S_UDP), &url, |_| Ok(()), |b| if doc.len() + b.len() > 1 << 12 { Err("longer than a warrant") } else { Ok(doc.extend_from_slice(b)) }).is_err() {
+        keep(&alloc::format!("kists: no ferros warrant for native capsule G#{:02X}{:02X}{:02X}{:02X} on {}", capsule[0], capsule[1], capsule[2], capsule[3], ferros_kist::directory::HOST));
+        return None;
+    }
+    match ferros_kist::native::warrant_check(&doc, capsule) {
+        Ok(()) => {
+            keep(&alloc::format!("kists: the ferros key's warrant for native capsule G#{:02X}{:02X}{:02X}{:02X} checked: its capsule is fetched whole and stowed unmasked (the owner's interim choice of 2026-12-07)", capsule[0], capsule[1], capsule[2], capsule[3]));
+            Some(doc)
+        }
+        Err(e) => {
+            keep(&alloc::format!("kists: the warrant for native capsule G#{:02X}{:02X}{:02X}{:02X} refused: {e}", capsule[0], capsule[1], capsule[2], capsule[3]));
+            None
+        }
+    }
+}
+
+/// `bring`, and when it refused native code at its first bytes (`WHY_NATIVE_HERE`, or `WHY_NATIVE` on a development build), the ferros key's warrant for the capsule looked for once (`warrant`: None not looked yet, Some(None) none found) and, with one, the capsule brought again from the same source with it. The one path for a restore and a stow from the directory.
+#[allow(clippy::too_many_arguments)]
+fn bring_warranted(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<u64>, developer: &[u8; 32], option: &[u8; 32], entry: Option<&Entry>, restore: bool, warrant: &mut Option<Option<Vec<u8>>>) -> Result<(Taken, ferros_kist::capsule::Admitted), u8> {
+    let w = warrant.as_ref().and_then(|w| w.as_deref());
+    let r = bring(grants, i, origin, expect, size, developer, option, entry, restore, w);
+    if !matches!(r, Err(WHY_NATIVE_HERE | WHY_NATIVE)) || warrant.is_some() {
+        return r;
+    }
+    let found = warrant_by_hash(grants, expect);
+    let again = found.is_some();
+    *warrant = Some(found);
+    if !again {
+        return r;
+    }
+    bring(grants, i, origin, expect, size, developer, option, entry, restore, warrant.as_ref().and_then(|w| w.as_deref()))
+}
+
 /// A stow (or an update) of the directory's entry: brought in through every stage, then into the person's list.
 fn stow(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     let e = with(|s| s.dir.as_ref().and_then(|d| d.kists.iter().find(|e| e.capsule == job.capsule)).cloned()).ok_or(WHY_NOT_LISTED)?;
     // Each of the developer's web hosts in turn (the entry's `web`): the next only for a capsule the last did not have.
     let mut brought = Err(WHY_MISSING);
+    // The ferros key's warrant for a native kist, looked for once at the first refusal of its native code (`bring_warranted`).
+    let mut warrant = None;
     let mut url = String::new();
     for u in &e.web {
         url = u.clone();
-        brought = bring(grants, i, Origin::Url(u), &e.capsule, Some(e.size), &e.developer, &e.option, Some(&e), false);
+        brought = bring_warranted(grants, i, Origin::Url(u), &e.capsule, Some(e.size), &e.developer, &e.option, Some(&e), false, &mut warrant);
         if !matches!(brought, Err(WHY_NETWORK | WHY_MISSING | WHY_BROKEN)) {
             break;
         }
@@ -1112,9 +1153,11 @@ fn restore(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     let asked = probe_start(&job.capsule);
     let entry = entry_by_hash(grants, &job.capsule, &k.developer, &k.option, &list);
     let mut why = WHY_MISSING;
+    // The ferros key's warrant for a native kist, looked for once at the first refusal of its native code (`bring_warranted`), then handed with it from every source.
+    let mut warrant = None;
     if asked {
         if let Some(first) = probe_take(&job.capsule) {
-            match bring(grants, i, Origin::Fleet(Some(&first)), &job.capsule, None, &k.developer, &k.option, None, true) {
+            match bring_warranted(grants, i, Origin::Fleet(Some(&first)), &job.capsule, None, &k.developer, &k.option, None, true, &mut warrant) {
                 Ok((taken, admitted)) => return restored(grants, i, job, &k, &taken, &admitted, "a fleet device", began),
                 // The next source only for a capsule this one did not have; a capsule that failed its checks fails the same anywhere.
                 Err(w @ (WHY_NETWORK | WHY_MISSING | WHY_BROKEN)) => why = w,
@@ -1145,7 +1188,7 @@ fn restore(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     // The capsule by its own blake3 on kists.fgtw.org, listed or not (2026-11-23, the Pro after its vault's reset: nine kists in the person's list came back and not one capsule). The checks are the trust, whoever served the bytes.
     add(&alloc::format!("http://{}{}", ferros_kist::directory::HOST, ferros_kist::directory::capsule_path(&job.capsule)), None);
     for (u, e) in &sources {
-        match bring(grants, i, Origin::Url(u), &job.capsule, e.as_ref().map(|e| e.size), &k.developer, &k.option, e.as_ref(), true) {
+        match bring_warranted(grants, i, Origin::Url(u), &job.capsule, e.as_ref().map(|e| e.size), &k.developer, &k.option, e.as_ref(), true, &mut warrant) {
             Ok((taken, admitted)) => return restored(grants, i, job, &k, &taken, &admitted, u, began),
             // A capsule that disagrees with its entry: that entry is dropped and the sources without one are tried.
             Err(w @ (WHY_NETWORK | WHY_MISSING | WHY_BROKEN | WHY_ENTRY)) => why = w,
@@ -1497,7 +1540,9 @@ fn offer_check(grants: u64, i: usize, job: &Job) -> Result<(u8, u8), u8> {
     l.extend_from_slice(b" offered: every egg checks out against its developer's keys; the kernel's check next\n");
     say(&l);
     stage(i, STAGE_CODE, 0, job.total);
-    let native = kernel_check(grants, i, &job.capsule, job.total, true)?;
+    // A native kist offered to a production build: the ferros key's warrant for it from kists.fgtw.org, as a restore finds one (the owner's interim choice of 2026-12-07); none, and the kernel refuses it as before.
+    let warrant = if !DEV && ferros_kist::native::kind(&taken.first) == ferros_kist::native::Kind::Native { warrant_by_hash(grants, &job.capsule) } else { None };
+    let native = kernel_check(grants, i, &job.capsule, job.total, true, warrant.as_deref())?;
     // Every check has passed. In developer mode (docs/KISTS.md "Stowing", auto-stow) the stower says Stow itself, on the path the person's tap takes (`answer`): the job queued again with its answer, never on the glass, and the host told nothing new until it is stowed.
     let auto = developer_mode();
     let mut l = Vec::new();
@@ -1741,9 +1786,9 @@ fn decode_icon(grants: u64, hp: &ferros_thing::Hp, icon: &ferros_kist::Icon) -> 
 }
 
 /// Stages 0 to 3 for one capsule from one URL: fetched into the vault as it streams, its signature checked (its blake3, its size, its identity, every egg against the developer bundle it carries, and that bundle the one the person pinned for its developer), committed, then checked and sealed by the kernel. On any failure its bytes are dropped. Returns what was taken in (its first bytes carry its declaration) and what to pin.
-/// `entry`, when the capsule came by its developer's entry: its own signed declaration must agree with it (`entry::agrees`), or it is refused with `WHY_ENTRY`. `restore`: a capsule the person's list already names, which on a development build may be native (`RESTORE_NATIVE`).
+/// `entry`, when the capsule came by its developer's entry: its own signed declaration must agree with it (`entry::agrees`), or it is refused with `WHY_ENTRY`. `restore`: a capsule the person's list already names, which on a development build may be native (`RESTORE_NATIVE`). `warrant`: the ferros key's warrant for this capsule, already checked (`warrant_by_hash`): its native code is fetched whole and the kernel checks the warrant again and seals it, in either build (the owner's interim choice of 2026-12-07).
 #[allow(clippy::too_many_arguments)]
-fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<u64>, developer: &[u8; 32], option: &[u8; 32], entry: Option<&Entry>, restore: bool) -> Result<(Taken, ferros_kist::capsule::Admitted), u8> {
+fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<u64>, developer: &[u8; 32], option: &[u8; 32], entry: Option<&Entry>, restore: bool, warrant: Option<&[u8]>) -> Result<(Taken, ferros_kist::capsule::Admitted), u8> {
     let total = size.unwrap_or(0);
     let began = now();
     stage(i, STAGE_FETCHING, 0, total);
@@ -1755,7 +1800,8 @@ fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<
     let mut told = 0u64;
     let length = core::cell::Cell::new(total);
     // Native code is taken only by a restore on a development build (`RESTORE_NATIVE`); anywhere else the kernel's check refuses it. Its first bytes say so (`Intake::code_kind`), so the fetch stops there rather than bringing a capsule of 50 to 90 MB in whole to drop it (the Pro, 2026-12-06, a production build restoring Photon, Mahere, Lumis and basecalc: every one downloaded whole, in turn, before any puck's turn came).
-    let native_ok = restore && RESTORE_NATIVE;
+    // A kist the ferros key signed as its developer (Kuaha) needs no warrant: its own signature is the ferros key's, which the kernel's gate verifies.
+    let native_ok = restore && RESTORE_NATIVE || warrant.is_some() || *developer == ferros_kist::native::FERROS_KEY;
     let mut looked = false;
     let body = |mut bytes: &[u8]| {
         intake.update(bytes).map_err(|_| "not a signed capsule")?;
@@ -1866,20 +1912,29 @@ fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<
     }
     // 2 and 3: the kernel reads it back, checks its code and seals it (SANDBOX.md: once, at stow).
     stage(i, STAGE_CODE, 0, len);
-    let native = match kernel_check(grants, i, expect, len, native_ok) {
+    let native = match kernel_check(grants, i, expect, len, native_ok, warrant) {
         Ok(n) => n,
         Err(why) => return failed(why),
     };
     let f = freq();
-    keep(&alloc::format!("kists: {} A#{len} bytes: fetched in A#{} ms, checked{} in A#{} ms", ferros_kist::declaration(&taken.first).map(|d| d.name).unwrap_or_default(), (fetched - began) * 1000 / f, if native { " (native code, taken unchecked: a restore on a development build)" } else { " and sealed" }, (now() - fetched) * 1000 / f));
+    keep(&alloc::format!("kists: {} A#{len} bytes: fetched in A#{} ms, checked{} in A#{} ms", ferros_kist::declaration(&taken.first).map(|d| d.name).unwrap_or_default(), (fetched - began) * 1000 / f, if native { " (native code, taken unchecked: a restore on a development build)" } else if warrant.is_some() { " and sealed (a native kist, its developer's signature and the ferros key's warrant)" } else { " and sealed" }, (now() - fetched) * 1000 / f));
     Ok((taken, admitted))
 }
 
 /// The kernel's check and seal of a stored capsule, each stage it tells shown: its reading of the capsule is the code stage's bar, then the checker, then the seal. With `native_ok` (an offer, or a restore under `RESTORE_NATIVE`: ferros_sys `stow_check`), native code on a development build is taken unchecked: Ok(true); a production build refuses it (`WHY_NATIVE_HERE`). Ok(false): checked and sealed.
-fn kernel_check(grants: u64, i: usize, capsule: &[u8; 32], len: u64, native_ok: bool) -> Result<bool, u8> {
+/// With `warrant` (the ferros key's for a native kist, `warrant_by_hash`), the kernel reads native code whole, checks the warrant again against the capsule's BLAKE3, gates its developer's signature and seals it, in either build: Ok(false).
+fn kernel_check(grants: u64, i: usize, capsule: &[u8; 32], len: u64, native_ok: bool, warrant: Option<&[u8]>) -> Result<bool, u8> {
     use ferros_sys::stow as k;
     KERNEL_WORD.store(u64::MAX, Ordering::Release);
-    let asked = if native_ok { ferros_sys::stow_check(grants, S_STOW, capsule, &KERNEL_WORD) } else { ferros_sys::stow_kist(grants, S_STOW, capsule, &KERNEL_WORD) };
+    let asked = match warrant {
+        Some(w) => {
+            let mut req = alloc::vec![0u8; 72 + w.len()];
+            req[72..].copy_from_slice(w);
+            ferros_sys::stow_warranted(grants, S_STOW, capsule, &mut req, &KERNEL_WORD)
+        }
+        None if native_ok => ferros_sys::stow_check(grants, S_STOW, capsule, &KERNEL_WORD),
+        None => ferros_sys::stow_kist(grants, S_STOW, capsule, &KERNEL_WORD),
+    };
     if asked != 0 {
         return Err(WHY_ROOM);
     }

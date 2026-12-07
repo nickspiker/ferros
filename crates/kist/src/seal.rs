@@ -66,6 +66,11 @@ fn listed(list: &[u8], s: &[u8; 32]) -> bool {
     list.chunks_exact(32).any(|e| e == s)
 }
 
+/// Whether the address seal of these fields is listed, with no image form to fall back on: a warranted native kist's (masked false; ferros_kist::native `seal_modes`), whose seals were only ever made in the address form.
+pub fn listed_by_address(list: &[u8], key: &[u8; 32], developer: &[u8; 32], option: &[u8; 32], masked: bool, m: &Modes, address: &[u8; 32]) -> bool {
+    listed(list, &by_address(key, developer, option, masked, m, address))
+}
+
 /// The image checked against the list of seals (32 bytes each): its address seal first; the image seal (`image`, the full pass) only when that is absent.
 pub fn check(list: &[u8], key: &[u8; 32], developer: &[u8; 32], option: &[u8; 32], masked: bool, m: &Modes, address: &[u8; 32], image: impl FnOnce() -> [u8; 32]) -> Verdict {
     let new = by_address(key, developer, option, masked, m, address);
@@ -174,6 +179,23 @@ mod tests {
         assert_ne!(s, by_address(&KEY, &DEV, &OPT, true, &Modes { text_len: 4092, ..M }, &addr));
         assert_ne!(s, by_address(&KEY, &DEV, &OPT, true, &Modes { bti: false, ..M }, &addr));
         assert_ne!(s, by_address(&KEY, &DEV, &OPT, true, &Modes { fixed: 20, bti: true, text_len: 4096 }, &addr));
+    }
+
+    /// A warranted native kist's seal (masked false, its code's whole span) is found by its address alone, and is never a masked image's seal of the same capsule, nor found for another address or on another device.
+    #[test]
+    fn a_native_seal_is_found_by_its_address_alone() {
+        let addr = *blake3::hash(&image()).as_bytes();
+        let n = Modes { text_len: 4096, fixed: 0, bti: false };
+        let list: Vec<u8> = [[9u8; 32], by_address(&KEY, &DEV, &OPT, false, &n, &addr)].concat();
+        assert!(listed_by_address(&list, &KEY, &DEV, &OPT, false, &n, &addr));
+        assert!(!listed_by_address(&list, &KEY, &DEV, &OPT, true, &n, &addr));
+        let mut other = addr;
+        other[0] ^= 1;
+        assert!(!listed_by_address(&list, &KEY, &DEV, &OPT, false, &n, &other));
+        assert!(!listed_by_address(&list, &[8; 32], &DEV, &OPT, false, &n, &addr));
+        // A masked seal of the same capsule does not pass as the native one.
+        let masked: Vec<u8> = by_address(&KEY, &DEV, &OPT, true, &n, &addr).to_vec();
+        assert!(!listed_by_address(&masked, &KEY, &DEV, &OPT, false, &n, &addr));
     }
 
     #[test]

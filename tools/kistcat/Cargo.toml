@@ -10,7 +10,8 @@ description = "The kist directory (docs/KISTS.md \"The directory\"): reads signe
 
 [dependencies]
 # The directory's schema, builder, parser and verifier: the same code the device's stower runs.
-ferros_kist = { path = "../../crates/kist", features = ["directory"] }
+# `native`: the ferros key's warrant for a native kist made and checked by the device's own rule (`warrant`).
+ferros_kist = { path = "../../crates/kist", features = ["directory", "native"] }
 # text-encode: Photon's manifest writes `platform` and `arch` as `x` (Huffman text), which vsf decodes only with its tables.
 vsf = { path = "../../../vsf", features = ["crypto", "text-encode"] }
 # The project key's every-scheme bundle, and the release key's pinned bundle for Photon's manifest (the bridge's signing machinery for a kist).
@@ -18,5 +19,7 @@ fgtw = { path = "../../../fgtw", default-features = false, features = ["std", "s
 # The project's kinds of the hold by their first phrasing, for a capsule's `--makes` and `--opens` (its `items` section).
 ferros_items = { path = "../../crates/items" }
 blake3 = "1"
+# The ferros key's public half from its seed, checked before a warrant is signed with it (`warrant`).
+ed25519-dalek = "2"
 # Plain HTTP only (no TLS feature): a developer's manifest is fetched as the device fetches it, and an https-only one fails here as it would there.
 ureq = { version = "3", default-features = false }

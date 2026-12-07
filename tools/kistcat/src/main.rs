@@ -5,6 +5,7 @@
 //! - `kistcat build --unsigned --out <dir> [--web <web/index.html>] --entry <entry.vsf>...`: `<dir>/kists.vsf` (each kist's entry carried byte for byte, KIST-DISTRIBUTION.md 1.1), `<dir>/index.html` (the page for kists.fgtw.org) and, with `--web`, the list on ferros.org between its markers, then the wrangler commands that publish them. `--key <secret>` in place of `--unsigned` signs the whole with the project key (open question 14 recommends dropping that signature). An entry that does not verify stops the build.
 //! - `kistcat publish <entry.vsf>... [--to <http URL>]`: each entry appended to fgtw.org's list as its developer signed it (KIST-DISTRIBUTION.md 1.6: `POST http://kists.fgtw.org/append`), checked here first as the device checks it; the answer (taken, or refused and why) printed per entry. No account, no approval: the record's own signatures are the whole of it.
 //! - `kistcat verify <kists.vsf> [--key <secret>]`: every entry verified alone, and with `--key` the directory's own signature.
+//! - `kistcat warrant --key <the ferros key .vsf> --out <dir> <capsule.vsf>...`: the ferros key's warrant for each native kist (ferros_kist::native; the owner's interim choice of 2026-12-07: "For now let's make it work, which means we sign it with the key."), a small document the ferros key signs naming the capsule's BLAKE3, so a production build stows and launches that exact capsule unmasked and unchecked until std apps build masked. The capsule is not changed: its developer's signature stays, the person's list keeps naming it, and its warrant goes on kists.fgtw.org at `capsules/<blake3>.warrant.vsf`, where a restore looks for it. Each capsule is checked first as the device checks it (every egg against the bundle it carries, a native kist), the warrant checked by the device's rule after it is signed, and the wrangler command that publishes it printed.
 //! - `kistcat devkey ...`: developer keys and their public records (devkey.rs).
 //! - A key file (`--key`) is VSF, section `developer_key` { label a, seed kge }, read thru ferros_kist::secret (the one reader, shared with the bridge and ferros-mkimg). Nothing of a key is printed, copied or written.
 
@@ -25,7 +26,7 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--makes KIND REASON]... [--opens KIND REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] [--development] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
+    eprintln!("usage:\n  kistcat entry --key <developer key .vsf> --capsule <capsule.vsf> --about TEXT --host <http base URL>... --out <entry.vsf>\n  kistcat build (--key <secret .key.vsf> | --unsigned) --out <dir> [--web <web/index.html>] --entry <entry.vsf>...\n  kistcat publish <entry.vsf>... [--to <http URL>]\n  kistcat verify <kists.vsf> [--key <secret .key.vsf>]\n  kistcat warrant --key <the ferros key .vsf> --out <dir> <capsule.vsf>...\n  kistcat kist --key <developer key .vsf> --masked <image.bin> --text-len N --name NAME --option HEX64 --version 0.1.0 [--want RIGHT REASON]... [--makes KIND REASON]... [--opens KIND REASON]... [--record <public record .vsf>] [--icon <icon .vsf>] [--fixed K] [--bti] [--development] --out <capsule.vsf> [--entry <entry.vsf> --about TEXT --host <http base URL>...]\n  kistcat devkey new --secret <file> --label LABEL --name NAME [--contact C] [--web W] [--kind K] --record <file>\n  kistcat devkey show <record>\n  kistcat devkey convert --raw <old key file> --label LABEL --secret <new .key.vsf>   (the ferros key: --label FERROS_PROJECT)");
     exit(2)
 }
 
@@ -38,6 +39,7 @@ fn main() {
         Some("verify") => verify(&args[1..]),
         Some("devkey") => devkey(&args[1..]),
         Some("kist") => kist(&args[1..]),
+        Some("warrant") => warrant(&args[1..]),
         _ => usage(),
     }
 }
@@ -285,6 +287,76 @@ fn build(args: &[String]) {
     println!("publish (R2 bucket kists, served at http://{}/):", directory::HOST);
     println!("  npx wrangler r2 object put kists{} --file {} --content-type application/vnd.vsf --cache-control no-cache --remote", directory::PATH, abs(&vsf_out).display());
     println!("  npx wrangler r2 object put kists/index.html --file {} --content-type 'text/html; charset=utf-8' --cache-control no-cache --remote", abs(&html_out).display());
+}
+
+/// `kistcat warrant`: the ferros key's warrant for each native kist named, written as `<dir>/<blake3>.warrant.vsf`, with the wrangler command that puts it on kists.fgtw.org beside its capsule.
+fn warrant(args: &[String]) {
+    let (mut key, mut out, mut capsules) = (None::<PathBuf>, None::<PathBuf>, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().unwrap_or_else(|| fail(format!("{a} needs a value")));
+        match a.as_str() {
+            "--key" => key = Some(val().into()),
+            "--out" => out = Some(val().into()),
+            f if f.starts_with("--") => fail(format!("unknown argument {f}")),
+            f => capsules.push(PathBuf::from(f)),
+        }
+    }
+    let (Some(key), Some(out)) = (key, out) else { fail("warrant needs --key <the ferros key .vsf> and --out <dir>") };
+    if capsules.is_empty() {
+        fail("warrant needs at least one capsule");
+    }
+    let mut seed = devkey::read_seed(&key).unwrap_or_else(|e| fail(e));
+    let signer = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    if signer != ferros_kist::native::FERROS_KEY {
+        seed.fill(0);
+        fail(format!("{}: the key {} is not the ferros key {}: only the ferros key's warrant is taken", key.display(), short(&signer), short(&ferros_kist::native::FERROS_KEY)));
+    }
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| fail(format!("{}: {e}", out.display())));
+    let abs = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut puts = Vec::new();
+    for path in &capsules {
+        let c = std::fs::read(path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+        let made = warrant_one(&seed, &c).unwrap_or_else(|e| {
+            seed.fill(0);
+            fail(format!("{}: {e}", path.display()))
+        });
+        let Some((name, blake, doc)) = made else {
+            println!("{}: signed by the ferros key as its developer: a production build takes it with no warrant", path.display());
+            continue;
+        };
+        let file = out.join(format!("{}.warrant.vsf", hex(&blake)));
+        std::fs::write(&file, &doc).unwrap_or_else(|e| fail(format!("{}: {e}", file.display())));
+        println!("warrant {name}: capsule {} (G#{:X} bytes) -> {} (G#{:X} bytes)", hex(&blake), c.len(), file.display(), doc.len());
+        puts.push(format!("npx wrangler r2 object put kists{} --file {} --content-type application/vnd.vsf --cache-control 'public, max-age=31536000, immutable' --remote", ferros_kist::native::warrant_path(&blake), abs(&file).display()));
+    }
+    seed.fill(0);
+    if !puts.is_empty() {
+        println!("publish (R2 bucket kists, served at http://{}/; a restore looks for each there by its capsule's blake3):", directory::HOST);
+        for p in &puts {
+            println!("  {p}");
+        }
+    }
+}
+
+/// One capsule's warrant: checked as the device's stower checks it (every egg against the bundle it carries, or Photon's release bundle), a native kist, then the warrant signed and checked by the device's own rule (`native::check` in a production build). Ok(None): the ferros key is its developer, and nothing is needed.
+fn warrant_one(seed: &[u8; 32], c: &[u8]) -> Result<Option<(String, [u8; 32], Vec<u8>)>, String> {
+    use ferros_kist::native::{check, kind, warrant_unsigned, Kind, Verdict, FERROS_KEY};
+    if kind(c) != Kind::Native {
+        return Err("not native code (a masked kist needs no warrant: its seal and the checker stand)".into());
+    }
+    let (signer, eggs, file_hash) = vsf::verification::header_eggs(c).map_err(|e| format!("the capsule is not signed with eggs ({e})"))?;
+    ferros_kist::capsule::admit(c, &signer, &eggs, &file_hash, &ferros_kist::Kists::default()).map_err(|r| format!("the device would refuse the capsule: {}", ferros_kist::capsule::refusal_words(&r)))?;
+    let name = ferros_kist::declaration(c)?.name;
+    if check(c, None, true) == Ok(Verdict::Ferros) {
+        return Ok(None);
+    }
+    let blake = *blake3::hash(c).as_bytes();
+    let doc = vsf::verification::sign_file(warrant_unsigned(&FERROS_KEY, &blake, vsf::eagle_time_oscillations())?, seed)?;
+    match check(c, Some(&doc), true) {
+        Ok(Verdict::Warranted) => Ok(Some((name, blake, doc))),
+        other => Err(format!("the warrant just signed is not taken by a production build's rule: {other:?}")),
+    }
 }
 
 fn verify(args: &[String]) {

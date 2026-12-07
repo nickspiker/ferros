@@ -253,7 +253,7 @@ fn native_store(params: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     if ferros_kist::native::kind(value) != ferros_kist::native::Kind::Native {
         return None;
     }
-    match ferros_kist::native::check(value, cfg!(ferros_production)) {
+    match ferros_kist::native::check(value, None, cfg!(ferros_production)) {
         Ok(v) => {
             let line = alloc::format!("store {key}: {}", crate::process::native_words(&v));
             crate::flashlog::line(&line);
@@ -601,8 +601,8 @@ struct KistJob {
     t0: u64,
     /// Its first bytes are in and its arc waits for one that is coming back (`kist_arc`).
     waiting: bool,
-    /// A stow read whole and checked, waiting for its seal on the next pass: the gate's word on it, its modes and its code's span.
-    checked: Option<(crate::oracle::Located, crate::oracle::Modes, usize, usize)>,
+    /// A stow read whole and checked, waiting for its seal on the next pass: the gate's word on it, its modes, its code's span, and whether it is masked (false: a native kist the ferros key warranted).
+    checked: Option<(crate::oracle::Located, crate::oracle::Modes, usize, usize, bool)>,
     /// A stow read whole, waiting for the checker on the next pass.
     read: bool,
     /// A stow refused and already told why.
@@ -618,7 +618,7 @@ enum KistWhy {
     Stow(crate::process::KistStow),
 }
 
-/// What a kist job came to: a launch built, a stow's seal for the `sealed` list, or a stow's native code taken unchecked on a development build (`KistStow::native_ok`).
+/// What a kist job came to: a launch built, a stow's seal for the `sealed` list (a masked kist's, or a native kist's the ferros key warranted), or a stow's native code taken unchecked on a development build (`KistStow::native_ok`).
 enum KistDone {
     Launched,
     Sealed([u8; 32]),
@@ -727,7 +727,10 @@ fn kist_next(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
 fn stow_step(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
     let arc = job.arc?;
     let code = match job.checked.take() {
-        None => match crate::process::stow_check(&arc, job.total, &job.capsule) {
+        None => match crate::process::stow_check(&arc, job.total, &job.capsule, match &job.why {
+            KistWhy::Stow(i) => i.warrant.as_deref(),
+            KistWhy::Launch(_) => None,
+        }) {
             Ok(c) => {
                 job.checked = Some(c);
                 kist_tell(job, crate::process::STOW_SEALING, 0);
@@ -736,7 +739,7 @@ fn stow_step(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
             }
             Err(c) => c,
         },
-        Some((g, m, _, _)) => match crate::process::stow_seal(&g, &m, &job.capsule) {
+        Some((g, m, _, _, masked)) => match crate::process::stow_seal(&g, &m, &job.capsule, masked) {
             Ok(seal) => {
                 job.arc = None;
                 crate::process::with_lock(|| crate::process::arc_free(arc));
@@ -792,9 +795,10 @@ fn kist_step(job: &mut KistJob) -> Option<Result<KistDone, KistFault>> {
                 job.head.extend_from_slice(bytes);
                 job.got += bytes.len();
                 if job.head.len() >= job.total.min(1 << 16) {
-                    // A stow's native code is known from its first bytes: refused there (never stowed from the network, SANDBOX.md), or for a stow on a development build taken unchecked (`native_ok`), with nothing more read and no arc asked for. A production build refuses it either way.
+                    // A stow's native code is known from its first bytes: refused there (never stowed from the network, SANDBOX.md), or for a stow on a development build taken unchecked (`native_ok`), with nothing more read and no arc asked for. A production build refuses it either way, unless the stower brought the ferros key's warrant for it (`KistStow::warrant`; the owner's interim choice of 2026-12-07): then it is read whole and checked and sealed as a warranted native kist in either build (`stow_check`).
                     if let KistWhy::Stow(i) = &job.why {
-                        if !crate::process::kist_masked(&job.head, job.total) {
+                        // The ferros key named as the developer (Kuaha): read on, and the gate verifies the claim at the check (`stow_check`).
+                        if !crate::process::kist_masked(&job.head, job.total) && i.warrant.is_none() && ferros_kist::native::signer(&job.head) != Some(ferros_kist::native::FERROS_KEY) {
                             if i.native_ok && !cfg!(ferros_production) {
                                 return Some(Ok(KistDone::Native));
                             }

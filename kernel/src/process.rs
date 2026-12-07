@@ -10737,7 +10737,7 @@ pub fn spawn_capsule_as(name: &[u8], capsule: &[u8], input: &[u8], grants: &[Gra
         // The address from the very bytes the process is built from.
         seal_ok(sealed, &g.developer_pubkey, &g.hp, &crate::oracle::modes_of(&g), blake3::hash(capsule).as_bytes(), &g.code)?;
     } else {
-        native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
+        native_said(name, native_ok(name, &g.developer_pubkey, capsule, false)?);
     }
     let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
     spawn_as(name, &g.code, input, grants, Some(ihi), g.masked, g.text_len, g.fixed | (g.bti as u32) << 8, once)
@@ -10754,7 +10754,7 @@ pub fn spawn_capsule_in_place(name: &[u8], capsule: &mut [u8], input: &[u8], gra
         seal_ok(sealed, &g.developer_pubkey, &g.hp, &m, &address, &capsule[co..co + cl])?;
         (m.text_len, m.fixed | (m.bti as u32) << 8)
     } else {
-        native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
+        native_said(name, native_ok(name, &g.developer_pubkey, capsule, false)?);
         (cl, 0)
     };
     let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
@@ -10833,7 +10833,7 @@ pub fn spawn_capsule_staged(name: &[u8], arc: Arc, capsule_len: usize, code_offs
         }
         let capsule = unsafe { core::slice::from_raw_parts_mut((arc.base + CODE) as *mut u8, capsule_len) };
         let g = crate::oracle::gate_located(capsule, code_offset, code_len)?;
-        native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
+        native_said(name, native_ok(name, &g.developer_pubkey, capsule, false)?);
         let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
         unsafe {
             core::ptr::copy((arc.base + CODE + code_offset) as *const u8, (arc.base + CODE) as *mut u8, code_len);
@@ -11109,7 +11109,7 @@ fn kist_time(k: usize, t: u64) {
     KIST_TICKS[k].store(crate::platform::cntpct() - t, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// A kist whose capsule the service loop streamed from the vault into `arc` at the code offset (`total` bytes): it must be the capsule named (its blake3 is its vault address), pass the gate where it lies, and declare every asked right handed to it in the slot it is handed in (`ferros_kist::want_codes`: nothing undeclared can be asked for), the implicit set handed to it without a question in the slots `ferros_kist::slots` gives them. Masked code runs only with its seal in `sealed` (the stower's, `stow_kist`), the checker never run again; native code only in a development build (the bridge's `kist stow`). Then the code moves down, the rest is zeroed, and the process is built with exactly the layout's objects, queued to run, and what was kept of its last launch not starting dropped (`kist_started`). On any refusal the arc goes back to the pool, and the reason comes back as the map shows it (`ferros_kist::launch::why`).
+/// A kist whose capsule the service loop streamed from the vault into `arc` at the code offset (`total` bytes): it must be the capsule named (its blake3 is its vault address), pass the gate where it lies, and declare every asked right handed to it in the slot it is handed in (`ferros_kist::want_codes`: nothing undeclared can be asked for), the implicit set handed to it without a question in the slots `ferros_kist::slots` gives them. Masked code runs only with its seal in `sealed` (the stower's, `stow_kist`), the checker never run again; native code by the ferros key's rule (`native_ok`): in a production build only signed by the ferros key or with its warranted seal in `sealed` (the owner's interim choice of 2026-12-07), in a development build any. Then the code moves down, the rest is zeroed, and the process is built with exactly the layout's objects, queued to run, and what was kept of its last launch not starting dropped (`kist_started`). On any refusal the arc goes back to the pool, and the reason comes back as the map shows it (`ferros_kist::launch::why`).
 /// `pre`: the address and the signature's hash as the read took them (`KistHashes`), checked here in place of hashing the capsule again; None hashes it here.
 pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Option<&KistHashes>) -> Result<(), KistFault> {
     use ferros_kist::launch::why;
@@ -11143,12 +11143,15 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
             let (g, m) = kist_sealed(capsule, co, cl, sealed, pre, &address)?;
             (g, Some(m))
         } else {
-            if cfg!(ferros_production) {
-                return Err((why::CHECKS, "gate: production refuses unmasked native code"));
-            }
+            // Native code by the ferros key's rule (`native_ok`): its developer's signature gated where it lies, then whether its seal is listed, which the stow made only after the ferros key's warrant for this capsule's BLAKE3 verified (`stow_check`; the owner's interim choice of 2026-12-07: this bypasses the mask and the sandbox checker for those kists until std apps build masked). A production build runs it only so (or signed by the ferros key itself); a development build runs any, and says which.
             let t = crate::platform::cntpct();
             let g = crate::oracle::gate_located_with(capsule, co, cl, pre.map(|p| (&p.file, p.slot))).map_err(|e| (why::CHECKS, e))?;
             kist_time(KT_GATE, t);
+            let t = crate::platform::cntpct();
+            // The address was held to these bytes above, so its seal binds them.
+            let warranted = crate::oracle::seal_key().is_some_and(|key| ferros_kist::seal::listed_by_address(sealed, &key, &g.developer_pubkey, &g.hp, false, &ferros_kist::native::seal_modes(cl), &address));
+            kist_time(KT_SEAL, t);
+            native_said(&l.name, native_ok(&l.name, &g.developer_pubkey, capsule, warranted).map_err(|e| (why::CHECKS, e))?);
             (g, None)
         };
         let t_build = crate::platform::cntpct();
@@ -11278,6 +11281,8 @@ pub struct KistStow {
     pub capsule: [u8; 32],
     /// A stow's check (`SYS_SPAWN` stow mode with x2 bit 4, ferros_sys `stow_check`): native code on a development build is taken unchecked (`STOW_DONE` with `STOW_NATIVE`) instead of refused.
     pub native_ok: bool,
+    /// The ferros key's warrant for a native kist (ferros_kist::native `warrant_check`; the owner's interim choice of 2026-12-07), as the stower fetched it from kists.fgtw.org: checked against the capsule's BLAKE3 in `stow_check`, and with it native code is read whole, its developer's signature gated and sealed to this device (masked false) in either build.
+    pub warrant: Option<Vec<u8>>,
     proc: usize,
     epoch: u64,
     word: usize,
@@ -11351,7 +11356,7 @@ pub const STOW_WHY_ROOM: u64 = 10;
 /// `STOW_DONE`'s value for a stow's check that found native code on a development build (`KistStow::native_ok`): taken unchecked, nothing sealed.
 pub const STOW_NATIVE: u64 = 1;
 
-/// `SYS_SPAWN` in stow mode (x2 bit 3; bit 4 a stow's check, `native_ok`): [the capsule's 32-byte address in `capsules.`][the caller's Stow token, 32 bytes][the word's offset in its arc, u64 LE]. Queued for the service loop (`stow_take`), which reads the capsule from the vault and tells the word each stage, waking whoever waits on it (`stow_tell`). 0 queued, ERR refused (the reason on the console): no Stow right, a malformed request, another stow still under way.
+/// `SYS_SPAWN` in stow mode (x2 bit 3; bit 4 a stow's check, `native_ok`): [the capsule's 32-byte address in `capsules.`][the caller's Stow token, 32 bytes][the word's offset in its arc, u64 LE], then for a native kist the ferros key's warrant for it, whole (`KistStow::warrant`, checked at the stow's check, not here under the lock). Queued for the service loop (`stow_take`), which reads the capsule from the vault and tells the word each stage, waking whoever waits on it (`stow_tell`). 0 queued, ERR refused (the reason on the console): no Stow right, a malformed request, another stow still under way.
 fn stow_request(p: &Process, pi: usize, req: &[u8], native_ok: bool) -> u64 {
     let refuse = |why: &str| {
         let kk = k();
@@ -11373,7 +11378,8 @@ fn stow_request(p: &Process, pi: usize, req: &[u8], native_ok: bool) -> u64 {
     let off = u64::from_le_bytes(req[64..72].try_into().unwrap());
     // The word inside the caller's own arc, as `SYS_WAIT` finds it: aligned, and refused outside the arc.
     let Some(word) = p.word(off) else { return refuse("the word is outside the caller's arc") };
-    *slot = Some(KistStow { capsule: req[..32].try_into().unwrap(), native_ok, proc: pi, epoch: p.epoch, word });
+    let warrant = (req.len() > 72).then(|| req[72..].to_vec());
+    *slot = Some(KistStow { capsule: req[..32].try_into().unwrap(), native_ok, warrant, proc: pi, epoch: p.epoch, word });
     QUEUED.fetch_or(QUEUED_STOW, core::sync::atomic::Ordering::Relaxed);
     unsafe { core::arch::asm!("sev") };
     0
@@ -11410,8 +11416,9 @@ pub fn stow_tell(i: &KistStow, stage: u64, value: u64) {
     });
 }
 
-/// A stow's capsule, read from the vault into `arc` at the code offset (`total` bytes), checked as SANDBOX.md's lifecycle says, once: it is the capsule named (its blake3), its code is masked (native code is a development build, never stowed from the network), its signature verifies where it lies (`gate_located`, the Ed25519 egg; the stower checked every egg before it stored it), and the sandbox checker passes its instruction span in its mode. Returns the code's span in the arc, for `stow_seal`. The arc is the caller's to free.
-pub fn stow_check(arc: &Arc, total: usize, addr: &[u8; 32]) -> Result<(crate::oracle::Located, crate::oracle::Modes, usize, usize), u64> {
+/// A stow's capsule, read from the vault into `arc` at the code offset (`total` bytes), checked as SANDBOX.md's lifecycle says, once: it is the capsule named (its blake3), its code is masked (native code is a development build, never stowed from the network), its signature verifies where it lies (`gate_located`, the Ed25519 egg; the stower checked every egg before it stored it), and the sandbox checker passes its instruction span in its mode. Returns the code's span in the arc and whether it is masked, for `stow_seal`. The arc is the caller's to free.
+/// A native kist with the ferros key's `warrant` (the owner's interim choice of 2026-12-07, ferros_kist::native), or signed by the ferros key as its developer: the warrant checked against this capsule's BLAKE3 (the same verification a system capsule's signature gets), its developer's signature gated where it lies, then the ferros key's rule; no checker runs (this bypasses the mask and the sandbox checker for those kists until std apps build masked), and its seal (`seal_modes`, masked false) is what a launch in production finds.
+pub fn stow_check(arc: &Arc, total: usize, addr: &[u8; 32], warrant: Option<&[u8]>) -> Result<(crate::oracle::Located, crate::oracle::Modes, usize, usize, bool), u64> {
     let capsule = unsafe { core::slice::from_raw_parts_mut((arc.base + CODE) as *mut u8, total) };
     let say = |why: &str| push_console(alloc::format!("kist stow: {why}\n").as_bytes());
     if blake3::hash(capsule).as_bytes() != addr {
@@ -11423,8 +11430,28 @@ pub fn stow_check(arc: &Arc, total: usize, addr: &[u8; 32]) -> Result<(crate::or
         STOW_WHY_SECTIONS
     })?;
     if !masked {
-        say("native code: a development build is not stowed from the network");
-        return Err(STOW_WHY_NATIVE);
+        // The address was just held to these bytes, so a warrant naming it names every byte of them.
+        if let Some(w) = warrant {
+            ferros_kist::native::warrant_check(w, addr).map_err(|e| {
+                say(&alloc::format!("native kist refused: {e}"));
+                STOW_WHY_NATIVE
+            })?;
+        }
+        let g = crate::oracle::gate_located(capsule, co, cl).map_err(|e| {
+            say(e);
+            STOW_WHY_SIGNATURE
+        })?;
+        // No warrant: only a kist the ferros key signed as its developer (Kuaha), its signature just verified; anything else native is never stowed from the network (a development build's own offers and restores are taken unchecked before this, `KistStow::native_ok`).
+        if warrant.is_none() && g.developer_pubkey != ferros_kist::native::FERROS_KEY {
+            say("native code: a development build is not stowed from the network");
+            return Err(STOW_WHY_NATIVE);
+        }
+        let v = ferros_kist::native::rule(&g.developer_pubkey, capsule, cfg!(ferros_production), warrant.is_some()).map_err(|e| {
+            say(&alloc::format!("native kist refused: {e}"));
+            STOW_WHY_NATIVE
+        })?;
+        say(&native_words(&v));
+        return Ok((g, ferros_kist::native::seal_modes(cl), co, cl, false));
     }
     let g = crate::oracle::gate_located(capsule, co, cl).map_err(|e| {
         say(e);
@@ -11439,13 +11466,13 @@ pub fn stow_check(arc: &Arc, total: usize, addr: &[u8; 32]) -> Result<(crate::or
         say(&alloc::format!("the checker refused its code at +G#{:X} (instruction G#{:08X})", v.offset, v.insn));
         return Err(STOW_WHY_CHECKER);
     }
-    Ok((g, m, co, cl))
+    Ok((g, m, co, cl, true))
 }
 
-/// The seal of a stow that passed `stow_check`: keyed by this device's system secret, so it is good on this device alone.
+/// The seal of a stow that passed `stow_check`: keyed by this device's system secret, so it is good on this device alone; `masked` false for a warranted native kist, so its seal is never a masked image's.
 /// The address form (2026-11-17): `addr` is the capsule's, which `stow_check` held to the bytes in the arc it checked, and nothing has written the arc since.
-pub fn stow_seal(g: &crate::oracle::Located, m: &crate::oracle::Modes, addr: &[u8; 32]) -> Result<[u8; 32], u64> {
-    crate::oracle::seal_address(&g.developer_pubkey, &g.hp, true, m, addr).ok_or_else(|| {
+pub fn stow_seal(g: &crate::oracle::Located, m: &crate::oracle::Modes, addr: &[u8; 32], masked: bool) -> Result<[u8; 32], u64> {
+    crate::oracle::seal_address(&g.developer_pubkey, &g.hp, masked, m, addr).ok_or_else(|| {
         push_console(b"kist stow: no system secret: cannot seal\n");
         STOW_WHY_SECRET
     })
@@ -11949,7 +11976,7 @@ fn spawn_checked(name: &[u8], g: &crate::oracle::Gated, capsule: &[u8], sealed: 
         seal_ok(sealed, &g.developer_pubkey, &g.hp, &crate::oracle::modes_of(g), blake3::hash(capsule).as_bytes(), &g.code)?;
         None
     } else {
-        Some(native_ok(name, &g.developer_pubkey, capsule)?)
+        Some(native_ok(name, &g.developer_pubkey, capsule, false)?)
     };
     spawn_step(5);
     let ihi = crate::oracle::ihi(&g.developer_pubkey, &g.hp).ok_or("no ira: no system secret, no ihi")?;
@@ -11957,10 +11984,11 @@ fn spawn_checked(name: &[u8], g: &crate::oracle::Gated, capsule: &[u8], sealed: 
     Ok((ihi, verdict))
 }
 
-/// The ferros key's rule for native code outside the kernel image (ferros_kist::native; owner, 2026-12-04; docs/FLASHER.md "Production images"), the gate having verified `developer`'s signature over these very bytes: a production build runs it only when `developer` is the ferros key and it is no kist; a development build runs any.
+/// The ferros key's rule for native code outside the kernel image (ferros_kist::native; owner, 2026-12-04; docs/FLASHER.md "Production images"), the gate having verified `developer`'s signature over these very bytes: a production build runs it only when `developer` is the ferros key, or when it is a kist and `warranted`; a development build runs any.
+/// `warranted`: the kist's seal, made only after the ferros key's warrant for its BLAKE3 verified at its stow, is in the `sealed` list (`spawn_kist`; the owner's interim choice of 2026-12-07, ferros_kist::native). The spawns by name (init's system capsules) pass false: a native kist launches thru the kist job alone.
 /// A refusal is said on the console and in the flash log with the process's name, then returned for the caller's own words.
-pub fn native_ok(name: &[u8], developer: &[u8; 32], capsule: &[u8]) -> Result<ferros_kist::native::Verdict, &'static str> {
-    ferros_kist::native::rule(developer, capsule, cfg!(ferros_production)).inspect_err(|why| {
+pub fn native_ok(name: &[u8], developer: &[u8; 32], capsule: &[u8], warranted: bool) -> Result<ferros_kist::native::Verdict, &'static str> {
+    ferros_kist::native::rule(developer, capsule, cfg!(ferros_production), warranted).inspect_err(|why| {
         let line = alloc::format!("gate: {} refused: {why} (signed by {})", core::str::from_utf8(name).unwrap_or("?"), ferros_kist::native::key_words(developer));
         crate::flashlog::line(&line);
         push_console_any(alloc::format!("{line}\n").as_bytes());
@@ -11971,6 +11999,7 @@ pub fn native_ok(name: &[u8], developer: &[u8; 32], capsule: &[u8]) -> Result<fe
 pub fn native_words(v: &ferros_kist::native::Verdict) -> alloc::string::String {
     match v {
         ferros_kist::native::Verdict::Ferros => alloc::string::String::from("native, the ferros key's signature verified"),
+        ferros_kist::native::Verdict::Warranted => alloc::string::String::from("native kist, signed by its developer and warranted by the ferros key (unmasked and unchecked: the owner's interim choice of 2026-12-07)"),
         ferros_kist::native::Verdict::Other(k) => alloc::format!("native, signed by {} and not the ferros key (a development build runs it)", ferros_kist::native::key_words(k)),
     }
 }
@@ -12059,7 +12088,7 @@ pub fn spawn_capsule_no_ihi(name: &[u8], capsule: &[u8], input: &[u8], grants: &
     if g.masked {
         return Err("gate: masked code needs the system secret (no ira here)");
     }
-    native_said(name, native_ok(name, &g.developer_pubkey, capsule)?);
+    native_said(name, native_ok(name, &g.developer_pubkey, capsule, false)?);
     spawn(name, &g.code, input, grants, None, false, g.text_len, g.fixed | (g.bti as u32) << 8)
 }
 

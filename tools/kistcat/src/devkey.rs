@@ -52,6 +52,11 @@ fn read_doc(secret: &Path) -> Result<(String, [u8; 32]), String> {
     read
 }
 
+/// A key's Ed25519 seed alone, for a plain signature (`kistcat warrant`: the ferros key signs a warrant as it signs a system capsule, one `ge`). The caller wipes it.
+pub fn read_seed(secret: &Path) -> Result<[u8; 32], String> {
+    read_doc(secret).map(|(_, seed)| seed)
+}
+
 /// A new key: 32 bytes from the operating system's random source, written to `secret` (refused if it exists, owner-only permissions) as section `developer_key` { label a, seed kge }.
 pub fn new_secret(secret: &Path, label: &str, made: i64) -> Result<SigningBundle, String> {
     let mut seed = [0u8; 32];

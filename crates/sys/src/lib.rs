@@ -2753,6 +2753,17 @@ pub fn stow_check(grants: u64, stow: u64, capsule: &[u8; 32], word: &core::sync:
     svc(nr::SPAWN, off(req.as_ptr()), req.len() as u64, 8 | 16, 0, 0)
 }
 
+/// `stow_kist` for a native kist with the ferros key's warrant for it (ferros_kist::native `warrant_check`; the owner's interim choice of 2026-12-07, docs/KISTS.md "Native kists warranted by the ferros key"): `req` is the request, its first 72 bytes filled here and the warrant whole after them (the caller's, no heap here), and the kernel reads the capsule whole, checks the warrant against its BLAKE3, gates its developer's signature and seals it to this device in either build (told DONE with 0, as a masked kist's). Masked code goes on as `stow_kist`'s.
+pub fn stow_warranted(grants: u64, stow: u64, capsule: &[u8; 32], req: &mut [u8], word: &core::sync::atomic::AtomicU64) -> u64 {
+    req[..32].copy_from_slice(capsule);
+    let tok = cap(grants, stow);
+    for i in 0..32 {
+        req[32 + i] = arc_u8(tok + i as u64);
+    }
+    req[64..72].copy_from_slice(&off(word as *const _ as *const u8).to_le_bytes());
+    svc(nr::SPAWN, off(req.as_ptr()), req.len() as u64, 8, 0, 0)
+}
+
 /// A kist's own vault domain sized, for the stower (`stow` the Stow right's token, as `cap` gives it; docs/KISTS.md "The unstow sheet"): the kist named by its identity, the domain the kernel derives for a process of it (the oracle over the developer and the option), so the stower never holds its keys. `SYS_STORE` with the Stow token, x1 bit 4, x2/x3 the identity. Some((how many values, their bytes in all)), None refused (nobody present, no vault process, no Stow right, a kernel from before).
 pub fn kist_domain_size(stow: u64, developer: &[u8; 32], option: &[u8; 32]) -> Option<(u64, u64)> {
     let mut id = [0u8; 64];

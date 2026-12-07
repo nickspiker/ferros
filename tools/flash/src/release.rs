@@ -22,7 +22,7 @@ pub fn capsule_of(bytes: &[u8]) -> Result<Capsule, String> {
     use ferros_kist::native::{check, kind, Kind};
     match kind(bytes) {
         Kind::Masked => Ok(Capsule::Masked),
-        Kind::Native => check(bytes, true).map(|_| Capsule::Native).map_err(String::from),
+        Kind::Native => check(bytes, None, true).map(|_| Capsule::Native).map_err(String::from),
         Kind::Other => Err("not a capsule (no code section)".into()),
     }
 }
