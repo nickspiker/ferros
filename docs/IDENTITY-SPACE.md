@@ -132,6 +132,8 @@ Since (forge, after this): a restore also asks for any capsule the list names by
 
 ## Device firmware (designed, not built)
 
+Since 2026-12-07 WiFi's and the GPU's are read from vendor at every start with the vault as the fallback, nothing refilled (docs/FLASHER.md section 0, "What a fresh install has"); the table below is the earlier refill design.
+
 Never synced: it is the device's, and it is on the device's own partitions. Each driver refills its own vault entries on a miss, through the read-only partition grants that exist (process.rs `Object::Part`, `PARTS`; BT already reads its patch from `vendor_a:/firmware/brcm/BCM.hcd` every start):
 
 | Vault | Source | Driver |

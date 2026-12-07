@@ -496,6 +496,22 @@ fn registry_walk(fs: &mut Ext4, dir: &str, under: &str, out: &mut Vec<(String, V
     Ok(())
 }
 
+/// What a vendor image holds of the board's files its drivers read from the device's own vendor partition (the manifest's `firmware` entries on `vendor` taken from the partition, docs/FLASHER.md section 0): each entry's name and path, then its size and BLAKE3 (a directory: its entry count and no hash), or why it is not there.
+/// The installer logs it at the firmware station, so a base build that lacks a file a driver reads is in the run's log before the device ever starts that driver.
+pub fn vendor_files(vendor: &[u8], board: &crate::board::Board) -> Result<Vec<(String, String, Result<(u64, Option<[u8; 32]>), String>)>, String> {
+    let mut fs = Ext4::mount(vendor)?;
+    let mut out = Vec::new();
+    for f in board.firmware.iter().filter(|f| f.part == "vendor" && f.today == crate::board::Source::Partition) {
+        let got = match fs.read(&f.path) {
+            Ok(b) => Ok((b.len() as u64, Some(*blake3::hash(&b).as_bytes()))),
+            Err(e) if e.ends_with("not a file") => fs.list(&f.path).map(|l| (l.len() as u64, None)),
+            Err(e) => Err(e),
+        };
+        out.push((f.name.clone(), f.path.clone(), got));
+    }
+    Ok(out)
+}
+
 /// aoc.bin and the registry out of a vendor image.
 pub fn aoc(vendor: &[u8]) -> Result<Aoc, String> {
     let mut fs = Ext4::mount(vendor)?;
@@ -650,6 +666,33 @@ mod tests {
             assert!(std::fs::read(d.join("aoc.bin")).unwrap() == a.firmware);
             for (n, b) in &a.registry {
                 assert!(&std::fs::read(d.join(n)).unwrap() == b, "{n}");
+            }
+        }
+    }
+
+    /// Every file each board's drivers read from vendor is in that board's base (FERROS_FLASH_TEST_FACTORY=<akita's zip>, FERROS_FLASH_TEST_FACTORY_HUSKY=<husky's zip>): the WiFi chip's set, the GPU's CSF image on husky, Bluetooth's patch, the carrier configs; husky's WiFi files the very bytes data/firmware/husky/MANIFEST.md pins.
+    #[test]
+    fn vendor_files_on_each_base() {
+        for (var, board) in [("FERROS_FLASH_TEST_FACTORY", crate::board::Board::akita()), ("FERROS_FLASH_TEST_FACTORY_HUSKY", crate::board::Board::husky())] {
+            let Some(path) = std::env::var_os(var) else { continue };
+            let mut f = Factory::open(&PathBuf::from(path)).unwrap();
+            let vendor = f.image("vendor.img").unwrap();
+            let got = vendor_files(&vendor, &board).unwrap();
+            let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
+            assert!(names.contains(&"wifi.fw") && names.contains(&"wifi.nvram") && names.contains(&"wifi.clm") && names.contains(&"wifi.txcap") && names.contains(&"BCM.hcd"), "{}: {names:?}", board.product);
+            for (name, path, g) in &got {
+                assert!(g.is_ok(), "{}: {name} {path}: {g:?}", board.product);
+            }
+            let hash = |n: &str| got.iter().find(|g| g.0 == n).and_then(|g| g.2.as_ref().ok()).and_then(|g| g.1).map(|h| h.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            if board.product == "husky" {
+                assert!(names.contains(&"gpu.fw"));
+                assert_eq!(hash("wifi.fw").unwrap(), "15db418741a74f21e4347abb26f10bd0999936839ce4301d58d759398cf95f78");
+                assert_eq!(hash("wifi.nvram").unwrap(), "1e13981e450207471ef6d5cb89072425d1ec9f0b0244ca5c1786ada1da059180");
+                assert_eq!(hash("wifi.clm").unwrap(), "a6528936b7d1d32df198e28850b9f8028b9d29331c085598c69020b6cb7579dd");
+                assert_eq!(hash("wifi.txcap").unwrap(), "aa704a51d173610f1550a3b22af47db6331cd1beadee7dad09b9050caf3586f3");
+            } else {
+                // akita's vendor has no r52p0, the interface the GPU service speaks: its gpu.fw stays the vault's.
+                assert!(!names.contains(&"gpu.fw"));
             }
         }
     }

@@ -148,15 +148,16 @@ impl Board {
                 fw("cpsha", "persist", "/modem/cpsha", Source::Partition),
                 fw("carrierconfig", "vendor", "/firmware/carrierconfig", Source::Partition),
                 fw("BCM.hcd", "vendor", "/firmware/brcm/BCM.hcd", Source::Partition),
-                fw("wifi.fw", "vendor", "/firmware/fw_bcmdhd.bin_4383_a3", Source::Vault),
-                fw("wifi.clm", "vendor", "/firmware/bcmdhd_clm.blob_4383_a3", Source::Vault),
-                // The board's calibration file is a `bcmdhd.cal_*`: its exact name on the 8a is not yet read from the device.
-                fw("wifi.nvram", "vendor", "/firmware/bcmdhd.cal_*", Source::Vault),
+                // Since 2026-12-07 the WiFi driver reads these from vendor itself (payloads/pcie1 `SETS`: the BCM4383 revision 2 takes the `a3` files), the vault's `wifi.` copies only when vendor has none.
+                fw("wifi.fw", "vendor", "/firmware/fw_bcmdhd.bin_4383_a3", Source::Partition),
+                fw("wifi.clm", "vendor", "/firmware/bcmdhd_clm.blob_4383_a3", Source::Partition),
+                fw("wifi.nvram", "vendor", "/firmware/bcmdhd.cal_4383_a3", Source::Partition),
+                fw("wifi.txcap", "vendor", "/firmware/bcmdhd_txcap.blob_4383_a3", Source::Partition),
                 fw("aoc.fw", "vendor", "/firmware/aoc.bin", Source::Vault),
                 fw("aoc.reg", "vendor", "/etc/sensors/registry", Source::Vault),
                 fw("aoc.reg.calibration", "persist", "/sensors/registry", Source::Vault),
                 fw("gps.kepler", "vendor", "/firmware/kepler.bin", Source::Vault),
-                // The 8a's vendor carries r54p1 to r54p3 and r56p0; the gpu process speaks r52p0, so the 8a runs husky's file today.
+                // The 8a's vendor carries r54p1 to r54p3 and r56p0; the gpu process speaks r52p0 and reads `/firmware/mali_csffw-r52p0.bin`, which this vendor lacks, so the 8a runs husky's file from the vault today (a fresh 8a has none: no GPU until the process learns r54).
                 fw("gpu.fw", "vendor", "/firmware/mali_csffw-r54p1.bin", Source::Vault),
                 fw("gps.kepler.cfg", "", "", Source::Ferros),
                 fw("gps.kepler.session", "", "", Source::Ferros),
@@ -214,36 +215,12 @@ impl Board {
                 "/firmware/brcm/BCM.hcd",
                 Source::Partition,
             ),
-            fw(
-                "wifi.fw",
-                "vendor",
-                "/firmware/fw_bcmdhd.bin_4398_d0",
-                Source::Vault,
-            ),
-            fw(
-                "wifi.nvram",
-                "vendor",
-                "/firmware/bcmdhd.cal_USI_G5SN_9957_V17",
-                Source::Vault,
-            ),
-            fw(
-                "wifi.clm",
-                "vendor",
-                "/firmware/bcmdhd_clm.blob_4398_d0",
-                Source::Vault,
-            ),
-            fw(
-                "wifi.txcap",
-                "vendor",
-                "/firmware/bcmdhd_txcap.blob_4398_d0",
-                Source::Vault,
-            ),
-            fw(
-                "gpu.fw",
-                "vendor",
-                "/firmware/mali_csffw-r52p0.bin",
-                Source::Vault,
-            ),
+            // Since 2026-12-07 the WiFi driver and the GPU service read these from vendor themselves (payloads/pcie1 `SETS`, payloads/gpu fw.rs), the vault's copies only when vendor has none.
+            fw("wifi.fw", "vendor", "/firmware/fw_bcmdhd.bin_4398_d0", Source::Partition),
+            fw("wifi.nvram", "vendor", "/firmware/bcmdhd.cal_USI_G5SN_9957_V17", Source::Partition),
+            fw("wifi.clm", "vendor", "/firmware/bcmdhd_clm.blob_4398_d0", Source::Partition),
+            fw("wifi.txcap", "vendor", "/firmware/bcmdhd_txcap.blob_4398_d0", Source::Partition),
+            fw("gpu.fw", "vendor", "/firmware/mali_csffw-r52p0.bin", Source::Partition),
             fw("aoc.fw", "vendor", "/firmware/aoc.bin", Source::Vault),
             fw("aoc.reg", "vendor", "/etc/sensors/registry", Source::Vault),
             fw(

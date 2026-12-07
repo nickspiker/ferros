@@ -47,8 +47,11 @@ const STORE: u64 = 16;
 const IRA: u64 = 17;
 /// Bluetooth's power switch (`--power bt`, after the ira key; init grants it at boot): the chip's Bluetooth core is turned off before WL_REG_ON is cycled, as Android's REG_ON coordinator resets Bluetooth before a WiFi chip reset (wl_android.c, wl2wbrc_req_bt_reset). Cycling WL_REG_ON under a powered Bluetooth core wedged the chip and the device with it (2026-10-31: two watchdog resets, each within a minute of a WiFi restart). The Bluetooth driver hears its chip go silent and brings it up again once WiFi is up. A start without the grant (the bridge's) skips it.
 const BT_POWER: u64 = 18;
-/// PCIe channel 1's interrupt (kernel IRQS `pcie1`, SPI 439): the slot after the last, which the kernel adds for a process granted the controller (process.rs `build_from`), so a spawn with 19 or fewer slots has none.
-const IRQ: u64 = 19;
+/// The vendor partition of the slot the base build's firmware is in (init's slot 76, the kernel's partfs.rs `firmware_slot`; since 2026-12-07): the chip's firmware, NVRAM, CLM and txcap read from the device's own files first (docs/FLASHER.md section 0), the vault's `wifi.` copies only when they are not there.
+/// A start without it (an init from before, the bridge's) has the controller's interrupt or nothing here, and a call on either answers no file: the vault's copies, as before.
+const VENDOR: u64 = 19;
+/// PCIe channel 1's interrupt (kernel IRQS `pcie1`, SPI 439): the slot after the last, which the kernel adds for a process granted the controller (process.rs `build_from`), so after the vendor partition since 2026-12-07; a spawn with 20 or fewer slots has none.
+const IRQ: u64 = 20;
 /// Wait on the chip's interrupt, never on the clock (owner, 2026-11-10: "No polling! No timers unless PROVEN necessary!"; 2026-11-13, the 8a dark at 782-859 mW with this driver waking ~1,300 times a second). Channel 1's MSIs reach the GIC on SPI 439 thru ELBI PCIE_IRQ2 bit 17 (pcie-exynos-rc.c); the chip raises one for its completions once its mailbox mask is set at the PCIe core's G#C34 (brcmfmac pcie.c, the register set of PCIe core rev 64 and up: the BCM4398's is rev 130, the BCM4383's 77). `FERROS_WIFI_IRQ=0` builds keep the millisecond's sleep; otherwise a chip that raises no MSI is found at serve start (`irq_selftest`) and served with the sleep, said on the console.
 /// ASPM L1 with its substates (`enable_l1ss`), the default: `FERROS_WIFI_L1SS=0` builds leave the link awake between frames, for the latency measure (docs/WIFI.md "Datagrams at speed": the chip's doorbell cost ~100 us a write with the link asleep).
 const L1SS: bool = match option_env!("FERROS_WIFI_L1SS") {
@@ -774,6 +777,8 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     if stage < 5 {
         return;
     }
+    // The module's vendor id from its OTP CIS (read below on the BCM4398), which names its NVRAM on the vendor partition (`firmware_set`).
+    let mut module: Option<[u8; 2]> = None;
 
     // ---- stage 5: measure before the firmware download touches anything (read-only on the chip). BAR sizes; the DAR security status (pcie_core.h: secure boot means a signature file is required); the CA7's NCI state: core info and DMP control in the OOBR (nci_core_cflags: OOBR + core offset + 8, bit 5 CPUHALT), reset control in its AMNI wrapper (nci_iscoreup: wrapper + G#140 bit 0 = in reset), the wrapper reached through BAR0's second 4 KiB window (cfg G#70). ----
     d.clr(CFG, 0x04, 0x2);
@@ -829,12 +834,19 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     d.flush();
     if first != 0xFFFF_FFFF {
         d.put(b"otp.cis:");
+        let mut cis = [0u8; 0x1B4 - 0x15C];
         for off in (0x15Cu64..0x1B4).step_by(4) {
             let v = d.rd(MEM, off);
             d.put(b" ");
             d.hex(v);
+            let at = (off - 0x15C) as usize;
+            cis[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
         d.put(b"\n");
+        module = cis_vendor(&cis);
+        if let Some(v) = module {
+            d.kv(b"otp.module_vid", u16::from_be_bytes(v) as u32);
+        }
     }
     d.wr(CFG, 0x80, 0x1800_0000);
     }
@@ -912,16 +924,17 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
 
     // ---- stage 7: download and start the firmware (dhd_pcie.c _dhdpcie_download_firmware with the CA7 path of __dhdpcie_bus_download_state). Input after the stage byte: [u32 LE len][firmware .bin][u32 LE len][NVRAM text]. ----
     // The files: the bridge's --input-file inputs, or, with none, the vault scope `wifi.` (init's boot start): the firmware streamed from the vault into the chip's RAM a piece at a time, the small files into scratch at 1 MiB into the DMA region (its rings and buffers end below 576 KiB).
+    // Since 2026-12-07 the device's own files on its vendor partition first (docs/FLASHER.md section 0: a production install never had the vault's copies, and the Pro said so after its first one), the vault's `wifi.` copies when vendor has none for this chip.
     let mut from_store = false;
     let (fw, nv, clm, cred): (Fw, &mut [u8], &[u8], &[u8]) = match split_files(files) {
         Some((fw, nv, clm, cred)) => (Fw::Mem(fw), nv, clm, cred),
-        None => match from_vault(d) {
+        None => match from_vendor(d, chip, module).or_else(|| from_vault(d)) {
             Some(v) => {
                 from_store = true;
                 v
             }
             None => {
-                d.put(b"stage 7 wants --input-file firmware --input-file nvram [--input-file clm_blob [--input-file wifi_credential]], or the vault's wifi.fw / wifi.nvram / wifi.clm / wifi.cred\n");
+                d.put(b"stage 7 wants --input-file firmware --input-file nvram [--input-file clm_blob [--input-file wifi_credential]], or this chip's files on the vendor partition, or the vault's wifi.fw / wifi.nvram / wifi.clm\n");
                 d.failed = true;
                 d.flush();
                 return;
@@ -991,6 +1004,23 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
             while off < len {
                 let n = (len - off).min(chunk.len());
                 if store_get_at(d, b"fw", off, &mut chunk[..n]).is_none() {
+                    bad += 1;
+                    break;
+                }
+                if off == 0 {
+                    first = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+                bad += d.tcm_write_verify(ram_base + off as u32, &chunk[..n]);
+                off += n;
+            }
+            (first, bad)
+        }
+        Fw::Vendor(path, len) => {
+            let mut chunk = [0u8; 4096];
+            let (mut off, mut bad, mut first) = (0usize, 0u32, 0u32);
+            while off < len {
+                let n = (len - off).min(chunk.len());
+                if vendor_read(d, path, off, &mut chunk[..n]) != n {
                     bad += 1;
                     break;
                 }
@@ -3435,14 +3465,130 @@ fn split_files(b: &mut [u8]) -> Option<(&[u8], &mut [u8], &[u8], &[u8])> {
 enum Fw<'a> {
     Mem(&'a [u8]),
     Vault(usize),
+    /// On the vendor partition at this path, this long: streamed a piece at a time as the vault's is.
+    Vendor(&'static [u8], usize),
 }
 impl Fw<'_> {
     fn len(&self) -> usize {
         match self {
             Fw::Mem(f) => f.len(),
             Fw::Vault(n) => *n,
+            Fw::Vendor(_, n) => *n,
         }
     }
+}
+
+/// One chip's files on the vendor partition, as Android's dhd picks them and the board manifest lists them (tools/flash board.rs, docs/FLASHER.md section 0).
+struct Set {
+    /// The chip id's low half and its revision (chipcommon's id word, bits 0-15 and 16-19).
+    chip: u32,
+    rev: u32,
+    /// The module's vendor id in its OTP CIS where the NVRAM is the module's own (the BCM4398's: dhd_custom_cis.c, vid_naming_table_4398); None where it goes by the chip's revision.
+    module: Option<[u8; 2]>,
+    fw: &'static [u8],
+    nvram: &'static [u8],
+    clm: &'static [u8],
+    txcap: &'static [u8],
+}
+
+/// The sets this driver knows, each read off a factory image's vendor.img and a device (2026-12-07): husky's cp1a.260505.005 and akita's cp2a.260805.005.
+/// husky's BCM4398 is revision 3, `d0` (chipid G#6003_4398), its module USI G5SN V17 (CIS vendor tuple 80 03 81 57 99, docs/WIFI.md), the same files data/firmware/husky/MANIFEST.md pins; the other modules' NVRAMs on husky's vendor (V10 to V15) go with the b0 and c0 chips, never seen on a device.
+/// akita's BCM4383 is revision 2, which Android serves the `a3` files (chipid G#1022_4383, docs/BOARDS.md); its NVRAM by the same suffix, `bcmdhd.cal_4383_a3` (byte for byte the 8a's vault copy is yet to be compared).
+const SETS: [Set; 2] = [
+    Set { chip: 0x4398, rev: 3, module: Some([0x57, 0x99]), fw: b"/firmware/fw_bcmdhd.bin_4398_d0", nvram: b"/firmware/bcmdhd.cal_USI_G5SN_9957_V17", clm: b"/firmware/bcmdhd_clm.blob_4398_d0", txcap: b"/firmware/bcmdhd_txcap.blob_4398_d0" },
+    Set { chip: 0x4383, rev: 2, module: None, fw: b"/firmware/fw_bcmdhd.bin_4383_a3", nvram: b"/firmware/bcmdhd.cal_4383_a3", clm: b"/firmware/bcmdhd_clm.blob_4383_a3", txcap: b"/firmware/bcmdhd_txcap.blob_4383_a3" },
+];
+
+/// The set the firmware came from this start, its index in `SETS` plus one, 0 the vault or the bridge's files: `radio_up` takes the txcap blob from the same place.
+static VENDOR_SET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The module's vendor id from its OTP CIS: the tuples walked from the start (tag, length, body; G#FF ends them), the vendor tuple G#80 whose body starts G#81, its next two bytes (dhd_custom_cis.c; the Pro's reads 80 03 81 57 99).
+/// The bytes are the chip's OTP, so the walk is held inside them: a length that runs past the end ends it (WHY: the CIS is read off the chip, not made here; PROOF: a corrupt or unprogrammed OTP reads any byte as a length; WHAT: an index past `cis` panics the driver instead of falling back to the vault).
+fn cis_vendor(cis: &[u8]) -> Option<[u8; 2]> {
+    let mut at = 0usize;
+    while at + 1 < cis.len() && cis[at] != 0xFF {
+        let len = cis[at + 1] as usize;
+        if at + 2 + len > cis.len() {
+            return None;
+        }
+        if cis[at] == 0x80 && len >= 3 && cis[at + 2] == 0x81 {
+            return Some([cis[at + 3], cis[at + 4]]);
+        }
+        at += 2 + len;
+    }
+    None
+}
+
+/// The set for this chip and module, if this driver knows one.
+fn firmware_set(chip: u32, module: Option<[u8; 2]>) -> Option<usize> {
+    SETS.iter().position(|s| s.chip == chip & 0xFFFF && s.rev == (chip >> 16) & 0xF && (s.module.is_none() || s.module == module))
+}
+
+/// A file's size on the vendor partition (the kernel's partfs `part_call`, op 1), or None when the grant or the file is not there.
+fn vendor_size(d: &Drv, path: &[u8]) -> Option<usize> {
+    let mut req = Vec::with_capacity(1 + path.len());
+    req.push(1u8);
+    req.extend_from_slice(path);
+    let mut r = [0u8; 8];
+    (ferros_sys::call(d.cap(VENDOR), &req, &mut r) == 8).then(|| u64::from_le_bytes(r) as usize)
+}
+
+/// `buf.len()` bytes of a vendor file from `off` (op 2, the kernel's pieces), the count read.
+fn vendor_read(d: &Drv, path: &[u8], off: usize, buf: &mut [u8]) -> usize {
+    let mut req = Vec::with_capacity(9 + path.len());
+    req.push(2u8);
+    req.extend_from_slice(&[0; 8]);
+    req.extend_from_slice(path);
+    let mut done = 0;
+    while done < buf.len() {
+        req[1..9].copy_from_slice(&((off + done) as u64).to_le_bytes());
+        let n = ferros_sys::call(d.cap(VENDOR), &req, &mut buf[done..]);
+        if n == 0 || n == ERR {
+            break;
+        }
+        done += n as usize;
+    }
+    done
+}
+
+/// A small vendor file read whole into the heap.
+fn vendor_vec(d: &Drv, path: &[u8]) -> Option<Vec<u8>> {
+    let len = vendor_size(d, path)?;
+    let mut buf = alloc::vec![0u8; len];
+    (vendor_read(d, path, 0, &mut buf) == len).then_some(buf)
+}
+
+/// One read whole and kept for the process's life, as the vault's are kept in FILES (the NVRAM and the CLM, read once a start).
+fn vendor_file(d: &Drv, path: &[u8]) -> Option<&'static mut [u8]> {
+    vendor_vec(d, path).map(|v| v.leak())
+}
+
+/// The chip's files from the vendor partition: the firmware's length (streamed later), the NVRAM and CLM read whole; the txcap blob later from the same set (`radio_up`). None, said on the console, when this chip has no known set or a file is not there.
+fn from_vendor(d: &mut Drv, chip: u32, module: Option<[u8; 2]>) -> Option<(Fw<'static>, &'static mut [u8], &'static [u8], &'static [u8])> {
+    let Some(k) = firmware_set(chip, module) else {
+        d.put(b"vendor: no firmware set known for this chip and module; the vault's wifi. files\n");
+        return None;
+    };
+    let s = &SETS[k];
+    let Some(fw) = vendor_size(d, s.fw) else {
+        d.put(b"vendor: ");
+        d.put(s.fw);
+        d.put(b" not found (no vendor grant, or the base build lacks it: the flash log's partfs line says which); the vault's wifi. files\n");
+        return None;
+    };
+    let (Some(nv), Some(clm)) = (vendor_file(d, s.nvram), vendor_file(d, s.clm)) else {
+        d.put(b"vendor: the NVRAM or CLM of this chip's set not found; the vault's wifi. files\n");
+        return None;
+    };
+    d.put(b"vendor: firmware ");
+    d.put(s.fw);
+    d.put(b", NVRAM ");
+    d.put(s.nvram);
+    d.put(b", CLM ");
+    d.put(s.clm);
+    d.put(b"\n");
+    VENDOR_SET.store(k + 1, core::sync::atomic::Ordering::Relaxed);
+    Some((Fw::Vendor(s.fw, fw), nv, clm, &[]))
 }
 
 /// Part of a value in the vault scope `wifi.` (SYS_STORE, piecewise: bit 1, the offset in bits 32-63): `buf.len()` bytes from `off`. Returns the value's whole length.
@@ -4274,7 +4420,16 @@ fn radio_up(d: &mut Drv, m: &mut Msgbuf, clm: &[u8]) {
         d.kv(b"clmload status", status);
         country(d, m, b"after CLM");
     }
-    if let Some(txcap) = vault_file(d, b"txcap", 0x13_0000) {
+    // The txcap from where the firmware came: the vendor set's (since 2026-12-07), else the vault's.
+    let vendor_txcap = match VENDOR_SET.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        k => Some(vendor_vec(d, SETS[k - 1].txcap)),
+    };
+    let txcap: Option<&[u8]> = match &vendor_txcap {
+        Some(v) => v.as_deref(),
+        None => vault_file(d, b"txcap", 0x13_0000).map(|b| &*b),
+    };
+    if let Some(txcap) = txcap {
         let status = dload(d, m, b"txcapload", txcap);
         d.kv(b"txcapload status", status);
     }

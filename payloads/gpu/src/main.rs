@@ -169,6 +169,8 @@ const UNIFORMS: usize = 64;
 const S_MMU: u64 = 8;
 /// The `gpu-clock` switch (slot 9, since 2026-11-20): the GPU's clock up while a job is queued or running, down when none is (serve.rs `clock`).
 const S_CLOCK: u64 = 9;
+/// The vendor partition of the firmware slot (slot 10, since 2026-12-07): the CSF firmware read from the device's own files first (fw.rs). A kernel from before grants no slot 10, and the call answers nothing: the vault's copy, as before.
+const S_VENDOR: u64 = 10;
 
 /// The resident service's clients at once (GPU-KISTS.md plan step 1, 2026-11-12): a command-stream group each, groups 0 to 6, bound to address spaces 1 to 7 (AS0 is the MCU's; the GPU has 8 address spaces and the firmware 8 groups), user doorbells 1 to 7. An eighth client takes the slot used longest ago (`serve`).
 const SLOTS: usize = 7;
@@ -323,11 +325,14 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     say!(grants, "gpu: L2 ready (L2_CONFIG G#{:X})\n", g.rd(L2_CONFIG));
 
     // The firmware's sections into the MCU's address space (AS0): every interface-memory entry that is not protected, at its declared VA, with kbase's attributes on a non-coherent system.
-    let Some(img) = fw::load(cap(grants, S_STORE), &mut m) else {
-        say!(grants, "gpu: no gpu.fw in the vault\n");
+    let Some((img, from)) = fw::load(cap(grants, S_VENDOR), cap(grants, S_STORE), &mut m) else {
+        say!(grants, "gpu: no CSF firmware: none on the vendor partition (the flash log's partfs line says why) and no gpu.fw in the vault\n");
         exit(1);
     };
-    say!(grants, "gpu: image loaded: {} bytes at G#{:X}\n", img.len, img.at);
+    match from {
+        fw::From::Vendor => say!(grants, "gpu: image loaded from the vendor partition (mali_csffw-r52p0.bin): A#{} bytes at G#{:X}\n", img.len, img.at),
+        fw::From::Vault => say!(grants, "gpu: image loaded from the vault's gpu.fw (none on the vendor partition): A#{} bytes at G#{:X}\n", img.len, img.at),
+    }
     if img.u32_at(0) != 0xC3F1_3A6E || img.bytes()[4] != 3 || img.bytes()[5] != 0 {
         say!(grants, "gpu: gpu.fw is not a CSF firmware image of format 0.3\n");
         exit(1);

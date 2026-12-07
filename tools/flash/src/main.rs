@@ -631,7 +631,7 @@ mod phone {
             }
         };
         println!("Step 8: the firmware ferros takes from Google's image and the device's calibration, into its vault.");
-        let n = install::ingest(&mut door, f, &persist, &mut r).unwrap_or_else(|s| stopped(cli, s));
+        let n = install::ingest(&mut door, f, board, &persist, &mut r).unwrap_or_else(|s| stopped(cli, s));
         say(&log, Ev::info("firmware", "stored"), &format!("Stored A#{n} pieces."));
         println!("Step 9: ferros's programs, into its vault.");
         let n = install::capsules(&mut door, release, base_url, board, &mut r).unwrap_or_else(|s| stopped(cli, s));

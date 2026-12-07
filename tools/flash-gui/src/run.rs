@@ -421,7 +421,7 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
         parts.into_iter().find(|(n, _)| n == "persist").map(|(_, b)| b).ok_or_else(|| Stop::Computer(format!("{} holds no persist", p.display())))?
     };
     w.step(Station::Firmware, "The firmware ferros takes from Google's image and the device's calibration");
-    install::ingest(&mut door, &mut f, &persist, w)?;
+    install::ingest(&mut door, &mut f, &board, &persist, w)?;
     w.step(Station::Capsules, "ferros's programs, into its vault");
     install::capsules(&mut door, &j.release, &j.base, &board, w)?;
     w.step(Station::Status, "Asking the device how it is");

@@ -718,9 +718,17 @@ pub fn carve(door: &mut dyn Door, board: &Board, r: &mut dyn Report) -> Result<C
 }
 
 /// Station 3d: the firmware ingest the bench did by script (tools/akita-aoc.sh, tools/husky-aoc-fw.sh): aoc.bin and the registry out of the base's vendor image, the calibration out of persist's backup, stored as vault values under the scripts' keys and each read back; stale higher pieces removed.
-pub fn ingest(door: &mut dyn Door, f: &mut Factory, persist: &[u8], r: &mut dyn Report) -> Result<usize, Stop> {
+/// The files the drivers read from the device's own vendor partition (the WiFi chip's, the GPU's, Bluetooth's patch, the carrier configs: the manifest's `firmware` entries taken from the partition) are not stored: each is looked for in the same vendor image and logged, a warning for one the base lacks (docs/FLASHER.md section 0).
+pub fn ingest(door: &mut dyn Door, f: &mut Factory, board: &Board, persist: &[u8], r: &mut dyn Report) -> Result<usize, Stop> {
     let vendor = f.image("vendor.img").map_err(Stop::Computer)?;
     let aoc = factory::aoc(&vendor).map_err(Stop::Computer)?;
+    for (name, path, got) in factory::vendor_files(&vendor, board).map_err(Stop::Computer)? {
+        match got {
+            Ok((n, Some(h))) => r.ev(Ev::info("firmware", "on vendor, read there by its driver: {} {}, A#{} bytes").t(&name).t(&path).n(n).hash("blake3", &h)),
+            Ok((n, None)) => r.ev(Ev::info("firmware", "on vendor, read there by its driver: {} {}, a directory of A#{} entries").t(&name).t(&path).n(n)),
+            Err(why) => r.ev(Ev::warn("firmware", "not on this base's vendor, so its driver falls back to the vault, which holds none: {} {} ({})").t(&name).t(&path).t(&why)),
+        }
+    }
     drop(vendor);
     let cal = factory::calibration(persist).map_err(Stop::Computer)?;
     r.ev(Ev::info("firmware", "aoc.bin A#{} bytes, A#{} board scripts, A#{} calibration files").n(aoc.firmware.len() as u64).n(aoc.registry.len() as u64).n(cal.len() as u64).hash("aoc", blake3::hash(&aoc.firmware).as_bytes()).words("order", &aoc.registry.iter().chain(cal.iter()).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ")));
