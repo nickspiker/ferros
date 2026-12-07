@@ -295,6 +295,27 @@ static PANEL_REPRESENT: AtomicU64 = AtomicU64::new(0);
 static DSI_LOCK: AtomicU64 = AtomicU64::new(0);
 /// The panel powered up from off (state B): display on (`29`) is the panel thread's once a frame has gone out, so the panel never shows the memory it woke with.
 static PANEL_ON_DUE: AtomicU64 = AtomicU64::new(0);
+/// The layer pointed at a buffer of this server's (`program_layer`): from then on every frame it sends went thru the present stage.
+static LAYER_POINTED: AtomicBool = AtomicBool::new(false);
+/// The frame-start count just before the first shadow update that carries a buffer of this server's (`ours_requested`), u64::MAX until then: the first frame start past it is the first frame of the present stage's on the glass.
+/// The panel's brightness waits for it (the panel thread's loop; docs/DISPLAY.md "The first frame from ferros").
+/// Until then the layer shows the kernel's boot surface, raw 8-bit codes meant for the brightness ABL left: the start's setting is the present stage's, its peak in high brightness mode on husky (panel.rs `brightness`: up to 1472 cd/m² where the present stage puts white at a sixteenth to a half of it), so sent at the start it lit the kernel's frame at the present stage's peak for the tenth of a second until the attest screen's first frame (the owner, 2026-12-06: "a blinding screen").
+static LAYER_OURS_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A shadow update about to be requested (`present`, `arm`), the frame-start count read before it: the first one after the layer was pointed at a buffer of this server's is kept, and the panel thread told, so the brightness owed goes out once that frame has started.
+/// On husky the trigger is masked between presents, so no frame can start between `program_layer` and this request; on akita, whose trigger stays on, a frame of the old buffer could start in the few instructions between them.
+fn ours_requested(f0: u64) {
+    if LAYER_POINTED.load(Ordering::Acquire) && LAYER_OURS_AT.load(Ordering::Acquire) == u64::MAX {
+        LAYER_OURS_AT.store(f0, Ordering::Release);
+        PANEL_SEQ.fetch_add(1, Ordering::AcqRel);
+        ferros_sys::wake(&PANEL_SEQ, 1);
+    }
+}
+
+/// Whether the brightness owed may go to the panel: the present stage's first frame has started (`LAYER_OURS_AT`, the count `starts` past it).
+fn brightness_may_go(ours_at: u64, starts: u64) -> bool {
+    ours_at != u64::MAX && starts > ours_at
+}
 /// The last `PANEL_SEQ` a pass of the panel thread took that ended with the screen on (a screen on finished: `screen_light` returned, woken or the pipe brought up again and display on; or the screen on already).
 /// The render thread tells the app window it put behind at screen off that it is in front again only once this reaches the sequence its screen on was posted under, so its first frame lands on a live panel. A sequence, not a count: a pass that took the screen before the render thread's off and ended after it never stands for the screen on that follows.
 static PANEL_LIT: AtomicU64 = AtomicU64::new(0);
@@ -387,11 +408,24 @@ extern "C" fn panel(grants: u64) -> ! {
             continue;
         }
         seen = seq;
-        let b = PANEL_BRIGHT.swap(u64::MAX, Ordering::AcqRel);
-        if b != u64::MAX {
-            dsi_lock();
-            set_panel(&dsi, b >> 16 & 1 == 1, b as u16);
-            dsi_unlock();
+        // The brightness only once the glass shows a frame of the present stage's (`LAYER_OURS_AT`): until then it stays owed, and the layer shows the kernel's boot surface at the brightness ABL left.
+        // The request is after the frame's start, so the panel takes the new setting at a refresh after the new pixels, never before them: at worst one refresh of the new frame at the old setting.
+        let ours = LAYER_OURS_AT.load(Ordering::Acquire);
+        if ours != u64::MAX && PANEL_BRIGHT.load(Ordering::Acquire) != u64::MAX {
+            frame_after(ours);
+            if brightness_may_go(ours, FRAME_STARTS.load(Ordering::Acquire)) {
+                let b = PANEL_BRIGHT.swap(u64::MAX, Ordering::AcqRel);
+                if b != u64::MAX {
+                    dsi_lock();
+                    set_panel(&dsi, b >> 16 & 1 == 1, b as u16);
+                    dsi_unlock();
+                }
+            } else {
+                // No frame started (a panel asleep sends no TE): the setting stays owed, and the next post (a screen on, the next present's) takes it.
+                let mut l = Log { grants, buf: [0; 256], n: 0 };
+                l.s(b"display: the brightness owed: no frame of the present stage's has started yet\n");
+                l.flush();
+            }
         }
         let off = PANEL_SCREEN.load(Ordering::Acquire) == 1;
         if off == screen_off {
@@ -1341,6 +1375,7 @@ impl Pipe {
     }
     /// The whole layer, every word, as the kernel's modeset programs it from the oracle (dpu::decon_init) — nothing inherited: window `win` non-secure, ABL's blend function for an opaque base layer (FUNC_CON_0 G#102: function 1, alpha-multiply source 2; proven on this pipe), the full raster from (0,0), no colour map; WINCON enable on channel 0 (DMA0/DPP0); the DMA linear BGRX8888 at `fb` (translation is off, so the DMA address is the physical one), stride = width, no offset, image = raster; DPP0, SRAMC0 and HDRCOMM0 told the same size.
     fn program_layer(&self, win: u32, fb: usize, width: u32, height: u32) {
+        LAYER_POINTED.store(true, Ordering::Release);
         unsafe {
             if FIRST_SHOWS_N < 4 {
                 FIRST_SHOWS[FIRST_SHOWS_N] = (now(), CUR_OP);
@@ -1409,6 +1444,7 @@ impl Pipe {
     /// One frame: the window's and the global shadow update, the TE trigger unmasked until a frame starts (the frame-start interrupt's count, `frame_no`) (or a quarter second), then masked again. Returns (frames advanced, RDMA_IRQ).
     fn present(&self, win: u32) -> (bool, u32) {
         let f0 = frame_no();
+        ours_requested(FRAME_STARTS.load(Ordering::Acquire));
         ONE_FRAME.store(true, Ordering::Release);
         self.wr(S_DECON, SHD_REG_UP_REQ, self.rd(S_DECON, SHD_REG_UP_REQ) | SHD_GLOBAL | SHD_CMP | (1 << win));
         let t = self.rd(S_DECON, TRIG_CON);
@@ -1433,6 +1469,7 @@ impl Pipe {
     /// Start a frame and return at once: the shadow update and the TE trigger unmasked; `settle` masks it again once the frame has started. Returns the frame-start count as it was, for `settle`.
     fn arm(&self, win: u32) -> u32 {
         let f0 = frame_no();
+        ours_requested(FRAME_STARTS.load(Ordering::Acquire));
         ONE_FRAME.store(true, Ordering::Release);
         self.wr(S_DECON, SHD_REG_UP_REQ, self.rd(S_DECON, SHD_REG_UP_REQ) | SHD_GLOBAL | SHD_CMP | (1 << win));
         let t = self.rd(S_DECON, TRIG_CON);
@@ -9636,11 +9673,10 @@ fn server(grants: u64) -> ! {
         log.flush();
         ferros_sys::exit(3);
     }
+    // The panel's setting for the white and its headroom is owed, not sent: the panel thread sends it once the present stage's first frame has started (`LAYER_OURS_AT`), so the kernel's boot surface, still on the layer, is never lit at the present stage's peak (the owner, 2026-12-06: "a blinding screen").
     if ten && dsi.alive() {
-        log.at(b"panel brightness");
-        let r = set_panel(&dsi, hbm0, dbv0);
-        log.at(b"panel brightness done");
-        log.s(if akita && r { alloc::format!("display: 10 bits, the AK3B at DBV {dbv0}, white in the pixels\n").into_bytes().leak() as &[u8] } else if akita { b"display: 10 bits, but the AK3B's DBV write stuck\n" } else if r { b"display: 10 bits, panel brightness set for the white and its headroom\n" } else { b"display: 10 bits, but the brightness command stuck\n" });
+        PANEL_BRIGHT.store((hbm0 as u64) << 16 | dbv0 as u64, Ordering::Release);
+        log.s(if akita { alloc::format!("display: 10 bits, the AK3B's DBV {dbv0} owed until the first frame of the present stage's\n").into_bytes().leak() as &[u8] } else { b"display: 10 bits, the panel's brightness owed until the first frame of the present stage's\n" });
     } else {
         log.s(b"display: 8 bits (DECON not in the 10 bpc blend)\n");
     }

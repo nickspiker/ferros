@@ -42,10 +42,8 @@ const IDMA_IMG_FORMAT_MASK: u32 = 0x3F << 8;
 const IDMA_IMG_FORMAT_BGRX8888: u32 = 4 << 8;
 const IDMA_ROT_MASK: u32 = 0x7 << 4;
 const IDMA_COMP_MASK: u32 = (1 << 3) | (1 << 2) | (1 << 1) | (1 << 0); // AFBC, SBWC, SAJC, BLOCK
-const RDMA_SRC_WIDTH: usize = 0x0010;
-const RDMA_SRC_OFFSET: usize = 0x0018;
+use crate::fbswitch::{RDMA_BASEADDR_P0, RDMA_SRC_OFFSET, RDMA_SRC_WIDTH};
 const RDMA_IMG_SIZE: usize = 0x001C;
-const RDMA_BASEADDR_P0: usize = 0x0040;
 
 const DECON_V7_6: u32 = 0x0706_0000;
 
@@ -54,6 +52,22 @@ fn rd(a: usize) -> u32 {
 }
 fn wr(a: usize, v: u32) {
     unsafe { write_volatile(a as *mut u32, v) }
+}
+
+/// fbswitch.rs on the hardware: physical memory and the DPU's registers as they are (the MMU's identity map, display-fb Normal non-cacheable).
+struct Direct;
+impl crate::fbswitch::Hw for Direct {
+    fn fill(&mut self, at: usize, words: usize, v: u32) {
+        for i in 0..words {
+            wr(at + i * 4, v);
+        }
+    }
+    fn barrier(&mut self) {
+        unsafe { core::arch::asm!("dsb sy") };
+    }
+    fn wr(&mut self, reg: usize, v: u32) {
+        wr(reg, v);
+    }
 }
 
 /// Translate a DPU IOVA through a DPU SYSMMU's VM0 (samsung-iommu.h: level-1 entries cover 1 MiB, flag 2 = section, 1 = level-2 table; level-2 flag 2 = 4 KiB page, 1 = 64 KiB page; entry addresses are stored >> 4).
@@ -185,9 +199,8 @@ pub fn dpu_on() -> bool {
 static mut ADOPTED: Option<Panel> = None;
 
 /// `adopt` once per boot: the first call adopts, every later one hands back the same panel.
-/// Set when the screen is known black but for the gate's picture (the hv's gate answered): `adopt` leaves the pixels alone.
-pub static KEEP_PIXELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
+/// The surface is always cleared: KEEP_PIXELS, which skipped the clear whenever the hv's gate mark was there, is gone (2026-12-06).
+/// A production hv sets the mark without adopting or clearing anything (gate.rs `ask` returns before its `adopt`), so on the production release ABL's Google logo stayed on the surface under the boot ring, its bytes read in the other order (the owner's "stupid ass google logo").
 pub fn adopt_once(cntfrq: u64, rep: &mut alloc::vec::Vec<u8>) -> Option<Panel> {
     unsafe {
         let a = &raw mut ADOPTED;
@@ -298,9 +311,8 @@ pub fn adopt(cntfrq: u64, rep: &mut alloc::vec::Vec<u8>) -> Option<Panel> {
             ABL_LAYER[1].store(rd(dpp_base + RDMA_SRC_WIDTH), Relaxed);
             ABL_LAYER[2].store(rd(dpp_base + RDMA_SRC_OFFSET), Relaxed);
         }
-        wr(dpp_base + RDMA_BASEADDR_P0, own as u32);
-        wr(dpp_base + RDMA_SRC_WIDTH, width as u32);
-        wr(dpp_base + RDMA_SRC_OFFSET, 0);
+        // Written whole, black, before the layer is pointed at it (fbswitch.rs): display-fb holds whatever DRAM held, and no frame may read a word of it nobody wrote.
+        crate::fbswitch::point(&mut Direct, dpp_base, own, width, height);
         append_hex(rep, b"OWN_FB=", own as u32);
         (width, own as u64)
     } else {
@@ -342,9 +354,8 @@ pub fn adopt(cntfrq: u64, rep: &mut alloc::vec::Vec<u8>) -> Option<Panel> {
     // Pixels: the whole surface to black — the contiguous prefix directly, the rest through the mapping.
     const BG: u32 = 0x0000_0000;
     let contig_rows = contig / (stride * 4);
-    // Already black (the hv's gate cleared it and drew only what ready.rs `erase` takes off): the clear is skipped. It is 16 MB of uncached word writes, ~420 ms of the press-to-ring time on the hv path (`diag boot`, 2026-10-27).
-    // Never when the layer was just re-pointed at ferros's own framebuffer: the hv's gate cleared ABL's splash, not that one, which holds whatever DRAM held.
-    let keep = KEEP_PIXELS.load(core::sync::atomic::Ordering::Relaxed) && own == 0;
+    // ferros's own framebuffer was cleared whole before the layer was pointed at it (above); ABL's surface is cleared here, before the format switch and the first shadow update.
+    let keep = own != 0;
     for i in 0..if keep { 0 } else { contig_rows * stride } {
         wr(phys0 as usize + i * 4, BG);
     }

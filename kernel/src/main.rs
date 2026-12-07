@@ -45,6 +45,9 @@ mod ptlink;
 mod sensorlink;
 #[cfg(feature = "pixel8")]
 mod display;
+// The layer onto ferros's own framebuffer, written whole before it is pointed at, host-tested (docs/DISPLAY.md "The first frame from ferros").
+#[cfg(feature = "pixel8")]
+mod fbswitch;
 #[cfg(feature = "pixel8")]
 mod glass;
 mod dpu_power;
@@ -2275,10 +2278,6 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // Into the pstore ring first thing: whether the hv's gate mark was there and how it was answered (6 = the jump from Android), so a session that dies before USB still says how it began.
     platform::pstore(alloc::format!("\nferros: boot, hv answered {hv_answered}, gate telemetry G#{:X}\n", ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed)).as_bytes());
     let real_boot = dtb_addr != 0 && dtb_addr & 1 == 0;
-    // The hv's gate cleared the panel and drew only the gate's picture: adopting it need not clear it again.
-    if hv_answered {
-        display::KEEP_PIXELS.store(true, core::sync::atomic::Ordering::Relaxed);
-    }
     // No USB at the gate: the kernel has none of its own since 2026-11-01 (USB.md); the USB process comes with init, after the press. Dev builds answer the gate themselves after a second.
     // The hv's gate answers volume down (how 3, development builds) with ferros, which leaves ANDROID_ONCE and resets below: the hv starts Android only on that word (ferros_hv gate.rs `ask`).
     let hv_how = ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed) & 0xFF;
