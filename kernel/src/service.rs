@@ -1541,10 +1541,16 @@ pub fn wallgen_after_unlock(seed: [u8; 32]) {
 /// wallgen (payloads/wallgen) with the person's wallpaper seed as its input, from its capsule in the kernel's vault: it makes their wallpaper once on this device, on the GPU, and keeps it in their space, or ends at once if it already has. 1 the vault scope `map.`, 2 use display, 3 use gpu, 4 a 32 MiB block of the layer arena, its own (GPU-KISTS.md plan step 0: the picture drawn only by the GPU service; plan step 1: the block wallgen's alone). Started from the service loop, after an unlock (an unlock is a syscall, under the kernel's lock: no spawn there).
 fn spawn_wallgen(store: &mut Option<ShimStore>, seed: &[u8; 32]) {
     // Under the vault's lock, each block under the UFS lock, as every UFS command must be: the vault process drives the same controller from the workers (SYS_BLOCK), and a read outside the lock collided with its moves at an attest and wedged the link (2026-11-07).
+    // Each outcome in the flash log as well as the console: a production device has nobody at its console, and its kept log is the only record of why its deck shows the plain field (the Pro, 2026-12-06).
     let Some(capsule) = vault(|| store.as_mut().and_then(|s| s.get_by_key("wallgen").ok().flatten())) else {
-        crate::process::push_console(b"home: no wallgen capsule in the vault; no wallpaper is made (the display draws none itself)\n");
+        crate::process::push_console(b"home: no wallgen capsule in the vault; no wallpaper is made (the display shows its plain field)\n");
+        crate::flashlog::line("home: no wallgen capsule in the vault; no wallpaper is made (the display shows its plain field)");
         return;
     };
+    // wallgen draws on the GPU only (owner, 2026-11-11: no CPU fallback): with no GPU service (the GPU found down at this boot, `GPU_FRESH`) it says so and ends; said here too, so the kept log ties the two.
+    if !GPU_FRESH.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::flashlog::line("home: wallgen started with no GPU service this boot (the GPU was not brought from its reset: the `gpu fresh:` lines say why); it makes no wallpaper");
+    }
     let sealed = seals_for_launch(store);
     use crate::process::Grant::*;
     match crate::process::spawn_capsule(b"wallgen", &capsule, seed, &[Store(b"map"), Use(b"display"), Use(b"gpu"), Dma(b"layers-32")], &sealed) {
@@ -1552,7 +1558,10 @@ fn spawn_wallgen(store: &mut Option<ShimStore>, seed: &[u8; 32]) {
             mark_ran(&o);
             crate::process::console_flashlog(&o.console);
         }
-        Err(e) => crate::process::push_console(alloc::format!("home: wallgen refused: {e}\n").as_bytes()),
+        Err(e) => {
+            crate::process::push_console(alloc::format!("home: wallgen refused: {e}\n").as_bytes());
+            crate::flashlog::line(&alloc::format!("home: wallgen refused: {e}"));
+        }
     }
 }
 

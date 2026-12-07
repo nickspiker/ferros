@@ -325,6 +325,12 @@ impl Intake {
         &self.first
     }
 
+    /// What its code is (`native::kind`, the header's section names, as the kernel's `locate_code` reads them), once its first `HEAD` bytes are in; None before.
+    /// So a fetch can stop at its first bytes on code this device will refuse (native code where it is not taken: docs/KISTS.md "Restoring on a production build"), rather than download a whole capsule of 50 to 90 MB to drop it at the kernel's check.
+    pub fn code_kind(&self) -> Option<crate::native::Kind> {
+        (self.first.len() == HEAD).then(|| crate::native::kind(&self.first))
+    }
+
     /// The bytes taken so far.
     pub fn len(&self) -> u64 {
         self.len
@@ -443,9 +449,14 @@ mod tests {
 
     /// A capsule signed with every egg of a release-style bundle (a test key), its code `code` bytes long.
     fn signed(code: usize, key: &fgtw::pq::SigningBundle) -> Vec<u8> {
+        signed_as("aarch64", code, key)
+    }
+
+    /// `signed`, its code in section `section` (`aarch64` native, `masked` masked).
+    fn signed_as(section: &str, code: usize, key: &fgtw::pq::SigningBundle) -> Vec<u8> {
         let d = crate::Decl { name: String::from("Test"), wants: vec![(0, String::from("to draw"))] };
         let (k, w) = crate::declaration_sections(&d, Some([5; 32]));
-        let mut c = vsf::file_format::VsfSection::new("aarch64");
+        let mut c = vsf::file_format::VsfSection::new(section);
         c.add_field("code", VsfType::v(b'b', (0..code).map(|i| (i * 7 + i / 251) as u8).collect()));
         let ed = key.keypair().public.to_bytes();
         let unsigned = vsf::VsfBuilder::new()
@@ -500,5 +511,33 @@ mod tests {
         // Bytes that are not a signed capsule are refused once their head is in.
         let mut i = Intake::new();
         assert!(i.update(&vec![0u8; HEAD]).is_err());
+    }
+
+    /// What a capsule's code is, read once its first `HEAD` bytes are in and not before (the stower stops a fetch there on code it will refuse: docs/KISTS.md "Restoring on a production build"), whatever pieces the bytes come in; the same as the whole capsule's kind.
+    #[test]
+    fn the_code_kind_reads_from_the_first_bytes() {
+        let key = fgtw::pq::SigningBundle::release(&[7u8; 32]);
+        for (section, want) in [("aarch64", crate::native::Kind::Native), ("masked", crate::native::Kind::Masked)] {
+            let cap = signed_as(section, 200 << 10, &key);
+            assert_eq!(crate::native::kind(&cap), want);
+            for piece in [1usize << 12, (1 << 16) - 1, 1 << 16, (1 << 16) + 3, 1 << 20] {
+                let mut i = Intake::new();
+                let mut seen = None;
+                for c in cap.chunks(piece) {
+                    i.update(c).unwrap();
+                    if seen.is_none() {
+                        seen = i.code_kind().map(|k| (k, i.len()));
+                    }
+                }
+                let (k, at) = seen.unwrap();
+                assert_eq!(k, want);
+                // Known at the first piece that brings the HEAD-th byte, never before it.
+                assert!(at >= HEAD as u64 && at < (HEAD + piece) as u64);
+            }
+        }
+        // Short of HEAD bytes: not known yet.
+        let mut i = Intake::new();
+        i.update(&signed(1 << 10, &key)).unwrap();
+        assert_eq!(i.code_kind(), None);
     }
 }

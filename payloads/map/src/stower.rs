@@ -23,6 +23,8 @@ pub const FAILED: u8 = 7;
 pub const ASKING: u8 = 8;
 pub const KIND_STOW: u8 = 0;
 pub const KIND_UNSTOW: u8 = 1;
+/// A restore: a capsule the person's list names that this device lacks, brought back (docs/KISTS.md "Restoring from the web").
+pub const KIND_RESTORE: u8 = 2;
 /// A kist offered over USB to stow (docs/KISTS.md "Stowing").
 pub const KIND_OFFER: u8 = 3;
 
@@ -90,6 +92,11 @@ pub struct Stower {
 }
 
 impl Stower {
+    /// The latest job for `capsule` when it is a restore that failed: its kist is not on this device, and the stower said why (`words`).
+    pub fn restore_failed(&self, capsule: &[u8; 32]) -> Option<&Job> {
+        self.job_for(capsule).filter(|j| j.kind == KIND_RESTORE && j.stage == FAILED)
+    }
+
     /// The latest job for a capsule.
     pub fn job_for(&self, capsule: &[u8; 32]) -> Option<&Job> {
         self.jobs.iter().rev().find(|j| j.capsule == *capsule)
@@ -449,11 +456,15 @@ pub fn words(j: &Job, f: tatau::Fmt) -> Line {
     l
 }
 
-/// A job's loading pie (docs/KISTS.md "The loading pie"): its three stages' shares while it brings a kist (a stow, an update, a restore, an offer being checked); None when it brings nothing to a circle (an unstow, an offer waiting on the person) or has ended (done: the circle's own icon; failed: as it was).
+/// A job's loading pie (docs/KISTS.md "The loading pie"): its three stages' shares while it brings a kist (a stow, an update, a restore, an offer being checked); None when it brings nothing to a circle (an unstow, an offer waiting on the person) or has ended (done: the circle's own icon; a failed stow or update: the circle as it was, its kist still the one stowed).
+/// A failed restore keeps its pie where it stood (owner, 2026-12-06: a kist that cannot be fetched says so on its circle, never a silent grey): its circle has nothing else to show, the capsule not being here, and the stage it stopped at is the pie's colour (no blue: it was not brought; blue and part of green: its checks refused it).
 /// The stower's own shares when it sends them; until it does, worked out from today's stages: blue the fetch's bytes (whole from the start for an offer, carried in over USB); green the checks, its signature the first half (an offer's read back by its bytes, else a step) and its code the second (the kernel's read back by its bytes); red the final steps, sealing then storing, each a step.
 /// A stage that reports no bytes shows as a step: nothing moves until it ends.
 pub fn pie(j: &Job) -> Option<ferros_glow::pie::Shares> {
     use ferros_glow::pie::{Shares, WHOLE};
+    if j.stage == FAILED && j.kind == KIND_RESTORE {
+        return Some(j.shares.unwrap_or(Shares { blue: 0, green: 0, red: 0 }));
+    }
     if j.kind == KIND_UNSTOW || matches!(j.stage, DONE | FAILED | ASKING) {
         return None;
     }

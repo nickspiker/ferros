@@ -2374,10 +2374,12 @@ static mut ARENA: usize = 1;
 static mut ARENA_NEXT: usize = 1;
 /// The arena's size in words: the `display-sprites` region's 32 MiB when granted (a screen packed with circles needs ~20 MB of square sprites; 6 MiB thrashed at 200, 2026-10-24), else 6 MiB of the heap (the 16 MiB below the back buffer, where the 256-px icon mips, 4.4 MB, and the glyph cache, 2 MiB, left no room for 10, 2026-10-23).
 static mut ARENA_WORDS: usize = (6 << 20) / 8;
-/// The wallpaper (owner, 2026-11-07): under everything on the deck, a full screen of working values (premultiplied, opaque) in the upper half of the `display-sprites` region; 0 when there is no region for it. Unlocked with the person: their own (`map.wallpaper` in their space, a VSF visual) if they set one, else the one made from their wallpaper seed (the `wallpaper` crate's Julia set, the same on every device of theirs and theirs alone), which wallgen draws on the GPU and keeps (`map.wallpaper.made`, op 44); before attest there is none. The display draws none itself (owner, 2026-11-11: "We should be using GPU path for the brot in all cases and never 'falling back' to the CPU", "Black until we bring the GPU up"): until wallgen has made it, none shows.
+/// The wallpaper (owner, 2026-11-07): under everything on the deck, a full screen of working values (premultiplied, opaque) in the upper half of the `display-sprites` region; 0 when there is no region for it. Unlocked with the person: their own (`map.wallpaper` in their space, a VSF visual) if they set one, else the one made from their wallpaper seed (the `wallpaper` crate's Julia set, the same on every device of theirs and theirs alone), which wallgen draws on the GPU and keeps (`map.wallpaper.made`, op 44); before attest there is none. The display draws no picture itself (owner, 2026-11-11: "We should be using GPU path for the brot in all cases and never 'falling back' to the CPU"): until wallgen has made it, or with no GPU to make it on, the buffer holds the plain field (`wall_field`), never black (owner, 2026-12-06: the panel is never black while ferros holds it; the Pro's first production install showed its deck on black).
 static mut WALL_BUF: usize = 0;
-/// Whether `WALL_BUF` holds a finished wallpaper (publishing puts it under the canvas only then).
+/// Whether `WALL_BUF` holds a finished wallpaper or the plain field (publishing puts it under the canvas only then).
 static mut WALL_ON: bool = false;
+/// The plain field is what `WALL_BUF` holds (`wall_field`), filled in the theme of this index: a theme change fills it again, a wallpaper read in replaces it.
+static mut WALL_FIELD: Option<usize> = None;
 const SPRITE_MAX: usize = 1100;
 
 /// The arena ran out during a scene (`sprite_room`): it starts over at the next scene's start (`arena_turn`), never in the middle of one.
@@ -6223,6 +6225,10 @@ fn attest_mark(grants: u64, bit: u32, what: &[u8]) {
 /// The render loop's side of the wallpaper, each pass of the loop: a load wanted is started, and a load's result is shown the pass it arrives; a refresh finished (`wall_refresh`) is published whole. Each with its line to the console. The display draws no wallpaper itself: the one made from the person's seed is wallgen's, drawn on the GPU (op 44 when it is kept).
 fn wall_step(grants: u64, width: usize, height: usize) {
     unsafe {
+        // The plain field in the theme now: filled again at a theme change, between loads (a load may be putting a wallpaper into the buffer row by row).
+        if { WALL_FIELD }.is_some_and(|t| t != ferros_sys::theme::index()) && !LOADING {
+            wall_field(width, height);
+        }
         // The refresh wrote its rows under the phases' feet: every phase owes the whole screen once, so none keeps rows baked from the codes.
         let fresh = WALL_FRESH.load(Ordering::Acquire);
         if fresh != WALL_FRESH_SEEN {
@@ -6248,6 +6254,7 @@ fn wall_step(grants: u64, width: usize, height: usize) {
             match d & FOUND_KIND {
                 k @ (FOUND_OWN | FOUND_MADE) => {
                     WALL_OWN = k == FOUND_OWN;
+                    WALL_FIELD = None;
                     console(
                         grants,
                         match (k == FOUND_OWN, held) {
@@ -6262,15 +6269,13 @@ fn wall_step(grants: u64, width: usize, height: usize) {
                     }
                     attest_mark(grants, 2, b"wallpaper shown");
                 }
-                // Nothing of theirs to show (their space closed, or nothing kept yet): one shown until now goes. Said, not silent (the Pro, 2026-11-10: the deck without its wallpaper mid-boot, nothing in the log to say why).
+                // Nothing of theirs to show (their space closed, or nothing kept yet): one shown until now goes, and the plain field takes its place, never black (owner, 2026-12-06). Said, not silent (the Pro, 2026-11-10: the deck without its wallpaper mid-boot, nothing in the log to say why), and kept in the flash log the first time, so a device with nobody at its console says why its deck has no picture.
                 _ => {
                     WALL_OWN = false;
-                    if WALL_ON {
-                        WALL_ON = false;
-                        PHASE_DIRTY = [draw::Rect::full(width, height); PHASES];
-                        clean_reset_all();
-                    }
-                    console(grants, b"display: wallpaper: none kept yet; none shown until wallgen has made it on the GPU (op 44)\n");
+                    let was = { WALL_FIELD }.is_some();
+                    wall_field(width, height);
+                    let line: &[u8] = b"display: wallpaper: none kept yet; the plain field shown until wallgen has made one on the GPU (op 44)\n";
+                    if was { console(grants, line) } else { ferros_sys::console_flash(grants, line) }
                 }
             }
             return;
@@ -6284,6 +6289,24 @@ fn wall_step(grants: u64, width: usize, height: usize) {
             LOAD_WANTED = 0;
             loader_bell();
         }
+    }
+}
+
+/// The plain field into the wallpaper's buffer and shown: the theme's field (ferros_theme `Theme::field`, its `plane` a stop darker), every pixel, opaque (owner, 2026-12-06: "the panel never black"; a plain field in the deck's own colour while no wallpaper exists: before wallgen has made one, or with no GPU to make it on). Not a picture: the display still draws none of the person's (owner, 2026-11-11). The record of a document held is dropped first, so the next load reads one in and a display started again adopts no field as a wallpaper (`wall_adopt`). On the render thread, between loads.
+fn wall_field(width: usize, height: usize) {
+    unsafe {
+        if WALL_BUF == 0 {
+            return;
+        }
+        let t = ferros_sys::theme::index();
+        let px = draw::opaque(ferros_sys::theme::current().field());
+        wall_lock();
+        held_drop();
+        // SAFETY: `WALL_BUF` is a screen of pixels (its half of the region, or its place in the GPU block, `deck_layout`), and no load writes it now (between loads).
+        core::slice::from_raw_parts_mut(WALL_BUF as *mut u64, width * height).fill(px);
+        wall_unlock();
+        WALL_FIELD = Some(t);
+        wall_ready(width, height);
     }
 }
 
@@ -9845,6 +9868,10 @@ fn server(grants: u64) -> ! {
     // A wallpaper this display's run before left whole in the region shown before the first frame, when the person's space still holds it (`wall_adopt`): a restart puts no black between it and itself.
     if unsafe { WALL_BUF } != 0 {
         wall_adopt(grants, width, height, &mut log);
+        // None held from a run before: the plain field from the first frame, never black (owner, 2026-12-06); a load that finds the person's puts theirs in its place.
+        if unsafe { !WALL_ON } {
+            wall_field(width, height);
+        }
         wall_load(false);
     }
     let (mut frames_last_tick, mut starts_last_tick) = (0u64, 0u64);

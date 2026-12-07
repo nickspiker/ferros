@@ -3420,6 +3420,10 @@ impl Map {
         if let Some(w) = self.waiting.iter().find(|w| w.0 == k.capsule).filter(|w| w.1 > 0) {
             return (Glow::ForYou, w.1);
         }
+        // Its restore failed (not fetched, or refused by its checks): stopped, as a launch that did not start is, with its pie where the restore stood (`pie_of`) and the reason on its card (owner, 2026-12-06: never a silent grey).
+        if self.stower.restore_failed(&k.capsule).is_some() {
+            return (Glow::Stopped, 0);
+        }
         let Some(live) = self.live.as_ref() else { return (Glow::None, 0) };
         if live.contains(&k.capsule) {
             (Glow::Running, 0)
@@ -3459,7 +3463,8 @@ impl Map {
             Some((_, h)) => h == t,
             None => j.capsule == k.capsule || self.stower.dir.iter().any(|e| e.capsule == j.capsule && ferros_thing::kist(&e.developer, &e.option) == t),
         };
-        self.stower.jobs.iter().rev().filter(|j| brings(j)).find_map(stower::pie).unwrap_or(ferros_glow::pie::Shares::DONE)
+        // The latest job that brings it, alone: one that ended (done) is the circle's own icon, never an older job's pie behind it (a restore that failed, then one that landed).
+        self.stower.jobs.iter().rev().find(|j| brings(j)).and_then(stower::pie).unwrap_or(ferros_glow::pie::Shares::DONE)
     }
 
     /// Each circle's loading pie to the display (op 87: `[87][count] [index][blue u16][green u16][red u16]…`), only those that moved unless `all`; true when any was sent (a frame then shows it).

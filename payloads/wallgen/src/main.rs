@@ -19,7 +19,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use ferros_sys::{call, cap, console, freq, now, ERR};
+use ferros_sys::{call, cap, freq, now, ERR};
 
 /// The heap's ceiling in the image header: what the device holds (ferros_sys::HEAP_DEVICE, docs/NO-CEILINGS.md step 3; the kernel takes the least of it and its pool), refused only when the device is out. Addresses only: the kernel maps the start at spawn and the rest as the heap grows (SYS_ARC, ferros_heap::ArcHeap). Until docs/NO-CEILINGS.md step 1 the heap was a static array of 248 MiB, held whole from spawn to end.
 const HEAP_CEILING: usize = ferros_sys::HEAP_DEVICE;
@@ -85,12 +85,13 @@ impl core::fmt::Write for Log {
     }
 }
 
+/// A line to the console and the flash log (`console_flash`): wallgen runs once an unlock and says a handful of lines, each the outcome of a step, and a device with nobody at its console (a production build) keeps no other record of why it has no wallpaper (the Pro, 2026-12-06, its first production install: "black screen with zero wallpaper", and nothing of wallgen's in the kept log).
 macro_rules! say {
     ($($a:tt)*) => {{
         let mut l = Log { b: [0; 256], n: 0 };
         let _ = core::fmt::Write::write_fmt(&mut l, format_args!($($a)*));
         let _ = core::fmt::Write::write_str(&mut l, "\n");
-        console(unsafe { GRANTS }, &l.b[..l.n]);
+        ferros_sys::console_flash(unsafe { GRANTS }, &l.b[..l.n]);
     }};
 }
 

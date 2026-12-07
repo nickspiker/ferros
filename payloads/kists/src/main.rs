@@ -212,7 +212,12 @@ struct State {
     /// Moved on each time a directory is read: the page reads the rows again when it moves (a read that went 2 → 1 → 2 between two of its doorbells no longer leaves it the rows it had).
     dir_gen: u32,
     dir_wanted: bool,
+    /// A restore pass asked from outside (the space moved or its first pull settled, the page opened, the start): a fresh round, every capsule still missing tried again.
     restore_wanted: bool,
+    /// The last pass could not queue every missing capsule (`JOBS_MAX` slots under way): another pass of the same round once the worker has nothing queued, for the capsules not yet tried (`tried`).
+    restore_more: bool,
+    /// The capsules a restore job was made for in this round: a pass of the same round (`restore_more`) passes them by, so one that failed is not fetched again until the next fresh round.
+    tried: Vec<[u8; 32]>,
     /// The system update asked for (op 9): the worker fetches it next.
     update_wanted: bool,
     jobs: Vec<Job>,
@@ -446,7 +451,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     GRANTS.store(grants, Ordering::Relaxed);
-    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false }) };
+    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, restore_more: false, tried: Vec::new(), update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false }) };
     ferros_sys::thread_spawn(worker, unsafe { &mut *WORKER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(space_watch, unsafe { &mut *WATCHER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(offer_watch, unsafe { &mut *OFFER_STACK.0.get() }, grants);
@@ -686,7 +691,8 @@ extern "C" fn space_watch(grants: u64) -> ! {
 enum Task {
     Directory,
     Job(usize),
-    Restore,
+    /// A restore pass: a fresh round (true) or more of the round under way (false).
+    Restore(bool),
     Update,
 }
 
@@ -704,7 +710,13 @@ extern "C" fn worker(grants: u64) -> ! {
             }
             if s.restore_wanted {
                 s.restore_wanted = false;
-                return Some(Task::Restore);
+                s.restore_more = false;
+                return Some(Task::Restore(true));
+            }
+            // Nothing queued: every job of the last pass has ended, so there is room for the capsules it could not queue.
+            if s.restore_more {
+                s.restore_more = false;
+                return Some(Task::Restore(false));
             }
             if s.update_wanted {
                 s.update_wanted = false;
@@ -715,7 +727,7 @@ extern "C" fn worker(grants: u64) -> ! {
         match task {
             Some(Task::Directory) => fetch_directory(grants),
             Some(Task::Job(i)) => run(grants, i),
-            Some(Task::Restore) => restore_pass(grants),
+            Some(Task::Restore(fresh)) => restore_pass(grants, fresh),
             Some(Task::Update) => fetch_update(grants),
             None => {
                 ferros_sys::wait_world(&WORK, w, 0);
@@ -853,7 +865,16 @@ fn run(grants: u64, i: usize) {
     };
     match r {
         Ok(()) => stage(i, STAGE_DONE, job.total, job.total),
-        Err(why) => fail(i, why),
+        Err(why) => {
+            // Every refusal and failure in the flash log, with the kist's name and the reason in words: a restore on a device with nobody at the console said nothing of why its circles stayed empty (the Pro, 2026-12-06, its first production install).
+            let what = match job.kind {
+                KIND_STOW => "stow",
+                KIND_UNSTOW => "unstow",
+                _ => "restore",
+            };
+            keep(&alloc::format!("kists: {what} of {} not done: {} (why A#{why})", job.name, ferros_kist::offer::words(why)));
+            fail(i, why)
+        }
     }
 }
 
@@ -1011,9 +1032,16 @@ fn unhide(grants: u64, developer: &[u8; 32], option: &[u8; 32]) {
 }
 
 /// A restore pass: a job for each capsule the person's list names that this device lacks (the list came back from their fleet after a reset, or a kist was stowed on another of their devices).
-fn restore_pass(grants: u64) {
+/// `fresh`: a new round (the space moved, the page opened, the start), every missing capsule tried again; else more of the round under way, passing by the capsules it already made a job for (`tried`), so a capsule that failed is not fetched again and again in one round.
+/// The jobs are `JOBS_MAX` slots: a list naming more missing capsules than that (the Pro holds 16 kists) queues what fits, and the rest follow once those have ended (`restore_more`), never left waiting for the space to move again.
+fn restore_pass(grants: u64, fresh: bool) {
     // A new pass asks the fleet again.
-    with(|s| s.fleet_quiet = false);
+    with(|s| {
+        s.fleet_quiet = false;
+        if fresh {
+            s.tried.clear();
+        }
+    });
     // What this device leaves off its deck (an unstow "this device only") is not brought back.
     let Some(list) = ferros_kist::store::read_here(cap(grants, S_KISTS)) else { return };
     icon_pass(grants, &list);
@@ -1022,22 +1050,29 @@ fn restore_pass(grants: u64) {
     if missing.is_empty() {
         return;
     }
-    let mut added = false;
-    with(|s| {
-        for c in &missing {
-            if s.jobs.iter().any(|j| j.capsule == *c && !finished(j.stage)) {
-                continue;
-            }
+    let mut added = 0usize;
+    let more = with(|s| {
+        let busy: Vec<[u8; 32]> = s.jobs.iter().filter(|j| !finished(j.stage)).map(|j| j.capsule).collect();
+        // The slots a job can take: those free, and those a finished job gives way in (`make_room`). Every job is pushed only after `make_room` said there is a slot, so the jobs (and those under way among them) are never more than `JOBS_MAX`.
+        let room = JOBS_MAX - busy.len();
+        let (take, more) = ferros_kist::restore_round(&missing, &s.tried, &busy, room);
+        // With no slot at all (every one an offer waiting on the person) the rest wait for the next round: another pass now would find none either, and the worker would turn on it.
+        s.restore_more = more && room > 0;
+        for c in &take {
             let Some(k) = list.by_capsule(c) else { continue };
             if !make_room(s) {
+                s.restore_more = true;
                 break;
             }
+            s.tried.push(*c);
             s.jobs.push(Job { kind: KIND_RESTORE, capsule: *c, developer: k.developer, option: k.option, name: k.name.clone(), stage: STAGE_QUEUED, why: 0, got: 0, total: 0, who: String::new(), offered: None, answer: None, unstow: 0, auto: false, puck: Some(k.is_puck()), pie: [0; 3] });
-            added = true;
+            added += 1;
         }
+        s.restore_more
     });
-    if added {
-        say(b"kists: restoring the capsules the person's list names and this device lacks\n");
+    if added > 0 {
+        // Kept in the flash log: what a restore set out to bring, so `ferros-bridge log kept` shows each kist's end against it.
+        keep(&alloc::format!("kists: restoring A#{added} of the A#{} capsules the person's list names and this device lacks{}", missing.len(), if more { "; the rest once these end" } else { "" }));
         kick();
         ring();
     }
@@ -1719,8 +1754,19 @@ fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<
     let mut intake = Intake::new();
     let mut told = 0u64;
     let length = core::cell::Cell::new(total);
+    // Native code is taken only by a restore on a development build (`RESTORE_NATIVE`); anywhere else the kernel's check refuses it. Its first bytes say so (`Intake::code_kind`), so the fetch stops there rather than bringing a capsule of 50 to 90 MB in whole to drop it (the Pro, 2026-12-06, a production build restoring Photon, Mahere, Lumis and basecalc: every one downloaded whole, in turn, before any puck's turn came).
+    let native_ok = restore && RESTORE_NATIVE;
+    let mut looked = false;
     let body = |mut bytes: &[u8]| {
         intake.update(bytes).map_err(|_| "not a signed capsule")?;
+        if !native_ok && !looked {
+            if let Some(k) = intake.code_kind() {
+                looked = true;
+                if k == ferros_kist::native::Kind::Native {
+                    return Err("native code");
+                }
+            }
+        }
         // WHY: the directory's size, when it gave one, is the most that is taken.
         if size.is_some_and(|s| intake.len() > s) {
             return Err("longer than the directory's size");
@@ -1772,6 +1818,11 @@ fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<
         Err(net::Fail::Network) => return failed(WHY_NETWORK),
         Err(net::Fail::Missing(_)) => return failed(WHY_MISSING),
         Err(net::Fail::Broken("not a signed capsule")) => return failed(WHY_EGGS),
+        // Native code where it is not taken: a production build stows masked kists only (`WHY_NATIVE_HERE`), a development build never from the directory (`WHY_NATIVE`), as the kernel's check would answer.
+        Err(net::Fail::Broken("native code")) => {
+            keep(&alloc::format!("kists: capsule G#{:02X}{:02X}{:02X}{:02X} is native code: refused at its first A#{} bytes, not fetched whole", expect[0], expect[1], expect[2], expect[3], intake.len()));
+            return failed(if DEV { WHY_NATIVE } else { WHY_NATIVE_HERE });
+        }
         Err(net::Fail::Broken("the vault did not take a piece")) => return failed(WHY_VAULT),
         Err(net::Fail::Broken("its length is not the directory's" | "longer than the directory's size")) => return failed(WHY_SIZE),
         Err(net::Fail::Broken(_)) => return failed(WHY_BROKEN),
@@ -1815,7 +1866,7 @@ fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<
     }
     // 2 and 3: the kernel reads it back, checks its code and seals it (SANDBOX.md: once, at stow).
     stage(i, STAGE_CODE, 0, len);
-    let native = match kernel_check(grants, i, expect, len, restore && RESTORE_NATIVE) {
+    let native = match kernel_check(grants, i, expect, len, native_ok) {
         Ok(n) => n,
         Err(why) => return failed(why),
     };

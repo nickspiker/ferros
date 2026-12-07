@@ -1318,6 +1318,19 @@ impl Kist {
     }
 }
 
+/// A restore pass's choice (payloads/kists `restore_pass`; docs/KISTS.md "Restoring on a production build"): of the capsules the person's list names that this device lacks (`missing`, in list order), those a job is made for now, at most `room` of them, passing by each one this round already tried (`tried`) or with a job under way (`busy`); and whether any were left for want of room, so the round goes on once these end.
+/// A round begins afresh (its `tried` emptied) when the person's space moves or the page opens: a capsule that failed is fetched again then, never again and again within one round.
+pub fn restore_round(missing: &[[u8; 32]], tried: &[[u8; 32]], busy: &[[u8; 32]], room: usize) -> (Vec<[u8; 32]>, bool) {
+    let mut take = Vec::new();
+    for c in missing.iter().filter(|c| !tried.contains(c) && !busy.contains(c)) {
+        if take.len() == room {
+            return (take, true);
+        }
+        take.push(*c);
+    }
+    (take, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1325,6 +1338,34 @@ mod tests {
 
     fn decl() -> Decl {
         Decl { name: String::from("Mahere"), wants: alloc::vec![(0, String::from("to draw the map")), (6, String::from("to show where you are"))] }
+    }
+
+    /// A restore round on a list longer than the stower's job slots: the first pass takes what fits and says more are left, the next passes take the rest, no capsule is taken twice in a round (one that failed stays failed until the next round), and a fresh round takes every capsule still missing again.
+    #[test]
+    fn a_restore_round_takes_every_missing_capsule_once() {
+        let missing: Vec<[u8; 32]> = (0..20u8).map(|i| [i; 32]).collect();
+        let mut tried: Vec<[u8; 32]> = Vec::new();
+        // One capsule's job under way (a stow of it from the page): passed by.
+        let busy = [[3u8; 32]];
+        let (first, more) = restore_round(&missing, &tried, &busy, 16);
+        assert_eq!(first.len(), 16);
+        assert!(more);
+        assert!(!first.contains(&[3; 32]));
+        assert_eq!(first[0], [0; 32]);
+        assert_eq!(first[15], [16; 32]);
+        tried.extend_from_slice(&first);
+        // Every job of the first pass ended (some failed): the rest, and nothing tried again.
+        let (second, more) = restore_round(&missing, &tried, &[], 16);
+        assert_eq!(second, alloc::vec![[3; 32], [17; 32], [18; 32], [19; 32]]);
+        assert!(!more);
+        tried.extend_from_slice(&second);
+        // The round is done: a pass of it takes nothing, so failed capsules are not fetched in a loop.
+        assert_eq!(restore_round(&missing, &tried, &[], 16), (Vec::new(), false));
+        // A fresh round (the space moved, the page opened): every capsule still missing again.
+        let still: Vec<[u8; 32]> = missing[..2].to_vec();
+        assert_eq!(restore_round(&still, &[], &[], 16), (still.clone(), false));
+        // No room at all: nothing taken, more left.
+        assert_eq!(restore_round(&still, &[], &[], 0), (Vec::new(), true));
     }
 
     /// The stower's answer to developer mode (op 8) is a complete VSF document in the reply form: both booleans and the words come back as built, and anything else is refused whole.
