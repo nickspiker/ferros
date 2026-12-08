@@ -2063,6 +2063,8 @@ struct Map {
     knob: Option<(Choice, f64, f64, i32)>,
     /// An app is in front (a kist, or one the map did not start: a bridge spawn), and it has the touches.
     app_front: bool,
+    /// Whether a window was in front when the finger now down landed: a tap on the helm's Back belongs to what was in front then (ahau_core `back::goes`).
+    landed_front: bool,
     /// The kists brought to the front, most recent first, by capsule (owner, 2026-11-11: back's swipe "flip to the previous kist"): a kist launched or raised goes to the head; each once.
     recent: alloc::vec::Vec<[u8; 32]>,
     /// The kist this map brought to the front last, while it is still in front (None once the map has the glass again).
@@ -7415,7 +7417,9 @@ impl Map {
             }
             return "map: deck: the map already";
         }
-        if self.app_front {
+        // What was in front when the finger landed has the tap (ahau_core `back::goes`): a screen of the system acts on the same lift and goes, and read only now the glass would be the map's and the tap two levels.
+        let front = self.landed_front || self.app_front;
+        if front {
             // Out to the deck at the kist's top, when the person chose it (PREF_HELM `BACK_OUT`): the Escape sent last went unused (the display's count of them moved since, op 5 byte 13), so the kist was at its top already and this tap takes it behind. The first tap at the top is the kist's, the next one the deck's.
             let out = ferros_sys::pref(ferros_sys::PREF_HELM) & ferros_sys::helm::BACK_OUT != 0;
             if out && self.escape_sent.is_some_and(|c| self.escapes_unused() != Some(c)) {
@@ -7425,12 +7429,12 @@ impl Map {
                 }
             }
             self.escape_sent = self.escapes_unused();
-            if ferros_sys::window::key(self.display, ferros_sys::window::KEY_ESCAPE).is_some() {
-                return "map: back: Escape to the app in front";
-            }
-            // The app ended since the map last looked: the map has the glass.
-            self.app_front = false;
-            self.front_kist = None;
+        }
+        match ahau_core::back::goes(front, front && ferros_sys::window::key(self.display, ferros_sys::window::KEY_ESCAPE).is_some()) {
+            ahau_core::back::Back::App => return "map: back: Escape to the app in front",
+            // No app window took it: a screen of the system is in front (the keyboard's process showing a WiFi passphrase's screen or the words wanted), which reads this same tap as its own Back and goes; or the app ended. The map's page stays as it is either way (until 2026-12-07 it stepped back under the screen, which stayed up), and the loop's own look gives the map the glass once nothing is in front.
+            ahau_core::back::Back::Screen => return "map: back: what is in front took no Escape (a screen of the system, whose own Back this is, or an app that ended)",
+            ahau_core::back::Back::Deck => {}
         }
         // A puck centred by a tap (`centred`): Back goes up a level, to the deck's view before it, its place and its turn alike (owner, 2026-12-03: "when pressing back from a centered puck, it should resume the previous deck position AND rotation"), as the helm's Deck does.
         if self.view == View::Map {
@@ -8332,6 +8336,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         slide: None,
         knob: None,
         app_front: false,
+        landed_front: false,
         recent: alloc::vec::Vec::new(),
         front_kist: None,
         display_frames: 0,
@@ -9298,6 +9303,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let (xb, yb) = ((f.1 as u16).to_le_bytes(), (f.2 as u16).to_le_bytes());
             let got = call(map.display, &[41, xb[0], xb[1], yb[0], yb[1]], &mut q);
             let hit = if got != ferros_sys::ERR && got >= 1 { q[0] } else { 0xFF };
+            map.landed_front = map.app_front;
             // A quick circle's disc on the glass (x, y, r), which the display answers after its id: a ring's drag counts from its bottom edge.
             let disc = (got != ferros_sys::ERR && got >= 7).then(|| {
                 let at = |i: usize| u16::from_le_bytes([q[i], q[i + 1]]) as f32;

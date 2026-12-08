@@ -1094,18 +1094,8 @@ impl Ahau {
             let pitch = self.k(self.w / 24) * 13 / 10;
             return (self.w / 16, y0 - (n - 1) * pitch, self.w * 15 / 16, y0 + hgt);
         }
-        // A WiFi passphrase's screen: Connect takes the right half of the row, Back the left (`back_at`), a thirty-second of the width between them and a sixteenth at each side.
-        if self.mode == Mode::Words(4) {
-            return (self.w / 2 + self.w / 64, y0, self.w * 15 / 16, y0 + hgt);
-        }
         let half = self.k(self.w * 3 / 16);
         (self.w / 2 - half, y0, self.w / 2 + half, y0 + hgt)
-    }
-
-    /// Back on a WiFi passphrase's screen (the coordinator for the owner, 2026-12-07: the step reads as the network's page, with Connect and Back): the left half of the button row. The attest screen itself still shows no back button (owner, 2026-11-09).
-    fn back_at(&self) -> (usize, usize, usize, usize) {
-        let (_, y0, _, y1) = self.button_at();
-        (self.w / 16, y0, self.w / 2 - self.w / 64, y1)
     }
 
     /// Whether Connect is live on a WiFi passphrase's screen: the text typed can be a WPA2 passphrase.
@@ -1165,7 +1155,7 @@ impl Ahau {
             Mode::Removing => None,
             Mode::Mint => Some(t(Msg::Mint)),
             Mode::Wrong | Mode::Owned => Some(t(Msg::StartOver)),
-            // A WiFi passphrase's screen is the network's own page (`wifi_head`): its button is Connect, Back beside it (`back_at`).
+            // A WiFi passphrase's screen is the network's own page (`wifi_head`): its button is Connect; the way back is the helm's Back (`keyboard`'s loop).
             Mode::Words(4) => Some(t(Msg::Connect)),
             Mode::Words(_) => Some(t(Msg::Cancel)),
             // The join's confirmation, in the owner's words (2026-11-22): nothing of the join leaves the device before it.
@@ -1197,10 +1187,6 @@ impl Ahau {
         if self.button_label().is_some() {
             pill(s, self.w, x0, y0, x1, y1, if self.pressed.get() == Some(0) { PRESSED } else if self.joining || greyed { 1800 } else { 2600 }, self.k(self.w / 24));
         }
-        if self.mode == Mode::Words(4) {
-            let (bx0, by0, bx1, by1) = self.back_at();
-            pill(s, self.w, bx0, by0, bx1, by1, if self.pressed.get() == Some(1) { PRESSED } else { 2600 }, self.k(self.w / 24));
-        }
         // The labels in front of the pills, the row composed whole before it shows (`compose`): each of its lines centred, the block of them about the pill's middle.
         self.compose(ry0, ry1, || {
         if let Some(t) = self.button_label() {
@@ -1214,13 +1200,6 @@ impl Ahau {
                 let x = self.centre_x((x0 + x1) as i64 / 2, px, line);
                 window::text(self.display, self.text_to.get(), x as i16, (first + k * pitch) as i16, px as u16, if greyed { QUIET } else { TEXT }, line);
             }
-        }
-        if self.mode == Mode::Words(4) {
-            let (bx0, by0, bx1, by1) = self.back_at();
-            let px = self.k(self.w / 24);
-            let t = ferros_lang::t(ferros_lang::Msg::Back).as_bytes();
-            let x = self.centre_x((bx0 + bx1) as i64 / 2, px, t);
-            window::text(self.display, self.text_to.get(), x as i16, ((by0 + by1) / 2 + px * 35 / 100) as i16, px as u16, TEXT, t);
         }
         });
     }
@@ -2038,9 +2017,9 @@ impl Ahau {
     /// The screen's element under (x, y), as `pressed` names them: the button, `back`, or on the network page a row (rows only while no join runs).
     fn net_hit(&self, x: i64, y: i64) -> Option<u8> {
         let inside = |(x0, y0, x1, y1): (usize, usize, usize, usize)| (x0 as i64..x1 as i64).contains(&x) && (y0 as i64..y1 as i64).contains(&y);
-        // A WiFi passphrase's screen: Back, and Connect only while it is live.
+        // A WiFi passphrase's screen: Connect only while it is live.
         if self.mode == Mode::Words(4) {
-            return if inside(self.back_at()) { Some(1) } else if self.wifi_live() && inside(self.button_at()) { Some(0) } else { None };
+            return (self.wifi_live() && inside(self.button_at())).then_some(0);
         }
         if self.button_label().is_some() && inside(self.button_at()) {
             return Some(0);
@@ -2992,6 +2971,9 @@ impl Ahau {
             let mut polls = 0u32;
             // Whether the lone finger down now has been offered to the Cancel button (`net_press`), as the attest screen's loop offers its buttons once a landing.
             let mut press_asked = false;
+            // The helm's Back (owner, 2026-12-07, of the WiFi passphrase's screen: "Back button is already on the device, just make sure it works"): what the display said is under a lone finger's landing (op 41, asked once a landing, only where the glass is not this screen's own), and whether the finger has moved since. Until then nothing read it here: the map sent Escape, which the display hands only to an app window, and this screen stayed up.
+            let mut helm: Option<(u8, i64, i64, bool)> = None;
+            let mut helm_asked = false;
             while matches!(self.mode, Mode::Words(_) | Mode::Keys) {
                 ferros_sys::pet();
                 // The app in front let the keyboard go (its field lost focus, it went behind, back's tap, the keyboard's own key): down.
@@ -3010,6 +2992,41 @@ impl Ahau {
                     let rec = &r[1 + k * 12..1 + (k + 1) * 12];
                     held[k] = (rec[0], u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
                     k += 1;
+                }
+                // The helm's Back on a screen of words: a still tap on its circle lets the words go (`end_words`: the text wiped, nothing joined or sent), as the screen's own Cancel does. The map sees the same tap and leaves its page as it is (ahau_core `back::goes`).
+                if matches!(self.mode, Mode::Words(_)) {
+                    if k == 1 {
+                        let (x, y) = (held[0].1, held[0].2);
+                        match helm {
+                            None if !helm_asked => {
+                                helm_asked = true;
+                                if !window::mine(self.display, self.base, x as u16, y as u16) {
+                                    let mut m = [41u8, 0, 0, 0, 0];
+                                    m[1..3].copy_from_slice(&(x as u16).to_le_bytes());
+                                    m[3..5].copy_from_slice(&(y as u16).to_le_bytes());
+                                    let mut q = [0xFFu8; 1];
+                                    if call(self.display, &m, &mut q) == 1 {
+                                        helm = Some((q[0], x, y, false));
+                                    }
+                                }
+                            }
+                            // Moved past the tap's slop (a sixty-fourth of the width, the attest screen's own): the helm's swipe, not a tap.
+                            Some((hit, x0, y0, false)) if (x - x0).abs() + (y - y0).abs() > (self.w / 64) as i64 => helm = Some((hit, x0, y0, true)),
+                            _ => {}
+                        }
+                    } else if k >= 2 {
+                        // A second finger: no tap.
+                        helm = helm.map(|(hit, x0, y0, _)| (hit, x0, y0, true));
+                    } else {
+                        helm_asked = false;
+                        if let Some((hit, _, _, moved)) = helm.take() {
+                            if ahau_core::back::screen_takes(hit, moved) {
+                                console(self.grants, b"ahau: the words' screen left (the helm's Back); the text wiped\n");
+                                self.end_words(true);
+                                break;
+                            }
+                        }
+                    }
                 }
                 // The words' Cancel button (`button_label`), taken as the attest screen's loop takes its buttons: lit at a lone finger's landing above the keys, back at rest if the finger leaves it, a second finger lets it go, and at the lift while still on it the words are let go (fgtw op 15 [0], `end_words`). Until 2026-11-18 this loop never asked, so the button drawn here did nothing (the 8a, the WiFi page's passphrase: Cancel tapped, the keyboard stayed).
                 if matches!(self.mode, Mode::Words(_)) {
@@ -3037,10 +3054,6 @@ impl Ahau {
                             match (self.mode, e) {
                                 // A WiFi passphrase's Connect: the join asked at once (`wifi_enter`); taken, the screen goes, else it stays with the reason.
                                 (Mode::Words(4), 0) => self.wifi_enter(),
-                                (Mode::Words(4), _) => {
-                                    console(self.grants, b"ahau: the WiFi passphrase's screen left (Back); the text wiped\n");
-                                    self.end_words(true);
-                                }
                                 (_, 0) => {
                                     console(self.grants, b"ahau: the words cancelled (the Cancel button)\n");
                                     self.end_words(true);
