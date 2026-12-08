@@ -172,3 +172,59 @@ The pandok offers Update only when the listed version is newer than the one stow
 - **Keep is held back:** its capsule is Google's Keep APK compiled by toka (A#120280842 bytes, signed with the ferros key), and putting it on a public host is giving out Google's program.
 The file is there and its address matches; publishing it is one `wrangler r2 object put` once the owner says that is meant.
 - **The directory moved with this:** Lumis's listed build went from G#2.4D to G#2.6C, and Depth, Timer, GPS, Cal, Assay and basecalc are listed for the first time, so other devices' pandok offers them.
+
+## Depth, Mahere and basecalc (2026-12-08, the owner: "Depth, mahere and basecalc would be nice to get sorted and hosted.")
+
+Done from the development box: fetches over http as the device fetches, the code read, one puck built and published; nothing run on a device.
+
+| kist | hosted now | host | bytes | checked |
+|---|---|---|---|---|
+| Depth G#C, new | `e237c56e…0781` | kists.fgtw.org, capsule and entry, listed | A#521878 | fetched back whole, BLAKE3 right, a byte range answered 206, the entry byte for byte, the device's `admit` and production rule on the fetched bytes (masked, the ferros key's own) |
+| Depth G#B, as before | `3aa39550…68a8` | kists.fgtw.org, capsule and entry, no longer the listed build | A#521878 | BLAKE3 right; the build of 2026-12-03, before bb87ad68 |
+| Mahere G#7.9 | `506ea08e…92ae` | capsule and entry on brobdingnagian.holdmyoscilloscope.com/kists, entry and warrant on kists.fgtw.org, listed | A#35844956 | BLAKE3 right, a byte range 206, `admit` passes, `native::check` with the fetched warrant answers Warranted for a production build |
+| basecalc G#3.3 | `dcff4114…6274` | kists.fgtw.org, capsule, entry and warrant, listed | A#11198004 | the same four checks, Warranted |
+
+- **Depth.** The capsule hosted on 2026-12-07 was the build of 2026-12-03 and did not hold bb87ad68's change (the puck asking the ranger again every second after "cannot range").
+Built at d4908fb9 as tools/pucks-kist.sh builds it (tools/ferros-masked-build.sh pucks puck_depth, 0 instructions refused; `kistcat kist` under the ferros project key with the same option and wants), at version A#12 where the hosted one was A#11, so the pandok offers it as an update.
+Its entry made with `kistcat entry`, both put in the `kists` bucket with wrangler, the entry appended with `kistcat publish` ("taken: Depth version A#12 is listed").
+The G#B capsule stays where it was, so a list that names it still restores.
+The masked image's instructions grew by A#332 bytes against the image of 2026-12-03; the change itself was not exercised, there being no device in this.
+- **basecalc** is a build of this tree from 2026-12-07 (std/basecalc 0.3.3).
+Since then nothing under it changed but crates/sys gaining calls it does not make and fluor's multi-line text box, which it does not show.
+Left as it is.
+- **Mahere G#7.9 is Mahere 0.7.9 of 2026-11-27, and Mahere is at 0.7.35.**
+The directory has listed that build since 2026-12-03 and the publish of 2026-12-07 warranted it as listed.
+It is whole, signed and warranted, so it stows; by Mahere's own history it does not work on today's ferros: 0.7.27 (2026-11-28) is "relinked against fluor's doorbell touch" after the owner's "touches seem to be not working at all in mahere on ferros right now", when the Pro took the new touch server and display, and 0.7.17 took ferros's two-byte connection handles.
+Not tried on a device.
+Mahere cd2fc30 (0.7.35) does build against this tree (tools/mahere-build.sh, its output turned to a scratch directory): an image of A#35895912 bytes, never run.
+A capsule of it was not made here: a native capsule is signed by `ferros-bridge capsule` (tools/mahere-kist.sh), and this session was told to run no bridge.
+What is left is one run for a session that may: `tools/mahere-kist.sh` up to its capsule (the owner's developer key, Mahere's own version), `kistcat entry`, the capsule and entry to Mahere's host, `kistcat warrant` and the warrant to the `kists` bucket, `kistcat publish`.
+
+**What the page offers, from the code** (payloads/map main.rs, the Deck page; stower.rs `update_for`; ferros_kist `update_of`; payloads/kists `stow`, `unstow`, `restore`):
+
+- A kist in the person's list gets Update only for the newest listed release of the same developer and option whose capsule is another and whose version is greater than the list's.
+The same version under another address is folded into "the rest is on the deck" and nothing is offered; an older one likewise.
+- A kist not in the list gets Stow.
+A Stow or an Update is the stower's op 3: the capsule by the entry's address, for native code the warrant from kists.fgtw.org by the capsule's BLAKE3, and then the list's entry for that developer and option written with the new address, source and version, which the fleet follows.
+- So Depth is offered as an update on every device that has Depth G#B.
+- basecalc is not offered: the list says 0.3.3 at `73291598…` and the directory 0.3.3 at `dcff4114…`.
+- Mahere is not offered either, whatever the list's version: the build the list names was signed by tools/mahere-kist.sh with Mahere's own version, 0.7.9 or later (most likely 0.7.35, the version since 2026-11-29), and the directory's is 0.7.9.
+- The restore goes on asking for the two old addresses at every round, and gets the 404.
+
+**The owner's taps, in order** (the Pro attested, on a network, Settings, Deck):
+
+0. Depth: its card or its row under the pandok says "Update"; tap it.
+The list then names `e237c56e…0781` and the other devices follow.
+1. basecalc: its card, "Remove from the deck", and again to confirm; then under the pandok, basecalc G#3.3, "Stow".
+A puck's remove clears nothing it kept (its settings and history stay in its vault domain) and its answers are kept; its place on the deck is not.
+2. Mahere, once a current build is listed (above): if that build's version is greater than the list's, its card says "Update" and that is the whole of it.
+If it is the same version, as 0.7.35 would be: its card, "Unstow", and on the sheet tick "What it kept for itself" so it is kept (the sheet's default clears it: the downloaded map areas on that device), leave "all your devices", "Unstow"; then under the pandok, Mahere, "Stow".
+Doing this now would stow 0.7.9.
+
+**For the owner to decide:**
+
+- **The same version under another address.** A build that is rebuilt without a new version can never replace the one a list names except by an unstow and a stow, and a list that names a capsule no source has is asked for at every round for good.
+The smallest changes that would end it, either or both: `update_of` offering the listed release when the versions are equal and the capsule differs (one comparison; every rebuild at one version then shows as an update on every device); or the restore, when every source answers "not there" for a capsule, offering the directory's entry of the same developer and option at the same or a greater version on the kist's card ("Stow this build"), the person's tap as now.
+Neither is built: the restore's exact-address rule is his.
+- **A version raised for a rebuild.** basecalc could instead go out as 0.3.4 and be offered as an update with no remove; that is a change to std/basecalc/Cargo.toml and a new native build to warrant, not made here since the hosted build is sound and three taps do the same.
+- **Keep** is still held back, as on 2026-12-07.
