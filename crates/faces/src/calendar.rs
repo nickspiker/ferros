@@ -10,7 +10,7 @@
 //! - **The hole** holds today's day of the month large, in the person's base, and the month above it as the clock corner writes it: its dozenal digit (from Zil) in base twelve, its three letters otherwise, in white on black.
 //! - **The names round the outside** (owner, 2026-12-08: "We should be able to curve each letter and wrap day names around the outside so we leave a smidgle of margin, then throw some dates and month names around"): a ring outside the spiral's rim, black, a margin of 2^-5 of the radius inside the circle's edge and the same inside it against the spiral, holds the seven day names, each curved round its wedge's angle letter by letter, every letter turned to the tangent where it stands (`arc`). Full names where the widest fits its wedge's arc with an em to spare, else the three-letter ones, the same cut for all seven.
 //! - **The dates** on the wedges: each wedge of the month ahead and of the week behind carries its day of the month, curved along the middle of its turn's band, in the person's base; the wedge where a month begins carries the month's name after the date ("1 December", or "1 Dec" where the full name does not fit its arc, or the date alone on the tightest inner turn). Each glyph flips the sky under it (as the tide's times do), so a date reads on the day and on the night alike.
-//! - **One orientation, as a bezel's**: every letter is on its arc, turned to the tangent with its top outward, reading clockwise (owner, 2026-12-08: "keeping the orientation always out is the right call"), so the face turns under the now mark with nothing ever flipping; the names' ring turns with the wedges it names. A flip at the horizontal would snap twice a week per name, and a continuous roll between the two orientations has to pass thru a radial stack of letters no ring this thin can hold.
+//! - **One orientation, as a bezel's**: every letter is on its arc, turned to the tangent with its top toward the centre, reading counterclockwise (owner, 2026-12-08: "Uniformity looks def better"; "flip both"), so the lettering is upright at the bottom (now, today, the days beside it) and upside down at the top, a half week out, and the face turns under the now mark with nothing ever flipping; the names' ring turns with the wedges it names. A flip at the horizontal would snap twice a week per name, and a continuous roll between the two orientations has to pass thru a radial stack of letters no ring this thin can hold.
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
@@ -95,8 +95,8 @@ impl Text {
     }
 }
 
-/// Words along an arc of the face: the run centred on the angle `theta` (clockwise from the top, face frame) at radius `rho`, each letter on the arc and turned to the tangent where it stands with its top outward, reading clockwise, the whole turned by the view onto the square.
-/// One orientation for the whole face, as a bezel's (owner, 2026-12-08: "keeping the orientation always out is the right call ... Uniformity looks def better"): the face turns a turn a week under the now mark at the bottom, and a run that flipped at the horizontal would snap twice a week, while any continuous roll from one orientation to the other has to pass thru a radial stack of letters, which no ring this thin can hold (tried the same day).
+/// Words along an arc of the face: the run centred on the angle `theta` (clockwise from the top, face frame) at radius `rho`, each letter on the arc and turned to the tangent where it stands with its top toward the centre, reading counterclockwise, the whole turned by the view onto the square.
+/// One orientation for the whole face, as a bezel's (owner, 2026-12-08: "Uniformity looks def better", then, on tops outward, "no no no, flip both. you had it right": tops inward, upright at the bottom where now, today and the days beside it are, upside down at the top a half week out): the face turns a turn a week under the now mark at the bottom, and a run that flipped at the horizontal would snap twice a week, while any continuous roll from one orientation to the other has to pass thru a radial stack of letters, which no ring this thin can hold (tried the same day).
 /// `put` gets each covered square pixel and its coverage, Q16.
 fn arc(glyphs: &mut Glyphs, s: &str, size: f32, rho: f32, theta: f32, r: f32, (tc, ts): (f32, f32), mut put: impl FnMut(i64, i64, u32)) {
     let mut x = -glyphs.width(s, size) * 0.5;
@@ -104,8 +104,8 @@ fn arc(glyphs: &mut Glyphs, s: &str, size: f32, rho: f32, theta: f32, r: f32, (t
     for ch in s.chars() {
         let cs = ch.encode_utf8(&mut b);
         let w = glyphs.width(cs, size);
-        let phi = theta + (x + 0.5 * w) / rho;
-        let (lc, ls) = (cosf(phi), sinf(phi));
+        let phi = theta - (x + 0.5 * w) / rho;
+        let (lc, ls) = (-cosf(phi), -sinf(phi));
         // The letter's centre on the face, then on the square; its turn the tangent's, then the view's.
         let (fx, fy) = (r + rho * sinf(phi), r - rho * cosf(phi));
         let (cx, cy) = (r + (fx - r) * tc - (fy - r) * ts, r + (fx - r) * ts + (fy - r) * tc);
