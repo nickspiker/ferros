@@ -3855,7 +3855,7 @@ pub mod approve {
     use super::{nr, svc, ERR, NOTHING};
 
     /// Ask for a change to be approved (SYS_UNLOCK op 16, the Settings right, never a kist): the kernel keeps the request, locks the identity at once (its keys dropped, as any lock), and starts the attest screen again over everything, which shows what is asked.
-    /// The person's handle typed there unlocks and the kernel applies exactly that change; a failed attest leaves the device locked with nothing applied. There is no Decline (owner, 2026-11-24: "You can toggle off again if you screw up.").
+    /// The person's handle typed there unlocks and the kernel applies exactly that change; a failed attest (a wrong handle, a tag that does not open) leaves the device locked with nothing applied and the request still waiting, for any number of tries (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel. just back should cancel."). The attest screen's Back drops it (`cancel`).
     /// True when asked; false when refused (nobody present, the device not bound, a request the kernel does not take, no right).
     pub fn ask(settings: u64, word: u64) -> bool {
         svc(nr::UNLOCK, settings, 16, word, 0, 0) == 0
@@ -3885,6 +3885,12 @@ pub mod approve {
         }
     }
 
+    /// Cancel the request waiting on the attest screen (SYS_UNLOCK op 31, the Unlock right, never a kist: the attest screen's Back; owner, 2026-12-08: "just back should cancel"): the kernel drops it, nothing applied, the device locked as it was.
+    /// True when one waited and was dropped; false when none waited or the right is missing (a kernel before 2026-12-08 refuses it too, and its request then waits as before).
+    pub fn cancel(unlock: u64) -> bool {
+        svc(nr::UNLOCK, unlock, 31, 0, 0, 0) == 1
+    }
+
     /// The "require attest" guards on (SYS_UNLOCK op 19 [0], the Settings or the Unlock right): their bits (ahau_core::approve::guard), None without the right.
     pub fn guards(cap: u64) -> Option<u64> {
         match svc(nr::UNLOCK, cap, 19, 0, 0, 0) {
@@ -3908,7 +3914,7 @@ pub mod approve {
         Approved(u64),
         /// Asked and waiting on the attest screen.
         Waiting,
-        /// Neither: failed, never asked, or gone with a lock.
+        /// Neither: never asked, cancelled with Back on the attest screen, or gone with a lock.
         No,
     }
 

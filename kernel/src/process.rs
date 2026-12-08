@@ -2325,7 +2325,7 @@ const SYS_LIGHT: u64 = 21;
 const SYS_POWER: u64 = 22;
 /// ira_key(cap, domain, domain len, out): x0 the Ira capability's token offset, x1/x2 a domain string in the caller's arc (1-64 bytes), x3 a 32-byte buffer that receives `blake3::derive_key("ferros process ira v1 " ‖ domain, ira)`. Returns 32, or ERR (no ira this boot, no capability, bad domain).
 const SYS_IRA: u64 = 23;
-/// unlock(cap, op, seed): x0 the Unlock capability, x1 the op: 0 the state (bit 0 an identity is unlocked, bit 1 the device is bound to one, bit 2 the person key held), 1 unlock the identity whose 32-byte seed is at x2 (the number of entries it has on this device; NOTHING: the device is bound to another identity; ERR: no vault or no ira), 2 lock, 3 bind the device to the unlocked identity, 4 release the device (every identity entry deleted) (0, or ERR), 5 the person's export, 6-9 attest with a tag (`tag_syscall`: unlock by a tag, keep or look, forget by id or by UID, list), 10 the person key, 11 the identity's doorbell (x2 a word: the state and a change count, rung at every change, `identity_ring`), 13 Android (Settings), 15 remove this device (the identity service, with an approve held), 16-21 attest to approve and lock (`approve_syscall`), 23 "Allow unlocking"'s flag (frp.rs). AUTH.md.
+/// unlock(cap, op, seed): x0 the Unlock capability, x1 the op: 0 the state (bit 0 an identity is unlocked, bit 1 the device is bound to one, bit 2 the person key held), 1 unlock the identity whose 32-byte seed is at x2 (the number of entries it has on this device; NOTHING: the device is bound to another identity; ERR: no vault or no ira), 2 lock, 3 bind the device to the unlocked identity, 4 release the device (every identity entry deleted) (0, or ERR), 5 the person's export, 6-9 attest with a tag (`tag_syscall`: unlock by a tag, keep or look, forget by id or by UID, list), 10 the person key, 11 the identity's doorbell (x2 a word: the state and a change count, rung at every change, `identity_ring`), 13 Android (Settings), 15 remove this device (the identity service, with an approve held), 16-21 attest to approve and lock (`approve_syscall`), 23 "Allow unlocking"'s flag (frp.rs), 24-30 the updater (`update_syscall`), 31 the approve's cancel (the attest screen's Back, `approve_syscall`). AUTH.md.
 const SYS_UNLOCK: u64 = 24;
 /// pt(cap, op, ptr, len, offset): the kernel's PT commands for the USB driver process (ptlink.rs). `ptr` is an offset in the arc, or `DMA_ADDR | address` inside a DMA region the caller holds. Op 0 hands over a command of `len` bytes at `ptr` (op 3: the same command again, to act once its reply is out) → 0 or ERR (one is already in, or too large). Op 2 says a transfer is moving (the clock policy counts it as activity) → 0. Op 1 copies its reply from `offset` into `len` bytes at `ptr` → the reply's full length, plus bit 32 when the command waits to act and bit 33 when it gave no reply at all; NOTHING while it runs; ERR when none was handed over.
 const SYS_PT: u64 = 25;
@@ -4964,7 +4964,9 @@ pub static mut STORE_KEYS: Option<fn() -> Result<Vec<alloc::string::String>, ()>
 /// The vault's identity half behind `SYS_UNLOCK`, registered with the store (service.rs): (op 0 query, 1 unlock with the seed, 2 lock) -> Ok(unlocked after the op) or Err.
 pub static mut UNLOCK: Option<fn(u8, Option<&[u8; 32]>) -> Result<u64, ()>> = None;
 /// Attest to approve (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"): the request waiting on the attest screen, as its word (0 none).
-/// Set by SYS_UNLOCK op 16 while a person is present, which locks at once; from then until the attest settles it the device is locked, and nothing a process holds can change it: op 16 takes a request only while a person is present and none waits, and the only other writers are a failed attest and a tag's unlock (both drop it) and the approve's unlock (which applies it). There is no Decline (owner, 2026-11-24: "Don't think there needs to be a decline. You can toggle off again if you screw up."; op 18 removed the same day): a request is approved by a good attest, or dropped by a failed one or a power cut.
+/// Set by SYS_UNLOCK op 16 while a person is present, which locks at once; from then until the attest settles it the device is locked, and nothing a process holds can change it: op 16 takes a request only while a person is present and none waits, and the only other writers are the approve's unlock, typed or by a tag (which applies it, `approve_settle`), and the attest screen's Back (which drops it, op 31).
+/// A failed attest leaves it as it is (owner, 2026-12-08: "the failed approval, if they type it wrong or tap it shouldn't cancel. just back should cancel. Approve should be the dominant button that gives infinite tries and no timers for entering the correct handle."): a wrong handle, a tag that does not open, a tag refused for attest at boot on; any number of tries, nothing counted and nothing timed, the device locked all the while.
+/// Until then a failed attest dropped it (owner, 2026-11-24), and on 2026-12-07 a refused tag dropped a checked update's approve that way (docs/FLASHER.md "An update's approve that is lost"). Back replaces the "no Decline" of 2026-11-24 (op 18, removed that day, stays no op).
 /// In RAM alone: a power loss drops it, and the next boot is a plain attest screen with nothing applied.
 static APPROVAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// An approved request a process carries out itself (ahau_core::approve `kernel` false: the removal, developer mode), as its word (0 none): held from the approve's unlock until it is taken (op 20, or op 15 for the removal) or the next lock.
@@ -5688,6 +5690,7 @@ fn export_route(p: &Process, f: &Frame) -> Option<Result<usize, ()>> {
 /// 20 take an approval of kind x2 that a process carries out itself (Settings or Unlock): the approved word (the kernel holds it no longer; x3 1 only looks, leaving it held for the process that takes it), NOTHING while it waits on the attest screen, 0 neither.
 /// 21 lock (Settings, never a kist; fgtw::security, the Security page): the identity locked and the attest screen started again, as an ask does, with no request. Only while a person is present. → 0, ERR nobody present.
 /// 23 "Allow unlocking" (Settings or Unlock): the OEM-unlocking flag kept in frp (frp.rs) → 1 on, 0 off, NOTHING not read. Changed only by an approve (op 16, ahau_core::approve::ALLOW_UNLOCK, 1 on or 0 off).
+/// 31 cancel (the Unlock right, never a kist: the attest screen's Back; owner, 2026-12-08: "just back should cancel"): the request waiting dropped, nothing applied, nothing unlocked. → 1 dropped, 0 none waited.
 fn approve_syscall(p: &Process, f: &Frame) -> u64 {
     use ahau_core::approve::{self, Request};
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
@@ -5719,6 +5722,16 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
             0
         }
         17 if settings || unlock_right => APPROVAL.load(Acquire),
+        // 31, cancel (owner, 2026-12-08: "just back should cancel"): the attest screen's Back drops the request that waits.
+        // Only the holder of the Unlock right (the attest screen; a settings page or a kist never), so what asked cannot also withdraw behind the person's back, and nothing but a person at the glass ends a request unapproved.
+        // Nothing is unlocked and nothing applied: a request waits only while the identity is locked (`approve_ask` locks as it sets it), and this changes no lock. An update's stage stays checked (update.rs): it is asked for again from About or the host.
+        31 if unlock_right && !p.kist => match Request::from_word(APPROVAL.swap(0, AcqRel)) {
+            Some(req) => {
+                crate::flashlog::line(&alloc::format!("approve: kind A#{} (A#{}) cancelled with Back; nothing applied, the device stays locked", req.kind, req.arg));
+                1
+            }
+            None => 0,
+        },
         // 23, "Allow unlocking" (frp.rs; docs/FLASHER.md "Updating while locked" (b)): the OEM-unlocking flag as the service loop last read it from frp: 1 on, 0 off, NOTHING not read (before the loop's first read, no frp, unreadable). Changing it is an approve (op 16, ALLOW_UNLOCK).
         23 if settings || unlock_right => match crate::frp::flag() {
             Some(on) => on as u64,
@@ -5791,14 +5804,19 @@ pub fn approve_ask_belled(req: ahau_core::approve::Request) -> Result<(), &'stat
     r
 }
 
-/// The approve's unlock settled (SYS_UNLOCK op 1 with a request waiting): opened, the request is applied, exactly it and once; refused (a handle not this device's identity's, no vault), it is dropped and nothing is applied, the device staying locked on the attest screen. Under the kernel lock.
+/// The approve's unlock settled (SYS_UNLOCK op 1, or op 6 by a tag, with a request waiting): opened, the request is taken and applied, exactly it and once; refused (a handle not this device's identity's, a tag that does not open, no vault), it waits as it was and nothing is applied, the device staying locked on the approve's screen (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel ... infinite tries and no timers"). Under the kernel lock.
+/// Nothing is counted and nothing timed here or on the way here: every try is the unlock's own work and no more. Only a good attest (here) and the attest screen's Back (op 31) end a request, and a power cut.
 /// Applied by the kernel itself (ahau_core::approve `kernel`): attest at boot (the unlock kept or did not keep the seed, service.rs ops 20 and 21; the setting written here), Android on (service.rs op 22), a guard off, the charge cap, what the device starts into. The rest is held for the process that carries it out (`APPROVED`).
 fn approve_settle(r: Result<u64, ()>, unlock: fn(u8, Option<&[u8; 32]>) -> Result<u64, ()>) {
     use ahau_core::approve::{self, Request};
-    use core::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
-    let Some(req) = Request::from_word(APPROVAL.swap(0, AcqRel)) else { return };
+    use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    let Some(req) = Request::from_word(APPROVAL.load(Acquire)) else { return };
     if !matches!(r, Ok(n) if n != NOTHING) {
-        crate::flashlog::line("approve: the attest failed; nothing applied, the device stays locked");
+        crate::flashlog::line(&alloc::format!("approve: the attest failed; kind A#{} (A#{}) still waits, nothing applied, the device stays locked", req.kind, req.arg));
+        return;
+    }
+    // Opened: the request taken, so it is applied once (the kernel lock is held from the load above to here; the exchange says the same without leaning on it).
+    if APPROVAL.compare_exchange(req.word(), 0, AcqRel, Acquire).is_err() {
         return;
     }
     let done = match req.kind {
@@ -7535,8 +7553,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             };
             0
         }
-        // Attest to approve, ops 16 to 20, the plain lock, op 21, and "Allow unlocking"'s flag, op 23 (`approve_syscall`).
-        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 => {
+        // Attest to approve, ops 16 to 20, the plain lock, op 21, "Allow unlocking"'s flag, op 23, and the approve's cancel, op 31 (`approve_syscall`).
+        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 || f.x[1] == 31 => {
             f.x[0] = approve_syscall(p, f);
             // An ask locked the identity.
             identity_bell();
@@ -7603,7 +7621,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
         }
         // Attest with a tag (ops 6-9): the Unlock right, or Settings for keeping, forgetting and listing (`tag_syscall`).
         SYS_UNLOCK if (6..=9).contains(&f.x[1]) => {
-            // A kept tag approves as a typed handle does (owner, 2026-11-24: "seems you need to type your handle in, cannot use a tag, prolly should be able to"): its unlock settles an approval waiting (`approve_settle`), applied when it opens, dropped when it does not. The one exception is attest at boot on, which keeps the seed for the next boot: a tag never turns it on nor keeps the seed (owner, 2026-11-18: "no tags"), so while that waits a tag is refused before anything is opened and the request waits for the handle typed. An unlock by a tag ends an approval not yet taken, as any unlock does.
+            // A kept tag approves as a typed handle does (owner, 2026-11-24: "seems you need to type your handle in, cannot use a tag, prolly should be able to"): its unlock settles an approval waiting (`approve_settle`), applied when it opens, left waiting when it does not (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel"; until then a refused tag dropped it, which lost a checked update's approve on 2026-12-07). The one exception is attest at boot on, which keeps the seed for the next boot: a tag never turns it on nor keeps the seed (owner, 2026-11-18: "no tags"), so while that waits a tag is refused before anything is opened and the request waits for the handle typed. An unlock by a tag ends an approval not yet taken, as any unlock does.
             let pending = if f.x[1] == 6 { ahau_core::approve::Request::from_word(APPROVAL.load(core::sync::atomic::Ordering::Acquire)) } else { None };
             if pending.is_some_and(|r| r.kind == ahau_core::approve::ATTEST_AT_BOOT_ON) {
                 crate::flashlog::line("approve: a tag does not turn attest at boot on; the handle is typed for it (the request waits)");

@@ -3,6 +3,9 @@
 //! The owner: asking for such a setting "should immediately lock the device anyways and drop to the attest screen, pending success to apply the setting and the button instead of attest ... should say 'approve' or similar and keep the user locked out if fail."
 //! And: "for any debatable settings you could add a toggle that requires attest, and to untoggle, of course requires an attest but then after that your kid can change it all day long until you toggle 'require attest' on again."
 //!
+//! A failed try does not cancel (owner, 2026-12-08: "the failed approval, if they type it wrong or tap it shouldn't cancel. just back should cancel. Approve should be the dominant button that gives infinite tries and no timers for entering the correct handle."): a wrong handle or a tag that does not open leaves the request waiting and the device locked, for any number of tries, nothing counted and nothing timed (`after_try`). Back cancels it (`back_cancels`): nothing applied, the plain attest screen, the device still locked.
+//! This replaces two parts of the 2026-11-24 rule, under which a failed attest dropped the request and there was no Decline ("You can toggle off again if you screw up."); "keep the user locked out if fail" holds as it did.
+//!
 //! Shared by the kernel, which holds the request across the lock and applies it, the attest screen (ahau), which shows what it approves, and the settings pages (payloads/map), which ask.
 //! A request is a kind and one number, never text: the screen says what it approves in the person's own words from the kind (ferros_lang), so the requester cannot put words of its own on the attest screen.
 
@@ -130,9 +133,49 @@ impl Request {
     }
 }
 
+/// The request that waits after a try at its approve (a handle typed, a tag held): none once the try opened the identity (the kernel took the request and applied it, or holds it for the process that carries it out), the same request after any try that did not open.
+/// No count of tries and no time is an input: there is nothing here a limit or a delay could be made from.
+pub const fn after_try(waiting: Option<Request>, opened: bool) -> Option<Request> {
+    if opened { None } else { waiting }
+}
+
+/// Whether the helm's Back cancels a request on the attest screen: one waits and the screen is at its entry (`entry`: the handle's box and the Approve button, no later step of an attest in front, whose own step back Back is then).
+pub const fn back_cancels(waiting: Option<Request>, entry: bool) -> bool {
+    waiting.is_some() && entry
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request waits thru any number of failed tries, as it was, and is gone at the try that opens.
+    #[test]
+    fn a_failed_try_never_cancels() {
+        for r in [Request { kind: UPDATE, arg: image_arg(&[G; 32]) }, Request { kind: ATTEST_AT_BOOT_ON, arg: 0 }, Request { kind: REMOVE_DEVICE, arg: 0 }, Request { kind: CHARGE_CAP, arg: 4300 }] {
+            let mut waiting = Some(r);
+            for _ in 0..1 << 12 {
+                waiting = after_try(waiting, false);
+                assert_eq!(waiting, Some(r));
+            }
+            assert_eq!(after_try(waiting, true), None);
+        }
+        // With none waiting a try makes none: a plain attest stays plain.
+        assert_eq!(after_try(None, false), None);
+        assert_eq!(after_try(None, true), None);
+    }
+
+    /// Back cancels only a request that waits, and only at the entry; after any failed try it still does.
+    #[test]
+    fn back_cancels_a_waiting_request_at_the_entry() {
+        let r = Some(Request { kind: UPDATE, arg: 1 });
+        assert!(back_cancels(r, true));
+        assert!(back_cancels(after_try(r, false), true));
+        // A later step of an attest in front: Back is that step's own.
+        assert!(!back_cancels(r, false));
+        // The plain attest screen: nothing to cancel.
+        assert!(!back_cancels(None, true));
+        assert!(!back_cancels(after_try(r, true), true));
+    }
 
     /// Every request a settings page makes reads back from its word as it was made.
     const G: u8 = 167;

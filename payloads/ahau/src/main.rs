@@ -895,7 +895,9 @@ struct Ahau {
     dev_name: ([u8; 48], usize),
     /// While joining: the person asked to see the pairing words ("Not in range?"). Hidden by default (owner, 2026-11-22); forgotten when the screen leaves the join.
     words_open: bool,
-    /// Attest to approve (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"): the request the kernel holds while the device is locked, read once as the screen starts. While it is set the entry's button says Approve, the only one; the handle typed unlocks and the kernel applies exactly that change. A failed attest drops it, and the screen is the plain attest screen.
+    /// Attest to approve (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"): the request the kernel holds while the device is locked, read once as the screen starts. While it is set the entry's button says Approve, the only one; the handle typed unlocks and the kernel applies exactly that change.
+    /// A failed try (a wrong handle, a tag that does not open) leaves it set and the kernel's request waiting: the screen still says Approve with the approve's words, for any number of tries, nothing counted and nothing timed (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel. just back should cancel. Approve should be the dominant button that gives infinite tries and no timers for entering the correct handle."; ahau_core::approve `after_try`).
+    /// The helm's Back at the entry cancels it (`go_back`, SYS_UNLOCK op 31): nothing applied, the plain attest screen, the device still locked.
     approve: Option<ahau_core::approve::Request>,
     /// The removal's seed and proof, from the handle typed at its approve, held only until the identity service is asked (`remove_go`), then wiped.
     remove_keys: Option<([u8; 32], [u8; 32])>,
@@ -1063,8 +1065,10 @@ impl Ahau {
     }
 
     /// Whether a step back to the entry exists: from any step after a first entry (owner, 2026-10-28: "we need a way to go back to the previous screen").
+    /// At the entry itself Back is the approve's cancel while a request waits (owner, 2026-12-08: "just back should cancel"; ahau_core::approve `back_cancels`); on the plain attest screen there is nothing behind the entry and Back does nothing.
     fn can_go_back(&self) -> bool {
-        matches!(self.mode, Mode::Looking | Mode::Confirm | Mode::Join | Mode::Mint | Mode::Grey | Mode::Wrong | Mode::Owned | Mode::Networks | Mode::Pass) || (self.mode == Mode::Removing && self.remove_keys.is_some())
+        ahau_core::approve::back_cancels(self.approve, self.mode == Mode::Fresh)
+            || matches!(self.mode, Mode::Looking | Mode::Confirm | Mode::Join | Mode::Mint | Mode::Grey | Mode::Wrong | Mode::Owned | Mode::Networks | Mode::Pass) || (self.mode == Mode::Removing && self.remove_keys.is_some())
     }
 
     /// Whether the button is the join's wide one: a sentence wrapped over as many lines as it takes (the confirmation, "Not in range?"), not a word.
@@ -1108,6 +1112,19 @@ impl Ahau {
 
     /// Back to the entry: the pending roots stay (the client keeps at them); the same handle resumes, another replaces them. Back from a confirmed join withdraws it (fgtw op 32 [0]): the binding request is dropped and the radios stop.
     fn go_back(&mut self) {
+        // An approve waiting at the entry: Back cancels it (owner, 2026-12-08: "just back should cancel"). The kernel drops the request (SYS_UNLOCK op 31) with nothing applied and nothing unlocked, and the screen is the plain attest screen, what was typed left in its box.
+        // A kernel before 2026-12-08 has no op 31 and answers no: its request still waits, so the screen stays the approve's and the next good attest approves, as that kernel would do whatever this screen said.
+        if ahau_core::approve::back_cancels(self.approve, self.mode == Mode::Fresh) {
+            if ferros_sys::approve::cancel(cap(self.grants, S_UNLOCK)) || ferros_sys::approve::pending(cap(self.grants, S_UNLOCK)).is_none() {
+                self.approve = None;
+                self.denied.set(false);
+                console(self.grants, b"ahau: the approve cancelled (back); nothing applied, the device stays locked\n");
+                self.all();
+            } else {
+                console(self.grants, b"ahau: back on the approve: the kernel did not cancel it (a kernel without op 31?); it still waits\n");
+            }
+            return;
+        }
         // On the network page: from the passphrase back to the list, from the list back to the screen under it.
         match self.mode {
             Mode::Pass => return self.net_list(),
@@ -1148,7 +1165,7 @@ impl Ahau {
         use ferros_lang::{t, Msg};
         match self.mode {
             // Always "attest", bound or not (owner, 2026-11-10: "needs to say attest, not unlock. always attest"): the prompt above says whether the handle also binds this device.
-            // An approve (owner, 2026-11-24: "the button instead of attest ... should say 'approve'"), the only button: no Decline (owner, same day: "Don't think there needs to be a decline. You can toggle off again if you screw up.").
+            // An approve (owner, 2026-11-24: "the button instead of attest ... should say 'approve'"), the one button of the screen, and it stays so after any failed try (owner, 2026-12-08: "Approve should be the dominant button that gives infinite tries and no timers"). No Decline was the rule of 2026-11-24; since 2026-12-08 the helm's Back cancels (`go_back`), and no button is added for it.
             Mode::Fresh if self.approve.is_some() => Some(t(Msg::Approve)),
             Mode::Fresh => Some(t(Msg::Attest)),
             Mode::Told => Some(t(Msg::Done)),
@@ -2604,9 +2621,11 @@ impl Ahau {
         };
         // The person's space (AUTH.md): unlocked from the seed at once; the memory-hard proof is the identity service's business (the public registry), not the unlock's. One identity per device: on a device its fleet has bound, the kernel opens only that identity's space, so an open space there is the device's own person and the screen goes now, the proof made behind it; another handle is refused. On a device not bound yet the look-up and the join run as before (closing on "the space is not empty" closed Brittany's screen before her join, 2026-10-31).
         if self.mode == Mode::Fresh {
-            // An approve waiting: the kernel applies its change at this unlock (or holds it for the process that carries it out) when it opens, and drops it when it does not; either way it is no longer waiting.
-            let approving = self.approve.take();
-            match ferros_sys::unlock_identity(cap(self.grants, S_UNLOCK), &seed) {
+            // An approve waiting: the kernel applies its change at this unlock (or holds it for the process that carries it out) when it opens; when it does not, the request waits as it was and so does this screen's copy (ahau_core::approve `after_try`; owner, 2026-12-08: "if they type it wrong ... it shouldn't cancel").
+            let approving = self.approve;
+            let tried = ferros_sys::unlock_identity(cap(self.grants, S_UNLOCK), &seed);
+            self.approve = ahau_core::approve::after_try(approving, matches!(tried, ferros_sys::Unlock::Opened(_)));
+            match tried {
                 // The removal approved: carried out from here, the screen staying up until the power goes (`remove_approved`).
                 ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| r.kind == ahau_core::approve::REMOVE_DEVICE) => {
                     console(self.grants, b"ahau: approved: remove this device\n");
@@ -2632,10 +2651,9 @@ impl Ahau {
                 ferros_sys::Unlock::Belongs => {
                     scrub(&mut seed);
                     console(self.grants, b"ahau: refused: the handle does not open this bound device\n");
-                    // A failed approve (owner, 2026-11-24: "keep the user locked out if fail"): nothing applied, the plain attest screen.
+                    // A failed try at an approve (owner, 2026-11-24: "keep the user locked out if fail"; 2026-12-08: it does not cancel): nothing applied, the request still waits, and the screen is the approve's still: the button says Approve, the denial below stands on the status line until the next press, which puts the approve's words back (`prompt`).
                     if approving.is_some() {
-                        console(self.grants, b"ahau: the approve failed; nothing applied, the device stays locked\n");
-                        self.all();
+                        console(self.grants, b"ahau: the approve's attest failed; nothing applied, the request still waits, the device stays locked\n");
                     }
                     // The handle stays as typed, the caret at its end (owner, 2026-11-11: "not have it clear the handle if you attest with a wrong letter, usually it's just one that needs fixed"): a handle is not a secret (owner, 2026-10-28), and the seed derived from it was never kept.
                     self.caret = self.len;
@@ -2647,8 +2665,12 @@ impl Ahau {
                 }
                 ferros_sys::Unlock::Failed => {
                     console(self.grants, b"ahau: the identity could not be unlocked (no Unlock right, or no ira)\n");
+                    // With an approve waiting nothing was opened and nothing is looked up: the request still waits and the screen stays the approve's.
                     if approving.is_some() {
-                        self.all();
+                        scrub(&mut seed);
+                        self.caret = self.len;
+                        self.entry();
+                        return;
                     }
                 }
             }
@@ -2707,11 +2729,13 @@ impl Ahau {
     }
 
     /// Attest with a tag (AUTH.md; owner, 2026-11-05: the tag in his glasses, no handle typed): the kernel opens what it keeps for this tag and unlocks its identity as a typed handle's seed would, handing the seed back. On a bound device the screen goes now (`unlocked_known`); on one not bound yet the look-up and join run as after a first entry. Refused: the denial on the status line, cleared by the next press. True when it opened.
-    /// An approve waiting is settled by the tag as by a typed handle (owner, 2026-11-24: "cannot use a tag, prolly should be able to"): the kernel applies it when the tag opens and drops it when it does not. Attest at boot on is the exception (a tag never keeps the seed): the tag is not offered for it (the main loop) and the kernel refuses one.
+    /// An approve waiting is settled by the tag as by a typed handle (owner, 2026-11-24: "cannot use a tag, prolly should be able to"): the kernel applies it when the tag opens and leaves it waiting when it does not (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel"; a refused tag dropped a checked update's approve on 2026-12-07), the screen still the approve's with the tag's denial on its status line. Attest at boot on is the exception (a tag never keeps the seed): the tag is not offered for it (the main loop) and the kernel refuses one.
     fn tag_attest(&mut self, uid: &[u8]) -> bool {
         let mut seed = [0u8; 32];
-        let approving = self.approve.take();
-        match ferros_sys::unlock_by_tag(cap(self.grants, S_UNLOCK), uid, &mut seed) {
+        let approving = self.approve;
+        let tried = ferros_sys::unlock_by_tag(cap(self.grants, S_UNLOCK), uid, &mut seed);
+        self.approve = ahau_core::approve::after_try(approving, matches!(tried, ferros_sys::Unlock::Opened(_)));
+        match tried {
             // The removal approved by the tag: carried out as after a typed handle (`remove_approved`).
             ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| r.kind == ahau_core::approve::REMOVE_DEVICE) => {
                 console(self.grants, b"ahau: approved by a kept tag: remove this device\n");
@@ -2743,11 +2767,8 @@ impl Ahau {
             }
             // One refusal for every way a tag does not open (AUTH.md): kept for nothing here, a record that does not open, another identity's.
             _ => {
-                console(self.grants, b"ahau: a tag was refused\n");
-                // A failed approve: nothing applied, the plain attest screen (the kernel dropped the request).
-                if approving.is_some() {
-                    self.all();
-                }
+                // With an approve waiting: nothing applied, the request still waits (the kernel kept it), and the screen stays the approve's; the next press puts its words back.
+                console(self.grants, if approving.is_some() { b"ahau: a tag was refused; the approve still waits\n".as_slice() } else { b"ahau: a tag was refused\n" });
                 self.status(tx(ferros_lang::Msg::TagDenied).as_str());
                 self.denied.set(true);
                 false
