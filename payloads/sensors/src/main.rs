@@ -101,12 +101,8 @@ fn panel_dbv(lux: Option<f32>) -> u32 {
     let b = ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS);
     let paper = ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER && !ferros_sys::akita();
     match lux {
-        Some(l) if paper => {
-            // The display's smooth positive part (ambient.rs `LUX_SOFT`, 2^-4 lux): a lux of 0 is a dark room, never a logarithm of 0.
-            let soft = 1. / (1 << 4) as f32;
-            let l = (l + libm::sqrtf(l * l + soft * soft)) * 0.5;
-            panel::panel_for(l * (1. / core::f32::consts::PI) / panel::e_light()).1 as u32
-        }
+        // The display's law for the paper white (panel.rs `paper_v`, then the slider's own `brightness_f`): the same setting it sends.
+        Some(l) if paper => panel::brightness_f(panel::paper_v(l)).3 as u32,
         _ => panel::brightness(b).3 as u32,
     }
 }

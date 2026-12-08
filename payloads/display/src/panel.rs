@@ -68,3 +68,21 @@ pub fn brightness_f(v: f32) -> (f32, f32, bool, u16) {
     let (hbm, dbv, native) = panel_for(if want > floor { want } else { floor });
     (white, native * e_light(), hbm, dbv)
 }
+
+/// The illuminance's softness at zero, in lux (`paper_v`): a lux of 0 (a dark room) reads as 2^-5 lux (half the softness), a white of 0.01 cd/m², far under what the pixels can show at the panel's dimmest setting, so a dark room's screen is black; and never 0 itself, which has no logarithm.
+pub const LUX_SOFT: f32 = 1. / (1 << 4) as f32;
+/// The softness of the paper white's top, in 32nds of a stop (`paper_v`): an eighth of a stop.
+pub const PAPER_TOP_SOFT: f32 = (1 << 2) as f32;
+
+/// The paper white for an illuminance, in the stops' encoding (`brightness_f`: 32nds of a stop under the brightest slider white): the room's illuminance over π, up to the brightest white absolute has and no further (the owner, 2026-12-08: "paper should def max out where absolute does and have the high end rolloff so we don't crush highlights."), with no limit below.
+/// Here, not in the display alone, because the sensors process works the panel's setting out from the same law (the file's first lines).
+pub fn paper_v(lux: f32) -> f32 {
+    let top = brightness_f(0.).0;
+    // WHY the smooth positive part: the lux less the panel's own light can be under 0 (the leak's model over the counts), which has no logarithm; (x + √(x² + h²)) / 2 is the lux where it is well above `LUX_SOFT` and goes toward 0 smoothly under it, never reaching it.
+    let lux = (lux + libm::sqrtf(lux * lux + LUX_SOFT * LUX_SOFT)) * 0.5;
+    let v = -libm::log2f(lux * (1. / core::f32::consts::PI) / top) * (1 << 5) as f32;
+    // WHY the same form at the top: the owner's limit above, a room brighter than absolute's brightest white (v under 0) shows that white and no more.
+    // PROOF it is needed: without it a sunlit room asks `brightness_f` for a white past half the panel's peak, which its law has no headroom for, and the roll-off would hold every value near white at the peak (the crushed highlights he names).
+    // The smooth positive part and not a clamp: the white against the room's light has no kink at the top (C∞); it is v to within an eighth of a 32nd one stop below the top, and 2 (a sixteenth of a stop under the top) where the room matches the top exactly.
+    (v + libm::sqrtf(v * v + PAPER_TOP_SOFT * PAPER_TOP_SOFT)) * 0.5
+}

@@ -148,8 +148,6 @@ const DIP_DELAY: u16 = 135;
 const Q_MID: f32 = (1 << 4) as f32;
 const Q_SCALE: f32 = (1 << 3) as f32;
 /// The AoC's IR ratio, raw float 11 counted from 0, logged and not used (its lean toward E went 2026-12-04, the owner: IR "not a big deal"): measured 2026-12-04 at 4.5 to 4.9 under the filament, 1.3 to 1.5 under the fake tungsten LED, under 0.5 under every LED daylight; the wide over clear ratio (2.1 to 6 under the filament, 0.44 to 0.56 under every LED) is logged beside it.
-/// The illuminance's softness at zero, in lux (`target`): a lux of 0 (a dark room) reads as 2^-5 lux (half the softness), a white of 0.01 cd/m², under the panel's lowest code at every brightness, and never 0 itself (the roll-off's gain is atanh of the white's share, which a white of 0 makes 0).
-const LUX_SOFT: f32 = 1. / (1 << 4) as f32;
 /// The newest estimate, as f32 bits: the illuminant's VSF RGB at unit luminance, its chromaticity already blended toward E's by the weight, the illuminance in lux (the AoC's, less the panel's own light; never weighted), the weight. Written by `thread` alone, under `EST_SEQ` (odd while it writes).
 static EST: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 static EST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -220,7 +218,7 @@ impl Target {
 /// The present's target for white preference `mode` and brightness `b` (preference 3) under the newest estimate:
 /// - absolute (0): the set stop, no adaptation;
 /// - colour (1): the set stop and the illuminant at unit luminance, so the product's white has the stop's luminance;
-/// - relative (2): the illuminant, and the white at the room's illuminance over π (500 lux about 160 cd/m²) from the matrix's lux (the AoC's own lux until 2026-12-05), whatever the slider says (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"; the preference is kept, so leaving relative brings it back), at the panel's full code with no headroom (owner: "Should be no highlight headroom either"); the level is not weighted, only the colour tapers to E.
+/// - relative (2): the illuminant, and the white at the room's illuminance over π (500 lux about 160 cd/m²) from the matrix's lux (the AoC's own lux until 2026-12-05), whatever the slider says (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"; the preference is kept, so leaving relative brings it back), thru absolute's own law for that white since 2026-12-08 (the owner: "paper should def max out where absolute does and have the high end rolloff so we don't crush highlights."; until then the panel's full code was the room's white with no headroom, his word of 2026-12-04); the level is not weighted, only the colour tapers to E.
 pub fn target(mode: u8, b: u8) -> Target {
     if mode == ferros_sys::WHITE_ABSOLUTE {
         return Target { v: b as f32, gains: [1.; 3] };
@@ -233,12 +231,9 @@ pub fn target(mode: u8, b: u8) -> Target {
     Target { v: paper_v(e.lux), gains: e.gains }
 }
 
-/// The paper white for an illuminance, in the stops' encoding (`brightness_f`: 32nds of a stop under the brightest slider white, under 0 for a room brighter than it): the room's illuminance over π straight, no cap and no headroom here, the panel's setting and the light's scale follow from it (main.rs `present_take`).
+/// The paper white for an illuminance (panel.rs `paper_v`, the law the sensors process shares): the room's illuminance over π in the stops' encoding, never past absolute's brightest white.
 fn paper_v(lux: f32) -> f32 {
-    let top = crate::brightness_f(0.).0;
-    // WHY the smooth positive part: the lux less the panel's own light can be under 0 (the leak's model over the counts), which has no logarithm; (x + √(x² + h²)) / 2 is the lux where it is well above `LUX_SOFT` and goes toward 0 smoothly under it, never reaching it.
-    let lux = (lux + libm::sqrtf(lux * lux + LUX_SOFT * LUX_SOFT)) * 0.5;
-    -libm::log2f(lux * (1. / core::f32::consts::PI) / top) * (1 << 5) as f32
+    crate::panel::paper_v(lux)
 }
 
 /// The weight of an estimate's colour: the counts' (`Q_MID`), each channel's multiplied, the dark-room taper toward E the owner asked for; nothing else leans on it (the IR lean went 2026-12-04, the owner: IR "not a big deal", and a lean is a compensation he did not ask for).

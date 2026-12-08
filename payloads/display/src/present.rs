@@ -52,6 +52,8 @@ pub struct Set {
 pub enum Light {
     /// The roll-off (absolute and ambient): white at tanh²(k) of the E peak, each panel channel rolling into its own top (`build`).
     Tanh(f32),
+    /// Set by nothing since 2026-12-08, when paper took the roll-off (the owner: "paper should def max out where absolute does and have the high end rolloff so we don't crush highlights."); kept while the NEON and GPU kernels still carry its select.
+    #[allow(dead_code)]
     /// No headroom for white (paper; owner, 2026-12-04: "Should be no highlight headroom either"): white at s of the E peak (one over the white's brightest panel channel where the panel reaches the room's white, so that channel is at full code; less below the panel's dimmest), each panel channel linear to its own top and held there (owner, 2026-12-05).
     Clip(f32),
 }

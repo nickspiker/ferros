@@ -78,7 +78,7 @@ mod layered;
 mod ambient;
 /// The panel's brightness law, shared with the sensors process.
 mod panel;
-use panel::{brightness, brightness_f, e_light, panel_for, HBM_NITS};
+use panel::{brightness, brightness_f, e_light, HBM_NITS};
 use odt::{panel_gamma, pow};
 
 use core::alloc::{GlobalAlloc, Layout};
@@ -1828,17 +1828,9 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     st.applied = want;
     st.steps += 1;
     let t0 = now();
-    // Paper (owner, 2026-12-04: "Should be no highlight headroom either"): the panel set so its full code is the room's white (the illuminance over π, `ambient::target`), the working white at full code, values above it clipped (`present::Light::Clip`); under the panel's dimmest setting (DBV 196, 1.9 cd/m²) the rest is the pixels' share. Husky's DBV table: on akita paper is ambient's. Absolute and ambient keep the roll-off and October's headroom (`brightness_f`).
-    let (how, white, peak_e, hbm, dbv) = if wm == ferros_sys::WHITE_PAPER && !ferros_sys::akita() {
-        let w = brightness_f(want.v).0;
-        // The room's white on the panel is the ODT times the illuminant (unit luminance); its brightest channel, `pmax` of E's peak, is the one at full code (the others below it as the ODT and the illuminant give, so the panel emits the room's colour, not its native white), so the panel's E peak is the white's luminance times it.
-        let o = odt::odt();
-        let pmax = (0..3).map(|r| (0..3).map(|c| o[r][c] * want.gains[c]).sum::<f32>()).fold(0., f32::max);
-        let (hbm, dbv, native) = panel_for(w * pmax / e_light());
-        let peak_e = native * e_light();
-        // WHY the min: a room brighter than the panel's top (high brightness mode, 1472 cd/m²) has nothing more to give; a scale past 1/pmax would push the white's brightest channel past full code and the greys up toward it, changing the picture's colour rather than its light.
-        (present::Light::Clip((w / peak_e).min(1. / pmax)), w, peak_e, hbm, dbv)
-    } else {
+    // One law for every mode (the owner, 2026-12-08: "paper should def max out where absolute does and have the high end rolloff so we don't crush highlights."): the white (the slider's, or the room's for paper, `ambient::target`) thru `brightness_f`, so the panel never goes under an eighth of its peak, every dimmer step is the pixels', and light past white rolls off into the panel's headroom.
+    // Until then paper set the panel so its full code was the room's white and clipped above it (his word of 2026-12-04, "Should be no highlight headroom either"), which took the panel to its dimmest setting in a dim room (DBV 196, 1.9 cd/m², the Pro's kept log of 2026-12-08), far under the eighth he capped the dim at on 2026-11-08, where he saw every black of the deck a dark grey green and absolute, at the bottom of its slider, black.
+    let (how, white, peak_e, hbm, dbv) = {
         let (white, peak_e, hbm, dbv) = brightness_f(want.v);
         (present::Light::Tanh(odt::roll_off(white, peak_e)), white, peak_e, hbm, dbv)
     };
