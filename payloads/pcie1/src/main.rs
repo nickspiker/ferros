@@ -3788,7 +3788,13 @@ fn kept_try(k: &Kept, list: usize) -> Try {
     Try { name: k.name.clone(), pass: k.pass.clone(), list, before: None }
 }
 
-/// The best remembered network the last scan saw (`kept`, as `kept_all` gives them): joinable here as it is kept (one kept with a passphrase seen as WPA2-PSK outside 6 GHz, flags bit 0; one kept with none seen open, bit 1) on a band the band knob allows, not one of `not` (those that failed since the last join), the strongest. None when the scan saw none of them.
+/// Whether the driver joins this remembered network by itself (at boot, at the retry, when the one joined last is out of range): only one kept with a passphrase.
+/// An open network is joined at the tap on its Connect alone, each time (2026-12-07, for the owner's safety until he says otherwise): anyone can raise an open access point of a remembered name, and a device that joined it unasked would hand its traffic to them.
+fn joins_itself(k: &Kept) -> bool {
+    !k.pass.is_empty()
+}
+
+/// The best remembered network the last scan saw (`kept`, as `kept_all` gives them) that the driver joins by itself (`joins_itself`): seen as WPA2-PSK outside 6 GHz (flags bit 0) on a band the band knob allows, not one of `not` (those that failed since the last join), the strongest. None when the scan saw none of them.
 fn best_seen(m: &Msgbuf, kept: &[(Kept, usize)], not: &[Vec<u8>]) -> Option<Try> {
     let band = ferros_sys::controls(ferros_sys::control::WIFI)[ferros_sys::control::WIFI_BAND as usize];
     // The band knob as `consider` reads it: 1 keeps only 5 GHz (flags bit 3), 2 only 2.4 GHz (bit 5), anything else any.
@@ -3800,7 +3806,7 @@ fn best_seen(m: &Msgbuf, kept: &[(Kept, usize)], not: &[Vec<u8>]) -> Option<Try>
     m.nets[..m.nnets]
         .iter()
         .filter(|e| band_ok(e.flags) && !not.iter().any(|n| n[..] == e.name[..e.len as usize]))
-        .filter_map(|e| kept.iter().find(|(k, _)| k.name[..] == e.name[..e.len as usize] && e.flags & if k.pass.is_empty() { 2 } else { 1 } != 0).map(|(k, l)| (e.rssi, k, *l)))
+        .filter_map(|e| kept.iter().find(|(k, _)| k.name[..] == e.name[..e.len as usize] && joins_itself(k) && e.flags & 1 != 0).map(|(k, l)| (e.rssi, k, *l)))
         .max_by_key(|(rssi, _, _)| *rssi)
         .map(|(_, k, l)| kept_try(k, l))
 }
@@ -3977,7 +3983,7 @@ fn connect(d: &mut Drv, m: &mut Msgbuf, clm: &[u8], first: bool, mut next: Optio
     let kept = kept_all(d, m);
     if first {
         if next.is_none() {
-            next = kept.iter().max_by_key(|(k, _)| k.joined.unwrap_or(i64::MIN)).map(|(k, l)| kept_try(k, *l));
+            next = kept.iter().filter(|(k, _)| joins_itself(k)).max_by_key(|(k, _)| k.joined.unwrap_or(i64::MIN)).map(|(k, l)| kept_try(k, *l));
         }
         m.set_want(next.as_ref().map_or(&[][..], |t| &t.name[..]));
         m.want_open = next.as_ref().is_some_and(|t| t.pass.is_empty());
@@ -4179,7 +4185,7 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
                 return t;
             }
         }
-        if !kept.is_empty() && !scanning && d.now() >= retry_at {
+        if kept.iter().any(|(k, _)| joins_itself(k)) && !scanning && d.now() >= retry_at {
             retry_at = d.now() + m.retry_s * d.freq;
             escan_start(d, m);
             scanning = true;
@@ -4208,7 +4214,7 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
             } else {
                 // No scan: nothing comes from the chip unasked, so the wait is for a call (a page's WATCH, a join), the next look at the vault's lists (a quarter second: nothing rings when a person attests and theirs becomes readable), or the remembered networks' retry (2026-11-13: every millisecond before, the driver's whole time on a device nobody had attested).
                 // WHY the min: the earlier of two deadlines, not a bound on a value.
-                let until = (vault_at + d.freq / 4).min(if kept.is_empty() { u64::MAX } else { retry_at });
+                let until = (vault_at + d.freq / 4).min(if kept.iter().any(|(k, _)| joins_itself(k)) { retry_at } else { u64::MAX });
                 ferros_sys::wait_world_or_call(&IRQ_RUNG, IRQ_RUNG.load(core::sync::atomic::Ordering::Acquire), until);
             }
             continue;
