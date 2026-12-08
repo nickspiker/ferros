@@ -1,6 +1,6 @@
 //! The calendar puck (docs/PUCKS.md "The calendar puck"; owner, 2026-12-06: "Calendar. ideas?").
 //!
-//! - **Face**: a spiral, one turn a week, today's wedge outermost at the bottom, the past winding inward; seven rays for the days, a month's and a year's thicker; each wedge lit by the sky at its moment and carrying its date, the month's name where it begins; the day names curved round the outside; today's date in the hole (ferros_faces::calendar::paint).
+//! - **Face**: a spiral, one turn a week, today's wedge outermost at the bottom, the month ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge lit by the sky at its moment and carrying its date, the month's name where it begins; the day names curved round the outside; today's date in the hole (ferros_faces::calendar::paint).
 //! - **Place** (the location step, asked once, default off): the sky on the wedges; without it the wedges are black and the frame stands.
 //! - **Refresh**: when now's mark has moved half a pixel along the rim, or the day turns over, whichever is first (ferros_faces::calendar::deadline); a new place or a view change wakes it too. Nothing while the circle is off the glass.
 //! - **Events**: none yet; they come from the identity space later.
