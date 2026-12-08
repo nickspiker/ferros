@@ -10,6 +10,8 @@
 //! All integer, seconds and days, no heap: the kernel uses it.
 #![no_std]
 
+pub mod anchor;
+
 /// The seconds in a civil day.
 const DAY: i64 = 86_400;
 /// How far into its day the Eagle epoch falls: 20:17:40.

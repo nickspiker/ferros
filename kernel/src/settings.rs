@@ -143,25 +143,15 @@ fn schema() -> SectionSchema {
     s.field(LANGUAGE, TypeConstraint::Language).field(LANGUAGE_IDENTITY, TypeConstraint::Language).field(LANGUAGE_FOLLOW, TypeConstraint::AnyUnsigned).field(BASE, TypeConstraint::AnyUnsigned).field(BASE_FOLLOW, TypeConstraint::AnyUnsigned).field(BASE_IDENTITY, TypeConstraint::AnyUnsigned)
 }
 
-/// Eagle time now, in oscillations, from the RTC's base (0 until the RTC has been read: the document then says it was made at the epoch).
+/// Eagle time now, in oscillations, from the time anchor (rtc.rs `eagle_now`: no division); 0 until the RTC has been read: the document then says it was made at the epoch.
 pub fn eagle_now() -> i64 {
-    eagle_at(crate::platform::cntpct())
+    crate::rtc::eagle_now().unwrap_or(0)
 }
 
-/// Eagle time at counter tick `tick` (this boot's counter), from the RTC's base; 0 until the RTC has been read.
+/// Eagle time at counter tick `tick` (this boot's counter), from the time anchor; 0 until the RTC has been read.
 /// The flash log works out an entry's time from the tick it was made at when it waited in the pre-boot buffer (flashlog.rs).
 pub fn eagle_at(tick: u64) -> i64 {
-    use core::sync::atomic::Ordering;
-    // The base is Eagle seconds × the counter's rate − the counter (rtc.rs): the tick added, the quotient is the Eagle second and the remainder the ticks into it.
-    let base = crate::rtc::BASE.load(Ordering::Relaxed);
-    if base == 0 {
-        return 0;
-    }
-    let hz = crate::platform::cntfrq() as i128;
-    let t = (base as i128) + tick as i128;
-    let ops = vsf::OSCILLATIONS_PER_SECOND as i128;
-    let (secs, ticks) = (t / hz, t % hz);
-    (secs * ops + ticks * ops / hz) as i64
+    crate::rtc::eagle_at(tick).unwrap_or(0)
 }
 
 /// The document for the settings as they are now, with preference `index` at `value` (the change being made; None for none).

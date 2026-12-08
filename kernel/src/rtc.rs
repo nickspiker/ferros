@@ -1,33 +1,45 @@
 //! The wall clock: the main PMIC's real-time clock (s2mpg14, its RTC block at I2C address G#02 behind ACPM; rtc-s2mpg14.c). Binary, 24-hour (the bootloader and Android leave it so: RTC_CTRL bit MODEL24), counting UTC as Android keeps it. A read pulses the update register's read bit (RUDR, bit 0: clear, 50 µs, set, 1 ms) so the counters are latched into SEC..YEAR (G#06-G#0C), then reads those seven.
 //!
-//! The kernel reads it at service start and every hour after, and the read is Eagle time from its first line (owner, 2026-12-08: "we should have a kernel function that does the ET conversion on the spot up front and nothing ever sees it. Then we can apply our offsets by applying their conversion to ET as well."): `eagle_of` turns the RTC's civil date into Eagle seconds (since 1969-07-20 20:17:40 UTC) at the read, and no other count of the time exists after it.
+//! The kernel reads it at boot, and that read is Eagle time from its first line (owner, 2026-12-08: "we should have a kernel function that does the ET conversion on the spot up front and nothing ever sees it. Then we can apply our offsets by applying their conversion to ET as well."): `eagle_of` turns the RTC's civil date into Eagle seconds (since 1969-07-20 20:17:40 UTC) at the read, and no other count of the time exists after it.
 //! The conversion is by a fixed offset from UTC's civil reading, a day always 86400 seconds, as vsf's own is: no leap-second table.
-//! The result is kept as a base in counter ticks: Eagle seconds × frequency − the counter at the read, so a process gets Eagle time from its own counter with no syscall (SYS_FACTS slot 8; slot 9 the time zone, the settings document's `tz`).
-//! The base is in counter ticks, not oscillations, because the counter is what a reader adds to it: (base + counter) / frequency is the Eagle second exactly, and the remainder the ticks into it, with nothing rounded until a reader asks for oscillations.
+//!
+//! The first read sets the time anchor (ferros_tz `anchor`; owner, 2026-12-08, on the divide every read made: "that / has to go"): the counter's value at the Eagle epoch, a multiplier and a shift, read by the kernel and by every process as one multiply's high half, no division and no syscall.
+//! The RTC counts whole seconds and its reading is taken as it stands, so the anchor is at most a second behind the RTC's own time and never ahead of it.
+//! No later read overwrites the time (owner, 2026-12-08: "clock drift is real so I'm not opposed to doing a continuous tracking adjustment but not a hard cut."): a check, due at a time drawn between one and two hours on, measures the published time against a reference and steers the rate (ferros_tz `Steer`, the owner's description there), each rate change an exact move of the anchor.
+//! The sources are `readings`, each with its family and its own bound, and the clock is steered only when two or more families agree (ferros_tz anchor `agree`). Today the RTC alone is wired (the local clock's family, its bound the second it counts in), so nothing steers yet: every check's line in the log is the measurement. The owner's sources are in docs/TIME.md "Open", not built here.
 //! Every offset is added to Eagle seconds: the manual one, the zone's standard and legal ones, and the zone rule's next change (`NEXT`) is an Eagle second.
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use ferros_tz::anchor::{self, Anchor, Rate};
+
+/// Eagle time's oscillations in a second (vsf's, checked equal below).
+const OPS: i64 = anchor::OSCILLATIONS_PER_SECOND as i64;
+const _: () = assert!(anchor::OSCILLATIONS_PER_SECOND == vsf::OSCILLATIONS_PER_SECOND);
 
 const RTC: u32 = 0x02;
 const UPDATE: u32 = 0x01;
 const SEC: u32 = 0x06;
 
-/// Eagle seconds × cntfrq − cntpct at the last read; 0 = never read.
-pub static BASE: AtomicU64 = AtomicU64::new(0);
-/// When the base was taken (cntpct), for the hourly re-read.
-pub static READ_AT: AtomicU64 = AtomicU64::new(0);
+/// The time anchor's three values, the kernel's own copy (ferros_tz anchor `AUX`, `BASE`, `MULTIPLIER`): written under the seqlock by this core's service loop, read by any core without a lock. All 0 until the RTC has been read.
+static ANCHOR: [AtomicU64; anchor::VALUES] = [const { AtomicU64::new(0) }; anchor::VALUES];
+/// The steering's state, the service loop's alone.
+static mut STEER: Option<anchor::Steer> = None;
+/// The counter value the next check is due at, 0 for none drawn yet.
+static DUE: AtomicU64 = AtomicU64::new(0);
+/// When the first read was last tried (cntpct), for its retry a minute on.
+static TRIED: AtomicU64 = AtomicU64::new(0);
 /// The local time zone, seconds east of UTC (the settings document's `tz`, settings.rs; absent = 0).
 pub static TZ: AtomicI64 = AtomicI64::new(0);
 
 /// A new manual offset (used when no zone is set, or its rule is not found): kept and handed to every process with the base.
 pub fn set_tz(secs: i64) {
     TZ.store(secs, Ordering::Relaxed);
-    crate::process::set_wall(BASE.load(Ordering::Relaxed), packed());
+    crate::process::set_wall(packed());
 }
 /// The same with the kernel lock held (the store command runs under it).
 pub fn set_tz_held(secs: i64) {
     TZ.store(secs, Ordering::Relaxed);
-    crate::process::set_wall_held(BASE.load(Ordering::Relaxed), packed());
+    crate::process::set_wall_held(packed());
 }
 
 /// The zone in effect (owner, 2026-11-10: "arabic needs to match wall clock with DST legal, dozenal stays"; "Proper zone too"): its IANA id as zone.rs chose it, its rule once read from zone.rs's table (the `zones` document, tools/tzvsf), and whether that read is still to do (`resolve_zone`, from the service loop).
@@ -61,14 +73,43 @@ pub fn set_zone(id: &[u8]) -> bool {
     true
 }
 
-/// Eagle seconds now, from the base; None until the RTC has been read.
+/// The anchor as it stands and the counter read with it; None until the RTC has been read. Any core, no lock (the seqlock's read).
+pub fn anchor_now() -> Option<(Anchor, u64)> {
+    anchor::read(|i| ANCHOR[i].load(Ordering::Relaxed), crate::platform::cntpct)
+}
+
+/// The anchor's three values as they stand, for a new process's grants page (process.rs): all 0 until the RTC has been read.
+pub fn anchor_values() -> Option<(Anchor, u32)> {
+    let (a, _) = anchor_now()?;
+    // The generation the kernel's copy carries: a new process's copy starts at the same one.
+    Some((a, anchor::generation(ANCHOR[anchor::AUX].load(Ordering::Relaxed))))
+}
+
+/// Eagle time now, in oscillations; None until the RTC has been read. The kernel's read: the anchor's values, the counter, one multiply's high half.
+pub fn eagle_now() -> Option<i64> {
+    anchor_now().map(|(a, t)| a.at(t))
+}
+
+/// Eagle time at counter value `tick` of this boot, before the clock was read as well as after (the anchor's line runs both ways); None until the RTC has been read.
+pub fn eagle_at(tick: u64) -> Option<i64> {
+    anchor_now().map(|(a, _)| a.at(tick))
+}
+
+/// Eagle seconds now; None until the RTC has been read. The division is by a constant, which the compiler makes a multiply.
 pub fn eagle_seconds() -> Option<i64> {
-    let base = BASE.load(Ordering::Relaxed);
-    if base == 0 {
-        return None;
+    eagle_now().map(|t| t / OPS)
+}
+
+/// A new anchor published: the kernel's copy under the seqlock, with this core's interrupts masked across the write (a handler here that stamped a log line while the generation was odd would wait on it for ever), then every process's copy.
+fn publish(a: &Anchor, processes: bool) {
+    let generation = anchor::next_generation(ANCHOR[anchor::AUX].load(Ordering::Relaxed));
+    let daif: u64;
+    unsafe { core::arch::asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif) };
+    anchor::write(|i, v| ANCHOR[i].store(v, Ordering::Relaxed), a, generation);
+    unsafe { core::arch::asm!("msr daif, {}", in(reg) daif) };
+    if processes {
+        crate::process::set_anchor(a, generation);
     }
-    let (f, now) = (crate::platform::cntfrq(), crate::platform::cntpct());
-    Some((base.wrapping_add(now) / f) as i64)
 }
 
 /// The two offsets in the processes' one wall slot (preferences bytes 24-31; the page has no room for another: the ihi follows at 32): the standard offset in the low 32 bits, the legal one (daylight time while in effect) in the high 32, each seconds east of UTC. With no zone's rule, both are the manual offset. Sets `NEXT` to the legal offset's next change.
@@ -108,7 +149,7 @@ pub fn resolve_zone() {
             (false, false) => "no zones document read; the fixed offset stands",
         }));
     }
-    crate::process::set_wall(BASE.load(Ordering::Relaxed), packed());
+    crate::process::set_wall(packed());
 }
 
 /// The RTC's fields: (year, month 1-12, day 1-31, hour, minute, second).
@@ -140,39 +181,117 @@ pub fn eagle_of((y, mo, d, h, mi, s): (u32, u32, u32, u32, u32, u32)) -> i64 {
     ferros_tz::eagle_from_civil(y as i64, mo, d, h, mi, s)
 }
 
-/// Read the RTC and set the base; returns the Eagle seconds read.
-pub fn sync() -> Result<i64, u32> {
-    let eagle = sync_early()?;
-    crate::process::set_wall(BASE.load(Ordering::Relaxed), packed());
-    Ok(eagle)
-}
-
-/// Read the RTC and set the base, telling no process: the boot's read before the vault opens (main.rs), so the vault's commits and documents carry the real Eagle time from the first (kvault `now`, settings.rs `eagle_now`); the service's first `sync` hands it to the processes.
-pub fn sync_early() -> Result<i64, u32> {
+/// The RTC's reading now as Eagle seconds.
+fn rtc_seconds() -> Result<i64, u32> {
     let (y, mo, d, h, mi, s) = read()?;
+    // WHY the bounds: the fields come from a chip over a bus; a month of 0 or an hour of 31 is a failed read, not a date.
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 {
         return Err(u32::MAX);
     }
-    let eagle = eagle_of((y, mo, d, h, mi, s));
-    let (f, now) = (crate::platform::cntfrq(), crate::platform::cntpct());
-    // The RTC's year is 2000 to 2127 (seven bits), so the Eagle second is positive and its product with the counter's rate is far inside 64 bits.
-    let base = (eagle as u64 * f).wrapping_sub(now);
-    BASE.store(base, Ordering::Release);
-    READ_AT.store(now, Ordering::Relaxed);
+    Ok(eagle_of((y, mo, d, h, mi, s)))
+}
+
+/// The sources read at a check, each a reading with its family and its own bound (ferros_tz anchor `Reading`): where a new source is wired in.
+/// Today the RTC alone, the local clock's family, whose bound is the one second it counts in (A#1420407826 oscillations): one family, so a check logs and steers nothing (anchor `agree`). The owner's sources, four from space, the carrier's and a network stamp, are not wired (docs/TIME.md "Open").
+fn readings(out: &mut alloc::vec::Vec<anchor::Reading<'static>>) -> Result<(), u32> {
+    out.push(anchor::Reading { family: anchor::Family::LocalClock, name: "rtc", time: rtc_seconds()? * OPS, bound: OPS as u64 });
+    Ok(())
+}
+
+/// The ticks to the next check: drawn evenly between one and two hours (the owner, 2026-12-08: "we check in an hour or two, random between those of course so we don't spike traffic").
+/// WHY a deadline at all: it is the one the owner asked for, a real instant on the counter the service loop compares against, not a poll of anything.
+fn period() -> u64 {
+    let hour = 3600 * crate::platform::cntfrq();
+    let mut word = [0u64; 1];
+    // The firmware's generator, and the counter with it (a draw that failed leaves the counter's own low bits, which spread the checks as well).
+    let _ = crate::kohi::trng_words(&mut word);
+    hour + (word[0] ^ crate::platform::cntpct()) % hour
+}
+
+/// The boot's read before the vault opens (main.rs), telling no process: the RTC read and the anchor set from it, so the vault's commits and documents carry the real Eagle time from the first (kvault `now`, settings.rs `eagle_now`). Returns the Eagle second read.
+/// With the anchor already set it sets nothing: the reading is only returned.
+pub fn sync_early() -> Result<i64, u32> {
+    let eagle = rtc_seconds()?;
+    if anchor_now().is_none() {
+        let rate = Rate::nominal(crate::platform::cntfrq());
+        // A counter too slow for the anchor's fields is a board this kernel was not built for: loud, at boot.
+        assert!(rate.holds(), "the counter is too slow for the time anchor");
+        unsafe { STEER = Some(anchor::Steer::new(rate)) };
+        // The RTC's year is 2000 or later, so the time set is positive.
+        publish(&Anchor::set(eagle * OPS, crate::platform::cntpct(), rate), false);
+    }
     Ok(eagle)
 }
 
-/// From the service loop: the first read, then one an hour; and at the zone's next change (a known instant, not a poll of anything), the offsets again.
+/// The service's read at its start, and `diag rtc`'s: the anchor set if the boot's read failed, and every process told it and the zone's offsets. Returns the Eagle second the RTC read.
+pub fn sync() -> Result<i64, u32> {
+    let was = anchor_now().is_some();
+    let eagle = sync_early()?;
+    if let (false, Some((a, generation))) = (was, anchor_values()) {
+        crate::process::set_anchor(&a, generation);
+    }
+    crate::process::set_wall(packed());
+    Ok(eagle)
+}
+
+/// A check: every source read, each reading's distance from the published time said in the log, and the rate steered only when two or more families agree (ferros_tz anchor `agree`, `Steer`); otherwise any catch-up is dropped and the clock runs at the estimate. The next check drawn.
+fn check(now: u64) {
+    let Some(steer) = (unsafe { (*(&raw mut STEER)).as_mut() }) else { return };
+    let next = period();
+    DUE.store(now.wrapping_add(next), Ordering::Relaxed);
+    let Some((a, _)) = anchor_now() else { return };
+    let mut read = alloc::vec::Vec::new();
+    let failed = readings(&mut read).err();
+    // The counter after the sources were read: their readings are of the instant that had come by then.
+    let at = crate::platform::cntpct();
+    let published = a.at(at);
+    let micros = |osc: i128| osc * 1_000_000 / OPS as i128;
+    let mut said = alloc::string::String::from("clock check:");
+    for r in &read {
+        let offset = (published - r.time) as i128;
+        said += &alloc::format!(" {} says the published time is A#{} µs {} it (bound A#{} µs);", r.name, micros(offset).unsigned_abs(), if offset < 0 { "behind" } else { "ahead of" }, micros(r.bound as i128));
+    }
+    if let Some(e) = failed {
+        said += &alloc::format!(" a source was not read (G#{e:X});");
+    }
+    let (rate, verdict) = match anchor::agree(&read) {
+        anchor::Agreement::Agreed { reference, grain } => match steer.check(at, published, published - reference, grain, next) {
+            (rate, anchor::Verdict::Hold) => (rate, "two families agree and the clock is inside what they share: nothing to catch up"),
+            (rate, anchor::Verdict::Slew) => (rate, "two families agree: slewed to what they share by the next check"),
+            (rate, anchor::Verdict::TooLarge) => (rate, "two families agree, too far off to slew: left as it is"),
+        },
+        anchor::Agreement::Lone => (steer.missed(), "one family alone: nothing steered"),
+        anchor::Agreement::Disagree => (steer.missed(), "the families disagree: nothing steered"),
+        anchor::Agreement::None => (steer.missed(), "nothing read: nothing steered"),
+    };
+    // The rate against nominal, in parts in 2^40, so a log shows what the steering did.
+    let off = (rate.multiplier as i128 - steer.nominal.multiplier as i128) * (1 << 40) / steer.nominal.multiplier as i128;
+    crate::flashlog::line(&alloc::format!("{said} {verdict}; the rate {} nominal by A#{} parts in 2^40; the next check in A#{} s", if off < 0 { "under" } else { "over" }, off.unsigned_abs(), next / crate::platform::cntfrq()));
+    if rate != a.rate {
+        publish(&a.with_rate(crate::platform::cntpct(), rate), true);
+    }
+}
+
+/// From the service loop: the first read until it succeeds (tried again a minute on), the zone's next change (a known instant, not a poll of anything), and the check when it is due.
 pub fn poll() {
     let (f, now) = (crate::platform::cntfrq(), crate::platform::cntpct());
+    if anchor_now().is_none() {
+        let tried = TRIED.load(Ordering::Relaxed);
+        if tried == 0 || now.wrapping_sub(tried) > 60 * f {
+            // Never 0, which says no try was made.
+            TRIED.store(now | 1, Ordering::Relaxed);
+            let _ = sync();
+        }
+        return;
+    }
     let next = NEXT.load(Ordering::Relaxed);
     if next != 0 && eagle_seconds().is_some_and(|t| t >= next) {
-        crate::process::set_wall(BASE.load(Ordering::Relaxed), packed());
+        crate::process::set_wall(packed());
     }
-    if BASE.load(Ordering::Relaxed) == 0 || now.wrapping_sub(READ_AT.load(Ordering::Relaxed)) > 3600 * f {
-        if sync().is_err() {
-            // Try again in a minute rather than on every pass.
-            READ_AT.store(now.wrapping_sub(3540 * f), Ordering::Relaxed);
-        }
+    match DUE.load(Ordering::Relaxed) {
+        0 => DUE.store(now.wrapping_add(period()), Ordering::Relaxed),
+        // WHY the signed difference: the two are counter values, compared modulo 2^64; the check is due once the counter has passed it.
+        due if now.wrapping_sub(due) as i64 >= 0 => check(now),
+        _ => {}
     }
 }

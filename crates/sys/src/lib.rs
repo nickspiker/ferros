@@ -2063,18 +2063,40 @@ pub fn zone() -> i64 {
     if device_base() == 10 { legal } else { standard }
 }
 
-/// The time is Eagle time and nothing else (owner, 2026-12-08: "we should have a kernel function that does the ET conversion on the spot up front and nothing ever sees it. Then we can apply our offsets by applying their conversion to ET as well."): the kernel turns the RTC's civil reading into Eagle seconds at its read (kernel rtc.rs `eagle_of`) and hands every process the base, Eagle seconds × the counter's rate − the counter.
-/// Eagle time now: (Eagle seconds, since 1969-07-20 20:17:40 UTC; the counter ticks into the current second; the counter's rate), or None until the kernel has read the PMIC's clock.
-/// From the kernel's base in the preferences block (bytes 16-23, the kernel's PREF_WALL; facts 8) and this process's own counter, so no syscall: the first version asked SYS_FACTS on every frame, and facts samples the battery gauge over I2C under the kernel lock (it hung the kernel, 2026-10-23).
-/// (base + counter) / rate is the Eagle second exactly and the remainder the ticks into it: nothing is rounded here.
+/// The time is Eagle time and nothing else (owner, 2026-12-08: "we should have a kernel function that does the ET conversion on the spot up front and nothing ever sees it. Then we can apply our offsets by applying their conversion to ET as well."): the kernel turns the RTC's civil reading into Eagle seconds at its read (kernel rtc.rs `eagle_of`) and publishes the time anchor in every process's grants page.
+/// The time anchor's three values in the grants page (kernel process.rs `TIME_AUX`, `TIME_MULTIPLIER`, `TIME_BASE`; ferros_tz `anchor` says what they are and proves the read).
+pub const TIME_AUX: u64 = 0xFA4;
+pub const TIME_MULTIPLIER: u64 = 0xFA8;
+pub const TIME_BASE: u64 = PREFS + 16;
+
+/// Eagle time now, in oscillations: what every process stamps its documents with (the kernel's settings.rs `eagle_now` is the same read); None until the kernel has read the PMIC's clock.
+/// The read (owner, 2026-12-08, on the 128-bit divide this once made: "that / has to go"): the anchor's values from this process's own grants page under its seqlock, this process's own counter, and one multiply's high half (ferros_tz `anchor::now`). No division, no library call, no syscall: the first version of the clock asked SYS_FACTS on every frame, and facts samples the battery gauge over I2C under the kernel lock (it hung the kernel, 2026-10-23).
+#[inline]
+pub fn eagle_known() -> Option<i64> {
+    ferros_tz::anchor::now(
+        |i| match i {
+            // `AUX` is the upper half of the aligned 64-bit word at G#FA0 (little-endian; its lower half is the end of the last token's place): one load, the same on a native build and thru toka's `arc_load64`.
+            ferros_tz::anchor::AUX => arc_u64(TIME_AUX - 4) >> 32,
+            ferros_tz::anchor::BASE => arc_u64(TIME_BASE),
+            _ => arc_u64(TIME_MULTIPLIER),
+        },
+        now,
+    )
+}
+
+/// `eagle_known`, or 0, the Eagle epoch, until the kernel has read the PMIC's clock: the convention settings.rs uses for "no clock" (a document then says it was made at the epoch); never a counter.
+#[inline]
+pub fn eagle_now() -> i64 {
+    eagle_known().unwrap_or(0)
+}
+
+/// Eagle time now as (Eagle seconds, since 1969-07-20 20:17:40 UTC; the counter ticks into the current second; the counter's rate), or None until the kernel has read the PMIC's clock: for a caller that wants the second and a fraction of it in the counter's own unit.
+/// From `eagle_known`: the two divisions are by a constant (the oscillations in a second), which the compiler makes multiplies, and the products stay inside 64 bits (oscillations into a second are below 2^31, a counter's rate below 2^33).
 pub fn eagle_time() -> Option<(i64, u64, u64)> {
-    let base = arc_u64(PREFS + 16);
-    if base == 0 {
-        return None;
-    }
+    let t = eagle_known()?;
+    let ops = EAGLE_OSCILLATIONS_PER_SECOND as i64;
     let hz = freq();
-    let t = base.wrapping_add(now());
-    Some(((t / hz) as i64, t % hz, hz))
+    Some((t / ops, (t % ops) as u64 * hz / ops as u64, hz))
 }
 
 pub use ferros_tz::{civil_from_eagle, eagle_from_civil, Civil};
@@ -2497,19 +2519,8 @@ pub fn alias(cap: u64) -> Option<[u8; 32]> {
 }
 
 /// Eagle time's oscillations in one second: the hydrogen-1 hyperfine periods (vsf's `OSCILLATIONS_PER_SECOND`, the definition, kept here so this crate needs no vsf; a payload that has both checks they agree at build).
-pub const EAGLE_OSCILLATIONS_PER_SECOND: u64 = 1_420_407_826;
+pub const EAGLE_OSCILLATIONS_PER_SECOND: u64 = ferros_tz::anchor::OSCILLATIONS_PER_SECOND;
 
-/// Eagle time now, in oscillations, from the Eagle base the kernel publishes (`eagle_time`): what every process stamps its documents with (the kernel's settings.rs `eagle_now` is the same); None until the kernel has read the PMIC's clock.
-pub fn eagle_known() -> Option<i64> {
-    let (secs, ticks, hz) = eagle_time()?;
-    let ops = EAGLE_OSCILLATIONS_PER_SECOND as i128;
-    Some((secs as i128 * ops + ticks as i128 * ops / hz as i128) as i64)
-}
-
-/// `eagle_known`, or 0, the Eagle epoch, until the kernel has read the PMIC's clock: the convention settings.rs uses for "no clock" (a document then says it was made at the epoch); never a counter.
-pub fn eagle_now() -> i64 {
-    eagle_known().unwrap_or(0)
-}
 
 /// Write `value` under `key` in a Store capability's vault scope; true when the vault took it.
 pub fn store_set(cap: u64, key: &[u8], value: &[u8]) -> bool {

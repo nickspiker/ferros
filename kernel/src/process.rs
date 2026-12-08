@@ -3019,14 +3019,53 @@ pub fn set_pref_held(index: usize, value: u8) {
 }
 
 /// `set_wall` for a caller already holding the kernel lock.
-pub fn set_wall_held(base: u64, tz: i64) {
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&base.to_le_bytes());
-    b[8..].copy_from_slice(&tz.to_le_bytes());
-    unsafe { (&mut *(&raw mut PREFS_NOW))[PREF_WALL..PREF_WALL + 16].copy_from_slice(&b) };
+pub fn set_wall_held(tz: i64) {
+    let b = tz.to_le_bytes();
+    unsafe { (&mut *(&raw mut PREFS_NOW))[PREF_ZONE..PREF_ZONE + 8].copy_from_slice(&b) };
     for p in k().procs.iter().flatten() {
-        p.write((PREFS + PREF_WALL) as u64, &b);
+        // The grants page is read-only at every level: opened for the write, closed after (as `write_pref_all`). Until 2026-12-08 this went by `Process::write`, which refuses the grants page, so a running process kept the offsets it was spawned with.
+        crate::cachemap::grants_page(p.arc.base, true);
+        p.write_grants((PREFS + PREF_ZONE) as u64, &b);
+        crate::cachemap::grants_page(p.arc.base, false);
     }
+}
+
+/// The time anchor (ferros_tz `anchor`; rtc.rs publishes it) in a grants page: three values, 20 bytes, one clock's, so its size is fixed and never grows.
+/// It has no run of its own because the page has none to give: init's tokens fill it to G#FA4 (109 of them, and its arc cannot grow for token pages), so the anchor takes the 12 bytes from there to the second preferences block and the 8 the retired wall clock's base held, and no token's place changes.
+/// `TIME_AUX`: 32 bits, the remainder, the shift and the generation (the seqlock's word; 0 = the clock not read yet).
+pub const TIME_AUX: usize = 0xFA4;
+/// `TIME_MULTIPLIER`: 64 bits.
+pub const TIME_MULTIPLIER: usize = 0xFA8;
+/// `TIME_BASE`: 64 bits, preferences bytes 16-23, where the wall clock's base was: the counter's value at the Eagle epoch.
+pub const TIME_BASE: usize = PREFS + 16;
+// The anchor's 12 bytes lie between the last token a grants page holds and the second preferences block.
+const _: () = assert!(TOKENS + 4 + 32 * 109 == TIME_AUX && TIME_MULTIPLIER + 8 == PREFS_HI);
+
+/// One process's copy of the anchor written under the seqlock, its grants page open for the write (or not yet closed, at its build).
+fn write_anchor(p: &Process, a: &ferros_tz::anchor::Anchor, generation: u32) {
+    use ferros_tz::anchor;
+    anchor::write(
+        |i, v| unsafe {
+            match i {
+                anchor::AUX => core::ptr::write_volatile((p.arc.base + TIME_AUX) as *mut u32, v as u32),
+                anchor::BASE => core::ptr::write_volatile((p.arc.base + TIME_BASE) as *mut u64, v),
+                _ => core::ptr::write_volatile((p.arc.base + TIME_MULTIPLIER) as *mut u64, v),
+            }
+        },
+        a,
+        generation,
+    );
+}
+
+/// A new anchor into every live process's grants page (rtc.rs `publish`: a rate change, or the first read of the clock). Takes the kernel lock.
+pub fn set_anchor(a: &ferros_tz::anchor::Anchor, generation: u32) {
+    lock();
+    for p in k().procs.iter().flatten() {
+        crate::cachemap::grants_page(p.arc.base, true);
+        write_anchor(p, a, generation);
+        crate::cachemap::grants_page(p.arc.base, false);
+    }
+    unlock();
 }
 
 /// `set_pref` for the syscall path, where the lock is held.
@@ -3043,17 +3082,12 @@ fn set_pref_locked(index: usize, value: u8) {
     write_pref_all(index, value);
 }
 
-/// Bytes 16-31 of the preferences block: the wall clock's base (Eagle seconds × counter frequency − the counter, u64 LE; 0 = not read yet) and the time zone (seconds east of UTC, i64 LE), so a process reads the time from its own memory and counter with no syscall (rtc.rs; ferros_sys::eagle_time). Set by the kernel when either changes.
-pub const PREF_WALL: usize = 16;
-pub fn set_wall(base: u64, tz: i64) {
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&base.to_le_bytes());
-    b[8..].copy_from_slice(&tz.to_le_bytes());
-    unsafe { (&mut *(&raw mut PREFS_NOW))[PREF_WALL..PREF_WALL + 16].copy_from_slice(&b) };
+/// Bytes 24-31 of the preferences block: the zone's two offsets (rtc.rs `packed`: standard in the low 32 bits, legal in the high 32, seconds east of UTC), so a process reads them from its own memory with no syscall (ferros_sys `zone_offsets`). Set by the kernel when they change.
+/// Bytes 16-23, the wall clock's base until 2026-12-08, are the time anchor's `TIME_BASE` now.
+pub const PREF_ZONE: usize = 24;
+pub fn set_wall(tz: i64) {
     lock();
-    for p in k().procs.iter().flatten() {
-        p.write((PREFS + PREF_WALL) as u64, &b);
-    }
+    set_wall_held(tz);
     unlock();
 }
 
@@ -12028,6 +12062,11 @@ fn build_from(name: &[u8], mut arc: Arc, code_len: usize, input: &[u8], objects:
     let prefs = unsafe { &*(&raw const PREFS_NOW) };
     p.write_grants(PREFS as u64, &prefs[..32]);
     p.write_grants(PREFS_HI as u64, &prefs[32..]);
+    // The time anchor as it stands (after the preferences: its base lies in their bytes 16-23, which the kernel's own copy of the block keeps 0); a clock not read yet leaves all of it 0.
+    match crate::rtc::anchor_values() {
+        Some((a, generation)) => write_anchor(&p, &a, generation),
+        None => p.write_grants(TIME_AUX as u64, &[0; 12]),
+    }
     let in_off = code_at + code_len + tail;
     p.write(in_off as u64, input);
     crate::cachemap::sync_code(arc.base + code_at, code_len);
