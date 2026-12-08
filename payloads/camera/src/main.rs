@@ -476,10 +476,9 @@ static RING_TEST: AtomicU64 = AtomicU64::new(0);
 static mut FRAME_STACK: [u8; 1 << 15] = [0; 1 << 15];
 
 fn eagle_ns() -> u64 {
-    // The Eagle epoch (1969-07-20 20:17:40 UTC) is 14182940 s before the count the kernel's wall clock keeps (AGENT.md "Eagle Time"); the counter's ticks into that second in nanoseconds.
-    const EAGLE_FROM_KERNEL_S: i64 = 14_182_940;
-    match ferros_sys::utc_time() {
-        Some((s, ticks, hz)) => ((s + EAGLE_FROM_KERNEL_S) as u64) * 1_000_000_000 + ticks * 1_000_000_000 / hz,
+    // Eagle seconds as the kernel's base gives them, and the counter's ticks into that second, in nanoseconds.
+    match ferros_sys::eagle_time() {
+        Some((s, ticks, hz)) => (s as u64) * 1_000_000_000 + ticks * 1_000_000_000 / hz,
         None => 0,
     }
 }

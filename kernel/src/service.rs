@@ -2111,7 +2111,7 @@ static USB_LINK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 /// The last battery sample and when it was taken: the gauge is read at most every two seconds, however often a dashboard asks.
 static mut GAUGE: ([u64; 4], u64) = ([crate::process::FACT_UNKNOWN; 4], 0);
 
-/// SYS_FACTS (process.rs): 0 press to home µs; 1 battery %; 2 battery temperature, hundredths of a degree C (i64); 3 cell voltage µV; 4 battery current µA, positive = charging (i64); 5 USB link up (0/1); 6 processes alive; 7 keys in the vault; 8 the wall clock's base — unix seconds × counter frequency − the counter, so unix time = (base + counter) / frequency (rtc.rs; unknown until the PMIC's clock has been read); 9 the time zone, seconds east of UTC (i64); 31 how this boot began (the hv gate's answer, 6 = the jump from Android, 0 = not through the hv); the rest unknown.
+/// SYS_FACTS (process.rs): 0 press to home µs; 1 battery %; 2 battery temperature, hundredths of a degree C (i64); 3 cell voltage µV; 4 battery current µA, positive = charging (i64); 5 USB link up (0/1); 6 processes alive; 7 keys in the vault; 8 the wall clock's base: Eagle seconds × counter frequency − the counter, so the Eagle second = (base + counter) / frequency (rtc.rs; unknown until the PMIC's clock has been read); 9 the time zone, seconds east of UTC (i64); 31 how this boot began (the hv gate's answer, 6 = the jump from Android, 0 = not through the hv); the rest unknown.
 fn facts() -> [u64; crate::process::FACT_COUNT] {
     use core::sync::atomic::Ordering::Relaxed;
     let mut v = [crate::process::FACT_UNKNOWN; crate::process::FACT_COUNT];
@@ -5102,14 +5102,14 @@ pub fn run(mut b: Boot) -> ! {
                     continue;
                 }
                 if cmd.params == b"rtc" {
-                    // `diag rtc`: the PMIC's clock read now, the unix time it gives, the base the kernel keeps, and the zone.
+                    // `diag rtc`: the PMIC's clock read now, the Eagle second it gives (the base the kernel keeps), and the zone.
                     match crate::rtc::read() {
                         Ok((y, mo, d, h, mi, s)) => resp.extend_from_slice(alloc::format!("rtc: {y}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC\n").as_bytes()),
                         Err(e) => resp.extend_from_slice(alloc::format!("rtc: read failed, ACPM G#{e:X}\n").as_bytes()),
                     }
                     let _ = crate::rtc::sync();
                     let base = crate::rtc::BASE.load(core::sync::atomic::Ordering::Relaxed);
-                    resp.extend_from_slice(alloc::format!("unix now A#{}; zone A#{} s east of UTC\n", base.wrapping_add(cntpct()) / cntfrq(), crate::rtc::TZ.load(core::sync::atomic::Ordering::Relaxed)).as_bytes());
+                    resp.extend_from_slice(alloc::format!("Eagle second now A#{}; zone A#{} s east of UTC\n", base.wrapping_add(cntpct()) / cntfrq(), crate::rtc::TZ.load(core::sync::atomic::Ordering::Relaxed)).as_bytes());
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }

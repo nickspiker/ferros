@@ -2159,11 +2159,16 @@ dependencies = [
  "ferros_gpuq",
  "ferros_mailbox",
  "ferros_theme",
+ "ferros_tz",
  "tatau",
 ]
 
 [[package]]
 name = "ferros_theme"
+version = "0.1.0"
+
+[[package]]
+name = "ferros_tz"
 version = "0.1.0"
 
 [[package]]

@@ -12,9 +12,7 @@ use ferros_sys::{cap, freq, now};
 
 /// Eagle oscillations now, from the kernel's clock; None until it has read the PMIC's.
 pub fn eagle_now() -> Option<i64> {
-    let (secs, ticks, hz) = ferros_sys::utc_time()?;
-    let osc = OSC as i128;
-    Some(((secs as i128 - crate::EAGLE_EPOCH_UNIX_SECS as i128) * osc + ticks as i128 * osc / hz as i128) as i64)
+    ferros_sys::eagle_known()
 }
 
 /// The counter tick at which Eagle time `at` falls (now when it has passed).

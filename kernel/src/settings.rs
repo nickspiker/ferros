@@ -152,7 +152,7 @@ pub fn eagle_now() -> i64 {
 /// The flash log works out an entry's time from the tick it was made at when it waited in the pre-boot buffer (flashlog.rs).
 pub fn eagle_at(tick: u64) -> i64 {
     use core::sync::atomic::Ordering;
-    const EPOCH_UNIX: i128 = -14_182_940;
+    // The base is Eagle seconds × the counter's rate − the counter (rtc.rs): the tick added, the quotient is the Eagle second and the remainder the ticks into it.
     let base = crate::rtc::BASE.load(Ordering::Relaxed);
     if base == 0 {
         return 0;
@@ -161,7 +161,7 @@ pub fn eagle_at(tick: u64) -> i64 {
     let t = (base as i128) + tick as i128;
     let ops = vsf::OSCILLATIONS_PER_SECOND as i128;
     let (secs, ticks) = (t / hz, t % hz);
-    ((secs - EPOCH_UNIX) * ops + ticks * ops / hz) as i64
+    (secs * ops + ticks * ops / hz) as i64
 }
 
 /// The document for the settings as they are now, with preference `index` at `value` (the change being made; None for none).

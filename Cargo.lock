@@ -2034,6 +2034,7 @@ dependencies = [
  "ferros_gpuq",
  "ferros_mailbox",
  "ferros_theme",
+ "ferros_tz",
  "tatau",
 ]
 

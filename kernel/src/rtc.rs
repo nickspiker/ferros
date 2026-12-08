@@ -1,6 +1,10 @@
 //! The wall clock: the main PMIC's real-time clock (s2mpg14, its RTC block at I2C address G#02 behind ACPM; rtc-s2mpg14.c). Binary, 24-hour (the bootloader and Android leave it so: RTC_CTRL bit MODEL24), counting UTC as Android keeps it. A read pulses the update register's read bit (RUDR, bit 0: clear, 50 µs, set, 1 ms) so the counters are latched into SEC..YEAR (G#06-G#0C), then reads those seven.
 //!
-//! The kernel reads it at service start and every hour after, and keeps the result as a base in counter ticks: unix seconds × frequency − the counter at the read, so a process gets wall time from its own counter with no syscall (SYS_FACTS slot 8; slot 9 the time zone, the settings document's `tz`).
+//! The kernel reads it at service start and every hour after, and the read is Eagle time from its first line (owner, 2026-12-08: "we should have a kernel function that does the ET conversion on the spot up front and nothing ever sees it. Then we can apply our offsets by applying their conversion to ET as well."): `eagle_of` turns the RTC's civil date into Eagle seconds (since 1969-07-20 20:17:40 UTC) at the read, and no other count of the time exists after it.
+//! The conversion is by a fixed offset from UTC's civil reading, a day always 86400 seconds, as vsf's own is: no leap-second table.
+//! The result is kept as a base in counter ticks: Eagle seconds × frequency − the counter at the read, so a process gets Eagle time from its own counter with no syscall (SYS_FACTS slot 8; slot 9 the time zone, the settings document's `tz`).
+//! The base is in counter ticks, not oscillations, because the counter is what a reader adds to it: (base + counter) / frequency is the Eagle second exactly, and the remainder the ticks into it, with nothing rounded until a reader asks for oscillations.
+//! Every offset is added to Eagle seconds: the manual one, the zone's standard and legal ones, and the zone rule's next change (`NEXT`) is an Eagle second.
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
@@ -8,7 +12,7 @@ const RTC: u32 = 0x02;
 const UPDATE: u32 = 0x01;
 const SEC: u32 = 0x06;
 
-/// Unix seconds × cntfrq − cntpct at the last read; 0 = never read.
+/// Eagle seconds × cntfrq − cntpct at the last read; 0 = never read.
 pub static BASE: AtomicU64 = AtomicU64::new(0);
 /// When the base was taken (cntpct), for the hourly re-read.
 pub static READ_AT: AtomicU64 = AtomicU64::new(0);
@@ -30,7 +34,7 @@ pub fn set_tz_held(secs: i64) {
 static mut ZONE_ID: ([u8; 64], usize) = ([0; 64], 0);
 static mut RULE: Option<ferros_tz::Rule> = None;
 static ZONE_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// The next instant (Unix seconds) the legal offset changes, 0 for none: the deadline `poll` acts on.
+/// The next instant (Eagle seconds) the legal offset changes, 0 for none: the deadline `poll` acts on.
 static NEXT: AtomicI64 = AtomicI64::new(0);
 
 /// The zone's id as set, empty for none.
@@ -57,8 +61,8 @@ pub fn set_zone(id: &[u8]) -> bool {
     true
 }
 
-/// Unix seconds now, from the base; None until the RTC has been read.
-pub fn utc_now() -> Option<i64> {
+/// Eagle seconds now, from the base; None until the RTC has been read.
+pub fn eagle_seconds() -> Option<i64> {
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
         return None;
@@ -69,7 +73,7 @@ pub fn utc_now() -> Option<i64> {
 
 /// The two offsets in the processes' one wall slot (preferences bytes 24-31; the page has no room for another: the ihi follows at 32): the standard offset in the low 32 bits, the legal one (daylight time while in effect) in the high 32, each seconds east of UTC. With no zone's rule, both are the manual offset. Sets `NEXT` to the legal offset's next change.
 fn packed() -> i64 {
-    let (s, l) = match (unsafe { RULE }, utc_now()) {
+    let (s, l) = match (unsafe { RULE }, eagle_seconds()) {
         (Some(r), Some(t)) => {
             let n = r.at(t);
             NEXT.store(n.next.unwrap_or(0), Ordering::Relaxed);
@@ -131,43 +135,38 @@ fn spin_us(us: u64) {
     }
 }
 
-/// Days since 1970-01-01 of a civil date (Howard Hinnant's days_from_civil).
-pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m as i64 + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+/// The RTC's civil reading (UTC) as Eagle seconds: the kernel's one conversion from a calendar, made at the read, so nothing after it sees any other count (ferros_tz `eagle_from_civil`, tested on the host).
+pub fn eagle_of((y, mo, d, h, mi, s): (u32, u32, u32, u32, u32, u32)) -> i64 {
+    ferros_tz::eagle_from_civil(y as i64, mo, d, h, mi, s)
 }
 
-/// Read the RTC and set the base; returns the unix seconds read.
-pub fn sync() -> Result<u64, u32> {
-    let unix = sync_early()?;
+/// Read the RTC and set the base; returns the Eagle seconds read.
+pub fn sync() -> Result<i64, u32> {
+    let eagle = sync_early()?;
     crate::process::set_wall(BASE.load(Ordering::Relaxed), packed());
-    Ok(unix)
+    Ok(eagle)
 }
 
 /// Read the RTC and set the base, telling no process: the boot's read before the vault opens (main.rs), so the vault's commits and documents carry the real Eagle time from the first (kvault `now`, settings.rs `eagle_now`); the service's first `sync` hands it to the processes.
-pub fn sync_early() -> Result<u64, u32> {
+pub fn sync_early() -> Result<i64, u32> {
     let (y, mo, d, h, mi, s) = read()?;
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 59 {
         return Err(u32::MAX);
     }
-    let unix = (days_from_civil(y as i64, mo, d) * 86400 + (h * 3600 + mi * 60 + s) as i64) as u64;
+    let eagle = eagle_of((y, mo, d, h, mi, s));
     let (f, now) = (crate::platform::cntfrq(), crate::platform::cntpct());
-    let base = (unix * f).wrapping_sub(now);
+    // The RTC's year is 2000 to 2127 (seven bits), so the Eagle second is positive and its product with the counter's rate is far inside 64 bits.
+    let base = (eagle as u64 * f).wrapping_sub(now);
     BASE.store(base, Ordering::Release);
     READ_AT.store(now, Ordering::Relaxed);
-    Ok(unix)
+    Ok(eagle)
 }
 
 /// From the service loop: the first read, then one an hour; and at the zone's next change (a known instant, not a poll of anything), the offsets again.
 pub fn poll() {
     let (f, now) = (crate::platform::cntfrq(), crate::platform::cntpct());
     let next = NEXT.load(Ordering::Relaxed);
-    if next != 0 && utc_now().is_some_and(|t| t >= next) {
+    if next != 0 && eagle_seconds().is_some_and(|t| t >= next) {
         crate::process::set_wall(BASE.load(Ordering::Relaxed), packed());
     }
     if BASE.load(Ordering::Relaxed) == 0 || now.wrapping_sub(READ_AT.load(Ordering::Relaxed)) > 3600 * f {

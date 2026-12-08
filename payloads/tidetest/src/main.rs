@@ -11,7 +11,7 @@ extern crate alloc;
 use core::fmt::Write;
 use ferros_sys::{now, us_since};
 use ferros_tide::station::{Catalog, Station};
-use ferros_tide::{Face, eagle_from_unix};
+use ferros_tide::Face;
 
 /// The heap's ceiling in the image header: what the device holds (ferros_sys::HEAP_DEVICE, docs/NO-CEILINGS.md step 3; the kernel takes the least of it and its pool), refused only when the device is out. Addresses only: the kernel maps the start at spawn and the rest as the heap grows (SYS_ARC, ferros_heap::ArcHeap).
 const HEAP_CEILING: usize = ferros_sys::HEAP_DEVICE;
@@ -51,11 +51,11 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     let say = |l: &Line| ferros_sys::console(grants, &l.b[..l.n]);
-    let Some((unix, _, _)) = ferros_sys::utc_time() else {
+    let Some((eagle, _, _)) = ferros_sys::eagle_time() else {
         ferros_sys::console(grants, b"tidetest: no clock yet\n");
         ferros_sys::exit(1);
     };
-    let at = eagle_from_unix(unix);
+    let at = eagle as f64;
 
     let t0 = now();
     let catalog = match Catalog::parse(bundled::CATALOG) {

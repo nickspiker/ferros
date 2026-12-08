@@ -588,12 +588,9 @@ fn kernel_entropy(buf: &mut [u8]) {
 // ferros_sys keeps Eagle time's rate without vsf (`eagle_now`, the documents' stamp): the two must be the one definition.
 const _: () = assert!(ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND == vsf::OSCILLATIONS_PER_SECOND);
 
-/// Eagle oscillations now, from the kernel's UTC wall clock (0 until it has one; the app treats a zero stamp as a frame from a clockless device).
+/// Eagle oscillations now, from the kernel's Eagle base (0 until it has one; the app treats a zero stamp as a frame from a clockless device).
 fn eagle() -> i64 {
-    match ferros_sys::utc_time() {
-        Some((secs, ticks, hz)) => join::eagle_from_utc(secs, ticks, hz),
-        None => 0,
-    }
+    ferros_sys::eagle_now()
 }
 
 fn now_us() -> u64 {

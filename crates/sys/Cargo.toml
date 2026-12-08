@@ -15,5 +15,7 @@ tatau = { path = "../../../tatau" }
 ferros_mailbox = { path = "../mailbox" }
 # The GPU queue (`gpu::queue`): its layout and its records, host-tested there.
 ferros_gpuq = { path = "../gpuq" }
+# Eagle time and the civil calendar (`eagle_from_civil`, `civil_from_eagle`, `Civil`): the one conversion each way, host-tested there.
+ferros_tz = { path = "../tz" }
 # The device's themes, the one table (moved out of here 2026-11-20 so a kist's host tests read it too); re-exported as `theme`.
 ferros_theme = { path = "../theme" }

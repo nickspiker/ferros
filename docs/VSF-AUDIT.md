@@ -41,7 +41,7 @@ No JSON or base64 exists device-side.
 ## RAM only
 
 - R1: ferros_ledger entries use private one-letter tags, no magic, Eagle time 0; nothing posts them yet (rebuilt on ledger-stage0).
-- R2: the kernel's wall clock is kept in UNIX seconds, converted to Eagle before anything is stored.
+- R2: the kernel's wall clock was kept in UNIX seconds, converted to Eagle before anything was stored. Since 2026-12-08 it is Eagle seconds from the RTC's read (TIME.md "The clock"), and no UNIX count is kept.
 - R3: SYS_STORE's key listing is newline-separated (how P11 reaches processes).
 - R4: DRAM handoff words (`SEEDTIME`, the hv's reset words, the ramoops vault report).
 

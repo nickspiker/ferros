@@ -552,10 +552,13 @@ pub unsafe fn class_cast(this: i64, obj: i64) -> Ret {
 pub unsafe fn class_is_array(this: i64) -> Ret {
     Ret::of((object::element_size(unsafe { object::class_of_object(this) }) != 0) as i64)
 }
-/// `System.currentTimeMillis()J`: the wall clock the kernel publishes (ferros_sys `utc_time`, the PMIC's) in the milliseconds since 1970 Java's API defines it in, a value handed to the app and never stored by ferros; 0 (that epoch) until the kernel has read the clock.
+/// `System.currentTimeMillis()J`: Eagle time (ferros_sys `eagle_time`) turned into the milliseconds since 1970-01-01 00:00:00 UTC that Java's API defines the call's answer as, a value handed to the app and never stored by ferros; 0 (Java's epoch) until the kernel has read the clock.
+/// This is Java's definition and the only conversion from Eagle time to that count in ferros: every java.util date of this library (jtime.rs) starts from the number this hands the app.
 #[cfg(not(test))]
 pub fn current_time_millis() -> Ret {
-    Ret::of(ferros_sys::utc_time().map_or(0, |(s, t, hz)| s * 1000 + (t * 1000 / hz) as i64))
+    // Java's epoch as an Eagle second.
+    const JAVA_EPOCH_EAGLE: i64 = ferros_sys::eagle_from_civil(1970, 1, 1, 0, 0, 0);
+    Ret::of(ferros_sys::eagle_time().map_or(0, |(s, t, hz)| (s - JAVA_EPOCH_EAGLE) * 1000 + (t * 1000 / hz) as i64))
 }
 #[cfg(test)]
 pub fn current_time_millis() -> Ret {

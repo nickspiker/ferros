@@ -421,14 +421,13 @@ impl Deframer {
 // Our stance: the file is published openly, unposted and unauthenticated, as the Pixel itself fetches it; ferros fetches it the same way for its own chip, and if Broadcom or Google ask, this comes down.
 // Not done yet: feeding a fresh file to the chip. gpsd's upload (`82 81`) is not the file but window blocks computed from it (GPS.md "Aiding"); the plan is gpsd's own routine run in an aarch64 interpreter capsule.
 
-/// GPS time now from the wall clock in the preferences block (the kernel's base: unix seconds × frequency − the counter): milliseconds since 1980-01-06, UTC + 18 leap seconds.
+/// GPS time now from Eagle time (ferros_sys `eagle_time`, the kernel's base): milliseconds since 1980-01-06, UTC + 18 leap seconds; None before the kernel has the time.
 fn gps_ms_now() -> Option<u64> {
-    let base = unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + ferros_sys::PREFS + 16) as *const u64) };
-    if base == 0 {
-        return None;
-    }
-    let (f, t) = (freq(), base.wrapping_add(now()));
-    Some((t / f * 1000 + t % f * 1000 / f).checked_sub(315_964_800_000)? + 18_000)
+    // GPS's own epoch, the edge of its protocol: 1980-01-06 00:00:00 UTC as an Eagle second, and the 18 leap seconds GPS time has run ahead of UTC since 2017.
+    const GPS_EPOCH_EAGLE: i64 = ferros_sys::eagle_from_civil(1980, 1, 6, 0, 0, 0);
+    let (eagle, ticks, hz) = ferros_sys::eagle_time()?;
+    // The kernel's clock is the RTC's, whose year is 2000 or later, so the difference is positive.
+    Some(((eagle - GPS_EPOCH_EAGLE) * 1000) as u64 + ticks * 1000 / hz + 18_000)
 }
 
 /// What the `d0 81` aiding says of the place: a position (2^-23 degrees; None leaves the replay's), and the uncertainty candidate in whole metres (None leaves the replay's).
@@ -918,7 +917,7 @@ fn rough_place(last: Option<(i32, i32, Option<i64>)>, zone: Option<(i32, i32)>) 
     let mut n = 0;
     if let Some((lat, lon, when)) = last {
         // Its age: now less when it came, both Eagle time; none while the kernel has not read the clock, or with no time kept.
-        let age = when.filter(|_| ferros_sys::utc_time().is_some()).map(|w| (ferros_sys::eagle_now() - w) as f64 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as f64);
+        let age = when.zip(ferros_sys::eagle_known()).map(|(w, t)| (t - w) as f64 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as f64);
         c[n] = last_fix(lat as f64 * UNIT_RAD, lon as f64 * UNIT_RAD, None, age);
         n += 1;
     }
@@ -934,7 +933,7 @@ fn keep_last(grants: u64, d: &Deframer) {
         return;
     }
     // When the fix came on the real clock: now, less the counter ticks since it was decoded; none while the kernel has not read the clock (never a made-up time).
-    let when = ferros_sys::utc_time().map(|_| ferros_sys::eagle_now() - (now().wrapping_sub(d.fix_at) as i128 * ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128 / freq() as i128) as i64);
+    let when = ferros_sys::eagle_known().map(|t| t - (now().wrapping_sub(d.fix_at) as i128 * ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128 / freq() as i128) as i64);
     let Some(doc) = ferros_kept::gps::build(d.fix.lat, d.fix.lon, when, ferros_sys::eagle_now()) else {
         console(grants, b"gps: the last fix was not kept: its document did not build\n");
         return;

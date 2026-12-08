@@ -746,11 +746,7 @@ impl Map {
                 match k.joined {
                     // Eagle time to the wall clock in the zone, for the eye only (tatau writes it in the device's base); the epoch itself is a network kept before 2026-11-18, joined at a time not kept.
                     Some(t) if t != 0 => {
-                        const EPOCH_UNIX: i64 = -14_182_940;
-                        let ops = ferros_kist::vsf::OSCILLATIONS_PER_SECOND as i64;
-                        let secs = t.div_euclid(ops) + EPOCH_UNIX + ferros_sys::zone();
-                        let ns = (t.rem_euclid(ops) as i128 * 1_000_000_000 / ops as i128) as u32;
-                        let _ = tatau::date_time(&mut when, f, secs, ns, t);
+                        let _ = ferros_sys::date_time(&mut when, f, t, ferros_sys::zone());
                     }
                     Some(_) => {
                         when.s("-");

@@ -51,7 +51,7 @@ pub fn eagle_oscillations(secs: f64) -> i64 {
     whole as i64 * OSCILLATIONS_PER_SECOND + ((secs - whole) * OSCILLATIONS_PER_SECOND as f64) as i64
 }
 
-/// Eagle seconds from POSIX UTC seconds (the device's `utc_time`).
+/// Eagle seconds from POSIX UTC seconds: for the host tools, whose dates come from a command line (the device reads Eagle time itself, ferros_sys `eagle_time`).
 pub fn eagle_from_unix(unix_secs: i64) -> f64 {
     (unix_secs - EAGLE_EPOCH_UNIX_SECS) as f64
 }

@@ -3939,11 +3939,7 @@ fn forget(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) -> u8 {
 
 /// Eagle time now, in oscillations (the vault process's `eagle`): 0 until the kernel has read the PMIC's clock.
 fn eagle() -> i64 {
-    // The Eagle epoch (1969-07-20 20:17:40 UTC) in the wall clock's seconds.
-    const EPOCH_UNIX: i128 = -14_182_940;
-    let Some((secs, ticks, hz)) = ferros_sys::utc_time() else { return 0 };
-    let ops = ferros_detail::vsf::OSCILLATIONS_PER_SECOND as i128;
-    ((secs as i128 - EPOCH_UNIX) * ops + ticks as i128 * ops / hz as i128) as i64
+    ferros_sys::eagle_now()
 }
 
 /// How serving a network ended (`serve`): the driver is done (the link or the firmware lost, init's keeper starts it again), a page handed in another network (or a remembered one) to join instead, or the network joined was forgotten.

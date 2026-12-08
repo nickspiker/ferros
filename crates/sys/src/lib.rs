@@ -2051,7 +2051,6 @@ pub enum BootLock {
     LockedMakersKey,
 }
 
-/// Local wall time: (seconds since 1970 in local time — UTC plus the zone, `device.tz` — and the counter ticks into the current second), or None until the kernel has read the PMIC's clock. From the kernel's base (facts 8, 9) and this process's own counter.
 /// The zone's two offsets as the kernel last handed them (preferences bytes 24-31, kernel rtc.rs `packed`): (standard, legal), seconds east of UTC. Legal is daylight time while it is in effect; without a zone's rule (a manual offset) the two are the same.
 pub fn zone_offsets() -> (i64, i64) {
     let v = arc_u64(PREFS + 24);
@@ -2064,16 +2063,41 @@ pub fn zone() -> i64 {
     if device_base() == 10 { legal } else { standard }
 }
 
-pub fn local_time() -> Option<(i64, u64)> {
-    // From the preferences block (bytes 16-31, the kernel's PREF_WALL): no syscall — the first version asked SYS_FACTS on every frame, and facts samples the battery gauge over I2C under the kernel lock (it hung the kernel, 2026-10-23).
+/// The time is Eagle time and nothing else (owner, 2026-12-08: "we should have a kernel function that does the ET conversion on the spot up front and nothing ever sees it. Then we can apply our offsets by applying their conversion to ET as well."): the kernel turns the RTC's civil reading into Eagle seconds at its read (kernel rtc.rs `eagle_of`) and hands every process the base, Eagle seconds × the counter's rate − the counter.
+/// Eagle time now: (Eagle seconds, since 1969-07-20 20:17:40 UTC; the counter ticks into the current second; the counter's rate), or None until the kernel has read the PMIC's clock.
+/// From the kernel's base in the preferences block (bytes 16-23, the kernel's PREF_WALL; facts 8) and this process's own counter, so no syscall: the first version asked SYS_FACTS on every frame, and facts samples the battery gauge over I2C under the kernel lock (it hung the kernel, 2026-10-23).
+/// (base + counter) / rate is the Eagle second exactly and the remainder the ticks into it: nothing is rounded here.
+pub fn eagle_time() -> Option<(i64, u64, u64)> {
     let base = arc_u64(PREFS + 16);
     if base == 0 {
         return None;
     }
-    let tz = zone();
     let hz = freq();
     let t = base.wrapping_add(now());
-    Some(((t / hz) as i64 + tz, t % hz))
+    Some(((t / hz) as i64, t % hz, hz))
+}
+
+pub use ferros_tz::{civil_from_eagle, eagle_from_civil, Civil};
+
+/// The civil date and time now in the zone the device's base shows (`zone`), and the counter ticks into its second: what a clock's face draws.
+/// The zone's offset is added to Eagle seconds, and the calendar is read from the sum (ferros_tz `civil_from_eagle`, the one conversion from Eagle time to a calendar).
+/// None until the kernel has read the PMIC's clock.
+pub fn civil_now() -> Option<(Civil, u64)> {
+    let (eagle, ticks, _) = eagle_time()?;
+    Some((civil_from_eagle(eagle, zone()), ticks))
+}
+
+/// `civil_now`, or the Eagle epoch itself (1969-07-20 20:17:40, every reader's "no clock") until the kernel has read the PMIC's clock.
+pub fn civil_now_or_epoch() -> (Civil, u64) {
+    civil_now().unwrap_or((civil_from_eagle(0, 0), 0))
+}
+
+/// A date and time written in the device's base (tatau `date_time`): Eagle time `eagle` (oscillations) shown in a zone `offset` seconds east of UTC.
+/// tatau's interface, a crate of its own outside ferros, takes local seconds counted from 1970-01-01 for its calendar: the count is made here, from Eagle seconds plus the offset, for that one call and kept nowhere.
+pub fn date_time(w: &mut impl core::fmt::Write, f: tatau::Fmt, eagle: i64, offset: i64) -> core::fmt::Result {
+    let ops = EAGLE_OSCILLATIONS_PER_SECOND as i64;
+    let ns = (eagle.rem_euclid(ops) as i128 * 1_000_000_000 / ops as i128) as u32;
+    tatau::date_time(w, f, eagle.div_euclid(ops) + offset - eagle_from_civil(1970, 1, 1, 0, 0, 0), ns, eagle)
 }
 
 impl Facts {
@@ -2472,31 +2496,19 @@ pub fn alias(cap: u64) -> Option<[u8; 32]> {
     (r == 32).then_some(out)
 }
 
-/// UTC wall time: (seconds since 1970, the counter ticks into the current second, the counter's rate), or None until the kernel has read the PMIC's clock. `local_time` with the zone taken back out — for stamps that cross the network (Photon's eagle time).
-pub fn utc_time() -> Option<(i64, u64, u64)> {
-    let at = PREFS + 16;
-    let rd = |o: u64| arc_u64(at + o);
-    let base = rd(0);
-    if base == 0 {
-        return None;
-    }
-    let hz = freq();
-    let t = base.wrapping_add(now());
-    Some(((t / hz) as i64, t % hz, hz))
-}
-
 /// Eagle time's oscillations in one second: the hydrogen-1 hyperfine periods (vsf's `OSCILLATIONS_PER_SECOND`, the definition, kept here so this crate needs no vsf; a payload that has both checks they agree at build).
 pub const EAGLE_OSCILLATIONS_PER_SECOND: u64 = 1_420_407_826;
 
-/// The Eagle epoch (1969-07-20 20:17:40 UTC) in the wall clock's seconds since 1970 (vsf's `EAGLE_EPOCH_UNIX_SECS`).
-const EAGLE_EPOCH_UNIX: i128 = -14_182_940;
-
-/// Eagle time now, in oscillations, from the wall clock the kernel publishes (`utc_time`): the one conversion every process stamps its documents with (the kernel's settings.rs `eagle_now` is the same).
-/// 0, the Eagle epoch, until the kernel has read the PMIC's clock: the convention settings.rs uses for "no clock" (a document then says it was made at the epoch); never a counter.
-pub fn eagle_now() -> i64 {
-    let Some((secs, ticks, hz)) = utc_time() else { return 0 };
+/// Eagle time now, in oscillations, from the Eagle base the kernel publishes (`eagle_time`): what every process stamps its documents with (the kernel's settings.rs `eagle_now` is the same); None until the kernel has read the PMIC's clock.
+pub fn eagle_known() -> Option<i64> {
+    let (secs, ticks, hz) = eagle_time()?;
     let ops = EAGLE_OSCILLATIONS_PER_SECOND as i128;
-    ((secs as i128 - EAGLE_EPOCH_UNIX) * ops + ticks as i128 * ops / hz as i128) as i64
+    Some((secs as i128 * ops + ticks as i128 * ops / hz as i128) as i64)
+}
+
+/// `eagle_known`, or 0, the Eagle epoch, until the kernel has read the PMIC's clock: the convention settings.rs uses for "no clock" (a document then says it was made at the epoch); never a counter.
+pub fn eagle_now() -> i64 {
+    eagle_known().unwrap_or(0)
 }
 
 /// Write `value` under `key` in a Store capability's vault scope; true when the vault took it.

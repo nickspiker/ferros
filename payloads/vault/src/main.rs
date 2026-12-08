@@ -2139,15 +2139,11 @@ fn export_document(store: &mut St, doms: &[(&[u8], Domain)]) -> Option<Vec<u8>> 
     doc
 }
 
-/// Eagle time now, in oscillations (the kernel's settings.rs `eagle_now`, from the wall clock the kernel publishes): 0 until the kernel has read the PMIC's clock.
+/// Eagle time now, in oscillations (ferros_sys `eagle_now`, from the Eagle base the kernel publishes): 0 until the kernel has read the PMIC's clock.
 /// What every manifestus commit and every head and list document of the store is stamped with (docs/VSF-AUDIT.md P14, 2026-11-17; seconds since the boot until then, stamped as if they were Eagle time).
 /// The kernel reads the clock before the vault opens and publishes it at the service's start, before this process is spawned, so 0 here means the clock could not be read: the Eagle epoch, every reader's "no clock", never a made-up time. manifestus records the time and never compares it.
 fn eagle() -> i64 {
-    // The Eagle epoch (1969-07-20 20:17:40 UTC) in the wall clock's seconds.
-    const EPOCH_UNIX: i128 = -14_182_940;
-    let Some((secs, ticks, hz)) = ferros_sys::utc_time() else { return 0 };
-    let ops = vsf::OSCILLATIONS_PER_SECOND as i128;
-    ((secs as i128 - EPOCH_UNIX) * ops + ticks as i128 * ops / hz as i128) as i64
+    ferros_sys::eagle_now()
 }
 
 fn reply(out: &mut [u8], ret: u64, data: usize) -> usize {

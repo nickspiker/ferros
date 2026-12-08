@@ -1,4 +1,4 @@
-//! Time from the generic counter (monotonic) and the kernel's wall-clock base in the preferences block (UTC, once the kernel has read the PMIC's clock).
+//! Time from the generic counter (monotonic) and the kernel's Eagle base in the preferences block (Eagle time, once the kernel has read the PMIC's clock).
 
 use core::time::Duration;
 
@@ -36,8 +36,9 @@ pub fn sleep_until(deadline: u64) {
     sys::svc(sys::nr::SLEEP, deadline, 0, 0, 0, 0);
 }
 
-/// UTC now as (seconds since 1970, nanoseconds into the second), None until the kernel knows the wall clock. The base sits in the preferences block at arc offset G#FC0 + 16 (the kernel's PREF_WALL): base + counter = UTC ticks.
-pub fn wall() -> Option<(u64, u32)> {
+/// Eagle time now as (Eagle seconds, since 1969-07-20 20:17:40 UTC, and nanoseconds into the second), None until the kernel has read the clock.
+/// The base sits in the preferences block at arc offset G#FC0 + 16 (the kernel's PREF_WALL): Eagle seconds × the counter's rate − the counter, so base + counter = Eagle time in ticks.
+pub fn eagle() -> Option<(u64, u32)> {
     let at = sys::arc_base() + 0xFC0 + 16;
     let base = unsafe { core::ptr::read_volatile(at as *const u64) };
     if base == 0 {

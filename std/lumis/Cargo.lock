@@ -1368,6 +1368,7 @@ dependencies = [
  "ferros_gpuq",
  "ferros_mailbox",
  "ferros_theme",
+ "ferros_tz",
  "tatau",
 ]
 
@@ -1382,6 +1383,10 @@ dependencies = [
  "blake3",
  "vsf",
 ]
+
+[[package]]
+name = "ferros_tz"
+version = "0.1.0"
 
 [[package]]
 name = "fiat-crypto"

@@ -1,4 +1,6 @@
-//! `Instant` from the generic counter; `SystemTime` from the kernel's UTC base once it has read the PMIC's clock, and until then seconds since the counter started (a device whose clock is not yet set: 1970 plus uptime, which is what a Unix box without an RTC says too).
+//! `Instant` from the generic counter; `SystemTime` is Eagle time, the duration since the Eagle epoch (1969-07-20 20:17:40 UTC), from the kernel's Eagle base once it has read the PMIC's clock.
+//! Rust's API names one other instant, `UNIX_EPOCH`, and it is that instant as Eagle time: the only place this target says where 1970 falls, and only because std's interface defines the constant.
+//! Until the clock is read, `now` is `UNIX_EPOCH` plus the time since the counter started (a device whose clock is not yet set says what a box without an RTC says), so a program's `duration_since(UNIX_EPOCH)` never fails for want of a clock.
 
 use crate::time::Duration;
 
@@ -8,7 +10,8 @@ pub struct Instant(Duration);
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub struct SystemTime(Duration);
 
-pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(0));
+/// 1970-01-01 00:00:00 UTC as Eagle time: 164 days and 13340 seconds after the Eagle epoch (ferros_tz `eagle_from_civil(1970, 1, 1, 0, 0, 0)`, tested there).
+pub const UNIX_EPOCH: SystemTime = SystemTime(Duration::from_secs(164 * 86_400 + 13_340));
 
 impl Instant {
     pub fn now() -> Instant {
@@ -34,9 +37,9 @@ impl SystemTime {
     pub const MIN: SystemTime = SystemTime(Duration::ZERO);
 
     pub fn now() -> SystemTime {
-        match ferros_rt::time::wall() {
+        match ferros_rt::time::eagle() {
             Some((secs, nanos)) => SystemTime(Duration::new(secs, nanos)),
-            None => SystemTime(ferros_rt::time::duration(ferros_rt::time::now())),
+            None => SystemTime(UNIX_EPOCH.0 + ferros_rt::time::duration(ferros_rt::time::now())),
         }
     }
 

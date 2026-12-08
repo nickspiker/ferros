@@ -1206,10 +1206,10 @@ fn batch_has_camera(m: &[u8]) -> bool {
 
 /// The time of day as the console's corner circle writes it, from local wall time, into `text`; returns its length. Decimal: twelve-hour h:mm:ss (the hour without a leading zero, 12 at noon and midnight). Dozenal: the day in twelfths four places deep (the dozenal hour, its twelfth, the 50 s unit, its twelfth), from the hour down, without trailing zils (owner: noon is Lun, not Lun:Zil:Zil:Zil), each place one of tatau's glyphs (U+0010 to U+001B). Hex (owner, 2026-11-10: the time follows the base): the seconds since midnight in hex, linear.
 fn time_text(text: &mut [u8; 32]) -> usize {
-    let (secs, sub) = ferros_sys::local_time().unwrap_or((0, 0));
+    let (civil, sub) = ferros_sys::civil_now_or_epoch();
     let hz = freq() as i64;
     // Ticks of the counter since local midnight.
-    let t = secs.rem_euclid(86400) * hz + sub as i64;
+    let t = civil.second_of_day as i64 * hz + sub as i64;
     let mut n = 0;
     let mut put = |c: char, n: &mut usize| {
         let mut b = [0u8; 4];
@@ -6217,9 +6217,10 @@ struct Cal {
 fn calendar() -> Cal {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let (secs, sub) = ferros_sys::local_time().unwrap_or((0, 0));
-    let dayf = (secs.rem_euclid(86400) as f32 + sub as f32 / freq() as f32) * (1.0 / 86400.0);
-    let (year, m, d, wd) = tatau::civil_from_days(secs.div_euclid(86400));
+    let (civil, sub) = ferros_sys::civil_now_or_epoch();
+    let dayf = (civil.second_of_day as f32 + sub as f32 / freq() as f32) * (1.0 / 86400.0);
+    // Months counted from 0 here, the weekday from Monday.
+    let (year, m, d, wd) = (civil.year, civil.month - 1, civil.day, civil.weekday);
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     // Months counted from 0: February 1, April 3, June 5, September 8, November 10.
     let dim = match m {

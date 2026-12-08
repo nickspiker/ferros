@@ -2445,7 +2445,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     let clock = rtc::sync_early();
     if link_up {
         flashlog::line(&match clock {
-            Ok(unix) => alloc::format!("wall clock read before the vault opens: A#{unix} s past 1970 (UTC), stamped as Eagle time"),
+            Ok(eagle) => alloc::format!("wall clock read before the vault opens: Eagle second A#{eagle}"),
             Err(e) => alloc::format!("wall clock NOT read before the vault opens (G#{e:X}): its commits are stamped 0, the Eagle epoch, until the service reads it"),
         });
     }

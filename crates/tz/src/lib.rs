@@ -2,8 +2,53 @@
 //!
 //! The grammar (POSIX.1-2017 8.3, with tzdata's extensions): `std offset [dst [offset] [,start[/time],end[/time]]]`. A name is three or more letters, or anything in angle brackets (`<+0530>`). An offset is `[+-]hh[:mm[:ss]]`, west of UTC positive (so `PST8` is eight hours behind). A daylight name with no offset is one hour ahead of standard. A date is `Mm.w.d` (month, week 1-5 where 5 is the last, weekday 0 Sunday), `Jn` (day 1-365, February 29 never counted) or `n` (day 0-365, counting it). A time defaults to 02:00 and may be negative or past 24 h (tzdata's extension). A rule with a daylight name but no dates is not one tzdata writes, and is refused.
 //!
+//! Time is Eagle time thruout (owner, 2026-12-08: "we should have a kernel function that does the ET conversion on the spot up front and nothing ever sees it. Then we can apply our offsets by applying their conversion to ET as well."): an instant is Eagle seconds, the seconds since 1969-07-20 20:17:40 UTC, and a zone's offset is added to Eagle seconds.
+//! The civil calendar meets Eagle time in two functions here and nowhere else: [`eagle_from_civil`] (the kernel's read of the RTC, and the edge of any protocol that names its own epoch as a date) and [`civil_from_eagle`] (what a clock shows).
+//! Both count UTC's civil seconds by a fixed offset, a day always 86400 seconds, as vsf's own conversion does: no leap-second table, so a leap second is not counted and the second after one carries the same Eagle second the RTC's civil reading gives.
+//! Days inside are counted from the Eagle epoch's own day, 1969-07-20, a Sunday.
+//!
 //! All integer, seconds and days, no heap: the kernel uses it.
 #![no_std]
+
+/// The seconds in a civil day.
+const DAY: i64 = 86_400;
+/// How far into its day the Eagle epoch falls: 20:17:40.
+const EPOCH_SECOND_OF_DAY: i64 = 20 * 3600 + 17 * 60 + 40;
+
+/// Eagle seconds of a civil UTC date and time (month 1-12, day 1-31): the one conversion from a calendar to Eagle time.
+/// The Eagle epoch, 1969-07-20 20:17:40, is 0.
+pub const fn eagle_from_civil(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+    days_from_civil(year, month, day) * DAY + (hour * 3600 + minute * 60 + second) as i64 - EPOCH_SECOND_OF_DAY
+}
+
+/// A civil date and time, for a clock's face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Civil {
+    pub year: i64,
+    /// 1-12.
+    pub month: u32,
+    /// 1-31.
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    /// 0 Monday to 6 Sunday.
+    pub weekday: u32,
+    /// Seconds into the day, 0 to 86399.
+    pub second_of_day: u32,
+    /// The day's number, counted from the Eagle epoch's day (1969-07-20 is 0): for a face that counts days.
+    pub day_number: i64,
+}
+
+/// The civil date and time of Eagle second `eagle` in a zone `offset` seconds east of UTC (0: UTC): the one conversion from Eagle time to a calendar.
+pub const fn civil_from_eagle(eagle: i64, offset: i64) -> Civil {
+    let local = eagle + offset + EPOCH_SECOND_OF_DAY;
+    let (day_number, second_of_day) = (local.div_euclid(DAY), local.rem_euclid(DAY) as u32);
+    let (year, month, day) = civil_from_days(day_number);
+    // Day 0 was a Sunday.
+    let weekday = (day_number + 6).rem_euclid(7) as u32;
+    Civil { year, month, day, hour: second_of_day / 3600, minute: second_of_day / 60 % 60, second: second_of_day % 60, weekday, second_of_day, day_number }
+}
 
 /// A zone's rule: its standard offset east of UTC in seconds, and, if it keeps daylight time, the daylight offset and the year's two changes (each in local time: the start in standard time, the end in daylight time, as POSIX says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +75,7 @@ pub enum Date {
     Julian0(u16),
 }
 
-/// The offsets in effect at an instant: standard and legal, east of UTC in seconds, and the next instant (Unix seconds, UTC) the legal one changes, None for a zone with no daylight time.
+/// The offsets in effect at an instant: standard and legal, east of UTC in seconds, and the next instant (Eagle seconds) the legal one changes, None for a zone with no daylight time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Now {
     pub standard: i32,
@@ -66,15 +111,16 @@ impl Rule {
         Some(Rule { std, dst: Some(Daylight { offset: off, start, end }) })
     }
 
-    /// The offsets at `t` (Unix seconds, UTC), and the next change.
+    /// The offsets at `t` (Eagle seconds), and the next change (Eagle seconds).
     pub fn at(&self, t: i64) -> Now {
         let Some(d) = self.dst else { return Now { standard: self.std, legal: self.std, next: None } };
         // The changes of the year t falls in (by standard time) and of the next, in UTC: the start counted from standard time, the end from daylight time.
-        let year = civil_from_days((t + self.std as i64).div_euclid(86400)).0;
+        let year = civil_from_eagle(t, self.std as i64).year;
         let changes = |y: i64| -> (i64, i64) {
-            let s = days_from_civil(y, 1, 1) + day_of_year(y, d.start.0) as i64;
-            let e = days_from_civil(y, 1, 1) + day_of_year(y, d.end.0) as i64;
-            (s * 86400 + d.start.1 as i64 - self.std as i64, e * 86400 + d.end.1 as i64 - d.offset as i64)
+            let new_year = eagle_from_civil(y, 1, 1, 0, 0, 0);
+            let s = new_year + day_of_year(y, d.start.0) as i64 * DAY;
+            let e = new_year + day_of_year(y, d.end.0) as i64 * DAY;
+            (s + d.start.1 as i64 - self.std as i64, e + d.end.1 as i64 - d.offset as i64)
         };
         // Every change near t, in order: the year before, this year and the next, so a southern zone (daylight across New Year) and an instant near either end are both covered.
         let mut evs = [(0i64, false); 6];
@@ -199,8 +245,8 @@ fn day_of_year(y: i64, d: Date) -> u32 {
         Date::Julian1(n) => n as u32 - 1 + (leap(y) && n > 59) as u32,
         Date::Mwd(m, w, wd) => {
             let first = days_from_civil(y, m as u32, 1);
-            // 1970-01-01 was a Thursday (4).
-            let first_wd = (first + 4).rem_euclid(7) as u32;
+            // Day 0, 1969-07-20, was a Sunday (0).
+            let first_wd = first.rem_euclid(7) as u32;
             let mut day = (wd as u32 + 7 - first_wd) % 7 + (w as u32 - 1) * 7;
             let len = month_len(y, m as u32);
             while day >= len {
@@ -219,27 +265,27 @@ fn month_len(y: i64, m: u32) -> u32 {
     }
 }
 
-/// Days since 1970-01-01 of a civil date (month 1-12), Howard Hinnant's days-from-civil.
-pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+/// The day number of a civil date (month 1-12), counted from the Eagle epoch's day (1969-07-20 is 0): Howard Hinnant's days-from-civil, which counts from 0000-03-01, 719303 days before.
+const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
     let mp = (m + 9) % 12;
     let doy = (153 * mp as u64 + 2) / 5 + d as u64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+    era * 146_097 + doe as i64 - 719_303
 }
 
-/// The civil date (year, month 1-12, day) of days since 1970-01-01.
-pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
+/// The civil date (year, month 1-12, day) of a day number counted from the Eagle epoch's day.
+const fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_303;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
     (yoe as i64 + era * 400 + (m <= 2) as i64, m, d)
 }
 
@@ -266,7 +312,7 @@ pub enum Source {
     Position,
 }
 
-/// The zone a clue names at `t` (Unix seconds, UTC), as Android picks one from NITZ and the MCC, then the position: the index into `zones`, and what named it.
+/// The zone a clue names at `t` (Eagle seconds), as Android picks one from NITZ and the MCC, then the position: the index into `zones`, and what named it.
 ///
 /// - The pool: the zones of the network's country whose rule gives the network's offset now, and its daylight flag too when it gave one; failing that the offset alone; failing that (an offset none of the country's zones keeps) the country alone. With no country, every zone.
 /// - With a position: the pool's zone whose principal place is nearest. Until zone regions exist (timezone-boundary-builder's licence is the owner's call) this is the fallback: a place near a border can be nearer another zone's principal place than its own.
@@ -347,8 +393,64 @@ pub fn sin_q30(lat: i64) -> i64 {
 mod tests {
     use super::*;
     const H: i32 = 3600;
-    fn utc(y: i64, m: u32, d: u32, h: i64) -> i64 {
-        days_from_civil(y, m, d) * 86400 + h * 3600
+    /// Eagle seconds of a UTC date and hour.
+    fn utc(y: i64, m: u32, d: u32, h: u32) -> i64 {
+        eagle_from_civil(y, m, d, h, 0, 0)
+    }
+
+    #[test]
+    fn civil_to_eagle_known_instants() {
+        // The Eagle epoch itself.
+        assert_eq!(eagle_from_civil(1969, 7, 20, 20, 17, 40), 0);
+        assert_eq!(eagle_from_civil(1969, 7, 20, 20, 17, 39), -1);
+        // The start of 1970: 164 whole days and the 13340 s left of the epoch's day after it.
+        assert_eq!(eagle_from_civil(1970, 1, 1, 0, 0, 0), 164 * 86_400 + 13_340);
+        assert_eq!(eagle_from_civil(1970, 1, 1, 0, 0, 0), 14_182_940);
+        // A date in 2026, and a leap day.
+        assert_eq!(eagle_from_civil(2026, 12, 8, 0, 0, 0), 1_810_870_940);
+        assert_eq!(eagle_from_civil(2024, 2, 29, 12, 0, 0), 1_723_390_940);
+        assert_eq!(eagle_from_civil(2024, 3, 1, 0, 0, 0) - eagle_from_civil(2024, 2, 28, 0, 0, 0), 2 * 86_400);
+        assert_eq!(eagle_from_civil(2026, 3, 1, 0, 0, 0) - eagle_from_civil(2026, 2, 28, 0, 0, 0), 86_400);
+    }
+
+    #[test]
+    fn eagle_to_civil() {
+        let at = |y, mo, d, h, mi, s, wd| {
+            let c = civil_from_eagle(eagle_from_civil(y, mo, d, h, mi, s), 0);
+            assert_eq!((c.year, c.month, c.day, c.hour, c.minute, c.second, c.weekday), (y, mo, d, h, mi, s, wd));
+            assert_eq!(c.second_of_day, h * 3600 + mi * 60 + s);
+        };
+        // The epoch was a Sunday (6), the start of 1970 a Thursday (3), 2024's leap day a Thursday, 2026-12-08 a Tuesday (1).
+        at(1969, 7, 20, 20, 17, 40, 6);
+        at(1970, 1, 1, 0, 0, 0, 3);
+        at(2024, 2, 29, 12, 0, 0, 3);
+        at(2026, 12, 8, 23, 59, 59, 1);
+        assert_eq!(civil_from_eagle(0, 0).day_number, 0);
+        // Before the epoch, and across it.
+        at(1969, 7, 20, 0, 0, 0, 6);
+        at(1969, 7, 19, 23, 59, 59, 5);
+        at(1900, 3, 1, 6, 30, 0, 3);
+        // Every day for four centuries round the epoch goes there and back, each a day after the last.
+        let mut t = eagle_from_civil(1800, 1, 1, 0, 0, 0);
+        let mut n = civil_from_eagle(t, 0).day_number;
+        while t < eagle_from_civil(2200, 1, 1, 0, 0, 0) {
+            let c = civil_from_eagle(t, 0);
+            assert_eq!(eagle_from_civil(c.year, c.month, c.day, c.hour, c.minute, c.second), t);
+            assert_eq!(c.day_number, n);
+            t += 86_400;
+            n += 1;
+        }
+    }
+
+    #[test]
+    fn offsets_apply_to_eagle_time() {
+        // 2026-12-08 03:30 UTC is the evening of the 7th, a Monday, eight hours west, and 09:00 on the 8th at +05:30.
+        let t = eagle_from_civil(2026, 12, 8, 3, 30, 0);
+        let west = civil_from_eagle(t, -8 * 3600);
+        assert_eq!((west.year, west.month, west.day, west.hour, west.minute, west.weekday), (2026, 12, 7, 19, 30, 0));
+        let east = civil_from_eagle(t, 5 * 3600 + 30 * 60);
+        assert_eq!((east.day, east.hour, east.minute, east.weekday), (8, 9, 0, 1));
+        assert_eq!(west.day_number + 1, east.day_number);
     }
 
     #[test]
@@ -362,6 +464,8 @@ mod tests {
         assert_eq!(r.at(utc(2026, 11, 1, 8)).legal, -7 * H);
         assert_eq!(r.at(utc(2026, 11, 1, 9)).legal, -8 * H);
         assert_eq!(r.at(utc(2026, 11, 10, 20)), Now { standard: -8 * H, legal: -8 * H, next: Some(utc(2027, 3, 14, 10)) });
+        // The same next change as the Eagle second it is.
+        assert_eq!(r.at(1_810_870_940).next, Some(1_819_201_340));
     }
 
     #[test]

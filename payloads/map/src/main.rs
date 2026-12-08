@@ -5277,11 +5277,7 @@ impl Map {
                             when.s("-");
                         } else {
                             // Eagle time to the wall clock in the zone, for the eye only (tatau writes it in the device's base; hex shows the Eagle stamp itself).
-                            const EPOCH_UNIX: i64 = -14_182_940;
-                            let ops = ferros_kist::vsf::OSCILLATIONS_PER_SECOND as i64;
-                            let secs = t.added.div_euclid(ops) + EPOCH_UNIX + ferros_sys::zone();
-                            let ns = (t.added.rem_euclid(ops) as i128 * 1_000_000_000 / ops as i128) as u32;
-                            let _ = tatau::date_time(&mut when, f, secs, ns, t.added);
+                            let _ = ferros_sys::date_time(&mut when, f, t.added, ferros_sys::zone());
                         }
                         fact(b, &mut y, name.as_str(), when.as_str());
                         // Whether this device opens to it: its own wrap made here (at the first sync after an attest here), or not yet; a wrap of this device's own that the person's list does not name, said so.
@@ -5339,16 +5335,14 @@ impl Map {
                 // The clock (docs/RADIO-CONTROLS.md): the time here and at UTC in the device's base, the zone and its knob, and where the time comes from.
                 let f = ferros_sys::numbers(Style::Glyphs);
                 let zone = ferros_sys::zone();
-                match ferros_sys::local_time() {
-                    Some((secs, ticks)) => {
-                        let ns = (ticks * 1_000_000_000 / freq()) as u32;
-                        let eagle = ferros_detail::eagle_now();
+                match ferros_sys::eagle_known() {
+                    Some(eagle) => {
                         let mut l = Line::new();
-                        let _ = tatau::date_time(&mut l, f, secs, ns, eagle);
+                        let _ = ferros_sys::date_time(&mut l, f, eagle, zone);
                         b.text(cx, y, (uu(3, 2)) as u16, white(), 1, l.as_str());
                         y += uu(3, 1);
                         let mut l = Line::new();
-                        let _ = tatau::date_time(&mut l, f, secs - zone, ns, eagle);
+                        let _ = ferros_sys::date_time(&mut l, f, eagle, 0);
                         fact(b, &mut y, tr(Msg::AtUtc), l.as_str());
                     }
                     None => {
@@ -9083,7 +9077,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let hz = freq();
         let t = now();
         let into = match page {
-            "clock" if open => Some(ferros_sys::local_time().unwrap_or(((t / hz) as i64, t % hz))),
+            "clock" if open => Some(ferros_sys::eagle_time().map_or(((t / hz) as i64, t % hz), |(secs, sub, _)| (secs + ferros_sys::zone(), sub))),
             "about" if open => Some(((t / hz) as i64, t % hz)),
             _ => None,
         };

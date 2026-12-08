@@ -284,14 +284,13 @@ struct State {
     script_sent: u32,
 }
 
-/// GPS time now from the wall clock in the preferences block (payloads/gps `gps_ms_now`): milliseconds since 1980-01-06, UTC + 18 leap seconds; None before the kernel has the time.
+/// GPS time now from Eagle time (payloads/gps `gps_ms_now`): milliseconds since 1980-01-06, UTC + 18 leap seconds; None before the kernel has the time.
 fn gps_ms_now() -> Option<u64> {
-    let base = unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + ferros_sys::PREFS + 16) as *const u64) };
-    if base == 0 {
-        return None;
-    }
-    let (f, t) = (freq(), base.wrapping_add(now()));
-    Some((t / f * 1000 + t % f * 1000 / f).checked_sub(315_964_800_000)? + 18_000)
+    // GPS's own epoch, the edge of its protocol: 1980-01-06 00:00:00 UTC as an Eagle second, and the 18 leap seconds GPS time has run ahead of UTC since 2017.
+    const GPS_EPOCH_EAGLE: i64 = ferros_sys::eagle_from_civil(1980, 1, 6, 0, 0, 0);
+    let (eagle, ticks, hz) = ferros_sys::eagle_time()?;
+    // The kernel's clock is the RTC's, whose year is 2000 or later, so the difference is positive.
+    Some(((eagle - GPS_EPOCH_EAGLE) * 1000) as u64 + ticks * 1000 / hz + 18_000)
 }
 
 /// The script's record at `script_at`: its word, where its bytes start, their length; None at the play's end.
@@ -807,7 +806,7 @@ fn rough_place(last: Option<(i32, i32, Option<i64>)>, zone: Option<(i32, i32)>) 
     let mut c = [Circle { lat: 0., lon: 0., radius: 0. }; 2];
     let mut n = 0;
     if let Some((lat, lon, when)) = last {
-        let age = when.filter(|_| ferros_sys::utc_time().is_some()).map(|w| (ferros_sys::eagle_now() - w) as f64 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as f64);
+        let age = when.zip(ferros_sys::eagle_known()).map(|(w, t)| (t - w) as f64 / ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as f64);
         c[n] = last_fix(lat as f64 * UNIT_RAD, lon as f64 * UNIT_RAD, None, age);
         n += 1;
     }
@@ -820,7 +819,7 @@ fn rough_place(last: Option<(i32, i32, Option<i64>)>, zone: Option<(i32, i32)>) 
 
 /// The fix kept as it changes (every change hits disk), as payloads/gps keeps it.
 fn keep_last(g: u64, s: &State) {
-    let when = ferros_sys::utc_time().map(|_| ferros_sys::eagle_now() - (now().wrapping_sub(s.fix_at) as i128 * ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128 / freq() as i128) as i64);
+    let when = ferros_sys::eagle_known().map(|t| t - (now().wrapping_sub(s.fix_at) as i128 * ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i128 / freq() as i128) as i64);
     let Some(doc) = ferros_kept::gps::build(s.fix.lat, s.fix.lon, when, ferros_sys::eagle_now()) else {
         console(g, b"gps: the last fix was not kept: its document did not build\n");
         return;

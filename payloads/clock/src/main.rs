@@ -51,11 +51,11 @@ struct Time {
     widest: &'static str,
 }
 
-/// The time now, from local wall time to the counter's tick (ferros_sys::local_time), in the person's base; `large` the circle has room for six dozenal places.
+/// The time now, the civil time of day in the zone to the counter's tick (ferros_sys::civil_now_or_epoch), in the person's base; `large` the circle has room for six dozenal places.
 fn time(large: bool) -> Time {
-    let (secs, sub) = ferros_sys::local_time().unwrap_or((0, 0));
+    let (civil, sub) = ferros_sys::civil_now_or_epoch();
     let hz = ferros_sys::freq() as i64;
-    let t = secs.rem_euclid(86400) * hz + sub as i64;
+    let t = civil.second_of_day as i64 * hz + sub as i64;
     let frac = |p: i64| (t % p) as f32 / p as f32;
     let base = ferros_sys::device_base() & 0x7F;
     let mut out = Time { rings: [NO_RING; 6], n: 3, text: [0; 32], len: 0, pm: None, widest: "00:00:00" };

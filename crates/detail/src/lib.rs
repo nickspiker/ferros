@@ -65,13 +65,9 @@ fn schema(link: u64) -> Option<SectionSchema> {
     Some(s)
 }
 
-/// Eagle time now in oscillations, from the wall clock the kernel hands every process (0 before it has read the PMIC's clock: the document then says it was made at the epoch).
+/// Eagle time now in oscillations, from the Eagle base the kernel hands every process (ferros_sys `eagle_now`; 0 before it has read the PMIC's clock: the document then says it was made at the epoch).
 pub fn eagle_now() -> i64 {
-    // Unix seconds at the Eagle epoch (1969-07-20 20:17:40 UTC).
-    const EPOCH_UNIX: i128 = -14_182_940;
-    let Some((secs, ticks, hz)) = ferros_sys::utc_time() else { return 0 };
-    let ops = vsf::OSCILLATIONS_PER_SECOND as i128;
-    ((secs as i128 - EPOCH_UNIX) * ops + ticks as i128 * ops / hz as i128) as i64
+    ferros_sys::eagle_now()
 }
 
 /// The document for link `link` with these fields (a name its schema does not have, or a value of the wrong type, refuses the whole document: None).

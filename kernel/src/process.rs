@@ -3043,7 +3043,7 @@ fn set_pref_locked(index: usize, value: u8) {
     write_pref_all(index, value);
 }
 
-/// Bytes 16-31 of the preferences block: the wall clock's base (unix seconds × counter frequency − the counter, u64 LE; 0 = not read yet) and the time zone (seconds east of UTC, i64 LE), so a process reads the time from its own memory and counter with no syscall (rtc.rs; ferros_sys::local_time). Set by the kernel when either changes.
+/// Bytes 16-31 of the preferences block: the wall clock's base (Eagle seconds × counter frequency − the counter, u64 LE; 0 = not read yet) and the time zone (seconds east of UTC, i64 LE), so a process reads the time from its own memory and counter with no syscall (rtc.rs; ferros_sys::eagle_time). Set by the kernel when either changes.
 pub const PREF_WALL: usize = 16;
 pub fn set_wall(base: u64, tz: i64) {
     let mut b = [0u8; 16];

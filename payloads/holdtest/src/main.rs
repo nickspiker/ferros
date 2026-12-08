@@ -76,10 +76,7 @@ macro_rules! say {
 
 /// Eagle time now, in oscillations (as the vault process reads it): 0 until the kernel has the wall clock.
 fn eagle() -> i64 {
-    const EPOCH_UNIX: i128 = -14_182_940;
-    let Some((secs, ticks, hz)) = ferros_sys::utc_time() else { return 0 };
-    let ops = vsf::OSCILLATIONS_PER_SECOND as i128;
-    ((secs as i128 - EPOCH_UNIX) * ops + ticks as i128 * ops / hz as i128) as i64
+    ferros_sys::eagle_now()
 }
 
 fn ms(t: u64) -> u64 {

@@ -238,7 +238,7 @@ pub fn step(store: &mut Option<crate::vault_boot::ShimStore>) {
     if !CLUE.load(Ordering::Acquire) || !ruling().auto {
         return;
     }
-    let Some(now) = crate::rtc::utc_now() else { return };
+    let Some(now) = crate::rtc::eagle_seconds() else { return };
     CLUE.store(false, Ordering::Release);
     let changed = crate::process::with_lock(|| {
         let Some(t) = (unsafe { (*(&raw const TABLE)).as_ref() }) else { return false };
