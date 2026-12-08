@@ -199,6 +199,10 @@ Not tried on a device.
 Mahere cd2fc30 (0.7.35) does build against this tree (tools/mahere-build.sh, its output turned to a scratch directory): an image of A#35895912 bytes, never run.
 A capsule of it was not made here: a native capsule is signed by `ferros-bridge capsule` (tools/mahere-kist.sh), and this session was told to run no bridge.
 What is left is one run for a session that may: `tools/mahere-kist.sh` up to its capsule (the owner's developer key, Mahere's own version), `kistcat entry`, the capsule and entry to Mahere's host, `kistcat warrant` and the warrant to the `kists` bucket, `kistcat publish`.
+That run was made twice on 2026-12-08, after the lines above were written.
+Mahere 0.7.35 (G#7.23, `278f4be5…85c2`, from mahere cd2fc30) was listed in the morning with its capsule, entry and warrant.
+Mahere 0.7.36 (G#7.24, `88be437d…968a`, A#35944044 bytes, from mahere bfe5671) was listed later the same day by the Mahere session, on the owner's word there, with the same chain; it reported the capsule, entry and warrant fetched back whole and the directory verifying.
+Neither has run on a device: the listed build is 0.7.36, and the Deck offers "Update" over 0.7.35 and 0.7.9 alike.
 
 **What the page offers, from the code** (payloads/map main.rs, the Deck page; stower.rs `update_for`; ferros_kist `update_of`; payloads/kists `stow`, `unstow`, `restore`):
 
