@@ -113,3 +113,38 @@ Open, for the owner:
 1. **A broken download starts over.** The stower asks for no byte range and keeps nothing of a capsule that broke; the host answers ranges.
 2. **PHONE_ACTIVE has no interrupt line** in the driver's grants (the kernel adds the MSI and CP2AP_WAKEUP): the fall is seen at the next service pass, every 2 s with the screen on and up to 64 s in the dark, and a fall and rise inside that is missed. A wakeup the CP leaves unanswered is counted and said, and ends nothing.
 3. **Why the CP crashed.** The next one leaves "PHONE_ACTIVE fell with the service online" in the flash log: whether the link was suspended, how long after the last suspend or resume, and whether frames waited in the rings.
+
+## The Pro's A#14 capsules on kists.fgtw.org (2026-12-07, the owner: "publish all!")
+
+The restore is by content address: a job is one capsule's BLAKE3 from the person's list, and no source is asked for a newer build of the same kist (payloads/kists `restore`, `restore_pass`).
+So what the host must serve is the very bytes that were stowed.
+The A#14 addresses were read from the Pro's log (their first four bytes in the icon pass, in the list's order) and every VSF file on the development box was hashed against them.
+
+| kist | capsule | code | found at | on kists.fgtw.org now |
+|---|---|---|---|---|
+| Keep G#0 | `1952133f…7b99` | masked | toka/tests/apk/keep/build | not published, see below |
+| Depth G#B | `3aa39550…68a8` | masked | target/kists | capsule, entry, listed |
+| Kuaha G#2.1 | `ceceab9a…b9e2` | native, the ferros key's own | target/kists/warranted/published | there before: capsule, entry, listed |
+| Tide G#E | `686a77d0…493b` | masked | target/kists | capsule, entry, listed |
+| Timer G#B | `6e4a87c2…b837` | masked | target/kists | capsule, entry, listed |
+| Thermometer G#B | `e9ff8102…83fa` | masked | target/kists | capsule, entry, listed |
+| GPS G#B | `d773b3f6…5854` | masked | target/kists | capsule, entry, listed |
+| Lumis G#2.6C | `cfc5f87b…4a31` | native | target/farm/lumis-target | capsule, entry, warrant, listed |
+| Mahere | `09ef0bef…` | native | nowhere on the box | nothing: its whole address is not known here |
+| Cal G#1B | `2df2f30a…68b7` | masked | target/kists | capsule, entry, listed |
+| basecalc | `73291598…` | native | nowhere on the box | nothing: its whole address is not known here |
+| Assay G#0 | `a43c2e06…a4bf` | native | assay/target | capsule, entry, warrant, listed |
+| Aemulus G#0 | `74b30a14…f27d` | native | genesis-kist/target | capsule, entry, warrant (the directory lists Aemulus G#2, the newer) |
+| Photon G#A0.1 | `e1656db0…5e4b` | native | target/photon.capsule.vsf | capsule, entry, warrant (the directory lists Photon G#A2.0, the newer) |
+
+- **How:** each entry made with `kistcat entry` under its capsule's own developer key naming `http://kists.fgtw.org` as its host, the capsule put at `capsules/<blake3>.vsf` with wrangler, the entry appended with `kistcat publish` (the two older than the directory's entry were refused by the append, as it should, and put at `capsules/<blake3>.entry.vsf` by hand), and for each native kist `kistcat warrant` under the ferros key and its warrant put at `capsules/<blake3>.warrant.vsf`.
+All of them are on the `kists` bucket, the owner's own kists too, since that host was the one this publish was for; holdmyoscilloscope holds none of them.
+- **Checked from the host as the device fetches:** each capsule whole by its BLAKE3 with the hash right, a byte range answered 206, each entry and warrant byte for byte as signed, `kistcat verify` on the directory (A#16 kists, every entry verifying).
+- **The warrants of 2026-12-07's first set cover none of these.** They name the builds the directory listed (Mahere G#7.9, Lumis G#2.4D, Aemulus G#2, Photon G#A2.0 and G#9F.2, basecalc G#3.3), and the list names other builds of all five.
+- **Mahere and basecalc cannot come back by restore:** the builds the list names were written over by later builds and no copy is on the box, so there is nothing to publish and nothing to warrant.
+A fleet device that still holds them would serve the bytes, but a production stow of native code needs the warrant, which is made from the capsule's file.
+The way forward is the owner's tap: Mahere G#7.9 (`506ea08e…92ae`, on holdmyoscilloscope with its warrant) and basecalc G#3.3 (`dcff4114…6274`, published now with its entry beside its warrant) are in the directory, and a Stow or Update of each from the pandok on an attested device writes the new address into the person's list, which the fleet then follows.
+The pandok offers Update only when the listed version is newer than the one stowed (ferros_kist `update_of`); if the list already says the same version under another address, `ferros send` of the published capsule is the other way.
+- **Keep is held back:** its capsule is Google's Keep APK compiled by toka (A#120280842 bytes, signed with the ferros key), and putting it on a public host is giving out Google's program.
+The file is there and its address matches; publishing it is one `wrangler r2 object put` once the owner says that is meant.
+- **The directory moved with this:** Lumis's listed build went from G#2.4D to G#2.6C, and Depth, Timer, GPS, Cal, Assay and basecalc are listed for the first time, so other devices' pandok offers them.
