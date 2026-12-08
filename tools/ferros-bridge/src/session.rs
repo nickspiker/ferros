@@ -20,6 +20,7 @@ use fgtw::bridge::Verdict;
 use fgtw::client::{FgtwResponse, FgtwTransport};
 use fgtw::fleet::MembershipBlob;
 use fgtw::pq::{FleetSigner, SigningBundle};
+use fgtw::roots::Roots;
 use photon_core::pt::{self, Addr, Event, Pt};
 use std::io::Write;
 
@@ -107,18 +108,7 @@ fn make_device_key() -> Result<SigningBundle, String> {
     Ok(signer)
 }
 
-/// What an attest on this computer yields: the identity's roots. In memory only; overwritten when dropped.
-struct Roots {
-    identity_seed: [u8; 32],
-    handle_proof: [u8; 32],
-}
-impl Drop for Roots {
-    fn drop(&mut self) {
-        wipe(&mut self.identity_seed);
-    }
-}
-
-/// THE ATTEST, the one place a typed handle becomes the identity's roots (FLEET-SESSION.md section 5): the handle read from the terminal, the identity seed and the handle proof derived as every device derives them (ihi).
+/// THE ATTEST, the one place a typed handle becomes the identity's roots (FLEET-SESSION.md section 5): the handle read from the terminal, the identity seed and the handle proof derived by fgtw's own function (`fgtw::roots::Roots::from_handle`, the seed overwritten when the roots are dropped).
 /// This is the piece the owner's identity sketch replaces (fgtw IDENTITY.md: the handle a key in a lookup table that returns an identity key which never changes): everything after it takes `Roots` and never sees a handle.
 /// The handle is shown as it is typed (a handle is not a password), held only for the derivation, and overwritten.
 fn attest() -> Result<Roots, String> {
@@ -128,7 +118,7 @@ fn attest() -> Result<Roots, String> {
     std::io::BufRead::read_line(&mut std::io::BufReader::new(&tty), &mut line).map_err(|e| e.to_string())?;
     // The line's end is the terminal's, not the handle's; every other character is the handle's own (a space is a character of it).
     let handle = line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).unwrap_or(&line);
-    let roots = if handle.is_empty() { None } else { Some(Roots { identity_seed: *ihi::handle_to_hash(handle).as_bytes(), handle_proof: *ihi::handle_to_proof(handle).as_bytes() }) };
+    let roots = if handle.is_empty() { None } else { Some(Roots::from_handle(handle)) };
     // SAFETY: the bytes are overwritten with zeros, which are valid UTF-8, and the string is dropped at once.
     wipe(unsafe { line.as_bytes_mut() });
     roots.ok_or_else(|| "no handle typed".to_string())

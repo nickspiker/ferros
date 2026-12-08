@@ -12,11 +12,8 @@ use alloc::vec::Vec;
 use vsf::file_format::VsfHeader;
 use vsf::VsfType;
 
-/// The bridge's own documents, by the section names fgtw's bridge.rs gives them.
-pub const HELLO: &str = "bridge_hello";
-pub const WELCOME: &str = "bridge_welcome";
-pub const ASK: &str = "bridge_ask";
-pub const ANSWER: &str = "bridge_answer";
+/// The bridge's own documents, by fgtw's names for them (public there since fgtw 8078980).
+pub use fgtw::bridge::{ANSWER, ASK, HELLO, WELCOME};
 /// This binding's documents.
 pub const BLOB: &str = "session_blob";
 pub const REFUSED: &str = "session_refused";
