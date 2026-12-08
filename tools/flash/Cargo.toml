@@ -27,6 +27,8 @@ tokio = { version = "1", features = ["rt", "time", "macros"], optional = true }
 ed25519-dalek = { version = "2", optional = true }
 # Google's USB driver package checked against its pinned SHA-256 (driver.rs): the hash Google's manifest does not give (it gives SHA-1).
 sha2 = "0.10"
+# `publish --built`: the boot image's kernel is an LZ4 legacy frame (tools/mkimg, the bootloader's need), opened to find the commit the kernel stamps into itself. Decoding only.
+lz4_flex = "0.11"
 # `log send`: one HTTPS POST to fgtw.org/report (rustls and the web's roots: nothing of the system's to find on Windows).
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # The ferros key and its rule for native capsules (`native`: the installer checks every capsule before it sends one, as the device does at the store and every launch); and the signing key's one reader (keys/ferros.key.vsf), for `release make`.

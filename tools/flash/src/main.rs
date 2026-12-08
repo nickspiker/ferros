@@ -799,6 +799,31 @@ fn post(url: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The kernel of a boot image as the bootloader runs it: the image's header (version 4, tools/mkimg: "ANDROID!", the kernel's size at byte 8, the kernel from byte 4096) and the LZ4 legacy frame inside (the magic G#184C2102, then blocks, each its compressed size and an LZ4 block of at most 2^23 bytes opened).
+/// Every length is the file's own word, so each is checked against what the file holds before it is used: a short or foreign file answers why, never a slice out of range.
+fn boot_kernel(image: &[u8]) -> Result<Vec<u8>, String> {
+    const HEADER: usize = 1 << 12;
+    const BLOCK: usize = 1 << 23;
+    if image.len() < HEADER || &image[..8] != b"ANDROID!" {
+        return Err("not a boot image (no ANDROID! header)".into());
+    }
+    let size = u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize;
+    let Some(frame) = image.get(HEADER..HEADER + size) else { return Err(format!("its header names a kernel of A#{size} bytes, more than the file holds")) };
+    if frame.len() < 4 || frame[..4] != 0x184C_2102u32.to_le_bytes() {
+        return Err("its kernel is not an LZ4 legacy frame".into());
+    }
+    let mut out = Vec::new();
+    let mut at = 4;
+    while at < frame.len() {
+        let Some(word) = frame.get(at..at + 4) else { return Err("its kernel's frame ends inside a block's size".into()) };
+        let n = u32::from_le_bytes(word.try_into().unwrap()) as usize;
+        let Some(block) = frame.get(at + 4..at + 4 + n) else { return Err("its kernel's frame ends inside a block".into()) };
+        out.extend_from_slice(&lz4_flex::block::decompress(block, BLOCK).map_err(|e| format!("its kernel's frame does not open: {e}"))?);
+        at += 4 + n;
+    }
+    Ok(out)
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -951,7 +976,10 @@ mod publish {
         // Each named commit checked against the image itself: a production kernel stamps its commit's 20 bytes into its image (kernel build.rs, update.rs `COMMIT`), so an image not carrying them was built at another commit (a directory named wrong), and the publish stops.
         for (board, c) in &built {
             let Some((f, path)) = artefacts.iter_mut().zip(&paths).find(|(f, _)| f.role == Role::Boot && &f.board == board) else { die(format!("--built {board}: the release has no boot image for {board}")) };
-            if !read(path).windows(20).any(|w| w == c) {
+            // The boot image holds the kernel as an LZ4 legacy frame (tools/mkimg), so the stamp is looked for in the kernel opened, not in the image's bytes: until 2026-12-08 the image itself was searched, which found the stamp only while the compressor happened to leave those 20 bytes as literals (release 8a0ed825's were matched against earlier bytes, and its publish stopped on a kernel that carried the stamp).
+            let image = read(path);
+            let kernel = boot_kernel(&image).unwrap_or_else(|why| die(format!("--built {board}: {path}: {why}")));
+            if !kernel.windows(20).any(|w| w == c) {
                 die(format!("--built {board} {}: {path} does not carry that commit's stamp, so its kernel was built at another commit", hex(c)));
             }
             f.built = Some(*c);
