@@ -3687,7 +3687,7 @@ fn credential(c: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 use ferros_detail::network::Kept;
 
 /// The vault entries the networks remembered are kept in, by whose they are (docs/WIFI.md "Networks remembered"): 0 the person's (`wifi.cred`, identity class, readable only while someone is attested, AUTH.md), 1 the device's (`wifi.net`, networks joined while nobody was).
-/// Kept on the device, as since 2026-10-26: whether a network joined here should also travel to the person's other devices is the owner's question (settings flow from the identity to the device, never back).
+/// Kept on the device, as since 2026-10-26. The owner has said the person's networks travel with them (2026-12-07); how is his to choose and is not built (docs/WIFI.md "Networks that travel with the identity").
 const LISTS: [&[u8]; 2] = [b"cred", b"net"];
 
 /// A network to join: its name and passphrase (never printed), the list that keeps it (`LISTS`), and for one handed in by a page what that list kept under its name before (Some(None): nothing; None: a network the vault kept already).
