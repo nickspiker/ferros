@@ -8,6 +8,10 @@
 //! The carriers are two today and the session does not know which it rides: the network (Photon Transport on the frame port, as every fleet frame) and the cable (the kernel hands the host's documents over, kernel session.rs).
 //! With nobody attested here every hello is answered "nobody here": the anchor and the locked mode (FLEET-SESSION.md build steps 1 and 2) are this same service given something to check with while locked.
 //! At the lock every session is dropped and its keys overwritten (`session_lock`, fgtw BRIDGE.md section 5).
+//!
+//! DEVICE REMOTE CONTROL (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."; "Gate both."; turned on "behind approve."): this service opens no session while the device's switch is off.
+//! The switch is the kernel's (ferros_sys `approve::remote_control`, kept in the device's settings document, never the identity's): asked for at each document a carrier hands over, never remembered between two, and again when the kernel rings the session's bell, which it does as the switch goes off.
+//! Off, a hello is answered "device remote control is off on that device" and every open session is dropped at once, its keys overwritten, with no closing message (`session_control`).
 
 use crate::{eagle, now_us, Client, Region, NET_BELL};
 use alloc::collections::VecDeque;
@@ -70,11 +74,13 @@ pub(crate) struct Sessions {
     cable_queue: VecDeque<Vec<u8>>,
     /// A restart asked over the cable: told to the kernel once the cable's queue here is empty, so the answer is in the kernel's hands first.
     restart_cable: bool,
+    /// The session bell's count as `session_pass` last saw it: device remote control is asked for again only when the kernel has rung since (it rings as the switch goes off), never each pass.
+    bell_seen: u64,
 }
 
 impl Sessions {
     pub(crate) fn new(me: [u8; 32]) -> Self {
-        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false, net_queue: VecDeque::new(), net_wait: None, cable_queue: VecDeque::new(), restart_cable: false }
+        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false, net_queue: VecDeque::new(), net_wait: None, cable_queue: VecDeque::new(), restart_cable: false, bell_seen: 0 }
     }
 }
 
@@ -93,12 +99,27 @@ impl Client {
 
     /// THE LOCK: every session dropped, its keys overwritten, and the epoch bundle with the key it came from.
     pub(crate) fn session_lock(&mut self) {
-        let n = self.sessions.end.sessions();
-        self.sessions.end.lock();
         if let Some((key, _)) = self.sessions.epoch.as_mut() {
             crate::wipe(key);
         }
         self.sessions.epoch = None;
+        self.session_drop(b" session(s) dropped at the lock, their keys overwritten");
+    }
+
+    /// DEVICE REMOTE CONTROL as the kernel says it now (the device's own switch, off on a new device): said to the session's end, and when it is off every session is dropped at once with what was queued for it.
+    /// Asked of the kernel each time, never kept: the answer a hello gets is the switch as it stands at that hello.
+    fn session_control(&mut self) {
+        let on = ferros_sys::approve::remote_control(ferros_sys::cap(self.log.grants, crate::S_UNLOCK));
+        if !on && (self.sessions.end.controlled() || self.sessions.end.sessions() > 0) {
+            self.session_drop(b" session(s) dropped as device remote control went off, their keys overwritten");
+        }
+        self.sessions.end.control(on);
+    }
+
+    /// Every session dropped (their keys overwritten as they drop), and with them what they waited for and what was queued for their peers. `words` end the console line that says how many.
+    fn session_drop(&mut self, words: &[u8]) {
+        let n = self.sessions.end.sessions();
+        self.sessions.end.lock();
         self.sessions.waiting = None;
         self.sessions.restart_after = None;
         // What was queued was sealed to sessions that are gone: nothing of it is sent.
@@ -108,7 +129,7 @@ impl Client {
         if n > 0 {
             self.log.put(b"fgtw: session: A#");
             self.log.dec(n as u64);
-            self.log.put(b" session(s) dropped at the lock, their keys overwritten");
+            self.log.put(words);
             self.log.line();
         }
     }
@@ -121,6 +142,8 @@ impl Client {
     /// One document from `peer`: the session's step, and what comes of it.
     fn session_take(&mut self, peer: Peer, bytes: &[u8]) {
         fgtw::set_clock(eagle());
+        // The switch as it stands at this document: with it off the end opens nothing and answers the hello with the reason.
+        self.session_control();
         // What this device holds while a person is attested on it: the chain, and the epoch its own fleet key derives. The asker must prove that very key.
         let chain = match (self.bound, self.hp, self.fleet_key) {
             (true, Some(hp), Some(key)) => {
@@ -361,6 +384,12 @@ impl Client {
     pub(crate) fn session_pass(&mut self) -> bool {
         if !self.sessions.gate {
             return false;
+        }
+        // The kernel rang since the last pass: device remote control may have gone off (it rings as it does), and then every session ends now. A doorbell, never a poll.
+        let rung = BELL.load(Ordering::Acquire);
+        if rung != self.sessions.bell_seen {
+            self.sessions.bell_seen = rung;
+            self.session_control();
         }
         // What waits for the cable's reader: the next document once the kernel has room for it.
         let mut busy = self.session_cable_pump();

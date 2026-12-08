@@ -14,6 +14,8 @@
 //! - 6 [buffer, length]: a document for the host on the cable, read there by a held PT Read → 0, or 1 while the last one is not read yet (one at a time; the bell rings when it is).
 //! - 7: ask for the sources document (sources.rs: what each entropy source the kernel reads is worth as measured; measurement only, nothing of it feeds a key). Only while a person is present, and one ask at a time with op 0's → 0, ERR refused. The service loop takes the asked readings, builds it and rings the bell; ops 1 and 2 read and drop it as they do the log. 7 is the next number free: 0 to 6 are taken above and none was ever removed.
 //!
+//! Ops 0, 3 and 7 are refused while device remote control is off (settings.rs `REMOTE_CONTROL`; the owner, 2026-12-08: "hence why it's off by default for a new device."): the identity service opens no session then, and the kernel does none of a session's work for it either. The cable's two ops stay, so the refusal reaches the host.
+//!
 //! In this slice both ends of a session are attested, so the log and the restart keep the gate the door's Read [14] has today, a person present; the locked far device (FLEET-SESSION.md build step 2) is where "a verified session" alone opens them.
 //! Nothing of the cable's existing commands changes: the reboot, the door and the update ops are as they were.
 
@@ -96,6 +98,13 @@ impl State {
         self.to_cable.push_back(doc);
         wake_service();
     }
+}
+
+/// The identity service's bell rung with nothing built and nothing carried: device remote control went off (process.rs `remote_control_off`), and it drops its sessions when it looks. Under the kernel lock.
+pub fn ring() {
+    let s = state();
+    s.rings += 1;
+    crate::process::session_bell(s.rings);
 }
 
 /// Op 4's record.

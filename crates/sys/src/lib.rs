@@ -3912,6 +3912,13 @@ pub mod approve {
         }
     }
 
+    /// Device remote control (SYS_UNLOCK op 32, the Settings or the Unlock right; docs/FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."): whether this device answers a fleet session from the person's other attested devices.
+    /// A device setting kept in the kernel and the device's settings document, not in the preferences block (both blocks are full), so it is asked for each time it is needed. False from a kernel before 2026-12-08, which has no such op: read as off.
+    /// It changes only by an approve on the attest screen, on and off (the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"): `ask(settings, Request { kind: ahau_core::approve::REMOTE_CONTROL_ON or REMOTE_CONTROL_OFF, arg: 0 }.word())`. No call writes it.
+    pub fn remote_control(cap: u64) -> bool {
+        svc(nr::UNLOCK, cap, 32, 0, 0, 0) == 1
+    }
+
     /// What became of an approval asked for (`take`).
     pub enum Taken {
         /// Approved: the word, now this caller's to carry out.

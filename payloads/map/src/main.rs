@@ -1349,6 +1349,8 @@ enum Choice {
     FleetDeny,
     /// The Fleet page's "this device's deck": follows the person's fleet, or keeps its own (payloads/fgtw op 18; docs/IDENTITY-SPACE.md).
     DeckSync,
+    /// The Fleet page's device remote control checkbox (docs/FLEET-SESSION.md "Device remote control, the switch"): the value it would have after the tap. Either way is an approve on the attest screen.
+    RemoteControl(bool),
     /// A link on Connections: its own page (LINKS order).
     Link(u8),
     /// A radio's page: its switch, as its console circle's tap (preference 15).
@@ -4948,6 +4950,15 @@ impl Map {
                     };
                     row(self, b, &mut y, small, if f.me[i] { white() } else { grey() }, l.as_str(), None);
                 }
+                // Device remote control (the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."; turned on "behind approve."): whether this device answers a fleet session from the person's other attested devices, the kernel's word read as the page is drawn (SYS_UNLOCK op 32; it is no preference byte).
+                // A tap asks for the approve on the attest screen with the other value (ahau_core::approve::REMOTE_CONTROL_ON or _OFF), and the kernel applies it once the attest settles: no plain write either way.
+                // Shown to a member of a fleet, and whenever it is on, so it can always be turned off.
+                let control = ferros_sys::approve::remote_control(cap(self.grants, S_SETTINGS));
+                if control || f.state == Some(3) {
+                    split(b, &mut y);
+                    mark(self, b, &mut y, 50, tr(Msg::RemoteControl), control, Some(Choice::RemoteControl(!control)));
+                    notes(b, &mut y, tr(Msg::RemoteControlNote));
+                }
                 // Adding a device, and approving a sibling's departure (fgtw::sponsor, through payloads/fgtw ops 8-15): a member of the fleet only, a card under the members'.
                 split(b, &mut y);
                 if f.state == Some(3) {
@@ -7848,6 +7859,8 @@ impl Map {
                         self.draw();
                         self.fleet.add_op(cap(self.grants, S_FGTW), &[14, 0]);
                     }
+                    // Device remote control: an approve on the attest screen either way (the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"); the device locks at once, and the kernel applies it once the attest settles.
+                    Some(Choice::RemoteControl(on)) => self.approve_ask(if on { ahau_core::approve::REMOTE_CONTROL_ON } else { ahau_core::approve::REMOTE_CONTROL_OFF }, 0),
                     Some(Choice::DeckSync) => {
                         let on = self.fleet.deck.is_some_and(|h| h.0);
                         self.fleet.add_op(cap(self.grants, S_FGTW), &[18, !on as u8]);
@@ -8586,6 +8599,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut android_seen = u64::MAX;
     // "Allow unlocking" as the Security page was last drawn with it.
     let mut unlocking_seen: Option<bool> = None;
+    // Device remote control as the Fleet page last drew it (the kernel changes it after an approve's attest, and turns it off when the device is newly bound).
+    let mut control_seen = false;
     // The About page's update rows as last drawn: the phase and the MiB taken (`update_seen` below).
     let mut update_seen: (u8, u64) = (0, 0);
     // The guards and the charge cap as their pages were last drawn with them.
@@ -8837,6 +8852,15 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let u = ferros_sys::approve::allow_unlocking(cap(map.grants, S_SETTINGS));
             if u != unlocking_seen {
                 unlocking_seen = u;
+                map.draw();
+            }
+        }
+
+        // The Fleet page follows device remote control while it shows (the kernel changes it once an approve's attest settles, while the attest screen has the glass, and wakes every waiter as it does): read at a wake, never on a timer.
+        if matches!(map.view, View::Open(_)) && PAGES[map.page] == "fleet" && !map.settling {
+            let c = ferros_sys::approve::remote_control(cap(map.grants, S_SETTINGS));
+            if c != control_seen {
+                control_seen = c;
                 map.draw();
             }
         }

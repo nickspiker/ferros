@@ -2487,6 +2487,9 @@ impl Ahau {
             (ap::ALLOW_UNLOCK, _) => tx(Msg::ApproveAllowUnlockingOff),
             // An update (docs/FLASHER.md "Updating while locked" (a)): its number names the image, which the screen does not say; the kernel writes only the image it checked.
             (ap::UPDATE, _) => tx(Msg::ApproveUpdate),
+            // Device remote control, on and off (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways").
+            (ap::REMOTE_CONTROL_ON, _) => tx(Msg::ApproveRemoteControlOn),
+            (ap::REMOTE_CONTROL_OFF, _) => tx(Msg::ApproveRemoteControlOff),
             _ => tx(Msg::ApproveDeveloper),
         };
         // The state line first, as on the plain screen (owner, 2026-11-24), then what is approved under it.

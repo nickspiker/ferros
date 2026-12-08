@@ -183,10 +183,12 @@ pub enum Why {
     BadSignature = 6,
     /// A request came with no session open for its carrier: the far device locked or restarted since the hello. Open another.
     NoSession = 7,
+    /// Device remote control is off on the far device (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "hence why it's off by default for a new device."): it opens no session until its person turns the switch on there, behind an approve on its own attest screen.
+    RemoteOff = 8,
 }
 
 impl Why {
-    const ALL: [Why; 8] = [Why::NobodyHere, Why::BadDocument, Why::Chain, Why::ForeignFleet, Why::NotMember, Why::LockedOut, Why::BadSignature, Why::NoSession];
+    const ALL: [Why; 9] = [Why::NobodyHere, Why::BadDocument, Why::Chain, Why::ForeignFleet, Why::NotMember, Why::LockedOut, Why::BadSignature, Why::NoSession, Why::RemoteOff];
 
     /// The bridge's own refusal, as this document says it.
     pub fn of(r: fgtw::bridge::Refusal) -> Self {
@@ -212,6 +214,7 @@ impl Why {
             Why::LockedOut => "this device did not prove the fleet's current key: locked out, or the key rotated since it last attested",
             Why::BadSignature => "a signature in the hello did not verify",
             Why::NoSession => "that device holds no session for this carrier: it locked or restarted; open another",
+            Why::RemoteOff => "device remote control is off on that device: its person turns it on there, on its Fleet page, with an approve on its attest screen",
         }
     }
 }

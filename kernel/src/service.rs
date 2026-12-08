@@ -1196,8 +1196,14 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
             Err(_) => Err(()),
         },
         (3, _) => {
+            // Whether it was bound already (the identity service binds again at each of its starts): only a device newly bound is a new device to its person.
+            let was = st.bound().unwrap_or(false);
             st.bind().map_err(|_| ())?;
             crate::flashlog::line("identity bound: this device now opens only for it");
+            // Device remote control starts off for the person a device is newly bound to (the owner, 2026-12-08: "hence why it's off by default for a new device."), whatever the device document held from a person before.
+            if !was {
+                crate::process::remote_control_off("the device was newly bound to an identity");
+            }
             Ok(0)
         }
         // 18: whether `seed` (a handle typed again just now) is the person present's (`retype_matches`, compared in registers): 1 it is, 0 it is not; Err while nobody is present. Nothing written. The first step of a removal (process.rs op 15).
@@ -1209,6 +1215,8 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
                 return Err(());
             }
             crate::flashlog::line("identity: the device-only secret renewed (one write): everything of the person's here is sealed under keys that can no longer be made; nothing deleted");
+            // An unbound or shredded device answers no fleet session: off now, and off again at the bind that follows (op 3), which is the write that is sure to be kept (the restart or the power off below may come before this one's).
+            crate::process::remote_control_off("the device-only secret was renewed");
             if op == 19 {
                 RELEASE_OFF.store(true, core::sync::atomic::Ordering::Release);
                 crate::flashlog::line("identity unbound (the person typed their handle on this device, the fleet consented): the device powers off");

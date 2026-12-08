@@ -5694,6 +5694,7 @@ fn export_route(p: &Process, f: &Frame) -> Option<Result<usize, ()>> {
 /// 21 lock (Settings, never a kist; fgtw::security, the Security page): the identity locked and the attest screen started again, as an ask does, with no request. Only while a person is present. → 0, ERR nobody present.
 /// 23 "Allow unlocking" (Settings or Unlock): the OEM-unlocking flag kept in frp (frp.rs) → 1 on, 0 off, NOTHING not read. Changed only by an approve (op 16, ahau_core::approve::ALLOW_UNLOCK, 1 on or 0 off).
 /// 31 cancel (the Unlock right, never a kist: the attest screen's Back; owner, 2026-12-08: "just back should cancel"): the request waiting dropped, nothing applied, nothing unlocked. → 1 dropped, 0 none waited.
+/// 32 device remote control (the owner, 2026-12-08: "hence why it's off by default for a new device."; settings.rs `REMOTE_CONTROL`): whether it is on (Settings or Unlock) → 1 on, 0 off. Read only: on and off are each an approve (op 16, REMOTE_CONTROL_ON and _OFF).
 fn approve_syscall(p: &Process, f: &Frame) -> u64 {
     use ahau_core::approve::{self, Request};
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
@@ -5740,6 +5741,9 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
             Some(on) => on as u64,
             None => NOTHING,
         },
+        // 32, device remote control (settings.rs `REMOTE_CONTROL`; docs/FLEET-SESSION.md "Device remote control, the switch"): read, for the Fleet page (Settings) and the identity service at each hello (Unlock).
+        // There is no write here, on or off: each is an approve (op 16, REMOTE_CONTROL_ON and _OFF; the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"), applied by `approve_settle` alone.
+        32 if settings || unlock_right => crate::settings::REMOTE_CONTROL.load(Acquire) as u64,
         19 if f.x[2] == 0 && (settings || unlock_right) => crate::settings::GUARDS.load(Acquire),
         19 if f.x[2] == 1 && settings && !p.kist && approve::guard::known(f.x[3]) => {
             let was = crate::settings::GUARDS.fetch_or(1 << f.x[3], AcqRel);
@@ -5765,6 +5769,19 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
         }
         _ => ERR,
     }
+}
+
+/// Device remote control off (settings.rs `REMOTE_CONTROL`), and why in words for the flash log: the person's approve of off (`approve_settle`), the device newly bound to an identity, or its device-only secret renewed (service.rs `store_unlock_held`). The kernel's own act each time: no syscall reaches it but thru the approve. Under the kernel lock.
+/// When it was on: the session's bell is rung, so the identity service drops every open session at once (payloads/fgtw session.rs), every word waiter wakes (the Fleet page draws its row), and the document is kept at the trap's end.
+/// Whether it is off and kept: true too when it was off already, which changes nothing and writes nothing.
+pub fn remote_control_off(why: &str) -> bool {
+    if !crate::settings::REMOTE_CONTROL.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return true;
+    }
+    crate::flashlog::line(&alloc::format!("device remote control: off ({why}); this device answers no fleet session, and any open one ends now"));
+    crate::session::ring();
+    wake_word_waiters();
+    keep_settings()
 }
 
 /// Ask for `req` to be approved on the attest screen (SYS_UNLOCK op 16's work; the install door's update ask, update.rs): taken only while a person is present on a bound device and no request waits, with what only the kernel knows checked (a cap the battery takes, Android allowed here for starting into it, the update's image the one checked and waiting). The identity is locked at once and the attest screen started again over everything, which shows what is asked. Under the kernel lock. Ok, or why not in words.
@@ -5832,6 +5849,14 @@ fn approve_settle(r: Result<u64, ()>, unlock: fn(u8, Option<&[u8; 32]>) -> Resul
             crate::settings::GUARDS.fetch_and(!(1 << req.arg), AcqRel);
             keep_settings()
         }
+        // Device remote control (settings.rs `REMOTE_CONTROL`; the owner, 2026-12-08: turned on "behind approve."; the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"): the one way a person turns it on or off. The identity service reads it at each hello (op 32) and drops every session as it goes off (`remote_control_off` rings its bell); the Fleet page's row wakes to it.
+        approve::REMOTE_CONTROL_ON => {
+            crate::settings::REMOTE_CONTROL.store(true, Release);
+            crate::flashlog::line("device remote control: on, approved by the person's attest; this device answers a fleet session from the person's other attested devices");
+            wake_word_waiters();
+            keep_settings()
+        }
+        approve::REMOTE_CONTROL_OFF => remote_control_off("approved by the person's attest"),
         approve::CHARGE_CAP if charge_cv_ok(req.arg) => {
             CONTROL[CONTROL_BATTERY][CONTROL_CHARGE_CV].store(req.arg, Relaxed);
             CONTROL_GEN[CONTROL_BATTERY].fetch_add(1, Relaxed);
@@ -7556,8 +7581,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             };
             0
         }
-        // Attest to approve, ops 16 to 20, the plain lock, op 21, "Allow unlocking"'s flag, op 23, and the approve's cancel, op 31 (`approve_syscall`).
-        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 || f.x[1] == 31 => {
+        // Attest to approve, ops 16 to 20, the plain lock, op 21, "Allow unlocking"'s flag, op 23, the approve's cancel, op 31, and device remote control's read, op 32 (`approve_syscall`).
+        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 || f.x[1] == 31 || f.x[1] == 32 => {
             f.x[0] = approve_syscall(p, f);
             // An ask locked the identity.
             identity_bell();
@@ -8526,7 +8551,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             f.x[0] = if p.kist || p.name.as_slice() != b"fgtw" {
                 ERR
             } else {
-                let present = crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire);
+                // Device remote control off (settings.rs `REMOTE_CONTROL`): the log, the restart and the sources are refused as with nobody present. The identity service opens no session then; this holds the kernel's part to the same switch.
+                let present = crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) && crate::settings::REMOTE_CONTROL.load(core::sync::atomic::Ordering::Acquire);
                 let s = crate::session::state();
                 match f.x[0] {
                     // WHY the bound: the count of entries is the caller's word and the flash log takes a u32; more than it holds is all of them.

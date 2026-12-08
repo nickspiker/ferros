@@ -4,6 +4,7 @@ Status, 2026-12-08: the first slice is in code and tested on the host only ("The
 Sections 0 to 6 are the design as proposed on 2026-12-07, kept; where the owner's answers or the build changed something, the section says so.
 The screen followed the same day ("The screen").
 The `sources` verb followed the same day too (docs/KOHI.md section 8: what each entropy source the kernel reads is worth, as measured; it measures and feeds nothing).
+Device remote control, the switch that is off on a new device, followed the same day on ferros's answering side ("Device remote control, the switch").
 Not built: the anchor, the locked mode, the WAN, updates and stows and settings as session ops, the person's sealed things, and any closing of what a bare cable does today.
 It is the first slice of PORTAL.md ("a request signed by a device ... the portal replays the chain"), with one rule added: the asker must be attested now.
 Its precedent is AUTH.md "Locate (plan)": a locked device keeps the fleet's public keys from its bind and acts on a request only when it carries the fleet's signature.
@@ -199,12 +200,12 @@ The answers are in his words, dated; a reading that is not his is marked as one.
 - 5, which key travels (the person's sealed things).
 - 8, the computer's key file: where, and sealed under what (before the installer window attests; the bridge works as it is).
 - The screen's look: the visual is the frame before the present stage and carries none of the present's parameters ("The screen" says why); whether a visual should carry them, and as what fields, is a decision on VSF's visual.
-- Whether a refusal should say why. As built the far device answers a hello it refuses with an unsigned reason (nobody attested, not a member, locked out): useful to the person at the bridge, and it tells a stranger with a network path that a ferros identity service is there and whether somebody is attested. A silent drop is the alternative.
+- Whether a refusal should say why. As built the far device answers a hello it refuses with an unsigned reason (nobody attested, not a member, locked out, device remote control off): useful to the person at the bridge, and it tells a stranger with a network path that a ferros identity service is there and whether somebody is attested. A silent drop is the alternative.
 - Which device, on a carrier that does not say: as built the far device answers "which device is this?" with its device key (public, in the chain) to anyone, attested or not.
 - The log's personal entries: the session's log is the document the door's op 14 answers, the ledger's personal entries left out. An attested origin of the same person could be given them; not decided.
 - A second origin while one session's log is being built is answered "failed" for the log (one at a time in the kernel's gate); whether to queue is not decided.
 
-**The owner, 2026-12-08, on the bridge at a computer** (decided; none of it built):
+**The owner, 2026-12-08, on the bridge at a computer** (decided; what is built of each is said with it):
 - The bridge rides the attest the computer already holds: "have it ride on the local auth/attest", and of the handle the bridge asks for on every command today, "bridge asks for your handle when you're already attested? That seems top priority."
   The shape: the bridge makes its own X25519 half, names the far device, and asks the Photon running on that computer for a signed hello; Photon answers only while its person is attested, and the session's secret stays the bridge's.
   The handle prompt, `session join` and the bridge's key file go once that exists (this answers 8 above: there is no key file).
@@ -213,11 +214,13 @@ The answers are in his words, dated; a reading that is not his is marked as one.
   A computer with no Photon running opens no session.
   On ferros the holder of the attest is the identity service, which is there with or without the Photon kist; `pt` carries the frames in both cases and holds no attest.
 - Any process of the same user can open a session as the person while Photon is attested, and he accepts it: "Yes, quite aware. If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."
-- Fleet control is off on a new device until its person turns it on, and the switch gates both sides: "Gate both.", turned on "behind approve."
+- Device remote control is off on a new device until its person turns it on, and the switch gates both sides: "Gate both.", turned on "behind approve."
   A device answers no session until it is on there, and no hello is signed for a session opened from a device or computer until it is on there.
   It is the same switch as the remote terminal's: "I thought we built a gate in for remote terminal, which would probably fall under the same umbrella."
   That gate exists in Photon: the Shell switch (`bridge.shell` in photon src/ui/photon_app/bridge.rs: device-local, off by default, flipped on that device's own Security page), which today gates only the device answering a sibling's shell.
-  Not built: Photon refusing to sign a hello with it off (fgtw's `Unsigned::BridgeOff` is the answer for it), and all of ferros's side, where a device answers any attested member of its fleet; there the switch is a setting turned on behind an approve on the device itself, never from a session.
+  Built 2026-12-08, ferros's answering side ("Device remote control, the switch" below; host tested, not run on a device): a ferros device answers no session until its person turns the switch on, behind an approve on that device's own attest screen (off is an approve there too), never from a session.
+  Not built: Photon refusing to sign a hello with it off (fgtw's `Unsigned::BridgeOff` is the answer for it).
+  Nothing to build yet: ferros's originating side, since no ferros device opens a session (the origin's end runs only in the bridge on a computer; build step 8 is where a ferros origin comes, and it is gated on this same switch then).
 - The far device is picked from the fleet by name or a short form, never by typing its 32-byte identity: "We have to pick a machine out of our fleet, be able to enumerate so we don't always have to name by 32 byte hardware identity".
 
 ## 8. Build order
@@ -263,6 +266,7 @@ Each step is tested before the next.
 - the epoch signature verifies against the bundle this device's own fleet key derives, so the asker holds the very key this device holds now.
 A request is then taken only if it opens under the session's key and carries the next count (a replay, a wrong count and an altered request are all answered "nothing", the one answer every miss gets), and only if it names a row of the table.
 With nobody attested on the far device every hello is answered "nobody here".
+With device remote control off there (the default) every hello is answered "device remote control is off on that device", attested or not ("Device remote control, the switch").
 At the far device's lock every session is dropped and its keys overwritten; at the origin's, its end is.
 One session a carrier peer: a new hello from a peer replaces the one it had, and a job of the old one answers nothing.
 
@@ -310,6 +314,55 @@ fgtw's own list has offers, log and restart; console, screen, facts and sources 
 5. The device locked (a restart, nobody attested): `session facts` says "nobody is attested on that device".
 6. `session restart` on the cable, then on the LAN: the answer arrives before the device goes.
 7. The existing commands after all of it: `log kept`, `door`, `update status`, `reboot`, each as before.
+
+## Device remote control, the switch (built 2026-12-08 on ferros's answering side; host tested; not run on a device)
+
+The owner, 2026-12-08:
+- "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."
+- Which side it gates: "Gate both."
+- Where it is turned on: "Yes, behind approve."
+- As relayed by the Photon session, 2026-12-08: "attest gated both ways"; and of what the one switch covers and its name, device remote control: "I'd put both under the same setting... terminal access and bridge-device access are becoming the same blob".
+- "I thought we built a gate in for remote terminal, which would probably fall under the same umbrella." (That gate is Photon's Shell switch, section 7; ferros had none.)
+
+**The name.** It is "device remote control": one setting for a terminal on the device and for the bridge working it, the words Photon uses for the same switch (fgtw's text, `SecRemote`), which ferros_lang's sixteen languages follow. ferros has no terminal to gate today; the fleet session is all the switch gates here.
+
+**What it is.** One device setting, `remote_control` in the device's settings document (SETTINGS.md), 1 on, absent off: whether this device answers a fleet session from its person's other attested devices.
+It is this device's own. Nothing of the identity's carries it, so it does not arrive with a restore or from another device.
+
+**Where it is kept: the kernel, not a preference byte.** Both preference blocks are full (kernel process.rs, `PREF_WHITE` took the last free byte on 2026-12-04), so there is no preference index for it.
+It is kept as what the device starts into and the "require attest" guards are: a value in the kernel (settings.rs `REMOTE_CONTROL`) written into the device document, read and turned off thru one op of the existing unlock syscall (`SYS_UNLOCK` op 32; AUTH.md has the row), and never in a process's own memory.
+`SYS_SET_PREF` cannot reach it at all, having no index for it.
+
+**On: only by an approve.** The Fleet page's "device remote control" checkbox (payloads/map), under the deck's, asks the kernel for the approve (`SYS_UNLOCK` op 16, `ahau_core::approve::REMOTE_CONTROL_ON`, kind A#15, no number).
+The device locks at once; the attest screen says "Approve: device remote control on. After this, your other devices can control this one." (ferros_lang `ApproveRemoteControlOn`, all sixteen languages); the kernel turns it on once that attest opens (process.rs `approve_settle`) and writes the document.
+There is no other writer of on in a production build.
+A kept tag approves it as it approves every kind but attest at boot on (AUTH.md); whether this one should take the typed handle alone is the owner's, not asked yet.
+
+**Off: an approve too.** The owner, as relayed by the Photon session, 2026-12-08: "attest gated both ways". The same checkbox asks for `REMOTE_CONTROL_OFF` (kind A#16), the attest screen says "Approve: device remote control off. After this, your other devices cannot control this one.", and the kernel turns it off once that attest opens. No syscall writes the switch, on or off: `SYS_UNLOCK` op 32 only reads it.
+(As first written this day, off was one tap with no approve; that was changed before anything was committed.)
+The kernel turns it off itself, with no approve since no person is asking, when the device is newly bound to an identity (service.rs, unlock op 3 on a device that was not bound) and when its device-only secret is renewed (an unbind, a shred): a device that changes hands, or is shredded and restored, starts with it off.
+
+**The answering side** (crates/session `HostEnd::control`, payloads/fgtw session.rs `session_control`).
+- The identity service asks the kernel for the switch (op 32, with its Unlock right) at each document a carrier hands it, and keeps no copy between two.
+- Off, a hello is answered with the session's unsigned refusal and a new reason, `Why::RemoteOff` (A#8): "device remote control is off on that device: its person turns it on there, on its Fleet page, with an approve on its attest screen". The bridge prints it as it prints every refusal. It is said before "nobody is attested", so the origin learns of the switch whether or not somebody is attested there.
+- The far device's end starts off (`HostEnd::new`) and opens nothing until the embedding says on.
+- **Off while a session is open ends it at once.** The kernel rings the session's bell as the switch goes off; the identity service wakes, asks, and drops every session: their keys overwritten, what was queued for them thrown away, a job under way answered nothing, no closing message and no grace. A doorbell, no timer and no poll. When it is the person's approve that turns it off, the approve's own lock has dropped every session already; the bell is what ends them when the kernel turns it off itself.
+- "Which device is this?" (`session_who`) is answered as before, switch on or off: the device key is public and proves nothing.
+
+**The kernel's own part.** With the switch off SYS_SESSION refuses the log, the restart and the sources (ops 0, 3 and 7) as it does with nobody present, so the kernel does none of a session's work even for an identity service from before the switch. The cable's two ops stay, so the refusal reaches the host.
+
+**The originating side: nothing to gate on ferros yet.** "Gate both." asks that no hello be signed for a session opened from a device with the switch off. No ferros device opens a session today (the origin's end, `OperatorEnd`, runs only in tools/ferros-bridge on a computer), so no code was written for it; a ferros origin (build step 8) reads this same switch before it signs. At a computer the signer is Photon, whose refusal is not built (section 7).
+
+**What must go on a device together.** The kernel, the identity service (`fgtw`), the map and the attest screen (`ahau`).
+- A new identity service on a kernel from before has no op 32, reads it as off, and answers no session at all.
+- An identity service from before on the new kernel opens sessions whatever the switch says, and the kernel then refuses it the log, the restart and the sources while the switch is off; facts and the screen would still be answered.
+- An attest screen from before shows the developer mode's words for a kind it does not know.
+
+**How a development build differs.** A `device` document stored from the bridge is applied as it is (kernel service.rs `store_host`), so the bridge can write the switch on there, as it can attest at boot and the guards. A production build takes a store only thru the install door, while the device is not installed, and a switch written on there is turned off at the first bind.
+
+**Tested on the host** (crates/session, three tests added to the first slice's): with the switch off no session opens, attested or not, the origin is told why, and "which device is this?" is still answered; turned on, a fresh hello opens a session and it is answered; turned off with a session open and a job under way, the session is gone, the job answers nothing, a request and a fresh hello are refused with the reason, and on again the old session stays gone. ahau_core's tests hold the two new kinds (their words, a number refused, applied by the kernel).
+**Not tested anywhere:** the kernel's op 32, the two approves' applying, its bell at off, the reset at a bind, the document's field thru a boot, the identity service's asking, the Fleet page's row, the attest screen's words.
+**To look at on a device:** a device after this build says "device remote control is off on that device" to `ferros-bridge session facts`; the Fleet page's row ticked after its approve, and `session facts` then answers; off approved, the next `session facts` is refused, the flash log saying "device remote control: off" (the approve's own lock has already ended every session by then); on thru a restart; off after an unbind and a new bind.
 
 ## The screen (built 2026-12-08; host tested; not run on a device)
 

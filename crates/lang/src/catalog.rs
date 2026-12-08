@@ -404,6 +404,10 @@ messages! {
     /// Also the checkbox's label.
     DeckSame,
     DeckOwn,
+    /// The Fleet page's checkbox for device remote control (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."): on, this device answers a fleet session from the person's other attested devices. Off by default; on and off are each an approve. The words follow Photon's for the same switch (fgtw's text, `SecRemote`), language by language.
+    RemoteControl,
+    /// Two lines under it.
+    RemoteControlNote,
     /// Two lines under the Fleet page's Remove: what removing this device does (owner, 2026-11-22; docs/AUTH.md "Remove this device").
     RemoveNote,
     /// The keyboard's status once the removal started: the fleet told, the erase, the power off.
@@ -845,6 +849,9 @@ messages! {
     ApproveAllowUnlockingOff,
     /// An update (ahau_core::approve::UPDATE): two lines, as the others.
     ApproveUpdate,
+    /// Device remote control on and off (ahau_core::approve::REMOTE_CONTROL_ON, REMOTE_CONTROL_OFF): two lines each, as the others.
+    ApproveRemoteControlOn,
+    ApproveRemoteControlOff,
     /// The attest screen while an approved shred runs: the person's data erased here, then the restart.
     ShreddingDevice,
     /// The button while a network is being joined.

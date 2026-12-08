@@ -4,6 +4,9 @@
 //!
 //! One session a carrier peer: a new hello from a peer replaces the session it had.
 //! [`HostEnd::lock`] drops every session, which overwrites their keys: the embedding calls it at the edge that ends this device's attest (BRIDGE.md section 5).
+//!
+//! DEVICE REMOTE CONTROL (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."): this end opens no session until the embedding says the device's switch is on ([`HostEnd::control`]), and it starts off.
+//! The embedding reads the device's setting and says it before each document it hands over; off drops every session at once, as the lock does.
 
 use crate::verbs::{self, What};
 use crate::wire::{self, Kind, Way, Why};
@@ -66,6 +69,8 @@ pub struct HostEnd<P> {
     /// The most bytes of a sealed blob one document carries: the carrier's own size, never a limit on the blob.
     piece: usize,
     me: [u8; 32],
+    /// Device remote control as the embedding last said it ([`HostEnd::control`]): off until it says on.
+    control: bool,
 }
 
 impl<P: PartialEq + Clone> HostEnd<P> {
@@ -73,7 +78,7 @@ impl<P: PartialEq + Clone> HostEnd<P> {
     pub fn new(piece: usize, me: [u8; 32]) -> Self {
         let table = verbs::table();
         let rows = table.iter().map(|(v, _)| *v).collect();
-        Self { table, rows, open: Vec::new(), next_serial: 0, piece, me }
+        Self { table, rows, open: Vec::new(), next_serial: 0, piece, me, control: false }
     }
 
     /// How many sessions are open.
@@ -86,11 +91,27 @@ impl<P: PartialEq + Clone> HostEnd<P> {
         self.open.clear();
     }
 
+    /// DEVICE REMOTE CONTROL, as the device's own setting stands now: the embedding reads it and says it here before each document it hands over, and when it hears the setting changed.
+    /// Off, every session is dropped at once and its keys overwritten, with no closing message (as [`HostEnd::lock`]); a hello and a request are then answered [`Why::RemoteOff`]. On opens nothing by itself: the next hello is checked as any.
+    pub fn control(&mut self, on: bool) {
+        if !on {
+            self.open.clear();
+        }
+        self.control = on;
+    }
+
+    /// Whether device remote control is on, as last said.
+    pub fn controlled(&self) -> bool {
+        self.control
+    }
+
     /// One document from `from`. `fleet` is what this device holds while a person is attested on it, None otherwise.
     pub fn on_message<S: FleetSigner>(&mut self, from: &P, bytes: &[u8], fleet: Option<&Fleet<S>>) -> Step<P> {
         match wire::kind(bytes) {
-            // Which device this is: public, and answered attested or not.
+            // Which device this is: public, and answered attested or not, device remote control on or off.
             Some(Kind::Who) => Step::Send(alloc::vec![wire::here(&self.me)]),
+            // Device remote control off: no session is opened and none is open ([`HostEnd::control`] dropped them), whoever asks and whatever it proves.
+            Some(Kind::Hello | Kind::Ask) if !self.control => Step::Send(alloc::vec![wire::refused(Why::RemoteOff)]),
             Some(Kind::Hello) => {
                 // A hello with nobody attested here: there is no chain or epoch in hand to hold it to, and no anchor yet (FLEET-SESSION.md build steps 1 and 2).
                 let Some(fleet) = fleet else { return Step::Send(alloc::vec![wire::refused(Why::NobodyHere)]) };

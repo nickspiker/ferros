@@ -42,6 +42,11 @@ pub const ALLOW_UNLOCK: u8 = 13;
 /// Install an update (docs/FLASHER.md "Updating while locked" (a)): the boot image the kernel holds checked (the release signed by the ferros key, the image's BLAKE3 the release's, its rollback index not below the running one) written to the slot not running, read back and made the slot the next boot starts. The number is the image's (`image_arg`), so an approve given for one image never writes another. Applied by the kernel (ferros_kernel update.rs), off the kernel lock once the approve settles; the restart into it is a separate request after.
 pub const UPDATE: u8 = 14;
 
+/// Device remote control on (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."): this device then answers a fleet session from the person's other attested devices. Applied by the kernel, which keeps it in the device's settings document (ferros_kernel settings.rs `REMOTE_CONTROL`).
+pub const REMOTE_CONTROL_ON: u8 = 15;
+/// Device remote control off: a pair with on, as attest at boot's two are (the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"). Applied by the kernel; every open session ends as it is.
+pub const REMOTE_CONTROL_OFF: u8 = 16;
+
 /// An image's request number: the first seven bytes of its BLAKE3, big-endian, as a device's is of its key (`device_arg`). Seven bytes tell two images apart but by a 2^-56 chance a pair, and the kernel checks the whole BLAKE3 against the release besides.
 pub const fn image_arg(blake3: &[u8; 32]) -> u64 {
     device_arg(blake3)
@@ -95,7 +100,7 @@ impl Request {
     /// The kernel checks again what only it can know (a cap the battery takes, Android allowed here).
     pub const fn new(kind: u8, arg: u64) -> Option<Request> {
         let ok = match kind {
-            ATTEST_AT_BOOT_ON | ATTEST_AT_BOOT_OFF | ANDROID_ON | REMOVE_DEVICE | DEVELOPER | FLEET_ADD | SHRED => arg == 0,
+            ATTEST_AT_BOOT_ON | ATTEST_AT_BOOT_OFF | ANDROID_ON | REMOVE_DEVICE | DEVELOPER | FLEET_ADD | SHRED | REMOTE_CONTROL_ON | REMOTE_CONTROL_OFF => arg == 0,
             REVOKE | REINSTATE | UPDATE => arg <= ARG_MAX,
             GUARD_OFF => guard::known(arg),
             // A cap in mV: the battery's own range is the kernel's check (process.rs `charge_cv_ok`); here only that it is a number a word carries.
@@ -151,7 +156,7 @@ mod tests {
     /// A request waits thru any number of failed tries, as it was, and is gone at the try that opens.
     #[test]
     fn a_failed_try_never_cancels() {
-        for r in [Request { kind: UPDATE, arg: image_arg(&[G; 32]) }, Request { kind: ATTEST_AT_BOOT_ON, arg: 0 }, Request { kind: REMOVE_DEVICE, arg: 0 }, Request { kind: CHARGE_CAP, arg: 4300 }] {
+        for r in [Request { kind: UPDATE, arg: image_arg(&[G; 32]) }, Request { kind: ATTEST_AT_BOOT_ON, arg: 0 }, Request { kind: REMOVE_DEVICE, arg: 0 }, Request { kind: CHARGE_CAP, arg: 4300 }, Request { kind: REMOTE_CONTROL_ON, arg: 0 }] {
             let mut waiting = Some(r);
             for _ in 0..1 << 12 {
                 waiting = after_try(waiting, false);
@@ -215,6 +220,8 @@ mod tests {
             Request { kind: ALLOW_UNLOCK, arg: 0 },
             Request { kind: ALLOW_UNLOCK, arg: 1 },
             Request { kind: UPDATE, arg: image_arg(&[G; 32]) },
+            Request { kind: REMOTE_CONTROL_ON, arg: 0 },
+            Request { kind: REMOTE_CONTROL_OFF, arg: 0 },
         ];
         for r in all {
             assert_eq!(Request::new(r.kind, r.arg), Some(r));
@@ -226,12 +233,15 @@ mod tests {
     #[test]
     fn refused() {
         assert_eq!(Request::from_word(0), None);
-        for kind in [NONE, 15, 255] {
+        for kind in [NONE, 17, 255] {
             assert_eq!(Request::new(kind, 0), None, "{kind}");
         }
         assert_eq!(Request::new(ATTEST_AT_BOOT_ON, 1), None);
         assert_eq!(Request::new(REMOVE_DEVICE, 7), None);
         assert_eq!(Request::new(SHRED, 1), None);
+        // Device remote control's two take no number.
+        assert_eq!(Request::new(REMOTE_CONTROL_ON, 1), None);
+        assert_eq!(Request::new(REMOTE_CONTROL_OFF, 1), None);
         assert_eq!(Request::new(REVOKE, ARG_MAX + 1), None);
         assert_eq!(Request::new(GUARD_OFF, 3), None);
         assert_eq!(Request::new(GUARD_OFF, 64), None);
@@ -246,7 +256,7 @@ mod tests {
     /// The guarded changes name their guards, the protective ones none, and every guard is one `ALL` holds.
     #[test]
     fn guards() {
-        for (kind, arg, g) in [(CHARGE_CAP, 4200, Some(guard::CHARGE_CAP)), (START_INTO, 1, Some(guard::START_INTO)), (DEVELOPER, 0, Some(guard::DEVELOPER)), (ATTEST_AT_BOOT_ON, 0, None), (ANDROID_ON, 0, None), (REMOVE_DEVICE, 0, None), (GUARD_OFF, 0, None)] {
+        for (kind, arg, g) in [(CHARGE_CAP, 4200, Some(guard::CHARGE_CAP)), (START_INTO, 1, Some(guard::START_INTO)), (DEVELOPER, 0, Some(guard::DEVELOPER)), (ATTEST_AT_BOOT_ON, 0, None), (ANDROID_ON, 0, None), (REMOVE_DEVICE, 0, None), (GUARD_OFF, 0, None), (REMOTE_CONTROL_ON, 0, None), (REMOTE_CONTROL_OFF, 0, None)] {
             let r = Request::new(kind, arg).unwrap();
             assert_eq!(r.guard(), g, "{kind}");
             if let Some(g) = g {
@@ -267,7 +277,7 @@ mod tests {
         assert!(!Request::new(SHRED, 0).unwrap().kernel());
         assert!(!Request::new(REVOKE, 5).unwrap().kernel());
         assert!(!Request::new(REINSTATE, 5).unwrap().kernel());
-        for kind in [ATTEST_AT_BOOT_ON, ATTEST_AT_BOOT_OFF, ANDROID_ON] {
+        for kind in [ATTEST_AT_BOOT_ON, ATTEST_AT_BOOT_OFF, ANDROID_ON, REMOTE_CONTROL_ON, REMOTE_CONTROL_OFF] {
             assert!(Request::new(kind, 0).unwrap().kernel());
         }
         assert!(Request::new(CHARGE_CAP, 4200).unwrap().kernel());

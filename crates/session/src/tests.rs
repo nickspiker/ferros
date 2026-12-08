@@ -116,7 +116,10 @@ struct Far {
 
 impl Far {
     fn new(key: Keypair, chain: &MembershipBlob, fleet_key: Option<[u8; 32]>, piece: usize) -> Self {
-        Self { end: HostEnd::new(piece, key.public.to_bytes()), key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true, shown: None }
+        let mut end = HostEnd::new(piece, key.public.to_bytes());
+        // Device remote control on, as its person turned it on behind an approve: a far device of these tests answers sessions unless a test turns it off.
+        end.control(true);
+        Self { end, key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true, shown: None }
     }
 
     /// One document from carrier peer `from`: what goes back.
@@ -401,6 +404,76 @@ fn after_the_far_devices_lock_its_sessions_are_gone() {
     let (mut again, hello) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
     assert_eq!(carry(&mut again, &mut far, alloc::vec![hello]), Got::Refused(Why::NobodyHere));
     assert!(far.did.is_empty());
+}
+
+/// Device remote control (the owner, 2026-12-08: "hence why it's off by default for a new device."): a far device's end starts with it off and opens no session, whoever asks and whatever it proves; the origin is told why.
+#[test]
+fn with_remote_control_off_no_session_opens_and_the_origin_is_told_why() {
+    let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
+    // A new device: the end as it is made, before anything says the switch is on.
+    far.end = HostEnd::new(WHOLE, pk(&far.key));
+    assert!(!far.end.controlled());
+    let (mut op, hello) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
+    assert_eq!(carry(&mut op, &mut far, alloc::vec![hello.clone()]), Got::Refused(Why::RemoteOff));
+    assert!(!op.ready());
+    assert_eq!(far.end.sessions(), 0);
+    // With nobody attested there the answer is the same: the switch is said first.
+    far.epoch = None;
+    let (mut locked, again) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
+    assert_eq!(carry(&mut locked, &mut far, alloc::vec![again]), Got::Refused(Why::RemoteOff));
+    // Which device this is stays answered: it is public, and the hello that must name it opens nothing here.
+    assert_eq!(wire::read_here(&far.take(0, &wire::who()).remove(0)), Some(pk(&far.key)));
+    assert!(far.did.is_empty());
+    // The words the bridge prints say where it is turned on.
+    assert!(Why::RemoteOff.words().contains("device remote control is off on that device"));
+    assert_eq!(wire::read_refused(&wire::refused(Why::RemoteOff)), Some(Why::RemoteOff));
+}
+
+/// Turned on (its person's approve on that device), the same hello's sender opens a session with a fresh hello and is answered.
+#[test]
+fn with_remote_control_on_a_session_opens() {
+    let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
+    far.end = HostEnd::new(WHOLE, pk(&far.key));
+    let (mut op, hello) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
+    assert_eq!(carry(&mut op, &mut far, alloc::vec![hello]), Got::Refused(Why::RemoteOff));
+    far.end.control(true);
+    assert!(far.end.controlled());
+    // On opens nothing by itself.
+    assert_eq!(far.end.sessions(), 0);
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
+    assert_eq!(far.end.sessions(), 1);
+    assert_eq!(facts::read(&blob_of(ask(&mut op, &mut far, "facts"))).unwrap(), the_facts());
+    assert_eq!(far.did, [What::Facts]);
+}
+
+/// Turned off while a session is open, that session ends at once: its keys are dropped with it, a request of it is refused with the reason, and a job it had under way answers nothing.
+#[test]
+fn remote_control_turned_off_ends_an_open_session_at_once() {
+    let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
+    assert_eq!(facts::read(&blob_of(ask(&mut op, &mut far, "facts"))).unwrap(), the_facts());
+    // A job taken before the switch went off, answered after it.
+    let docs = op.ask(bridge::verb("log").unwrap(), None).unwrap();
+    let Step::Do(job) = far.end.on_message(&0u8, &docs[0], Some(&Fleet { signer: &far.key, chain: &far.chain, epoch: far.epoch.as_ref().unwrap() })) else { panic!("the log is a job") };
+    far.end.control(false);
+    assert_eq!(far.end.sessions(), 0);
+    assert!(far.end.answer_blob(&job, Some(b"a log")).is_empty());
+    assert!(far.end.answer(&job, true).is_empty());
+    // A request of the session that was open is refused with the reason, and so is a fresh hello; nothing is done for either.
+    assert_eq!(wire::read_refused(&far.take(0, &docs[0]).remove(0)), Some(Why::RemoteOff));
+    assert_eq!(opened_fresh(&a, &fleet_key, &chain, &mut far), Got::Refused(Why::RemoteOff));
+    assert_eq!(far.did, [What::Facts]);
+    // On again: the old session stays gone (a request of it names no session), and a fresh hello opens one.
+    far.end.control(true);
+    assert_eq!(wire::read_refused(&far.take(0, &docs[0]).remove(0)), Some(Why::NoSession));
+    let mut again = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
+    assert_eq!(facts::read(&blob_of(ask(&mut again, &mut far, "facts"))).unwrap(), the_facts());
+}
+
+/// A fresh hello from `a` carried to the far device: what the origin makes of the reply.
+fn opened_fresh(a: &Keypair, fleet_key: &[u8; 32], chain: &MembershipBlob, far: &mut Far) -> Got {
+    let (mut op, hello) = OperatorEnd::open(a, fleet_key, chain, &pk(&far.key), WHOLE).unwrap();
+    carry(&mut op, far, alloc::vec![hello])
 }
 
 #[test]

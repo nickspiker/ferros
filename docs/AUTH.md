@@ -169,6 +169,7 @@ From the host: `ferros-bridge spawn <removedry.bin> --name removedry --use fgtw`
 | 20 | take an approval a process carries out itself (developer mode, the add flow's opening, a revoke or a reinstatement; Settings or Unlock): x2 its kind, x3 1 to look without taking | the approved word (taken unless looking), NOTHING while it waits on the attest screen, 0 neither |
 | 21 | lock (the Settings right, never a kist; the Security page's lock): the identity locked at once and the attest screen started again, as op 16 does, with nothing asked. It only tightens, so it needs no approve | 0, ERR nobody present |
 | 31 | cancel the request waiting (the Unlock right, never a kist: the attest screen's Back, since 2026-12-08; "Approve on the attest screen" below): dropped, nothing applied, nothing unlocked | 1 dropped, 0 none waited |
+| 32 | device remote control (since 2026-12-08; FLEET-SESSION.md "Device remote control, the switch"): read only (Settings or Unlock: the Fleet page, and the identity service at each hello). On and off are each an approve (op 16, `REMOTE_CONTROL_ON`, `REMOTE_CONTROL_OFF`) | 1 on, 0 off |
 
 Op 12 (the retype gate, 2026-11-17) and op 14 (the Android disclaimer's typed confirmation, 2026-11-21) were removed on 2026-11-24 with the second handle-entry screen they answered. Op 18 (Decline) was removed the same day and stays no op; 22 is not used as a syscall op (the kernel's own vault call for Android on carries that number); 23 is "Allow unlocking"'s flag and 24 to 30 the updater (docs/FLASHER.md).
 
@@ -206,9 +207,10 @@ The owner, after the attest-at-boot confirm screen took Enter differently from t
 | Shred | the Security page | held for the identity service: the attest screen hands it the seed (fgtw op 33 [2]) once it holds the roots again, and the kernel renews the secret only with the approval held ("The Security page" below) |
 | Revoke, reinstate | the Security page, a row for each other device (the number the first seven bytes of its key, `ahau_core::approve::device_arg`) | held for the identity service, which takes it once it holds the roots and the fleet key again and signs the chain op |
 | Allow unlocking on, off | the Security page's checkbox (the number the new value, 1 or 0) | the bootloader's OEM-unlocking flag written in frp by the kernel's service loop once the attest settles (SETTINGS.md "Allow unlocking") |
+| Device remote control on, off (since 2026-12-08) | the Fleet page's checkbox | the setting in the device document (settings.rs `REMOTE_CONTROL`): on, the device answers a fleet session from the person's other attested devices; off, it answers none and every open session ends (FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "hence why it's off by default for a new device.", turned on "behind approve."; as relayed by the Photon session the same day: "attest gated both ways") |
 | A guard off, a guarded change | "Require attest" below | the guard off, the cap, what the device starts into; developer mode held for the map, which turns it on |
 
-The kernel refuses the plain way to each: `SYS_SET_PREF` refuses attest at boot both ways, op 13 refuses Android on (its request 2), the removal's erase needs the approval held.
+The kernel refuses the plain way to each: `SYS_SET_PREF` refuses attest at boot both ways, op 13 refuses Android on (its request 2), the removal's erase needs the approval held, and device remote control has no plain write at all, on or off (it is no preference, and op 32 only reads it).
 
 **Bind device** (owner, 2026-11-24: "the fleet page does nothing unique until you press 'bind new device' or similar, then it does the scan/tap enable, all that"; then, on the button's words: "might not be new. just bind device is fine.").
 - The Fleet page is passive: showing it opens nothing, no NFC read for an add, no BLE add scan, no list of devices asking. Until 2026-11-24 the add flow opened whenever the page was on the glass.
