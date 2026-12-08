@@ -100,13 +100,14 @@ impl Room {
             return Took { t: [0.; SCALES], gate: [0.; SCALES], tl: [0.; SCALES], gatel: [0.; SCALES], thin: [per; CH] };
         }
         let (mut t, mut gate, mut tl, mut gatel) = ([0f32; SCALES], [0f32; SCALES], [0f32; SCALES], [0f32; SCALES]);
-        // A gate's share for a T over its half: u / (1 + u), u = (T / half)^(2^squarings).
+        // A gate's share for a T over its half: u / (1 + u), u = (T / half)^(2^squarings), written 1 / (1 + 1 / u).
+        // WHY that form: a read far from the level (a saturated channel reads G#FF_FFFF, a T of 2.8e12 on the Pro, 2026-12-08) squares u past f32's top to infinity, and infinity / (1 + infinity) is no number, which every level then was for good; 1 / (1 + 1 / infinity) is 1, the share such a read takes, and at u = 0 it is 1 / infinity, 0. The same function, with nothing limited.
         let share = |t: f32, half: f32, squarings: u32| {
             let mut u = t * (1. / half);
             for _ in 0..squarings {
                 u *= u;
             }
-            u / (1. + u)
+            1. / (1. + 1. / u)
         };
         let drift = 1. / (1u32 << DRIFT_LOG2) as f32;
         let soft = 1. / (1u32 << SOFT_LOG2) as f32;

@@ -139,6 +139,23 @@ mod tests {
     }
 
     /// (a) A still room: the estimate's spread against the 2^7 sum's, in the dim room of the log and one a hundred times as bright, and with the chip louder than the model.
+    /// A channel past its analog range reads G#FF_FFFF (payloads/sensors tmd3719.rs `full_scale`); on the Pro, 2026-12-08 15:50:46, one read stood 2.8e12 of noise's 1 from the level, every level after it was no number, and the room's white never moved again.
+    #[test]
+    fn a_saturated_read_leaves_numbers() {
+        let mut room = Room::new();
+        let unit = [1f32; CH];
+        for _ in 0..1 << 6 {
+            room.take(&[32., 24., 8., 4., 16.], 2., &DIM_CODES, &unit);
+        }
+        room.take(&[0xFF_FFFF as f32; CH], 1., &DIM_CODES, &unit);
+        assert!(room.x.iter().all(|v| v.is_finite()), "the levels after the saturated read: {:?}", room.x);
+        for _ in 0..1 << 6 {
+            room.take(&[32., 24., 8., 4., 16.], 2., &DIM_CODES, &unit);
+        }
+        // Within 2 counts, the model's own floor for a read (room.rs `FLOOR`).
+        assert!(room.x.iter().zip([16f32, 12., 4., 2., 8.]).all(|(v, w)| (v - w).abs() < 2.), "the levels back in the room: {:?}", room.x);
+    }
+
     #[test]
     fn steady() {
         let bright = DIM.map(|v| v * 100.);
