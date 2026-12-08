@@ -39,6 +39,8 @@ const AEN: u8 = 1 << 4;
 const MEAS_ALS: u8 = 1 | 1 << 1 | 1 << 6;
 /// MEAS_MODE1: FIFO_MODE 1, 32-bit entries.
 const FIFO_32: u8 = 1;
+/// The channels an integration writes to the FIFO with the proximity diodes off (`MEAS_ALS`): clear, red, green, blue, leakage, wideband, a bit each.
+const WHOLE: u8 = (1 << 6) - 1;
 /// TRIGGER_MODE: MOD_TRIGGER_TIMING 5, the modulators started by VSYNC; proximity off.
 const TRIG_VSYNC: u8 = 5;
 /// VSYNC_CFG0 as Google left it: OSC_CAL_MODE 2, the oscillator calibrated whenever possible (G#10 at power-on).
@@ -131,6 +133,9 @@ pub struct Tmd3719 {
     pub auto: bool,
     /// The ALS just started again (a gain change or a switch): its first integration is dropped, neither published nor steered by; 0 none, 1 before that integration's first entry, 2 inside it.
     dropping: u8,
+    /// The integration the FIFO is part way thru writing: the channels seen so far (a bit each) and their counts, kept across reads and emptied with the FIFO (`program`).
+    /// Measured 2026-12-08 on the Pro's kept log: 69 of 609 published reads had counted an integration at its clear entry while its later entries were not in the FIFO yet (one integration read: blue and wideband 0, 31 times red and green 0 too; two read: blue and wideband at half; three: at two thirds), so the room's white dipped for a read.
+    part: (u8, [u32; CHIP_CHANNELS]),
 }
 
 /// The dark window: in the panel's slot after TE2's rise.
@@ -182,7 +187,7 @@ impl Tmd3719 {
             out.push_str("tmd3719: the AoC's I2C server did not answer Get server: no light sensor\n");
             return None;
         };
-        let mut t = Tmd3719 { server, side: Side::new(window, gains), other: Side::new(LIT_WINDOW, LIT_GAINS), which: DARK, pair: true, last_read: 0, lost: 0, raw_said: 0, empty: 0, unstarted: false, restarts: 0, switch_said: 0, auto: true, dropping: 0 };
+        let mut t = Tmd3719 { server, side: Side::new(window, gains), other: Side::new(LIT_WINDOW, LIT_GAINS), which: DARK, pair: true, last_read: 0, lost: 0, raw_said: 0, empty: 0, unstarted: false, restarts: 0, switch_said: 0, auto: true, dropping: 0, part: (0, [0; CHIP_CHANNELS]) };
         match t.read(ID, 1) {
             Some(id) if id[0] == 0x40 => {}
             r => {
@@ -250,6 +255,7 @@ impl Tmd3719 {
             self.write(ENABLE, &[PON | AEN]),
         ];
         self.dropping = 1;
+        self.part = (0, [0; CHIP_CHANNELS]);
         self.unstarted = st.iter().any(|&x| x != 0);
         st
     }
@@ -324,7 +330,7 @@ impl Tmd3719 {
         }
         let d = self.read(FDATA, (level * 4) as u32)?;
         // An entry is four bytes: the count in the low three, little-endian as ADATA reads, and a tag, 8 × channel, plus 4 under diode set B (measured on the Pro, 2026-12-05: G#00, G#08, ... G#38 under set A), so each entry is summed into its own channel whatever entry a read starts on.
-        // An integration is counted at each ADATA0 entry.
+        // An integration is counted when all of its channels (`WHOLE`) are in, in whatever order the chip writes them; one the read caught part way stays in `part` for the next read, and one cut off by a new clear entry is dropped.
         let mut sums = [0u32; CHIP_CHANNELS];
         let mut peak = [0u32; CHIP_CHANNELS];
         let mut frames = 0usize;
@@ -345,10 +351,19 @@ impl Tmd3719 {
                 (2, true) => self.dropping = 0,
                 _ => continue,
             }
-            let n = e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16;
-            sums[c] = sums[c].wrapping_add(n);
-            peak[c] = peak[c].max(n);
-            frames += (c == 0) as usize;
+            if c == 0 {
+                self.part.0 = 0;
+            }
+            self.part.0 |= 1 << c;
+            self.part.1[c] = e[0] as u32 | (e[1] as u32) << 8 | (e[2] as u32) << 16;
+            if self.part.0 == WHOLE {
+                for c in 0..CHIP_CHANNELS {
+                    sums[c] = sums[c].wrapping_add(self.part.1[c]);
+                    peak[c] = peak[c].max(self.part.1[c]);
+                }
+                self.part = (0, [0; CHIP_CHANNELS]);
+                frames += 1;
+            }
         }
         if self.raw_said < RAW_SAID {
             self.raw_said += 1;
