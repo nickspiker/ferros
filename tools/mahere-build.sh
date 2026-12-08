@@ -19,6 +19,7 @@ export CARGO_TARGET_DIR="$mahere/target/ferros"
 profile=${MAHERE_PROFILE:-release}
 profile_flag=$( [ "$profile" = release ] && echo --release )
 cd "$mahere"
+"$here/tools/std-fresh.sh" "$CARGO_TARGET_DIR"
 cargo +nightly build -Zjson-target-spec -Zbuild-std=core,alloc,std,panic_abort -Zbuild-std-features=compiler-builtins-mem \
     --target "$here/targets/aarch64-unknown-ferros.json" \
     --config "resolver.lockfile-path='$mahere/ferros/Cargo.lock'" \
@@ -30,5 +31,6 @@ cargo +nightly build -Zjson-target-spec -Zbuild-std=core,alloc,std,panic_abort -
     --config "patch.crates-io.ferros_theme.path='$here/crates/theme'" \
     --config "patch.crates-io.ferros_sys.path='$here/crates/sys'" \
     -p mahere-ferros --features fluor/host-ferros $profile_flag "$@"
+"$here/tools/std-fresh.sh" "$CARGO_TARGET_DIR" built
 out="$CARGO_TARGET_DIR/aarch64-unknown-ferros/$profile/mahere"
 aarch64-linux-gnu-objcopy -O binary "$out" "$out.bin" && echo "$out.bin: $(stat -c %s "$out.bin") bytes"

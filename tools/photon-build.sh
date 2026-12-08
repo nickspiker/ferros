@@ -13,8 +13,10 @@ export AR_aarch64_unknown_ferros=aarch64-linux-gnu-ar
 export CFLAGS_aarch64_unknown_ferros="-ffreestanding -fno-stack-protector -fno-builtin -mbranch-protection=none -ffixed-x24 -ffixed-x25 -ffixed-x26 -ffixed-x27 -ffixed-x28 -O2 -isystem $here/tools/std-sysroot/include"
 export CARGO_TARGET_AARCH64_UNKNOWN_FERROS_RUSTFLAGS='--cfg getrandom_backend="custom"'
 cd "$pkg"
+"$here/tools/std-fresh.sh" "${CARGO_TARGET_DIR:-$pkg/target}"
 cargo +nightly build -Zjson-target-spec -Zbuild-std=core,alloc,std,panic_abort -Zbuild-std-features=compiler-builtins-mem --target "$here/targets/aarch64-unknown-ferros.json" "$@"
 profile=debug
 for a in "$@"; do case "$a" in --release) profile=release ;; esac; done
+"$here/tools/std-fresh.sh" "${CARGO_TARGET_DIR:-$pkg/target}" built
 out="${CARGO_TARGET_DIR:-$pkg/target}/aarch64-unknown-ferros/$profile/photon"
 aarch64-linux-gnu-objcopy -O binary "$out" "$out.bin" && echo "$out.bin: $(stat -c %s "$out.bin") bytes"

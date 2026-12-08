@@ -20,9 +20,11 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$pkg/target/ferros}"
 profile=${LUMIS_PROFILE:-release}
 profile_flag=$( [ "$profile" = release ] && echo --release )
 cd "$pkg"
+"$here/tools/std-fresh.sh" "$CARGO_TARGET_DIR"
 cargo +nightly build -Zjson-target-spec -Zbuild-std=core,alloc,std,panic_abort -Zbuild-std-features=compiler-builtins-mem \
     --target "$here/targets/aarch64-unknown-ferros.json" \
     --config "patch.crates-io.libc.path='$code/ferros/forks/libc'" \
     $profile_flag "$@"
+"$here/tools/std-fresh.sh" "$CARGO_TARGET_DIR" built
 out="$CARGO_TARGET_DIR/aarch64-unknown-ferros/$profile/lumis"
 aarch64-linux-gnu-objcopy -O binary "$out" "$out.bin" && echo "$out.bin: $(stat -c %s "$out.bin") bytes"

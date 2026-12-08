@@ -63,9 +63,11 @@ profile=${BASECALC_PROFILE:-release}
 # From the tree's root, so std/basecalc/.cargo/config.toml (the host tests' C flags) stays out of the ferros build: gmp-mpfr-sys keys its cache by CFLAGS.
 cd "$here"
 profile_flag=$( [ "$profile" = release ] && echo --release )
+"$here/tools/std-fresh.sh" "$CARGO_TARGET_DIR"
 cargo +nightly build -Zjson-target-spec -Zbuild-std=core,alloc,std,panic_abort -Zbuild-std-features=compiler-builtins-mem \
     --manifest-path "$pkg/Cargo.toml" \
     --target "$here/targets/$target.json" \
     $profile_flag "$@"
+"$here/tools/std-fresh.sh" "$CARGO_TARGET_DIR" built
 out="$CARGO_TARGET_DIR/$target/$profile/basecalc"
 aarch64-linux-gnu-objcopy -O binary "$out" "$out.bin" && echo "$out.bin: $(stat -c %s "$out.bin") bytes"
