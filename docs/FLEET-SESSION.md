@@ -204,6 +204,19 @@ The answers are in his words, dated; a reading that is not his is marked as one.
 - The log's personal entries: the session's log is the document the door's op 14 answers, the ledger's personal entries left out. An attested origin of the same person could be given them; not decided.
 - A second origin while one session's log is being built is answered "failed" for the log (one at a time in the kernel's gate); whether to queue is not decided.
 
+**The owner, 2026-12-08, on the bridge at a computer** (decided; none of it built):
+- The bridge rides the attest the computer already holds: "have it ride on the local auth/attest", and of the handle the bridge asks for on every command today, "bridge asks for your handle when you're already attested? That seems top priority."
+  The shape: the bridge makes its own X25519 half, names the far device, and asks the Photon running on that computer for a signed hello; Photon answers only while its person is attested, and the session's secret stays the bridge's.
+  The handle prompt, `session join` and the bridge's key file go once that exists (this answers 8 above: there is no key file).
+- No fallback: "No photon, no bridge, unless ferros, of course but technically we have pt so that covers it?"
+  A computer with no Photon running opens no session.
+  On ferros the holder of the attest is the identity service, which is there with or without the Photon kist; `pt` carries the frames in both cases and holds no attest.
+- Any process of the same user can open a session as the person while Photon is attested, and he accepts it: "Yes, quite aware. If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."
+- Fleet control is off on a new device until its person turns it on.
+  Not built: as it stands a ferros device answers any attested member of its fleet.
+  Open: which side the switch gates (the device answering sessions, the device or computer opening them, or both), and where it is turned on.
+- The far device is picked from the fleet by name or a short form, never by typing its 32-byte identity: "We have to pick a machine out of our fleet, be able to enumerate so we don't always have to name by 32 byte hardware identity".
+
 ## 8. Build order
 
 Changed on 2026-12-08 to the owner's priority (2026-12-07: "First actual priority is the bridge work to make the identity handle the auth, rustdesk style so we can control release builds with many of the same dev features. Remote screenshot, everything a user might want.").
