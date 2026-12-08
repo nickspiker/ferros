@@ -2,6 +2,7 @@
 //!
 //! - **The URL**: `http://host[:port]/path`, plain HTTP only (fgtw.org's kists.fgtw.org answers port 80 with no redirect; ferros speaks no TLS yet).
 //! - **The response** decoded as it arrives (`Response`): the status line and the headers, then the body by its length, in chunks, or up to the close. Anything but 200 is the capsule missing there, and nothing of the body is read.
+//! - **A download that broke** goes on from where it stopped (`resume_from`, `range_header`, `Response::asking_from`): the rest asked by byte range of the same URL when that host said it answers ranges, a 206 taken only when it starts at the byte asked, a 200 taken as the whole from its first byte again; the capsule is verified whole at its end either way, as one fetched in one piece is.
 //! - **The capsule** taken in as it streams into the vault (`Intake`): its blake3 (the address the person's list names it by) and the file hash the signature covers (blake3 with the header's signature slot read as zeros, as vsf's `header_eggs` computes it) both kept as the bytes pass, and its header read from its first bytes, so a capsule of 106 MB is never held whole. Its eggs are checked against the developer's key bundle by the caller (fgtw's `pq::verify_eggs`, which this crate does not carry: the kernel builds it).
 
 use alloc::vec::Vec;
@@ -69,6 +70,12 @@ pub struct Response {
     chunk: Chunk,
     /// The whole body has come.
     pub done: bool,
+    /// The byte the request asked the body from (its `Range`), 0 for the whole.
+    from: u64,
+    /// `Content-Range`'s first byte, when the response had one that reads.
+    range: Option<u64>,
+    /// `Accept-Ranges: bytes`, or a 206: this host answers byte ranges, so a download of it that breaks can go on from where it stopped.
+    pub ranges: bool,
 }
 
 impl Default for Response {
@@ -79,31 +86,64 @@ impl Default for Response {
 
 impl Response {
     pub fn new() -> Response {
-        Response { head: Vec::new(), status: 0, body: None, got: 0, chunk: Chunk::Size(0, false), done: false }
+        Response { head: Vec::new(), status: 0, body: None, got: 0, chunk: Chunk::Size(0, false), done: false, from: 0, range: None, ranges: false }
     }
 
-    /// The bytes that came, the body's passed to `out` as they are found. Err for headers that do not parse or run past `HEADERS_MAX`, a status other than 200 (`status` says which; no byte of the body is passed on), chunks that do not frame, more bytes than the length said, or an error from `out`.
-    pub fn feed(&mut self, mut input: &[u8], out: &mut impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
-        if self.body.is_none() {
-            // The headers end at the first empty line: each byte kept until the last four are CR LF CR LF.
-            let mut ended = None;
-            for (k, &b) in input.iter().enumerate() {
-                if self.head.len() >= HEADERS_MAX {
-                    return Err("the response's headers run on");
-                }
-                self.head.push(b);
-                if self.head.ends_with(b"\r\n\r\n") {
-                    ended = Some(k + 1);
-                    break;
-                }
+    /// The response to a request that asked the body from byte `from` on (`range_header`): a 206 is taken when it starts there, a 200 is the whole from byte 0 (`starts_at`).
+    pub fn asking_from(from: u64) -> Response {
+        Response { from, ..Response::new() }
+    }
+
+    /// The body's first byte in the whole, once the headers are in: the byte asked for a 206, 0 for a 200 (a host that took no notice of the range sends the whole, and its caller starts over).
+    pub fn starts_at(&self) -> u64 {
+        if self.status == 206 { self.from } else { 0 }
+    }
+
+    /// The whole's length when the body is by length: the body's and what came before it.
+    pub fn whole(&self) -> Option<u64> {
+        match self.body {
+            Some(Body::Length(n)) => Some(self.starts_at() + n),
+            _ => None,
+        }
+    }
+
+    /// Whether the status, once the headers are in, is one whose body is taken: 200, or 206 for a range asked that starts at the byte asked. Anything else is the capsule missing there, or a range that is not the one asked.
+    pub fn accepted(&self) -> Result<(), &'static str> {
+        match self.status {
+            200 => Ok(()),
+            206 if self.from != 0 && self.range == Some(self.from) => Ok(()),
+            206 => Err("a range that is not the one asked"),
+            _ => Err("the server does not have it"),
+        }
+    }
+
+    /// The headers' part of `input` taken, up to the empty line that ends them: how many bytes of `input` that was (all of it while they have not ended; 0 once they are in). The body's bytes after them are `feed`'s, so a caller that must look at the headers before any byte of the body is passed on (the stower's `head`: a 200 answering a range starts the capsule over) calls this first.
+    pub fn feed_head(&mut self, input: &[u8]) -> Result<usize, &'static str> {
+        if self.body.is_some() {
+            return Ok(0);
+        }
+        // The headers end at the first empty line: each byte kept until the last four are CR LF CR LF.
+        for (k, &b) in input.iter().enumerate() {
+            if self.head.len() >= HEADERS_MAX {
+                return Err("the response's headers run on");
             }
-            let Some(at) = ended else { return Ok(()) };
-            self.headers()?;
-            input = &input[at..];
+            self.head.push(b);
+            if self.head.ends_with(b"\r\n\r\n") {
+                self.headers()?;
+                return Ok(k + 1);
+            }
         }
-        if self.status != 200 {
-            return Err("the server does not have it");
+        Ok(input.len())
+    }
+
+    /// The bytes that came, the body's passed to `out` as they are found. Err for headers that do not parse or run past `HEADERS_MAX`, a status that is not taken (`accepted`; `status` says which; no byte of the body is passed on), chunks that do not frame, more bytes than the length said, or an error from `out`.
+    pub fn feed(&mut self, mut input: &[u8], out: &mut impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let at = self.feed_head(input)?;
+        input = &input[at..];
+        if self.body.is_none() {
+            return Ok(());
         }
+        self.accepted()?;
         while !input.is_empty() {
             if self.done {
                 return Err("bytes after the response's end");
@@ -208,8 +248,14 @@ impl Response {
                 length = Some(value.parse::<u64>().map_err(|_| "a length that is not a number")?);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 chunked = value.split(',').any(|v| v.trim().eq_ignore_ascii_case("chunked"));
+            } else if name.eq_ignore_ascii_case("accept-ranges") {
+                self.ranges = value.eq_ignore_ascii_case("bytes");
+            } else if name.eq_ignore_ascii_case("content-range") {
+                // `bytes first-last/whole` (RFC 9110 14.4): the first byte is all that is read; one that does not read leaves a 206 refused.
+                self.range = value.strip_prefix("bytes ").and_then(|v| v.split('-').next()).and_then(|v| v.parse::<u64>().ok());
             }
         }
+        self.ranges |= self.status == 206;
         // Chunked wins over a length (RFC 9112 6.3).
         self.body = Some(if chunked {
             Body::Chunked
@@ -373,6 +419,45 @@ pub fn ended(opened: bool, reason: &'static str) -> Option<&'static str> {
     if opened { Some(reason) } else { None }
 }
 
+/// The reasons a transfer broke that are the connection's (payloads/kists net.rs `transfer`, `Response::closed`), never the bytes' or the vault's: what came before is sound as far as it goes, so it is kept and the rest asked by range (`resume_from`).
+pub fn broke_in_transit(reason: &str) -> bool {
+    matches!(reason, "the connection was lost" | "the connection failed" | "the connection is gone" | "the server stopped sending" | "the connection closed before the response's end")
+}
+
+/// Where a fetch of `url` starts: the byte after the last one kept of a download of the same capsule that broke (`parked`: the URL it came from, the bytes kept, and whether that host said it answers ranges), else 0, the whole.
+/// The same URL only: another source is asked for the whole, as its bytes are another file until the hash at the end says otherwise.
+/// The owner's Pro, 2026-12-07: Kuaha's A#14175427 bytes were asked from byte 0 on every boot, its link good for a second or two each time, and never came.
+pub fn resume_from(parked: Option<(&str, u64, bool)>, url: &str) -> u64 {
+    match parked {
+        Some((u, kept, true)) if u == url => kept,
+        _ => 0,
+    }
+}
+
+/// The request's `Range` line for the body from byte `from` on, into `out`: how many bytes it is. HTTP's own text (RFC 9110 14.1.2: `bytes=` and the first byte in decimal digits).
+pub fn range_header(from: u64, out: &mut [u8; 40]) -> usize {
+    const PRE: &[u8] = b"Range: bytes=";
+    out[..PRE.len()].copy_from_slice(PRE);
+    let mut k = PRE.len();
+    // A u64 is 20 decimal digits at most: with the line's 13 bytes before and 3 after, 36 of the 40.
+    let mut digits = [0u8; 20];
+    let (mut v, mut n) = (from, 0);
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for d in digits[..n].iter().rev() {
+        out[k] = *d;
+        k += 1;
+    }
+    out[k..k + 3].copy_from_slice(b"-\r\n");
+    k + 3
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -388,6 +473,103 @@ mod tests {
         assert_eq!(ended(false, "the connection failed"), None);
         assert_eq!(ended(true, "the server stopped sending"), Some("the server stopped sending"));
         assert_eq!(ended(true, "the connection failed"), Some("the connection failed"));
+    }
+
+    /// A download that broke goes on by range from the same URL when its host answers ranges, and from byte 0 anywhere else.
+    #[test]
+    fn a_broken_download_goes_on_from_the_same_url_only() {
+        let url = "http://kists.fgtw.org/capsules/aa.vsf";
+        assert_eq!(resume_from(None, url), 0);
+        assert_eq!(resume_from(Some((url, 4096, true)), url), 4096);
+        // A host that did not say it answers ranges: the whole again.
+        assert_eq!(resume_from(Some((url, 4096, false)), url), 0);
+        // Another source: the whole.
+        assert_eq!(resume_from(Some(("http://holdmyoscilloscope.com/aa.vsf", 4096, true)), url), 0);
+        // Only the connection's failures keep what came; the bytes' and the vault's do not.
+        for r in ["the connection was lost", "the connection failed", "the connection is gone", "the server stopped sending", "the connection closed before the response's end"] {
+            assert!(broke_in_transit(r));
+        }
+        for r in ["not a signed capsule", "native code", "the vault did not take a piece", "longer than the directory's size", "more bytes than the response's length", "a range that is not the one asked"] {
+            assert!(!broke_in_transit(r));
+        }
+        let mut b = [0u8; 40];
+        let n = range_header(14175427, &mut b);
+        assert_eq!(&b[..n], b"Range: bytes=14175427-\r\n");
+        let n = range_header(u64::MAX, &mut b);
+        assert_eq!(&b[..n], b"Range: bytes=18446744073709551615-\r\n");
+    }
+
+    /// A capsule whose download broke part way and went on by range is the same capsule: the 206's body fed after the first part gives the address, the file hash and the eggs of the whole; a 200 answering the range is taken as the whole from its first byte; a 206 that starts anywhere but the byte asked is refused; and a byte changed in the part kept shows in the address at the end.
+    #[test]
+    fn a_range_resumes_to_the_same_capsule() {
+        let key = fgtw::pq::SigningBundle::release(&[7u8; 32]);
+        let cap = signed(200 << 10, &key);
+        let address = *blake3::hash(&cap).as_bytes();
+        let (_, _, file_hash) = vsf::verification::header_eggs(&cap).unwrap();
+        let http = |status: &str, extra: &str, body: &[u8]| {
+            let mut r = alloc::format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}\r\n", body.len()).into_bytes();
+            r.extend_from_slice(body);
+            r
+        };
+        // Broken before and after the first HEAD bytes, and a byte short of the end.
+        for cut in [1usize << 10, HEAD - 1, HEAD, HEAD + 5, 100 << 10, cap.len() - 1] {
+            // The first connection: the whole asked, the host says it answers ranges, and the connection closes at `cut`.
+            let first = http("200 OK", "Accept-Ranges: bytes\r\n", &cap);
+            let mut intake = Intake::new();
+            let mut resp = Response::new();
+            let sent = first.len() - (cap.len() - cut);
+            resp.feed(&first[..sent], &mut |b| intake.update(b)).unwrap();
+            assert!(resp.ranges);
+            assert_eq!((resp.starts_at(), resp.whole()), (0, Some(cap.len() as u64)));
+            assert_eq!(resp.closed(), Err("the connection closed before the response's end"));
+            assert_eq!(intake.len(), cut as u64);
+            // The second: the rest by range, in pieces.
+            let from = resume_from(Some(("u", intake.len(), resp.ranges)), "u");
+            assert_eq!(from, cut as u64);
+            let second = http("206 Partial Content", &alloc::format!("Content-Range: bytes {cut}-{}/{}\r\n", cap.len() - 1, cap.len()), &cap[cut..]);
+            let mut resp = Response::asking_from(from);
+            for piece in second.chunks(4093) {
+                let at = resp.feed_head(piece).unwrap();
+                resp.feed(&piece[at..], &mut |b| intake.update(b)).unwrap();
+            }
+            assert!(resp.done);
+            assert_eq!((resp.starts_at(), resp.whole()), (cut as u64, Some(cap.len() as u64)));
+            let t = intake.finish().unwrap();
+            assert_eq!((t.address, t.file_hash, t.len), (address, file_hash, cap.len() as u64));
+            assert!(fgtw::pq::verify_eggs(&t.head.eggs, &key.public(), &t.file_hash, fgtw::release::RELEASE_MASK));
+        }
+        // A host that takes no notice of the range answers 200 with the whole: it starts at byte 0, and the caller starts the capsule over.
+        let whole = http("200 OK", "", &cap);
+        let mut resp = Response::asking_from(4096);
+        let at = resp.feed_head(&whole).unwrap();
+        assert_eq!(resp.accepted(), Ok(()));
+        assert_eq!(resp.starts_at(), 0);
+        let mut intake = Intake::new();
+        resp.feed(&whole[at..], &mut |b| intake.update(b)).unwrap();
+        assert_eq!(intake.finish().unwrap().address, address);
+        // A 206 from another byte than the one asked, one with no Content-Range, and one nobody asked for: refused, no byte of the body passed on.
+        for (asked, extra) in [(4096u64, "Content-Range: bytes 4097-9/10\r\n"), (4096, ""), (0, "Content-Range: bytes 0-9/10\r\n")] {
+            let mut resp = Response::asking_from(asked);
+            let mut passed = 0;
+            let r = resp.feed(&http("206 Partial Content", extra, b"0123456789"), &mut |b| {
+                passed += b.len();
+                Ok(())
+            });
+            assert_eq!(r, Err("a range that is not the one asked"));
+            assert_eq!(passed, 0);
+        }
+        // The range past the file's end (416): missing, as any status but 200.
+        let mut resp = Response::asking_from(1 << 30);
+        assert_eq!(resp.feed(&http("416 Range Not Satisfiable", "", b""), &mut |_| Ok(())), Err("the server does not have it"));
+        assert_eq!(resp.status, 416);
+        // A byte of the part kept is not the file's (the file changed between the two connections): the whole's address at the end says so.
+        let cut = 100 << 10;
+        let mut intake = Intake::new();
+        let mut bad = cap[..cut].to_vec();
+        bad[cut - 7] ^= 1;
+        intake.update(&bad).unwrap();
+        intake.update(&cap[cut..]).unwrap();
+        assert_ne!(intake.finish().unwrap().address, address);
     }
 
     #[test]

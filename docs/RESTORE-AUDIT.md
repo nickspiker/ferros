@@ -109,10 +109,34 @@ Read from the device's two logs, the code and the public host; nothing run on a 
 
 Open, for the owner:
 
-0. **A failed restore is not tried again until the space moves or the page opens** (`restore_pass`'s rounds). A capsule lost to the network stays lost after the link returns. A doorbell exists (ip op 11's flags), but ip holds eight watches and answers the oldest when a ninth comes, so one more watcher needs the count of those held on a running device first; fgtw, which already watches, could ring the stower instead.
-1. **A broken download starts over.** The stower asks for no byte range and keeps nothing of a capsule that broke; the host answers ranges.
+0. **A failed restore was not tried again until the space moved or the page opened** (`restore_pass`'s rounds). Built 2026-12-08, not run on a device; see "One kist of fourteen" below.
+1. **A broken download started over.** Built 2026-12-08 for one run of the stower: the rest is asked by byte range; see below.
 2. **PHONE_ACTIVE has no interrupt line** in the driver's grants (the kernel adds the MSI and CP2AP_WAKEUP): the fall is seen at the next service pass, every 2 s with the screen on and up to 64 s in the dark, and a fall and rise inside that is missed. A wakeup the CP leaves unanswered is counted and said, and ends nothing.
 3. **Why the CP crashed.** The next one leaves "PHONE_ACTIVE fell with the service online" in the flash log: whether the link was suspended, how long after the last suspend or resume, and whether frames waited in the rings.
+
+## One kist of fourteen (the Pro, 2026-12-07 night, release Ter 630dc014)
+
+The owner: "I only see one kist that has loaded thus far. I know the wifi and the cellular ain't that damn slow." And the next day: "Once I manually opened settings and went to deck, everything immediately loaded."
+Read from the flash log of boots b8 to b13 and the code; nothing run on a device.
+
+- **What the log shows.** b8, b9 and b10: the stower's pass at its start found no link and every capsule ended "no network (why A#1)", A#14 lines in a tenth of a second. b10 (a second pass, 6 s on, when the person's space settled), b11 and b12: Keep is answered 404 in 1.3 s ("it is not where it is kept", held back from the host on purpose), then the next capsule in the list's order is asked. In b12 that was Depth, A#521878 bytes in A#971 ms; then Kuaha, A#14175427 bytes, which never ended.
+- **Why the fetch after Keep never ended.** In b10, b11 and b12 the modem's line "PHONE_ACTIVE fell" gives the link's last suspend: A#74593, A#38977 and A#31576 ms before the fall, which is 0.8 s, 1.2 s and 1.5 s after the stower's last line. The cellular link was suspended about a second into each capsule's download and never resumed; the CP fell 30 to 75 s later and 630dc014 restarted the device cold. Each boot began the list again from its first capsule and the capsule again from its first byte, so a capsule of A#14 MiB on a link good for a second could never come, and it stood before twelve others.
+- **Which link.** ip leaves by WiFi when WiFi has an address, else by the call (payloads/ip, op 3 INFO). The log of these boots holds no line of a WiFi join; the suspends above say these fetches left by the call. Whether WiFi was joined later that night is not in what was kept (the camera's restarts had filled the log: docs/CAMERA.md "The laser ranger").
+- **The cause of "one of fourteen".** Nothing tried the restore again. A pass ran at the stower's start and when the person's space moved, and after that only when the Deck page opened; a pass that ended for the network was owed to nobody. The owner's opening of the page was the first thing to ask again, and by then the network was there.
+
+Built (2026-12-08; ferros_kist `retry` and `fetch`, payloads/kists; host tests `a_restore_the_network_failed_waits_for_a_link`, `a_broken_download_goes_on_from_the_same_url_only`, `a_range_resumes_to_the_same_capsule`):
+
+- **A link coming up tries it again.** The stower holds one watch at ip (op 11, no ports: answered when ip's flags change) on a thread of its own (`link_watch`). A restore job that ends "no network" or "the download broke off" is owed (`State::owed`); the next change of the flags that leaves a route and a person there starts a fresh round. A link that came up while the job itself ran is counted (`UPS`) and starts the round at once. No clock and no count of tries: one more try for each link that comes up.
+- **At start** the pass runs as before (the state begins with a restore wanted), and when it finds no link it is owed, so the first link up brings it.
+- **No network ends the round's queue.** When a job ends "no network", the capsules still queued end with it and one line says how many wait, where each waited out the resolver (to 16 s) and a connection (32 s) to learn the same and wrote its own line.
+- **A download that broke goes on by range.** When a connection breaks under a host that said `Accept-Ranges: bytes` for a body by its length, what came is kept (`Partial`: the hashes' state, the vault's pieces, the bytes after them) and the next fetch of the same URL sends `Range: bytes=N-`. A 206 is taken only when its `Content-Range` starts at N; a 200 is the whole and the capsule starts over; the whole is verified by its BLAKE3, its signature and the kernel's check at the end, exactly as one fetched in one piece. Kept in the stower's memory and the vault process's writer only: a restart of either, or of the device, starts that capsule over.
+- **ip's eight watches** (`WATCHN`): the stower's is one more, for as long as it runs. Held today on a device after attest: fgtw's, the stower's, and one for each UDP socket a std application has open (ferros_rt; a TCP connection holds one only while nobody is present). A ninth has ip answer the oldest as things stand; that watcher asks again and the next oldest is answered: correct, and a loop of calls among the nine for as long as nine are held. Lifting it is not small: ip has no heap (its tables are fixed arrays; only a TCP connection's block is grown from the arc), so the watches, the KICKs latched for them and the sixteen readers a datagram marks by a bit each would have to move to grown blocks together. For the owner: whether ip gets a heap.
+
+Open:
+
+- **The order.** The round asks in the list's order, one capsule at a time, so a large capsule stands before the small ones behind it; smallest first, or pucks first, would have filled the deck in seconds on that night's link. The sizes are in the developers' entries, not the person's list.
+- **Across a restart** a broken download starts over (above). Keeping it would take the hashes' state written to the vault, or the pieces read back and hashed again at the start.
+- **Keep, Mahere and basecalc** are asked for at every round and answered 404 each time, two or three requests each.
 
 ## The Pro's A#14 capsules on kists.fgtw.org (2026-12-07, the owner: "publish all!")
 

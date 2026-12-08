@@ -75,6 +75,8 @@ static OFFER_STACK: Region<WATCH_STACK> = Region(UnsafeCell::new([0; WATCH_STACK
 static ANSWER_STACK: Region<WATCH_STACK> = Region(UnsafeCell::new([0; WATCH_STACK]));
 /// The fleet probe's stack (`fleet_probe`): its piece is on the heap.
 static PROBE_STACK: Region<WATCH_STACK> = Region(UnsafeCell::new([0; WATCH_STACK]));
+/// The link watcher's stack (`link_watch`): one held call and a line.
+static LINK_STACK: Region<WATCH_STACK> = Region(UnsafeCell::new([0; WATCH_STACK]));
 /// A capsule's piece over the fleet (fgtw ops 38 and 40, payloads/fgtw `CAPSULE_PIECE`, the same): one `capsule_piece` frame over Photon Transport, which carries it in its own BLAKE3-checked pieces.
 const FLEET_PIECE: usize = 1 << 16;
 /// The piece being filled: in the arc (.bss), where a syscall's bytes land (never the heap's start, a DMA region in some processes; here the heap is in the arc too).
@@ -225,6 +227,34 @@ struct State {
     probe: Probe,
     /// The fleet answered nobody in time during this restore pass: not asked again until the next pass (the space moved, the page opened), so devices only heard never hold a capsule up.
     fleet_quiet: bool,
+    /// A restore ended for the network (no network, or its download broke off) and no link has come up since: the next one that does starts a fresh round (`link_watch`; ferros_kist::retry).
+    owed: bool,
+    /// Downloads that broke in transit, each kept to go on by range from the same URL (`bring`, `Partial`): as many as broke, each gone once its capsule is fetched again from anywhere.
+    partials: Vec<Partial>,
+}
+
+/// A capsule's download that broke in transit from a host that answers byte ranges: what `bring` held when it broke, so the next fetch of the same URL asks only the rest (ferros_kist::fetch `resume_from`).
+/// In this process's memory only, as the vault's own writer for the capsule's pieces is in the vault process's: a restart of either starts the capsule over.
+struct Partial {
+    capsule: [u8; 32],
+    url: String,
+    /// The hashes and the first bytes as far as the download came.
+    intake: Intake,
+    /// The bytes the vault took, in whole pieces.
+    written: usize,
+    /// The bytes after them, not yet a whole piece.
+    tail: Vec<u8>,
+}
+
+/// What `bring` holds of a capsule as its bytes pass: the hashes, the piece being filled and how much of it, the bytes the vault took.
+struct Take {
+    intake: Intake,
+    fill: usize,
+    written: usize,
+    /// The code's kind looked at (`Intake::code_kind`).
+    looked: bool,
+    /// The bytes the page was last told of.
+    told: u64,
 }
 
 /// The state the server, the worker and the space watcher share, behind a spin lock (held for a few copies at a time; nothing that waits is done under it).
@@ -249,6 +279,8 @@ static KERNEL_WORD: AtomicU64 = AtomicU64::new(u64::MAX);
 static OFFER_WORD: AtomicU64 = AtomicU64::new(0);
 /// The grants page, for the threads.
 static GRANTS: AtomicU64 = AtomicU64::new(0);
+/// The links that came up, counted (`link_watch`): a restore job reads it at its start and at its end, so one that came up while the job ran is not missed (ferros_kist::retry `next`).
+static UPS: AtomicU64 = AtomicU64::new(0);
 
 /// A development build (`FERROS_PRODUCTION` unset at build, as the map's and the display's `DEV`): developer mode always, as the map's Developer page is always there.
 const DEV: bool = option_env!("FERROS_PRODUCTION").is_none();
@@ -451,12 +483,13 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     GRANTS.store(grants, Ordering::Relaxed);
-    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, restore_more: false, tried: Vec::new(), update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false }) };
+    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, restore_more: false, tried: Vec::new(), update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false, owed: false, partials: Vec::new() }) };
     ferros_sys::thread_spawn(worker, unsafe { &mut *WORKER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(space_watch, unsafe { &mut *WATCHER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(offer_watch, unsafe { &mut *OFFER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(fleet_answer, unsafe { &mut *ANSWER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(fleet_probe, unsafe { &mut *PROBE_STACK.0.get() }, grants);
+    ferros_sys::thread_spawn(link_watch, unsafe { &mut *LINK_STACK.0.get() }, grants);
     say(b"kists: serving the stower (kists); a restore follows the identity service\n");
     serve(grants)
 }
@@ -684,6 +717,40 @@ extern "C" fn space_watch(grants: u64) -> ! {
             with(|s| s.restore_wanted = true);
             kick();
         }
+    }
+}
+
+/// The network's doorbell (ip op 11 WATCH naming no ports, held on this thread until ip's flags change): each link that comes up is counted (`UPS`), and a restore the network failed is tried again then (ferros_kist::retry), never on a clock.
+/// The owner's Pro, 2026-12-07 ("I only see one kist that has loaded thus far"; and 2026-12-08: "Once I manually opened settings and went to deck, everything immediately loaded"): the pass at the stower's start ran before any link was up, every capsule ended "no network", and nothing asked again until the Deck page opened.
+/// One of ip's eight held watches (its `WATCHN`), held for as long as the stower runs: a ninth watcher has ip answer the oldest as things stand, which here is the same flags and one more call.
+extern "C" fn link_watch(grants: u64) -> ! {
+    let udp = cap(grants, S_UDP);
+    let mut flags: Option<u8> = None;
+    loop {
+        let mut req = [0u8; 19];
+        req[0] = 11;
+        // Level mode: no datagram seen to compare with, and no port named.
+        req[1] = 1;
+        // G#FF: no flags seen yet, so the first watch is answered at once with them.
+        req[2] = flags.unwrap_or(0xFF);
+        req[3..7].copy_from_slice(b"kist");
+        let mut r = [0u8; 8];
+        let n = ferros_sys::call(udp, &req, &mut r);
+        // An answer is 6 bytes with no port named. Anything else is ip going away: asked again 2^2 s on (WHY a wait: only a restarted ip can answer, and nothing rings for that; the identity service's watcher does the same).
+        if n == ERR || n < 6 {
+            flags = None;
+            sleep_until(now() + (freq() << 2));
+            continue;
+        }
+        if ferros_kist::retry::link_came(flags, r[0]) {
+            UPS.fetch_add(1, Ordering::AcqRel);
+            if with(|s| core::mem::take(&mut s.owed)) {
+                keep("kists: a link came up: the restore the network failed is tried again");
+                with(|s| s.restore_wanted = true);
+                kick();
+            }
+        }
+        flags = Some(r[0]);
     }
 }
 
@@ -916,6 +983,7 @@ fn directory(grants: u64) -> Option<Directory> {
 
 fn run(grants: u64, i: usize) {
     let job = with(|s| s.jobs[i].clone());
+    let ups = UPS.load(Ordering::Acquire);
     let r = match job.kind {
         KIND_STOW => stow(grants, i, &job),
         // An offer stages and ends itself: checked, it waits on the person (`STAGE_ASKING`), and the answer makes it a job again.
@@ -934,6 +1002,36 @@ fn run(grants: u64, i: usize) {
             };
             keep(&alloc::format!("kists: {what} of {} not done: {} (why A#{why})", job.name, ferros_kist::offer::words(why)));
             fail(i, why)
+        }
+    }
+    // A restore the network failed (ferros_kist::retry): tried again at once when a link came up while it ran, else when the next one does (`link_watch`).
+    if job.kind == KIND_RESTORE {
+        use ferros_kist::retry::Next;
+        match ferros_kist::retry::next(r.err(), ups, UPS.load(Ordering::Acquire)) {
+            Next::On => {}
+            Next::Again => {
+                with(|s| s.restore_wanted = true);
+                kick();
+            }
+            Next::Wait => {
+                // With no network at all, the capsules still queued in this round end with this one: each would wait out the resolver and a connection to learn the same, minutes in all, and a link coming up meanwhile would wait behind them.
+                let ends = r.err().is_some_and(ferros_kist::retry::ends_round);
+                let n = with(|s| {
+                    s.owed = true;
+                    let mut n = 0u32;
+                    if ends {
+                        s.restore_more = false;
+                        for j in s.jobs.iter_mut().filter(|j| j.kind == KIND_RESTORE && j.stage == STAGE_QUEUED) {
+                            j.stage = STAGE_FAILED;
+                            j.why = WHY_NETWORK;
+                            n += 1;
+                        }
+                    }
+                    n
+                });
+                keep(&alloc::format!("kists: this restore waits for a link to come up{}", if n != 0 { alloc::format!("; A#{n} more capsules of the round wait with it, not asked for") } else { String::new() }));
+                ring();
+            }
         }
     }
 }
@@ -1141,6 +1239,8 @@ fn restore_pass(grants: u64, fresh: bool) {
         s.fleet_quiet = false;
         if fresh {
             s.tried.clear();
+            // A fresh round tries everything: nothing is owed until one of its jobs ends for the network.
+            s.owed = false;
         }
     });
     // What this device leaves off its deck (an unstow "this device only") is not brought back.
@@ -1854,71 +1954,115 @@ fn bring(grants: u64, i: usize, origin: Origin, expect: &[u8; 32], size: Option<
     stage(i, STAGE_FETCHING, 0, total);
     let capsules = cap(grants, S_CAPSULES);
     let piece = unsafe { &mut *PIECE_BUF.0.get() };
-    let mut fill = 0usize;
-    let mut written = 0usize;
-    let mut intake = Intake::new();
-    let mut told = 0u64;
+    // A download of this capsule from this URL that broke in transit goes on from where it stopped (`Partial`; ferros_kist::fetch `resume_from`): its hashes, the vault's pieces and the bytes after them as they were, and only the rest asked for.
+    let parked = match origin {
+        Origin::Url(u) => with(|s| {
+            let k = s.partials.iter().position(|p| p.capsule == *expect)?;
+            (ferros_kist::fetch::resume_from(Some((&s.partials[k].url, s.partials[k].intake.len(), true)), u) != 0).then(|| s.partials.swap_remove(k))
+        }),
+        Origin::Fleet(_) => None,
+    };
+    let from = parked.as_ref().map_or(0, |p| p.intake.len());
+    let st = core::cell::RefCell::new(match parked {
+        Some(p) => {
+            // The tail is what one piece held when it was kept: never longer than a piece.
+            piece[..p.tail.len()].copy_from_slice(&p.tail);
+            Take { fill: p.tail.len(), written: p.written, intake: p.intake, looked: false, told: 0 }
+        }
+        None => Take { intake: Intake::new(), fill: 0, written: 0, looked: false, told: 0 },
+    });
+    if from != 0 {
+        stage(i, STAGE_FETCHING, from, total);
+    }
     let length = core::cell::Cell::new(total);
+    // Whether this host said it answers byte ranges for a body by its length: only then is a download that breaks kept.
+    let ranges = core::cell::Cell::new(false);
     // Native code is taken only by a restore on a development build (`RESTORE_NATIVE`); anywhere else the kernel's check refuses it. Its first bytes say so (`Intake::code_kind`), so the fetch stops there rather than bringing a capsule of 50 to 90 MB in whole to drop it (the Pro, 2026-12-06, a production build restoring Photon, Mahere, Lumis and basecalc: every one downloaded whole, in turn, before any puck's turn came).
     // A kist the ferros key signed as its developer (Kuaha) needs no warrant: its own signature is the ferros key's, which the kernel's gate verifies.
     let native_ok = restore && RESTORE_NATIVE || warrant.is_some() || *developer == ferros_kist::native::FERROS_KEY;
-    let mut looked = false;
     let body = |mut bytes: &[u8]| {
-        intake.update(bytes).map_err(|_| "not a signed capsule")?;
-        if !native_ok && !looked {
-            if let Some(k) = intake.code_kind() {
-                looked = true;
+        let mut t = st.borrow_mut();
+        let t = &mut *t;
+        // The capsule's first byte from here: an earlier download of it kept from another URL is done with, as the vault starts the capsule over at a piece written at 0.
+        if t.intake.is_empty() {
+            with(|s| s.partials.retain(|p| p.capsule != *expect));
+        }
+        t.intake.update(bytes).map_err(|_| "not a signed capsule")?;
+        if !native_ok && !t.looked {
+            if let Some(k) = t.intake.code_kind() {
+                t.looked = true;
                 if k == ferros_kist::native::Kind::Native {
                     return Err("native code");
                 }
             }
         }
         // WHY: the directory's size, when it gave one, is the most that is taken.
-        if size.is_some_and(|s| intake.len() > s) {
+        if size.is_some_and(|s| t.intake.len() > s) {
             return Err("longer than the directory's size");
         }
         while !bytes.is_empty() {
             // A full piece goes out only once more bytes come, so the last piece is never empty and is held back for the commit.
-            if fill == PIECE {
-                if !ferros_sys::store_set_addr_at(capsules, expect, written, piece, true) {
+            if t.fill == PIECE {
+                if !ferros_sys::store_set_addr_at(capsules, expect, t.written, piece, true) {
                     return Err("the vault did not take a piece");
                 }
-                written += PIECE;
-                fill = 0;
+                t.written += PIECE;
+                t.fill = 0;
             }
             // WHY: what fits the piece now.
-            let n = (PIECE - fill).min(bytes.len());
-            piece[fill..fill + n].copy_from_slice(&bytes[..n]);
-            fill += n;
+            let n = (PIECE - t.fill).min(bytes.len());
+            piece[t.fill..t.fill + n].copy_from_slice(&bytes[..n]);
+            t.fill += n;
             bytes = &bytes[n..];
         }
         // The page's bar moves at each mebibyte.
-        if intake.len() >> 20 != told >> 20 {
-            told = intake.len();
-            stage(i, STAGE_FETCHING, told, length.get());
+        if t.intake.len() >> 20 != t.told >> 20 {
+            t.told = t.intake.len();
+            stage(i, STAGE_FETCHING, t.told, length.get());
         }
         Ok(())
     };
     let r = match origin {
         Origin::Fleet(first) => fleet_get(grants, expect, size, first, &length, body),
-        Origin::Url(url) => net::get(
+        Origin::Url(url) => net::get_from(
             cap(grants, S_UDP),
             url,
-            |resp| match (resp.body, size) {
-                (Some(Body::Length(n)), Some(s)) if n != s => Err("its length is not the directory's"),
-                (Some(Body::Length(n)), None) => {
-                    length.set(n);
-                    Ok(())
+            from,
+            |resp| {
+                ranges.set(resp.ranges && matches!(resp.body, Some(Body::Length(_))));
+                // The rest was asked and the host sent the whole (a 200): the capsule starts over at its first byte, as the vault does at a piece written at 0.
+                if resp.starts_at() != from {
+                    *st.borrow_mut() = Take { intake: Intake::new(), fill: 0, written: 0, looked: false, told: 0 };
                 }
-                _ => Ok(()),
+                match (resp.whole(), size) {
+                    (Some(n), Some(s)) if n != s => Err("its length is not the directory's"),
+                    (Some(n), None) => {
+                        length.set(n);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
             },
             body,
         ),
     };
+    let Take { intake, fill, written, .. } = st.into_inner();
     let failed = |why: u8| {
         drop_capsule(grants, expect);
         Err(why)
     };
+    // What came is kept for the next fetch of this URL when the connection broke under a host that answers ranges (ferros_kist::fetch `broke_in_transit`), and when a fetch that was to go on never reached the host: the bytes are sound as far as they go, and the whole is checked at its end as ever. Nothing is dropped from the vault then: its writer holds the pieces for the rest.
+    let kept = match (&r, origin) {
+        (Err(net::Fail::Broken(why)), Origin::Url(_)) => ferros_kist::fetch::broke_in_transit(why) && ranges.get() && !intake.is_empty(),
+        (Err(net::Fail::Network), Origin::Url(_)) => from != 0,
+        _ => false,
+    };
+    if let (true, Origin::Url(u)) = (kept, origin) {
+        let why = if matches!(r, Err(net::Fail::Network)) { WHY_NETWORK } else { WHY_BROKEN };
+        keep(&alloc::format!("kists: capsule G#{:02X}{:02X}{:02X}{:02X}: its download stopped at A#{} bytes of A#{}; kept, the rest asked by range when it is fetched again", expect[0], expect[1], expect[2], expect[3], intake.len(), length.get()));
+        with(|s| s.partials.push(Partial { capsule: *expect, url: String::from(u), tail: piece[..fill].to_vec(), intake, written }));
+        return Err(why);
+    }
     match r {
         Ok(()) => {}
         Err(net::Fail::Network) => return failed(WHY_NETWORK),

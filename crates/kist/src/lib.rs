@@ -1333,10 +1333,108 @@ pub fn restore_round(missing: &[[u8; 32]], tried: &[[u8; 32]], busy: &[[u8; 32]]
     (take, false)
 }
 
+/// When a restore that the network failed is tried again (payloads/kists `link_watch`, `run`): never on a clock, only when a link comes up (the owner's Pro, 2026-12-07: "I only see one kist that has loaded thus far. I know the wifi and the cellular ain't that damn slow"; a pass that failed for the network waited for the person's space to move or the Deck page to open, and neither came).
+pub mod retry {
+    /// ip's flags (payloads/ip op 3 INFO and op 11 WATCH): bit 0 an IPv4 route, which the stower's fetches leave by; bit 3 a person present, without whom ip serves no application.
+    pub const ROUTE: u8 = 1;
+    pub const PERSON: u8 = 1 << 3;
+
+    /// Whether ip's flags going from `before` (None: none seen yet) to `now` is a link come up for the stower: they changed, and a route and a person are there now.
+    /// Any change counts while both are there (the cellular call's bit, an IPv6 address: WiFi joined beside a call that was up moves those and not the route's bit), so a failed pass gets one more try for each change, and none while nothing changes.
+    pub fn link_came(before: Option<u8>, now: u8) -> bool {
+        before != Some(now) && now & (ROUTE | PERSON) == ROUTE | PERSON
+    }
+
+    /// Whether a restore that ended `why` is owed another try when a link comes up: the network was not there (`NETWORK`) or the download broke off (`BROKEN`). Every other end is the capsule's or the host's own (not kept there, refused by a check, no room) and the link coming back changes none of them.
+    pub fn owed(why: u8) -> bool {
+        matches!(why, crate::offer::why::NETWORK | crate::offer::why::BROKEN)
+    }
+
+    /// Whether a restore's end `why` ends its round's queued jobs too: no network at all (`NETWORK`: the last source asked, kists.fgtw.org itself, was not reached). A download that broke off leaves the others their try: the host may be there still.
+    pub fn ends_round(why: u8) -> bool {
+        why == crate::offer::why::NETWORK
+    }
+
+    /// What follows a restore job's end (`why`, None done), given the links that came up counted at its start and now.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Next {
+        /// Nothing: the round goes on.
+        On,
+        /// The network was not there: the jobs still queued in this round would each wait out the resolver and the connection to learn the same, so they end with this one and the round waits for a link (`owed`).
+        Wait,
+        /// A link came up while the job ran: a fresh round now.
+        Again,
+    }
+
+    /// The rule: an end the link does not answer for goes on; one it does is tried again at once when a link came up meanwhile (the doorbell rang while nothing was owed yet), else waits for the next.
+    pub fn next(why: Option<u8>, ups_at_start: u64, ups_now: u64) -> Next {
+        match why {
+            Some(w) if owed(w) && ups_now != ups_at_start => Next::Again,
+            Some(w) if owed(w) => Next::Wait,
+            _ => Next::On,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     extern crate std;
+
+    /// A restore the network failed waits for a link and is tried again when one comes up, once for each time, and nothing else is: no clock, no count of tries.
+    #[test]
+    fn a_restore_the_network_failed_waits_for_a_link() {
+        use offer::why;
+        use retry::{link_came, next, owed, Next, PERSON, ROUTE};
+        let call = 1 << 2;
+        // The first flags seen with a route and a person: a link is up. Without either: none.
+        assert!(link_came(None, ROUTE | PERSON));
+        assert!(!link_came(None, PERSON));
+        assert!(!link_came(None, ROUTE));
+        // Nothing changed: no link came, however long.
+        assert!(!link_came(Some(ROUTE | PERSON), ROUTE | PERSON));
+        // The route went: not a link coming. It came back: one.
+        assert!(!link_came(Some(ROUTE | PERSON | call), PERSON));
+        assert!(link_came(Some(PERSON), ROUTE | PERSON | call));
+        // The call fell under a route that stays (the modem's CP reset with WiFi up) and came back: each a change with a route there.
+        assert!(link_came(Some(ROUTE | PERSON | call), ROUTE | PERSON));
+        assert!(link_came(Some(ROUTE | PERSON), ROUTE | PERSON | call));
+        // The person left: ip serves nobody.
+        assert!(!link_came(Some(ROUTE | PERSON), ROUTE));
+        // Owed: no network, a download that broke off. Not owed: everything the link does not answer for.
+        assert!(owed(why::NETWORK) && owed(why::BROKEN));
+        for w in [why::MISSING, why::EGGS, why::NATIVE_HERE, why::VAULT, why::SIZE, why::NOT_LISTED, why::ROOM] {
+            assert!(!owed(w));
+            assert_eq!(next(Some(w), 3, 4), Next::On);
+        }
+        assert!(retry::ends_round(why::NETWORK) && !retry::ends_round(why::BROKEN) && !retry::ends_round(why::MISSING));
+        // Done: on. Failed for the network with no link since: wait. With one come up while it ran: again, now.
+        assert_eq!(next(None, 3, 4), Next::On);
+        assert_eq!(next(Some(why::NETWORK), 3, 3), Next::Wait);
+        assert_eq!(next(Some(why::BROKEN), 3, 3), Next::Wait);
+        assert_eq!(next(Some(why::NETWORK), 3, 4), Next::Again);
+        // The Pro's night, replayed: the pass fails at the start with no route (wait); the call comes up (a link: the round again); the download breaks with the call still said up (wait, and no try while the flags stand); the CP resets, the call falls and returns (a link: again).
+        let mut ups = 0u64;
+        let mut flags = None;
+        let mut see = |now: u8, ups: &mut u64| {
+            if link_came(flags, now) {
+                *ups += 1;
+            }
+            flags = Some(now);
+        };
+        see(PERSON, &mut ups);
+        assert_eq!(next(Some(why::NETWORK), ups, ups), Next::Wait);
+        let at = ups;
+        see(ROUTE | PERSON | call, &mut ups);
+        assert_eq!(ups, at + 1);
+        assert_eq!(next(Some(why::BROKEN), ups, ups), Next::Wait);
+        see(ROUTE | PERSON | call, &mut ups);
+        assert_eq!(ups, at + 1);
+        see(PERSON, &mut ups);
+        assert_eq!(ups, at + 1);
+        see(ROUTE | PERSON | call, &mut ups);
+        assert_eq!(ups, at + 2);
+    }
 
     fn decl() -> Decl {
         Decl { name: String::from("Mahere"), wants: alloc::vec![(0, String::from("to draw the map")), (6, String::from("to show where you are"))] }

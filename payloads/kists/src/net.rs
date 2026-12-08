@@ -85,23 +85,30 @@ fn connect(cap: u64, ip: [u8; 4], port: u16) -> Option<u16> {
 }
 
 /// GET `url` (`http://host[:port]/path`): `head` sees the response once its headers are in (it may refuse it: a length that is not the one expected), then `body` takes the body a piece at a time. Ok once the whole body came.
-pub fn get(cap: u64, url: &str, mut head: impl FnMut(&Response) -> Result<(), &'static str>, mut body: impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), Fail> {
+pub fn get(cap: u64, url: &str, head: impl FnMut(&Response) -> Result<(), &'static str>, body: impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), Fail> {
+    get_from(cap, url, 0, head, body)
+}
+
+/// `get`, the body asked from byte `from` on (a `Range`; 0 the whole): a download that broke going on from where it stopped (ferros_kist::fetch `resume_from`). `head` sees the headers before any byte of the body is passed on, and reads from the response where the body starts (`Response::starts_at`): at `from` for a 206, at 0 for a host that sent the whole all the same.
+pub fn get_from(cap: u64, url: &str, from: u64, mut head: impl FnMut(&Response) -> Result<(), &'static str>, mut body: impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), Fail> {
     let (host, port, path) = split_url(url).ok_or(Fail::Broken("not a plain http URL"))?;
     let ip = address(cap, host).ok_or(Fail::Network)?;
     let h = connect(cap, ip, port).ok_or(Fail::Network)?;
-    let r = transfer(cap, h, host, path, &mut head, &mut body);
+    let r = transfer(cap, h, host, path, from, &mut head, &mut body);
     let mut x = [0u8; 4];
     let _ = ask(cap, &[7, (h >> 8) as u8, h as u8], &mut x);
     r
 }
 
-fn transfer(cap: u64, h: u16, host: &str, path: &str, head: &mut impl FnMut(&Response) -> Result<(), &'static str>, body: &mut impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), Fail> {
-    // The request: one line, the host, nothing kept alive.
+fn transfer(cap: u64, h: u16, host: &str, path: &str, from: u64, head: &mut impl FnMut(&Response) -> Result<(), &'static str>, body: &mut impl FnMut(&[u8]) -> Result<(), &'static str>) -> Result<(), Fail> {
+    // The request: one line, the host, nothing kept alive; and the range, when the body is asked from a byte on.
     let mut req = [0u8; 600];
     req[0] = 5;
     req[1..3].copy_from_slice(&h.to_be_bytes());
     let mut k = 3;
-    for part in [b"GET ".as_slice(), path.as_bytes(), b" HTTP/1.1\r\nHost: ", host.as_bytes(), b"\r\nUser-Agent: ferros\r\nConnection: close\r\n\r\n"] {
+    let mut range = [0u8; 40];
+    let range_len = if from != 0 { ferros_kist::fetch::range_header(from, &mut range) } else { 0 };
+    for part in [b"GET ".as_slice(), path.as_bytes(), b" HTTP/1.1\r\nHost: ", host.as_bytes(), b"\r\nUser-Agent: ferros\r\nConnection: close\r\n", &range[..range_len], b"\r\n"] {
         // WHY: the path is the directory's or the person's list's; one longer than the request holds is no capsule this fetches.
         if k + part.len() > req.len() {
             return Err(Fail::Broken("a URL too long to ask for"));
@@ -111,7 +118,7 @@ fn transfer(cap: u64, h: u16, host: &str, path: &str, head: &mut impl FnMut(&Res
     }
     let total = k - 3;
     let mut sent = 0;
-    let mut resp = Response::new();
+    let mut resp = Response::asking_from(from);
     let mut headed = false;
     let mut out = [0u8; 1 + RECV_MOST];
     let mut hold = [6, (h >> 8) as u8, h as u8, STALL_S, 0, 0, 0, 0];
@@ -144,10 +151,20 @@ fn transfer(cap: u64, h: u16, host: &str, path: &str, head: &mut impl FnMut(&Res
         let state = out[0];
         opened |= n > 1 || state == 2 || state == 3;
         if n > 1 {
-            resp.feed(&out[1..n], body).map_err(|e| if resp.status != 0 && resp.status != 200 { Fail::Missing(resp.status) } else { Fail::Broken(e) })?;
-            if !headed && resp.body.is_some() {
-                headed = true;
-                head(&resp).map_err(Fail::Broken)?;
+            // The headers first, and `head`'s look at them, before any byte of the body is passed on (a 200 answering a range starts the capsule over there); then the body's bytes.
+            let mut data = &out[1..n];
+            if !headed {
+                let at = resp.feed_head(data).map_err(Fail::Broken)?;
+                data = &data[at..];
+                if resp.body.is_some() {
+                    // A status that is not taken: the capsule is not there (the status), or a 206 that is not the range asked.
+                    resp.accepted().map_err(|e| if resp.status != 206 { Fail::Missing(resp.status) } else { Fail::Broken(e) })?;
+                    headed = true;
+                    head(&resp).map_err(Fail::Broken)?;
+                }
+            }
+            if headed {
+                resp.feed(data, body).map_err(Fail::Broken)?;
             }
             if resp.done {
                 return Ok(());
