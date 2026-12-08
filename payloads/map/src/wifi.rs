@@ -1,4 +1,5 @@
-//! The WiFi page's picker (docs/WIFI.md "The picker"; owner, 2026-11-18, on the Pro out and about: "there is no ssid connect option or anything"): the networks in range with their measures as numbers (never bars), the networks remembered, a network picked, its passphrase typed on the keyboard, the join, and a remembered network forgotten.
+//! The WiFi page's picker (docs/WIFI.md "The picker"; owner, 2026-11-18, on the Pro out and about: "there is no ssid connect option or anything"): the networks in range, the networks remembered, a network picked, its passphrase typed on the keyboard, the join, and a remembered network forgotten.
+//! A network picked has a view of its own in the lists' place (owner, 2026-12-07: "let's make each SSID an entry that you tap on ... once you do it brings you to details with only that network and about that SSID"): its measures as numbers (never bars) and its buttons, Back (its button, or the helm's) the way to the lists again.
 //! It is the WiFi link's page, under its switch: the page the radios corner's WiFi circle opens (dragged toward the centre, WINDOWS.md "The corners": "Top right, the radios: connections, WiFi join") and the one Settings and Connections reach.
 //! The list comes from a thread holding the driver's NETS (payloads/pcie1 op 12) while the page shows, answered as networks are found; forgetting and joining a remembered network go thru a second thread, so the page never waits on the driver.
 //! The passphrase is typed on the attest screen's keyboard (ahau), asked for thru the identity service's words (fgtw op 15 [4, name]) as the People and Fleet pages ask for theirs, and ahau hands it straight to the driver: it never passes thru the map.
@@ -153,11 +154,13 @@ impl Name {
     }
 }
 
-/// A tap on the picker: a network in range (its row), a remembered one not in range (its row), or the picked network's buttons.
+/// A tap on the picker: a network in range (its row), a remembered one not in range (its row), or the picked network's view's buttons.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Act {
     Pick(u8),
     Kept(u8),
+    /// The view's Back: the lists again.
+    Back,
     /// Its passphrase on the keyboard.
     Type,
     /// A remembered one joined now (JOIN KEPT).
@@ -278,7 +281,8 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
         let v = if page_shown { SHOWS.fetch_add(1, Ordering::AcqRel) + 1 } else { 0 };
         OPEN.store(v, Ordering::Release);
         ferros_sys::wake(&OPEN, 1);
-        // A forget armed is let go with the page; the pick and what the page said stay for its next showing.
+        // The network's view and a forget armed are let go with the page, which shows its lists the next time; what the page said stays for its next showing.
+        p.pick = None;
         p.armed = None;
         dirty = true;
     }
@@ -305,9 +309,11 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
             p.said = match (op, r) {
                 (13, 0) => Said::Joining(name),
                 (13, 1) => Said::Refused(Msg::NotRemembered),
+                // Forgotten: its view closes to the lists, at their top, which say so.
                 (11, 0) => {
                     if p.pick == Some(name) {
                         p.pick = None;
+                        map.scroll = 0;
                     }
                     Said::Forgot(name)
                 }
@@ -335,10 +341,17 @@ impl Map {
             _ => None,
         };
         match act {
-            // A row: that network picked (its facts and buttons under it), or let go when it was.
+            // A row: that network's view, at its top. WHY `picked` may be None: the rows are the driver's list, read again between the draw that made this choice and the tap, so a row the tap names may be gone; the lists stay then.
             Act::Pick(_) | Act::Kept(_) => {
-                p.pick = if picked == p.pick { None } else { picked };
+                p.pick = picked;
                 p.armed = None;
+                self.scroll = 0;
+            }
+            // Back: the lists, at their top.
+            Act::Back => {
+                p.pick = None;
+                p.armed = None;
+                self.scroll = 0;
             }
             // Its passphrase asked of the keyboard (the identity service's words, kind 4); the keyboard hands it to the driver.
             Act::Type => {
@@ -419,7 +432,14 @@ impl Map {
         })
     }
 
-    /// The picker's rows on the WiFi page, from `y` on: the networks in range, each a row (its name, and its signal or "connected"), the one picked with its measures and buttons under it; then the networks remembered and not in range; what the page says of the last thing done at the top. In the page's own look (`draw_page`'s rows, facts, buttons and headings).
+    /// Whether the WiFi page shows one network's view in place of everything else on it (a network picked, WiFi on, the list granted): `draw_page` then draws `wifi_rows` alone, as the Deck page draws a thing's card in place of its list.
+    pub(super) fn wifi_detail(&self) -> bool {
+        self.wifi.pick.is_some() && !switched_off() && granted(self.grants)
+    }
+
+    /// The picker's rows on the WiFi page, from `y` on, in the page's own look (`draw_page`'s rows, facts, buttons and headings).
+    /// With no network picked, the lists: what the page says of the last thing done, the networks in range, each a row that opens its view (its name, and its signal or "connected"), then the networks remembered and not in range, each a row likewise.
+    /// With one picked (owner, 2026-12-07: "once you do it brings you to details with only that network and about that SSID"), that network's view and nothing else: Back, its name, what the page says, its measures, its security, whose list keeps it and when it was last joined, its buttons.
     pub(super) fn wifi_rows(&mut self, b: &mut Batch, y: &mut i64, sh: &super::sheet::Sheet) {
         // Switched off: the switch and the state above say so, and there is nothing to pick from.
         if switched_off() {
@@ -430,7 +450,7 @@ impl Map {
         let (gut, edge) = (sh.gutter(), sh.edge());
         let small = uu(5, 4);
         let f = ferros_sys::numbers(Style::Glyphs);
-        // Only the rows in the page's band (and a row past either edge) are sent: sixteen networks with one's measures open would be most of a frame's ops. A row out of the band is laid out (its height counts, as the page scrolls, and its place on its card is kept) and never drawn or tapped.
+        // Only the rows in the page's band (and a row past either edge) are sent: sixteen networks would be most of a frame's ops. A row out of the band is laid out (its height counts, as the page scrolls, and its place on its card is kept) and never drawn or tapped.
         let (_, band_top, band_bottom) = self.bands();
         let seen = move |y: i64| y > band_top - uu(3, 1) && y < band_bottom + uu(3, 1);
         // A row on the open card (the page's cards, sheet.rs), or only its place on it when it is out of the band.
@@ -444,10 +464,9 @@ impl Map {
         };
         // Each list under its section label, a card of its own.
         let header = |b: &mut Batch, y: &mut i64, t: &str| sh.label(b, y, t);
-        // A line of words, left from the gutter, wrapped at spaces to the card's width by the typeface's average advance (five eighths of its size), as `draw_page`'s rows are.
-        let words = |b: &mut Batch, y: &mut i64, colour: u32, t: &str| {
-            place(b, *y);
-            let fits = ((edge - gut) * 8 / (small * 5)) as usize;
+        // Words from `x` (aligned left 0, centred 1), wrapped at spaces to `width` by the typeface's average advance (five eighths of its size), as `draw_page`'s rows are; `y` is left on the last line's baseline.
+        let lines = |b: &mut Batch, y: &mut i64, px: i64, colour: u32, x: i64, align: u8, width: i64, t: &str| {
+            let fits = (width * 8 / (px * 5)) as usize;
             let mut rest = t;
             loop {
                 let cut = if rest.len() <= fits {
@@ -462,7 +481,7 @@ impl Map {
                 // WHY: a line that takes nothing (fewer than one character fits) would leave `rest` as it was and never end the loop. PROOF: every other case cuts at least one byte. A line takes at least its first character.
                 let cut = if cut == 0 { rest.chars().next().map_or(rest.len(), char::len_utf8) } else { cut };
                 if seen(*y) {
-                    b.text(gut, *y, small as u16, sh.ink(colour), 0, rest[..cut].trim_end());
+                    b.text(x, *y, px as u16, colour, align, rest[..cut].trim_end());
                 }
                 rest = rest[cut..].trim_start();
                 if rest.is_empty() {
@@ -470,22 +489,43 @@ impl Map {
                 }
                 *y += uu(3, 2);
             }
+        };
+        // A line of words on the open card, left from the gutter, wrapped to the card's width.
+        let words = |b: &mut Batch, y: &mut i64, colour: u32, t: &str| {
+            place(b, *y);
+            lines(b, y, small, sh.ink(colour), gut, 0, edge - gut, t);
             sh.at(*y);
             *y += uu(3, 1);
         };
-        // A fact: its name at the gutter (white when it is the network picked, else the family's note colour), its value at the edge; tappable across the card when `what` is given.
-        let fact = |m: &mut Map, b: &mut Batch, y: &mut i64, name: &str, lit: bool, value: &str, what: Option<Act>| {
+        // A heading on the page's ground, centred, the open card closed over it (as `draw_page`'s row at a heading's size, a kist's name over its card): wrapped to the cards' width.
+        let heading = |b: &mut Batch, y: &mut i64, t: &str| {
+            sh.close(b, y);
+            lines(b, y, uu(3, 2), white(), cx, 1, sh.cr - sh.cl, t);
+            *y += uu(3, 1);
+        };
+        // A fact: its name at the gutter in the family's note colour, its value at the edge.
+        let fact = |b: &mut Batch, y: &mut i64, name: &str, value: &str| {
             let y0 = *y;
             place(b, y0);
             *y += uu(2, 1) + uu(1, 4);
             if !seen(y0) {
                 return;
             }
-            b.text(gut, y0, small as u16, if lit { white() } else { sh.look.note }, 0, name);
+            b.text(gut, y0, small as u16, sh.look.note, 0, name);
             b.text(edge, y0, small as u16, white(), 2, value);
-            if let Some(a) = what {
-                sh.tap(m, y0 - uu(2, 1), *y - uu(1, 4), Choice::Wifi(a));
+        };
+        // A row that opens something (a network's view), as Connections' rows: its name at the gutter, its value before the chevron at the edge, tappable across the card.
+        let door = |m: &mut Map, b: &mut Batch, y: &mut i64, name: &str, value: &str, a: Act| {
+            let y0 = *y;
+            place(b, y0);
+            *y += uu(3, 1);
+            if !seen(y0) {
+                return;
             }
+            b.text(gut, y0, small as u16, white(), 0, name);
+            b.text(edge - uu(2, 1), y0, small as u16, sh.look.note, 2, value);
+            sh.chevron(b, y0);
+            sh.tap(m, y0 - uu(2, 1), y0 + uu(1, 1), Choice::Wifi(a));
         };
         // A button: the page's (sheet.rs colours): the family's control colour, the theme's plain fill while a finger is down on it or while armed.
         let button = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, armed: bool, a: Act| {
@@ -497,9 +537,7 @@ impl Map {
             let plain = ferros_sys::theme::current().button[0];
             let down = armed || m.pressed == Some(Choice::Wifi(a));
             b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), [if down { plain } else { sh.look.control }, sh.look.rim, sh.look.ground, white()], t);
-            if hit {
-                sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), Choice::Wifi(a));
-            }
+            sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), Choice::Wifi(a));
             *y += uu(3, 1);
         };
         let measure = |kind: u16, v: i64| {
@@ -507,8 +545,8 @@ impl Map {
             let what = measure_words(&mut l, f, kind, v);
             (what, l)
         };
-        header(b, y, tr(Msg::NetworksInRange));
         if !granted(self.grants) {
+            header(b, y, tr(Msg::NetworksInRange));
             words(b, y, white(), tr(Msg::NoNetworkList));
             return;
         }
@@ -531,57 +569,115 @@ impl Map {
                 Some(l)
             }
         };
-        if let Some(l) = said {
+        let (pick, armed) = (self.wifi.pick, self.wifi.armed);
+        let parsed = parse(&self.wifi.list);
+        // One network's view: only it, the lists not drawn. A list that is not whole (the driver restarting) reads as no networks, so the view stays with its way back.
+        if let Some(name) = pick {
+            let (_, nets, kept) = parsed.unwrap_or_default();
+            let n = nets.iter().find(|n| n.name == name);
+            let k = kept.iter().find(|k| k.name == name);
+            let now = k.is_some_and(|k| k.now);
+            // Back a card of its own (the Deck page's card likewise); the helm's Back does the same (`back_step`).
+            button(self, b, y, tr(Msg::Back), false, Act::Back);
+            heading(b, y, name.line().as_str());
+            if let Some(l) = &said {
+                words(b, y, white(), l.as_str());
+            }
+            if now {
+                fact(b, y, tr(Msg::State), tr(Msg::Connected));
+            } else if n.is_none() {
+                fact(b, y, tr(Msg::State), tr(Msg::NotSeenLastScan));
+            }
+            let mut joinable = false;
+            if let Some(n) = n {
+                // Its measures (owner, 2026-11-03: many dimensions as numbers, never bars), each in the device's base.
+                let mut facts: [Option<(&str, Line)>; 4] = [None, None, None, None];
+                facts[0] = Some(measure(ferros_sys::measure::RSSI, n.rssi as i64 * 1000));
+                if n.noise != 0 {
+                    facts[1] = Some(measure(ferros_sys::measure::SNR, (n.rssi as i64 - n.noise as i64) * 1000));
+                }
+                if n.freq != 0 {
+                    facts[2] = Some(measure(ferros_sys::measure::FREQ, n.freq as i64 * 1000));
+                }
+                if n.width != 0 {
+                    facts[3] = Some(measure(ferros_sys::measure::BANDWIDTH, n.width as i64 * 1000));
+                }
+                for (what, l) in facts.iter().flatten() {
+                    fact(b, y, what, l.as_str());
+                }
+                let mut aps = Line::new();
+                if let Ok(tatau::Out::Nothing) = tatau::count(&mut aps, f, n.aps as u64, 1) {
+                    aps.s("0");
+                }
+                fact(b, y, tr(Msg::AccessPoints), aps.as_str());
+                // The bands it answered on (flags bits 5, 3, 6: 2.4, 5 and 6 GHz).
+                let mut bands = Line::new();
+                for (bit, band) in [(5, "2.4 GHz"), (3, "5 GHz"), (6, "6 GHz")] {
+                    if n.flags >> bit & 1 != 0 {
+                        if bands.n > 0 {
+                            bands.s(", ");
+                        }
+                        bands.s(band);
+                    }
+                }
+                if bands.n > 0 {
+                    fact(b, y, tr(Msg::Band), bands.as_str());
+                }
+                joinable = n.flags & 1 != 0;
+                let security = if joinable { Msg::Wpa2Personal } else if n.flags & 2 != 0 { Msg::SecurityOpen } else { Msg::SecurityOther };
+                fact(b, y, tr(Msg::Security), tr(security));
+            }
+            // Whose list keeps it, and when this device last joined it.
+            if let Some(k) = k {
+                words(b, y, grey(), tr(if k.class == 0 { Msg::KeptForYou } else { Msg::KeptForDevice }));
+                let mut when = Line::new();
+                match k.joined {
+                    // Eagle time to the wall clock in the zone, for the eye only (tatau writes it in the device's base); the epoch itself is a network kept before 2026-11-18, joined at a time not kept.
+                    Some(t) if t != 0 => {
+                        const EPOCH_UNIX: i64 = -14_182_940;
+                        let ops = ferros_kist::vsf::OSCILLATIONS_PER_SECOND as i64;
+                        let secs = t.div_euclid(ops) + EPOCH_UNIX + ferros_sys::zone();
+                        let ns = (t.rem_euclid(ops) as i128 * 1_000_000_000 / ops as i128) as u32;
+                        let _ = tatau::date_time(&mut when, f, secs, ns, t);
+                    }
+                    Some(_) => {
+                        when.s("-");
+                    }
+                    None => {
+                        when.s(tr(Msg::NotJoinedYet));
+                    }
+                }
+                fact(b, y, tr(Msg::LastJoined), when.as_str());
+            }
+            // Its buttons, a card of their own: joined already none but forget; in range, WPA2-PSK and remembered, join and a new passphrase; in range and WPA2-PSK, its passphrase; in range and anything else, why not. A remembered one can be forgotten (two taps), in range or not.
+            sh.close(b, y);
+            if n.is_some() && joinable && !now && k.is_some() {
+                button(self, b, y, tr(Msg::Join), false, Act::Join);
+                button(self, b, y, tr(Msg::NewPassphrase), false, Act::Type);
+            } else if n.is_some() && joinable && !now {
+                button(self, b, y, tr(Msg::TypePassphrase), false, Act::Type);
+            } else if n.is_some() && !joinable {
+                words(b, y, dim(), tr(Msg::JoinsWpa2Only));
+            }
+            if k.is_some() {
+                let armed = armed == Some(name);
+                button(self, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, Act::Forget);
+            }
+            return;
+        }
+        header(b, y, tr(Msg::NetworksInRange));
+        if let Some(l) = &said {
             words(b, y, white(), l.as_str());
         }
-        let Some((scanning, nets, kept)) = parse(&self.wifi.list) else {
+        let Some((scanning, nets, kept)) = parsed else {
             words(b, y, white(), tr(if self.wifi.list.is_empty() { Msg::WifiStarting } else { Msg::NoNetworkList }));
             return;
         };
         if nets.is_empty() {
             words(b, y, white(), tr(if scanning { Msg::LookingForNetworks } else { Msg::NoNetworksFound }));
         }
-        let (pick, armed) = (self.wifi.pick, self.wifi.armed);
-        // The picked network's buttons: joined already none; WPA2-PSK and remembered, join and a new passphrase; WPA2-PSK, its passphrase; anything else, why not. A remembered one can be forgotten (two taps).
-        let buttons = |m: &mut Map, b: &mut Batch, y: &mut i64, name: Name, joinable: bool, now: bool, remembered: bool| {
-            if joinable && !now && remembered {
-                button(m, b, y, tr(Msg::Join), false, Act::Join);
-                button(m, b, y, tr(Msg::NewPassphrase), false, Act::Type);
-            } else if joinable && !now {
-                button(m, b, y, tr(Msg::TypePassphrase), false, Act::Type);
-            } else if !joinable {
-                words(b, y, dim(), tr(Msg::JoinsWpa2Only));
-            }
-            if remembered {
-                let armed = armed == Some(name);
-                button(m, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, Act::Forget);
-            }
-        };
-        // Whose list keeps it, and when this device last joined it.
-        let kept_facts = |m: &mut Map, b: &mut Batch, y: &mut i64, k: &Kept| {
-            words(b, y, grey(), tr(if k.class == 0 { Msg::KeptForYou } else { Msg::KeptForDevice }));
-            let mut when = Line::new();
-            match k.joined {
-                // Eagle time to the wall clock in the zone, for the eye only (tatau writes it in the device's base); the epoch itself is a network kept before 2026-11-18, joined at a time not kept.
-                Some(t) if t != 0 => {
-                    const EPOCH_UNIX: i64 = -14_182_940;
-                    let ops = ferros_kist::vsf::OSCILLATIONS_PER_SECOND as i64;
-                    let secs = t.div_euclid(ops) + EPOCH_UNIX + ferros_sys::zone();
-                    let ns = (t.rem_euclid(ops) as i128 * 1_000_000_000 / ops as i128) as u32;
-                    let _ = tatau::date_time(&mut when, f, secs, ns, t);
-                }
-                Some(_) => {
-                    when.s("-");
-                }
-                None => {
-                    when.s(tr(Msg::NotJoinedYet));
-                }
-            }
-            fact(m, b, y, tr(Msg::LastJoined), false, when.as_str(), None);
-        };
         for (i, n) in nets.iter().take(SHOWN).enumerate() {
-            let k = kept.iter().find(|k| k.name == n.name);
-            let now = k.is_some_and(|k| k.now);
+            let now = kept.iter().any(|k| k.name == n.name && k.now);
             let mut v = Line::new();
             if now {
                 v.s(tr(Msg::Connected));
@@ -592,66 +688,16 @@ impl Map {
                     v.s(tr(Msg::KeptTag));
                 }
             }
-            let lit = pick == Some(n.name);
-            fact(self, b, y, n.name.line().as_str(), lit, v.as_str(), Some(Act::Pick(i as u8)));
-            if !lit {
-                continue;
-            }
-            // The picked network's measures (owner, 2026-11-03: many dimensions as numbers, never bars), each in the device's base.
-            let mut facts: [Option<(&str, Line)>; 4] = [None, None, None, None];
-            facts[0] = Some(measure(ferros_sys::measure::RSSI, n.rssi as i64 * 1000));
-            if n.noise != 0 {
-                facts[1] = Some(measure(ferros_sys::measure::SNR, (n.rssi as i64 - n.noise as i64) * 1000));
-            }
-            if n.freq != 0 {
-                facts[2] = Some(measure(ferros_sys::measure::FREQ, n.freq as i64 * 1000));
-            }
-            if n.width != 0 {
-                facts[3] = Some(measure(ferros_sys::measure::BANDWIDTH, n.width as i64 * 1000));
-            }
-            for (what, l) in facts.iter().flatten() {
-                fact(self, b, y, what, false, l.as_str(), None);
-            }
-            let mut aps = Line::new();
-            if let Ok(tatau::Out::Nothing) = tatau::count(&mut aps, f, n.aps as u64, 1) {
-                aps.s("0");
-            }
-            fact(self, b, y, tr(Msg::AccessPoints), false, aps.as_str(), None);
-            // The bands it answered on (flags bits 5, 3, 6: 2.4, 5 and 6 GHz).
-            let mut bands = Line::new();
-            for (bit, band) in [(5, "2.4 GHz"), (3, "5 GHz"), (6, "6 GHz")] {
-                if n.flags >> bit & 1 != 0 {
-                    if bands.n > 0 {
-                        bands.s(", ");
-                    }
-                    bands.s(band);
-                }
-            }
-            if bands.n > 0 {
-                fact(self, b, y, tr(Msg::Band), false, bands.as_str(), None);
-            }
-            let joinable = n.flags & 1 != 0;
-            let security = if joinable { Msg::Wpa2Personal } else if n.flags & 2 != 0 { Msg::SecurityOpen } else { Msg::SecurityOther };
-            fact(self, b, y, tr(Msg::Security), false, tr(security), None);
-            if let Some(k) = k {
-                kept_facts(self, b, y, k);
-            }
-            buttons(self, b, y, n.name, joinable, now, k.is_some());
+            door(self, b, y, n.name.line().as_str(), v.as_str(), Act::Pick(i as u8));
         }
-        // The remembered networks the last scan did not see: each its row, picked to forget it.
+        // The remembered networks the last scan did not see: each its row, its view the place to forget it.
         header(b, y, tr(Msg::NetworksRemembered));
         let away: Vec<&Kept> = kept.iter().filter(|k| !nets.iter().any(|n| n.name == k.name)).collect();
         if kept.is_empty() {
             words(b, y, white(), tr(Msg::NoneYet));
         }
         for (i, k) in away.iter().take(SHOWN).enumerate() {
-            let lit = pick == Some(k.name);
-            fact(self, b, y, k.name.line().as_str(), lit, tr(Msg::NotSeenLastScan), Some(Act::Kept(i as u8)));
-            if lit {
-                kept_facts(self, b, y, k);
-                let armed = armed == Some(k.name);
-                button(self, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, Act::Forget);
-            }
+            door(self, b, y, k.name.line().as_str(), tr(Msg::NotSeenLastScan), Act::Kept(i as u8));
         }
         words(b, y, dim(), tr(Msg::NetworksKeptNote));
     }

@@ -5102,12 +5102,19 @@ impl Map {
                 let facts = ferros_sys::facts();
                 let slots = &facts.0[33 + 8 * k..41 + 8 * k];
                 let state = slots.iter().filter_map(|&m| ferros_sys::measure_of(m)).find(|m| m.0 == ferros_sys::measure::STATE).map(|m| m.1);
+                // WiFi with a network picked (wifi.rs; owner, 2026-12-07: "details with only that network and about that SSID"): that network's view is the whole page, in place of the switch, the lists and the link's own numbers, as a thing's card is on the Deck page.
+                if k == 1 && self.wifi_detail() {
+                    self.wifi_rows(b, &mut y, sh);
+                    split(b, &mut y);
+                    self.page_h[p] = y - uu(2, 1) - y0;
+                    return;
+                }
                 if k < 5 {
                     let off = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF) >> k & 1 == 1;
                     mark(self, b, &mut y, 50, tr(Msg::On), !off, Some(Choice::Switch(k as u8)));
                 }
                 fact(b, &mut y, tr(Msg::State), link_state(k, state));
-                // WiFi: the networks, to pick and join or forget (wifi.rs), first under the switch.
+                // WiFi: the networks, each a row that opens its view (wifi.rs), first under the switch.
                 if k == 1 {
                     self.wifi_rows(b, &mut y, sh);
                 }
@@ -7128,6 +7135,12 @@ impl Map {
                 self.draw();
                 return "map: back: the add flow closed";
             }
+        }
+        // The WiFi page's view of one network (wifi.rs): back to its lists, as the view's own Back.
+        if self.view == View::Open(0) && !self.picker && PAGES[self.page] == "WiFi" && self.wifi_detail() {
+            self.wifi_tap(wifi::Act::Back);
+            self.draw();
+            return "map: back: the WiFi network's view closed";
         }
         if self.view == View::Open(0) && !self.picker {
             self.picker = true;
