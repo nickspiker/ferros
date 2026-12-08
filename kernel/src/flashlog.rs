@@ -197,7 +197,17 @@ pub mod once {
     pub const USB_TCPC: usize = 0;
     pub const USB_LINK: usize = 1;
     pub const USB_END: usize = 2;
-    pub const SLOTS: usize = 1 << 2;
+    /// A server started on demand (process.rs `ON_DEMAND`, by its index `i`): its start's line, and its clean end's (2026-12-07, the Pro: the Depth puck asked the ranger each second on a device with no ranger inputs, the camera driver was started and ended each time, and six lines a second pushed everything else out of the log).
+    /// An end that differs from the one before is kept and makes the next start's line kept too (`reset`), so only a turn the same as the last is counted.
+    pub const fn on_demand_start(i: usize) -> usize {
+        3 + 2 * i
+    }
+    pub const fn on_demand_end(i: usize) -> usize {
+        4 + 2 * i
+    }
+    pub const SLOTS: usize = 1 << 4;
+    // The table holds every on-demand server's two slots after the USB's three: checked as the kernel is built.
+    const _: () = assert!(3 + 2 * crate::process::ON_DEMAND.len() <= SLOTS);
 }
 static ONCE_HASH: [AtomicU64; once::SLOTS] = [const { AtomicU64::new(0) }; once::SLOTS];
 static ONCE_AGAIN: [AtomicU64; once::SLOTS] = [const { AtomicU64::new(0) }; once::SLOTS];
@@ -217,6 +227,15 @@ fn once_keep(slot: usize, writer: &str, words: &str) -> bool {
     true
 }
 
+/// The slot forgets its last line, so the next line in it is kept whatever it says; its repeats counted and not yet said go first, as a line.
+pub fn once_reset(slot: usize, writer: &str) {
+    ONCE_HASH[slot].store(0, Ordering::Relaxed);
+    let again = ONCE_AGAIN[slot].swap(0, Ordering::Relaxed);
+    if again != 0 {
+        put(category::TEXT, "kernel", &alloc::format!("{writer}'s line of retry slot {slot} said A#{again} more times"), None);
+    }
+}
+
 /// A kernel line that repeats on a retry loop: kept once, then counted (`once`).
 pub fn line_once(slot: usize, text: &str) {
     if once_keep(slot, "kernel", text) {
@@ -234,11 +253,13 @@ pub fn death(writer: &str, words: &str, d: Death) {
     put(category::PROCESS, writer, words, Some(d))
 }
 
-/// A process's end on a retry loop (the USB process giving up after its tries, started again by the kernel): kept once, then counted (`once`).
-pub fn death_once(slot: usize, writer: &str, words: &str, d: Death) {
-    if once_keep(slot, writer, words) {
+/// A process's end on a retry loop (the USB process giving up after its tries, started again by the kernel): kept once, then counted (`once`). Whether it was kept.
+pub fn death_once(slot: usize, writer: &str, words: &str, d: Death) -> bool {
+    let keep = once_keep(slot, writer, words);
+    if keep {
         death(writer, words, d)
     }
+    keep
 }
 
 /// The kernel's own end in the boot before, found in its record at this boot (category `kernel.panic`, service.rs).

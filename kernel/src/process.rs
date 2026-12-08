@@ -10092,6 +10092,11 @@ fn death_line(name: &[u8], value: u64, last: &[u8], panicked: Option<alloc::boxe
         // The USB process ends after its tries with nothing plugged in and is started again, every 2^4 s: kept once, then counted.
         if name == b"usb" {
             crate::flashlog::death_once(crate::flashlog::once::USB_END, who, &line, d);
+        } else if let (Some(i), 0) = (ON_DEMAND.iter().position(|n| *n == name), value) {
+            // A server started on demand that ended by itself, as each does once nothing holds it: kept once, then counted while the same end comes again (the same last line); an end that differs is kept, and the next start's line with it.
+            if crate::flashlog::death_once(crate::flashlog::once::on_demand_end(i), who, &line, d) {
+                crate::flashlog::once_reset(crate::flashlog::once::on_demand_start(i), "kernel");
+            }
         } else {
             crate::flashlog::death(who, &line, d);
         }

@@ -649,6 +649,11 @@ pub fn power_give(g: u64, who: u64) -> bool {
     false
 }
 
+/// Whether the ranger's four inputs are in the vault (or the spawn's): asked by RANGE_OPEN before a session is started, so a device that holds none (a fresh install: nothing puts them there, docs/CAMERA.md "The laser ranger") is answered `[4]` at once, with no thread, no power and no session to fail.
+pub fn inputs_held(g: u64) -> bool {
+    super::has(g, b"tof.fw") && super::has(g, b"tof.config") && super::has(g, b"tof.xtalk") && super::has(g, b"tof.nvm")
+}
+
 /// RANGE_OPEN: the session started (its thread spawned) in the mode `hz` names, with `integration`, unless one runs or boots already: then its mode changed in place, the session and its generation kept. False when a thread could not be started.
 pub fn open(g: u64, hz: u8, integration: u8) -> bool {
     let rate_changed = RATE.swap(hz as u64, Ordering::AcqRel) != hz as u64;
@@ -757,7 +762,7 @@ fn publish(f: &Frame) {
 }
 static STATUS_GRANTS: AtomicU64 = AtomicU64::new(0);
 
-fn said(g: u64, s: &str) {
+pub fn said(g: u64, s: &str) {
     ferros_sys::console_flash(g, s.as_bytes());
 }
 

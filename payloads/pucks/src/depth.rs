@@ -243,10 +243,15 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             common::show_square(link, |px, d, turn| face(px, d, turn, last.as_ref(), common::rt::view().large, glyphs));
         }
     };
+    // The ranger answered that it cannot range (the open's `[4]`, its inputs are not in the vault; `[1]`, its boot or a read failed, from the open or a frame): not asked again until the circle has been hidden and is shown again, a person's act (2026-12-07, the Pro: asked again a second on, each ask had the kernel start the camera driver, which ended, six lines a second in the flash log for as long as the circle showed).
+    let mut off = false;
     loop {
         let seen = common::rt::bell();
         let v = common::rt::view();
-        if v.shown {
+        if v.shown && off {
+            draw(&last);
+            common::wait(seen, None);
+        } else if v.shown {
             draw(&last);
             // The rate by the view: 8 a second while the circle is large (the person looking at it), 1 otherwise; the session opened again at the other rate when the view crosses (the driver restarts a session asked at another rate).
             let hz = |large: bool| if large { 1 << 3 } else { 1 };
@@ -256,6 +261,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let n = call(cam, &[RANGE_OPEN, hz(large), integration(large)], &mut r);
             // The session's generation (the driver's answer): named in each frame asked and in the close, so this puck never closes a session another client opened in its place.
             let mut generation = if n >= 2 { r[1] } else { 0 };
+            off = n != ERR && n >= 1 && matches!(r[0], 1 | 4);
             if n != ERR && n >= 1 && r[0] == 0 {
                 let mut after = 0u32;
                 let mut b = [0u8; REPLY];
@@ -265,6 +271,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                         large = now_large;
                         let n = call(cam, &[RANGE_OPEN, hz(large), integration(large)], &mut r);
                         if n == ERR || n < 1 || r[0] != 0 {
+                            off = n != ERR && n >= 1 && matches!(r[0], 1 | 4);
                             break;
                         }
                         generation = if n >= 2 { r[1] } else { 0 };
@@ -274,6 +281,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     m[1..5].copy_from_slice(&after.to_le_bytes());
                     let n = call(cam, &m, &mut b);
                     if n == ERR || (n as usize) < REPLY || b[0] != 0 {
+                        off = n != ERR && n >= 1 && b[0] == 1;
                         break;
                     }
                     after = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
@@ -282,9 +290,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
                 call(cam, &[RANGE_CLOSE, generation], &mut r);
             }
-            // Shown with no session (the open refused or unanswered, or the frames answered "no session": the camera driver starts on demand and ends with its last client, so a stow's restart or another client's close can take the session from under this puck; 2026-12-03, twice it then waited for a view change that never came): asked again a second on, a deadline for a failed call, not a poll. A view that moves wakes it sooner.
-            common::wait(seen, common::rt::eagle_now().map(|t| t + ferros_puck::OSC));
+            // Shown with no session (the open unanswered or refused for another module's camera, or the frames answered "no session": the camera driver starts on demand and ends with its last client, so a stow's restart or another client's close can take the session from under this puck; 2026-12-03, twice it then waited for a view change that never came): asked again a second on, a deadline for a failed call, not a poll. A view that moves wakes it sooner. Not when the ranger said it cannot range (`off`): then the next pass waits for the view alone.
+            if !off {
+                common::wait(seen, common::rt::eagle_now().map(|t| t + ferros_puck::OSC));
+            }
         } else {
+            off = false;
             common::wait(seen, None);
         }
     }
