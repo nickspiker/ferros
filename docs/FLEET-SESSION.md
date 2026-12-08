@@ -208,13 +208,16 @@ The answers are in his words, dated; a reading that is not his is marked as one.
 - The bridge rides the attest the computer already holds: "have it ride on the local auth/attest", and of the handle the bridge asks for on every command today, "bridge asks for your handle when you're already attested? That seems top priority."
   The shape: the bridge makes its own X25519 half, names the far device, and asks the Photon running on that computer for a signed hello; Photon answers only while its person is attested, and the session's secret stays the bridge's.
   The handle prompt, `session join` and the bridge's key file go once that exists (this answers 8 above: there is no key file).
+  Built on the bridge's side, 2026-12-08 (tools/ferros-bridge session.rs, ferros_session `OperatorEnd::riding`, fgtw `bridge::Half`): it asks Photon's control socket first and holds no key of the identity when Photon answers; Photon's answering is not built, and until it is a Photon that gives no answer leaves the typed handle as before.
 - No fallback: "No photon, no bridge, unless ferros, of course but technically we have pt so that covers it?"
   A computer with no Photon running opens no session.
   On ferros the holder of the attest is the identity service, which is there with or without the Photon kist; `pt` carries the frames in both cases and holds no attest.
 - Any process of the same user can open a session as the person while Photon is attested, and he accepts it: "Yes, quite aware. If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."
-- Fleet control is off on a new device until its person turns it on.
-  Not built: as it stands a ferros device answers any attested member of its fleet.
-  Open: which side the switch gates (the device answering sessions, the device or computer opening them, or both), and where it is turned on.
+- Fleet control is off on a new device until its person turns it on, and the switch gates both sides: "Gate both.", turned on "behind approve."
+  A device answers no session until it is on there, and no hello is signed for a session opened from a device or computer until it is on there.
+  It is the same switch as the remote terminal's: "I thought we built a gate in for remote terminal, which would probably fall under the same umbrella."
+  That gate exists in Photon: the Shell switch (`bridge.shell` in photon src/ui/photon_app/bridge.rs: device-local, off by default, flipped on that device's own Security page), which today gates only the device answering a sibling's shell.
+  Not built: Photon refusing to sign a hello with it off (fgtw's `Unsigned::BridgeOff` is the answer for it), and all of ferros's side, where a device answers any attested member of its fleet; there the switch is a setting turned on behind an approve on the device itself, never from a session.
 - The far device is picked from the fleet by name or a short form, never by typing its 32-byte identity: "We have to pick a machine out of our fleet, be able to enumerate so we don't always have to name by 32 byte hardware identity".
 
 ## 8. Build order

@@ -700,3 +700,36 @@ fn a_frame_that_comes_short_or_long_is_no_screen() {
     assert!(Screen::new(0, 9).is_none());
     assert!(Screen::new(usize::MAX, 2).is_none());
 }
+
+#[test]
+fn a_session_rides_an_attest_held_by_another_process_and_holds_none_of_its_keys() {
+    let (a, fleet_key, chain, mut far, seed) = two_attested(WHOLE);
+    let host = pk(&far.key);
+    let fan = seed.0.borrow().clone().unwrap();
+    // The session's holder: a fresh half, and a request naming the host. The attest's holder (`a`, with the fleet key) reads it and signs.
+    let (half, public) = bridge::Half::new();
+    let request = bridge::sign_request(&host, &public).unwrap();
+    let (asked_host, asked_x) = bridge::sign_asked(&request).unwrap();
+    assert_eq!((asked_host, asked_x), (host, public));
+    let hello = bridge::hello_for(&a, &fleet_key, &chain, &asked_host, &asked_x, &fan).unwrap();
+    let mut op = OperatorEnd::riding(half, &hello, &host, WHOLE).unwrap();
+    assert_eq!(carry(&mut op, &mut far, alloc::vec![hello.clone()]), Got::Open);
+    let f = facts::read(&blob_of(ask(&mut op, &mut far, "facts"))).unwrap();
+    assert_eq!(f.board, Some(1));
+
+    // A hello signed over another half's key opens nothing here: its session is not this process's to hold.
+    let (other, _) = bridge::Half::new();
+    assert!(OperatorEnd::riding(other, &hello, &host, WHOLE).is_err());
+    // A hello that carries no chain is not one the holder makes for another process.
+    let (half, _) = bridge::Half::new();
+    let (_, bare) = OperatorEnd::open(&a, &fleet_key, &chain, &host, WHOLE).unwrap();
+    assert!(OperatorEnd::riding(half, &bare, &host, WHOLE).is_err());
+    // The holder that signs nothing says why, and that answer is no hello.
+    for why in [bridge::Unsigned::NobodyAttested, bridge::Unsigned::BridgeOff, bridge::Unsigned::Refused] {
+        let answer = bridge::unsigned(why).unwrap();
+        assert_eq!(bridge::unsigned_why(&answer), Some(why));
+        let (half, _) = bridge::Half::new();
+        assert!(OperatorEnd::riding(half, &answer, &host, WHOLE).is_err());
+    }
+    assert_eq!(bridge::unsigned_why(&hello), None);
+}

@@ -58,6 +58,17 @@ impl OperatorEnd {
         Ok((Self { chain: chain.clone(), state: State::Opening(Some(opening)), piece }, hello))
     }
 
+    /// OPEN ON AN ATTEST HELD BY ANOTHER PROCESS of the same computer (fgtw `bridge::Half`; docs/FLEET-SESSION.md, the owner 2026-12-08: "have it ride on the local auth/attest").
+    /// `half` is this process's own fresh secret; `hello` is what the attest's holder signed over its public key, for `host`, and it carries the chain.
+    /// This process never holds a handle, a seed, the fleet key or a device key; the hello goes to the far device as it came.
+    /// The chain is the holder's word, and the welcome is held to it: a far device that is not a current member of that chain opens nothing.
+    /// Refused when the hello carries no chain or was signed over another key than this half's.
+    pub fn riding(half: bridge::Half, hello: &[u8], host: &[u8; 32], piece: usize) -> Result<Self, Refusal> {
+        let carried = bridge::carried(hello)?.ok_or(Refusal::BadDocument)?;
+        let opening = half.opening(hello, host)?;
+        Ok(Self { chain: carried.chain, state: State::Opening(Some(opening)), piece })
+    }
+
     /// Whether the session is open and nothing is in flight.
     pub fn ready(&self) -> bool {
         matches!(self.state, State::Open(_, None))

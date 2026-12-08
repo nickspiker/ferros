@@ -1,7 +1,10 @@
 //! `ferros-bridge session`: this computer as an origin of the fleet session (docs/FLEET-SESSION.md "The first slice" and section 5).
 //! The owner, 2026-12-07: "make the identity handle the auth, rustdesk style so we can control release builds with many of the same dev features"; "That way if I'm attested here you can get into this device"; "From anywhere. this whole cable plugged in thing is nice and all but :)".
 //!
-//! The computer is a device of the person's fleet: it has a device key of its own, it was added to the fleet once (`session join`), and at each start the person attests on it by typing their handle.
+//! The session rides the attest this computer already holds (the owner, 2026-12-08: "have it ride on the local auth/attest"; "bridge asks for your handle when you're already attested? That seems top priority."; "No photon, no bridge, unless ferros").
+//! The holder of that attest is the Photon running here as the same user: this program makes a fresh X25519 half, names the far device, and asks Photon's control socket for a hello signed over that half (fgtw `bridge::sign_request`); Photon answers only while its person is attested and has the bridge on, and the session's secret never leaves this process.
+//! On that path this program holds no handle, no seed, no fleet key and no device key.
+//! UNTIL PHOTON ANSWERS THAT REQUEST (its side is not built as this is written), a Photon that gives no answer leaves the older path below, which goes the day Photon's is in: the computer a device of the fleet with a key of its own (`session join`), the person typing their handle at each start.
 //! What it holds while it runs, in memory only and overwritten when it ends: the identity seed, and the fleet's current key, opened from the fan-out with its own device key.
 //! That key is what it proves to the far device (fgtw BRIDGE.md); no cable, no press on the far device, and a production build answers it as a development build does.
 //!
@@ -178,6 +181,54 @@ fn join() -> Result<(), String> {
     Ok(())
 }
 
+/// Where the Photon of this user listens (photon storage `runtime_artifact(data_dir, "sock")`, mirrored here until Photon's crates say it for others): the user's runtime directory, `photon`, and the first 8 bytes of BLAKE3 of the data directory's path as Photon names its own file.
+/// None when the environment names no runtime directory or no home: Photon then listens somewhere this program does not look.
+fn photon_socket() -> Option<std::path::PathBuf> {
+    let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
+    let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+        Some(c) => std::path::PathBuf::from(c),
+        None => std::path::PathBuf::from(std::env::var_os("HOME").filter(|d| !d.is_empty())?).join(".config"),
+    };
+    let data = config.join("photon");
+    let h = blake3::hash(data.to_string_lossy().as_bytes());
+    Some(std::path::PathBuf::from(run).join("photon").join(format!("{}.sock", hex(&h.as_bytes()[..8]))))
+}
+
+/// One request document to this user's Photon, and its answer: written whole, the writing half closed (Photon reads to the end), the answer read to its end.
+/// None when nobody answers: no socket, no Photon behind it, or a Photon that closes without a word (one that does not serve documents).
+/// No deadline of this program's: the read ends when Photon closes, and Photon answers its own user at once or not at all.
+fn ask_photon(request: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    match photon_socket() {
+        Some(path) => ask_at(&path, request),
+        None => Ok(None),
+    }
+}
+
+/// `ask_photon` at a socket named.
+fn ask_at(path: &std::path::Path, request: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(path) else { return Ok(None) };
+    s.write_all(request).and_then(|_| s.shutdown(std::net::Shutdown::Write)).map_err(|e| format!("Photon's control socket: {e}"))?;
+    let mut answer = Vec::new();
+    s.read_to_end(&mut answer).map_err(|e| format!("Photon's control socket: {e}"))?;
+    Ok((!answer.is_empty()).then_some(answer))
+}
+
+/// What the older path holds while it runs: this computer's device key, the roots from the typed handle, and the fleet as opened with them.
+struct Typed {
+    device: SigningBundle,
+    roots: Roots,
+    attested: Attested,
+}
+
+/// The older path's attest: the device key from its file, the handle typed, the fleet's key opened.
+fn typed() -> Result<Typed, String> {
+    let device = device_key()?.ok_or_else(|| format!("this computer has no device key at {}: `ferros-bridge session join` makes one and asks the fleet to add it", key_path()))?;
+    let roots = attest()?;
+    let attested = fleet(&roots, &device)?;
+    Ok(Typed { device, roots, attested })
+}
+
 /// A carrier of the session's documents: whole documents each way, in order, and nothing else.
 enum Carrier {
     Cable(crate::usb::UsbLink),
@@ -272,12 +323,13 @@ impl Carrier {
     }
 }
 
-/// The network carrier to `peer`, Photon Transport signed with this device's key.
-fn net(device: &SigningBundle, peer: std::net::SocketAddr) -> Result<Carrier, String> {
+/// The network carrier to `peer`, Photon Transport signed with a key made for this run.
+/// The far device holds the transport's signer to nothing (payloads/fgtw takes a session's documents by where they came from, and the hello inside is what it checks), so the key names nobody and this program needs no device key to carry.
+fn net(peer: std::net::SocketAddr) -> Result<Carrier, String> {
     let socket = std::net::UdpSocket::bind(if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).map_err(|e| e.to_string())?;
     // WHY 2^6 ms: the tick Photon Transport's resend deadlines are looked at on; a network deadline, never a poll of the device.
     socket.set_read_timeout(Some(std::time::Duration::from_millis(1 << 6))).map_err(|e| e.to_string())?;
-    let key = ed25519_dalek::SigningKey::from_bytes(&device.keypair().secret.to_bytes());
+    let key = ed25519_dalek::SigningKey::from_bytes(&fgtw::random32());
     Ok(Carrier::Net { socket, pt: Box::new(Pt::new(key)), to: addr_of(peer), peer, start: std::time::Instant::now() })
 }
 
@@ -398,19 +450,22 @@ fn write_out(out: &str, doc: &[u8]) -> Result<(), String> {
 /// `session <verb>`: attest, open, ask, write the answer, end.
 async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) -> Result<(), String> {
     let (verb, what) = verbs::named(name).ok_or_else(|| format!("`{name}` is not a verb of the session: {}", verbs::table().iter().map(|(v, _)| v.name).collect::<Vec<_>>().join(", ")))?;
-    let device = device_key()?.ok_or_else(|| format!("this computer has no device key at {}: `ferros-bridge session join` makes one and asks the fleet to add it", key_path()))?;
-    let me = device.keypair().public.to_bytes();
-    let roots = attest()?;
-    let attested = fleet(&roots, &device)?;
+    // The older path's keys, once it has been taken.
+    let mut held: Option<Typed> = None;
 
     // The carriers in their order: the cable when a device is on it, then the network. A device named with --at is asked there.
     let (mut carrier, known) = match at {
-        Some(peer) => (net(&device, peer)?, None),
+        Some(peer) => (net(peer)?, None),
         None => match crate::usb::UsbLink::open().await {
             Ok(link) => (Carrier::Cable(link), None),
+            // With a Photon here the fleet's devices are Photon's to list, and its listing is not built: the device is named.
+            // (Photon holds the beacon port while it runs, so the listening below never worked beside it.)
+            Err(_) if photon_socket().is_some_and(|p| p.exists()) => return Err("no device on the cable: name one with --at ADDRESS (picking a device of the fleet by its name is Photon's to answer here, and is not built yet)".into()),
             Err(_) => {
-                let (peer, key) = beacon(&roots.handle_proof, &me)?;
-                (net(&device, peer)?, Some(key))
+                let t = typed()?;
+                let (peer, key) = beacon(&t.roots.handle_proof, &t.device.keypair().public.to_bytes())?;
+                held = Some(t);
+                (net(peer)?, Some(key))
             }
         },
     };
@@ -428,7 +483,34 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
     };
     eprintln!("A device of the fleet on {} ({}...)", carrier.name(), hex(&host[..4]));
 
-    let (mut op, hello) = OperatorEnd::open(&device, &attested.fleet_key, &attested.chain, &host, PIECE).map_err(|r| format!("no hello could be made: {r:?}"))?;
+    // The hello: Photon's, over a half made here, when Photon answers; the older path's when it gives no answer at all.
+    // A Photon that answers and signs nothing is the end of it: no other way in is tried.
+    let (half, public) = fgtw::bridge::Half::new();
+    let request = fgtw::bridge::sign_request(&host, &public).map_err(|r| format!("no request could be made: {r:?}"))?;
+    let (mut op, hello) = match ask_photon(&request)? {
+        Some(answer) => {
+            use fgtw::bridge::Unsigned;
+            match fgtw::bridge::unsigned_why(&answer) {
+                Some(Unsigned::NobodyAttested) => return Err("nobody is attested in Photon on this computer: attest there, and ask again".into()),
+                Some(Unsigned::BridgeOff) => return Err("the bridge is off in Photon on this computer: its person turns it on there".into()),
+                Some(Unsigned::Refused) => return Err("Photon is attested and could sign no hello for that device: this computer is not a member of the fleet, is locked out of it, or holds no key or chain for it".into()),
+                None => {}
+            }
+            let op = OperatorEnd::riding(half, &answer, &host, PIECE).map_err(|r| format!("Photon's answer is no hello for this session: {r:?}"))?;
+            eprintln!("Riding the attest Photon holds on this computer");
+            (op, answer)
+        }
+        None => {
+            eprintln!("Photon on this computer gave no answer for the bridge (not running, or it does not answer this yet): the older path, this computer's own key and the handle typed. It goes once Photon answers.");
+            let t = match held.take() {
+                Some(t) => t,
+                None => typed()?,
+            };
+            let made = OperatorEnd::open(&t.device, &t.attested.fleet_key, &t.attested.chain, &host, PIECE).map_err(|r| format!("no hello could be made: {r:?}"))?;
+            held = Some(t);
+            made
+        }
+    };
     match exchange(&mut carrier, &mut op, vec![hello]).await? {
         Got::Open => {}
         Got::Refused(why) => return Err(format!("refused: {}", why.words())),
@@ -439,8 +521,7 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
     let got = exchange(&mut carrier, &mut op, docs).await?;
     // The session ends here, whatever came: its keys are overwritten before the answer is shown.
     op.lock();
-    drop(attested);
-    drop(roots);
+    drop(held);
     let blob = match got {
         Got::Answer { verdict: Verdict::Done, blob, .. } => blob,
         Got::Answer { verdict: Verdict::Failed, .. } => return Err(format!("the device has `{name}` and it did not succeed there (its console says why: `ferros-bridge session console`)")),
@@ -580,5 +661,45 @@ mod tests {
         let mut one = s.clone();
         one.lines.truncate(2);
         assert!(super::sources_table(&one).lines().last().unwrap().contains("A#1 of the families hold A#64 bits or more, A#768 bits in all") && super::sources_table(&one).contains("would not be met"));
+    }
+    /// A holder of an attest at a socket: it reads one request to its end, checks it is the bridge's, and gives `answer`.
+    fn holder(path: &std::path::Path, answer: Option<Vec<u8>>) -> std::thread::JoinHandle<([u8; 32], [u8; 32])> {
+        use std::io::{Read, Write};
+        let l = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut request = Vec::new();
+            s.read_to_end(&mut request).unwrap();
+            if let Some(a) = answer {
+                s.write_all(&a).unwrap();
+            }
+            fgtw::bridge::sign_asked(&request).unwrap()
+        })
+    }
+
+    #[test]
+    fn the_ask_reaches_the_holder_whole_and_its_answer_comes_back_or_nobody_answered() {
+        use fgtw::bridge::{self, Unsigned};
+        let dir = std::env::temp_dir().join(format!("ferros-bridge-test-{:x}", vsf::eagle_time_oscillations()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (host, x) = ([7u8; 32], [9u8; 32]);
+        let request = bridge::sign_request(&host, &x).unwrap();
+
+        // Nobody listening: nobody answered.
+        assert_eq!(super::ask_at(&dir.join("none.sock"), &request).unwrap(), None);
+
+        // A holder that signs nothing says why, and saw the host and the key asked for.
+        let path = dir.join("off.sock");
+        let h = holder(&path, Some(bridge::unsigned(Unsigned::BridgeOff).unwrap()));
+        let answer = super::ask_at(&path, &request).unwrap().unwrap();
+        assert_eq!(bridge::unsigned_why(&answer), Some(Unsigned::BridgeOff));
+        assert_eq!(h.join().unwrap(), (host, x));
+
+        // A holder that closes without a word (a Photon that serves no documents): nobody answered.
+        let path = dir.join("mute.sock");
+        let h = holder(&path, None);
+        assert_eq!(super::ask_at(&path, &request).unwrap(), None);
+        h.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
