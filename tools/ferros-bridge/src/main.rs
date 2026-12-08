@@ -29,6 +29,8 @@ mod network;
 mod sponsor;
 /// `part`: partitions block for block off the device, read-only (the per-unit backups).
 mod part;
+/// `session`: this computer as an origin of the fleet session (docs/FLEET-SESSION.md "The first slice").
+mod session;
 mod usb;
 
 use ferros_pt::packet::Complete;
@@ -66,6 +68,7 @@ fn usage() {
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  status       Check if device is connected");
+    eprintln!("  session join | <offers|log|console|facts|screen|restart> [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]  The fleet session: the handle typed here, no press on the device, a production build too (join adds this computer to the fleet)");
     eprintln!("  diag         Retrieve boot diagnostics from device");
     eprintln!("  diag log [--raw] | diag \"log <n>\"  The flash log's newest entries (256 or n) as lines; --raw writes its VSF documents");
     eprintln!("  log-render <file.vsf>  A saved `diag log --raw` answer, a converted old log or a device log, as lines");
@@ -146,6 +149,8 @@ async fn main() {
         // part list | dump <name> <out> | gpt <lu> <primary> <backup>: Android's partitions read block for block thru the development `diag lun`, for the per-unit backups (part.rs).
         "part" => part::cmd(&args[2..]).await,
         "door" => door::cmd(&args[2..]).await,
+        // session join | <verb> [--at ADDRESS[:PORT]] [out]: the fleet session, this computer attested as a device of the person's fleet; a production build answers it (session.rs).
+        "session" => session::cmd(&args[2..]).await,
         // update <release.vsf> <boot.img> <programs-dir> | status | drop: the A/B updater thru the door, a production build's too (update.rs, docs/FLASHER.md "Updating while locked" (a)).
         "update" => update::cmd(&args[2..]).await,
         // input tap|hold|swipe|drag|pinch|rotate|key|idle|shot|script …: fingers and keys in shown frames (input.rs, docs/INPUT-INJECT.md).
