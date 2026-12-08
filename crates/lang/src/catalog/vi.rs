@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "bàn phím",
         Msg::PageSecurity => "bảo mật",
         Msg::PageDeck => "boong",
-        Msg::PageHelm => "boong và quay lại",
+        Msg::PageHelm => "điều khiển",
         Msg::HelmBackTap => "quay lại, chạm",
         Msg::HelmBackSwipe => "quay lại, vuốt trong kist",
         Msg::HelmBackSwipeDeck => "quay lại, vuốt trên boong",

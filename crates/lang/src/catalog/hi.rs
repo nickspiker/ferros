@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "कीबोर्ड",
         Msg::PageSecurity => "सुरक्षा",
         Msg::PageDeck => "डेक",
-        Msg::PageHelm => "डेक और वापस",
+        Msg::PageHelm => "नियंत्रण",
         Msg::HelmBackTap => "वापस, टैप",
         Msg::HelmBackSwipe => "वापस, kist में स्वाइप",
         Msg::HelmBackSwipeDeck => "वापस, डेक पर स्वाइप",

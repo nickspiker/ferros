@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "klavye",
         Msg::PageSecurity => "güvenlik",
         Msg::PageDeck => "güverte",
-        Msg::PageHelm => "güverte ve geri",
+        Msg::PageHelm => "kontroller",
         Msg::HelmBackTap => "geri, dokunma",
         Msg::HelmBackSwipe => "geri, bir kist içinde kaydırma",
         Msg::HelmBackSwipeDeck => "geri, güvertede kaydırma",

@@ -6011,8 +6011,10 @@ impl Map {
                     let mut m = [0u8; 17];
                     m[0] = 77;
                     // Only cards meeting the band are drawn (`shows`), so x and y are on the screen, inside the fields.
+                    // The row carries the band's scroll as every op of a scroll band does (`scroll_band`, `dy`): until 2026-12-08 this op alone was sent in the glass's rows, so the display, which draws a band's ops at their row less the scroll, moved the pictures twice as far as their cards (the owner, on the Pro: "The icons next to each item in the deck settings page scroll too fast and then go under other content").
+                    // No overflow: `dy` is under 2^14 and y is on the glass, so the sum is inside the field.
                     m[1..3].copy_from_slice(&(x as i16).to_le_bytes());
-                    m[3..5].copy_from_slice(&(y as i16).to_le_bytes());
+                    m[3..5].copy_from_slice(&((y + b.dy) as i16).to_le_bytes());
                     m[5..7].copy_from_slice(&(r as u16).to_le_bytes());
                     m[7] = index;
                     m[8] = glow.0 as u8;

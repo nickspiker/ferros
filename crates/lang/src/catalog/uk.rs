@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "клавіатура",
         Msg::PageSecurity => "безпека",
         Msg::PageDeck => "палуба",
-        Msg::PageHelm => "палуба і назад",
+        Msg::PageHelm => "керування",
         Msg::HelmBackTap => "назад, дотик",
         Msg::HelmBackSwipe => "назад, свайп усередині kist",
         Msg::HelmBackSwipeDeck => "назад, свайп на палубі",

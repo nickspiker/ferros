@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "tastiera",
         Msg::PageSecurity => "sicurezza",
         Msg::PageDeck => "ponte",
-        Msg::PageHelm => "ponte e indietro",
+        Msg::PageHelm => "controlli",
         Msg::HelmBackTap => "indietro, toccato",
         Msg::HelmBackSwipe => "indietro, scorrendo in un kist",
         Msg::HelmBackSwipeDeck => "indietro, scorrendo sul ponte",

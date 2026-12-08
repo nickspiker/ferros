@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "klawiatura",
         Msg::PageSecurity => "bezpieczeństwo",
         Msg::PageDeck => "pokład",
-        Msg::PageHelm => "pokład i wstecz",
+        Msg::PageHelm => "sterowanie",
         Msg::HelmBackTap => "wstecz, dotknięcie",
         Msg::HelmBackSwipe => "wstecz, przesunięcie wewnątrz kist",
         Msg::HelmBackSwipeDeck => "wstecz, przesunięcie na pokładzie",

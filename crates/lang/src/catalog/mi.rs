@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "papapātuhi",
         Msg::PageSecurity => "haumaru",
         Msg::PageDeck => "papa",
-        Msg::PageHelm => "papa me te hoki",
+        Msg::PageHelm => "ngā whakahaere",
         Msg::HelmBackTap => "hoki, ka pāwhiri",
         Msg::HelmBackSwipe => "hoki, ka kauwhiu i roto i te kist",
         Msg::HelmBackSwipeDeck => "hoki, ka kauwhiu i te papa",

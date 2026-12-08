@@ -12,7 +12,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::PageKeyboard => "kibodi",
         Msg::PageSecurity => "usalama",
         Msg::PageDeck => "sitaha",
-        Msg::PageHelm => "sitaha na rudi",
+        Msg::PageHelm => "vidhibiti",
         Msg::HelmBackTap => "rudi, kugusa",
         Msg::HelmBackSwipe => "rudi, kutelezesha ndani ya kist",
         Msg::HelmBackSwipeDeck => "rudi, kutelezesha kwenye sitaha",
