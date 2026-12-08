@@ -93,8 +93,11 @@ pub fn init() {
         let t = alloc::vec![0u16; 1 << 16].leak();
         for (h, e) in t.iter_mut().enumerate() {
             let ex = h >> 10 & 31;
-            // As NEON's code tables (`neon::Odt`): a negative light (the sign bit, a channel out of the panel's gamut) and a subnormal one (exponent 0, under 2^-28 of the peak) code 0; infinity and NaN (exponent 31) the top.
-            *e = if h & 0x8000 != 0 || ex == 0 {
+            // As NEON's code tables (`neon::Odt`): a negative light (the sign bit, a channel out of the panel's gamut) and a subnormal one (exponent 0, under 2^-28 of the peak) code 0; infinity (exponent 31, no mantissa) the top.
+            // A NaN (exponent 31 with a mantissa) codes 0, not the top (2026-12-07, the Pro on Ter: still white speckles wherever the wallpaper showed under 1 % thru a black edge, gone in paper).
+            // The roll-off's norm is three square roots of a sum of eighth powers, and a near-black pixel's sum is an f32 subnormal: the GPU's reciprocal root is taken to answer infinity there, the next root infinity times 0, so the ratio is a NaN on a pixel whose true light is within a code of black.
+            // That cause is read from the symptom and a host model, not measured on the GPU (the emulator computes subnormals exactly); the measurement is a gputest job on a development device.
+            *e = if h & 0x8000 != 0 || ex == 0 || (ex == 31 && h & 0x3FF != 0) {
                 0
             } else if ex == 31 {
                 0xFFFF
