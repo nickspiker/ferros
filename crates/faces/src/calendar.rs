@@ -1,16 +1,16 @@
 //! The calendar puck's face (PUCKS.md "The calendar puck"; owner, 2026-12-06: "Calendar. ideas?", then "so today is at the bottom and the biggest wedge? And I presume we just do lines every day and line the weeks up so we get seven segments? Thicker lines for months or coloured?", and "That" to today outermost), drawn per pixel into the square as the tide's face is.
 //!
-//! - **A spiral, not a grid.** Time runs along an Archimedean spiral, one turn a week, winding inward with time (owner, 2026-12-08: "pretty sure the inside is the past and should be the future"): today's wedge is the outermost and the widest and sits at the bottom, the month ahead spirals inward a turn a week to the hole, and the week behind lies along the rim outside the spiral's first turn, yesterday whole beside today and the days before it thinning to nothing where the rim cuts them.
+//! - **A spiral, not a grid.** Time runs along an Archimedean spiral, one turn a week, winding inward with time (owner, 2026-12-08: "pretty sure the inside is the past and should be the future"), anchored on now: now is at the rim straight down from the centre, and the whole spiral turns with time, a turn a week, so the now mark stands still and vertical (owner, the same day: "Need the white now line to be perfectly vertical so the whole thing smoothly rotates"). Today's wedge is the outermost, straddling the now mark; the month ahead spirals inward a turn a week to the hole; the week behind lies along the rim outside the spiral's first turn, the hours since midnight and yesterday under the ring, thinning to nothing a turn back.
 //!   `TURNS_LOG2` turns ahead fill the circle from the rim to the hole in the middle.
 //! - **Seven rays.** A day's boundary is a ray, and with a turn a week the same seven rays serve every turn, so the weekdays line up by construction. Hairlines, the C¹ edge, the neutral grey and opacity the tide's hour lines use; a ray stops at the hole.
 //! - **Months thicker, not coloured.** The ray's segment where a month begins is twice as wide and twice as opaque (as the tide draws local midnight), a year's twice that again. Colour is kept for what means something.
 //! - **Light on the days.** Each wedge is coloured by the sky at its moment, as the tide's sky is: the sun up lights the red and the green, the moon up the blue (yellow day, white day with the moon up, blue moonlit night, black night), so the daylight is a lighter sector of the wedge from sunrise to sunset, and the wedges brighten across the year. No place yet: black.
 //! - **The spiral's line** between the turns, a hairline the same grey, and the hole's edge the innermost.
-//! - **Now** is a radial mark in today's wedge, white with black edges as the tide's now bar.
-//! - **The hole** holds today's day of the month large and the month's number above it, in the person's base, in white on black (numbers, and the civil ones, since other people's dates must match).
+//! - **Now** is the vertical mark at the bottom, from the outermost band's inner edge to the rim, white with black edges as the tide's now bar; the face turns under it.
+//! - **The hole** holds today's day of the month large, in the person's base, and the month above it as the clock corner writes it: its dozenal digit (from Zil) in base twelve, its three letters otherwise, in white on black.
 //! - **The names round the outside** (owner, 2026-12-08: "We should be able to curve each letter and wrap day names around the outside so we leave a smidgle of margin, then throw some dates and month names around"): a ring outside the spiral's rim, black, a margin of 2^-5 of the radius inside the circle's edge and the same inside it against the spiral, holds the seven day names, each curved round its wedge's angle letter by letter, every letter turned to the tangent where it stands (`arc`). Full names where the widest fits its wedge's arc with an em to spare, else the three-letter ones, the same cut for all seven.
 //! - **The dates** on the wedges: each wedge of the month ahead and of the week behind carries its day of the month, curved along the middle of its turn's band, in the person's base; the wedge where a month begins carries the month's name after the date ("1 December", or "1 Dec" where the full name does not fit its arc, or the date alone on the tightest inner turn). Each glyph flips the sky under it (as the tide's times do), so a date reads on the day and on the night alike.
-//! - **Upright on the glass**: a curved run reads clockwise with the letters' tops outward, except where its middle lands in the lower half of the glass (the face's turn on the deck counted in), where it reads counterclockwise with their tops inward, so nothing stands on its head. Today's wedge is at the bottom, so today's name reads that way.
+//! - **One orientation, as a bezel's**: every letter is on its arc, turned to the tangent with its top toward the centre, reading counterclockwise, so the lettering is upright at the bottom (now, today, the days beside it) and upside down at the top, a half week out, and the face turns under the now mark with nothing ever flipping; the names' ring turns with the wedges it names. A flip at the horizontal would snap twice a week per name, and a continuous roll between the two orientations has to pass thru a radial stack of letters no ring this thin can hold.
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
@@ -95,18 +95,18 @@ impl Text {
     }
 }
 
-/// Words along an arc of the face: the run centred on the angle `theta` (clockwise from the top, face frame) at radius `rho`, each letter turned to the tangent where it stands, the whole turned by the view onto the square.
-/// It reads clockwise with the letters' tops outward, unless its middle lands in the lower half of the glass (cos of the glass angle negative), where it reads counterclockwise with their tops inward.
+/// Words along an arc of the face: the run centred on the angle `theta` (clockwise from the top, face frame) at radius `rho`, each letter on the arc and turned to the tangent where it stands with its top toward the centre, reading counterclockwise, the whole turned by the view onto the square.
+/// One orientation for the whole face, as a bezel's: the face turns a turn a week under the now mark at the bottom, and a run that flipped at the horizontal would snap twice a week, while any continuous roll from one orientation to the other has to pass thru a radial stack of letters, which no ring this thin can hold (tried 2026-12-08).
+/// Tops inward reads upright at the bottom, where now, today and the days beside it are, and upside down at the top, a half week out.
 /// `put` gets each covered square pixel and its coverage, Q16.
 fn arc(glyphs: &mut Glyphs, s: &str, size: f32, rho: f32, theta: f32, r: f32, (tc, ts): (f32, f32), mut put: impl FnMut(i64, i64, u32)) {
-    let dir = if cosf(theta) * tc - sinf(theta) * ts < 0. { -1. } else { 1. };
     let mut x = -glyphs.width(s, size) * 0.5;
     let mut b = [0u8; 4];
     for ch in s.chars() {
         let cs = ch.encode_utf8(&mut b);
         let w = glyphs.width(cs, size);
-        let phi = theta + dir * (x + 0.5 * w) / rho;
-        let (lc, ls) = (dir * cosf(phi), dir * sinf(phi));
+        let phi = theta - (x + 0.5 * w) / rho;
+        let (lc, ls) = (-cosf(phi), -sinf(phi));
         // The letter's centre on the face, then on the square; its turn the tangent's, then the view's.
         let (fx, fy) = (r + rho * sinf(phi), r - rho * cosf(phi));
         let (cx, cy) = (r + (fx - r) * tc - (fy - r) * ts, r + (fx - r) * ts + (fy - r) * tc);
@@ -204,8 +204,9 @@ impl Sky {
     }
 }
 
-/// The spiral's geometry for a face of diameter d: today's start (local midnight), its rim `r` (inside the names' ring), the hole's radius, a turn's radial thickness.
+/// The spiral's geometry for a face of diameter d: now (the spiral is anchored on it: the rim at the bottom, so the whole spiral turns with time and the now mark stands still), today's start (local midnight, the rays' phase), its rim `r` (inside the names' ring), the hole's radius, a turn's radial thickness.
 struct Spiral {
+    now: f64,
     today_start: f64,
     r: f32,
     hole: f32,
@@ -216,29 +217,29 @@ impl Spiral {
     fn new(now: f64, zone: i64, d: usize) -> Spiral {
         let r = rim(d);
         let hole = d as f32 * 0.5 * (1. / (1 << HOLE_LOG2) as f32);
-        Spiral { today_start: midnight_before(now, zone), r, hole, thick: (r - hole) * (1. / (1 << TURNS_LOG2) as f32) }
+        Spiral { now, today_start: midnight_before(now, zone), r, hole, thick: (r - hole) * (1. / (1 << TURNS_LOG2) as f32) }
     }
-    /// The radius of the spiral's outer edge at time t: the rim at today's start, a turn's thickness inward a week.
+    /// The radius of the spiral's outer edge at time t: the rim now, a turn's thickness inward a week.
     fn radius(&self, t: f64) -> f32 {
-        self.r - ((t - self.today_start) / WEEK) as f32 * self.thick
+        self.r - ((t - self.now) / WEEK) as f32 * self.thick
     }
-    /// The angle of time t, clockwise from the top: today's start at π − π / 7, a turn a week.
+    /// The angle of time t, clockwise from the top: now at the bottom, π, a turn a week (owner, 2026-12-08: "Need the white now line to be perfectly vertical so the whole thing smoothly rotates").
     fn angle(&self, t: f64) -> f32 {
-        core::f32::consts::PI - 0.5 * WEDGE + ((t - self.today_start) / WEEK) as f32 * core::f32::consts::TAU
+        core::f32::consts::PI + ((t - self.now) / WEEK) as f32 * core::f32::consts::TAU
     }
     /// The time whose turn passes just outside the point at radius `rho` and angle `theta` (clockwise from the top), and the point's place across that turn's band (0 at its inner edge, 1 at its outer): the wedge the point is in.
-    /// Between the rim and the spiral's first turn the band is the week before today, cut by the rim.
+    /// Between the rim and the spiral's first turn the band is the week behind now, cut by the rim.
     /// None in the hole.
     fn at(&self, rho: f32, theta: f32) -> Option<(f64, f32)> {
         if rho < self.hole {
             return None;
         }
-        // Turns on from today's start to this angle, in [0, 1).
-        let v = (theta - (core::f32::consts::PI - 0.5 * WEDGE)) / core::f32::consts::TAU;
+        // Turns on from now to this angle, in [0, 1).
+        let v = (theta - core::f32::consts::PI) / core::f32::consts::TAU;
         let s = v - floorf(v);
         // The greatest whole turn m with the spiral at s + m turns outside rho: r − (s + m)·thick ≥ rho.
         let m = floorf((self.r - rho) / self.thick - s);
-        let t = self.today_start + ((s + m) as f64) * WEEK;
+        let t = self.now + ((s + m) as f64) * WEEK;
         let outer = self.r - (s + m) * self.thick;
         Some((t, 1. - (outer - rho) / self.thick))
     }
@@ -265,12 +266,12 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
     let (white, black, grey) = (opaque([1.; 3]), opaque([0.; 3]), opaque([LINE_CODE; 3]));
     let dd = d as i64;
 
-    // The numbers in the hole, white: the day at 2^-1 of the hole's diameter, the month at half that above it.
+    // The hole, white: the day at 2^-1 of the hole's diameter, the month at half that above it, as the clock corner writes it (owner, 2026-11-10, and 2026-12-08: "Used the short name for Arabic for the month, not a decimal count"): its dozenal digit, months counted from Zil, in base twelve, else its three letters.
     let em = sp.hole;
     let mut b = [0u8; fmt::OUT];
     let day_s = fmt::number((day as i64) << 16, 0, 0, c.base, &mut b);
-    let mut b2 = [0u8; fmt::OUT];
-    let month_s = fmt::number((month as i64) << 16, 0, 0, c.base, &mut b2);
+    let mut b2 = [0u8; 4];
+    let month_s: &str = if c.base == 12 { char::from_u32(0x10 + month - 1).unwrap().encode_utf8(&mut b2) } else { MONTHS[month as usize - 1].1 };
     for (s, size, cy) in [(day_s, em, r + em * 0.25), (month_s, em * 0.5, r - em * 0.5)] {
         let tw = glyphs.width(s, size);
         // The baseline's start in the words' own frame, (−width/2, +0.36 em) from their centre, turned onto the square (ferros_puck::square::words).
@@ -308,7 +309,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
         }
     }
 
-    // The day names round the outside, white on the ring's black: each centred on its wedge's angle (today's at the bottom, the days before it counterclockwise), the three-letter names when the widest full one does not fit a wedge's arc with an em to spare.
+    // The day names round the outside, white on the ring's black: each centred on its wedge's angle (today's straddling the bottom, the days ahead clockwise; the wedge is the same weekday on every turn), the three-letter names when the widest full one does not fit a wedge's arc with an em to spare.
     let size = names_size(d);
     let rho_names = r - r * (1. / (1 << MARGIN_LOG2) as f32) - 0.5 * size;
     let widest = DAYS.iter().fold(0f32, |w, n| { let v = glyphs.width(n.0, size); if v > w { v } else { w } });
@@ -316,8 +317,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
     // 1970-01-01 was a Thursday: the weekday from Monday of day number z is (z + 3) mod 7.
     let weekday = (today + 3).rem_euclid(7) as usize;
     for k in 0..7usize {
-        let n = DAYS[(weekday + 7 - k) % 7];
-        let theta = core::f32::consts::PI - k as f32 * WEDGE;
+        let n = DAYS[(weekday + k) % 7];
+        let theta = sp.angle(sp.today_start + (k as f64 + 0.5) * DAY);
         arc(glyphs, if full { n.0 } else { n.1 }, size, rho_names, theta, r, (tc, ts), |x, y, a| {
             // WHY the bounds: a glyph's pixels come from its outline, and a letter near the circle's edge can reach a pixel past the square.
             if x >= 0 && y >= 0 && x < dd && y < dd {
@@ -392,7 +393,6 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
     }
 
     // Every pixel: the now mark, the rays, the spiral's line, the sky.
-    let now_angle = sp.angle(c.now);
     for y in 0..d {
         for x in 0..d {
             let i = y * d + x;
@@ -417,17 +417,16 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
             };
             // The hole is opaque already (above), so every pixel here is on the spiral.
             let Some((t, p)) = sp.at(rho, theta) else { continue };
-            let day_here = day_of(t, c.zone);
-            // The now mark in today's wedge: a hair of white in a band of black three hairs wide, one layer.
-            if day_here == today {
-                let s = rho * (theta - now_angle);
+            // The now mark, straight down from the rim thru the outermost band: a hair of white in a band of black three hairs wide, one layer.
+            if rho >= sp.r - sp.thick {
+                let s = rho * (theta - core::f32::consts::PI);
                 let (cw, cb) = (band(s, -0.5 * hair, 0.5 * hair), band(s, -1.5 * hair, 1.5 * hair));
                 if cb > 0. {
                     acc = under(acc, cover(white, a16(cw)) + cover(black, a16(cb - cw)));
                 }
             }
             // The nearest ray: the day boundary it marks on this turn, a month's or a year's thicker and stronger.
-            let v = (theta - (core::f32::consts::PI + 0.5 * WEDGE)) / WEDGE;
+            let v = (theta - sp.angle(sp.today_start)) / WEDGE;
             let delta = (v - libm::roundf(v)) * WEDGE;
             let t_ray = t - (delta / core::f32::consts::TAU) as f64 * WEEK;
             let (_, m_ray, d_ray) = civil(day_of(t_ray + 0.5 * DAY, c.zone));
