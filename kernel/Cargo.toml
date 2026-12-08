@@ -56,6 +56,8 @@ ferros_mailbox = { path = "../crates/mailbox" }
 ferros_shell = { path = "../crates/shell" }
 # The zone's rule: standard and legal offsets and the next change (owner, 2026-11-10)
 ferros_tz = { path = "../crates/tz" }
+# What each entropy source is worth, as measured (sources.rs, docs/KOHI.md "The measurement verb"): the standing estimators and the `device_sources` document. Measurement only: nothing of it feeds a key. `measure` brings the owner's kohi crate (a sibling repository, ../../kohi) for its estimator alone; `pure` is kohi's own, BLAKE3 in Rust alone as the kernel takes it.
+ferros_sources = { path = "../crates/sources", features = ["measure", "pure"] }
 
 [build-dependencies]
 # Rasterises the "Ready?" gate text at build time (no font engine in the kernel).

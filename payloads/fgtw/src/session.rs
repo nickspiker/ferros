@@ -56,7 +56,7 @@ pub(crate) struct Sessions {
     end: HostEnd<Peer>,
     /// The fleet key in hand when the epoch's public bundle was last derived, and that bundle: derived once a key (two post-quantum key generations), not once a hello.
     epoch: Option<([u8; 32], KeyBundle)>,
-    /// A device log asked of the kernel and not built yet: the job it answers.
+    /// A document asked of the kernel and not built yet (the log, the console or the sources): the job it answers.
     waiting: Option<Job<Peer>>,
     /// A restart asked over the network: the answer's frame, restarted once Photon Transport says it was taken or given up on.
     restart_after: Option<[u8; 32]>,
@@ -261,6 +261,18 @@ impl Client {
                     self.session_out(job.peer(), docs);
                 }
             }
+            What::Sources => {
+                // What each entropy source the kernel reads is worth, as measured (ferros_sources; docs/KOHI.md "The measurement verb"): the kernel's own document, built by its service loop and read as the log is. Measurement only.
+                // One at a time with the log: the kernel builds one document and holds it until it is read.
+                if self.sessions.waiting.is_none() && self.sessions.gate && ferros_sys::session::ask_sources() {
+                    self.session_kept(&job, b"sources read");
+                    self.sessions.waiting = Some(job);
+                } else {
+                    self.session_said(&job, b"asked for the sources: failed (the kernel refused or is from before 2026-12-08, or a document is being built)");
+                    let docs = self.sessions.end.answer_blob(&job, None);
+                    self.session_out(job.peer(), docs);
+                }
+            }
             What::Facts => {
                 self.session_said(&job, b"asks for the device's facts");
                 let doc = facts::document(&self.session_facts(), Some(eagle())).ok();
@@ -363,7 +375,7 @@ impl Client {
             let doc = buf[..n].to_vec();
             self.session_take(Peer::Cable, &doc);
         }
-        // The device log asked for: read once the kernel holds it, in pieces, then let go.
+        // The document asked for (the log, or the sources): read once the kernel holds it, in pieces, then let go.
         if self.sessions.waiting.is_some() {
             if let Some(len) = ferros_sys::session::read(&mut [], 0) {
                 busy = true;
@@ -381,7 +393,13 @@ impl Client {
                 if let Some(job) = self.sessions.waiting.take() {
                     // An empty document is the kernel's word that it did not build.
                     let whole = at == len && len > 0;
-                    self.session_said(&job, if whole { b"is answered the log" } else { b"asked for the log: failed (the kernel could not build it)" });
+                    let words: &[u8] = match (job.what == What::Sources, whole) {
+                        (false, true) => b"is answered the log",
+                        (false, false) => b"asked for the log: failed (the kernel could not build it)",
+                        (true, true) => b"is answered the sources",
+                        (true, false) => b"asked for the sources: failed (the kernel could not build them)",
+                    };
+                    self.session_said(&job, words);
                     let docs = self.sessions.end.answer_blob(&job, whole.then_some(&doc[..]));
                     self.session_out(job.peer(), docs);
                 }

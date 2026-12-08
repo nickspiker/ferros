@@ -191,6 +191,8 @@ mod install;
 mod update;
 // The fleet session's gate (docs/FLEET-SESSION.md "The first slice"): what a session the identity service verified reaches in the kernel, and the cable as a carrier of its documents.
 mod session;
+// What each entropy source the kernel reads is worth, as measured (docs/KOHI.md "The measurement verb"): standing estimators at reads the kernel already makes, and the document the fleet session's `sources` verb answers. Measurement only.
+mod sources;
 // The system's programs bound to the kernel (docs/FLASHER.md "The programs ride with the kernel"): the set a boot starts, the reads by it, the drop after an update.
 mod system;
 

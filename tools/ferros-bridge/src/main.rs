@@ -68,7 +68,7 @@ fn usage() {
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  status       Check if device is connected");
-    eprintln!("  session join | <offers|log|console|facts|screen|restart> [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]  The fleet session: the handle typed here, no press on the device, a production build too (join adds this computer to the fleet)");
+    eprintln!("  session join | <offers|log|console|facts|sources|screen|restart> [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]  The fleet session: the handle typed here, no press on the device, a production build too (join adds this computer to the fleet)");
     eprintln!("  diag         Retrieve boot diagnostics from device");
     eprintln!("  diag log [--raw] | diag \"log <n>\"  The flash log's newest entries (256 or n) as lines; --raw writes its VSF documents");
     eprintln!("  log-render <file.vsf>  A saved `diag log --raw` answer, a converted old log or a device log, as lines");

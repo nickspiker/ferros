@@ -3,6 +3,7 @@
 Status, 2026-12-08: the first slice is in code and tested on the host only ("The first slice" below): a computer as an origin, a ferros device with its person attested as the far device, the cable and the LAN as carriers, the verbs offers, log, console, facts, screen and restart.
 Sections 0 to 6 are the design as proposed on 2026-12-07, kept; where the owner's answers or the build changed something, the section says so.
 The screen followed the same day ("The screen").
+The `sources` verb followed the same day too (docs/KOHI.md section 8: what each entropy source the kernel reads is worth, as measured; it measures and feeds nothing).
 Not built: the anchor, the locked mode, the WAN, updates and stows and settings as session ops, the person's sealed things, and any closing of what a bare cable does today.
 It is the first slice of PORTAL.md ("a request signed by a device ... the portal replays the chain"), with one rule added: the asker must be attested now.
 Its precedent is AUTH.md "Locate (plan)": a locked device keeps the fleet's public keys from its bind and acts on a request only when it carries the fleet's signature.
@@ -259,6 +260,7 @@ One session a carrier peer: a new hello from a peer replaces the one it had, and
 | 4 [buffer, length] | this kernel's commit, the slot booted, the running program set's id |
 | 5 [buffer, length] | the oldest document a host sent over the cable |
 | 6 [buffer, length] | a document for the host on the cable, one at a time: refused while the last is not read, the bell rung when it is |
+| 7 | ask for the sources document (kernel sources.rs, docs/KOHI.md section 8); only while a person is present, one document at a time with op 0's; the service loop takes the asked readings, builds it and rings bell 19; read and dropped by ops 1 and 2 |
 In this slice both ends are attested, so the log and the restart keep "a person present", the gate door op 14 has; step 5 is where a verified session alone opens them.
 
 **The cable as a carrier.** One PT capability, `ferros.fleet.session`, answered by a production build too. Write: one document to the identity service ([1] no identity service runs, [2] the last document is not taken yet). Read: held until the service has a document for the host, or `STILL` at the end of a lease, and read again. The kernel passes bytes and reads none. No existing command of the cable changed: the reboot, the plain DIAG, the door and its op 14, the update ops are as they were.
@@ -270,16 +272,17 @@ In this slice both ends are attested, so the log and the restart keep "a person 
 | log | fleet | the `device_log` document (FLASHER.md "The device's own log"): console and every ledger entry the kernel's room for it holds, personal entries left out |
 | console | ferros | the same document with no ledger entries |
 | facts | ferros | a `device_facts` document: the kernel's commit, the board, the slot, the program set, time up, whether a person is present, and what else the identity service can see; a fact it cannot see is absent, never guessed |
+| sources | ferros | a `device_sources` document (ferros_sources; docs/KOHI.md section 8): each entropy source the kernel reads with its family, its readings, what kohi's measure says of its last window and the credit it would have earned; measurement only, nothing of it feeds a key |
 | screen | ferros | the screen as one VSF visual, taken fresh at the ask ("The screen" below) |
 | restart | fleet | done, then the device restarts |
-fgtw's own list has offers, log and restart; console, screen and facts are rows under ferros's own domain until fgtw's list has them.
+fgtw's own list has offers, log and restart; console, screen, facts and sources are rows under ferros's own domain until fgtw's list has them.
 
 **The bridge.**
 - `ferros-bridge session join [--key PATH]`: once a computer. Makes the device key if there is none, asks for the handle, posts the bind request, prints the words for a fleet device's "Not in range?".
-- `ferros-bridge session <offers|log|console|facts|screen|restart> [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]`: asks for the handle, opens the fleet key, takes the first carrier that answers (a device on the cable; else the first beacon of this fleet on the LAN; `--at` names an address and skips both), opens a session, asks, shows the answer (and writes the document to `out.vsf` when named; the screen is always written), and ends.
+- `ferros-bridge session <offers|log|console|facts|sources|screen|restart> [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]`: asks for the handle, opens the fleet key, takes the first carrier that answers (a device on the cable; else the first beacon of this fleet on the LAN; `--at` names an address and skips both), opens a session, asks, shows the answer (and writes the document to `out.vsf` when named; the screen is always written), and ends.
 - It needs fgtw.org at each start (the chain and the fan-out); a computer with no network opens no session, cable or not.
 
-**Tested on the host** (crates/session, 22 tests, real chain, real signed fan-out, keys made in the test): every verb answers; a failed verb; a verb outside the table; a device not in the chain; a member on an older epoch after a rotation, refused until it attests again; a locked-out member; a replayed request; a replayed hello; a wrong count; after the origin's lock; after the far device's lock; an answer altered on the wire; a blob altered on the wire; pieces in any order; a piece that lies about the whole; a hello good only at the device it names; a session replaced; a session over the address a punch proved between two homes (below); and the screen, a synthetic frame encoded and carried in 2^9 byte pieces, every sample held to the code tools/screencap computes, a short or long frame refused.
+**Tested on the host** (crates/session, 23 tests, real chain, real signed fan-out, keys made in the test): every verb answers (the sources with a synthetic document); the sources answered to no caller the session refused; a failed verb; a verb outside the table; a device not in the chain; a member on an older epoch after a rotation, refused until it attests again; a locked-out member; a replayed request; a replayed hello; a wrong count; after the origin's lock; after the far device's lock; an answer altered on the wire; a blob altered on the wire; pieces in any order; a piece that lies about the whole; a hello good only at the device it names; a session replaced; a session over the address a punch proved between two homes (below); and the screen, a synthetic frame encoded and carried in 2^9 byte pieces, every sample held to the code tools/screencap computes, a short or long frame refused.
 
 **Not tested anywhere:** the kernel's gate, the cable's Write and held Read, the identity service's far end on its real carriers, the bridge's network carrier against a device, `session join` against fgtw.org.
 **To run on a device, in order** (a development build first, then a production one; the computer joined to the fleet first):

@@ -1908,6 +1908,10 @@ pub mod session {
     pub fn cable_put(doc: &[u8]) -> bool {
         svc(nr::SESSION, 6, off(doc.as_ptr()), doc.len() as u64, 0, 0) == 0
     }
+    /// Ask for the sources document (ferros_sources: what each entropy source the kernel reads is worth as measured; measurement only). The kernel builds it and rings `BELL_SESSION`; then `read` and `done`, as for the log. False when refused: nobody present, a document is being built, or a kernel from before 2026-12-08.
+    pub fn ask_sources() -> bool {
+        svc(nr::SESSION, 7, 0, 0, 0, 0) == 0
+    }
 }
 
 /// The display's word for the app window in front (`BELL_FRONT`): its surface slot in bits 0-7, its generation in 8-15, bit 16 set; 0 with none.

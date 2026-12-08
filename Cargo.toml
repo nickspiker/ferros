@@ -103,6 +103,7 @@ members = [
     "crates/space",
     "crates/kept",
     "crates/session",
+    "crates/sources",
     "crates/thing",
     "crates/inject",
     "crates/valhall",
@@ -200,6 +201,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.ferros_pt]
+opt-level = 3
+
+# kohi's measure (the kernel's sources.rs feeds an estimator at every device interrupt taken, under the kernel lock): its 2^6 byte compares a reading are one vector compare built for speed and a loop at "s".
+[profile.release.package.kohi]
 opt-level = 3
 
 # The post-quantum signers under fgtw (the fleet session's hello signs with Falcon-512 and SLH-DSA, crates/session and the bridge's `session`): SLH-DSA-128s signing takes tens of seconds unoptimised and under a second built for speed, as fgtw's own Cargo.toml says of its tests.

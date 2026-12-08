@@ -1,6 +1,7 @@
 # kohi on ferros: one pool, every source
 
-Status, 2026-12-08: a survey and a plan. Nothing here is built, nothing was run on a device, and no code was changed.
+Status, 2026-12-08: a survey and a plan, and one thing built since: the measurement verb (section 8), host tested, not run on a device. It measures and feeds nothing; the rest of the plan is not built.
+The owner's decisions of the same day follow the survey's opening, before section 0; sections 0 to 7 are the survey as written, with the questions his words answer marked.
 It was read from the code and the docs of this tree, from the kohi crate at its commit e24135a (`/mnt/Harbor/Code/kohi`), and from fgtw `IDENTITY.md`.
 Whatever was inferred and not verified is marked **(inferred)** or **(not verified)** where it stands, and listed again at the end.
 Its neighbours: KOHI-SOURCES.md (the source table of 2026-10-15, which section 1 extends), IRA-ENTROPY-SOURCES.md (the ira's per-die sources: identity, not randomness), KEY_REGISTERS.md, AUTH.md, PRESENCE.md "The extra egg", SENSORS.md, fgtw IDENTITY.md section 1.
@@ -14,6 +15,18 @@ The owner, 2026-12-08:
 Two things carry one name.
 **KOHI** in capitals is the kernel's generator of today (`kernel/src/kohi.rs`, PIPE's state name, GLOSSARY.md).
 **kohi** in lower case is the new crate: a `no_std` pool that mixes every reading of every source into BLAKE3, credits a physical source by measurement (`pool.physical(name, family)`, `pool.sample(source, reading)`), credits a generator by its caller's claim (`pool.conditioned(name, family, claim)`, `pool.block`), refuses a draw for a key until the rule's credit comes from enough independent families (`Rule::KEY`: 2^9 bits in all, 2 families holding 2^6 each), and answers a report with every draw.
+
+## The owner's decisions, 2026-12-08 (after the survey)
+
+His words, and what each is read as settling. A reading that is not his is marked as one.
+
+- On where the pool lives (section 2, question 0): "I'd suspect this will be close to the kernel." Read as option 0, the pool in the kernel; said as a suspicion, so the build of it is still brought to him first.
+- On the jump weakness (section 0): "in production builds we won't be jumping from android." So the jitter-only gather after a jump cannot happen on a production build; it stays true of a development session jumped from Android. The "Not verified" line on whether the Pro's production boot is ever a jumped session is answered: never.
+- On permissions (section 1's premise): "Don't think there's any reason to be querying the user for a bunch of permissions when many things need good entropy and won't see the actual gyro coords." The pool reading a sensor asks the person nothing: what is mixed is never read back by anything.
+- On sources (question 7): "accelerometer, magnetometer, barometer, temperature and really anything we can get our hands on without permissions I'd suspect. the more eggs the better!" The barometer and a temperature are named, so they are wanted. They wait on one thing: the hypervisor capture of how Android turns the gyroscope and the barometer off (no USF unsubscribe is known, SENSORS.md), which is not made yet. Those two are not needed for the rule.
+- On measuring (section 6, and how credit is earned at all): "we just watch the line and if we get all zeros, we assume it contributes none, but if it's something like a mic and only the last few bits differ, we can assume we get some entropy but not much." That is kohi's measure as it stands (`kohi::estimate`), and it is what section 8 runs on the device.
+- On the mint (section 5): "I just have a feeling we'll want to record where it was minted." The mint record is wanted. How a key is bound to it (question 10) is not said.
+- The bench: "I'd love to but we don't have an 8a. Jeff does." The 8a is Jeff's, and the only device on the bench is the owner's Pro, a locked production build. So section 6's first measurement cannot be a development `diag kohi` on the 8a: it is a verb of the fleet session on the production build, section 8.
 
 ## 0. The kernel's KOHI today, and who calls it
 
@@ -30,6 +43,7 @@ With RNDR absent, at most 2 sources are present.
 When the firmware TRNG refuses, 1 source is present and 1 healthy, and `healthy * 2 < present` is false: jitter alone carries the gather.
 That is the case for every gather after the wairua's on a session jumped from Android: the wairua's draw wipes the hv's TRNG pool (`wairua.rs`, `wipe_jump_pool`), after which `trng_words` answers false, so a new device secret's fresh egg there is jitter only (mixed with the wairua's stream, which had both).
 Not run on a device; a cold boot keeps the firmware's own TRNG and is not affected.
+The owner, 2026-12-08: "in production builds we won't be jumping from android." So this is a development session's weakness only.
 
 **The call sites.**
 
@@ -219,6 +233,7 @@ And from this tree's own session there: "A mint record is small to build and onl
 
 Nothing counts as a source before it is measured, and that includes the jitter kohi would rest the boot on.
 The first thing to build is a development-only capture on the 8a that reads every candidate as its driver already reads it, keeps the raw readings, and prints what kohi's estimator says.
+**Changed 2026-12-08:** there is no 8a on the bench (it is Jeff's), so the kernel's own sources are measured on the production build by a verb of the fleet session: section 8, built. The steps below that need a development build (the sensors' streams behind a feature, the raw captures) wait for a development device or for section 8's second slice.
 
 **What it must answer, a source.**
 - Bits a reading as measured (`measured_q16`), window by window over at least 2^6 windows, still on a desk and in the hand.
@@ -259,7 +274,7 @@ The captures will show whether any real source sits there; if one does, it is a 
 ## 7. Build order, and what is the owner's
 
 **Order, smallest first.**
-0. `diag kohi` on the 8a: the kernel's sources measured (section 6, step 0). No behaviour changes.
+0. The kernel's sources measured: as built, the fleet session's `sources` verb on a production build (section 8), not a `diag kohi` on the 8a. No behaviour changes.
 1. The sensors' streams measured and captured (steps 1 and 2). No behaviour changes.
 2. The table of section 1 rewritten from the measurements: what is credited, under which family and path, what is only mixed.
 3. The pool in the kernel, fed by jitter and the TRNG alone, beside KOHI and not yet used: its report on `diag`, compared with KOHI's health over many boots.
@@ -271,6 +286,7 @@ The captures will show whether any real source sits there; if one does, it is a 
 
 **The owner's to decide.**
 0. **Where the pool lives.** In the kernel, fed at the drivers' publishes (option 0, recommended), or a service (option 1)?
+   **Answered 2026-12-08:** "I'd suspect this will be close to the kernel." Read as option 0.
 1. **Who is trusted to earn credit.** Only the kernel's own reads, or also the system's signed drivers thru their mailboxes (recommended), or anything holding a feed capability?
 2. **The AoC.** Every motion, field, pressure and thermopile reading is a number Google's firmware computed. Does each chip count as its own family (the physics), do all of them together count as one (the path), or the recommended middle: families by physics, and every key draw also needs credit from a source with no firmware in its path?
 3. **The rule on ferros.** kohi's `Rule::KEY` is 2 families. "Four eggs is good" (2026-10-15). At boot only 2 exist. Is the boot's rule 2 and a person's keys' rule 4 (available after attest), or one rule for all?
@@ -278,10 +294,82 @@ The captures will show whether any real source sits there; if one does, it is a 
 5. **The health stack's home.** In the kernel as the TRNG's judge (way 0, recommended now), or in the kohi crate as a class of its own (way 1, recommended once PIPE is in hand)?
 6. **"A dedicated TRNG."** Is that the kernel's pool as described, PIPE when it exists, or something built on this hardware (the MCT ring oscillator, a sensor kept on for the purpose)?
 7. **New standing reads for entropy.** The barometer, the gyroscope and the IMU's temperature are not subscribed today. Subscribe them for the pool (a standing cost on the AoC, no unsubscribe known), or take only what something already reads?
+   **Partly answered 2026-12-08:** "accelerometer, magnetometer, barometer, temperature and really anything we can get our hands on without permissions I'd suspect. the more eggs the better!" The barometer and a temperature are wanted. **Open:** the subscription itself, which waits on the capture of how Android turns those sensors off; the gyroscope is not named in his words.
 8. **Sources with an indicator.** When the person has the microphones, a camera or the GPS on by their own act, may the kernel mix (and credit) what the driver reads while it is on, or never those?
 9. **The entropy right.** Does a key draw with a report ride the existing `entropy` right, or is it a right of its own?
 10. **Binding a key to its record.** The kist names the public key and the kernel signs the claim, or the kernel derives the key and signs the public half (section 5)?
+   **The record itself is wanted, 2026-12-08:** "I just have a feeling we'll want to record where it was minted." **Open:** which of the two bindings.
 11. **Off ferros.** Out of this document's reach, but it meets it at the record: is the VSF record's source section kohi's own, so every platform writes the same one?
+
+## 8. The measurement verb (built 2026-12-08; host tested; not run on a device)
+
+Section 6's first measurement, moved to where the only device is: an attested origin of the owner's fleet asks a production build "what is each entropy source worth" and is answered a VSF document.
+
+**Measurement only.** Nothing in it feeds a key. The kernel's KOHI, the wairua, `fresh_secret`, the entropy syscall and every credit a draw rests on are as they were; no pool exists. A reading goes into kohi's estimator and nowhere else, and what comes out is counts a person reads.
+
+**The parts.**
+- crates/sources (`ferros_sources`, no_std, new): the `device_sources` document, and (its `measure` feature, the kernel's) `Standing`, kohi's `estimate::Estimator` with the counts a report needs. kohi is a path dependency on the sibling repository (`../kohi`), the kernel's build with kohi's `pure`.
+- kernel sources.rs (new): the table of sources, the standing estimators, the asked readings, the document.
+- kernel session.rs and SYS_SESSION: op 7.
+- crates/session verbs.rs: the row `sources` under ferros's own domain.
+- payloads/fgtw session.rs: the verb answered by asking the kernel.
+- tools/ferros-bridge session.rs: `ferros-bridge session sources [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]`.
+
+**The sources the kernel measures.** A name and a family are the kernel's table's, never a caller's.
+
+| Source | Family | Kind | Fed where | The reading |
+|---|---|---|---|---|
+| `gauge REP_SOC`, `gauge TEMP`, `gauge VCELL`, `gauge CURRENT`, `gauge AVG_CURRENT`, `gauge AVG_VCELL` | battery | standing | service.rs `gauge_poll`, the six words `hsi2c::gauge::sample` already reads (every 2 s with the screen on, every A#64 s dark) | the raw A#16 bit word |
+| `zone BIG`, `MID`, `LITTLE`, `G3D`, `ISP`, `TPU`, `AUR` | SoC thermal | standing | thermal.rs `poll`, each `acpm::tmu_read` it already makes (once a second) | the zone's temperature, whole degrees C |
+| `irq <line>`, one a line of process.rs `IRQS` (16 on husky: touch, the two DECON lines, the GPS, USB, the GPU's three, the AoC's two, pcie1, the modem's two, NFC, Bluetooth, ispfe0) | interrupt timing | standing | process.rs `irq_pending_take`, where a line's pending byte is taken | the counter `.Lirq` already stamps at the interrupt's entry (`__irq_at`) |
+| `cycle counter around 4 loads` | processor | asked | at the ask, kohi.rs `jitter_deltas`: KOHI's own jitter loop, the whole delta before its parity fold | the PMCCNTR delta, 2^13 of them |
+| `system counter around 2^5 touches` | processor | asked | at the ask, the kohi crate's `jitter::gather` shape on the system counter | the counter, 2^13 readings |
+| `firmware TRNG` | firmware generator | generator | at the ask, one `TRNG_RND64` call (A#192 bits, about 1 ms on a cold boot), what it read overwritten | none: a generator cannot be measured. Whether it answered, how many bytes, how long, and KOHI's verdict on it from this power session's gather. Never asked on a session jumped from Android (its words there are the hv's pool). |
+
+Standing sources are fed at reads that already happen: no new read, no new timer, no new subscription.
+They are slow by nature: a window is 2^10 readings and the first is never credited, so a zone says nothing for A#17 minutes and credits nothing for A#34; a gauge word A#34 minutes and A#68 with the screen on, and most of a day a window while dark. The owner's Pro stays up for days, which is the measurement.
+
+**Not in, of what section 1 lists as the kernel's own.**
+- RNDR: absent on the Tensor G3.
+- The PMICs' power meters: read only during a `diag odpm` sweep, which a production build has not; a read riding the gauge's poll would be a new read.
+- The RTC against the counter: a reading an hour, a window in A#43 days.
+- The MCT against a divided PLL: not built.
+- Every sensor a system service reads (the table "Read by a system service"): the second slice, below.
+
+**Who holds the estimators.**
+- The gauge's and the zones' are the service loop's alone: fed and read on its one thread, no lock.
+- The interrupt lines' are under the kernel lock, which every caller of `irq_pending_take` already holds; the document's copy of them takes it once. No lock of their own: the feed sits where the kernel lock is already held.
+- The cost on the interrupt path, a reading: a linear search of `IRQS` (16 lines), the estimator's 2^6 byte compares against its ring and a few counts over about A#800 bytes of the line's own state; once every 2^10 readings of a line, the window's close (a pass over 2^8 + 2^6 counts, one logarithm, the counts cleared). kohi is built for speed in the release profile for this. **Not measured**; estimated well under a microsecond a device interrupt, against some thousands of interrupts a second at the most (the camera's frame thread).
+- Memory: about A#800 bytes a source, A#13 in statics and A#16 allocated once at the boot's first device interrupt (refused quietly if the heap has no room: the lines then read silent).
+- An ask costs the service loop the two jitter gathers (2^15 and 2^18 loads into a 1 MiB working set from the kernel heap, tens of milliseconds together, **not measured**) and one call into the firmware. If the megabyte is not to be had the two jitter lines read refused and the rest answers.
+
+**The kernel's op.** SYS_SESSION op 7: ask for the sources document. The same gate as the log's op 0: the process named `fgtw` and never a kist, a person present, one document at a time. The service loop builds it and rings the session's bell; ops 1 and 2 read and drop it as they do the log. 7 is the next number free (0 to 6 are the first slice's, none ever removed).
+
+**The verb.** `sources`, domain `ferros`, takes nothing, answers a blob. The identity service keeps one flash log line an ask, as the other verbs do: "session: sources read by device <the asker's key, its first four bytes> over the cable" (or "over the network").
+
+**The document.** One complete VSF file with its provenance hash and its Eagle creation time: a head section and a section a source, every value typed.
+- `device_sources`: `kernel` (the running kernel's commit, `hs`), `up_microseconds`, `window_log2` (A#10), `derate_log2` (2).
+- `source`, once a source: `name` and `family` (ASCII text), `kind` (0 standing, 1 asked, 2 generator), `state` (0 silent, 1 filling, 2 measured, 3 stuck, 4 answered, 5 refused, 6 not asked), `readings`, `windows`, `measured_q16` (the last whole window's bits a reading in Q16, before the derating), `credited_bits` (what kohi's pool would have credited since the first window, whole bits), `over_microseconds` (the time the readings span; for the generator, how long the call took), and for the generator `bytes` and `healthy`.
+
+**The bridge's table.** A line a source: name, family, readings, readings a second, bits a reading to three places, credited bits, state; every number A#. Its last line says how many families hold 2^6 bits or more and the total, which is what kohi's `Rule::KEY` (2^9 bits, 2 families of 2^6) looks at, and whether the rule would be met on these alone.
+
+**What must ship together.** The kernel and `fgtw`, and the bridge on the computer. An older kernel under this `fgtw` answers op 7 ERR and the verb says failed; this kernel under an older `fgtw` is not asked, and the standing estimators run all the same.
+
+**Tested on the host.** ferros_sources, 11 tests: the document's encode and decode, an altered or foreign document refused, a non-ASCII name refused, a head whose logarithms are no count refused, the tally by family against kohi's rule, and the standing estimator on synthetic lines (silent, filling, the first window never credited, the credit held to a quarter of each window's measure, a stuck line, a clean clock, a whole degree that flickers). ferros_session, 23 tests: the verb round trip with a synthetic document, and the sources answered to no caller the session refused (a stranger, no session, nobody attested). The bridge's table, 1 test.
+**Not tested anywhere:** the kernel's sources.rs (no host test reaches it), op 7, the identity service's handling, and every number a real source gives.
+
+**To look at on a device.** `ferros-bridge session sources out.vsf` after an hour up and again after a day: which gauge words and zones move at all; what the interrupt lines measure, and whether the periodic ones (the panel's, the AoC's doorbell) read near nothing as they should; what the two jitter readings measure against each other (the system counter is far coarser than the cycle counter); how long the ask held the service loop.
+A caution on reading the interrupt lines: a line's readings are its arrival times, and the estimator's cheap guesses are the only judge of them. A device that fires on a clean period measures near nothing, as it should; one whose period beats against the counter may measure more than an attacker who knows the period would grant. Their family is one egg at the most, and what it is credited is the owner's to decide after he has seen the numbers.
+
+### The second slice, not built: a system driver's readings
+
+The task's next step was a feed by which a named system process hands the kernel readings for a source the kernel's table names for it: the sensors process's accelerometer and magnetometer words and the Pro's IR thermometer, the display's TMD3719 raw counts.
+It is written up here and not built, for these reasons:
+- Two shapes are on the table and the owner has chosen neither. Section 2's option 0 takes a driver's readings at its mailbox publish, where the kernel already knows the writer (`mbox_wake_word`) and no driver can forget to call; the other is a feed call by name. The mailbox hook holds the newest sample only (the thermometer's A#29 samples an event become one reading); the feed call carries all of them and costs a syscall a read event, some hundreds a second with everything streaming, each under the kernel lock for 2^6 compares a word.
+- The words are floats the AoC's firmware computed, the TMD3719's counts alone excepted. Whether the low byte of the difference of an f32's bits is a fair symbol at all is not known (section 1, **inferred**), and each axis is its own estimator (three an IMU reading), so the table and its cost want a first look at real numbers.
+- Nothing here can be tried before it ships to the owner's daily device, and a wrong syscall is worse than a missing one.
+
+The proposal, for the owner: not an op of SYS_SESSION (that gate is `fgtw`'s alone) but a new call of its own, answered only to the process the kernel's table names for the source (by name and never a kist, as SYS_SESSION checks `fgtw`): `[source's index in the caller's own row of the table][a run of u64 readings]`, one call a read event the driver already handles, measurement only until he says otherwise. The table: `sensors` → accelerometer x, y, z (IMU), magnetometer x, y, z (magnetometer), the thermopile's four raw words (thermopile), the TMD3719's channels (photodiodes under the panel). First the slice above runs on the Pro and its numbers are read; then this, or the mailbox hook, by his choice.
 
 ## Not verified
 
@@ -293,6 +381,8 @@ The captures will show whether any real source sits there; if one does, it is a 
 - The system counter's frequency, and so how coarse kohi's own jitter gather is on this SoC.
 - The cost of the estimator under the kernel lock.
 - `person_mint` and `fleet_mint` are named in KEY_REGISTERS.md and were not found in the kernel's code: taken as planned.
-- Whether the Pro's production boot is ever a jumped session, which decides whether the jitter-only gather of section 0 can happen there.
+- Whether the Pro's production boot is ever a jumped session: answered by the owner, 2026-12-08, never ("in production builds we won't be jumping from android").
+- Of section 8: nothing of the kernel's side has run anywhere. The cost of a reading on the interrupt path, the time an ask holds the service loop, and every number a source gives are estimates or unknown until the Pro answers the verb.
+- That `irq_pending_take` is reached only under the kernel lock is read from its two callers (the interrupt wait's syscall and `wake_sleepers`), not from an assertion.
 - The note on differences in section 6 is arithmetic from reading `estimate.rs`, tested against nothing.
-- kohi was read at e24135a; an `android.rs` appeared in its tree during this survey and was not read.
+- kohi was read at e24135a for the survey; section 8 was built against its head 612cb15 (the quarter credited, from 71130a2; `android.rs` in the tree and not used here).

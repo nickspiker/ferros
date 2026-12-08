@@ -8,7 +8,7 @@
 //!   session join                         add this computer to the fleet: its device key made if there is none, a request posted, the words to type on a fleet device's Fleet page behind "Not in range?"
 //!   session <verb> [--at ADDRESS[:PORT]] [OUT]
 //!                                        attest, open a session over the first carrier that answers (the cable, then the network), ask, write the answer, end
-//!   verbs: offers, log, console, facts, screen, restart (ferros_session `verbs::table`)
+//!   verbs: offers, log, console, facts, sources, screen, restart (ferros_session `verbs::table`)
 //!
 //! The device key: one VSF document (ferros_kist::secret, as the developer key's), at `--key PATH`, else $FERROS_BRIDGE_KEY, else a default under the owner's keys directory, never in a repository and never printed.
 //! The handle is read from the terminal at each start: never an argument, never the environment, never written anywhere.
@@ -341,6 +341,51 @@ fn show_facts(f: &ferros_session::facts::Facts) {
     println!("route, IPv6     {}", yes(f.route_ipv6));
 }
 
+/// The sources as a table for a person (ferros_sources; docs/KOHI.md "The measurement verb"): a line a source, then what kohi's `Rule::KEY` would look at.
+/// Every number is the device's own measure of readings it takes anyway; nothing in it is a key or was near one.
+fn sources_table(s: &ferros_sources::Sources) -> String {
+    use std::fmt::Write as _;
+    let mut t = String::new();
+    use ferros_sources::{Kind, State, KEY_BITS, KEY_EACH, KEY_FAMILIES};
+    // A fraction to three places from whole numbers: `n / d`.
+    // WHY the test for 0: the divisor is a span of time from the document, and a source with one reading or none spans none; it has no rate, said as "-".
+    let thousandths = |n: u128, d: u128| if d == 0 { "-".to_string() } else { format!("A#{}.{:03}", n / d, n % d * 1000 / d) };
+    // WHY max: the columns are as wide as their widest word, the heading among them; a width, not a limit on a value.
+    let name = s.lines.iter().map(|l| l.name.len()).max().unwrap_or(0).max("source".len());
+    let family = s.lines.iter().map(|l| l.family.len()).max().unwrap_or(0).max("family".len());
+    let _ = writeln!(t, "kernel {}, up A#{} s; a window is A#{} readings, a part in A#{} of the measure is credited", s.kernel.map_or("not known".into(), |k| hex(&k)), s.up_microseconds / 1_000_000, 1u64 << s.window_log2, 1u64 << s.derate_log2);
+    let _ = writeln!(t, "{:name$}  {:family$}  {:>12}  {:>14}  {:>12}  {:>12}  state", "source", "family", "readings", "readings/s", "bits/reading", "credited");
+    for l in &s.lines {
+        let state = match (l.kind, l.state) {
+            (Kind::Generator, State::Answered) => format!("answered A#{} bytes in A#{} us{}; a generator, by claim and never measured", l.bytes.unwrap_or(0), l.over_microseconds, match l.healthy {
+                Some(true) => ", healthy at this boot's gather",
+                Some(false) => ", FAILED its health tests at this boot's gather",
+                None => "",
+            }),
+            (Kind::Generator, state) => format!("{}; a generator, by claim and never measured", state.words()),
+            (Kind::Asked, state) => format!("{} (taken for this ask, in A#{} us)", state.words(), l.over_microseconds),
+            (Kind::Standing, state) => state.words().to_string(),
+        };
+        if l.kind == Kind::Generator {
+            let _ = writeln!(t, "{:name$}  {:family$}  {:>12}  {:>14}  {:>12}  {:>12}  {state}", l.name, l.family, "-", "-", "-", "-");
+            continue;
+        }
+        // Readings a second over the time they span; the measure in thousandths of a bit a reading, only once a window is whole.
+        let rate = thousandths(l.readings as u128 * 1_000_000, l.over_microseconds as u128);
+        let measured = if l.windows == 0 { "-".to_string() } else { thousandths(l.measured_q16 as u128, 1 << 16) };
+        let _ = writeln!(t, "{:name$}  {:family$}  {:>12}  {:>14}  {:>12}  {:>12}  {state}", l.name, l.family, format!("A#{}", l.readings), rate, measured, format!("A#{}", l.credited_bits));
+    }
+    let held = s.tally(KEY_EACH);
+    let _ = writeln!(
+        t,
+        "A#{} of the families hold A#{KEY_EACH} bits or more, A#{} bits in all: kohi's rule for a key (A#{KEY_BITS} bits from A#{KEY_FAMILIES} families of A#{KEY_EACH} each) would {} on these alone. Measured only: nothing here feeds a key.",
+        held.families,
+        held.bits,
+        if s.meets_key() { "be met" } else { "not be met" }
+    );
+    t
+}
+
 fn write_out(out: &str, doc: &[u8]) -> Result<(), String> {
     if let Some(dir) = std::path::Path::new(out).parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -429,6 +474,13 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
             }
             show_facts(&f);
         }
+        (What::Sources, Some(doc)) => {
+            let s = ferros_sources::read(&doc).map_err(|e| format!("the answer is not a whole sources document: {e}"))?;
+            if let Some(out) = out {
+                write_out(out, &doc)?;
+            }
+            print!("{}", sources_table(&s));
+        }
         (What::Screen, Some(doc)) => {
             // The screen is one VSF visual, the document tools/screencap writes (ferros_session `screen`): read here as a viewer reads it, written as it came, and said as screencap says its own (it shows nothing itself; any VSF viewer opens the file).
             let v = vsf::visual::Visual::read(&doc).map_err(|e| format!("the answer is not a VSF visual: {e:?}"))?;
@@ -484,5 +536,49 @@ pub async fn cmd(args: &[String]) {
     if let Err(e) = r {
         eprintln!("session: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ferros_sources::{Kind, Line, Sources, State};
+
+    fn line(name: &str, family: &str, kind: Kind, state: State, readings: u64, windows: u64, measured_q16: u64, credited_bits: u64, over_microseconds: u64) -> Line {
+        Line { name: name.into(), family: family.into(), kind, state, readings, windows, measured_q16, credited_bits, over_microseconds, bytes: None, healthy: None }
+    }
+
+    #[test]
+    fn the_sources_table_says_each_source_and_what_the_rule_would_see() {
+        let s = Sources {
+            kernel: Some([0xab; 20]),
+            up_microseconds: 7_200_000_000,
+            window_log2: 10,
+            derate_log2: 2,
+            lines: vec![
+                // A reading every two seconds for two hours, 1.5 bits a reading as measured.
+                line("gauge CURRENT", "battery", Kind::Standing, State::Measured, 3600, 3, 3 << 15, 768, 7_198_000_000),
+                line("gauge VCELL", "battery", Kind::Standing, State::Stuck, 3600, 3, 0, 0, 7_198_000_000),
+                line("zone BIG", "SoC thermal", Kind::Standing, State::Filling, 900, 0, 0, 0, 899_000_000),
+                line("irq touch-int", "interrupt timing", Kind::Standing, State::Silent, 0, 0, 0, 0, 0),
+                line("cycle counter around 4 loads", "processor", Kind::Asked, State::Measured, 1 << 13, 8, 5 << 16, 8960, 2_000),
+                Line { bytes: Some(24), healthy: Some(true), ..line("firmware TRNG", "firmware generator", Kind::Generator, State::Answered, 0, 0, 0, 0, 1_100) },
+            ],
+        };
+        let t = super::sources_table(&s);
+        let row = |name: &str| t.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("no row for {name}:\n{t}")).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(row("gauge CURRENT"), "gauge CURRENT battery A#3600 A#0.500 A#1.500 A#768 measured");
+        assert_eq!(row("gauge VCELL"), "gauge VCELL battery A#3600 A#0.500 A#0.000 A#0 stuck");
+        // No whole window: no measure is said. No readings: no rate either.
+        assert_eq!(row("zone BIG"), "zone BIG SoC thermal A#900 A#1.001 - A#0 filling");
+        assert_eq!(row("irq touch-int"), "irq touch-int interrupt timing A#0 - - A#0 silent");
+        assert_eq!(row("cycle counter"), "cycle counter around 4 loads processor A#8192 A#4096000.000 A#5.000 A#8960 measured (taken for this ask, in A#2000 us)");
+        assert_eq!(row("firmware TRNG"), "firmware TRNG firmware generator - - - - answered A#24 bytes in A#1100 us, healthy at this boot's gather; a generator, by claim and never measured");
+        let last = t.lines().last().unwrap();
+        assert!(last.starts_with("A#2 of the families hold A#64 bits or more, A#9728 bits in all: kohi's rule for a key (A#512 bits from A#2 families of A#64 each) would be met"), "{last}");
+        assert!(!t.contains("0x"));
+        // One family alone does not meet it, whatever it holds.
+        let mut one = s.clone();
+        one.lines.truncate(2);
+        assert!(super::sources_table(&one).lines().last().unwrap().contains("A#1 of the families hold A#64 bits or more, A#768 bits in all") && super::sources_table(&one).contains("would not be met"));
     }
 }

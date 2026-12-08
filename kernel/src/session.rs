@@ -2,7 +2,7 @@
 //!
 //! A session between two devices of one fleet is verified by the identity service (payloads/fgtw, the far end of fgtw's bridge), never by the kernel: the kernel folds no chain.
 //! It takes the identity service's word that a verified session asks, by name and never a kist's, as it takes its word that the fleet consented to an unbind (AUTH.md "The consent is the identity service's to check").
-//! What that word reaches is here, and nothing else: the device's own log (the document the door's Read [14] answers), a restart, three facts only the kernel holds, and the cable as one more carrier of the session's documents.
+//! What that word reaches is here, and nothing else: the device's own log (the document the door's Read [14] answers), a restart, three facts only the kernel holds, what the kernel has measured of its entropy sources (sources.rs), and the cable as one more carrier of the session's documents.
 //!
 //! SYS_SESSION (process.rs), for the process named `fgtw` alone:
 //! - 0 [entries]: ask for the device log with the ledger's newest `entries` (0: the console alone). Only while a person is present, and one ask at a time → 0, ERR refused. The service loop builds it (the flash log is its to read) and rings the session's bell (`BELL_SESSION`).
@@ -12,6 +12,7 @@
 //! - 4 [buffer, length]: [this kernel's commit 20][the slot booted u8: 0 a, 1 b, G#FF not known][the running program set's id 32, zeros on the plain names] → its length.
 //! - 5 [buffer, length]: the oldest document a host sent over the cable (PT `ferros.fleet.session` Write) → its length, taken when the buffer holds it and left for a larger buffer when it does not; NOTHING when none waits.
 //! - 6 [buffer, length]: a document for the host on the cable, read there by a held PT Read → 0, or 1 while the last one is not read yet (one at a time; the bell rings when it is).
+//! - 7: ask for the sources document (sources.rs: what each entropy source the kernel reads is worth as measured; measurement only, nothing of it feeds a key). Only while a person is present, and one ask at a time with op 0's → 0, ERR refused. The service loop takes the asked readings, builds it and rings the bell; ops 1 and 2 read and drop it as they do the log. 7 is the next number free: 0 to 6 are taken above and none was ever removed.
 //!
 //! In this slice both ends of a session are attested, so the log and the restart keep the gate the door's Read [14] has today, a person present; the locked far device (FLEET-SESSION.md build step 2) is where "a verified session" alone opens them.
 //! Nothing of the cable's existing commands changes: the reboot, the door and the update ops are as they were.
@@ -19,10 +20,19 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+/// A document the identity service asked for, built by the service loop.
+#[derive(Clone, Copy)]
+enum Ask {
+    /// The device log with this many of the ledger's newest entries.
+    Log(u32),
+    /// The sources document (sources.rs).
+    Sources,
+}
+
 /// What the gate holds. Only under the kernel lock, one core at a time.
 pub struct State {
-    /// A device log asked for and not built yet: the ledger entries wanted.
-    ask: Option<u32>,
+    /// A document asked for and not built yet.
+    ask: Option<Ask>,
     /// The built document, until the identity service drops it or asks again.
     pub answer: Option<Vec<u8>>,
     restart: bool,
@@ -54,7 +64,18 @@ impl State {
             return false;
         }
         self.answer = None;
-        self.ask = Some(entries);
+        self.ask = Some(Ask::Log(entries));
+        wake_service();
+        true
+    }
+
+    /// Op 7. Whether the ask was taken.
+    pub fn ask_sources(&mut self) -> bool {
+        if self.ask.is_some() {
+            return false;
+        }
+        self.answer = None;
+        self.ask = Some(Ask::Sources);
         wake_service();
         true
     }
@@ -122,17 +143,27 @@ pub fn step() {
         crate::flashlog::line("fleet session: a restart asked by a verified session (the identity service's word)");
         crate::platform::reboot();
     }
-    let Some(entries) = ask else { return };
+    let Some(ask) = ask else { return };
     // A document that did not build is answered as an empty one: the identity service says the verb failed.
-    let doc = match crate::install::device_log_document(entries) {
-        Ok(doc) => {
-            crate::flashlog::line(&alloc::format!("device log: read by a verified fleet session (the identity service's word): A#{} bytes, A#{entries} entries asked", doc.len()));
-            doc
-        }
-        Err(e) => {
-            crate::flashlog::line(&alloc::format!("device log: asked by a verified fleet session and did not build: {e}"));
-            Vec::new()
-        }
+    let doc = match ask {
+        Ask::Log(entries) => match crate::install::device_log_document(entries) {
+            Ok(doc) => {
+                crate::flashlog::line(&alloc::format!("device log: read by a verified fleet session (the identity service's word): A#{} bytes, A#{entries} entries asked", doc.len()));
+                doc
+            }
+            Err(e) => {
+                crate::flashlog::line(&alloc::format!("device log: asked by a verified fleet session and did not build: {e}"));
+                Vec::new()
+            }
+        },
+        // The identity service keeps the flash log's line for a sources document that built ("session: sources read by device ..."); only a failure is said here.
+        Ask::Sources => match crate::sources::document() {
+            Ok(doc) => doc,
+            Err(e) => {
+                crate::flashlog::line(&alloc::format!("sources: asked by a verified fleet session and did not build: {e}"));
+                Vec::new()
+            }
+        },
     };
     crate::process::with_lock(|| {
         let s = state();

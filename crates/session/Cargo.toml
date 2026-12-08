@@ -20,3 +20,5 @@ fgtw = { path = "../../../fgtw", default-features = false, features = ["std", "c
 ferros_ledger = { path = "../ledger", features = ["ring"] }
 # The wide-area test checks a punch probe's signature as an app does (fgtw's traverse carries the probe and leaves what is signed to its caller).
 ed25519-dalek = "2"
+# The `sources` verb's answer in the tests is a real `device_sources` document, read back as the bridge reads one.
+ferros_sources = { path = "../sources" }

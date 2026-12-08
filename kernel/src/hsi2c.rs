@@ -291,6 +291,8 @@ pub mod gauge {
         pub current_ua: i32,
         pub avg_current_ua: i32,
         pub avg_vcell_uv: u32,
+        /// The six words as the gauge answered them, in the order read: RepSOC, Temp, VCell, Current, AvgCurrent, AvgVCell (sources.rs measures them; nothing else reads this).
+        pub raw: [u16; 6],
     }
 
     /// RepCap (mAh at the 5 mΩ sense: 5 µVh / R a count).
@@ -309,14 +311,9 @@ pub mod gauge {
         let r = |reg| super::read_word(super::HSI2C_11, TARGET, reg);
         let uv = |raw: u16| ((raw as u64) * 78125 / 1000) as u32;
         let ua = |raw: u16| (raw as i16 as i32) * 3125 / 10;
-        Ok(Sample {
-            soc: (r(REP_SOC)? >> 8) as u8,
-            temp_cc: (r(TEMP)? as i16 as i32) * 100 / 256,
-            vcell_uv: uv(r(VCELL)?),
-            current_ua: ua(r(CURRENT)?),
-            avg_current_ua: ua(r(AVG_CURRENT)?),
-            avg_vcell_uv: uv(r(AVG_VCELL)?),
-        })
+        // The same six reads in the same order as before the raw words were kept (2026-12-08).
+        let raw = [r(REP_SOC)?, r(TEMP)?, r(VCELL)?, r(CURRENT)?, r(AVG_CURRENT)?, r(AVG_VCELL)?];
+        Ok(Sample { soc: (raw[0] >> 8) as u8, temp_cc: (raw[1] as i16 as i32) * 100 / 256, vcell_uv: uv(raw[2]), current_ua: ua(raw[3]), avg_current_ua: ua(raw[4]), avg_vcell_uv: uv(raw[5]), raw })
     }
 }
 

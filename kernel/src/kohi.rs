@@ -241,6 +241,33 @@ fn jitter_words(out: &mut [u64]) -> bool {
     true
 }
 
+/// MEASUREMENT ONLY (sources.rs, docs/KOHI.md "The measurement verb"): the jitter's whole deltas as `jitter_words` takes them, before its parity fold, handed one by one to `each`; `n` of them, the loads landing in `scratch` (a power of two bytes, the caller's).
+/// Nothing of it is kept or mixed here, and `jitter_words`, `gather` and every key drawn from them are untouched: this is a second reader of the same counter for a person's report.
+/// False when the counter does not run.
+#[cfg_attr(shim_handoff, allow(dead_code))]
+pub(crate) fn jitter_deltas(scratch: &mut [u8], n: usize, mut each: impl FnMut(u64)) -> bool {
+    let mask = scratch.len() - 1;
+    cycles_on();
+    let a = cycles();
+    let b = cycles();
+    if a == b {
+        return false;
+    }
+    let mut idx = 0usize;
+    for _ in 0..n {
+        let t0 = cycles();
+        for _ in 0..4 {
+            // WHY wrapping: the same index scrambler as `jitter_words`, a step thru the working set mod its size; the mask keeps it inside.
+            idx = (idx.wrapping_mul(2_654_435_761).wrapping_add(scratch[idx] as usize + 64)) & mask;
+            scratch[idx] = scratch[idx].wrapping_add(1);
+        }
+        // WHY wrapping: two reads of one counter, as `jitter_words` takes its delta.
+        each(cycles().wrapping_sub(t0));
+    }
+    core::hint::black_box(&scratch);
+    true
+}
+
 pub const SOURCES: [&str; 3] = ["trng", "rndr", "jitter"];
 
 /// The firmware TRNG's words for KOHI, gathered ahead on another core while the boot core does its own work (`start_early`, smp::early; 2026-11-01: the TRNG answers 192 bits a call at about 1 ms each, 329 ms for W samples, and the first process waits on the wairua). State: 0 none, 1 gathering, 2 gathered, 3 the TRNG refused. The words are taken once by `gather` and wiped.

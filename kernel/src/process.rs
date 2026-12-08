@@ -2693,6 +2693,9 @@ fn irq_pending_take(intid: u32) -> bool {
         if v != 0 {
             core::ptr::write_volatile(p, 0);
             crate::irqarm::untake(intid);
+            // Measurement only (sources.rs): when the line's interrupt came, the counter `.Lirq` stamped at its entry before the pending byte just taken, into the line's estimator; nothing of it reaches a key.
+            // Every caller holds the kernel lock, which is the estimators' lock.
+            crate::sources::irq(intid, core::ptr::read_volatile(&raw const __irq_at[intid as usize]));
             // A finger on the glass: the clock policy's sign of someone using the device (service.rs clock_policy).
             if intid == IRQ_TOUCH_INT {
                 note_input();
@@ -8580,6 +8583,14 @@ fn el0_trap(f: &mut Frame) -> u64 {
                         }
                         None => ERR,
                     },
+                    // The sources document asked for (sources.rs, measurement only): the same gate as the log, a person present and one ask at a time; the service loop takes the asked readings and builds it, and ops 1 and 2 read and drop it.
+                    7 if present => {
+                        if s.ask_sources() {
+                            0
+                        } else {
+                            ERR
+                        }
+                    }
                     _ => ERR,
                 }
             };

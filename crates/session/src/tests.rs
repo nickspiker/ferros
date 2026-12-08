@@ -81,6 +81,25 @@ fn the_facts() -> Facts {
     Facts { kernel: Some([7; 20]), board: Some(1), slot: Some(1), programs: Some([9; 32]), up_microseconds: Some(123_456), person_present: Some(true), processes: Some(40), vault_keys: Some(300), battery_percent: Some(80), usb_link: Some(false), route_ipv4: Some(true), route_ipv6: None }
 }
 
+/// What a far device's kernel would measure, made up: a standing source that earned credit, one stuck, one asked for, a generator.
+fn the_sources() -> ferros_sources::Sources {
+    use ferros_sources::{Kind, Line, State};
+    use std::string::ToString;
+    let line = |name: &str, family: &str, kind, state, readings: u64, measured_q16, credited_bits| Line { name: name.to_string(), family: family.to_string(), kind, state, readings, windows: readings >> 10, measured_q16, credited_bits, over_microseconds: readings * 2_000_000, bytes: None, healthy: None };
+    ferros_sources::Sources {
+        kernel: Some([7; 20]),
+        up_microseconds: 123_456_789,
+        window_log2: 10,
+        derate_log2: 2,
+        lines: alloc::vec![
+            line("gauge CURRENT", "battery", Kind::Standing, State::Measured, 5 << 10, 2 << 16, 2048),
+            line("zone BIG", "SoC thermal", Kind::Standing, State::Stuck, 9 << 10, 0, 0),
+            line("cycle counter around 4 loads", "processor", Kind::Asked, State::Measured, 1 << 13, 5 << 16, 8960),
+            Line { bytes: Some(24), healthy: Some(true), ..line("firmware TRNG", "firmware generator", Kind::Generator, State::Answered, 0, 0, 0) },
+        ],
+    }
+}
+
 /// The far device: its end of the session, what it holds while attested, and what it was asked to do.
 struct Far {
     end: HostEnd<u8>,
@@ -113,6 +132,7 @@ impl Far {
                     What::Console => self.end.answer_blob(&job, Some(&device_log(b"kernel: up\n", 0))),
                     What::Screen => self.end.answer_blob(&job, self.screen.then(|| self.shown.clone().unwrap_or_else(|| stand_in("screen_stand_in"))).as_deref()),
                     What::Facts => self.end.answer_blob(&job, Some(&facts::document(&the_facts(), Some(fgtw::now_oscillations())).unwrap())),
+                    What::Sources => self.end.answer_blob(&job, Some(&ferros_sources::document(&the_sources(), Some(fgtw::now_oscillations())).unwrap())),
                     What::Restart => self.end.answer(&job, true),
                     What::Offers => unreachable!("the session answers offers itself"),
                 }
@@ -187,13 +207,17 @@ fn a_member_attested_opens_a_session_and_every_verb_answers() {
     assert_eq!((console.console.as_str(), console.asked), ("kernel: up\n", 0));
     // The facts, read back field for field.
     assert_eq!(facts::read(&blob_of(ask(&mut op, &mut far, "facts"))).unwrap(), the_facts());
+    // The sources: the `device_sources` document, every source read back as the device said it, and the tally a person is shown.
+    let sources = ferros_sources::read(&blob_of(ask(&mut op, &mut far, "sources"))).unwrap();
+    assert_eq!(sources, the_sources());
+    assert_eq!(sources.tally(ferros_sources::KEY_EACH), ferros_sources::Tally { bits: 2048 + 8960, families: 2 });
     // The screen: the document as the device made it, byte for byte (its time stamp is the device's).
     let screen = blob_of(ask(&mut op, &mut far, "screen"));
     assert!(vsf::verification::read_verified(&screen, None).is_ok());
     // The restart: answered done before the device goes.
     assert_eq!(ask(&mut op, &mut far, "restart"), Got::Answer { verdict: Verdict::Done, value: [0; 32], blob: None });
 
-    assert_eq!(far.did, [What::Log, What::Console, What::Facts, What::Screen, What::Restart]);
+    assert_eq!(far.did, [What::Log, What::Console, What::Facts, What::Sources, What::Screen, What::Restart]);
 }
 
 #[test]
@@ -229,6 +253,30 @@ fn a_device_not_in_the_chain_is_refused() {
     // Nothing it asks after that is a request.
     assert!(op.ask(&verbs::FACTS, None).is_none());
     assert!(far.did.is_empty());
+}
+
+/// The sources are the device's own measure of what its keys could rest on: asked by anyone but an attested member of the fleet, nothing is measured and nothing is said.
+#[test]
+fn the_sources_are_answered_to_no_caller_the_session_refused() {
+    let (a, fleet_key, chain, mut far, _) = two_attested(WHOLE);
+    // A stranger with the fleet's current key and the public chain: no session, so no request.
+    let stranger = key(9);
+    let (mut op, hello) = OperatorEnd::open(&stranger, &fleet_key, &chain, &pk(&far.key), WHOLE).unwrap();
+    assert_eq!(carry(&mut op, &mut far, alloc::vec![hello]), Got::Refused(Why::NotMember));
+    assert!(op.ask(&verbs::SOURCES, None).is_none());
+    // A request for the sources sent with no session open at all: answered "no session", and the device does nothing.
+    let mut member = opened(&a, &fleet_key, &chain, &mut far, WHOLE);
+    let docs = member.ask(&verbs::SOURCES, None).unwrap();
+    // The same request arriving from a carrier peer that opened nothing (peer 7; the member's session is peer 0's).
+    let back: Vec<Vec<u8>> = docs.iter().flat_map(|d| far.take(7, d)).collect();
+    assert_eq!(back.len(), 1);
+    assert_eq!(wire::read_refused(&back[0]), Some(Why::NoSession));
+    // A member whose far device has nobody attested on it: refused at the hello.
+    let mut empty = Far::new(key(2), &chain, None, WHOLE);
+    let (mut op, hello) = OperatorEnd::open(&a, &fleet_key, &chain, &pk(&empty.key), WHOLE).unwrap();
+    assert_eq!(carry(&mut op, &mut empty, alloc::vec![hello]), Got::Refused(Why::NobodyHere));
+    assert!(op.ask(&verbs::SOURCES, None).is_none());
+    assert!(far.did.is_empty() && empty.did.is_empty());
 }
 
 #[test]
@@ -497,7 +545,7 @@ fn every_verb_of_the_table_has_its_own_identity() {
     }
     // ferros's lines are ferros's: the same name in the fleet's list would be another verb.
     assert_ne!(verbs::CONSOLE.id(), bridge::Verb { domain: bridge::DOMAIN, ..verbs::CONSOLE }.id());
-    assert_eq!(table.len(), 6);
+    assert_eq!(table.len(), 7);
 }
 
 /// A network of two homes for the wide-area test: each device behind its own address-translating router, which lets a datagram in only from an address its device has sent to (a punched hole).

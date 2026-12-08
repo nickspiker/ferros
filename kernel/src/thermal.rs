@@ -199,6 +199,8 @@ pub fn poll() -> bool {
             Ok((c, _, _)) => {
                 TEMP[i].store(c, Relaxed);
                 PEAK[i].fetch_max(c, Relaxed);
+                // Measurement only (sources.rs): the temperature this read already took, into the zone's estimator; nothing of it reaches a key.
+                crate::sources::zone(i, c);
             }
             Err(e) => {
                 READ_ERRS[i].fetch_add(1, Relaxed);

@@ -31,6 +31,8 @@ ferros_thing = { path = "../../crates/thing" }
 fgtw = { path = "../../../fgtw", default-features = false, features = ["std", "sign", "client", "bridge", "roots-handle"] }
 # `session` (docs/FLEET-SESSION.md "The first slice"): this computer as an origin of the fleet session. ferros_session is both ends of it; photon_core is Photon Transport for the network carrier; fgtw's `roots-handle` turns the typed handle into the identity's roots; ureq asks fgtw.org for the chain and the fan-out.
 ferros_session = { path = "../../crates/session" }
+# The `sources` verb's answer (docs/KOHI.md "The measurement verb"): the `device_sources` document, read and shown as a table. The reader alone: no kohi is linked here.
+ferros_sources = { path = "../../crates/sources" }
 photon_core = { path = "../../crates/photon_core" }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # input injection scripts (docs/INPUT-INJECT.md): built here, played on the device by payloads/inject

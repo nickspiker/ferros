@@ -3219,7 +3219,11 @@ fn gauge_poll() {
         if g.1 == 0 || now.wrapping_sub(g.1) > period * f {
             g.1 = now;
             g.0 = match crate::hsi2c::gauge::sample() {
-                Ok(s) => [s.soc as u64, s.temp_cc as i64 as u64, s.vcell_uv as u64, s.current_ua as i64 as u64],
+                Ok(s) => {
+                    // Measurement only (sources.rs): the six raw words this read already took, into their estimators; nothing of them reaches a key.
+                    crate::sources::gauge(&s.raw);
+                    [s.soc as u64, s.temp_cc as i64 as u64, s.vcell_uv as u64, s.current_ua as i64 as u64]
+                }
                 Err(_) => [crate::process::FACT_UNKNOWN; 4],
             };
             // The vault's key count only every 64 s: it reads the flash, and every 2 s it woke the UFS link out of hibernate (POWER.md).

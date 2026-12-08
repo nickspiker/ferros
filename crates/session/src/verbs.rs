@@ -18,9 +18,11 @@ pub const CONSOLE: Verb = ferros("console", Takes::Nothing, Answers::Blob);
 pub const SCREEN: Verb = ferros("screen", Takes::Nothing, Answers::Blob);
 /// The device's facts: a `device_facts` document ([`crate::facts`]).
 pub const FACTS: Verb = ferros("facts", Takes::Nothing, Answers::Blob);
+/// What each entropy source the device reads is worth, as measured: a `device_sources` document (ferros_sources; docs/KOHI.md "The measurement verb"). Measurement only: nothing it reports feeds a key.
+pub const SOURCES: Verb = ferros("sources", Takes::Nothing, Answers::Blob);
 
 /// ferros's own lines.
-pub const VERBS: [Verb; 3] = [CONSOLE, SCREEN, FACTS];
+pub const VERBS: [Verb; 4] = [CONSOLE, SCREEN, FACTS, SOURCES];
 
 /// What a request for a row of the table asks the device to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,7 @@ pub enum What {
     Console,
     Screen,
     Facts,
+    Sources,
     Restart,
 }
 
@@ -40,7 +43,7 @@ pub enum What {
 pub fn table() -> Vec<(Verb, What)> {
     let fleet = |name: &str, what: What| fgtw::bridge::verb(name).map(|v| (*v, what));
     let mut t: Vec<(Verb, What)> = [fleet("offers", What::Offers), fleet("log", What::Log), fleet("restart", What::Restart)].into_iter().flatten().collect();
-    t.extend([(CONSOLE, What::Console), (SCREEN, What::Screen), (FACTS, What::Facts)]);
+    t.extend([(CONSOLE, What::Console), (SCREEN, What::Screen), (FACTS, What::Facts), (SOURCES, What::Sources)]);
     t
 }
 
