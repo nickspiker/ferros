@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "पास के नेटवर्क",
         Msg::NetworksRemembered => "याद रखे नेटवर्क",
         Msg::Connect => "जोड़ो",
+        Msg::Disconnect => "अलग करो",
+        Msg::JoinedOnlyByTap => "सिर्फ़ तभी जुड़ता है जब तुम जोड़ो दबाते हो।",
         Msg::Passphrase => "पासवर्ड",
         Msg::Forget => "भूल जाओ",
         Msg::TapAgainForget => "फिर टैप करो: भूल जाओ",

@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "kapsamdaki ağlar",
         Msg::NetworksRemembered => "hatırlanan ağlar",
         Msg::Connect => "bağlan",
+        Msg::Disconnect => "bağlantıyı kes",
+        Msg::JoinedOnlyByTap => "Yalnızca bağlan'a dokunduğunda bağlanır.",
         Msg::Passphrase => "parola",
         Msg::Forget => "unut",
         Msg::TapAgainForget => "tekrar dokun: unut",

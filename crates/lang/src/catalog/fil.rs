@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "mga network na abot",
         Msg::NetworksRemembered => "mga naaalalang network",
         Msg::Connect => "kumonekta",
+        Msg::Disconnect => "idiskonekta",
+        Msg::JoinedOnlyByTap => "Kumokonekta lang kapag tinap mo ang kumonekta.",
         Msg::Passphrase => "passphrase",
         Msg::Forget => "kalimutan",
         Msg::TapAgainForget => "pindutin ulit: kalimutan",

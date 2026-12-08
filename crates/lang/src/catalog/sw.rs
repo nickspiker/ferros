@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "mitandao iliyo karibu",
         Msg::NetworksRemembered => "mitandao iliyokumbukwa",
         Msg::Connect => "unganisha",
+        Msg::Disconnect => "tenganisha",
+        Msg::JoinedOnlyByTap => "Huunganishwa tu unapogusa unganisha.",
         Msg::Passphrase => "nywila",
         Msg::Forget => "sahau",
         Msg::TapAgainForget => "gusa tena: sahau",

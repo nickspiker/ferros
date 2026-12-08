@@ -1,7 +1,8 @@
 //! The WiFi page's picker (docs/WIFI.md "The picker"; owner, 2026-11-18, on the Pro out and about: "there is no ssid connect option or anything"): the networks in range, the networks remembered, a network picked, its passphrase typed on the keyboard, the join, and a remembered network forgotten.
 //! A network picked has a view of its own in the lists' place (owner, 2026-12-07: "let's make each SSID an entry that you tap on ... once you do it brings you to details with only that network and about that SSID"): its measures as numbers (never bars) and its buttons, Back (its button, or the helm's) the way to the lists again.
 //! It is the WiFi link's page, under its switch: the page the radios corner's WiFi circle opens (dragged toward the centre, WINDOWS.md "The corners": "Top right, the radios: connections, WiFi join") and the one Settings and Connections reach.
-//! The list comes from a thread holding the driver's NETS (payloads/pcie1 op 12) while the page shows, answered as networks are found; forgetting and joining a remembered network go thru a second thread, so the page never waits on the driver.
+//! The list comes from a thread holding the driver's NETS (payloads/pcie1 op 12) while the page shows, answered as networks are found, and reading the remembered networks after each answer (KEPT, op 16, in as many replies as they take: as many as the person keeps); forgetting, joining and disconnecting go thru a second thread, so the page never waits on the driver.
+//! The view of the network joined now has Disconnect where the others have Connect (owner, 2026-12-07: "I'd suspect disconnect should be an option too? And to make the options easy I'd just make disconnect automatically disable auto connect without some weird separate option"): the driver leaves it, keeps it, and joins it again only at a tap on its Connect.
 //! The passphrase is typed on a screen of the keyboard's process (ahau) that is that network's page (its name, the field, Connect, Back; owner, 2026-12-07, of the words' screen it was: "the wifi one is super not intuitive, plus it brings you to the attest screen"), asked for thru the identity service's words (fgtw op 15 [4, name]) as the People and Fleet pages ask for theirs. Its Connect hands name and passphrase straight to the driver's JOIN (pcie1 op 5): the passphrase never passes thru the map, which follows the join from the link's facts once that screen has gone.
 //! The view's one Connect button (owner, 2026-12-07: "a greyed out connect button, unless it's unsecured or you typed the phrasey thing"): for an open or a remembered network it asks the driver's CONNECT (op 15); for a WPA2 network not remembered it is the step to the passphrase's screen, one tap to the field; greyed, taking no tap, for a network out of range or of a security this device cannot join.
 
@@ -17,17 +18,16 @@ pub fn granted(grants: u64) -> bool {
     unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + grants + 0x200) as *const u32) > 11 }
 }
 
-/// NETS's reply at most: its 5-byte head and the driver's 4 KiB list (pcie1 `NETS_MAX`).
+/// A reply of the driver's at most: NETS's 5-byte head and its list of the networks in range, or a piece of the remembered ones (pcie1 `NETS_MAX`).
 const LIST: usize = (1 << 12) + 8;
-/// Networks in range the page lists, and remembered ones not in range: sixteen each at most (the page's tap rows are 64 in all, and its knobs come after).
-const SHOWN: usize = 1 << 4;
 
 /// The page showing (0 while it does not, else which showing this is: SHOWS counts them), for the watch thread.
 static OPEN: AtomicU64 = AtomicU64::new(0);
 static SHOWS: AtomicU64 = AtomicU64::new(0);
-/// The driver's list as the watch thread last had it (NETS's reply after its head), under a sequence count (odd while it is written); length 0: no answer from a driver with NETS.
+/// The driver's lists as the watch thread last had them, counted by SEQ at each publish: [the length of NETS's list, u32 LE][NETS's reply after its head][the remembered networks, KEPT's bytes whole]; empty: no answer from a driver with NETS.
+/// On the heap at the length the lists have (until 2026-12-07 one 4 KiB array, NETS's own reply, where the remembered networks were as many as fitted after those in range).
 static SEQ: AtomicU32 = AtomicU32::new(0);
-static mut COPY: ([u8; LIST], usize) = ([0; LIST], 0);
+static COPY: ferros_heap::SpinLock<Vec<u8>> = ferros_heap::SpinLock::new(Vec::new());
 /// The requests for the driver (FORGET, CONNECT), oldest first: each its count, its bytes and their length. ASK is the count of the last one asked; the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered).
 /// A queue, not one slot (until 2026-12-07): two asked before `asker` wakes, and neither may be lost.
 static ASK: AtomicU64 = AtomicU64::new(0);
@@ -74,17 +74,59 @@ pub extern "C" fn watch(grants: u64) -> ! {
         }
         // WHY the min: the reply's length is the driver's word; the list is kept only as far as the buffer took it.
         let k = (n as usize).min(out.len());
-        publish(&out[5..k]);
+        let mut all = Vec::new();
+        all.extend_from_slice(&((k - 5) as u32).to_le_bytes());
+        all.extend_from_slice(&out[5..k]);
+        // The remembered networks, whole: asked from where the last reply ended until their length is here. A driver that stops answering, or one from before KEPT, leaves them out, and the page says there is no list.
+        if kept(svc, &mut all) {
+            publish(&all);
+        } else {
+            publish(&[]);
+        }
+    }
+}
+
+/// The remembered networks read onto `all` (pcie1 KEPT, op 16: [their whole length u32][bytes from the offset asked]). False when the driver does not answer or its answers do not add up.
+/// A list that changes between two replies (its length moves) is read again from its start; one that changed and kept its length is read again at the next NETS, which the change answers.
+fn kept(svc: u64, all: &mut Vec<u8>) -> bool {
+    let base = all.len();
+    let mut r = [0u8; LIST];
+    let mut total = None;
+    loop {
+        let have = all.len() - base;
+        let mut q = [16u8, 0, 0, 0, 0];
+        q[1..].copy_from_slice(&(have as u32).to_le_bytes());
+        let n = ferros_sys::call_live(svc, &q, &mut r);
+        if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 4 {
+            return false;
+        }
+        // WHY the min: the reply's length is the driver's word, held to the buffer it was read into.
+        let n = (n as usize).min(r.len());
+        let len = u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize;
+        if total.is_some_and(|t| t != len) {
+            all.truncate(base);
+            total = None;
+            continue;
+        }
+        total = Some(len);
+        all.extend_from_slice(&r[4..n]);
+        let have = all.len() - base;
+        if have == len {
+            return true;
+        }
+        // WHY: a reply with no bytes short of the length, or bytes past it, would never end the loop or would read as a list; the driver's answers do not add up, and there is no list.
+        if n == 4 || have > len {
+            return false;
+        }
     }
 }
 
 fn publish(b: &[u8]) {
     use core::sync::atomic::Ordering;
-    SEQ.fetch_add(1, Ordering::AcqRel);
-    unsafe {
-        let c = &mut *(&raw mut COPY);
-        c.0[..b.len()].copy_from_slice(b);
-        c.1 = b.len();
+    {
+        let mut c = COPY.lock();
+        c.clear();
+        c.extend_from_slice(b);
     }
     SEQ.fetch_add(1, Ordering::AcqRel);
 }
@@ -157,17 +199,19 @@ impl Name {
     }
 }
 
-/// A tap on the picker: a network in range (its row), a remembered one not in range (its row), or the picked network's view's buttons.
+/// A tap on the picker: a network's row (in range, or remembered and not in range), or the picked network's view's buttons.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Act {
-    Pick(u8),
-    Kept(u8),
+    /// A row: that network's view. The network by its name, never by its place in a list that is read again between the draw and the tap.
+    Open(Name),
     /// The view's Back: the lists again.
     Back,
     /// Its passphrase's screen (the keyboard's process): typed there and joined from there.
     Type,
     /// The join of an open network, or of one as remembered (CONNECT).
     Connect,
+    /// The network joined now left and kept, joined again only when asked (DISCONNECT).
+    Disconnect,
     /// Forgotten (two taps).
     Forget,
 }
@@ -239,18 +283,20 @@ struct Net {
     kept: u8,
 }
 
-/// A network remembered, as NETS gives it: whose (0 the person's, 1 the device's), whether it is the one joined now, its name, when this device last joined it.
+/// A network remembered, as KEPT gives it: whose (0 the person's, 1 the device's), whether it is joined only when the person asks (they disconnected from it, or it is open), its name, when this device last joined it.
 #[derive(Clone, Copy)]
 struct Kept {
     class: u8,
-    now: bool,
+    manual: bool,
     name: Name,
     joined: Option<i64>,
 }
 
-/// The list read: whether a scan runs, the networks in range (strongest first) and the remembered ones. None for a list that is not whole.
+/// The lists read (`COPY`'s form): whether a scan runs, the networks in range (strongest first), the remembered ones, and the network joined now. None for lists that are not whole.
 /// WHY every length check: the bytes are another process's (the driver's); one that runs short ends the list rather than indexing past it.
-fn parse(b: &[u8]) -> Option<(bool, Vec<Net>, Vec<Kept>)> {
+fn parse(b: &[u8]) -> Option<(bool, Vec<Net>, Vec<Kept>, Option<Name>)> {
+    let split = 4 + u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
+    let (b, rest) = (b.get(4..split)?, b.get(split..)?);
     let scanning = *b.first()? != 0;
     let count = *b.get(1)? as usize;
     let mut at = 2;
@@ -265,21 +311,27 @@ fn parse(b: &[u8]) -> Option<(bool, Vec<Net>, Vec<Kept>)> {
         nets.push(Net { name: Name::of(&e[..n]), rssi: e[n] as i8, flags: e[n + 1], noise: e[n + 2] as i8, aps: u16_at(3), freq: u16_at(5), width: u16_at(7), kept: e[n + 9] });
         at += 1 + n + 10;
     }
-    let count = *b.get(at)? as usize;
-    at += 1;
-    let mut kept = Vec::with_capacity(count);
-    for _ in 0..count {
-        let h = b.get(at..at + 3)?;
+    // The count of the remembered networks' changes (4 bytes: the driver's, for its own held call), then the network joined now.
+    let n = *b.get(at + 4)? as usize;
+    if n > 32 {
+        return None;
+    }
+    let joined = b.get(at + 5..at + 5 + n)?;
+    let joined = (n > 0).then(|| Name::of(joined));
+    let mut kept = Vec::new();
+    let mut at = 0;
+    while at < rest.len() {
+        let h = rest.get(at..at + 3)?;
         let n = h[2] as usize;
-        let e = b.get(at + 3..at + 3 + n + 8)?;
+        let e = rest.get(at + 3..at + 3 + n + 8)?;
         if n > 32 {
             return None;
         }
         let when = i64::from_le_bytes(e[n..n + 8].try_into().ok()?);
-        kept.push(Kept { class: h[0], now: h[1] != 0, name: Name::of(&e[..n]), joined: (when != i64::MIN).then_some(when) });
+        kept.push(Kept { class: h[0], manual: h[1] != 0, name: Name::of(&e[..n]), joined: (when != i64::MIN).then_some(when) });
         at += 3 + n + 8;
     }
-    Some((scanning, nets, kept))
+    Some((scanning, nets, kept, joined))
 }
 
 /// WiFi switched off by its status circle (preference 15, bit 1 in the facts' order).
@@ -327,20 +379,16 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
         dirty = true;
     }
     let s0 = SEQ.load(Ordering::Acquire);
-    if s0 != p.seen && s0 & 1 == 0 {
-        // Read thru a reference into the heap copy, never copied whole onto the main stack (Picker's note).
-        let c = unsafe { &*(&raw const COPY) };
+    if s0 != p.seen {
+        p.seen = s0;
         p.next.clear();
-        p.next.extend_from_slice(&c.0[..c.1]);
-        if SEQ.load(Ordering::Acquire) == s0 {
-            p.seen = s0;
-            if p.next != p.list {
-                core::mem::swap(&mut p.list, &mut p.next);
-                dirty = true;
-                // The driver went while it joined (no list): the join is not followed further.
-                if matches!(p.said, Said::Joining(_)) && p.list.is_empty() {
-                    p.said = Said::Refused(Msg::WifiNotAnswering);
-                }
+        p.next.extend_from_slice(&COPY.lock());
+        if p.next != p.list {
+            core::mem::swap(&mut p.list, &mut p.next);
+            dirty = true;
+            // The driver went while it joined (no list): the join is not followed further.
+            if matches!(p.said, Said::Joining(_)) && p.list.is_empty() {
+                p.said = Said::Refused(Msg::WifiNotAnswering);
             }
         }
     }
@@ -368,6 +416,10 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
                 }
                 (11, 1) => Said::Refused(Msg::NotRemembered),
                 (11, 2) => Said::Refused(Msg::CouldNotForget),
+                // Disconnected: the view stays, its state and its Connect say the rest.
+                (17, 0) => Said::Nothing,
+                (17, 1) => Said::Refused(Msg::NotRemembered),
+                (17, 2) => Said::Refused(Msg::CouldNotKeepNetwork),
                 _ => Said::Refused(Msg::WifiNotAnswering),
             };
             dirty = true;
@@ -379,21 +431,12 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
 impl Map {
     /// A tap on the picker.
     pub(super) fn wifi_tap(&mut self, act: Act) {
-        let p = &self.wifi;
-        let parsed = parse(&p.list);
-        let (nets, kept) = parsed.map(|(_, n, k)| (n, k)).unwrap_or_default();
-        let away: Vec<&Kept> = kept.iter().filter(|k| !nets.iter().any(|n| n.name == k.name)).collect();
         let p = &mut self.wifi;
-        let picked = match act {
-            Act::Pick(i) => nets.get(i as usize).map(|n| n.name),
-            Act::Kept(i) => away.get(i as usize).map(|k| k.name),
-            _ => None,
-        };
         match act {
-            // A row: that network's view, at its top. WHY `picked` may be None: the rows are the driver's list, read again between the draw that made this choice and the tap, so a row the tap names may be gone; the lists stay then.
-            Act::Pick(_) | Act::Kept(_) => {
+            // A row: that network's view, at its top.
+            Act::Open(name) => {
                 p.let_go();
-                p.pick = picked;
+                p.pick = Some(name);
                 self.scroll = 0;
             }
             // Back: the lists, at their top.
@@ -421,8 +464,16 @@ impl Map {
                     let w = ask(15, &name);
                     p.asked = (w, 15, name);
                     p.taken = false;
-                    p.open_asked = nets.iter().any(|n| n.name == name && n.flags & 3 == 2);
+                    p.open_asked = parse(&p.list).is_some_and(|(_, nets, _, _)| nets.iter().any(|n| n.name == name && n.flags & 3 == 2));
                     p.said = Said::Joining(name);
+                    p.armed = None;
+                }
+            }
+            // The network joined now left (the button is drawn only on its view): kept, and joined again only when asked.
+            Act::Disconnect => {
+                if let Some(name) = p.pick {
+                    let w = ask(17, &name);
+                    p.asked = (w, 17, name);
                     p.armed = None;
                 }
             }
@@ -629,10 +680,10 @@ impl Map {
         let parsed = parse(&self.wifi.list);
         // One network's view: only it, the lists not drawn. A list that is not whole (the driver restarting) reads as no networks, so the view stays with its way back.
         if let Some(name) = pick {
-            let (_, nets, kept) = parsed.unwrap_or_default();
+            let (_, nets, kept, joined) = parsed.unwrap_or_default();
             let n = nets.iter().find(|n| n.name == name);
             let k = kept.iter().find(|k| k.name == name);
-            let now = k.is_some_and(|k| k.now);
+            let now = joined == Some(name);
             // Back a card of its own (the Deck page's card likewise); the helm's Back does the same (`back_step`).
             button(self, b, y, tr(Msg::Back), false, Some(Act::Back));
             heading(b, y, name.line().as_str());
@@ -687,6 +738,10 @@ impl Map {
             // Whose list keeps it, and when this device last joined it.
             if let Some(k) = k {
                 words(b, y, grey(), tr(if k.class == 0 { Msg::KeptForYou } else { Msg::KeptForDevice }));
+                // Why it sits there unjoined: the person disconnected from it, or it is open (the driver joins neither by itself).
+                if k.manual && !now {
+                    words(b, y, grey(), tr(Msg::JoinedOnlyByTap));
+                }
                 let mut when = Line::new();
                 match k.joined {
                     // Eagle time to the wall clock in the zone, for the eye only (tatau writes it in the device's base); the epoch itself is a network kept before 2026-11-18, joined at a time not kept.
@@ -723,9 +778,12 @@ impl Map {
             } else if !now {
                 // Not in range: nothing to connect to, the button greyed.
                 button(self, b, y, tr(Msg::Connect), false, None);
+            } else {
+                // Joined now: Disconnect where the others have Connect.
+                button(self, b, y, tr(Msg::Disconnect), false, Some(Act::Disconnect));
             }
-            // A remembered one can be forgotten (two taps), in range or not.
-            if k.is_some() {
+            // A remembered one can be forgotten (two taps), in range or not, and so can the one joined now, whatever the lists say of it.
+            if k.is_some() || now {
                 let armed = armed == Some(name);
                 button(self, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, Some(Act::Forget));
             }
@@ -735,15 +793,16 @@ impl Map {
         if let Some(l) = &said {
             words(b, y, white(), l.as_str());
         }
-        let Some((scanning, nets, kept)) = parsed else {
+        let Some((scanning, nets, kept, joined)) = parsed else {
             words(b, y, white(), tr(if self.wifi.list.is_empty() { Msg::WifiStarting } else { Msg::NoNetworkList }));
             return;
         };
         if nets.is_empty() {
             words(b, y, white(), tr(if scanning { Msg::LookingForNetworks } else { Msg::NoNetworksFound }));
         }
-        for (i, n) in nets.iter().take(SHOWN).enumerate() {
-            let now = kept.iter().any(|k| k.name == n.name && k.now);
+        // Every network the driver's scan holds, and every remembered one: a row each, drawn only in the page's band (until 2026-12-07 sixteen of each, so a remembered network past the sixteenth strongest in range had no row at all, and no way to its Forget).
+        for n in nets.iter() {
+            let now = joined == Some(n.name);
             let mut v = Line::new();
             if now {
                 v.s(tr(Msg::Connected));
@@ -754,7 +813,7 @@ impl Map {
                     v.s(tr(Msg::KeptTag));
                 }
             }
-            door(self, b, y, n.name.line().as_str(), v.as_str(), Act::Pick(i as u8));
+            door(self, b, y, n.name.line().as_str(), v.as_str(), Act::Open(n.name));
         }
         // The remembered networks the last scan did not see: each its row, its view the place to forget it.
         header(b, y, tr(Msg::NetworksRemembered));
@@ -762,8 +821,8 @@ impl Map {
         if kept.is_empty() {
             words(b, y, white(), tr(Msg::NoneYet));
         }
-        for (i, k) in away.iter().take(SHOWN).enumerate() {
-            door(self, b, y, k.name.line().as_str(), tr(Msg::NotSeenLastScan), Act::Kept(i as u8));
+        for k in away.iter() {
+            door(self, b, y, k.name.line().as_str(), tr(Msg::NotSeenLastScan), Act::Open(k.name));
         }
         words(b, y, dim(), tr(Msg::NetworksKeptNote));
     }

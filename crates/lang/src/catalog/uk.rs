@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "мережі поруч",
         Msg::NetworksRemembered => "запам’ятовані мережі",
         Msg::Connect => "підключити",
+        Msg::Disconnect => "відключити",
+        Msg::JoinedOnlyByTap => "Підключається, лише коли ти натискаєш «підключити».",
         Msg::Passphrase => "пароль",
         Msg::Forget => "забути",
         Msg::TapAgainForget => "торкнись ще раз: забути",

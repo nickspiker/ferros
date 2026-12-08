@@ -1275,7 +1275,7 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     let cons_before = d.tcm_rd(cons + 16);
     let t0 = d.now();
     let rx_off = d.tcm_rd(sh + 36);
-    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), gone: false, fresh_link: false, served: false, irq: false, want_open: false };
+    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), kept_gen: 0, gone: false, fresh_link: false, served: false, irq: false, want_open: false };
     // Control submit ring: 8 ioctl response buffers and 8 event buffers first (the firmware DMAs ioctl results into a posted response buffer, named by its request id in the completion).
     for b in 0..8u32 {
         m.post(d, 0x0B, 1 + b, [8192, 0, dma + IOCTL_RESP + 0x2000 * b, 0, 0, 0, 0, 0]);
@@ -1449,8 +1449,10 @@ struct Msgbuf {
     rx_up: bool,
     /// Seconds before a kept credential that did not join is tried again (`serve_unjoined`): 64, doubling to 1024, back to 64 on a join.
     retry_s: u64,
-    /// The networks remembered, as the vault last gave them (`kept_all`): each one's name, whose list holds it (0 the person's `wifi.cred`, 1 the device's `wifi.net`), and when this device last joined it. Never the passphrases: those are read from the vault when a network is joined.
-    kept: Vec<(Vec<u8>, u8, Option<i64>)>,
+    /// The networks remembered, as the vault last gave them (`kept_all`): each one's name, whose list holds it (0 the person's `wifi.cred`, 1 the device's `wifi.net`), when this device last joined it, and whether it is joined only when the person asks (`joins_itself` false). Never the passphrases: those are read from the vault when a network is joined.
+    kept: Vec<(Vec<u8>, u8, Option<i64>, bool)>,
+    /// How many times `kept` changed (`kept_all`), in NETS's reply so the page's held call is answered when the remembered networks change and the page reads them again (KEPT, op 16).
+    kept_gen: u32,
     /// Between two networks (`leave` until the next `serve`): received frames are dropped, and the IP stack's exchanges are answered "the network went" (op 8 reply bit 1), so it lets the old network's addresses go.
     gone: bool,
     /// Serving a network after another in this process (`serve` after `leave`): the first exchange with the IP stack says so (op 8 reply bit 1), however it missed the time between.
@@ -2101,7 +2103,7 @@ impl Msgbuf {
         }
         at
     }
-    /// NETS's list (op 12, the settings page's picker; docs/WIFI.md "The picker"), at most `NETS_MAX` bytes: [scanning 0/1, count, then per network strongest first: name length, name, signal (dBm, signed byte), flags (as SCAN's), noise floor (dBm, signed byte, 0 unknown), access points (u16 LE), centre frequency and channel width (MHz, u16 LE each, 0 unknown), kept (0 no, 1 in the person's list, 2 in the device's)], then [count of networks remembered, then per network: whose (0 the person's, 1 the device's), 1 if it is the network joined now, name length, name, when this device last joined it (Eagle oscillations, i64 LE; i64::MIN never)]. Never a passphrase.
+    /// NETS's list (op 12, the settings page's picker; docs/WIFI.md "The picker"): [scanning 0/1, count, then per network strongest first: name length, name, signal (dBm, signed byte), flags (as SCAN's), noise floor (dBm, signed byte, 0 unknown), access points (u16 LE), centre frequency and channel width (MHz, u16 LE each, 0 unknown), kept (0 no, 1 in the person's list, 2 in the device's)], then [the count of the remembered networks' changes, u32 LE][the network joined now: name length (0 none), name]. Never a passphrase. PROOF it fits `NETS_MAX`: at most 32 networks (`nets`) of at most 1 + 32 + 10 bytes, and 2 + 4 + 1 + 32 more: 1415 bytes.
     fn nets_reply(&self, scanning: bool, out: &mut [u8]) -> usize {
         let mut order = [0u8; 32];
         for (k, o) in order.iter_mut().enumerate() {
@@ -2128,26 +2130,25 @@ impl Msgbuf {
             out[at + 9] = self.kept.iter().find(|k| k.0 == name).map_or(0, |k| k.1 + 1);
             at += 10;
         }
-        let joined = self.serving && !self.gone && self.keyed && self.linked;
-        let count_at = at;
-        at += 1;
-        let mut count = 0u8;
-        for (name, class, when) in &self.kept {
-            // WHY the bounds: the list is as long as the person keeps (docs/NO-CEILINGS.md step 7) and this reply is one NETS_MAX buffer with a byte for the count; a network that would write past the buffer, or a 256th, would panic the driver on the index or wrap the count. The page shows sixteen; the rest stay kept and joinable, and a reply that grows with the list comes with the page that scrolls (NO-CEILINGS.md, section 2.1).
-            if count == u8::MAX || at + 3 + name.len() + 8 > out.len() {
-                break;
-            }
-            count += 1;
-            out[at] = *class;
-            out[at + 1] = (joined && name[..] == self.want[..self.want_len]) as u8;
-            out[at + 2] = name.len() as u8;
-            out[at + 3..at + 3 + name.len()].copy_from_slice(name);
-            at += 3 + name.len();
-            out[at..at + 8].copy_from_slice(&when.unwrap_or(i64::MIN).to_le_bytes());
-            at += 8;
+        // The remembered networks are not in this reply (they are as many as the person keeps, and this is one buffer: KEPT, op 16, gives them whole): only the count of their changes, and the network joined now.
+        out[at..at + 4].copy_from_slice(&self.kept_gen.to_le_bytes());
+        at += 4;
+        let joined = if self.serving && !self.gone && self.keyed && self.linked { self.want_len } else { 0 };
+        out[at] = joined as u8;
+        out[at + 1..at + 1 + joined].copy_from_slice(&self.want[..joined]);
+        at + 1 + joined
+    }
+    /// The remembered networks for a page (KEPT, op 16), all of them, as many as the person keeps: per network [whose: 0 the person's, 1 the device's][1 if it is joined only when the person asks][name length][name][when last joined, i64 LE, i64::MIN never]. Never a passphrase.
+    fn kept_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, class, when, manual) in &self.kept {
+            out.push(*class);
+            out.push(*manual as u8);
+            out.push(name.len() as u8);
+            out.extend_from_slice(name);
+            out.extend_from_slice(&when.unwrap_or(i64::MIN).to_le_bytes());
         }
-        out[count_at] = count;
-        at
+        out
     }
     /// STATUS's reply: [state: 0 waiting for a network, 1 scanning, 2 joined; the last join's outcome (`outcome`); the name length; the name being joined or kept].
     fn status_reply(&self, state: u8, out: &mut [u8]) -> usize {
@@ -3114,7 +3115,28 @@ fn serve(d: &mut Drv, m: &mut Msgbuf, sh: u32) -> Left {
                 m.scan_reply(scanning, out)
             }
             Some(7 | 12) if n >= 5 => {
+                // The lists read again as a page asks (2026-12-07): while joined nothing else reads them, so a network remembered in the person's list, readable only once they attest, was not among the remembered ones for a driver that joined before that (from the device's list at boot), and its page offered no Forget for it (the owner, on the Pro: "apparently there's no forget option").
+                let _ = kept_all(d, m);
                 page.watch(d, m, &mut scanning, true, msg[0], &msg, tok);
+                continue;
+            }
+            Some(16) if n >= 5 => kept_reply(m, &msg, out),
+            // DISCONNECT (2026-12-07): the network joined now, named by the page so a tap on a view the driver has since left does nothing, marked and left as a forgotten one is, its place in the list kept.
+            Some(17) => {
+                let name = req_name(&msg, n).map(|s| s.to_vec());
+                let here = name.as_deref() == Some(&m.want[..m.want_len]);
+                out[0] = if here { disconnect_mark(d, m, &m.want[..m.want_len].to_vec()) } else { 1 };
+                let left = here && out[0] == 0;
+                if left {
+                    ferros_sys::status(0, ferros_sys::measure_word(ferros_sys::measure::STATE, 1));
+                    ferros_sys::status(1, ferros_sys::MEASURE_NONE);
+                }
+                svc(3, tok.as_ptr() as u64 - d.base, out.as_ptr() as u64 - d.base, 1, 0, 0);
+                if left {
+                    d.put(b"the network served was disconnected by the person: kept, joined again only when asked\n");
+                    part(d, m, &mut ring, &mut page, scanning);
+                    return Left::Unjoin;
+                }
                 continue;
             }
             // JOIN while joined (2026-11-18, the picker): the network handed in is kept and replied to, then this one is left and that one joined (`keep_joined`). JOIN KEPT the same for a remembered one.
@@ -3763,7 +3785,12 @@ fn kept_all(d: &mut Drv, m: &mut Msgbuf) -> Vec<(Kept, usize)> {
             }
         }
     }
-    m.kept = all.iter().map(|(n, k)| (n.name.clone(), *k as u8, n.joined)).collect();
+    let kept: Vec<(Vec<u8>, u8, Option<i64>, bool)> = all.iter().map(|(n, k)| (n.name.clone(), *k as u8, n.joined, !joins_itself(n))).collect();
+    if kept != m.kept {
+        m.kept = kept;
+        // WHY wrapping: a count of changes that a page compares for equality with the one it last saw, never a quantity; past u32::MAX it starts again, and a page then sees one more change.
+        m.kept_gen = m.kept_gen.wrapping_add(1);
+    }
     all
 }
 
@@ -3772,10 +3799,41 @@ fn kept_try(k: &Kept, list: usize) -> Try {
     Try { name: k.name.clone(), pass: k.pass.clone(), list, before: None }
 }
 
-/// Whether the driver joins this remembered network by itself (at boot, at the retry, when the one joined last is out of range): only one kept with a passphrase.
+/// Whether the driver joins this remembered network by itself (at boot, at the retry, when the one joined last is out of range, after another is forgotten or left): only one kept with a passphrase and not marked `manual`.
+/// `manual` is the person's Disconnect (owner, 2026-12-07: "I'd just make disconnect automatically disable auto connect without some weird separate option"): kept with its passphrase, joined again only at the tap on its Connect, which clears the mark once it has joined (`joined_now`).
 /// An open network is joined at the tap on its Connect alone, each time (2026-12-07, for the owner's safety until he says otherwise): anyone can raise an open access point of a remembered name, and a device that joined it unasked would hand its traffic to them.
 fn joins_itself(k: &Kept) -> bool {
-    !k.pass.is_empty()
+    !k.pass.is_empty() && !k.manual
+}
+
+/// DISCONNECT (op 17, `[17, name length, name]`) for the network joined now: marked in its list as joined only when the person asks (`Kept::manual`), its passphrase and everything else of it kept. The reply's byte: 0 marked (the caller then leaves the network), 1 not remembered, 2 the vault refused the list.
+fn disconnect_mark(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) -> u8 {
+    let (mut found, mut ok) = (false, true);
+    for k in 0..LISTS.len() {
+        let Ok(mut nets) = list_read(d, k) else { continue };
+        if let Some(x) = nets.iter_mut().find(|x| x.name == name) {
+            found = true;
+            x.manual = true;
+            ok &= list_write(d, k, &nets);
+        }
+    }
+    let _ = kept_all(d, m);
+    match (found, ok) {
+        (false, _) => 1,
+        (true, true) => 0,
+        (true, false) => 2,
+    }
+}
+
+/// KEPT (op 16, `[16, offset u32 LE]`): the remembered networks (`kept_bytes`) from that byte on, as many bytes as the reply's buffer takes: [their whole length, u32 LE][bytes]. A page asks again from where the last reply ended until it has the whole length, so the list is as long as the person keeps and no reply's size bounds it.
+/// WHY the min and the test on the offset: the offset is another process's word; one past the end gets the length and no bytes, never a slice out of range.
+fn kept_reply(m: &Msgbuf, msg: &[u8], out: &mut [u8]) -> usize {
+    let all = m.kept_bytes();
+    let from = (u32::from_le_bytes([msg[1], msg[2], msg[3], msg[4]]) as usize).min(all.len());
+    let n = (all.len() - from).min(out.len() - 4);
+    out[..4].copy_from_slice(&(all.len() as u32).to_le_bytes());
+    out[4..4 + n].copy_from_slice(&all[from..from + n]);
+    4 + n
 }
 
 /// The best remembered network the last scan saw (`kept`, as `kept_all` gives them) that the driver joins by itself (`joins_itself`): seen as WPA2-PSK outside 6 GHz (flags bit 0) on a band the band knob allows, not one of `not` (those that failed since the last join), the strongest. None when the scan saw none of them.
@@ -3849,6 +3907,8 @@ fn joined_now(d: &mut Drv, m: &mut Msgbuf, t: &Try) {
     if let Ok(mut nets) = list_read(d, t.list) {
         if let Some(k) = nets.iter_mut().find(|k| k.name == t.name) {
             k.joined = Some(eagle());
+            // A network marked joined-only-when-asked was joined at the person's tap (the driver never picks one, `joins_itself`): the mark is cleared, and it is joined by itself again.
+            k.manual = false;
             if !list_write(d, t.list, &nets) {
                 d.put(b"joined, but the vault refused the time it joined\n");
             }
@@ -3910,7 +3970,7 @@ fn keep_joined(d: &mut Drv, m: &mut Msgbuf, clm: &[u8], sh: u32) {
                 next = Some(t);
             }
             Left::Unjoin => {
-                d.put(b"the network served was forgotten: leaving it\n");
+                d.put(b"the network served was forgotten or disconnected: leaving it\n");
                 if !leave(d, m) {
                     return;
                 }
@@ -4078,6 +4138,7 @@ fn req_name(msg: &[u8], n: usize) -> Option<&[u8]> {
 /// - 3 the MAC (not linked); 4 SCAN ([4, 1] starts a scan unless one runs, [4] reads the list; the reply is the list so far, the last scan's until this one ends, `scan_reply`); 6 STATUS (`status_reply`);
 /// - 7 WATCH and 12 NETS, the pages' held calls (`Page`);
 /// - 5 JOIN ([5, name length, name, passphrase]: kept in the vault, then joined, `hand_in`); 13 JOIN KEPT ([13, name length, name]: a remembered network joined now); 11 FORGET ([11, name length, name] → [`forget`'s byte]);
+/// - 16 KEPT ([16, offset u32 LE]: the remembered networks, `kept_reply`) and 17 DISCONNECT (answered [1] here: no network is joined);
 /// - 15 CONNECT ([15, name length, name]: the join of a network as remembered, or of an open one, `connect_ask`), the network's view's (payloads/map wifi.rs);
 /// - 8 the IP stack's exchange, answered [2, 0, 0]: no frames, and bit 1, no network (it lets the last network's addresses go).
 /// The radio sends nothing unasked: no scan runs unless a page watches, a remembered network's retry is due, or a list read newly holds a network (the person's becomes readable as they attest). Returns the network to join.
@@ -4183,6 +4244,12 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
                     retry_scan = false;
                 }
                 m.scan_reply(scanning, &mut out)
+            }
+            Some(16) if n >= 5 => kept_reply(m, &msg, &mut out),
+            // DISCONNECT with no network joined: nothing to leave.
+            Some(17) => {
+                out[0] = 1;
+                1
             }
             Some(5) if n >= 2 && 2 + msg[1] as usize <= n => {
                 let (name, pass) = (&msg[2..2 + msg[1] as usize], &msg[2 + msg[1] as usize..n]);

@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "jaringan dalam jangkauan",
         Msg::NetworksRemembered => "jaringan yang diingat",
         Msg::Connect => "hubungkan",
+        Msg::Disconnect => "putuskan",
+        Msg::JoinedOnlyByTap => "Hanya terhubung saat kamu mengetuk hubungkan.",
         Msg::Passphrase => "frasa sandi",
         Msg::Forget => "lupakan",
         Msg::TapAgainForget => "ketuk lagi: lupakan",

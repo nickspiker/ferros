@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "réseaux à portée",
         Msg::NetworksRemembered => "réseaux mémorisés",
         Msg::Connect => "connecter",
+        Msg::Disconnect => "déconnecter",
+        Msg::JoinedOnlyByTap => "Rejoint seulement quand tu touches connecter.",
         Msg::Passphrase => "phrase secrète",
         Msg::Forget => "oublier",
         Msg::TapAgainForget => "touche encore : oublier",

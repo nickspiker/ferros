@@ -52,19 +52,21 @@ pub fn parse(doc: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 /// The networks a vault entry keeps (docs/WIFI.md "Networks remembered"; owner, 2026-11-18: more than one network remembered, each forgettable): one VSF document, section `networks`, a `network` field each.
-/// A field's values are told apart by their type markers, never their places: the name `nw`, the passphrase `a`, and when this device last joined it `e` (Eagle time, `e6`; absent for one handed in and not joined yet).
+/// A field's values are told apart by their type markers, never their places: the name `nw`, the passphrase `a`, when this device last joined it `e` (Eagle time, `e6`; absent for one handed in and not joined yet), and `u0` true for one joined only when the person asks (2026-12-07; absent otherwise).
+/// A reader from before a value's day takes the whole document as not a list (the open network's absent passphrase, the `u0`): its driver drops the entry, so the driver is not to be put back to an older build once such a value is kept.
 const LIST: &str = "networks";
 
-/// One network remembered: its SSID's octets, its passphrase (never printed), and when this device last joined it in Eagle oscillations (None: handed in, not joined yet).
+/// One network remembered: its SSID's octets, its passphrase (never printed), when this device last joined it in Eagle oscillations (None: handed in, not joined yet), and whether it is joined only when the person asks (`manual`: they disconnected from it; owner, 2026-12-07: "just make disconnect automatically disable auto connect without some weird separate option").
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Kept {
     pub name: Vec<u8>,
     pub pass: Vec<u8>,
     pub joined: Option<i64>,
+    pub manual: bool,
 }
 
 fn list_schema() -> SectionSchema {
-    SectionSchema::new(LIST).field("network", TypeConstraint::OneOf(alloc::vec![TypeConstraint::Ssid, TypeConstraint::AsciiText, TypeConstraint::AnyEagleTime]))
+    SectionSchema::new(LIST).field("network", TypeConstraint::OneOf(alloc::vec![TypeConstraint::Ssid, TypeConstraint::AsciiText, TypeConstraint::AnyEagleTime, TypeConstraint::AnyUnsigned]))
 }
 
 /// The document for these networks, made at `eagle`, as many as the person keeps (docs/NO-CEILINGS.md step 7; sixteen until then, the oldest let go silently): None if one of them cannot be kept (`keepable`) or its passphrase is not ASCII.
@@ -82,6 +84,9 @@ pub fn build_list(nets: &[Kept], eagle: i64) -> Option<Vec<u8>> {
         if let Some(t) = k.joined {
             vals.push(VsfType::e(vsf::EtType::e6(t)));
         }
+        if k.manual {
+            vals.push(VsfType::u0(true));
+        }
         b = b.append_multi("network", vals).ok()?;
     }
     let section = b.encode().ok()?;
@@ -94,12 +99,13 @@ pub fn parse_list(doc: &[u8]) -> Option<(Vec<Kept>, bool)> {
     if let Ok(section) = SectionBuilder::parse_document(list_schema(), doc, None) {
         let mut out = Vec::new();
         for f in section.get_fields("network") {
-            let (mut name, mut pass, mut joined) = (None, None, None);
+            let (mut name, mut pass, mut joined, mut manual) = (None, None, None, false);
             for v in &f.values {
                 match v {
                     VsfType::nw(s) => name = Some(s.as_bytes().to_vec()),
                     VsfType::a(s) => pass = Some(s.as_bytes().to_vec()),
                     VsfType::e(vsf::EtType::e6(t)) => joined = Some(*t),
+                    VsfType::u0(b) => manual = *b,
                     _ => return None,
                 }
             }
@@ -108,18 +114,18 @@ pub fn parse_list(doc: &[u8]) -> Option<(Vec<Kept>, bool)> {
             if !keepable(&name, &pass) {
                 return None;
             }
-            out.push(Kept { name, pass, joined });
+            out.push(Kept { name, pass, joined, manual });
         }
         return Some((out, false));
     }
     let (name, pass) = parse(doc)?;
-    Some((alloc::vec![Kept { name, pass, joined: Some(0) }], true))
+    Some((alloc::vec![Kept { name, pass, joined: Some(0), manual: false }], true))
 }
 
-/// `nets` with `name` kept with `pass` (handed in: not joined yet), replacing what that name kept; returns what it kept before under the name (None: nothing). Nothing else is let go: the list is as long as the person keeps it (docs/NO-CEILINGS.md step 7).
+/// `nets` with `name` kept with `pass` (handed in: not joined yet, and asked for by the person, so not `manual`), replacing what that name kept; returns what it kept before under the name (None: nothing). Nothing else is let go: the list is as long as the person keeps it (docs/NO-CEILINGS.md step 7).
 pub fn keep(nets: &mut Vec<Kept>, name: &[u8], pass: &[u8]) -> Option<Kept> {
     let before = nets.iter().position(|k| k.name == name).map(|i| nets.remove(i));
-    nets.push(Kept { name: name.to_vec(), pass: pass.to_vec(), joined: None });
+    nets.push(Kept { name: name.to_vec(), pass: pass.to_vec(), joined: None, manual: false });
     before
 }
 
@@ -128,7 +134,7 @@ mod tests {
     use super::*;
 
     fn net(name: &str, pass: &str, joined: Option<i64>) -> Kept {
-        Kept { name: name.as_bytes().to_vec(), pass: pass.as_bytes().to_vec(), joined }
+        Kept { name: name.as_bytes().to_vec(), pass: pass.as_bytes().to_vec(), joined, manual: false }
     }
 
     #[test]
@@ -151,9 +157,22 @@ mod tests {
     }
 
     #[test]
+    fn joined_only_when_asked_is_kept() {
+        // The mark comes back on the network that has it and on no other, joined or not, open or not.
+        let mut nets = alloc::vec![net("home", "a passphrase", Some(1 << 40)), net("work", "another one", Some(5)), net("cafe", "", None)];
+        nets[1].manual = true;
+        nets[2].manual = true;
+        let doc = build_list(&nets, 1 << 50).unwrap();
+        assert_eq!(parse_list(&doc), Some((nets.clone(), false)));
+        // Handed in again (the person typed its passphrase): asked for, so the mark is gone.
+        keep(&mut nets, b"work", b"a new passphrase");
+        assert!(!nets.iter().find(|k| k.name == b"work").unwrap().manual);
+    }
+
+    #[test]
     fn a_name_is_its_octets() {
         // An SSID is octets, not text: one that is not UTF-8 is kept bit for bit.
-        let nets = alloc::vec![Kept { name: alloc::vec![0xFF, 0x00, 0x80], pass: b"passphrase".to_vec(), joined: Some(7) }];
+        let nets = alloc::vec![Kept { name: alloc::vec![0xFF, 0x00, 0x80], pass: b"passphrase".to_vec(), joined: Some(7), manual: false }];
         assert_eq!(parse_list(&build_list(&nets, 0).unwrap()).unwrap().0, nets);
     }
 

@@ -544,6 +544,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::NetworksInRange => "mạng trong tầm",
         Msg::NetworksRemembered => "mạng đã nhớ",
         Msg::Connect => "kết nối",
+        Msg::Disconnect => "ngắt kết nối",
+        Msg::JoinedOnlyByTap => "Chỉ kết nối khi bạn chạm kết nối.",
         Msg::Passphrase => "mật khẩu",
         Msg::Forget => "quên",
         Msg::TapAgainForget => "chạm lần nữa: quên",

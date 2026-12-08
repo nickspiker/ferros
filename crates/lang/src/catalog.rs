@@ -896,6 +896,9 @@ messages! {
     NetworksRemembered,
     /// A network's view (2026-12-07): its one Connect button (for a WPA2 network not remembered, the step to the passphrase's screen, whose own button it also is), and a remembered network's passphrase row, which opens that screen for another.
     Connect,
+    /// The view of the network joined now (2026-12-07): its button in Connect's place, and what a network's view says once the person has disconnected from it (or for an open one): the driver joins it only at a tap on its Connect.
+    Disconnect,
+    JoinedOnlyByTap,
     Passphrase,
     /// A remembered network's button, and its first tap (two taps forget it).
     Forget,
