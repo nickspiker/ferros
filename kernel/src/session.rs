@@ -1,0 +1,131 @@
+//! The fleet session's kernel gate (docs/FLEET-SESSION.md "The first slice"; the owner, 2026-12-07: "make the identity handle the auth, rustdesk style so we can control release builds with many of the same dev features").
+//!
+//! A session between two devices of one fleet is verified by the identity service (payloads/fgtw, the far end of fgtw's bridge), never by the kernel: the kernel folds no chain.
+//! It takes the identity service's word that a verified session asks, by name and never a kist's, as it takes its word that the fleet consented to an unbind (AUTH.md "The consent is the identity service's to check").
+//! What that word reaches is here, and nothing else: the device's own log (the document the door's Read [14] answers), a restart, three facts only the kernel holds, and the cable as one more carrier of the session's documents.
+//!
+//! SYS_SESSION (process.rs), for the process named `fgtw` alone:
+//! - 0 [entries]: ask for the device log with the ledger's newest `entries` (0: the console alone). Only while a person is present, and one ask at a time → 0, ERR refused. The service loop builds it (the flash log is its to read) and rings the session's bell (`BELL_SESSION`).
+//! - 1 [buffer, length, byte]: the built document from `byte` on → its whole length, NOTHING while none is held.
+//! - 2: the held document dropped → 0.
+//! - 3: a restart, only while a person is present → 0, ERR refused. The service loop resets as it does into a written update.
+//! - 4 [buffer, length]: [this kernel's commit 20][the slot booted u8: 0 a, 1 b, G#FF not known][the running program set's id 32, zeros on the plain names] → its length.
+//! - 5 [buffer, length]: the oldest document a host sent over the cable (PT `ferros.fleet.session` Write) → its length, taken when the buffer holds it and left for a larger buffer when it does not; NOTHING when none waits.
+//! - 6 [buffer, length]: a document for the host on the cable, read there by a held PT Read → 0.
+//!
+//! In this slice both ends of a session are attested, so the log and the restart keep the gate the door's Read [14] has today, a person present; the locked far device (FLEET-SESSION.md build step 2) is where "a verified session" alone opens them.
+//! Nothing of the cable's existing commands changes: the reboot, the door and the update ops are as they were.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+/// What the gate holds. Only under the kernel lock, one core at a time.
+pub struct State {
+    /// A device log asked for and not built yet: the ledger entries wanted.
+    ask: Option<u32>,
+    /// The built document, until the identity service drops it or asks again.
+    pub answer: Option<Vec<u8>>,
+    restart: bool,
+    /// Documents from the host on the cable, oldest first, for the identity service.
+    pub from_cable: VecDeque<Vec<u8>>,
+    /// Documents from the identity service, oldest first, for the host on the cable.
+    to_cable: VecDeque<Vec<u8>>,
+    /// The bell's count: one more at each built document and each document from the cable.
+    rings: u64,
+}
+
+static mut STATE: State = State { ask: None, answer: None, restart: false, from_cable: VecDeque::new(), to_cable: VecDeque::new(), rings: 0 };
+
+/// The gate's state. Under the kernel lock.
+pub fn state() -> &'static mut State {
+    // SAFETY: only under the kernel lock (module docs), one core at a time.
+    unsafe { &mut *&raw mut STATE }
+}
+
+fn wake_service() {
+    // The service loop sleeps on events: this ends its wait, as an update's steps do (update.rs).
+    unsafe { core::arch::asm!("sev") };
+}
+
+impl State {
+    /// Op 0. Whether the ask was taken.
+    pub fn ask_log(&mut self, entries: u32) -> bool {
+        if self.ask.is_some() {
+            return false;
+        }
+        self.answer = None;
+        self.ask = Some(entries);
+        wake_service();
+        true
+    }
+
+    /// Op 3.
+    pub fn ask_restart(&mut self) {
+        self.restart = true;
+        wake_service();
+    }
+
+    /// Op 6.
+    pub fn for_cable(&mut self, doc: Vec<u8>) {
+        self.to_cable.push_back(doc);
+        wake_service();
+    }
+}
+
+/// Op 4's record.
+pub fn facts() -> [u8; 53] {
+    let mut r = [0u8; 53];
+    r[..20].copy_from_slice(&crate::update::COMMIT);
+    r[20] = crate::slot::booted().unwrap_or(0xFF);
+    r[21..].copy_from_slice(&crate::system::running_id());
+    r
+}
+
+/// A document from the host on the cable (PT `ferros.fleet.session` Write): kept for the identity service and its bell rung. Takes the kernel lock.
+pub fn from_cable(doc: &[u8]) {
+    crate::process::with_lock(|| {
+        let s = state();
+        s.from_cable.push_back(doc.to_vec());
+        s.rings += 1;
+        crate::process::session_bell(s.rings);
+    });
+}
+
+/// The oldest document for the host on the cable, taken. Takes the kernel lock.
+pub fn to_cable() -> Option<Vec<u8>> {
+    crate::process::with_lock(|| state().to_cable.pop_front())
+}
+
+/// The service loop's pass: a device log asked for is built and its bell rung; a restart asked is taken. Off the kernel lock: the flash log is read under its own.
+pub fn step() {
+    let (ask, restart) = crate::process::with_lock(|| {
+        let s = state();
+        // A restart waits for the cable's reader to take what is queued for it (the restart's own answer): taken at a later pass.
+        let restart = s.restart && s.to_cable.is_empty();
+        s.restart &= !restart;
+        (s.ask, restart)
+    });
+    if restart {
+        crate::flashlog::line("fleet session: a restart asked by a verified session (the identity service's word)");
+        crate::platform::reboot();
+    }
+    let Some(entries) = ask else { return };
+    // A document that did not build is answered as an empty one: the identity service says the verb failed.
+    let doc = match crate::install::device_log_document(entries) {
+        Ok(doc) => {
+            crate::flashlog::line(&alloc::format!("device log: read by a verified fleet session (the identity service's word): A#{} bytes, A#{entries} entries asked", doc.len()));
+            doc
+        }
+        Err(e) => {
+            crate::flashlog::line(&alloc::format!("device log: asked by a verified fleet session and did not build: {e}"));
+            Vec::new()
+        }
+    };
+    crate::process::with_lock(|| {
+        let s = state();
+        s.ask = None;
+        s.answer = Some(doc);
+        s.rings += 1;
+        crate::process::session_bell(s.rings);
+    });
+}

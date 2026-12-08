@@ -114,6 +114,7 @@ pub mod nr {
     pub const SHARE: u64 = 49;
     pub const SOUND: u64 = 50;
     pub const CONSOLE: u64 = 51;
+    pub const SESSION: u64 = 52;
 }
 
 /// Notes: what a kist has waiting on the person (kernel SYS_NOTIFY, docs/NOTIFY.md; owner, 2026-11-12: "I think we try it with the in view, it can notify me, out of view, silent"). A note is a VSF document (ferros_kist::note). A kist posts and withdraws its own, with no capability (the kernel knows it by its capsule); the deck (a Settings holder that is not a kist) lists them, rings on them and clears them as the person looks.
@@ -1864,6 +1865,50 @@ pub const BELL_FRONT: u64 = 17;
 
 /// The console's (2026-12-03), for a Settings holder that is not a kist (the map's Log page): the console's write position, as `console_since` counts it, at every change.
 pub const BELL_CONSOLE: u64 = 18;
+
+/// The fleet session's bell source (`bell`; 2026-12-07, kernel session.rs), for the identity service alone: a count, one more at each device log the kernel built for it and each document a host sent over the cable.
+pub const BELL_SESSION: u64 = 19;
+
+/// The fleet session's kernel gate (kernel SYS_SESSION, session.rs; docs/FLEET-SESSION.md "The first slice"), for the identity service alone (the process named `fgtw`): what a session it verified reaches in the kernel.
+/// The kernel takes its word that a verified session asks; in this slice the log and the restart also need a person present on the device.
+pub mod session {
+    use super::{nr, off, svc, ERR, NOTHING};
+
+    /// The length of `facts`'s record: [the kernel's commit 20][the slot booted u8: 0 a, 1 b, G#FF not known][the running program set's id 32, zeros on the plain names].
+    pub const FACTS: usize = 53;
+
+    /// Ask for the device's log with the ledger's newest `entries` (0: the console alone). The kernel builds it and rings `BELL_SESSION`; then `read`. False when refused: nobody present, or one is being built.
+    pub fn ask_log(entries: u64) -> bool {
+        svc(nr::SESSION, 0, entries, 0, 0, 0) == 0
+    }
+    /// The built document from `byte` on, into `buf`: its whole length, None while none is held.
+    pub fn read(buf: &mut [u8], byte: usize) -> Option<usize> {
+        let r = svc(nr::SESSION, 1, off(buf.as_mut_ptr()), buf.len() as u64, byte as u64, 0);
+        (r != ERR && r != NOTHING).then_some(r as usize)
+    }
+    /// The held document dropped.
+    pub fn done() {
+        svc(nr::SESSION, 2, 0, 0, 0, 0);
+    }
+    /// A restart. False when refused (nobody present).
+    pub fn restart() -> bool {
+        svc(nr::SESSION, 3, 0, 0, 0, 0) == 0
+    }
+    /// The facts only the kernel holds, or None from a kernel without the gate.
+    pub fn facts() -> Option<[u8; FACTS]> {
+        let mut b = [0u8; FACTS];
+        (svc(nr::SESSION, 4, off(b.as_mut_ptr()), FACTS as u64, 0, 0) == FACTS as u64).then_some(b)
+    }
+    /// The oldest document a host sent over the cable, into `buf`: Some(its length), taken when `buf` holds it and left for a larger buffer when it does not; None when none waits.
+    pub fn cable_take(buf: &mut [u8]) -> Option<usize> {
+        let r = svc(nr::SESSION, 5, off(buf.as_mut_ptr()), buf.len() as u64, 0, 0);
+        (r != ERR && r != NOTHING).then_some(r as usize)
+    }
+    /// A document for the host on the cable. False when refused.
+    pub fn cable_put(doc: &[u8]) -> bool {
+        svc(nr::SESSION, 6, off(doc.as_ptr()), doc.len() as u64, 0, 0) == 0
+    }
+}
 
 /// The display's word for the app window in front (`BELL_FRONT`): its surface slot in bits 0-7, its generation in 8-15, bit 16 set; 0 with none.
 pub const fn front_word(slot: usize, generation: u8) -> u64 {

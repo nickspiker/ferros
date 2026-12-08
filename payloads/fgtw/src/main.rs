@@ -31,6 +31,8 @@ mod remove;
 mod route;
 /// The Security page's acts carried out here (fgtw::security): shred (op 33 [2]), revoke and reinstate (approved on the attest screen, taken from the kernel), and the page's line (op 41).
 mod security;
+/// The fleet session's far end (docs/FLEET-SESSION.md "The first slice").
+mod session;
 mod space;
 
 /// The heap and the work thread's stack, in .bss: the entry's header (`ferrosRT`, ferros_rt's) tells the kernel how much zeroed memory follows the code, so the arc holds them (payload.ld). Was 160 KiB in .data to fit a 1 MiB arc: a re-minted binding request (an SLH-DSA signature, 7856 B) then found no free run once the client had run a while, and the client panicked (2026-10-28).
@@ -715,6 +717,8 @@ struct Client {
     facets: facets::Facets,
     /// The fleet's capsule source (capsule.rs): the stower's asks out to the person's devices, and their asks waiting for the stower here.
     capsules: capsule::Capsules,
+    /// The fleet sessions open with this device as their far end (session.rs): dropped at the lock.
+    sessions: session::Sessions,
 }
 
 impl Client {
@@ -1688,6 +1692,8 @@ impl Client {
     /// The vault is not touched.
     /// The roots, the fleet key and the person key are overwritten where they lie (`wipe_key`), and so are the add and departure machines, which keep the roots in themselves (`wipe_slot`): until 2026-11-17 each was only set to None, its bytes left in RAM.
     fn forget_identity(&mut self) {
+        // Every fleet session ends with the attest (fgtw BRIDGE.md section 5): dropped, its keys overwritten.
+        self.session_lock();
         wipe_slot(&mut self.dep.m);
         self.dep = depart::Departing::new();
         // The bindings made for this identity and any add under way go with it; a be you still held is refused, the waits for be you are kept (facets.rs `facets_forget`).
@@ -2091,6 +2097,15 @@ impl Client {
                 self.log.line();
                 return;
             }
+            // A document of the fleet session (session.rs): the transport's acknowledgement as for every reliable frame, then the session's own step.
+            Some(Frame::Other(ref name)) if ferros_session::wire::kind_of(name).is_some() => {
+                if !via_transfer {
+                    let ack = pt::packet_ack(eagle(), bytes);
+                    self.udp.send(&from, join::PORT, &ack);
+                }
+                self.session_frame(from, bytes);
+                return;
+            }
             Some(Frame::Other(_)) | None => {}
         }
         // An envelope frame: acknowledged at the transport like every reliable frame the app takes in (not when it came as a transfer, whose DONE already said so).
@@ -2322,6 +2337,8 @@ impl Client {
         // The network watcher (`net_watch`): the ports and the flags rung on `NET_BELL`, not asked every pass.
         // SAFETY: the watcher's stack, given to it alone, once.
         ferros_sys::thread_spawn(net_watch, unsafe { &mut *WATCH_STACK.0.get() }, self.log.grants);
+        // The fleet session's kernel gate: its bell and watcher.
+        self.session_start();
         loop {
             let t = now_us();
             let mut lap = Lap::new();
@@ -2385,6 +2402,8 @@ impl Client {
                             }
                             // A departure frame given up on is handed again when its device is next heard (the desktop restarted 14 s before one arrived, and with no retry it never saw it, 2026-11-10); one that arrived is not.
                             self.depart_sent(&to, &hash, ok);
+                            // A restart a fleet session asked: once its answer was taken or given up on.
+                            self.session_sent(&hash);
                             // The add machine's sends the same way (a select, the grown fan-out).
                             self.add_sent(&to, &hash, ok);
                             // A `fanout_req` given up on: fgtw.org at once when every one was.
@@ -2404,6 +2423,8 @@ impl Client {
             let out = self.pt.tick(t, eagle());
             self.send_all(out);
             lap.mark(b"the network");
+            // The fleet session: the cable's documents and a device log the kernel built (session.rs).
+            busy |= self.session_pass();
             // The facets first (a kist's wait for be you, its be you, its people): answered before anything slow in this pass, and again between the slow steps below (`facets_now`), never held behind them.
             busy |= self.facets_now(&mut lap);
             // The attest screen: the state, or its roots (op 4, 65 bytes).
@@ -3150,7 +3171,7 @@ extern "C" fn work(_: u64) -> ! {
     // What peers' transfers may hold here (photon_core `bound_inbound`): a SPEC asks up to 4 MiB and its buffer is made whole at once, a sender has 26 letters, and this heap is 8 MiB. The largest frame this service takes is a fleet chain (A#225840 bytes at 30 ops on the Pro, 2026-11-22, about 7.5 KB an op), so 2 MiB for one leaves room for about 270 ops, and half the heap for all in flight together.
     pt.bound_inbound(IN_MOST, IN_BUDGET);
     let given = unsafe { GIVEN };
-    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, entry_net: Vec::new(), space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default() };
+    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, entry_net: Vec::new(), space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me) };
     c.run()
 }
 

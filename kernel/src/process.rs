@@ -2385,6 +2385,8 @@ const SYS_SHARE: u64 = 49;
 const SYS_SOUND: u64 = 50;
 /// console(buf, len, word) (2026-12-03; owner: "we do need to show the log in settings"): the console's text since the position the word at `word` holds, into `buf`, for a Settings holder that is not a kist (the map's Log page); the word moved to where the copy ends.
 const SYS_CONSOLE: u64 = 51;
+/// session(op, …) (2026-12-07, docs/FLEET-SESSION.md "The first slice"; kernel session.rs has the ops): what a verified fleet session reaches in the kernel, for the identity service alone (the process named `fgtw`, never a kist), whose word that a session is verified the kernel takes.
+const SYS_SESSION: u64 = 52;
 #[path = "share.rs"]
 mod share;
 #[path = "notify.rs"]
@@ -8086,6 +8088,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 bell_register(p, pi, source, f.x[1], BELL_COUNT[source].load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_CONSOLE && !p.kist && caller_holds(p) & CALLER_SETTINGS != 0 {
                 bell_register(p, pi, source, f.x[1], CONSOLE_RUNG.load(core::sync::atomic::Ordering::Acquire))
+            } else if source == BELL_SESSION && !p.kist && p.name.as_slice() == b"fgtw" {
+                bell_register(p, pi, source, f.x[1], SESSION_RUNG.load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_FRONT && holds_surfaces(p) {
                 // The display's own word, read by the kernel and never written (`BELL_FRONT`): kept with the bells' words for its process's life and for `held_in`, nothing written into it now.
                 match p.word(f.x[1]) {
@@ -8490,6 +8494,71 @@ fn el0_trap(f: &mut Frame) -> u64 {
             } else {
                 p.bad_buf(f.x[2], 8, true);
                 ERR
+            };
+            0
+        }
+        SYS_SESSION => {
+            // The fleet session's gate (session.rs has the ops): for the identity service alone, by name and never a kist, as the ops only it may ask elsewhere (SYS_UNLOCK's consented unbind, SYS_ZONE op 4).
+            // The log and the restart also need a person present, the gate the door's Read [14] has: in this slice both ends of a session are attested.
+            f.x[0] = if p.kist || p.name.as_slice() != b"fgtw" {
+                ERR
+            } else {
+                let present = crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire);
+                let s = crate::session::state();
+                match f.x[0] {
+                    // WHY the bound: the count of entries is the caller's word and the flash log takes a u32; more than it holds is all of them.
+                    0 if present => {
+                        if s.ask_log(if f.x[1] > u32::MAX as u64 { u32::MAX } else { f.x[1] as u32 }) {
+                            0
+                        } else {
+                            ERR
+                        }
+                    }
+                    1 => match &s.answer {
+                        Some(a) => {
+                            // WHY the bounds: the place and the room are the caller's; a place past the document's end reads nothing, and the room may be less than what is left. PROOF: the slice below indexes the document by both.
+                            let from = (f.x[3] as usize).min(a.len());
+                            let n = (f.x[2] as usize).min(a.len() - from);
+                            p.write(f.x[1], &a[from..from + n]);
+                            a.len() as u64
+                        }
+                        None => NOTHING,
+                    },
+                    2 => {
+                        s.answer = None;
+                        0
+                    }
+                    3 if present => {
+                        s.ask_restart();
+                        0
+                    }
+                    4 => {
+                        let r = crate::session::facts();
+                        // WHY the min: the buffer is the caller's and may be shorter than the record.
+                        let n = (f.x[2] as usize).min(r.len());
+                        p.write(f.x[1], &r[..n]);
+                        n as u64
+                    }
+                    5 => match s.from_cable.front() {
+                        // WHY the check: the buffer is the caller's; a document longer than it stays for a larger one, its length said.
+                        Some(m) if m.len() <= f.x[2] as usize => {
+                            let n = m.len() as u64;
+                            p.write(f.x[1], m);
+                            s.from_cable.pop_front();
+                            n
+                        }
+                        Some(m) => m.len() as u64,
+                        None => NOTHING,
+                    },
+                    6 => match p.message(f.x[1], f.x[2] as usize) {
+                        Some(m) => {
+                            s.for_cable(m);
+                            0
+                        }
+                        None => ERR,
+                    },
+                    _ => ERR,
+                }
             };
             0
         }
@@ -9228,7 +9297,9 @@ const BELL_ID_STATE: usize = 16;
 const BELL_FRONT: usize = 17;
 /// The console's (2026-12-03), for a Settings holder that is not a kist (the map's Log page): its word the console's write position, rung when the kernel's lock is released after the console moved (`console_bell`).
 pub const BELL_CONSOLE: usize = 18;
-const BELLS: usize = 19;
+/// The fleet session's (2026-12-07, session.rs), for the identity service alone: its word a count, one more at each device log built for it and each document a host sent over the cable (`session_bell`).
+pub const BELL_SESSION: usize = 19;
+const BELLS: usize = 20;
 /// The console's write position last rung into its bell (`console_bell`).
 static CONSOLE_RUNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -9240,6 +9311,14 @@ fn console_bell() {
         CONSOLE_RUNG.store(w, core::sync::atomic::Ordering::Relaxed);
         bell_ring(BELL_CONSOLE, w);
     }
+}
+/// The fleet session's bell's count as last rung (`session_bell`).
+static SESSION_RUNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The fleet session's bell rung with its count (`BELL_SESSION`, session.rs): a device log built for the identity service, or a document from the cable. Under the kernel lock.
+pub fn session_bell(count: u64) {
+    SESSION_RUNG.store(count, core::sync::atomic::Ordering::Release);
+    bell_ring(BELL_SESSION, count);
 }
 /// The lock epoch last rung into the identity's bell (`identity_bell`).
 static IDENTITY_RUNG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

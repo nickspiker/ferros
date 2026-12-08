@@ -126,6 +126,10 @@ pub mod caps {
     /// - Read [7] → [0][words]: the processes and their threads in words.
     /// While it is open, `STORE`'s put, get, list and remove are answered too.
     pub const DOOR: &[u8] = b"ferros.install.door";
+    /// The fleet session's carrier (docs/FLEET-SESSION.md "The first slice", ferros_kernel session.rs): the cable as one more carrier of the session's documents (fgtw BRIDGE.md, ferros_session), each a complete VSF file, to and from the device's identity service. Not a development door: a production build answers it too. The kernel reads none of the documents; the identity service answers only a current member of the person's fleet that proves the fleet's current key. Every answer [status][...]: 0 done, 1 no identity service runs (nobody has attested on the device), 2 the last document is not taken yet, 3 not an op of this capability, 6 `held::STILL`.
+    /// - Write [a document] → [0]: handed to the identity service.
+    /// - Read → [0][a document]: the identity service's next document for the cable, held until it has one or for `held::LEASE_SECONDS`, then [6]: read again.
+    pub const SESSION: &[u8] = b"ferros.fleet.session";
 }
 
 /// A command whose work outlives one answer (docs/USB.md "Long commands"; 2026-11-13, the 8a: the last part of Photon's 92 MB capsule committed the whole value on a busy vault and ran past the USB driver's 16 s, which gives up on a command the kernel never answers).

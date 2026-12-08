@@ -189,6 +189,8 @@ mod frp;
 mod install;
 // The A/B updater (docs/FLASHER.md "Updating while locked" (a)): a release's boot image checked, written to the slot not running, read back and switched to, in a production build too.
 mod update;
+// The fleet session's gate (docs/FLEET-SESSION.md "The first slice"): what a session the identity service verified reaches in the kernel, and the cable as a carrier of its documents.
+mod session;
 // The system's programs bound to the kernel (docs/FLASHER.md "The programs ride with the kernel"): the set a boot starts, the reads by it, the drop after an update.
 mod system;
 

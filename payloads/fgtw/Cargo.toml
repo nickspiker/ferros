@@ -27,3 +27,5 @@ vsf = { path = "../../../vsf", default-features = false, features = ["x-full"] }
 ferros_space = { path = "../../crates/space" }
 # The roots and the sponsor kept in the vault as VSF documents (docs/VSF-AUDIT.md P18, P19).
 ferros_kept = { path = "../../crates/kept" }
+# The fleet session (docs/FLEET-SESSION.md): this service is its far end, the host of fgtw's bridge (session.rs).
+ferros_session = { path = "../../crates/session" }

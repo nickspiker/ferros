@@ -3354,6 +3354,8 @@ pub fn run(mut b: Boot) -> ! {
     let mut offer_part_waiting = false;
     let mut vault_for_offer = false;
     let mut offer_hold: Option<([u8; 32], u8, u64)> = None;
+    // A host's read of the fleet session's next document for the cable (`ferros.fleet.session` Read), held until the identity service has one or the lease ends: when it ends.
+    let mut session_hold: Option<u64> = None;
     // When the part being kept came (the console's line for each part says how long the vault took: the USB driver gives up on a reply at 16 s).
     let mut offer_part_at = 0u64;
     // A drop of the released person's domain sent to the vault process, its answer awaited (`RELEASE_DROPS`).
@@ -3376,6 +3378,8 @@ pub fn run(mut b: Boot) -> ! {
     let cap_offer = ferros_pt::command::dev_cap(ferros_pt::command::caps::OFFER);
     let cap_held = ferros_pt::command::dev_cap(ferros_pt::command::caps::HELD);
     let cap_door = ferros_pt::command::dev_cap(ferros_pt::command::caps::DOOR);
+    // The fleet session's carrier (session.rs, docs/FLEET-SESSION.md): the session's own documents, carried to and from the identity service; a production build answers it too.
+    let cap_session = ferros_pt::command::dev_cap(ferros_pt::command::caps::SESSION);
     // RELOAD and RUN share STAGE; at most one of these is set, so a payload can never be jumped to as a kernel or vice versa.
     let mut reload_ok = false;
     let mut reload_size = 0usize;
@@ -3949,7 +3953,27 @@ pub fn run(mut b: Boot) -> ! {
                 held_read = None;
             }
         }
-        let vault_waits = (job_busy && !job_detached) || held_read.is_some() || offer_hold_waits;
+        // A host's read of the fleet session's next document, held as an offer's state is: answered with the document once the identity service has put one, or STILL at its lease's end, and the host reads again. Never a poll on the host: each wait is one held command.
+        let session_hold_waits = match session_hold {
+            Some(until) => match crate::session::to_cable() {
+                Some(doc) => {
+                    let mut r = alloc::vec::Vec::with_capacity(1 + doc.len());
+                    r.push(0);
+                    r.extend_from_slice(&doc);
+                    queue_pt_response(&mut pt_out_data, &r);
+                    session_hold = None;
+                    false
+                }
+                None if cntpct() >= until => {
+                    queue_pt_response(&mut pt_out_data, &held_status(ferros_pt::command::held::STILL, "no document for the cable yet: read again"));
+                    session_hold = None;
+                    false
+                }
+                None => true,
+            },
+            None => false,
+        };
+        let vault_waits = (job_busy && !job_detached) || held_read.is_some() || offer_hold_waits || session_hold_waits;
         // A kist launch init asked for (KISTS.md): started once the kernel's channel is free (no bridge store command or offered part, no release under way), then a read a pass until the capsule is in its arc (`kist_step`).
         let bridge_holds_channel = vault_job.is_some();
         if kist_job.is_none() && !bridge_holds_channel && !RELEASE_RESET.load(core::sync::atomic::Ordering::Acquire) {
@@ -4124,6 +4148,9 @@ pub fn run(mut b: Boot) -> ! {
         // The A/B updater (update.rs): an image made whole checked, an approved one written, read back and switched to, a restart into it asked; off the kernel lock, as frp's write.
         #[cfg(not(shim_handoff))]
         crate::update::step(&mut store);
+        // The fleet session's gate (session.rs): a device log the identity service asked for built, a restart it asked taken.
+        #[cfg(not(shim_handoff))]
+        crate::session::step();
         // The heap's second region, 2 s in (main.rs heap2_join: its line invalidation kept off the boot path).
         #[cfg(not(shim_handoff))]
         if now.wrapping_sub(t_boot) > 2 * cntfrq() {
@@ -4381,7 +4408,8 @@ pub fn run(mut b: Boot) -> ! {
             // And the end of a long command (`ferros.pt.held`): only the host's own last command's answer, which an offer's part needs.
             // And the install door (install.rs, docs/FLASHER.md "The install door"): its own ops, which answer their state, the A/B update and the person's device log (Read [14], only while a person is attested) always and act on the flash only while the door is open, and the store's put, get, list and remove while it is open.
             let door = cmd.cap == cap_door || (cfg!(ferros_production) && cmd.cap == cap_store && store_door_op(cmd.op, cmd.params) && crate::install::State::read(&mut store).open());
-            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door;
+            // And the fleet session's carrier (`ferros.fleet.session`, session.rs): the cable carries the session's documents to the identity service, which answers only a member of the person's fleet attested now; the kernel reads none of them.
+            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door || cmd.cap == cap_session;
             // The install door's line under the ring (checklist.rs `door`, doorwords.rs): a store command taken while it is up is the installer's firmware or programs station, said as it arrives.
             if open && cmd.cap == cap_store && crate::checklist::door_up() {
                 let sop = match cmd.op {
@@ -4399,6 +4427,25 @@ pub fn run(mut b: Boot) -> ! {
                 // The install door's ops (install.rs): the kernel's own vault and the flash, never the vault process's channel, so a long command at work does not hold them.
                 let resp = crate::install::command(cmd.op, cmd.params, &mut store);
                 queue_pt_response(&mut pt_out_data, &resp);
+            } else if cmd.cap == cap_session {
+                // The fleet session over the cable (session.rs; docs/FLEET-SESSION.md "The first slice"): every answer [status][...]: 0 done, 1 no identity service runs (nobody has attested on this device), 2 the last document is not taken yet, 3 not an op of this capability, 6 STILL.
+                match cmd.op {
+                    ferros_pt::Op::Write => {
+                        // WHY one at a time: the documents are the host's (external input) and are kept in the kernel's heap until the identity service takes them; the session's origin sends one and waits for its answer, so a second while the first waits is not the protocol. PROOF it is needed: without it a cable fills the kernel heap with documents nobody takes.
+                        let (alive, waiting) = crate::process::with_lock(|| (crate::process::named_alive_locked(&[b"fgtw"]) != 0, !crate::session::state().from_cable.is_empty()));
+                        if !alive {
+                            queue_pt_response(&mut pt_out_data, &held_status(1, "no identity service runs on this device: nobody has attested on it"));
+                        } else if waiting {
+                            queue_pt_response(&mut pt_out_data, &held_status(2, "the last document is not taken yet"));
+                        } else {
+                            crate::session::from_cable(cmd.params);
+                            queue_pt_response(&mut pt_out_data, &[0]);
+                        }
+                    }
+                    // Answered at the loop's top (`session_hold_waits`): with the document, or STILL at the lease's end.
+                    ferros_pt::Op::Read => session_hold = Some(cntpct() + lease),
+                    ferros_pt::Op::Exec => queue_pt_response(&mut pt_out_data, &held_status(3, "ferros.fleet.session takes Write [a document] and Read")),
+                }
             } else if cmd.cap == cap_held {
                 // The end of the command answered STILL: kept already, or held until the job ends or this read's lease does (the top of the loop answers it), or NOTHING when no command is held.
                 if let Some(resp) = job_end.take() {

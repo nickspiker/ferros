@@ -335,6 +335,22 @@ fn device_log(rest: &[u8]) -> Vec<u8> {
         crate::flashlog::line("device log: asked over USB with nobody present; refused");
         return say(ABSENT, "nobody is present on this device: attest on its own screen first, then ask again");
     }
+    match device_log_document(n) {
+        Ok(doc) => {
+            crate::flashlog::line(&alloc::format!("device log: read over USB by the person present: A#{} bytes, A#{n} entries asked", doc.len()));
+            let mut r = Vec::with_capacity(1 + doc.len());
+            r.push(DONE);
+            r.extend_from_slice(&doc);
+            r
+        }
+        Err(e) => say(REFUSED, &alloc::format!("the device log did not build: {e}")),
+    }
+}
+
+/// The device's own log as one document (ferros_ledger devlog.rs): the console as kept and the ledger's newest `n` entries, the personal ones left out.
+/// The door's Read [14] and the fleet session's gate (session.rs) both answer it; who may ask is theirs to check.
+/// On the service loop only: the flash log's ring is read.
+pub fn device_log_document(n: u32) -> Result<Vec<u8>, alloc::string::String> {
     let (console, whole) = crate::process::console_all();
     let ledger = crate::flashlog::device_log(n as usize, LOG_ROOM);
     let parts = ferros_ledger::devlog::Parts {
@@ -349,16 +365,9 @@ fn device_log(rest: &[u8]) -> Vec<u8> {
             t => Some(t),
         },
     };
-    match ferros_ledger::devlog::document(&parts) {
-        Ok(doc) => {
-            crate::flashlog::line(&alloc::format!("device log: read over USB by the person present: A#{} bytes, the console's A#{} and A#{} entries asked, A#{} personal left out", doc.len(), console.len(), n, ledger.personal));
-            let mut r = Vec::with_capacity(1 + doc.len());
-            r.push(DONE);
-            r.extend_from_slice(&doc);
-            r
-        }
-        Err(e) => say(REFUSED, &alloc::format!("the device log did not build: {e}")),
-    }
+    let doc = ferros_ledger::devlog::document(&parts).map_err(|e| alloc::format!("{e}"))?;
+    crate::flashlog::line(&alloc::format!("device log: built: the console's A#{} bytes, A#{} personal entries left out", console.len(), ledger.personal));
+    Ok(doc)
 }
 
 /// Op 4: the carve's table checked against the flash's, and with mode 1 written, read back and the new partition's fresh regions zeroed; modes 2 and 3 the same for an uncarve, nothing zeroed.
