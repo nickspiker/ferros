@@ -1415,6 +1415,9 @@ struct Process {
     domain: Option<[u8; 32]>,
     /// Launched as a kist (`spawn_kist`): its ira-derived keys are its own (`SYS_IRA`), never a system service's.
     kist: bool,
+    /// A kist whose native code launched by the ferros key's rule (`native_ok`: signed by the ferros key, or its seal listed after the ferros key's warrant verified at its stow): the kernel's word to the GPU service that its GPU code runs on a production build as its native code does (the owner, 2026-12-08: "warrants should most def include GPU. We'll work out how to check and mask later.").
+    /// False for a masked kist and for every process that is not a kist.
+    warranted: bool,
     /// A kist's gate identity as the gate found it at launch (`spawn_kist`): its developer's Ed25519 key and its option (`hp`), both public, what its alias is derived from (SYS_IRA's alias bit, FACETS.md). None for anything not launched by the kist job, so nothing else has an alias and no kist can name another's identity.
     gate: Option<([u8; 32], [u8; 32])>,
     /// A kist's facets as the person granted them at launch (docs/FACETS.md): bit 0 be you, bit 1 people. Stamped on its every call on `facets` (`facets_stamp`); 0 for anything not launched by the kist job.
@@ -4801,7 +4804,8 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
     let view = dv_stamp(p, &msg);
     let mut out = Vec::with_capacity(10 + 16 * regions.len() + 8 * frames.len() + msg.len());
     out.extend_from_slice(&p.epoch.to_le_bytes());
-    out.push(p.kist as u8 | (cfg!(ferros_production) as u8) << 1 | 1 << 2 | (view.is_some() as u8) << 3);
+    // Bit 4 (2026-12-08): the kist's native code launched by the ferros key's rule, so the service runs its jobs on a production build.
+    out.push(p.kist as u8 | (cfg!(ferros_production) as u8) << 1 | 1 << 2 | (view.is_some() as u8) << 3 | (p.warranted as u8) << 4);
     // WHY no check: a process holds a handful of DMA grants (init, the most, about a dozen), far under the byte's 255.
     out.push(regions.len() as u8);
     for (b, n) in regions {
@@ -11086,8 +11090,9 @@ fn kist_object(code: u8) -> Option<(Object, u32)> {
 }
 
 /// The GPU, as every kist is handed it (owner, 2026-11-12: "I feel like GPU should be implicit. If I'm running it on my machine..."; GPU-KISTS.md 1.6): asked of no one, like its CPU time, three slots right after its wants (ferros_sys::gpu `kist_slots`; `ferros_kist::slots` lays them out: after the leading implicit rights and the asked wants, or after a capsule's declared wants): the GPU service (`use gpu`, every call stamped with the kist's own memory, `gpu_stamp`), a GPU block of its own (`NewRegion`: 32 MiB of frames at launch since 2026-11-13, grown to what it asks for by SYS_DMA x1 = 2 up to `GPU_BLOCK_MOST`, so a kist that never draws on the GPU holds little and one that does is not held to what the kists started first left), and a second surface for a mailbox (`SpareSurface`). Each an empty slot when there is none to give. A production build gives three empty slots: a kist's GPU programs run unchecked, so they run on development builds only until the checked kernel form exists (GPU-KISTS.md plan steps 3-6), as its native code does; the kist then draws on the CPU, and its slots keep their places.
-fn kist_gpu() -> [(Object, u32); 3] {
-    if cfg!(ferros_production) {
+/// On a production build only a kist the ferros key vouched for holds them (`ruled`: its native code launched under the key's signature or its warrant, `spawn_kist`) (the owner, 2026-12-08: "warrants should most def include GPU. We'll work out how to check and mask later."); a masked or unwarranted kist gets three empty slots until GPU code has a checker.
+fn kist_gpu(ruled: bool) -> [(Object, u32); 3] {
+    if cfg!(ferros_production) && !ruled {
         return [(Object::Empty, 0); 3];
     }
     [(Object::Endpoint(endpoint(b"gpu")), RIGHT_SEND), (Object::NewRegion(BLOCK_LEAST_LOG), RIGHT_SEND | RIGHT_RECV), (Object::SpareSurface, RIGHT_SEND | RIGHT_RECV)]
@@ -11311,6 +11316,8 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
         // The kinds of the hold it declares (STORE.md part 1), read before its code is moved over the capsule; they matter only where the person granted `items`.
         let items = ferros_kist::items_of(capsule).map_err(|e| (why::READ, e))?;
         let (co, cl, masked) = locate_code(capsule, total).map_err(|e| (why::READ, e))?;
+        // Whether native code launched by the ferros key's rule (below); a masked kist never does.
+        let mut ruled = false;
         let (g, modes) = if masked {
             let (g, m) = kist_sealed(capsule, co, cl, sealed, pre, &address)?;
             (g, Some(m))
@@ -11323,7 +11330,10 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
             // The address was held to these bytes above, so its seal binds them.
             let warranted = crate::oracle::seal_key().is_some_and(|key| ferros_kist::seal::listed_by_address(sealed, &key, &g.developer_pubkey, &g.hp, false, &ferros_kist::native::seal_modes(cl), &address));
             kist_time(KT_SEAL, t);
-            native_said(&l.name, native_ok(&l.name, &g.developer_pubkey, capsule, warranted).map_err(|e| (why::CHECKS, e))?);
+            let verdict = native_ok(&l.name, &g.developer_pubkey, capsule, warranted).map_err(|e| (why::CHECKS, e))?;
+            // The ferros key's own signature or its warrant: the two verdicts a production build launches, and the ones that carry the GPU with them.
+            ruled = matches!(verdict, ferros_kist::native::Verdict::Ferros | ferros_kist::native::Verdict::Warranted);
+            native_said(&l.name, verdict);
             (g, None)
         };
         let t_build = crate::platform::cntpct();
@@ -11339,9 +11349,9 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
             core::ptr::copy((arc.base + CODE + co) as *const u8, (arc.base + CODE) as *mut u8, cl);
             core::ptr::write_bytes((arc.base + CODE + cl) as *mut u8, 0, total - cl);
         }
-        Ok((ihi, cl, modes, wants, (g.developer_pubkey, g.hp), t_build, items))
+        Ok((ihi, cl, modes, wants, (g.developer_pubkey, g.hp), t_build, items, ruled))
     })();
-    let (ihi, cl, modes, wants, gate, t_build, items) = match r {
+    let (ihi, cl, modes, wants, gate, t_build, items, ruled) = match r {
         Ok(x) => x,
         Err(e) => {
             with_lock(|| arc_free(arc));
@@ -11364,7 +11374,7 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
         // Which sound classes past media the person granted (2026-11-29): answered to the audio service with the kist's holds (`caller_holds`).
         let granted = |code: u8| wants.iter().zip(l.codes.iter()).any(|(&w, &c)| w == c && c == code);
         let sound = granted(ferros_kist::ALERT) as u8 | (granted(ferros_kist::ALARM) as u8) << 1 | (granted(ferros_kist::VOICE) as u8) << 2;
-        let gpu = kist_gpu();
+        let gpu = kist_gpu(ruled);
         // A puck (its capsule declares `puck`; docs/PUCKS.md) draws its square and never shows a window: in its surface's place a square of the pucks' window (`NewPuck`, frames only as it asks), and its GPU slots empty, so a puck holds no surface slot of the sixteen, none of a surface's 32 MiB, and no GPU block.
         let puck = wants.contains(&ferros_kist::PUCK);
         let objects: Vec<(Object, u32)> = ferros_kist::slots(&wants)
@@ -11381,6 +11391,7 @@ pub fn spawn_kist(l: &KistLaunch, arc: Arc, total: usize, sealed: &[u8], pre: Op
             Ok((me, _, _)) => {
                 if let Some(q) = th(me).map(|t| t.proc).and_then(|pi| kk.procs.get_mut(pi)).and_then(|q| q.as_mut()) {
                     q.kist = true;
+                    q.warranted = ruled;
                     q.capsule = Some(l.capsule);
                     q.gate = Some(gate);
                     q.facets = facets;
@@ -11997,7 +12008,7 @@ fn build_from(name: &[u8], mut arc: Arc, code_len: usize, input: &[u8], objects:
     let fast = alloc::boxed::Box::new(Grants { hw, tokens, ended: core::sync::atomic::AtomicBool::new(false) });
     // The hold's right as a development spawn has it (`--items`: any kind); a kist's is set from its capsule's declaration once it is built (`spawn_kist`).
     let items = cspace.iter().any(|c| c.object == Object::Items).then(|| alloc::boxed::Box::new(ItemRight { any: true, makes: Vec::new(), opens: Vec::new() }));
-    let p = Process { arc, cspace, epoch, dying: false, name: name.to_vec(), line_start: true, con: ferros_console::KERNEL, words: Vec::with_capacity(WORDS_MAX), input: kept_input, born: crate::platform::cntpct(), pets: 0, last_pet: 0, gap_max: 0, gap_at: 0, start: 0, pet_thread: usize::MAX, paused_at: 0, paused: 0, domain, kist: false, gate: None, facets: 0, sound: 0, capsule: None, items, floor: arc.top() - arc.base, grows: 0, shrinks: 0, hold: None, moves: 0, holes: Vec::new(), guards: Vec::new(), fast, text_end: code_at + exec_len, code_at, panicked: None, copying: 0 };
+    let p = Process { arc, cspace, epoch, dying: false, name: name.to_vec(), line_start: true, con: ferros_console::KERNEL, words: Vec::with_capacity(WORDS_MAX), input: kept_input, born: crate::platform::cntpct(), pets: 0, last_pet: 0, gap_max: 0, gap_at: 0, start: 0, pet_thread: usize::MAX, paused_at: 0, paused: 0, domain, kist: false, warranted: false, gate: None, facets: 0, sound: 0, capsule: None, items, floor: arc.top() - arc.base, grows: 0, shrinks: 0, hold: None, moves: 0, holes: Vec::new(), guards: Vec::new(), fast, text_end: code_at + exec_len, code_at, panicked: None, copying: 0 };
     PROCS_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     vault_spawned(objects);
     // Grants page: the handle table, the count, then the tokens in slot order (or the count and the tokens on the pages after it, `tokens`). Then the code, then the input.

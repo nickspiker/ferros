@@ -653,7 +653,7 @@ pub mod gpu {
     pub const SURFACES_PA: u64 = 0xCA00_0000;
     /// The reply's status bytes past [status][µs u32] when the job reached outside the client's memory (status `OUTSIDE`): [the GPU address u64][the GPU MMU's fault status u32].
     pub const OUTSIDE: u8 = 4;
-    /// Status 5: a kist's job on a production build (its GPU code is unchecked: development builds only, until the checked kernel form).
+    /// Status 5: a kist's job on a production build with no warrant of the ferros key (its GPU code is unchecked; a warranted kist's runs, as its native code does, since 2026-12-08).
     pub const UNCHECKED: u8 = 5;
 
     /// A kist's GPU grants by slot (the kernel's `kist_gpu`; ferros_kist `slots`): with `wants` slots before them (1 to `wants`), the GPU service at `wants + 1`, its block of the layer arena at `wants + 2`, a second surface for a mailbox at `wants + 3`. For a kist that declares only asked rights (`super::kist`), `wants` is `kist::LEADING` plus how many it declares; for a capsule that declares implicit rights too (as every capsule did before 2026-11-12), how many it declares. Each may be an empty slot (none free, or a production build): its token reads as zeros.
@@ -668,13 +668,15 @@ pub mod gpu {
     /// A frame: what a surface's and a GPU block's physical memory comes in (the kernel's frames.rs FRAME), 16 to a surface.
     pub const FRAME: u64 = 1 << 21;
 
-    /// The kernel's stamp ahead of a request on `gpu` (process.rs `gpu_stamp`): [the caller's epoch u64][flags u8: bit 0 a kist, bit 1 a production build, bit 2 frames follow][n u8][n × (base u64, size u64)], every GPU-reachable region the caller holds, then (bit 2, since 2026-11-12) for each region in a window of frames (`in_window`: a surface, or since 2026-11-13 a GPU block), in order, its frames' physical addresses (u64 each, its size over `FRAME` of them), then (bit 3, since 2026-11-21, the display alone) its view (`View`). The kernel writes it for every call, so the service trusts it and nothing after it.
+    /// The kernel's stamp ahead of a request on `gpu` (process.rs `gpu_stamp`): [the caller's epoch u64][flags u8: bit 0 a kist, bit 1 a production build, bit 2 frames follow, bit 3 the display's view, bit 4 a kist the ferros key vouched for][n u8][n × (base u64, size u64)], every GPU-reachable region the caller holds, then (bit 2, since 2026-11-12) for each region in a window of frames (`in_window`: a surface, or since 2026-11-13 a GPU block), in order, its frames' physical addresses (u64 each, its size over `FRAME` of them), then (bit 3, since 2026-11-21, the display alone) its view (`View`). The kernel writes it for every call, so the service trusts it and nothing after it.
     /// The frames stay in the message's bytes (`frames_of` reads them): a block at the ceiling carries 256, more than a fixed array beside each client is worth.
     #[derive(Clone, Copy)]
     pub struct Stamp<'a> {
         pub epoch: u64,
         pub kist: bool,
         pub production: bool,
+        /// Flags bit 4 (2026-12-08): a kist whose native code launched by the ferros key's rule (its signature or its warrant), whose GPU jobs a production build runs; never set by a kernel before the bit, which reads as not warranted.
+        pub warranted: bool,
         pub n: usize,
         pub regions: [(u64, u64); REGIONS],
         /// The frames' bytes, 8 a frame, in the order of their regions (`frames_of`).
@@ -869,7 +871,7 @@ pub mod gpu {
             if m.len() < end || n > REGIONS {
                 return None;
             }
-            let mut s = Stamp { epoch: u64::from_le_bytes(m[0..8].try_into().unwrap()), kist: m[8] & 1 != 0, production: m[8] & 2 != 0, n, regions: [(0, 0); REGIONS], frames: &[], view: None };
+            let mut s = Stamp { epoch: u64::from_le_bytes(m[0..8].try_into().unwrap()), kist: m[8] & 1 != 0, production: m[8] & 2 != 0, warranted: m[8] & 16 != 0, n, regions: [(0, 0); REGIONS], frames: &[], view: None };
             for k in 0..s.n {
                 let at = 10 + 16 * k;
                 s.regions[k] = (u64::from_le_bytes(m[at..at + 8].try_into().unwrap()), u64::from_le_bytes(m[at + 8..at + 16].try_into().unwrap()));

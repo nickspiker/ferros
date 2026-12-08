@@ -1083,7 +1083,9 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
         };
-        if stamp.kist && stamp.production {
+        // A kist on a production build runs GPU code only when the ferros key vouched for it (the kernel's word, stamp bit 4): unchecked code, as its native code is (the owner, 2026-12-08: "warrants should most def include GPU. We'll work out how to check and mask later.").
+        // A masked or unwarranted kist is refused until GPU code has a checker.
+        if stamp.kist && stamp.production && !stamp.warranted {
             reply[0] = UNCHECKED;
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
