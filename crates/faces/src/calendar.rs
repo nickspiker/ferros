@@ -9,12 +9,12 @@
 //! - **Now** is a radial mark in today's wedge, white with black edges as the tide's now bar.
 //! - **The hole** holds today's day of the month large and the month's number above it, in the person's base, in white on black (numbers, and the civil ones, since other people's dates must match).
 //! - **The names round the outside** (owner, 2026-12-08: "We should be able to curve each letter and wrap day names around the outside so we leave a smidgle of margin, then throw some dates and month names around"): a ring outside the spiral's rim, black, a margin of 2^-5 of the radius inside the circle's edge and the same inside it against the spiral, holds the seven day names, each curved round its wedge's angle letter by letter, every letter turned to the tangent where it stands (`arc`). Full names where the widest fits its wedge's arc with an em to spare, else the three-letter ones, the same cut for all seven.
-//! - **The dates** on the wedges: each wedge of the month ahead (and of the days behind whose band the rim leaves whole enough) carries its day of the month, curved along the middle of its turn's band, in the person's base; the wedge where a month begins carries the month's name after the date ("1 December", or "1 Dec" where the full name does not fit its arc, or the date alone on the tightest inner turn). Each glyph flips the sky under it (as the tide's times do), so a date reads on the day and on the night alike.
+//! - **The dates** on the wedges: each wedge of the month ahead and of the week behind carries its day of the month, curved along the middle of its turn's band, in the person's base; the wedge where a month begins carries the month's name after the date ("1 December", or "1 Dec" where the full name does not fit its arc, or the date alone on the tightest inner turn). Each glyph flips the sky under it (as the tide's times do), so a date reads on the day and on the night alike.
 //! - **Upright on the glass**: a curved run reads clockwise with the letters' tops outward, except where its middle lands in the lower half of the glass (the face's turn on the deck counted in), where it reads counterclockwise with their tops inward, so nothing stands on its head. Today's wedge is at the bottom, so today's name reads that way.
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
-//! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its black disc, then the day names and the dates, then the now mark, the rays, the spiral's line, and the sky under all of it; a glyph that reaches the hole lands nothing there.
+//! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its black disc, then the day names and the ring's black under them, then the dates, then the now mark, the rays, the spiral's line, and the sky under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -326,6 +326,22 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
             }
         });
     }
+    // The ring's black under the names, with the spiral's outermost line's outer half along the rim, composited before the dates (owner, 2026-12-08: "I'd do the same going out. under the days"), so a date on the week behind rolls out under it where its band leaves the rim, and nothing past the circle's edge, which the display trims.
+    for y in 0..d {
+        for x in 0..d {
+            let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+            let rho = sqrtf(dx * dx + dy * dy);
+            if rho > sp.r && rho <= r + 1. {
+                let i = y * d + x;
+                let mut acc = px[i];
+                let cov = band(rho, sp.r - 0.5 * hair, sp.r + 0.5 * hair);
+                if cov > 0. {
+                    acc = under(acc, cover(grey, a16(cov * da)));
+                }
+                px[i] = under(acc, black);
+            }
+        }
+    }
 
     // The sky's colour under a point of the face, linear light: black in the hole, past the rim and without a place.
     let ground = |fx: f32, fy: f32| -> [f32; 3] {
@@ -341,15 +357,12 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
         }
     };
 
-    // The dates on the wedges of the month ahead and the days behind whose band the rim leaves whole enough for them, each curved along the middle of its turn's band, the sky under each glyph flipped; the wedge a month begins in names the month after its date, as long a name as its arc holds.
+    // The dates on the wedges of the month ahead and the week behind, each curved along the middle of its turn's band, the sky under each glyph flipped; the wedge a month begins in names the month after its date, as long a name as its arc holds.
     let size = sp.thick * 0.5;
     for k in -7..(7i64 << TURNS_LOG2) {
         let t_mid = sp.today_start + (k as f64 + 0.5) * DAY;
+        // Centred on its band wherever that is: a day behind today, whose band the rim cuts, rolls out under the ring (owner: "keep the text rendering centered for all so it rolls out the edge rather than trying to fudge it and then make it disappear halfway").
         let (rho, theta) = (sp.radius(t_mid) - 0.5 * sp.thick, sp.angle(t_mid));
-        // A day behind today whose band the rim cuts into the glyphs' half em is left unlabelled.
-        if rho + 0.5 * size > sp.r {
-            continue;
-        }
         let (_, m, dm) = civil(today + k);
         let mut b = [0u8; fmt::OUT];
         let date = fmt::number((dm as i64) << 16, 0, 0, c.base, &mut b);
@@ -394,13 +407,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
                 continue;
             }
             let mut acc = px[i];
-            // The names' ring past the rim: black under the names, the spiral's outermost line's outer half along the rim.
+            // The names' ring past the rim is opaque already (above): every pixel here is on the spiral.
             if rho > sp.r {
-                let cov = band(rho, sp.r - 0.5 * hair, sp.r + 0.5 * hair);
-                if cov > 0. {
-                    acc = under(acc, cover(grey, a16(cov * da)));
-                }
-                px[i] = under(acc, black);
                 continue;
             }
             let theta = {
