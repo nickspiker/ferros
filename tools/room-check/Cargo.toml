@@ -1,0 +1,14 @@
+[package]
+name = "room-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The display's estimate of the room's light on the host: payloads/display/src/room.rs itself, fed the chip's counts as the Pro's console gave them (the quantum of 4, the measured spread), against the 2^7 sum it replaces: a still room, a light switched off, a slow dimming, a gain code step."
+
+# Standalone, outside the ferros workspace's lock.
+[workspace]
+
+[dependencies]
+libm = "0.2"
+# The photopic luminance of a VSF RGB, as the display takes it (ambient.rs `lum`).
+vsf = { path = "../../../vsf", default-features = false }
