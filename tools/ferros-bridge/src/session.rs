@@ -181,17 +181,10 @@ fn join() -> Result<(), String> {
     Ok(())
 }
 
-/// Where the Photon of this user listens (photon storage `runtime_artifact(data_dir, "sock")`, mirrored here until Photon's crates say it for others): the user's runtime directory, `photon`, and the first 8 bytes of BLAKE3 of the data directory's path as Photon names its own file.
+/// Where the Photon of this user listens: fgtw's one rule for the name (`fgtw::bridge::socket`, fgtw fe1f3cf), which Photon binds by.
 /// None when the environment names no runtime directory or no home: Photon then listens somewhere this program does not look.
 fn photon_socket() -> Option<std::path::PathBuf> {
-    let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
-    let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
-        Some(c) => std::path::PathBuf::from(c),
-        None => std::path::PathBuf::from(std::env::var_os("HOME").filter(|d| !d.is_empty())?).join(".config"),
-    };
-    let data = config.join("photon");
-    let h = blake3::hash(data.to_string_lossy().as_bytes());
-    Some(std::path::PathBuf::from(run).join("photon").join(format!("{}.sock", hex(&h.as_bytes()[..8]))))
+    fgtw::bridge::socket()
 }
 
 /// One request document to this user's Photon, and its answer: written whole, the writing half closed (Photon reads to the end), the answer read to its end.
