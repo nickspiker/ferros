@@ -855,6 +855,7 @@ dependencies = [
  "flate2",
  "futures-core",
  "libc",
+ "lz4_flex",
  "nusb",
  "rand",
  "rsa",
