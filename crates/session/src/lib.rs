@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod facts;
 pub mod host;
 pub mod operator;
+pub mod screen;
 pub mod verbs;
 pub mod wire;
 

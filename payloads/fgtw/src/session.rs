@@ -10,6 +10,7 @@
 //! At the lock every session is dropped and its keys overwritten (`session_lock`, fgtw BRIDGE.md section 5).
 
 use crate::{eagle, now_us, Client, Region, NET_BELL};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -61,11 +62,19 @@ pub(crate) struct Sessions {
     restart_after: Option<[u8; 32]>,
     /// Whether the kernel has the gate (a kernel from before 2026-12-07 has none, and the bell is refused).
     gate: bool,
+    /// Documents for peers on the network, oldest first, sent one at a time: the next when Photon Transport says the last was taken or given up on (`net_wait`, its peer and name).
+    /// WHY one at a time: Photon Transport names a peer's transfers in flight by one of 26 letters, and a log or a screen is more pieces than that; sent together, two transfers would share a letter.
+    net_queue: VecDeque<(Addr, Vec<u8>)>,
+    net_wait: Option<(Addr, [u8; 32])>,
+    /// Documents for the host on the cable, oldest first: the kernel holds one at a time (its bell rings when the host has read it).
+    cable_queue: VecDeque<Vec<u8>>,
+    /// A restart asked over the cable: told to the kernel once the cable's queue here is empty, so the answer is in the kernel's hands first.
+    restart_cable: bool,
 }
 
 impl Sessions {
     pub(crate) fn new(me: [u8; 32]) -> Self {
-        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false }
+        Self { end: HostEnd::new(PIECE, me), epoch: None, waiting: None, restart_after: None, gate: false, net_queue: VecDeque::new(), net_wait: None, cable_queue: VecDeque::new(), restart_cable: false }
     }
 }
 
@@ -92,6 +101,10 @@ impl Client {
         self.sessions.epoch = None;
         self.sessions.waiting = None;
         self.sessions.restart_after = None;
+        // What was queued was sealed to sessions that are gone: nothing of it is sent.
+        self.sessions.net_queue.clear();
+        self.sessions.cable_queue.clear();
+        self.sessions.restart_cable = false;
         if n > 0 {
             self.log.put(b"fgtw: session: A#");
             self.log.dec(n as u64);
@@ -134,22 +147,92 @@ impl Client {
         }
     }
 
-    /// Documents to a peer, in order: reliable frames on the network, the kernel's queue for the cable. The last document's name as Photon Transport tracks it.
+    /// Documents to a peer, in order, each queued for its carrier and sent one at a time (`session_net_pump`, `session_cable_pump`). The last document's name as Photon Transport tracks it.
     fn session_out(&mut self, peer: &Peer, docs: Vec<Vec<u8>>) -> Option<[u8; 32]> {
         let mut last = None;
         for d in docs {
             last = Some(*blake3::hash(&d).as_bytes());
             match peer {
-                Peer::Net(to) => {
-                    let out = self.pt.send(*to, d, now_us(), eagle());
-                    self.send_all(out);
-                }
-                Peer::Cable => {
-                    ferros_sys::session::cable_put(&d);
-                }
+                Peer::Net(to) => self.sessions.net_queue.push_back((*to, d)),
+                Peer::Cable => self.sessions.cable_queue.push_back(d),
             }
         }
+        self.session_net_pump();
+        self.session_cable_pump();
         last
+    }
+
+    /// The network's queue: the next document handed to Photon Transport when none is in flight.
+    fn session_net_pump(&mut self) {
+        while self.sessions.net_wait.is_none() {
+            let Some((to, d)) = self.sessions.net_queue.pop_front() else { break };
+            let hash = *blake3::hash(&d).as_bytes();
+            let out = self.pt.send(to, d, now_us(), eagle());
+            // Nothing to send is a document already in flight to that peer (the transport sends a frame once): its word comes under the same name.
+            self.sessions.net_wait = Some((to, hash));
+            self.send_all(out);
+        }
+    }
+
+    /// The cable's queue: each document put while the kernel takes it (one at a time there), and a restart asked over the cable told once the queue is empty. Whether anything was put.
+    fn session_cable_pump(&mut self) -> bool {
+        let mut put = false;
+        while let Some(d) = self.sessions.cable_queue.front() {
+            if !ferros_sys::session::cable_put(d) {
+                break;
+            }
+            self.sessions.cable_queue.pop_front();
+            put = true;
+        }
+        if self.sessions.restart_cable && self.sessions.cable_queue.is_empty() {
+            self.sessions.restart_cable = false;
+            // The kernel restarts once the cable's reader has taken the answer (kernel session.rs `step`).
+            ferros_sys::session::restart();
+        }
+        put
+    }
+
+    /// A line of the flash log, which the person can read afterwards (the kernel names this service as its writer): what a session took of this device, and which device took it.
+    /// The asker is named by its device key's first four bytes: this service keeps no names of the fleet's devices.
+    fn session_kept(&mut self, job: &Job<Peer>, words: &[u8]) {
+        self.log.put(b"session: ");
+        self.log.put(words);
+        self.log.put(b" by device ");
+        self.log.fp(&job.operator);
+        self.log.put(match job.peer() {
+            Peer::Net(_) => b" over the network",
+            Peer::Cable => b" over the cable",
+        });
+        self.log.kept();
+    }
+
+    /// The screen as one VSF visual (ferros_session `screen`): the display's finished frame, taken fresh at this ask (display op 94, which it answers to this service alone), read in the display's replies and encoded here.
+    fn session_screen(&mut self) -> Result<Vec<u8>, &'static [u8]> {
+        let display = ferros_sys::cap(self.log.grants, crate::S_DISPLAY);
+        let mut r = [0u8; 9];
+        // Held by the display until its next pass has the frame.
+        if ferros_sys::call(display, &[94, 0], &mut r) != 9 || r[0] != 0 {
+            return Err(b"the display took no frame (an init or a display from before 2026-12-08, or no room for it)");
+        }
+        let (width, height) = (u16::from_le_bytes([r[5], r[6]]) as usize, u16::from_le_bytes([r[7], r[8]]) as usize);
+        let mut screen = ferros_session::screen::Screen::new(width, height).ok_or(&b"the display named a frame with no pixels"[..])?;
+        let whole = screen.bytes() as u64;
+        let mut buf = alloc::vec![0u8; 1 << 18];
+        let mut req = [0u8; 14];
+        req[0] = 94;
+        req[1] = 1;
+        req[2..6].copy_from_slice(&r[1..5]);
+        let mut at = 0u64;
+        while at < whole {
+            req[6..14].copy_from_slice(&at.to_le_bytes());
+            let n = ferros_sys::call(display, &req, &mut buf);
+            // WHY the checks: the reply is another process's. An empty one is its word that the frame is gone (another take), and a run past the frame's end is refused by `feed`.
+            if n == ferros_sys::ERR || n == 0 || n as usize > buf.len() || !screen.feed(&buf[..n as usize]) {
+                return Err(b"the display's frame came short");
+            }
+            at += n;
+        }
+        screen.document().map_err(|_| &b"the visual did not build"[..])
     }
 
     fn session_said(&mut self, job: &Job<Peer>, words: &[u8]) {
@@ -170,7 +253,7 @@ impl Client {
                 let entries = if job.what == What::Log { LOG_ENTRIES } else { 0 };
                 // One at a time: the kernel builds one document and holds it until it is read.
                 if self.sessions.waiting.is_none() && self.sessions.gate && ferros_sys::session::ask_log(entries) {
-                    self.session_said(&job, if job.what == What::Log { b"asks for the device's log" } else { b"asks for the console" });
+                    self.session_kept(&job, if job.what == What::Log { b"log taken" } else { b"console taken" });
                     self.sessions.waiting = Some(job);
                 } else {
                     self.session_said(&job, b"asked for the log: failed (the kernel refused, or one is being built)");
@@ -185,21 +268,34 @@ impl Client {
                 self.session_out(job.peer(), docs);
             }
             What::Screen => {
-                // The display keeps its screenshot in its own memory and hands it to no process (its op 85 says where only on a development build): until it has an op that does, the verb exists and fails.
-                self.session_said(&job, b"asked for the screen: failed (the display hands its screenshot to no process yet)");
-                let docs = self.sessions.end.answer_blob(&job, None);
+                // The screen is the person's: answered only here, to a session this service verified with the person attested, and a line kept so the person can see it was taken.
+                let doc = match self.session_screen() {
+                    Ok(doc) => {
+                        self.session_kept(&job, b"screen taken");
+                        Some(doc)
+                    }
+                    Err(why) => {
+                        self.session_said(&job, b"asked for the screen: failed");
+                        self.log.put(b"fgtw: session: ");
+                        self.log.put(why);
+                        self.log.line();
+                        None
+                    }
+                };
+                let docs = self.sessions.end.answer_blob(&job, doc.as_deref());
                 self.session_out(job.peer(), docs);
             }
             What::Restart => {
-                self.session_said(&job, b"asks for a restart");
+                self.session_kept(&job, b"restart asked");
                 let docs = self.sessions.end.answer(&job, self.sessions.gate);
                 let sent = self.session_out(job.peer(), docs);
                 match job.peer() {
                     // The answer first: the restart once Photon Transport says the frame was taken, or gave up on it (`session_sent`).
                     Peer::Net(_) => self.sessions.restart_after = sent,
-                    // The kernel restarts once the cable's reader has taken the answer (kernel session.rs `step`).
+                    // Once the answer is in the kernel's hands for the cable's reader (`session_cable_pump`).
                     Peer::Cable => {
-                        ferros_sys::session::restart();
+                        self.sessions.restart_cable = true;
+                        self.session_cable_pump();
                     }
                 }
             }
@@ -208,8 +304,16 @@ impl Client {
         }
     }
 
-    /// Photon Transport's word on a frame (`Event::Sent`): a restart's answer delivered or given up on is the restart.
-    pub(crate) fn session_sent(&mut self, hash: &[u8; 32]) {
+    /// Photon Transport's word on a frame (`Event::Sent`): the next queued document goes; a restart's answer delivered or given up on is the restart.
+    pub(crate) fn session_sent(&mut self, hash: &[u8; 32], ok: bool) {
+        if let Some((to, _)) = self.sessions.net_wait.filter(|(_, h)| h == hash) {
+            self.sessions.net_wait = None;
+            if !ok {
+                // The peer is not answering: the rest of what was queued for it goes nowhere.
+                self.sessions.net_queue.retain(|(a, _)| *a != to);
+            }
+            self.session_net_pump();
+        }
         if self.sessions.restart_after.as_ref() == Some(hash) {
             self.sessions.restart_after = None;
             if !ferros_sys::session::restart() {
@@ -246,7 +350,8 @@ impl Client {
         if !self.sessions.gate {
             return false;
         }
-        let mut busy = false;
+        // What waits for the cable's reader: the next document once the kernel has room for it.
+        let mut busy = self.session_cable_pump();
         // The cable: each document as the kernel holds it, the buffer grown to the length the kernel says when one does not fit.
         let mut buf = alloc::vec![0u8; 1 << 12];
         while let Some(n) = ferros_sys::session::cable_take(&mut buf) {

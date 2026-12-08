@@ -2394,6 +2394,8 @@ mod notify;
 pub use notify::{clear as notes_clear, kind_name as note_kind_name, kist_named as note_kist_named, post_notice as note_post_notice, post_system as note_post_system, report as notes_report};
 pub const CALLER_SETTINGS: u64 = 1 << 8;
 pub const CALLER_KIST: u64 = 1 << 9;
+/// The caller is the identity service: the process named `fgtw` and no kist (a kist is never given that name's standing: the same test SYS_SESSION and the consented unbind make). The display answers its screen op to this bit alone (ferros_sys `CALLER_IDENTITY`).
+pub const CALLER_IDENTITY: u64 = 1 << 13;
 /// The sound classes a kist was granted (`Process::sound`, bits 0 to 2 here as bits 10 to 12: alert, alarm, voice; ferros_sys `CALLER_ALERT` and on).
 pub const CALLER_ALERT: u64 = 1 << 10;
 /// SYS_CALLER x2 = 2's mark: the caller's node in the sound's level tree was written (`sound_node_of`).
@@ -4856,7 +4858,7 @@ pub const CALLER_SURFACE0: u32 = 32;
 fn caller_holds(p: &Process) -> u64 {
     let s0 = crate::cachemap::SURF_VA.0;
     let size = crate::cachemap::SURFACE_SIZE;
-    let mut bits = (p.kist as u64) * CALLER_KIST | (p.sound as u64 & 7) * CALLER_ALERT;
+    let mut bits = (p.kist as u64) * CALLER_KIST | (p.sound as u64 & 7) * CALLER_ALERT | ((!p.kist && p.name.as_slice() == b"fgtw") as u64) * CALLER_IDENTITY;
     for c in &p.cspace {
         match c.object {
             Object::Dma(i) => {
@@ -8550,6 +8552,9 @@ fn el0_trap(f: &mut Frame) -> u64 {
                         Some(m) => m.len() as u64,
                         None => NOTHING,
                     },
+                    // One document at a time toward the host, as the host's Write is held to one: [1] while the last is not read yet; the bell rings when it is (session.rs `to_cable`).
+                    // WHY: a screen is tens of MiB in pieces, and queued whole they would all lie in the kernel's heap until the host read them. PROOF it is needed: the identity service's own queue is in its arc, which grows; the kernel's heap is every process's.
+                    6 if !s.cable_free() => 1,
                     6 => match p.message(f.x[1], f.x[2] as usize) {
                         Some(m) => {
                             s.for_cable(m);

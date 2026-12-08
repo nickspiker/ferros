@@ -440,10 +440,12 @@ async fn run(name: &str, at: Option<std::net::SocketAddr>, out: Option<&str>) ->
             show_facts(&f);
         }
         (What::Screen, Some(doc)) => {
-            // The screen is one VSF visual, the house's image format: written as it came, shown by whatever shows a screencap's file.
-            vsf::verification::read_verified(&doc, None).map_err(|e| format!("the answer is not a whole VSF document: {e}"))?;
+            // The screen is one VSF visual, the document tools/screencap writes (ferros_session `screen`): read here as a viewer reads it, written as it came, and said as screencap says its own (it shows nothing itself; any VSF viewer opens the file).
+            let v = vsf::visual::Visual::read(&doc).map_err(|e| format!("the answer is not a VSF visual: {e:?}"))?;
+            let plane = v.planes.first().ok_or("the visual holds no plane")?;
             let path = out.map(str::to_string).unwrap_or_else(|| format!("target/screen/{:x}.vsf", vsf::eagle_time_oscillations()));
             write_out(&path, &doc)?;
+            println!("{path}: {}x{}, {} bytes, the frame before the panel's present stage", plane.width, plane.height, doc.len());
         }
         (_, None) => return Err("the answer came without its document".into()),
     }

@@ -39,6 +39,7 @@
 //! - 24 `frame wait`: returns once the panel's next frame has started, or after a hundred-and-twentieth of a second when no frame is in flight (a command-mode panel starts a frame only when one is armed); the reply is the frame-start count, u32. A client that draws once per return is locked to the panel's refresh: it reads its input right after a frame starts and its update is ready for the next one (the map, while a finger is down).
 //! - 73 `puck bind [count u8][count x (developer 32, option 32)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
 //! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving paper.
+//! - 94 `screen` (2026-12-08, docs/FLEET-SESSION.md "The screen"): the finished frame for a fleet session, the identity service's alone: [94][0] takes one fresh → [0][number u32][width u16][height u16]; [94][1][number u32][byte u64] → its bytes from there on.
 //! - 90 `puck drag [scene index u8][x u16][y u16][phase u8]`: a finger dragged on the centred puck's circle (phase 0 where it landed, 1 each frame it moves, 2 where it lifted), passed thru to the puck's held watch in the face's own frame as op 74's taps are (puck.rs `drag`); the system's alone.
 //! The scene is retained here so a frame costs the client three numbers rather than one call per circle: nothing on the map ever moves, so between scene changes only the camera does.
 //! fluor's order holds inside a frame: what a client sends first is on top.
@@ -5523,6 +5524,53 @@ static OFFER_GEN: AtomicU32 = AtomicU32::new(0);
 const OFFER_NONE: u8 = 0;
 const OFFER_SHOT: u8 = 1;
 
+/// The screen for a fleet session (op 94, docs/FLEET-SESSION.md "The screen"): asked by the identity service for a verified session of the person's own fleet, taken at the next pass's top as op 30 takes one.
+/// A frame of its own, never the offer's: a screen taken from afar does not replace what the person holds for a paste.
+/// `SCREEN_WANT` is set by the receive thread once `SCREEN_TOK` holds the asker's reply token, and cleared by the render thread once it has answered it: one ask at a time.
+static SCREEN_WANT: AtomicBool = AtomicBool::new(false);
+static mut SCREEN_TOK: [u8; 32] = [0; 32];
+/// The session's frame as the offer's is kept (working values, a u64 a pixel, the screen's width × height, rows top first): `SCREEN_AT` its address (0 none yet; its room grown in the arc at the first ask and used again by every later one), `SCREEN_GEN` a count of frames taken, which a read names so it never reads another take's bytes.
+static SCREEN_AT: AtomicU64 = AtomicU64::new(0);
+static SCREEN_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// The frame op 30 just made (`PLANE`) kept as the session's (`SCREEN_AT`). The answer to the ask: [0][number u32][width u16][height u16], or [4] when the arc refused the room.
+fn screen_keep(width: usize, height: usize, grants: u64) -> [u8; 9] {
+    let mut l = Log { grants, buf: [0; 256], n: 0 };
+    let words = width * height;
+    let mut at = SCREEN_AT.load(Ordering::Acquire) as usize;
+    let mut r = [0u8; 9];
+    if at == 0 {
+        match ferros_sys::arc::grow(words * 8) {
+            Ok((_, was)) => at = ferros_sys::arc_base() as usize + was,
+            Err(why) => {
+                l.s(b"display: a session's screen not taken: the arc refused its room (why ");
+                l.dec(why);
+                l.s(b")\n");
+                l.flush();
+                r[0] = 4;
+                return r;
+            }
+        }
+        SCREEN_AT.store(at as u64, Ordering::Release);
+    }
+    // SAFETY: `at` is the start of `words` u64s this process grew its arc by (above, or at an earlier ask), held by nothing else, as the offer's room is (`offer_keep`).
+    let to = unsafe { core::slice::from_raw_parts_mut(at as *mut u64, words) };
+    to.copy_from_slice(plane_image(width, height));
+    let g = SCREEN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    l.s(b"display: the screen taken for a fleet session, number ");
+    l.dec(g as u64);
+    l.s(b", ");
+    l.dec(width as u64);
+    l.s(b" x ");
+    l.dec(height as u64);
+    l.s(b" working values\n");
+    l.flush();
+    r[1..5].copy_from_slice(&g.to_le_bytes());
+    r[5..7].copy_from_slice(&(width as u16).to_le_bytes());
+    r[7..9].copy_from_slice(&(height as u16).to_le_bytes());
+    r
+}
+
 /// The frame op 30 just made (`PLANE`) kept as the offer (`OFFER_AT`), replacing the one before; its room grown in the arc the first time. Said on the console with where it came from. False when the arc refused the room (past the ceiling, or the pool out of frames): no offer is made and the one before stays.
 fn offer_keep(width: usize, height: usize, grants: u64, from: &[u8]) -> bool {
     let mut l = Log { grants, buf: [0; 256], n: 0 };
@@ -9203,6 +9251,41 @@ extern "C" fn receive(grants: u64) -> ! {
             front::watch(u32::from_le_bytes(m[1..5].try_into().unwrap()), &tok);
             continue;
         }
+        // 94 `screen`: the screen for a fleet session (docs/FLEET-SESSION.md "The screen"). The identity service's alone, by the kernel's word (`CALLER_IDENTITY`: the process named `fgtw` and no kist): [4] (`NOT_YOURS`) from any other caller, on every build.
+        // [94][0] → [0][number u32][width u16][height u16]: a frame taken fresh at the render thread's next pass, as op 30 takes one, and kept for the reads; answered once it is kept (the call is held until then), [4] when one ask is already held or the arc refused the room.
+        // [94][1][number u32][byte u64] → that frame's bytes from `byte` on (little-endian u64 working values, rows top first), as many as one reply carries (2^18), and none at its end; an empty reply for a number that is not the frame kept.
+        if op == 94 {
+            if caller_of(&tok) & ferros_sys::CALLER_IDENTITY == 0 {
+                ferros_sys::reply(&tok, &[NOT_YOURS]);
+            } else if n >= 2 && m[1] == 0 {
+                if SCREEN_WANT.load(Ordering::Acquire) {
+                    ferros_sys::reply(&tok, &[4]);
+                } else {
+                    // The token first, then the flag the render thread reads it behind.
+                    unsafe { SCREEN_TOK = tok };
+                    SCREEN_WANT.store(true, Ordering::Release);
+                    ring_bell();
+                }
+            } else if n >= 14 && m[1] == 1 {
+                let number = u32::from_le_bytes(m[2..6].try_into().unwrap());
+                let byte = u64::from_le_bytes(m[6..14].try_into().unwrap());
+                let (w, ht) = unsafe { SCREEN_WH };
+                let whole = w as u64 * ht as u64 * 8;
+                let at = SCREEN_AT.load(Ordering::Acquire);
+                // WHY the checks: the number and the place are another process's words. PROOF they are needed: a place past the frame's end would read past the room this process grew for it.
+                if at == 0 || number != SCREEN_GEN.load(Ordering::Acquire) || byte >= whole {
+                    ferros_sys::reply(&tok, &[]);
+                } else {
+                    let rest = whole - byte;
+                    let len = if rest > 1 << 18 { 1 << 18 } else { rest as usize };
+                    // SAFETY: [at + byte, at + byte + len) lies inside the frame's room (`byte` < `whole`, `len` at most what is left of it).
+                    ferros_sys::reply(&tok, unsafe { core::slice::from_raw_parts((at + byte) as *const u8, len) });
+                }
+            } else {
+                ferros_sys::reply(&tok, &[4]);
+            }
+            continue;
+        }
         // 84 `shot` → [0]: a screenshot (WINDOWS.md "Screenshot"; owner, 2026-11-18: "screenshot is the two finger slide"), taken at the render thread's next pass as op 30 takes one and kept as the offer (`offer_keep`). The system's alone: [4] (`NOT_YOURS`) from another caller, so no kist can make one.
         if op == 84 {
             if system(h) {
@@ -12163,6 +12246,15 @@ fn server(grants: u64) -> ! {
             if kept && !quick_shot {
                 degauss = Some(Degauss::new());
             }
+        }
+        // The screen for a fleet session (op 94): taken as the screenshot above is, kept in its own frame, and its asker answered.
+        if SCREEN_WANT.load(Ordering::Acquire) {
+            let mut out = [0u8; 16];
+            handle(&[30], &mut out);
+            let r = screen_keep(width, height, grants);
+            let tok = unsafe { SCREEN_TOK };
+            SCREEN_WANT.store(false, Ordering::Release);
+            ferros_sys::reply(&tok, &r);
         }
         // Clients first: every request the receive thread has queued, oldest first. The slot is copied out and released before it is run, so the receive thread can refill it meanwhile.
         loop {

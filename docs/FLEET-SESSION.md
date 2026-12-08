@@ -2,6 +2,7 @@
 
 Status, 2026-12-08: the first slice is in code and tested on the host only ("The first slice" below): a computer as an origin, a ferros device with its person attested as the far device, the cable and the LAN as carriers, the verbs offers, log, console, facts, screen and restart.
 Sections 0 to 6 are the design as proposed on 2026-12-07, kept; where the owner's answers or the build changed something, the section says so.
+The screen followed the same day ("The screen").
 Not built: the anchor, the locked mode, the WAN, updates and stows and settings as session ops, the person's sealed things, and any closing of what a bare cable does today.
 It is the first slice of PORTAL.md ("a request signed by a device ... the portal replays the chain"), with one rule added: the asker must be attested now.
 Its precedent is AUTH.md "Locate (plan)": a locked device keeps the fleet's public keys from its bind and acts on a request only when it carries the fleet's signature.
@@ -196,7 +197,7 @@ The answers are in his words, dated; a reading that is not his is marked as one.
 **Open after the first slice** (each blocks the step named):
 - 5, which key travels (the person's sealed things).
 - 8, the computer's key file: where, and sealed under what (before the installer window attests; the bridge works as it is).
-- The screen: the display holds the frame and hands it to no service on a production build; an op of the display's for the identity service, and the grant, are the display's owner's to add (the screen verb answers "failed" on a device until then).
+- The screen's look: the visual is the frame before the present stage and carries none of the present's parameters ("The screen" says why); whether a visual should carry them, and as what fields, is a decision on VSF's visual.
 - Whether a refusal should say why. As built the far device answers a hello it refuses with an unsigned reason (nobody attested, not a member, locked out): useful to the person at the bridge, and it tells a stranger with a network path that a ferros identity service is there and whether somebody is attested. A silent drop is the alternative.
 - Which device, on a carrier that does not say: as built the far device answers "which device is this?" with its device key (public, in the chain) to anyone, attested or not.
 - The log's personal entries: the session's log is the document the door's op 14 answers, the ledger's personal entries left out. An attested origin of the same person could be given them; not decided.
@@ -208,7 +209,7 @@ Changed on 2026-12-08 to the owner's priority (2026-12-07: "First actual priorit
 Each step is tested before the next.
 0. **The first slice (built, host tested, not run on a device):** a computer as an origin, a far device with its person attested, the cable and the LAN as carriers, the verbs offers, log, console, facts, screen, restart. Both ends attested, so no anchor and no locked mode.
 1. **The first slice on a device:** the test in "The first slice", on the cable and on the LAN, on a production build.
-2. **The screen:** the display's op for the identity service.
+2. **The screen** (built 2026-12-08, host tested, not run on a device): "The screen" below.
 3. **The WAN:** the meeting place, IPv6 direct and the IPv4 punch, measured on the carriers; then the plain relay ("The WAN").
 4. **The anchor**, written at the bind and at each adopt. Host tests: a previous owner's chain refused, a cut chain refused, an older fan-out refused, a newer epoch taken on its rotator's signature, an unbind or a shred ending it.
 5. **The locked mode:** the identity service at boot, `ip`'s one exception; the log read from a locked far device; the kernel's gate then takes "a verified session" in place of "a person present".
@@ -257,7 +258,7 @@ One session a carrier peer: a new hello from a peer replaces the one it had, and
 | 3 | a restart, only while a person is present; made by the service loop, after the cable's reader took the answer when the session came by the cable |
 | 4 [buffer, length] | this kernel's commit, the slot booted, the running program set's id |
 | 5 [buffer, length] | the oldest document a host sent over the cable |
-| 6 [buffer, length] | a document for the host on the cable |
+| 6 [buffer, length] | a document for the host on the cable, one at a time: refused while the last is not read, the bell rung when it is |
 In this slice both ends are attested, so the log and the restart keep "a person present", the gate door op 14 has; step 5 is where a verified session alone opens them.
 
 **The cable as a carrier.** One PT capability, `ferros.fleet.session`, answered by a production build too. Write: one document to the identity service ([1] no identity service runs, [2] the last document is not taken yet). Read: held until the service has a document for the host, or `STILL` at the end of a lease, and read again. The kernel passes bytes and reads none. No existing command of the cable changed: the reboot, the plain DIAG, the door and its op 14, the update ops are as they were.
@@ -269,7 +270,7 @@ In this slice both ends are attested, so the log and the restart keep "a person 
 | log | fleet | the `device_log` document (FLASHER.md "The device's own log"): console and every ledger entry the kernel's room for it holds, personal entries left out |
 | console | ferros | the same document with no ledger entries |
 | facts | ferros | a `device_facts` document: the kernel's commit, the board, the slot, the program set, time up, whether a person is present, and what else the identity service can see; a fact it cannot see is absent, never guessed |
-| screen | ferros | the screen as one VSF visual. **On a device today: failed** (the display hands its frame to no service; the row and the bridge's side are built, tested on the host with a stand-in document) |
+| screen | ferros | the screen as one VSF visual, taken fresh at the ask ("The screen" below) |
 | restart | fleet | done, then the device restarts |
 fgtw's own list has offers, log and restart; console, screen and facts are rows under ferros's own domain until fgtw's list has them.
 
@@ -278,7 +279,7 @@ fgtw's own list has offers, log and restart; console, screen and facts are rows 
 - `ferros-bridge session <offers|log|console|facts|screen|restart> [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]`: asks for the handle, opens the fleet key, takes the first carrier that answers (a device on the cable; else the first beacon of this fleet on the LAN; `--at` names an address and skips both), opens a session, asks, shows the answer (and writes the document to `out.vsf` when named; the screen is always written), and ends.
 - It needs fgtw.org at each start (the chain and the fan-out); a computer with no network opens no session, cable or not.
 
-**Tested on the host** (crates/session, 20 tests, real chain, real signed fan-out, keys made in the test): every verb answers; a failed verb; a verb outside the table; a device not in the chain; a member on an older epoch after a rotation, refused until it attests again; a locked-out member; a replayed request; a replayed hello; a wrong count; after the origin's lock; after the far device's lock; an answer altered on the wire; a blob altered on the wire; pieces in any order; a piece that lies about the whole; a hello good only at the device it names; a session replaced; and a session over the address a punch proved between two homes (below).
+**Tested on the host** (crates/session, 22 tests, real chain, real signed fan-out, keys made in the test): every verb answers; a failed verb; a verb outside the table; a device not in the chain; a member on an older epoch after a rotation, refused until it attests again; a locked-out member; a replayed request; a replayed hello; a wrong count; after the origin's lock; after the far device's lock; an answer altered on the wire; a blob altered on the wire; pieces in any order; a piece that lies about the whole; a hello good only at the device it names; a session replaced; a session over the address a punch proved between two homes (below); and the screen, a synthetic frame encoded and carried in 2^9 byte pieces, every sample held to the code tools/screencap computes, a short or long frame refused.
 
 **Not tested anywhere:** the kernel's gate, the cable's Write and held Read, the identity service's far end on its real carriers, the bridge's network carrier against a device, `session join` against fgtw.org.
 **To run on a device, in order** (a development build first, then a production one; the computer joined to the fleet first):
@@ -286,10 +287,37 @@ fgtw's own list has offers, log and restart; console, screen and facts are rows 
 1. `session console`, `session log out.vsf` on the cable: the log reads as `ferros-bridge log kept` gives it.
 2. The cable unplugged: `session facts`, then `session facts --at ADDRESS`, on the LAN.
 3. `session log` on the LAN: 2^21 bytes in 2^16 byte pieces thru Photon Transport into the identity service's heap and out; watch its console for a refused transfer.
-4. `session screen`: answers failed, and the device's console says why.
+4. `session screen out.vsf` on the cable, then on the LAN ("The screen" has what to look at).
 5. The device locked (a restart, nobody attested): `session facts` says "nobody is attested on that device".
 6. `session restart` on the cable, then on the LAN: the answer arrives before the device goes.
 7. The existing commands after all of it: `log kept`, `door`, `update status`, `reboot`, each as before.
+
+## The screen (built 2026-12-08; host tested; not run on a device)
+
+The owner named it first (2026-12-07: "Remote screenshot, everything a user might want.").
+
+**What it is.** The document tools/screencap writes, and no other: one VSF visual, one Display plane named `canvas`, VSF RGB, gamma2tanh at 16 bits, planar [3, height, width], titled "ferros screen". One encoder for it, `ferros_session::screen`, whose host test holds every sample to the code screencap computes for that working value.
+
+**Where the frame comes from.** Display op 94, new:
+- `[94][0]` → `[0][number u32][width u16][height u16]`: a frame taken fresh at the render thread's next pass, as op 30 and the helm's screenshot (op 84) take one, and kept in a frame of its own. The call is held until it is kept. It is never the offer (ops 84 and 85): a screen taken from afar does not replace what the person holds for a paste, and shows no degauss.
+- `[94][1][number u32][byte u64]` → the frame's bytes from there on, 2^18 a reply, and an empty reply for a number that is not the frame kept.
+- Answered to the identity service alone, on every build: the display asks the kernel who its caller is, and the kernel's word (`CALLER_IDENTITY`, new) is "the process named `fgtw` and no kist", the test SYS_SESSION's gate makes. Any other caller is answered `[4]`.
+The identity service reads the frame in those replies, encodes the visual, seals it to the session and cuts it into 2^16 byte pieces, as it does the log. No size is fixed anywhere: the frame is the screen's width × height as the display says them.
+
+**The grant.** init gives the identity service `use display` (its grant slot 11; ferros_shell). That is the plain right to call the display, the one every client holds, and nothing wider: no Settings right, no surface, so every system op of the display still refuses it. The identity service makes one call with it, op 94, and shows no window. What makes op 94 the identity service's alone is the display's check of the kernel's word, not the grant.
+
+**What it shows, against the panel.** The frame is the display's finished composition in working values, before the GPU present stage. So it has what every window drew, the corners and the glass, with the headroom above white kept; and it has none of what the present adds for the room and the panel: no adaptation to the room's light (the ambient white point and brightness, the paper mode), no panel transform, no power law, no dither. It looks the same whatever room the device is in, and is not a picture of the panel's look at that moment.
+The present's parameters at that moment are not in the document. vsf's `Visual` has no field for a display's state (its `Capture` is a camera's exposure), and a field invented here would be a format of this repository's own; text is not a place for numbers. For the owner, with VSF: whether a visual carries "as presented" parameters, and as what.
+
+**Privacy.** The screen is the person's. It is answered only to a session the identity service verified, and that needs the person attested on this device (with nobody attested every hello is refused). Each screen taken leaves one line in the flash log, written by the identity service: "session: screen taken by device <the asker's device key, its first four bytes> over the network" (or "over the cable"). The log, the console and a restart leave the same line ("log taken", "console taken", "restart asked"), beside the kernel's own lines for the log and the restart. The asker is named by its key: the identity service keeps no names of the fleet's devices.
+
+**Sending it.** A screen is about 24 MiB on the Pro (A#1344 by A#2992 pixels, three 16 bit samples each), some 370 pieces. Two things changed for that, for the log too:
+- On the network the pieces go one at a time, the next when Photon Transport says the last was taken. Photon Transport names a peer's transfers in flight by one of 26 letters; the log's 32 pieces sent together would already have shared letters, which the first slice did.
+- On the cable the kernel holds one document for the host at a time (SYS_SESSION op 6 refuses the next until the host has read the last, then rings the bell); the rest wait in the identity service's own memory, not the kernel's heap.
+
+**Costs known and not measured.** The identity service does the whole screen inside its one loop: the display's take (one pass), 2^7 reads of the frame, the encoding, the seal. Nothing else of the identity service is answered meanwhile. Its memory while it does: the samples, the packed plane, the document, the sealed blob and the queued pieces, each about the document's size, freed as each step ends; its arc grows for them. The display keeps the session's frame (2^25 bytes on the Pro) from the first screen on, as it keeps the offer's.
+
+**To look at on a device.** `ferros-bridge session screen out.vsf`: the file opens in a VSF viewer as the screen, the right way up, its colours as `screencap`'s of the same moment; the flash log has the "screen taken" line; the helm's screenshot still holds the person's own offer afterwards; how long the identity service's loop was held (its lap lines) and how far its arc grew.
 
 ## The WAN: what fgtw has, what ferros lacks, what must be measured (not built)
 

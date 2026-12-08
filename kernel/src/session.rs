@@ -11,7 +11,7 @@
 //! - 3: a restart, only while a person is present → 0, ERR refused. The service loop resets as it does into a written update.
 //! - 4 [buffer, length]: [this kernel's commit 20][the slot booted u8: 0 a, 1 b, G#FF not known][the running program set's id 32, zeros on the plain names] → its length.
 //! - 5 [buffer, length]: the oldest document a host sent over the cable (PT `ferros.fleet.session` Write) → its length, taken when the buffer holds it and left for a larger buffer when it does not; NOTHING when none waits.
-//! - 6 [buffer, length]: a document for the host on the cable, read there by a held PT Read → 0.
+//! - 6 [buffer, length]: a document for the host on the cable, read there by a held PT Read → 0, or 1 while the last one is not read yet (one at a time; the bell rings when it is).
 //!
 //! In this slice both ends of a session are attested, so the log and the restart keep the gate the door's Read [14] has today, a person present; the locked far device (FLEET-SESSION.md build step 2) is where "a verified session" alone opens them.
 //! Nothing of the cable's existing commands changes: the reboot, the door and the update ops are as they were.
@@ -30,7 +30,7 @@ pub struct State {
     pub from_cable: VecDeque<Vec<u8>>,
     /// Documents from the identity service, oldest first, for the host on the cable.
     to_cable: VecDeque<Vec<u8>>,
-    /// The bell's count: one more at each built document and each document from the cable.
+    /// The bell's count: one more at each built document, each document from the cable and each document the cable's reader took.
     rings: u64,
 }
 
@@ -65,6 +65,11 @@ impl State {
         wake_service();
     }
 
+    /// Whether nothing waits for the host on the cable (op 6 takes one document at a time).
+    pub fn cable_free(&self) -> bool {
+        self.to_cable.is_empty()
+    }
+
     /// Op 6.
     pub fn for_cable(&mut self, doc: Vec<u8>) {
         self.to_cable.push_back(doc);
@@ -91,9 +96,17 @@ pub fn from_cable(doc: &[u8]) {
     });
 }
 
-/// The oldest document for the host on the cable, taken. Takes the kernel lock.
+/// The oldest document for the host on the cable, taken, and the identity service's bell rung: it may put the next. Takes the kernel lock.
 pub fn to_cable() -> Option<Vec<u8>> {
-    crate::process::with_lock(|| state().to_cable.pop_front())
+    crate::process::with_lock(|| {
+        let s = state();
+        let doc = s.to_cable.pop_front();
+        if doc.is_some() {
+            s.rings += 1;
+            crate::process::session_bell(s.rings);
+        }
+        doc
+    })
 }
 
 /// The service loop's pass: a device log asked for is built and its bell rung; a restart asked is taken. Off the kernel lock: the flash log is read under its own.

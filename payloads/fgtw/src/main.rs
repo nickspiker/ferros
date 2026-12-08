@@ -234,6 +234,8 @@ const S_NFC: u64 = 6;
 const S_BT: u64 = 7;
 /// Grant slot 8: the identity unlock right (AUTH.md): the device is bound to the identity when its fleet binds this device, and released when a departure completes.
 const S_UNLOCK: u64 = 8;
+/// Grant slot 11: use display (ferros_shell; docs/FLEET-SESSION.md "The screen"). One call is made with it: the display's op 94, the screen for a verified fleet session (session.rs).
+const S_DISPLAY: u64 = 11;
 
 struct Log {
     grants: u64,
@@ -335,6 +337,12 @@ impl Log {
         self.put(b"\n");
         let mut r = [0u8; 16];
         ferros_sys::call(cap(self.grants, 0), &self.buf, &mut r);
+        self.buf.clear();
+    }
+    /// `line`, kept in the flash log as well (ferros_sys `console_flash`): for the few lines a person must be able to read afterwards.
+    fn kept(&mut self) {
+        self.put(b"\n");
+        ferros_sys::console_flash(self.grants, &self.buf);
         self.buf.clear();
     }
 }
@@ -2402,8 +2410,8 @@ impl Client {
                             }
                             // A departure frame given up on is handed again when its device is next heard (the desktop restarted 14 s before one arrived, and with no retry it never saw it, 2026-11-10); one that arrived is not.
                             self.depart_sent(&to, &hash, ok);
-                            // A restart a fleet session asked: once its answer was taken or given up on.
-                            self.session_sent(&hash);
+                            // The fleet session: its next queued document, and a restart once its answer was taken or given up on.
+                            self.session_sent(&hash, ok);
                             // The add machine's sends the same way (a select, the grown fan-out).
                             self.add_sent(&to, &hash, ok);
                             // A `fanout_req` given up on: fgtw.org at once when every one was.

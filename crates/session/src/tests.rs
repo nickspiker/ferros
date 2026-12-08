@@ -89,13 +89,15 @@ struct Far {
     /// The public bundle of the epoch its own fleet key derives; None with nobody attested on it.
     epoch: Option<KeyBundle>,
     did: Vec<What>,
-    /// Whether the display hands a screen over (it does not on a device yet).
+    /// Whether the display hands a screen over.
     screen: bool,
+    /// The screen it answers with, when a test gives it one (else a stand-in document).
+    shown: Option<Vec<u8>>,
 }
 
 impl Far {
     fn new(key: Keypair, chain: &MembershipBlob, fleet_key: Option<[u8; 32]>, piece: usize) -> Self {
-        Self { end: HostEnd::new(piece, key.public.to_bytes()), key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true }
+        Self { end: HostEnd::new(piece, key.public.to_bytes()), key, chain: chain.clone(), epoch: fleet_key.map(|k| pq::epoch_bundle(&k).public()), did: Vec::new(), screen: true, shown: None }
     }
 
     /// One document from carrier peer `from`: what goes back.
@@ -109,7 +111,7 @@ impl Far {
                 match job.what {
                     What::Log => self.end.answer_blob(&job, Some(&device_log(b"kernel: up\nfgtw: bound\n", 1 << 8))),
                     What::Console => self.end.answer_blob(&job, Some(&device_log(b"kernel: up\n", 0))),
-                    What::Screen => self.end.answer_blob(&job, self.screen.then(|| stand_in("screen_stand_in")).as_deref()),
+                    What::Screen => self.end.answer_blob(&job, self.screen.then(|| self.shown.clone().unwrap_or_else(|| stand_in("screen_stand_in"))).as_deref()),
                     What::Facts => self.end.answer_blob(&job, Some(&facts::document(&the_facts(), Some(fgtw::now_oscillations())).unwrap())),
                     What::Restart => self.end.answer(&job, true),
                     What::Offers => unreachable!("the session answers offers itself"),
@@ -585,4 +587,68 @@ fn a_session_opens_over_the_address_a_punch_proved_between_two_homes() {
     let (verb, _) = verbs::named("log").unwrap();
     let docs = op.ask(&verb, None).unwrap();
     assert!(ferros_ledger::devlog::read(&blob_of(over(&mut op, &mut far, docs))).is_ok());
+}
+
+/// A frame as the display holds one: a u64 a pixel, R, G, B, A at 16 bits from the low end, white at 2^14, rows top first.
+fn synthetic_frame(width: usize, height: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..(width * height) as u64 {
+        // Every channel its own ramp, past white in places (the headroom), alpha opaque.
+        let (r, g, b) = (i * 997 % 40000, i * 613 % 16385, (i * 31 + 7) % 65536);
+        out.extend_from_slice(&(r | g << 16 | b << 32 | 1u64 << 62).to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn the_screen_is_the_visual_screencap_writes_and_rides_the_session_in_pieces() {
+    use crate::screen::Screen;
+    use vsf::colour::convert::delinearize_gamma2tanh_bits_f32;
+    let (w, h) = (37, 23);
+    let frame = synthetic_frame(w, h);
+    // Taken in as the display's replies hand it over: runs that end inside a pixel.
+    let mut screen = Screen::new(w, h).unwrap();
+    assert_eq!(screen.bytes(), frame.len());
+    for run in frame.chunks(1001) {
+        assert!(screen.feed(run));
+    }
+    let doc = screen.document().unwrap();
+
+    // Over the session, a carrier of 2^9 byte pieces, the far device answering with this very document.
+    let (a, fleet_key, chain, mut far, _) = two_attested(1 << 9);
+    far.shown = Some(doc.clone());
+    let mut op = opened(&a, &fleet_key, &chain, &mut far, 1 << 9);
+    let got = blob_of(ask(&mut op, &mut far, "screen"));
+    assert_eq!(got, doc);
+    assert_eq!(far.did, [What::Screen]);
+
+    // Read as any viewer reads it: one Display plane, VSF RGB, gamma2tanh at 16 bits, planar, each sample the code tools/screencap computes for that working value.
+    let v = vsf::visual::Visual::read(&got).unwrap();
+    assert_eq!((v.title.as_str(), v.planes.len()), ("ferros screen", 1));
+    let plane = &v.planes[0];
+    assert_eq!((plane.width, plane.height, plane.name.as_str()), (w, h, "canvas"));
+    let packed = plane.packed_samples().unwrap();
+    assert_eq!((packed.bit_depth, packed.shape.as_slice()), (16, &[3, h, w][..]));
+    let samples = packed.unpack().into_u64();
+    for i in 0..w * h {
+        let p = u64::from_le_bytes(frame[i * 8..i * 8 + 8].try_into().unwrap());
+        for c in 0..3 {
+            let x = (p >> (16 * c)) as u16 as f32 / 16384.;
+            assert_eq!(samples[c * w * h + i], delinearize_gamma2tanh_bits_f32(x * x, 16) as u64, "pixel {i} channel {c}");
+        }
+    }
+}
+
+#[test]
+fn a_frame_that_comes_short_or_long_is_no_screen() {
+    use crate::screen::Screen;
+    let frame = synthetic_frame(4, 4);
+    let mut short = Screen::new(4, 4).unwrap();
+    assert!(short.feed(&frame[..frame.len() - 3]));
+    assert!(short.document().is_err());
+    let mut long = Screen::new(4, 4).unwrap();
+    assert!(long.feed(&frame));
+    assert!(!long.feed(&[0]));
+    assert!(Screen::new(0, 9).is_none());
+    assert!(Screen::new(usize::MAX, 2).is_none());
 }

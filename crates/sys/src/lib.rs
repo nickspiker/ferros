@@ -1904,7 +1904,7 @@ pub mod session {
         let r = svc(nr::SESSION, 5, off(buf.as_mut_ptr()), buf.len() as u64, 0, 0);
         (r != ERR && r != NOTHING).then_some(r as usize)
     }
-    /// A document for the host on the cable. False when refused.
+    /// A document for the host on the cable. False when refused, or while the last one is not read yet (one at a time: the session's bell rings when the host has read it; a kernel from before 2026-12-08 took any number).
     pub fn cable_put(doc: &[u8]) -> bool {
         svc(nr::SESSION, 6, off(doc.as_ptr()), doc.len() as u64, 0, 0) == 0
     }
@@ -2964,6 +2964,8 @@ pub const CALLER_KIST: u64 = 1 << 9;
 pub const CALLER_ALERT: u64 = 1 << 10;
 pub const CALLER_ALARM: u64 = 1 << 11;
 pub const CALLER_VOICE: u64 = 1 << 12;
+/// `caller`'s answer: the caller is the identity service, the process named `fgtw` and no kist (2026-12-08; the kernel's word, as SYS_SESSION's gate): the display hands its screen to this caller alone (display op 94, docs/FLEET-SESSION.md "The screen"). A kernel from before never sets it.
+pub const CALLER_IDENTITY: u64 = 1 << 13;
 /// `caller`'s answer: bit `CALLER_SURFACE0 + k` for surface slot k (bits 32 to 47 since 2026-11-12, sixteen slots; bits 0 to 3 for four surfaces before, which the kernel still sets for slots 0 to 3).
 pub const CALLER_SURFACE0: u32 = 32;
 
