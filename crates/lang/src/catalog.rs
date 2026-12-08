@@ -898,6 +898,11 @@ messages! {
     TypePassphrase,
     /// The same for a network remembered: its passphrase typed again.
     NewPassphrase,
+    /// A network's view (2026-12-07): its one Connect button, greyed until the network can be joined; its passphrase row, which opens the keyboard, and whether one is typed (a remembered network's row says `KeptTag`).
+    Connect,
+    Passphrase,
+    PassphraseTyped,
+    PassphraseNotTyped,
     /// A remembered network's button, and its first tap (two taps forget it).
     Forget,
     TapAgainForget,

@@ -3085,8 +3085,8 @@ impl Ahau {
         (o[0], (name, 0))
     }
 
-    /// Enter on a WiFi network's passphrase (kind 4, the WiFi page's picker): the network named and the passphrase typed handed to the WiFi driver (pcie1 JOIN; joined to another, it leaves that one for this), which keeps them and joins. The request's bytes and the text wiped at once: the passphrase passes thru neither the identity service nor the map, and is never written anywhere but the driver's vault entry.
-    /// Taken, the keyboard goes (op 15 [0]) and the WiFi page shows how the join goes; refused, the reason on the status line and the keyboard stays.
+    /// Enter on a WiFi network's passphrase (kind 4, the WiFi page's picker): the network named and the passphrase typed handed to the WiFi driver to hold (pcie1 HOLD, op 14: in its memory only, for that network), so typing does not join (owner, 2026-12-07: "a greyed out connect button, unless it's unsecured or you typed the phrasey thing"; until then this was JOIN, and enter joined). The network's view then says a passphrase is typed and its Connect button asks the join with it; the driver writes it to its vault entry only then. The request's bytes and the text wiped at once: the passphrase passes thru neither the identity service nor the map.
+    /// Taken, the keyboard goes (op 15 [0]) and the WiFi page shows the network's view again; refused, the reason on the status line and the keyboard stays. A driver from before 2026-12-07 answers HOLD with nothing, read as not answering: store the two together.
     fn wifi_enter(&mut self) {
         let (name, n) = self.pick;
         let pass = &self.handle[..self.len];
@@ -3095,7 +3095,7 @@ impl Ahau {
             return;
         }
         let mut q = [0u8; 2 + 32 + 63];
-        q[0] = 5;
+        q[0] = 14;
         q[1] = n as u8;
         q[2..2 + n].copy_from_slice(&name[..n]);
         q[2 + n..2 + n + pass.len()].copy_from_slice(pass);
@@ -3108,12 +3108,10 @@ impl Ahau {
         match (r, out[0]) {
             (r, _) if r == ferros_sys::ERR || r == 0 => self.status(tx(ferros_lang::Msg::WifiNotAnswering).as_str()),
             (_, 0) => {
-                console(self.grants, b"ahau: a WiFi passphrase handed to the WiFi driver; the text wiped\n");
+                console(self.grants, b"ahau: a WiFi passphrase handed to the WiFi driver to hold; the text wiped\n");
                 self.end_words(true);
             }
             (_, 1) => self.status(sx(ferros_lang::Say::PassphraseLength { min: 8, max: 63 }).as_str()),
-            // A driver from before 2026-11-18 joins no other network while joined.
-            (_, 3) => self.status(tx(ferros_lang::Msg::AlreadyOnNetwork).as_str()),
             _ => self.status(tx(ferros_lang::Msg::CouldNotKeepNetwork).as_str()),
         }
     }

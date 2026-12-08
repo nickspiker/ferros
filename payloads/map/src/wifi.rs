@@ -2,7 +2,8 @@
 //! A network picked has a view of its own in the lists' place (owner, 2026-12-07: "let's make each SSID an entry that you tap on ... once you do it brings you to details with only that network and about that SSID"): its measures as numbers (never bars) and its buttons, Back (its button, or the helm's) the way to the lists again.
 //! It is the WiFi link's page, under its switch: the page the radios corner's WiFi circle opens (dragged toward the centre, WINDOWS.md "The corners": "Top right, the radios: connections, WiFi join") and the one Settings and Connections reach.
 //! The list comes from a thread holding the driver's NETS (payloads/pcie1 op 12) while the page shows, answered as networks are found; forgetting and joining a remembered network go thru a second thread, so the page never waits on the driver.
-//! The passphrase is typed on the attest screen's keyboard (ahau), asked for thru the identity service's words (fgtw op 15 [4, name]) as the People and Fleet pages ask for theirs, and ahau hands it straight to the driver: it never passes thru the map.
+//! The passphrase is typed on the attest screen's keyboard (ahau), asked for thru the identity service's words (fgtw op 15 [4, name]) as the People and Fleet pages ask for theirs, and ahau hands it straight to the driver to hold (pcie1 op 14 HOLD): it never passes thru the map, which reads only the list's flag that one is held.
+//! The view's one Connect button (owner, 2026-12-07: "a greyed out connect button, unless it's unsecured or you typed the phrasey thing") is greyed and takes no tap until the network can be joined, then asks the driver's CONNECT (op 15): the join with what is held, else as remembered.
 
 use super::*;
 use core::sync::atomic::{AtomicU32, AtomicU64};
@@ -27,9 +28,10 @@ static SHOWS: AtomicU64 = AtomicU64::new(0);
 /// The driver's list as the watch thread last had it (NETS's reply after its head), under a sequence count (odd while it is written); length 0: no answer from a driver with NETS.
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static mut COPY: ([u8; LIST], usize) = ([0; LIST], 0);
-/// A request for the driver (FORGET, JOIN KEPT): its bytes, and which request this is (counted); the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered).
+/// The requests for the driver (FORGET, CONNECT, HOLD with no passphrase: a held one let go), oldest first: each its count, its bytes and their length. ASK is the count of the last one asked; the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered), but for a HOLD, whose reply nothing waits for.
+/// A queue, not one slot (until 2026-12-07): a view left right after a Connect asks twice before `asker` wakes, and neither may be lost.
 static ASK: AtomicU64 = AtomicU64::new(0);
-static mut ASK_REQ: ([u8; 2 + 32], usize) = ([0; 2 + 32], 0);
+static ASKS: ferros_heap::SpinLock<Vec<(u64, [u8; 2 + 32], usize)>> = ferros_heap::SpinLock::new(Vec::new());
 static DONE: AtomicU64 = AtomicU64::new(0);
 
 /// The NETS watch, on a thread of its own: asleep while the page does not show; while it shows, NETS held at the driver until the list changes (a network found, a scan begun or ended, one kept or forgotten), then published, and asked again with the count it gave. A NETS held with nothing new starts the driver's next scan, so it scans only while this page shows.
@@ -87,37 +89,40 @@ fn publish(b: &[u8]) {
     SEQ.fetch_add(1, Ordering::AcqRel);
 }
 
-/// The requests' thread: asleep on ASK; each request called on the driver (CALL_LIVE: a driver that is not serving fails at once) and its reply byte left in DONE.
+/// The requests' thread: asleep on ASK while the queue is empty; each request, oldest first, called on the driver (CALL_LIVE: a driver that is not serving fails at once) and its reply byte left in DONE.
 pub extern "C" fn asker(grants: u64) -> ! {
     use core::sync::atomic::Ordering;
     let svc = cap(grants, S_WLAN);
-    let mut done = 0u64;
     loop {
+        // The count read before the queue is looked at: a request queued after the look has moved it, and the wait returns at once.
         let v = ASK.load(Ordering::Acquire);
-        if v == done {
+        let next = {
+            let mut q = ASKS.lock();
+            if q.is_empty() { None } else { Some(q.remove(0)) }
+        };
+        let Some((w, q, n)) = next else {
             ferros_sys::wait_world(&ASK, v, 0);
             continue;
-        }
-        done = v;
-        let (q, n) = unsafe { *(&raw const ASK_REQ) };
+        };
         let mut r = [0u8; 4];
         let k = if granted(grants) { ferros_sys::call_live(svc, &q[..n], &mut r) } else { ferros_sys::ERR };
         let byte = if k == ferros_sys::ERR || k == ferros_sys::NOTHING || k < 1 { 255 } else { r[0] as u64 };
-        DONE.store(v << 8 | byte, Ordering::Release);
+        if q[0] != 14 {
+            DONE.store(w << 8 | byte, Ordering::Release);
+        }
     }
 }
 
-/// A request handed to `asker`: [op, name length, name].
+/// A request handed to `asker`: [op, name length, name]. Its count. Only the main loop asks.
 fn ask(op: u8, name: &Name) -> u64 {
     use core::sync::atomic::Ordering;
-    unsafe {
-        let q = &mut *(&raw mut ASK_REQ);
-        q.0[0] = op;
-        q.0[1] = name.n as u8;
-        q.0[2..2 + name.n].copy_from_slice(&name.b[..name.n]);
-        q.1 = 2 + name.n;
-    }
-    let w = ASK.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut q = [0u8; 2 + 32];
+    q[0] = op;
+    q[1] = name.n as u8;
+    q[2..2 + name.n].copy_from_slice(&name.b[..name.n]);
+    let w = ASK.load(Ordering::Acquire) + 1;
+    ASKS.lock().push((w, q, 2 + name.n));
+    ASK.store(w, Ordering::Release);
     ferros_sys::wake(&ASK, w);
     w
 }
@@ -163,8 +168,8 @@ pub enum Act {
     Back,
     /// Its passphrase on the keyboard.
     Type,
-    /// A remembered one joined now (JOIN KEPT).
-    Join,
+    /// The join, with the passphrase the driver holds for it, else as remembered (CONNECT).
+    Connect,
     /// Forgotten (two taps).
     Forget,
 }
@@ -199,11 +204,20 @@ pub struct Picker {
     done_seen: u64,
     /// The request asked last (its count, its op, the network), for its reply.
     asked: (u64, u8, Name),
+    /// The driver took the join asked last (CONNECT answered 0): from then the link's facts are that join's, and `wifi_follow` reads them.
+    taken: bool,
 }
 
 impl Picker {
+    /// The network's view let go (Back, the page left, the network forgotten): a passphrase the driver holds for it is let go with it (HOLD with no passphrase; owner, 2026-12-07: typed for that view only), and a forget armed.
+    fn let_go(&mut self) {
+        if let Some(name) = self.pick.take() {
+            ask(14, &name);
+        }
+        self.armed = None;
+    }
     pub fn new() -> Picker {
-        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])) }
+        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])), taken: false }
     }
 }
 
@@ -212,6 +226,7 @@ impl Picker {
 struct Net {
     name: Name,
     rssi: i8,
+    /// SCAN's flags (bit 0 joinable here, bit 1 open, bits 3, 5 and 6 the bands), and bit 7: the driver holds a passphrase typed for it (HOLD).
     flags: u8,
     noise: i8,
     aps: u16,
@@ -281,9 +296,11 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
         let v = if page_shown { SHOWS.fetch_add(1, Ordering::AcqRel) + 1 } else { 0 };
         OPEN.store(v, Ordering::Release);
         ferros_sys::wake(&OPEN, 1);
-        // The network's view and a forget armed are let go with the page, which shows its lists the next time; what the page said stays for its next showing.
-        p.pick = None;
-        p.armed = None;
+        // The network's view, a passphrase held for it and a forget armed are let go with the page, which shows its lists the next time; what the page said stays for its next showing, but for a join under way, which the page no longer follows.
+        p.let_go();
+        if matches!(p.said, Said::Joining(_)) {
+            p.said = Said::Nothing;
+        }
         dirty = true;
     }
     let s0 = SEQ.load(Ordering::Acquire);
@@ -297,6 +314,13 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
             if p.next != p.list {
                 core::mem::swap(&mut p.list, &mut p.next);
                 dirty = true;
+                match p.said {
+                    // The passphrase asked of the keyboard is held by the driver now: the view's row says it is typed.
+                    Said::Typing(name) if parse(&p.list).is_some_and(|(_, nets, _)| nets.iter().any(|n| n.name == name && n.flags >> 7 & 1 != 0)) => p.said = Said::Nothing,
+                    // The driver went while it joined (no list): the join is not followed further.
+                    Said::Joining(_) if p.list.is_empty() => p.said = Said::Refused(Msg::WifiNotAnswering),
+                    _ => {}
+                }
             }
         }
     }
@@ -307,12 +331,17 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
         if d >> 8 == count {
             let r = d & 0xFF;
             p.said = match (op, r) {
-                (13, 0) => Said::Joining(name),
-                (13, 1) => Said::Refused(Msg::NotRemembered),
+                (15, 0) => {
+                    p.taken = true;
+                    Said::Joining(name)
+                }
+                // Nothing to join it with: the passphrase held went with a driver restarted since, and the network is not remembered.
+                (15, 1) => Said::Refused(Msg::NotRemembered),
+                (15, 2) => Said::Refused(Msg::CouldNotKeepNetwork),
                 // Forgotten: its view closes to the lists, at their top, which say so.
                 (11, 0) => {
                     if p.pick == Some(name) {
-                        p.pick = None;
+                        p.let_go();
                         map.scroll = 0;
                     }
                     Said::Forgot(name)
@@ -343,17 +372,16 @@ impl Map {
         match act {
             // A row: that network's view, at its top. WHY `picked` may be None: the rows are the driver's list, read again between the draw that made this choice and the tap, so a row the tap names may be gone; the lists stay then.
             Act::Pick(_) | Act::Kept(_) => {
+                p.let_go();
                 p.pick = picked;
-                p.armed = None;
                 self.scroll = 0;
             }
             // Back: the lists, at their top.
             Act::Back => {
-                p.pick = None;
-                p.armed = None;
+                p.let_go();
                 self.scroll = 0;
             }
-            // Its passphrase asked of the keyboard (the identity service's words, kind 4); the keyboard hands it to the driver.
+            // Its passphrase asked of the keyboard (the identity service's words, kind 4); the keyboard hands it to the driver to hold, and the list then says one is held.
             Act::Type => {
                 if let Some(name) = p.pick {
                     let mut m = [0u8; 3 + 32];
@@ -366,10 +394,12 @@ impl Map {
                     p.armed = None;
                 }
             }
-            Act::Join => {
+            // The join asked (the button takes this tap only while the network can be joined, `wifi_rows`); its outcome is followed once the driver has taken it (`taken`).
+            Act::Connect => {
                 if let Some(name) = p.pick {
-                    let w = ask(13, &name);
-                    p.asked = (w, 13, name);
+                    let w = ask(15, &name);
+                    p.asked = (w, 15, name);
+                    p.taken = false;
                     p.said = Said::Joining(name);
                     p.armed = None;
                 }
@@ -389,30 +419,25 @@ impl Map {
         }
     }
 
-    /// How a join the page started goes, read from the WiFi link's facts and its detail (the network joined): STATE 2 with this network's name joined, the driver's JOIN measure 1 to 3 failed, another network's name joined instead failed. Read as the page draws, which its link's bell brings.
+    /// How a join the page asked goes, read from the WiFi link's facts and its detail (the network joined): STATE 2 with this network's name joined, the driver's JOIN measure 1 to 3 failed, another network's name joined instead failed. Read as the page draws, which its link's bell brings, and only once the driver has taken the request (`taken`: it publishes the join under way before it answers, so nothing read after is an earlier join's).
     fn wifi_follow(&mut self) {
-        let name = match self.wifi.said {
-            Said::Typing(n) | Said::Joining(n) => n,
-            _ => return,
-        };
+        let Said::Joining(name) = self.wifi.said else { return };
+        if !self.wifi.taken {
+            return;
+        }
         let f = ferros_sys::facts();
         // The WiFi link's measures: facts 41 to 48 (33 + 8 × link 1).
         let wifi = |kind: u16| f.0[41..49].iter().filter_map(|&m| ferros_sys::measure_of(m)).find(|m| m.0 == kind).map(|m| m.1);
         let (state, join) = (wifi(ferros_sys::measure::STATE), wifi(ferros_sys::measure::JOIN));
-        let typing = matches!(self.wifi.said, Said::Typing(_));
-        if typing && join == Some(0) {
-            self.wifi.said = Said::Joining(name);
-            return;
-        }
-        if let (false, Some(o @ 1..=3)) = (typing, join) {
+        if let Some(o @ 1..=3) = join {
             self.wifi.said = Said::Failed(name, o);
             return;
         }
         if state == Some(2) {
             match self.wifi_joined() {
                 Some(j) if j == name => self.wifi.said = Said::Joined(name),
-                Some(_) if !typing => self.wifi.said = Said::Failed(name, 0),
-                _ => {}
+                Some(_) => self.wifi.said = Said::Failed(name, 0),
+                None => {}
             }
         }
     }
@@ -527,17 +552,25 @@ impl Map {
             sh.chevron(b, y0);
             sh.tap(m, y0 - uu(2, 1), y0 + uu(1, 1), Choice::Wifi(a));
         };
-        // A button: the page's (sheet.rs colours): the family's control colour, the theme's plain fill while a finger is down on it or while armed.
-        let button = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, armed: bool, a: Act| {
+        // A button: the page's (sheet.rs colours): the family's control colour, the theme's plain fill while a finger is down on it or while armed. With no act it is greyed, as the Deck page's disabled pill: the card's own fill, a dim edge and label, and no row among the taps.
+        let button = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, armed: bool, a: Option<Act>| {
             place(b, *y);
             if !seen(*y) {
                 *y += uu(3, 1);
                 return;
             }
-            let plain = ferros_sys::theme::current().button[0];
-            let down = armed || m.pressed == Some(Choice::Wifi(a));
-            b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), [if down { plain } else { sh.look.control }, sh.look.rim, sh.look.ground, white()], t);
-            sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), Choice::Wifi(a));
+            let look = match a {
+                Some(a) => {
+                    let plain = ferros_sys::theme::current().button[0];
+                    let down = armed || m.pressed == Some(Choice::Wifi(a));
+                    [if down { plain } else { sh.look.control }, sh.look.rim, sh.look.ground, white()]
+                }
+                None => [sh.look.card, dim(), dim(), dim()],
+            };
+            b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), look, t);
+            if let Some(a) = a {
+                sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), Choice::Wifi(a));
+            }
             *y += uu(3, 1);
         };
         let measure = |kind: u16, v: i64| {
@@ -578,7 +611,7 @@ impl Map {
             let k = kept.iter().find(|k| k.name == name);
             let now = k.is_some_and(|k| k.now);
             // Back a card of its own (the Deck page's card likewise); the helm's Back does the same (`back_step`).
-            button(self, b, y, tr(Msg::Back), false, Act::Back);
+            button(self, b, y, tr(Msg::Back), false, Some(Act::Back));
             heading(b, y, name.line().as_str());
             if let Some(l) = &said {
                 words(b, y, white(), l.as_str());
@@ -649,19 +682,29 @@ impl Map {
                 }
                 fact(b, y, tr(Msg::LastJoined), when.as_str());
             }
-            // Its buttons, a card of their own: joined already none but forget; in range, WPA2-PSK and remembered, join and a new passphrase; in range and WPA2-PSK, its passphrase; in range and anything else, why not. A remembered one can be forgotten (two taps), in range or not.
+            // Its passphrase and its buttons, a card of their own.
             sh.close(b, y);
-            if n.is_some() && joinable && !now && k.is_some() {
-                button(self, b, y, tr(Msg::Join), false, Act::Join);
-                button(self, b, y, tr(Msg::NewPassphrase), false, Act::Type);
-            } else if n.is_some() && joinable && !now {
-                button(self, b, y, tr(Msg::TypePassphrase), false, Act::Type);
-            } else if n.is_some() && !joinable {
-                words(b, y, dim(), tr(Msg::JoinsWpa2Only));
+            if let (Some(n), false) = (n, now) {
+                // The driver holds a passphrase typed for it (the list's flag, never the passphrase).
+                let held = n.flags >> 7 & 1 != 0;
+                if joinable {
+                    // The passphrase's row opens the keyboard, and says whether one is typed, or the one kept stands.
+                    let has = if held { Msg::PassphraseTyped } else if k.is_some() { Msg::KeptTag } else { Msg::PassphraseNotTyped };
+                    door(self, b, y, tr(Msg::Passphrase), tr(has), Act::Type);
+                } else {
+                    words(b, y, dim(), tr(Msg::JoinsWpa2Only));
+                }
+                // The one Connect button: greyed, taking no tap, until the network can be joined (a passphrase typed, or the network remembered), and while a join of it is under way.
+                let can = joinable && (held || k.is_some()) && self.wifi.said != Said::Joining(name);
+                button(self, b, y, tr(Msg::Connect), false, can.then_some(Act::Connect));
+            } else if !now {
+                // Not in range: nothing to connect to, the button greyed.
+                button(self, b, y, tr(Msg::Connect), false, None);
             }
+            // A remembered one can be forgotten (two taps), in range or not.
             if k.is_some() {
                 let armed = armed == Some(name);
-                button(self, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, Act::Forget);
+                button(self, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, Some(Act::Forget));
             }
             return;
         }
