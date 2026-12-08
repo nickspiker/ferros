@@ -14,7 +14,7 @@
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
-//! Compositing is front to back with `under` alone: the names, the numbers and the dates first, then the now mark, the rays, the spiral's line, and the sky under all of it.
+//! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its black disc, then the day names and the dates, then the now mark, the rays, the spiral's line, and the sky under all of it; a glyph that reaches the hole lands nothing there.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -265,6 +265,49 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
     let (white, black, grey) = (opaque([1.; 3]), opaque([0.; 3]), opaque([LINE_CODE; 3]));
     let dd = d as i64;
 
+    // The numbers in the hole, white: the day at 2^-1 of the hole's diameter, the month at half that above it.
+    let em = sp.hole;
+    let mut b = [0u8; fmt::OUT];
+    let day_s = fmt::number((day as i64) << 16, 0, 0, c.base, &mut b);
+    let mut b2 = [0u8; fmt::OUT];
+    let month_s = fmt::number((month as i64) << 16, 0, 0, c.base, &mut b2);
+    for (s, size, cy) in [(day_s, em, r + em * 0.25), (month_s, em * 0.5, r - em * 0.5)] {
+        let tw = glyphs.width(s, size);
+        // The baseline's start in the words' own frame, (−width/2, +0.36 em) from their centre, turned onto the square (ferros_puck::square::words).
+        let (fx, fy) = (-tw * 0.5, size * 0.36);
+        let (cx, cy) = to_square(r, cy);
+        glyphs.cover(s, cx + tc * fx - ts * fy, cy + ts * fx + tc * fy, size, (tc, ts), |x, y, a| {
+            // WHY the bounds: a glyph's pixels come from its outline, and a turned run near the hole's edge can reach a pixel past the square.
+            if x >= 0 && y >= 0 && x < dd && y < dd {
+                let i = y as usize * d + x as usize;
+                px[i] = under(px[i], cover(white, a));
+            }
+        });
+    }
+
+    // The hole's black disc with its edge line, composited next, so it stands over any lettering reaching it (owner, 2026-12-08: "make sure the center circle gets drawn first so it's over the lettering").
+    let (da, ma) = (1. / (1 << DAY_ALPHA_LOG2) as f32, 1. / (1 << MONTH_ALPHA_LOG2) as f32);
+    let a16 = |v: f32| (v * 65535.) as u32;
+    {
+        // The hole is centred on the square whatever the turn: its pixels are the rows and columns within its radius of the centre.
+        let (lo, hi) = ((r - sp.hole) as usize, (r + sp.hole) as usize + 1);
+        for y in lo..hi {
+            for x in lo..hi {
+                let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+                let rho = sqrtf(dx * dx + dy * dy);
+                if rho < sp.hole {
+                    let i = y * d + x;
+                    let mut acc = px[i];
+                    let cov = band(rho, sp.hole - 0.5 * hair, sp.hole + 0.5 * hair);
+                    if cov > 0. {
+                        acc = under(acc, cover(grey, a16(cov * da)));
+                    }
+                    px[i] = under(acc, black);
+                }
+            }
+        }
+    }
+
     // The day names round the outside, white on the ring's black: each centred on its wedge's angle (today's at the bottom, the days before it counterclockwise), the three-letter names when the widest full one does not fit a wedge's arc with an em to spare.
     let size = names_size(d);
     let rho_names = r - r * (1. / (1 << MARGIN_LOG2) as f32) - 0.5 * size;
@@ -335,30 +378,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
         });
     }
 
-    // The numbers in the hole, white: the day at 2^-1 of the hole's diameter, the month at half that above it.
-    let em = sp.hole;
-    let mut b = [0u8; fmt::OUT];
-    let day_s = fmt::number((day as i64) << 16, 0, 0, c.base, &mut b);
-    let mut b2 = [0u8; fmt::OUT];
-    let month_s = fmt::number((month as i64) << 16, 0, 0, c.base, &mut b2);
-    for (s, size, cy) in [(day_s, em, r + em * 0.25), (month_s, em * 0.5, r - em * 0.5)] {
-        let tw = glyphs.width(s, size);
-        // The baseline's start in the words' own frame, (−width/2, +0.36 em) from their centre, turned onto the square (ferros_puck::square::words).
-        let (fx, fy) = (-tw * 0.5, size * 0.36);
-        let (cx, cy) = to_square(r, cy);
-        glyphs.cover(s, cx + tc * fx - ts * fy, cy + ts * fx + tc * fy, size, (tc, ts), |x, y, a| {
-            // WHY the bounds: a glyph's pixels come from its outline, and a turned run near the hole's edge can reach a pixel past the square.
-            if x >= 0 && y >= 0 && x < dd && y < dd {
-                let i = y as usize * d + x as usize;
-                px[i] = under(px[i], cover(white, a));
-            }
-        });
-    }
-
     // Every pixel: the now mark, the rays, the spiral's line, the sky.
-    let (da, ma) = (1. / (1 << DAY_ALPHA_LOG2) as f32, 1. / (1 << MONTH_ALPHA_LOG2) as f32);
     let now_angle = sp.angle(c.now);
-    let a16 = |v: f32| (v * 65535.) as u32;
     for y in 0..d {
         for x in 0..d {
             let i = y * d + x;
@@ -386,15 +407,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
                 let a = atan2f(dx, -dy);
                 if a < 0. { a + core::f32::consts::TAU } else { a }
             };
-            let Some((t, p)) = sp.at(rho, theta) else {
-                // The hole: black under the numbers, its edge the spiral's innermost line.
-                let cov = band(rho, sp.hole - 0.5 * hair, sp.hole + 0.5 * hair);
-                if cov > 0. {
-                    acc = under(acc, cover(grey, a16(cov * da)));
-                }
-                px[i] = under(acc, black);
-                continue;
-            };
+            // The hole is opaque already (above), so every pixel here is on the spiral.
+            let Some((t, p)) = sp.at(rho, theta) else { continue };
             let day_here = day_of(t, c.zone);
             // The now mark in today's wedge: a hair of white in a band of black three hairs wide, one layer.
             if day_here == today {
