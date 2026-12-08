@@ -55,6 +55,7 @@ const ITIME_REF: f32 = 55. * OSC_NS;
 /// The present's cadence (2026-12-05, the coordinator for the owner): the estimate is published, and the render thread rung, only when the room moved by a visible step, a 32nd of a stop in the paper white or 2^-7 in an illuminant gain; the chip frames 91 a second and a present's republish costs the map's NEON path some 20 ms. A cadence of updates, not a curve: the step is where an update is sent, and each update is applied whole.
 const STEP_V: f32 = 1.;
 /// The integrations one estimate sums (2^7, about 1.4 s at the 91 a second the panel's TE2 gave): measured 2026-12-05 in paper on the desk, one chip frame (3 to 5 integrations, blue about 23 counts each) moved the illuminant's blue gain between 0.27 and 0.74 from frame to frame, every frame past `STEP_GAIN`, and the present was set 27 to 28 times a second at rest; shot noise, which only more counts take down. A count of integrations, not a timer: a window or gain change starts the sum again.
+/// Since the sensors' two windows take turns (e72144f1, the same day) the dark window gives about 23 integrations a second, not 91 (the Pro's log, 2026-12-07: A#26198 in 1143.6 s), so an estimate takes 5.6 s of unchanged gain codes, and every step of any channel's code begins it again (`BEGUN_AGAIN` counts those).
 const SUM_INTEGRATIONS: u32 = 1 << 7;
 const STEP_GAIN: f32 = 1. / (1 << 7) as f32;
 /// The illuminance of E at 1 W/m² per nm (VSF RGB 1, 1, 1): 683 lm/W times the photopic curve's integral, 106.857 nm (CIE 1924 V(λ) at 1 nm). Physics, not a knob. Against the Sekonic's own lux the fit's VSF RGB gives 68000 to 71400 a unit for daylight and LEDs and 80000 for the filament (the 10° observer against the meter's 2°).
@@ -155,6 +156,19 @@ static EST_SEQ: AtomicU64 = AtomicU64::new(0);
 pub static WHITE_V: AtomicU32 = AtomicU32::new(0);
 /// The panel's native peak now (cd/m², f32 bits), set by the render thread with each present: the leak's scale.
 pub static PANEL_NITS: AtomicU32 = AtomicU32::new(0);
+
+/// The thread's own account for the kept log (2026-12-07, the owner's Pro on release Ter: "When I set it to paper it initially changes to something ... when I move around, nothing happens. Dark room, no change. Should be black, it's not", with nothing in the device's log to say whether the estimate stopped, read the panel's own light or was never applied): written by `thread` alone, read by the render thread for its line at each change of the white preference (main.rs `white_line`).
+/// The counter (ferros_sys::now) at the newest chip frame taken and at the newest estimate made, zero until the first.
+pub static SEEN_AT: AtomicU64 = AtomicU64::new(0);
+pub static MADE_AT: AtomicU64 = AtomicU64::new(0);
+/// The chip's integrations as the newest frame taken counted them, the estimates made, those published as a visible step, and the sums begun again by a change of the window or a gain code before they were whole.
+pub static SEEN_TOTAL: AtomicU32 = AtomicU32::new(0);
+pub static MADE: AtomicU32 = AtomicU32::new(0);
+pub static MOVED: AtomicU32 = AtomicU32::new(0);
+pub static BEGUN_AGAIN: AtomicU32 = AtomicU32::new(0);
+/// A kept line when the paper white stands this far from the last kept line's (2^5 thirty-seconds of a stop: one stop), or an illuminant gain by `KEEP_GAIN` (a quarter): a room that changed, not its noise, so a session keeps a handful (each is a flash write under the kernel lock).
+const KEEP_V: f32 = (1 << 5) as f32;
+const KEEP_GAIN: f32 = 1. / (1 << 2) as f32;
 
 /// The room as the render thread takes it.
 #[derive(Clone, Copy)]
@@ -265,11 +279,11 @@ fn leak(lights: &[f32; 256], width: usize, height: usize) -> [f32; 4] {
 }
 
 /// A console line in a buffer of its own: this thread never allocates (the display's heap is the render thread's bump, reset each pass).
-struct Line {
-    buf: [u8; 1 << 9],
+struct Line<const N: usize = { 1 << 9 }> {
+    buf: [u8; N],
     n: usize,
 }
-impl core::fmt::Write for Line {
+impl<const N: usize> core::fmt::Write for Line<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for &b in s.as_bytes() {
             if self.n < self.buf.len() {
@@ -295,7 +309,8 @@ pub extern "C" fn thread(grants: u64) -> ! {
     let (width, height) = (width as usize, height as usize);
     let gm = crate::panel_gamma();
     let lights: [f32; 256] = core::array::from_fn(|c| crate::odt::pow(c as f32 * (1. / 255.), gm));
-    let mut words = [0u64; light::ALL_WORDS];
+    // Room for the lit window's block and the pair's solution after the chip's, which only the kept line reads.
+    let mut words = [0u64; light::PAIR_WORDS];
     let mut seq = r.seq();
     let (mut last, mut said_at) = (0u32, 0u64);
     // The estimate in force (its paper white and gains, `STEP_V`, `STEP_GAIN`), and how often it moved since the console's last line.
@@ -306,6 +321,8 @@ pub extern "C" fn thread(grants: u64) -> ! {
     // The integrations summed toward the next estimate, and the window and gains they were taken at.
     // Clear, red, green, blue and wideband (the chip's channels 0 to 3 and 5).
     let (mut acc, mut acc_frames, mut acc_setting) = ([0u64; 5], 0u32, None::<(u16, u8, [u8; light::CHIP_CHANNELS])>);
+    // What the last kept line said (the mode, the paper white, the gains, whether a gain was not a finite number), None while the white is absolute.
+    let mut kept: Option<(u8, f32, [f32; 3], bool)> = None;
     loop {
         seq = r.wait(seq, 0);
         // The estimate is made in every mode, absolute too (owner, 2026-12-04: a switch into relative must not flash near black or wait for the next sample): the newest sample's lux and gains are in force the instant the mode changes.
@@ -321,9 +338,14 @@ pub extern "C" fn thread(grants: u64) -> ! {
             continue;
         }
         last = chip.total;
+        SEEN_AT.store(ferros_sys::now(), Ordering::Release);
+        SEEN_TOTAL.store(chip.total, Ordering::Release);
         // The sum toward one estimate (`SUM_INTEGRATIONS`), begun again when the window or a gain moved (counts at another setting do not add).
         let setting = (chip.astep, chip.atime, chip.gains);
         if acc_setting != Some(setting) {
+            if acc_frames != 0 {
+                BEGUN_AGAIN.fetch_add(1, Ordering::Relaxed);
+            }
             acc_setting = Some(setting);
             acc = [0; 5];
             acc_frames = 0;
@@ -386,6 +408,8 @@ pub extern "C" fn thread(grants: u64) -> ! {
         // The illuminant's VSF RGB at unit luminance, its chromaticity blended toward E's (1, 1, 1) by the counts' weight: a blend of two unit-luminance triples keeps unit luminance.
         let gains: [f32; 3] = core::array::from_fn(|k| 1. + w * (unit[k] - 1.));
         let pv = paper_v(lux);
+        MADE.fetch_add(1, Ordering::Relaxed);
+        MADE_AT.store(ferros_sys::now(), Ordering::Release);
         // Published and rung only on a visible step (`STEP_V`, `STEP_GAIN`), in every mode, so a switch into paper or ambient finds the room as it is to that step.
         let moved = match held {
             None => true,
@@ -395,7 +419,59 @@ pub extern "C" fn thread(grants: u64) -> ! {
             held = Some((pv, gains));
             publish(&Est { gains, lux, weight: w });
             moves += 1;
+            MOVED.fetch_add(1, Ordering::Relaxed);
             crate::ring_bell();
+        }
+        // The kept line (the flash log, which a later read of the device still holds): the first estimate after the white left absolute, and each one that stands a stop or a quarter of a gain from the last kept (`KEEP_V`, `KEEP_GAIN`).
+        // It says what the estimate was made from, so one reading tells a room that moved from a sensor that reads the panel: the dark window's counts at code 8, the leak's model taken off them, the lit window's clear and the sensors' solved room and panel beside them.
+        // A gain that is no finite number compares as never moved, so its coming and its going are each kept.
+        let odd = gains.iter().any(|g| !g.is_finite());
+        if mode == ferros_sys::WHITE_ABSOLUTE {
+            kept = None;
+        } else if kept.is_none_or(|(m0, v0, g0, odd0)| m0 != mode || odd0 != odd || libm::fabsf(pv - v0) >= KEEP_V || (0..3).any(|k| libm::fabsf(gains[k] - g0[k]) >= KEEP_GAIN)) {
+            kept = Some((mode, pv, gains, odd));
+            // WHY the length test: the lit block and the solution are another process's publish, and a sensors process from before the pair (2026-12-05) publishes without them; the buffer's tail would then be read as a window of no integrations.
+            let (lit, sol) = if len >= light::PAIR_WORDS { (light::lit(&words), light::solved(&words)) } else { (None, None) };
+            // 2^10 bytes: the line with its lit part runs past the console line's 2^9.
+            let mut l = Line::<{ 1 << 10 }> { buf: [0; 1 << 10], n: 0 };
+            let _ = core::fmt::write(
+                &mut l,
+                format_args!(
+                    "display: ambient kept: {} chip A#{} (A#{} integrations, codes G#{:X}, window A#{} ns): at code 8 clear {:.2} red {:.2} green {:.2} blue {:.2} wideband {:.2}, the leak's model clear {:.3}; lux {:.2} weight {:.3} blend {:.3} illuminant {:.3} {:.3} {:.3} white {:.3} cd/m2; in force white {:.3} cd/m2 on a panel peak {:.1} cd/m2, the panel sent A#{} settings, the last HBM A#{} DBV A#{}; estimates A#{} moved A#{} sums begun again A#{}",
+                    if mode == ferros_sys::WHITE_PAPER { "paper" } else { "ambient" },
+                    chip.total,
+                    frames,
+                    chip.gains.iter().rev().fold(0u32, |a, &g| a << 4 | g as u32),
+                    itime as u32,
+                    g8[0],
+                    g8[1],
+                    g8[2],
+                    g8[3],
+                    g8[4],
+                    lk[0],
+                    lux,
+                    w,
+                    beta,
+                    gains[0],
+                    gains[1],
+                    gains[2],
+                    crate::brightness_f(pv).0,
+                    crate::brightness_f(f32::from_bits(WHITE_V.load(Ordering::Acquire))).0,
+                    f32::from_bits(PANEL_NITS.load(Ordering::Acquire)),
+                    crate::PANEL_SENT.load(Ordering::Relaxed),
+                    crate::PANEL_SENT_LAST.load(Ordering::Acquire) >> 16 & 1,
+                    crate::PANEL_SENT_LAST.load(Ordering::Acquire) as u16,
+                    MADE.load(Ordering::Relaxed),
+                    MOVED.load(Ordering::Relaxed),
+                    BEGUN_AGAIN.load(Ordering::Relaxed),
+                ),
+            );
+            if let (Some(li), Some(so)) = (lit, sol) {
+                // The lit window's newest read (a FIFO read's integrations, the chip's counts over them at its own code) and the pair's solution at code 8.
+                let _ = core::fmt::write(&mut l, format_args!("; lit window A#{} integrations clear A#{} at code A#{}; solved room clear {:.2} panel clear {:.2}", li.frames, li.sums[0], li.gains[0], so.room[0], so.panel[0]));
+            }
+            let _ = core::fmt::write(&mut l, format_args!("\n"));
+            ferros_sys::console_flash(grants, &l.buf[..l.n]);
         }
         if mode != ferros_sys::WHITE_ABSOLUTE && (said_at == 0 || ferros_sys::us_since(said_at) >= SAY_US) {
             said_at = ferros_sys::now().max(1);

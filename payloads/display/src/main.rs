@@ -288,6 +288,33 @@ extern "C" fn vsync(grants: u64) -> ! {
 static PANEL_SEQ: AtomicU64 = AtomicU64::new(0);
 /// The brightness wanted: u64::MAX none, else hbm << 16 | dbv.
 static PANEL_BRIGHT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The panel setting the present last chose (`present_take`), HBM << 16 | DBV, u64::MAX until its first: what a wake sends (`panel_wanted`).
+static PANEL_WANT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The settings sent to the panel so far (`set_panel`) and the last of them (HBM << 16 | DBV), for the kept lines (`white_line`, ambient.rs).
+static PANEL_SENT: AtomicU64 = AtomicU64::new(0);
+static PANEL_SENT_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The setting a wake gives the panel: the one the present last chose, the room's in paper; before the present's first, the brightness preference's (the same setting then: the start's present is absolute at that stop).
+/// Until 2026-12-07 every wake sent the brightness preference's (the screen on after a sleep, the pipe brought up again, the panel found asleep at start), whatever the white: in paper the present had set the panel for the room's white and sends again only when that setting moves, so after a screen off and on the panel stood at the slider's setting (never under 184 cd/m2, up to high brightness mode) under pixels scaled for the room's, and in a dark room, where paper holds the panel's lowest setting and so never sends again, it stayed there.
+fn panel_wanted() -> (bool, u16) {
+    let w = PANEL_WANT.load(Ordering::Acquire);
+    if w == u64::MAX {
+        let (_, _, hbm, dbv) = brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
+        (hbm, dbv)
+    } else {
+        (w >> 16 & 1 == 1, w as u16)
+    }
+}
+/// A panel setting (HBM << 16 | DBV) in words into `l`: "HBM" or "DBV A#n", or "none" for the u64::MAX of none yet.
+fn say_panel(l: &mut Log, b: u64) {
+    if b == u64::MAX {
+        l.s(b"none");
+    } else if b >> 16 & 1 == 1 {
+        l.s(b"HBM");
+    } else {
+        l.s(b"DBV A#");
+        l.dec(b & 0xFFFF);
+    }
+}
 /// The screen wanted: 0 on, 1 off.
 static PANEL_SCREEN: AtomicU64 = AtomicU64::new(0);
 /// The panel thread's "screen on again, present the frame the layer holds" to the render thread.
@@ -348,7 +375,7 @@ extern "C" fn panel(grants: u64) -> ! {
         first_frame();
         dsi_lock();
         let on = dsi.dcs(&[0x29]).is_ok();
-        let (_, _, hbm, dbv) = brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
+        let (hbm, dbv) = panel_wanted();
         set_panel(&dsi, hbm, dbv);
         // The panel's own word on it (DCS get_power_mode, G#0A: bit 7 booster, 4 sleep out, 3 normal mode, 2 display on; G#9C when all is well), and the frames seen.
         let mut pm = [0u8; 1];
@@ -451,6 +478,19 @@ extern "C" fn panel(grants: u64) -> ! {
         } else {
             screen_light(grants, &dsi, &found);
             lit(seq);
+            // Kept: what the wake left the panel at, beside the white preference (the wake's setting was the slider's in every mode until 2026-12-07, `panel_wanted`).
+            // In `Log`'s own buffer: this thread never allocates (the heap is the render thread's bump).
+            let mut l = Log { grants, buf: [0; 256], n: 0 };
+            l.s(b"display: screen on: white preference A#");
+            l.dec(ferros_sys::pref(ferros_sys::PREF_WHITE) as u64);
+            l.s(b", the panel's setting sent last ");
+            say_panel(&mut l, PANEL_SENT_LAST.load(Ordering::Acquire));
+            l.s(b" (A#");
+            l.dec(PANEL_SENT.load(Ordering::Relaxed));
+            l.s(b" sent so far), the present's ");
+            say_panel(&mut l, PANEL_WANT.load(Ordering::Acquire));
+            l.s(b"\n");
+            l.flush_flash();
         }
     }
 }
@@ -529,7 +569,7 @@ fn screen_light(grants: u64, dsi: &ferros_dsi::Dsim<DsiGrant>, found: &LinkState
     dsi_lock();
     if due {
         let _ = dsi.dcs(&[0x29]);
-        let (_, _, hbm, dbv) = brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
+        let (hbm, dbv) = panel_wanted();
         set_panel(dsi, hbm, dbv);
     }
     // Left as it was by the modeset (it answered showing then) but not showing now: woken.
@@ -615,7 +655,7 @@ fn relink(grants: u64, pipe: &Pipe, win: u32) -> alloc::vec::Vec<u8> {
         PANEL_FLOOR.store(10, Ordering::Release);
     }
     let (_, f2) = dsi.sequence(ferros_dsi::hk3::TE_FIXED);
-    let (_, _, hbm, dbv) = brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
+    let (hbm, dbv) = panel_wanted();
     let b = set_panel(&dsi, hbm, dbv);
     rep.extend_from_slice(alloc::format!("display: relink {} in {} ms; idle floor and TE {}, brightness {}\n", if from_off { "from reset" } else { "from the cold tables" }, ferros_sys::us_since(t0) / 1000, if f1.is_none() && f2.is_none() { "set" } else { "stuck" }, if b { "set" } else { "stuck" }).as_bytes());
     rep
@@ -709,8 +749,9 @@ fn panel_wake(dsi: &ferros_dsi::Dsim<DsiGrant>) {
         ferros_sys::sleep_until(now() + freq() * 110 / 1000);
     }
     let _ = dsi.dcs(&[0x29]);
-    // The brightness again (preference 3), with TE2: the panel woke very dark (owner, 2026-11-01), its DBV/HBM sent only when the preference changed.
-    let (_, _, hbm, dbv) = brightness(ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS));
+    // The brightness again, with TE2: the panel woke very dark (owner, 2026-11-01), its DBV/HBM sent only when the preference changed.
+    // The setting the present last chose (`panel_wanted`), which in paper is the room's, not the slider's.
+    let (hbm, dbv) = panel_wanted();
     set_panel(dsi, hbm, dbv);
     PANEL_REPRESENT.store(1, Ordering::Release);
 }
@@ -1648,6 +1689,8 @@ fn build_lut(lut: &mut [u16], white: f32, peak_e: f32) {
 /// The panel's brightness: high brightness mode with DBV G#FFF, or normal mode at `dbv`. TE2 with it.
 /// On akita's AK3B only the DBV, as Google's `ak3b_set_brightness` sends it (`51`, big-endian, no test key): WRCTRLD stays ABL's G#20 (BCTRL, no dimming, no HBM, read back 2026-11-08), and HK3's TE2 is not sent (AK3B's B9 is its TE select).
 fn set_panel(dsi: &ferros_dsi::Dsim<DsiGrant>, hbm: bool, dbv: u16) -> bool {
+    PANEL_SENT.fetch_add(1, Ordering::Relaxed);
+    PANEL_SENT_LAST.store((hbm as u64) << 16 | dbv as u64, Ordering::Release);
     if ferros_sys::akita() {
         // WRCTRLD as Google's ak3b_update_wrctrld: BCTRL always, HBM G#C0 with it.
         return dsi.dcs(&[0x53, if hbm { 0xE0 } else { 0x20 }]).and_then(|_| dsi.dcs(&[0x51, (dbv >> 8) as u8, dbv as u8])).is_ok();
@@ -1756,6 +1799,8 @@ struct PresentSet {
     said: bool,
     b: u8,
     wm: u8,
+    /// The white preference before this change (the same as `wm` when only the brightness or the room moved).
+    was: u8,
     want: ambient::Target,
     white: f32,
     peak_e: f32,
@@ -1776,6 +1821,7 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     }
     // A change of the person's own (the slider, the preference) says its line; the room's moves say theirs on the ambient thread's line.
     let said = b != st.bright || wm != st.white_mode;
+    let was = st.white_mode;
     st.bright = b;
     st.white_mode = wm;
     st.applied = want;
@@ -1804,6 +1850,7 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     let fit = present::set(how, m, abs);
     ambient::PANEL_NITS.store((peak_e / e_light()).to_bits(), Ordering::Release);
     ambient::WHITE_V.store(want.v.to_bits(), Ordering::Release);
+    PANEL_WANT.store((hbm as u64) << 16 | dbv as u64, Ordering::Release);
     // The panel's own setting, by the panel thread, only when it moved.
     if (hbm, dbv) != st.panel {
         st.panel = (hbm, dbv);
@@ -1816,7 +1863,46 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
         PHASE_DIRTY = [full; PHASES];
         clean_reset_all();
     }
-    Some(PresentSet { said, b, wm, want, white, peak_e, hbm, dbv, set_us: ferros_sys::us_since(t0), fit })
+    Some(PresentSet { said, b, wm, was, want, white, peak_e, hbm, dbv, set_us: ferros_sys::us_since(t0), fit })
+}
+
+/// A change of the white preference, kept (the flash log; 2026-12-07, the owner's Pro in paper: "when I move around, nothing happens. Dark room, no change", and nothing in the device's log to tell why): what the present set for it, what went to the panel, and the estimate's own account (ambient.rs `MADE`, `SEEN_AT`), so the line at the switch into paper and the one at the switch out of it say between them whether the estimates kept coming, whether they moved, and whether the panel was sent them.
+/// The render thread's, a line a change of the preference.
+fn white_line(grants: u64, t: &PresentSet) {
+    let name = |m: u8| if m == ferros_sys::WHITE_PAPER { "paper" } else if m == ferros_sys::WHITE_AMBIENT { "ambient" } else { "absolute" };
+    // An age in ms, or "never" for the zero of none yet.
+    let age = |at: u64| if at == 0 { alloc::string::String::from("never") } else { alloc::format!("A#{} ms ago", ferros_sys::us_since(at) / 1000) };
+    let e = ambient::est();
+    let panel_words = |b: u64| {
+        let mut l = Log { grants, buf: [0; 256], n: 0 };
+        say_panel(&mut l, b);
+        alloc::string::String::from_utf8_lossy(&l.buf[..l.n]).into_owned()
+    };
+    ferros_sys::console_flash(
+        grants,
+        alloc::format!(
+            "display: white {} to {}: white {:.3} cd/m2, E peak {:.1}, the panel {} (sent last {}, A#{} sent so far), illuminant {:.3} {:.3} {:.3}; the room's estimate lux {:.2} weight {:.3}, A#{} made (the newest {}), A#{} published, sums begun again A#{}; the chip's integrations to A#{} (the newest frame {})\n",
+            name(t.was),
+            name(t.wm),
+            t.white,
+            t.peak_e,
+            panel_words((t.hbm as u64) << 16 | t.dbv as u64),
+            panel_words(PANEL_SENT_LAST.load(Ordering::Acquire)),
+            PANEL_SENT.load(Ordering::Relaxed),
+            t.want.gains[0],
+            t.want.gains[1],
+            t.want.gains[2],
+            e.lux,
+            e.weight,
+            ambient::MADE.load(Ordering::Relaxed),
+            age(ambient::MADE_AT.load(Ordering::Acquire)),
+            ambient::MOVED.load(Ordering::Relaxed),
+            ambient::BEGUN_AGAIN.load(Ordering::Relaxed),
+            ambient::SEEN_TOTAL.load(Ordering::Relaxed),
+            age(ambient::SEEN_AT.load(Ordering::Acquire)),
+        )
+        .as_bytes(),
+    );
 }
 
 /// The roll-off's fit on the console (present.rs `fit`, owner 2026-12-05): its degree and worst error over the set's range, of the peak and relative, the room's and the absolute windows'.
@@ -12103,6 +12189,9 @@ fn server(grants: u64) -> ! {
             // The brightness and the white taken before each call (`present_take`): a slider's live writes (SYS_SET_PREF with its live bit, every 32nd of a stop under the finger) reach the next frame the map sends, not the pass's end, which a finger keeps away.
             if ten {
                 if let Some(t) = present_take(&mut pst, width, height) {
+                    if t.was != t.wm {
+                        white_line(grants, &t);
+                    }
                     pst.said = pst.said || t.said;
                     pst.phase = unsafe { CUR_PHASE };
                     pst.in_calls += 1;
@@ -12524,6 +12613,9 @@ fn server(grants: u64) -> ! {
         // A change taken here, or by a call this pass (`present_take` in the calls' loop: a slider under a finger keeps the map's calls coming, and the pass would not end until the finger lifts), is published into the next phase here unless a frame of this pass already went into one since (that frame carried it whole: every phase was owed the whole screen): one publish a shown frame, never one a 32nd of a stop.
         let took = if ten { present_take(&mut pst, width, height) } else { None };
         if let Some(t) = took {
+            if t.was != t.wm {
+                white_line(grants, &t);
+            }
             pst.said = pst.said || t.said;
             pst.phase = unsafe { CUR_PHASE };
             pst.last = Some(t);
