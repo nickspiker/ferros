@@ -2,8 +2,8 @@
 //! A network picked has a view of its own in the lists' place (owner, 2026-12-07: "let's make each SSID an entry that you tap on ... once you do it brings you to details with only that network and about that SSID"): its measures as numbers (never bars) and its buttons, Back (its button, or the helm's) the way to the lists again.
 //! It is the WiFi link's page, under its switch: the page the radios corner's WiFi circle opens (dragged toward the centre, WINDOWS.md "The corners": "Top right, the radios: connections, WiFi join") and the one Settings and Connections reach.
 //! The list comes from a thread holding the driver's NETS (payloads/pcie1 op 12) while the page shows, answered as networks are found; forgetting and joining a remembered network go thru a second thread, so the page never waits on the driver.
-//! The passphrase is typed on the attest screen's keyboard (ahau), asked for thru the identity service's words (fgtw op 15 [4, name]) as the People and Fleet pages ask for theirs, and ahau hands it straight to the driver to hold (pcie1 op 14 HOLD): it never passes thru the map, which reads only the list's flag that one is held.
-//! The view's one Connect button (owner, 2026-12-07: "a greyed out connect button, unless it's unsecured or you typed the phrasey thing") is greyed and takes no tap until the network can be joined, then asks the driver's CONNECT (op 15): the join with what is held, else as remembered.
+//! The passphrase is typed on a screen of the keyboard's process (ahau) that is that network's page (its name, the field, Connect, Back; owner, 2026-12-07, of the words' screen it was: "the wifi one is super not intuitive, plus it brings you to the attest screen"), asked for thru the identity service's words (fgtw op 15 [4, name]) as the People and Fleet pages ask for theirs. Its Connect hands name and passphrase straight to the driver's JOIN (pcie1 op 5): the passphrase never passes thru the map, which follows the join from the link's facts once that screen has gone.
+//! The view's one Connect button (owner, 2026-12-07: "a greyed out connect button, unless it's unsecured or you typed the phrasey thing"): for an open or a remembered network it asks the driver's CONNECT (op 15); for a WPA2 network not remembered it is the step to the passphrase's screen, one tap to the field; greyed, taking no tap, for a network out of range or of a security this device cannot join.
 
 use super::*;
 use core::sync::atomic::{AtomicU32, AtomicU64};
@@ -28,8 +28,8 @@ static SHOWS: AtomicU64 = AtomicU64::new(0);
 /// The driver's list as the watch thread last had it (NETS's reply after its head), under a sequence count (odd while it is written); length 0: no answer from a driver with NETS.
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static mut COPY: ([u8; LIST], usize) = ([0; LIST], 0);
-/// The requests for the driver (FORGET, CONNECT, HOLD with no passphrase: a held one let go), oldest first: each its count, its bytes and their length. ASK is the count of the last one asked; the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered), but for a HOLD, whose reply nothing waits for.
-/// A queue, not one slot (until 2026-12-07): a view left right after a Connect asks twice before `asker` wakes, and neither may be lost.
+/// The requests for the driver (FORGET, CONNECT), oldest first: each its count, its bytes and their length. ASK is the count of the last one asked; the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered).
+/// A queue, not one slot (until 2026-12-07): two asked before `asker` wakes, and neither may be lost.
 static ASK: AtomicU64 = AtomicU64::new(0);
 static ASKS: ferros_heap::SpinLock<Vec<(u64, [u8; 2 + 32], usize)>> = ferros_heap::SpinLock::new(Vec::new());
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -107,9 +107,7 @@ pub extern "C" fn asker(grants: u64) -> ! {
         let mut r = [0u8; 4];
         let k = if granted(grants) { ferros_sys::call_live(svc, &q[..n], &mut r) } else { ferros_sys::ERR };
         let byte = if k == ferros_sys::ERR || k == ferros_sys::NOTHING || k < 1 { 255 } else { r[0] as u64 };
-        if q[0] != 14 {
-            DONE.store(w << 8 | byte, Ordering::Release);
-        }
+        DONE.store(w << 8 | byte, Ordering::Release);
     }
 }
 
@@ -166,9 +164,9 @@ pub enum Act {
     Kept(u8),
     /// The view's Back: the lists again.
     Back,
-    /// Its passphrase on the keyboard.
+    /// Its passphrase's screen (the keyboard's process): typed there and joined from there.
     Type,
-    /// The join, with the passphrase the driver holds for it, else as remembered (CONNECT).
+    /// The join of an open network, or of one as remembered (CONNECT).
     Connect,
     /// Forgotten (two taps).
     Forget,
@@ -178,7 +176,7 @@ pub enum Act {
 #[derive(Clone, Copy, PartialEq)]
 enum Said {
     Nothing,
-    /// The keyboard asked for this network's passphrase.
+    /// The passphrase's screen asked for this network.
     Typing(Name),
     /// A join under way.
     Joining(Name),
@@ -204,22 +202,25 @@ pub struct Picker {
     done_seen: u64,
     /// The request asked last (its count, its op, the network), for its reply.
     asked: (u64, u8, Name),
-    /// The driver took the join asked last (CONNECT answered 0): from then the link's facts are that join's, and `wifi_follow` reads them.
+    /// The driver took the join asked last (CONNECT answered 0, or the passphrase's screen left with a join under way): from then the link's facts are that join's, and `wifi_follow` reads them.
     taken: bool,
+    /// The passphrase's screen was seen in front since it was asked for (`Said::Typing`): once it is gone again, what it did is read (`pass`).
+    covered: bool,
     /// The join asked last was of an open network (the list's flags as Connect was tapped), so a refusal is not a passphrase's.
     open_asked: bool,
 }
 
 impl Picker {
-    /// The network's view let go (Back, the page left, the network forgotten): a passphrase the driver holds for it is let go with it (HOLD with no passphrase; owner, 2026-12-07: typed for that view only), and a forget armed.
+    /// The network's view let go (Back, the page left, the network forgotten): a forget armed with it, and a passphrase's screen asked for and not followed further.
     fn let_go(&mut self) {
-        if let Some(name) = self.pick.take() {
-            ask(14, &name);
-        }
+        self.pick = None;
         self.armed = None;
+        if matches!(self.said, Said::Typing(_)) {
+            self.said = Said::Nothing;
+        }
     }
     pub fn new() -> Picker {
-        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])), taken: false, open_asked: false }
+        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])), taken: false, covered: false, open_asked: false }
     }
 }
 
@@ -228,7 +229,7 @@ impl Picker {
 struct Net {
     name: Name,
     rssi: i8,
-    /// SCAN's flags (bit 0 joinable here, bit 1 open, bits 3, 5 and 6 the bands), and bit 7: the driver holds a passphrase typed for it (HOLD).
+    /// SCAN's flags (bit 0 joinable here, bit 1 open, bits 3, 5 and 6 the bands).
     flags: u8,
     noise: i8,
     aps: u16,
@@ -292,13 +293,33 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
     // WiFi switched off (its status circle, preference 15 bit 1): no driver runs, so nothing is watched; the page says it is off.
     let page_shown = page_shown && !switched_off();
     let mut dirty = false;
+    let front = map.app_front;
     let p = &mut map.wifi;
+    // The passphrase's screen (ahau's window, in front of the map as an app is): seen up, then gone. What it did is in the link's facts: its Connect was answered by the driver only after the join under way was published (JOIN 0), and the screen went after that answer, so a join under way now is the one it asked; anything else was its Back, and nothing is followed.
+    // A join that ended before the map saw the screen gone would be missed (the view then says nothing, and the lists show the network joined or not): a join takes a scan at the least, the screen's going one pass of this loop.
+    if let Said::Typing(name) = p.said {
+        if front {
+            p.covered = true;
+        } else if p.covered {
+            p.covered = false;
+            let f = ferros_sys::facts();
+            let joining = f.0[41..49].iter().filter_map(|&m| ferros_sys::measure_of(m)).any(|m| m == (ferros_sys::measure::JOIN, 0));
+            if joining {
+                p.taken = true;
+                p.open_asked = false;
+                p.said = Said::Joining(name);
+            } else {
+                p.said = Said::Nothing;
+            }
+            dirty = true;
+        }
+    }
     if page_shown != p.shown {
         p.shown = page_shown;
         let v = if page_shown { SHOWS.fetch_add(1, Ordering::AcqRel) + 1 } else { 0 };
         OPEN.store(v, Ordering::Release);
         ferros_sys::wake(&OPEN, 1);
-        // The network's view, a passphrase held for it and a forget armed are let go with the page, which shows its lists the next time; what the page said stays for its next showing, but for a join under way, which the page no longer follows.
+        // The network's view and a forget armed are let go with the page, which shows its lists the next time; what the page said stays for its next showing, but for a join under way, which the page no longer follows.
         p.let_go();
         if matches!(p.said, Said::Joining(_)) {
             p.said = Said::Nothing;
@@ -316,12 +337,9 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
             if p.next != p.list {
                 core::mem::swap(&mut p.list, &mut p.next);
                 dirty = true;
-                match p.said {
-                    // The passphrase asked of the keyboard is held by the driver now: the view's row says it is typed.
-                    Said::Typing(name) if parse(&p.list).is_some_and(|(_, nets, _)| nets.iter().any(|n| n.name == name && n.flags >> 7 & 1 != 0)) => p.said = Said::Nothing,
-                    // The driver went while it joined (no list): the join is not followed further.
-                    Said::Joining(_) if p.list.is_empty() => p.said = Said::Refused(Msg::WifiNotAnswering),
-                    _ => {}
+                // The driver went while it joined (no list): the join is not followed further.
+                if matches!(p.said, Said::Joining(_)) && p.list.is_empty() {
+                    p.said = Said::Refused(Msg::WifiNotAnswering);
                 }
             }
         }
@@ -337,7 +355,7 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
                     p.taken = true;
                     Said::Joining(name)
                 }
-                // Nothing to join it with: the passphrase held went with a driver restarted since, and the network is not remembered.
+                // Nothing to join it with: forgotten, or no longer seen open, since the view was drawn.
                 (15, 1) => Said::Refused(Msg::NotRemembered),
                 (15, 2) => Said::Refused(Msg::CouldNotKeepNetwork),
                 // Forgotten: its view closes to the lists, at their top, which say so.
@@ -383,7 +401,7 @@ impl Map {
                 p.let_go();
                 self.scroll = 0;
             }
-            // Its passphrase asked of the keyboard (the identity service's words, kind 4); the keyboard hands it to the driver to hold, and the list then says one is held.
+            // Its passphrase's screen asked for (the identity service's words, kind 4): typed there and handed to the driver's JOIN from there; `pass` reads what it did once it is gone.
             Act::Type => {
                 if let Some(name) = p.pick {
                     let mut m = [0u8; 3 + 32];
@@ -393,6 +411,7 @@ impl Map {
                     m[3..3 + name.n].copy_from_slice(name.bytes());
                     people_ask(&m[..3 + name.n]);
                     p.said = Said::Typing(name);
+                    p.covered = false;
                     p.armed = None;
                 }
             }
@@ -690,20 +709,17 @@ impl Map {
             // Its passphrase and its buttons, a card of their own.
             sh.close(b, y);
             if let (Some(n), false) = (n, now) {
-                // The driver holds a passphrase typed for it (the list's flag, never the passphrase).
-                let held = n.flags >> 7 & 1 != 0;
                 // Open: seen with no security and not as WPA2 personal (a name answering both ways is joined with its passphrase, never open).
                 let open = n.flags & 3 == 2;
-                if joinable {
-                    // The passphrase's row opens the keyboard, and says whether one is typed, or the one kept stands.
-                    let has = if held { Msg::PassphraseTyped } else if k.is_some() { Msg::KeptTag } else { Msg::PassphraseNotTyped };
-                    door(self, b, y, tr(Msg::Passphrase), tr(has), Act::Type);
-                } else if !open {
+                if joinable && k.is_some() {
+                    // Remembered: the one kept stands, and this row is the way to type another on the passphrase's screen.
+                    door(self, b, y, tr(Msg::Passphrase), tr(Msg::KeptTag), Act::Type);
+                } else if !joinable && !open {
                     words(b, y, dim(), say(Say::SecurityUnsupported(name.line().as_str())).as_str());
                 }
-                // The one Connect button: greyed, taking no tap, until the network can be joined (an open one at once, else a passphrase typed or the network remembered), and while a join of it is under way.
-                let can = (open || joinable && (held || k.is_some())) && self.wifi.said != Said::Joining(name);
-                button(self, b, y, tr(Msg::Connect), false, can.then_some(Act::Connect));
+                // The one Connect button: the join of an open or a remembered network (CONNECT); for a WPA2 network not remembered, the step to its passphrase's screen, whose own Connect joins (one tap to the field, not a greyed button and a second trip); greyed, taking no tap, for a security this device cannot join and while a join of it is under way.
+                let act = if open || joinable && k.is_some() { Some(Act::Connect) } else if joinable { Some(Act::Type) } else { None };
+                button(self, b, y, tr(Msg::Connect), false, act.filter(|_| self.wifi.said != Said::Joining(name)));
             } else if !now {
                 // Not in range: nothing to connect to, the button greyed.
                 button(self, b, y, tr(Msg::Connect), false, None);

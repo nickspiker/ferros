@@ -1275,7 +1275,7 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     let cons_before = d.tcm_rd(cons + 16);
     let t0 = d.now();
     let rx_off = d.tcm_rd(sh + 36);
-    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), gone: false, fresh_link: false, served: false, irq: false, held: None, want_open: false };
+    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), gone: false, fresh_link: false, served: false, irq: false, want_open: false };
     // Control submit ring: 8 ioctl response buffers and 8 event buffers first (the firmware DMAs ioctl results into a posted response buffer, named by its request id in the completion).
     for b in 0..8u32 {
         m.post(d, 0x0B, 1 + b, [8192, 0, dma + IOCTL_RESP + 0x2000 * b, 0, 0, 0, 0, 0]);
@@ -1459,8 +1459,6 @@ struct Msgbuf {
     served: bool,
     /// The chip's interrupt proven and in use while serving (`irq_selftest`).
     irq: bool,
-    /// A passphrase a page's keyboard handed in for a network (HOLD, op 14), kept here until CONNECT (op 15) asks the join with it: the network's name and the passphrase. In this process's memory only, never in the vault, never printed; one at a time, overwritten with zeros when another is held, when its page lets it go, and when any join is asked (`unhold`).
-    held: Option<(Vec<u8>, Vec<u8>)>,
     /// The network to join (`want`) is an open one, joined with no passphrase (2026-12-07): the scan then keeps only BSSes with no security as the target (`consider_open`), never one with an RSN IE, and a network kept with a passphrase is never joined open, whatever answers under its name.
     want_open: bool,
 }
@@ -2072,12 +2070,6 @@ impl Msgbuf {
         let bssid: [u8; 6] = core::array::from_fn(|k| dbr(bi + 8 + k as u32));
         self.target = Some(Target { bssid, chanspec: cs, rssi, group, mfpc, ctl: dbr(bi + 88), five });
     }
-    /// The passphrase held (HOLD) let go, its bytes overwritten with zeros first.
-    fn unhold(&mut self) {
-        if let Some((_, mut pass)) = self.held.take() {
-            wipe(&mut pass);
-        }
-    }
     /// The network to join: its name, which the scan matches (`consider`) and the MAC is keyed on (`set_mac`).
     fn set_want(&mut self, name: &[u8]) {
         self.want_open = false;
@@ -2109,7 +2101,7 @@ impl Msgbuf {
         }
         at
     }
-    /// NETS's list (op 12, the settings page's picker; docs/WIFI.md "The picker"), at most `NETS_MAX` bytes: [scanning 0/1, count, then per network strongest first: name length, name, signal (dBm, signed byte), flags (as SCAN's, and bit 7: a passphrase is held for it, HOLD), noise floor (dBm, signed byte, 0 unknown), access points (u16 LE), centre frequency and channel width (MHz, u16 LE each, 0 unknown), kept (0 no, 1 in the person's list, 2 in the device's)], then [count of networks remembered, then per network: whose (0 the person's, 1 the device's), 1 if it is the network joined now, name length, name, when this device last joined it (Eagle oscillations, i64 LE; i64::MIN never)]. Never a passphrase.
+    /// NETS's list (op 12, the settings page's picker; docs/WIFI.md "The picker"), at most `NETS_MAX` bytes: [scanning 0/1, count, then per network strongest first: name length, name, signal (dBm, signed byte), flags (as SCAN's), noise floor (dBm, signed byte, 0 unknown), access points (u16 LE), centre frequency and channel width (MHz, u16 LE each, 0 unknown), kept (0 no, 1 in the person's list, 2 in the device's)], then [count of networks remembered, then per network: whose (0 the person's, 1 the device's), 1 if it is the network joined now, name length, name, when this device last joined it (Eagle oscillations, i64 LE; i64::MIN never)]. Never a passphrase.
     fn nets_reply(&self, scanning: bool, out: &mut [u8]) -> usize {
         let mut order = [0u8; 32];
         for (k, o) in order.iter_mut().enumerate() {
@@ -2128,9 +2120,7 @@ impl Msgbuf {
             out[at + 1..at + 1 + name.len()].copy_from_slice(name);
             at += 1 + name.len();
             out[at] = e.rssi as i8 as u8;
-            // Bit 7: a passphrase is held for this network (HOLD, `held`); the passphrase itself is never in a reply.
-            let held = self.held.as_ref().is_some_and(|h| h.0 == name);
-            out[at + 1] = e.flags | known | (held as u8) << 7;
+            out[at + 1] = e.flags | known;
             out[at + 2] = e.noise as u8;
             out[at + 3..at + 5].copy_from_slice(&e.aps.to_le_bytes());
             out[at + 5..at + 7].copy_from_slice(&e.freq.to_le_bytes());
@@ -3129,7 +3119,6 @@ fn serve(d: &mut Drv, m: &mut Msgbuf, sh: u32) -> Left {
             }
             // JOIN while joined (2026-11-18, the picker): the network handed in is kept and replied to, then this one is left and that one joined (`keep_joined`). JOIN KEPT the same for a remembered one.
             Some(5) if n >= 2 && 2 + msg[1] as usize <= n => {
-                m.unhold();
                 let (name, pass) = (&msg[2..2 + msg[1] as usize], &msg[2 + msg[1] as usize..n]);
                 match hand_in(d, m, name, pass) {
                     Ok(t) => {
@@ -3142,11 +3131,7 @@ fn serve(d: &mut Drv, m: &mut Msgbuf, sh: u32) -> Left {
                     }
                 }
             }
-            // HOLD and CONNECT while joined (2026-12-07, the network's view): a passphrase held for a network, and the join asked with what is held or remembered, this network left for it as JOIN's.
-            Some(14) => {
-                out[0] = hold(m, &msg, n);
-                1
-            }
+            // CONNECT while joined (2026-12-07, the network's view): the join of a remembered or an open network, this network left for it as JOIN's.
             Some(15) => match req_name(&msg, n).map(|s| s.to_vec()).ok_or(1).and_then(|name| connect_ask(d, m, &name)) {
                 Ok(t) => return switch(d, m, t, &[0], &tok, &mut ring, &mut page, scanning),
                 Err(e) => {
@@ -3155,7 +3140,6 @@ fn serve(d: &mut Drv, m: &mut Msgbuf, sh: u32) -> Left {
                 }
             },
             Some(13) => {
-                m.unhold();
                 let kept = kept_all(d, m);
                 match req_name(&msg, n).and_then(|name| kept.iter().find(|(k, _)| k.name == name)) {
                     Some((k, l)) => {
@@ -3827,52 +3811,11 @@ fn hand_in(d: &mut Drv, m: &mut Msgbuf, name: &[u8], pass: &[u8]) -> Result<Try,
     Err(2)
 }
 
-/// A passphrase's bytes overwritten with zeros before its Vec is freed.
-fn wipe(pass: &mut [u8]) {
-    for b in pass.iter_mut() {
-        // SAFETY: a byte of the slice, written thru its own reference; volatile so the zeroing is not dropped as a dead store ahead of the free.
-        unsafe { core::ptr::write_volatile(b, 0) };
-    }
-}
-
-/// HOLD (op 14, `[14, name length, name, passphrase]`): the passphrase kept in this process's memory for that network (`Msgbuf::held`), in place of any held before, until CONNECT asks the join with it. The reply's byte: 0 held, 1 the name or passphrase is not usable (as `hand_in`'s).
-/// With no passphrase (`[14, name length, name]`) what is held for that name is let go, and with no name (`[14]`) whatever is held: the page's view of the network left. Both answer 0.
-/// WHY the checks (`req_name`, `usable`, ASCII): the request is another process's bytes.
-fn hold(m: &mut Msgbuf, msg: &[u8], n: usize) -> u8 {
-    let Some(name) = req_name(msg, n) else {
-        m.unhold();
-        return 0;
-    };
-    let pass = &msg[2 + name.len()..n];
-    if pass.is_empty() {
-        if m.held.as_ref().is_some_and(|h| h.0 == name) {
-            m.unhold();
-        }
-        return 0;
-    }
-    if !ferros_detail::network::usable(name, pass) || !pass.is_ascii() {
-        return 1;
-    }
-    m.unhold();
-    m.held = Some((name.to_vec(), pass.to_vec()));
-    0
-}
-
-/// CONNECT (op 15, `[15, name length, name]`): the network to join for a page's Connect button, with what this driver has for it. The passphrase held for that name first (typed just now: over a remembered network it is the new passphrase), handed in as JOIN's is (`hand_in`: kept in its list before the join, put back if it does not join); else the network as remembered (JOIN KEPT's). Whatever was held is let go either way.
+/// CONNECT (op 15, `[15, name length, name]`): the network to join for a page's Connect button, with what this driver has for it: the network as remembered (JOIN KEPT's).
 /// Else, for a network the last scan saw open and not as WPA2-PSK (flags bit 1 without bit 0), the open join, handed in with no passphrase and kept as one (2026-12-07; owner: "unless it's unsecured").
-/// Err with the reply's byte: 1 nothing to join it with (no passphrase held for it, not remembered, not open), 2 the vault took neither list.
+/// A passphrase never comes this way: the keyboard's screen hands a new one in with JOIN (op 5).
+/// Err with the reply's byte: 1 nothing to join it with (not remembered, not open), 2 the vault took neither list.
 fn connect_ask(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) -> Result<Try, u8> {
-    let handed = match m.held.take() {
-        Some((n, mut pass)) => {
-            let r = (n == name).then(|| hand_in(d, m, name, &pass));
-            wipe(&mut pass);
-            r
-        }
-        None => None,
-    };
-    if let Some(r) = handed {
-        return r;
-    }
     let kept = kept_all(d, m);
     if let Some((k, l)) = kept.iter().find(|(k, _)| k.name == name) {
         return Ok(kept_try(k, *l));
@@ -4135,7 +4078,7 @@ fn req_name(msg: &[u8], n: usize) -> Option<&[u8]> {
 /// - 3 the MAC (not linked); 4 SCAN ([4, 1] starts a scan unless one runs, [4] reads the list; the reply is the list so far, the last scan's until this one ends, `scan_reply`); 6 STATUS (`status_reply`);
 /// - 7 WATCH and 12 NETS, the pages' held calls (`Page`);
 /// - 5 JOIN ([5, name length, name, passphrase]: kept in the vault, then joined, `hand_in`); 13 JOIN KEPT ([13, name length, name]: a remembered network joined now); 11 FORGET ([11, name length, name] → [`forget`'s byte]);
-/// - 14 HOLD ([14, name length, name, passphrase]: a passphrase held in memory for a network, `hold`) and 15 CONNECT ([15, name length, name]: the join with what is held, else as remembered, `connect_ask`), the network's view's (payloads/map wifi.rs);
+/// - 15 CONNECT ([15, name length, name]: the join of a network as remembered, or of an open one, `connect_ask`), the network's view's (payloads/map wifi.rs);
 /// - 8 the IP stack's exchange, answered [2, 0, 0]: no frames, and bit 1, no network (it lets the last network's addresses go).
 /// The radio sends nothing unasked: no scan runs unless a page watches, a remembered network's retry is due, or a list read newly holds a network (the person's becomes readable as they attest). Returns the network to join.
 /// `failed`: the remembered networks that failed since the last join, tried again only by the retry's scan (`m.retry_s`, doubling at each that finds one of them).
@@ -4242,7 +4185,6 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
                 m.scan_reply(scanning, &mut out)
             }
             Some(5) if n >= 2 && 2 + msg[1] as usize <= n => {
-                m.unhold();
                 let (name, pass) = (&msg[2..2 + msg[1] as usize], &msg[2 + msg[1] as usize..n]);
                 match hand_in(d, m, name, pass) {
                     Ok(t) => {
@@ -4257,10 +4199,6 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
                     }
                 }
             }
-            Some(14) => {
-                out[0] = hold(m, &msg, n);
-                1
-            }
             Some(15) => {
                 out[0] = match req_name(&msg, n).map(|s| s.to_vec()).ok_or(1).and_then(|name| connect_ask(d, m, &name)) {
                     Ok(t) => {
@@ -4272,7 +4210,6 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
                 1
             }
             Some(13) => {
-                m.unhold();
                 match req_name(&msg, n).and_then(|name| kept.iter().find(|(k, _)| k.name == name)) {
                     Some((k, l)) => {
                         next = Some(kept_try(k, *l));

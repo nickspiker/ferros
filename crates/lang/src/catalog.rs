@@ -894,15 +894,9 @@ messages! {
     // ---- the WiFi page's picker (payloads/map wifi.rs, 2026-11-18): its headings, its buttons, a network's facts and what the page says ----
     NetworksInRange,
     NetworksRemembered,
-    /// The button that asks the keyboard for a network's passphrase.
-    TypePassphrase,
-    /// The same for a network remembered: its passphrase typed again.
-    NewPassphrase,
-    /// A network's view (2026-12-07): its one Connect button, greyed until the network can be joined; its passphrase row, which opens the keyboard, and whether one is typed (a remembered network's row says `KeptTag`).
+    /// A network's view (2026-12-07): its one Connect button (for a WPA2 network not remembered, the step to the passphrase's screen, whose own button it also is), and a remembered network's passphrase row, which opens that screen for another.
     Connect,
     Passphrase,
-    PassphraseTyped,
-    PassphraseNotTyped,
     /// A remembered network's button, and its first tap (two taps forget it).
     Forget,
     TapAgainForget,
@@ -917,7 +911,6 @@ messages! {
     /// A network's security, short (WPA2, WPA3, WEP stay).
     SecurityOpen,
     SecurityOther,
-    JoinsWpa2Only,
     /// Under the remembered networks: kept on this device only (whether they should travel with the person is the owner's question).
     NetworksKeptNote,
     /// A WiFi driver (or a grant) from before the picker: no list.

@@ -1094,8 +1094,26 @@ impl Ahau {
             let pitch = self.k(self.w / 24) * 13 / 10;
             return (self.w / 16, y0 - (n - 1) * pitch, self.w * 15 / 16, y0 + hgt);
         }
+        // A WiFi passphrase's screen: Connect takes the right half of the row, Back the left (`back_at`), a thirty-second of the width between them and a sixteenth at each side.
+        if self.mode == Mode::Words(4) {
+            return (self.w / 2 + self.w / 64, y0, self.w * 15 / 16, y0 + hgt);
+        }
         let half = self.k(self.w * 3 / 16);
         (self.w / 2 - half, y0, self.w / 2 + half, y0 + hgt)
+    }
+
+    /// Back on a WiFi passphrase's screen (the coordinator for the owner, 2026-12-07: the step reads as the network's page, with Connect and Back): the left half of the button row. The attest screen itself still shows no back button (owner, 2026-11-09).
+    fn back_at(&self) -> (usize, usize, usize, usize) {
+        let (_, y0, _, y1) = self.button_at();
+        (self.w / 16, y0, self.w / 2 - self.w / 64, y1)
+    }
+
+    /// Whether Connect is live on a WiFi passphrase's screen: the text typed can be a WPA2 passphrase.
+    /// WHY the range: the text is what a person typed, and WPA2-PSK takes a passphrase of 8 to 63 ASCII characters and nothing else (IEEE 802.11-2020, 12.7.1.2 and Annex J.4.1: the PSK is PBKDF2 of "a sequence of between 8 and 63 ASCII-encoded characters").
+    /// PROOF it is needed: a text outside it is no passphrase of any WPA2 network, so a join with it can only fail after the radio has left the network it was on; the driver refuses it too (`hand_in`), and the button says so before the tap.
+    fn wifi_live(&self) -> bool {
+        let pass = &self.handle[..self.len];
+        self.mode == Mode::Words(4) && (8..=63).contains(&pass.len()) && pass.is_ascii()
     }
 
     /// Back to the entry: the pending roots stay (the client keeps at them); the same handle resumes, another replaces them. Back from a confirmed join withdraws it (fgtw op 32 [0]): the binding request is dropped and the radios stop.
@@ -1147,6 +1165,8 @@ impl Ahau {
             Mode::Removing => None,
             Mode::Mint => Some(t(Msg::Mint)),
             Mode::Wrong | Mode::Owned => Some(t(Msg::StartOver)),
+            // A WiFi passphrase's screen is the network's own page (`wifi_head`): its button is Connect, Back beside it (`back_at`).
+            Mode::Words(4) => Some(t(Msg::Connect)),
             Mode::Words(_) => Some(t(Msg::Cancel)),
             // The join's confirmation, in the owner's words (2026-11-22): nothing of the join leaves the device before it.
             Mode::Confirm => Some(t(Msg::JoinConfirmYes)),
@@ -1172,8 +1192,14 @@ impl Ahau {
             s[y * self.w..(y + 1) * self.w].fill(self.bg());
         }
         let (x0, y0, x1, y1) = self.button_at();
+        // Connect greyed until it is live (`wifi_live`): the pill as while a join runs, its label quiet, and no press taken (`net_hit`).
+        let greyed = self.mode == Mode::Words(4) && !self.wifi_live();
         if self.button_label().is_some() {
-            pill(s, self.w, x0, y0, x1, y1, if self.pressed.get() == Some(0) { PRESSED } else if self.joining { 1800 } else { 2600 }, self.k(self.w / 24));
+            pill(s, self.w, x0, y0, x1, y1, if self.pressed.get() == Some(0) { PRESSED } else if self.joining || greyed { 1800 } else { 2600 }, self.k(self.w / 24));
+        }
+        if self.mode == Mode::Words(4) {
+            let (bx0, by0, bx1, by1) = self.back_at();
+            pill(s, self.w, bx0, by0, bx1, by1, if self.pressed.get() == Some(1) { PRESSED } else { 2600 }, self.k(self.w / 24));
         }
         // The labels in front of the pills, the row composed whole before it shows (`compose`): each of its lines centred, the block of them about the pill's middle.
         self.compose(ry0, ry1, || {
@@ -1186,8 +1212,15 @@ impl Ahau {
             for (k, &(a, b)) in lines[..n].iter().enumerate() {
                 let line = &t.as_bytes()[a..b];
                 let x = self.centre_x((x0 + x1) as i64 / 2, px, line);
-                window::text(self.display, self.text_to.get(), x as i16, (first + k * pitch) as i16, px as u16, TEXT, line);
+                window::text(self.display, self.text_to.get(), x as i16, (first + k * pitch) as i16, px as u16, if greyed { QUIET } else { TEXT }, line);
             }
+        }
+        if self.mode == Mode::Words(4) {
+            let (bx0, by0, bx1, by1) = self.back_at();
+            let px = self.k(self.w / 24);
+            let t = ferros_lang::t(ferros_lang::Msg::Back).as_bytes();
+            let x = self.centre_x((bx0 + bx1) as i64 / 2, px, t);
+            window::text(self.display, self.text_to.get(), x as i16, ((by0 + by1) / 2 + px * 35 / 100) as i16, px as u16, TEXT, t);
         }
         });
     }
@@ -1818,6 +1851,9 @@ impl Ahau {
                 draw_mark(self.surf(), self.w, cx, cy, r);
                 self.present(cy - r - 2, cy + r + 2);
             }
+            if self.mode == Mode::Words(4) {
+                self.wifi_head();
+            }
             self.status(self.prompt().as_str());
         }
         self.entry();
@@ -1827,6 +1863,19 @@ impl Ahau {
         if matches!(self.mode, Mode::Join) && !self.words_shown.get() {
             self.words();
         }
+    }
+
+    /// A WiFi passphrase's screen is the network's page (the owner, 2026-12-07, of the words' screen it was: "the wifi one is super not intuitive, plus it brings you to the attest screen"): the network's name as its heading where the attest screen has its mark, centred on the mark's centre, at the entry line's size or as much smaller as the name needs to fit thirteen sixteenths of the width.
+    fn wifi_head(&self) {
+        let (_, cy, _) = self.mark_at();
+        let shown = printable(&self.pick.0[..self.pick.1]);
+        let name = &shown.0[..shown.1];
+        let px = self.k(self.w / 16);
+        let (wide, room) = (self.measure(px, name) / 4, (self.w * 13 / 16) as i64);
+        // The size follows the name's width only past the room: a division by a width known to be greater than the room, so never by zero.
+        let px = if wide > room { (px as i64 * room / wide) as usize } else { px };
+        let (y0, y1) = (cy - px * 3 / 2, cy + px);
+        self.compose(y0, y1, || self.centred(cy, px, TEXT, core::str::from_utf8(name).unwrap_or("")));
     }
 
     /// Whether the network page is up.
@@ -1989,6 +2038,10 @@ impl Ahau {
     /// The screen's element under (x, y), as `pressed` names them: the button, `back`, or on the network page a row (rows only while no join runs).
     fn net_hit(&self, x: i64, y: i64) -> Option<u8> {
         let inside = |(x0, y0, x1, y1): (usize, usize, usize, usize)| (x0 as i64..x1 as i64).contains(&x) && (y0 as i64..y1 as i64).contains(&y);
+        // A WiFi passphrase's screen: Back, and Connect only while it is live.
+        if self.mode == Mode::Words(4) {
+            return if inside(self.back_at()) { Some(1) } else if self.wifi_live() && inside(self.button_at()) { Some(0) } else { None };
+        }
         if self.button_label().is_some() && inside(self.button_at()) {
             return Some(0);
         }
@@ -2471,11 +2524,8 @@ impl Ahau {
             // The People page's add (docs/FACETS.md "People"): their handle, then the name the person gives them.
             Mode::Words(2) => tx(Msg::TypeTheirHandle),
             Mode::Words(3) => tx(Msg::WhatDoYouCallThem),
-            // The WiFi page's picker: the passphrase for the network it names.
-            Mode::Words(4) => {
-                let shown = printable(&self.pick.0[..self.pick.1]);
-                sx(ferros_lang::Say::PassphraseFor(core::str::from_utf8(&shown.0[..shown.1]).unwrap_or("")))
-            }
+            // A WiFi network's passphrase (the WiFi page's picker): the network is the heading (`wifi_head`), and this line says what a passphrase is, which is what Connect waits for.
+            Mode::Words(4) => sx(ferros_lang::Say::PassphraseLength { min: 8, max: 63 }),
             Mode::Words(_) => fl(Fleet::TypeWords),
             Mode::Hosting | Mode::Keys => Line::new(),
             // The approve's removal: waiting for the identity service to hold the identity, then under way (the power goes when it is done).
@@ -2984,9 +3034,20 @@ impl Ahau {
                     } else {
                         press_asked = false;
                         if let Some(e) = self.pressed.take() {
-                            if e == 0 {
-                                console(self.grants, b"ahau: the words cancelled (the Cancel button)\n");
-                                self.end_words(true);
+                            match (self.mode, e) {
+                                // A WiFi passphrase's Connect: the join asked at once (`wifi_enter`); taken, the screen goes, else it stays with the reason.
+                                (Mode::Words(4), 0) => self.wifi_enter(),
+                                (Mode::Words(4), _) => {
+                                    console(self.grants, b"ahau: the WiFi passphrase's screen left (Back); the text wiped\n");
+                                    self.end_words(true);
+                                }
+                                (_, 0) => {
+                                    console(self.grants, b"ahau: the words cancelled (the Cancel button)\n");
+                                    self.end_words(true);
+                                }
+                                _ => {}
+                            }
+                            if !matches!(self.mode, Mode::Words(_)) {
                                 break;
                             }
                             self.net_redraw(e);
@@ -3051,6 +3112,10 @@ impl Ahau {
                 if polls % 64 == 0 && matches!(self.mode, Mode::Words(k) if { let (w, net) = self.words_asked(); w != k || (k == 4 && net != self.pick) }) {
                     self.end_words(false);
                 }
+                // A WiFi passphrase's Connect follows what is typed (greyed or live, `wifi_live`): drawn again with the strokes.
+                if no > 0 && self.mode == Mode::Words(4) && self.pressed.get().is_none() {
+                    self.button();
+                }
                 if matches!(self.mode, Mode::Words(_) | Mode::Keys) && (no > 0 || self.follow_layout()) {
                     self.show();
                 }
@@ -3085,8 +3150,9 @@ impl Ahau {
         (o[0], (name, 0))
     }
 
-    /// Enter on a WiFi network's passphrase (kind 4, the WiFi page's picker): the network named and the passphrase typed handed to the WiFi driver to hold (pcie1 HOLD, op 14: in its memory only, for that network), so typing does not join (owner, 2026-12-07: "a greyed out connect button, unless it's unsecured or you typed the phrasey thing"; until then this was JOIN, and enter joined). The network's view then says a passphrase is typed and its Connect button asks the join with it; the driver writes it to its vault entry only then. The request's bytes and the text wiped at once: the passphrase passes thru neither the identity service nor the map.
-    /// Taken, the keyboard goes (op 15 [0]) and the WiFi page shows the network's view again; refused, the reason on the status line and the keyboard stays. A driver from before 2026-12-07 answers HOLD with nothing, read as not answering: store the two together.
+    /// Connect, or enter, on a WiFi network's passphrase (kind 4, the WiFi page's picker): the network named and the passphrase typed handed straight to the WiFi driver's JOIN (pcie1 op 5), which keeps it in its vault before the join and puts its list back if the join fails; it passes thru neither the identity service nor the map.
+    /// Taken, the screen goes at once (op 15 [0]) and the WiFi page shows the network's view again, which follows the join from the link's facts (the driver publishes the join under way before it answers); refused, the reason on the status line and the screen stays.
+    /// Until 2026-12-07 (59a421cc) this handed the passphrase to the driver to hold (HOLD, op 14) for a Connect on the map's view: two trips for one join, and gone with this.
     fn wifi_enter(&mut self) {
         let (name, n) = self.pick;
         let pass = &self.handle[..self.len];
@@ -3095,7 +3161,7 @@ impl Ahau {
             return;
         }
         let mut q = [0u8; 2 + 32 + 63];
-        q[0] = 14;
+        q[0] = 5;
         q[1] = n as u8;
         q[2..2 + n].copy_from_slice(&name[..n]);
         q[2 + n..2 + n + pass.len()].copy_from_slice(pass);
@@ -3108,7 +3174,7 @@ impl Ahau {
         match (r, out[0]) {
             (r, _) if r == ferros_sys::ERR || r == 0 => self.status(tx(ferros_lang::Msg::WifiNotAnswering).as_str()),
             (_, 0) => {
-                console(self.grants, b"ahau: a WiFi passphrase handed to the WiFi driver to hold; the text wiped\n");
+                console(self.grants, b"ahau: a WiFi passphrase handed to the WiFi driver with the join; the text wiped\n");
                 self.end_words(true);
             }
             (_, 1) => self.status(sx(ferros_lang::Say::PassphraseLength { min: 8, max: 63 }).as_str()),
