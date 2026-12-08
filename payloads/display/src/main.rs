@@ -1258,6 +1258,22 @@ fn puck_name(px: &mut [Px], width: usize, height: usize, cir: &Circle, cx: i64, 
     ALLOC.reset();
 }
 
+/// A circle's name in its circle (a kist with no icon the display holds, a loading puck, or every circle when names are on), turned with its face as its icon, its pie and a squareless puck's name are (the coordinator for the owner, 2026-12-07; until then upright on the glass whatever the face's turn, so the same circle could show it at two angles).
+/// A third of the radius high at every zoom; a long name shrinks to 0.8 of the diameter, so it stays inside its circle, and both sides grow with the radius, so a name keeps one proportion: no kink as it zooms.
+/// Front to back, under what is there: drawn before its circle's own body and after every circle in front of it (`scene_before`).
+#[allow(clippy::too_many_arguments)]
+fn circle_name(px: &mut [Px], width: usize, height: usize, cir: &Circle, cx: i64, cy: i64, r: i64, tc: i64, ts: i64, colour: u32) {
+    let Ok(name) = core::str::from_utf8(&cir.label[..cir.len as usize]) else { return };
+    let mut size = (r >> 8) as f32 * 0.32;
+    let tw = text_width(&Font, name, size);
+    let room = (r >> 8) as f32 * 1.6;
+    if tw > room {
+        size *= room / tw;
+    }
+    text_turned_centre(px, width, height, name, (cx >> 8) as f32, (cy >> 8) as f32, size, (tc as f32 / 16384., ts as f32 / 16384.), colour);
+    ALLOC.reset();
+}
+
 /// The map's retained scene. A static, not a heap vector: this process's heap is a bump allocator that every op resets to the mark after the typeface, so anything kept across calls on it would be overwritten by the next text op.
 static mut SCENE: [Circle; 256] = [NO_CIRCLE; 256];
 static mut SCENE_N: usize = 0;
@@ -2381,6 +2397,8 @@ static mut WALL_ON: bool = false;
 /// The plain field is what `WALL_BUF` holds (`wall_field`), filled in the theme of this index: a theme change fills it again, a wallpaper read in replaces it.
 static mut WALL_FIELD: Option<usize> = None;
 const SPRITE_MAX: usize = 1100;
+/// The fifth word of a puck's own sprite key (the scene loop): past anything the plain path puts there (`lit` and the loading pie's 48 bits, under 2^49), so the two never name one sprite.
+const PUCK_SPRITE: i64 = 1 << 62;
 
 /// The arena ran out during a scene (`sprite_room`): it starts over at the next scene's start (`arena_turn`), never in the middle of one.
 static mut ARENA_FULL: bool = false;
@@ -3383,6 +3401,16 @@ fn scene_push(it: Item, px: &mut [Px], width: usize, height: usize) {
         } else {
             it.draw(px, width, height);
         }
+    }
+}
+
+/// Before something is drawn straight into the canvas on rows [y0, y1) in the middle of a scene (a circle's name, which the render thread's glyph engine draws): the list drawn first when anything on it reaches those rows, so the circles in front of this one are in the canvas before its name goes under them.
+/// Until 2026-12-07 a name went in at once and every body waited on the list, so a circle's name showed thru any circle in front of it where the two overlapped.
+fn scene_before(px: &mut [Px], width: usize, height: usize, y0: i64, y1: i64) {
+    // WHY the test: an item on other rows cannot be in front of anything drawn on these, and drawing the list costs a turn of every worker; it is the geometry, not a guard.
+    let reaches = unsafe { (&*(&raw const SCENE_ITEMS))[..SCENE_NI].iter().any(|it| { let (a, b) = it.rows(); b > y0 && a < y1 }) };
+    if reaches {
+        scene_split(px, width, height);
     }
 }
 
@@ -9478,7 +9506,6 @@ fn server(grants: u64) -> ! {
             ferros_sys::exit(3);
         }
     }
-    let font = Font;
     // The heap at each step of the start (`HEAP_STEP_NAMES`' order), for the budget line below (COMPOSITOR.md "Memory").
     let mut heap_at = [0usize; HEAP_STEPS];
     let mut hit_bytes = (0usize, 0usize);
@@ -9655,7 +9682,6 @@ fn server(grants: u64) -> ! {
     let screen: &mut [u32] = unsafe { core::slice::from_raw_parts_mut(fb as *mut u32, width * height) };
 
     // The layer is left on the boot ring's surface until a client's first frame: every present points it here first, so the ring stays up until the attest screen replaces it, with no black between (owner, 2026-11-05). The back buffer starts black.
-    let mut damage = Damage::new();
     pixels.fill(0);
 
     // The panel's command path, and the link rate its TE timers are figured from (the DPHY PLL at +G#100 of the dphy0 grant).
@@ -10061,6 +10087,14 @@ fn server(grants: u64) -> ! {
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
                     unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1) };
+                    // A sprite holds its circle's name (a kist's, a squareless puck's) and is kept by the circle's place in the scene, which may be another thing's now: every sprite made again, as when an icon's slot changes hands (op 79).
+                    unsafe {
+                        for s in 0..256 {
+                            SPRITES[s].valid = false;
+                            SPRITES[s].cap = 0;
+                        }
+                        ARENA_NEXT = 0;
+                    }
                     let count = m[1] as usize;
                     let mut at = 2usize;
                     for _ in 0..count {
@@ -10489,7 +10523,8 @@ fn server(grants: u64) -> ! {
                                 // The face's turn, as `puck::seen` gave it to the puck: the camera's and the circle's own.
                                 let (tc, ts) = ((rc * cc - rs * cs) >> 14, (rs * cc + rc * cs) >> 14);
                                 let plane = th.plane & 0x00FF_FFFF;
-                                let key = [sr, puck::key(j) ^ stroke << 56, tc, ts, 0, cir.icon as i64];
+                                // The fifth word marks a puck's own sprite (its square, or its name on the plane): the plain path below keys the same circle while it loads with `lit` and the pie's 48 bits there, which for a restore that brought nothing are all 0, and with the first theme and no square every other word was equal too, so the loading circle blitted the puck's sprite, its name at the face's turn, under the upright name it had just drawn (the owner, 2026-12-07: "one is rotated, one is screen aligned").
+                                let key = [sr, puck::key(j) ^ stroke << 56, tc, ts, PUCK_SPRITE, cir.icon as i64];
                                 let d = (2 * ((sr >> 8) + 3)) as usize;
                                 let still = unsafe { LAST_KEY[i] == key };
                                 unsafe { LAST_KEY[i] = key };
@@ -10511,6 +10546,7 @@ fn server(grants: u64) -> ! {
                                     scene_push(Item::Disc(sx, sy, ri, plane, moving), pixels, width, height);
                                 } else {
                                     part = 2;
+                                    scene_before(pixels, width, height, (sy - sr) >> 8, ((sy + sr) >> 8) + 3);
                                     puck_name(pixels, width, height, &cir, sx, sy, ri, tc, ts, th.text2);
                                     scene_push(Item::Disc(sx, sy, ri, plane, moving), pixels, width, height);
                                 }
@@ -10523,27 +10559,13 @@ fn server(grants: u64) -> ! {
                                 unsafe { CUR_DMG = CUR_DMG.union(whole) };
                                 continue;
                             }
-                            // Front to back: the label, the icon, the fill, the ring's larger disc beneath them all.
-                            // Zoom is semantic: a name appears only once the circle is big enough to read it.
-                            if sr >= 36 << 8 && cir.len > 0 {
-                                if let Ok(t) = core::str::from_utf8(&cir.label[..cir.len as usize]) {
-                                    // A third of the radius, at every zoom (no cap: it stopped at 72 px; the 36-px threshold above is when a name appears at all).
-                                    let mut px = (sr >> 8) as f32 * 0.32;
-                                    let mut tw = text_width(&font, t, px);
-                                    // A long name shrinks to 0.8 of the diameter, so it stays inside its circle. Both sides grow with the radius, so a name keeps one proportion at every zoom: no kink as it zooms.
-                                    let room = (sr >> 8) as f32 * 1.6;
-                                    if tw > room {
-                                        px *= room / tw;
-                                        tw = room;
-                                    }
-                                    let (fx, fy) = ((sx >> 8) as f32, (sy >> 8) as f32);
-                                    let mut c = Canvas::new(pixels, width, height, &mut damage);
-                                    text(&mut c, &font, t, fx - tw * 0.5, fy + px * 0.35, px, if lit { BLACK } else { 0xFF00_0000 | th.text });
-                                    ALLOC.reset();
-                                }
-                            }
+                            // Front to back: the name, the icon, the fill, the ring's larger disc beneath them all.
+                            // Zoom is semantic: a name appears only once the circle is big enough to read it (36 px of radius).
+                            let named = sr >= 36 << 8 && cir.len > 0;
+                            let ink = if lit { BLACK } else { 0xFF00_0000 | th.text };
                             let t_i = now();
                             let (cc, cs) = (cir.c as i64, cir.s as i64);
+                            // The face's turn, the camera's and the circle's own: the name's too (`circle_name`).
                             let (tc, ts) = ((rc * cc - rs * cs) >> 14, (rs * cc + rc * cs) >> 14);
                             let fill = if lit { th.lit & 0x00FF_FFFF } else { th.plane & 0x00FF_FFFF };
                             let mp = icon_mips(cir.icon);
@@ -10557,6 +10579,10 @@ fn server(grants: u64) -> ! {
                                 // Cached: drawn at the sprite's centre pixel, then blitted.
                                 let (spr, ext) = sprite(i, key, d, |px, d| {
                                     let c = ((d as i64 / 2) << 8) | 128;
+                                    // Its name first, in the sprite with its body: in the circle's own place in the scene's order, under every circle in front of it.
+                                    if named {
+                                        circle_name(px, d, d, &cir, c, c, ri, tc, ts, ink);
+                                    }
                                     // The fill only where there is no art: under an icon it showed as a dark rim along the edge.
                                     match mp {
                                         // Loading: its icon (or the grey, for a puck or an icon not held) under its three sweeps.
@@ -10582,6 +10608,11 @@ fn server(grants: u64) -> ! {
                                 scene_push(Item::Blit(spr.as_ptr() as usize, ext.as_ptr() as usize, d, (sx >> 8) - d as i64 / 2, (sy >> 8) - d as i64 / 2), pixels, width, height);
                                 unsafe { SCENE_US[1] += ferros_sys::us_since(t_b) };
                             } else {
+                                // Drawn straight: its name now, after the bodies of the circles in front of it (`scene_before`), then its own body on the list.
+                                if named {
+                                    scene_before(pixels, width, height, (sy - sr) >> 8, ((sy + sr) >> 8) + 3);
+                                    circle_name(pixels, width, height, &cir, sx, sy, ri, tc, ts, ink);
+                                }
                                 if loading {
                                     scene_push(Item::Pie(sx, sy, ri, tc, ts, mp.map_or(0, |m| m as *const draw::Mips as usize), cir.pie.key()), pixels, width, height);
                                 } else if cir.icon == ICON_FERROS {
