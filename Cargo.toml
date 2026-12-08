@@ -102,6 +102,7 @@ members = [
     "crates/glass",
     "crates/space",
     "crates/kept",
+    "crates/session",
     "crates/thing",
     "crates/inject",
     "crates/valhall",
@@ -199,6 +200,25 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.ferros_pt]
+opt-level = 3
+
+# The post-quantum signers under fgtw (the fleet session's hello signs with Falcon-512 and SLH-DSA, crates/session and the bridge's `session`): SLH-DSA-128s signing takes tens of seconds unoptimised and under a second built for speed, as fgtw's own Cargo.toml says of its tests.
+[profile.dev.package.fips205]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-sign]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-vrfy]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-kgen]
+opt-level = 3
+
+[profile.dev.package.fn-dsa-comm]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 [patch.crates-io]

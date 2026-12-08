@@ -828,12 +828,16 @@ dependencies = [
  "ferros_kist",
  "ferros_ledger",
  "ferros_pt",
+ "ferros_session",
  "ferros_thing",
  "fgtw",
+ "ihi 0.0.48",
  "nunc-time",
  "nusb",
  "object",
+ "photon_core",
  "tokio",
+ "ureq",
  "vsf 0.11.0",
 ]
 
@@ -1099,6 +1103,7 @@ dependencies = [
  "ed25519-dalek",
  "ferros_heap",
  "ferros_kept",
+ "ferros_session",
  "ferros_space",
  "ferros_sys",
  "fgtw",
@@ -1960,6 +1965,16 @@ dependencies = [
  "ferros_hal",
  "ferros_layout",
  "ihi 0.0.3",
+ "vsf 0.11.0",
+]
+
+[[package]]
+name = "ferros_session"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ferros_ledger",
+ "fgtw",
  "vsf 0.11.0",
 ]
 

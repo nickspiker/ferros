@@ -1,7 +1,8 @@
-# The fleet session (proposal, not built)
+# The fleet session (the first slice built; not run on a device)
 
-Status: a design for the owner to read before anything is built (2026-12-07).
-Nothing here is in code.
+Status, 2026-12-08: the first slice is in code and tested on the host only ("The first slice" below): a computer as an origin, a ferros device with its person attested as the far device, the cable and the LAN as carriers, the verbs offers, log, console, facts, screen and restart.
+Sections 0 to 6 are the design as proposed on 2026-12-07, kept; where the owner's answers or the build changed something, the section says so.
+Not built: the anchor, the locked mode, the WAN, updates and stows and settings as session ops, the person's sealed things, and any closing of what a bare cable does today.
 It is the first slice of PORTAL.md ("a request signed by a device ... the portal replays the chain"), with one rule added: the asker must be attested now.
 Its precedent is AUTH.md "Locate (plan)": a locked device keeps the fleet's public keys from its bind and acts on a request only when it carries the fleet's signature.
 
@@ -49,7 +50,8 @@ Sealed under a key derived from the device-only secret, so an unbind or a shred 
 And something to check with while locked: the identity service started at boot in a locked mode (it already runs locked after an approve's lock), holding only the device key and the anchor, answering only session requests; `ip` serves it while nobody is present, the one exception, as the Locate plan's responder.
 
 **The far device's checks, in order:** the chain's genesis is the anchor's; the chain folds and is at least as far along as the anchor's head; the origin's device key is a current member and not locked; the fan-out header is signed by a current member and its revision is at least the anchor's; the epoch signature over the challenge verifies against that header's bundle.
-Whether a locked far device may move its anchor forward to a newer epoch is question 1.
+A locked far device moves its anchor forward to a newer epoch on the rotating member's device signature (the owner, 2026-12-07: "Agreed on the newer epoch acceptance"; question 1).
+As built, the proof is fgtw's `bridge` (fgtw BRIDGE.md): no challenge from the far device; the origin's hello names the far device and carries the origin's fresh X25519 half, signed by its device key and by the epoch bundle, and the far device's welcome carries its own half, signed by its device key. "The first slice" has the frames.
 
 **Freshness, without a timer.**
 - Every op carries a signature by the epoch bundle's Ed25519 key over the session's challenge, the op's count and the op's BLAKE3; the handshake alone carries the whole bundle (Ed25519, Falcon-512, SPHINCS+). Signing time on the device's cores is not measured.
@@ -64,8 +66,8 @@ The session sits above the carrier: the same signed frames over Photon Transport
 
 | Order | Path | Today |
 |---|---|---|
-| 0 | USB | PT on the cable, built (the bridge, the installer's door) |
-| 1 | LAN | PT on UDP A#4383, fgtw frames and beacons on A#4384, built between ferros devices while attested |
+| 0 | USB | PT on the cable, built (the bridge, the installer's door); the session's carrier since 2026-12-08 (`ferros.fleet.session`) |
+| 1 | LAN | PT on UDP A#4383, fgtw frames and beacons on A#4384, built between ferros devices while attested; the session's carrier since 2026-12-08 |
 | 2 | WAN, direct | not on ferros |
 | 3 | WAN, relayed thru fgtw.org | not on ferros |
 
@@ -80,7 +82,9 @@ Missing:
 - **IPv4 behind carrier NAT.** Hole punching fails against the mapping most carrier NATs use; then only the relay works.
 - **The relay.** `fgtw::pipe` is a secure websocket, and ferros speaks no TLS yet (GPS.md decided TLS is coming, staged). Either TLS first, or a plain relay at fgtw.org, the session's own seal being the confidentiality: question 3.
 - **Keeping the relay open.** A carrier drops an idle mapping, so the far device's relay socket needs a keepalive at the network's own deadline: the one timer here, a measured deadline, not a poll.
-- **One listening endpoint while locked.** AUTH.md "Radios while locked" says no listening socket while locked; this would be the one: question 2.
+- **One listening endpoint while locked.** AUTH.md "Radios while locked" says no listening socket while locked; this would be the one: question 2 (answered yes, section 7).
+
+The owner's answer on the relay (question 3) and what ferros lacks for each of these, read from the fgtw crate, are in "The WAN" below.
 
 ## 3. The ops
 
@@ -94,6 +98,8 @@ Missing:
 | Settings | the device class ones (language, base, theme, guards, allow unlocking) need nothing, the op standing as the approve; the person's ride the identity space as today; attest at boot on keeps the seed, so it needs the seed brought (question 6) | only attest at boot |
 
 Not session ops: unbinding or shredding the far device (each needs the handle typed on that device or the fleet's consent, AUTH.md); a revoke is already a chain op from any member.
+The owner, 2026-12-07 (questions 6 and 9): "All ops can be done remote with two exceptions, device removal and device addition. Both require the device modified in hand."
+So every setting and every guard is a session op (attest at boot, allow unlocking and turning a guard off among them), and a device's removal (unbind, shred) and a device's addition stay on that device's own glass.
 
 **Bringing a key for the person's things.**
 The identity root is `BLAKE3-keyed(derive_key(ira), device-only secret ‖ identity seed)` (AUTH.md "The identity key"): only the far device has its secret, only the attested origin has the seed.
@@ -104,11 +110,24 @@ Nothing is held between ops, so no timer ends it and no message is needed.
 The exposure: the seed crosses the network sealed, and a far device running hostile code learns it, as a typed attest there would give it.
 The alternative is a change to the root so that a lesser key, derived one way from the seed, travels instead and the seed never leaves the origin: a migration on every device (question 5).
 
+**The owner on question 5, 2026-12-08:** "Or send the key thru our regular Photon protocol. We have a device-device bridge in Photon already."
+So the key for the person's sealed things travels device to device over the channel the fleet's devices already have. Not built; what that channel is, read from Photon and fgtw:
+- Photon's device-to-device bridge treats each sibling device as a contact (`Contact::new_sibling`): a CLUTCH between the two devices' party ids, then a ratchet a message (`FriendshipChains`), the rows of kind BridgeOut (4), BridgeReset (5), BridgeCmd (6), BridgeCtl (7) and BridgePigeon (10). The friendship secret between siblings is the shared identity seed, and pigeon chunks are sealed under the fleet key. It is Photon's app code, not the fgtw crate's, and ferros's Photon (std/photon) is that same app.
+- fgtw's `bridge` (the protocol this session is) is the newer one; fgtw BRIDGE.md section 6 item 3 says Photon's bridge is to move onto it, and that is not built.
+- How the per-op key would ride: as the sealed argument of the op's own request. `Operator::ask` with a blob argument seals it under the session's blob key, which only the two devices of this session hold (their X25519 halves, each signed by its device key and the origin's by the epoch bundle). The verb's row says it takes a blob. No second channel and no second handshake.
+- What the far device does with it: its identity service opens the argument, hands the key to the kernel with the op (by name, as "a verified session" is taken), the kernel derives the root as a typed unlock does, opens the one domain for the one op, and overwrites the root and the key when the op ends. Nobody is marked present.
+- What fgtw lacks for this: no function seals a small secret to one device (`fanout_seal` wraps the fleet key for every member and needs the identity seed), which the session's blob seal covers; and the verb list has no row that takes a key (a row for the Photon session to add, or one under ferros's own domain).
+- Still open, and the owner's: whether what travels is the identity seed itself (works with today's root) or a lesser key (needs the root changed). The channel is the same either way.
+
 **Who checks.** The identity service verifies the session; the kernel takes its word for "a verified session", by name and never a kist's, as it already takes its word that the fleet consented to an unbind (AUTH.md "The consent is the identity service's to check").
 
 ## 4. The bare cable
 
 Proposed: on an installed device the cable is only a carrier for the session (section 2); the install door stays as it is for a device with no ferros (no `ferros` partition, or no `init`).
+
+The owner, 2026-12-07 (questions 4 and 7): "Yes, a cable is no greater auth than WAN. Identity is identity, I don't think it cares what brand of cable you have or if you have one..."; and 2026-12-08, of this section's table: "The bare cable response is good. No worries on that."
+So the table below stands: the bare cable's reboot, its plain DIAG and door op 14 go, the door's state stays.
+When: once a device has run the session (a later step, section 8). Nothing of it is built, and the first slice closes and changes nothing a cable does today.
 
 | Today's production USB | Proposed |
 |---|---|
@@ -134,6 +153,12 @@ What the bridge and the installer window need to be an origin:
 - an attest at each start: the handle typed into the window, the seed and the fleet key in RAM only, wiped when it closes.
 
 Considered and not proposed: the bridge asking the running Photon to sign for it, since any program of that user could ask the same.
+
+**As built (2026-12-08), tools/ferros-bridge session.rs:**
+- **The device key:** 32 random bytes in one VSF document (`ferros_kist::secret`, the developer key's codec, label `FERROS_BRIDGE_DEVICE`), at `--key PATH`, else `$FERROS_BRIDGE_KEY`, else `/mnt/Harbor/Code/keys/bridge/device.key.vsf`; made once by `session join`, its directory and file the owner's alone, never written over. The signer is `fgtw::pq::SigningBundle::developer(seed, label)`. The file is not sealed: fgtw has no derivation that fits (its `scoped_blob::self_kek` is derived from the device key itself, and its space key from the fleet key, which the device key is what opens), so sealing it under the handle would be a derivation of this repository's own invention. Question 8 stays the owner's.
+- **The bind:** `session join` posts a bind request to fgtw.org (`fgtw::client::bindreq_put`) and prints the words (`fgtw::pair::masked_device_words`) to type on a fleet device behind "Not in range?". The add itself and its approve are that device's, as for any device.
+- **The attest:** one function, `attest`, with one call site in each command: the handle read from the terminal (never an argument, the environment or a file; shown as typed), turned into the identity seed and the handle proof by ihi (`handle_to_hash`, `handle_to_proof`), and overwritten. Everything after it takes those roots and never a handle. **This function is the piece the owner's identity sketch replaces** (fgtw IDENTITY.md: the handle a key into a lookup table that returns a permanent identity key); nothing of the sketch's side is designed here.
+- **The fleet key:** the chain fetched and folded, this computer a current member, the key opened from the signed fan-out with its own device key (`fgtw::client::recover_fleet_key`). The seed and the fleet key are in memory only and overwritten before the answer is shown.
 The installer stays handle-free for installs; for an update of a device whose person has a computer in their fleet, it opens a session instead of the door's update ops.
 
 ## 6. What an attacker gets
@@ -143,28 +168,151 @@ The installer stays handle-free for installs; for an update of a device whose pe
 - **The cable alone.** On a device with no ferros, the install door, which installs only what the ferros key signed. On an installed device, the door's state and nothing that acts.
 - **fgtw.org itself.** It sees addresses, timing and sizes, and relays ciphertext. It cannot sign an epoch proof (it never holds a fleet key). It can withhold, and it can serve an old chain or fan-out, which the anchor refuses. Its one forgery path: a fan-out header is trusted thru its rotator's device key, whose floor is the ira's unforgeability, the floor the chain already stands on; a party who knows a member's ira values could sign a header naming its own epoch bundle, and a locked far device that takes new epochs while locked would accept it. Question 1's strict answer closes that.
 
-## 7. Questions for the owner
+## 7. Questions for the owner, and his answers
+
+The answers are in his words, dated; a reading that is not his is marked as one.
 
 0. Is "holds the current fleet key on a device attested now" the authority you mean, and does Photon on the desktop, attested by its own rule, count as attested?
-1. While locked, may a far device take a newer epoch after a rotation on the rotating member's device signature (works across revokes; the ira's floor), or only the epoch it derived itself at its last attest there (stronger; a rotation strands a locked far device until someone attests on it)?
+   **Read as yes** from 2026-12-07: "make the identity handle the auth, rustdesk style so we can control release builds with many of the same dev features"; "That way if I'm attested here you can get into this device"; "From anywhere. this whole cable plugged in thing is nice and all but :)". A computer running the bridge, with the handle typed on it, is such a device (section 5).
+1. While locked, may a far device take a newer epoch after a rotation on the rotating member's device signature, or only the epoch it derived itself at its last attest there?
+   **Answered 2026-12-07:** "Agreed on the newer epoch acceptance". A locked far device moves its anchor forward on the rotating member's device signature. Section 6's forgery path (a party who knows a member's ira values) stays open with it, as written there.
 2. May the identity service start at boot in a locked mode, with `ip` serving it, as the one listening endpoint while locked?
+   **Answered 2026-12-07:** "I'm pretty sure the identity service has to start at boot for this to work proper and not rely on a rustdesk service, yes?" Yes. The locked mode comes after the first slice; the device end is built as the one service for both modes (the session's end takes "what this device holds to check a hello with", which is its own epoch while attested and will be the anchor while locked).
 3. The WAN relay: TLS on ferros first, or a plain relay at fgtw.org with the session's own seal?
+   **Answered 2026-12-07:** "fgtw.org bootstrap last case for a relay. We have one setup already thru Photon for devices but ideally we mesh it and serve friends and remove the bootstrap so I'd make the bootstrap however you want for now and that's not a requirement." The coordinator's call on "however you want": a plain relay carrying the session's own sealed frames, so no TLS is needed on ferros for it. "The WAN" below says where fgtw's `pipe` fits that and where it does not.
 4. Does the door's state (board, lock, commit) stay answered to a bare cable?
+   **Answered 2026-12-07 and 2026-12-08:** "Yes, a cable is no greater auth than WAN. Identity is identity, I don't think it cares what brand of cable you have or if you have one..."; "The bare cable response is good. No worries on that." Section 4's table stands, the door's state staying.
 5. For the person's sealed things: send the seed per op as proposed, or first change the identity root so a lesser key travels?
+   **Partly answered 2026-12-08:** "Or send the key thru our regular Photon protocol. We have a device-device bridge in Photon already." The key travels device to device over the channel the fleet's devices have (section 3 says how it would ride). **Open:** which key, the seed itself or a lesser one. Not built.
 6. Attest at boot on, allow unlocking and turning a guard off: remote ops, or kept to the device's own glass?
-7. Does op 14 (the log to any cable while attested) stay until step 4 below, or close now?
+   **Answered 2026-12-07:** "All ops can be done remote with two exceptions, device removal and device addition. Both require the device modified in hand." Remote ops, all three.
+7. Does op 14 (the log to any cable while attested) stay until the cable is only a carrier, or close now?
+   **Answered with 4:** it goes with the reboot and the plain DIAG once a device has run the session; not now, and nothing is closed in the first slice.
 8. Where does a computer keep its device key?
-9. Anything else that must stay on the device's own glass despite the rule (unbind and shred are kept local here)?
+   **Open.** Proposed to him and not answered: a VSF file in the per-user configuration directory, sealed under a key derived from the handle. As built for now: a plain VSF file under the keys directory, the path overridable (section 5 says why it is not sealed).
+9. Anything else that must stay on the device's own glass despite the rule?
+   **Answered with 6:** device removal and device addition, and nothing else.
+
+**Open after the first slice** (each blocks the step named):
+- 5, which key travels (the person's sealed things).
+- 8, the computer's key file: where, and sealed under what (before the installer window attests; the bridge works as it is).
+- The screen: the display holds the frame and hands it to no service on a production build; an op of the display's for the identity service, and the grant, are the display's owner's to add (the screen verb answers "failed" on a device until then).
+- Whether a refusal should say why. As built the far device answers a hello it refuses with an unsigned reason (nobody attested, not a member, locked out): useful to the person at the bridge, and it tells a stranger with a network path that a ferros identity service is there and whether somebody is attested. A silent drop is the alternative.
+- Which device, on a carrier that does not say: as built the far device answers "which device is this?" with its device key (public, in the chain) to anyone, attested or not.
+- The log's personal entries: the session's log is the document the door's op 14 answers, the ledger's personal entries left out. An attested origin of the same person could be given them; not decided.
+- A second origin while one session's log is being built is answered "failed" for the log (one at a time in the kernel's gate); whether to queue is not decided.
 
 ## 8. Build order
 
+Changed on 2026-12-08 to the owner's priority (2026-12-07: "First actual priority is the bridge work to make the identity handle the auth, rustdesk style so we can control release builds with many of the same dev features. Remote screenshot, everything a user might want.").
 Each step is tested before the next.
-0. **The device log between two attested ferros devices on one LAN.** The handshake (device key and epoch signatures over the challenge), the op, the sealed answer. Both ends attested, so no anchor and no locked mode yet. Tested first on the host with two identity services wired in memory (fgtw FLOWS.md's harness), then on two devices of one identity (the Pro and the 8a hold different identities today: a second device in the owner's fleet, his call).
-1. **The anchor**, written at the bind and at each adopt. Host tests: a previous owner's chain refused, a cut chain refused, an older fan-out refused, an unbind or a shred ending it.
-2. **The locked mode**: the identity service at boot, `ip`'s one exception; the log read from a locked far device.
-3. **Restart, update and the capsule landing** as session ops; the stower while locked.
-4. **USB as a carrier of the same session**; then a production build closes the reboot, the plain DIAG and op 14 on the cable.
-5. **The bridge as a fleet member**, the handle typed at each start.
-6. **WAN**: the meeting place and IPv6 direct, measured on the carriers; then the relay.
-7. **The person's sealed things** with the seed brought per op.
-8. **Settings** as session ops, by the answers to questions 6 and 9.
+0. **The first slice (built, host tested, not run on a device):** a computer as an origin, a far device with its person attested, the cable and the LAN as carriers, the verbs offers, log, console, facts, screen, restart. Both ends attested, so no anchor and no locked mode.
+1. **The first slice on a device:** the test in "The first slice", on the cable and on the LAN, on a production build.
+2. **The screen:** the display's op for the identity service.
+3. **The WAN:** the meeting place, IPv6 direct and the IPv4 punch, measured on the carriers; then the plain relay ("The WAN").
+4. **The anchor**, written at the bind and at each adopt. Host tests: a previous owner's chain refused, a cut chain refused, an older fan-out refused, a newer epoch taken on its rotator's signature, an unbind or a shred ending it.
+5. **The locked mode:** the identity service at boot, `ip`'s one exception; the log read from a locked far device; the kernel's gate then takes "a verified session" in place of "a person present".
+6. **Update, the capsule landing and every setting** as session ops; the stower while locked.
+7. **The cable only a carrier:** a production build closes the reboot, the plain DIAG and op 14 on the cable; the door's state stays.
+8. **A ferros device and Photon as origins** (the same origin end, driven from the glass).
+9. **The person's sealed things**, the key brought per op, by the answer to question 5.
+
+## The first slice (built 2026-12-08; host tested; not run on a device)
+
+**The parts.**
+- crates/session (`ferros_session`, no_std): both ends over fgtw's `bridge`, the verb table, the carrier's documents, the facts document. Its tests wire the two ends in memory.
+- payloads/fgtw session.rs: the far end in the identity service.
+- kernel session.rs, and SYS_SESSION in process.rs: the gate.
+- tools/ferros-bridge session.rs: the origin on a computer.
+
+**The frames.** Every one is a complete VSF document with its provenance hash; a carrier moves whole documents and reads none.
+| Document | From | What it is |
+|---|---|---|
+| `session_who` | origin | "which device is on this carrier?", for a carrier that does not say (the cable, a bare address) |
+| `session_here` | far | its device key; signed by nobody, and trusted for nothing: the welcome proves it |
+| `bridge_hello` | origin | fgtw's: names the far device, carries the origin's X25519 half, signed by the origin's device key and by the fleet's current epoch bundle |
+| `bridge_welcome` | far | fgtw's: the far device's X25519 half, signed by its device key |
+| `session_refused` | far | a hello that opened nothing, and why; unsigned, advice only |
+| `bridge_ask` | origin | fgtw's: one request, sealed to the session, naming a verb by its identity and carrying the session's count |
+| `session_blob` | either | a piece of a sealed blob: the request's count, the way, the place, the whole length, the bytes; any size of blob in pieces of the carrier's size (2^16 bytes), taken in any order |
+| `bridge_answer` | far | fgtw's: sealed to the session, done, failed or nothing, and the hash of the blob that came with it |
+
+**What the identity service checks**, in `fgtw::bridge::welcome`, with what this device holds while its person is attested (its device key, the chain it adopted, the epoch bundle its own fleet key derives):
+- the hello is the bridge's document and names this device;
+- the chain folds, and this device is a current member of the fleet the hello names;
+- the asker's device key is a current member and not locked;
+- the asker's device signature verifies;
+- the epoch signature verifies against the bundle this device's own fleet key derives, so the asker holds the very key this device holds now.
+A request is then taken only if it opens under the session's key and carries the next count (a replay, a wrong count and an altered request are all answered "nothing", the one answer every miss gets), and only if it names a row of the table.
+With nobody attested on the far device every hello is answered "nobody here".
+At the far device's lock every session is dropped and its keys overwritten; at the origin's, its end is.
+One session a carrier peer: a new hello from a peer replaces the one it had, and a job of the old one answers nothing.
+
+**How the kernel learns "a verified session".** By name: SYS_SESSION (52) answers only the process named `fgtw`, never a kist, as the consented unbind does (AUTH.md "The consent is the identity service's to check"). The kernel folds no chain and reads no document.
+| Op | What |
+|---|---|
+| 0 [entries] | ask for the device log with the ledger's newest entries (0: the console alone); only while a person is present, one at a time; the service loop builds it and rings bell 19 |
+| 1 [buffer, length, byte] | the built document from that byte on |
+| 2 | the held document dropped |
+| 3 | a restart, only while a person is present; made by the service loop, after the cable's reader took the answer when the session came by the cable |
+| 4 [buffer, length] | this kernel's commit, the slot booted, the running program set's id |
+| 5 [buffer, length] | the oldest document a host sent over the cable |
+| 6 [buffer, length] | a document for the host on the cable |
+In this slice both ends are attested, so the log and the restart keep "a person present", the gate door op 14 has; step 5 is where a verified session alone opens them.
+
+**The cable as a carrier.** One PT capability, `ferros.fleet.session`, answered by a production build too. Write: one document to the identity service ([1] no identity service runs, [2] the last document is not taken yet). Read: held until the service has a document for the host, or `STILL` at the end of a lease, and read again. The kernel passes bytes and reads none. No existing command of the cable changed: the reboot, the plain DIAG, the door and its op 14, the update ops are as they were.
+
+**The verbs** (one table, `ferros_session::verbs::table`; the far device has no other list).
+| Verb | Domain | Answers |
+|---|---|---|
+| offers | fleet | the identities of every row this device has |
+| log | fleet | the `device_log` document (FLASHER.md "The device's own log"): console and every ledger entry the kernel's room for it holds, personal entries left out |
+| console | ferros | the same document with no ledger entries |
+| facts | ferros | a `device_facts` document: the kernel's commit, the board, the slot, the program set, time up, whether a person is present, and what else the identity service can see; a fact it cannot see is absent, never guessed |
+| screen | ferros | the screen as one VSF visual. **On a device today: failed** (the display hands its frame to no service; the row and the bridge's side are built, tested on the host with a stand-in document) |
+| restart | fleet | done, then the device restarts |
+fgtw's own list has offers, log and restart; console, screen and facts are rows under ferros's own domain until fgtw's list has them.
+
+**The bridge.**
+- `ferros-bridge session join [--key PATH]`: once a computer. Makes the device key if there is none, asks for the handle, posts the bind request, prints the words for a fleet device's "Not in range?".
+- `ferros-bridge session <offers|log|console|facts|screen|restart> [--at ADDRESS[:PORT]] [--key PATH] [out.vsf]`: asks for the handle, opens the fleet key, takes the first carrier that answers (a device on the cable; else the first beacon of this fleet on the LAN; `--at` names an address and skips both), opens a session, asks, shows the answer (and writes the document to `out.vsf` when named; the screen is always written), and ends.
+- It needs fgtw.org at each start (the chain and the fan-out); a computer with no network opens no session, cable or not.
+
+**Tested on the host** (crates/session, 20 tests, real chain, real signed fan-out, keys made in the test): every verb answers; a failed verb; a verb outside the table; a device not in the chain; a member on an older epoch after a rotation, refused until it attests again; a locked-out member; a replayed request; a replayed hello; a wrong count; after the origin's lock; after the far device's lock; an answer altered on the wire; a blob altered on the wire; pieces in any order; a piece that lies about the whole; a hello good only at the device it names; a session replaced; and a session over the address a punch proved between two homes (below).
+
+**Not tested anywhere:** the kernel's gate, the cable's Write and held Read, the identity service's far end on its real carriers, the bridge's network carrier against a device, `session join` against fgtw.org.
+**To run on a device, in order** (a development build first, then a production one; the computer joined to the fleet first):
+0. `ferros-bridge session join`, the words typed on the device; then `session facts` on the cable with the person attested: the commit and slot match the build.
+1. `session console`, `session log out.vsf` on the cable: the log reads as `ferros-bridge log kept` gives it.
+2. The cable unplugged: `session facts`, then `session facts --at ADDRESS`, on the LAN.
+3. `session log` on the LAN: 2^21 bytes in 2^16 byte pieces thru Photon Transport into the identity service's heap and out; watch its console for a refused transfer.
+4. `session screen`: answers failed, and the device's console says why.
+5. The device locked (a restart, nobody attested): `session facts` says "nobody is attested on that device".
+6. `session restart` on the cable, then on the LAN: the answer arrives before the device goes.
+7. The existing commands after all of it: `log kept`, `door`, `update status`, `reboot`, each as before.
+
+## The WAN: what fgtw has, what ferros lacks, what must be measured (not built)
+
+Read from the fgtw crate, 2026-12-08.
+
+**What fgtw has, and ferros can link today.**
+- `fgtw::traverse` minus its `session` module is no_std and already compiled into the identity service: candidates and their order (`gather_own_candidates`, `gather_peer_candidates`, `CandidateSet::best_pair`: a global IPv6 host first, then IPv6 reflexive, the IPv4 LAN, Wi-Fi Direct, the IPv4 reflexive last), the punch's two messages as VSF (`PunchMessage::Probe`, `ProbeAck`, the acknowledgement carrying the address the probe was seen from), and `ReflexiveState`, which learns this device's public address from what members say they saw.
+- `fgtw::pipe` is a codec with no socket in it: the relay's URL, its challenge, the answer by the device key alone (`open_answer`), and the relay envelope (`build_relay_envelope`, `peel_relay_envelope`).
+- `fgtw::phonebook`: a device's addresses as a record signed by its device key alone (`Record::sign_device_address_set`), so a locked device can publish one.
+- The session itself is carrier-blind: its documents went over a punched path in the host test `a_session_opens_over_the_address_a_punch_proved_between_two_homes` (two homes, each behind a router that lets in only what its device sent toward; the far device's private address left out by the subnet rule; the acknowledgement teaching the far device its public address).
+
+**What ferros lacks, each a build step.**
+0. **Its own addresses, published.** Nothing on ferros signs a phonebook record or sends one. fgtw has the record and no transport for it (the announce is each app's), so the identity service needs the announce to fgtw.org over plain HTTP POST as its other fgtw.org calls go, at each change of `ip`'s addresses (`ip`'s watch, op 11: a doorbell, no poll).
+1. **The far device's addresses, fetched** by the origin (the bridge, over HTTPS, has what it needs; a ferros origin needs the same plain POST).
+2. **The punch.** `traverse::session` (`PeerSession`, the validated path and its lifetime) is std only, for its clock; the identity service needs that state on its own monotonic time, or fgtw's made to take a time as an argument (a request to the Photon session). What a probe's signature covers is each app's today, not the crate's: ferros must sign what Photon checks (read Photon's `protocol.rs`), or fgtw should own it.
+3. **A reflexive address before any member has answered:** fgtw.org's answer to the announce says the address it saw (Photon seeds from it); ferros reads no such field yet.
+4. **The plain relay.** fgtw's `pipe` is spoken over a secure websocket: the envelope and the challenge fit a plain relay as they are (the answer needs only the device key, so it works locked), the websocket and its TLS do not. So either fgtw.org gains a plain endpoint that takes the same envelopes (over UDP, or a plain TCP stream with a length before each), or ferros gains TLS first. The owner left the bootstrap relay's form free and not a requirement; the coordinator chose plain. A request to whoever keeps fgtw.org.
+5. **The relay kept open:** the one timer in all of this, a keepalive at the carrier's own idle deadline (fgtw's is 20 s against a path lifetime of 120 s, std only). The deadline must be measured on each carrier, not taken from fgtw's constant.
+6. **The bridge:** `--at` takes an address today; a WAN origin fetches the far device's record and runs the same punch, then the relay.
+
+**What must be measured on a device before any of it is believed.**
+- Whether each carrier (the owner's SIMs) hands out a global IPv6 address, and whether its firewall lets in a datagram from an address the device has just sent to.
+- Whether the IPv4 mapping is the same toward two destinations (a punch can work) or differs (only the relay works).
+- How long an idle mapping lives on each, IPv4 and IPv6: the keepalive's deadline.
+- What the modem's link suspend does to a held UDP path (docs/RESTORE-AUDIT.md "One kist of fourteen" found the cellular link suspended a second into a download).
+- Photon Transport over a path with real loss and delay, for a 2^21 byte log in 2^16 byte pieces.

@@ -1,0 +1,22 @@
+[package]
+name = "ferros_session"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The fleet session (docs/FLEET-SESSION.md): one device of a person's fleet working another, the origin's attest the consent. ferros's binding of fgtw's bridge (fgtw BRIDGE.md) to a carrier: its verb list, the documents a carrier carries, the far device's end and the origin's end, each a machine with no socket, no clock and no thread. no_std; host-tested with two ends wired in memory."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The bridge itself: the session's two messages, the 256-bit request, the fleet's verb list.
+fgtw = { path = "../../../fgtw", default-features = false, features = ["bridge"] }
+vsf = { path = "../../../vsf", default-features = false }
+
+[dev-dependencies]
+# The tests make a real chain, a real signed fan-out and real keys, and keep the fan-out where fgtw.org would (a transport in memory): the std client's own calls.
+fgtw = { path = "../../../fgtw", default-features = false, features = ["std", "client", "bridge"] }
+# The log verb's answer in the tests is a real `device_log` document, read back as the bridge reads one.
+ferros_ledger = { path = "../ledger", features = ["ring"] }
+# The wide-area test checks a punch probe's signature as an app does (fgtw's traverse carries the probe and leaves what is signed to its caller).
+ed25519-dalek = "2"
