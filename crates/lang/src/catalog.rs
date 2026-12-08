@@ -1072,6 +1072,8 @@ pub enum Say<'a> {
     SecurityUnsupported(&'a str),
     DidNotAnswer(&'a str),
     RefusedPassphrase(&'a str),
+    /// An open network that refused the join (no passphrase to blame).
+    RefusedJoin(&'a str),
     // ---- the WiFi page's picker ----
     /// The keyboard asked for this network's passphrase.
     TypeOnKeyboard(&'a str),

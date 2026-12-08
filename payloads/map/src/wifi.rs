@@ -183,7 +183,7 @@ enum Said {
     /// A join under way.
     Joining(Name),
     Joined(Name),
-    /// A join that did not take: the driver's outcome (1 out of reach, 2 refused, 3 timed out; 0 another network was joined instead).
+    /// A join that did not take: the driver's outcome (1 out of reach, 2 refused, 3 timed out; 0 another network was joined instead), and 5 for an open network that refused (2 names the passphrase).
     Failed(Name, i64),
     Forgot(Name),
     /// A request the driver refused, in words.
@@ -206,6 +206,8 @@ pub struct Picker {
     asked: (u64, u8, Name),
     /// The driver took the join asked last (CONNECT answered 0): from then the link's facts are that join's, and `wifi_follow` reads them.
     taken: bool,
+    /// The join asked last was of an open network (the list's flags as Connect was tapped), so a refusal is not a passphrase's.
+    open_asked: bool,
 }
 
 impl Picker {
@@ -217,7 +219,7 @@ impl Picker {
         self.armed = None;
     }
     pub fn new() -> Picker {
-        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])), taken: false }
+        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])), taken: false, open_asked: false }
     }
 }
 
@@ -400,6 +402,7 @@ impl Map {
                     let w = ask(15, &name);
                     p.asked = (w, 15, name);
                     p.taken = false;
+                    p.open_asked = nets.iter().any(|n| n.name == name && n.flags & 3 == 2);
                     p.said = Said::Joining(name);
                     p.armed = None;
                 }
@@ -430,7 +433,7 @@ impl Map {
         let wifi = |kind: u16| f.0[41..49].iter().filter_map(|&m| ferros_sys::measure_of(m)).find(|m| m.0 == kind).map(|m| m.1);
         let (state, join) = (wifi(ferros_sys::measure::STATE), wifi(ferros_sys::measure::JOIN));
         if let Some(o @ 1..=3) = join {
-            self.wifi.said = Said::Failed(name, o);
+            self.wifi.said = Said::Failed(name, if o == 2 && self.wifi.open_asked { 5 } else { o });
             return;
         }
         if state == Some(2) {
@@ -594,6 +597,7 @@ impl Map {
             Said::Joined(n) => Some(say(Say::JoinedNet(n.line().as_str()))),
             Said::Failed(n, 1) => Some(say(Say::OutOfReach(n.line().as_str()))),
             Said::Failed(n, 2) => Some(say(Say::RefusedPassphrase(n.line().as_str()))),
+            Said::Failed(n, 5) => Some(say(Say::RefusedJoin(n.line().as_str()))),
             Said::Failed(n, _) => Some(say(Say::DidNotAnswer(n.line().as_str()))),
             Said::Forgot(n) => Some(say(Say::Forgotten(n.line().as_str()))),
             Said::Refused(m) => {
@@ -657,6 +661,7 @@ impl Map {
                     fact(b, y, tr(Msg::Band), bands.as_str());
                 }
                 joinable = n.flags & 1 != 0;
+                // A name seen both as WPA2 personal and open reads as WPA2 personal: the open answer is never the one joined.
                 let security = if joinable { Msg::Wpa2Personal } else if n.flags & 2 != 0 { Msg::SecurityOpen } else { Msg::SecurityOther };
                 fact(b, y, tr(Msg::Security), tr(security));
             }
@@ -687,15 +692,17 @@ impl Map {
             if let (Some(n), false) = (n, now) {
                 // The driver holds a passphrase typed for it (the list's flag, never the passphrase).
                 let held = n.flags >> 7 & 1 != 0;
+                // Open: seen with no security and not as WPA2 personal (a name answering both ways is joined with its passphrase, never open).
+                let open = n.flags & 3 == 2;
                 if joinable {
                     // The passphrase's row opens the keyboard, and says whether one is typed, or the one kept stands.
                     let has = if held { Msg::PassphraseTyped } else if k.is_some() { Msg::KeptTag } else { Msg::PassphraseNotTyped };
                     door(self, b, y, tr(Msg::Passphrase), tr(has), Act::Type);
-                } else {
-                    words(b, y, dim(), tr(Msg::JoinsWpa2Only));
+                } else if !open {
+                    words(b, y, dim(), say(Say::SecurityUnsupported(name.line().as_str())).as_str());
                 }
-                // The one Connect button: greyed, taking no tap, until the network can be joined (a passphrase typed, or the network remembered), and while a join of it is under way.
-                let can = joinable && (held || k.is_some()) && self.wifi.said != Said::Joining(name);
+                // The one Connect button: greyed, taking no tap, until the network can be joined (an open one at once, else a passphrase typed or the network remembered), and while a join of it is under way.
+                let can = (open || joinable && (held || k.is_some())) && self.wifi.said != Said::Joining(name);
                 button(self, b, y, tr(Msg::Connect), false, can.then_some(Act::Connect));
             } else if !now {
                 // Not in range: nothing to connect to, the button greyed.

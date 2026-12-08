@@ -20,6 +20,11 @@ pub fn usable(name: &[u8], pass: &[u8]) -> bool {
     (1..=32).contains(&name.len()) && (8..=63).contains(&pass.len())
 }
 
+/// A network a list can keep: one WPA2-PSK can use (`usable`), or an open one, its name with no passphrase at all (2026-12-07).
+pub fn keepable(name: &[u8], pass: &[u8]) -> bool {
+    (1..=32).contains(&name.len()) && (pass.is_empty() || (8..=63).contains(&pass.len()))
+}
+
 /// The document for a credential, made at `eagle` (oscillations): None if the name or passphrase is not usable, or the passphrase is not ASCII.
 pub fn build(name: &[u8], pass: &[u8], eagle: i64) -> Option<Vec<u8>> {
     if !usable(name, pass) {
@@ -62,14 +67,18 @@ fn list_schema() -> SectionSchema {
     SectionSchema::new(LIST).field("network", TypeConstraint::OneOf(alloc::vec![TypeConstraint::Ssid, TypeConstraint::AsciiText, TypeConstraint::AnyEagleTime]))
 }
 
-/// The document for these networks, made at `eagle`, as many as the person keeps (docs/NO-CEILINGS.md step 7; sixteen until then, the oldest let go silently): None if one of them is not usable (`usable`) or its passphrase is not ASCII.
+/// The document for these networks, made at `eagle`, as many as the person keeps (docs/NO-CEILINGS.md step 7; sixteen until then, the oldest let go silently): None if one of them cannot be kept (`keepable`) or its passphrase is not ASCII.
 pub fn build_list(nets: &[Kept], eagle: i64) -> Option<Vec<u8>> {
     let mut b = list_schema().build();
     for k in nets {
-        if !usable(&k.name, &k.pass) {
+        if !keepable(&k.name, &k.pass) {
             return None;
         }
-        let mut vals = alloc::vec![VsfType::nw(vsf::Ssid::new(&k.name)?), VsfType::a(vsf::Ascii::from_bytes(&k.pass)?)];
+        // An open network has no passphrase value: its field is the name, and the time when it has one.
+        let mut vals = alloc::vec![VsfType::nw(vsf::Ssid::new(&k.name)?)];
+        if !k.pass.is_empty() {
+            vals.push(VsfType::a(vsf::Ascii::from_bytes(&k.pass)?));
+        }
         if let Some(t) = k.joined {
             vals.push(VsfType::e(vsf::EtType::e6(t)));
         }
@@ -94,8 +103,9 @@ pub fn parse_list(doc: &[u8]) -> Option<(Vec<Kept>, bool)> {
                     _ => return None,
                 }
             }
-            let (name, pass) = (name?, pass?);
-            if !usable(&name, &pass) {
+            // A network with no passphrase value is an open one, kept with an empty passphrase.
+            let (name, pass) = (name?, pass.unwrap_or_default());
+            if !keepable(&name, &pass) {
                 return None;
             }
             out.push(Kept { name, pass, joined });
@@ -127,6 +137,17 @@ mod tests {
         let doc = build_list(&nets, 1 << 50).unwrap();
         assert_eq!(parse_list(&doc), Some((nets, false)));
         assert_eq!(parse_list(&build_list(&[], 0).unwrap()), Some((alloc::vec![], false)));
+    }
+
+    #[test]
+    fn an_open_network_is_kept_with_no_passphrase() {
+        // Joined and not, alone and among networks with passphrases: each comes back as kept, its passphrase empty.
+        let nets = alloc::vec![net("cafe", "", Some(1 << 40)), net("pangolin", "a passphrase", Some(3)), net("lobby", "", None)];
+        let doc = build_list(&nets, 1 << 50).unwrap();
+        assert_eq!(parse_list(&doc), Some((nets, false)));
+        let one = alloc::vec![net("lobby", "", None)];
+        assert_eq!(parse_list(&build_list(&one, 0).unwrap()), Some((one, false)));
+        assert!(keepable(b"lobby", b"") && !usable(b"lobby", b"") && !keepable(b"", b"") && !keepable(b"lobby", b"short"));
     }
 
     #[test]

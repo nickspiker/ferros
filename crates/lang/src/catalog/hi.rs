@@ -667,6 +667,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::SecurityUnsupported(name) => write!(o, "{name} को ऐसी सुरक्षा चाहिए जिससे यह डिवाइस अभी नहीं जुड़ सकता।"),
         Say::DidNotAnswer(name) => write!(o, "{name} ने जवाब नहीं दिया। फिर कोशिश करो।"),
         Say::RefusedPassphrase(name) => write!(o, "{name} ने पासवर्ड ठुकरा दिया।"),
+        Say::RefusedJoin(name) => write!(o, "{name} ने इस डिवाइस को ठुकरा दिया।"),
         Say::TypeOnKeyboard(name) => write!(o, "{name} का पासवर्ड कीबोर्ड पर लिखो।"),
         Say::JoinedNet(name) => write!(o, "{name} से जुड़ गए।"),
         Say::Forgotten(name) => write!(o, "{name} भुला दिया गया।"),

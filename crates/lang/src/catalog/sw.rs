@@ -667,6 +667,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::SecurityUnsupported(name) => write!(o, "{name} inahitaji aina ya usalama ambayo kifaa hiki bado hakiwezi kujiunga nayo."),
         Say::DidNotAnswer(name) => write!(o, "{name} haikujibu. Jaribu tena."),
         Say::RefusedPassphrase(name) => write!(o, "{name} imekataa nywila."),
+        Say::RefusedJoin(name) => write!(o, "{name} imekataa kifaa hiki."),
         Say::TypeOnKeyboard(name) => write!(o, "Andika nywila ya {name} kwenye kibodi."),
         Say::JoinedNet(name) => write!(o, "Imejiunga na {name}."),
         Say::Forgotten(name) => write!(o, "{name} imesahauliwa."),

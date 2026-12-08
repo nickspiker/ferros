@@ -665,6 +665,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::SecurityUnsupported(name) => write!(o, "{name} usa un tipo di sicurezza a cui questo dispositivo non sa ancora connettersi."),
         Say::DidNotAnswer(name) => write!(o, "{name} non ha risposto. Riprova."),
         Say::RefusedPassphrase(name) => write!(o, "{name} ha rifiutato la password."),
+        Say::RefusedJoin(name) => write!(o, "{name} ha rifiutato questo dispositivo."),
         Say::TypeOnKeyboard(name) => write!(o, "Scrivi la password di {name} sulla tastiera."),
         Say::JoinedNet(name) => write!(o, "Connesso a {name}."),
         Say::Forgotten(name) => write!(o, "{name} dimenticata."),

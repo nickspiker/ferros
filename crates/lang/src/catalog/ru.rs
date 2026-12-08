@@ -677,6 +677,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::SecurityUnsupported(name) => write!(o, "Сети {name} нужна защита, к которой это устройство пока не умеет подключаться."),
         Say::DidNotAnswer(name) => write!(o, "Сеть {name} не ответила. Попробуй ещё раз."),
         Say::RefusedPassphrase(name) => write!(o, "Сеть {name} не приняла пароль."),
+        Say::RefusedJoin(name) => write!(o, "Сеть {name} не приняла это устройство."),
         Say::TypeOnKeyboard(name) => write!(o, "Введи пароль для сети {name} на клавиатуре."),
         Say::JoinedNet(name) => write!(o, "Подключено к сети {name}."),
         Say::Forgotten(name) => write!(o, "Сеть {name} забыта."),

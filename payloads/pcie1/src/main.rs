@@ -1275,7 +1275,7 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     let cons_before = d.tcm_rd(cons + 16);
     let t0 = d.now();
     let rx_off = d.tcm_rd(sh + 36);
-    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), gone: false, fresh_link: false, served: false, irq: false, held: None };
+    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), gone: false, fresh_link: false, served: false, irq: false, held: None, want_open: false };
     // Control submit ring: 8 ioctl response buffers and 8 event buffers first (the firmware DMAs ioctl results into a posted response buffer, named by its request id in the completion).
     for b in 0..8u32 {
         m.post(d, 0x0B, 1 + b, [8192, 0, dma + IOCTL_RESP + 0x2000 * b, 0, 0, 0, 0, 0]);
@@ -1381,7 +1381,7 @@ struct Msgbuf {
     target: Option<Target>,
     /// The band knob as it stood before the scan (ferros_sys::control::WIFI_BAND: 0 or unset any, 1 5 GHz only, 2 2.4 GHz only), for the join's choice.
     band: u64,
-    /// Join progress from events: link up (16), keyed (46 with status 6 or 10, reason 0), or a failure.
+    /// Join progress from events: link up (16), keyed (46 with status 6 or 10, reason 0), or a failure. `keyed` is "the join is whole": for an open network (`want_open`) `join` sets it at the link's coming up, there being no keys.
     linked: bool,
     keyed: bool,
     join_failed: bool,
@@ -1461,6 +1461,8 @@ struct Msgbuf {
     irq: bool,
     /// A passphrase a page's keyboard handed in for a network (HOLD, op 14), kept here until CONNECT (op 15) asks the join with it: the network's name and the passphrase. In this process's memory only, never in the vault, never printed; one at a time, overwritten with zeros when another is held, when its page lets it go, and when any join is asked (`unhold`).
     held: Option<(Vec<u8>, Vec<u8>)>,
+    /// The network to join (`want`) is an open one, joined with no passphrase (2026-12-07): the scan then keeps only BSSes with no security as the target (`consider_open`), never one with an RSN IE, and a network kept with a passphrase is never joined open, whatever answers under its name.
+    want_open: bool,
 }
 
 /// A network as the page shows it: its name, the strongest signal seen (dBm), and flags: bit 0 joinable here (WPA2-PSK outside 6 GHz), bit 1 open, bit 2 other security (WEP, WPA, SAE only, enterprise), bits 3, 5 and 6 seen on 5, 2.4 and 6 GHz.
@@ -1509,7 +1511,7 @@ struct Target {
     bssid: [u8; 6],
     chanspec: u32,
     rssi: i16,
-    /// The AP's RSN group cipher suite (OUI + type) and whether it can do management frame protection (RSN capabilities bit 7).
+    /// The AP's RSN group cipher suite (OUI + type) and whether it can do management frame protection (RSN capabilities bit 7). Zeros and false for an open BSS.
     group: [u8; 4],
     mfpc: bool,
     /// Control channel (bss_info +88) and whether it is 5 GHz.
@@ -1933,6 +1935,8 @@ impl Msgbuf {
             d.put(b"\n");
             match ty {
                 16 => self.linked = flags & 1 != 0,
+                // The supplicant's events are a WPA2 join's: an open network has no handshake, and its join is whole at the link (`join`).
+                46 if self.want_open => {}
                 46 if (status == 6 || status == 10) && reason == 0 => self.keyed = true,
                 // WLC_E_PSK_SUP (46): a failed handshake unless the reason is 0, 21 (PTK update) or 23 (GTK update: the BCM4383's driver ignores it too, wl_cfg80211.c).
                 46 if status < 10 && reason != 0 && reason != 21 && reason != 23 => self.join_failed = true,
@@ -2000,6 +2004,10 @@ impl Msgbuf {
             }
             q += 2 + l;
         }
+        // No privacy bit, no RSN IE and no WPA IE: an open BSS, the target of an open join.
+        if sec == b"open" {
+            self.consider_open(bi, cs);
+        }
         self.note_net(bi, cs, rssi, dbr(bi + 80) as i8, if psk && band != b"6G" { 1 } else if sec == b"open" { 2 } else { 4 });
         if self.quiet {
             return;
@@ -2023,28 +2031,41 @@ impl Msgbuf {
             d.flush();
         }
     }
-    /// A BSS whose SSID is the one to join and whose RSN IE (version 2, group 4, pairwise count + list, AKM count + list, capabilities) offers PSK (00-0F-AC:2), outside 6 GHz (which needs WPA3-SAE): keep the strongest.
+    /// A BSS whose SSID is the one to join and whose RSN IE (version 2, group 4, pairwise count + list, AKM count + list, capabilities) offers PSK (00-0F-AC:2), outside 6 GHz (which needs WPA3-SAE): keep the strongest. Never while the network to join is an open one.
     fn consider(&mut self, bi: u32, rsn: u32, l: u32, cs: u32) {
+        if self.want_open || l < 8 {
+            return;
+        }
+        let group: [u8; 4] = core::array::from_fn(|k| dbr(rsn + 2 + k as u32));
+        let Some(mfpc) = rsn_psk(rsn, l) else { return };
+        self.candidate(bi, cs, group, mfpc);
+    }
+    /// A BSS with no security whose SSID is the open network to join: keep the strongest. Never while the network to join has a passphrase.
+    fn consider_open(&mut self, bi: u32, cs: u32) {
+        if self.want_open {
+            self.candidate(bi, cs, [0; 4], false);
+        }
+    }
+    /// A BSS of the right security as the join's target, when its SSID is the one to join, outside 6 GHz (which needs WPA3-SAE, or OWE for a network with no passphrase) and on a band the band knob allows: the strongest is kept.
+    fn candidate(&mut self, bi: u32, cs: u32, group: [u8; 4], mfpc: bool) {
         let n = dbr(bi + 18) as usize;
         // While a network is served the target is the access point joined (the detail names it), and a scan the page asked for leaves it as it is.
         if self.serving && !self.gone {
             return;
         }
-        if self.want_len == 0 || n != self.want_len || cs & 0xC000 == 0x4000 || l < 8 {
+        if self.want_len == 0 || n != self.want_len || cs & 0xC000 == 0x4000 {
             return;
         }
         if (0..n).any(|k| dbr(bi + 19 + k as u32) != self.want[k]) {
             return;
         }
-        let group: [u8; 4] = core::array::from_fn(|k| dbr(rsn + 2 + k as u32));
-        let Some(mfpc) = rsn_psk(rsn, l) else { return };
         let rssi = (dr32u(bi + 76) >> 16) as u16 as i16;
         let five = cs & 0xC000 == 0xC000;
         // The band knob (ferros_sys::control::WIFI_BAND): 1 keeps only 5 GHz, 2 only 2.4 GHz; anything else (0, unset, a value this driver does not know) is any.
         if (self.band == 1 && !five) || (self.band == 2 && five) {
             return;
         }
-        // 5 GHz whenever the network has it, then signal; 2.4 GHz only where there is no 5 GHz. No 2.4 GHz join has held under ferros: each associated, then lost the link waiting for the first beacon (WLC_E_LINK reason 8, NO_FIRST_BCN_RX) — the first on 2026-10-15, three more on 2026-11-04 at −36 dBm, chosen over 5 GHz at −55 by the 15 dB preference this replaces. 2.4 GHz shares the antenna with Bluetooth, which nothing here coordinates with WiFi yet, and which was advertising the pairing beacon each time.
+        // 5 GHz whenever the network has it, then signal; 2.4 GHz only where there is no 5 GHz. No 2.4 GHz join has held under ferros: each associated, then lost the link waiting for the first beacon (WLC_E_LINK reason 8, NO_FIRST_BCN_RX), the first on 2026-10-15, three more on 2026-11-04 at −36 dBm, chosen over 5 GHz at −55 by the 15 dB preference this replaces. 2.4 GHz shares the antenna with Bluetooth, which nothing here coordinates with WiFi yet, and which was advertising the pairing beacon each time.
         if self.target.map(|t| (t.five, t.rssi) >= (five, rssi)).unwrap_or(false) {
             return;
         }
@@ -2059,6 +2080,7 @@ impl Msgbuf {
     }
     /// The network to join: its name, which the scan matches (`consider`) and the MAC is keyed on (`set_mac`).
     fn set_want(&mut self, name: &[u8]) {
+        self.want_open = false;
         self.want = [0; 32];
         self.want[..name.len()].copy_from_slice(name);
         self.want_len = name.len();
@@ -3766,7 +3788,7 @@ fn kept_try(k: &Kept, list: usize) -> Try {
     Try { name: k.name.clone(), pass: k.pass.clone(), list, before: None }
 }
 
-/// The best remembered network the last scan saw (`kept`, as `kept_all` gives them): joinable here (WPA2-PSK outside 6 GHz) on a band the band knob allows, not one of `not` (those that failed since the last join), the strongest. None when the scan saw none of them.
+/// The best remembered network the last scan saw (`kept`, as `kept_all` gives them): joinable here as it is kept (one kept with a passphrase seen as WPA2-PSK outside 6 GHz, flags bit 0; one kept with none seen open, bit 1) on a band the band knob allows, not one of `not` (those that failed since the last join), the strongest. None when the scan saw none of them.
 fn best_seen(m: &Msgbuf, kept: &[(Kept, usize)], not: &[Vec<u8>]) -> Option<Try> {
     let band = ferros_sys::controls(ferros_sys::control::WIFI)[ferros_sys::control::WIFI_BAND as usize];
     // The band knob as `consider` reads it: 1 keeps only 5 GHz (flags bit 3), 2 only 2.4 GHz (bit 5), anything else any.
@@ -3777,15 +3799,15 @@ fn best_seen(m: &Msgbuf, kept: &[(Kept, usize)], not: &[Vec<u8>]) -> Option<Try>
     };
     m.nets[..m.nnets]
         .iter()
-        .filter(|e| e.flags & 1 != 0 && band_ok(e.flags) && !not.iter().any(|n| n[..] == e.name[..e.len as usize]))
-        .filter_map(|e| kept.iter().find(|(k, _)| k.name[..] == e.name[..e.len as usize]).map(|(k, l)| (e.rssi, k, *l)))
+        .filter(|e| band_ok(e.flags) && !not.iter().any(|n| n[..] == e.name[..e.len as usize]))
+        .filter_map(|e| kept.iter().find(|(k, _)| k.name[..] == e.name[..e.len as usize] && e.flags & if k.pass.is_empty() { 2 } else { 1 } != 0).map(|(k, l)| (e.rssi, k, *l)))
         .max_by_key(|(rssi, _, _)| *rssi)
         .map(|(_, k, l)| kept_try(k, l))
 }
 
-/// A network handed in by a page (JOIN): kept before it is tried, so the join survives a restart, in the person's list while someone is attested, else in the device's. Ok with the network to join; Err with the reply's byte: 1 the name or passphrase is not usable (a name of 1 to 32 octets, a passphrase of 8 to 63 ASCII characters), 2 the vault took neither list.
+/// A network handed in by a page (JOIN): kept before it is tried, so the join survives a restart, in the person's list while someone is attested, else in the device's. Ok with the network to join; Err with the reply's byte: 1 the name or passphrase is not usable (a name of 1 to 32 octets, a passphrase of 8 to 63 ASCII characters, or none at all: an open network), 2 the vault took neither list.
 fn hand_in(d: &mut Drv, m: &mut Msgbuf, name: &[u8], pass: &[u8]) -> Result<Try, u8> {
-    if !ferros_detail::network::usable(name, pass) || !pass.is_ascii() {
+    if !ferros_detail::network::keepable(name, pass) || !pass.is_ascii() {
         return Err(1);
     }
     for k in 0..LISTS.len() {
@@ -3831,7 +3853,8 @@ fn hold(m: &mut Msgbuf, msg: &[u8], n: usize) -> u8 {
 }
 
 /// CONNECT (op 15, `[15, name length, name]`): the network to join for a page's Connect button, with what this driver has for it. The passphrase held for that name first (typed just now: over a remembered network it is the new passphrase), handed in as JOIN's is (`hand_in`: kept in its list before the join, put back if it does not join); else the network as remembered (JOIN KEPT's). Whatever was held is let go either way.
-/// Err with the reply's byte: 1 nothing to join it with (no passphrase held for it and not remembered), 2 the vault took neither list.
+/// Else, for a network the last scan saw open and not as WPA2-PSK (flags bit 1 without bit 0), the open join, handed in with no passphrase and kept as one (2026-12-07; owner: "unless it's unsecured").
+/// Err with the reply's byte: 1 nothing to join it with (no passphrase held for it, not remembered, not open), 2 the vault took neither list.
 fn connect_ask(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) -> Result<Try, u8> {
     let handed = match m.held.take() {
         Some((n, mut pass)) => {
@@ -3845,10 +3868,13 @@ fn connect_ask(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) -> Result<Try, u8> {
         return r;
     }
     let kept = kept_all(d, m);
-    match kept.iter().find(|(k, _)| k.name == name) {
-        Some((k, l)) => Ok(kept_try(k, *l)),
-        None => Err(1),
+    if let Some((k, l)) = kept.iter().find(|(k, _)| k.name == name) {
+        return Ok(kept_try(k, *l));
     }
+    if m.nets[..m.nnets].iter().any(|e| e.name[..e.len as usize] == *name && e.flags & 3 == 2) {
+        return hand_in(d, m, name, &[]);
+    }
+    Err(1)
 }
 
 /// A handed-in network that did not join: its list put back as it was before (the passphrase kept before back, or the name gone again).
@@ -3954,6 +3980,7 @@ fn connect(d: &mut Drv, m: &mut Msgbuf, clm: &[u8], first: bool, mut next: Optio
             next = kept.iter().max_by_key(|(k, _)| k.joined.unwrap_or(i64::MIN)).map(|(k, l)| kept_try(k, *l));
         }
         m.set_want(next.as_ref().map_or(&[][..], |t| &t.name[..]));
+        m.want_open = next.as_ref().is_some_and(|t| t.pass.is_empty());
         m.band = ferros_sys::controls(ferros_sys::control::WIFI)[ferros_sys::control::WIFI_BAND as usize];
         radio_up(d, m, clm);
     }
@@ -3977,11 +4004,11 @@ fn connect(d: &mut Drv, m: &mut Msgbuf, clm: &[u8], first: bool, mut next: Optio
                 if let Some(o) = best_seen(m, &kept, core::slice::from_ref(&t.name)) {
                     d.put(b"the network joined last is not in range: another remembered one is\n");
                     t = o;
-                    rejoin_as(d, m, &t.name);
+                    rejoin_as(d, m, &t.name, t.pass.is_empty());
                 }
             }
         } else {
-            rejoin_as(d, m, &t.name);
+            rejoin_as(d, m, &t.name, t.pass.is_empty());
         }
         fresh = false;
         join(d, m, &t.name, &t.pass);
@@ -4305,9 +4332,10 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
     }
 }
 
-/// The radio brought down and up again as this network's MAC (`set_mac` needs it down: WLC_DOWN 3, then WLC_UP 2), then a scan for its BSSes.
-fn rejoin_as(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) {
+/// The radio brought down and up again as this network's MAC (`set_mac` needs it down: WLC_DOWN 3, then WLC_UP 2), then a scan for its BSSes: those with no security when it is an open network (`open`), else its WPA2-PSK ones.
+fn rejoin_as(d: &mut Drv, m: &mut Msgbuf, name: &[u8], open: bool) {
     m.set_want(name);
+    m.want_open = open;
     m.target = None;
     m.band = ferros_sys::controls(ferros_sys::control::WIFI)[ferros_sys::control::WIFI_BAND as usize];
     let req = m.dma + 0x1_3000;
@@ -4324,10 +4352,13 @@ fn rejoin_as(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) {
 }
 
 /// Stage 12: join the best scanned BSS of the credential's network with WPA2-PSK, the firmware doing the 4-way handshake (dhd's wl_cfg80211_connect order: sup_wpa, STA defaults, infra, security cleared, wpa_auth provisional → auth → wsec → mfp → wpa_auth final, the passphrase as WLC_SET_WSEC_PMK, our RSN IE as "wpaie", then "join" with the BSSID and chanspec). Done when the firmware's supplicant reports keyed.
+/// With no passphrase, an open network's join (2026-12-07), as dhd makes one for a connect request with no WPA version, no ciphers and no AKM (bcm4398 wl_cfg80211.c: wl_cfg80211_clear_security then wl_set_wpa_version, wl_set_auth_type, wl_set_set_cipher, wl_set_key_mgmt, wl_config_assoc_ies): wsec 0, auth 0 (WL_AUTH_OPEN_SYSTEM), wpa_auth 0 (WPA_AUTH_DISABLED), no WLC_SET_WSEC_PMK, "wpaie" set with no bytes, then the same "join". Done when the link comes up (WLC_E_LINK with its link flag while associating is dhd's WL_LINK_ASSOC_DONE, wl_set_link_action).
+/// Not in dhd's open path and done here: mfp 0, since an earlier WPA2 join in this process may have left it 1 (dhd sets mfp only with an AKM).
 fn join(d: &mut Drv, m: &mut Msgbuf, ssid: &[u8], pass: &[u8]) {
+    let open = pass.is_empty();
     let Some(t) = m.target else {
         m.outcome = 1;
-        d.put(b"no WPA2-PSK BSS of that SSID in the scan (outside 6 GHz)\n");
+        d.put(if open { b"no open BSS of that SSID in the scan (outside 6 GHz)\n".as_slice() } else { b"no WPA2-PSK BSS of that SSID in the scan (outside 6 GHz)\n" });
         d.flush();
         return;
     };
@@ -4357,34 +4388,42 @@ fn join(d: &mut Drv, m: &mut Msgbuf, ssid: &[u8], pass: &[u8]) {
     for name in [&b"wsec"[..], b"auth", b"wpa_auth"] {
         let _ = m.set_int(d, name, 0);
     }
-    let r = [m.set_int(d, b"wpa_auth", 0xC0), m.set_int(d, b"auth", 0), m.set_int(d, b"wsec", 4), m.set_int(d, b"mfp", t.mfpc as u32), m.set_int(d, b"wpa_auth", 0x80)];
-    d.put(b"security wpa_auth/auth/wsec/mfp/wpa_auth:");
-    for v in r {
-        d.put(b" ");
-        d.hex(v);
-    }
-    d.put(b"\n");
-    // wsec_pmk_t: u16 key_len, u16 flags (1 = passphrase), u8 key[256], u16 opt_len — 263 bytes as dhd sends it.
     let req = m.dma + 0x1_3000;
-    for k in 0..263 {
-        db(req + k, 0);
+    if open {
+        // The three cleared above are an open network's values; mfp back to none, and no RSN IE of ours in the association request.
+        let r = m.set_int(d, b"mfp", 0);
+        d.kv(b"open: mfp", r);
+        let r = m.set_var(d, b"wpaie", &[]);
+        d.kv(b"open: wpaie cleared", r);
+    } else {
+        let r = [m.set_int(d, b"wpa_auth", 0xC0), m.set_int(d, b"auth", 0), m.set_int(d, b"wsec", 4), m.set_int(d, b"mfp", t.mfpc as u32), m.set_int(d, b"wpa_auth", 0x80)];
+        d.put(b"security wpa_auth/auth/wsec/mfp/wpa_auth:");
+        for v in r {
+            d.put(b" ");
+            d.hex(v);
+        }
+        d.put(b"\n");
+        // wsec_pmk_t: u16 key_len, u16 flags (1 = passphrase), u8 key[256], u16 opt_len — 263 bytes as dhd sends it.
+        for k in 0..263 {
+            db(req + k, 0);
+        }
+        for (k, b) in (pass.len() as u16).to_le_bytes().iter().chain(&1u16.to_le_bytes()).chain(pass).enumerate() {
+            db(req + k as u32, *b);
+        }
+        let r = m.ioctl(d, 268, req, 263, 263).map(|r| r.0).unwrap_or(u32::MAX);
+        d.kv(b"WSEC_PMK", r);
+        for k in 0..263 {
+            db(req + k, 0);
+        }
+        // Our RSN IE: version 1, the AP's group cipher, pairwise CCMP, AKM PSK, capabilities (MFPC if we set mfp 1).
+        let mut ie = [0u8; 22];
+        ie[..4].copy_from_slice(&[48, 20, 1, 0]);
+        ie[4..8].copy_from_slice(&t.group);
+        ie[8..20].copy_from_slice(&[1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 2]);
+        ie[20] = if t.mfpc { 0x80 } else { 0 };
+        let r = m.set_var(d, b"wpaie", &ie);
+        d.kv(b"wpaie", r);
     }
-    for (k, b) in (pass.len() as u16).to_le_bytes().iter().chain(&1u16.to_le_bytes()).chain(pass).enumerate() {
-        db(req + k as u32, *b);
-    }
-    let r = m.ioctl(d, 268, req, 263, 263).map(|r| r.0).unwrap_or(u32::MAX);
-    d.kv(b"WSEC_PMK", r);
-    for k in 0..263 {
-        db(req + k, 0);
-    }
-    // Our RSN IE: version 1, the AP's group cipher, pairwise CCMP, AKM PSK, capabilities (MFPC if we set mfp 1).
-    let mut ie = [0u8; 22];
-    ie[..4].copy_from_slice(&[48, 20, 1, 0]);
-    ie[4..8].copy_from_slice(&t.group);
-    ie[8..20].copy_from_slice(&[1, 0, 0x00, 0x0F, 0xAC, 4, 1, 0, 0x00, 0x0F, 0xAC, 2]);
-    ie[20] = if t.mfpc { 0x80 } else { 0 };
-    let r = m.set_var(d, b"wpaie", &ie);
-    d.kv(b"wpaie", r);
     // join: v0 (wl_extjoin_params_t) unless join_ver says otherwise; ssid (u32 len + 32), scan params (scan_type u8, pad, nprobes, active, passive, home = -1), then the assoc params: BSSID, bssid_cnt 0, one chanspec.
     // A firmware without `join_ver` (akita's BCM4383, 2026-11-09: the query failed and v0 was refused) has its layout told by its `wlc_ver` (wl_cfg80211.c wl_get_join_iovar_ver: v1 from wlc_ver_major 17, or 16.1 and later, or 14.2 and 14.4; v0 before).
     let jv = match m.get_var(d, b"join_ver", req) {
@@ -4435,6 +4474,10 @@ fn join(d: &mut Drv, m: &mut Msgbuf, ssid: &[u8], pass: &[u8]) {
     while !m.keyed && !m.join_failed && d.now().wrapping_sub(ts) < 15 * d.freq {
         let _ = m.pump(d);
         m.pump_rx(d);
+        // An open network has no keys: its join is whole once the link is up.
+        if open && m.linked {
+            m.keyed = true;
+        }
         if d.n > 2000 {
             d.flush();
         }
@@ -4444,7 +4487,7 @@ fn join(d: &mut Drv, m: &mut Msgbuf, ssid: &[u8], pass: &[u8]) {
     d.kv(b"rx frames", m.rx_frames);
     m.outcome = if m.keyed { 4 } else if m.join_failed { 2 } else { 3 };
     if m.keyed {
-        d.put(b"ASSOCIATED AND KEYED (WPA2-PSK, firmware supplicant)\n");
+        d.put(if open { b"ASSOCIATED (an open network: no keys)\n".as_slice() } else { b"ASSOCIATED AND KEYED (WPA2-PSK, firmware supplicant)\n" });
         // scb_val_t: i32 val, u8 ea[6], pad — WLC_GET_RSSI (127).
         for k in 0..12 {
             db(req + k, 0);

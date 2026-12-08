@@ -667,6 +667,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::SecurityUnsupported(name) => write!(o, "{name} cần một kiểu bảo mật mà thiết bị này chưa kết nối được."),
         Say::DidNotAnswer(name) => write!(o, "{name} không trả lời. Thử lại."),
         Say::RefusedPassphrase(name) => write!(o, "{name} từ chối mật khẩu."),
+        Say::RefusedJoin(name) => write!(o, "{name} từ chối thiết bị này."),
         Say::TypeOnKeyboard(name) => write!(o, "Nhập mật khẩu của {name} trên bàn phím."),
         Say::JoinedNet(name) => write!(o, "Đã kết nối {name}."),
         Say::Forgotten(name) => write!(o, "Đã quên {name}."),
