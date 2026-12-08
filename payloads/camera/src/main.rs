@@ -3862,11 +3862,9 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                 }
                 // No session up and the ranger's inputs not in the vault: ranging is off on this device, said here and answered `[4]`; nothing is started.
                 if !tof::live() && !tof::inputs_held(g) {
-                    // Said once a life of this driver: a client older than 2026-12-07 (the Depth puck before bb87ad68) asks again every second, and the owner's Pro kept this line once a second on release d4908fb9 (2026-12-08, boot b20).
-                    static RANGE_OFF_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-                    if !RANGE_OFF_SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                        tof::said(g, "camera: ranging is off: an input is missing from the vault (cam.tof.fw, .config, .xtalk, .nvm); every open is answered 4 (said once)\n");
-                    }
+                    // On the console only, never the flash log: this driver ends once nobody holds it and the kernel starts it again at the next ask, so a client older than 2026-12-07 (the Depth puck before bb87ad68) had each new life keep the line, one a second on the owner's Pro (2026-12-08, boots b20 and b21; a flag in the process, a3bc35bb, did nothing for that reason).
+                    // The flash log has it once from the kernel, as the last line of this driver's end (`flashlog::once`).
+                    ferros_sys::console(g, b"camera: ranging is off: an input is missing from the vault (cam.tof.fw, .config, .xtalk, .nvm); the open answered 4\n");
                     reply(&token, &[4, tof::generation()]);
                     continue;
                 }
