@@ -1,9 +1,9 @@
-//! Photon Transport over the link (docs/USB.md, ferros_pt): a command sent as one transfer (SPEC, the DATA blast, COMPLETE) and the device's answer received as one. One command at a time: the device takes no other until its answer has gone out.
+//! Photon Transport over the link (docs/USB.md, ferros_cable): a command sent as one transfer (SPEC, the DATA blast, COMPLETE) and the device's answer received as one. One command at a time: the device takes no other until its answer has gone out.
 
 use crate::usb::UsbLink;
-use ferros_pt::packet::{self, Ack, Complete, Spec};
-use ferros_pt::transfer::{bitmap_words, InboundTransfer, OutboundTransfer};
-use ferros_pt::StreamId;
+use ferros_cable::packet::{self, Ack, Complete, Spec};
+use ferros_cable::transfer::{bitmap_words, InboundTransfer, OutboundTransfer};
+use ferros_cable::StreamId;
 
 /// A transfer's progress lines, on stderr, only while tracing (the bridge's; `crate::trace`).
 macro_rules! trace {
@@ -14,11 +14,11 @@ macro_rules! trace {
     };
 }
 
-/// A command for the capability named `name` (its hash, ferros_pt `dev_cap`: blake3 of the name): [cap 32][op][params].
-pub fn command(name: &[u8], op: ferros_pt::Op, params: &[u8]) -> Vec<u8> {
-    let cap = ferros_pt::command::dev_cap(name);
-    let mut buf = vec![0u8; ferros_pt::command::CMD_MIN_SIZE + params.len()];
-    ferros_pt::command::encode(&mut buf, &cap, op, params);
+/// A command for the capability named `name` (its hash, ferros_cable `dev_cap`: blake3 of the name): [cap 32][op][params].
+pub fn command(name: &[u8], op: ferros_cable::Op, params: &[u8]) -> Vec<u8> {
+    let cap = ferros_cable::command::dev_cap(name);
+    let mut buf = vec![0u8; ferros_cable::command::CMD_MIN_SIZE + params.len()];
+    ferros_cable::command::encode(&mut buf, &cap, op, params);
     buf
 }
 
@@ -28,14 +28,14 @@ pub async fn call(link: &UsbLink, cmd: &[u8]) -> Result<Vec<u8>, String> {
     recv(link).await
 }
 
-/// A command whose work may outlive one answer (a store command, a kist offer's part: ferros_pt::command::held) sent and its answer received: while the device says STILL, its end is read with `caps::HELD`, a read the device holds until the work ends or its lease does. No timer here: every wait is the device's held answer.
+/// A command whose work may outlive one answer (a store command, a kist offer's part: ferros_cable::command::held) sent and its answer received: while the device says STILL, its end is read with `caps::HELD`, a read the device holds until the work ends or its lease does. No timer here: every wait is the device's held answer.
 pub async fn call_held(link: &UsbLink, cmd: &[u8]) -> Result<Vec<u8>, String> {
     let mut r = call(link, cmd).await?;
     let mut waits = 0u32;
-    while r.first() == Some(&ferros_pt::command::held::STILL) {
+    while r.first() == Some(&ferros_cable::command::held::STILL) {
         waits += 1;
         trace!("  still at work on the device ({waits} leases): reading its end, held");
-        r = call(link, &command(ferros_pt::command::caps::HELD, ferros_pt::Op::Read, &[])).await?;
+        r = call(link, &command(ferros_cable::command::caps::HELD, ferros_cable::Op::Read, &[])).await?;
     }
     Ok(r)
 }
@@ -49,7 +49,7 @@ pub async fn send(link: &UsbLink, data: &[u8]) -> Result<Complete, String> {
         return Err(format!("{} bytes is more than the kernel takes in one transfer (6 MiB)", data.len()));
     }
     let mut spec_buf = [0u8; 512];
-    let mut bitmap_buf = vec![0u64; ferros_pt::transfer::outbound_bitmap_words(data.len())];
+    let mut bitmap_buf = vec![0u64; ferros_cable::transfer::outbound_bitmap_words(data.len())];
 
     let (mut xfer, spec_len) = OutboundTransfer::start(sid, data, &mut bitmap_buf, &mut spec_buf)
         .ok_or_else(|| "Failed to build SPEC".to_string())?;
@@ -71,13 +71,13 @@ pub async fn send(link: &UsbLink, data: &[u8]) -> Result<Complete, String> {
             .recv()
             .await
             .map_err(|e| format!("SPEC ACK recv failed: {e}"))?;
-        if r.is_empty() || Spec::decode(&r).is_some() || ferros_pt::is_data_packet(r[0]) {
+        if r.is_empty() || Spec::decode(&r).is_some() || ferros_cable::is_data_packet(r[0]) {
             trace!("  an earlier session's packet passed over ({} bytes)", r.len());
             continue;
         }
         break r;
     };
-    if ferros_pt::packet::Complete::decode(&resp).is_some_and(|c| !c.success) {
+    if ferros_cable::packet::Complete::decode(&resp).is_some_and(|c| !c.success) {
         return Err("the kernel refused the transfer (too large for its receive region)".into());
     }
     if let Some(ack) = Ack::decode(&resp) {
@@ -198,7 +198,7 @@ pub async fn recv(link: &UsbLink) -> Result<Vec<u8>, String> {
         .await
         .map_err(|e| format!("DATA recv failed: {e}"))?;
     for pkt in run.chunks(512) {
-        if !ferros_pt::is_data_packet(pkt[0]) {
+        if !ferros_cable::is_data_packet(pkt[0]) {
             trace!("  (unexpected packet during recv: G#{:02X})", pkt[0]);
             continue;
         }

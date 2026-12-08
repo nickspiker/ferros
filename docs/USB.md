@@ -50,7 +50,7 @@ The USB device controller (DWC3 on HSI0) and Photon Transport, the bridge's link
      | Before | 271 ms | 239 ms |
      | The bridge keeps four 128 KiB transfers in flight (usb.rs `send_queued`, `recv_queued`) | 271 ms | 107 ms |
      | The driver arms the next 512 KiB run in a second buffer before decoding the last | 240 ms | 107 ms |
-     | BLAKE3 and `ferros_pt` built for speed in the bridge's dev builds (Cargo.toml) | 100 ms | 108 ms |
+     | BLAKE3 and `ferros_cable` built for speed in the bridge's dev builds (Cargo.toml) | 100 ms | 108 ms |
 
      About 20 MB/s each way. A 2 MiB vault round trip was then put 0.38 s (the kernel's seal and write 265 ms of it) and get 0.19 s; the kernel's own USB took 0.56 s and 0.78 s.
    - **[done] The clocks.**
@@ -87,7 +87,7 @@ The USB device controller (DWC3 on HSI0) and Photon Transport, the bridge's link
 ## Offering a kist (2026-11-11)
 
 The owner, 2026-11-11: "how do we install kists over USB? Can we make a standard method so the end user doesn't have to get them from the [catalog]", then "Just seems to me that we should just make a proper checked path and start using it", and "the proper term for installing a kist is stow".
-The one PT capability that is no development door: `ferros.kist.offer` (ferros_pt `caps::OFFER`; its hash is blake3 of the name, as every capability's).
+The one PT capability that is no development door: `ferros.kist.offer` (ferros_cable `caps::OFFER`; its hash is blake3 of the name, as every capability's).
 A production build answers it beside a reboot, a plain DIAG and the install door (FLASHER.md: its state, the update and the person's device log always, the rest while the device is not installed), because nothing it carries goes anywhere the person does not say Stow to on the glass (KISTS.md "Stowing").
 Its states and reasons are ferros_kist `offer`, shared by the kernel, the stower, the map and the host tool.
 
@@ -114,7 +114,7 @@ Restowing Photon's 92 MB capsule on the 8a failed twice: its last part, whose pu
 The 16 s is the driver's watchdog for a kernel that never answers, and no answer may depend on it: work that can outlive one window is answered while it goes on.
 
 - **The lease:** a command whose vault job is still at work `held::LEASE_SECONDS` (8 s) after it came (a `store` command, an offered part, a part waiting for a kist job's channel) is answered `[held::STILL 6][words]`, and its job carries on in the kernel (service.rs `job_detached`; flash log "long command: still at work at its lease's end").
-- **Its end:** the host then sends `ferros.pt.held` (ferros_pt `caps::HELD`), Read, no parameters. The kernel answers with the command's own answer once its job ends (kept for it when the job ends first), or holds the read until the job ends or another lease passes (`STILL` again, and the host asks again). With no command held it answers `[held::NOTHING 7]`. The flash log says when the work ended ("long command: its work ended A#n ms after it came").
+- **Its end:** the host then sends `ferros.pt.held` (ferros_cable `caps::HELD`), Read, no parameters. The kernel answers with the command's own answer once its job ends (kept for it when the job ends first), or holds the read until the job ends or another lease passes (`STILL` again, and the host asks again). With no command held it answers `[held::NOTHING 7]`. The flash log says when the work ended ("long command: its work ended A#n ms after it came").
 - **No timer on the host and no polling:** each wait is a read the device holds and answers at the change; the lease is only the driver's own deadline. tools/ferros-link `pt::call_held` does it, for the bridge's `store` commands (`store put`, `kist stow`) and `ferros send`'s parts.
 - **Meanwhile:** the kernel's one channel to the vault is the job's, so a `store` command or an offer's Write or Exec that comes before the host read its end is refused (status 3), and so is any large command while the job's put still reads its value from the kernel's 6 MiB command region (ptlink `hold_big`, `Payload::Refused`: never copied over it). Every other command is answered as ever. A command other than the held read lets a kept end go: the host moved on.
 - **Production:** `ferros.pt.held` is open in a production build, beside a reboot, a plain DIAG and the offer: it tells only the end of the host's own last command, which an offer's part needs.

@@ -1,12 +1,12 @@
 //! The install door (docs/FLASHER.md "The installer", station 3; the kernel's install.rs): what an installer asks of a device running ferros that is not yet installed (no `ferros` partition, or a vault with no `init`), answered by a production build too and refused once the device is installed.
-//! The wire is the kernel's capability `ferros.install.door` (ferros_pt caps::DOOR), every answer [status][...]: 0 done, 1 the door is shut, 2 refused (words), 3 a request not as the kernel takes it, 4 the flash refused, 5 nobody present (the device log). While the door is open the store capability's put, get and remove are answered too. One function an operation.
+//! The wire is the kernel's capability `ferros.install.door` (ferros_cable caps::DOOR), every answer [status][...]: 0 done, 1 the door is shut, 2 refused (words), 3 a request not as the kernel takes it, 4 the flash refused, 5 nobody present (the device log). While the door is open the store capability's put, get and remove are answered too. One function an operation.
 
 use crate::pt;
 use crate::usb::UsbLink;
-use ferros_pt::command::caps;
-use ferros_pt::Op;
+use ferros_cable::command::caps;
+use ferros_cable::Op;
 
-/// The door's capability name, the kernel's own constant (its hash is the command's capability: ferros_pt `dev_cap`).
+/// The door's capability name, the kernel's own constant (its hash is the command's capability: ferros_cable `dev_cap`).
 pub const DOOR: &[u8] = caps::DOOR;
 /// A UFS logical block (husky and akita: 4 KiB).
 pub const BLOCK: usize = 1 << 12;
@@ -14,7 +14,7 @@ pub const BLOCK: usize = 1 << 12;
 pub const PER_READ: u64 = 1 << 8;
 
 /// How long one exchange with the door may take before the installer stops and says so: 2^5 s.
-/// WHY this long: the device's USB driver (payloads/usb) gives up on any command the kernel has not answered in 16 s, and a long store command answers `STILL` at its 8 s lease (ferros_pt `held::LEASE_SECONDS`), so a door that answers at all answers inside 16 s.
+/// WHY this long: the device's USB driver (payloads/usb) gives up on any command the kernel has not answered in 16 s, and a long store command answers `STILL` at its 8 s lease (ferros_cable `held::LEASE_SECONDS`), so a door that answers at all answers inside 16 s.
 /// The longest legitimate exchanges sit well inside it: the carve's write (the table's changed blocks, the flush, both ends read back, then the new partition's fresh regions zeroed: 2^15 + 2^17 + 2^18 blocks, 1.6 GiB, about 3 s at the 556 MB/s the flash writes) and a 256-block read (1 MiB back, under a second at Photon Transport's rate); a 6 MiB capsule sent for its seal is about 2 s on the wire.
 /// Twice the driver's own limit leaves the wire's time on top of the device's; past it the door is not coming back on this plug.
 pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(1 << 5);
@@ -93,7 +93,7 @@ async fn call(link: &UsbLink, op: Op, params: &[u8]) -> Result<Vec<u8>, Error> {
 /// A store command (put, get, remove), which the vault may hold past one answer: each exchange under the deadline, the device's `STILL` (at most every 8 s, its lease) followed by a held read of its end, as `pt::call_held` does.
 async fn held(link: &UsbLink, cmd: &[u8]) -> Result<Vec<u8>, Error> {
     let mut r = exchange(link, cmd).await?;
-    while r.first() == Some(&ferros_pt::command::held::STILL) {
+    while r.first() == Some(&ferros_cable::command::held::STILL) {
         r = exchange(link, &pt::command(caps::HELD, Op::Read, &[])).await?;
     }
     Ok(r)

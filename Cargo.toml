@@ -15,7 +15,7 @@ members = [
     "crates/store",
     "crates/sha2_asm",
     "crates/ledger",
-    "crates/pt",
+    "crates/cable",
     "crates/heap",
     "crates/pieces",
     "seed",
@@ -200,7 +200,7 @@ opt-level = 3
 [profile.dev.package.blake3]
 opt-level = 3
 
-[profile.dev.package.ferros_pt]
+[profile.dev.package.ferros_cable]
 opt-level = 3
 
 # kohi's measure (the kernel's sources.rs feeds an estimator at every device interrupt taken, under the kernel lock): its 2^6 byte compares a reading are one vector compare built for speed and a loop at "s".

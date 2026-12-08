@@ -206,7 +206,7 @@ impl Carrier {
     async fn send(&mut self, doc: Vec<u8>) -> Result<(), String> {
         match self {
             Carrier::Cable(link) => {
-                let r = ferros_link::pt::call(link, &ferros_link::pt::command(ferros_pt::command::caps::SESSION, ferros_pt::Op::Write, &doc)).await?;
+                let r = ferros_link::pt::call(link, &ferros_link::pt::command(ferros_cable::command::caps::SESSION, ferros_cable::Op::Write, &doc)).await?;
                 match r.split_first() {
                     Some((0, _)) => Ok(()),
                     Some((_, words)) => Err(format!("the device on the cable: {}", String::from_utf8_lossy(words).trim_end())),
@@ -226,11 +226,11 @@ impl Carrier {
     async fn recv(&mut self) -> Result<Vec<u8>, String> {
         match self {
             Carrier::Cable(link) => loop {
-                let r = ferros_link::pt::call(link, &ferros_link::pt::command(ferros_pt::command::caps::SESSION, ferros_pt::Op::Read, &[])).await?;
+                let r = ferros_link::pt::call(link, &ferros_link::pt::command(ferros_cable::command::caps::SESSION, ferros_cable::Op::Read, &[])).await?;
                 match r.split_first() {
                     Some((0, doc)) => return Ok(doc.to_vec()),
                     // The device held the read for its lease and has nothing yet: read again, held again.
-                    Some((&ferros_pt::command::held::STILL, _)) => continue,
+                    Some((&ferros_cable::command::held::STILL, _)) => continue,
                     Some((_, words)) => return Err(format!("the device on the cable: {}", String::from_utf8_lossy(words).trim_end())),
                     None => return Err("the device on the cable gave an empty answer".into()),
                 }

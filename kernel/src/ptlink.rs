@@ -53,7 +53,7 @@ struct Link {
     /// The USB process's generation, moved by each `reset` (a new process), and the generation the command the service loop took came in: a reply to a command of a process that has ended is dropped, never handed to its successor as the answer to its own first command.
     epoch: u64,
     served: u64,
-    /// The large-command region is a long command's still (service.rs, ferros_pt::command::held): its put reads its value from there after its command was answered STILL, so a large command that comes meanwhile is not copied over it (`Payload::Refused`).
+    /// The large-command region is a long command's still (service.rs, ferros_cable::command::held): its put reads its value from there after its command was answered STILL, so a large command that comes meanwhile is not copied over it (`Payload::Refused`).
     big_held: bool,
 }
 
@@ -125,7 +125,7 @@ pub fn take(offset: usize, cap: usize, put: impl FnOnce(&[u8])) -> Option<(usize
     Some((total, replied, act))
 }
 
-/// The large-command region kept for a long command's put or let go (service.rs, ferros_pt::command::held).
+/// The large-command region kept for a long command's put or let go (service.rs, ferros_cable::command::held).
 pub fn hold_big(held: bool) {
     link().big_held = held;
 }

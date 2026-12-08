@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferros-link = { path = "../ferros-link" }
-ferros_pt = { path = "../../crates/pt", features = ["std"] }
+ferros_cable = { path = "../../crates/cable", features = ["std"] }
 # The offer's states and the reasons a stow is refused, in words (ferros_kist::offer), and the kist's name and version read from the capsule before it is sent.
 ferros_kist = { path = "../../crates/kist" }
 blake3 = "1"

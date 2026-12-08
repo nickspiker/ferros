@@ -16,5 +16,5 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 [features]
 default = []
 # The ledger itself: entries, the flash ring, the pre-boot buffer and the views `diag log` answers with.
-# Off by default so the EWE helpers stay free of alloc for the payloads that take only those (ferros_pt, map, usb, ferros_space).
+# Off by default so the EWE helpers stay free of alloc for the payloads that take only those (ferros_cable, map, usb, ferros_space).
 ring = ["dep:vsf", "dep:chacha20poly1305"]

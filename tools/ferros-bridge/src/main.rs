@@ -33,7 +33,7 @@ mod part;
 mod session;
 mod usb;
 
-use ferros_pt::packet::Complete;
+use ferros_cable::packet::Complete;
 use std::io::{self, Write};
 
 /// Session clock — calibrated once at startup via nunc, advanced locally via Instant.
@@ -241,7 +241,7 @@ async fn main() {
                 eprintln!("Usage: ferros-bridge run <payload.bin> [hex-input]");
                 std::process::exit(1);
             }
-            cmd_run(&args[2], args.get(3).map(|s| s.as_str()), ferros_pt::command::caps::RUN, Vec::new()).await;
+            cmd_run(&args[2], args.get(3).map(|s| s.as_str()), ferros_cable::command::caps::RUN, Vec::new()).await;
         }
         "wifi-cred" => {
             // wifi-cred <in.txt> <out.vsf>: the network credential document pcie1 reads (ferros_detail network.rs: section `network`, name and passphrase), from a host file holding the name on its first line and the passphrase on its second (keys/wifi.txt). For a staged run's input file or a `store put wifi.cred`; never printed.
@@ -312,7 +312,7 @@ async fn main() {
                 eprintln!("Usage: ferros-bridge seal <masked.bin> --text-len N");
                 std::process::exit(1);
             }
-            cmd_run_with_tail(&args[2], None, ferros_pt::command::caps::SEAL, Vec::new(), Vec::new(), true, text_len_arg(&args)).await;
+            cmd_run_with_tail(&args[2], None, ferros_cable::command::caps::SEAL, Vec::new(), Vec::new(), true, text_len_arg(&args)).await;
         }
         "spawn" => {
             // spawn <payload.bin> [hex-input] [--name N] [--serve E]... [--use E]...
@@ -385,7 +385,7 @@ async fn main() {
                 tail.extend_from_slice(&(b.len() as u32).to_le_bytes());
                 tail.extend_from_slice(&b);
             }
-            cmd_run_with_tail(&args[2], hex.as_deref(), ferros_pt::command::caps::SPAWN, prefix, tail, masked, text_len_arg(&args)).await;
+            cmd_run_with_tail(&args[2], hex.as_deref(), ferros_cable::command::caps::SPAWN, prefix, tail, masked, text_len_arg(&args)).await;
         }
         "ping" => {
             let count = args
@@ -443,10 +443,10 @@ async fn pt_recv(link: &usb::UsbLink) -> Result<Vec<u8>, String> {
 // Command helpers — build cap-addressed payloads
 // ---------------------------------------------------------------------------
 
-fn build_cmd(cap_name: &[u8], op: ferros_pt::Op, params: &[u8]) -> Vec<u8> {
-    let cap = ferros_pt::command::dev_cap(cap_name);
+fn build_cmd(cap_name: &[u8], op: ferros_cable::Op, params: &[u8]) -> Vec<u8> {
+    let cap = ferros_cable::command::dev_cap(cap_name);
     let mut buf = vec![0u8; 33 + params.len()];
-    ferros_pt::command::encode(&mut buf, &cap, op, params);
+    ferros_cable::command::encode(&mut buf, &cap, op, params);
     buf
 }
 
@@ -672,7 +672,7 @@ async fn cmd_run_with_tail(path: &str, hex_input: Option<&str>, exec_cap: &[u8],
     });
     let raw = blob.clone();
     // spawn: the kernel only spawns signed capsules (the gate); run stays raw (dev payloads at EL2).
-    let blob = if (exec_cap == ferros_pt::command::caps::SPAWN || exec_cap == ferros_pt::command::caps::SEAL) && std::env::var("FERROS_RAW_SPAWN").is_err() {
+    let blob = if (exec_cap == ferros_cable::command::caps::SPAWN || exec_cap == ferros_cable::command::caps::SEAL) && std::env::var("FERROS_RAW_SPAWN").is_err() {
         let mut c = signed_capsule(&blob, masked, text_len);
         // Test switch: flip one byte of the code after signing — the kernel's gate must refuse it.
         if std::env::var("FERROS_TAMPER_CAPSULE").is_ok() {
@@ -708,7 +708,7 @@ async fn cmd_run_with_tail(path: &str, hex_input: Option<&str>, exec_cap: &[u8],
 
     // Stage the payload
     // A capsule past the kernel's 4 MiB staging slot streams straight into its arc in 1 MiB pieces (STD-TARGET.md): the kernel learns the arc it needs — code, the image's zeroed tail from its header, the input, the entry stack — and where the code lies inside the signed capsule.
-    let streamed = exec_cap == ferros_pt::command::caps::SPAWN && (blob.len() > (1 << 20) || std::env::var("FERROS_STREAM").is_ok());
+    let streamed = exec_cap == ferros_cable::command::caps::SPAWN && (blob.len() > (1 << 20) || std::env::var("FERROS_STREAM").is_ok());
     if streamed {
         let zeroed = if raw.len() >= 56 && &raw[8..16] == b"ferrosRT" { u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize + u64::from_le_bytes(raw[48..56].try_into().unwrap()) as usize } else { 0 };
         let need = 4096 + raw.len() + zeroed + prefix.len() + input.len() + tail.len() + 65536;
@@ -740,7 +740,7 @@ async fn cmd_run_with_tail(path: &str, hex_input: Option<&str>, exec_cap: &[u8],
                 params.extend_from_slice(&(v as u64).to_le_bytes());
             }
             params.extend_from_slice(piece);
-            let cmd = build_cmd(ferros_pt::command::caps::SPAWN, ferros_pt::Op::Write, &params);
+            let cmd = build_cmd(ferros_cable::command::caps::SPAWN, ferros_cable::Op::Write, &params);
             match pt_send(&link, &cmd).await {
                 Ok(c) if c.success => {}
                 other => {
@@ -759,7 +759,7 @@ async fn cmd_run_with_tail(path: &str, hex_input: Option<&str>, exec_cap: &[u8],
         }
         eprintln!();
     }
-    let cmd = build_cmd(ferros_pt::command::caps::RUN, ferros_pt::Op::Write, &blob);
+    let cmd = build_cmd(ferros_cable::command::caps::RUN, ferros_cable::Op::Write, &blob);
     if !streamed {
     eprintln!("Staging payload ({} bytes)...", blob.len());
     match pt_send(&link, &cmd).await {
@@ -796,7 +796,7 @@ async fn cmd_run_with_tail(path: &str, hex_input: Option<&str>, exec_cap: &[u8],
         v.extend_from_slice(&tail);
         v
     };
-    let cmd = build_cmd(exec_cap, ferros_pt::Op::Exec, &input);
+    let cmd = build_cmd(exec_cap, ferros_cable::Op::Exec, &input);
     if let Err(e) = pt_send(&link, &cmd).await {
         eprintln!("Exec failed: {e}");
         std::process::exit(1);
@@ -808,7 +808,7 @@ async fn cmd_run_with_tail(path: &str, hex_input: Option<&str>, exec_cap: &[u8],
             if resp.starts_with(b"ERR") {
                 eprintln!("Device refused: {}", String::from_utf8_lossy(&resp));
                 std::process::exit(1);
-            } else if exec_cap == ferros_pt::command::caps::SEAL && resp.len() == 33 && resp[0] == 0 {
+            } else if exec_cap == ferros_cable::command::caps::SEAL && resp.len() == 33 && resp[0] == 0 {
                 let hex: String = resp[1..].iter().map(|b| format!("{b:02x}")).collect();
                 println!("sealed: G#{hex}");
             } else if resp.len() >= 8 {
@@ -958,7 +958,7 @@ async fn cmd_diag(params: &[u8], raw: bool) {
     };
 
     // Send DIAG Read command
-    let cmd = build_cmd(ferros_pt::command::caps::DIAG, ferros_pt::Op::Read, params);
+    let cmd = build_cmd(ferros_cable::command::caps::DIAG, ferros_cable::Op::Read, params);
     eprintln!("Sending DIAG Read ({} bytes)", cmd.len());
 
     match pt_send(&link, &cmd).await {
@@ -1010,7 +1010,7 @@ async fn cmd_store(args: &[String]) {
             };
             let key = args[1].as_bytes();
             // One PT command carries at most 6 MiB (the kernel's ptlink BIG region). A name the vault process holds (a scope's: map., wifi., gpu., …) takes a value up to that; the kernel's own vault refuses one over 3 MiB with status 5 (its STORE_VALUE_MAX: the seal and the read-back each need about twice the value in one piece of its heap).
-            if ferros_pt::command::CMD_MIN_SIZE + 2 + key.len() + value.len() > 6 << 20 {
+            if ferros_cable::command::CMD_MIN_SIZE + 2 + key.len() + value.len() > 6 << 20 {
                 eprintln!("{} bytes is over the 6 MiB one command carries", value.len());
                 std::process::exit(1);
             }
@@ -1018,7 +1018,7 @@ async fn cmd_store(args: &[String]) {
             p.extend_from_slice(&(key.len() as u16).to_be_bytes());
             p.extend_from_slice(key);
             p.extend_from_slice(&value);
-            (ferros_pt::Op::Write, p)
+            (ferros_cable::Op::Write, p)
         }
         // store extent <key> <bytes> <out> [--kist <capsule.vsf>]: a single-copy extent (docs/RAW-VIDEO.md, a RAW clip) pulled whole, 768 blocks (3 MiB) a command; store extent-info <key> [--kist <capsule.vsf>]: its record. With --kist the name is in that kist's own domain (Lumis's clips: any Lumis capsule names Lumis).
         Some("extent") if args.len() >= 4 => return extent_pull(&args[1], &args[2], &args[3], kist_of(args)).await,
@@ -1028,7 +1028,7 @@ async fn cmd_store(args: &[String]) {
                 None => vec![0xFEu8],
             };
             p.extend_from_slice(args[1].as_bytes());
-            (ferros_pt::Op::Read, p)
+            (ferros_cable::Op::Read, p)
         }
         // store extent-drop-orphan <first block>: a sealed extent at that first block dropped whatever domain owns it (development builds; for an extent whose owning build no longer exists, so no --kist can name its domain).
         Some("extent-drop-orphan") if args.len() >= 2 => {
@@ -1041,7 +1041,7 @@ async fn cmd_store(args: &[String]) {
             // A scope's name, never looked up: the kernel's G#F8 takes the name field as G#FA does.
             p.push(0);
             p.extend_from_slice(b"test.orphan");
-            (ferros_pt::Op::Read, p)
+            (ferros_cable::Op::Read, p)
         }
         // store extent-list <name> [--kist <capsule|bin>]: every extent of the clips area as records, those of the name's domain marked (the name a scope's full name, `test.x` for std/rawrec's, or with --kist any name: it is not looked up); store extent-drop <first block> <name> [--kist ...]: the domain's extent at that first block dropped (a clip whose name is lost).
         Some(c @ ("extent-list" | "extent-drop")) if args.len() >= 2 => {
@@ -1057,19 +1057,19 @@ async fn cmd_store(args: &[String]) {
                 None => p.push(0),
             }
             p.extend_from_slice(name.as_bytes());
-            (ferros_pt::Op::Read, p)
+            (ferros_cable::Op::Read, p)
         }
-        Some("get") if args.len() >= 2 => (ferros_pt::Op::Read, args[1].as_bytes().to_vec()),
-        Some("ls") => (ferros_pt::Op::Read, Vec::new()),
-        Some("rm") if args.len() >= 2 => (ferros_pt::Op::Exec, args[1].as_bytes().to_vec()),
+        Some("get") if args.len() >= 2 => (ferros_cable::Op::Read, args[1].as_bytes().to_vec()),
+        Some("ls") => (ferros_cable::Op::Read, Vec::new()),
+        Some("rm") if args.len() >= 2 => (ferros_cable::Op::Exec, args[1].as_bytes().to_vec()),
         _ => usage(),
     };
     let link = usb::UsbLink::open().await.unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let cmd = build_cmd(ferros_pt::command::caps::STORE, op, &params);
-    // A put that commits a large value may outlive one answer: its end read held (ferros_pt::command::held).
+    let cmd = build_cmd(ferros_cable::command::caps::STORE, op, &params);
+    // A put that commits a large value may outlive one answer: its end read held (ferros_cable::command::held).
     let r = ferros_link::pt::call_held(&link, &cmd).await.unwrap_or_else(|e| {
         eprintln!("Command failed: {e}");
         std::process::exit(1);
@@ -1171,7 +1171,7 @@ async fn extent_pull(key: &str, bytes: &str, out: &str, kist: Option<[u8; 64]>) 
         "all" => {
             let mut p = named(0xFE);
             p.extend_from_slice(key.as_bytes());
-            let r = ferros_link::pt::call_held(&link, &build_cmd(ferros_pt::command::caps::STORE, ferros_pt::Op::Read, &p)).await.unwrap_or_else(|e| {
+            let r = ferros_link::pt::call_held(&link, &build_cmd(ferros_cable::command::caps::STORE, ferros_cable::Op::Read, &p)).await.unwrap_or_else(|e| {
                 eprintln!("{key}: {e}");
                 std::process::exit(1);
             });
@@ -1200,7 +1200,7 @@ async fn extent_pull(key: &str, bytes: &str, out: &str, kist: Option<[u8; 64]>) 
         p.extend_from_slice(&at.to_le_bytes());
         p.extend_from_slice(&(n as u32).to_le_bytes());
         p.extend_from_slice(key.as_bytes());
-        let cmd = build_cmd(ferros_pt::command::caps::STORE, ferros_pt::Op::Read, &p);
+        let cmd = build_cmd(ferros_cable::command::caps::STORE, ferros_cable::Op::Read, &p);
         let r = ferros_link::pt::call_held(&link, &cmd).await.unwrap_or_else(|e| {
             eprintln!("block A#{at}: {e}");
             std::process::exit(1);
@@ -1254,7 +1254,7 @@ async fn cmd_icon(args: &[String]) {
         p.extend_from_slice(&((key.len() as u16) | 1 << 14).to_be_bytes());
         p.extend_from_slice(&key);
         p.extend_from_slice(&doc);
-        match store_call(&link, ferros_pt::Op::Write, &p).await {
+        match store_call(&link, ferros_cable::Op::Write, &p).await {
             Ok(_) => println!("{path}: icon {} stored in kists., {} bytes", hp.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>(), doc.len()),
             Err(e) => {
                 eprintln!("{path}: not stored: {e}");
@@ -1264,9 +1264,9 @@ async fn cmd_icon(args: &[String]) {
     }
 }
 
-async fn store_call(link: &usb::UsbLink, op: ferros_pt::Op, params: &[u8]) -> Result<Vec<u8>, String> {
-    let cmd = build_cmd(ferros_pt::command::caps::STORE, op, params);
-    // A put that commits a large value may outlive one answer: its end read held (ferros_pt::command::held).
+async fn store_call(link: &usb::UsbLink, op: ferros_cable::Op, params: &[u8]) -> Result<Vec<u8>, String> {
+    let cmd = build_cmd(ferros_cable::command::caps::STORE, op, params);
+    // A put that commits a large value may outlive one answer: its end read held (ferros_cable::command::held).
     let r = ferros_link::pt::call_held(link, &cmd).await?;
     match r.first().copied() {
         Some(0) => Ok(r[1..].to_vec()),
@@ -1302,7 +1302,7 @@ async fn cmd_kist_stow(path: &str) {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let mut list = match store_call(&link, ferros_pt::Op::Read, b"kists.list").await {
+    let mut list = match store_call(&link, ferros_cable::Op::Read, b"kists.list").await {
         Ok(doc) => ferros_kist::Kists::parse(&doc).unwrap_or_else(|e| {
             eprintln!("the person's list does not parse ({e}); not overwriting it");
             std::process::exit(1);
@@ -1334,7 +1334,7 @@ async fn cmd_kist_stow(path: &str) {
         p.extend_from_slice(&(off as u64).to_le_bytes());
         p.push(more as u8);
         p.extend_from_slice(part);
-        if let Err(e) = store_call(&link, ferros_pt::Op::Write, &p).await {
+        if let Err(e) = store_call(&link, ferros_cable::Op::Write, &p).await {
             eprintln!("\nthe capsule's part at {off} was not stored: {e}");
             std::process::exit(1);
         }
@@ -1358,7 +1358,7 @@ async fn cmd_kist_stow(path: &str) {
     p.extend_from_slice(&(10u16).to_be_bytes());
     p.extend_from_slice(b"kists.list");
     p.extend_from_slice(&doc);
-    if let Err(e) = store_call(&link, ferros_pt::Op::Write, &p).await {
+    if let Err(e) = store_call(&link, ferros_cable::Op::Write, &p).await {
         eprintln!("the person's list was not written: {e}");
         std::process::exit(1);
     }
@@ -1381,7 +1381,7 @@ async fn cmd_kist_answer(args: &[String]) {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let mut list = match store_call(&link, ferros_pt::Op::Read, b"kists.list").await {
+    let mut list = match store_call(&link, ferros_cable::Op::Read, b"kists.list").await {
         Ok(doc) => ferros_kist::Kists::parse(&doc).unwrap_or_else(|e| {
             eprintln!("the person's list does not parse: {e}");
             std::process::exit(1);
@@ -1407,7 +1407,7 @@ async fn cmd_kist_answer(args: &[String]) {
         p.extend_from_slice(&(10u16).to_be_bytes());
         p.extend_from_slice(b"kists.list");
         p.extend_from_slice(&doc);
-        if let Err(e) = store_call(&link, ferros_pt::Op::Write, &p).await {
+        if let Err(e) = store_call(&link, ferros_cable::Op::Write, &p).await {
             eprintln!("the person's list was not written: {e}");
             std::process::exit(1);
         }
@@ -1436,7 +1436,7 @@ async fn cmd_display_raw(params: &[u8]) {
         eprintln!("{e}");
         std::process::exit(1);
     });
-    let cmd = build_cmd(ferros_pt::command::caps::DISPLAY, ferros_pt::Op::Write, params);
+    let cmd = build_cmd(ferros_cable::command::caps::DISPLAY, ferros_cable::Op::Write, params);
     if let Err(e) = pt_send(&link, &cmd).await {
         eprintln!("Command send failed: {e}");
         std::process::exit(1);
@@ -1458,7 +1458,7 @@ async fn cmd_display(text: &str, hold: bool) {
         params.push(1u8);
     }
     params.extend_from_slice(text.as_bytes());
-    let cmd = build_cmd(ferros_pt::command::caps::DISPLAY, ferros_pt::Op::Write, &params);
+    let cmd = build_cmd(ferros_cable::command::caps::DISPLAY, ferros_cable::Op::Write, &params);
     if let Err(e) = pt_send(&link, &cmd).await {
         eprintln!("Command send failed: {e}");
         std::process::exit(1);
@@ -1495,7 +1495,7 @@ async fn cmd_poke(addr_str: &str, val_str: &str) {
     let mut params = [0u8; 12];
     params[0..8].copy_from_slice(&addr.to_be_bytes());
     params[8..12].copy_from_slice(&val.to_be_bytes());
-    let cmd = build_cmd(ferros_pt::command::caps::MEM, ferros_pt::Op::Write, &params);
+    let cmd = build_cmd(ferros_cable::command::caps::MEM, ferros_cable::Op::Write, &params);
     if let Err(e) = pt_send(&link, &cmd).await {
         eprintln!("Command send failed: {e}");
         std::process::exit(1);
@@ -1527,7 +1527,7 @@ async fn cmd_read(addr_str: &str, len: usize, out_file: Option<&str>) {
     params[0..8].copy_from_slice(&addr.to_be_bytes());
     params[8..12].copy_from_slice(&(len as u32).to_be_bytes());
 
-    let cmd = build_cmd(ferros_pt::command::caps::MEM, ferros_pt::Op::Read, &params);
+    let cmd = build_cmd(ferros_cable::command::caps::MEM, ferros_cable::Op::Read, &params);
     eprintln!("Reading {} bytes from G#{:X}", len, addr);
 
     match pt_send(&link, &cmd).await {
@@ -1721,8 +1721,8 @@ async fn cmd_reload(path: &str) {
 
     // Step 1: Send binary as RELOAD Write
     let mut cmd = build_cmd(
-        ferros_pt::command::caps::RELOAD,
-        ferros_pt::Op::Write,
+        ferros_cable::command::caps::RELOAD,
+        ferros_cable::Op::Write,
         &bin_data,
     );
     eprintln!("Sending kernel ({} bytes)...", bin_data.len());
@@ -1760,7 +1760,7 @@ async fn cmd_reload(path: &str) {
     }
 
     // Step 2: Send RELOAD Exec to trigger jump
-    cmd = build_cmd(ferros_pt::command::caps::RELOAD, ferros_pt::Op::Exec, &[]);
+    cmd = build_cmd(ferros_cable::command::caps::RELOAD, ferros_cable::Op::Exec, &[]);
     eprintln!("Executing reload...");
     match pt_send(&link, &cmd).await {
         Ok(_) => println!("Reload triggered — new kernel booting"),
@@ -1828,8 +1828,8 @@ async fn cmd_install(path: &str) {
 
     // Step 1: Stage kernel binary via RELOAD Write (reuses proven staging path)
     let cmd = build_cmd(
-        ferros_pt::command::caps::RELOAD,
-        ferros_pt::Op::Write,
+        ferros_cable::command::caps::RELOAD,
+        ferros_cable::Op::Write,
         kernel_data,
     );
     eprintln!("Staging kernel ({} bytes) via RELOAD Write...", kernel_data.len());
@@ -1873,8 +1873,8 @@ async fn cmd_install(path: &str) {
     params[36..100].copy_from_slice(&kernel_sig);
 
     let cmd = build_cmd(
-        ferros_pt::command::caps::INSTALL,
-        ferros_pt::Op::Exec,
+        ferros_cable::command::caps::INSTALL,
+        ferros_cable::Op::Exec,
         &params,
     );
     eprintln!("Executing install (write to UFS + stem entry)...");
@@ -1936,8 +1936,8 @@ async fn cmd_reboot(mode: &str) {
     };
 
     let cmd = build_cmd(
-        ferros_pt::command::caps::REBOOT,
-        ferros_pt::Op::Exec,
+        ferros_cable::command::caps::REBOOT,
+        ferros_cable::Op::Exec,
         &[mode_byte],
     );
 
@@ -1958,7 +1958,7 @@ async fn cmd_reboot(mode: &str) {
 }
 
 async fn cmd_beam(args: &[String]) {
-    use ferros_pt::command::{ring_id, beam_mode};
+    use ferros_cable::command::{ring_id, beam_mode};
 
     let link = match usb::UsbLink::open().await {
         Ok(l) => l,
@@ -2009,7 +2009,7 @@ async fn cmd_beam(args: &[String]) {
     params[2..6].copy_from_slice(&offset.to_be_bytes());
     params[6..10].copy_from_slice(&count.to_be_bytes());
 
-    let cmd = build_cmd(ferros_pt::command::caps::BEAM, ferros_pt::Op::Read, &params);
+    let cmd = build_cmd(ferros_cable::command::caps::BEAM, ferros_cable::Op::Read, &params);
     eprintln!("Beam: ring={} mode={} offset={} count={}", args[0], mode, offset, count);
 
     match pt_send(&link, &cmd).await {

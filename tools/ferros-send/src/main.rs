@@ -8,13 +8,13 @@
 //!
 //! The device: the first ferros device on USB (VID G#1209, PID G#4665), the one on bus `FERROS_BUS` (lsusb's number), or the one in socket `FERROS_PORT` (sysfs's `1-2.4`) when several are plugged in. Exit 0 stowed, 1 refused or failed, 2 cancelled, 3 waiting on the person (the link let go).
 //!
-//! The wire (docs/USB.md "Offering a kist", ferros_pt `caps::OFFER`, ferros_kist::offer): parts of 4 MiB (Write), the offer (Exec), then the offer's state read and held by the device until it changes (Read), each answer printed as it comes, until it asks the person or ends.
+//! The wire (docs/USB.md "Offering a kist", ferros_cable `caps::OFFER`, ferros_kist::offer): parts of 4 MiB (Write), the offer (Exec), then the offer's state read and held by the device until it changes (Read), each answer printed as it comes, until it asks the person or ends.
 
 use ferros_kist::offer;
 use ferros_kist::tatau::{Base, Fmt, Style};
 use ferros_link::{pt, usb::UsbLink};
-use ferros_pt::command::caps::OFFER;
-use ferros_pt::Op;
+use ferros_cable::command::caps::OFFER;
+use ferros_cable::Op;
 use std::io::Write;
 use std::process::exit;
 

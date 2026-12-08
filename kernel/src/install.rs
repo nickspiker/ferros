@@ -3,7 +3,7 @@
 //! The rule: the door is open while this device has no `ferros` partition, or while the kernel's vault (opened at boot on that partition) holds no `init`, the capsule the boot starts the system from. An installed device always has `init` (it would not run otherwise), so its door is shut; the installer stores `init` last, which shuts it.
 //! A development build follows the same rule and keeps its full bridge besides; FERROS_DOOR_OPEN=1 at build (development only, refused with FERROS_PRODUCTION) opens it whatever the device holds, to test the ops on an installed device.
 //!
-//! The ops (PT cap `ferros.install.door`, ferros_pt::command::caps::DOOR), each answered [status][...]: 0 done, 1 the door is shut, 2 refused (words follow), 3 a request not as below, 4 the flash refused a read or a write, 5 nobody present (Read [14]).
+//! The ops (PT cap `ferros.install.door`, ferros_cable::command::caps::DOOR), each answered [status][...]: 0 done, 1 the door is shut, 2 refused (words follow), 3 a request not as below, 4 the flash refused a read or a write, 5 nobody present (Read [14]).
 //! - Read [0]: the door's state, answered whatever it is: [0 open, 1 shut][bits: 0 a ferros partition, 1 the vault opened, 2 `init` stored, 3 the development override, 4-5 the board (1 husky, 2 akita), 6-7 the bootloader's lock as ABL told this boot (0 not known, 1 locked, 2 unlocked, 3 not understood)][words].
 //! - Read [1][name]: a partition by its GPT name, on any LU → [0][LU u8][first LBA u64 LE][last LBA u64 LE].
 //! - Read [2][first block u64 LE][blocks u32 LE][name]: blocks of a partition by name, from its own block `first`, at most `READ_MOST` → [0][the bytes].
@@ -129,10 +129,10 @@ pub fn least_blocks() -> u64 {
 }
 
 /// The door's ops (module docs), the door's state read once for the command.
-pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) -> Vec<u8> {
+pub fn command(op: ferros_cable::Op, params: &[u8], store: &mut Option<ShimStore>) -> Vec<u8> {
     let state = State::read(store);
     let which = params.first().copied();
-    if op == ferros_pt::Op::Read && which == Some(0) {
+    if op == ferros_cable::Op::Read && which == Some(0) {
         let board = if crate::board::akita() { 2u8 } else { 1 };
         // The bootloader's lock as ABL told this boot (bootlock.rs `STATE`, its device byte: 1 locked, 2 unlocked, 3 not understood), 0 when no bootconfig was read (a reload): the installer tells an installed device still unlocked to lock (ferros-link `State::locked`).
         let lock = match crate::bootlock::STATE.load(core::sync::atomic::Ordering::Relaxed) {
@@ -158,7 +158,7 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
     if let Some(r) = update_op(op, which, rest) {
         return r;
     }
-    if op == ferros_pt::Op::Read && which == Some(14) {
+    if op == ferros_cable::Op::Read && which == Some(14) {
         return device_log(rest);
     }
     if !state.open() {
@@ -169,7 +169,7 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
         crate::checklist::door(e);
     }
     match (op, which) {
-        (ferros_pt::Op::Read, Some(1)) => {
+        (ferros_cable::Op::Read, Some(1)) => {
             let Some(name) = core::str::from_utf8(rest).ok().filter(|n| !n.is_empty() && n.len() <= 36) else { return say(MALFORMED, "a partition's name, ASCII, up to 36 bytes") };
             match crate::partfs::find(name) {
                 Some(p) => {
@@ -181,7 +181,7 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
                 None => say(REFUSED, "no partition of that name"),
             }
         }
-        (ferros_pt::Op::Read, Some(2)) => {
+        (ferros_cable::Op::Read, Some(2)) => {
             // WHY each check: the request is the host's (external input).
             if rest.len() < 13 {
                 return say(MALFORMED, "[2][first block u64][blocks u32][name]");
@@ -207,7 +207,7 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
                 None => say(IO, "the flash refused the read"),
             }
         }
-        (ferros_pt::Op::Read, Some(3)) => match gpt_ends() {
+        (ferros_cable::Op::Read, Some(3)) => match gpt_ends() {
             Ok((head, tail, tail_lba)) => {
                 let mut r = alloc::vec![DONE];
                 r.extend_from_slice(&((head.len() / BLOCK) as u32).to_le_bytes());
@@ -218,29 +218,29 @@ pub fn command(op: ferros_pt::Op, params: &[u8], store: &mut Option<ShimStore>) 
             }
             Err(r) => r,
         },
-        (ferros_pt::Op::Write, Some(4)) => carve(rest),
-        (ferros_pt::Op::Exec, Some(5)) => seal(rest, store),
-        (ferros_pt::Op::Read, Some(6)) => {
+        (ferros_cable::Op::Write, Some(4)) => carve(rest),
+        (ferros_cable::Op::Exec, Some(5)) => seal(rest, store),
+        (ferros_cable::Op::Read, Some(6)) => {
             let mut r = alloc::vec![DONE];
             crate::process::status_records(&mut r);
             r
         }
-        (ferros_pt::Op::Read, Some(7)) => {
+        (ferros_cable::Op::Read, Some(7)) => {
             let mut r = alloc::vec![DONE];
             crate::process::threads_report(&mut r);
             r
         }
         // The count was taken as the line's event above (`screen_event`); the answer only says so.
-        (ferros_pt::Op::Write, Some(13)) if rest.len() == 4 => alloc::vec![DONE],
-        (ferros_pt::Op::Write, Some(13)) => say(MALFORMED, "[13][capsules u32 LE]"),
+        (ferros_cable::Op::Write, Some(13)) if rest.len() == 4 => alloc::vec![DONE],
+        (ferros_cable::Op::Write, Some(13)) => say(MALFORMED, "[13][capsules u32 LE]"),
         _ => say(MALFORMED, "not one of the door's ops"),
     }
 }
 
 /// A door op as the line's event (doorwords.rs): a partition by name (Read [1], [2]), the table (Read [3], Write [4]), a seal (Exec [5]), the installer's count (Write [13]); None for the rest, and for a request not as the op takes it (its own arm answers that).
-fn screen_event(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<crate::doorwords::Event<'_>> {
+fn screen_event(op: ferros_cable::Op, which: Option<u8>, rest: &[u8]) -> Option<crate::doorwords::Event<'_>> {
     use crate::doorwords::Event;
-    use ferros_pt::Op::{Exec, Read, Write};
+    use ferros_cable::Op::{Exec, Read, Write};
     match (op, which) {
         (Read, Some(1)) => Some(Event::Partition(rest)),
         // WHY: the name follows the block and the count; a shorter request is refused by its own arm.
@@ -253,8 +253,8 @@ fn screen_event(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<cra
 }
 
 /// The update ops 8 to 12, 15 and 16 (module docs), answered whatever the door's state; None for any other op.
-fn update_op(op: ferros_pt::Op, which: Option<u8>, rest: &[u8]) -> Option<Vec<u8>> {
-    use ferros_pt::Op::{Exec, Read, Write};
+fn update_op(op: ferros_cable::Op, which: Option<u8>, rest: &[u8]) -> Option<Vec<u8>> {
+    use ferros_cable::Op::{Exec, Read, Write};
     Some(match (op, which) {
         // The offer under the kernel lock, then its programs read against the vault without it (update.rs `resolve`).
         (Write, Some(8)) => match crate::process::with_lock(|| crate::update::offer(rest)) {

@@ -1,5 +1,5 @@
 //! `door`: the install door (ferros_kernel install.rs, docs/FLASHER.md "The install door"), the ops an installer uses on a device that is not yet installed, for trying them from the bench.
-//! The installer's own client is tools/flash's; this is the same wire (ferros_pt::command::caps::DOOR), answered [status][...]: 0 done, 1 the door is shut, 2 refused, 3 malformed, 4 the flash refused.
+//! The installer's own client is tools/flash's; this is the same wire (ferros_cable::command::caps::DOOR), answered [status][...]: 0 done, 1 the door is shut, 2 refused, 3 malformed, 4 the flash refused.
 
 use crate::usb::UsbLink;
 use std::io::Write;
@@ -8,8 +8,8 @@ use std::io::Write;
 const PER_READ: u64 = 1 << 8;
 const BLOCK: u64 = 1 << 12;
 
-async fn call(link: &UsbLink, op: ferros_pt::Op, params: &[u8]) -> Result<Vec<u8>, String> {
-    let cmd = crate::build_cmd(ferros_pt::command::caps::DOOR, op, params);
+async fn call(link: &UsbLink, op: ferros_cable::Op, params: &[u8]) -> Result<Vec<u8>, String> {
+    let cmd = crate::build_cmd(ferros_cable::command::caps::DOOR, op, params);
     let c = crate::pt_send(link, &cmd).await?;
     if !c.success {
         return Err("the device refused the command".into());
@@ -57,7 +57,7 @@ pub async fn cmd(args: &[String]) {
         ("uncarve-check", 3) => carve(&link, &args[1], &args[2], 2).await,
         ("uncarve-write", 3) => carve(&link, &args[1], &args[2], 3).await,
         ("seal", 2) => seal(&link, &args[1]).await,
-        ("threads", 1) => call(&link, ferros_pt::Op::Read, &[7]).await.map(|t| print!("{}", String::from_utf8_lossy(&t))),
+        ("threads", 1) => call(&link, ferros_cable::Op::Read, &[7]).await.map(|t| print!("{}", String::from_utf8_lossy(&t))),
         ("procs", 1) => procs(&link).await,
         _ => usage(),
     };
@@ -68,7 +68,7 @@ pub async fn cmd(args: &[String]) {
 }
 
 async fn state(link: &UsbLink) -> Result<(), String> {
-    let cmd = crate::build_cmd(ferros_pt::command::caps::DOOR, ferros_pt::Op::Read, &[0]);
+    let cmd = crate::build_cmd(ferros_cable::command::caps::DOOR, ferros_cable::Op::Read, &[0]);
     let c = crate::pt_send(link, &cmd).await?;
     if !c.success {
         return Err("the device refused the command".into());
@@ -90,7 +90,7 @@ async fn state(link: &UsbLink) -> Result<(), String> {
 async fn find(link: &UsbLink, name: &str) -> Result<(u8, u64, u64), String> {
     let mut p = vec![1u8];
     p.extend_from_slice(name.as_bytes());
-    let r = call(link, ferros_pt::Op::Read, &p).await?;
+    let r = call(link, ferros_cable::Op::Read, &p).await?;
     if r.len() != 17 {
         return Err(format!("an answer of A#{} bytes", r.len()));
     }
@@ -109,7 +109,7 @@ async fn read(link: &UsbLink, name: &str, out: &str) -> Result<(), String> {
         p.extend_from_slice(&at.to_le_bytes());
         p.extend_from_slice(&(n as u32).to_le_bytes());
         p.extend_from_slice(name.as_bytes());
-        let b = call(link, ferros_pt::Op::Read, &p).await?;
+        let b = call(link, ferros_cable::Op::Read, &p).await?;
         if b.len() as u64 != n * BLOCK {
             return Err(format!("A#{} bytes for A#{n} blocks", b.len()));
         }
@@ -125,7 +125,7 @@ async fn read(link: &UsbLink, name: &str, out: &str) -> Result<(), String> {
 }
 
 async fn gpt(link: &UsbLink, head_out: &str, tail_out: &str) -> Result<(), String> {
-    let r = call(link, ferros_pt::Op::Read, &[3]).await?;
+    let r = call(link, ferros_cable::Op::Read, &[3]).await?;
     if r.len() < 12 {
         return Err("a short answer".into());
     }
@@ -149,13 +149,13 @@ async fn carve(link: &UsbLink, head: &str, tail: &str, mode: u8) -> Result<(), S
     p.extend_from_slice(&((h.len() as u64 / BLOCK) as u32).to_le_bytes());
     p.extend_from_slice(&h);
     p.extend_from_slice(&t);
-    let r = call(link, ferros_pt::Op::Write, &p).await?;
+    let r = call(link, ferros_cable::Op::Write, &p).await?;
     println!("{}", String::from_utf8_lossy(&r));
     Ok(())
 }
 
 async fn procs(link: &UsbLink) -> Result<(), String> {
-    let r = call(link, ferros_pt::Op::Read, &[6]).await?;
+    let r = call(link, ferros_cable::Op::Read, &[6]).await?;
     let mut at = 0usize;
     while at < r.len() {
         // WHY each check: the device's answer (external input).
@@ -174,7 +174,7 @@ async fn seal(link: &UsbLink, path: &str) -> Result<(), String> {
     let c = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let mut p = vec![5u8];
     p.extend_from_slice(&c);
-    let r = call(link, ferros_pt::Op::Exec, &p).await?;
+    let r = call(link, ferros_cable::Op::Exec, &p).await?;
     println!("sealed: {}", r.iter().map(|b| format!("{b:02x}")).collect::<String>());
     Ok(())
 }

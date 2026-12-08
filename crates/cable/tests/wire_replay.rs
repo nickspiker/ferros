@@ -2,9 +2,9 @@
 //! Every packet is padded to 512 bytes before the receiving side sees it, exactly as the USB transport delivers it.
 //! This bisects the Pixel 8 DATA→COMPLETE hang: if this passes, the protocol logic is sound and the bug lives in the DWC3 layer.
 
-use ferros_pt::packet::{self, Ack, Complete, Spec};
-use ferros_pt::transfer::{InboundTransfer, OutboundTransfer};
-use ferros_pt::StreamId;
+use ferros_cable::packet::{self, Ack, Complete, Spec};
+use ferros_cable::transfer::{InboundTransfer, OutboundTransfer};
+use ferros_cable::StreamId;
 
 // Pad a packet to 512 bytes of wire data, as UsbLink::send does.
 fn pad512(pkt: &[u8]) -> [u8; 512] {
@@ -14,9 +14,9 @@ fn pad512(pkt: &[u8]) -> [u8; 512] {
 }
 
 fn build_diag_cmd() -> Vec<u8> {
-    let cap = ferros_pt::command::dev_cap(ferros_pt::command::caps::DIAG);
+    let cap = ferros_cable::command::dev_cap(ferros_cable::command::caps::DIAG);
     let mut buf = vec![0u8; 33];
-    let n = ferros_pt::command::encode(&mut buf, &cap, ferros_pt::Op::Read, &[]);
+    let n = ferros_cable::command::encode(&mut buf, &cap, ferros_cable::Op::Read, &[]);
     assert_eq!(n, 33);
     buf
 }
@@ -27,7 +27,7 @@ fn diag_send_replay() {
     let data = build_diag_cmd();
     let sid = StreamId::FIRST;
     let mut spec_buf = [0u8; 512];
-    let mut bitmap_buf = vec![0u64; ferros_pt::transfer::outbound_bitmap_words(data.len())];
+    let mut bitmap_buf = vec![0u64; ferros_cable::transfer::outbound_bitmap_words(data.len())];
     let (mut xfer_out, spec_len) = OutboundTransfer::start(sid, &data, &mut bitmap_buf, &mut spec_buf)
         .expect("SPEC build failed");
     eprintln!("SPEC: count={} psize={} total={} spec_len={}", xfer_out.count, xfer_out.psize, xfer_out.total, spec_len);
@@ -37,12 +37,12 @@ fn diag_send_replay() {
 
     // ---- Kernel side: exactly what kernel_main does on ep2 TransferComplete ----
     let n = 512usize;
-    assert!(ferros_pt::is_control_packet(wire_spec[0]), "SPEC first byte not control: {:02x}", wire_spec[0]);
+    assert!(ferros_cable::is_control_packet(wire_spec[0]), "SPEC first byte not control: {:02x}", wire_spec[0]);
     let spec = Spec::decode(&wire_spec[..n]).expect("kernel Spec::decode failed on padded SPEC");
     let pt_seq_width = ferros_ledger::ewe::seq_width(spec.count);
     eprintln!("kernel: decoded SPEC count={} psize={} total={} seq_width={}", spec.count, spec.psize, spec.total, pt_seq_width);
 
-    let bmw = ferros_pt::transfer::bitmap_words(spec.count);
+    let bmw = ferros_cable::transfer::bitmap_words(spec.count);
     let mut pt_data_buf = vec![0u8; spec.total as usize];
     let mut pt_bitmap_buf = vec![0u64; bmw];
     let mut xfer_in = InboundTransfer::new(&spec, &mut pt_data_buf, &mut pt_bitmap_buf)
@@ -66,7 +66,7 @@ fn diag_send_replay() {
         sent += 1;
 
         // Kernel side, verbatim from kernel_main.
-        assert!(ferros_pt::is_data_packet(wire[0]), "DATA first byte not data: {:02x}", wire[0]);
+        assert!(ferros_cable::is_data_packet(wire[0]), "DATA first byte not data: {:02x}", wire[0]);
         let (_sid, seq, hash, payload) = packet::decode_data(&wire[..512], pt_seq_width)
             .expect("kernel decode_data failed on padded DATA");
         eprintln!("kernel: DATA seq={} payload_len={} (padded)", seq, payload.len());
@@ -88,9 +88,9 @@ fn diag_send_replay() {
     // ---- Kernel dispatch: payload must parse as the DIAG command ----
     let payload = xfer_in.payload();
     assert_eq!(payload, &data[..], "reassembled payload differs from sent command");
-    let cmd = ferros_pt::command::parse(payload).expect("kernel command::parse failed");
-    assert_eq!(cmd.cap, ferros_pt::command::dev_cap(ferros_pt::command::caps::DIAG));
-    assert_eq!(cmd.op, ferros_pt::Op::Read);
+    let cmd = ferros_cable::command::parse(payload).expect("kernel command::parse failed");
+    assert_eq!(cmd.cap, ferros_cable::command::dev_cap(ferros_cable::command::caps::DIAG));
+    assert_eq!(cmd.op, ferros_cable::Op::Read);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn response_recv_replay() {
 
     // ---- Kernel side: build the padded packet queue ----
     let mut queue: Vec<u8> = Vec::new();
-    let mut ob_bitmap = vec![0u64; ferros_pt::transfer::outbound_bitmap_words(resp.len())];
+    let mut ob_bitmap = vec![0u64; ferros_cable::transfer::outbound_bitmap_words(resp.len())];
     let mut spec_buf = [0u8; 512];
     let (mut ob, spec_len) = OutboundTransfer::start(StreamId::FIRST, &resp, &mut ob_bitmap, &mut spec_buf)
         .expect("outbound SPEC build failed");
@@ -121,11 +121,11 @@ fn response_recv_replay() {
     let first = reads.next().expect("no SPEC packet");
     let spec = Spec::decode(first).expect("bridge Spec::decode failed on padded SPEC");
     let mut data_buf = vec![0u8; spec.total as usize];
-    let mut bitmap_buf = vec![0u64; ferros_pt::transfer::bitmap_words(spec.count)];
+    let mut bitmap_buf = vec![0u64; ferros_cable::transfer::bitmap_words(spec.count)];
     let mut xfer = InboundTransfer::new(&spec, &mut data_buf, &mut bitmap_buf)
         .expect("bridge InboundTransfer::new failed");
     for wire in reads {
-        assert!(ferros_pt::is_data_packet(wire[0]), "expected DATA, got {:02x}", wire[0]);
+        assert!(ferros_cable::is_data_packet(wire[0]), "expected DATA, got {:02x}", wire[0]);
         let (_sid, seq, hash, payload) = packet::decode_data(wire, xfer.seq_width)
             .expect("bridge decode_data failed");
         assert!(xfer.handle_data(seq, &hash, payload), "bridge rejected chunk seq={}", seq);
@@ -133,7 +133,7 @@ fn response_recv_replay() {
     assert!(xfer.all_received(), "bridge missing chunks after queue drained");
     let mut fbuf = [0u8; 128];
     xfer.finish(&mut fbuf);
-    assert_eq!(xfer.state, ferros_pt::TransferState::Done, "root hash mismatch");
+    assert_eq!(xfer.state, ferros_cable::TransferState::Done, "root hash mismatch");
     assert_eq!(xfer.payload(), &resp[..], "response payload corrupted in transit");
 }
 
@@ -143,7 +143,7 @@ fn kernel_sized_send_replay() {
     let data: Vec<u8> = (0..45064u32 / 4).flat_map(|i| i.to_le_bytes()).collect();
     let sid = StreamId::FIRST;
     let mut spec_buf = [0u8; 512];
-    let mut bitmap_buf = vec![0u64; ferros_pt::transfer::outbound_bitmap_words(data.len())];
+    let mut bitmap_buf = vec![0u64; ferros_cable::transfer::outbound_bitmap_words(data.len())];
     let (mut xfer_out, spec_len) = OutboundTransfer::start(sid, &data, &mut bitmap_buf, &mut spec_buf)
         .expect("SPEC build failed");
     assert!(xfer_out.count > 64, "test must exercise a multi-word bitmap (count={})", xfer_out.count);
@@ -152,7 +152,7 @@ fn kernel_sized_send_replay() {
     let spec = Spec::decode(&wire_spec[..512]).expect("Spec::decode failed on padded SPEC");
     let pt_seq_width = ferros_ledger::ewe::seq_width(spec.count);
 
-    let bmw = ferros_pt::transfer::bitmap_words(spec.count);
+    let bmw = ferros_cable::transfer::bitmap_words(spec.count);
     let mut pt_data_buf = vec![0u8; spec.total as usize];
     let mut pt_bitmap_buf = vec![0u64; bmw];
     let mut xfer_in = InboundTransfer::new(&spec, &mut pt_data_buf, &mut pt_bitmap_buf)
@@ -182,7 +182,7 @@ fn multi_chunk_send_replay() {
     let data: Vec<u8> = (0..4096u32).flat_map(|i| i.to_le_bytes()).collect();
     let sid = StreamId::FIRST;
     let mut spec_buf = [0u8; 512];
-    let mut bitmap_buf = vec![0u64; ferros_pt::transfer::outbound_bitmap_words(data.len())];
+    let mut bitmap_buf = vec![0u64; ferros_cable::transfer::outbound_bitmap_words(data.len())];
     let (mut xfer_out, spec_len) = OutboundTransfer::start(sid, &data, &mut bitmap_buf, &mut spec_buf)
         .expect("SPEC build failed");
     eprintln!("SPEC: count={} psize={} total={}", xfer_out.count, xfer_out.psize, xfer_out.total);
@@ -191,7 +191,7 @@ fn multi_chunk_send_replay() {
     let spec = Spec::decode(&wire_spec[..512]).expect("Spec::decode failed on padded SPEC");
     let pt_seq_width = ferros_ledger::ewe::seq_width(spec.count);
 
-    let bmw = ferros_pt::transfer::bitmap_words(spec.count);
+    let bmw = ferros_cable::transfer::bitmap_words(spec.count);
     let mut pt_data_buf = vec![0u8; spec.total as usize];
     let mut pt_bitmap_buf = vec![0u64; bmw];
     let mut xfer_in = InboundTransfer::new(&spec, &mut pt_data_buf, &mut pt_bitmap_buf)

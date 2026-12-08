@@ -125,7 +125,7 @@ pub async fn cmd_kept(args: &[String]) {
 
 /// One `diag` on an open link: its answer.
 pub(crate) async fn diag(link: &crate::usb::UsbLink, params: &str) -> Vec<u8> {
-    let cmd = crate::build_cmd(ferros_pt::command::caps::DIAG, ferros_pt::Op::Read, params.as_bytes());
+    let cmd = crate::build_cmd(ferros_cable::command::caps::DIAG, ferros_cable::Op::Read, params.as_bytes());
     match crate::pt_send(link, &cmd).await {
         Ok(c) if c.success => {}
         Ok(_) => {

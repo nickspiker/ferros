@@ -15,6 +15,6 @@ msos = ["ferros_hal/msos"]
 
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
-ferros_pt = { path = "../../crates/pt" }
+ferros_cable = { path = "../../crates/cable" }
 ferros_hal = { path = "../../crates/hal", default-features = false }
 ferros_ledger = { path = "../../crates/ledger" }

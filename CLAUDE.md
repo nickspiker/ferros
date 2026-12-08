@@ -34,7 +34,7 @@ cargo run -p ferros-bridge -- reload target/aarch64-unknown-none/release/ferros_
 - `ferros_kernel` — bare-metal aarch64 kernel (no_std); feature flags: `pixel8` (default), `m1`
 - `ferros_hal` — HAL trait definitions (`UsbBulk`, `UsbEvent`) + shared utils
 - `ferros_hal_m1` — M1 HAL: DART IOMMU (T8020), DWC3 device-mode USB (full UsbBulk impl), framebuffer via DTB simplefb
-- `ferros_pt` — Photon Transport (blast mode, per-chunk BLAKE3)
+- `ferros_cable` — Photon Transport (blast mode, per-chunk BLAKE3)
 - `ferros_vault` — persistent object store (tract, plow, HAMT, spine)
 - `ferros_ledger` — categorized event chain, VSF from entry zero
 - `tools/ferros-bridge` — host-side USB bridge (diag, reload, reboot)

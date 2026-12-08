@@ -245,7 +245,7 @@ pub mod launch {
     }
 }
 
-/// Stowing a kist (docs/KISTS.md "Stowing"; owner, 2026-11-11: "Can we make a standard method so the end user doesn't have to get them from the [catalog]", "Just seems to me that we should just make a proper checked path and start using it", and "the proper term for installing a kist is stow"). One stower (payloads/kists) for every source, one set of checks: a kist fetched from the directory, and a kist offered to the device over USB (ferros_pt `caps::OFFER`, tools/ferros-send). What the kernel keeps of an offer and answers the host with, why a stow is refused, and those reasons in a person's words, shared by the kernel, the stower, the map and `ferros send`.
+/// Stowing a kist (docs/KISTS.md "Stowing"; owner, 2026-11-11: "Can we make a standard method so the end user doesn't have to get them from the [catalog]", "Just seems to me that we should just make a proper checked path and start using it", and "the proper term for installing a kist is stow"). One stower (payloads/kists) for every source, one set of checks: a kist fetched from the directory, and a kist offered to the device over USB (ferros_cable `caps::OFFER`, tools/ferros-send). What the kernel keeps of an offer and answers the host with, why a stow is refused, and those reasons in a person's words, shared by the kernel, the stower, the map and `ferros send`.
 pub mod offer {
     /// An offer's states, as the kernel keeps them and answers a host's read (`[state][why][flags]`): carried in whole and waiting for the stower to take it; the stower checking it (its signature with every egg, the person's pin, the kernel's gate, checker and seal); on the glass, waiting for the person's Stow or Cancel; then one of the three ends.
     pub const OFFERED: u8 = 0;

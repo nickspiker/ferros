@@ -35,7 +35,7 @@ ferros_vault = { path = "../crates/vault", default-features = false }
 manifestus = { path = "../../manifestus", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 ferros_ledger = { path = "../crates/ledger", features = ["ring"] }
-ferros_pt = { path = "../crates/pt", features = ["alloc"] }
+ferros_cable = { path = "../crates/cable", features = ["alloc"] }
 ferros_heap = { path = "../crates/heap" }
 # The glass console: text straight onto the scanned buffer for a panic, a dead process, a stalled boot (glass.rs).
 ferros_glass = { path = "../crates/glass" }

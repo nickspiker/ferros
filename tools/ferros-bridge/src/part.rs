@@ -47,7 +47,7 @@ fn le32(b: &[u8], at: usize) -> u64 {
 }
 
 async fn diag(link: &UsbLink, params: &str) -> Result<Vec<u8>, String> {
-    let cmd = crate::build_cmd(ferros_pt::command::caps::DIAG, ferros_pt::Op::Read, params.as_bytes());
+    let cmd = crate::build_cmd(ferros_cable::command::caps::DIAG, ferros_cable::Op::Read, params.as_bytes());
     let c = crate::pt_send(link, &cmd).await?;
     if !c.success {
         return Err(format!("the device refused `diag {params}`"));

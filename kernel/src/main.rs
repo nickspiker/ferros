@@ -4,7 +4,7 @@
 //
 // crates/hal/ ── hardware abstraction (no_std, Pixel 8 Exynos + shared) ├── lib.rs ── module re-exports ├── mmio.rs ── raw MMIO read/write (8/16/32-bit), cache ops ├── console.rs ── framebuffer text console, 8x16 VGA font, 2x scaling │   struct Console { fb_base, stride, x_off, y_off, col, row } │     ::new(), put_char(), scroll(), clear() ├── fb.rs ── raw framebuffer pixel ops ├── dtb.rs ── FDT/DTB parser (find nodes, read properties) ├── uart.rs ── GENI UART TX ├── pstore.rs ── ramoops/persistent_ram_buffer writer ├── ufs.rs ── UFS host controller (UFSHCI v3.0) ├── hsi2c.rs ── Exynos HSI2C master (eUSB repeater) └── usb.rs ── DWC3 USB device controller struct Dwc3Dev { evt_read_idx, ep0_state, bulk_out/in state } ::new() → init, CSFTRST, PHY, endpoint config, Run/Stop ::poll_event() → UsbEvent (Reset, ConnectDone, TransferComplete) ::bulk_out_arm(), bulk_out_read() → &[u8] ::bulk_in_send(data) → bool (ISP_IMI for short packets) ::ep0_send(), ep0_status_in/out(), handle_setup() pub fn probe() → Dwc3Info, dump_diag() → Dwc3Diag pub fn phy_init(), smmu_bypass()
 //
-// crates/pt/ ── Photon Transport (no_std, optional alloc) ├── lib.rs ── is_data_packet(), is_control_packet(), re-exports ├── packet.rs ── packet encode/decode │   TAG_SPEC='S', TAG_ACK='A', TAG_NAK='N', TAG_DONE='D', TAG_FIN='F' │   struct Spec, Ack, Nak, Complete { sid, fields... } │   encode_data(), decode_data() — per-chunk BLAKE3 hash ├── transfer.rs ── transfer state machines │   struct InboundTransfer { data, received bitmap, expected_count } │     ::new(), handle_data(), all_received(), finish() → COMPLETE/NAK │   struct OutboundTransfer { data, next_seq, count, psize } │     ::start(), start_vec(), next_data_packet(), encode_fin() │   BitmapWord = u64, outbound_bitmap_words() └── command.rs ── cap-addressed command protocol [cap:32][op:1][params...], dev caps via BLAKE3 caps: DIAG, MEM, RELOAD enum Op { Read, Write, Exec }
+// crates/cable/ ── Photon Transport (no_std, optional alloc) ├── lib.rs ── is_data_packet(), is_control_packet(), re-exports ├── packet.rs ── packet encode/decode │   TAG_SPEC='S', TAG_ACK='A', TAG_NAK='N', TAG_DONE='D', TAG_FIN='F' │   struct Spec, Ack, Nak, Complete { sid, fields... } │   encode_data(), decode_data() — per-chunk BLAKE3 hash ├── transfer.rs ── transfer state machines │   struct InboundTransfer { data, received bitmap, expected_count } │     ::new(), handle_data(), all_received(), finish() → COMPLETE/NAK │   struct OutboundTransfer { data, next_seq, count, psize } │     ::start(), start_vec(), next_data_packet(), encode_fin() │   BitmapWord = u64, outbound_bitmap_words() └── command.rs ── cap-addressed command protocol [cap:32][op:1][params...], dev caps via BLAKE3 caps: DIAG, MEM, RELOAD enum Op { Read, Write, Exec }
 //
 // crates/ledger/ ── the ledger (no_std, LEDGER.md) ├── ewe.rs ── EWE variable-width integer encoding (PT, the map) ├── category.rs ── categories and their class (system, personal) ├── entry.rs ── one entry: a sealed, chained VSF document ├── ring.rs ── the flash ring: two copies, head by the chain, torn writes named ├── preboot.rs ── the pre-boot buffer └── view.rs ── `diag log`'s documents and their render
 //
@@ -1758,19 +1758,19 @@ fn m1_usb_event_loop(
     con: &mut ferros_hal::console::Console,
 ) {
     use ferros_hal::{UsbBulk, UsbEvent};
-    use ferros_pt::{packet, transfer::InboundTransfer};
+    use ferros_cable::{packet, transfer::InboundTransfer};
 
     // PT state
     let mut pt_data_buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    let mut pt_bitmap_buf: alloc::vec::Vec<ferros_pt::BitmapWord> = alloc::vec::Vec::new();
+    let mut pt_bitmap_buf: alloc::vec::Vec<ferros_cable::BitmapWord> = alloc::vec::Vec::new();
     let mut pt_inbound: Option<InboundTransfer<'_>> = None;
     let mut pt_seq_width: usize = 0;
     let mut pt_out_data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
 
     // Cap hashes
-    let cap_diag = ferros_pt::command::dev_cap(ferros_pt::command::caps::DIAG);
-    let cap_reload = ferros_pt::command::dev_cap(ferros_pt::command::caps::RELOAD);
-    let cap_reboot = ferros_pt::command::dev_cap(ferros_pt::command::caps::REBOOT);
+    let cap_diag = ferros_cable::command::dev_cap(ferros_cable::command::caps::DIAG);
+    let cap_reload = ferros_cable::command::dev_cap(ferros_cable::command::caps::RELOAD);
+    let cap_reboot = ferros_cable::command::dev_cap(ferros_cable::command::caps::REBOOT);
 
     // Staging area for hot-reload (use high DRAM, well above kernel)
     const RELOAD_STAGE: usize = 0x8_2000_0000;
@@ -1828,7 +1828,7 @@ fn m1_usb_event_loop(
                         tmp[..n].copy_from_slice(&data[..n]);
                     }
                     if n > 0 {
-                        if ferros_pt::is_data_packet(tmp[0]) {
+                        if ferros_cable::is_data_packet(tmp[0]) {
                             // DATA packet
                             if let Some(ref mut xfer) = pt_inbound {
                                 if let Some((_sid, seq, hash, payload)) = packet::decode_data(&tmp[..n], pt_seq_width) {
@@ -1841,12 +1841,12 @@ fn m1_usb_event_loop(
                                         }
                                         // Command dispatch
                                         let payload = xfer.payload();
-                                        if let Some(cmd) = ferros_pt::command::parse(payload) {
-                                            if cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read {
+                                        if let Some(cmd) = ferros_cable::command::parse(payload) {
+                                            if cmd.cap == cap_diag && cmd.op == ferros_cable::Op::Read {
                                                 con.puts("  CMD: DIAG\n");
                                                 pt_out_data.clear();
                                                 pt_out_data.extend_from_slice(&boot_log);
-                                            } else if cmd.cap == cap_reload && cmd.op == ferros_pt::Op::Write {
+                                            } else if cmd.cap == cap_reload && cmd.op == ferros_cable::Op::Write {
                                                 let data = cmd.params;
                                                 unsafe {
                                                     core::ptr::copy_nonoverlapping(
@@ -1861,12 +1861,12 @@ fn m1_usb_event_loop(
                                                 con.puts(" total=");
                                                 con.put_hex32(reload_size as u32);
                                                 con.puts("\n");
-                                            } else if cmd.cap == cap_reload && cmd.op == ferros_pt::Op::Exec {
+                                            } else if cmd.cap == cap_reload && cmd.op == ferros_cable::Op::Exec {
                                                 con.puts("  RELOAD EXEC ");
                                                 con.put_hex32(reload_size as u32);
                                                 con.puts(" bytes\n");
                                                 // TODO: verify + jump For now, just acknowledge
-                                            } else if cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec {
+                                            } else if cmd.cap == cap_reboot && cmd.op == ferros_cable::Op::Exec {
                                                 con.puts("  REBOOT\n");
                                                 // PSCI SYSTEM_RESET
                                                 unsafe {
@@ -1884,11 +1884,11 @@ fn m1_usb_event_loop(
                                     }
                                 }
                             }
-                        } else if ferros_pt::is_control_packet(tmp[0]) {
+                        } else if ferros_cable::is_control_packet(tmp[0]) {
                             // SPEC packet — start new inbound transfer
                             if let Some(spec) = packet::Spec::decode(&tmp[..n]) {
                                 pt_seq_width = ferros_ledger::ewe::seq_width(spec.count);
-                                let bitmap_words = ferros_pt::transfer::bitmap_words(spec.count);
+                                let bitmap_words = ferros_cable::transfer::bitmap_words(spec.count);
                                 pt_data_buf = alloc::vec![0u8; spec.total as usize];
                                 pt_bitmap_buf = alloc::vec![0u64; bitmap_words];
                                 // SAFETY: pt_data_buf and pt_bitmap_buf live as long as pt_inbound

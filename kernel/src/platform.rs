@@ -2,7 +2,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use ferros_pt::transfer::OutboundTransfer;
+use ferros_cable::transfer::OutboundTransfer;
 
 /// Result drop inside the ramoops pmsg zone (zuma-rmem ramoops_mem@fd3ff000: console [0xfd3ff000,0xfd5ff000), pmsg [0xfd5ff000,0xfd7ff000)).
 /// Unlike the low carveout scratch, this DRAM survives a reset (bootloader preserves ramoops), so the next boot's early initcall can read what ferros left here.
@@ -1093,9 +1093,9 @@ pub fn queue_pt_response(out: &mut alloc::vec::Vec<u8>, payload: &[u8]) {
         RAW_REPLIED.store(true, core::sync::atomic::Ordering::Relaxed);
         return;
     }
-    let mut ob_bitmap = alloc::vec![0u64; ferros_pt::transfer::outbound_bitmap_words(payload.len())];
+    let mut ob_bitmap = alloc::vec![0u64; ferros_cable::transfer::outbound_bitmap_words(payload.len())];
     let mut spec_buf = [0u8; 512];
-    if let Some((mut ob, spec_len)) = OutboundTransfer::start(ferros_pt::StreamId::FIRST, payload, &mut ob_bitmap, &mut spec_buf) {
+    if let Some((mut ob, spec_len)) = OutboundTransfer::start(ferros_cable::StreamId::FIRST, payload, &mut ob_bitmap, &mut spec_buf) {
         out.extend_from_slice(&spec_buf[..spec_len]);
         out.resize(512, 0);
         let mut pkt = [0u8; 512];

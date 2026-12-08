@@ -822,12 +822,12 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "ferros-link",
+ "ferros_cable",
  "ferros_inject",
  "ferros_items",
  "ferros_kept",
  "ferros_kist",
  "ferros_ledger",
- "ferros_pt",
  "ferros_session",
  "ferros_sources",
  "ferros_thing",
@@ -881,7 +881,7 @@ dependencies = [
 name = "ferros-link"
 version = "0.1.0"
 dependencies = [
- "ferros_pt",
+ "ferros_cable",
  "nusb",
  "tokio",
 ]
@@ -1559,9 +1559,9 @@ dependencies = [
 name = "ferros-payload-usb"
 version = "0.1.0"
 dependencies = [
+ "ferros_cable",
  "ferros_hal",
  "ferros_ledger",
- "ferros_pt",
  "ferros_sys",
 ]
 
@@ -1643,8 +1643,8 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ferros-link",
+ "ferros_cable",
  "ferros_kist",
- "ferros_pt",
  "tokio",
 ]
 
@@ -1662,6 +1662,14 @@ dependencies = [
  "num-bigint 0.5.1",
  "num-traits",
  "vsf 0.11.0",
+]
+
+[[package]]
+name = "ferros_cable"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ferros_ledger",
 ]
 
 [[package]]
@@ -1850,6 +1858,7 @@ dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
  "ed25519-dalek",
+ "ferros_cable",
  "ferros_cam",
  "ferros_console",
  "ferros_ext4",
@@ -1863,7 +1872,6 @@ dependencies = [
  "ferros_ledger",
  "ferros_mailbox",
  "ferros_pieces",
- "ferros_pt",
  "ferros_sandbox",
  "ferros_shell",
  "ferros_sources",
@@ -1930,14 +1938,6 @@ dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
  "vsf 0.11.0",
-]
-
-[[package]]
-name = "ferros_pt"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "ferros_ledger",
 ]
 
 [[package]]

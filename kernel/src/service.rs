@@ -122,14 +122,14 @@ fn report(b: &Boot, exit: u8) {
 /// `ferros.dev.store` on the ira-keyed vault (every set/remove is sealed by commit_root, so it survives a reset). Responses start with a status byte: 0 ok, 1 key not found, 2 vault error, 3 bad request, 4 no vault open, 5 the kernel out of memory for the value (said on the console; until docs/NO-CEILINGS.md step 4 a value over 3 MiB, `STORE_VALUE_MAX`), 6 a native capsule refused by the ferros key's rule (the reason follows; `native_store`).
 /// Write [keylen:2 BE][key][value] -> [0][object hash:32]. Read [key] -> [0][value]; an empty key lists every key, '\n'-separated. Exec [key] -> remove -> [0] or [1].
 /// Under the vault's lock alone (2026-11-22, kernlock): the kernel lock was held across the whole transfer, 126 ms for a 1.6 MB `store get` on the Pro (`diag lock`, service.rs `store_command` under `with_lock` and `vault`), and a camera stream died behind it. Nothing here is the kernel lock's: the vault's blocks and its in-memory identity are the vault lock's to read (kvault `id` and `bound` are written under both locks, read under either, and a set, get or remove writes neither), `note_old_put` and `zone::table_stale` are atomics. The one piece of kernel state, a settings document applied to the preferences, is applied by the caller once the vault's lock is let go (`store_host`), as the kernel lock ranks above it.
-fn store_command(store: Option<&mut ShimStore>, op: ferros_pt::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
+fn store_command(store: Option<&mut ShimStore>, op: ferros_cable::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
     let store = match store {
         Some(s) => s,
         None => return alloc::vec![4],
     };
     let key_of = |b: &[u8]| core::str::from_utf8(b).ok().map(alloc::string::String::from);
     match op {
-        ferros_pt::Op::Write => {
+        ferros_cable::Op::Write => {
             if params.len() < 2 {
                 return alloc::vec![3];
             }
@@ -165,7 +165,7 @@ fn store_command(store: Option<&mut ShimStore>, op: ferros_pt::Op, params: &[u8]
                 }
             }
         }
-        ferros_pt::Op::Read => {
+        ferros_cable::Op::Read => {
             let key = match key_of(params) {
                 Some(k) => k,
                 None => return alloc::vec![3],
@@ -201,7 +201,7 @@ fn store_command(store: Option<&mut ShimStore>, op: ferros_pt::Op, params: &[u8]
                 }
             }
         }
-        ferros_pt::Op::Exec => match key_of(params) {
+        ferros_cable::Op::Exec => match key_of(params) {
             Some(k) if !k.is_empty() => {
                 let r = store.remove_key(&k);
                 crate::flashlog::line(&alloc::format!("store remove {k:?}: {r:?}"));
@@ -218,15 +218,15 @@ fn store_command(store: Option<&mut ShimStore>, op: ferros_pt::Op, params: &[u8]
 
 /// A host store command on the kernel's own vault (`store_command`) with the kernel lock let go across the vault's transfer, then a settings document it set applied to the preferences at once, as a change on the device does (SYS_SET_PREF): every live process sees it on its next frame. The apply takes the kernel lock itself (`settings::apply` with `held` false).
 /// Between the store and the apply a process's own preference change may land (its document written at its trap's end, `keep_settings`); the apply then puts the stored document's values over it in memory, as a later change would. A development door's race, said here.
-fn store_host(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
+fn store_host(store: &mut Option<ShimStore>, op: ferros_cable::Op, params: &[u8]) -> alloc::vec::Vec<u8> {
     // A native capsule put: the ferros key's rule first (`native_store`), with neither lock held, so its words reach the console.
-    if op == ferros_pt::Op::Write {
+    if op == ferros_cable::Op::Write {
         if let Some(refused) = native_store(params) {
             return refused;
         }
     }
     // A get of a value in pieces: room for it in the kernel heap before the vault's lock is taken (the window cannot grow under it, kheap.rs); a value kept whole is at most a piece.
-    if op == ferros_pt::Op::Read && !params.is_empty() {
+    if op == ferros_cable::Op::Read && !params.is_empty() {
         if let (Some(s), Ok(key)) = (store.as_mut(), core::str::from_utf8(params)) {
             if let Ok(Some(n)) = vault(|| s.pieces_len(key)) {
                 crate::kheap::room(n + 1);
@@ -235,7 +235,7 @@ fn store_host(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u8]) -
     }
     let resp = vault(|| store_command(store.as_mut(), op, params));
     // A status 0 on a write means `store_command` found its key inside the parameters (status 3 otherwise), so the key's length and the slices below are in range.
-    if op == ferros_pt::Op::Write && resp.first() == Some(&0) {
+    if op == ferros_cable::Op::Write && resp.first() == Some(&0) {
         let klen = u16::from_be_bytes([params[0], params[1]]) as usize;
         if &params[2..2 + klen] == crate::settings::KEY.as_bytes() {
             let _ = crate::settings::apply(&params[2 + klen..], false);
@@ -296,21 +296,21 @@ const EXTENT_PULL: u64 = 768;
 const VAULT_PIECE: usize = crate::process::STORE_MAX;
 
 /// Whether a `store` command is one the install door answers in a production build (install.rs): a put, a get of a name, the listing, a remove; never the development reads (extents, the hold, the drops: a first byte of G#F8 or above).
-fn store_door_op(op: ferros_pt::Op, params: &[u8]) -> bool {
+fn store_door_op(op: ferros_cable::Op, params: &[u8]) -> bool {
     match op {
-        ferros_pt::Op::Write | ferros_pt::Op::Exec => true,
-        ferros_pt::Op::Read => params.first().is_none_or(|&b| b < 0xF8),
+        ferros_cable::Op::Write | ferros_cable::Op::Exec => true,
+        ferros_cable::Op::Read => params.first().is_none_or(|&b| b < 0xF8),
     }
 }
 
 /// A bridge `store` command for the vault process: Some(Ok(the job, its first call made)) when the vault process serves and the name is one it holds (a scope's, not one the kernel keeps), or the listing; Some(Err(the PT reply)) when the call could not be made; None: the kernel's vault answers, as before.
-fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u8]) -> Option<Result<VaultJob, alloc::vec::Vec<u8>>> {
+fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_cable::Op, params: &[u8]) -> Option<Result<VaultJob, alloc::vec::Vec<u8>>> {
     if !crate::process::vault_serving() {
         return None;
     }
     let name = |b: &[u8]| core::str::from_utf8(b).ok().filter(|k| crate::process::vault_name(k).is_some()).map(alloc::string::String::from);
     let job = match op {
-        ferros_pt::Op::Write => {
+        ferros_cable::Op::Write => {
             // [key length u16 BE][key][value]. Bit 15 of the length: a part of a larger value, [offset u64 LE][more u8] after the key. Bit 14: the key is a scope's prefix and a 32-byte address (a stowed kist's capsule, by its blake3).
             let k = u16::from_be_bytes([*params.first()?, *params.get(1)?]);
             let (part, raw, klen) = (k & 1 << 15 != 0, k & 1 << 14 != 0, (k & 0x3FFF) as usize);
@@ -330,7 +330,7 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u
             };
             VaultJob::Put { full, addr, from, at: 0, base, more }
         }
-        ferros_pt::Op::Read if params.is_empty() => {
+        ferros_cable::Op::Read if params.is_empty() => {
             let mut out = alloc::vec![0u8];
             match vault(|| store.as_mut().map(|s| s.keys())) {
                 Some(Ok(keys)) => {
@@ -344,7 +344,7 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u
             }
             VaultJob::List { out, scope: 0, at: 0, part: alloc::vec::Vec::new() }
         }
-        ferros_pt::Op::Read if params.first() == Some(&0xFF) && params.len() > 13 => {
+        ferros_cable::Op::Read if params.first() == Some(&0xFF) && params.len() > 13 => {
             let block = u64::from_le_bytes(params[1..9].try_into().ok()?);
             let n = u32::from_le_bytes(params[9..13].try_into().ok()?) as u64;
             // WHY: the count is the host's, and one command's reply is built whole in the kernel's heap: a piece of the extent a command (`EXTENT_PULL`).
@@ -353,8 +353,8 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u
             }
             VaultJob::Extent { full: name(&params[13..])?, block, left: n, got: alloc::vec::Vec::new(), one: None, kist: None }
         }
-        ferros_pt::Op::Read if params.first() == Some(&0xFE) => VaultJob::Extent { full: name(&params[1..])?, block: 0, left: 0, got: alloc::vec::Vec::new(), one: Some((crate::process::EOP_INFO, crate::process::EXTENT_INFO as u32)), kist: None },
-        ferros_pt::Op::Read if matches!(params.first(), Some(&0xFD) | Some(&0xFC)) && params.len() > 65 => {
+        ferros_cable::Op::Read if params.first() == Some(&0xFE) => VaultJob::Extent { full: name(&params[1..])?, block: 0, left: 0, got: alloc::vec::Vec::new(), one: Some((crate::process::EOP_INFO, crate::process::EXTENT_INFO as u32)), kist: None },
+        ferros_cable::Op::Read if matches!(params.first(), Some(&0xFD) | Some(&0xFC)) && params.len() > 65 => {
             let (developer, option): ([u8; 32], [u8; 32]) = (params[1..33].try_into().ok()?, params[33..65].try_into().ok()?);
             let info = params[0] == 0xFC;
             let (block, n, at) = if info { (0, 0, 65) } else { (u64::from_le_bytes(params.get(65..73)?.try_into().ok()?), u32::from_le_bytes(params.get(73..77)?.try_into().ok()?) as u64, 77) };
@@ -366,7 +366,7 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u
             VaultJob::Extent { full: alloc::string::String::from_utf8(rel.to_vec()).ok()?, block, left: n, got: alloc::vec::Vec::new(), one: info.then_some((crate::process::EOP_INFO, crate::process::EXTENT_INFO as u32)), kist: Some((developer, option)) }
         }
         // A call on the hold as the person (G#F9, the bridge's `items`): [G#F9][the call]. WHY: the length is the host's: at least the call's head, at most one transfer and its head.
-        ferros_pt::Op::Read if params.first() == Some(&0xF9) => {
+        ferros_cable::Op::Read if params.first() == Some(&0xF9) => {
             if params.len() < 46 || params.len() > 1 + crate::process::ITEMS_CALL_MAX {
                 return Some(Err(alloc::vec![5]));
             }
@@ -374,7 +374,7 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u
         }
         // The clips area's records (G#FB) or a drop of one of the domain's extents by its first block (G#FA), for the bridge's `store extent-list` / `extent-drop`: [code][first block u64][1: a kist's domain follows (developer 32, option 32), 0: a scope's][name], the name a scope's full name (or any of the kist's: it is not looked up). Never from a process (`extent_forward` refuses both ops).
         // G#F8, the bridge's `store extent-drop-orphan`: a sealed extent dropped by its first block whatever domain owns it, for one whose owning build no longer exists (development builds only, as this whole path is; the name is not looked up).
-        ferros_pt::Op::Read if matches!(params.first(), Some(&0xFB) | Some(&0xFA) | Some(&0xF8)) && params.len() > 10 => {
+        ferros_cable::Op::Read if matches!(params.first(), Some(&0xFB) | Some(&0xFA) | Some(&0xF8)) && params.len() > 10 => {
             let block = u64::from_le_bytes(params[1..9].try_into().ok()?);
             let (kist, at) = if params[9] == 1 { (Some((params.get(10..42)?.try_into().ok()?, params.get(42..74)?.try_into().ok()?)), 74) } else { (None, 10) };
             let rel = params.get(at..)?;
@@ -389,24 +389,24 @@ fn vault_job_start(store: &mut Option<ShimStore>, op: ferros_pt::Op, params: &[u
             };
             VaultJob::Extent { full: alloc::string::String::from_utf8(rel.to_vec()).ok()?, block, left: 0, got: alloc::vec::Vec::new(), one: Some(one), kist }
         }
-        ferros_pt::Op::Read => VaultJob::Get { full: name(params)?, got: alloc::vec::Vec::new() },
-        ferros_pt::Op::Exec => VaultJob::Remove { full: name(params)? },
+        ferros_cable::Op::Read => VaultJob::Get { full: name(params)?, got: alloc::vec::Vec::new() },
+        ferros_cable::Op::Exec => VaultJob::Remove { full: name(params)? },
     };
     Some(vault_job_call(&job, params).map(|_| job))
 }
 
 /// A bridge get or remove of a name the kernel's vault does not hold, under a scope this kernel does not know (process.rs `foreign_name`): the vault process asked under the name's own prefix, as a kernel that knows the scope would ask it. Its job, its first call made; None when there is nothing to ask (no vault process, a put, a name of no scope's shape, the call not made).
 /// A kernel without a scope another kernel added (or one that dropped it) then still sees what that kernel moved: on 2026-11-15 the flashed kernel said `cam.frame` absent after the camera kernel had moved it, and it was stored again by hand.
-fn foreign_job(op: ferros_pt::Op, params: &[u8]) -> Option<VaultJob> {
+fn foreign_job(op: ferros_cable::Op, params: &[u8]) -> Option<VaultJob> {
     if !crate::process::vault_serving() {
         return None;
     }
     let full = core::str::from_utf8(params).ok().filter(|k| crate::process::foreign_name(k).is_some()).map(alloc::string::String::from)?;
     crate::flashlog::line(&alloc::format!("store {full:?}: not in the kernel's vault and under no scope this kernel knows; asking the vault process"));
     let job = match op {
-        ferros_pt::Op::Read => VaultJob::Get { full, got: alloc::vec::Vec::new() },
-        ferros_pt::Op::Exec => VaultJob::Remove { full },
-        ferros_pt::Op::Write => return None,
+        ferros_cable::Op::Read => VaultJob::Get { full, got: alloc::vec::Vec::new() },
+        ferros_cable::Op::Exec => VaultJob::Remove { full },
+        ferros_cable::Op::Write => return None,
     };
     vault_job_call(&job, params).ok().map(|()| job)
 }
@@ -493,7 +493,7 @@ fn vault_job_step(job: &mut VaultJob, params: &[u8], store: &mut Option<ShimStor
     };
     match job {
         VaultJob::Get { full, got } => match value {
-            NOTHING => return Some(store_host(store, ferros_pt::Op::Read, full.as_bytes())),
+            NOTHING => return Some(store_host(store, ferros_cable::Op::Read, full.as_bytes())),
             ERR => return Some(alloc::vec![2]),
             whole => {
                 // The reply is built whole in the kernel's heap behind its status byte, the value's length the vault's (any size since docs/NO-CEILINGS.md step 4, where it was held to 3 MiB): room for it at the first piece (the service loop holds no lock, so the heap's window grows), or the refusal said and status 5.
@@ -553,7 +553,7 @@ fn vault_job_step(job: &mut VaultJob, params: &[u8], store: &mut Option<ShimStor
         VaultJob::Remove { full } => {
             return Some(match value {
                 0 => alloc::vec![0],
-                NOTHING => store_host(store, ferros_pt::Op::Exec, full.as_bytes()),
+                NOTHING => store_host(store, ferros_cable::Op::Exec, full.as_bytes()),
                 _ => alloc::vec![2],
             });
         }
@@ -3346,13 +3346,13 @@ pub fn run(mut b: Boot) -> ! {
     // A bridge `store` command the vault process is answering (`VaultJob`), or a part of a kist offered to stow, and the command it came in, kept for a put's value (ptlink takes no other until its reply is taken).
     let mut vault_job: Option<VaultJob> = None;
     let mut vault_cmd: Option<crate::ptlink::Submitted> = None;
-    // A long command (ferros_pt::command::held, docs/USB.md "Long commands"): such a job's command is answered STILL at its lease's end (`job_due`, on the counter) and the job carries on detached (`job_detached`); its own answer then goes to the host's held read (`held_read`, waiting until its own lease's end), or is kept for it (`job_end`) when it ends with none waiting.
+    // A long command (ferros_cable::command::held, docs/USB.md "Long commands"): such a job's command is answered STILL at its lease's end (`job_due`, on the counter) and the job carries on detached (`job_detached`); its own answer then goes to the host's held read (`held_read`, waiting until its own lease's end), or is kept for it (`job_end`) when it ends with none waiting.
     // Why (2026-11-13, the 8a): the last part of Photon's 92 MB capsule committed the whole value on a busy vault and ran past the USB driver's 16 s, so the stow failed twice; no answer may depend on one fixed window.
     let mut job_due = 0u64;
     let mut job_detached = false;
     let mut job_end: Option<alloc::vec::Vec<u8>> = None;
     let mut held_read: Option<u64> = None;
-    let lease = ferros_pt::command::held::LEASE_SECONDS * freq;
+    let lease = ferros_cable::command::held::LEASE_SECONDS * freq;
     // A kist offered to stow (`offer_command`): the capsule being carried in, the offset its next part starts at and whether its last part came; a part that came while a kist job held the kernel's channel, started once it is free; a host's read of the offer's state held until it changes or its lease ends (the capsule, the state it last saw, the deadline).
     let mut offer_rx: Option<([u8; 32], u64, bool)> = None;
     let mut offer_part_waiting = false;
@@ -3369,21 +3369,21 @@ pub fn run(mut b: Boot) -> ! {
     // The sensors process's check (below): when it last looked.
     let mut sensors_check = 0u64;
 
-    let cap_diag = ferros_pt::command::dev_cap(ferros_pt::command::caps::DIAG);
-    let cap_reload = ferros_pt::command::dev_cap(ferros_pt::command::caps::RELOAD);
-    let cap_reboot = ferros_pt::command::dev_cap(ferros_pt::command::caps::REBOOT);
-    let cap_run = ferros_pt::command::dev_cap(ferros_pt::command::caps::RUN);
-    let cap_spawn = ferros_pt::command::dev_cap(ferros_pt::command::caps::SPAWN);
-    let cap_seal = ferros_pt::command::dev_cap(ferros_pt::command::caps::SEAL);
-    let cap_mem = ferros_pt::command::dev_cap(ferros_pt::command::caps::MEM);
-    let cap_display = ferros_pt::command::dev_cap(ferros_pt::command::caps::DISPLAY);
-    let cap_store = ferros_pt::command::dev_cap(ferros_pt::command::caps::STORE);
+    let cap_diag = ferros_cable::command::dev_cap(ferros_cable::command::caps::DIAG);
+    let cap_reload = ferros_cable::command::dev_cap(ferros_cable::command::caps::RELOAD);
+    let cap_reboot = ferros_cable::command::dev_cap(ferros_cable::command::caps::REBOOT);
+    let cap_run = ferros_cable::command::dev_cap(ferros_cable::command::caps::RUN);
+    let cap_spawn = ferros_cable::command::dev_cap(ferros_cable::command::caps::SPAWN);
+    let cap_seal = ferros_cable::command::dev_cap(ferros_cable::command::caps::SEAL);
+    let cap_mem = ferros_cable::command::dev_cap(ferros_cable::command::caps::MEM);
+    let cap_display = ferros_cable::command::dev_cap(ferros_cable::command::caps::DISPLAY);
+    let cap_store = ferros_cable::command::dev_cap(ferros_cable::command::caps::STORE);
     // Not a development door (docs/USB.md "Offering a kist"): a production build answers it too.
-    let cap_offer = ferros_pt::command::dev_cap(ferros_pt::command::caps::OFFER);
-    let cap_held = ferros_pt::command::dev_cap(ferros_pt::command::caps::HELD);
-    let cap_door = ferros_pt::command::dev_cap(ferros_pt::command::caps::DOOR);
+    let cap_offer = ferros_cable::command::dev_cap(ferros_cable::command::caps::OFFER);
+    let cap_held = ferros_cable::command::dev_cap(ferros_cable::command::caps::HELD);
+    let cap_door = ferros_cable::command::dev_cap(ferros_cable::command::caps::DOOR);
     // The fleet session's carrier (session.rs, docs/FLEET-SESSION.md): the session's own documents, carried to and from the identity service; a production build answers it too.
-    let cap_session = ferros_pt::command::dev_cap(ferros_pt::command::caps::SESSION);
+    let cap_session = ferros_cable::command::dev_cap(ferros_cable::command::caps::SESSION);
     // RELOAD and RUN share STAGE; at most one of these is set, so a payload can never be jumped to as a kernel or vice versa.
     let mut reload_ok = false;
     let mut reload_size = 0usize;
@@ -3864,7 +3864,7 @@ pub fn run(mut b: Boot) -> ! {
         // A part of a kist offered to stow that came while a kist job held the kernel's channel: its put started now that the channel is free (the part's command kept in `vault_cmd`); its reply waits for the put, as a store command's does.
         if offer_part_waiting && kist_job.is_none() && vault_job.is_none() {
             offer_part_waiting = false;
-            let params = vault_cmd.as_ref().and_then(|c| ferros_pt::command::parse(c.payload.bytes())).map(|c| c.params).unwrap_or(&[]);
+            let params = vault_cmd.as_ref().and_then(|c| ferros_cable::command::parse(c.payload.bytes())).map(|c| c.params).unwrap_or(&[]);
             match offer_part(params) {
                 Ok(job) => {
                     vault_job = Some(job);
@@ -3903,7 +3903,7 @@ pub fn run(mut b: Boot) -> ! {
         // A bridge `store` command, or a part of a kist offered to stow, the vault process is answering: its next step; its reply goes out below once the last call is answered.
         let job_busy = match vault_job.as_mut() {
             Some(job) => {
-                let params = vault_cmd.as_ref().and_then(|c| ferros_pt::command::parse(c.payload.bytes())).map(|c| c.params).unwrap_or(&[]);
+                let params = vault_cmd.as_ref().and_then(|c| ferros_cable::command::parse(c.payload.bytes())).map(|c| c.params).unwrap_or(&[]);
                 match vault_job_step(job, params, &mut store) {
                     Some(resp) => {
                         // An offered part the vault did not keep: the host starts the capsule again from its first part.
@@ -3942,10 +3942,10 @@ pub fn run(mut b: Boot) -> ! {
             }
             None => false,
         } || offer_part_waiting;
-        // Still at work at its lease's end: its command answered STILL, the job carried on (ferros_pt::command::held). A put still reading its value from the kernel's command region keeps that region from the next command (ptlink `hold_big`).
+        // Still at work at its lease's end: its command answered STILL, the job carried on (ferros_cable::command::held). A put still reading its value from the kernel's command region keeps that region from the next command (ptlink `hold_big`).
         if job_busy && !job_detached && cntpct() > job_due {
             crate::flashlog::line("long command: still at work at its lease's end, answered STILL; its end goes to the host's held read");
-            queue_pt_response(&mut pt_out_data, &held_status(ferros_pt::command::held::STILL, "still at work: its end is the answer to ferros.pt.held"));
+            queue_pt_response(&mut pt_out_data, &held_status(ferros_cable::command::held::STILL, "still at work: its end is the answer to ferros.pt.held"));
             job_detached = true;
             let big = matches!(vault_cmd.as_ref().map(|c| &c.payload), Some(crate::ptlink::Payload::Big(_)));
             crate::process::with_lock(|| crate::ptlink::hold_big(big));
@@ -3953,7 +3953,7 @@ pub fn run(mut b: Boot) -> ! {
         // A held read whose own lease ended with the job still at work: STILL again, and the host asks again.
         if let Some(due) = held_read {
             if cntpct() > due {
-                queue_pt_response(&mut pt_out_data, &held_status(ferros_pt::command::held::STILL, "still at work: its end is the answer to ferros.pt.held"));
+                queue_pt_response(&mut pt_out_data, &held_status(ferros_cable::command::held::STILL, "still at work: its end is the answer to ferros.pt.held"));
                 held_read = None;
             }
         }
@@ -3969,7 +3969,7 @@ pub fn run(mut b: Boot) -> ! {
                     false
                 }
                 None if cntpct() >= until => {
-                    queue_pt_response(&mut pt_out_data, &held_status(ferros_pt::command::held::STILL, "no document for the cable yet: read again"));
+                    queue_pt_response(&mut pt_out_data, &held_status(ferros_cable::command::held::STILL, "no document for the cable yet: read again"));
                     session_hold = None;
                     false
                 }
@@ -4400,7 +4400,7 @@ pub fn run(mut b: Boot) -> ! {
             queue_pt_response(&mut pt_out_data, &held_status(3, "the last command is still at work: ask ferros.pt.held for its end first"));
             continue;
         }
-        if let Some(cmd) = ferros_pt::command::parse(payload) {
+        if let Some(cmd) = ferros_cable::command::parse(payload) {
             st.last_cmd = u32::from_le_bytes([cmd.cap[0], cmd.cap[1], cmd.cap[2], cmd.cap[3]]) as u64 | (cmd.op as u64) << 56;
             platform::crumb(0xD5 | (st.last_cmd & 0xFFFF_FFFF) << 8 | (cmd.op as u64) << 40);
             // The end of a long command is the answer to the host's next command only when that is its held read: a host that moved on to anything else has let it go.
@@ -4413,13 +4413,13 @@ pub fn run(mut b: Boot) -> ! {
             // And the install door (install.rs, docs/FLASHER.md "The install door"): its own ops, which answer their state, the A/B update and the person's device log (Read [14], only while a person is attested) always and act on the flash only while the door is open, and the store's put, get, list and remove while it is open.
             let door = cmd.cap == cap_door || (cfg!(ferros_production) && cmd.cap == cap_store && store_door_op(cmd.op, cmd.params) && crate::install::State::read(&mut store).open());
             // And the fleet session's carrier (`ferros.fleet.session`, session.rs): the cable carries the session's documents to the identity service, which answers only a member of the person's fleet attested now; the kernel reads none of them.
-            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door || cmd.cap == cap_session;
+            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_cable::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_cable::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door || cmd.cap == cap_session;
             // The install door's line under the ring (checklist.rs `door`, doorwords.rs): a store command taken while it is up is the installer's firmware or programs station, said as it arrives.
             if open && cmd.cap == cap_store && crate::checklist::door_up() {
                 let sop = match cmd.op {
-                    ferros_pt::Op::Read => crate::doorwords::StoreOp::Read,
-                    ferros_pt::Op::Write => crate::doorwords::StoreOp::Write,
-                    ferros_pt::Op::Exec => crate::doorwords::StoreOp::Exec,
+                    ferros_cable::Op::Read => crate::doorwords::StoreOp::Read,
+                    ferros_cable::Op::Write => crate::doorwords::StoreOp::Write,
+                    ferros_cable::Op::Exec => crate::doorwords::StoreOp::Exec,
                 };
                 if let Some(e) = crate::doorwords::store_event(sop, cmd.params) {
                     crate::checklist::door(e);
@@ -4434,7 +4434,7 @@ pub fn run(mut b: Boot) -> ! {
             } else if cmd.cap == cap_session {
                 // The fleet session over the cable (session.rs; docs/FLEET-SESSION.md "The first slice"): every answer [status][...]: 0 done, 1 no identity service runs (nobody has attested on this device), 2 the last document is not taken yet, 3 not an op of this capability, 6 STILL.
                 match cmd.op {
-                    ferros_pt::Op::Write => {
+                    ferros_cable::Op::Write => {
                         // WHY one at a time: the documents are the host's (external input) and are kept in the kernel's heap until the identity service takes them; the session's origin sends one and waits for its answer, so a second while the first waits is not the protocol. PROOF it is needed: without it a cable fills the kernel heap with documents nobody takes.
                         let (alive, waiting) = crate::process::with_lock(|| (crate::process::named_alive_locked(&[b"fgtw"]) != 0, !crate::session::state().from_cable.is_empty()));
                         if !alive {
@@ -4447,8 +4447,8 @@ pub fn run(mut b: Boot) -> ! {
                         }
                     }
                     // Answered at the loop's top (`session_hold_waits`): with the document, or STILL at the lease's end.
-                    ferros_pt::Op::Read => session_hold = Some(cntpct() + lease),
-                    ferros_pt::Op::Exec => queue_pt_response(&mut pt_out_data, &held_status(3, "ferros.fleet.session takes Write [a document] and Read")),
+                    ferros_cable::Op::Read => session_hold = Some(cntpct() + lease),
+                    ferros_cable::Op::Exec => queue_pt_response(&mut pt_out_data, &held_status(3, "ferros.fleet.session takes Write [a document] and Read")),
                 }
             } else if cmd.cap == cap_held {
                 // The end of the command answered STILL: kept already, or held until the job ends or this read's lease does (the top of the loop answers it), or NOTHING when no command is held.
@@ -4457,9 +4457,9 @@ pub fn run(mut b: Boot) -> ! {
                 } else if job_detached {
                     held_read = Some(cntpct() + lease);
                 } else {
-                    queue_pt_response(&mut pt_out_data, &held_status(ferros_pt::command::held::NOTHING, "no command is held"));
+                    queue_pt_response(&mut pt_out_data, &held_status(ferros_cable::command::held::NOTHING, "no command is held"));
                 }
-            } else if job_detached && (cmd.cap == cap_store || (cmd.cap == cap_offer && cmd.op != ferros_pt::Op::Read)) {
+            } else if job_detached && (cmd.cap == cap_store || (cmd.cap == cap_offer && cmd.op != ferros_cable::Op::Read)) {
                 // The kernel's one channel to the vault is the long command's until it ends: a command that needs it waits for the host to read that end.
                 queue_pt_response(&mut pt_out_data, &held_status(3, "the last command is still at work: ask ferros.pt.held for its end first"));
             } else if cmd.cap == cap_offer {
@@ -4477,7 +4477,7 @@ pub fn run(mut b: Boot) -> ! {
                 match (cmd.op, capsule) {
                     (_, None) => queue_pt_response(&mut pt_out_data, &say(3, "the capsule's 32-byte address comes first")),
                     // Its state, held until it changes or the lease ends (the top of the loop answers it).
-                    (ferros_pt::Op::Read, Some(c)) => {
+                    (ferros_cable::Op::Read, Some(c)) => {
                         let seen = cmd.params.get(32).copied().unwrap_or(u8::MAX);
                         let s = crate::process::offer_state(&c);
                         if s[0] != seen || ferros_kist::offer::finished(s[0]) {
@@ -4488,7 +4488,7 @@ pub fn run(mut b: Boot) -> ! {
                     }
                     _ if !person => queue_pt_response(&mut pt_out_data, &say(1, "nobody is present: attest on the device first")),
                     _ if crate::process::offer_open() => queue_pt_response(&mut pt_out_data, &say(2, "another kist is offered and waiting on the person")),
-                    (ferros_pt::Op::Write, Some(c)) => {
+                    (ferros_cable::Op::Write, Some(c)) => {
                         let (offset, more) = match (cmd.params.get(32..40), cmd.params.get(40)) {
                             (Some(o), Some(&m)) if cmd.params.len() > 41 => (u64::from_le_bytes(o.try_into().unwrap()), m != 0),
                             _ => {
@@ -4527,7 +4527,7 @@ pub fn run(mut b: Boot) -> ! {
                             }
                         }
                     }
-                    (ferros_pt::Op::Exec, Some(c)) => {
+                    (ferros_cable::Op::Exec, Some(c)) => {
                         let len = cmd.params.get(32..40).map(|l| u64::from_le_bytes(l.try_into().unwrap()));
                         if len.is_none() || offer_rx != Some((c, len.unwrap(), true)) {
                             queue_pt_response(&mut pt_out_data, &say(3, "not carried in whole: every part first, in order, the last with more 0"));
@@ -4545,7 +4545,7 @@ pub fn run(mut b: Boot) -> ! {
                         }
                     }
                 }
-            } else if cmd.cap == cap_diag && cmd.op == ferros_pt::Op::Read {
+            } else if cmd.cap == cap_diag && cmd.op == ferros_cable::Op::Read {
                 let mut resp: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
                 // Development tools: not in a production build at all (FERROS_PRODUCTION=1, build.rs), which answers only the plain DIAG below and a reboot.
                 #[cfg(not(ferros_production))]
@@ -6439,7 +6439,7 @@ pub fn run(mut b: Boot) -> ! {
                     }
                 }
                 }
-            } else if cmd.cap == cap_display && cmd.op == ferros_pt::Op::Write {
+            } else if cmd.cap == cap_display && cmd.op == ferros_cable::Op::Write {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6561,7 +6561,7 @@ pub fn run(mut b: Boot) -> ! {
                     }
                 }
                 }
-            } else if cfg!(not(ferros_production)) && cmd.cap == cap_mem && cmd.op == ferros_pt::Op::Write && cmd.params.len() >= 12 {
+            } else if cfg!(not(ferros_production)) && cmd.cap == cap_mem && cmd.op == ferros_cable::Op::Write && cmd.params.len() >= 12 {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6585,7 +6585,7 @@ pub fn run(mut b: Boot) -> ! {
                 resp[8..].copy_from_slice(&back.to_le_bytes());
                 queue_pt_response(&mut pt_out_data, &resp);
                 }
-            } else if cfg!(not(ferros_production)) && cmd.cap == cap_mem && cmd.op == ferros_pt::Op::Read && cmd.params.len() >= 12 {
+            } else if cfg!(not(ferros_production)) && cmd.cap == cap_mem && cmd.op == ferros_cable::Op::Read && cmd.params.len() >= 12 {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6617,7 +6617,7 @@ pub fn run(mut b: Boot) -> ! {
                 }
                 queue_pt_response(&mut pt_out_data, &out);
                 }
-            } else if (cmd.cap == cap_reload || cmd.cap == cap_run) && cmd.op == ferros_pt::Op::Write {
+            } else if (cmd.cap == cap_reload || cmd.cap == cap_run) && cmd.op == ferros_cable::Op::Write {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6654,7 +6654,7 @@ pub fn run(mut b: Boot) -> ! {
                 }
                 queue_pt_response(&mut pt_out_data, &(size as u32).to_le_bytes());
                 }
-            } else if cmd.cap == cap_reload && cmd.op == ferros_pt::Op::Exec {
+            } else if cmd.cap == cap_reload && cmd.op == ferros_cable::Op::Exec {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6704,7 +6704,7 @@ pub fn run(mut b: Boot) -> ! {
                     }
                 }
                 }
-            } else if cmd.cap == cap_spawn && cmd.op == ferros_pt::Op::Write {
+            } else if cmd.cap == cap_spawn && cmd.op == ferros_cable::Op::Write {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6739,7 +6739,7 @@ pub fn run(mut b: Boot) -> ! {
                 }
                 queue_pt_response(&mut pt_out_data, &(received as u32).to_le_bytes());
                 }
-            } else if cmd.cap == cap_spawn && cmd.op == ferros_pt::Op::Exec {
+            } else if cmd.cap == cap_spawn && cmd.op == ferros_cable::Op::Exec {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6809,7 +6809,7 @@ pub fn run(mut b: Boot) -> ! {
                     queue_pt_response(&mut pt_out_data, b"ERR:NOPAYLOAD");
                 }
                 }
-            } else if cmd.cap == cap_seal && cmd.op == ferros_pt::Op::Exec {
+            } else if cmd.cap == cap_seal && cmd.op == ferros_cable::Op::Exec {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6841,7 +6841,7 @@ pub fn run(mut b: Boot) -> ! {
                     queue_pt_response(&mut pt_out_data, b"ERR:NOPAYLOAD");
                 }
                 }
-            } else if cmd.cap == cap_run && cmd.op == ferros_pt::Op::Exec {
+            } else if cmd.cap == cap_run && cmd.op == ferros_cable::Op::Exec {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).
                 #[cfg(not(ferros_production))]
                 {
@@ -6864,7 +6864,7 @@ pub fn run(mut b: Boot) -> ! {
                     queue_pt_response(&mut pt_out_data, b"ERR:NOPAYLOAD");
                 }
                 }
-            } else if cmd.cap == cap_reboot && cmd.op == ferros_pt::Op::Exec {
+            } else if cmd.cap == cap_reboot && cmd.op == ferros_cable::Op::Exec {
                 // Mode byte 1 = fastboot: stamp the PMU reboot mode through the EL3 monitor and reset straight into the bootloader. If the monitor refuses, fall back to a normal exit (report + Android).
                 if from_proc && !pt_act {
                     // From the USB process: no reply (as over the kernel's own USB), and the reset when it asks again with the COMPLETE sent (ptlink.rs).

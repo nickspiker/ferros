@@ -92,7 +92,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 fn diag(grants: u64) -> ! {
     let pt = cap(grants, S_PT);
     let mut cmd = [0u8; 64];
-    let n = ferros_pt::command::encode(&mut cmd, &ferros_pt::command::dev_cap(ferros_pt::command::caps::DIAG), ferros_pt::Op::Read, b"");
+    let n = ferros_cable::command::encode(&mut cmd, &ferros_cable::command::dev_cap(ferros_cable::command::caps::DIAG), ferros_cable::Op::Read, b"");
     let t0 = ferros_sys::now();
     if !ferros_sys::pt_submit(pt, &cmd[..n], false) {
         say!(grants, "usb: the kernel refused the command\n");
@@ -137,7 +137,7 @@ const PACKET: usize = 512;
 
 /// A reply going out, in runs: the SPEC first, then the DATA packets, each padded to 512 bytes as the kernel's own USB sends them.
 struct Out {
-    ob: ferros_pt::OutboundTransfer<'static>,
+    ob: ferros_cable::OutboundTransfer<'static>,
     reply: &'static [u8],
     spec: [u8; PACKET],
     spec_sent: bool,
@@ -148,7 +148,7 @@ struct Out {
 /// A transfer's DATA comes in runs: after the SPEC is acknowledged, the OUT endpoint is armed for up to 2048 packets at once straight into the run buffer, so a megabyte costs one completion instead of 2048. Replies go out the same way. Polled for now; the interrupt comes next (USB.md step 4).
 fn serve(grants: u64) -> ! {
     use ferros_hal::usb::{Dwc3Dev, UsbEvent, UsbMem};
-    use ferros_pt::packet;
+    use ferros_cable::packet;
     let regs = ferros_sys::dma(cap(grants, S_REGS)) as usize;
     let dma = ferros_sys::dma(cap(grants, S_DMA)) as usize;
     let pt = cap(grants, S_PT);
@@ -180,7 +180,7 @@ fn serve(grants: u64) -> ! {
     // When the link was last seen awake (not suspended): `host_gone` below.
     let mut t_awake = t_init;
     let mut usb_shown = (0i64, 0i64, 0u32);
-    let mut inbound: Option<ferros_pt::InboundTransfer<'static>> = None;
+    let mut inbound: Option<ferros_cable::InboundTransfer<'static>> = None;
     let mut seq_width = 0usize;
     // The inbound transfer's DATA packets not yet armed for, the run buffer armed now, and how many packets it was armed for (0: the endpoint takes single packets).
     let mut to_arm = 0usize;
@@ -330,7 +330,7 @@ fn serve(grants: u64) -> ! {
             // Each packet into cached memory first, 16 bytes a load: decoding straight out of the non-cacheable run buffer cost a bus round trip per byte.
             copy_packet(local.0.as_mut_ptr(), packets[k * PACKET..].as_ptr());
             let pkt = &local.0[..];
-            if ferros_pt::is_data_packet(pkt[0]) {
+            if ferros_cable::is_data_packet(pkt[0]) {
                 let Some(x) = inbound.as_mut() else { continue };
                 let Some((_sid, seq, hash, payload)) = packet::decode_data(pkt, seq_width) else { continue };
                 x.handle_data(seq, &hash, payload);
@@ -358,7 +358,7 @@ fn serve(grants: u64) -> ! {
                 if !waiting {
                     give_up(grants, power, "the kernel refused a command");
                 }
-            } else if ferros_pt::is_control_packet(pkt[0]) {
+            } else if ferros_cable::is_control_packet(pkt[0]) {
                 let Some(spec) = packet::Spec::decode(pkt) else { continue };
                 // A new command while the kernel still has the last: the host gave up on that one (one command at a time is the protocol), so its reply is dropped when it comes, and this SPEC waits for it.
                 if waiting {
@@ -376,7 +376,7 @@ fn serve(grants: u64) -> ! {
                 }
                 seq_width = ferros_ledger::ewe::seq_width(spec.count);
                 let total = spec.total as usize;
-                let words = ferros_pt::transfer::bitmap_words(spec.count);
+                let words = ferros_cable::transfer::bitmap_words(spec.count);
                 // The host's size is external input: over the area, refused as the kernel refuses it (COMPLETE-failed).
                 let mut b = [0u8; 64];
                 if total > AREA_LEN || words > (OUT_BITMAP_AT - IN_BITMAP_AT) / 8 {
@@ -386,7 +386,7 @@ fn serve(grants: u64) -> ! {
                     continue;
                 }
                 // SAFETY: as above.
-                let x = unsafe { ferros_pt::InboundTransfer::new(&spec, &mut (&mut *area)[..total], &mut (&mut *in_bitmap)[..words]) };
+                let x = unsafe { ferros_cable::InboundTransfer::new(&spec, &mut (&mut *area)[..total], &mut (&mut *in_bitmap)[..words]) };
                 if let Some(x) = x {
                     let ack = packet::Ack { sid: spec.sid, seq: u64::MAX };
                     let l = ack.encode(&mut b);
@@ -448,8 +448,8 @@ fn serve(grants: u64) -> ! {
                         // SAFETY: as above; the area holds the reply until it is out.
                         let reply: &'static [u8] = unsafe { &(&*area)[..total] };
                         let mut spec = [0u8; PACKET];
-                        let bm = unsafe { &mut (&mut *out_bitmap)[..ferros_pt::transfer::outbound_bitmap_words(total)] };
-                        if let Some((ob, _)) = ferros_pt::OutboundTransfer::start(ferros_pt::StreamId::FIRST, reply, bm, &mut spec) {
+                        let bm = unsafe { &mut (&mut *out_bitmap)[..ferros_cable::transfer::outbound_bitmap_words(total)] };
+                        if let Some((ob, _)) = ferros_cable::OutboundTransfer::start(ferros_cable::StreamId::FIRST, reply, bm, &mut spec) {
                             out = Some(Out { ob, reply, spec, spec_sent: false });
                         }
                     }

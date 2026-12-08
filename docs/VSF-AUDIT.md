@@ -34,7 +34,7 @@ No JSON or base64 exists device-side.
 
 | # | What | Where | Breaks |
 |---|---|---|---|
-| W1 | bridge commands `[cap][op][params]` with fixed-width parameters and replies | ferros_pt command.rs; ferros-bridge, ferros-send | control messages not VSF |
+| W1 | bridge commands `[cap][op][params]` with fixed-width parameters and replies | ferros_cable command.rs; ferros-bridge, ferros-send | control messages not VSF |
 | W2 | text status replies `ERR:…` / `OK` matched by prefix | service.rs; bridge :739,760,1627 | a kind in text |
 | W3 | DIAG text commands with numbers parsed on the device | service.rs, prof.rs | numbers in text (development builds only) |
 

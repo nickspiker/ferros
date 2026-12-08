@@ -6,7 +6,7 @@
 //! Run:
 //!   ferros-bridge run hello.bin [hex-input]
 //!
-//! ABI (see ferros_pt::command::caps::RUN): the kernel CALLS blob offset 0 as `extern "C" fn(in_ptr, in_len, out_ptr, out_cap) -> u64` and ships back [ret][out bytes]. Code must be PC-relative — no absolute addresses, no std, no heap. The kernel's staging slot is execute-proven; you are running at either G#8008_0000+32M or G#8208_0000+... wherever the free slot was.
+//! ABI (see ferros_cable::command::caps::RUN): the kernel CALLS blob offset 0 as `extern "C" fn(in_ptr, in_len, out_ptr, out_cap) -> u64` and ships back [ret][out bytes]. Code must be PC-relative — no absolute addresses, no std, no heap. The kernel's staging slot is execute-proven; you are running at either G#8008_0000+32M or G#8208_0000+... wherever the free slot was.
 
 #![no_std]
 #![no_main]

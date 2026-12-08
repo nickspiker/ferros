@@ -186,7 +186,7 @@ pub fn store_event(op: StoreOp, params: &[u8]) -> Option<Event<'_>> {
     }
 }
 
-/// The store command's op, as ferros_pt's (Read, Write, Exec).
+/// The store command's op, as ferros_cable's (Read, Write, Exec).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StoreOp {
     Read,

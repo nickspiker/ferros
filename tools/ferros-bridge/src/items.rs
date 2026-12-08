@@ -21,7 +21,7 @@ impl Transport for Bench {
         let mut p = Vec::with_capacity(1 + call.len());
         p.push(0xF9);
         p.extend_from_slice(call);
-        let cmd = crate::build_cmd(ferros_pt::command::caps::STORE, ferros_pt::Op::Read, &p);
+        let cmd = crate::build_cmd(ferros_cable::command::caps::STORE, ferros_cable::Op::Read, &p);
         let r = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(ferros_link::pt::call_held(&self.link, &cmd)));
         let r = match r {
             Ok(r) => r,
