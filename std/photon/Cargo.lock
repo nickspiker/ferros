@@ -5100,7 +5100,7 @@ dependencies = [
 
 [[package]]
 name = "photon-messenger"
-version = "0.161.1"
+version = "0.162.1"
 dependencies = [
  "aes-gcm 0.11.0-rc.3",
  "anyhow",
@@ -5167,6 +5167,7 @@ dependencies = [
  "pqcrypto-ntru",
  "pqcrypto-ntruprime",
  "pqcrypto-traits",
+ "pt",
  "rand 0.8.5",
  "rand_chacha 0.3.1",
  "rand_core 0.9.5",
@@ -5569,6 +5570,19 @@ checksum = "52717f9a02b6965224f95ca2a81e2e0c5c43baacd28ca057577988930b6c3d5b"
 dependencies = [
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "pt"
+version = "0.0.0"
+dependencies = [
+ "bitvec",
+ "blake3",
+ "ed25519-dalek",
+ "fgtw",
+ "hex",
+ "spirix",
+ "vsf",
 ]
 
 [[package]]
