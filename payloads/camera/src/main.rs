@@ -132,11 +132,18 @@ fn field_deg(c: &Cam, r: &ferros_cam::list::Readout) -> f32 {
 /// The list (docs/CAMERA.md "The endpoint"): a section per camera that streams and whose inputs and IDT are in the vault (`inputs_held`, `cam.<key>.idt`), each carrying its own Absolute IDT and sensitivity read from that entry (ferros_cam list). A camera whose IDT does not read is left out and said.
 fn list(g: u64) -> alloc::vec::Vec<u8> {
     let mut secs = alloc::vec::Vec::new();
+    let mut lacking = Line { b: [0; 256], n: 0 };
     for &id in LISTED.iter() {
         // WHY `by_id`: `LISTED` names the Pro's four, and the 8a has three (no tele).
         let Some(c) = cams::by_id(id) else { continue };
         // A camera of the board that does not stream (`Cam::streams`; the 8a's ultrawide and front until 2026-11-19) is left out, whatever its vault holds.
-        if !c.streams || !inputs_held(g, c) {
+        if !c.streams {
+            continue;
+        }
+        // A camera whose inputs are not in the vault is left out and counted, and the run's first LIST keeps one line naming them (below).
+        // Until 2026-12-09 this said nothing: a production install stores no `cam.*` value, and Lumis on the owner's Pro showed no camera with nothing in the kept log to say why.
+        if !inputs_held(g, c) {
+            let _ = write!(lacking, " {}", c.name);
             continue;
         }
         let Some(idt) = input(g, c, None, b"idt", T_IDT, unsafe { &mut *(&raw mut IDT) }) else { continue };
@@ -184,6 +191,11 @@ fn list(g: u64) -> alloc::vec::Vec<u8> {
                 Err(e) => say!(g, "camera: {}'s readout {} gives no section ({e:?})\n", c.name, a.tag),
             }
         }
+    }
+    // Kept in the flash log, once a run of the driver: a device with no camera inputs says so where a production build can be read.
+    // WHY `unwrap_or`: `Line` cuts at its 256 bytes, which could split a character of a name; the names are ASCII today, so the line is whole, and a cut one says nothing rather than panics in the driver.
+    if lacking.n != 0 && !LIST_SAID.load(Ordering::Relaxed) {
+        step!(g, "camera: LIST leaves out{}: inputs missing from the vault (cam.<key>.idt, .pdma, .init, .prog; the main's also cam.frame)\n", core::str::from_utf8(&lacking.b[..lacking.n]).unwrap_or(""));
     }
     LIST_SAID.store(true, Ordering::Relaxed);
     ferros_cam::list::document(secs).unwrap_or_default()

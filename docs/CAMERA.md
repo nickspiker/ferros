@@ -2058,4 +2058,10 @@ As this section reads they are the same bytes for every device with this ranger 
 A production device takes no `store put`, so today a release install has no ranger until a decision is made: carry the four with the release's board files (docs/PUCKS.md marks ST's ULD BSD-3-Clause; whether its firmware may ship in a release is his call), or have the Depth puck's capsule or the camera driver's own capsule carry them, or leave ranging a development feature.
 Until then the Depth circle on such a device shows its plane and no zones.
 
+**The same holds for every camera (found 2026-12-09, Lumis 0.2.112 on the production Pro showing no camera).**
+A production install stores no `cam.*` value at all (tools/flash install.rs stores the AoC firmware, the board scripts, persist's calibration and the release's capsules; board.rs's `cam.husky` line is acted on by nothing), so `list` leaves all four cameras out there.
+It did so saying nothing; the run's first LIST now keeps one line in the flash log naming the cameras left out.
+The inputs as of 2026-11-24 are in keys/husky/vault-export-2026-11-24 on the dev box, the IDTs in data/pixel-8-pro-calibration/derived, the ranger's four in keys/husky/tof (extracted again from ST's header, whose repository is BSD-3-Clause).
+Carrying them in a release is the owner's call for the cameras' captures; for the ranger he left it to the release session (2026-12-09), which chose the release's board files.
+
 Not built: the ranger's interrupt line (ldaf-irq), the zones' orientation on the glass (unmeasured: cover one side of the lens), and Lumis's mark (owner: "Possible. For lumis we may do a center laser range and show that position as a mark on the slider for now").
