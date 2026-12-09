@@ -1,7 +1,7 @@
 //! The calendar puck (docs/PUCKS.md "The calendar puck"; owner, 2026-12-06: "Calendar. ideas?").
 //!
 //! - **Face**: a spiral, one turn a week, the day in view outermost at the bottom, the weeks ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge lit by the sky at its moment and carrying its date, the month's name where it begins; the day names curved round the outside; the viewed date in the hole; the grounds and lines in the person's theme (ferros_faces::calendar::paint).
-//! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view", then "in/out-week, left/right-day"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag on the dates moves the view as the paper under the finger: in and out a week per band (outward later), round the centre a day per wedge (clockwise later). The view follows the finger smoothly; once it lifts, the drag's weeks and its days settle each to the nearest whole (a span to whole weeks; ferros_faces::calendar `snap_shift`, `snap_turns`), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
+//! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view", then "in/out-week, left/right-day"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag on the dates moves them as the paper under the finger: in and out the days slide a week per band without the face turning (outward later; owner: "Should move the days in and out and then snap to the week"), round the centre the spiral turns a day per wedge (clockwise later). The view follows the finger smoothly; once it lifts, the slide settles to whole weeks and the turn to whole days (a span to whole weeks; ferros_faces::calendar `snap_slide`, `snap_days`, `snap_turns`), the slide then folded into the shift (the same picture), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
 //! - **Place** (the location step, asked once, default off): the sky on the wedges; without it the wedges are black and the frame stands.
 //! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a new place, a gesture or a view change at once; a settling view at every shown frame. Nothing while the circle is off the glass.
 //! - **Events**: none yet; they come from the identity space later.
@@ -22,14 +22,15 @@ use vsf::VsfType;
 /// The domain key of the kept view.
 const KEY: &[u8] = b"calendar";
 
-/// The view: the moment under the mark is now + `shift` seconds, and `turns` weeks fill the face.
+/// The view: the spiral turned to now + `shift` seconds, its days slid in or out by `slide` (a drag's in and out, 0 at rest: folded into the shift once settled), and `turns` weeks filling the face.
 #[derive(Clone, Copy, PartialEq)]
 struct View {
     shift: f64,
+    slide: f64,
     turns: f64,
 }
 
-const FIRST: View = View { shift: 0., turns: calendar::TURNS_FIRST as f64 };
+const FIRST: View = View { shift: 0., slide: 0., turns: calendar::TURNS_FIRST as f64 };
 
 /// A drag under way: the finger's last point (Q14 of the radius, the face's frame), whether it began in the hole (a hole drag zooms and scrubs; one on the dates moves by weeks and days), the view it began from, and the weeks and days it has moved so far, unrounded (each settles on its own at the lift).
 struct Drag {
@@ -76,7 +77,7 @@ fn load(domain: u64) -> Option<View> {
     // Read off the device's own storage, but checked as any outside input: a shift must be a time (finite), the weeks on the face a positive one, or the face has no geometry to draw.
     let shift = float("shift").filter(|t| t.is_finite())?;
     let turns = float("turns").filter(|t| t.is_finite() && *t > 0.)?;
-    Some(View { shift, turns })
+    Some(View { shift, slide: 0., turns })
 }
 
 #[unsafe(no_mangle)]
@@ -93,6 +94,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut painted: Option<Painted> = None;
     let mut deadline: Option<f64> = None;
     let mut frames_seen = common::rt::view().count;
+    let mut cache = calendar::Cache::new();
     let mut refused = false;
     loop {
         let seen = common::rt::bell();
@@ -120,9 +122,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 g.days += days;
             }
             g.last = (x, y);
-            view.shift = g.from.shift + g.weeks * calendar::WEEK + g.days * ferros_sky::DAY;
+            view.shift = g.from.shift + g.days * ferros_sky::DAY;
+            view.slide = g.from.slide + g.weeks * calendar::WEEK;
             if phase == call::DRAG_UP {
-                settle = Some(View { shift: calendar::snap_shift(g.from.shift, g.weeks, g.days), turns: calendar::snap_turns(view.turns) });
+                settle = Some(View { shift: calendar::snap_days(g.from.shift, g.days), slide: calendar::snap_slide(view.slide / calendar::WEEK), turns: calendar::snap_turns(view.turns) });
                 drag = None;
             }
         }
@@ -130,14 +133,15 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let nt = common::rt::taps(&mut taps);
         for &(x, y) in &taps[..nt] {
             if calendar::in_hole(x, y) {
-                settle = Some(View { shift: 0., turns: view.turns });
+                settle = Some(View { shift: 0., slide: 0., turns: view.turns });
             }
         }
         // The settle, a step per shown frame, until the view is within half a pixel of its target and takes it.
         if let (Some(t), true) = (settle, drag.is_none()) {
             if frames > 0 {
-                let ((shift, turns), landed) = calendar::settle((view.shift, view.turns), (t.shift, t.turns), frames, v.d as usize);
-                view = if landed { t } else { View { shift, turns } };
+                let ((shift, slide, turns), landed) = calendar::settle((view.shift, view.slide, view.turns), (t.shift, t.slide, t.turns), frames, v.d as usize);
+                // Landed, the slide's whole weeks go into the shift: the same picture, and the view at rest has no slide.
+                view = if landed { View { shift: t.shift + t.slide, slide: 0., turns: t.turns } } else { View { shift, slide, turns } };
                 if landed {
                     settle = None;
                 }
@@ -153,12 +157,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 kept = view;
             }
             let place = common::place();
-            let chart = calendar::Chart { now, shift: view.shift, turns: view.turns as f32, zone: ferros_sys::zone(), base: ferros_sys::device_base() & 0x7F, place, theme: common::rt::theme() };
+            let chart = calendar::Chart { now, shift: view.shift, slide: view.slide, turns: view.turns as f32, zone: ferros_sys::zone(), base: ferros_sys::device_base() & 0x7F, place, theme: common::rt::theme() };
             let from = Painted { d: v.d, c: v.c, s: v.s, zone: chart.zone, base: chart.base, place: place.map(|p| (p.lat, p.lon)), theme: chart.theme, view };
             // Painted when the picture would differ from the last: its inputs changed, or the deadline came; a frame alone (the deck's flip with nothing moving) draws nothing.
             if v.shown && (painted != Some(from) || deadline.is_some_and(|t| now >= t)) {
                 if let Some(glyphs) = common::glyphs() {
-                    common::show_square(link, |px, d, turn| calendar::paint(px, d, turn, &chart, glyphs));
+                    common::show_square(link, |px, d, turn| calendar::paint(px, d, turn, &chart, &mut cache, glyphs));
                 }
                 painted = Some(from);
                 deadline = Some(calendar::deadline(&chart, v.d as usize));

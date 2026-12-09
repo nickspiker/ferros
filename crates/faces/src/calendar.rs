@@ -15,7 +15,7 @@
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
-//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag on the dates moves the view as the paper under the finger, its radial part a week per band (outward later) and its turn about the centre a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_shift`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the drag's weeks and its days each rounded on their own, the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
+//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag on the dates moves them as the paper under the finger: its radial part slides the days in and out a week per band without turning the face (outward later; `Chart::slide`; owner: "now the in/out spins very fast … Should move the days in and out and then snap to the week"), its turn about the centre turns the spiral a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_days`, `snap_slide`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the turn to whole days, the slide to whole weeks (then folded into the shift: a whole turn of the spiral is the same picture as a band of slide), the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
 //!
 //! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its disc, then the day names and the ring's ground under them, then the dates, then the marks, the rays, the spiral's line, and the sky under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
 
@@ -36,6 +36,8 @@ pub struct Chart {
     /// The view: the moment under the mark is now + `shift` (0: now), and `turns` weeks fill the face from the rim to the hole.
     pub shift: f64,
     pub turns: f32,
+    /// The days slid in or out by a drag on the dates, seconds (owner, 2026-12-09: "Should move the days in and out and then snap to the week"): the spiral's bands moved radially by `slide` / WEEK of a band, its angles unmoved, so the days slide without the face turning; a whole week of slide is the same picture as a week of `shift`, which is what it settles into.
+    pub slide: f64,
     /// The zone's offset the days are cut by (seconds east, ferros_sys::zone) and the person's base.
     pub zone: i64,
     pub base: u8,
@@ -166,9 +168,34 @@ fn codes(rgb: u32) -> [f32; 3] {
     core::array::from_fn(|k| ((rgb >> (16 - 8 * k)) & 0xFF) as f32 * (1. / 255.))
 }
 /// A ground's shade: the plane's codes whole where w is 0, 2^-SHADE_LOG2 darker where w is 1; w is a squared distance, so the shade is C∞ at its centre and C¹ everywhere.
-fn shade(plane: [f32; 3], w: f32) -> u64 {
+fn shade(plane: [f32; 3], w: f32) -> [f32; 3] {
     let k = 1. - w * (1. / (1 << SHADE_LOG2) as f32);
-    opaque([plane[0] * k, plane[1] * k, plane[2] * k])
+    [plane[0] * k, plane[1] * k, plane[2] * k].map(|c| dark(c) as f32)
+}
+
+/// A ground's shade along a radius, its darkness sampled every 2^-RAMP_LOG2 pixel from `lo` and linear between: three tanh a sample instead of three a pixel. The curve is a square of the radius, so linear between samples a sixteenth of a pixel apart is off by far less than one step of the 16-bit darkness (h²/8 of its second derivative: under a hundredth of a step on a 1024-pixel face).
+struct Ramp {
+    lo: f32,
+    dark: Vec<[f32; 3]>,
+}
+
+const RAMP_LOG2: i32 = 4;
+
+impl Ramp {
+    /// The shade for radii in [lo, hi], its w at each radius given by `w`.
+    fn new(plane: [f32; 3], lo: f32, hi: f32, w: impl Fn(f32) -> f32) -> Ramp {
+        let n = ((hi - lo) * (1 << RAMP_LOG2) as f32) as usize + 2;
+        Ramp { lo, dark: (0..n).map(|i| shade(plane, w(lo + i as f32 * (1. / (1 << RAMP_LOG2) as f32)))).collect() }
+    }
+    /// The opaque pixel at radius `rho`, which the caller holds in [lo, hi]: then the sample below it is at most n − 2 and the one above it in the table.
+    fn at(&self, rho: f32) -> u64 {
+        let u = (rho - self.lo) * (1 << RAMP_LOG2) as f32;
+        let i = u as usize;
+        let a = u - i as f32;
+        let (p, q) = (self.dark[i], self.dark[i + 1]);
+        let lane = |k: usize| (p[k] + (q[k] - p[k]) * a) as u64;
+        0xFFFF << 48 | lane(0) << 32 | lane(1) << 16 | lane(2)
+    }
 }
 
 /// The local midnight at or before Eagle second t, in the zone.
@@ -197,6 +224,7 @@ pub fn civil(z: i64) -> (i64, u32, u32) {
 
 /// The sky's samples over the face's weeks: the sun's and the moon's altitudes on a grid of `step` seconds from `first`.
 struct Sky {
+    place: Place,
     first: f64,
     step: f64,
     sun: Vec<f32>,
@@ -204,11 +232,14 @@ struct Sky {
 }
 
 impl Sky {
-    fn build(place: Place, from: f64, to: f64) -> Sky {
-        // The step: the span cut into 2^SAMPLES_LOG2, and never finer than 2^SAMPLE_LOG2 s. WHY the floor: both are resolutions, not bounds; finer than 17 minutes shows nothing more on the face, and without it a face zoomed out to a year would take a sample per 17 minutes of every day of it, which no frame has time for.
-        let fine = (1u64 << SAMPLE_LOG2) as f64;
+    /// The grid a span asks for: the span cut into 2^SAMPLES_LOG2, never finer than 2^SAMPLE_LOG2 s, rounded up to a power of two of seconds so a zoom keeps one grid across a doubling of the span and the cache serves it. WHY the floor: both are resolutions, not bounds; finer than 17 minutes shows nothing more on the face, and without it a face zoomed out to a year would take a sample per 17 minutes of every day of it, which no frame has time for.
+    fn step(from: f64, to: f64) -> f64 {
         let cut = (to - from) * (1. / (1u64 << SAMPLES_LOG2) as f64);
-        let step = if cut > fine { cut } else { fine };
+        let fine = (1u64 << SAMPLE_LOG2) as f64;
+        let want = if cut > fine { cut } else { fine };
+        libm::exp2(libm::ceil(libm::log2(want)))
+    }
+    fn build(place: Place, from: f64, to: f64, step: f64) -> Sky {
         let first = floor(from / step) * step;
         let n = ((to - first) / step) as usize + 2;
         let (mut sun, mut moon) = (vec![0f32; n], vec![0f32; n]);
@@ -217,17 +248,37 @@ impl Sky {
             sun[i] = ferros_sky::altitude(Body::Sun, t, place) as f32;
             moon[i] = ferros_sky::altitude(Body::Moon, t, place) as f32;
         }
-        Sky { first, step, sun, moon }
+        Sky { place, first, step, sun, moon }
     }
-    /// The sky's colour at t (within the samples' span by construction: the face asks only for its own weeks), linear light.
-    fn at(&self, t: f64) -> [f32; 3] {
+    /// The sky at t (within the samples' span by construction: the face asks only for its own weeks): bit 0 the sun up, bit 1 the moon up, an index into the four skies (`skies`).
+    fn at(&self, t: f64) -> usize {
         let u = (t - self.first) / self.step;
         let i = u as usize;
         let a = (u - i as f64) as f32;
         let sun = self.sun[i] * (1. - a) + self.sun[i + 1] * a;
         let moon = self.moon[i] * (1. - a) + self.moon[i + 1] * a;
-        let (su, mu) = (if sun > SUNRISE as f32 { 1. } else { 0. }, if moon > 0. { 1. } else { 0. });
-        core::array::from_fn(|k| su * SKY_SUN[k] + mu * SKY_MOON[k])
+        (sun > SUNRISE as f32) as usize | ((moon > 0.) as usize) << 1
+    }
+    /// Whether these samples serve a face asking for [from, to] at `step`: the same place and grid, and the span inside them (`at` reads a sample and the next).
+    fn covers(&self, place: Place, from: f64, to: f64, step: f64) -> bool {
+        self.place == place && self.step == step && from >= self.first && to < self.first + (self.sun.len() - 1) as f64 * self.step
+    }
+}
+
+/// The four skies as opaque pixels, by `Sky::at`'s index, and each flipped (a date's glyph over it): the sun lights the red and the green, the moon the blue, each channel's light the sum, as gamma-2 codes. Four colours, so the tanh of each is taken once a paint, not once a pixel.
+fn skies() -> ([u64; 4], [u64; 4]) {
+    let light = |k: usize| -> [f32; 3] { core::array::from_fn(|ch| (k & 1) as f32 * SKY_SUN[ch] + (k >> 1) as f32 * SKY_MOON[ch]) };
+    (core::array::from_fn(|k| opaque(light(k).map(sqrtf))), core::array::from_fn(|k| opaque(light(k).map(|l| sqrtf(1. - l)))))
+}
+
+/// What the face keeps from one paint to the next: the sky's samples, rebuilt only when the place, the grid or a span outside them asks (a drag moves the view a little at a time, and the altitudes are a third of a paint).
+pub struct Cache {
+    sky: Option<Sky>,
+}
+
+impl Cache {
+    pub const fn new() -> Cache {
+        Cache { sky: None }
     }
 }
 
@@ -236,19 +287,22 @@ struct Spiral {
     at: f64,
     day_start: f64,
     r: f32,
+    /// The radius the spiral's outer edge has at `at`: the rim, moved out by the slide.
+    r0: f32,
     hole: f32,
     thick: f32,
 }
 
 impl Spiral {
-    fn new(at: f64, zone: i64, d: usize, turns: f32) -> Spiral {
+    fn new(at: f64, zone: i64, d: usize, turns: f32, slide: f64) -> Spiral {
         let r = rim(d);
         let hole = d as f32 * 0.5 * (1. / (1 << HOLE_LOG2) as f32);
-        Spiral { at, day_start: midnight_before(at, zone), r, hole, thick: (r - hole) / turns }
+        let thick = (r - hole) / turns;
+        Spiral { at, day_start: midnight_before(at, zone), r, r0: r + (slide / WEEK) as f32 * thick, hole, thick }
     }
-    /// The radius of the spiral's outer edge at time t: the rim at the moment in view, a turn's thickness inward a week.
+    /// The radius of the spiral's outer edge at time t: the rim at the moment in view (moved by the slide), a turn's thickness inward a week.
     fn radius(&self, t: f64) -> f32 {
-        self.r - ((t - self.at) / WEEK) as f32 * self.thick
+        self.r0 - ((t - self.at) / WEEK) as f32 * self.thick
     }
     /// The angle of time t, clockwise from the top: the moment in view at the bottom, π, a turn a week (owner, 2026-12-08: "Need the white now line to be perfectly vertical so the whole thing smoothly rotates"), time running counterclockwise, so along the bottom the days read left to right as a line of numbers does (owner, 2026-12-09, on tomorrow to the left of today: "do people count 9 8 7 6 5 4 3 2 1 0 generally or is it 0 1 2 3 4 5").
     fn angle(&self, t: f64) -> f32 {
@@ -264,10 +318,10 @@ impl Spiral {
         // Turns on from the moment in view to this angle, counterclockwise, in [0, 1).
         let v = (core::f32::consts::PI - theta) / core::f32::consts::TAU;
         let s = v - floorf(v);
-        // The greatest whole turn m with the spiral at s + m turns outside rho: r − (s + m)·thick ≥ rho.
-        let m = floorf((self.r - rho) / self.thick - s);
+        // The greatest whole turn m with the spiral at s + m turns outside rho: r0 − (s + m)·thick ≥ rho.
+        let m = floorf((self.r0 - rho) / self.thick - s);
         let t = self.at + ((s + m) as f64) * WEEK;
-        let outer = self.r - (s + m) * self.thick;
+        let outer = self.r0 - (s + m) * self.thick;
         Some((t, 1. - (outer - rho) / self.thick))
     }
 }
@@ -294,7 +348,7 @@ fn band_q14(turns: f64) -> f64 {
     (rim(d) as f64 / (d >> 1) as f64 * (1 << 14) as f64 - HOLE_Q14 as f64) / turns
 }
 
-/// A drag step on the dates, from one point to the next (Q14 of the radius, the face's frame), at `turns` weeks on the face, as the paper under the finger moves (owner, 2026-12-09: "in/out-week, left/right-day"): the weeks its radial part moves the view, a band's thickness a week, outward later (a date dragged out to the rim comes under the mark); and the days its turn about the centre moves it, a wedge a day, clockwise later (the spiral runs counterclockwise with time, so the days to the right of the mark come under it).
+/// A drag step on the dates, from one point to the next (Q14 of the radius, the face's frame), at `turns` weeks on the face, as the paper under the finger moves (owner, 2026-12-09: "in/out-week, left/right-day", then "now the in/out spins very fast … Should move the days in and out and then snap to the week"): the weeks its radial part slides the days, a band's thickness a week, outward later (a date dragged out to the rim comes under the mark), the face not turning (`Chart::slide`); and the days its turn about the centre moves the view, a wedge a day, clockwise later (the spiral runs counterclockwise with time, so the days to the right of the mark come under it).
 pub fn date_drag(from: (i16, i16), to: (i16, i16), turns: f64) -> (f64, f64) {
     let rho = |(x, y): (i16, i16)| libm::sqrt((x as f64) * (x as f64) + (y as f64) * (y as f64));
     let weeks = (rho(to) - rho(from)) / band_q14(turns);
@@ -302,10 +356,14 @@ pub fn date_drag(from: (i16, i16), to: (i16, i16), turns: f64) -> (f64, f64) {
     (weeks, days)
 }
 
-/// Where a drag settles once the finger lifts (owner, 2026-12-09: "dragging in/out on the dates moves it by a week at a time when you let go, it snaps to the week/bottom or whatever but during the drag ideally it's smooth", then "in/out-week, left/right-day"): the view the drag began from moved by its whole weeks and its whole days, each rounded on its own, the sum held to whole days so the same hour is under the mark as now.
-pub fn snap_shift(from: f64, weeks: f64, days: f64) -> f64 {
-    let s = from + libm::round(weeks) * WEEK + libm::round(days) * DAY;
-    libm::round(s / DAY) * DAY
+/// Where a drag's turn settles once the finger lifts (owner, 2026-12-09: "in/out-week, left/right-day"): the view the drag began from moved by its whole days, held to whole days so the same hour as now is under the mark. Its in and out is the slide's, which settles to whole weeks (`snap_slide`).
+pub fn snap_days(from: f64, days: f64) -> f64 {
+    libm::round((from + libm::round(days) * DAY) / DAY) * DAY
+}
+
+/// Where a drag's in and out settles (owner, 2026-12-09: "Should move the days in and out and then snap to the week"): the nearest whole week of slide, the same picture as that many weeks of shift, into which the caller folds it once landed.
+pub fn snap_slide(weeks: f64) -> f64 {
+    libm::round(weeks) * WEEK
 }
 
 /// The span a zoom settles to: whole weeks, so the hole sits on a spiral line; a span under a week has no geometry (a turn thicker than the rim to the hole), so the nearest whole is at least one.
@@ -314,26 +372,41 @@ pub fn snap_turns(turns: f64) -> f64 {
     if t < 1. { 1. } else { t }
 }
 
-/// One step of the settle toward `target` for `frames` shown frames (the frame timer on shown frames every post-lift motion runs on: the remaining distance halves a frame, a missed frame counted), on a face `d` pixels across: the view after it, and whether it has landed (both remaining distances under half a pixel: the shift's along the rim, the span's at the innermost turn), on which the caller takes the target exactly.
-pub fn settle((shift, turns): (f64, f64), (ts, tt): (f64, f64), frames: u32, d: usize) -> ((f64, f64), bool) {
+/// A view as the settle moves it: the shift (seconds, the turn of the spiral), the slide (seconds, its days moved in or out), the weeks on the face.
+pub type Pose = (f64, f64, f64);
+
+/// One step of the settle toward `target` for `frames` shown frames (the frame timer on shown frames every post-lift motion runs on: the remaining distance halves a frame, a missed frame counted), on a face `d` pixels across: the pose after it, and whether it has landed (every remaining distance under half a pixel: the shift's along the rim, the slide's across a band, the span's at the innermost turn), on which the caller takes the target exactly.
+pub fn settle((shift, slide, turns): Pose, (ts, tl, tt): Pose, frames: u32, d: usize) -> (Pose, bool) {
     let k = exp2f(-(frames as f32)) as f64;
-    let (shift, turns) = (ts + (shift - ts) * k, tt + (turns - tt) * k);
+    let (shift, slide, turns) = (ts + (shift - ts) * k, tl + (slide - tl) * k, tt + (turns - tt) * k);
     let rim = rim(d) as f64;
     let hole = d as f64 * 0.5 * (1. / (1 << HOLE_LOG2) as f64);
     let along = libm::fabs(shift - ts) / WEEK * core::f64::consts::TAU * rim;
+    let across = libm::fabs(slide - tl) / WEEK * (rim - hole) / turns;
     let inward = (rim - hole) * libm::fabs(turns - tt) / turns;
-    ((shift, turns), along < 0.5 && inward < 0.5)
+    ((shift, slide, turns), along < 0.5 && across < 0.5 && inward < 0.5)
 }
 
 /// Draw the face into `px` (`d` a side, cleared) at the view's turn.
-pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: &mut Glyphs) {
+pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &mut Cache, glyphs: &mut Glyphs) {
     let r = d as f32 * 0.5;
     let hair = hair(d);
-    let sp = Spiral::new(c.now + c.shift, c.zone, d, c.turns);
-    // The moments the pixels ask for: a point's turn is within one turn past the rim's own (rho ≤ r + 1, so s + m < 1 + 1 / thick) and no further back than the hole's (s + m ≥ −turns); the samples reach a week past either.
-    let sky = c.place.map(|p| Sky::build(p, sp.day_start - 2. * WEEK, sp.day_start + (c.turns as f64 + 2.) * WEEK));
+    let sp = Spiral::new(c.now + c.shift, c.zone, d, c.turns, c.slide);
+    // The moments the pixels ask for: a point's turn is within one turn past the rim's own (rho ≤ r + 1, so s + m < 1 + 1 / thick) and no further back than the hole's (s + m ≥ −turns), both moved by the slide; the samples reach a week past either.
+    let (from, to) = (sp.day_start + c.slide - 2. * WEEK, sp.day_start + c.slide + (c.turns as f64 + 2.) * WEEK);
+    let sky = c.place.map(|p| {
+        let step = Sky::step(from, to);
+        if !cache.sky.as_ref().is_some_and(|k| k.covers(p, from, to, step)) {
+            // Built half the span wider each side, so a drag stays inside it for a while.
+            let half = 0.5 * (to - from);
+            cache.sky = Some(Sky::build(p, from - half, to + half, step));
+        }
+        cache.sky.as_ref().unwrap()
+    });
+    let (sky_px, flip_px) = skies();
     let viewed = day_of(sp.at, c.zone);
-    let (_, month, day) = civil(viewed);
+    // The hole names the day a lift would settle on: the slide's nearest whole week on from the moment in view (`snap_slide`), so a drag in or out shows where it will land.
+    let (_, month, day) = civil(viewed + 7 * libm::round(c.slide / WEEK) as i64);
     let plane = codes(c.theme[theme::PLANE as usize]);
     let (text, line, lit) = (opaque(codes(c.theme[theme::TEXT as usize])), opaque(codes(c.theme[theme::RING as usize])), opaque(codes(c.theme[theme::LIT as usize])));
 
@@ -374,6 +447,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
         // The hole is centred on the square whatever the turn: its pixels are the rows and columns within its radius of the centre.
         let (lo, hi) = ((r - sp.hole) as usize, (r + sp.hole) as usize + 1);
         let hole2 = sp.hole * sp.hole;
+        // Darker toward the centre: w is 1 at it and 0 at the edge.
+        let hole_ramp = Ramp::new(plane, 0., sp.hole, |rho| 1. - rho * rho / hole2);
         for y in lo..hi {
             for x in lo..hi {
                 let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
@@ -386,7 +461,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
                     if cov > 0. {
                         acc = under(acc, cover(line, a16(cov * da)));
                     }
-                    px[i] = under(acc, shade(plane, 1. - rho2 / hole2));
+                    px[i] = under(acc, hole_ramp.at(rho));
                 }
             }
         }
@@ -412,6 +487,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
     }
     // The ring's ground under the names, the theme's plane shaded darker toward the circle's edge, with the spiral's outermost line's outer half along the rim, composited before the dates (owner, 2026-12-08: "I'd do the same going out. under the days"), so a date on the week behind rolls out under it where its band leaves the rim, and nothing past the circle's edge, which the display trims.
     let ring_w = r - sp.r;
+    // Darker toward the circle's edge: w is 0 at the rim and 1 at the edge; the loop below draws radii in (rim, r + 1].
+    let ring_ramp = Ramp::new(plane, sp.r, r + 1., |rho| ((rho - sp.r) / ring_w) * ((rho - sp.r) / ring_w));
     for y in 0..d {
         for x in 0..d {
             let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
@@ -423,29 +500,30 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
                 if cov > 0. {
                     acc = under(acc, cover(line, a16(cov * da)));
                 }
-                let w = (rho - sp.r) / ring_w;
-                px[i] = under(acc, shade(plane, w * w));
+                px[i] = under(acc, ring_ramp.at(rho));
             }
         }
     }
 
     // The sky's colour under a point of the face, linear light: black in the hole, past the rim and without a place.
-    let ground = |fx: f32, fy: f32| -> [f32; 3] {
+    let ground = |fx: f32, fy: f32| -> usize {
         let (dx, dy) = (fx - r, fy - r);
         let rho = sqrtf(dx * dx + dy * dy);
         let theta = {
             let a = atan2f(dx, -dy);
             if a < 0. { a + core::f32::consts::TAU } else { a }
         };
-        match (&sky, sp.at(rho, theta)) {
+        match (sky, sp.at(rho, theta)) {
             (Some(k), Some((t, _))) if rho <= sp.r => k.at(t),
-            _ => [0.; 3],
+            _ => 0,
         }
     };
 
     // The dates on the wedges of the weeks ahead and the week behind, each curved along the middle of its turn's band, the sky under each glyph flipped; the wedge a month begins in names the month after its date, as long a name as its arc holds.
     let size = sp.thick * 0.5;
-    for k in -7..((7. * c.turns) as i64 + 7) {
+    // The days on the face: the week behind the rim to the hole's turn, moved by the slide's days.
+    let o = floor(c.slide / DAY) as i64;
+    for k in (o - 7)..(o + (7. * c.turns) as i64 + 7) {
         let t_mid = sp.day_start + (k as f64 + 0.5) * DAY;
         // Centred on its band wherever that is: a day behind, whose band the rim cuts, rolls out under the ring (owner: "keep the text rendering centered for all so it rolls out the edge rather than trying to fudge it and then make it disappear halfway"); a day past the hole lands nothing.
         let (rho, theta) = (sp.radius(t_mid) - 0.5 * sp.thick, sp.angle(t_mid));
@@ -472,13 +550,13 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
                 let (gx, gy) = to_face(x as f32 + 0.5, y as f32 + 0.5);
                 let s = ground(gx, gy);
                 let i = y as usize * d + x as usize;
-                px[i] = under(px[i], cover(opaque(core::array::from_fn(|ch| sqrtf(1. - s[ch]))), a));
+                px[i] = under(px[i], cover(flip_px[s], a));
             }
         });
     }
 
     // Now itself, when the view has moved off it: its angle and the outer edge of its band, for the lit mark where that band falls on the face.
-    let now_mark = (c.shift != 0.).then(|| (sp.angle(c.now), sp.radius(c.now)));
+    let now_mark = (c.shift != 0. || c.slide != 0.).then(|| (sp.angle(c.now), sp.radius(c.now)));
 
     // Every pixel: the marks, the rays, the spiral's line, the sky.
     for y in 0..d {
@@ -526,12 +604,15 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
             // The nearest ray: the day boundary it marks on this turn, a month's or a year's thicker and stronger.
             let v = (theta - sp.angle(sp.day_start)) / WEDGE;
             let delta = (v - libm::roundf(v)) * WEDGE;
-            let t_ray = t + (delta / core::f32::consts::TAU) as f64 * WEEK;
-            let (_, m_ray, d_ray) = civil(day_of(t_ray + 0.5 * DAY, c.zone));
-            let (w, alpha) = if d_ray == 1 { if m_ray == 1 { (4., 1.) } else { (2., ma) } } else { (1., da) };
-            let cov = band(rho * delta, -0.5 * w * hair, 0.5 * w * hair) * alpha;
-            if cov > 0. {
-                acc = under(acc, cover(line, a16(cov)));
+            // Only near a ray is its date looked up: the widest, a year's, reaches two hairs and the edge's half pixel from its centre, and past that every ray's coverage is exactly 0.
+            if libm::fabsf(rho * delta) < 2. * hair + 0.5 {
+                let t_ray = t + (delta / core::f32::consts::TAU) as f64 * WEEK;
+                let (_, m_ray, d_ray) = civil(day_of(t_ray + 0.5 * DAY, c.zone));
+                let (w, alpha) = if d_ray == 1 { if m_ray == 1 { (4., 1.) } else { (2., ma) } } else { (1., da) };
+                let cov = band(rho * delta, -0.5 * w * hair, 0.5 * w * hair) * alpha;
+                if cov > 0. {
+                    acc = under(acc, cover(line, a16(cov)));
+                }
             }
             // The spiral's line: this band's inner and outer edges.
             let (inner, outer) = ((1. - p) * sp.thick, p * sp.thick);
@@ -540,11 +621,11 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
                 acc = under(acc, cover(line, a16(cov)));
             }
             // The sky at this moment, opaque.
-            let s = match &sky {
+            let s = match sky {
                 Some(k) => k.at(t),
-                None => [0.; 3],
+                None => 0,
             };
-            px[i] = under(acc, opaque(core::array::from_fn(|k| sqrtf(s[k]))));
+            px[i] = under(acc, sky_px[s]);
         }
     }
 }
@@ -563,15 +644,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lift_snaps_weeks_and_days_each_on_its_own() {
-        // A third of a week in and two fifths of a day round: nothing moves.
-        assert_eq!(snap_shift(0., 0.3, 0.4), 0.);
-        // Most of a week out and most of a day round up: a week and a day later.
-        assert_eq!(snap_shift(0., 0.7, 0.6), WEEK + DAY);
+    fn a_lift_snaps_days_and_weeks_each_on_its_own() {
+        assert_eq!(snap_days(0., 0.4), 0.);
+        assert_eq!(snap_days(0., 1.6), 2. * DAY);
         // A view kept off whole days lands on them.
-        assert_eq!(snap_shift(0.4 * DAY, -1.2, 2.2), -WEEK + 2. * DAY);
+        assert_eq!(snap_days(0.4 * DAY, 2.2), 2. * DAY);
+        assert_eq!(snap_slide(0.3), 0.);
+        assert_eq!(snap_slide(-0.7), -WEEK);
         assert_eq!(snap_turns(3.4), 3.);
         assert_eq!(snap_turns(0.2), 1.);
+    }
+
+    #[test]
+    fn a_whole_week_of_slide_is_a_week_of_shift() {
+        let (a, b) = (Spiral::new(1.8e9, -28800, 650, 4., 2. * WEEK), Spiral::new(1.8e9 + 2. * WEEK, -28800, 650, 4., 0.));
+        for (rho, theta) in [(200f32, 0.3f32), (150., 2.9), (260., 5.5), (100., 1.)] {
+            let (ta, pa) = a.at(rho, theta).unwrap();
+            let (tb, pb) = b.at(rho, theta).unwrap();
+            assert!((ta - tb).abs() < 1. && (pa - pb).abs() < 1e-3, "{rho} {theta}: {ta} {pa} against {tb} {pb}");
+        }
     }
 
     #[test]
@@ -592,8 +683,8 @@ mod tests {
 
     #[test]
     fn the_settle_halves_each_frame_and_lands_within_a_few() {
-        let target = (WEEK, 4.);
-        let mut v = (1.9 * WEEK, 6.);
+        let target = (WEEK, 0., 4.);
+        let mut v = (1.9 * WEEK, 0., 6.);
         let mut frames = 0;
         loop {
             let (next, landed) = settle(v, target, 1, 650);
@@ -606,7 +697,7 @@ mod tests {
             assert!(frames < 16, "no landing in {frames} frames: {v:?}");
         }
         // Two missed frames step as two: the remaining distance quarters.
-        let (two, _) = settle((1.9 * WEEK, 6.), target, 2, 650);
+        let (two, _) = settle((1.9 * WEEK, 0., 6.), target, 2, 650);
         assert!(((two.0 - target.0) - 0.9 * WEEK * 0.25).abs() < 1.);
     }
 }
