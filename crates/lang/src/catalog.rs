@@ -351,7 +351,7 @@ messages! {
     /// For a person who accepted the disclaimer before: no disclaimer again (once per person).
     TurnAndroidOn,
     AndroidOffHere,
-    /// The button under the disclaimer: the device locks and the attest screen asks to approve Android on, the person's handle typed there (owner, 2026-11-24; no tap and no hold).
+    /// The button under the disclaimer: the attest screen comes up and asks to approve Android on, the person's handle typed there (owner, 2026-11-24; no tap and no hold; nothing locks since 2026-12-08).
     AndroidAgree,
     /// The disclaimer in full (owner, 2026-11-01, android_behind_attestation; the one place "phone" is right, it names what is lost). Three paragraphs. Its number is kernel service.rs `DISCLAIMER_VERSION`: a changed text gets the next one.
     AndroidDisclaimer,

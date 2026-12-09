@@ -6768,7 +6768,7 @@ impl Map {
         }
     }
 
-    /// Ask the kernel for an approve on the attest screen (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"): it keeps the request, locks the device at once and puts the attest screen up over everything, showing what is asked; the handle typed there applies exactly it. A request the kernel does not take is said on the console.
+    /// Ask the kernel for an approve on the attest screen (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"): it keeps the request and puts the attest screen up over everything, showing what is asked, with nothing locked (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."; Back there, or the approve, leaves the person on this page as they were); the handle typed there applies exactly it. A request the kernel does not take is said on the console.
     /// The fleet's other members as the Security page shows them (fgtw::security::Other), from the Fleet page's copy (fgtw op 6): the map holds the first 8 bytes of each key, which is all a revoke's approve names (seven of them, ahau_core::approve::device_arg); the rest are zero.
     fn sec_others(&self) -> ([fgtw::security::Other; 16], usize) {
         let mut o = [fgtw::security::Other { key: [0; 32], revoked: false }; 16];
@@ -6817,7 +6817,7 @@ impl Map {
         Some((fgtw::security::Status { act, phase }, name))
     }
 
-    /// A press on the Security page, through fgtw::security's page (the same one Photon's draws): a lock at once, an identity act as the approve on the attest screen (the device locks at once; the handle typed there applies exactly this act). The kernel carries the approve across the lock and the identity service the act, so the page's own state keeps no act asked (the line comes back from op 41).
+    /// A press on the Security page, through fgtw::security's page (the same one Photon's draws): a lock at once, an identity act as the approve on the attest screen (which comes up over this page with nothing locked, since 2026-12-08; the handle typed there applies exactly this act, and Back there leaves the page as it was). The kernel holds the approve and the identity service carries out the act, so the page's own state keeps no act asked (the line comes back from op 41).
     fn sec_press(&mut self, c: Choice) {
         let (others, n) = self.sec_others();
         let rows = fgtw::security::rows(&self.sec_facts(&others[..n]));
@@ -7770,7 +7770,7 @@ impl Map {
                         set(self, ferros_sys::PREF_HELM, if on { was | bit } else { was & !bit });
                     }
                     Some(Choice::ProxWake) => set(self, ferros_sys::PREF_PROX_WAKE, (ferros_sys::pref(ferros_sys::PREF_PROX_WAKE) != 1) as u8),
-                    // On and off by an approve on the attest screen (owner, 2026-11-24: "it should immediately lock the device anyways and drop to the attest screen, pending success to apply the setting"): the device locks at once and the attest screen asks for the handle; the kernel turns it over itself at that unlock, and refuses this page's plain set of it. The checkbox follows the setting as it changes.
+                    // On and off by an approve on the attest screen (owner, 2026-11-24: "it should immediately lock the device anyways and drop to the attest screen, pending success to apply the setting"): the attest screen comes up and asks for the handle (the lock at the ask ended on 2026-12-08, owner: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."); the kernel turns it over itself once the handle typed is the person's, and refuses this page's plain set of it. The checkbox follows the setting as it changes.
                     Some(Choice::UnlockAtBoot) => {
                         let on = ferros_sys::pref(ferros_sys::PREF_UNLOCK_AT_BOOT) == 1;
                         self.approve_ask(if on { ahau_core::approve::ATTEST_AT_BOOT_OFF } else { ahau_core::approve::ATTEST_AT_BOOT_ON }, 0);
@@ -7825,7 +7825,7 @@ impl Map {
                     }
                     // Remove this device: the first tap shows what goes with it, the second starts the departure (the words then show here).
                     // Adding a device (payloads/fgtw ops 8, 10, 12, 15): the flow opened and closed, a nearby device picked, a pick confirmed, the keyboard asked for the newcomer's words (1) or a leaver's (2), which the attest screen (ahau) hosts.
-                    // The flow opened and closed thru the one state the main loop tells fgtw (`FLEET_PAGE`, op 8 from `fleet_page_thread` alone), so it is open only while the page is on the glass: "bind device" asks for an approve on the attest screen (the device locks at once), and the main loop lifts the visit's hold once it is approved (`fleet_bind_asked`); Close (Done) holds it closed. No on a selected device is op 8 [1] itself (fgtw drops the pick; the flow, open, stays open).
+                    // The flow opened and closed thru the one state the main loop tells fgtw (`FLEET_PAGE`, op 8 from `fleet_page_thread` alone), so it is open only while the page is on the glass: "bind device" asks for an approve on the attest screen (nothing locks), and the main loop lifts the visit's hold once it is approved (`fleet_bind_asked`); Close (Done) holds it closed. No on a selected device is op 8 [1] itself (fgtw drops the pick; the flow, open, stays open).
                     Some(Choice::FleetAdd) if self.fleet.add == 3 => self.fleet.add_op(cap(self.grants, S_FGTW), &[8, 1]),
                     Some(Choice::FleetAdd) => {
                         self.fleet_bind_asked = true;
@@ -7853,17 +7853,17 @@ impl Map {
                         self.draw();
                         self.fleet.add_op(cap(self.grants, S_FGTW), &[14, 0]);
                     }
-                    // Device remote control: an approve on the attest screen either way (the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"); the device locks at once, and the kernel applies it once the attest settles.
+                    // Device remote control: an approve on the attest screen either way (the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"); the approve's screen comes up over this page, nothing locked, and the kernel applies it once the attest settles.
                     Some(Choice::RemoteControl(on)) => self.approve_ask(if on { ahau_core::approve::REMOTE_CONTROL_ON } else { ahau_core::approve::REMOTE_CONTROL_OFF }, 0),
                     Some(Choice::DeckSync) => {
                         let on = self.fleet.deck.is_some_and(|h| h.0);
                         self.fleet.add_op(cap(self.grants, S_FGTW), &[18, !on as u8]);
                     }
-                    // Remove this device (owner, 2026-11-22: "press remove, type the handle, press unbind"; 2026-11-24: approved on the attest screen itself; docs/AUTH.md "Remove this device"): the device locks at once, the handle typed on the attest screen approves it, and the attest screen has the identity service tell the fleet, then the kernel erase this identity's data here and power off (payloads/fgtw remove.rs). No second tap: the approve is the confirmation.
+                    // Remove this device (owner, 2026-11-22: "press remove, type the handle, press unbind"; 2026-11-24: approved on the attest screen itself; docs/AUTH.md "Remove this device"): the approve's screen comes up (nothing locks; Back there gives it up), the handle typed on it approves it, and the attest screen has the identity service tell the fleet, then the kernel erase this identity's data here and power off (payloads/fgtw remove.rs). No second tap: the approve is the confirmation.
                     Some(Choice::FleetRemove) => self.approve_ask(ahau_core::approve::REMOVE_DEVICE, 0),
                     // The Security page (fgtw::security): its press against the rows as drawn; a lock is carried out at once (SYS_UNLOCK op 21), every other act asks for the approve on the attest screen, whose outcome the identity service reports (op 41).
                     Some(c @ (Choice::SecLock | Choice::SecRevoke(_) | Choice::SecReinstate(_) | Choice::SecShred | Choice::SecUnbind)) => self.sec_press(c),
-                    // "Allow unlocking": the approve asked (the device locks at once and the attest screen says what is asked); the kernel applies it itself at the approve's unlock, so nothing is held for the map to take (ahau_core::approve::Request::kernel), and the page follows op 23 in the main loop.
+                    // "Allow unlocking": the approve asked (the attest screen comes up and says what is asked, nothing locked); the kernel applies it itself as the approve settles, so nothing is held for the map to take (ahau_core::approve::Request::kernel), and the page follows op 23 in the main loop.
                     Some(Choice::AllowUnlocking(v)) => self.approve_ask(ahau_core::approve::ALLOW_UNLOCK, v as u64),
                     // The system update (the About page): the stower fetches (it serves once a person has attested), the approve names the checked image, the restart is the kernel's once the image is written.
                     Some(Choice::UpdateFetch) => {
@@ -8889,7 +8889,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.fleet_hold = true;
             map.fleet_bind_asked = false;
         }
-        // "bind device" approved: the flow opens once the identity service holds the identity as a member again (the lock wiped its add machine), told to it as any opening is; it takes the approval from the kernel as it opens the flow (payloads/fgtw add.rs `add_page`). Looked at only while one is asked, never on a timer.
+        // "bind device" approved: the flow opens once the identity service holds the identity as a member (it does all along since 2026-12-08, an approve locking nothing; after an approve on a device locked meanwhile, once it holds it again), told to it as any opening is; it takes the approval from the kernel as it opens the flow (payloads/fgtw add.rs `add_page`). Looked at only while one is asked, never on a timer.
         if map.fleet_bind_asked {
             match ferros_sys::approve::held(cap(map.grants, S_SETTINGS), ahau_core::approve::FLEET_ADD) {
                 ferros_sys::approve::Taken::Approved(_) if map.fleet.state == Some(3) => {
@@ -9204,8 +9204,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let t_loop = now();
         let swipe = option_env!("FERROS_MAP_START") == Some("swipe");
         let pick = option_env!("FERROS_MAP_START") == Some("picker");
-        // A person present (fact 83): read once a pass, for the touches and the Deck button below.
-        let present = ferros_sys::facts().0[83] == 2;
+        // A person present (fact 83) with no request waiting on the approve's screen over them (fact 91): read once a pass, for the touches and the Deck button below.
+        // Since 2026-12-08 an approve locks nothing (owner: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."), so the person is present under the approve's screen; the deck is as blind and as quiet under it as it was under the lock.
+        let present = ferros_sys::facts().glass_is_the_persons();
         let n = if matches!(option_env!("FERROS_MAP_START"), Some("drag") | Some("crowd") | Some("swipe") | Some("picker")) && synth < 192 && now().wrapping_sub(map_start) > 2 * freq() {
             synth += 1;
             if synth == 2 {
@@ -9255,13 +9256,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 13
             }
         } else if ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) == 1 || !present {
-            // Nobody present (the audit of 2026-11-24): an approve locks the device with the deck still running under the attest screen, which reads the same glass; a touch there is the attest screen's alone, so the deck takes none (until then a tap on the attest screen also reached the deck, its settings and the quick row under it, and a radio circle tapped switched twice).
+            // Nobody present, or an approve's screen over the person (the audit of 2026-11-24): the deck runs on under the attest screen, which reads the same glass; a touch there is the attest screen's alone, so the deck takes none (until then a tap on the attest screen also reached the deck, its settings and the quick row under it, and a radio circle tapped switched twice).
             0
         } else {
             call(touch, &[1], &mut r) as usize
         };
         let touch_us = ferros_sys::us_since(t_loop);
-        // The person came or went (an approve's lock, its unlock): the Deck button's note follows (notes.rs `notes_view`, nothing while nobody is present).
+        // The person came or went, or an approve's screen came over them or left (a lock, an unlock, an ask, its approve or its Back): the Deck button's note follows (notes.rs `notes_view`, nothing while nobody is present).
         if present != present_seen {
             present_seen = present;
             map.notes_view();

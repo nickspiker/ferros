@@ -311,12 +311,12 @@ impl Readers {
         true
     }
     /// Every call held whose reader has records waiting, answered with that reader's own (ring.rs `read`), its cursor moved on. Two calls of one reader (two threads of a process) take turns: the second waits for the next event.
-    /// A kist's call is not answered while nobody is present: it stays held, never answered empty (an empty answer would only bring its call straight back), and its cursor is moved to the newest record, so it never reads what was touched meanwhile (the attest screen's keyboard). A reply to a caller that has ended fails in the kernel and is dropped with the rest.
+    /// A kist's call is not answered while nobody is present, nor while a request waits on the approve's screen over a person present (`Facts::glass_is_the_persons`; since 2026-12-08 an approve locks nothing, and the handle is typed on that screen all the same): it stays held, never answered empty (an empty answer would only bring its call straight back), and its cursor is moved to the newest record, so it never reads what was touched meanwhile (the attest screen's keyboard). A reply to a caller that has ended fails in the kernel and is dropped with the rest.
     fn answer(&mut self, ring: &Ring, out: &mut [u8]) {
         if self.held.is_empty() {
             return;
         }
-        let present = ferros_sys::facts().0[83] == 2;
+        let present = ferros_sys::facts().glass_is_the_persons();
         let list = &mut self.list;
         self.held.retain(|h| {
             // A held call's reader is never dropped (`cursor`): a missing one is a bug here, and panics.
@@ -473,9 +473,9 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         readers.answer(&t.ring, &mut out);
         // Then any client waiting. `recv` polls, so the loop never blocks and the table keeps moving.
         let n = recv(cap(grants, S_TOUCH), &mut msg, &mut token, true);
-        // A kist reads no contacts while nobody is present (the audit of 2026-11-24): an approve locks the device with the kists still running under the attest screen, and every kist holds this endpoint (the implicit set), so one could otherwise read where the handle is typed on the attest screen's keyboard. Answered as an empty glass, the changes left for the system's readers; asked of the kernel only for a kist's call (SYS_CALLER, then fact 83). A call the kernel cannot name (no SYS_CALLER) is served as before: the attest screen itself must never go blind.
+        // A kist reads no contacts while nobody is present (the audit of 2026-11-24), nor while a request waits on the approve's screen over a person present (`Facts::glass_is_the_persons`): the kists run on under the attest screen, and every kist holds this endpoint (the implicit set), so one could otherwise read where the handle is typed on the attest screen's keyboard. Until 2026-12-08 an approve locked the device and "nobody present" covered both; since then the person stays present thru an approve (owner: "So back button needs to actually go back"), and the kernel says that one waits (fact 91). Answered as an empty glass, the changes left for the system's readers; asked of the kernel only for a kist's call (SYS_CALLER, then fact 83). A call the kernel cannot name (no SYS_CALLER) is served as before: the attest screen itself must never go blind.
         let got = n != NOTHING && n != 0;
-        let blind = got && matches!(msg[0], 0 | 1) && ferros_sys::caller(&token).is_some_and(|h| h & ferros_sys::CALLER_KIST != 0) && ferros_sys::facts().0[83] != 2;
+        let blind = got && matches!(msg[0], 0 | 1) && ferros_sys::caller(&token).is_some_and(|h| h & ferros_sys::CALLER_KIST != 0) && !ferros_sys::facts().glass_is_the_persons();
         if got && msg[0] == 0 {
             let (id, kist) = reader_of(&token);
             // WHY the length: a one-byte `[0]` leaves the buffer's second byte as the last message wrote it, which is no word of this caller's.

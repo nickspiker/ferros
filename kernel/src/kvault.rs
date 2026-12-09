@@ -944,6 +944,17 @@ impl KVault {
         Ok(same)
     }
 
+    /// An approve's try by a handle typed while the person is present (ahau_core::approve `Try::Compare`; owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."): whether `typed` is the seed of the person present, compared in registers (`retype_matches`), with nothing locked and nothing unlocked whichever way it comes out.
+    /// `keep`: the approve of attest at boot on, where a seed that is the person's is kept for the next boot (`keep_seed`), as the approve's unlock kept it until 2026-12-08; a seed that is not theirs is never kept.
+    /// `Locked` while nobody is present.
+    pub fn approve_typed(&mut self, typed: &[u8; 32], keep: bool) -> Result<bool, KvError> {
+        let same = self.retype_matches(typed)?;
+        if same && keep {
+            self.keep_seed(typed)?;
+        }
+        Ok(same)
+    }
+
     /// Whether the person key is held (a person present and their identity service has handed it in).
     pub fn person_held(&self) -> bool {
         self.id.as_ref().is_some_and(|k| k.person.is_some())
@@ -1364,6 +1375,24 @@ impl KVault {
         }
         self.remove_addr(TAGS, &id)?;
         Ok(1)
+    }
+
+    /// An approve's try by a tag while the person is present (ahau_core::approve `Try::Compare`): the record kept under the tag's id opened with its seal key, and its seed compared in registers with the person present's (`retype_matches`), nothing locked and nothing unlocked.
+    /// The seed when it is theirs, for the attest screen to hand on as `tag_unlock` returns it; None for a tag kept for nothing here, a record that does not open, or one that opens to another seed (one refusal, no detail).
+    /// A tag keeps no seed for unlock at boot. `Locked` while nobody is present.
+    pub fn tag_approves(&mut self, uid: &[u8]) -> Result<Option<[u8; 32]>, KvError> {
+        self.id_keys()?;
+        let (id, mut key) = self.tag_keys(uid)?;
+        let opened = self.tag_open(&id, &key);
+        crate::keys::wipe_to_dram(&mut key);
+        let Some(mut seed) = opened? else { return Ok(None) };
+        match self.retype_matches(&seed) {
+            Ok(true) => Ok(Some(seed)),
+            other => {
+                crate::keys::wipe_to_dram(&mut seed);
+                other.map(|_| None)
+            }
+        }
     }
 
     /// Unlock by tag (the attest screen, AUTH.md): the record kept under the tag's id opened with its seal key, and its seed unlocked exactly as a typed handle's is (`unlock`, the same binding rule: a bound device opens only its own identity). The seed is returned for the attest screen to hand to the identity service, as it would the one it derived. `Open` for a tag kept for nothing here or a record that does not open (one refusal, no detail).

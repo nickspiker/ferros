@@ -895,9 +895,10 @@ struct Ahau {
     dev_name: ([u8; 48], usize),
     /// While joining: the person asked to see the pairing words ("Not in range?"). Hidden by default (owner, 2026-11-22); forgotten when the screen leaves the join.
     words_open: bool,
-    /// Attest to approve (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"): the request the kernel holds while the device is locked, read once as the screen starts. While it is set the entry's button says Approve, the only one; the handle typed unlocks and the kernel applies exactly that change.
+    /// Attest to approve (owner, 2026-11-24; ahau_core::approve; docs/AUTH.md "Approve on the attest screen"): the request the kernel holds, read once as the screen starts. While it is set the entry's button says Approve, the only one; the handle typed approves and the kernel applies exactly that change.
+    /// The person is present while it waits (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."; until then the ask locked the device): this screen is over what they were doing, the kernel compares the handle typed with theirs and locks nothing, and at Back or a good approve the screen leaves the glass to what was under it (`approve_goes`), as it leaves after any attest (`host_words`).
     /// A failed try (a wrong handle, a tag that does not open) leaves it set and the kernel's request waiting: the screen still says Approve with the approve's words, for any number of tries, nothing counted and nothing timed (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel. just back should cancel. Approve should be the dominant button that gives infinite tries and no timers for entering the correct handle."; ahau_core::approve `after_try`).
-    /// The helm's Back at the entry cancels it (`go_back`, SYS_UNLOCK op 31): nothing applied, the plain attest screen, the device still locked.
+    /// The helm's Back at the entry cancels it (`go_back`, SYS_UNLOCK op 31): nothing applied, and the screen goes; only on a device locked meanwhile is it the plain attest screen after.
     approve: Option<ahau_core::approve::Request>,
     /// The removal's seed and proof, from the handle typed at its approve, held only until the identity service is asked (`remove_go`), then wiped.
     remove_keys: Option<([u8; 32], [u8; 32])>,
@@ -1112,13 +1113,19 @@ impl Ahau {
 
     /// Back to the entry: the pending roots stay (the client keeps at them); the same handle resumes, another replaces them. Back from a confirmed join withdraws it (fgtw op 32 [0]): the binding request is dropped and the radios stop.
     fn go_back(&mut self) {
-        // An approve waiting at the entry: Back cancels it (owner, 2026-12-08: "just back should cancel"). The kernel drops the request (SYS_UNLOCK op 31) with nothing applied and nothing unlocked, and the screen is the plain attest screen, what was typed left in its box.
+        // An approve waiting at the entry: Back cancels it (owner, 2026-12-08: "just back should cancel"). The kernel drops the request (SYS_UNLOCK op 31) with nothing applied, nothing locked and nothing unlocked.
+        // The person was present all along, so the screen goes and they are where they were (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."). Only on a device locked meanwhile, or with the identity service holding no roots, is it the plain attest screen after, what was typed left in its box.
         // A kernel before 2026-12-08 has no op 31 and answers no: its request still waits, so the screen stays the approve's and the next good attest approves, as that kernel would do whatever this screen said.
         if ahau_core::approve::back_cancels(self.approve, self.mode == Mode::Fresh) {
+            let present = ferros_sys::identity_unlocked(cap(self.grants, S_UNLOCK)) == Some(true);
             if ferros_sys::approve::cancel(cap(self.grants, S_UNLOCK)) || ferros_sys::approve::pending(cap(self.grants, S_UNLOCK)).is_none() {
                 self.approve = None;
                 self.denied.set(false);
-                console(self.grants, b"ahau: the approve cancelled (back); nothing applied, the device stays locked\n");
+                if self.approve_goes(present) {
+                    console(self.grants, b"ahau: the approve cancelled (back); nothing applied, the person is present as they were: the screen goes\n");
+                    self.host_words()
+                }
+                console(self.grants, b"ahau: the approve cancelled (back); nothing applied; the device is locked (or the identity service holds no roots): the plain attest screen\n");
                 self.all();
             } else {
                 console(self.grants, b"ahau: back on the approve: the kernel did not cancel it (a kernel without op 31?); it still waits\n");
@@ -2624,8 +2631,10 @@ impl Ahau {
         };
         // The person's space (AUTH.md): unlocked from the seed at once; the memory-hard proof is the identity service's business (the public registry), not the unlock's. One identity per device: on a device its fleet has bound, the kernel opens only that identity's space, so an open space there is the device's own person and the screen goes now, the proof made behind it; another handle is refused. On a device not bound yet the look-up and the join run as before (closing on "the space is not empty" closed Brittany's screen before her join, 2026-10-31).
         if self.mode == Mode::Fresh {
-            // An approve waiting: the kernel applies its change at this unlock (or holds it for the process that carries it out) when it opens; when it does not, the request waits as it was and so does this screen's copy (ahau_core::approve `after_try`; owner, 2026-12-08: "if they type it wrong ... it shouldn't cancel").
+            // An approve waiting: the kernel applies its change at this try (or holds it for the process that carries it out) when the handle is the person's; when it is not, the request waits as it was and so does this screen's copy (ahau_core::approve `after_try`; owner, 2026-12-08: "if they type it wrong ... it shouldn't cancel").
+            // With the person present (asked before the try) the kernel compares and locks nothing, whichever way it comes out; `Opened` is then "the person's" and `Belongs` "not theirs".
             let approving = self.approve;
+            let present = approving.is_some() && ferros_sys::identity_unlocked(cap(self.grants, S_UNLOCK)) == Some(true);
             let tried = ferros_sys::unlock_identity(cap(self.grants, S_UNLOCK), &seed);
             self.approve = ahau_core::approve::after_try(approving, matches!(tried, ferros_sys::Unlock::Opened(_)));
             match tried {
@@ -2643,10 +2652,16 @@ impl Ahau {
                     self.remove_approved(&mut seed);
                     return;
                 }
-                // Opened on a bound device: this is the identity the device belongs to (and an approve's change is applied).
+                // Approved with the person present all along, and nothing of it for the identity service to take with the roots (ahau_core::approve `hands_roots`): the screen goes and they are where they were, the identity service and everything else as it was (owner, 2026-12-08: "So back button needs to actually go back").
+                ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| !r.hands_roots()) && self.approve_goes(present) => {
+                    scrub(&mut seed);
+                    console(self.grants, b"ahau: approved; the kernel applied it (or holds it for the process that carries it out); nothing was locked: the screen goes\n");
+                    self.host_words()
+                }
+                // Opened on a bound device: this is the identity the device belongs to (and an approve's change is applied). The roots go to the identity service, as after any attest: after an approve with the person present that is a revoke and a reinstatement alone (`hands_roots`).
                 ferros_sys::Unlock::Opened(_) if ferros_sys::identity_bound(cap(self.grants, S_UNLOCK)) == Some(true) => {
                     if approving.is_some() {
-                        console(self.grants, b"ahau: approved; the kernel applied it\n");
+                        console(self.grants, b"ahau: approved; the kernel applied it; the roots go to the identity service again\n");
                     }
                     self.unlocked_known(&mut seed)
                 }
@@ -2654,9 +2669,9 @@ impl Ahau {
                 ferros_sys::Unlock::Belongs => {
                     scrub(&mut seed);
                     console(self.grants, b"ahau: refused: the handle does not open this bound device\n");
-                    // A failed try at an approve (owner, 2026-11-24: "keep the user locked out if fail"; 2026-12-08: it does not cancel): nothing applied, the request still waits, and the screen is the approve's still: the button says Approve, the denial below stands on the status line until the next press, which puts the approve's words back (`prompt`).
+                    // A failed try at an approve (owner, 2026-12-08: it does not cancel): nothing applied, the request still waits, whoever was present still is, and the screen is the approve's still: the button says Approve, the denial below stands on the status line until the next press, which puts the approve's words back (`prompt`).
                     if approving.is_some() {
-                        console(self.grants, b"ahau: the approve's attest failed; nothing applied, the request still waits, the device stays locked\n");
+                        console(self.grants, if present { b"ahau: the approve's attest failed; nothing applied, the request still waits, the person stays present\n".as_slice() } else { b"ahau: the approve's attest failed; nothing applied, the request still waits, the device stays locked\n" });
                     }
                     // The handle stays as typed, the caret at its end (owner, 2026-11-11: "not have it clear the handle if you attest with a wrong letter, usually it's just one that needs fixed"): a handle is not a secret (owner, 2026-10-28), and the seed derived from it was never kept.
                     self.caret = self.len;
@@ -2736,6 +2751,8 @@ impl Ahau {
     fn tag_attest(&mut self, uid: &[u8]) -> bool {
         let mut seed = [0u8; 32];
         let approving = self.approve;
+        // As a typed handle's try (`attest`): with the person present the kernel compares the tag's seed with theirs and locks nothing.
+        let present = approving.is_some() && ferros_sys::identity_unlocked(cap(self.grants, S_UNLOCK)) == Some(true);
         let tried = ferros_sys::unlock_by_tag(cap(self.grants, S_UNLOCK), uid, &mut seed);
         self.approve = ahau_core::approve::after_try(approving, matches!(tried, ferros_sys::Unlock::Opened(_)));
         match tried {
@@ -2752,8 +2769,14 @@ impl Ahau {
                 self.remove_approved(&mut seed);
                 true
             }
+            // Approved by the tag with the person present all along: the screen goes, as after a typed handle (`attest`).
+            ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| !r.hands_roots()) && self.approve_goes(present) => {
+                scrub(&mut seed);
+                console(self.grants, b"ahau: approved by a kept tag; the kernel applied it (or holds it for the process that carries it out); nothing was locked: the screen goes\n");
+                self.host_words()
+            }
             ferros_sys::Unlock::Opened(_) if ferros_sys::identity_bound(cap(self.grants, S_UNLOCK)) == Some(true) => {
-                console(self.grants, if approving.is_some() { b"ahau: unlocked by a kept tag; approved, the kernel applied it\n".as_slice() } else { b"ahau: unlocked by a kept tag\n" });
+                console(self.grants, if approving.is_some() { b"ahau: approved by a kept tag; the kernel applied it; the roots go to the identity service again\n".as_slice() } else { b"ahau: unlocked by a kept tag\n" });
                 self.unlocked_known(&mut seed)
             }
             ferros_sys::Unlock::Opened(_) => {
@@ -2779,8 +2802,8 @@ impl Ahau {
         }
     }
 
-    /// The removal approved (owner, 2026-11-22 and 2026-11-24; docs/AUTH.md "Remove this device"): the handle typed at the approve unlocked the device, so its seed is the person's.
-    /// Its memory-hard proof (from the identity's space, or made now) and the seed go to the identity service as roots, as at any attest; once it holds the identity as a member again (the lock wiped what it held), it is asked to remove this device with them (fgtw op 33, `remove_go`), which tells the fleet and has the kernel erase this identity's data, with this approve held for it, and power off.
+    /// The removal approved (owner, 2026-11-22 and 2026-11-24; docs/AUTH.md "Remove this device"): the handle typed at the approve was compared with the person present's by the kernel (or unlocked a device locked meanwhile), so its seed is the person's.
+    /// Its memory-hard proof (from the identity's space, or made now) and the seed go to the identity service as roots, as at any attest; once it holds the identity as a member again (it takes roots handed to it afresh, forgetting what it held), it is asked to remove this device with them (fgtw op 33, `remove_go`), which tells the fleet and has the kernel erase this identity's data, with this approve held for it, and power off.
     /// The screen stays up meanwhile; back gives the removal up while it waits (nothing removed).
     fn remove_approved(&mut self, seed: &mut [u8; 32]) {
         self.wipe();
@@ -2907,6 +2930,12 @@ impl Ahau {
             console(self.grants, b"ahau: the wallpaper seed was not kept\n");
         }
         send_wallpaper(self.display, &ws);
+    }
+
+    /// Whether the approve's screen leaves the glass to what was under it once its request is settled or cancelled (ahau_core::approve `screen_goes`): `present`, a person was present before the try or the Back (so nothing was locked and nothing unlocked for it), and the identity service holds their roots (its state, asked now; it runs whenever a person is present).
+    /// Otherwise the screen stays for an attest: a device locked meanwhile, or a service with no roots, which the handle typed hands over (AUTH.md "Never stuck").
+    fn approve_goes(&self, present: bool) -> bool {
+        present && ahau_core::approve::screen_goes(present, service_state(self.grants))
     }
 
     /// A person this device knows: the screen closes now, then the handle proof is made behind it and the roots go to the identity service (fgtw) (made again until it takes them: it starts once the space is open), then this process ends.
@@ -3892,6 +3921,16 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     if unlocked && bound_now && !at_boot {
         console(grants, b"ahau: unlocked and bound, but the identity service holds no roots: the attest screen, so the handle typed hands them over\n");
     }
+    // An approve waiting (attest to approve; ahau_core::approve): the kernel holds the request and started this screen again for it (SYS_UNLOCK op 16). Only on a bound device: anything else is no approve.
+    // The person is present while it waits (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."; until then the ask locked, and this read it only while locked): the screen comes up over what they were doing, with their wallpaper and everything else left as it is, and goes again at Back or a good approve.
+    let approve = if bound_now { ferros_sys::approve::pending(cap(grants, S_UNLOCK)).and_then(ahau_core::approve::Request::from_word) } else { None };
+    if let Some(r) = approve {
+        let mut l = Line::new();
+        let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: an approve waits (kind A#{}, A#{}), the person {}: the button says approve\n", r.kind, r.arg, if unlocked { "present, nothing locked" } else { "not present, the device locked" }));
+        console(grants, l.as_bytes());
+    }
+    // No screen only with none waiting.
+    let at_boot = at_boot && approve.is_none();
     if at_boot {
         console(grants, b"ahau: the identity was unlocked at boot; no attest screen\n");
         // The person's wallpaper from the seed kept when they last typed their handle (`wallpaper`).
@@ -3900,13 +3939,6 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         }
     }
     let mode = Mode::Fresh;
-    // An approve waiting (attest to approve; ahau_core::approve): the kernel holds the request while the device is locked, and started this screen again for it (SYS_UNLOCK op 16). Only while locked on a bound device: anything else is no approve.
-    let approve = if !unlocked && bound_now { ferros_sys::approve::pending(cap(grants, S_UNLOCK)).and_then(ahau_core::approve::Request::from_word) } else { None };
-    if let Some(r) = approve {
-        let mut l = Line::new();
-        let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: an approve waits (kind A#{}, A#{}): the button says approve\n", r.kind, r.arg));
-        console(grants, l.as_bytes());
-    }
     let mut kb = Keyboard::new(w, ferros_sys::active_circle(w, h));
     fit_bar(cap(grants, S_DISPLAY), &mut kb);
     // The bar's words in the person's language (the left key clears what is typed); the board cache follows them (`board_key`).
@@ -3967,6 +3999,8 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     // A finger on one of the system's places (op 41): which (bit 7 once it moved: no longer a tap), where it landed, whether it acted; whether this touch's landing was asked about yet.
     let mut orb: Option<(u8, i64, i64, bool)> = None;
     let mut orb_asked = false;
+    // The helm's Back swiped inward over an approve: its cancel is done at the lift.
+    let mut back_at_lift = false;
     // Whether this touch's landing was looked at for the network page's rows and buttons.
     let mut press_asked = false;
     // The key typed at its press (COMMIT_AT_PRESS), whose tap at the lift is then only its letting go.
@@ -4104,6 +4138,8 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                         }
                         match what & 0x7F {
                             1 => a.net_pull(),
+                            // An approve's cancel waits for the lift: the screen may go with it (`go_back`), and a finger still down as it went would land on whatever is under the screen, which reads the same glass (the deck takes it as a press of its own, and Back would step two things back).
+                            9 if ahau_core::approve::back_cancels(a.approve, a.mode == Mode::Fresh) => back_at_lift = true,
                             9 if a.can_go_back() => a.go_back(),
                             // The other radios have no page before attest.
                             _ => {}
@@ -4123,6 +4159,14 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         }
         if k == 0 {
             match orb {
+                // The back corner swiped inward over an approve, now let go: its cancel (above).
+                _ if back_at_lift => {
+                    back_at_lift = false;
+                    if a.can_go_back() {
+                        a.go_back();
+                        a.show();
+                    }
+                }
                 // The back corner tapped still: back.
                 Some((9, _, _, false)) if a.can_go_back() => {
                     a.go_back();

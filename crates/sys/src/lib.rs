@@ -2038,7 +2038,15 @@ pub fn pet() {
 }
 
 /// The device's plain facts, for its dashboard (kernel SYS_FACTS); `None` where a fact is not known.
-pub struct Facts(pub [u64; 91]);
+pub struct Facts(pub [u64; 92]);
+
+impl Facts {
+    /// Whether the glass is the person's own to use: a person is present (fact 83) and no request waits on the approve's screen over them (fact 91; unknown from a kernel before 2026-12-08, which locked at the ask, so fact 83 said it all).
+    /// Since 2026-12-08 the person stays present while an approve waits (owner: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."), and the handle is typed on that screen with every process still running under it. What must not act under it reads this, where it read fact 83 alone: the touch driver gives a kist no contacts (it could otherwise read where the handle is typed), the deck takes no touch and shows no note (the audit of 2026-11-24).
+    pub fn glass_is_the_persons(&self) -> bool {
+        self.0[83] == 2 && self.0[91] != 2
+    }
+}
 
 /// The bootloader's lock state (`Facts::boot_lock`; FLASHER.md step 7: re-locking ends setup, leaving it unlocked is the person's known choice).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2547,8 +2555,8 @@ pub fn light(buf: &mut [i32]) -> (u64, u32, u32, usize) {
 
 /// Read the facts now.
 pub fn facts() -> Facts {
-    // Unknown (all ones) where a kernel from before writes fewer facts than this build reads (88 before 2026-11-17, 90 before 2026-11-26).
-    let mut b = [0xFFu8; 728];
+    // Unknown (all ones) where a kernel from before writes fewer facts than this build reads (88 before 2026-11-17, 90 before 2026-11-26, 91 before 2026-12-08).
+    let mut b = [0xFFu8; 736];
     // Thru a mutable pointer: the kernel writes the buffer, and an immutable one may be read as the constant it was made.
     svc(nr::FACTS, off(b.as_mut_ptr()), b.len() as u64, 0, 0, 0);
     Facts(core::array::from_fn(|i| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap())))
@@ -3883,14 +3891,14 @@ pub fn remove_device(cap: u64, buf: &mut [u8], len: usize) -> Option<u64> {
 pub mod approve {
     use super::{nr, svc, ERR, NOTHING};
 
-    /// Ask for a change to be approved (SYS_UNLOCK op 16, the Settings right, never a kist): the kernel keeps the request, locks the identity at once (its keys dropped, as any lock), and starts the attest screen again over everything, which shows what is asked.
-    /// The person's handle typed there unlocks and the kernel applies exactly that change; a failed attest (a wrong handle, a tag that does not open) leaves the device locked with nothing applied and the request still waiting, for any number of tries (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel. just back should cancel."). The attest screen's Back drops it (`cancel`).
+    /// Ask for a change to be approved (SYS_UNLOCK op 16, the Settings right, never a kist): the kernel keeps the request and starts the attest screen again over everything, which shows what is asked. Nothing is locked (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."; until then the identity was locked at once): the person stays present and every process runs on under the screen.
+    /// The person's handle typed there is compared with theirs and the kernel applies exactly that change; a failed try (a wrong handle, a tag that is not theirs) leaves nothing applied and the request still waiting, for any number of tries (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel. just back should cancel."). The attest screen's Back drops it (`cancel`). Either way the screen then leaves the glass to what was under it.
     /// True when asked; false when refused (nobody present, the device not bound, a request the kernel does not take, no right).
     pub fn ask(settings: u64, word: u64) -> bool {
         svc(nr::UNLOCK, settings, 16, word, 0, 0) == 0
     }
 
-    /// Lock now (SYS_UNLOCK op 21, the Settings right, never a kist; fgtw::security, the Security page): the identity locked at once and the attest screen started again, as an ask does, with nothing asked. It only tightens, so it needs no approve.
+    /// Lock now (SYS_UNLOCK op 21, the Settings right, never a kist; fgtw::security, the Security page): the identity locked at once and the attest screen started again. It only tightens, so it needs no approve.
     /// True when locked; false when nobody is present or the right is missing (a kernel before 2026-11-24 refuses it too).
     pub fn lock(settings: u64) -> bool {
         svc(nr::UNLOCK, settings, 21, 0, 0, 0) == 0
@@ -3914,7 +3922,7 @@ pub mod approve {
         }
     }
 
-    /// Cancel the request waiting on the attest screen (SYS_UNLOCK op 31, the Unlock right, never a kist: the attest screen's Back; owner, 2026-12-08: "just back should cancel"): the kernel drops it, nothing applied, the device locked as it was.
+    /// Cancel the request waiting on the attest screen (SYS_UNLOCK op 31, the Unlock right, never a kist: the attest screen's Back; owner, 2026-12-08: "just back should cancel"): the kernel drops it, nothing applied, and no lock changes: a person present stays present and the screen leaves the glass to what was under it (until 2026-12-08 an ask had locked, and Back left the plain attest screen).
     /// True when one waited and was dropped; false when none waited or the right is missing (a kernel before 2026-12-08 refuses it too, and its request then waits as before).
     pub fn cancel(unlock: u64) -> bool {
         svc(nr::UNLOCK, unlock, 31, 0, 0, 0) == 1
@@ -3950,7 +3958,7 @@ pub mod approve {
         Approved(u64),
         /// Asked and waiting on the attest screen.
         Waiting,
-        /// Neither: never asked, cancelled with Back on the attest screen, or gone with a lock.
+        /// Neither: never asked, cancelled with Back on the attest screen, or gone with a lock or a later ask.
         No,
     }
 

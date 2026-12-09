@@ -305,10 +305,11 @@ fn update_op(op: ferros_cable::Op, which: Option<u8>, rest: &[u8]) -> Option<Vec
             }
         }
         (Exec, Some(10)) => match crate::process::with_lock(|| match crate::update::ready_arg() {
-            Some(arg) => ahau_core::approve::Request::new(ahau_core::approve::UPDATE, arg).ok_or("no request of that number").and_then(crate::process::approve_ask_belled),
+            Some(arg) => ahau_core::approve::Request::new(ahau_core::approve::UPDATE, arg).ok_or("no request of that number").and_then(crate::process::approve_ask),
             None => Err("no checked update waits for an approve (read its state: Read [11])"),
         }) {
-            Ok(()) => say(DONE, "asked: the device locks and its attest screen asks to approve the update; the write and the switch follow the attest"),
+            // An ask locks nothing (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."); until then these words said "the device locks".
+            Ok(()) => say(DONE, "asked: the device's approve screen comes up over what is on its glass and asks to approve the update (nothing locks; Back on it cancels); the write and the switch follow the approve"),
             Err(why) => say(REFUSED, why),
         },
         (Read, Some(11)) => {

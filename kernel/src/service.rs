@@ -1206,6 +1206,21 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
             }
             Ok(0)
         }
+        // 23 and 24: an approve's try by a handle typed while the person is present (process.rs SYS_UNLOCK op 1 with a request waiting; ahau_core::approve `Try::Compare`; owner, 2026-12-08: "So back button needs to actually go back"): `seed` compared with the person present's in registers (kvault `approve_typed`, the compare of op 18), nothing locked and nothing unlocked. 24 is the approve of attest at boot on: a seed that is theirs is kept for the next boot, as op 20's unlock kept it. The identity's entry count as op 1 answers when it is theirs, NOTHING when it is not (as op 1 refuses another identity's handle on a bound device); Err while nobody is present or the seed could not be kept.
+        (23 | 24, Some(s)) => match st.approve_typed(s, op == 24) {
+            Ok(true) => {
+                crate::flashlog::line(if op == 24 { "approve: the handle typed is the person present's (compared in registers); its seed kept for attest at boot; nothing locked" } else { "approve: the handle typed is the person present's (compared in registers); nothing locked" });
+                Ok(st.identity_entries() as u64)
+            }
+            Ok(false) => {
+                crate::flashlog::line("approve: the handle typed is not the person present's; nothing locked, the person stays present");
+                Ok(crate::process::NOTHING)
+            }
+            Err(e) => {
+                crate::flashlog::line(&alloc::format!("approve: the handle typed could not be taken ({e:?}); nothing locked"));
+                Err(())
+            }
+        },
         // 18: whether `seed` (a handle typed again just now) is the person present's (`retype_matches`, compared in registers): 1 it is, 0 it is not; Err while nobody is present. Nothing written. The first step of a removal (process.rs op 15).
         (18, Some(s)) => st.retype_matches(s).map(|m| m as u64).map_err(|_| ()),
         // 4 an unbind the fleet consented to (process.rs op 4, with the person's approve held) and a shred (op 15's shred bit), each then restarting at the attest screen; 19 an unbind carried out by op 15 (the handle typed again matched, the approve held), then the power off (`RELEASE_OFF`). Each is gated in process.rs; here the act itself: the secret renewed (`renew`: the identity locked, its keys wiped from memory, one write), nothing deleted and nothing dropped (owner, 2026-11-24: "Sand on a beach my friend."). Until 2026-11-24 this deleted every identity entry and sent the vault process a drop of every domain of the person's.
@@ -1280,6 +1295,7 @@ pub(crate) fn alias(developer: &[u8; 32], option: &[u8; 32]) -> Option<[u8; 32]>
 /// Attest with a tag (AUTH.md; SYS_UNLOCK ops 6-9, process.rs `tag_syscall`). The flash log names a tag only by the start of its id (a keyed hash of its UID, kvault `TAG_ID_CONTEXT`), never by its UID.
 /// An unlock by a tag rings the identity's bell after it, as `store_unlock` does (keeping, forgetting and listing tags change no state it carries).
 fn store_tag(op: crate::process::TagOp) -> Result<u64, ()> {
+    // An approve's compare (`TagOp::Approve`) locks and unlocks nothing: no state the bell carries changes.
     let unlock = matches!(op, crate::process::TagOp::Unlock(..));
     let r = vault(|| store_tag_held(op));
     if unlock {
@@ -1303,6 +1319,22 @@ fn store_tag_held(op: crate::process::TagOp) -> Result<u64, ()> {
             }
             Err(e) => {
                 crate::flashlog::line(&alloc::format!("tag refused ({e:?})"));
+                Err(())
+            }
+        },
+        // An approve's try by a tag while the person is present (process.rs SYS_UNLOCK op 6 with a request waiting): compared, nothing locked and nothing unlocked (kvault `tag_approves`). One refusal for every tag that is not the person present's.
+        TagOp::Approve(uid, out) => match st.tag_approves(uid) {
+            Ok(Some(seed)) => {
+                *out = seed;
+                crate::flashlog::line("approve: the tag held is the person present's (compared in registers); nothing locked");
+                Ok(st.identity_entries() as u64)
+            }
+            Ok(None) => {
+                crate::flashlog::line("approve: the tag held is not the person present's; nothing locked, the person stays present");
+                Err(())
+            }
+            Err(e) => {
+                crate::flashlog::line(&alloc::format!("approve: the tag held could not be taken ({e:?}); nothing locked"));
                 Err(())
             }
         },
@@ -2147,6 +2179,8 @@ fn facts() -> [u64; crate::process::FACT_COUNT] {
     v[32] = crate::process::named_alive_locked(&[b"modem", b"pcie1", b"bt", b"nfc", b"gps", b"ip"]);
     // 83: whether a person is present (an identity unlocked: 2 yes, 1 no; kvault PERSON), so the radios' drivers can refuse what only a person may start while locked (AUTH.md "Radios while locked").
     v[83] = 1 + crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) as u64;
+    // 91: whether a request waits on the approve's screen (2 yes, 1 no; process.rs `APPROVAL`). Since 2026-12-08 the person stays present while one waits (fact 83 stays 2), so what must not act under that screen while the handle is typed on it reads this beside 83: the touch driver gives a kist no contacts, the deck takes no touch and shows no note (the audit of 2026-11-24, which the lock at the ask answered until then).
+    v[91] = 1 + crate::process::approve_waits() as u64;
     // 85: GPS's claims (process.rs GPS_CLAIMS, SYS_CLAIM): bits 0-15 how many processes are using it now, bits 16 and up a count of every change. The console draws satellites only while the driver runs, which is while this is not zero; the settings pages read who is using it again when it moves.
     v[85] = crate::process::GPS_CLAIMS.load(core::sync::atomic::Ordering::Acquire);
     // 90: the rights in use as the privacy indicators show them (process.rs USES, ferros_sys::uses; the owner, 2026-11-26): bits 0-7 lit now (camera, microphones, fine location, nearby, motion, screen), bits 8-15 used since the person last looked and not lit now, bits 16 and up a count of every change. The kernel's own marks and the claims, never a kist's word.
@@ -3619,12 +3653,13 @@ pub fn run(mut b: Boot) -> ! {
         }
         // The kept processes that died by a panic or a fault (process.rs `KEPT`, `crash_answer`; owner, 2026-11-21, after the deck panicked on the Pro and nothing answered a touch until the bridge restarted it): each started again at once from its capsule, as `diag restart` does, in `KEPT`'s order (the display before the deck). The death woke this loop (`sev`), never a timer; one that died again too soon was not asked for (a crash loop, said and noted where it was counted).
         // One alive already (started meanwhile by hand, or by init's keeper) is left alone. What reads the person's space is refused as `restart` refuses it (the deck until the device is bound, the identity service and the stower until a person attests), which one that was running had passed already. One refused for room is tried again once an arc has come back.
-        // An approval asked (attest to approve, process.rs SYS_UNLOCK op 16; owner, 2026-11-24): the identity is locked already, and the attest screen is started again over everything, as `diag restart ahau` does, so a fresh one comes up showing what is asked with Approve on its button. The ask woke this loop (`sev`), never a timer.
-        // Refused for room alone (its arc not back yet from the kill), it is tried again at the loop's next wake, as a kept process put off for room is: a locked device must never sit with no attest screen.
+        // An approval asked (attest to approve, process.rs SYS_UNLOCK op 16; owner, 2026-11-24), or the Security page's lock (op 21): the attest screen is started again over everything, as `diag restart ahau` does, so a fresh one comes up, showing what is asked with Approve on its button when a request waits. The ask woke this loop (`sev`), never a timer.
+        // An ask locks nothing (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."): the person stays present and every other process runs on under the screen, which leaves the glass again at Back or a good approve (payloads/ahau). Only the attest screen's own process is started again here, which is also the keyboard: one an app had up goes with it, and comes back once the fresh one is the keyboard again and asks the display what is wanted (payloads/ahau `keyboard_thread`).
+        // Refused for room alone (its arc not back yet from the kill), it is tried again at the loop's next wake, as a kept process put off for room is: a locked device must never sit with no attest screen, nor a request with no screen to approve or cancel it on.
         if crate::process::approve_restart_take() {
             let mut rep = alloc::vec::Vec::new();
             restart(&mut store, b"ahau", &mut rep);
-            crate::flashlog::line(&alloc::format!("approve: the attest screen started again: {}", core::str::from_utf8(&rep).unwrap_or("").trim_end()));
+            crate::flashlog::line(&alloc::format!("approve: the attest screen started again ({}): {}", if crate::process::approve_waits() { "a request waits for the person's approve or Back" } else { "no request waits" }, core::str::from_utf8(&rep).unwrap_or("").trim_end()));
             if rep.windows(18).any(|w| w == b"arc pool exhausted") {
                 crate::process::approve_restart_again();
             }

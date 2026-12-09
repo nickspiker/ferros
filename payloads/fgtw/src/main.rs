@@ -2769,7 +2769,7 @@ impl Client {
                     // The departure and add machines, made with these roots: a departure or an add kept from before a restart is taken up now (with unlock-at-boot off, nothing of the identity is on disk at `load`).
                     self.depart_start();
                     self.add_start();
-                    // An approve's lock hands the roots in again: an approved revoke or reinstatement the kernel holds is looked for once, when this device holds the fleet key (security.rs).
+                    // An approved revoke or reinstatement hands the roots in again (the attest screen, ahau_core::approve `hands_roots`; until 2026-12-08 every approve did, after its lock): the one the kernel holds is looked for once, when this device holds the fleet key (security.rs).
                     self.sec_check = true;
                 }
                 // Op 5: leave the fleet, `[5][intent]` (1 to a new owner, 2 to the desk) → [result: 0 started, 4 the identity's last device, else why not (depart.rs `leave`)], then the state (8 leaving).

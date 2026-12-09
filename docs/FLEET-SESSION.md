@@ -50,7 +50,7 @@ The far device: any other device of the same identity's fleet, attested or not, 
 - the newest fan-out revision it has seen and that header's epoch public bundle.
 
 Sealed under a key derived from the device-only secret, so an unbind or a shred (each renews the secret) ends it with no write.
-And something to check with while locked: the identity service started at boot in a locked mode (it already runs locked after an approve's lock), holding only the device key and the anchor, answering only session requests; `ip` serves it while nobody is present, the one exception, as the Locate plan's responder.
+And something to check with while locked: the identity service started at boot in a locked mode (it already runs locked after a lock: the Security page's, and until 2026-12-08 every approve's), holding only the device key and the anchor, answering only session requests; `ip` serves it while nobody is present, the one exception, as the Locate plan's responder.
 
 **The far device's checks, in order:** the chain's genesis is the anchor's; the chain folds and is at least as far along as the anchor's head; the origin's device key is a current member and not locked; the fan-out header is signed by a current member and its revision is at least the anchor's; the epoch signature over the challenge verifies against that header's bundle.
 A locked far device moves its anchor forward to a newer epoch on the rotating member's device signature (the owner, 2026-12-07: "Agreed on the newer epoch acceptance"; question 1).
@@ -334,7 +334,7 @@ It is kept as what the device starts into and the "require attest" guards are: a
 `SYS_SET_PREF` cannot reach it at all, having no index for it.
 
 **On: only by an approve.** The Fleet page's "device remote control" checkbox (payloads/map), under the deck's, asks the kernel for the approve (`SYS_UNLOCK` op 16, `ahau_core::approve::REMOTE_CONTROL_ON`, kind A#15, no number).
-The device locks at once; the attest screen says "Approve: device remote control on. After this, your other devices can control this one." (ferros_lang `ApproveRemoteControlOn`, all sixteen languages); the kernel turns it on once that attest opens (process.rs `approve_settle`) and writes the document.
+The attest screen comes up over the page, nothing locked (since 2026-12-08, AUTH.md "Approve on the attest screen"; Back on it leaves the switch as it was), and says "Approve: device remote control on. After this, your other devices can control this one." (ferros_lang `ApproveRemoteControlOn`, all sixteen languages); the kernel turns it on once the handle typed there is the person's (process.rs `approve_settle`) and writes the document.
 There is no other writer of on in a production build.
 A kept tag approves it as it approves every kind but attest at boot on (AUTH.md); whether this one should take the typed handle alone is the owner's, not asked yet.
 

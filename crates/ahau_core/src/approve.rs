@@ -1,12 +1,16 @@
 //! Attest to approve (owner, 2026-11-24; docs/AUTH.md "Approve on the attest screen"): a protective change, and a change to a setting under a "require attest" guard, is approved on the attest screen itself, never on a second handle-entry screen.
 //!
-//! The owner: asking for such a setting "should immediately lock the device anyways and drop to the attest screen, pending success to apply the setting and the button instead of attest ... should say 'approve' or similar and keep the user locked out if fail."
+//! The owner, 2026-11-24: asking for such a setting "should immediately lock the device anyways and drop to the attest screen, pending success to apply the setting and the button instead of attest ... should say 'approve' or similar and keep the user locked out if fail." The screen and its button stand; the lock at the ask ended on 2026-12-08 (below).
 //! And: "for any debatable settings you could add a toggle that requires attest, and to untoggle, of course requires an attest but then after that your kid can change it all day long until you toggle 'require attest' on again."
 //!
-//! A failed try does not cancel (owner, 2026-12-08: "the failed approval, if they type it wrong or tap it shouldn't cancel. just back should cancel. Approve should be the dominant button that gives infinite tries and no timers for entering the correct handle."): a wrong handle or a tag that does not open leaves the request waiting and the device locked, for any number of tries, nothing counted and nothing timed (`after_try`). Back cancels it (`back_cancels`): nothing applied, the plain attest screen, the device still locked.
-//! This replaces two parts of the 2026-11-24 rule, under which a failed attest dropped the request and there was no Decline ("You can toggle off again if you screw up."); "keep the user locked out if fail" holds as it did.
+//! A failed try does not cancel (owner, 2026-12-08: "the failed approval, if they type it wrong or tap it shouldn't cancel. just back should cancel. Approve should be the dominant button that gives infinite tries and no timers for entering the correct handle."): a wrong handle or a tag that does not open leaves the request waiting, for any number of tries, nothing counted and nothing timed (`after_try`). Back cancels it (`back_cancels`): nothing applied.
+//! This replaces two parts of the 2026-11-24 rule, under which a failed attest dropped the request and there was no Decline ("You can toggle off again if you screw up.").
 //!
-//! Shared by the kernel, which holds the request across the lock and applies it, the attest screen (ahau), which shows what it approves, and the settings pages (payloads/map), which ask.
+//! An ask does not lock (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."). The person stays present while the request waits: the approve's screen comes up over what they were doing, the handle typed there is compared with the seed the kernel holds for the person present (`how`, `Try::Compare`; the compare in registers of retype.rs), and nothing is locked or unlocked for it. Back, and a good approve, each leave the person where they were, present (`settle`, `back`, `screen_goes`).
+//! This replaces the rest of the 2026-11-24 rule ("should immediately lock the device anyways and drop to the attest screen", "keep the user locked out if fail"): until 2026-12-08 the ask locked at once, so Back left the person on the plain attest screen with the handle to type just to be where they were.
+//! A request that waits while nobody is present (the identity locked for another reason after the ask) is approved as before that day, by the attest's own unlock (`Try::Unlock`).
+//!
+//! Shared by the kernel, which holds the request and applies it, the attest screen (ahau), which shows what it approves, and the settings pages (payloads/map), which ask.
 //! A request is a kind and one number, never text: the screen says what it approves in the person's own words from the kind (ferros_lang), so the requester cannot put words of its own on the attest screen.
 
 /// No request.
@@ -121,10 +125,18 @@ impl Request {
         Request::new(w as u8, w >> 8)
     }
 
-    /// Whether the kernel carries the change out itself at the approve's unlock.
+    /// Whether the kernel carries the change out itself as the approve settles.
     /// The others (the removal, developer mode, the add flow's opening, a shred, a revoke, a reinstatement) are carried out by a process, which the kernel lets act only while the approval is held for it (`kernel` false: held until taken or until the next lock).
     pub const fn kernel(self) -> bool {
         !matches!(self.kind, REMOVE_DEVICE | DEVELOPER | FLEET_ADD | SHRED | REVOKE | REINSTATE)
+    }
+
+    /// Whether the attest screen hands the identity's roots to the identity service again once this is approved with the person present all along (an approve after a lock hands them always, as any attest does).
+    /// A revoke and a reinstatement: the identity service looks for the approval the kernel holds once after each handing of the roots, on that edge alone (payloads/fgtw security.rs `security_step`), so without the handing an approved one would never be taken.
+    /// The removal and a shred hand them on their own way (payloads/ahau `remove_approved`), and are not named here.
+    /// Every other request is settled with the identity service left as it is. Attest at boot's two need no handing: the service follows the setting itself at its next pass and keeps or forgets its own copy of the roots it holds (payloads/fgtw `follow_persist`).
+    pub const fn hands_roots(self) -> bool {
+        matches!(self.kind, REVOKE | REINSTATE)
     }
 
     /// The guard this request is the change of, when it is a guarded setting's: changing it needs the approve only while that guard is on.
@@ -138,7 +150,51 @@ impl Request {
     }
 }
 
-/// The request that waits after a try at its approve (a handle typed, a tag held): none once the try opened the identity (the kernel took the request and applied it, or holds it for the process that carries it out), the same request after any try that did not open.
+/// How the kernel takes a try at an attest (a handle typed, a tag held).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Try {
+    /// The attest's own unlock: no request waits (a plain attest), or one waits and nobody is present (the identity locked for another reason after the ask), where the unlock is also the approve, as every approve was until 2026-12-08.
+    Unlock,
+    /// A request waits and the person is present: the seed is compared with the one held for them, in registers, and nothing is locked or unlocked, whichever way it comes out.
+    /// `keep`: the request is attest at boot on, and a seed that is the person's is kept for the next boot (never a tag's: the kernel refuses a tag for it before any try).
+    Compare { keep: bool },
+}
+
+/// How a try is taken with `waiting` the request and `present` whether a person is (owner, 2026-12-08: "So back button needs to actually go back").
+pub const fn how(waiting: Option<Request>, present: bool) -> Try {
+    match waiting {
+        Some(r) if present => Try::Compare { keep: r.kind == ATTEST_AT_BOOT_ON },
+        _ => Try::Unlock,
+    }
+}
+
+/// What a try or a Back leaves: the request still waiting, the request to apply now (at most this one, at most once: it is the one that waited, and it waits no longer), and whether a person is present after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct After {
+    pub waiting: Option<Request>,
+    pub apply: Option<Request>,
+    pub present: bool,
+}
+
+/// A try settled: `present` whether a person was present before it, `good` whether it was the person's (the seed compared the same, or the unlock opened).
+/// Good: the request is applied and waits no longer, and the person is present. Not good: it waits as it was with nothing applied, and whoever was present still is (a compare locks nothing; an unlock that fails leaves the device locked as it was).
+/// No count of tries and no time is an input.
+pub const fn settle(waiting: Option<Request>, present: bool, good: bool) -> After {
+    After { waiting: after_try(waiting, good), apply: if good { waiting } else { None }, present: present || good }
+}
+
+/// The helm's Back on the approve's screen: the request dropped when Back cancels (`back_cancels`), nothing applied either way, and whoever was present still is.
+pub const fn back(waiting: Option<Request>, entry: bool, present: bool) -> After {
+    After { waiting: if back_cancels(waiting, entry) { None } else { waiting }, apply: None, present }
+}
+
+/// Whether the approve's screen leaves the glass once its request is settled or cancelled, back to what was under it: a person is present and the identity service holds their roots (`service` its state byte, as `crate::attest_screen` reads it).
+/// Otherwise it stays as the plain attest screen: nobody present is a locked device, and a service with no roots needs the handle typed to hand them over.
+pub const fn screen_goes(present: bool, service: u8) -> bool {
+    present && service != crate::SERVICE_NO_ROOTS
+}
+
+/// The request that waits after a try at its approve (a handle typed, a tag held): none once the try was the person's (the kernel took the request and applied it, or holds it for the process that carries it out), the same request after any try that was not.
 /// No count of tries and no time is an input: there is nothing here a limit or a delay could be made from.
 pub const fn after_try(waiting: Option<Request>, opened: bool) -> Option<Request> {
     if opened { None } else { waiting }
@@ -151,6 +207,7 @@ pub const fn back_cancels(waiting: Option<Request>, entry: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     /// A request waits thru any number of failed tries, as it was, and is gone at the try that opens.
@@ -180,6 +237,172 @@ mod tests {
         // The plain attest screen: nothing to cancel.
         assert!(!back_cancels(None, true));
         assert!(!back_cancels(after_try(r, true), true));
+    }
+
+    /// Every kind there is, with a number it takes.
+    const EVERY: [Request; 17] = [
+        Request { kind: ATTEST_AT_BOOT_ON, arg: 0 },
+        Request { kind: ATTEST_AT_BOOT_OFF, arg: 0 },
+        Request { kind: ANDROID_ON, arg: 0 },
+        Request { kind: REMOVE_DEVICE, arg: 0 },
+        Request { kind: GUARD_OFF, arg: guard::DEVELOPER as u64 },
+        Request { kind: CHARGE_CAP, arg: 4300 },
+        Request { kind: START_INTO, arg: 1 },
+        Request { kind: DEVELOPER, arg: 0 },
+        Request { kind: FLEET_ADD, arg: 0 },
+        Request { kind: SHRED, arg: 0 },
+        Request { kind: REVOKE, arg: 5 },
+        Request { kind: REINSTATE, arg: 5 },
+        Request { kind: ALLOW_UNLOCK, arg: 1 },
+        Request { kind: UPDATE, arg: image_arg(&[G; 32]) },
+        Request { kind: REMOTE_CONTROL_ON, arg: 0 },
+        Request { kind: REMOTE_CONTROL_OFF, arg: 0 },
+        Request { kind: ALLOW_UNLOCK, arg: 0 },
+    ];
+
+    /// The kernel's side as these functions make it: who is present, what waits, and every request applied, in order.
+    struct Device {
+        present: bool,
+        waiting: Option<Request>,
+        applied: std::vec::Vec<Request>,
+        /// Locks and unlocks made, to show a compare makes none.
+        cycles: usize,
+    }
+
+    impl Device {
+        /// A person present and `r` asked: an ask locks nothing.
+        fn asked(r: Request) -> Device {
+            Device { present: true, waiting: Some(r), applied: std::vec::Vec::new(), cycles: 0 }
+        }
+
+        /// A try at the attest: `right` whether the handle typed (or the tag held) is the person's.
+        fn attest(&mut self, right: bool) -> Try {
+            let t = how(self.waiting, self.present);
+            if t == Try::Unlock {
+                // An unlock locks whatever was open first.
+                self.cycles += 1;
+                self.present = false;
+            }
+            let a = settle(self.waiting, self.present, right);
+            self.waiting = a.waiting;
+            self.present = a.present;
+            self.applied.extend(a.apply);
+            t
+        }
+
+        fn back(&mut self, entry: bool) {
+            let a = back(self.waiting, entry, self.present);
+            self.waiting = a.waiting;
+            self.present = a.present;
+            self.applied.extend(a.apply);
+        }
+    }
+
+    /// Back with a request waiting (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."): the person is present as they were, nothing is applied, nothing waits, and the screen goes.
+    #[test]
+    fn back_leaves_the_person_present_and_nothing_applied() {
+        for r in EVERY {
+            let mut d = Device::asked(r);
+            d.back(true);
+            assert!(d.present, "{}", r.kind);
+            assert_eq!(d.waiting, None);
+            assert!(d.applied.is_empty());
+            assert_eq!(d.cycles, 0);
+            assert!(screen_goes(d.present, 3));
+            // After wrong tries too.
+            let mut d = Device::asked(r);
+            for _ in 0..1 << 4 {
+                d.attest(false);
+            }
+            d.back(true);
+            assert!(d.present && d.waiting.is_none() && d.applied.is_empty() && d.cycles == 0);
+            // A handle typed after Back approves nothing: it is a plain attest.
+            assert_eq!(how(d.waiting, d.present), Try::Unlock);
+            assert_eq!(settle(d.waiting, d.present, true).apply, None);
+        }
+    }
+
+    /// A wrong handle: the request waits as it was, the person is present as they were, nothing is applied and nothing locked, for any number of tries.
+    #[test]
+    fn a_wrong_handle_leaves_the_request_waiting_and_the_person_present() {
+        for r in EVERY {
+            let mut d = Device::asked(r);
+            for _ in 0..1 << 12 {
+                assert_eq!(d.attest(false), Try::Compare { keep: r.kind == ATTEST_AT_BOOT_ON });
+                assert!(d.present, "{}", r.kind);
+                assert_eq!(d.waiting, Some(r));
+                assert!(d.applied.is_empty());
+                assert_eq!(d.cycles, 0);
+                // The approve's screen stays up: its request waits.
+                assert!(!back_cancels(d.waiting, false));
+            }
+        }
+    }
+
+    /// A right handle: exactly the request that waited is applied, once, the person present as they were with no lock and no unlock; a second right handle applies nothing more.
+    #[test]
+    fn a_right_handle_applies_once_and_leaves_the_person_present() {
+        for r in EVERY {
+            let mut d = Device::asked(r);
+            d.attest(false);
+            assert_eq!(d.attest(true), Try::Compare { keep: r.kind == ATTEST_AT_BOOT_ON });
+            assert!(d.present, "{}", r.kind);
+            assert_eq!(d.waiting, None);
+            assert_eq!(d.applied, [r]);
+            assert_eq!(d.cycles, 0);
+            assert!(screen_goes(d.present, 3));
+            // Nothing waits: the next attest is a plain one and applies nothing.
+            assert_eq!(d.attest(true), Try::Unlock);
+            assert_eq!(d.applied, [r]);
+        }
+    }
+
+    /// Only attest at boot on keeps the seed typed at its approve.
+    #[test]
+    fn only_attest_at_boot_on_keeps_the_seed() {
+        for r in EVERY {
+            assert_eq!(how(Some(r), true), Try::Compare { keep: r.kind == ATTEST_AT_BOOT_ON }, "{}", r.kind);
+        }
+    }
+
+    /// A request that waits with nobody present (locked for another reason after the ask) is approved by the attest's own unlock, as before 2026-12-08: it waits thru a failed unlock, the device locked, and a good one applies it once and leaves the person present.
+    #[test]
+    fn a_request_waiting_while_locked_is_approved_by_the_unlock() {
+        for r in EVERY {
+            let mut d = Device::asked(r);
+            d.present = false;
+            assert_eq!(d.attest(false), Try::Unlock);
+            assert!(!d.present);
+            assert_eq!(d.waiting, Some(r));
+            assert!(d.applied.is_empty());
+            // Back there cancels and leaves the device locked on the plain attest screen.
+            let b = back(d.waiting, true, d.present);
+            assert_eq!(b, After { waiting: None, apply: None, present: false });
+            assert!(!screen_goes(b.present, 3));
+            assert_eq!(d.attest(true), Try::Unlock);
+            assert!(d.present);
+            assert_eq!(d.applied, [r]);
+        }
+        // No request: a plain attest, present or not.
+        assert_eq!(how(None, true), Try::Unlock);
+        assert_eq!(how(None, false), Try::Unlock);
+    }
+
+    /// The screen goes only for a person present whose roots the identity service holds; with none there it stays for the handle that hands them over.
+    #[test]
+    fn the_screen_goes_only_over_a_person_in_the_services_hands() {
+        for service in 0..=255u8 {
+            assert!(!screen_goes(false, service));
+            assert_eq!(screen_goes(true, service), service != crate::SERVICE_NO_ROOTS, "{service}");
+        }
+    }
+
+    /// The roots are handed again for a revoke and a reinstatement, and for nothing else.
+    #[test]
+    fn who_hands_roots() {
+        for r in EVERY {
+            assert_eq!(r.hands_roots(), matches!(r.kind, REVOKE | REINSTATE), "{}", r.kind);
+        }
     }
 
     /// Every request a settings page makes reads back from its word as it was made.
