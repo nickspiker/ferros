@@ -416,3 +416,15 @@ Read from the fgtw crate, 2026-12-08.
 - How long an idle mapping lives on each, IPv4 and IPv6: the keepalive's deadline.
 - What the modem's link suspend does to a held UDP path (docs/RESTORE-AUDIT.md "One kist of fourteen" found the cellular link suspended a second into a download).
 - Photon Transport over a path with real loss and delay, for a 2^21 byte log in 2^16 byte pieces.
+
+## Stow is a fact (design, 2026-12-08, for the owner's review; not built)
+
+The owner, 2026-12-08: "for stows and things, that shouldn't need a tap on the glass", and "If I install a kist on one device, I'd hope it installs on another. That's how our recovery basically works now and our fleet sync. Pretty sure we need to distill that tho." The whole design is docs/KISTS.md "One list, every device"; this is the session's part of it.
+
+- **The stow verb writes to the list, it does not push to a device.** `stow <capsule>` at a computer of the fleet adds the kist's fact (its capsule's BLAKE3, name, wants, source) to the identity space the attest's holder keeps (Photon on that computer, section 5), and the space goes to the siblings as it does for any change. Every device of the fleet then takes the kist by its own restore pass, with every check a restore makes. No device is named, no offer is made, nothing is asked on any glass.
+- **The bytes** are answered by the computer while it is up: the attest's holder answers the fleet's `capsule_want` for capsules it stowed, from a local store. A device that hears no member falls to the developer's host by the entry, as a restore does.
+- **Not a control verb.** A stow changes the person's list, which already syncs with "device remote control" off, so that switch does not gate it (recommended; open in KISTS.md). The terminal, the screen and the session's other verbs stay behind it.
+- **What the session still does for a kist on one device:** nothing by itself. Start, stop and a card's switches are that device's, reached thru the screen verb when remote control is on there.
+- **Unstow** from a computer is the fact removed, the same way.
+- **What goes:** `ferros send` for a fleet's own computer, and `ferros-bridge kist stow`. `ferros send` stays for a sender outside the fleet, with its tap.
+- **Needs first:** the holder's `capsule_want` answer and a write of a kist fact, neither of which a computer has today (Photon merges and forwards the space; nothing in it adds a kist or serves a capsule).

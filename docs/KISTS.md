@@ -603,3 +603,41 @@ The owner: "For now let's make it work, which means we sign it with the key." Hi
 - **The first set (2026-12-07)**, in target/kists/warranted (published capsules in published/, as each host serves them): Mahere 7.9 `506ea08e…92ae`, Lumis 2.4D `f2f7d0b6…4068`, Aemulus 2 `be6e6708…9df2`, Photon A2.0 `f4dcd405…7533` and Photon 9F.2 (development) `b5c2b001…7bda`, as the directory of 2026-12-03 lists them; basecalc 0.3.3 built from this tree, `dcff4114…6274`, which is on no host yet (its capsule and its entry go on holdmyoscilloscope as the others did, then its warrant). Kūaha 2.1 `ceceab9a…b9e2` is the ferros key's own. A capsule the person's list names that is not among these (an older build) has no warrant and is refused as before, its BLAKE3 in the kept log.
 
 Tested on the host: ferros_kist `native::tests::the_warrant_table`, `masked_unchanged`, `verify_refuse_tamper`, `claimed_ferros_key_refused`, seal `a_native_seal_is_found_by_its_address_alone` (the whole suite passes), tools/flash release tests. Built: the kernel plain and with FERROS_PRODUCTION, the kists process plain and with FERROS_PRODUCTION (payload-check passes), ferros-bridge, ferros-send, the installer, kistcat. Not run on a device.
+
+## One list, every device (design, 2026-12-08, for the owner's review; nothing here is built)
+
+The owner, 2026-12-08, on a stow from a computer of his own: "for stows and things, that shouldn't need a tap on the glass", then "If I install a kist on one device, I'd hope it installs on another. That's how our recovery basically works now and our fleet sync. Pretty sure we need to distill that tho.", and to the shape below: "Shape seems right."
+
+**The distillation.** A stow is one fact in the identity space: this person has this kist, at this capsule. Stowing, updating, syncing between devices, restoring a reset device and stowing from a computer are that one fact arriving, and each device converging on the list. Unstowing is the fact removed.
+
+**What already is this (checked in the tree, 2026-12-08).**
+- The list is in the space: kind "kist" (capsule BLAKE3, name, wants, source), the device's copy `kists.list` (docs/RESTORE-AUDIT.md, the roster row).
+- A device converges on it: payloads/kists `restore_pass` takes every capsule the list names that this device lacks (`ferros_space_missing`), the fleet first (`capsule_want`, fgtw ops 38 to 40) and the developer's host second, and runs every check the directory's stow runs. It runs at attest, when the space moves and when the Kists page opens. Recovery is this pass on an empty device.
+- A computer of the fleet holds the space: Photon on a computer seals the space under the fleet key, sends it to its siblings and merges theirs (photon src/ui/photon_app/alias.rs `space_push`, `take_space_push`).
+- Trust travels: the developer pins are facts (`DEVELOPER_PIN`), and a restore whose pin has not arrived pins at that developer's first kist (docs/RESTORE-AUDIT.md, the pins row).
+- "This device only" exists: an unstow can leave a kist off one deck without removing it from the list (`store::read_here`).
+
+**What is not this yet.**
+0. Stowing on a device is an offer and a tap that end in a write of the list; the write is the stow, and the offer protocol around it (`ferros send`, `SYS_OFFER`, `STAGE_ASKING`, the host's held read) exists only to carry bytes in and ask. With the fact as the stow, the offer is needed only where the sender is not the person's own fleet.
+1. A computer cannot answer the fleet's ask for bytes: Photon carries the space but has no `capsule_want` answer (nothing in photon/src names it), so a kist stowed from a computer could be named in the list and found by no device unless a host also serves it.
+2. Nothing on a computer writes a kist fact: Photon merges and forwards the space, it does not add a kist to it.
+3. Whether a stow on one device has in fact appeared on another without a reset has not been watched on two devices (there is one ferros device today).
+
+**The rule proposed.**
+- **Stow (anywhere of the person's own):** the fact is written to the space by an attested member of the fleet. On a ferros device that is the Kists page or the directory, as now. On a computer it is the fleet session's stow verb (docs/FLEET-SESSION.md "Stow is a fact"). No tap on any other device: each one fetches by BLAKE3, checks every egg against the pin, the entry, the warrant and the kernel's gate, exactly as a restore does, and the circle appears.
+- **The bytes:** from whichever member has them, then the developer's host. USB, the LAN and the relay are carriers and nothing else. The computer that stowed answers `capsule_want` for what it stowed while it is up.
+- **Update:** the same kist identity (developer and option) at a new capsule. The fact moves, every device follows. No tap: the developer is pinned and the answers are the person's already.
+- **Unstow:** the fact removed, on every device; "this device only" stays what it is.
+- **A device that cannot run a kist** (native code on a production build without a warrant, another board's code) does not fetch it and shows nothing; the fact stays for the devices that can.
+
+**Where a person is still asked, and where.**
+- **A right not yet answered:** asked once, at the kist's first need, on the device where it is first used; the answer is a fact and travels (permissions asked once, unchanged).
+- **A developer never pinned:** today a restore pins at the first kist without asking, so a member that writes a kist fact from a new developer pins that developer on every device with no tap. Two ways to hold that: (a) leave it, since only an attested member of the person's own fleet can write the space, and the developer's key then bounds every later update; (b) a first pin is asked once, on the device where the person is, before any device fetches. Recommended: (b) for a stow written by a computer, (a) for a restore of a pin the person already made. The owner's call.
+- **A sender outside the fleet** (a friend's cable, a developer's bench with no attest): the offer and its tap, as built. `ferros send` keeps this case and loses the other.
+- **The kernel and the seed:** never by this path; an update is an approve on the attest screen (docs/AUTH.md).
+
+**What bounds a stolen, attested computer.** It can add or replace kists on every device of the fleet with no tap. It cannot: sign as a pinned developer (a replaced capsule must carry that developer's eggs), grant a right the person has not answered, touch the kernel, or outlast the fleet removing it (the fleet key rotates, docs/AUTH.md "Unbind"). With (b) above it also cannot bring in a new developer unseen.
+
+**Order to build, if approved.** 0. Watch a stow on one device arrive on another (needs a second device, or the Pro and a computer once 1 and 2 exist). 1. Photon (or the bridge riding its attest) answers `capsule_want` from a local capsule store. 2. The session's stow verb writes the kist fact. 3. The first-pin question, if (b). 4. `ferros send` narrowed to senders outside the fleet, and `ferros-bridge kist stow` (the development fallback) removed.
+
+**Open, for the owner.** The first pin, (a) or (b). Whether a stow written by a computer is gated by "device remote control" (recommended: no; that switch gates the session's terminal and control verbs on one device, and the list is the fleet's own sync, which already flows with it off). Whether a device may refuse the list ("this device takes no kists but its own", a deck-sync-off for kists; today deck sync off covers places, not the roster).
