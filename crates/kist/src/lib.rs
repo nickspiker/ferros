@@ -29,6 +29,8 @@ pub mod native;
 pub mod update;
 /// The system's programs bound to the kernel they were released with (docs/FLASHER.md "The programs ride with the kernel"): kept once by BLAKE3, a set per boot slot, the boot's choice, the drop, for the kernel and the host tools alike.
 pub mod system;
+/// A boot slot proving itself before it is marked successful (docs/BOOT.md "The slot proves itself"): the proofs, who reports each, and the decision, for the kernel and the host's tests.
+pub mod proving;
 
 use alloc::string::String;
 use alloc::vec::Vec;

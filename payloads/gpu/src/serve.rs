@@ -615,6 +615,24 @@ fn queue_done(sl: &Slot) -> u64 {
     (0..sl.len).map(|i| sl.flight[(sl.head + i) % FLIGHT]).find(|f| f.job != CALL).map_or(taken, |f| f.job)
 }
 
+/// The proof this service owes a boot slot that is proving itself (kernel proving.rs, SYS_PROVED; docs/BOOT.md "The slot proves itself"): 0 not said yet, 1 a job ran to its end and the kernel was told, 2 a system client's job failed before any had run and the kernel was told.
+/// Said once a service, from `reap`, where a job's end is known: an event, never a wait.
+static PROOF: AtomicU64 = AtomicU64::new(0);
+
+/// A job ran to its end: the proof, the first time.
+fn proof_ran() {
+    if PROOF.swap(1, Ordering::AcqRel) != 1 {
+        ferros_sys::proving::proved(ferros_sys::proving::GPU_JOB);
+    }
+}
+
+/// A job failed with none having run yet: said once, and only for a system client's job (a kist's own bad kernel is the kist's failure, not the GPU's). `detail`: bits 32 up 1 a fault in its address space, 2 a command-stream fault, 3 its guard passed; bits 0 to 31 the fault's status word.
+fn proof_failed(kist: bool, detail: u64) {
+    if !kist && PROOF.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        ferros_sys::proving::failed(ferros_sys::proving::GPU_JOB, detail);
+    }
+}
+
 /// Slot `k`'s jobs that ended, in order, their results written; then whether its oldest failed (a fault in its space, a command-stream fault, its guard passed), which ends its group and its queue, no other. Under the lock. Fills `wake` with the `DONE` word to wake, and says whether a call's job ended.
 fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
     let s = svc();
@@ -638,6 +656,10 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
             call = true;
         } else if let Some(qu) = qu {
             qu.ring().end(f.job, if f.refused { q::S_REFUSED } else { q::S_DONE }, f.submitted, now, (0, 0), s.stamp_offset);
+        }
+        // A job the GPU ran to its end (its sequence set; a refused one never ran).
+        if !f.refused {
+            proof_ran();
         }
     }
     if landed {
@@ -673,6 +695,7 @@ fn reap(st: &mut State, k: usize, now: u64, wake: &mut Option<usize>) -> bool {
         stuck(s.grants, k);
     }
     st.slots[k].running = false;
+    proof_failed(st.slots[k].kist, if fault != 0 { 1 << 32 | fault as u32 as u64 } else if cs { 2 << 32 | cf as u64 } else { 3 << 32 });
     let status = if fault != 0 { q::S_OUTSIDE } else { q::S_FAILED };
     let mut first = true;
     while st.slots[k].len > 0 {

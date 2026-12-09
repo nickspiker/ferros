@@ -329,6 +329,8 @@ static LAYER_POINTED: AtomicBool = AtomicBool::new(false);
 /// The panel's brightness waits for it (the panel thread's loop; docs/DISPLAY.md "The first frame from ferros").
 /// Until then the layer shows the kernel's boot surface, raw 8-bit codes meant for the brightness ABL left: the start's setting is the present stage's, its peak in high brightness mode on husky (panel.rs `brightness`: up to 1472 cd/m² where the present stage puts white at a sixteenth to a half of it), so sent at the start it lit the kernel's frame at the present stage's peak for the tenth of a second until the attest screen's first frame (the owner, 2026-12-06: "a blinding screen").
 static LAYER_OURS_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The kernel has been told a frame of the present stage's started on the panel (the panel thread's loop): this server's proof for a boot slot that is proving itself.
+static FRAME_PROVED: AtomicBool = AtomicBool::new(false);
 
 /// A shadow update about to be requested (`present`, `arm`), the frame-start count read before it: the first one after the layer was pointed at a buffer of this server's is kept, and the panel thread told, so the brightness owed goes out once that frame has started.
 /// On husky the trigger is masked between presents, so no frame can start between `program_layer` and this request; on akita, whose trigger stays on, a frame of the old buffer could start in the few instructions between them.
@@ -439,9 +441,17 @@ extern "C" fn panel(grants: u64) -> ! {
         // The brightness only once the glass shows a frame of the present stage's (`LAYER_OURS_AT`): until then it stays owed, and the layer shows the kernel's boot surface at the brightness ABL left.
         // The request is after the frame's start, so the panel takes the new setting at a refresh after the new pixels, never before them: at worst one refresh of the new frame at the old setting.
         let ours = LAYER_OURS_AT.load(Ordering::Acquire);
-        if ours != u64::MAX && PANEL_BRIGHT.load(Ordering::Acquire) != u64::MAX {
+        let owed = PANEL_BRIGHT.load(Ordering::Acquire) != u64::MAX;
+        if ours != u64::MAX && (owed || !FRAME_PROVED.load(Ordering::Acquire)) {
             frame_after(ours);
-            if brightness_may_go(ours, FRAME_STARTS.load(Ordering::Acquire)) {
+            let started = brightness_may_go(ours, FRAME_STARTS.load(Ordering::Acquire));
+            // The proof this server owes a boot slot that is proving itself (kernel proving.rs; docs/BOOT.md "The slot proves itself"): a frame the present stage composed is on the layer and the panel has started it (the frame-start interrupt's count past the shadow update that carried it). Said once, at the event; with no frame started nothing is said.
+            if started && !FRAME_PROVED.swap(true, Ordering::AcqRel) {
+                ferros_sys::proving::proved(ferros_sys::proving::FRAME);
+            }
+            if !owed {
+                // Nothing owed to the panel this pass: the proof alone was looked at.
+            } else if started {
                 let b = PANEL_BRIGHT.swap(u64::MAX, Ordering::AcqRel);
                 if b != u64::MAX {
                     dsi_lock();

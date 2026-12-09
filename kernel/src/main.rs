@@ -189,6 +189,8 @@ mod frp;
 mod install;
 // The A/B updater (docs/FLASHER.md "Updating while locked" (a)): a release's boot image checked, written to the slot not running, read back and switched to, in a production build too.
 mod update;
+// A boot slot proving itself before it is marked successful (docs/BOOT.md "The slot proves itself"): the proofs' reports, the failures, the mark or the restart.
+mod proving;
 // The fleet session's gate (docs/FLEET-SESSION.md "The first slice"): what a session the identity service verified reaches in the kernel, and the cable as a carrier of its documents.
 mod session;
 // What each entropy source the kernel reads is worth, as measured (docs/KOHI.md "The measurement verb"): standing estimators at reads the kernel already makes, and the document the fleet session's `sources` verb answers. Measurement only.
@@ -2512,22 +2514,35 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     if dtb_addr != 0 && dtb_addr & 1 == 0 {
         slot::remember_booted(dtb_addr);
     }
+    // The programs this boot starts (system.rs): the set bound to this slot when it names this kernel, else the plain names. Chosen before the mark, since the mark's timing follows it.
+    let own_set = store.as_mut().is_some_and(system::boot);
+    // A slot not yet marked proves itself first when this boot runs its own set and the bootloader started it (ferros_kist::proving `at_boot`; owner, 2026-12-09; docs/BOOT.md "The slot proves itself"): it is left unmarked here (`UNPROVEN`) and marked by the service loop once the GPU ran a job, the display's frame started on the panel and the attest screen's process is up (proving.rs).
+    // Until then a build that cannot draw still loses a retry at every reset and falls back. On the plain names, and after a jump, the slot is marked here as before; a slot an earlier boot marked is never unmarked.
+    let prove = ferros_kist::proving::at_boot(own_set, platform::jumped()) == ferros_kist::proving::Boot::Prove;
     let mark = if dtb_addr != 0 && dtb_addr & 1 == 0 && store.is_some() && (!board::akita() || through_hv || cfg!(ferros_production)) {
-        let m = slot::mark_booted_slot(dtb_addr);
+        let m = slot::mark_booted_slot(dtb_addr, prove);
         if m.result == slot::MARKED || m.result == slot::ALREADY {
             checklist::mark(checklist::Item::Slot);
         }
+        if m.result == slot::UNPROVEN {
+            checklist::suffix(checklist::Item::Slot, b"proving");
+            proving::arm(&m);
+        }
         m
     } else {
-        slot::SlotMark { slot: 0xFF, before: 0, after: 0, result: 0xFF }
+        slot::SlotMark { slot: 0xFF, before: 0, after: 0, other: 0, result: 0xFF }
     };
     checklist::step(checklist::Step::Slot);
-    // An update the last boots wrote and switched to (update.rs): judged by the slot this boot came from, said on the ledger (started, or failed and fallen back), its record removed.
-    // Then the programs this boot starts (system.rs): the set bound to this slot when it names this kernel, else the plain names; after an update this slot started from and marked successful, the old set dropped.
+    // An update the last boots wrote and switched to (update.rs): judged by the slot this boot came from, said on the ledger (started, or failed and fallen back), its record removed; kept while the slot it wrote is still proving itself.
+    // After an update this slot started from and an earlier boot marked successful (a reset between the mark and the drop), the old set dropped now (system.rs).
     if let Some(s) = store.as_mut() {
         let marked = mark.result == slot::MARKED || mark.result == slot::ALREADY;
-        let started = update::boot_check(s, marked);
-        system::boot(s, started);
+        if update::boot_check(s, marked, mark.result == slot::UNPROVEN) {
+            system::drop_after_update(s);
+        }
+        if mark.result == slot::UNPROVEN {
+            proving::update_from(update::pending_from_boot(s));
+        }
     }
 
     // The device's settings (SETTINGS.md, settings.rs): one VSF document under `device`, loaded here so everything drawn from now on reads in them. Defaults first (DMS, tatau's house base; brightness two stops down (64 32nds), white about 147 cd/m²; Dvorak; everything else 0), then whatever the document carries. An identity's preferences replace them when that identity attests; nothing here ever writes them back to an identity.

@@ -15,10 +15,14 @@ const FLAG_ACTIVE: u8 = 1 << 2;
 /// Bit 3: set on the slot that was de-activated by a switch (`fastboot --set-active` leaves it on the old slot and clears it on the new; measured 2026-10-17). A slot carrying it is not booted. Earlier guessed as "fastboot-ok".
 const FLAG_DEACTIVATED: u8 = 1 << 3;
 const FLAG_KNOWN: u8 = 0x0F;
+/// The retries `switch_for_update` gives the slot an update wrote (what `fastboot --set-active` gives): the bootloader boots it unmarked at most this many times (proving.rs holds its restarts to that).
+pub const UPDATE_RETRIES: u8 = 3;
 
 /// Outcome of `mark_booted_slot`, reported in DIAG as SLOT_MARK.
 pub const MARKED: u32 = 0;
 pub const ALREADY: u32 = 1;
+/// The slot is not marked successful and this boot is to prove itself first (proving.rs; docs/BOOT.md "The slot proves itself"): nothing was written.
+pub const UNPROVEN: u32 = 2;
 pub const NO_INITRD: u32 = 0x10;
 pub const NO_BOOTCONFIG: u32 = 0x11;
 pub const NO_SLOT_SUFFIX: u32 = 0x12;
@@ -37,6 +41,8 @@ pub struct SlotMark {
     /// The booted slot's devinfo word before and after (LE: retries | flags << 8).
     pub before: u32,
     pub after: u32,
+    /// The other slot's devinfo word as read (0 when devinfo was not read): whether the bootloader has a proven slot to fall back to (ferros_kist::proving `fallback`).
+    pub other: u32,
     pub result: u32,
 }
 
@@ -98,13 +104,20 @@ pub fn booted() -> Option<u8> {
 }
 
 /// Mark the slot this boot came from as successful. `dtb_addr` must be ABL's DTB pointer (a real boot, not a RELOAD); the UFS link must be up.
-pub fn mark_booted_slot(dtb_addr: u64) -> SlotMark {
+/// With `prove` (main.rs, a boot that proves itself first: ferros_kist::proving `at_boot`), a slot not yet marked is left as it is and the result is `UNPROVEN`: nothing is written, and `mark_proven` marks it once the proofs are in. A slot marked by an earlier boot is treated as ever (`ALREADY`, the spare re-armed).
+pub fn mark_booted_slot(dtb_addr: u64, prove: bool) -> SlotMark {
     // Every devinfo read and write here holds the UFS lock (process.rs `UFS`): the controller is one command at a time, and these use its data block between commands.
-    crate::process::UFS.with(|| mark_booted_slot_held(dtb_addr))
+    crate::process::UFS.with(|| mark_slot_held(booted_slot(dtb_addr), prove))
 }
-fn mark_booted_slot_held(dtb_addr: u64) -> SlotMark {
-    let mut m = SlotMark { slot: 0xFF, before: 0, after: 0, result: 0 };
-    let slot = match booted_slot(dtb_addr) {
+
+/// Mark the slot this boot came from as successful, now that it has proven itself (proving.rs `step`, the service loop): the slot is the one `remember_booted` kept at boot, and every check `mark_booted_slot` makes is made again on devinfo as it is now.
+pub fn mark_proven() -> SlotMark {
+    crate::process::UFS.with(|| mark_slot_held(booted().map(|s| s as usize).ok_or(NO_SLOT_SUFFIX), false))
+}
+
+fn mark_slot_held(booted: Result<usize, u32>, prove: bool) -> SlotMark {
+    let mut m = SlotMark { slot: 0xFF, before: 0, after: 0, other: 0, result: 0 };
+    let slot = match booted {
         Ok(s) => s,
         Err(e) => {
             m.result = e;
@@ -120,6 +133,7 @@ fn mark_booted_slot_held(dtb_addr: u64) -> SlotMark {
     let word = |b: &[u8], s: usize| u32::from_le_bytes([b[SLOT_WORDS + 4 * s], b[SLOT_WORDS + 4 * s + 1], b[SLOT_WORDS + 4 * s + 2], b[SLOT_WORDS + 4 * s + 3]]);
     m.before = word(&block, slot);
     m.after = m.before;
+    m.other = word(&block, 1 - slot);
     if &block[0..4] != b"DEVI" || u16::from_le_bytes([block[4], block[5]]) != 3 {
         m.result = BAD_FORMAT;
         return m;
@@ -137,6 +151,11 @@ fn mark_booted_slot_held(dtb_addr: u64) -> SlotMark {
     let rearm = flags[1 - slot] & FLAG_SUCCESSFUL != 0 && flags[1 - slot] & FLAG_DEACTIVATED != 0;
     if flags[slot] & FLAG_SUCCESSFUL != 0 && !rearm {
         m.result = ALREADY;
+        return m;
+    }
+    // Not marked yet, and this boot proves itself first: nothing written, the other slot left exactly as it is.
+    if prove && flags[slot] & FLAG_SUCCESSFUL == 0 {
+        m.result = UNPROVEN;
         return m;
     }
     let mut want = block.clone();
@@ -284,7 +303,7 @@ pub fn update_ready(running: usize) -> Result<(), &'static str> {
         return Err("devinfo does not name the running slot active and the other not");
     }
     if mine & FLAG_SUCCESSFUL == 0 {
-        return Err("the running slot is not marked successful yet (this boot has not marked it): an update waits for that");
+        return Err("the running slot is not marked successful yet (this boot has not proven itself and marked it): an update waits for that, since the other slot is the only one known to boot and an update would write over it");
     }
     Ok(())
 }
@@ -311,7 +330,7 @@ fn switch_for_update_held(slot: usize) -> u32 {
         return UNKNOWN_FLAGS;
     }
     let mut want = block.clone();
-    want[SLOT_WORDS + 4 * slot] = 3;
+    want[SLOT_WORDS + 4 * slot] = UPDATE_RETRIES;
     want[SLOT_WORDS + 4 * slot + 1] = FLAG_ACTIVE;
     want[SLOT_WORDS + 4 * (1 - slot) + 1] &= !(FLAG_ACTIVE | FLAG_DEACTIVATED);
     ufs.data_buffer_mut().copy_from_slice(&want);

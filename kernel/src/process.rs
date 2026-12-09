@@ -2390,6 +2390,22 @@ const SYS_SOUND: u64 = 50;
 const SYS_CONSOLE: u64 = 51;
 /// session(op, …) (2026-12-07, docs/FLEET-SESSION.md "The first slice"; kernel session.rs has the ops): what a verified fleet session reaches in the kernel, for the identity service alone (the process named `fgtw`, never a kist), whose word that a session is verified the kernel takes.
 const SYS_SESSION: u64 = 52;
+/// proved(what, failed, detail) (2026-12-09; proving.rs, docs/BOOT.md "The slot proves itself"): a system process says the proof it owes this boot's slot is in (x1 = 0) or failed (x1 = 1, x2 a number for the flash log). x0 the proof (ferros_kist::proving): 0 the GPU service ran a job to its end, 1 the display's frame started on the panel, 2 the attest screen's process is up. → 0, or ERR for any caller but the one whose job it is (`proved_by`).
+const SYS_PROVED: u64 = 53;
+
+/// Whether `p` is the process that owes proof `what` (ferros_kist::proving `WHO`): the system process of that name, never a kist, holding what only that service is given: the GPU service its blocks' window (`arena`), the display its endpoint's receive right, the attest screen the Unlock capability.
+fn proved_by(p: &Process, what: u64) -> bool {
+    use ferros_kist::proving as rules;
+    // WHY the bound: the proof's number is the caller's word, and it indexes `WHO`.
+    if what >= rules::PROOFS as u64 || rules::proof_of(&p.name, p.kist) != Some(what as u8) {
+        return false;
+    }
+    p.cspace.iter().any(|c| match what as u8 {
+        rules::GPU_JOB => matches!(c.object, Object::Dma(i) if DMA[i].name == "arena"),
+        rules::FRAME => matches!(c.object, Object::Endpoint(e) if e == endpoint(b"display")) && c.rights & RIGHT_RECV != 0,
+        _ => c.object == Object::Unlock && c.rights & RIGHT_SEND != 0,
+    })
+}
 #[path = "share.rs"]
 mod share;
 #[path = "notify.rs"]
@@ -8705,6 +8721,15 @@ fn el0_trap(f: &mut Frame) -> u64 {
             };
             0
         }
+        SYS_PROVED => {
+            f.x[0] = if proved_by(p, f.x[0]) {
+                crate::proving::report(f.x[0] as u8, f.x[1] == 0, f.x[2]);
+                0
+            } else {
+                ERR
+            };
+            0
+        }
         SYS_SESSION => {
             // The fleet session's gate (session.rs has the ops): for the identity service alone, by name and never a kist, as the ops only it may ask elsewhere (SYS_UNLOCK's consented unbind, SYS_ZONE op 4).
             // The log and the restart also need a person present, the gate the door's Read [14] has: in this slice both ends of a session are attested.
@@ -10482,6 +10507,8 @@ fn end_process(pi: usize, cur: usize, value: u64) {
         let code_at = p.code_at;
         vault_ended(p, value);
         death_line(&name, value, &last, panicked, code_at);
+        // The GPU service, the display or the attest screen ended before the proof it owes a slot that is proving itself (proving.rs): the service loop restarts the device rather than the process.
+        crate::proving::ended(&name, p.kist, value);
         // A kept process dead by a panic or a fault: started again (`crash_answer`), after its death is said above.
         crash_answer(&name, value);
         if elsewhere {

@@ -2565,16 +2565,16 @@ impl Ahau {
         }
     }
 
-    fn show(&self) {
+    /// Whether the display took the window.
+    fn show(&self) -> bool {
         // The system keyboard: its rows alone, from the keys' top to the screen's bottom, at the input level over the app in front; only they changed.
         if self.mode == Mode::Keys {
             let top = self.kb.top as u16;
             let rows = (self.h - self.kb.top) as u16;
-            window::show_changed(self.display, self.base, 0, top, self.w as u16, rows, window::INPUT, window::WORKING, (0, top, self.w as u16, rows));
-            return;
+            return window::show_changed(self.display, self.base, 0, top, self.w as u16, rows, window::INPUT, window::WORKING, (0, top, self.w as u16, rows));
         }
         // Opaque, said to the display: it reads nothing the attest screen covers and gives every pixel's touch to it (`solid_out` keeps the promise).
-        window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::SYSTEM, window::WORKING, (0, 0, self.w as u16, self.h as u16), window::OPAQUE);
+        window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::SYSTEM, window::WORKING, (0, 0, self.w as u16, self.h as u16), window::OPAQUE)
     }
 
     /// The entry line's rows alone presented (`window::show_changed`): a blinkey tick changes nothing else, and a whole show republishes the screen in every dither phase (four full-screen publishes, some 33 ms each on the X3, 2026-11-01).
@@ -3984,6 +3984,8 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     console(grants, if back != 0 { b"ahau: the keyboard's back buffer is a second surface\n" } else { b"ahau: no second surface: the keyboard redraws in place\n" });
     // Unlocked at boot (above): straight to the keyboard, the attest screen never shown.
     if at_boot {
+        // The proof this process owes a boot slot that is proving itself (kernel proving.rs; docs/BOOT.md "The slot proves itself"): with no attest screen to show, that it is up as the keyboard.
+        ferros_sys::proving::proved(ferros_sys::proving::ATTEST);
         a.host_words();
     }
     // The identity service's two threads (`roots_thread`, `client_thread`): both sleep until a handle is typed.
@@ -3998,7 +4000,12 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     start_fresh_mark(grants, w / 3);
     a.retint();
     a.all();
-    a.show();
+    // The attest screen's first window, and the proof this process owes a boot slot that is proving itself (kernel proving.rs): said once the display has taken the window, never when it refused it.
+    if a.show() {
+        ferros_sys::proving::proved(ferros_sys::proving::ATTEST);
+    } else {
+        console(grants, b"ahau: the display refused the attest screen's first window\n");
+    }
     // The upper-case board drawn ahead too, so the first shift is a tint and a copy.
     if back != 0 {
         let mut up = a.kb.clone();

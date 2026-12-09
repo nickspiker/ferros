@@ -1,8 +1,8 @@
 //! The system's programs bound to the kernel (docs/FLASHER.md "The programs ride with the kernel"; ferros_kist::system, where the shape and its checks are host-tested): which capsule a system name starts from this boot, chosen once at boot, and the drop of what an update left unreferenced.
 //!
-//! - **The choice** (`boot`, main.rs after the slot is marked and the update's record judged): the set bound to the slot this boot came from, when it names this kernel's commit; else the plain names, as every device was installed. Kept for the boot (`CHOSEN`): an update that binds a new set to the other slot changes nothing this boot reads, so the running system keeps its own set until the restart.
+//! - **The choice** (`boot`, main.rs before the slot's mark is decided: a boot on its own set proves itself first, proving.rs): the set bound to the slot this boot came from, when it names this kernel's commit; else the plain names, as every device was installed. Kept for the boot (`CHOSEN`): an update that binds a new set to the other slot changes nothing this boot reads, so the running system keeps its own set until the restart.
 //! - **The reads** (`get`, `pieces_len`, `read_pieces`, and `holds` for the install door's rule): a name the chosen set names is read from its object, by the BLAKE3 the set gives (kvault `object_get`); every other name (a development process, the seals list, a device with no set) by its plain name, as before. Never a fallback from the set to a plain name: a set's program that is not in the vault is said and not started.
-//! - **The drop** (`boot` after an update the new slot started from, marked successful): the other slot's set, every object no remaining set names, and the plain names the running set replaces, each removed and read back gone.
+//! - **The drop** (`drop_after_update`, once the slot an update wrote is marked successful: at the boot that finds it marked with the record still there, main.rs, or the moment it has proven itself and is marked, proving.rs): the other slot's set, every object no remaining set names, and the plain names the running set replaces, each removed and read back gone.
 
 use crate::kvault::KvError;
 use crate::vault_boot::ShimStore;
@@ -93,13 +93,14 @@ pub fn bind(s: &mut ShimStore, set: &Set) -> Result<(), &'static str> {
     }
 }
 
-/// At a cold boot, after the slot is marked and the update's record judged (main.rs): the choice made and said, and after an update this slot started from (`started`), the drop.
-pub fn boot(s: &mut ShimStore, started: bool) {
+/// At a cold boot, before the slot's mark is decided (main.rs): the choice made and said. True when this boot starts the set bound to its slot, the programs released with this kernel.
+/// Nothing is dropped here: the old set and the plain names stay whole until the slot is marked successful (`drop_after_update`), so a fallback finds them.
+pub fn boot(s: &mut ShimStore) -> bool {
     let booted = crate::slot::booted();
     let set = booted.and_then(|b| bound(s, b));
     match sys::choose(set.as_ref(), booted, &crate::update::COMMIT) {
         Choice::Set => {
-            let Some(Ok(set)) = set else { return };
+            let Some(Ok(set)) = set else { return false };
             let gone: Vec<&str> = set.capsules.iter().filter(|c| !matches!(s.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size)).map(|c| c.name.as_str()).collect();
             crate::flashlog::line(&alloc::format!(
                 "system: this boot starts the programs of release {} bound to slot {} ({}, its set G#{:02X}{:02X}{:02X}{:02X}){}",
@@ -112,12 +113,20 @@ pub fn boot(s: &mut ShimStore, started: bool) {
                 set.id()[3],
                 if gone.is_empty() { String::new() } else { alloc::format!("; NOT in the vault: {}", gone.join(" ")) }
             ));
-            if started {
-                drop_old(s, &set);
-            }
             CHOSEN.store(Box::leak(Box::new(set)), Ordering::Release);
+            true
         }
-        Choice::Plain(why) => crate::flashlog::line(&alloc::format!("system: this boot starts the programs by their plain names: {why}")),
+        Choice::Plain(why) => {
+            crate::flashlog::line(&alloc::format!("system: this boot starts the programs by their plain names: {why}"));
+            false
+        }
+    }
+}
+
+/// The drop, once the slot an update wrote has started and is marked successful (update.rs `boot_check` or `proved` said so): what the running set leaves unreferenced. Nothing when this boot runs the plain names. Under the vault's lock.
+pub fn drop_after_update(s: &mut ShimStore) {
+    if let Some(set) = chosen() {
+        drop_old(s, set);
     }
 }
 

@@ -658,9 +658,10 @@ fn keep(store: &mut crate::vault_boot::ShimStore, from: u8, to: u8, offer: &Offe
     store.set(PENDING_KEY, &doc).is_ok() && store.get_by_key(PENDING_KEY).ok().flatten().as_deref() == Some(&doc[..])
 }
 
-/// At a cold boot (main.rs, after the slot is marked): an update the last boots wrote and switched to, judged by the slot this boot came from, logged to the ledger and its record removed (read back gone). Nothing when there is none; kept for a later boot when the slot booted is not known.
-/// True when this boot is the slot the update wrote, started and marked successful (`marked`): the old set may be dropped then (system.rs `boot`), and only then.
-pub fn boot_check(store: &mut crate::vault_boot::ShimStore, marked: bool) -> bool {
+/// At a cold boot (main.rs, after the slot's mark is decided): an update the last boots wrote and switched to, judged by the slot this boot came from, logged to the ledger and its record removed (read back gone). Nothing when there is none; kept for a later boot when the slot booted is not known.
+/// True when this boot is the slot the update wrote, started and marked successful (`marked`): the old set may be dropped then (system.rs `drop_after_update`), and only then.
+/// `proving`: the slot is not marked and this boot is to prove itself first (proving.rs). When it is the slot the update wrote, the record is kept and nothing is dropped: `proved` settles it at the mark, and a boot that falls back finds the record and says the update failed.
+pub fn boot_check(store: &mut crate::vault_boot::ShimStore, marked: bool, proving: bool) -> bool {
     let Some(doc) = store.get_by_key(PENDING_KEY).ok().flatten() else { return false };
     let Some(booted) = crate::slot::booted() else {
         crate::flashlog::line("update: a pending update's record kept: this boot's slot is not known, so it is not judged");
@@ -680,6 +681,10 @@ pub fn boot_check(store: &mut crate::vault_boot::ShimStore, marked: bool) -> boo
     };
     let (from, to) = (num("from"), num("to"));
     let started = to == Some(booted as u64);
+    if started && proving {
+        crate::flashlog::line(&alloc::format!("update: release {commit} started from slot {} (written by boot b{}); the slot is not marked successful until this boot has proven itself, and until then the record, the old programs and the slot it came from, {}, stay as they are", letter(to), num("from_boot").unwrap_or(0), letter(from)));
+        return false;
+    }
     crate::flashlog::line(&if started {
         alloc::format!("update: release {commit} started from slot {} (written by boot b{}; the slot it came from, {}, stays the fallback)", letter(to), num("from_boot").unwrap_or(0), letter(from))
     } else if from == Some(booted as u64) {
@@ -695,4 +700,35 @@ pub fn boot_check(store: &mut crate::vault_boot::ShimStore, marked: bool) -> boo
         crate::flashlog::line("update: this slot was not marked successful this boot, so the old programs are kept");
     }
     started && marked
+}
+
+/// The boot that wrote the pending update, when its record names the slot this boot came from as the one written (main.rs, for proving.rs: its restarts are held to the boots the slot's retries allow). None with no record, one unread, or one for another slot.
+pub fn pending_from_boot(store: &mut crate::vault_boot::ShimStore) -> Option<u64> {
+    let doc = store.get_by_key(PENDING_KEY).ok().flatten()?;
+    let booted = crate::slot::booted()?;
+    let read = vsf::schema::SectionBuilder::parse_document(pending_schema(), &doc, None).ok()?;
+    let num = |name: &str| read.get_fields(name).first().and_then(|f| f.values.first()).and_then(|v| v.as_u64());
+    (num("to") == Some(booted as u64)).then(|| num("from_boot")).flatten()
+}
+
+/// The slot this boot came from has proven itself and is marked successful (proving.rs `step`, the service loop, under the vault's lock): when it is the slot a pending update wrote, that is said on the ledger and the record removed (read back gone).
+/// True then: the old set may be dropped (system.rs `drop_after_update`). False with no record, or one that names another slot (left for the next boot's `boot_check`).
+pub fn proved(store: &mut crate::vault_boot::ShimStore) -> bool {
+    let Some(doc) = store.get_by_key(PENDING_KEY).ok().flatten() else { return false };
+    let Some(booted) = crate::slot::booted() else { return false };
+    let read = vsf::schema::SectionBuilder::parse_document(pending_schema(), &doc, None).ok();
+    let field = |name: &str| read.as_ref().and_then(|s| s.get_fields(name).first().and_then(|f| f.values.first()).cloned());
+    if field("to").and_then(|v| v.as_u64()) != Some(booted as u64) {
+        return false;
+    }
+    let commit = match field("commit") {
+        Some(vsf::VsfType::hs(c)) if c.len() == 20 => ferros_kist::update::commit_words(&c[..].try_into().unwrap()),
+        _ => String::from("(unread)"),
+    };
+    crate::flashlog::line(&alloc::format!("update: release {commit} proved itself on slot {} and the slot is marked successful", if booted == 0 { 'a' } else { 'b' }));
+    let gone = store.remove_key(PENDING_KEY).is_ok() && store.get_by_key(PENDING_KEY).ok().flatten().is_none();
+    if !gone {
+        crate::flashlog::line("update: the pending record could not be removed; the next boot judges it again");
+    }
+    true
 }

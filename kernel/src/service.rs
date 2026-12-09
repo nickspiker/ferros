@@ -4191,6 +4191,9 @@ pub fn run(mut b: Boot) -> ! {
         // The A/B updater (update.rs): an image made whole checked, an approved one written, read back and switched to, a restart into it asked; off the kernel lock, as frp's write.
         #[cfg(not(shim_handoff))]
         crate::update::step(&mut store);
+        // The slot proving itself (proving.rs): every proof in, the mark; a failed proof, the reason in the flash log and the restart. Woken by the report or the death (`sev`), never a timer.
+        #[cfg(not(shim_handoff))]
+        crate::proving::step(&mut store);
         // The fleet session's gate (session.rs): a device log the identity service asked for built, a restart it asked taken.
         #[cfg(not(shim_handoff))]
         crate::session::step();
@@ -5316,7 +5319,7 @@ pub fn run(mut b: Boot) -> ! {
                         }
                     }
                     match crate::slot::words() {
-                        Some([a, b]) => resp.extend_from_slice(alloc::format!("slot a G#{a:04X}  slot b G#{b:04X}\n").as_bytes()),
+                        Some([a, b]) => resp.extend_from_slice(alloc::format!("slot a G#{a:04X}  slot b G#{b:04X}\n{}\n", crate::proving::words()).as_bytes()),
                         None => resp.extend_from_slice(b"devinfo not readable\n"),
                     }
                     queue_pt_response(&mut pt_out_data, &resp);

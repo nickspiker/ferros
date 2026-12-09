@@ -115,6 +115,27 @@ pub mod nr {
     pub const SOUND: u64 = 50;
     pub const CONSOLE: u64 = 51;
     pub const SESSION: u64 = 52;
+    pub const PROVED: u64 = 53;
+}
+
+/// A boot slot proving itself before the kernel marks it successful (kernel proving.rs, SYS_PROVED; ferros_kist::proving has the rules; docs/BOOT.md "The slot proves itself"): each proof is one event, said once by the system process whose job it is, and taken from no other.
+pub mod proving {
+    /// The GPU service ran a job to its end (payloads/gpu).
+    pub const GPU_JOB: u64 = 0;
+    /// A frame of the display's present stage started on the panel (payloads/display).
+    pub const FRAME: u64 = 1;
+    /// The attest screen's process showed its first window, or stands as the keyboard on a device unlocked at boot (payloads/ahau).
+    pub const ATTEST: u64 = 2;
+
+    /// This process's proof is in. False when the kernel does not take it from this process (or is older than the call).
+    pub fn proved(what: u64) -> bool {
+        super::svc(super::nr::PROVED, what, 0, 0, 0, 0) == 0
+    }
+
+    /// This process's proof failed, `detail` a number for the flash log. While the slot is proving itself and the bootloader has a slot to fall back to, the kernel restarts the device on it.
+    pub fn failed(what: u64, detail: u64) -> bool {
+        super::svc(super::nr::PROVED, what, 1, detail, 0, 0) == 0
+    }
 }
 
 /// Notes: what a kist has waiting on the person (kernel SYS_NOTIFY, docs/NOTIFY.md; owner, 2026-11-12: "I think we try it with the in view, it can notify me, out of view, silent"). A note is a VSF document (ferros_kist::note). A kist posts and withdraws its own, with no capability (the kernel knows it by its capsule); the deck (a Settings holder that is not a kist) lists them, rings on them and clears them as the person looks.
