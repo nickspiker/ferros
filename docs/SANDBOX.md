@@ -167,6 +167,23 @@ What a masked std build would take:
 
 Order: Aemulus or Mahere first (smaller, fewer C crates), Photon last.
 
+### Measured on the host, 2026-12-08 (the owner: "start wall 1 now")
+
+tools/ferros-masked-std-build.sh (new; the native tools/std-build.sh is as it was) puts a std program thru the whole pipeline: the program, std, core, alloc and panic_abort from the fork in one fat-LTO module, compiler_builtins beside it, both thru ferros-as, linked with crates/rt/ferros.ld, the checker over the text.
+Everything lands under target/masked-std. `--keep-going` writes the refusals out for a measuring run; without it the first refusal fails the build.
+Nothing below ran on a device: whether a masked std image executes is not known.
+
+- **std/hello builds, masks, assembles and links.** The checker refuses 13 of its 19193 words, and every one is a `tpidr_el0` access: `mrs xN, tpidr_el0` 11 times (std's native thread locals: `main`, `_print`, `panic_with_hook`, `thread_start`) and `msr tpidr_el0, x8` twice (ferros_rt setting the thread pointer: `__ferros_start`, `thread::trampoline`).
+- **The same two forms and nothing else** in panictest (10 refused), heapgrow (4), memcheck (4), membench (13) and tcptest (10), and in hello with BTI (13, no `ret` left).
+- **No refusal from** LSE atomics, the formatting machinery, the panic_abort stubs, ferros_rt's inline-assembly copy loops, literal loads, or thread-local offsets.
+- **The reserved registers did not match.** The std target reserves x24 to x28, the masked forms own x21 to x28. Without x21 to x23 reserved ferros-as refuses 165 uses in hello (LLVM takes them as callee-saved). The script reserves them by flag for every crate of the graph; the masked disassembly then has none.
+- **Size, hello:** text A#55796 native, A#76824 masked ring (36 % more), A#79660 with BTI; 4695 instructions rewritten.
+- **C objects stop it:** std/probe ends at the cc crate (pqcrypto-internals), as step 1 says.
+
+**For the owner: two forms for the checker.** To pass, ferros_sandbox would have to take exactly `mrs xN, tpidr_el0` (G#D53BD040 with the register, held to the general-register write rule) and `msr tpidr_el0, xN` (G#D51BD040 with the register). TPIDR_EL0 is the thread's own word, kept per thread in the kernel's frame; the key shares are in TPIDR_EL1 and TPIDR_EL2, which stay refused; an address made from it is masked like any other. The other way is emulated thread locals with no system register, a larger change to the fork. The checker is the wall, so it is not changed without his word.
+
+What remains before Mahere, in order: the two forms; x21 to x23 into the std target itself and into the C flags; a masked hello sealed and run on a device (ferros_rt's heap, the arc's growth in a ring, thread stacks); C objects thru ferros-as or their pure-Rust forms; handles for granted regions (fluor's surface, kete, GPU buffers: code that reaches one by pointer passes the checker and then faults or wraps when run, so the checker does not find these); Mahere's post-LTO module at its size (branch reach, the checker's time at stow).
+
 ## Status
 
 - **Checker** (`ferros_sandbox`): written, tested against GNU-assembled encodings.
