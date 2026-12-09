@@ -1,4 +1,5 @@
 //! The memory the GPU and this process share (`gpu-mem`): a bump allocator over it, and the GPU's page tables built in it.
+//! For what is made once as the service starts and never given back: the firmware's sections, the MCU's address space, the self-tests' buffers, each slot's stream and descriptor page. What grows with a client (its tables, its code, its kernels) is the room's (ferros_gpuq::room, serve.rs), frames asked of the kernel as they are needed.
 //!
 //! The region is mapped for this process at its physical address (the kernel's identity map, VHE), so an allocation's address is both the CPU's pointer and the bus address the GPU and its page-table walker see. It is Normal non-cacheable on the CPU side: the GPU does not snoop the CPU's caches, so nothing written here needs cleaning.
 
@@ -73,23 +74,5 @@ impl Table {
             let idx = ((v >> 12) & 511) as usize;
             wr64(t + idx * 8, (pa + k * PAGE) as u64 | leaf);
         }
-    }
-
-    /// Map one 2 MiB block from GPU VA `va` to physical `pa` (both 2 MiB aligned) with a level-2 entry `pa | leaf` (`leaf` a block's bits, ending in 1: GPU.md "MMU"); the levels above get `table`. Its level-2 slot must not hold a table already: a client's space maps its block's range in blocks alone.
-    pub fn map_block(&self, m: &mut Mem, va: u64, pa: usize, leaf: u64, table: u64) {
-        let mut t = self.root;
-        for level in 0..2 {
-            let idx = ((va >> (39 - 9 * level)) & 511) as usize;
-            let e = rd64(t + idx * 8);
-            t = if e & 1 == 0 {
-                let n = m.alloc(1);
-                wr64(t + idx * 8, n as u64 | table);
-                n
-            } else {
-                (e & 0x0000_FFFF_FFFF_F000) as usize
-            };
-        }
-        let idx = ((va >> 21) & 511) as usize;
-        wr64(t + idx * 8, pa as u64 | leaf);
     }
 }

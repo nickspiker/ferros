@@ -74,3 +74,43 @@ fn code_inside_its_block_only() {
     assert!(room(0, 29) && room(BLOCK - 4096, 12) && room(0, 0));
     assert!(!room(0, 30) && !room(4096, 29) && !room(BLOCK, 12) && !room(u64::MAX - 4095, 12) && !room(0, 64) && !room(0, 255));
 }
+
+#[test]
+fn a_handle_travels_as_a_u32() {
+    // Past a u8, past 16 bits, the widest: each comes back whole, in the reply and in a free's request.
+    for h in [0u32, 15, 16, 255, 256, 65_536, u32::MAX] {
+        let r = kernel_reply(h, 3);
+        assert_eq!(r.len(), KERNEL_REPLY);
+        assert_eq!(kernel_reply_read(&r), Some((h, 3)));
+        assert_eq!(kernel_free_read(&kernel_free(h)), Some(h));
+    }
+    // A refusal, the old three-byte reply (a u8 handle), and every other length: no handle.
+    assert_eq!(kernel_reply_read(&[1]), None);
+    assert_eq!(kernel_reply_read(&[0, 7, 0]), None);
+    let r = kernel_reply(7, 0);
+    for len in 0..KERNEL_REPLY {
+        assert_eq!(kernel_reply_read(&r[..len]), None, "a reply of {len} bytes");
+    }
+    let mut refused = r;
+    refused[0] = 1;
+    assert_eq!(kernel_reply_read(&refused), None);
+}
+
+#[test]
+fn a_hostile_free_is_refused() {
+    let f = kernel_free(9);
+    for len in 0..KERNEL_FREE_BYTES {
+        assert_eq!(kernel_free_read(&f[..len]), None, "a free of {len} bytes");
+    }
+    let mut long = [0u8; KERNEL_FREE_BYTES + 1];
+    long[..KERNEL_FREE_BYTES].copy_from_slice(&f);
+    assert_eq!(kernel_free_read(&long), None);
+    for op in (0..=255u8).filter(|&op| op != OP_KERNEL_FREE) {
+        let mut m = f;
+        m[0] = op;
+        assert_eq!(kernel_free_read(&m), None, "op {op}");
+    }
+    // A free's request is no kernel's and no run's, and the other way round.
+    assert_eq!(kernel_read(&f), None);
+    assert_eq!(run_read(&f), None);
+}

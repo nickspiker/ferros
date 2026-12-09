@@ -1002,25 +1002,39 @@ pub mod gpu {
                 Ok(Queue { ring, service, at, next: ring.submitted() })
             }
 
-            /// A kernel for this queue's jobs: its `words` Valhall words, written by the caller at byte `code_at` of its block, copied by the service into its own executable pages; `preload` as `PRELOAD_X` and the others. Its handle, or None (the service's room: 16 kernels and 2^14 words a client, each kernel's 16 words of padding among them; its console says which it was).
+            /// A kernel for this queue's jobs: its `words` Valhall words, written by the caller at byte `code_at` of its block, copied by the service into its own executable pages; `preload` as `PRELOAD_X` and the others. Its handle, or None (the device has no memory left for the service's copy, or the request names words outside the block; the service's console says which, with its numbers). A client's kernels are as many as it loads since 2026-12-09 (16 and 2^14 words until then); `kernel_free` lets one go.
             /// The place and the count go whole (`request`, 2026-12-09: until then the count was cut to 16 bits here, and a kernel of 65536 words or more was loaded short); a service from before knows no such request and answers None.
-            pub fn kernel(&self, code_at: usize, words: usize, preload: u16) -> Option<u8> {
+            pub fn kernel(&self, code_at: usize, words: usize, preload: u16) -> Option<u32> {
                 let mut msg = [0u8; super::request::KERNEL_GROUP_BYTES];
                 let len = super::request::kernel(&super::request::Code { preload, at: code_at as u64, words: words as u64 }, None, &mut msg);
-                let mut reply = [1u8; 3];
-                let r = super::super::call_live(self.service, &msg[..len], &mut reply);
-                (r == 3 && reply[0] == 0).then_some(reply[1])
+                self.kernel_call(&msg[..len]).map(|r| r.0)
+            }
+
+            /// A kernel's request sent and its reply read (ferros_gpuq::request `kernel_reply_read`): the handle, a u32 since 2026-12-09, and the workgroups a core.
+            fn kernel_call(&self, msg: &[u8]) -> Option<(u32, u8)> {
+                let mut reply = [1u8; super::request::KERNEL_REPLY];
+                let r = super::super::call_live(self.service, msg, &mut reply);
+                // WHY the bound: `r` is the kernel's word for the reply's length (or ERR); only what the buffer holds is read.
+                if r == super::super::ERR || r as usize > reply.len() {
+                    return None;
+                }
+                super::request::kernel_reply_read(&reply[..r as usize])
+            }
+
+            /// A loaded kernel let go (ferros_gpuq::request `OP_KERNEL_FREE`, 2026-12-09): the service's room for its code and its descriptors is free for the next, and its handle may be the next kernel's. Refused (false) while a job of this queue is in flight (wait for them first), for a handle that names no loaded kernel, or by a service from before.
+            pub fn kernel_free(&self, handle: u32) -> bool {
+                let mut reply = [1u8; 1];
+                let r = super::super::call_live(self.service, &super::request::kernel_free(handle), &mut reply);
+                r == 1 && reply[0] == 0
             }
 
             /// As `kernel`, for a kernel recorded with a workgroup (valhall::ssa `workgroup`, 2026-11-21): 2^`wg_log2` invocations along x (4 to 8; a job's grid then counts these workgroups), and, when `shared_log2` is not 0, 2^`shared_log2` bytes of workgroup storage each, which the GPU keeps in the caller's own block at byte `shared_at` (a multiple of 4 KiB) in the 2^`room_log2` bytes set aside there.
             /// The room: the storage of as many workgroups as a core's threads hold, for every core id (2^max(`shared_log2`, 7) bytes × THREAD_MAX_THREADS / 2^`wg_log2` × 25 on the Pro's Mali-G715, whose last core id is 24); with less the service gives fewer a core and the GPU holds workgroups back until one's storage is free. Its handle and the workgroups a core may hold, log 2, or None (the service's room, a field outside its range, or a room too small for one workgroup a core).
-            pub fn kernel_group(&self, code_at: usize, words: usize, preload: u16, wg_log2: u8, shared_log2: u8, shared_at: usize, room_log2: u8) -> Option<(u8, u8)> {
+            pub fn kernel_group(&self, code_at: usize, words: usize, preload: u16, wg_log2: u8, shared_log2: u8, shared_at: usize, room_log2: u8) -> Option<(u32, u8)> {
                 let mut msg = [0u8; super::request::KERNEL_GROUP_BYTES];
                 let group = super::request::Group { wg_log2, shared_log2, shared_at: shared_at as u64, room_log2 };
                 let len = super::request::kernel(&super::request::Code { preload, at: code_at as u64, words: words as u64 }, Some(&group), &mut msg);
-                let mut reply = [1u8; 3];
-                let r = super::super::call_live(self.service, &msg[..len], &mut reply);
-                (r == 3 && reply[0] == 0).then_some((reply[1], reply[2]))
+                self.kernel_call(&msg[..len])
             }
 
             /// `job` submitted, and the service's doorbell rung (SYS_WAKE on `SUBMIT`): its number, which `wait` and `result` take. None when 2^depth jobs are not yet ended (wait for the oldest first), it passes more than `UNIFORMS_MOST` uniforms, or the queue has ended (`ended`).
@@ -3182,6 +3196,18 @@ pub fn dma_size(cap: u64, most: u64) -> Option<u64> {
 pub fn gpu_block_ask(cap: u64, log: u32) -> Option<u64> {
     let n = svc(nr::DMA, cap, 2, log as u64, 0, 0);
     (n != ERR && n <= GPU_BLOCK_MOST as u64).then_some(n)
+}
+
+/// For the GPU service alone (the holder of `arena`, the grant at `arena`): one more frame of the pool for its own use (kernel SYS_DMA x1 = 11, 2026-12-09, docs/GPU.md "The kernels' room"), `gpu::FRAME` bytes zeroed, mapped for it non-cacheable at its own physical address (so the address is the one its GPU tables name) and admitted thru the GPU's fence. Its address, or None: the pool has none to give (the kernel's console says its numbers), or a kernel from before.
+pub fn gpu_frame_take(arena: u64) -> Option<usize> {
+    let a = svc(nr::DMA, arena, 11, 0, 0, 0);
+    // WHY the alignment: a kernel from before answers the region's base to any x1 it does not know; the blocks' window's base is frame aligned too, so that kernel is told by its answer being the window's own address.
+    (a != ERR && a != 0 && a % gpu::FRAME == 0 && a != dma(arena)).then_some(a as usize)
+}
+
+/// The frame at `frame` (one `gpu_frame_take` answered) given back (kernel SYS_DMA x1 = 12): shut out of the GPU's fence, then wiped into the pool. Only once no GPU table names it and the GPU's walks are flushed. False when the kernel knows no such frame of this process.
+pub fn gpu_frame_give(arena: u64, frame: usize) -> bool {
+    svc(nr::DMA, arena, 12, frame as u64, 0, 0) == 0
 }
 
 /// Another surface of this process's own (kernel SYS_DMA x1 = 10 on a surface it holds, at `held`; 2026-11-20, docs/GPU-KISTS.md "Layers"): its token written into `out` (the caller keeps it: `dma(off(out))` answers the surface's base past its porch again), its base past the porch now. A window on it is a layer the display composes front to back with the caller's others, and two make a layer's mailbox (`window::show_buffer`, op 22's 36-byte form). At most four a process; None past that, with no slot free or the pool short (the console says which), or on a kernel from before.

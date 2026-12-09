@@ -90,7 +90,7 @@ dependencies = [
  "honeycomb",
  "ihi 0.0.49",
  "unicode-normalization",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -836,7 +836,7 @@ dependencies = [
  "photon_core",
  "tokio",
  "ureq",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -861,7 +861,7 @@ dependencies = [
  "tatau",
  "tokio",
  "ureq",
- "vsf 0.11.1",
+ "vsf 0.11.2",
  "zip",
 ]
 
@@ -872,7 +872,7 @@ dependencies = [
  "blake3",
  "ferros_hal",
  "ferros_layout",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -896,7 +896,7 @@ dependencies = [
  "rand",
  "rsa",
  "sha2",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -913,7 +913,7 @@ dependencies = [
  "libm",
  "tapuwae",
  "tatau",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -979,7 +979,7 @@ dependencies = [
  "ferros_items",
  "ferros_sys",
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1071,7 +1071,7 @@ dependencies = [
  "swash",
  "tatau",
  "valhall",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1108,7 +1108,7 @@ dependencies = [
  "fgtw",
  "photon_core",
  "sha2",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1201,7 +1201,7 @@ dependencies = [
  "ferros_heap",
  "ferros_items",
  "ferros_sys",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1394,7 +1394,7 @@ dependencies = [
  "ferros_tide",
  "ferros_weather",
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1578,7 +1578,7 @@ dependencies = [
  "ferros_store",
  "ferros_sys",
  "manifestus",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1613,7 +1613,7 @@ dependencies = [
  "ferros_heap",
  "ferros_kept",
  "ferros_sys",
- "vsf 0.11.1",
+ "vsf 0.11.2",
  "wallpaper",
 ]
 
@@ -1659,7 +1659,7 @@ dependencies = [
  "libm",
  "num-bigint 0.5.1",
  "num-traits",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1674,7 +1674,7 @@ dependencies = [
 name = "ferros_cam"
 version = "0.1.0"
 dependencies = [
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1683,7 +1683,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1703,7 +1703,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ferros_sys",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1752,7 +1752,7 @@ name = "ferros_glow"
 version = "0.1.0"
 dependencies = [
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1783,7 +1783,7 @@ dependencies = [
  "ferros-flash",
  "ferros_glass",
  "ferros_layout",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1811,14 +1811,14 @@ dependencies = [
  "blake3",
  "fgtw",
  "unicode-normalization",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
 name = "ferros_inject"
 version = "0.1.0"
 dependencies = [
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1830,7 +1830,7 @@ dependencies = [
  "ferros_store",
  "ferros_thing",
  "manifestus",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1845,7 +1845,7 @@ dependencies = [
  "ferros_gnss",
  "ferros_thing",
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1882,7 +1882,7 @@ dependencies = [
  "manifestus",
  "sha2",
  "tatau",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1895,7 +1895,7 @@ dependencies = [
  "ferros_thing",
  "fgtw",
  "tatau",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1918,7 +1918,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1935,7 +1935,7 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1965,7 +1965,7 @@ dependencies = [
  "ferros_hal",
  "ferros_layout",
  "ihi 0.0.3",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1976,7 +1976,7 @@ dependencies = [
  "ferros_ledger",
  "ferros_sources",
  "fgtw",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -1995,7 +1995,7 @@ name = "ferros_sources"
 version = "0.1.0"
 dependencies = [
  "kohi",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -2008,7 +2008,7 @@ dependencies = [
  "ferros_ledger",
  "ferros_thing",
  "fgtw",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -2022,7 +2022,7 @@ dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
  "manifestus",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -2050,7 +2050,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ferros_idea",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -2059,7 +2059,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -2084,7 +2084,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -2102,7 +2102,7 @@ dependencies = [
  "rand",
  "rand_chacha",
  "voca 0.0.1",
- "vsf 0.11.1",
+ "vsf 0.11.2",
  "x25519-dalek",
 ]
 
@@ -2682,7 +2682,7 @@ dependencies = [
  "i256",
  "sha2",
  "sha3",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -2869,7 +2869,7 @@ dependencies = [
  "blake3",
  "hashbrown 0.15.5",
  "libc",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -3310,7 +3310,7 @@ version = "0.1.0"
 dependencies = [
  "fluor",
  "libm",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -3374,7 +3374,7 @@ dependencies = [
  "rand_core",
  "raptorq",
  "subtle",
- "vsf 0.11.1",
+ "vsf 0.11.2",
  "zeroize",
 ]
 
@@ -4033,7 +4033,7 @@ dependencies = [
  "blake3",
  "libm",
  "valhall",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -4291,7 +4291,7 @@ name = "valhall"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]
@@ -4343,7 +4343,7 @@ dependencies = [
 
 [[package]]
 name = "vsf"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "aes-gcm",
  "bitvec",
@@ -4369,7 +4369,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "valhall",
- "vsf 0.11.1",
+ "vsf 0.11.2",
 ]
 
 [[package]]

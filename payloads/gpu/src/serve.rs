@@ -1,4 +1,4 @@
-//! The resident service (GPU.md "The resident service"; GPU-KISTS.md plan step 1, 2026-11-12, and "The queue", 2026-11-20): every client's jobs in a group and an address space of its own, which map only the memory the kernel's stamp says the client holds (its GPU block at `ARENA_VA`, its surfaces at their place from `SURFACES_VA`) and the service's few pages for that client (its command stream and descriptors read-only, its code region read-only and the only executable pages, its sequence page).
+//! The resident service (GPU.md "The resident service"; GPU-KISTS.md plan step 1, 2026-11-12, and "The queue", 2026-11-20): every client's jobs in a group and an address space of its own, which map only the memory the kernel's stamp says the client holds (its GPU block at `ARENA_VA`, its surfaces at their place from `SURFACES_VA`) and the service's few pages for that client (its command stream and descriptors read-only, its sequence page, and from `CALL_VA` up the service's own copies of its code, read-only and the only executable pages, with its kernels' descriptors).
 //! No address a client names reaches another client's memory or the service's: it is in no table of the client's space, the GPU MMU faults the access there, and the kernel's fence (s2mpu::fence_gpu) holds every space inside gpu-mem, the blocks and the surfaces.
 //!
 //! Two ways in, one path: a call (op 10, a job run and answered, as since 2026-11-05) and a queue (ops 9, 3 and 4, ferros_gpuq: a client's jobs submitted from its own thread into a ring in its own block, no call a job).
@@ -13,7 +13,8 @@
 //!
 //! Requests on `gpu`: the kernel's stamp (ferros_sys::gpu `Stamp`), then
 //! - `[10][preload u16, bit 15 = 64 registers a thread][code at an offset into the client's own block u64][code words u64][groups x u32][groups y u32][uniforms n u8, at most 64][n × u64]` (ferros_gpuq::request, which both sides read and write it by), then optionally `[n u8][the client's name][n u8][the kernel's name]` (`label`): a run. The reply `[status][µs u32]`: 0 done (then `[the GPU's own µs u32]` when it stamped the job), 1 a request it cannot take (no stamp, no block, its code outside its block, no slot free), 2 the job faulted or did not finish in its guard, 3 its code starts with a zero word, 4 (`OUTSIDE`) it reached outside the client's memory, then `[the GPU address u64][AS_FAULTSTATUS u32]`, 5 (`UNCHECKED`) a kist's job on a production build.
-//! - `[9][preload u16][code at an offset into its block u64][code words u64]`, 19 bytes, or with a workgroup 30 (ferros_gpuq::request): a kernel loaded for its queue, `[0][handle u8][workgroups a core, log 2 u8]`, or `[1]` (no room: 16 kernels, 2^14 words a client, said on the console).
+//! - `[9][preload u16][code at an offset into its block u64][code words u64]`, 19 bytes, or with a workgroup 30 (ferros_gpuq::request): a kernel loaded for its queue, `[0][handle u32][workgroups a core, log 2 u8]`, or `[1]` (said on the console with its numbers: the device has no frame left for the service's copy, or the request is outside what a kernel may ask). A client's kernels are as many as it loads (GPU.md "The kernels' room", 2026-12-09).
+//! - `[11][handle u32]` (ferros_gpuq::request): a loaded kernel let go, its code's pages the room's again and its handle the next kernel's, `[0]`, or `[1]` (no such kernel, or a job of the client's in flight).
 //! - `[1]` and `[2]`, the run and the kernel of before 2026-12-09, carried the word count as a u16 their client cut it to: retired, answered `[1]` and said on the console, never read.
 //! - `[3][queue at an offset into its block u32][depth, log2 u8]`: its queue opened (ferros_gpuq), `[0]`, or `[1]`.
 //! - `[4]`: its queue closed, its jobs still in it stopped and lost, `[0]`.
@@ -35,12 +36,36 @@ use ferros_sys::BELL_GPU_CAMERA;
 
 /// Each slot's command stream: 4 pages, room for the deepest queue's jobs and a call's (ferros_gpuq `JOB_WORDS_MOST` words a job, padded to 64 bytes: 17 jobs in flight at most, 4352 bytes).
 const RING_PAGES: usize = 4;
-/// Each slot's loaded kernels (op 2): their code after the calls' 32 pages, 32 pages more, and their shader program descriptors in the descriptor page from `SPD_AT`, 32 bytes each.
-const KERNEL_PAGES: usize = 32;
-const KERNELS_MOST: usize = 1 << 4;
-const SPD_AT: usize = 0x400;
-/// Each loaded kernel's thread storage descriptor (genxml v11 "Local Storage", 32 bytes, 64-aligned) in the descriptor page: its workgroup storage's place and size (2026-11-21), or none.
-const TSD_AT: usize = 0x800;
+/// The service's own region of a client's address space (GPU.md "The kernels' room", 2026-12-09): everything from level 0's entry 1 up, pages of the room (ferros_gpuq::room) mapped as they are needed, read-only to the client's jobs.
+/// It is apart from the client's own memory (level 0's entry 0: its block, its surfaces, the slot's stream and descriptor pages), so the tables under entry 0 are made afresh whenever the client's memory changes (`remake`) while the tables from entry 1 up stay as they are and are named again by the new root.
+/// - `CALL_VA`: a call's code, the service's copy, as many pages as the longest call so far took.
+/// - `KDESC_VA`: the loaded kernels' records, `REC` bytes each, handle h at `KDESC_VA + REC * h`: 2^39 bytes of addresses hold 2^32 records, every handle a u32 names.
+/// - `KCODE_VA` to `KCODE_END`: the loaded kernels' code, each kernel's pages at addresses of its own. Half the 48-bit space: the GPU's addresses from bit 47 up are left alone (whether it takes them as it takes these is not measured).
+const CALL_VA: u64 = 1 << 39;
+const KDESC_VA: u64 = 2 << 39;
+const KCODE_VA: u64 = 3 << 39;
+const KCODE_END: u64 = 1 << 47;
+/// The zero words after a kernel's or a call's code, as since 2026-11-04.
+const CODE_PAD: usize = 16;
+/// A loaded kernel's record, in a page of the room mapped read-only at `KDESC_VA` (its client's jobs can read it and cannot write it):
+/// - `R_SPD`: its shader program descriptor, 32 bytes, which a job's stream names.
+/// - `R_VA`, `R_ROOM`, `R_PAGES`: where its code is in the client's space, the pages of addresses that are its own there (kept when it is freed, for the next kernel that takes this record and fits), and the pages mapped now.
+/// - `R_STATE`: `LIVE`, `FREED` (its handle on the slot's list of free ones, the next in `R_NEXT` as a handle plus 1), or 0, never used.
+/// - `R_TSD`: its thread storage descriptor (genxml v11 "Local Storage", 32 bytes, 64-aligned): its workgroup storage's place and size (2026-11-21), or none.
+/// - `R_WG`, `R_WLS`: its workgroup (2^n invocations) and whether it has workgroup storage (no merging then).
+const REC: usize = 1 << 7;
+const R_SPD: usize = 0;
+const R_VA: usize = 32;
+const R_ROOM: usize = 40;
+const R_PAGES: usize = 48;
+const R_STATE: usize = 56;
+const R_NEXT: usize = 60;
+const R_TSD: usize = 64;
+const R_WG: usize = 96;
+const R_WLS: usize = 100;
+const LIVE: u32 = 1;
+const FREED: u32 = 2;
+const _: () = assert!((KCODE_VA - KDESC_VA) / REC as u64 == 1 << 32, "the records' addresses hold exactly the handles a u32 names");
 /// In a slot's sequence page (mapped at `OUT_VA`): the word each job's stream sets to its sequence at its end, and the line a call's stamps land in (its start at + 8, its end at + 16).
 const SEQ_AT: usize = 0x240;
 const CALL_STAMPS: usize = 0x278;
@@ -94,16 +119,12 @@ impl Queue {
     }
 }
 
-/// A client's slot: its own group, address space, stream, descriptors, sequence page, code region and page-table pages, all in gpu-mem; and the client bound to it, by the kernel's stamp.
+/// A client's slot: its own group and address space; its stream, descriptor page and sequence page in gpu-mem; its tables, its code and its kernels in pages of the room (`ROOM`); and the client bound to it, by the kernel's stamp.
 struct Slot {
     mem: SlotMem,
     ring: usize,
     desc: usize,
     flag: usize,
-    code: usize,
-    /// Its two pools of table pages (`tables`), and which holds the tables in use.
-    pools: [usize; 2],
-    cur: usize,
     /// What its client's last stamp named (`bind`), kept to make its tables again: the regions, and the frames of those in a window, in order.
     regions: [(u64, u64); ferros_sys::gpu::REGIONS],
     nregions: usize,
@@ -114,8 +135,12 @@ struct Slot {
     camera_cached: bool,
     /// What of its client's memory its space maps cached on the GPU rather than coherent (op 8, the client's own declaration; everything coherent until it sends one, and again for each new client of the slot).
     cached: Cached,
-    /// Its address space's root while a client is bound.
+    /// Its address space's root (a page of the room, as every table under it), 0 before its first client.
     root: usize,
+    /// Its tables do not hold what its client's last stamp named: the room had no page for them (`remake`), so they are made again at its client's next request.
+    stale: bool,
+    /// Its own region's tables changed in place since the GPU last took its space (`settle`): a page mapped or unmapped there.
+    dirty: bool,
     insert: usize,
     client: Option<Key>,
     /// Its client's block (its window base and bytes when bound).
@@ -135,12 +160,13 @@ struct Slot {
     used: u64,
     /// Its group is running (started, not ended since).
     running: bool,
-    /// Kernels loaded for its client (op 2) and the code words they take.
-    kernels: usize,
-    code_used: usize,
-    /// Each loaded kernel's workgroup (2^n invocations, 4 a warp) and whether it has workgroup storage (no merging then); its thread storage descriptor at `TSD_AT` + 64 a kernel.
-    kern_wg: [u8; KERNELS_MOST],
-    kern_wls: [bool; KERNELS_MOST],
+    /// Its client's kernels' records made so far (every handle under it has one, live or freed), the first freed one (a handle plus 1, 0 none) and how many are live.
+    kernels: u32,
+    kfree: u32,
+    klive: u32,
+    /// Where the next kernel's code goes in its client's space when no freed record's addresses fit it, and the pages a call's code has mapped at `CALL_VA`.
+    code_next: u64,
+    call_pages: usize,
     queue: Option<Queue>,
     /// The next sequence a job of this slot's ends with, and its jobs in flight, `head` the oldest.
     seq: u32,
@@ -152,7 +178,7 @@ struct Slot {
 }
 
 impl Slot {
-    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, code: 0, pools: [0; 2], cur: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], demoted: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, code_used: 0, kern_wg: [4; KERNELS_MOST], kern_wls: [false; KERNELS_MOST], queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
+    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, stale: false, dirty: false, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], demoted: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, kfree: 0, klive: 0, code_next: KCODE_VA, call_pages: 0, queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
 }
 
 struct State {
@@ -171,6 +197,71 @@ static mut SVC: Option<Svc> = None;
 static mut ST: State = State { slots: [const { Slot::EMPTY }; SLOTS], jobs: 0, inflight: 0, turns: 0, call: (0, 0, 0, 0, 0) };
 /// The lock over `ST` and the firmware's shared interface: three states, Drepper's futex mutex (0 free, 1 held, 2 held with waiters).
 static LOCK: AtomicU64 = AtomicU64::new(0);
+/// The service's growing room (ferros_gpuq::room): every slot's tables, its kernels' code and records, a call's code. Touched only under the lock.
+static mut ROOM: q::room::Room = q::room::Room::new();
+
+/// The room's frames: the kernel's, one a call (ferros_sys `gpu_frame_take`: the service's at its own address, admitted thru the GPU's fence), given back as one empties.
+struct Frames(u64);
+// SAFETY: the kernel answers a frame of `ferros_sys::gpu::FRAME` bytes at its own address, mapped for this process alone until it is given back (kernel process.rs `gpu_own_take`); `FRAME` here is that size.
+unsafe impl q::room::Source for Frames {
+    fn take(&mut self) -> Option<usize> {
+        ferros_sys::gpu_frame_take(self.0)
+    }
+    fn give(&mut self, frame: usize) -> bool {
+        ferros_sys::gpu_frame_give(self.0, frame)
+    }
+}
+const _: () = assert!(q::room::FRAME as u64 == ferros_sys::gpu::FRAME);
+
+/// The room and where its frames come from. Under the lock.
+fn room(s: &Svc) -> (&'static mut q::room::Room, Frames) {
+    // SAFETY: touched only under the lock, which every caller holds.
+    (unsafe { &mut *(&raw mut ROOM) }, Frames(cap(s.grants, S_ARENA)))
+}
+
+/// Kernel `h`'s record's address in its client's space, and where the service reaches it (None where no page of records is mapped for it).
+fn rec_va(h: u32) -> u64 {
+    KDESC_VA + REC as u64 * h as u64
+}
+fn rec(root: usize, h: u32) -> Option<usize> {
+    let va = rec_va(h);
+    q::room::page_at(root, va & !(PAGE as u64 - 1)).map(|p| p + (va as usize & (PAGE - 1)))
+}
+
+/// A slot's own region let go, whole: its client's kernels' code and records and a call's code back to the room, their tables with them. Its group has ended (nothing of its runs), and its next start takes its space afresh (`ensure_running`). Under the lock.
+fn own_free(s: &Svc, sl: &mut Slot) {
+    let (room, mut src) = room(s);
+    if sl.root != 0 {
+        for i in 1..512 {
+            let e = rd64(sl.root + 8 * i);
+            if e & 3 == 3 {
+                q::room::free_tree(room, &mut src, (e & 0x0000_FFFF_FFFF_F000) as usize, 1, true);
+                wr64(sl.root + 8 * i, 0);
+            }
+        }
+    }
+    sl.kernels = 0;
+    sl.kfree = 0;
+    sl.klive = 0;
+    sl.code_next = KCODE_VA;
+    sl.call_pages = 0;
+    sl.dirty = true;
+}
+
+/// A slot's space as the GPU must see it: when its own region's tables changed in place and its group runs, taken again (`space_install`: the tables' lines the GPU's L2 kept and its walks dropped, since its walker reads tables thru that cache). A group not running takes its space at its start. False, and said, when the GPU did not take it. Under the lock.
+fn settle(s: &Svc, sl: &mut Slot, k: usize) -> bool {
+    if !sl.dirty || !sl.running {
+        return true;
+    }
+    let ok = space_install(&s.g, k + 1, sl.root);
+    if ok {
+        sl.dirty = false;
+    } else {
+        say!(s.grants, "gpu: slot {k}'s address space did not take its changed tables\n");
+    }
+    ok
+}
+
 /// Each slot thread's doorbell while its slot has no queue: moved when one opens there.
 static SLOT_BELL: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// The main thread's doorbell for its call's job: moved by `events` when the job ends.
@@ -363,7 +454,11 @@ fn ensure_running(s: &Svc, sl: &mut Slot, k: usize) -> bool {
     }
     MMU_FAULTS[k + 1].store(0, Ordering::Relaxed);
     sl.prio = base_priority(sl);
-    let ok = space_install(&s.g, k + 1, sl.root) && group_start(&s.g, &s.sh, k, sl, s.cores, sl.prio);
+    let installed = space_install(&s.g, k + 1, sl.root);
+    if installed {
+        sl.dirty = false;
+    }
+    let ok = installed && group_start(&s.g, &s.sh, k, sl, s.cores, sl.prio);
     sl.running = ok;
     ok
 }
@@ -507,9 +602,9 @@ fn queue_end(st: &mut State, k: usize, why: u64, unbind: bool) -> Option<usize> 
     }
     hold(epoch, false, 0);
     if unbind {
+        // Its client is gone: its kernels and a call's code go back to the room now. The tables of its own memory stay until the slot is bound again (`camera_watch` makes them once more without a camera view).
         st.slots[k].client = None;
-        st.slots[k].kernels = 0;
-        st.slots[k].code_used = 0;
+        own_free(s, &mut st.slots[k]);
     }
     qu.map(|qu| qu.cpu)
 }
@@ -761,11 +856,15 @@ extern "C" fn slot_thread(k: u64) -> ! {
                     return (&SLOT_BELL[k] as *const AtomicU64, SLOT_BELL[k].load(Ordering::Acquire));
                 }
                 let (kern, nu, groups) = r.request(n);
-                let ok = q::check(kern, nu, groups, st.slots[k].kernels as u64) && ensure_running(s, &mut st.slots[k], k);
+                // WHY the record's own look: the handle is the client's word; under the count it names a record the service made, which may be a freed one.
+                let kr = q::check(kern, nu, groups, st.slots[k].kernels as u64).then(|| rec(st.slots[k].root, kern as u32)).flatten().filter(|&a| rd32(a + R_STATE) == LIVE);
+                let ok = kr.is_some() && ensure_running(s, &mut st.slots[k], k) && settle(s, &mut st.slots[k], k);
                 let seq = st.slots[k].seq;
-                if ok {
+                if let Some(a) = kr.filter(|_| ok) {
                     let rec = qu.gpu + r.record_offset(n) as u64;
-                    let d = q::Dispatch { spd: DESC_VA + (SPD_AT + 32 * kern as usize) as u64, tsd: DESC_VA + (TSD_AT + 64 * kern as usize) as u64, fau: rec + (q::UNIFORMS * 8) as u64, uniforms: nu as u32, groups, max_threads: s.max_threads, stamps: s.stamps.then_some(rec + q::RESULT_BYTES as u64), sync: OUT_VA + SEQ_AT as u64, value: seq, wg_log2: st.slots[k].kern_wg[kern as usize] as u32, merge: !st.slots[k].kern_wls[kern as usize] && st.slots[k].kern_wg[kern as usize] == 4 };
+                    let (wg, wls) = (rd32(a + R_WG), rd32(a + R_WLS) != 0);
+                    let kva = rec_va(kern as u32);
+                    let d = q::Dispatch { spd: kva + R_SPD as u64, tsd: kva + R_TSD as u64, fau: rec + (q::UNIFORMS * 8) as u64, uniforms: nu as u32, groups, max_threads: s.max_threads, stamps: s.stamps.then_some(rec + q::RESULT_BYTES as u64), sync: OUT_VA + SEQ_AT as u64, value: seq, wg_log2: wg, merge: !wls && wg == 4 };
                     let mut words = [0u64; q::JOB_WORDS_MOST];
                     let len = q::job_words(&d, &mut words);
                     append(s, &mut st.slots[k], k, &words[..len]);
@@ -805,8 +904,8 @@ extern "C" fn slot_thread(k: u64) -> ! {
     }
 }
 
-/// Slot `k` bound to the client of `stamp`: its address space from the stamp alone (its block's frames in 2 MiB entries from `ARENA_VA`, each surface frame by frame at its place, and the slot's own pages). Under the lock; the slot's group has ended.
-fn bind(s: &Svc, sl: &mut Slot, stamp: &Stamp, bbase: u64, bsize: u64) {
+/// Slot `k` bound to the client of `stamp`: its address space from the stamp alone (its block's frames in 2 MiB entries from `ARENA_VA`, each surface frame by frame at its place, and the slot's own pages), made and taken as `remake` says (None: the room had no page for its tables). Under the lock.
+fn bind(s: &Svc, sl: &mut Slot, k: usize, stamp: &Stamp, bbase: u64, bsize: u64) -> Option<bool> {
     // The stamp's regions and their frames kept with the slot, so its tables can be made again without the client (a camera view taken back, `camera_watch`).
     sl.nregions = stamp.n;
     sl.regions[..stamp.n].copy_from_slice(stamp.regions());
@@ -834,23 +933,77 @@ fn bind(s: &Svc, sl: &mut Slot, stamp: &Stamp, bbase: u64, bsize: u64) {
             }
         }
     }
-    tables(s, sl, true);
+    remake(s, sl, k, true, false)
 }
 
-/// A slot's client's address space made from what its bind kept, in the slot's other pool of table pages, then installed (`space_install`: the old walks and lines dropped first) when its group runs, else at its next start: the slot's own pages (its stream and descriptors read-only, its sequence page, its code read-only and the only executable pages), its block's frames read-write at `ARENA_VA`, each surface frame by frame at its place from `SURFACES_VA`, and (`camera`) its camera view read-only at `CAMERA_VA`, cacheable on the GPU, every job ending with the GPU's caches invalidated (`q::END_FLUSH`: the front end writes the ring with no snooping, and a line the GPU's L2 kept from a lap before would be the last lap's), non-cacheable when the client asked (op 5's byte 0).
-/// Two pools a slot, so tables the GPU may be walking are never written: a running group's space moves to the new ones at once (2026-11-20: a block grown or a camera view given while a queue runs). Under the lock.
-fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
-    let pool = sl.pools[sl.cur ^ 1];
-    let mut tm = Mem::new(pool);
-    let t = Table::new(&mut tm);
-    t.map(&mut tm, RING_VA, sl.ring, RING_PAGES, PAGE_RO | NC | NX, TABLE);
-    t.map(&mut tm, DESC_VA, sl.desc, 1, PAGE_RO | NC | NX, TABLE);
-    t.map(&mut tm, OUT_VA, sl.flag, 1, PAGE_RW | NC | NX, TABLE);
-    t.map(&mut tm, CODE_BIG_VA, sl.code, CODE_PAGES + KERNEL_PAGES, PAGE_RO | NC, TABLE);
+/// The tables of a root's entry 0 (a client's own memory) and the root back to the room; the service's own region, which the root's other entries name, is not touched. Under the lock.
+fn client_free(s: &Svc, root: usize) {
+    let (room, mut src) = room(s);
+    let e = rd64(root);
+    if e & 3 == 3 {
+        q::room::free_tree(room, &mut src, (e & 0x0000_FFFF_FFFF_F000) as usize, 1, false);
+    }
+    room.free(&mut src, root);
+}
+
+/// A slot's address space made again from what its bind kept (`tables`), under a new root, which names the slot's own region as the old one did (level 0's entries from 1 up, copied), then taken by the GPU when its group runs or `always` (`space_install`: the old walks and lines dropped first), else at its next start.
+/// The old root and the tables of its entry 0 go back to the room once the GPU walks them no more: at once for a group not running, after the install for one that is. When the GPU did not take the new tables the old ones are left where they are, out of the room for good: it may still walk them.
+/// None, and said: the room had no page for the tables (the device has no frame to give); the old tables stay in force and the slot is marked `stale`. Else whether the GPU took them. Under the lock.
+fn remake(s: &Svc, sl: &mut Slot, k: usize, camera: bool, always: bool) -> Option<bool> {
+    let had_camera = sl.camera;
+    let root = {
+        let (room, mut src) = room(s);
+        room.alloc(&mut src)
+    };
+    let made = root.is_some_and(|root| {
+        let ok = tables(s, sl, root, camera);
+        if !ok {
+            client_free(s, root);
+        }
+        ok
+    });
+    if !made {
+        sl.camera = had_camera;
+        sl.stale = true;
+        let (room, _) = room(s);
+        say!(s.grants, "gpu: no room for slot {k}'s tables (epoch A#{}): the service holds A#{} frames, A#{} pages of them in use, and the kernel gave no more; its old tables stay\n", sl.client.map_or(0, |c| c.epoch), room.frames(), room.pages());
+        return None;
+    }
+    let root = root.unwrap();
+    let old = sl.root;
+    if old != 0 {
+        for i in 1..512 {
+            wr64(root + 8 * i, rd64(old + 8 * i));
+        }
+    }
+    sl.root = root;
+    sl.stale = false;
+    let installed = if sl.running || always { space_install(&s.g, k + 1, root) } else { true };
+    if installed && (sl.running || always) {
+        sl.dirty = false;
+    }
+    if old != 0 {
+        if installed {
+            client_free(s, old);
+        } else {
+            say!(s.grants, "gpu: slot {k}'s address space did not take its new tables: the old ones are left as they are, never used again\n");
+        }
+    }
+    Some(installed)
+}
+
+/// A slot's client's own memory mapped under `root` (a fresh page of the room) from what its bind kept, every table a page of the room: the slot's fixed pages (its stream and descriptor page read-only, its sequence page), its block's frames read-write at `ARENA_VA`, each surface frame by frame at its place from `SURFACES_VA`, and (`camera`) its camera view read-only at `CAMERA_VA`, cacheable on the GPU, every job ending with the GPU's caches invalidated (`q::END_FLUSH`: the front end writes the ring with no snooping, and a line the GPU's L2 kept from a lap before would be the last lap's), non-cacheable when the client asked (op 5's byte 0).
+/// A new tree each time, so tables the GPU may be walking are never written: a running group's space moves to the new ones at once (`remake`; 2026-11-20: a block grown or a camera view given while a queue runs). As many table pages as the stamp's memory needs, each asked of the room (until 2026-12-09 two fixed pools of 160 pages a slot).
+/// False when the room ran out: the caller lets the half-made tree go. Under the lock.
+fn tables(s: &Svc, sl: &mut Slot, root: usize, camera: bool) -> bool {
+    let (room, mut src) = room(s);
+    // One entry kind or the other: `pages` pages from `va`, or (`pages` 0) one 2 MiB block there.
+    let mut put = |va: u64, pa: usize, pages: usize, leaf: u64| if pages == 0 { q::room::map_block(room, &mut src, root, va, pa, leaf, TABLE) } else { q::room::map(room, &mut src, root, va, pa, pages, leaf, TABLE) };
+    let mut ok = put(RING_VA, sl.ring, RING_PAGES, PAGE_RO | NC | NX) && put(DESC_VA, sl.desc, 1, PAGE_RO | NC | NX) && put(OUT_VA, sl.flag, 1, PAGE_RW | NC | NX);
     let (bbase, bsize) = sl.block;
     if !is_block(bbase, bsize) {
         // A kernel from before 2026-11-13: a block of the fixed arena, at its physical address.
-        t.map(&mut tm, ARENA_VA, bbase as usize, bsize as usize / PAGE, PAGE_RW | COHERENT | NX, TABLE);
+        ok = ok && put(ARENA_VA, bbase as usize, bsize as usize / PAGE, PAGE_RW | COHERENT | NX);
     }
     let mut at = 0;
     sl.camera = false;
@@ -866,17 +1019,17 @@ fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
             if is_block(b, sz) {
                 // The block's frames in 2 MiB blocks from `ARENA_VA` (2026-11-13: frames of the pool, wherever it had them), in the stamp's order, which is the CPU's from the block's base.
                 if (b, sz) == (bbase, bsize) {
-                    t.map_block(&mut tm, ARENA_VA + off, pa, BLOCK_RW | if sl.cached.frame(j) { CACHED } else { COHERENT } | NX, TABLE);
+                    ok = ok && put(ARENA_VA + off, pa, 0, BLOCK_RW | if sl.cached.frame(j) { CACHED } else { COHERENT } | NX);
                 }
             } else if is_camera(b, sz) {
                 if camera {
-                    t.map_block(&mut tm, CAMERA_VA + off, pa, BLOCK_RO | if sl.camera_cached { 0 } else { NC } | NX, TABLE);
+                    ok = ok && put(CAMERA_VA + off, pa, 0, BLOCK_RO | if sl.camera_cached { 0 } else { NC } | NX);
                     sl.camera = true;
                 }
             } else if s.surfaces_ok {
                 // Its surface slot: the region lies in the surfaces' window (`in_window`, neither a block nor the camera), so under `SURFACE_SLOTS`.
                 let k = ((b - ferros_sys::SURFACES_WINDOW) / ferros_sys::SURFACE_BYTES as u64) as usize;
-                t.map(&mut tm, SURFACES_VA + (b - SURFACES_PA) + off, pa, ferros_sys::gpu::FRAME as usize / PAGE, PAGE_RW | if sl.cached.surface(k) { CACHED } else { COHERENT } | NX, TABLE);
+                ok = ok && put(SURFACES_VA + (b - SURFACES_PA) + off, pa, ferros_sys::gpu::FRAME as usize / PAGE, PAGE_RW | if sl.cached.surface(k) { CACHED } else { COHERENT } | NX);
             }
         }
         at += n;
@@ -887,7 +1040,7 @@ fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
         let (pb, pn) = sl.phases;
         for j in 0..(pn / ferros_sys::gpu::FRAME) as usize {
             let off = j as u64 * ferros_sys::gpu::FRAME;
-            t.map_block(&mut tm, ferros_sys::gpu::PHASES_VA + off, (pb + off) as usize, BLOCK_RW | if sl.cached.phases { CACHED } else { COHERENT } | NX, TABLE);
+            ok = ok && put(ferros_sys::gpu::PHASES_VA + off, (pb + off) as usize, 0, BLOCK_RW | if sl.cached.phases { CACHED } else { COHERENT } | NX);
         }
         let mut at = 0;
         for k in 0..ferros_sys::SURFACE_SLOTS {
@@ -897,15 +1050,12 @@ fn tables(s: &Svc, sl: &mut Slot, camera: bool) {
             let base = SURFACES_VA + (ferros_sys::SURFACES_WINDOW + (k * ferros_sys::SURFACE_BYTES) as u64 - SURFACES_PA);
             for j in 0..ferros_sys::gpu::SURFACE_FRAMES {
                 // Coherent whatever its owner declared (GPU.md "GPU-cached buffers"): the display also composes windows on NEON thru its CPU caches, so a line of a window can sit there, and only a snooping read sees what the CPU holds.
-                t.map_block(&mut tm, base + j as u64 * ferros_sys::gpu::FRAME, sl.ro_frames[at] as usize, BLOCK_RO | COHERENT | NX, TABLE);
+                ok = ok && put(base + j as u64 * ferros_sys::gpu::FRAME, sl.ro_frames[at] as usize, 0, BLOCK_RO | COHERENT | NX);
                 at += 1;
             }
         }
     }
-    // The pool's size is the bound on any stamp the kernel writes (a block's and a camera view's 2 MiB entries in level-2 tables, at most the four surfaces in pages): past it is a bug here, loud.
-    assert!(tm.used() <= TABLE_PAGES * PAGE, "gpu: a client's tables outgrew their slot");
-    sl.root = t.root;
-    sl.cur ^= 1;
+    ok
 }
 
 /// The slot of the client of `stamp`: its own if bound (its tables made again in place when its memory changed: a block grown, a surface or a camera view given or taken), else a free one, else the one used longest ago that holds no queue and no job (its group ended, its space given the new client's tables). None when every slot is held so. Under the lock.
@@ -915,12 +1065,9 @@ fn slot_for(st: &mut State, stamp: &Stamp, bbase: u64, bsize: u64) -> Option<usi
         // A camera view in the stamp that its tables lack: taken back and given again since its bind (`camera_watch` made them without it), the same frames, so the same key.
         let camera_back = !st.slots[k].camera && stamp.regions().iter().any(|&(b, sz)| is_camera(b, sz));
         let mut installed = true;
-        if st.slots[k].client != Some(stamp.key()) || camera_back {
-            bind(s, &mut st.slots[k], stamp, bbase, bsize);
-            if st.slots[k].running && !space_install(&s.g, k + 1, st.slots[k].root) {
-                say!(s.grants, "gpu: slot {k}'s address space did not take its new tables\n");
-                installed = false;
-            }
+        if st.slots[k].client != Some(stamp.key()) || camera_back || st.slots[k].stale {
+            // None: the room had no page for its tables (said there); the request is refused, and its tables are made at its next.
+            installed = bind(s, &mut st.slots[k], k, stamp, bbase, bsize)?;
         }
         if installed {
             view_settled(s, stamp, &st.slots[k]);
@@ -934,14 +1081,18 @@ fn slot_for(st: &mut State, stamp: &Stamp, bbase: u64, bsize: u64) -> Option<usi
         stuck(s.grants, k);
     }
     st.slots[k].running = false;
-    st.slots[k].kernels = 0;
-    st.slots[k].code_used = 0;
+    // The last client's kernels and call code back to the room (already gone when it ended with a queue, `queue_end`).
+    own_free(s, &mut st.slots[k]);
     st.slots[k].demoted = false;
     st.slots[k].turn = 0;
     // A new client's memory as every client's starts: coherent (op 8) and its camera cached (op 5), whatever the slot's last client said.
     st.slots[k].cached = Cached::COHERENT;
     st.slots[k].camera_cached = true;
-    bind(s, &mut st.slots[k], stamp, bbase, bsize);
+    if bind(s, &mut st.slots[k], k, stamp, bbase, bsize).is_none() {
+        // No room for its tables (said in `remake`): the slot is no one's, its last tables as they were.
+        st.slots[k].client = None;
+        return None;
+    }
     // The thread storage descriptor every job of the slot names: no local storage (G#8000_0000 packed as log2), as since 2026-11-04.
     for j in 0..8 {
         wr32(st.slots[k].desc + 0x40 + 4 * j, if j == 1 { 0x1F } else { 0 });
@@ -980,10 +1131,13 @@ extern "C" fn camera_watch(_: u64) -> ! {
                         wakes[k] = queue_end(st, k, q::E_CAMERA, false).map(|a| a + q::DONE * 8);
                         say!(s.grants, "gpu: slot {k}: the camera view went with a job in flight: its group ended, its queue ended\n");
                     }
-                    let sl = &mut st.slots[k];
-                    tables(s, sl, false);
-                    if !space_install(&s.g, k + 1, sl.root) {
-                        say!(s.grants, "gpu: slot {k}'s address space did not take its tables without the camera\n");
+                    // New tables without the view, taken by the GPU whether its group runs or not. With no page of the room for them (said in `remake`) the view is cut out of the tables it has, in place: a table entry emptied needs no page.
+                    if remake(s, &mut st.slots[k], k, false, true).is_none() {
+                        let sl = &mut st.slots[k];
+                        camera_cut(sl);
+                        if !space_install(&s.g, k + 1, sl.root) {
+                            say!(s.grants, "gpu: slot {k}'s address space did not take its tables without the camera\n");
+                        }
                     }
                 }
             });
@@ -1002,6 +1156,33 @@ extern "C" fn camera_watch(_: u64) -> ! {
     }
 }
 
+/// A slot's camera view unmapped in the tables it has (`camera_watch`, when the room has no page for new ones): every level-2 entry of the view's addresses emptied, as many as the regions its bind kept say the view holds. The caller has stopped its jobs and has the GPU take the space again. Under the lock.
+fn camera_cut(sl: &mut Slot) {
+    for i in 0..sl.nregions {
+        let (b, sz) = sl.regions[i];
+        if !is_camera(b, sz) {
+            continue;
+        }
+        for j in 0..sz / ferros_sys::gpu::FRAME {
+            let va = CAMERA_VA + j * ferros_sys::gpu::FRAME;
+            let mut t = sl.root;
+            let mut found = true;
+            for level in 0..2 {
+                let e = rd64(t + 8 * ((va >> (39 - 9 * level)) & 511) as usize);
+                if e & 3 != 3 {
+                    found = false;
+                    break;
+                }
+                t = (e & 0x0000_FFFF_FFFF_F000) as usize;
+            }
+            if found {
+                wr64(t + 8 * ((va >> 21) & 511) as usize, 0);
+            }
+        }
+    }
+    sl.camera = false;
+}
+
 /// The resident service: the threads started, then the calls taken one at a time.
 /// A call's job is waited for before the next request is taken (the kernel's `gpu_drained`: what an ended caller's job could reach stays drained until then); a queue's jobs run with no call, under the epoch's hold instead (`hold`).
 pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], cores: u64, grants: u64) -> ! {
@@ -1018,8 +1199,7 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
         sl.ring = m.alloc(RING_PAGES);
         sl.desc = m.alloc(1);
         sl.flag = m.alloc(1);
-        sl.code = m.alloc(CODE_PAGES + KERNEL_PAGES);
-        sl.pools = [m.alloc(TABLE_PAGES), m.alloc(TABLE_PAGES)];
+        // Its tables, its clients' code and their kernels' records are pages of the room, asked of the kernel as they are needed (GPU.md "The kernels' room", 2026-12-09); until then 64 pages of code and two pools of 160 table pages a slot were taken here, of gpu-mem.
     }
     let mmu = cap(grants, S_MMU);
     // The grants page's count (G#200, ferros_sys::cap) says whether slot 8 was given: the kernel that gives it is the one that stamps every call on `gpu` (2026-11-12). A kernel from before stamps nothing, so a request's first bytes would be the client's own, naming any memory: the service then serves nothing, each request answered 1 at once (its clients draw on the CPU, as with no GPU service), until the kernel is the stamping one.
@@ -1068,6 +1248,7 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
         ferros_sys::thread_spawn(clock, unsafe { &mut *(&raw mut CLOCK_STACK) }, cap(grants, S_CLOCK));
     }
     ferros_sys::thread_spawn(camera_watch, unsafe { &mut *(&raw mut CAMERA_STACK) }, 0);
+    say!(grants, "gpu: a client's tables, code and kernels are pages of frames asked of the kernel as they are needed (gpu-mem holds A#{} KiB: the firmware, the MCU's tables, each slot's stream)\n", m.used() >> 10);
     say!(grants, "gpu: serving `gpu`, a group and an address space a client ({} at once), calls and queues: the arena {} ({} MiB), the surfaces {}, the clock {}\n", SLOTS, if arena_ok { "granted" } else { "not granted" }, arena_bytes >> 20, if surfaces_ok { "fenced in" } else { "not granted" }, if clock_ok { "by the queues (gpu-clock)" } else { "the kernel's (no gpu-clock grant)" });
     let mut msg = [0u8; 1 << 13];
     let mut token = [0u8; 32];
@@ -1093,7 +1274,7 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
         }
         // The client's block: the first region inside the arena (a client holds one; a holder of the whole arena, a development spawn's `--dma arena`, gets the whole).
         let block = stamp.regions().iter().copied().find(|&(b, sz)| arena_ok && b as usize >= arena && b as usize + sz as usize <= arena + arena_bytes);
-        let Some((bbase, bsize)) = block.filter(|_| !m.is_empty() && (1..=q::request::OP_RUN).contains(&m[0])) else {
+        let Some((bbase, bsize)) = block.filter(|_| !m.is_empty() && (1..=q::request::OP_KERNEL_FREE).contains(&m[0])) else {
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
         };
@@ -1126,11 +1307,18 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                 // WHY: every field is the client's; its storage must lie in its own block, page aligned (pan_emit_tls's assert), and a kernel asking for storage must have room for at least one workgroup a core. Outside that its own space faults anyway; refused here, it hears why at once.
                 let wls_ok = wls_log2 == 0 || (wls_log2 <= 16 && wls_at % PAGE == 0 && room_log2 <= 30 && room_inside && inst_log2.is_some());
                 let fits = inside && (4..=8).contains(&wg) && wls_ok;
-                // Why a kernel that fits its block was not taken, for the console: 0 taken, 1 no slot, 2 the 16 kernels, 3 the code room, 4 a zero first word.
+                // Why a kernel that fits its block was not taken, for the console: 0 taken, 1 no slot, 2 every handle a u32 names in use, 3 no page of the room, 4 a zero first word, 5 no addresses left for its code.
                 let mut why = 0u8;
-                let mut room = (0usize, 0usize);
+                let mut held = (0u32, 0usize, 0usize);
+                let pages = (8 * (words + CODE_PAD)).div_ceil(PAGE);
                 let r = with(|st| {
                     if !fits {
+                        return None;
+                    }
+                    let from = (bbase as usize + code_off) as *const u64;
+                    // WHY: as a call's, a kernel whose first word is zero never reached the block (2026-11-11). Read before any page is taken for it.
+                    if unsafe { core::ptr::read_volatile(from) } == 0 {
+                        why = 4;
                         return None;
                     }
                     let Some(k) = slot_for(st, &stamp, bbase, bsize) else {
@@ -1138,36 +1326,60 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                         return None;
                     };
                     let sl = &mut st.slots[k];
-                    let at = sl.code_used.next_multiple_of(16);
-                    room = (sl.kernels, at);
-                    // WHY: the slot's room is fixed (GPU.md "The kernels' room"): 16 descriptors, and `KERNEL_PAGES` of code for all its kernels with 16 zero words after each. `words` is at most the block's (`inside`), so the sum cannot wrap.
-                    if sl.kernels >= KERNELS_MOST {
-                        why = 2;
+                    let (room, mut src) = room(s);
+                    held = (sl.klive, room.frames(), room.pages());
+                    let root = sl.root;
+                    // Its record: a freed one first (its handle used again), else the next never used, whose page of records is mapped when it is the page's first.
+                    let fresh = sl.kfree == 0;
+                    let h = if fresh { sl.kernels } else { sl.kfree - 1 };
+                    if fresh {
+                        // WHY: a handle is a u32 on the wire and the free list names one as itself plus 1: the last value is none. 2^32 - 1 live kernels is the wire's width, not a size chosen here.
+                        if h == u32::MAX {
+                            why = 2;
+                            return None;
+                        }
+                        let page_va = rec_va(h) & !(PAGE as u64 - 1);
+                        if q::room::page_at(root, page_va).is_none() {
+                            let page = room.alloc(&mut src);
+                            let mapped = page.is_some_and(|p| {
+                                let ok = q::room::map(room, &mut src, root, page_va, p, 1, PAGE_RO | NC | NX, TABLE);
+                                if !ok {
+                                    room.free(&mut src, p);
+                                }
+                                ok
+                            });
+                            if !mapped {
+                                why = 3;
+                                return None;
+                            }
+                            sl.dirty = true;
+                        }
+                    }
+                    // A page of records is mapped for every handle under the count and for `h` (just above).
+                    let a = rec(root, h).unwrap();
+                    // Its code's addresses: the freed record's own when the kernel fits what that one had, else new ones past every kernel's so far.
+                    let reuse = !fresh && rd64(a + R_ROOM) as usize >= pages;
+                    let va = if reuse { rd64(a + R_VA) } else { sl.code_next };
+                    // WHY: the addresses for kernels' code end at `KCODE_END`, and they are handed out upward, used again only by a kernel that takes a freed record and fits it; `pages` is at most the block's (`inside`), so nothing here wraps.
+                    if !reuse && pages as u64 > (KCODE_END - sl.code_next) / PAGE as u64 {
+                        why = 5;
                         return None;
                     }
-                    if at + words + 16 > KERNEL_PAGES * PAGE / 8 {
+                    sl.dirty = true;
+                    // The service's own copy, each word read once from the client's block: what was read is what runs, whatever the client writes there after.
+                    // SAFETY: `words` words from `code_off` lie in the client's block (`inside`), which is mapped in the blocks' window while its holder is in this call.
+                    if unsafe { q::room::put_words(room, &mut src, root, va, from, words, CODE_PAD, PAGE_RO | NC, TABLE) }.is_none() {
+                        // What it took goes back: unreachable first, the GPU's walks dropped (a job of the client's in flight may have read there meanwhile), and only then the room's again.
+                        q::room::retire_pages(root, va, pages);
+                        settle(s, sl, k);
+                        q::room::drop_pages(room, &mut src, root, va, pages);
                         why = 3;
                         return None;
                     }
-                    let code = unsafe { core::slice::from_raw_parts((bbase as usize + code_off) as *const u64, words) };
-                    // WHY: as a call's, a kernel whose first word is zero never reached the block (2026-11-11).
-                    if code[0] == 0 {
-                        why = 4;
-                        return None;
-                    }
-                    let base = sl.code + CODE_PAGES * PAGE;
-                    for (j, &w) in code.iter().enumerate() {
-                        wr64(base + 8 * (at + j), w);
-                    }
-                    for j in words..words + 16 {
-                        wr64(base + 8 * (at + j), 0);
-                    }
-                    let va = CODE_BIG_VA + (CODE_PAGES * PAGE + 8 * at) as u64;
                     // Bit 15 of the preload word, the service's own: 64 registers a thread (as a call's).
                     let (spd0, pre) = if preload & 0x8000 != 0 { (0x0000_0018u32, preload & 0x7FFF) } else { (0x8000_0018, preload) };
-                    let h = sl.kernels;
                     for (j, w) in [spd0, pre, va as u32, (va >> 32) as u32, 0, 0, 0, 0].iter().enumerate() {
-                        wr32(sl.desc + SPD_AT + 32 * h + 4 * j, *w);
+                        wr32(a + R_SPD + 4 * j, *w);
                     }
                     // Its thread storage descriptor (genxml v11 "Local Storage"; Mesa's pan_emit_tls): no thread storage; the workgroup storage's instances a core (log 2, bits 0-4) and its size scale (log 2 of the size plus 1, bits 8-12) with its base, or G#8000_0000 packed as log 2 (G#1F) for none.
                     let (w1, base) = match inst_log2.filter(|_| wls_log2 != 0) {
@@ -1175,27 +1387,79 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                         None => (0x1F, 0),
                     };
                     for (j, w) in [0, w1, 0, 0, base as u32, (base >> 32) as u32, 0, 0].iter().enumerate() {
-                        wr32(sl.desc + TSD_AT + 64 * h + 4 * j, *w);
+                        wr32(a + R_TSD + 4 * j, *w);
                     }
-                    sl.kern_wg[h] = wg as u8;
-                    sl.kern_wls[h] = wls_log2 != 0;
-                    sl.kernels += 1;
-                    sl.code_used = at + words + 16;
-                    Some(h as u8)
+                    if fresh {
+                        sl.kernels += 1;
+                    } else {
+                        sl.kfree = rd32(a + R_NEXT);
+                    }
+                    if !reuse {
+                        wr64(a + R_VA, va);
+                        wr64(a + R_ROOM, pages as u64);
+                        sl.code_next = va + (pages * PAGE) as u64;
+                    }
+                    wr64(a + R_PAGES, pages as u64);
+                    wr32(a + R_WG, wg);
+                    wr32(a + R_WLS, (wls_log2 != 0) as u32);
+                    wr32(a + R_STATE, LIVE);
+                    sl.klive += 1;
+                    // A running group's space taken again with the new pages in it (`settle`); one not running takes it at its start.
+                    settle(s, sl, k);
+                    Some(h)
                 });
                 match r {
-                    Some(h) => ferros_sys::reply(&token, &[0, h, if wls_log2 != 0 { inst_log2.unwrap_or(0) as u8 } else { 0 }]),
+                    Some(h) => ferros_sys::reply(&token, &q::request::kernel_reply(h, if wls_log2 != 0 { inst_log2.unwrap_or(0) as u8 } else { 0 })),
                     None => {
                         match why {
                             0 => say!(grants, "gpu: refused epoch A#{}'s kernel: A#{words} words from G#{code_off:X} of its block of G#{bsize:X} bytes, its workgroup or its storage's room is outside what a kernel may ask\n", stamp.epoch),
-                            1 => say!(grants, "gpu: refused epoch A#{}'s kernel: no slot for it\n", stamp.epoch),
-                            2 => say!(grants, "gpu: no room for epoch A#{}'s kernel of A#{words} words: it holds A#{} kernels already, all a client's descriptors (a fixed size, GPU.md \"The kernels' room\")\n", stamp.epoch, room.0),
-                            3 => say!(grants, "gpu: no room for epoch A#{}'s kernel of A#{words} words: its A#{} kernels take A#{} of the A#{} words a client's loaded kernels have (a fixed size, GPU.md \"The kernels' room\")\n", stamp.epoch, room.0, room.1, KERNEL_PAGES * PAGE / 8),
-                            _ => say!(grants, "gpu: refused epoch A#{}'s kernel: its code at G#{code_off:X} in its block (A#{words} words) starts with a zero word, so its words never reached the block\n", stamp.epoch),
+                            1 => say!(grants, "gpu: refused epoch A#{}'s kernel of A#{words} words: no slot for it, or no room for its tables\n", stamp.epoch),
+                            2 => say!(grants, "gpu: no handle for epoch A#{}'s kernel of A#{words} words: it holds A#{} kernels, every handle a u32 names\n", stamp.epoch, held.0),
+                            3 => say!(grants, "gpu: no room for epoch A#{}'s kernel of A#{words} words (A#{pages} pages): it holds A#{} kernels; the service held A#{} frames, A#{} pages of them in use, and the kernel gave no more (its console says the pool's state)\n", stamp.epoch, held.0, held.1, held.2),
+                            4 => say!(grants, "gpu: refused epoch A#{}'s kernel: its code at G#{code_off:X} in its block (A#{words} words) starts with a zero word, so its words never reached the block\n", stamp.epoch),
+                            _ => say!(grants, "gpu: no addresses for epoch A#{}'s kernel of A#{words} words (A#{pages} pages): its kernels' code has taken its space's addresses to G#{KCODE_END:X}, with A#{} kernels live; they are free again when its queue's slot is let go\n", stamp.epoch, held.0),
                         }
                         ferros_sys::reply(&token, &[1])
                     }
                 };
+                continue;
+            }
+            // A loaded kernel let go: its code's pages back to the room, its record on the slot's list of free ones (its handle the next kernel's, its addresses that kernel's when it fits them).
+            q::request::OP_KERNEL_FREE => {
+                // 0 freed, 1 not a free's request, 2 no slot of this client's, 3 a job in flight, 4 no such kernel.
+                let (why, h) = match q::request::kernel_free_read(m) {
+                    None => (1u8, 0),
+                    Some(h) => (
+                        with(|st| {
+                            let Some(k) = st.slots.iter().position(|sl| sl.client.is_some_and(|c| c.epoch == stamp.epoch)) else { return 2 };
+                            let sl = &mut st.slots[k];
+                            // WHY: a job in flight may be fetching this kernel's code; its pages go back only when none of the client's runs. The client waits for its jobs first.
+                            if sl.len > 0 {
+                                return 3;
+                            }
+                            // WHY: the handle is the client's word; only a live record of its own slot is freed.
+                            let Some(a) = (h < sl.kernels).then(|| rec(sl.root, h)).flatten().filter(|&a| rd32(a + R_STATE) == LIVE) else { return 4 };
+                            let (room, mut src) = room(s);
+                            let (va, pages) = (rd64(a + R_VA), rd64(a + R_PAGES) as usize);
+                            wr32(a + R_STATE, FREED);
+                            wr32(a + R_NEXT, sl.kfree);
+                            wr64(a + R_PAGES, 0);
+                            sl.kfree = h + 1;
+                            sl.klive -= 1;
+                            // Its code unreachable first, then the GPU's walks of it dropped (a running group's space taken again; one not running takes it at its start), and only then its pages the room's again, where they may be another client's next.
+                            q::room::retire_pages(sl.root, va, pages);
+                            sl.dirty = true;
+                            settle(s, sl, k);
+                            q::room::drop_pages(room, &mut src, sl.root, va, pages);
+                            0
+                        }),
+                        h,
+                    ),
+                };
+                if why != 0 {
+                    say!(grants, "gpu: refused epoch A#{}'s kernel free (handle A#{h}, a request of A#{} bytes): {}\n", stamp.epoch, m.len(), ["", "not a free's request", "it has no slot", "a job of its is in flight", "it has no such kernel loaded"][why as usize]);
+                }
+                ferros_sys::reply(&token, &[(why != 0) as u8]);
                 continue;
             }
             // A queue opened: at an offset of its block, its depth; the client's epoch held with the queue's word (the kernel marks it at the client's end), its group started.
@@ -1232,10 +1496,8 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                     let k = slot_for(st, &stamp, bbase, bsize)?;
                     if st.slots[k].camera_cached != cached {
                         st.slots[k].camera_cached = cached;
-                        tables(s, &mut st.slots[k], true);
-                        if st.slots[k].running && !space_install(&s.g, k + 1, st.slots[k].root) {
-                            say!(s.grants, "gpu: slot {k}'s address space did not take its new tables\n");
-                        }
+                        // None: no page of the room for the new tables (said in `remake`); the old ones stay, and the request is refused.
+                        remake(s, &mut st.slots[k], k, true, false)?;
                     }
                     Some(st.slots[k].camera)
                 });
@@ -1252,9 +1514,9 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                         let Some(k) = slot_for(st, &stamp, bbase, bsize) else { return false };
                         if st.slots[k].cached != c {
                             st.slots[k].cached = c;
-                            tables(s, &mut st.slots[k], true);
-                            if st.slots[k].running && !space_install(&s.g, k + 1, st.slots[k].root) {
-                                say!(s.grants, "gpu: slot {k}'s address space did not take its new tables\n");
+                            // None: no page of the room for the new tables (said in `remake`); the old ones stay, and the request is refused.
+                            if remake(s, &mut st.slots[k], k, true, false).is_none() {
+                                return false;
                             }
                         }
                         true
@@ -1322,15 +1584,10 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
         }
-        // WHY: a call's code has a fixed room, the slot's first `CODE_PAGES` (GPU.md "The kernels' room"), with 16 zero words after it; `words` is at most the block's (`inside`), so the sum cannot wrap.
-        if words + 16 > CODE_PAGES * PAGE / 8 {
-            say!(grants, "gpu: no room for {client}'s {kernel} kernel: A#{words} words, where a call's code has A#{} (a fixed size, GPU.md \"The kernels' room\")\n", CODE_PAGES * PAGE / 8 - 16);
-            ferros_sys::reply(&token, &reply[..reply_len]);
-            continue;
-        }
-        let code = unsafe { core::slice::from_raw_parts((bbase as usize + code_off) as *const u64, words) };
+        let from = (bbase as usize + code_off) as *const u64;
         // WHY: a kernel's first word is an instruction, and the zero word is none a client emits (opcode 0 is NOP, which the valhall builder has no form for, and even Mesa's NOP sets bits 47:46: NOP.end is G#7800_C000_0000_0000, assembler-cases.txt). Zeros there mean the client's words never reached the arena (2026-11-11: masked ahau's pointer stores landed in its own arc).
-        if code[0] == 0 {
+        // SAFETY: the first of `words` words in the client's block (`inside`), mapped in the blocks' window while its holder is in this call.
+        if unsafe { core::ptr::read_volatile(from) } == 0 {
             say!(grants, "gpu: refused {client}'s {kernel} kernel: its code at G#{code_off:X} in its block ({words} words) starts with a zero word, so its words never reached the arena\n");
             reply[0] = 3;
             ferros_sys::reply(&token, &reply[..reply_len]);
@@ -1339,20 +1596,33 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
         let bell = CALL_BELL.load(Ordering::Acquire);
         let put = with(|st| {
             let k = slot_for(st, &stamp, bbase, bsize)?;
-            if !ensure_running(s, &mut st.slots[k], k) {
+            // The call's code, the service's own copy at `CALL_VA` (one call at a time: the main thread waits for it): written over the last call's pages, with more pages of the room mapped after them when it is longer than any before. Each word read once from the client's block: what was read is what runs.
+            {
+                let sl = &mut st.slots[k];
+                let (room, mut src) = room(s);
+                let pages = (8 * (words + CODE_PAD)).div_ceil(PAGE);
+                if pages > sl.call_pages {
+                    sl.dirty = true;
+                }
+                // SAFETY: `words` words from `code_off` lie in the client's block (`inside`), mapped in the blocks' window while its holder is in this call.
+                let put = unsafe { q::room::put_words(room, &mut src, sl.root, CALL_VA, from, words, CODE_PAD, PAGE_RO | NC, TABLE) };
+                // The pages mapped there now, whether the room ran out part way or not: kept for the next call, back to the room with the slot's own region.
+                while q::room::page_at(sl.root, CALL_VA + (sl.call_pages * PAGE) as u64).is_some() {
+                    sl.call_pages += 1;
+                }
+                if put.is_none() {
+                    say!(grants, "gpu: no room for {client}'s {kernel} kernel of A#{words} words (A#{pages} pages): the service holds A#{} frames, A#{} pages of them in use, and the kernel gave no more (its console says the pool's state)\n", room.frames(), room.pages());
+                    return None;
+                }
+            }
+            if !ensure_running(s, &mut st.slots[k], k) || !settle(s, &mut st.slots[k], k) {
                 say!(grants, "gpu: slot {k} (address space {}) did not start for {client}\n", k + 1);
                 return Some(None);
             }
             let sl = &mut st.slots[k];
-            // The call's code at the start of the slot's code region, its descriptor and uniforms in the descriptor page (one call at a time: the main thread waits for it).
-            for (j, w) in code.iter().enumerate() {
-                wr64(sl.code + 8 * j, *w);
-            }
-            for j in words..(words + 16).max(PAGE / 8) {
-                wr64(sl.code + 8 * j, 0);
-            }
+            // Its descriptor and uniforms in the descriptor page.
             let (spd0, pre) = if preload & 0x8000 != 0 { (0x0000_0018u32, preload & 0x7FFF) } else { (0x8000_0018, preload) };
-            for (j, w) in [spd0, pre, CODE_BIG_VA as u32, (CODE_BIG_VA >> 32) as u32, 0, 0, 0, 0].iter().enumerate() {
+            for (j, w) in [spd0, pre, CALL_VA as u32, (CALL_VA >> 32) as u32, 0, 0, 0, 0].iter().enumerate() {
                 wr32(sl.desc + 4 * j, *w);
             }
             for j in 0..nu {
@@ -1407,8 +1677,9 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
             reply_len = 17;
             say!(grants, "gpu: {client}'s {kernel} kernel reached outside its memory: GPU address G#{addr:X}, AS_FAULTSTATUS G#{fstatus:X} ({}) in its own address space {}; its job ended\n", exception(fstatus), k + 1);
         } else {
-            let sl_code = with(|st| st.slots[k].code);
-            let ran = |w: usize| unsafe { core::ptr::read_volatile((sl_code + 8 * w) as *const u64) };
+            let root = with(|st| st.slots[k].root);
+            // The words as the service's copy holds them, which is what the GPU fetched.
+            let ran = |w: usize| with(|_| q::room::word_at(root, CALL_VA, w).unwrap_or(0));
             say!(grants, "gpu: {client}'s {kernel} kernel failed: {words} words from G#{code_off:X} in its block, first G#{:X} G#{:X}, last G#{:X}; {} x {} groups, preload G#{preload:X}, {nu} uniforms; {us} us\n", ran(0), ran(1), ran(words - 1), groups.0, groups.1);
         }
         ferros_sys::reply(&token, &reply[..reply_len]);

@@ -20,6 +20,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The service's requests that name a kernel's words: a kernel loaded, a run.
 pub mod request;
+/// The service's growing room: pages from frames the kernel gives, and the GPU page tables built of them.
+pub mod room;
 
 /// A page: the header's size, and the alignment of a queue in its block.
 pub const PAGE: usize = 1 << 12;
@@ -40,7 +42,7 @@ pub const ENDED: usize = 9;
 pub const GONE: u64 = 1 << 63;
 
 /// A record's words, by u64 index from the record's start.
-/// - `KERNEL`: the kernel's handle (from the service's load) in bits 0-7, the uniforms it passes in bits 32-63.
+/// - `KERNEL`: the kernel's handle (from the service's load) in bits 0-31 (bits 0-7 until 2026-12-09, when a client's kernels stopped being 16), the uniforms it passes in bits 32-63.
 /// - `GRID`: workgroups in x (bits 0-31; 16 invocations each) and y (bits 32-63).
 /// - `UNIFORMS`: the uniform words, read by the GPU from the record itself (no copy).
 /// - the result's line: `STATUS`, the GPU's own stamps of the job's start and end (`STARTED`, `ENDED_AT`, counter ticks once the service has ended the job), when the service rang the doorbell (`SUBMITTED`) and saw it end (`SEEN`), and a fault's GPU address and the GPU MMU's status (`FAULT_ADDRESS`, `FAULT_STATUS`).
@@ -94,7 +96,7 @@ pub struct Ring<'a> {
 /// A job as the client asks for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Job<'u> {
-    pub kernel: u8,
+    pub kernel: u32,
     pub groups: (u32, u32),
     pub uniforms: &'u [u64],
 }
@@ -218,7 +220,7 @@ impl<'a> Ring<'a> {
     pub fn request(&self, n: u64) -> (u64, u64, (u32, u32)) {
         let k = self.rec(n, KERNEL).load(Ordering::Relaxed);
         let g = self.rec(n, GRID).load(Ordering::Relaxed);
-        (k & 0xFF, k >> 32, (g as u32, (g >> 32) as u32))
+        (k & 0xFFFF_FFFF, k >> 32, (g as u32, (g >> 32) as u32))
     }
 
     /// The job's result written (its `STARTED` and `ENDED_AT` the GPU's raw stamps less `stamp_offset`, the GPU's timestamp's lead on the CPU's counter; left 0 when the GPU stamped nothing), then nothing more: `DONE` moves by `finish`.
@@ -259,7 +261,7 @@ impl<'a> Ring<'a> {
     }
 }
 
-/// What the service checks of a request before it writes a command-stream word (the client wrote it): a loaded kernel, at most `UNIFORMS_MOST` uniforms, a grid of at least one workgroup each way and at most 2^20 workgroups in x and in y (2^24 invocations a row: beyond any layer or frame, and inside the 32-bit counts the command stream takes).
+/// What the service checks of a request before it writes a command-stream word (the client wrote it): a handle under the client's count of them (`kernels`; the service then looks at that kernel's own record, which may be a freed one), at most `UNIFORMS_MOST` uniforms, a grid of at least one workgroup each way and at most 2^20 workgroups in x and in y (2^24 invocations a row: beyond any layer or frame, and inside the 32-bit counts the command stream takes).
 pub fn check(kernel: u64, uniforms: u64, groups: (u32, u32), kernels: u64) -> bool {
     kernel < kernels && uniforms as usize <= UNIFORMS_MOST && groups.0 > 0 && groups.1 > 0 && groups.0 <= 1 << 20 && groups.1 <= 1 << 20
 }

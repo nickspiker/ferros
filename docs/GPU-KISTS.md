@@ -171,7 +171,7 @@ The MMU, not the compiler, keeps a kernel inside its memory, so the compiler is 
 
 No op polls; op 1 replaces today's.
 
-As built since 2026-11-20 ("The queue" below), the ops are: 1 run (as before, now answering the GPU's own µs too), 2 load a kernel for a queue (since 2026-12-09 ops 10 and 9, the code's word count whole where a u16 cut it: GPU.md "The kernels' room", which also says what of a kernel's room is still a fixed size), 3 open a queue, 4 close it, 5 look at the caller's memory again. Memory is the kernel's (a GPU block asked of the kernel, SYS_DMA x1 = 2; surfaces asked of it, SYS_DMA x1 = 10), never the service's, and a job is submitted without a call at all: the proposal's ops 0, 2 and 3 are the kernel's, and its op 4 is the queue.
+As built since 2026-11-20 ("The queue" below), the ops are: 1 run (as before, now answering the GPU's own µs too), 2 load a kernel for a queue (since 2026-12-09 ops 10 and 9, the code's word count whole where a u16 cut it: GPU.md "The kernels' room"; the same day a kernel's handle became a u32, op 11 frees a loaded kernel, and the service's room for code, kernels and tables grows by frames asked of the kernel), 3 open a queue, 4 close it, 5 look at the caller's memory again. Memory is the kernel's (a GPU block asked of the kernel, SYS_DMA x1 = 2; surfaces asked of it, SYS_DMA x1 = 10), never the service's, and a job is submitted without a call at all: the proposal's ops 0, 2 and 3 are the kernel's, and its op 4 is the queue.
 
 ## 2. Plan
 

@@ -160,9 +160,6 @@ const ARENA_BEFORE: usize = 64 << 20;
 const SURFACES_VA: u64 = 0xC000_0000;
 /// The whole surfaces' window, as the kernel grants it (slot 7).
 const SURFACES_BYTES: usize = ferros_sys::SURFACE_SLOTS * ferros_sys::SURFACE_BYTES;
-/// The service's shader code: 32 pages, 16384 words.
-const CODE_BIG_VA: u64 = 0x3400_0000;
-const CODE_PAGES: usize = 32;
 /// The most uniform slots a run passes: 64 (16 until 2026-11-11), from G#80 in the descriptor page to G#280. A kernel reads a constant in a uniform with no move before it; Mahere's map kernel carries over a hundred of the frame's (its light, inks, sun, disk), each a move per pixel before (206 of its 836 words).
 const UNIFORMS: usize = 64;
 /// The GPU MMU's interrupt (slot 8, since 2026-11-12): a client's job that reaches outside its own memory faults in its own address space, and the service ends that job at once (`mmu_watch`).
@@ -177,8 +174,6 @@ const SLOTS: usize = 7;
 /// Each slot's suspend buffer and user-IO pages in the MCU's address space (its shared zone, G#0400_0000 to G#0800_0000, kbase's), mapped before the MCU starts.
 const SLOT_UIO_VA: u64 = 0x0430_0000;
 const SLOT_SUSPEND_VA: u64 = 0x0440_0000;
-/// Each slot's own page-table pages, for its client's address space: a block of the arena of up to 128 MiB is 64 level-3 tables, the most surfaces a stamp carries (four, ferros_sys::gpu `FRAMES`) 64 more and one level-2 table (the view's slots all lie in one GiB), and the service's own pages and the levels above about a dozen.
-const TABLE_PAGES: usize = 160;
 /// How long a client's job may run before the service ends it (its group terminated): a system process's (wallgen's bands, the mark's fine passes) 2^10 ms, a kist's 2^8 ms, so one kist's job holds the GPU from every other client a quarter second at most. The firmware's progress timer (2.6 G GPU cycles, global init) stops a job that stops progressing on its own.
 const GUARD_SYSTEM_MS: u64 = 1 << 10;
 const GUARD_KIST_MS: u64 = 1 << 8;

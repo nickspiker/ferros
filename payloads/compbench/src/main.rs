@@ -338,7 +338,7 @@ fn neon_runs(t: Task, n: usize) -> ((u64, u64, u64), (u64, u64, u64), u64) {
 
 struct Gpu {
     q: Queue,
-    handles: [u8; KERNELS],
+    handles: [u32; KERNELS],
 }
 const K_NOISE: usize = 0;
 const K_G2T: usize = 1;
@@ -551,7 +551,7 @@ extern "C" fn compbench_main(grants: u64, input: u64, input_len: u64) -> ! {
             exit(1);
         }
     };
-    let mut handles = [0u8; KERNELS];
+    let mut handles = [0u32; KERNELS];
     for (i, h) in handles.iter_mut().enumerate() {
         let kk = kernel(i);
         let w = px(K_AT + i * K_ROOM, kk.words.len());

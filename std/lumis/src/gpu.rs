@@ -56,7 +56,7 @@ pub struct Gpu {
     size: u64,
     q: Queue,
     /// Each kernel's handle in the queue and its recording: the menu's, the frame's, the stack written, the stack added.
-    kernels: [u8; 7],
+    kernels: [u32; 7],
     compiled: [Compiled; 7],
     /// The two surfaces, each its base as Lumis's own `dma` of it (what the show names), and the one the next frame goes into.
     surfaces: [u64; 2],
@@ -121,7 +121,7 @@ impl Gpu {
     /// The queue opened on the block as it is now and the kernels' words given to it.
     fn queue(service: u64, block: u64, base: *mut u8, compiled: &[Compiled; 7]) -> Result<(Queue, [u8; 7]), String> {
         let q = Queue::open(service, block, QUEUE_AT, DEPTH_LOG2).map_err(|s| format!("the GPU queue did not open (status G#{s:X})"))?;
-        let mut kernels = [0u8; 7];
+        let mut kernels = [0u32; 7];
         for (k, c) in compiled.iter().enumerate() {
             let at = CODE_AT + (k << CODE_SLOT_LOG);
             // A kernel of a few hundred words (8 bytes each) in its 2^CODE_SLOT_LOG bytes.

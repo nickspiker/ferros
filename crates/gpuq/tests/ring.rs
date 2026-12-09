@@ -187,7 +187,7 @@ fn threads() {
             let e = r.result(n - 4).unwrap();
             assert_eq!((e.status, e.submitted), (S_DONE, n - 4));
         }
-        assert!(r.submit(n, &Job { kernel: (n & 3) as u8, groups: (n as u32 + 1, 1), uniforms: &[n] }));
+        assert!(r.submit(n, &Job { kernel: (n & 3) as u32, groups: (n as u32 + 1, 1), uniforms: &[n] }));
     }
     while r.done() < total {
         std::hint::spin_loop();

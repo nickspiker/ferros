@@ -3656,6 +3656,13 @@ pub fn gpu_refence() {
     for f in first..first + n {
         crate::s2mpu::gpu_admit_ro(crate::frames::pa(f));
     }
+    // The GPU service's own frames, held and waiting (`GPU_OWN`, `GPU_OWN_DRAIN`).
+    for &(_, f) in unsafe { (*(&raw const GPU_OWN)).iter() } {
+        crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
+    }
+    for &f in unsafe { (*(&raw const GPU_OWN_DRAIN)).iter() } {
+        crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), true);
+    }
     // The display's phases while its view holds them (`dv_phases`).
     if unsafe { (*(&raw const DV)).phases } {
         let (a, b) = crate::cachemap::DISPLAY_PHASES;
@@ -4365,6 +4372,93 @@ fn regions_free(epoch: u64) {
     }
 }
 
+/// The GPU service's own frames (2026-12-09, docs/GPU.md "The kernels' room"; the owner chose way A): frames of the pool the service asks for one at a time (SYS_DMA x1 = 11 on `arena`) and gives back (x1 = 12), for what grows with its clients: their kernels' code, its copy of it, their descriptors and their GPU page tables.
+/// Each is the service's at its own address (cachemap `frame_service`: Normal non-cacheable, EL0 read and write, never executable), as `gpu-mem` is, so the address the service writes thru is the address its GPU tables name; and each is admitted thru the GPU's fence as a block's frame is (s2mpu `gpu_admit`).
+/// (the asker's epoch, the frame), as many as were asked: no table of a fixed size, the pool is the bound (`BLOCK_RESERVE` kept, as for a block). Under the kernel lock.
+static mut GPU_OWN: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+/// The frames of a service that ended (`gpu_own_ending`): its GPU may still walk the tables in them and fetch the code in them, so they stay as they are, admitted and out of the pool, until the next service takes its first request, which it does only after it has reset the GPU (`gpu_drained`, as an ended client's blocks wait). Under the kernel lock.
+static mut GPU_OWN_DRAIN: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+
+/// A line on the console about the service's own frames, with the numbers a refusal needs: what the asker holds, what waits, what the pool has.
+fn gpu_own_say(p: &Process, what: &str) {
+    let (held, waiting) = unsafe { ((*(&raw const GPU_OWN)).iter().filter(|x| x.0 == p.epoch).count(), (*(&raw const GPU_OWN_DRAIN)).len()) };
+    let line = alloc::format!("gpu frames: {} (holding A#{held} frames, A#{waiting} of a service before it waiting): {what}; A#{} frames of the pool free, A#{BLOCK_RESERVE} kept back\n", core::str::from_utf8(&p.name).unwrap_or("?"), crate::frames::free());
+    k().console.extend_from_slice(line.as_bytes());
+}
+
+/// SYS_DMA x1 = 11 on `arena`, the GPU service's: one more frame of the pool, zeroed, its zeros cleaned out of the caches (the service and the GPU read it with no cache in between), the service's at its own address, admitted thru the GPU's fence. Its physical address, or ERR, said on the console with the pool's state: the pool would be left fewer than `BLOCK_RESERVE` frames. Under the lock.
+fn gpu_own_take(p: &Process) -> u64 {
+    if crate::frames::free() < 1 + BLOCK_RESERVE {
+        gpu_own_say(p, "asked for one more, and the pool would be left too few: refused");
+        return ERR;
+    }
+    let Some(f) = crate::frames::take_top() else {
+        // WHY: the count above was taken under the same lock, so this is a pool that lied about its free frames: refused, loud in the reason.
+        gpu_own_say(p, "asked for one more, and the pool gave none though it counted some free: refused");
+        return ERR;
+    };
+    crate::frames::clean_invalidate(f);
+    let pa = crate::frames::pa(f);
+    crate::cachemap::frame_service(pa, true);
+    crate::s2mpu::gpu_admit(pa, true);
+    crate::s2mpu::gpu_sync();
+    unsafe { (*(&raw mut GPU_OWN)).push((p.epoch, f as u32)) };
+    pa as u64
+}
+
+/// A frame of the service's out of the GPU's fence, the kernel's alone again at its own address, and back to the pool (wiped as it goes, frames.rs `give`). The caller syncs the fence (`gpu_sync`) before this when several go. Under the lock.
+fn gpu_own_release(f: usize) {
+    let pa = crate::frames::pa(f);
+    crate::s2mpu::gpu_admit(pa, false);
+    crate::s2mpu::gpu_sync();
+    crate::cachemap::frame_service(pa, false);
+    crate::frames::give(f);
+}
+
+/// SYS_DMA x1 = 12 on `arena`, the GPU service's: the frame at `pa`, one it was given (`gpu_own_take`), given back: the service says no table of any GPU space names it and no walk of one is kept (its `space_install`). Shut out of the fence first, so a job that reaches it all the same faults there. 0, or ERR, said on the console. Under the lock.
+fn gpu_own_give(p: &Process, pa: u64) -> u64 {
+    let own = unsafe { &mut *(&raw mut GPU_OWN) };
+    // WHY the search: the address is the caller's word; only a frame this very process was given goes back, never another's memory by its address.
+    let Some(i) = own.iter().position(|&(e, f)| e == p.epoch && crate::frames::pa(f as usize) as u64 == pa) else {
+        gpu_own_say(p, &alloc::format!("gave back G#{pa:X}, which is no frame it was given: refused"));
+        return ERR;
+    };
+    let (_, f) = own.swap_remove(i);
+    gpu_own_release(f as usize);
+    0
+}
+
+/// A process ending (`gpu_ending`): the frames it asked for as the GPU service wait as they are (`GPU_OWN_DRAIN`). Under the lock.
+fn gpu_own_ending(epoch: u64) {
+    let own = unsafe { &mut *(&raw mut GPU_OWN) };
+    let drain = unsafe { &mut *(&raw mut GPU_OWN_DRAIN) };
+    let before = drain.len();
+    own.retain(|&(e, f)| {
+        if e == epoch {
+            drain.push(f);
+        }
+        e != epoch
+    });
+    if drain.len() != before {
+        let line = alloc::format!("gpu frames: the GPU service ended holding A#{} frames of its own: kept admitted and out of the pool until the next service's first request (its GPU reset by then)\n", drain.len() - before);
+        k().console.extend_from_slice(line.as_bytes());
+    }
+}
+
+/// The next GPU service took a request (`gpu_drained`): its GPU was reset before it served, so nothing walks or fetches the last service's frames: back to the pool. Under the lock.
+fn gpu_own_drained() {
+    let drain = unsafe { &mut *(&raw mut GPU_OWN_DRAIN) };
+    if drain.is_empty() {
+        return;
+    }
+    let n = drain.len();
+    for f in drain.drain(..) {
+        gpu_own_release(f as usize);
+    }
+    let line = alloc::format!("gpu frames: A#{n} frames of the GPU service before this one shut out of the fence and wiped back into the pool\n");
+    k().console.extend_from_slice(line.as_bytes());
+}
+
 /// SYS_DMA x1 = 2: the caller's own GPU block (DMA region `i`) grown to 2^`log` bytes (2026-11-13, the coordinator's call: a kist asks for the GPU memory it wants, in powers of two, up to `GPU_BLOCK_MOST`). Its size after, or ERR with why said on the console beside the pool's state. Under the lock.
 /// Called under the kernel lock (a syscall's), which it lets go while the growth's frames are made clean when the pool has fewer known clean than it asks (`frames::prepare`, 2026-11-22, kernlock: a camera opening grows Lumis's block from 64 to 512 MiB, 224 frames, about 20 ms of zeroing under the lock when none is clean); `p` is not used after.
 fn block_ask(p: &Process, cur: usize, i: usize, log: u64) -> u64 {
@@ -4424,6 +4518,8 @@ fn blocks_report(s: &mut alloc::string::String) {
         let name = kk.procs.iter().flatten().find(|p| p.epoch == b.owner).map(|p| core::str::from_utf8(&p.name).unwrap_or("?")).unwrap_or(if b.owner == 0 { "(draining)" } else { "(ended)" });
         let _ = core::fmt::Write::write_fmt(s, format_args!("gpu block A#{j} {name} A#{} MiB at G#{:X} frames from G#{:X}\n", (b.n * crate::frames::FRAME) >> 20, DMA[gpub0() + j].base, crate::frames::pa(b.frames[0] as usize)));
     }
+    let (own, waiting) = unsafe { ((*(&raw const GPU_OWN)).len(), (*(&raw const GPU_OWN_DRAIN)).len()) };
+    let _ = core::fmt::Write::write_fmt(s, format_args!("gpu service frames: A#{own} held (A#{} MiB), A#{waiting} of a service before it waiting\n", (own * crate::frames::FRAME) >> 20));
     let _ = core::fmt::Write::write_fmt(s, format_args!("gpu blocks: A#{n} of A#{GPU_BLOCK_SLOTS} held, A#{} MiB, the most a block A#{} MiB\n", bytes >> 20, crate::cachemap::GPU_BLOCK_MOST >> 20));
 }
 
@@ -4666,6 +4762,8 @@ fn gpu_ending(epoch: u64, busy: bool) {
             *h = (0, 0);
         }
     }
+    // The frames it asked for as the service (its tables, its clients' code) wait as its clients' blocks do.
+    gpu_own_ending(epoch);
     let held = gpu_held(epoch);
     if busy || held {
         gpu_drain(epoch);
@@ -4858,6 +4956,7 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
 
 /// The GPU service took a request: whatever waited for its last job to end may be given out again, a drained block's or surface's frames back to the pool. Under the lock.
 fn gpu_drained() {
+    gpu_own_drained();
     let (ending, end_epoch, end_seq) = unsafe { ((*(&raw const DV)).ending, (*(&raw const DV)).end_epoch, (*(&raw const DV)).end_seq) };
     if ending && !gpu_held(end_epoch) {
         dv_drop(if end_epoch == 0 { "the GPU service ended, the next one serves" } else { "the GPU service took its next request" }, end_seq);
@@ -9115,6 +9214,9 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 Some(Object::Dma(i)) if DMA[i].name == "arena" && f.x[1] == 9 => gpu_cam_settled(f.x[2]),
                 // x1 = 10 (2026-11-21, GPU-COMPOSE.md 2.2): the service's installed tables for the display came from its stamp x2 and map the surface slots in x3 (`dv_settled`).
                 Some(Object::Dma(i)) if DMA[i].name == "arena" && f.x[1] == 10 => dv_settled(f.x[2], f.x[3]),
+                // x1 = 11 (2026-12-09, docs/GPU.md "The kernels' room"): one more frame of the pool for the GPU service's own use, at its own address and admitted thru the GPU's fence, answered its physical address (`gpu_own_take`). x1 = 12: the frame at x2 given back (`gpu_own_give`).
+                Some(Object::Dma(i)) if DMA[i].name == "arena" && f.x[1] == 11 => gpu_own_take(p),
+                Some(Object::Dma(i)) if DMA[i].name == "arena" && f.x[1] == 12 => gpu_own_give(p, f.x[2]),
                 // A mailbox's region (2026-11-19): its frame taken and mapped at the first ask, the writer's region making the caller its writer (`mbox_dma`).
                 Some(Object::Dma(i)) if f.x[1] == 0 && mbox_of(i).is_some() => mbox_dma(p, i),
                 // A surface is answered past its porch (cachemap SURFACE_PORCH); every other region at its base.

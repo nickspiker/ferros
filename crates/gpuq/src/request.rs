@@ -6,18 +6,25 @@
 //! The old requests were ops 1 (run) and 2 (kernel): those numbers are retired, never read again, so a client from before is refused by this service and this client by a service from before (which knows no op above 8), each at its first request.
 //!
 //! - `[OP_KERNEL][preload u16][code at an offset into the block u64][words u64]`, `KERNEL_BYTES`; with a workgroup, then `[2^n invocations u8][shared bytes, log 2 u8][shared storage at an offset into the block u64][its room, log 2 u8]`, `KERNEL_GROUP_BYTES`. No other length is a kernel's request.
+//!   Its reply `[0][handle u32][workgroups a core, log 2 u8]`, `KERNEL_REPLY` bytes, or `[1]`: the handle is a u32 since 2026-12-09 (a u8 until then, with 16 kernels a client; a client's kernels are now as many as it loads, docs/GPU.md "The kernels' room").
+//! - `[OP_KERNEL_FREE][handle u32]`, `KERNEL_FREE_BYTES`: a loaded kernel let go, its room the service's again, `[0]` or `[1]`.
 //! - `[OP_RUN][preload u16][code at u64][words u64][groups x u32][groups y u32][uniforms n u8][n × u64]`, then the labels the service reads itself.
 
 /// A kernel loaded for the client's queue.
 pub const OP_KERNEL: u8 = 9;
 /// A run: a job run and answered.
 pub const OP_RUN: u8 = 10;
+/// A loaded kernel let go (2026-12-09).
+pub const OP_KERNEL_FREE: u8 = 11;
 /// The requests these two replaced, which carried the word count as a u16: refused, and said.
 pub const OP_RUN_RETIRED: u8 = 1;
 pub const OP_KERNEL_RETIRED: u8 = 2;
 
 pub const KERNEL_BYTES: usize = 19;
 pub const KERNEL_GROUP_BYTES: usize = 30;
+/// A kernel's reply when it was taken, and a kernel freed's request.
+pub const KERNEL_REPLY: usize = 6;
+pub const KERNEL_FREE_BYTES: usize = 5;
 /// A run's bytes before its uniforms.
 pub const RUN_HEAD: usize = 28;
 
@@ -92,6 +99,30 @@ pub fn kernel_read(m: &[u8]) -> Option<(Code, Option<Group>)> {
     }
     let group = (m.len() == KERNEL_GROUP_BYTES).then(|| Group { wg_log2: m[19], shared_log2: m[20], shared_at: u64_at(m, 21), room_log2: m[29] });
     Some((code_from(m), group))
+}
+
+/// A kernel's reply when it was taken: its handle and the workgroups a core may hold, log 2.
+pub fn kernel_reply(handle: u32, per_core_log2: u8) -> [u8; KERNEL_REPLY] {
+    let h = handle.to_le_bytes();
+    [0, h[0], h[1], h[2], h[3], per_core_log2]
+}
+
+/// A kernel's reply read by its client: the handle and the workgroups a core, None for a refusal or any other length (a service from before answers three bytes, its handle a u8: not this reply).
+/// WHY the length: `m` is what the call brought back, cut to what came.
+pub fn kernel_reply_read(m: &[u8]) -> Option<(u32, u8)> {
+    (m.len() == KERNEL_REPLY && m[0] == 0).then(|| (u32::from_le_bytes([m[1], m[2], m[3], m[4]]), m[5]))
+}
+
+/// A kernel freed's request.
+pub fn kernel_free(handle: u32) -> [u8; KERNEL_FREE_BYTES] {
+    let h = handle.to_le_bytes();
+    [OP_KERNEL_FREE, h[0], h[1], h[2], h[3]]
+}
+
+/// A kernel freed's request read: the handle, None for any other op or length.
+/// WHY the length: as `kernel_read`.
+pub fn kernel_free_read(m: &[u8]) -> Option<u32> {
+    (m.first() == Some(&OP_KERNEL_FREE) && m.len() == KERNEL_FREE_BYTES).then(|| u32::from_le_bytes([m[1], m[2], m[3], m[4]]))
 }
 
 /// A run's head into `out` (at least `RUN_HEAD` bytes, the caller's own buffer): the uniforms go from `RUN_HEAD`, 8 bytes each.

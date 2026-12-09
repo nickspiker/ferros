@@ -42,11 +42,11 @@ const UNSAID: u64 = 2;
 /// The queue and the kernel's handle, made by the GPU thread before `STATE` says `READY` (Release), used by the render thread alone after it reads `READY` (Acquire).
 struct Ctx {
     q: Queue,
-    kernel: u8,
+    kernel: u32,
     /// The layered window's kernel (gpu_layers.rs, step 4), when it loaded.
-    lkernel: Option<u8>,
+    lkernel: Option<u32>,
     /// The deck's kernel (gpu_deck.rs, step 6), when it loaded.
-    dkernel: Option<u8>,
+    dkernel: Option<u32>,
     block: usize,
     /// The bake's generation whose tables lie in the block (`tables_update`).
     tables: u32,
