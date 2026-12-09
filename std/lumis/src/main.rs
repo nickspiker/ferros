@@ -3150,27 +3150,28 @@ impl FluorApp<G2t16> for Lumis {
 /// The driver's camera list, or the reason there is none (each said on the console; the menu then lists no camera).
 fn list() -> Vec<camera::Camera> {
     if !sys::held(CAMERA) {
-        println!("lumis: no camera grant in slot {CAMERA}: the cameras were not given");
+        sys::keep(&format!("lumis: no camera grant in slot {CAMERA}: the cameras were not given"));
         return Vec::new();
     }
     let mut r = vec![0u8; 1 << 16];
     let n = sys::call_live(CAMERA, &[camera::OP_LIST], &mut r);
     if n == sys::ERR {
-        println!("lumis: the camera endpoint has no server: no camera driver on this device");
+        sys::keep("lumis: the camera endpoint has no server: no camera driver on this device");
         return Vec::new();
     }
     match camera::parse_list(&r[..n as usize]) {
         Ok(mut c) => {
             // Each camera's readouts together, the binned one first (Android's order: the menu shows a lens by its first readout and offers the rest on its page).
             c.sort_by_key(|c| (c.id, c.mode));
-            println!("lumis: {} readouts listed", c.len());
+            // Kept (sys::keep): with none listed the driver answered and holds no camera whose inputs are in this device's vault, which the menu shows only as no rows.
+            sys::keep(&format!("lumis: {} readouts listed by the camera driver", c.len()));
             for (k, r) in c.iter().enumerate() {
                 println!("lumis: readout {k}: {} (camera {}), mode {}, {} x {}, filter period {}, rotation {}, facing {}, exposures {} ns to {} ns", r.name, r.id, r.mode, r.width, r.height, r.cfa_period, r.rotation, r.facing, r.exposure_min, r.exposure_max);
             }
             c
         }
         Err(e) => {
-            println!("lumis: {e}");
+            sys::keep(&format!("lumis: the camera list does not read: {e}"));
             Vec::new()
         }
     }

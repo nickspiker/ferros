@@ -55,6 +55,15 @@ pub fn call_live(slot: u64, msg: &[u8], reply: &mut [u8]) -> u64 {
     svc(CALL, cap(slot), off(msg.as_ptr()), msg.len() as u64, off(reply.as_mut_ptr()), reply.len() as u64 | CALL_LIVE)
 }
 
+/// Bit 62 of a console write's reply length: the kernel keeps the line in the flash log as well (ferros_sys `CONSOLE_FLASH`, process.rs).
+const CONSOLE_FLASH: u64 = 1 << 62;
+
+/// A line written to the console (slot 0) once, and by the same call kept in the flash log, the one log a production build can be read by afterwards (2026-12-09: the owner's production Pro listed no camera and nothing kept said why, Lumis's reasons being console lines only). For the few lines a launch that say why something a person expects is absent; each is a flash write under the kernel lock.
+pub fn keep(text: &str) {
+    let mut r = [0u8; 16];
+    svc(CALL, cap(0), off(text.as_ptr()), text.len() as u64, off(r.as_mut_ptr()), r.len() as u64 | CONSOLE_FLASH);
+}
+
 /// A 32-byte key for `domain` rooted in the device's ira (ferros_sys `ira_key`): the same on every boot, never the ira itself, and for a kist bound to its gate identity, so no other kist derives it (KISTS.md, "A kist's ira keys are its own"). None without the ira this boot.
 pub fn ira_key(slot: u64, domain: &str) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];

@@ -119,7 +119,7 @@ impl Gpu {
     }
 
     /// The queue opened on the block as it is now and the kernels' words given to it.
-    fn queue(service: u64, block: u64, base: *mut u8, compiled: &[Compiled; 7]) -> Result<(Queue, [u8; 7]), String> {
+    fn queue(service: u64, block: u64, base: *mut u8, compiled: &[Compiled; 7]) -> Result<(Queue, [u32; 7]), String> {
         let q = Queue::open(service, block, QUEUE_AT, DEPTH_LOG2).map_err(|s| format!("the GPU queue did not open (status G#{s:X})"))?;
         let mut kernels = [0u32; 7];
         for (k, c) in compiled.iter().enumerate() {
