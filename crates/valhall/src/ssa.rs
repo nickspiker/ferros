@@ -19,7 +19,6 @@
 //! r58:r59 are the store address, r60:r61 the global id (preloaded), and r57 a scratch the loop head writes. The kernel asks for 64 registers a thread when it uses any above r15 (in 32-register mode Valhall has r0-r15 and r48-r63 only).
 
 use crate::*;
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Shl, Shr, Sub};
 
@@ -1116,8 +1115,8 @@ pub enum Refused {
     Registers { node: usize, of: usize },
     /// The loop's tail reads a phi its head changed: the break has written the head's output over it.
     TailReadsPhi { phi: u32, at: usize },
-    /// More instructions than a kernel holds ([`WORDS`]).
-    Words,
+    /// A branch past its reach: the one at instruction `at` to instruction `to`, more than its 27-bit offset holds (2^26 instructions back, 2^26 - 1 forward, from the instruction after it). A kernel has no length limit of its own; only a block or a loop this long is refused.
+    Branch { at: usize, to: usize },
     /// Nothing to run: no store, no loop and no barrier, so no instruction to end on.
     Empty,
 }
@@ -1127,14 +1126,11 @@ impl core::fmt::Display for Refused {
         match *self {
             Refused::Registers { node, of } => write!(f, "out of registers at node {node} of {of} (no spilling yet)"),
             Refused::TailReadsPhi { phi, at } => write!(f, "the tail reads a phi the head changed (node {phi} at {at})"),
-            Refused::Words => write!(f, "more than {WORDS} instructions"),
+            Refused::Branch { at, to } => write!(f, "the branch at instruction {at} to instruction {to} is past a branch's reach (2^26 instructions): a block or a loop too long"),
             Refused::Empty => write!(f, "a kernel with nothing to run"),
         }
     }
 }
-
-/// The instructions a compiled kernel holds at most: the builder's array (`Kernel<WORDS>`).
-const WORDS: usize = 16384;
 
 /// The value registers: r0-r53. r54-r56 take constants at their uses, r57 the loop head's write, r58:r59 the store address, r60:r61 the global id (preloaded).
 const POOL: u8 = 54;
@@ -1694,8 +1690,8 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
     let regs64 = high > 15;
     let kept = keep.iter().filter(|&&k| k).count();
     // Emission.
-    // SAFETY: an all-zero Kernel is the empty one (no words, no labels bound: None is the zero discriminant, no branches); built in place on the heap, its 128 KiB never on the stack.
-    let mut k: Box<Kernel<WORDS>> = unsafe { Box::<Kernel<WORDS>>::new_zeroed().assume_init() };
+    // The words grow with the kernel: no length of its own (the owner, 2026-12-09: "proof or a fix"; the wallpaper's 11202 words were 68 % of the 16384 the array here held).
+    let mut k = Grown::new();
     let (mut loop_consts, mut loop_start, mut loop_words) = (0usize, 0usize, 0usize);
     let mut top = None;
     let mut exit: Option<Label> = None;
@@ -1711,18 +1707,6 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
     for (i, op) in nodes.iter().enumerate() {
         if !keep[i] || is_imm(i as u32) {
             continue;
-        }
-        // WHY: the builder's array holds WORDS instructions and indexing past it panics; a kernel someone else wrote (`form::from_vsf`) may be any length, so it is refused here.
-        // PROOF: a node emits at most 3 constant loads, 3 words of address, 2 of its own and a NOP, and a loop's edge 2 a carried value (a ring's park and its copy) and 1 a hoisted constant, all inside `most`; the kernel's last NOP is the 1.
-        let most = 16
-            + match *op {
-                Op::LoopHead => held[loop_no].len(),
-                Op::LoopBreak(_) => 2 * rec.loops[loop_no].exits.len(),
-                Op::LoopEnd(_) => 2 * rec.loops[loop_no].carried.len(),
-                _ => 0,
-            };
-        if k.len() + most + 1 > WORDS {
-            return Err(Refused::Words);
         }
         // This instruction's constant sources, each in the cheapest place the FAU rule allows: an immediate of the LUT, a uniform word (`ufau`), or else a constant register loaded just before. The rule: one 64-bit uniform slot an instruction, and at most two distinct 32-bit uniform/LUT words, the form's own LUT zero counted (va_validate.c).
         let mut words: [u16; 2] = [u16::MAX; 2];
@@ -2062,7 +2046,8 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
     } else {
         k.last().end();
     }
-    let words = k.finish().to_vec();
+    // A branch over a block or round a loop of more than 2^26 instructions is the one length the encoding refuses.
+    let words = k.finish().map_err(|e| Refused::Branch { at: e.at, to: e.to })?.to_vec();
     for (p, at) in patches {
         params[p as usize].words.push(at);
     }
@@ -2081,7 +2066,7 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
 }
 
 /// Registers taking new values all at once (a parallel copy): each (destination, source) pair, then each (destination, constant, the param it is if one). A copy waits until no other pending copy still reads its destination, and a ring of them goes through the scratch register; constants last, as nothing reads them from a register. Used where a loop's phis take their values: a value can be another field's phi (a fold handing back a node already recorded).
-fn parallel_copy(k: &mut Kernel<WORDS>, mut moves: Vec<(u8, u8)>, consts: &[(u8, u32, Option<u32>)], patches: &mut Vec<(u32, u32)>) {
+fn parallel_copy(k: &mut Grown, mut moves: Vec<(u8, u8)>, consts: &[(u8, u32, Option<u32>)], patches: &mut Vec<(u32, u32)>) {
     for (j, m) in moves.iter().enumerate() {
         // Two values into one register would be an allocation bug.
         assert!(!moves[..j].iter().any(|o| o.0 == m.0), "valhall::ssa: two loop copies into r{}", m.0);
@@ -2118,7 +2103,7 @@ fn fixed_zero(op: &Op) -> bool {
 }
 
 /// r58:r59 = the address in uniform `slot` plus `index << shift`, in 32 bits (the slot's high word kept: the layer arena lies below 4 GiB, so the low word's add never carries). The shift amount is a byte of the LUT's byte-index entries, so it needs no register. `hi_set`: r59 holds the slot's high word already (the last address was this slot's, on every path here).
-fn address(k: &mut Kernel<WORDS>, slot: u8, index: Src, shift: u8, hi_set: bool) {
+fn address(k: &mut Grown, slot: u8, index: Src, shift: u8, hi_set: bool) {
     // WHY: the byte-index entries name shifts 0 to 7; a larger one would silently shift by 7.
     assert!(shift < 8, "valhall::ssa: an address shift of {shift} (0 to 7 only)");
     let (lut, byte) = match shift {

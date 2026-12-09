@@ -1173,7 +1173,7 @@ fn past_phis(lp: &Option<LoopSt>) -> bool {
 /// - loops well formed (phis, head, exits, break, updates, end, in that order and at one depth, each phi updated once and left at most once, no loop in a loop), blocks closed where they were opened, nothing left open at the end;
 /// - no barrier in a block or a loop.
 ///
-/// Left to the back end, as refusals ([`super::Refused`]): the register budget, a tail that reads a phi its head changed, the instruction count, a kernel with nothing to run.
+/// Left to the back end, as refusals ([`super::Refused`]): the register budget, a tail that reads a phi its head changed, a branch past its reach, a kernel with nothing to run.
 /// Left to the GPU: where a load or a store lands (the client's own address space is the bound, and a fault ends its job) and whether a loop ends (the firmware's progress timer).
 /// The sizes here have no limit of their own: every table grows with the document.
 pub fn from_vsf(doc: &[u8]) -> Result<Recording, Refusal> {

@@ -574,3 +574,59 @@ fn a_race_in_shared_storage_is_named() {
     uniforms.extend_from_slice(&c.consts);
     run_group(&c.words, &uniforms, 0, 0, 16, 64, &mut mem);
 }
+/// A kernel longer than the 16384 words the compiler's array held until 2026-12-09, run to the CPU's values: a block of more than 2^15 instructions that even invocations branch over (a forward branch of that reach), then a loop whose body is as long, round which an invocation goes 0 to 3 times (a backward branch of that reach, and the loop's exit forward over it).
+#[test]
+fn a_kernel_longer_than_the_old_array() {
+    use valhall::ssa::{self, F, M, U};
+    const STEPS: usize = 1 << 14;
+    const MUL: u32 = 0x9E37_79B1;
+    let _turn = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    ssa::begin();
+    let g = ssa::gid();
+    // Two instructions a step, each needing the one before.
+    let chain = |mut x: U| {
+        for _ in 0..STEPS {
+            x = (x + g).wrapping_mul(U::splat(MUL));
+        }
+        x
+    };
+    let odd = (g & U::splat(1)).ne(U::splat(0));
+    let a = ssa::when(odd, g, || chain(g));
+    let rounds = F::from_u32(g & U::splat(3));
+    let (a, _) = ssa::iterate(
+        8,
+        (a, M::splat(true)),
+        |pass, (a, _)| {
+            let running = pass.lt(rounds);
+            ((a, running), running)
+        },
+        |_, (a, running)| (U::select(running, chain(a), a), running),
+    );
+    ssa::store(0, 2, 0, a);
+    let c = ssa::compile();
+    assert!(c.words.len() > 4 * STEPS, "A#{} words", c.words.len());
+    // The branches' offsets (BRANCHZ, opcode G#01F at 56:48; 27 bits at 34:8, signed): one forward and one back past the old array's length.
+    let offsets: Vec<i64> = c.words.iter().filter(|&&w| (w >> 48) & 0x1FF == 0x01F).map(|&w| (((w >> 8) & ((1 << 27) - 1)) as i64) << 37 >> 37).collect();
+    assert!(offsets.iter().any(|&o| o > 2 * STEPS as i64) && offsets.iter().any(|&o| o < -2 * STEPS as i64), "the branches' offsets: {offsets:?}");
+    let mut uniforms = vec![OUT];
+    uniforms.extend_from_slice(&c.consts);
+    let n = 16u32;
+    let mut mem = Memory { base: OUT, bytes: vec![0xFF; 4 * n as usize] };
+    for g in 0..n {
+        run(&c.words, &uniforms, [g, 0], &mut mem);
+    }
+    for g in 0..n {
+        let chain = |mut x: u32| {
+            for _ in 0..STEPS {
+                x = x.wrapping_add(g).wrapping_mul(MUL);
+            }
+            x
+        };
+        let mut a = if g & 1 == 1 { chain(g) } else { g };
+        for _ in 0..g & 3 {
+            a = chain(a);
+        }
+        assert_eq!(mem.read32(OUT + 4 * g as u64), a, "invocation {g}");
+    }
+    println!("a kernel of A#{} words, its branches' offsets {offsets:?}", c.words.len());
+}

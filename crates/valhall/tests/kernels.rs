@@ -261,3 +261,46 @@ fn special_and_uniform_refused() {
     let mut k = Kernel::<4>::new();
     k.iadd_u32(r(0), Special::WlsPointer.w0(), u(1).w0());
 }
+
+/// The one length the encoding bounds: a branch's 27-bit offset (ISA.xml:810-822). A growing kernel ([`Grown`]) of 2^26 instructions and more, with a branch at each end of the reach resolved and one instruction further refused, naming the branch.
+/// Ignored by default: three kernels of half a gibibyte of words each (`cargo test -p valhall --features ssa --release -- --ignored`).
+#[cfg(feature = "ssa")]
+#[test]
+#[ignore = "half a gibibyte of words a kernel, three times"]
+fn a_branch_at_the_end_of_its_reach_and_past_it() {
+    const REACH: usize = 1 << 26;
+    let field = |w: u64| (w >> 8) & ((1 << 27) - 1);
+    // The furthest forward (2^26 - 1 from the next instruction) and the furthest back (2^26).
+    let mut k = Grown::new();
+    let top = k.here();
+    let end = k.label();
+    k.jump(end);
+    while k.len() < REACH - 1 {
+        k.nop();
+    }
+    k.jump(top);
+    k.bind(end);
+    k.nop().end();
+    let words = k.finish().expect("both branches are within reach");
+    assert_eq!(words.len(), REACH + 1);
+    assert_eq!(field(words[0]), (1 << 26) - 1);
+    assert_eq!(field(words[REACH - 1]), 1 << 26);
+    // One further forward.
+    let mut k = Grown::new();
+    let end = k.label();
+    k.jump(end);
+    while k.len() < REACH + 1 {
+        k.nop();
+    }
+    k.bind(end);
+    k.nop().end();
+    assert_eq!(k.finish().err(), Some(OutOfReach { at: 0, to: REACH + 1 }));
+    // One further back.
+    let mut k = Grown::new();
+    let top = k.here();
+    while k.len() < REACH {
+        k.nop();
+    }
+    k.jump(top).end();
+    assert_eq!(k.finish().err(), Some(OutOfReach { at: REACH, to: 0 }));
+}

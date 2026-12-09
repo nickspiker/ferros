@@ -591,7 +591,7 @@ pub enum Clamp {
 
 /// A branch target, bound to an instruction index by [`Kernel::bind`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Label(u32);
+pub struct Label(usize);
 
 // ---------------------------------------------------------------------------
 // One instruction under construction
@@ -733,17 +733,154 @@ impl Ins {
 // The builder
 // ---------------------------------------------------------------------------
 
-/// A kernel under construction, holding at most `N` instruction words with no allocator.
-/// Its labels and branches are sized by `N` too, never by a count of their own (2026-11-27: a fixed 2^6 labels refused Mahere's still frames at nine samples a pixel): every branch is one of the words, so `N` holds them all; every label a caller makes is some branch's target (the SSA compiler takes two a loop, each loop two branches), so its labels never outnumber its words.
+/// Where a kernel under construction keeps its words, its labels and its branches: a fixed array with no allocator ([`Fixed`], what [`Kernel`] names) or storage that grows with the kernel ([`Heap`], what [`Grown`] names).
+/// Sealed: the two kinds here are the only ones.
+pub trait Store: store::Sealed {
+    /// The word of the next instruction, at index `at`: the kernel's length before it.
+    #[doc(hidden)]
+    fn put(&mut self, at: usize, word: u64);
+    /// The word at `at`, an instruction already emitted.
+    #[doc(hidden)]
+    fn word(&mut self, at: usize) -> &mut u64;
+    /// The first `len` words.
+    #[doc(hidden)]
+    fn words(&self, len: usize) -> &[u64];
+    /// Label `l`, the next one, not yet bound.
+    #[doc(hidden)]
+    fn new_label(&mut self, l: usize);
+    /// Where label `l` is bound, if it is.
+    #[doc(hidden)]
+    fn label(&mut self, l: usize) -> &mut Option<usize>;
+    /// Branch `n`, the next one: (its instruction's index, its label).
+    #[doc(hidden)]
+    fn new_branch(&mut self, n: usize, branch: (usize, usize));
+    /// Branch `n`.
+    #[doc(hidden)]
+    fn branch(&self, n: usize) -> (usize, usize);
+    /// Every branch resolved: none kept.
+    #[doc(hidden)]
+    fn no_branches(&mut self);
+}
+
+mod store {
+    pub trait Sealed {}
+    impl<const N: usize> Sealed for super::Fixed<N> {}
+    #[cfg(feature = "ssa")]
+    impl Sealed for super::Heap {}
+}
+
+/// At most `N` instruction words, in arrays, with no allocator.
+/// Its labels and branches are sized by `N` too, never by a count of their own (2026-11-27: a fixed 2^6 labels refused Mahere's still frames at nine samples a pixel): every branch is one of the words, so `N` holds them all; every label a caller makes is some branch's target, so its labels never outnumber its words.
 /// Running past `N` words, or making more labels than `N`, panics on the array index: a kernel that does not fit is a bug in the caller's sizing.
-pub struct Kernel<const N: usize> {
+pub struct Fixed<const N: usize> {
     words: [u64; N],
+    labels: [Option<usize>; N],
+    branches: [(usize, usize); N],
+}
+
+impl<const N: usize> Store for Fixed<N> {
+    fn put(&mut self, at: usize, word: u64) {
+        self.words[at] = word;
+    }
+    fn word(&mut self, at: usize) -> &mut u64 {
+        &mut self.words[at]
+    }
+    fn words(&self, len: usize) -> &[u64] {
+        &self.words[..len]
+    }
+    fn new_label(&mut self, l: usize) {
+        // Already None; the write is here so a kernel past `N` labels panics on this index, at the label's creation.
+        self.labels[l] = None;
+    }
+    fn label(&mut self, l: usize) -> &mut Option<usize> {
+        &mut self.labels[l]
+    }
+    fn new_branch(&mut self, n: usize, branch: (usize, usize)) {
+        self.branches[n] = branch;
+    }
+    fn branch(&self, n: usize) -> (usize, usize) {
+        self.branches[n]
+    }
+    fn no_branches(&mut self) {}
+}
+
+/// As many instruction words, labels and branches as the kernel has, on the heap: no length of its own, so memory is the only bound, and running out of it is the allocator's refusal (the owner, 2026-12-09, on the compiler's fixed 16384 words: "proof or a fix").
+#[cfg(feature = "ssa")]
+#[derive(Default)]
+pub struct Heap {
+    words: alloc::vec::Vec<u64>,
+    labels: alloc::vec::Vec<Option<usize>>,
+    branches: alloc::vec::Vec<(usize, usize)>,
+}
+
+#[cfg(feature = "ssa")]
+impl Store for Heap {
+    fn put(&mut self, at: usize, word: u64) {
+        // The builder's length is this vector's: a word is put only at the end.
+        debug_assert_eq!(at, self.words.len());
+        self.words.push(word);
+    }
+    fn word(&mut self, at: usize) -> &mut u64 {
+        &mut self.words[at]
+    }
+    fn words(&self, len: usize) -> &[u64] {
+        &self.words[..len]
+    }
+    fn new_label(&mut self, l: usize) {
+        debug_assert_eq!(l, self.labels.len());
+        self.labels.push(None);
+    }
+    fn label(&mut self, l: usize) -> &mut Option<usize> {
+        &mut self.labels[l]
+    }
+    fn new_branch(&mut self, n: usize, branch: (usize, usize)) {
+        debug_assert_eq!(n, self.branches.len());
+        self.branches.push(branch);
+    }
+    fn branch(&self, n: usize) -> (usize, usize) {
+        self.branches[n]
+    }
+    fn no_branches(&mut self) {
+        self.branches.clear();
+    }
+}
+
+/// A kernel under construction: one method an instruction form, over the storage `S`.
+pub struct Builder<S> {
+    store: S,
     len: usize,
-    labels: [Option<u32>; N],
     nlabels: usize,
-    /// (instruction index, label) for every branch, resolved by [`Kernel::finish`].
-    branches: [(u32, u32); N],
+    /// Branches not yet resolved by `finish`.
     nbranches: usize,
+}
+
+/// A kernel under construction, holding at most `N` instruction words with no allocator ([`Fixed`]).
+pub type Kernel<const N: usize> = Builder<Fixed<N>>;
+
+/// A kernel under construction of any length ([`Heap`]): what the SSA compiler emits into.
+#[cfg(feature = "ssa")]
+pub type Grown = Builder<Heap>;
+
+/// A branch whose target lies past what its offset field holds: the instruction at `at` to the one at `to` ([`Grown::finish`]).
+#[cfg(feature = "ssa")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfReach {
+    pub at: usize,
+    pub to: usize,
+}
+
+/// A branch's offset field: 27 bits at 34:8, signed, in instructions from the next one (ISA.xml:810-822), so a branch reaches 2^26 instructions back and 2^26 - 1 forward of the instruction after it.
+const OFFSET_BITS: u32 = 27;
+
+/// The offset of a branch at `at` to `target`, relative to the next instruction, in instructions.
+fn offset(at: usize, target: usize) -> i64 {
+    target as i64 - (at as i64 + 1)
+}
+
+/// Whether `offset` is one the field holds.
+#[cfg(feature = "ssa")]
+fn reaches(offset: i64) -> bool {
+    offset >= -(1 << (OFFSET_BITS - 1)) && offset < 1 << (OFFSET_BITS - 1)
 }
 
 /// The instruction just emitted, for setting its flow field.
@@ -792,20 +929,66 @@ impl Placed<'_> {
     }
 }
 
-impl<const N: usize> Default for Kernel<N> {
+impl<const N: usize> Default for Builder<Fixed<N>> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const N: usize> Kernel<N> {
+impl<const N: usize> Builder<Fixed<N>> {
     /// An empty kernel.
     pub const fn new() -> Self {
         // A branch offset is a 27-bit signed field in instructions (ISA.xml:822); with N at most 2^26, every offset between two of this kernel's instructions fits, so no branch needs a range check.
         const { assert!(N <= 1 << 26, "valhall: a kernel is at most 2^26 instructions") };
-        Kernel { words: [0; N], len: 0, labels: [None; N], nlabels: 0, branches: [(0, 0); N], nbranches: 0 }
+        Builder { store: Fixed { words: [0; N], labels: [None; N], branches: [(0, 0); N] }, len: 0, nlabels: 0, nbranches: 0 }
     }
 
+    /// Resolves every branch and returns the words.
+    pub fn finish(&mut self) -> &[u64] {
+        for n in 0..self.nbranches {
+            let (at, l) = self.store.branch(n);
+            let target = (*self.store.label(l)).expect("valhall: branch to a label never bound");
+            *self.store.word(at) |= (offset(at, target) as u64 & ((1 << OFFSET_BITS) - 1)) << 8;
+        }
+        self.nbranches = 0;
+        self.store.words(self.len)
+    }
+}
+
+#[cfg(feature = "ssa")]
+impl Builder<Heap> {
+    /// An empty kernel.
+    pub fn new() -> Self {
+        Builder { store: Heap::default(), len: 0, nlabels: 0, nbranches: 0 }
+    }
+
+    /// Resolves every branch and returns the words, or the first branch whose target is past its reach.
+    pub fn finish(&mut self) -> Result<&[u64], OutOfReach> {
+        for n in 0..self.nbranches {
+            let (at, l) = self.store.branch(n);
+            let target = (*self.store.label(l)).expect("valhall: branch to a label never bound");
+            let offset = offset(at, target);
+            // WHY: this kernel has no length of its own, so a branch may span more than its offset field holds, and one compiled from a form someone else wrote (`ssa::form::from_vsf`) is any length.
+            // PROOF: the field is 27 bits and the mask below keeps the low 27, so an offset outside it would be written as another: a branch to an instruction 2^27 away from the one meant, silently.
+            if !reaches(offset) {
+                return Err(OutOfReach { at, to: target });
+            }
+            *self.store.word(at) |= (offset as u64 & ((1 << OFFSET_BITS) - 1)) << 8;
+        }
+        self.nbranches = 0;
+        self.store.no_branches();
+        Ok(self.store.words(self.len))
+    }
+}
+
+#[cfg(feature = "ssa")]
+impl Default for Builder<Heap> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S: Store> Builder<S> {
     /// Number of instructions emitted so far.
     pub const fn len(&self) -> usize {
         self.len
@@ -818,25 +1001,26 @@ impl<const N: usize> Kernel<N> {
 
     fn push(&mut self, ins: Ins) -> Placed<'_> {
         let at = self.len;
-        self.words[at] = ins.word;
+        self.store.put(at, ins.word);
         self.len = at + 1;
-        Placed { word: &mut self.words[at] }
+        Placed { word: self.store.word(at) }
     }
 
     /// A new label, not yet bound.
     pub fn label(&mut self) -> Label {
         let l = self.nlabels;
-        // Already None; the write is here so a kernel past `N` labels panics on this index, at the label's creation.
-        self.labels[l] = None;
+        self.store.new_label(l);
         self.nlabels = l + 1;
-        Label(l as u32)
+        Label(l)
     }
 
     /// Binds `l` to the next instruction emitted.
     pub fn bind(&mut self, l: Label) {
+        let at = self.len;
+        let place = self.store.label(l.0);
         // WHY: binding twice would leave earlier branches aimed at a target the caller no longer means.
-        assert!(self.labels[l.0 as usize].is_none(), "valhall: label bound twice");
-        self.labels[l.0 as usize] = Some(self.len as u32);
+        assert!(place.is_none(), "valhall: label bound twice");
+        *place = Some(at);
     }
 
     /// A new label bound to the next instruction emitted (a loop head).
@@ -849,24 +1033,12 @@ impl<const N: usize> Kernel<N> {
     /// The last instruction emitted, for setting its flow field after the fact (the SSA compiler ends a kernel this way). Panics on an empty kernel: there is nothing to end.
     pub fn last(&mut self) -> Placed<'_> {
         let at = self.len - 1;
-        Placed { word: &mut self.words[at] }
+        Placed { word: self.store.word(at) }
     }
 
     /// The flow field of the last instruction emitted (0 none, else a [`Flow`] value): whether a reconverge can still go on it.
     pub fn last_flow(&self) -> u64 {
-        (self.words[self.len - 1] >> FLOW) & 15
-    }
-
-    /// Resolves every branch and returns the words.
-    pub fn finish(&mut self) -> &[u64] {
-        for &(at, l) in &self.branches[..self.nbranches] {
-            let target = self.labels[l as usize].expect("valhall: branch to a label never bound");
-            // Relative to the next instruction, in instructions (ISA.xml:810-818).
-            let offset = target as i64 - (at as i64 + 1);
-            self.words[at as usize] |= (offset as u64 & ((1 << 27) - 1)) << 8;
-        }
-        self.nbranches = 0;
-        &self.words[..self.len]
+        (self.store.words(self.len)[self.len - 1] >> FLOW) & 15
     }
 
     /// `NOP` (ISA.xml:793-802): nothing, a place for a flow (a reconverge where the last instruction of a block already waits on a load).
@@ -1255,7 +1427,7 @@ impl<const N: usize> Kernel<N> {
         // No destination: Mesa writes the G#C0 placeholder there (va_pack.c, "Placeholder").
         i.bits(0xC0, DEST);
         let n = self.nbranches;
-        self.branches[n] = (self.len as u32, target.0);
+        self.store.new_branch(n, (self.len, target.0));
         self.nbranches = n + 1;
         self.push(i)
     }
@@ -1321,5 +1493,21 @@ impl<const N: usize> Kernel<N> {
         i.bits(offset as u16 as u64, 8);
         i.bits(addr.0 as u64, 0);
         self.push(i)
+    }
+}
+
+#[cfg(all(test, feature = "ssa"))]
+mod tests {
+    use super::*;
+
+    /// A branch's reach at its two ends: 2^26 instructions back and 2^26 - 1 forward of the instruction after it, and one more either way refused.
+    #[test]
+    fn a_branch_reaches_its_27_bits() {
+        let at = 1usize << 27;
+        assert!(reaches(offset(at, at + 1)));
+        assert!(reaches(offset(at, at + (1 << 26))));
+        assert!(!reaches(offset(at, at + (1 << 26) + 1)));
+        assert!(reaches(offset(at, at + 1 - (1 << 26))));
+        assert!(!reaches(offset(at, at - (1 << 26))));
     }
 }

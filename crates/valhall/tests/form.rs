@@ -392,14 +392,14 @@ fn the_back_ends_refusals() {
     }
     d.push(("store", vec![("at", u(200)), ("binding", u(0)), ("shift", u(2)), ("offset", i(0)), ("index", u(0)), ("value", u(158))]));
     assert!(matches!(from_vsf(&doc(&d)).unwrap().try_compile(), Err(Refused::Registers { .. })));
-    // More instructions than a kernel holds: 2^13 stores, each to an address of its own.
+    // More instructions than the builder's array held until 2026-12-09 (16384): 2^13 stores, each to an address of its own, and a kernel as any other now.
     let mut d = doubling();
     d.truncate(4);
     for k in 0..1u64 << 13 {
         d.push(("iadd", vec![("at", u(10 + 2 * k)), ("a", u(0)), ("b", u(0))]));
         d.push(("store", vec![("at", u(11 + 2 * k)), ("binding", u(0)), ("shift", u(k & 7)), ("offset", i(0)), ("index", u(10 + 2 * k)), ("value", u(0))]));
     }
-    assert!(matches!(from_vsf(&doc(&d)).unwrap().try_compile(), Err(Refused::Words)));
+    assert!(from_vsf(&doc(&d)).unwrap().try_compile().is_ok_and(|c| c.words.len() > 16384));
     // Nothing to run.
     let mut d = doubling();
     d.truncate(8);
@@ -655,11 +655,11 @@ fn random_forms_never_panic() {
                 Ok(_) => compiled += 1,
                 Err(Refused::Registers { .. }) => refused[0] += 1,
                 Err(Refused::TailReadsPhi { .. }) => refused[1] += 1,
-                Err(Refused::Words) => refused[2] += 1,
+                Err(Refused::Branch { .. }) => refused[2] += 1,
                 Err(Refused::Empty) => refused[3] += 1,
             }
         }
     }
-    println!("random forms: A#{} made, A#{taken} taken by the validator, A#{compiled} compiled; refused by the back end for registers A#{}, a tail reading a changed phi A#{}, length A#{}, nothing to run A#{}", 1 << 12, refused[0], refused[1], refused[2], refused[3]);
+    println!("random forms: A#{} made, A#{taken} taken by the validator, A#{compiled} compiled; refused by the back end for registers A#{}, a tail reading a changed phi A#{}, a branch past its reach A#{}, nothing to run A#{}", 1 << 12, refused[0], refused[1], refused[2], refused[3]);
     assert!(compiled > 1 << 6, "the generator makes too few forms the validator takes to test the back end");
 }
