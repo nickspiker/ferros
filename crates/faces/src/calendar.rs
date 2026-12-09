@@ -1,6 +1,6 @@
 //! The calendar puck's face (PUCKS.md "The calendar puck"; owner, 2026-12-06: "Calendar. ideas?", then "so today is at the bottom and the biggest wedge? And I presume we just do lines every day and line the weeks up so we get seven segments? Thicker lines for months or coloured?", and "That" to today outermost), drawn per pixel into the square as the tide's face is.
 //!
-//! - **A spiral, not a grid.** Time runs along an Archimedean spiral, one turn a week, winding inward with time (owner, 2026-12-08: "pretty sure the inside is the past and should be the future"), anchored on now: now is at the rim straight down from the centre, and the whole spiral turns with time, a turn a week, so the now mark stands still and vertical (owner, the same day: "Need the white now line to be perfectly vertical so the whole thing smoothly rotates"). Today's wedge is the outermost, straddling the now mark; the month ahead spirals inward a turn a week to the hole; the week behind lies along the rim outside the spiral's first turn, the hours since midnight and yesterday under the ring, thinning to nothing a turn back.
+//! - **A spiral, not a grid.** Time runs along an Archimedean spiral, one turn a week, winding inward with time (owner, 2026-12-08: "pretty sure the inside is the past and should be the future"), anchored on now: now is at the rim straight down from the centre, and the whole spiral turns with time, a turn a week, counterclockwise so the days read left to right along the bottom, so the now mark stands still and vertical (owner, the same day: "Need the white now line to be perfectly vertical so the whole thing smoothly rotates"). Today's wedge is the outermost, straddling the now mark; the month ahead spirals inward a turn a week to the hole; the week behind lies along the rim outside the spiral's first turn, the hours since midnight and yesterday under the ring, thinning to nothing a turn back.
 //!   `TURNS_LOG2` turns ahead fill the circle from the rim to the hole in the middle.
 //! - **Seven rays.** A day's boundary is a ray, and with a turn a week the same seven rays serve every turn, so the weekdays line up by construction. Hairlines, the C¹ edge, the neutral grey and opacity the tide's hour lines use; a ray stops at the hole.
 //! - **Months thicker, not coloured.** The ray's segment where a month begins is twice as wide and twice as opaque (as the tide draws local midnight), a year's twice that again. Colour is kept for what means something.
@@ -222,9 +222,9 @@ impl Spiral {
     fn radius(&self, t: f64) -> f32 {
         self.r - ((t - self.now) / WEEK) as f32 * self.thick
     }
-    /// The angle of time t, clockwise from the top: now at the bottom, π, a turn a week (owner, 2026-12-08: "Need the white now line to be perfectly vertical so the whole thing smoothly rotates").
+    /// The angle of time t, clockwise from the top: now at the bottom, π, a turn a week (owner, 2026-12-08: "Need the white now line to be perfectly vertical so the whole thing smoothly rotates"), time running counterclockwise, so along the bottom the days read left to right as a line of numbers does (owner, 2026-12-09, on tomorrow to the left of today: "do people count 9 8 7 6 5 4 3 2 1 0 generally or is it 0 1 2 3 4 5").
     fn angle(&self, t: f64) -> f32 {
-        core::f32::consts::PI + ((t - self.now) / WEEK) as f32 * core::f32::consts::TAU
+        core::f32::consts::PI - ((t - self.now) / WEEK) as f32 * core::f32::consts::TAU
     }
     /// The time whose turn passes just outside the point at radius `rho` and angle `theta` (clockwise from the top), and the point's place across that turn's band (0 at its inner edge, 1 at its outer): the wedge the point is in.
     /// Between the rim and the spiral's first turn the band is the week behind now, cut by the rim.
@@ -233,8 +233,8 @@ impl Spiral {
         if rho < self.hole {
             return None;
         }
-        // Turns on from now to this angle, in [0, 1).
-        let v = (theta - core::f32::consts::PI) / core::f32::consts::TAU;
+        // Turns on from now to this angle, counterclockwise, in [0, 1).
+        let v = (core::f32::consts::PI - theta) / core::f32::consts::TAU;
         let s = v - floorf(v);
         // The greatest whole turn m with the spiral at s + m turns outside rho: r − (s + m)·thick ≥ rho.
         let m = floorf((self.r - rho) / self.thick - s);
@@ -308,7 +308,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
         }
     }
 
-    // The day names round the outside, white on the ring's black: each centred on its wedge's angle (today's straddling the bottom, the days ahead clockwise; the wedge is the same weekday on every turn), the three-letter names when the widest full one does not fit a wedge's arc with an em to spare.
+    // The day names round the outside, white on the ring's black: each centred on its wedge's angle (today's straddling the bottom, the days ahead counterclockwise, left to right along the bottom; the wedge is the same weekday on every turn), the three-letter names when the widest full one does not fit a wedge's arc with an em to spare.
     let size = names_size(d);
     let rho_names = r - r * (1. / (1 << MARGIN_LOG2) as f32) - 0.5 * size;
     let widest = DAYS.iter().fold(0f32, |w, n| { let v = glyphs.width(n.0, size); if v > w { v } else { w } });
@@ -427,7 +427,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: 
             // The nearest ray: the day boundary it marks on this turn, a month's or a year's thicker and stronger.
             let v = (theta - sp.angle(sp.today_start)) / WEDGE;
             let delta = (v - libm::roundf(v)) * WEDGE;
-            let t_ray = t - (delta / core::f32::consts::TAU) as f64 * WEEK;
+            let t_ray = t + (delta / core::f32::consts::TAU) as f64 * WEEK;
             let (_, m_ray, d_ray) = civil(day_of(t_ray + 0.5 * DAY, c.zone));
             let (w, alpha) = if d_ray == 1 { if m_ray == 1 { (4., 1.) } else { (2., ma) } } else { (1., da) };
             let cov = band(rho * delta, -0.5 * w * hair, 0.5 * w * hair) * alpha;
