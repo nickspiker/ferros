@@ -15,7 +15,7 @@
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
-//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag on the dates moves them as the paper under the finger: its radial part slides the days in and out a week per band without turning the face (outward later; `Chart::slide`; owner: "now the in/out spins very fast … Should move the days in and out and then snap to the week"), its turn about the centre turns the spiral a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_days`, `snap_slide`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the turn to whole days, the slide to whole weeks (then folded into the shift: a whole turn of the spiral is the same picture as a band of slide), the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
+//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag on the dates moves them as the paper under the finger: its radial part slides the days in and out a week per band without turning the face (outward later; `Chart::slide`; owner: "now the in/out spins very fast … Should move the days in and out and then snap to the week"), its turn about the centre turns the spiral a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_slide`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth", then "Week snap is good, day snap is unwanted"): the turn stays where the finger left it, the slide settles to whole weeks (then folded into the shift: a whole turn of the spiral is the same picture as a band of slide), the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
 //!
 //! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its disc, then the day names and the ring's ground under them, then the dates, then the marks, the rays, the spiral's line, and the sky under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
 
@@ -356,11 +356,6 @@ pub fn date_drag(from: (i16, i16), to: (i16, i16), turns: f64) -> (f64, f64) {
     (weeks, days)
 }
 
-/// Where a drag's turn settles once the finger lifts (owner, 2026-12-09: "in/out-week, left/right-day"): the view the drag began from moved by its whole days, held to whole days so the same hour as now is under the mark. Its in and out is the slide's, which settles to whole weeks (`snap_slide`).
-pub fn snap_days(from: f64, days: f64) -> f64 {
-    libm::round((from + libm::round(days) * DAY) / DAY) * DAY
-}
-
 /// Where a drag's in and out settles (owner, 2026-12-09: "Should move the days in and out and then snap to the week"): the nearest whole week of slide, the same picture as that many weeks of shift, into which the caller folds it once landed.
 pub fn snap_slide(weeks: f64) -> f64 {
     libm::round(weeks) * WEEK
@@ -644,11 +639,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lift_snaps_days_and_weeks_each_on_its_own() {
-        assert_eq!(snap_days(0., 0.4), 0.);
-        assert_eq!(snap_days(0., 1.6), 2. * DAY);
-        // A view kept off whole days lands on them.
-        assert_eq!(snap_days(0.4 * DAY, 2.2), 2. * DAY);
+    fn a_lift_snaps_the_slide_to_weeks_and_the_span_to_whole_weeks() {
         assert_eq!(snap_slide(0.3), 0.);
         assert_eq!(snap_slide(-0.7), -WEEK);
         assert_eq!(snap_turns(3.4), 3.);
