@@ -4,6 +4,7 @@ set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 code=$(cd "$here/.." && pwd)
 # MAHERE, FLUOR and KETE name other trees (a worktree of any) in place of the siblings.
+# vsf is patched to the sibling too: fluor and kete name it by path, Mahere by version, and without the patch the image linked both, each with its own 8.9 MB text codebook (the Mahere session, 2026-12-08: two identical HUFF blobs in the ELF).
 mahere=${MAHERE:-$code/mahere}
 fluor=${FLUOR:-$code/fluor}
 kete=${KETE:-$code/kete}
@@ -25,6 +26,7 @@ cargo +nightly build -Zjson-target-spec -Zbuild-std=core,alloc,std,panic_abort -
     --config "resolver.lockfile-path='$mahere/ferros/Cargo.lock'" \
     --config "patch.crates-io.fluor.path='$fluor'" \
     --config "patch.crates-io.kete.path='$kete'" \
+    --config "patch.crates-io.vsf.path='$code/vsf'" \
     --config "patch.crates-io.valhall.path='$here/crates/valhall'" \
     --config "patch.crates-io.libc.path='$code/ferros/forks/libc'" \
     --config "patch.crates-io.ferros_fluor.path='$here/crates/fluor'" \
