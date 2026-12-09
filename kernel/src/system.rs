@@ -2,6 +2,7 @@
 //!
 //! - **The choice** (`boot`, main.rs before the slot's mark is decided: a boot on its own set proves itself first, proving.rs): the set bound to the slot this boot came from, when it names this kernel's commit; else the plain names, as every device was installed. Kept for the boot (`CHOSEN`): an update that binds a new set to the other slot changes nothing this boot reads, so the running system keeps its own set until the restart.
 //! - **The reads** (`get`, `pieces_len`, `read_pieces`, and `holds` for the install door's rule): a name the chosen set names is read from its object, by the BLAKE3 the set gives (kvault `object_get`); every other name (a development process, the seals list, a device with no set) by its plain name, as before. Never a fallback from the set to a plain name: a set's program that is not in the vault is said and not started.
+//! - **Board values** (docs/FLASHER.md "Board values", 2026-12-09): a set also names the release's board values (a driver's inputs under `cam.`), kept as objects beside the capsules. A process's read of a name the chosen set names (`value_bound`) is answered from that object (`get`, thru process.rs `store_route` and service.rs `store_scoped_held`), never from the plain name, and a write or a remove of such a name is refused: the bytes are the release's while that set runs. A boot on the plain names, or on a set from before values, reads the plain names as before.
 //! - **The drop** (`drop_after_update`, once the slot an update wrote is marked successful: at the boot that finds it marked with the record still there, main.rs, or the moment it has proven itself and is marked, proving.rs): the other slot's set, every object no remaining set names, and the plain names the running set replaces, each removed and read back gone.
 
 use crate::kvault::KvError;
@@ -26,7 +27,12 @@ pub fn running_id() -> [u8; 32] {
     chosen().map_or([0; 32], |s| s.id())
 }
 
-/// The value a capsule is started from: the chosen set's object for a name it names, else the plain name. Under the vault's lock.
+/// Whether `name` (a full vault name) is a board value the chosen set names: read from the set's object, and not written, while this boot runs.
+pub fn value_bound(name: &str) -> bool {
+    chosen().is_some_and(|c| c.names_value(name))
+}
+
+/// The value a capsule is started from, or a driver's board value is read from: the chosen set's object for a name it names, else the plain name. Under the vault's lock.
 pub fn get(s: &mut ShimStore, name: &str) -> Result<Option<Vec<u8>>, KvError> {
     match chosen().and_then(|c| c.blake3_of(name)) {
         Some(h) => s.object_get(OBJECTS, &h).inspect(|v| missing(name, v.is_none())),
@@ -101,12 +107,13 @@ pub fn boot(s: &mut ShimStore) -> bool {
     match sys::choose(set.as_ref(), booted, &crate::update::COMMIT) {
         Choice::Set => {
             let Some(Ok(set)) = set else { return false };
-            let gone: Vec<&str> = set.capsules.iter().filter(|c| !matches!(s.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size)).map(|c| c.name.as_str()).collect();
+            let gone: Vec<&str> = set.capsules.iter().chain(&set.values).filter(|c| !matches!(s.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size)).map(|c| c.name.as_str()).collect();
             crate::flashlog::line(&alloc::format!(
-                "system: this boot starts the programs of release {} bound to slot {} ({}, its set G#{:02X}{:02X}{:02X}{:02X}){}",
+                "system: this boot starts the programs of release {} bound to slot {} ({}, A#{} board values, its set G#{:02X}{:02X}{:02X}{:02X}){}",
                 ferros_kist::update::commit_words(&set.release),
                 if set.slot == 0 { 'a' } else { 'b' },
                 sys::programs_words(set.capsules.len() as u64, set.capsules.len() as u64),
+                set.values.len(),
                 set.id()[0],
                 set.id()[1],
                 set.id()[2],

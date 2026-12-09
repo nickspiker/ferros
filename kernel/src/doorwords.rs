@@ -65,6 +65,13 @@ pub enum Event<'a> {
 /// The firmware's keys: the AoC's pieces and its registry scripts (`aoc.fw.0`.., `aoc.reg.0`..).
 const FIRMWARE: &[u8] = b"aoc.";
 
+/// The release's board values (docs/FLASHER.md "Board values"; ferros_kist::system `VALUE_SCOPES`, kept the same by hand since this file has no crate to read it from): stored between the firmware and the programs, they are neither, so their puts and read-backs leave the line where it stands and are never counted as programs.
+const VALUES: [&[u8]; 1] = [b"cam."];
+
+fn value(key: &[u8]) -> bool {
+    VALUES.iter().any(|p| key.starts_with(p))
+}
+
 /// The key whose put shuts the door.
 const INIT: &[u8] = b"init";
 
@@ -111,7 +118,7 @@ impl Screen {
                     self.station = Station::Installed;
                 } else if key.starts_with(FIRMWARE) {
                     self.station = Station::Firmware;
-                } else {
+                } else if !value(key) {
                     self.station = Station::Programs;
                     let h = fnv(key);
                     if first && h != self.last {
@@ -123,7 +130,7 @@ impl Screen {
             Event::Touch(key) => {
                 if key.starts_with(FIRMWARE) {
                     self.station = Station::Firmware;
-                } else if key != INIT {
+                } else if key != INIT && !value(key) {
                     self.station = Station::Programs;
                 }
             }
@@ -263,6 +270,11 @@ mod tests {
         assert!(!s.event(Event::Touch(b"aoc.fw.0")));
         assert!(!s.event(Event::Put { key: b"aoc.reg.3", first: true }));
         assert!(!s.event(Event::Touch(b"aoc.fw.9")));
+        assert_eq!(said(&s), "the firmware ferros takes from Google's image");
+        // The release's board values: the line stays, and none is counted as a program.
+        assert!(!s.event(Event::Touch(b"cam.tof.fw")));
+        assert!(!s.event(Event::Put { key: b"cam.tof.fw", first: true }));
+        assert!(!s.event(Event::Touch(b"cam.tof.fw")));
         assert_eq!(said(&s), "the firmware ferros takes from Google's image");
         // The capsules, the installer saying how many first.
         assert!(s.event(Event::Programs(3)));

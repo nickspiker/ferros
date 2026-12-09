@@ -8,6 +8,7 @@
 # Each boot image's own commit goes into the release as its artefact's `built` (the window's "up to date" compares the device's running commit with it, never with the release's commit, which is the tools'; the owner's run, 2026-12-06: a release at f06ae541 offered its own 10ecf136 image to a device running it): FERROS_FLASH_BOOT_<BOARD>_COMMIT when it is named, else the image's directory, keys/<board>/images/production-<commit>/, read for it; either resolved to the full 40 hex digits with git (a full commit taken as it is outside a checkout).
 # `release make` checks the image carries that commit's stamp and stops when it does not.
 # The installer's files (docs/FLASHER.md "The installer"): each board's base (the Google build ferros is validated against: Google's URL, the SHA-256 Google's page lists, the size, checked here against what Google serves); the ferros AVB key's public blob for avb_custom_key, made from keys/avb.vsf by path (FERROS_AVB_KEY), never copied; FERROS_FLASH_VBMETA_<BOARD>=<vbmeta signed with the ferros key for the base build> (tools/mkimg avb-sign) when one is made; FERROS_FLASH_CAPSULES_<BOARD>=<a directory of system process images, <name>.bin (tools/production-capsules.sh)>, each signed here into a capsule with the ferros key by path (the key FERROS_KEY names, the release's own; owner, 2026-12-04: a production kernel runs native code only when the ferros key signed it), and any <name>.capsule.vsf made already (a masked build, sealed thru the door) taken as it is; each stored under its name by the installer, `init` last. `release make` refuses any capsule a production kernel would refuse.
+# Board values (docs/FLASHER.md "Board values"): each board's directory of them, /mnt/Harbor/Code/keys/<board>/board-values/ unless FERROS_FLASH_VALUES_<BOARD> names another, one file a value, the file's name its full vault name (`cam.tof.fw`); outside the repository, and read only here. `release make --values` hashes each, stages it under its BLAKE3 and names it in the signed release; a directory that is absent or empty gives that board none, which is said below, and anything in it that is not a value stops the publish.
 # Usage: [FERROS_FLASH_ORDINAL=n] [FERROS_FLASH_CHANNEL=development] [FERROS_FLASH_BOOT_AKITA=img [FERROS_FLASH_BOOT_AKITA_COMMIT=commit]] [FERROS_FLASH_VBMETA_AKITA=img] [FERROS_FLASH_CAPSULES_AKITA=dir] tools/flash/publish.sh [--upload]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -104,6 +105,14 @@ for b in akita husky; do
             FILES+=(--file capsule "$b" - "$(basename "$c" .capsule.vsf)" "$c")
         done
         echo "== $b: $(ls "$C" | wc -l) capsules, the system's signed with the ferros key"
+    fi
+    v=FERROS_FLASH_VALUES_${b^^}
+    VALUES=${!v:-/mnt/Harbor/Code/keys/$b/board-values}
+    FILES+=(--values "$b" "$VALUES")
+    if [ -d "$VALUES" ] && [ -n "$(ls -A "$VALUES")" ]; then
+        echo "== $b: board values from $VALUES: $(ls -A "$VALUES" | tr '\n' ' ')"
+    else
+        echo "== $b: no board values ($VALUES is absent or empty): this release carries none for $b, so a driver that reads them from the vault finds none on a production device"
     fi
 done
 # The ferros AVB key's public blob (avb_custom_key), from the owner's key by path; the key itself never leaves keys/.

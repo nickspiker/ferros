@@ -1092,7 +1092,8 @@ fn store_scoped_held(key: &str, value: Option<&[u8]>) -> Result<Option<alloc::ve
             crate::process::note_old_put(key);
             st.set(key, v).map(|_| None).map_err(|_| ())
         }
-        None => st.get_by_key(key).map_err(|e| {
+        // A board value the running set names is read from the set's object (system.rs `get`); every other name by itself, as before.
+        None => crate::system::get(st, key).map_err(|e| {
             if let crate::kvault::KvError::Memory(n) = e {
                 crate::kheap::refused("a store get", n as usize);
             }

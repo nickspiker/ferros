@@ -2052,16 +2052,21 @@ RANGE_OPEN now looks for the four inputs itself (tof.rs `inputs_held`) and answe
 The puck now takes `[4]` (and `[1]`, a ranger that failed) as "not until I am shown again": it waits for its circle to be hidden and shown, a person's act, where it asked each second.
 The kernel keeps a server's start on demand and its clean end as one line each, counted while the same turn repeats (flashlog.rs `once`), so a client that asks in a loop for any other reason fills no log either.
 
-**Open, for the owner: nothing puts `cam.tof.*` on a freshly installed device.**
-They are ST's firmware and default buffers, extracted from vl53l8cx_buffers.h and stored by hand on the development Pro (`store put`); they are not in the repository ("ST's and never the repository", above), not among the installer's board files (tools/flash board.rs carries `cam.oksoko`, `cam.leshen` and `cam.husky` only), not a fact of the identity space, and no capsule carries them.
+**The ranger's four ship with the release, as board values (built 2026-12-09; not yet run on a device; docs/FLASHER.md "Board values ride with the programs").**
+They are ST's firmware and default buffers, extracted from vl53l8cx_buffers.h; they are not in the repository ("ST's and never the repository", above), and until now were stored by hand on the development Pro (`store put`), which a production device does not take.
 As this section reads they are the same bytes for every device with this ranger (the offsets come from the chip's own NVM at each boot; `cam.tof.xtalk` is ST's default crosstalk, not one measured on the device), so nothing in them needs the device they came from.
-A production device takes no `store put`, so today a release install has no ranger until a decision is made: carry the four with the release's board files (docs/PUCKS.md marks ST's ULD BSD-3-Clause; whether its firmware may ship in a release is his call), or have the Depth puck's capsule or the camera driver's own capsule carry them, or leave ranging a development feature.
-Until then the Depth circle on such a device shows its plane and no zones.
+The decision was the release session's, left to it by the owner (2026-12-09): the four ride in the signed release as board values.
+- **At the publish** the four files are read from keys/husky/board-values/ (each file's name its vault name: `cam.tof.fw`, `cam.tof.config`, `cam.tof.xtalk`, `cam.tof.nvm`; today they lie in keys/husky/tof, to be placed there by the release session), named in the release by BLAKE3 and covered by the ferros key's signature; with the directory absent the release carries none and the publish says so.
+- **At an install** they are stored under those names and read back, so the driver finds them as it always has.
+- **At an update** they are kept as objects beside the programs and named by the slot's set; the driver's read of `cam.tof.fw` is answered by the kernel from the running set's object, so each boot slot reads its own release's bytes and a fallback reads the old ones. The driver itself is unchanged.
+- **On the Pro as it stands** (installed before this, its kernel from before board values) the first update brings the kernel that knows them and the same update once more brings the values; until that second pass the Depth circle shows its plane and no zones, as now.
+- **ST's notice** (BSD-3-Clause, keys/husky/tof/LICENSE) is to be reproduced with what ships; no place carries third-party notices yet, and docs/FLASHER.md proposes one.
 
 **The same holds for every camera (found 2026-12-09, Lumis 0.2.112 on the production Pro showing no camera).**
 A production install stores no `cam.*` value at all (tools/flash install.rs stores the AoC firmware, the board scripts, persist's calibration and the release's capsules; board.rs's `cam.husky` line is acted on by nothing), so `list` leaves all four cameras out there.
 It did so saying nothing; the run's first LIST now keeps one line in the flash log naming the cameras left out.
 The inputs as of 2026-11-24 are in keys/husky/vault-export-2026-11-24 on the dev box, the IDTs in data/pixel-8-pro-calibration/derived, the ranger's four in keys/husky/tof (extracted again from ST's header, whose repository is BSD-3-Clause).
-Carrying them in a release is the owner's call for the cameras' captures; for the ranger he left it to the release session (2026-12-09), which chose the release's board files.
+Carrying them in a release is the owner's call for the cameras' captures, still pending; for the ranger he left it to the release session (2026-12-09), which chose the release's board values (above).
+The way is general: a camera's inputs (`cam.<key>.idt`, `.init`, `.prog`, `.pdma` and their variants, `cam.frame`) would be files added to keys/husky/board-values/ under those names, with no code changed; every buffer this driver reads them into is within one `SYS_STORE` transfer, which is what a bound value's read is held to.
 
 Not built: the ranger's interrupt line (ldaf-irq), the zones' orientation on the glass (unmeasured: cover one side of the lens), and Lumis's mark (owner: "Possible. For lumis we may do a center laser range and show that position as a mark on the slider for now").

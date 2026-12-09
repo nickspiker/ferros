@@ -230,6 +230,7 @@ impl Board {
                 Source::Vault,
             ),
             fw("gps.replay", "", "", Source::Ferros),
+            // The camera driver's inputs (`cam.*` in the vault): not files of the device's partitions, so they ship with ferros, as the release's board values (docs/FLASHER.md "Board values"; release.rs `Value`, install.rs `values`, the kernel's update.rs). This line only names the family in the manifest; what a release carries is what publish.sh finds in keys/husky/board-values/ at publish time, one file a value. The laser ranger's four (`cam.tof.fw`, `.config`, `.xtalk`, `.nvm`) go that way; the cameras' own captures are the owner's pending call, and adding them is adding their files to that directory.
             fw("cam.husky", "", "", Source::Ferros),
         ];
         b.traps = vec![

@@ -4,6 +4,7 @@
 //! - **Kept once, by BLAKE3.** Each system capsule is one object in the kernel's vault at its content address (the kernel's place `OBJECTS` and the capsule's BLAKE3, kvault `object_put`, in pieces under a manifest that holds the same BLAKE3): two releases naming the same bytes share one object, so a program unchanged between them is neither sent nor stored twice (`wanted`).
 //! - **A set per boot slot.** The programs a release names for the board (name and BLAKE3), the commit its kernel was built at and the release's own, one VSF document kept under the boot slot its kernel was written to (`slot_key`): the per-release manifest. A boot starts the set of the slot it came from, and only when that set names this kernel's own commit (`choose`), so the bootloader's fallback to the other slot starts the other kernel with its own set, never a mix.
 //! - **The plain names** (`init`, `display`, ... as the install door stores them, the way every device was installed until this change): what a boot starts when its slot has no set, or its set is another kernel's (a device installed by the door, a kernel from before this change, a reload, a handoff with no slot).
+//! - **Board values ride the same way** (2026-12-09, docs/FLASHER.md "Board values"): the files a driver reads from the vault and nothing on a production device can put there (the laser ranger's firmware and buffers, `cam.tof.*`), each named by its vault name and its BLAKE3 in the release, kept as an object at that BLAKE3 beside the capsules and named by the slot's set. A boot on a set reads a name its set names from that object (kernel process.rs `store_route`, system.rs `get`), so a fallback to the other slot reads the other set's bytes, and no update writes over a plain name. Only a name under `VALUE_SCOPES` may come this way (`value_ok`).
 //! - **The drop.** Once a boot of the slot an update wrote has marked itself successful, the other slot's set goes, every object no remaining set names (`unreferenced`), and the plain names the running set replaces: dropped means unreferenced, as the vault does it. Until then the old set and the plain names stay whole, the fallback's.
 
 use crate::update::Capsule;
@@ -31,6 +32,16 @@ pub fn name_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= 96 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+/// The scopes of the vault a release's board value may be named under (kernel process.rs `STORES`): the camera driver's alone, to start.
+/// A release names a value by its full vault name, so this list is all a release can reach: no person's name (their scopes are not here), no reserved name (a leading NUL), no program's (a program's name has no dot).
+pub const VALUE_SCOPES: [&str; 1] = ["cam."];
+
+/// A board value's name as a release may give it: one of `VALUE_SCOPES`, then a name within it of lowercase letters, digits, `.`, `-` and `_`, up to 96 bytes.
+/// WHY the bound: the name comes from a release (signed, but still bytes from a host) and is compared with the names a process asks its scope for, which the kernel holds to 96 bytes of printable ASCII (process.rs `store_forward`).
+pub fn value_ok(name: &str) -> bool {
+    VALUE_SCOPES.iter().any(|p| name.strip_prefix(p).is_some_and(|rel| !rel.is_empty() && rel.len() <= 96 && rel.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'_')))
+}
+
 /// A set of programs as one id: BLAKE3 derived over each program's name and capsule in name order, so the same programs give the same id whatever order a release lists them in. The device's running set and a release's are compared by it (the door's Read [15], the window's "up to date").
 pub fn set_id(capsules: &[Capsule]) -> [u8; 32] {
     let mut sorted: Vec<&Capsule> = capsules.iter().collect();
@@ -45,6 +56,25 @@ pub fn set_id(capsules: &[Capsule]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// A set's id with its board values (`values`): `set_id` itself when there are none, so a set from before them, and a kernel from before them, name the same programs by the same id; else the programs' id and each value's name and BLAKE3 in name order, derived again.
+/// The update's approve names this id (update.rs `approve_id`), so it names the values with the programs.
+pub fn set_id_with(capsules: &[Capsule], values: &[Capsule]) -> [u8; 32] {
+    let programs = set_id(capsules);
+    if values.is_empty() {
+        return programs;
+    }
+    let mut sorted: Vec<&Capsule> = values.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut h = blake3::Hasher::new_derive_key("ferros 2026-12-09 system set with board values");
+    h.update(&programs);
+    for v in sorted {
+        h.update(&(v.name.len() as u64).to_le_bytes());
+        h.update(v.name.as_bytes());
+        h.update(&v.blake3);
+    }
+    *h.finalize().as_bytes()
+}
+
 /// One boot slot's set: the kernel it was released with, the release, its programs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Set {
@@ -55,22 +85,35 @@ pub struct Set {
     /// The release's own commit.
     pub release: [u8; 20],
     pub capsules: Vec<Capsule>,
+    /// The release's board values for the board (`value_ok` names, each once; two names may hold the same bytes): empty for a release with none, and in a set written before them.
+    pub values: Vec<Capsule>,
 }
 
 const SET: &str = "system_set";
 const PROGRAM: &str = "program";
+const VALUE: &str = "value";
 
 impl Set {
-    /// The capsule `name` names, if the set has it.
+    /// The object `name` names, if the set has it: a program's capsule, or a board value (their names never meet: a value's has a dot).
     pub fn blake3_of(&self, name: &str) -> Option<[u8; 32]> {
-        self.capsules.iter().find(|c| c.name == name).map(|c| c.blake3)
+        self.capsules.iter().chain(&self.values).find(|c| c.name == name).map(|c| c.blake3)
+    }
+
+    /// Whether `name` is one of the set's board values.
+    pub fn names_value(&self, name: &str) -> bool {
+        self.values.iter().any(|v| v.name == name)
+    }
+
+    /// Whether the set names the object at `addr`, as a capsule or a value.
+    pub fn holds(&self, addr: &[u8]) -> bool {
+        self.capsules.iter().chain(&self.values).any(|c| &c.blake3[..] == addr)
     }
 
     pub fn id(&self) -> [u8; 32] {
-        set_id(&self.capsules)
+        set_id_with(&self.capsules, &self.values)
     }
 
-    /// The set as its document (the kernel keeps it under `slot_key`): a section `system_set` (`slot`, `kernel` and `release` as `hs`), then a section `program` each (`name` ASCII, `size`, `hash` the BLAKE3 as `hb`), stamped `now` (Eagle time, oscillations).
+    /// The set as its document (the kernel keeps it under `slot_key`): a section `system_set` (`slot`, `kernel` and `release` as `hs`), then a section `program` each (`name` ASCII, `size`, `hash` the BLAKE3 as `hb`), then a section `value` each board value (the same three fields), stamped `now` (Eagle time, oscillations).
     pub fn document(&self, now: i64) -> Option<Vec<u8>> {
         use vsf::file_format::VsfSection;
         use vsf::VsfType;
@@ -84,6 +127,13 @@ impl Set {
             p.add_field("name", VsfType::a(vsf::Ascii::new(c.name.clone()).ok()?));
             p.set_uint("size", c.size);
             p.add_field("hash", VsfType::hb(c.blake3.to_vec()));
+            b = b.add_section_direct(p);
+        }
+        for v in &self.values {
+            let mut p = VsfSection::new(VALUE);
+            p.add_field("name", VsfType::a(vsf::Ascii::new(v.name.clone()).ok()?));
+            p.set_uint("size", v.size);
+            p.add_field("hash", VsfType::hb(v.blake3.to_vec()));
             b = b.add_section_direct(p);
         }
         b.build().ok()
@@ -115,7 +165,16 @@ impl Set {
         if capsules.is_empty() {
             return Err("a set with no programs");
         }
-        Ok(Set { slot, kernel, release, capsules })
+        let mut values: Vec<Capsule> = Vec::new();
+        for p in sections.iter().filter(|p| p.name == VALUE) {
+            let name = p.text("name").filter(|n| value_ok(n)).ok_or("a set's board value has no name a release may write")?;
+            let v = Capsule { name: String::from(name), size: p.uint("size").ok_or("a set's board value has no `size`")?, blake3: p.bytes32("hash").ok_or("a set's board value has no 32-byte `hash`")? };
+            if values.iter().any(|o| o.name == v.name) {
+                return Err("a set names a board value twice");
+            }
+            values.push(v);
+        }
+        Ok(Set { slot, kernel, release, capsules, values })
     }
 }
 
@@ -160,9 +219,9 @@ pub fn missing<'a>(capsules: &[Capsule], needs: impl IntoIterator<Item = &'a str
     needs.into_iter().find(|n| !capsules.iter().any(|c| c.name == *n))
 }
 
-/// The objects (`objects`, 32 bytes each, the vault's list) that none of `sets` names.
+/// The objects (`objects`, 32 bytes each, the vault's list) that none of `sets` names, as a capsule or as a board value.
 pub fn unreferenced(objects: &[u8], sets: &[&Set]) -> Vec<[u8; 32]> {
-    objects.chunks_exact(32).filter(|a| !sets.iter().any(|s| s.capsules.iter().any(|c| &c.blake3[..] == *a))).map(|a| <[u8; 32]>::try_from(a).unwrap()).collect()
+    objects.chunks_exact(32).filter(|a| !sets.iter().any(|s| s.holds(a))).map(|a| <[u8; 32]>::try_from(a).unwrap()).collect()
 }
 
 /// The count of programs in the developer's words ("ferros's programs: A#12 of A#22"): the update's state, the bridge's, the window's log. The glass and the window's screen say the same in their own number forms.
@@ -179,7 +238,7 @@ mod tests {
     }
 
     fn set(slot: u8, kernel: u8, caps: &[Capsule]) -> Set {
-        Set { slot, kernel: [kernel; 20], release: [0xEE; 20], capsules: caps.to_vec() }
+        Set { slot, kernel: [kernel; 20], release: [0xEE; 20], capsules: caps.to_vec(), values: Vec::new() }
     }
 
     /// A set written and read back the same; a document that is not one refused, a slot past b, a name twice, a name not a program's.
@@ -269,6 +328,42 @@ mod tests {
         }
         assert_eq!(unreferenced(&objects, &[&running]), [[1; 32], [9; 32]]);
         assert_eq!(unreferenced(&objects, &[&running, &set(0, 1, &[cap("init", 1)])]), [[9; 32]]);
+    }
+
+    /// Board values (2026-12-09): only a name under an allowed scope; a set keeps them and reads them back; its id is the programs' alone with none and moves with any value; a value's object is referenced as a capsule's is; a name twice or outside the scopes is refused when read.
+    #[test]
+    fn board_values_ride_in_the_set() {
+        assert!(value_ok("cam.tof.fw") && value_ok("cam.boitata.init.full") && value_ok("cam.frame"));
+        assert!(!value_ok("cam.") && !value_ok("cam") && !value_ok("init") && !value_ok("fgtw.identity_seed") && !value_ok("ahau.verifier") && !value_ok("kists.list") && !value_ok("\0system.slot.a") && !value_ok("cam.Tof") && !value_ok("cam.a/b") && !value_ok("xcam.tof.fw"));
+        assert!(value_ok(&alloc::format!("cam.{}", "a".repeat(96))) && !value_ok(&alloc::format!("cam.{}", "a".repeat(97))));
+        let caps = [cap("init", 1), cap("camera", 2)];
+        let vals = [cap("cam.tof.fw", 7), cap("cam.tof.config", 8)];
+        let plain = set(1, 0xAB, &caps);
+        let with = Set { values: vals.to_vec(), ..plain.clone() };
+        assert_eq!(Set::read(&with.document(0).unwrap()), Ok(with.clone()));
+        assert_eq!(plain.id(), set_id(&caps));
+        assert_eq!(set_id_with(&caps, &[]), set_id(&caps));
+        assert_ne!(with.id(), plain.id());
+        assert_eq!(with.id(), set_id_with(&caps, &[vals[1].clone(), vals[0].clone()]));
+        assert_ne!(with.id(), set_id_with(&caps, &[cap("cam.tof.fw", 9), vals[1].clone()]));
+        assert_ne!(with.id(), set_id_with(&caps, &vals[..1]));
+        assert_eq!(with.blake3_of("cam.tof.fw"), Some([7; 32]));
+        assert_eq!(with.blake3_of("camera"), Some([2; 32]));
+        assert!(with.names_value("cam.tof.config") && !with.names_value("camera") && !plain.names_value("cam.tof.fw"));
+        // Two names of the same bytes share one object; the drop keeps it while either set names it.
+        let shared = Set { values: alloc::vec![cap("cam.a.pdma", 7), cap("cam.b.pdma", 7)], ..plain.clone() };
+        assert_eq!(Set::read(&shared.document(0).unwrap()), Ok(shared.clone()));
+        let mut objects = Vec::new();
+        for f in [1u8, 2, 7, 8, 9] {
+            objects.extend_from_slice(&[f; 32]);
+        }
+        assert_eq!(unreferenced(&objects, &[&with]), [[9; 32]]);
+        assert_eq!(unreferenced(&objects, &[&plain]), [[7; 32], [8; 32], [9; 32]]);
+        assert_eq!(unreferenced(&objects, &[&plain, &shared]), [[8; 32], [9; 32]]);
+        let twice = Set { values: alloc::vec![cap("cam.tof.fw", 7), cap("cam.tof.fw", 8)], ..plain.clone() };
+        assert_eq!(Set::read(&twice.document(0).unwrap()), Err("a set names a board value twice"));
+        let outside = Set { values: alloc::vec![cap("fgtw.chain", 7)], ..plain.clone() };
+        assert_eq!(Set::read(&outside.document(0).unwrap()), Err("a set's board value has no name a release may write"));
     }
 
     #[test]

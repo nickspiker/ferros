@@ -95,7 +95,8 @@ async fn send(link: &UsbLink, release: &str, image: &str, programs: &str) -> Res
     let rb = ferros_kist::update::image_rollback(&img).map_err(|e| format!("{image}: {e}"))?;
     // Every program the release names for the board found here before anything is offered, so a missing file stops before the cable.
     let files = by_blake3(programs)?;
-    for c in &o.capsules {
+    // The release's board values with them (docs/FLASHER.md "Board values"): each a file here under any name, found by its BLAKE3 as a program is.
+    for c in o.capsules.iter().chain(&o.values) {
         if !files.iter().any(|(h, _)| h == &c.blake3) {
             return Err(format!("{programs} holds no file with the BLAKE3 the release gives {} (G#{:02X}{:02X}{:02X}{:02X})", c.name, c.blake3[0], c.blake3[1], c.blake3[2], c.blake3[3]));
         }
@@ -107,7 +108,7 @@ async fn send(link: &UsbLink, release: &str, image: &str, programs: &str) -> Res
             show_programs(&p);
             let mut here = p.here as u64;
             for w in &p.wanted {
-                let c = o.capsules.iter().find(|c| c.blake3 == w.blake3).ok_or("the device asks for a program this release does not name")?;
+                let c = o.object(&w.blake3).ok_or("the device asks for a program this release does not name")?;
                 let path = &files.iter().find(|(h, _)| h == &c.blake3).unwrap().1;
                 let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 if bytes.len() as u64 != c.size {

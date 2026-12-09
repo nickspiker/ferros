@@ -2,6 +2,7 @@
 //! The tool fetches it first, checks the signature against the key it was built with, and checks every file it later downloads against the manifest's hash before writing anything.
 //! Files live on the host under their own hash (`<base>/<blake3 hex>`), so a host can swap nothing without the manifest changing, and the manifest cannot change without the key.
 //! The owner, 2026-11-24: hosted images are production builds only, with every Android path compiled out; the manifest's `channel` says which a release is.
+//! Board values (docs/FLASHER.md "Board values", 2026-12-09): the files a driver reads from the vault that no production device can be handed (the laser ranger's firmware and buffers, `cam.tof.*`), one `value` section each (`board`, `name` the full vault name, `size`, `hash`), in the same signed document as everything else and hosted under their BLAKE3 as the artefacts are. A section of its own, not an artefact's role, so a tool or a kernel from before them reads the rest of the release as it always did. They come from a directory outside the repository at publish time (`values_dir`; publish.sh), never from the repository, and only under the scopes ferros_kist::system `VALUE_SCOPES` names.
 //! Each board's base (owner, 2026-12-04, docs/FLASHER.md "The agreed road"): the one Android build ferros is validated against, named by Google's own download URL, the file's SHA-256 as Google publishes it, its size and its build id. The tool fetches that file from Google, never from us, and checks it before reading anything out of it (factory.rs).
 
 use vsf::{VsfBuilder, VsfHeader, VsfSection, VsfType};
@@ -54,9 +55,47 @@ pub fn file(base: &str, art: &Artefact) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
+/// One of the release's board values, checked against its BLAKE3 before it is handed over.
+pub fn value_file(base: &str, v: &Value) -> Result<Vec<u8>, String> {
+    let b = get(base, &v.file_name())?;
+    v.check(&b)?;
+    Ok(b)
+}
+
+/// A board's values as the publisher keeps them (publish.sh: `/mnt/Harbor/Code/keys/<board>/board-values/` unless FERROS_FLASH_VALUES_<BOARD> names another): one file a value, the file's name the full vault name, in name order.
+/// An absent directory, or an empty one, is a board with none (Ok and empty): the release is then as a release was before them.
+/// Everything in the directory is a value or the publish stops, so nothing is left out by a slip of its name: a name outside ferros_kist::system `VALUE_SCOPES`, a directory, an empty file.
+pub fn values_dir(dir: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = e.path();
+        let name = e.file_name().into_string().map_err(|_| format!("{}: a file's name is not text", path.display()))?;
+        if !ferros_kist::system::value_ok(&name) {
+            return Err(format!("{}: not a board value's name (a vault name under one of: {}); every file here is a value, so move it out or name it right", path.display(), ferros_kist::system::VALUE_SCOPES.join(" ")));
+        }
+        if !path.is_file() {
+            return Err(format!("{}: not a file", path.display()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("{}: an empty file is no value", path.display()));
+        }
+        out.push((name, bytes));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 const RELEASE: &str = "release";
 const ARTEFACT: &str = "artefact";
 const BASE: &str = "base";
+const VALUE: &str = "value";
 
 /// What a published file is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +172,40 @@ impl Artefact {
     }
 }
 
+/// One board value (module docs): a file a driver reads from the vault, carried by the release.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Value {
+    /// The board it is for (empty for one every board takes).
+    pub board: String,
+    /// Its full vault name (`cam.tof.fw`), under one of ferros_kist::system `VALUE_SCOPES`.
+    pub name: String,
+    pub size: u64,
+    pub blake3: [u8; 32],
+}
+
+impl Value {
+    /// The value of `bytes` under `name` for `board`.
+    pub fn of(board: &str, name: &str, bytes: &[u8]) -> Value {
+        Value { board: board.to_string(), name: name.to_string(), size: bytes.len() as u64, blake3: *blake3::hash(bytes).as_bytes() }
+    }
+
+    /// The file's name on the host: its BLAKE3 in hex.
+    pub fn file_name(&self) -> String {
+        self.blake3.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Whether `bytes` are this value.
+    pub fn check(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() as u64 != self.size {
+            return Err(format!("{}: A#{} bytes, the release says A#{}", self.name, bytes.len(), self.size));
+        }
+        if blake3::hash(bytes).as_bytes() != &self.blake3 {
+            return Err(format!("{}: its BLAKE3 is not the release's", self.name));
+        }
+        Ok(())
+    }
+}
+
 /// A board's base: Google's factory image of the build ferros is validated against on that board, fetched from Google's own URL and checked by Google's own SHA-256.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Base {
@@ -166,6 +239,8 @@ pub struct Release {
     pub ordinal: Option<u64>,
     pub artefacts: Vec<Artefact>,
     pub bases: Vec<Base>,
+    /// The board values (module docs); empty in a release with none, and in one published before them.
+    pub values: Vec<Value>,
 }
 
 fn a(s: &str) -> VsfType {
@@ -209,6 +284,19 @@ impl Release {
             s.add_field("url", a(&base.url));
             s.add_field("sha256", VsfType::hs(base.sha256.to_vec()));
             s.set_uint("size", base.size);
+            b = b.add_section_direct(s);
+        }
+        for v in &self.values {
+            if !ferros_kist::system::value_ok(&v.name) {
+                return Err(format!("{}: not a board value's name (a vault name under one of: {})", v.name, ferros_kist::system::VALUE_SCOPES.join(" ")));
+            }
+            let mut s = VsfSection::new(VALUE);
+            if !v.board.is_empty() {
+                s.add_field("board", a(&v.board));
+            }
+            s.add_field("name", a(&v.name));
+            s.set_uint("size", v.size);
+            s.add_field("hash", VsfType::hb(v.blake3.to_vec()));
             b = b.add_section_direct(s);
         }
         b.build()
@@ -282,6 +370,18 @@ impl Release {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let values = sections
+            .iter()
+            .filter(|s| s.name == VALUE)
+            .map(|s| {
+                let name = s.text("name").ok_or("value: no `name`")?;
+                // The allowlist, here as on the device (ferros_kist::update `release_for`): a release naming a value outside it is refused whole.
+                if !ferros_kist::system::value_ok(name) {
+                    return Err(format!("value: {name} is outside the scopes a release may write ({})", ferros_kist::system::VALUE_SCOPES.join(" ")));
+                }
+                Ok(Value { board: s.text("board").unwrap_or("").to_string(), name: name.to_string(), size: s.uint("size").ok_or("value: no `size`")?, blake3: s.bytes32("hash").ok_or("value: no 32-byte `hash`")? })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Release {
             channel: r
                 .text("channel")
@@ -296,7 +396,13 @@ impl Release {
             ordinal: r.uint("ordinal"),
             artefacts,
             bases,
+            values,
         })
+    }
+
+    /// The release's values for `board` (its own and every board's), in the release's order.
+    pub fn values_for<'a>(&'a self, board: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.values.iter().filter(move |v| v.board == board || v.board.is_empty())
     }
 
     /// The board's base, when the release names one.
@@ -350,7 +456,87 @@ mod tests {
                 sha256: [0xB1; 32],
                 size: 3_960_523_466,
             }],
+            values: vec![],
         }
+    }
+
+    fn keys() -> ([u8; 32], [u8; 32]) {
+        let seed = [42u8; 32];
+        (seed, ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes())
+    }
+
+    /// Board values with made-up bytes: signed and read back; each held to its BLAKE3; another board's left out; a changed hash in the document breaks the signature.
+    #[test]
+    fn board_values_signed_round_trip() {
+        let (seed, public) = keys();
+        let (fw, config) = (vec![0x5Au8; 86016], vec![0xC3u8; 972]);
+        let r = Release { values: vec![Value::of("husky", "cam.tof.fw", &fw), Value::of("husky", "cam.tof.config", &config), Value::of("akita", "cam.leshen.init", b"akita's"), Value::of("", "cam.frame", b"every board's")], ..sample() };
+        let doc = r.sign(&seed).unwrap();
+        let back = Release::verify(&doc, &public).unwrap();
+        assert_eq!(back, r);
+        let names: Vec<&str> = back.values_for("husky").map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["cam.tof.fw", "cam.tof.config", "cam.frame"]);
+        let v = back.values_for("husky").next().unwrap();
+        assert!(v.check(&fw).is_ok());
+        let mut tampered = fw.clone();
+        tampered[7] ^= 1;
+        assert_eq!(v.check(&tampered), Err("cam.tof.fw: its BLAKE3 is not the release's".to_string()));
+        assert!(v.check(&fw[..100]).is_err());
+        // The device reads the same document the same way (ferros_kist::update): the same names, lengths and hashes.
+        let boot = vec![7u8; 1 << 12];
+        let mut with_boot = r.clone();
+        with_boot.artefacts.push(Artefact { role: Role::Boot, name: "boot".into(), board: "husky".into(), platform: String::new(), size: boot.len() as u64, blake3: *blake3::hash(&boot).as_bytes(), built: Some([0x10; 20]) });
+        with_boot.artefacts.push(Artefact { role: Role::Capsule, name: "camera".into(), board: "husky".into(), platform: String::new(), size: 3, blake3: [9; 32], built: None });
+        let o = ferros_kist::update::release_for(&with_boot.sign(&seed).unwrap(), "husky", true, &public).unwrap();
+        assert_eq!(o.values.iter().map(|v| (v.name.as_str(), v.size, v.blake3)).collect::<Vec<_>>(), back.values_for("husky").map(|v| (v.name.as_str(), v.size, v.blake3)).collect::<Vec<_>>());
+        // A release with none reads back with none.
+        assert!(Release::verify(&sample().sign(&seed).unwrap(), &public).unwrap().values.is_empty());
+    }
+
+    /// A name outside the allowlist never gets into a release, and a release that carries one anyway (signed by hand) is refused whole when read.
+    #[test]
+    fn a_value_outside_the_allowlist_is_refused() {
+        let (seed, public) = keys();
+        for name in ["fgtw.identity_seed", "kists.list", "init", "wifi.cred", "cam.", "cam.Tof"] {
+            let r = Release { values: vec![Value::of("husky", name, b"x")], ..sample() };
+            assert!(r.sign(&seed).unwrap_err().contains("not a board value's name"), "{name}");
+        }
+        // The document made around `document`'s own check, as a signer of another tool might make it.
+        let mut s = VsfSection::new(VALUE);
+        s.add_field("board", a("husky"));
+        s.add_field("name", a("fgtw.identity_seed"));
+        s.set_uint("size", 1);
+        s.add_field("hash", VsfType::hb(blake3::hash(b"x").as_bytes().to_vec()));
+        let mut rel = VsfSection::new(RELEASE);
+        rel.add_field("channel", a("production"));
+        rel.add_field("commit", VsfType::hs(vec![0xAB; 20]));
+        let doc = VsfBuilder::new().add_section_direct(rel).signature_ed25519(public, [0; 64]).add_section_direct(s).build().unwrap();
+        let doc = vsf::verification::sign_file(doc, &seed).unwrap();
+        let e = Release::verify(&doc, &public).unwrap_err();
+        assert!(e.contains("fgtw.identity_seed is outside the scopes a release may write"), "{e}");
+    }
+
+    /// The publisher's directory: one file a value, its name the vault name, in name order; an absent or empty directory is none; anything that is not a value stops the publish.
+    #[test]
+    fn the_values_directory() {
+        let dir = std::env::temp_dir().join(format!("ferros-flash-test-values-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(values_dir(&dir), Ok(vec![]));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(values_dir(&dir), Ok(vec![]));
+        std::fs::write(dir.join("cam.tof.xtalk"), [3u8; 776]).unwrap();
+        std::fs::write(dir.join("cam.tof.fw"), [1u8; 86016]).unwrap();
+        let v = values_dir(&dir).unwrap();
+        assert_eq!(v.iter().map(|(n, b)| (n.as_str(), b.len())).collect::<Vec<_>>(), [("cam.tof.fw", 86016), ("cam.tof.xtalk", 776)]);
+        std::fs::write(dir.join("LICENSE"), b"a notice").unwrap();
+        assert!(values_dir(&dir).unwrap_err().contains("not a board value's name"));
+        std::fs::remove_file(dir.join("LICENSE")).unwrap();
+        std::fs::write(dir.join("cam.tof.nvm"), b"").unwrap();
+        assert!(values_dir(&dir).unwrap_err().contains("an empty file is no value"));
+        std::fs::remove_file(dir.join("cam.tof.nvm")).unwrap();
+        std::fs::create_dir(dir.join("cam.dir")).unwrap();
+        assert!(values_dir(&dir).unwrap_err().contains("not a file"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

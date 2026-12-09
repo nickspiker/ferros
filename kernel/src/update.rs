@@ -16,6 +16,11 @@
 //! - The write (step 4), after the approve: each wanted program kept as an object (kvault `object_put`, read back whole against its hash), a held plain one copied to its object, the seals added; then the image; then the set bound to the slot written (system.rs `bind`, read back); then the record and the switch. The running system reads none of it until the restart (system.rs `CHOSEN`).
 //! - The words count them as they go ("ferros's programs: A#12 of A#22"), in the state, on the flash log and on the glass.
 //!
+//! **Board values ride with the programs** (docs/FLASHER.md "Board values", 2026-12-09; ferros_kist::update, ferros_kist::system): the release's `value` sections for the board, each a full vault name under an allowed scope (`cam.`), its length and its BLAKE3, signed with everything else in the release.
+//! - They stand in the stage beside the programs (`Program::value`), each object once: one the vault holds as an object at its BLAKE3 is held and neither sent nor written again; the rest are asked for and sent by the same record and the same pieces (the door's Read [15] and Write [16], SYS_UNLOCK op 29 and 30), any length.
+//! - The check holds each that came to the release's length and BLAKE3 and to nothing else (a value is bytes for a driver, never code the kernel runs).
+//! - The write keeps each as an object beside the capsules and names them in the set bound to the slot written. Nothing is stored under the value's plain name and nothing a person or a driver stored is written over: a boot on that set reads the name from the set's object (process.rs `store_route`), a boot of the other slot reads its own set's, and the count the words give is the programs and the values together.
+//!
 //! Every function but `step`, `check_staged` and `boot_check` runs under the kernel lock (a syscall, or `with_lock` from the service loop's door); those three take the lock only to move the stage in and out, and do their flash work without it.
 
 use alloc::string::String;
@@ -62,6 +67,8 @@ struct Stage {
 struct Program {
     c: Capsule,
     have: Have,
+    /// A board value (module docs), not a program: held only as an object, checked by its BLAKE3 alone.
+    value: bool,
 }
 
 /// What the device has of a program.
@@ -138,8 +145,9 @@ pub fn offer(doc: &[u8]) -> Result<String, &'static str> {
         return Err("kernel out of memory for the image");
     }
     let words = alloc::format!("release {} ({}) for {}: boot image A#{} bytes, BLAKE3 G#{:02X}{:02X}{:02X}{:02X}, its kernel {}; A#{} programs; staging", ferros_kist::update::commit_words(&o.commit), if o.production { "production" } else { "development" }, board(), o.size, o.blake3[0], o.blake3[1], o.blake3[2], o.blake3[3], ferros_kist::update::commit_words(&o.built), o.capsules.len());
+    let words = if o.values.is_empty() { words } else { alloc::format!("{words}, with A#{} board values ({})", o.values.len(), o.values.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(" ")) };
     crate::flashlog::line(&alloc::format!("update: {words}"));
-    let programs = o.capsules.iter().map(|c| Program { c: c.clone(), have: Have::Unread }).collect();
+    let programs = o.carried().into_iter().map(|(c, value)| Program { c: c.clone(), have: Have::Unread, value }).collect();
     *stage() = Some(Stage { offer: o, image, got: 0, phase: STAGING, words: words.clone(), target: None, programs, resolved: false });
     Ok(words)
 }
@@ -147,17 +155,20 @@ pub fn offer(doc: &[u8]) -> Result<String, &'static str> {
 /// The offered release's programs read against the vault (module docs), off the kernel lock, right after the offer (the door's Write [8], SYS_UNLOCK op 25): which the device holds (an object at the BLAKE3, or a plain name of the same bytes) and which it wants; a release lacking a program the device runs refused here, before anything is written. The words, or the refusal's.
 pub fn resolve() -> Result<String, String> {
     let take = crate::process::with_lock(|| match stage().as_ref() {
-        Some(s) if s.phase == STAGING && !s.resolved => Some((s.offer.blake3, s.offer.capsules.clone())),
+        Some(s) if s.phase == STAGING && !s.resolved => Some((s.offer.blake3, s.offer.capsules.clone(), s.programs.iter().map(|p| (p.c.clone(), p.value)).collect::<Vec<_>>())),
         _ => None,
     });
-    let Some((image, capsules)) = take else { return Err(String::from("no release waits to be read against the vault")) };
+    let Some((image, capsules, items)) = take else { return Err(String::from("no release waits to be read against the vault")) };
     let read = crate::service::with_store(|st| {
         let needs = crate::system::needs(st);
-        let held: Vec<Option<Held>> = capsules
+        let held: Vec<Option<Held>> = items
             .iter()
-            .map(|c| {
+            .map(|(c, value)| {
                 if matches!(st.object_len(OBJECTS, &c.blake3), Ok(Some(n)) if n as u64 == c.size) {
                     Some(Held::Object)
+                } else if *value {
+                    // A board value is held only as an object: its plain name is a driver's scope, which the vault process takes from the kernel's vault when it serves, so a copy seen here may be gone by the write.
+                    None
                 } else if matches!(st.value_blake3(&c.name), Ok(Some(h)) if h == c.blake3) {
                     Some(Held::Plain(c.name.clone()))
                 } else {
@@ -338,7 +349,7 @@ pub fn state(out: &mut Vec<u8>) {
 pub fn check_staged() {
     let take = crate::process::with_lock(|| match stage().as_mut() {
         Some(s) if s.phase == CHECKING && !s.image.is_empty() => {
-            let came: Vec<Vec<u8>> = s.programs.iter_mut().map(|p| if let Have::Coming(b) = &mut p.have { core::mem::take(b) } else { Vec::new() }).collect();
+            let came: Vec<(Capsule, bool, Vec<u8>)> = s.programs.iter_mut().map(|p| (p.c.clone(), p.value, if let Have::Coming(b) = &mut p.have { core::mem::take(b) } else { Vec::new() })).collect();
             Some((s.offer.clone(), core::mem::take(&mut s.image), came))
         }
         _ => None,
@@ -347,7 +358,7 @@ pub fn check_staged() {
     let r = check(&offer, &image);
     // The programs checked only when the image passed: a refusal says one reason.
     let progs = match &r {
-        Ok(_) => check_programs(&offer, came),
+        Ok(_) => check_programs(came),
         Err(_) => Ok(Vec::new()),
     };
     crate::process::with_lock(|| {
@@ -379,20 +390,31 @@ pub fn check_staged() {
     });
 }
 
-/// Each program that came (`came`, in the release's order; empty for one held) checked as the vault's store checks a capsule: its BLAKE3 the release's, then native code by the ferros key's rule (ferros_kist::native `check`, as service.rs `native_store`), masked code thru the gate and the sandbox checker (process.rs `install_capsule`), whose seal the write adds. Some((the bytes, the seal)) for each that came, None for one held.
-fn check_programs(offer: &Offer, came: Vec<Vec<u8>>) -> Result<Vec<Option<(Vec<u8>, Option<[u8; 32]>)>>, String> {
+/// A board value that came is held to the release's length and BLAKE3 (ferros_kist::update `is_object`) and to nothing more: it is bytes for a driver, and no seal.
+/// Each program that came (`came`, in the stage's order, with whether it is a board value; empty for one held) checked as the vault's store checks a capsule: its BLAKE3 the release's, then native code by the ferros key's rule (ferros_kist::native `check`, as service.rs `native_store`), masked code thru the gate and the sandbox checker (process.rs `install_capsule`), whose seal the write adds. Some((the bytes, the seal)) for each that came, None for one held.
+fn check_programs(came: Vec<(Capsule, bool, Vec<u8>)>) -> Result<Vec<Option<(Vec<u8>, Option<[u8; 32]>)>>, String> {
     let refuse = |name: &str, why: &str| {
         let w = alloc::format!("the program {name}: {why}");
         crate::flashlog::line(&alloc::format!("update: refused at the check: {w}"));
         w
     };
     let mut out = Vec::with_capacity(came.len());
-    for (c, bytes) in offer.capsules.iter().zip(came) {
+    for (c, value, bytes) in came {
+        let c = &c;
         if bytes.is_empty() && c.size > 0 {
             out.push(None);
             continue;
         }
         crate::platform::pet_watchdogs();
+        if value {
+            if !ferros_kist::update::is_object(c, &bytes) {
+                let w = alloc::format!("the board value {}: its BLAKE3 is not the release's", c.name);
+                crate::flashlog::line(&alloc::format!("update: refused at the check: {w}"));
+                return Err(w);
+            }
+            out.push(Some((bytes, None)));
+            continue;
+        }
         if bytes.len() as u64 != c.size || blake3::hash(&bytes).as_bytes() != &c.blake3 {
             return Err(refuse(&c.name, "its BLAKE3 is not the release's"));
         }
@@ -560,7 +582,7 @@ fn write(offer: &Offer, image: &[u8], progs: &[(Capsule, Have)], target: &'stati
     }
     let read = crate::platform::cntpct();
     // The set bound to the slot just written (its kernel's commit and the release's programs), read back, before the switch: a boot of that slot always finds it.
-    let set = ferros_kist::system::Set { slot, kernel: offer.built, release: offer.commit, capsules: offer.capsules.clone() };
+    let set = ferros_kist::system::Set { slot, kernel: offer.built, release: offer.commit, capsules: offer.capsules.clone(), values: offer.values.clone() };
     crate::process::VAULT.with(|| match store.as_mut() {
         Some(st) => crate::system::bind(st, &set),
         None => Err("no vault open"),

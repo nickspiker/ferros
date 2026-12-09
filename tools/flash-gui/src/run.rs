@@ -422,6 +422,8 @@ fn thru_door(j: &Job, w: &mut Wire, board: Option<Board>, serial: &str, given: O
     };
     w.step(Station::Firmware, "The firmware ferros takes from Google's image and the device's calibration");
     install::ingest(&mut door, &mut f, &board, &persist, w)?;
+    // The release's board values (docs/FLASHER.md "Board values"), in the same station: a driver's inputs the release carries, stored as the firmware's pieces are.
+    install::values(&mut door, &j.release, &j.base, &board, w)?;
     w.step(Station::Capsules, "ferros's programs, into its vault");
     install::capsules(&mut door, &j.release, &j.base, &board, w)?;
     w.step(Station::Status, "Asking the device how it is");

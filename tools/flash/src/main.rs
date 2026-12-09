@@ -633,6 +633,8 @@ mod phone {
         println!("Step 8: the firmware ferros takes from Google's image and the device's calibration, into its vault.");
         let n = install::ingest(&mut door, f, board, &persist, &mut r).unwrap_or_else(|s| stopped(cli, s));
         say(&log, Ev::info("firmware", "stored"), &format!("Stored A#{n} pieces."));
+        let n = install::values(&mut door, release, base_url, board, &mut r).unwrap_or_else(|s| stopped(cli, s));
+        say(&log, Ev::info("values", "stored"), &if n == 0 { "This release carries no board values for this device.".to_string() } else { format!("The release's A#{n} board values are in the vault.") });
         println!("Step 9: ferros's programs, into its vault.");
         let n = install::capsules(&mut door, release, base_url, board, &mut r).unwrap_or_else(|s| stopped(cli, s));
         say(&log, Ev::info("capsules", "stored"), &format!("Stored and sealed A#{n} programs."));
@@ -849,6 +851,12 @@ fn release_cmd(a: &[String]) {
             for b in &r.bases {
                 println!("  base\t{}\t{}\tA#{}\t{}\tSHA-256 {}", b.board, b.build, b.size, b.url, hex(&b.sha256));
             }
+            for v in &r.values {
+                println!("  value\t{}\t{}\tA#{}\t{}", v.name, v.board, v.size, v.file_name());
+            }
+            if r.values.is_empty() {
+                println!("  no board values");
+            }
         }
         // The next release's ordinal (publish.sh): the one published at `base` plus one, printed as A#n; a release there that carries none, or no release reachable, is a refusal, and the publisher names it (FERROS_FLASH_ORDINAL).
         Some("next-ordinal") if a.len() >= 4 => {
@@ -869,8 +877,9 @@ mod publish {
     use super::*;
     use ferros_flash::release::{Artefact, Role};
 
-    /// `release make --channel <c> --commit <hex40> --ordinal <A#n> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --built <board> <hex40> ... --base <board> <build> <url> <sha256 hex> <size> ...`
+    /// `release make --channel <c> --commit <hex40> --ordinal <A#n> --key <key.vsf> --out <release.vsf> --file <role> <board|-> <platform|-> <name> <path> ... --built <board> <hex40> ... --base <board> <build> <url> <sha256 hex> <size> ... --values <board> <directory> ...`
     /// Each file is hashed here and copied to `<out dir>/<blake3 hex>`, the name the host serves it under.
+    /// `--values`: a board's values (release.rs `values_dir`: one file a value, its name the vault name), each hashed and copied the same way; a directory that is absent or empty gives the board none, said here.
     pub fn make(a: &[String]) {
         // A git commit, the full 40 hex digits: the release's own, and each boot image's.
         fn commit_of(h: &str, what: &str) -> [u8; 20] {
@@ -884,6 +893,7 @@ mod publish {
         let mut files = Vec::new();
         let mut bases = Vec::new();
         let mut built: Vec<(String, [u8; 20])> = Vec::new();
+        let mut value_dirs: Vec<(String, String)> = Vec::new();
         let mut i = 0;
         while i < a.len() {
             match a[i].as_str() {
@@ -900,6 +910,11 @@ mod publish {
                 // The commit a board's boot image was built at (publish.sh: FERROS_FLASH_BOOT_<BOARD>_COMMIT, or its production-<commit> directory), set on that board's boot artefact as `built`.
                 "--built" if i + 2 < a.len() => {
                     built.push((a[i + 1].clone(), commit_of(&a[i + 2], "--built")));
+                    i += 3;
+                    continue;
+                }
+                "--values" if i + 2 < a.len() => {
+                    value_dirs.push((a[i + 1].clone(), a[i + 2].clone()));
                     i += 3;
                     continue;
                 }
@@ -985,6 +1000,20 @@ mod publish {
             f.built = Some(*c);
             println!("{}\tboot for {board}, built at {} (its stamp found in the image)", f.file_name(), hex(c));
         }
+        let mut values = Vec::new();
+        for (board, from) in &value_dirs {
+            let found = ferros_flash::release::values_dir(std::path::Path::new(from)).unwrap_or_else(|e| die(e));
+            if found.is_empty() {
+                println!("no board values for {board}: {from} is absent or empty, so this release carries none for it");
+            }
+            for (name, bytes) in found {
+                let v = ferros_flash::release::Value::of(board, &name, &bytes);
+                let to = dir.join(v.file_name());
+                std::fs::write(&to, &bytes).unwrap_or_else(|e| die(format!("{}: {e}", to.display())));
+                println!("{}\tboard value {name} for {board}, A#{} bytes", v.file_name(), v.size);
+                values.push(v);
+            }
+        }
         let (_label, mut seed) =
             ferros_kist::secret::read(&read(&key)).unwrap_or_else(|e| die(format!("{key}: {e}")));
         let r = Release {
@@ -994,12 +1023,13 @@ mod publish {
             ordinal: Some(ordinal),
             artefacts,
             bases,
+            values,
         };
         let doc = r.sign(&seed);
         seed.fill(0);
         let doc = doc.unwrap_or_else(|e| die(e));
         std::fs::write(&out, &doc).unwrap_or_else(|e| die(format!("{out}: {e}")));
-        println!("{out}: signed, A#{} files", r.artefacts.len());
+        println!("{out}: signed, A#{} files, A#{} board values", r.artefacts.len(), r.values.len());
     }
 }
 

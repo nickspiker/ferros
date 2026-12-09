@@ -4,6 +4,7 @@
 //! - **The image**: the whole boot partition as published, the AVB footer in its last 64 bytes (libavb `AvbFooter`: magic "AVBf", the vbmeta's offset at byte 20 and its size at 28, big-endian), the vbmeta there (libavb `AvbVBMetaImageHeader`: magic "AVB0", the rollback index at byte 112, big-endian u64, the rollback index location at byte 124, big-endian u32). Its length is the release's size and the partition's, its BLAKE3 the release's.
 //! - **The rollback index**: never below what the bootloader stored. That store is not readable from ferros (most likely the secure element's AVB app on these Titan M2 Pixels, reached only thru GSA's mailbox, which ferros does not speak; not proven), so the check is against a bound proven from what is readable: the running boot image's own index. A locked bootloader boots an image only when its index is at least the stored one, so the running image's index is at least the stored one, and an image at or above the running one is at or above the stored one. An unlocked bootloader enforces no index, and the same check holds the update to no downgrade. The running image's index unreadable is a refusal, never a guess.
 //! - **The programs** (docs/FLASHER.md "The programs ride with the kernel", 2026-12-07): the release's capsules for the board (role 3, `name` the process's vault name, `size`, `hash` the BLAKE3), every one of them handed over with the image and bound to its kernel (`system`). The boot artefact must name `built`, the commit its kernel stamps, which the set is bound to; a release with no capsule for the board is refused, so an update of the kernel alone is no longer taken.
+//! - **Board values** (docs/FLASHER.md "Board values", 2026-12-09): one `value` section each in the same signed document (`board`, `name` the full vault name, `size`, `hash` the BLAKE3 as `hb`), so the ferros key's signature covers them as it covers the programs. A section, not an artefact's role: a reader from before them (a kernel, an installer) passes over a section it does not know, where an unknown role stops the installer's read of the whole release. Only a name under `system::VALUE_SCOPES`; each name once. They are handed over as the programs are, kept as objects, and named by the slot's set (`system`), whose id covers them, so the approve does too. A release with none is a release as before.
 //! - **The approve** names the image and its programs: its request number is the first seven bytes of `approve_id` (ahau_core::approve `UPDATE`), the image's BLAKE3 and the set's id together, so an approve given for one update never writes another.
 
 use alloc::string::String;
@@ -36,12 +37,30 @@ pub struct Offer {
     pub blake3: [u8; 32],
     /// The board's programs, in the release's order.
     pub capsules: Vec<Capsule>,
+    /// The board's values (module docs), in the release's order: each a full vault name under `system::VALUE_SCOPES`, its length and its BLAKE3. Empty for a release with none.
+    pub values: Vec<Capsule>,
 }
 
 impl Offer {
-    /// The set's id (`system::set_id`) of the programs it carries.
+    /// The set's id (`system::set_id_with`) of the programs and board values it carries.
     pub fn set_id(&self) -> [u8; 32] {
-        crate::system::set_id(&self.capsules)
+        crate::system::set_id_with(&self.capsules, &self.values)
+    }
+
+    /// Everything handed over beside the image, each object once: the programs, then the board values whose bytes no earlier one has (two names of the same bytes are one object, sent and kept once). True for a board value.
+    pub fn carried(&self) -> Vec<(&Capsule, bool)> {
+        let mut out: Vec<(&Capsule, bool)> = self.capsules.iter().map(|c| (c, false)).collect();
+        for v in &self.values {
+            if !out.iter().any(|(o, _)| o.blake3 == v.blake3) {
+                out.push((v, true));
+            }
+        }
+        out
+    }
+
+    /// The program or board value whose object is at `blake3`: what a sender looks up when the device asks for one.
+    pub fn object(&self, blake3: &[u8; 32]) -> Option<&Capsule> {
+        self.capsules.iter().chain(&self.values).find(|c| &c.blake3 == blake3)
     }
 
     /// What the approve names (`approve_id`).
@@ -112,7 +131,25 @@ pub fn release_for(doc: &[u8], board: &str, production: bool, key: &[u8; 32]) ->
     if capsules.is_empty() {
         return Err("the release carries none of ferros's programs for this board: an update of the kernel alone is not taken (docs/FLASHER.md \"The programs ride with the kernel\")");
     }
-    Ok(Offer { commit, built, production: is_production, size, blake3, capsules })
+    let mut values: Vec<Capsule> = Vec::new();
+    for s in sections.iter().filter(|s| s.name == "value" && s.text("board").is_none_or(|b| b == board)) {
+        let name = s.text("name").ok_or("a board value has no `name`")?;
+        // The allowlist: a release writes only under the scopes `system::VALUE_SCOPES` names, never an arbitrary vault name.
+        if !crate::system::value_ok(name) {
+            return Err("a board value's name is outside the scopes a release may write (system::VALUE_SCOPES)");
+        }
+        let v = Capsule { name: String::from(name), size: s.uint("size").ok_or("a board value has no `size`")?, blake3: s.bytes32("hash").ok_or("a board value has no 32-byte `hash`")? };
+        if values.iter().any(|o| o.name == v.name) {
+            return Err("the release names a board value twice");
+        }
+        values.push(v);
+    }
+    Ok(Offer { commit, built, production: is_production, size, blake3, capsules, values })
+}
+
+/// Whether `bytes` are the object the release names (`c`): its length and its BLAKE3. The one check a board value gets (a program is then checked as a capsule too).
+pub fn is_object(c: &Capsule, bytes: &[u8]) -> bool {
+    bytes.len() as u64 == c.size && blake3::hash(bytes).as_bytes() == &c.blake3
 }
 
 /// An AVB vbmeta's rollback index and the location the bootloader keeps it under.
@@ -212,6 +249,11 @@ mod tests {
     }
 
     fn release_with(seed: &[u8; 32], channel: &str, files: &[(u64, &str, &[u8])], progs: &[(&str, &str, &[u8])]) -> Vec<u8> {
+        release_values(seed, channel, files, progs, &[])
+    }
+
+    /// `release_with` and board values (`values`: board, name, bytes), each a `value` section as tools/flash release.rs writes one.
+    fn release_values(seed: &[u8; 32], channel: &str, files: &[(u64, &str, &[u8])], progs: &[(&str, &str, &[u8])], values: &[(&str, &str, &[u8])]) -> Vec<u8> {
         let public = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key().to_bytes();
         let mut s = VsfSection::new("release");
         s.add_field("channel", a(channel));
@@ -236,6 +278,16 @@ mod tests {
         }
         for (board, name, bytes) in progs {
             b = b.add_section_direct(art(ROLE_CAPSULE, name, board, bytes));
+        }
+        for (board, name, bytes) in values {
+            let mut s = VsfSection::new("value");
+            if !board.is_empty() {
+                s.add_field("board", a(board));
+            }
+            s.add_field("name", a(name));
+            s.set_uint("size", bytes.len() as u64);
+            s.add_field("hash", VsfType::hb(blake3::hash(bytes).as_bytes().to_vec()));
+            b = b.add_section_direct(s);
         }
         vsf::verification::sign_file(b.build().unwrap(), seed).unwrap()
     }
@@ -268,7 +320,7 @@ mod tests {
         let img = image(4, 7, 1, 0x11);
         let doc = release_doc(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img), (ROLE_BOOT, "akita", b"other"), (0, "", b"tool")]);
         let o = release_for(&doc, "husky", true, &key()).unwrap();
-        assert_eq!(o, Offer { commit: COMMIT, built: BUILT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes(), capsules: husky_programs() });
+        assert_eq!(o, Offer { commit: COMMIT, built: BUILT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes(), capsules: husky_programs(), values: Vec::new() });
         assert_eq!(release_for(&doc, "akita", true, &key()).unwrap().size, 5);
         // A program with no board is every board's, beside the board's own.
         let doc = release_with(&TEST_SEED, "production", &[(ROLE_BOOT, "husky", &img)], &[("husky", "init", b"i"), ("", "ramps", b"r"), ("akita", "map", b"m")]);
@@ -316,6 +368,53 @@ mod tests {
         assert_ne!(o.approve_id(), moved.approve_id());
     }
 
+    /// Board values (2026-12-09), with made-up bytes: read for their board, in the release's order; none is a release as before, by its set id and its approve too; the approve moves with a value; a value's bytes are held to the release's BLAKE3; two names of the same bytes are one object to hand over; a name outside the allowed scopes, or twice, refuses the whole release.
+    #[test]
+    fn board_values_read_and_refused() {
+        let img = image(4, 7, 1, 0x11);
+        let files = [(ROLE_BOOT, "husky", &img[..])];
+        let progs = [("husky", "init", &b"init code"[..]), ("husky", "camera", &b"camera code"[..])];
+        let (fw, config) = (alloc::vec![0x5Au8; 86016], alloc::vec![0xC3u8; 972]);
+        let doc = release_values(&TEST_SEED, "production", &files, &progs, &[("husky", "cam.tof.fw", &fw), ("husky", "cam.tof.config", &config), ("akita", "cam.leshen.init", b"not husky's"), ("", "cam.frame", b"every board's")]);
+        let o = release_for(&doc, "husky", true, &key()).unwrap();
+        let names: Vec<&str> = o.values.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["cam.tof.fw", "cam.tof.config", "cam.frame"]);
+        assert_eq!(o.values[0], Capsule { name: String::from("cam.tof.fw"), size: 86016, blake3: *blake3::hash(&fw).as_bytes() });
+        // The same release without them: the programs' own id, as a kernel from before reads it.
+        let bare = release_for(&release_with(&TEST_SEED, "production", &files, &progs), "husky", true, &key()).unwrap();
+        assert!(bare.values.is_empty());
+        assert_eq!(bare.set_id(), crate::system::set_id(&bare.capsules));
+        assert_ne!(o.set_id(), bare.set_id());
+        assert_ne!(o.approve_id(), bare.approve_id());
+        let mut other = o.clone();
+        other.values[1].blake3[0] ^= 1;
+        assert_ne!(o.approve_id(), other.approve_id());
+        // A value's bytes: the release's, or refused (a changed byte, a cut one).
+        assert!(is_object(&o.values[0], &fw));
+        let mut tampered = fw.clone();
+        tampered[100] ^= 1;
+        assert!(!is_object(&o.values[0], &tampered));
+        assert!(!is_object(&o.values[0], &fw[..fw.len() - 1]));
+        // What is handed over: the programs, then each value's object once.
+        let same = release_values(&TEST_SEED, "production", &files, &progs, &[("husky", "cam.a.pdma", b"one job"), ("husky", "cam.b.pdma", b"one job"), ("husky", "cam.tof.nvm", b"nvm")]);
+        let o = release_for(&same, "husky", true, &key()).unwrap();
+        assert_eq!(o.values.len(), 3);
+        let carried: Vec<(&str, bool)> = o.carried().iter().map(|(c, v)| (c.name.as_str(), *v)).collect();
+        assert_eq!(carried, [("init", false), ("camera", false), ("cam.a.pdma", true), ("cam.tof.nvm", true)]);
+        assert_eq!(o.object(blake3::hash(b"nvm").as_bytes()).map(|c| c.name.as_str()), Some("cam.tof.nvm"));
+        assert_eq!(o.object(&[0; 32]), None);
+        // Outside the allowlist: a person's scope, a program's name, a reserved name, another driver's scope.
+        for name in ["fgtw.identity_seed", "kists.list", "init", "ahau.verifier", "wifi.cred", "cam."] {
+            let bad = release_values(&TEST_SEED, "production", &files, &progs, &[("husky", name, b"x")]);
+            assert_eq!(release_for(&bad, "husky", true, &key()), Err("a board value's name is outside the scopes a release may write (system::VALUE_SCOPES)"), "{name}");
+        }
+        let twice = release_values(&TEST_SEED, "production", &files, &progs, &[("husky", "cam.tof.fw", b"a"), ("", "cam.tof.fw", b"b")]);
+        assert_eq!(release_for(&twice, "husky", true, &key()), Err("the release names a board value twice"));
+        // Another board's bad name is not this board's refusal: it is never read for it.
+        let theirs = release_values(&TEST_SEED, "production", &files, &progs, &[("akita", "cam.tof.fw", b"a"), ("husky", "cam.tof.fw", b"b")]);
+        assert_eq!(release_for(&theirs, "husky", true, &key()).unwrap().values.len(), 1);
+    }
+
     #[test]
     fn rollback_read() {
         let img = image(4, 0x1234, 2, 0);
@@ -338,7 +437,7 @@ mod tests {
     #[test]
     fn image_checks() {
         let img = image(4, 7, 1, 0x22);
-        let offer = Offer { commit: COMMIT, built: BUILT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes(), capsules: husky_programs() };
+        let offer = Offer { commit: COMMIT, built: BUILT, production: true, size: img.len() as u64, blake3: *blake3::hash(&img).as_bytes(), capsules: husky_programs(), values: Vec::new() };
         let part = img.len() as u64;
         assert_eq!(check(&offer, &img, part, Rollback { index: 7, location: 1 }), Ok(Rollback { index: 7, location: 1 }));
         assert_eq!(check(&offer, &img, part, Rollback { index: 3, location: 1 }), Ok(Rollback { index: 7, location: 1 }));

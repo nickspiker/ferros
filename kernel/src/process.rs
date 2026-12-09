@@ -5497,7 +5497,8 @@ fn store_route(p: &Process, f: &Frame) -> Option<Result<(usize, Where), ()>> {
     if f.x[1] & 32 == 0 {
         let mut full = alloc::string::String::from(sc.prefix);
         full.extend(p.read(f.x[2], (f.x[3] as usize).min(97)).iter().map(|&b| b as char));
-        if KERNEL_HELD.iter().any(|h| full.starts_with(h)) {
+        // A board value the running set names (system.rs `value_bound`) is the kernel's to answer, from the set's object in its own vault: never forwarded, so the vault process's plain name of it is neither read nor written while that set runs.
+        if KERNEL_HELD.iter().any(|h| full.starts_with(h)) || crate::system::value_bound(&full) {
             return None;
         }
     }
@@ -7502,8 +7503,10 @@ fn el0_trap(f: &mut Frame) -> u64 {
             let len = ((f.x[1] >> 8) & 0xFF_FFFF) as usize;
             let rel = p.read(f.x[2], (f.x[3] as usize).min(97));
             let rel_ok = if raw { rel.len() == 32 || list } else { rel.len() <= 96 && rel.iter().all(|&b| (0x21..0x7F).contains(&b)) && (!rel.is_empty() || list) };
+            // A board value the running set names (system.rs `value_bound`) is the release's: read from the set's object below (`store`, service.rs `store_scoped_held`), and a set or a delete of it refused, so no process changes what the slot's set says the name holds.
+            let bound_write = (set || del) && !raw && !list && scope.is_some_and(|sc| core::str::from_utf8(&rel).is_ok_and(|r| crate::system::value_bound(&alloc::format!("{}{r}", sc.prefix))));
             f.x[0] = match (scope, unsafe { STORE }, unsafe { STORE_ADDR }) {
-                (Some(sc), Some(store), Some(store_addr)) if rel_ok && len <= STORE_MAX => {
+                (Some(sc), Some(store), Some(store_addr)) if rel_ok && len <= STORE_MAX && !bound_write => {
                     // The entry's name for the kernel's own bookkeeping: prefix + name, or prefix + 1 + address.
                     let mut key: Vec<u8> = sc.prefix.as_bytes().to_vec();
                     if raw {

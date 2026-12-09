@@ -1184,7 +1184,7 @@ impl App {
     fn pretend_stage(&mut self, stage: &str) {
         self.pretend = true;
         self.board = Some(Board::akita());
-        let release = Release { channel: String::new(), made: 0, commit: [0; 20], ordinal: None, artefacts: vec![], bases: vec![] };
+        let release = Release { channel: String::new(), made: 0, commit: [0; 20], ordinal: None, artefacts: vec![], bases: vec![], values: vec![] };
         match stage {
             "unlocking" => {
                 self.screen = Screen::Unlocking;

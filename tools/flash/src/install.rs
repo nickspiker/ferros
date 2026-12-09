@@ -756,6 +756,36 @@ pub fn ingest(door: &mut dyn Door, f: &mut Factory, board: &Board, persist: &[u8
     Ok(n)
 }
 
+/// Station 3d, its second half (docs/FLASHER.md "Board values", 2026-12-09): the release's board values for the board (a driver's inputs no production device can be handed: the laser ranger's `cam.tof.*`), each fetched by its BLAKE3 and checked against the signed release, stored under its vault name and read back, as the firmware's pieces are. A release with none stores none, and says so.
+/// A value the vault already holds with the same bytes is not written again. Only a name under ferros_kist::system `VALUE_SCOPES` is ever stored (the release's read refuses any other; held here again, since this is where it would be written).
+/// Run before the capsules: `init` shuts the door.
+pub fn values(door: &mut dyn Door, release: &Release, base_url: &str, board: &Board, r: &mut dyn Report) -> Result<usize, Stop> {
+    let vals: Vec<&crate::release::Value> = release.values_for(&board.product).collect();
+    if vals.is_empty() {
+        r.ev(Ev::info("values", "this release carries no board values for {}: nothing stored").t(&board.product));
+        return Ok(0);
+    }
+    let n = vals.len();
+    for (k, v) in vals.iter().enumerate() {
+        r.progress("storing the board's values", k as u64, n as u64);
+        if !ferros_kist::system::value_ok(&v.name) {
+            return Err(Stop::Mismatch { step: "values", why: format!("{} is outside the scopes a release may write", v.name) });
+        }
+        let bytes = crate::release::value_file(base_url, v).map_err(Stop::Computer)?;
+        if door.get(&v.name).map_err(door_stop("values"))?.as_deref() == Some(&bytes[..]) {
+            r.ev(Ev::info("values", "{} is in the vault already with these bytes: not written again").t(&v.name).id("key", &v.name).u("bytes", v.size).hash("blake3", &v.blake3));
+            continue;
+        }
+        door.put(&v.name, &bytes).map_err(|e| door_stop("values")(about(e, &v.name)))?;
+        if door.get(&v.name).map_err(door_stop("values"))?.as_deref() != Some(&bytes[..]) {
+            return Err(Stop::Mismatch { step: "values", why: format!("{} does not read back as stored", v.name) });
+        }
+        r.ev(Ev::info("values", "stored {}").t(&v.name).id("key", &v.name).u("bytes", v.size).hash("blake3", &v.blake3));
+    }
+    r.progress("storing the board's values", n as u64, n as u64);
+    Ok(n)
+}
+
 /// Station 3e: the release's capsules for the board stored by their names (a capsule is a vault value under its process's name, as `ferros-bridge store put <name> @<capsule>`) in the release's order, each read back; `init` last, since the door shuts once the vault holds an `init`.
 /// Each is first checked as a production kernel checks it (release.rs `capsule_of`, ferros_kist::native; owner, 2026-12-04): native code only when the ferros key signed it, its signature verified over every byte here, then again by the device at the store and at every launch; masked code is also installed (its seal into the vault's `sealed` list, which a production kernel requires before it runs one).
 pub fn capsules(door: &mut dyn Door, release: &Release, base_url: &str, board: &Board, r: &mut dyn Report) -> Result<usize, Stop> {
@@ -891,6 +921,7 @@ mod tests {
             ordinal: None,
             artefacts: vec![],
             bases: vec![Base { board: "akita".into(), build: "cp2a.260805.005".into(), url: String::new(), sha256: [0; 32], size: 0 }],
+            values: vec![],
         }
     }
 
@@ -1100,7 +1131,7 @@ mod tests {
             std::fs::write(dir.join(a.file_name()), bytes).unwrap();
             artefacts.push(a);
         }
-        let release = Release { channel: "production".into(), made: 0, commit: [0; 20], ordinal: None, artefacts, bases: vec![] };
+        let release = Release { channel: "production".into(), made: 0, commit: [0; 20], ordinal: None, artefacts, bases: vec![], values: vec![] };
         let (img, first_usable, last_usable, alt) = disk();
         let mut d = Mem { parts: vec![], disk: img, first_usable, last_usable, alt, vault: vec![], reboots: 0 };
         let mut q = Quiet(vec![]);
@@ -1111,6 +1142,95 @@ mod tests {
             r => panic!("{r:?}"),
         }
         assert_eq!(d.vault.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["touch"]);
+    }
+
+    /// The values station against a device of memory and a staged release directory, with made-up bytes: each of the board's values stored under its vault name and read back, another board's left alone; a second run writes nothing; a release with none stores none; a file on the host that is not the release's bytes stops the station before it is stored; a name outside the allowlist is never stored.
+    #[test]
+    fn board_values_stored_and_read_back() {
+        use crate::release::Value;
+        let dir = std::env::temp_dir().join(format!("ferros-flash-test-board-values-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (fw, config, theirs) = (vec![0x5Au8; 86016], vec![0xC3u8; 972], vec![0x11u8; 64]);
+        let values = vec![Value::of("husky", "cam.tof.fw", &fw), Value::of("husky", "cam.tof.config", &config), Value::of("akita", "cam.leshen.init", &theirs)];
+        for (v, b) in values.iter().zip([&fw, &config, &theirs]) {
+            std::fs::write(dir.join(v.file_name()), b).unwrap();
+        }
+        let rel = Release { values: values.clone(), ..release() };
+        let base = dir.to_str().unwrap();
+        let (img, first_usable, last_usable, alt) = disk();
+        /// A device of memory that counts its puts.
+        struct Counting(Mem, u32);
+        impl Door for Counting {
+            fn state(&mut self) -> Result<DoorState, DoorError> {
+                self.0.state()
+            }
+            fn read_part(&mut self, n: &str, p: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, DoorError> {
+                self.0.read_part(n, p)
+            }
+            fn read_gpt(&mut self) -> Result<GptEnds, DoorError> {
+                self.0.read_gpt()
+            }
+            fn carve(&mut self, c: &GptEnds, w: bool) -> Result<String, DoorError> {
+                self.0.carve(c, w)
+            }
+            fn put(&mut self, k: &str, v: &[u8]) -> Result<(), DoorError> {
+                self.1 += 1;
+                self.0.put(k, v)
+            }
+            fn get(&mut self, k: &str) -> Result<Option<Vec<u8>>, DoorError> {
+                self.0.get(k)
+            }
+            fn remove(&mut self, k: &str) -> Result<bool, DoorError> {
+                self.0.remove(k)
+            }
+            fn seal(&mut self, c: &[u8]) -> Result<[u8; 32], DoorError> {
+                self.0.seal(c)
+            }
+            fn processes(&mut self) -> Result<Vec<Process>, DoorError> {
+                self.0.processes()
+            }
+            fn threads(&mut self) -> Result<String, DoorError> {
+                self.0.threads()
+            }
+            fn reboot(&mut self) -> Result<(), DoorError> {
+                self.0.reboot()
+            }
+            fn reboot_bootloader(&mut self) -> Result<(), DoorError> {
+                self.0.reboot_bootloader()
+            }
+        }
+        let mut d = Counting(Mem { parts: vec![], disk: img, first_usable, last_usable, alt, vault: vec![], reboots: 0 }, 0);
+        let mut q = Quiet(vec![]);
+        assert_eq!(super::values(&mut d, &rel, base, &Board::husky(), &mut q), Ok(2));
+        assert_eq!(d.0.vault, vec![("cam.tof.fw".to_string(), fw.clone()), ("cam.tof.config".to_string(), config.clone())]);
+        assert_eq!(d.1, 2);
+        // Again: the vault holds the same bytes, so nothing is written.
+        assert_eq!(super::values(&mut d, &rel, base, &Board::husky(), &mut q), Ok(2));
+        assert_eq!(d.1, 2);
+        // A release with none: as a release was before them.
+        assert_eq!(super::values(&mut d, &release(), base, &Board::husky(), &mut q), Ok(0));
+        assert_eq!(d.1, 2);
+        // The host's file for the firmware changed by a byte: refused here by the release's BLAKE3, never sent.
+        let mut tampered = fw.clone();
+        tampered[4096] ^= 1;
+        std::fs::write(dir.join(values[0].file_name()), &tampered).unwrap();
+        d.0.vault.clear();
+        match super::values(&mut d, &rel, base, &Board::husky(), &mut q) {
+            Err(Stop::Computer(why)) => assert_eq!(why, "cam.tof.fw: its BLAKE3 is not the release's"),
+            r => panic!("{r:?}"),
+        }
+        assert!(d.0.vault.is_empty());
+        assert_eq!(d.1, 2);
+        // A name outside the allowlist (a release struct made by hand; a signed one is refused when it is read): never stored.
+        let bad = Value::of("husky", "fgtw.identity_seed", b"not a release's to write");
+        std::fs::write(dir.join(bad.file_name()), b"not a release's to write").unwrap();
+        let rel = Release { values: vec![bad], ..release() };
+        match super::values(&mut d, &rel, base, &Board::husky(), &mut q) {
+            Err(Stop::Mismatch { step: "values", why }) => assert_eq!(why, "fgtw.identity_seed is outside the scopes a release may write"),
+            r => panic!("{r:?}"),
+        }
+        assert!(d.0.vault.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
