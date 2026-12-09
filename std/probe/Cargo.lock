@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "fgtw"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.11.0",
@@ -649,6 +649,7 @@ dependencies = [
  "fn-dsa-vrfy",
  "num-bigint",
  "rand",
+ "rand_chacha",
  "voca",
  "vsf",
  "x25519-dalek",
@@ -680,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "fluor"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "block2",
  "cosmic-text",
@@ -1038,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "ihi"
-version = "0.0.48"
+version = "0.0.49"
 dependencies = [
  "blake3",
  "i256",
@@ -1150,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "kete"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "blake3",
  "chacha20poly1305 0.11.0",
@@ -1241,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "manifestus"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "blake3",
  "hashbrown 0.15.5",
@@ -1999,7 +2000,12 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest",
+ "sha2-asm",
 ]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
 
 [[package]]
 name = "sha3"
@@ -2106,6 +2112,7 @@ dependencies = [
  "pqcrypto-ntru",
  "pqcrypto-ntruprime",
  "pqcrypto-traits",
+ "sha2",
  "tokio",
  "vsf",
 ]
@@ -2212,13 +2219,14 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tohu"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64",
  "blake3",
  "chacha20poly1305 0.11.0",
  "ihi",
  "jni",
+ "libc",
  "rand",
  "vsf",
 ]
@@ -2341,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "vsf"
-version = "0.10.2"
+version = "0.11.1"
 dependencies = [
  "aes-gcm",
  "bitvec",

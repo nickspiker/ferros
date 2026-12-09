@@ -178,7 +178,24 @@ Nothing below ran on a device: whether a masked std image executes is not known.
 - **No refusal from** LSE atomics, the formatting machinery, the panic_abort stubs, ferros_rt's inline-assembly copy loops, literal loads, or thread-local offsets.
 - **The reserved registers did not match.** The std target reserves x24 to x28, the masked forms own x21 to x28. Without x21 to x23 reserved ferros-as refuses 165 uses in hello (LLVM takes them as callee-saved). The script reserves them by flag for every crate of the graph; the masked disassembly then has none.
 - **Size, hello:** text A#55796 native, A#76824 masked ring (36 % more), A#79660 with BTI; 4695 instructions rewritten.
-- **C objects stop it:** std/probe ends at the cc crate (pqcrypto-internals), as step 1 says.
+- **C objects stopped it:** std/probe ended at the cc crate (pqcrypto-internals), as step 1 says; the next section is what took it past that.
+
+### C thru the masking assembler, measured on the host, 2026-12-08
+
+tools/ferros-masked-cc.sh (new) is the C compiler the masked std build hands the cc crate: clang to assembly (`-S`), then ferros-as, which writes the object the cc crate asked for; a `.S` is preprocessed by clang and assembled by ferros-as the same way.
+Its flags: plain ELF AArch64, freestanding against tools/std-sysroot/include, `-ffixed-x21` to `-ffixed-x28`, no branch protection (or `bti` with BTI=1), no outlined atomics, no unwind tables, and the Rust side's branch reach and uncompressed jump tables (`-mllvm`).
+tools/ferros-masked-std-build.sh links the archives the build scripts leave with everything else, so the checker reads the C in the same text; a measuring run (`--keep-going`) also links every archive whole and scans that, since the program reaches only part of them.
+Nothing here ran on a device.
+
+- **std/probe builds, masks, assembles and links with its C.** 398 objects in 26 archives (pqcrypto-internals 7, pqcrypto-mlkem 27, pqcrypto-hqc 36, pqcrypto-ntru 82, pqcrypto-ntruprime 246), 28340 instructions rewritten, and ferros-as refuses none.
+- **The checker refuses no word of the C:** all 26 archives whole, A#223647 words, 0 refused; with BTI A#226655 words, 0 refused. The one hand-written file, pqcrypto-internals' keccak2x/feat.S, passes too.
+- **The linked probe:** A#101173 words, 49 refused, none of them C: `mrs xN, tpidr_el0` 44, `msr tpidr_el0, xN` 2 (the two forms above), and three that are new, `mrs x8, dit`, `msr dit, #1` and `msr dit, x8`, from constant_time_eq 0.4.2's inline assembly (blake3 compares hashes with it; the target has `+dit`, so the crate turns data-independent timing on around each compare and puts it back).
+- **Two fixes on the way.** lld pads between two text sections with zero words, which the checker refuses (2 in the whole-archive text): the script's copy of the linker script fills .text with `nop`. crates.io's sha2-asm builds sha256_aarch64.S, never referenced, with its 64 round constants in .text (43 of them refused as instructions): std/probe takes the workspace's pure-Rust crates/sha2_asm, as std/photon does.
+- **blake3 builds no C here:** manifestus asks for its `pure` feature, which unifies over the graph.
+- **A refused C object fails the build;** a measuring run logs it, marks it and lets it thru unmasked so the rest is measured, and the mark stays beside cargo's cached object, so a later strict run still fails on it.
+- **ferros-as does not refuse a write of x21 to x28** outside the masking forms (`mov x22, x1` in a hand-written file assembles); the checker does (WritesInvariantRegister), so hand assembly that takes them is found at the scan, not at the assembler.
+
+**For the owner: a third family for the checker,** `mrs xN, dit` (G#D53B42A0 with the register), `msr dit, xN` (G#D51B42A0 with the register) and `msr dit, #imm` (G#D503405F and G#D503415F). DIT is one PSTATE bit of the process's own. Without them, constant_time_eq needs a build without its DIT arm, or the target drops `+dit`. Not changed.
 
 **For the owner: two forms for the checker.** To pass, ferros_sandbox would have to take exactly `mrs xN, tpidr_el0` (G#D53BD040 with the register, held to the general-register write rule) and `msr tpidr_el0, xN` (G#D51BD040 with the register). TPIDR_EL0 is the thread's own word, kept per thread in the kernel's frame; the key shares are in TPIDR_EL1 and TPIDR_EL2, which stay refused; an address made from it is masked like any other. The other way is emulated thread locals with no system register, a larger change to the fork. The checker is the wall, so it is not changed without his word.
 
