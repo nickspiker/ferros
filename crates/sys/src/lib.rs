@@ -953,6 +953,9 @@ pub mod gpu {
     pub const PRELOAD_Y: u16 = 1 << 13;
     pub const PRELOAD_REGS64: u16 = 1 << 15;
 
+    /// The service's requests that name a kernel's words (ferros_gpuq::request, 2026-12-09): a kernel loaded (`Queue::kernel`) and a run by a call, whose head `request::run_head` writes; the code's place and its word count at their whole width.
+    pub use ferros_gpuq::request;
+
     /// The GPU queue (docs/GPU-KISTS.md "The queue", 2026-11-20): jobs submitted from the caller's own thread into a ring in its own GPU block, ended by the GPU service with their GPU time and any fault, waited on by a doorbell; no call a job (ferros_gpuq has the layout).
     ///
     /// ```ignore
@@ -999,28 +1002,24 @@ pub mod gpu {
                 Ok(Queue { ring, service, at, next: ring.submitted() })
             }
 
-            /// A kernel for this queue's jobs: its `words` Valhall words, written by the caller at byte `code_at` of its block, copied by the service into its own executable pages; `preload` as `PRELOAD_X` and the others. Its handle, or None (the service's room: 16 kernels, 2^14 words a client).
+            /// A kernel for this queue's jobs: its `words` Valhall words, written by the caller at byte `code_at` of its block, copied by the service into its own executable pages; `preload` as `PRELOAD_X` and the others. Its handle, or None (the service's room: 16 kernels and 2^14 words a client, each kernel's 16 words of padding among them; its console says which it was).
+            /// The place and the count go whole (`request`, 2026-12-09: until then the count was cut to 16 bits here, and a kernel of 65536 words or more was loaded short); a service from before knows no such request and answers None.
             pub fn kernel(&self, code_at: usize, words: usize, preload: u16) -> Option<u8> {
-                let mut msg = [2u8, 0, 0, 0, 0, 0, 0, 0, 0];
-                msg[1..3].copy_from_slice(&preload.to_le_bytes());
-                msg[3..7].copy_from_slice(&(code_at as u32).to_le_bytes());
-                msg[7..9].copy_from_slice(&(words as u16).to_le_bytes());
+                let mut msg = [0u8; super::request::KERNEL_GROUP_BYTES];
+                let len = super::request::kernel(&super::request::Code { preload, at: code_at as u64, words: words as u64 }, None, &mut msg);
                 let mut reply = [1u8; 3];
-                let r = super::super::call_live(self.service, &msg, &mut reply);
-                (r >= 2 && reply[0] == 0).then_some(reply[1])
+                let r = super::super::call_live(self.service, &msg[..len], &mut reply);
+                (r == 3 && reply[0] == 0).then_some(reply[1])
             }
 
             /// As `kernel`, for a kernel recorded with a workgroup (valhall::ssa `workgroup`, 2026-11-21): 2^`wg_log2` invocations along x (4 to 8; a job's grid then counts these workgroups), and, when `shared_log2` is not 0, 2^`shared_log2` bytes of workgroup storage each, which the GPU keeps in the caller's own block at byte `shared_at` (a multiple of 4 KiB) in the 2^`room_log2` bytes set aside there.
             /// The room: the storage of as many workgroups as a core's threads hold, for every core id (2^max(`shared_log2`, 7) bytes × THREAD_MAX_THREADS / 2^`wg_log2` × 25 on the Pro's Mali-G715, whose last core id is 24); with less the service gives fewer a core and the GPU holds workgroups back until one's storage is free. Its handle and the workgroups a core may hold, log 2, or None (the service's room, a field outside its range, or a room too small for one workgroup a core).
             pub fn kernel_group(&self, code_at: usize, words: usize, preload: u16, wg_log2: u8, shared_log2: u8, shared_at: usize, room_log2: u8) -> Option<(u8, u8)> {
-                let mut msg = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, wg_log2, shared_log2, 0, 0, 0, 0, room_log2];
-                msg[1..3].copy_from_slice(&preload.to_le_bytes());
-                msg[3..7].copy_from_slice(&(code_at as u32).to_le_bytes());
-                msg[7..9].copy_from_slice(&(words as u16).to_le_bytes());
-                msg[11..15].copy_from_slice(&(shared_at as u32).to_le_bytes());
+                let mut msg = [0u8; super::request::KERNEL_GROUP_BYTES];
+                let group = super::request::Group { wg_log2, shared_log2, shared_at: shared_at as u64, room_log2 };
+                let len = super::request::kernel(&super::request::Code { preload, at: code_at as u64, words: words as u64 }, Some(&group), &mut msg);
                 let mut reply = [1u8; 3];
-                let r = super::super::call_live(self.service, &msg, &mut reply);
-                // An older service answers 2 bytes and ignores the workgroup: refused here, since its jobs would run 16 wide with no storage.
+                let r = super::super::call_live(self.service, &msg[..len], &mut reply);
                 (r == 3 && reply[0] == 0).then_some((reply[1], reply[2]))
             }
 

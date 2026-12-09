@@ -268,24 +268,26 @@ impl GpuDevice {
     /// The kernel run over set `set`'s frame as it lies in the block now.
     pub fn go(&mut self, set: usize) -> Result<u32, String> {
         let invocations = (self.height << crate::gpu::BLOCKS_LOG2) as u32;
-        let mut msg = [0u8; 18 + 8 * 64];
-        msg[0] = 1;
+        // A run as the GPU service takes one (ferros_gpuq::request, written out here as the syscalls are: [10][preload u16][code at u64][words u64][groups x u32][groups y u32][uniforms u8], then the uniforms from byte 28); the code's place and its word count go whole, where a u16 cut the count until 2026-12-09.
+        const RUN_HEAD: usize = 28;
+        let mut msg = [0u8; RUN_HEAD + 8 * 64];
+        msg[0] = 10;
         let preload: u16 = 0x1000 | if self.kernel.regs64 { 0x8000 } else { 0 };
         msg[1..3].copy_from_slice(&preload.to_le_bytes());
         // The code at its offset in the block (the layout's base).
-        msg[3..7].copy_from_slice(&(self.layout.base as u32).to_le_bytes());
-        msg[7..9].copy_from_slice(&(self.kernel.words.len() as u16).to_le_bytes());
-        msg[9..13].copy_from_slice(&(invocations >> 4).to_le_bytes());
-        msg[13..17].copy_from_slice(&1u32.to_le_bytes());
+        msg[3..11].copy_from_slice(&(self.layout.base as u64).to_le_bytes());
+        msg[11..19].copy_from_slice(&(self.kernel.words.len() as u64).to_le_bytes());
+        msg[19..23].copy_from_slice(&(invocations >> 4).to_le_bytes());
+        msg[23..27].copy_from_slice(&1u32.to_le_bytes());
         let l = &self.layout;
         let mut u = vec![ARENA_VA + l.codes[set] as u64, ARENA_VA + l.frame[set] as u64, ARENA_VA + l.info[set] as u64];
         u.extend_from_slice(self.kernel.consts);
-        msg[17] = u.len() as u8;
+        msg[27] = u.len() as u8;
         for (i, v) in u.iter().enumerate() {
-            msg[18 + 8 * i..26 + 8 * i].copy_from_slice(&v.to_le_bytes());
+            msg[RUN_HEAD + 8 * i..RUN_HEAD + 8 + 8 * i].copy_from_slice(&v.to_le_bytes());
         }
         let mut reply = [0u8; 17];
-        let len = 18 + 8 * u.len();
+        let len = RUN_HEAD + 8 * u.len();
         let r = svc(CALL, cap(self.service), off(msg.as_ptr()), len as u64, off(reply.as_mut_ptr()), reply.len() as u64 | CALL_LIVE);
         if r == ERR {
             return Err("the GPU service refused the call, or is not running".into());

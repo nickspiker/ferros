@@ -630,3 +630,52 @@ fn a_kernel_longer_than_the_old_array() {
     }
     println!("a kernel of A#{} words, its branches' offsets {offsets:?}", c.words.len());
 }
+
+/// A kernel that holds `n` values at once: `n` products of the global id, all made before the first is stored, each stored to its own word of the invocation's 2^8 bytes.
+fn many_live(n: usize) -> valhall::ssa::Recording {
+    use valhall::ssa::{self, U};
+    ssa::begin();
+    let g = ssa::gid();
+    let values: Vec<U> = (0..n).map(|k| g.wrapping_mul(U::splat(LIVE_MUL + 2 * k as u32))).collect();
+    let row = g << 1;
+    for (k, &v) in values.iter().enumerate() {
+        ssa::store_at(0, row, 7, 4 * k as i16, v);
+    }
+    ssa::finish()
+}
+const LIVE_MUL: u32 = 0x9E37_79B1;
+
+/// More values live at once than r0 to r53 hold (the pool until 2026-12-09): 54 products and the stores' row index fill them, and three products more go to r61, r62 and r63.
+/// The emulator starts with the global id Y in r61 (the service's preload, a value no recorded kernel reads), which the kernel writes over before it reads the register.
+#[test]
+fn more_values_than_the_old_pool() {
+    const N: usize = 56;
+    let _turn = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    let c = many_live(N).try_compile().expect("57 values at once fit the value registers");
+    assert_eq!(c.peak, N + 1, "the values live at once");
+    assert!(c.regs64);
+    // The three registers are written: each a destination (45:40) of some instruction.
+    for reg in [61u64, 62, 63] {
+        assert!(c.words.iter().any(|&w| (w >> 40) & 63 == reg && (w >> 46) & 3 != 0), "no instruction writes r{reg}");
+    }
+    let mut uniforms = vec![OUT];
+    uniforms.extend_from_slice(&c.consts);
+    let n = 8u32;
+    let mut mem = Memory { base: OUT, bytes: vec![0xFF; (n as usize) << 8] };
+    for g in 0..n {
+        run(&c.words, &uniforms, [g, 0xDEAD_BEEF], &mut mem);
+    }
+    for g in 0..n {
+        for k in 0..N {
+            assert_eq!(mem.read32(OUT + ((g as u64) << 8) + 4 * k as u64), g.wrapping_mul(LIVE_MUL + 2 * k as u32), "invocation {g}, value {k}");
+        }
+    }
+}
+
+/// One value more than the value registers hold is refused, with the reason, and nothing is compiled.
+#[test]
+fn one_value_past_the_pool() {
+    let _turn = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    let r = many_live(57).try_compile();
+    assert!(matches!(r, Err(valhall::ssa::Refused::Registers { .. })), "58 values at once: {:?}", r.map(|c| c.peak));
+}

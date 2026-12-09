@@ -1,7 +1,7 @@
 //! The resident service (GPU.md "The resident service"; GPU-KISTS.md plan step 1, 2026-11-12, and "The queue", 2026-11-20): every client's jobs in a group and an address space of its own, which map only the memory the kernel's stamp says the client holds (its GPU block at `ARENA_VA`, its surfaces at their place from `SURFACES_VA`) and the service's few pages for that client (its command stream and descriptors read-only, its code region read-only and the only executable pages, its sequence page).
 //! No address a client names reaches another client's memory or the service's: it is in no table of the client's space, the GPU MMU faults the access there, and the kernel's fence (s2mpu::fence_gpu) holds every space inside gpu-mem, the blocks and the surfaces.
 //!
-//! Two ways in, one path: a call (op 1, a job run and answered, as since 2026-11-05) and a queue (ops 2 to 4, ferros_gpuq: a client's jobs submitted from its own thread into a ring in its own block, no call a job).
+//! Two ways in, one path: a call (op 10, a job run and answered, as since 2026-11-05) and a queue (ops 9, 3 and 4, ferros_gpuq: a client's jobs submitted from its own thread into a ring in its own block, no call a job).
 //! Both write the same command-stream words (ferros_gpuq `job_words`) into the client's own stream, end with the same sequence word, and are ended by the same thread at the GPU's job interrupt (`events`).
 //!
 //! The threads:
@@ -12,8 +12,9 @@
 //! - `mmu_watch` (main.rs) as before: a client's page fault noted and its space let go.
 //!
 //! Requests on `gpu`: the kernel's stamp (ferros_sys::gpu `Stamp`), then
-//! - `[1][preload u16, bit 15 = 64 registers a thread][code at an offset into the client's own block u32][code words u16][groups x u32][groups y u32][uniforms n u8, at most 64][n × u64]`, then optionally `[n u8][the client's name][n u8][the kernel's name]` (`label`): a run. The reply `[status][µs u32]`: 0 done (then `[the GPU's own µs u32]` when it stamped the job), 1 a request it cannot take (no stamp, no block, its code outside its block, no slot free), 2 the job faulted or did not finish in its guard, 3 its code starts with a zero word, 4 (`OUTSIDE`) it reached outside the client's memory, then `[the GPU address u64][AS_FAULTSTATUS u32]`, 5 (`UNCHECKED`) a kist's job on a production build.
-//! - `[2][preload u16][code at an offset into its block u32][code words u16]`: a kernel loaded for its queue, `[0][handle u8]`, or `[1]` (no room: 16 kernels, 2^14 words a client).
+//! - `[10][preload u16, bit 15 = 64 registers a thread][code at an offset into the client's own block u64][code words u64][groups x u32][groups y u32][uniforms n u8, at most 64][n × u64]` (ferros_gpuq::request, which both sides read and write it by), then optionally `[n u8][the client's name][n u8][the kernel's name]` (`label`): a run. The reply `[status][µs u32]`: 0 done (then `[the GPU's own µs u32]` when it stamped the job), 1 a request it cannot take (no stamp, no block, its code outside its block, no slot free), 2 the job faulted or did not finish in its guard, 3 its code starts with a zero word, 4 (`OUTSIDE`) it reached outside the client's memory, then `[the GPU address u64][AS_FAULTSTATUS u32]`, 5 (`UNCHECKED`) a kist's job on a production build.
+//! - `[9][preload u16][code at an offset into its block u64][code words u64]`, 19 bytes, or with a workgroup 30 (ferros_gpuq::request): a kernel loaded for its queue, `[0][handle u8][workgroups a core, log 2 u8]`, or `[1]` (no room: 16 kernels, 2^14 words a client, said on the console).
+//! - `[1]` and `[2]`, the run and the kernel of before 2026-12-09, carried the word count as a u16 their client cut it to: retired, answered `[1]` and said on the console, never read.
 //! - `[3][queue at an offset into its block u32][depth, log2 u8]`: its queue opened (ferros_gpuq), `[0]`, or `[1]`.
 //! - `[4]`: its queue closed, its jobs still in it stopped and lost, `[0]`.
 //! - `[5]`, `[5][cached u8]`: its memory looked at again (a camera view given or taken), `[0][the camera mapped u8]`; from the display, `[5][1][n][n × (surface slot, generation)]` names the windows it composes, which the kernel stamps read-only (ferros_sys `Queue::view`).
@@ -1092,36 +1093,66 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
         }
         // The client's block: the first region inside the arena (a client holds one; a holder of the whole arena, a development spawn's `--dma arena`, gets the whole).
         let block = stamp.regions().iter().copied().find(|&(b, sz)| arena_ok && b as usize >= arena && b as usize + sz as usize <= arena + arena_bytes);
-        let Some((bbase, bsize)) = block.filter(|_| !m.is_empty() && (1..=8).contains(&m[0])) else {
+        let Some((bbase, bsize)) = block.filter(|_| !m.is_empty() && (1..=q::request::OP_RUN).contains(&m[0])) else {
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
         };
-        let u16_at = |i: usize| u16::from_le_bytes([m[i], m[i + 1]]);
         let u32_at = |i: usize| u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
         match m[0] {
+            // A run or a kernel as a client of before 2026-12-09 asks: its word count is a u16 the client cut it to, so what it names may not be its kernel. Refused whole, and said (ferros_gpuq::request).
+            q::request::OP_RUN_RETIRED | q::request::OP_KERNEL_RETIRED => {
+                say!(grants, "gpu: refused epoch A#{}'s request, op A#{}: the run and the kernel requests of before 2026-12-09 are retired (the word count travels whole now, ops A#{} and A#{}); its build is older than this service\n", stamp.epoch, m[0], q::request::OP_KERNEL, q::request::OP_RUN);
+                ferros_sys::reply(&token, &reply[..reply_len]);
+                continue;
+            }
             // A kernel loaded for the client's queue: its words copied from its block after the calls' code, its descriptor written.
-            2 if m.len() >= 9 => {
-                let (preload, code_off, words) = (u16_at(1) as u32, u32_at(3) as usize, u16_at(7) as usize);
-                // The workgroup (2026-11-21, valhall::ssa `workgroup`), from a request of 16 bytes: [9] 2^n invocations along x (4 to 8), [10] the bytes of workgroup storage each workgroup needs, log 2 (0 none), [11..15] where that storage goes in the client's block, [15] the bytes the client set aside there, log 2. A 9-byte request is a warp with none, as before.
-                let (wg, wls_log2, wls_at, room_log2) = if m.len() >= 16 { (m[9] as u32, m[10] as u32, u32_at(11) as usize, m[15] as u32) } else { (4, 0, 0, 0) };
+            q::request::OP_KERNEL => {
+                let Some((code, group)) = q::request::kernel_read(m) else {
+                    say!(grants, "gpu: refused epoch A#{}'s kernel: a request of A#{} bytes, where a kernel's is A#{} or A#{} with a workgroup\n", stamp.epoch, m.len(), q::request::KERNEL_BYTES, q::request::KERNEL_GROUP_BYTES);
+                    ferros_sys::reply(&token, &[1]);
+                    continue;
+                };
+                // WHY `within` before the fields are used as sizes: they are the client's, any u64 (ferros_gpuq::request `Code::within` says how the plain sum wraps); inside the block they fit a usize.
+                let inside = code.within(bsize);
+                let (preload, code_off, words) = (code.preload as u32, code.at as usize, code.words as usize);
+                // The workgroup (2026-11-21, valhall::ssa `workgroup`): 2^n invocations along x (4 to 8), the bytes of workgroup storage each workgroup needs, log 2 (0 none), where that storage goes in the client's block, the bytes the client set aside there, log 2. A request with none is a warp with none.
+                let room_inside = group.is_none_or(|g| g.room_within(bsize));
+                let (wg, wls_log2, wls_at, room_log2) = group.map_or((4, 0, 0, 0), |g| (g.wg_log2 as u32, g.shared_log2 as u32, g.shared_at as usize, g.room_log2 as u32));
                 // The storage each workgroup takes: a power of two of at least 128 bytes (Mesa's pan_wls_adjust_size), `instances` of them a core (as many workgroups as a core's threads hold, Mesa's pan_calc_wls_instances; fewer and the GPU holds workgroups back until one is free), for every core id up to the last present (pan_query_core_id_range): as many as the room the client set aside holds.
                 let core_range = 64 - s.cores.leading_zeros();
                 let size_log2 = wls_log2.max(7);
                 let want_log2 = (s.max_threads >> wg.min(8)).max(1).trailing_zeros();
                 let inst_log2 = (0..=want_log2).rev().find(|&i| ((core_range as u64) << (size_log2 + i)) <= 1u64 << room_log2.min(40));
                 // WHY: every field is the client's; its storage must lie in its own block, page aligned (pan_emit_tls's assert), and a kernel asking for storage must have room for at least one workgroup a core. Outside that its own space faults anyway; refused here, it hears why at once.
-                let wls_ok = wls_log2 == 0 || (wls_log2 <= 16 && wls_at % PAGE == 0 && room_log2 <= 30 && wls_at + (1usize << room_log2) <= bsize as usize && inst_log2.is_some());
-                let fits = words > 0 && code_off % 8 == 0 && code_off + 8 * words <= bsize as usize && (4..=8).contains(&wg) && wls_ok;
+                let wls_ok = wls_log2 == 0 || (wls_log2 <= 16 && wls_at % PAGE == 0 && room_log2 <= 30 && room_inside && inst_log2.is_some());
+                let fits = inside && (4..=8).contains(&wg) && wls_ok;
+                // Why a kernel that fits its block was not taken, for the console: 0 taken, 1 no slot, 2 the 16 kernels, 3 the code room, 4 a zero first word.
+                let mut why = 0u8;
+                let mut room = (0usize, 0usize);
                 let r = with(|st| {
-                    let k = slot_for(st, &stamp, bbase, bsize)?;
+                    if !fits {
+                        return None;
+                    }
+                    let Some(k) = slot_for(st, &stamp, bbase, bsize) else {
+                        why = 1;
+                        return None;
+                    };
                     let sl = &mut st.slots[k];
                     let at = sl.code_used.next_multiple_of(16);
-                    if !fits || sl.kernels >= KERNELS_MOST || at + words + 16 > KERNEL_PAGES * PAGE / 8 {
+                    room = (sl.kernels, at);
+                    // WHY: the slot's room is fixed (GPU.md "The kernels' room"): 16 descriptors, and `KERNEL_PAGES` of code for all its kernels with 16 zero words after each. `words` is at most the block's (`inside`), so the sum cannot wrap.
+                    if sl.kernels >= KERNELS_MOST {
+                        why = 2;
+                        return None;
+                    }
+                    if at + words + 16 > KERNEL_PAGES * PAGE / 8 {
+                        why = 3;
                         return None;
                     }
                     let code = unsafe { core::slice::from_raw_parts((bbase as usize + code_off) as *const u64, words) };
                     // WHY: as a call's, a kernel whose first word is zero never reached the block (2026-11-11).
                     if code[0] == 0 {
+                        why = 4;
                         return None;
                     }
                     let base = sl.code + CODE_PAGES * PAGE;
@@ -1154,7 +1185,16 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                 });
                 match r {
                     Some(h) => ferros_sys::reply(&token, &[0, h, if wls_log2 != 0 { inst_log2.unwrap_or(0) as u8 } else { 0 }]),
-                    None => ferros_sys::reply(&token, &[1]),
+                    None => {
+                        match why {
+                            0 => say!(grants, "gpu: refused epoch A#{}'s kernel: A#{words} words from G#{code_off:X} of its block of G#{bsize:X} bytes, its workgroup or its storage's room is outside what a kernel may ask\n", stamp.epoch),
+                            1 => say!(grants, "gpu: refused epoch A#{}'s kernel: no slot for it\n", stamp.epoch),
+                            2 => say!(grants, "gpu: no room for epoch A#{}'s kernel of A#{words} words: it holds A#{} kernels already, all a client's descriptors (a fixed size, GPU.md \"The kernels' room\")\n", stamp.epoch, room.0),
+                            3 => say!(grants, "gpu: no room for epoch A#{}'s kernel of A#{words} words: its A#{} kernels take A#{} of the A#{} words a client's loaded kernels have (a fixed size, GPU.md \"The kernels' room\")\n", stamp.epoch, room.0, room.1, KERNEL_PAGES * PAGE / 8),
+                            _ => say!(grants, "gpu: refused epoch A#{}'s kernel: its code at G#{code_off:X} in its block (A#{words} words) starts with a zero word, so its words never reached the block\n", stamp.epoch),
+                        }
+                        ferros_sys::reply(&token, &[1])
+                    }
                 };
                 continue;
             }
@@ -1267,23 +1307,28 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
             }
             _ => {}
         }
-        // A run (op 1).
-        if m.len() < 18 || m[0] != 1 {
+        // A run (op 10): its own lengths checked against what was sent (ferros_gpuq::request `run_read`), the code against the client's own block (`Code::within`): they come from another process.
+        let Some((code, groups, nu)) = q::request::run_read(m) else {
+            say!(grants, "gpu: refused epoch A#{}'s request: op A#{} in A#{} bytes is none this service takes whole\n", stamp.epoch, m[0], m.len());
+            ferros_sys::reply(&token, &reply[..reply_len]);
+            continue;
+        };
+        let inside = code.within(bsize);
+        let (preload, code_off, words) = (code.preload as u32, code.at as usize, code.words as usize);
+        let (client, rest) = label(&m[q::request::RUN_HEAD + 8 * nu..]);
+        let (kernel, _) = label(rest);
+        if !inside || nu > UNIFORMS || groups.0 == 0 || groups.1 == 0 {
+            say!(grants, "gpu: refused {client}'s {kernel} kernel: A#{} words from G#{:X} of its block of G#{bsize:X} bytes, A#{nu} uniforms, A#{} x A#{} groups\n", code.words, code.at, groups.0, groups.1);
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
         }
-        let (preload, code_off, words) = (u16_at(1) as u32, u32_at(3) as usize, u16_at(7) as usize);
-        let groups = (u32_at(9), u32_at(13));
-        let nu = m[17] as usize;
-        // The request's own lengths checked against what was sent, the code against the client's own block: they come from another process.
-        let fits = m.len() >= 18 + 8 * nu && nu <= UNIFORMS && words > 0 && words + 16 <= CODE_PAGES * PAGE / 8 && code_off % 8 == 0 && code_off + 8 * words <= bsize as usize && groups.0 > 0 && groups.1 > 0;
-        if !fits {
+        // WHY: a call's code has a fixed room, the slot's first `CODE_PAGES` (GPU.md "The kernels' room"), with 16 zero words after it; `words` is at most the block's (`inside`), so the sum cannot wrap.
+        if words + 16 > CODE_PAGES * PAGE / 8 {
+            say!(grants, "gpu: no room for {client}'s {kernel} kernel: A#{words} words, where a call's code has A#{} (a fixed size, GPU.md \"The kernels' room\")\n", CODE_PAGES * PAGE / 8 - 16);
             ferros_sys::reply(&token, &reply[..reply_len]);
             continue;
         }
         let code = unsafe { core::slice::from_raw_parts((bbase as usize + code_off) as *const u64, words) };
-        let (client, rest) = label(&m[18 + 8 * nu..]);
-        let (kernel, _) = label(rest);
         // WHY: a kernel's first word is an instruction, and the zero word is none a client emits (opcode 0 is NOP, which the valhall builder has no form for, and even Mesa's NOP sets bits 47:46: NOP.end is G#7800_C000_0000_0000, assembler-cases.txt). Zeros there mean the client's words never reached the arena (2026-11-11: masked ahau's pointer stores landed in its own arc).
         if code[0] == 0 {
             say!(grants, "gpu: refused {client}'s {kernel} kernel: its code at G#{code_off:X} in its block ({words} words) starts with a zero word, so its words never reached the arena\n");
@@ -1311,7 +1356,7 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                 wr32(sl.desc + 4 * j, *w);
             }
             for j in 0..nu {
-                wr64(sl.desc + 0x80 + 8 * j, u64::from_le_bytes(m[18 + 8 * j..26 + 8 * j].try_into().unwrap()));
+                wr64(sl.desc + 0x80 + 8 * j, q::request::run_uniform(m, j));
             }
             wr64(sl.flag + CALL_STAMPS + 8, 0);
             wr64(sl.flag + CALL_STAMPS + 16, 0);

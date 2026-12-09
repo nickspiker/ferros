@@ -1063,26 +1063,20 @@ fn clip_sequence(gpu: &mut Gpu, how: u8) -> ! {
     exit(0);
 }
 
-/// Kernel `k` over `run` thru a call (op 1: its uniforms copied by the service into its own descriptor page, which the GPU maps non-cacheable), not the queue: the caller's call to its reply and the GPU's own time, ticks, and the status.
+/// Kernel `k` over `run` thru a call (op 10: its uniforms copied by the service into its own descriptor page, which the GPU maps non-cacheable), not the queue: the caller's call to its reply and the GPU's own time, ticks, and the status.
 fn call_job(k: usize, run: &tables::Run, out_at: usize) -> (u64, u64, u64) {
     let kk = kernel(k);
     let mut u = [0u64; 64];
     let n = tables::uniforms(&mut u, run, ferros_sys::gpu::ARENA_VA, out_at, unsafe { JOB_SCROLL }, OFFSET, walk(), &tables::odt_scaled(ferros_sys::akita()), kk.consts);
     let preload = ferros_sys::gpu::PRELOAD_X | if kk.regs64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
-    let mut msg = [0u8; 18 + 8 * 64];
-    msg[0] = 1;
-    msg[1..3].copy_from_slice(&preload.to_le_bytes());
-    msg[3..7].copy_from_slice(&((K_AT + k * K_ROOM) as u32).to_le_bytes());
-    msg[7..9].copy_from_slice(&(kk.words.len() as u16).to_le_bytes());
-    msg[9..13].copy_from_slice(&run.groups().to_le_bytes());
-    msg[13..17].copy_from_slice(&1u32.to_le_bytes());
-    msg[17] = n as u8;
+    let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 64];
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload, at: (K_AT + k * K_ROOM) as u64, words: kk.words.len() as u64 }, (run.groups(), 1), n as u8, &mut msg);
     for i in 0..n {
-        msg[18 + 8 * i..26 + 8 * i].copy_from_slice(&u[i].to_le_bytes());
+        msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&u[i].to_le_bytes());
     }
     let mut reply = [0u8; 17];
     let t0 = ferros_sys::now();
-    let r = ferros_sys::call(unsafe { GRANTS_GPU }, &msg[..18 + 8 * n], &mut reply);
+    let r = ferros_sys::call(unsafe { GRANTS_GPU }, &msg[..ferros_sys::gpu::request::RUN_HEAD + 8 * n], &mut reply);
     let wall = ferros_sys::now() - t0;
     let gpu = if r >= 9 && reply[0] == 0 { u32::from_le_bytes([reply[5], reply[6], reply[7], reply[8]]) as u64 * ferros_sys::freq() / 1_000_000 } else { 0 };
     (wall, gpu, reply[0] as u64)

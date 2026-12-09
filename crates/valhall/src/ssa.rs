@@ -16,7 +16,7 @@
 //!
 //! # Registers
 //! Linear scan over the program order, a value's register freed after its last use; a value defined before the loop and used in it lives to the loop's end; the loop's carried values (its phis) keep one register each for the whole loop.
-//! r58:r59 are the store address, r60:r61 the global id (preloaded), and r57 a scratch the loop head writes. The kernel asks for 64 registers a thread when it uses any above r15 (in 32-register mode Valhall has r0-r15 and r48-r63 only).
+//! The values take r0 to r53 and then r61 to r63 (`POOL`, where each register's part is said); r54 to r56 take constants at their uses, r57 is a scratch the loop head writes, r58:r59 the store address, and r60 the global id X (preloaded). The kernel asks for 64 registers a thread when it uses any above r15 (in 32-register mode Valhall has r0-r15 and r48-r63 only).
 
 use crate::*;
 use alloc::vec::Vec;
@@ -1094,7 +1094,7 @@ impl Recording {
 
     /// The words, for these params' values.
     /// Dead code goes first (the recorder runs every block `any()` guards; what reaches no store and no loop state is dropped). Constants hold no register: each use loads its constant into r54-r56 just before the instruction, so a constant made once and used everywhere costs no register across the kernel.
-    /// Panics if the program still needs more value registers than r0-r53 (no spilling yet), naming how many it needed.
+    /// Panics if the program still needs more value registers than `POOL` holds (no spilling yet), naming how many it needed.
     pub fn compile(self) -> Compiled {
         self.try_compile().unwrap_or_else(|e| panic!("valhall::ssa: {e}"))
     }
@@ -1111,7 +1111,7 @@ impl Recording {
 /// Why the back end refuses a recording ([`Recording::try_compile`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// More values live at once than r0 to r53 hold (no spilling yet), at this node of this many.
+    /// More values live at once than the value registers hold (`POOL`: r0 to r53 and r61 to r63; no spilling yet), at this node of this many.
     Registers { node: usize, of: usize },
     /// The loop's tail reads a phi its head changed: the break has written the head's output over it.
     TailReadsPhi { phi: u32, at: usize },
@@ -1132,8 +1132,30 @@ impl core::fmt::Display for Refused {
     }
 }
 
-/// The value registers: r0-r53. r54-r56 take constants at their uses, r57 the loop head's write, r58:r59 the store address, r60:r61 the global id (preloaded).
-const POOL: u8 = 54;
+/// The value registers, in the order the allocator takes them: r0 to r53, then r61, r62 and r63 (the owner, 2026-12-09: "yes, reclaim unused, we can build spilling later").
+/// A kernel that never holds more than 54 values at once never reaches the last three, so its words are what they were.
+/// The other ten, each with its reader or writer in this file: r54 to r56 take constants at their uses (`CONST_REGS`), r57 is the scratch (`SCRATCH`: the loop head's write, a ring of copies, an address's constant index), r58:r59 the address pair (`ADDR`), r60 the global id X, which `Op::Gid` reads for the whole kernel and nothing writes.
+/// PROOF that r61 to r63 are free.
+/// By the ISA as this crate cites it: a register is one of r0 to r63, a 6-bit field (lib.rs `r`; the destination at 45:40), all sixty-four are there with 64 registers a thread (`regs64`, set below whenever a register above r15 is used), and r48 to r63 are there in either mode.
+/// By this file: the compiler emits no instruction that names r61, r62 or r63 (`Op::Gid` is r60 alone and is read as one 32-bit source, never as the pair r60:r61; `address` writes r58 and r59 only), and no form of the builder reads or writes a register its caller did not name.
+/// By the dispatch: the hardware writes a preloaded register once, before the first instruction (the preload word: bit 12 r60, bit 13 r61; payloads/gpu main.rs `prepare_grid`), and the allocator gives a register to a value at the node that writes it, so a preload left in r61 (the callers pass `PRELOAD_Y` though no recorded kernel reads the global id Y) is written over before anything reads it.
+/// By test: tests/sim.rs `more_values_than_the_old_pool` (57 values live at once, read back right, with the emulator's r61 preloaded) and `one_value_past_the_pool` (58, refused).
+/// Not shown by anything in this tree: a device run that writes r61 to r63 (the host emulator is ours, and Mesa's sources are not on this machine).
+const POOL: [u8; 57] = {
+    let mut p = [0u8; 57];
+    let mut k = 0;
+    while k < 54 {
+        p[k] = k as u8;
+        k += 1;
+    }
+    p[54] = 61;
+    p[55] = 62;
+    p[56] = 63;
+    p
+};
+/// The registers a loop's hoisted constants may take: the first 54 of the pool, as before r61 to r63 joined it, so that no kernel that compiled then hoists another constant now and changes its words.
+/// The three more could hold three more constants a loop (fewer loads in it); that is a change to nearly every kernel's words, left for its own measure on the device.
+const HOIST_POOL: usize = 54;
 const CONST_REGS: [u8; 3] = [54, 55, 56];
 const SCRATCH: u8 = 57;
 const ADDR: u8 = 58;
@@ -1578,7 +1600,8 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
     // Returns the registers, the highest used, the peak, each loop's peak, and each loop's hoisted constants with the register each holds (a constant is one node however many loops use it, so its register is the loop's, not the node's).
     let allocate = |hoist: &[Vec<u32>]| -> Result<(Vec<u8>, u8, usize, Vec<usize>, Vec<Vec<(u32, u8)>>), usize> {
         let mut reg = alloc::vec![u8::MAX; n];
-        let mut free: Vec<u8> = (0..POOL).rev().collect();
+        // Taken from the end: r0 first, r61 to r63 last.
+        let mut free: Vec<u8> = POOL.iter().rev().copied().collect();
         let mut live: Vec<(usize, u8)> = Vec::new();
         let (mut high, mut peak) = (0u8, 0usize);
         let mut loop_peak = alloc::vec![0usize; spans.len()];
@@ -1643,8 +1666,8 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
             }
         }
         uses.sort_by(|a, b| b.1.cmp(&a.1));
-        // The first allocation succeeded, so the loop never held more than the pool: exact.
-        let room = POOL as usize - loop_peak[l];
+        // WHY the saturating subtraction: the first allocation succeeded, so the loop held at most `POOL.len()` values, which is 3 more than `HOIST_POOL`; a loop that holds 55 to 57 has no room, and a plain subtraction would wrap to a room of nearly 2^64 constants.
+        let room = HOIST_POOL.saturating_sub(loop_peak[l]);
         hoist.push(uses.iter().take(room).map(|u| u.0).collect());
     }
     let (reg, high, peak, _, held) = allocate(&hoist).unwrap_or(first);

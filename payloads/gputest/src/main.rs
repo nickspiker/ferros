@@ -851,19 +851,13 @@ fn hw_test(grants: u64, arena: usize) -> ! {
 }
 /// As `run` with the preload word given (bit 15: 64 registers a thread).
 fn run_with(grants: u64, words: usize, groups: u32, preload: u16, uniforms: &[u64]) -> (u8, u32) {
-    let mut msg = [0u8; 18 + 8 * 16];
-    msg[0] = 1;
-    msg[1..3].copy_from_slice(&preload.to_le_bytes());
-    msg[3..7].copy_from_slice(&0u32.to_le_bytes());
-    msg[7..9].copy_from_slice(&(words as u16).to_le_bytes());
-    msg[9..13].copy_from_slice(&groups.to_le_bytes());
-    msg[13..17].copy_from_slice(&1u32.to_le_bytes());
-    msg[17] = uniforms.len() as u8;
+    let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 16];
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload, at: 0, words: words as u64 }, (groups, 1), uniforms.len() as u8, &mut msg);
     for (i, u) in uniforms.iter().enumerate() {
-        msg[18 + 8 * i..26 + 8 * i].copy_from_slice(&u.to_le_bytes());
+        msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&u.to_le_bytes());
     }
     let mut reply = [0u8; 5];
-    call(cap(grants, S_GPU), &msg[..18 + 8 * uniforms.len()], &mut reply);
+    call(cap(grants, S_GPU), &msg[..ferros_sys::gpu::request::RUN_HEAD + 8 * uniforms.len()], &mut reply);
     (reply[0], u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]))
 }
 /// The isolation test (GPU-KISTS.md plan step 1, 2026-11-12): two gputests, each a GPU client with a block of the layer arena of its own, the keeper (input [13, 0]) and the intruder ([13, 1]), the intruder's kernels storing at every GPU address where another client's memory could be. The keeper: `--use gpu --dma layers-32 --serve gputest`; the intruder: `--use gpu --dma layers-32 --use gputest`, spawned after it.
@@ -1019,18 +1013,13 @@ impl core::fmt::Display for Hex {
 
 /// `run_with`, its reply whole: [status][µs u32] and, for a job that reached outside its memory (ferros_sys::gpu::OUTSIDE), [the GPU address u64][AS_FAULTSTATUS u32].
 fn run_far(grants: u64, words: usize, groups: u32, preload: u16, uniforms: &[u64]) -> (u8, u32, u64, u32) {
-    let mut msg = [0u8; 18 + 8 * 16];
-    msg[0] = 1;
-    msg[1..3].copy_from_slice(&preload.to_le_bytes());
-    msg[7..9].copy_from_slice(&(words as u16).to_le_bytes());
-    msg[9..13].copy_from_slice(&groups.to_le_bytes());
-    msg[13..17].copy_from_slice(&1u32.to_le_bytes());
-    msg[17] = uniforms.len() as u8;
+    let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 16];
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload, at: 0, words: words as u64 }, (groups, 1), uniforms.len() as u8, &mut msg);
     for (i, u) in uniforms.iter().enumerate() {
-        msg[18 + 8 * i..26 + 8 * i].copy_from_slice(&u.to_le_bytes());
+        msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&u.to_le_bytes());
     }
     let mut reply = [0u8; 17];
-    call(cap(grants, S_GPU), &msg[..18 + 8 * uniforms.len()], &mut reply);
+    call(cap(grants, S_GPU), &msg[..ferros_sys::gpu::request::RUN_HEAD + 8 * uniforms.len()], &mut reply);
     (reply[0], u32::from_le_bytes(reply[1..5].try_into().unwrap()), u64::from_le_bytes(reply[5..13].try_into().unwrap()), u32::from_le_bytes(reply[13..17].try_into().unwrap()))
 }
 
@@ -1143,17 +1132,11 @@ extern "C" fn gputest_main(grants: u64, input: u64, input_len: u64) -> ! {
     }
     let (x0, y0, step) = (-2.0f32, -1.25f32, 0.0390625f32);
     let uniforms = [ARENA_VA + OUT as u64, SIDE_SHIFT as u64 | (MAX_ITER as u64) << 32, x0.to_bits() as u64 | (y0.to_bits() as u64) << 32, step.to_bits() as u64];
-    // [1][preload u16][code offset u32][code words u16][groups x u32][groups y u32][n u8][n × u64]
-    let mut msg = [0u8; 18 + 8 * 4];
-    msg[0] = 1;
-    msg[1..3].copy_from_slice(&0x1000u16.to_le_bytes());
-    msg[3..7].copy_from_slice(&0u32.to_le_bytes());
-    msg[7..9].copy_from_slice(&(words.len() as u16).to_le_bytes());
-    msg[9..13].copy_from_slice(&((PIXELS / 16) as u32).to_le_bytes());
-    msg[13..17].copy_from_slice(&1u32.to_le_bytes());
-    msg[17] = uniforms.len() as u8;
+    // A run (ferros_gpuq::request `run_head`), then its uniforms.
+    let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 4];
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16, at: 0, words: words.len() as u64 }, ((PIXELS / 16) as u32, 1), uniforms.len() as u8, &mut msg);
     for (i, u) in uniforms.iter().enumerate() {
-        msg[18 + 8 * i..26 + 8 * i].copy_from_slice(&u.to_le_bytes());
+        msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&u.to_le_bytes());
     }
     let mut reply = [0u8; 5];
     let t0 = ferros_sys::now();
@@ -1349,7 +1332,7 @@ fn queue_test(grants: u64, arena: usize, frames: u32) -> ! {
     }
     q.wait(first + N as u64 - 1);
     say!(grants, "gputest queue: empty kernel, four in flight: A#{N} jobs in A#{} us, A#{} us a job\n", us(ferros_sys::now() - t0), us(ferros_sys::now() - t0) / N as u64);
-    // 3: the same thru a call each (op 1): the caller's call to its reply.
+    // 3: the same thru a call each (op 10): the caller's call to its reply.
     for (i, &w) in empty_words.iter().enumerate() {
         w64(8 * i, w);
     }
@@ -1507,20 +1490,15 @@ fn frame_test(grants: u64, arena: usize, hold: bool) -> ! {
     exit(0);
 }
 
-/// A call (op 1) with code at 0 in the block: its status, the service's µs, and the GPU's own µs when the reply carries it (a service of 2026-11-20 on).
+/// A call (op 10) with code at 0 in the block: its status, the service's µs, and the GPU's own µs when the reply carries it (a service of 2026-11-20 on).
 fn run_band(grants: u64, words: usize, groups: u32, preload: u16, uniforms: &[u64]) -> (u8, u32, u32) {
-    let mut msg = [0u8; 18 + 8 * 64];
-    msg[0] = 1;
-    msg[1..3].copy_from_slice(&preload.to_le_bytes());
-    msg[7..9].copy_from_slice(&(words as u16).to_le_bytes());
-    msg[9..13].copy_from_slice(&groups.to_le_bytes());
-    msg[13..17].copy_from_slice(&1u32.to_le_bytes());
-    msg[17] = uniforms.len() as u8;
+    let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 64];
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload, at: 0, words: words as u64 }, (groups, 1), uniforms.len() as u8, &mut msg);
     for (i, u) in uniforms.iter().enumerate() {
-        msg[18 + 8 * i..26 + 8 * i].copy_from_slice(&u.to_le_bytes());
+        msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&u.to_le_bytes());
     }
     let mut reply = [0u8; 17];
-    let n = call(cap(grants, S_GPU), &msg[..18 + 8 * uniforms.len()], &mut reply);
+    let n = call(cap(grants, S_GPU), &msg[..ferros_sys::gpu::request::RUN_HEAD + 8 * uniforms.len()], &mut reply);
     let gpu = if n >= 9 && reply[0] == 0 { u32::from_le_bytes([reply[5], reply[6], reply[7], reply[8]]) } else { 0 };
     (reply[0], u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]), gpu)
 }

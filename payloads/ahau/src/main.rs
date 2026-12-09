@@ -647,20 +647,14 @@ fn gpu_run(grants: u64, what: &str, addrs: &[u64], groups: u32, make: impl FnOnc
     GPU_COMPILE_US.store(ferros_sys::us_since(t0), core::sync::atomic::Ordering::Relaxed);
     // Into the arena through its handle: a pointer store lands in ahau's own arc under the mask (`Arena`).
     Arena::write_words(GPU_CODE as u64, &k.words);
-    // [1][preload u16, bit 15: 64 registers][code offset u32][words u16][groups x u32][groups y u32][n u8][n × u64], then [n u8]["ahau"][n u8][the kernel's name] (payloads/gpu `label`: a failure says whose job it was).
-    let mut msg = [0u8; 18 + 8 * 16 + 2 + 32];
-    msg[0] = 1;
-    msg[1..3].copy_from_slice(&(0x1000u16 | if k.regs64 { 0x8000 } else { 0 }).to_le_bytes());
-    msg[3..7].copy_from_slice(&(GPU_CODE as u32).to_le_bytes());
-    msg[7..9].copy_from_slice(&(k.words.len() as u16).to_le_bytes());
-    msg[9..13].copy_from_slice(&groups.to_le_bytes());
-    msg[13..17].copy_from_slice(&1u32.to_le_bytes());
+    // A run (ferros_gpuq::request `run_head`: the preload word with bit 15 for 64 registers, the code's place and its word count whole, the grid, the uniforms' count), then its uniforms, then [n u8]["ahau"][n u8][the kernel's name] (payloads/gpu `label`: a failure says whose job it was).
+    let mut msg = [0u8; ferros_sys::gpu::request::RUN_HEAD + 8 * 16 + 2 + 32];
     let nu = addrs.len() + k.consts.len();
-    msg[17] = nu as u8;
+    ferros_sys::gpu::request::run_head(&ferros_sys::gpu::request::Code { preload: 0x1000u16 | if k.regs64 { 0x8000 } else { 0 }, at: GPU_CODE as u64, words: k.words.len() as u64 }, (groups, 1), nu as u8, &mut msg);
     for (i, a) in addrs.iter().chain(k.consts.iter()).enumerate() {
-        msg[18 + 8 * i..26 + 8 * i].copy_from_slice(&a.to_le_bytes());
+        msg[ferros_sys::gpu::request::RUN_HEAD + 8 * i..ferros_sys::gpu::request::RUN_HEAD + 8 + 8 * i].copy_from_slice(&a.to_le_bytes());
     }
-    let mut len = 18 + 8 * nu;
+    let mut len = ferros_sys::gpu::request::RUN_HEAD + 8 * nu;
     for name in [&b"ahau"[..], what.as_bytes()] {
         msg[len] = name.len() as u8;
         msg[len + 1..len + 1 + name.len()].copy_from_slice(name);

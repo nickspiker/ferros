@@ -329,11 +329,44 @@ Measured on the Pro: Mahere's kernel 6.6 to 7.7 ms a whole-screen frame at 890 M
 
 Built on branch gpu-kists-lumis, host-tested, not yet run on a device:
 - **The service in threads** (payloads/gpu serve.rs): the main thread takes calls; an events thread waits on the job line and lands every slot's jobs in order (each job's stream sets the slot's sequence word last); a thread a slot takes its client's queue's new jobs from a ring in the client's own block, with no call a job; a clock thread turns the `gpu-clock` switch on the kernel's core; a camera thread settles a camera view taken back. Clients' groups run at once.
-- **Ops:** 1 run (as before; the reply adds the GPU's own µs), 2 load a kernel for a queue, 3 open a queue, 4 close it, 5 look at the caller's memory again (its camera view mapped after an OPEN).
+- **Ops:** 1 run (as before; the reply adds the GPU's own µs), 2 load a kernel for a queue (since 2026-12-09 these two are ops 10 and 9, with the word count whole: "The kernels' room", below), 3 open a queue, 4 close it, 5 look at the caller's memory again (its camera view mapped after an OPEN).
 - **Grants now:** 1 `gpu-regs`, 2 `gpu-mem`, 3 `gpu.`, 4 `gpu-job`, 5 `arena`, 6 serve `gpu`, 7 `surfaces`, 8 `gpu-mmu`, 9 the `gpu-clock` switch.
 - **Per slot in gpu-mem:** a 4-page stream, a descriptor page (a call's descriptor and uniforms, a shared thread storage descriptor, a loaded kernel's program descriptor 32 bytes each from G#400), a sequence page, 64 code pages (32 a call's, 32 the loaded kernels'), two pools of 160 table pages.
 - **Each job's stream:** ferros_gpuq `job_words`, the words of 2026-11-04 plus STORE_STATE timestamps around the run.
 - **The kernel:** SYS_WAIT and SYS_WAKE on a GPU block's words between its owner and the service; SYS_DMA x1 = 7, 8, 9 on `arena` (hold an epoch's GPU work with its queue word, whether an epoch lives, the camera view settled); the GPU's S2MPU reads the camera view's frames read-only for its holder (`gpu_admit_ro`).
+
+## The kernels' room (2026-12-09)
+
+The owner, 2026-12-09, on fixed sizes: "proof or a fix". valhall's compiler has had no length of its own since that day (only a branch's reach, 2^26 instructions), so the service's sizes for a kernel now bind.
+
+**Fixed: the word count on the wire.**
+- Until now a run and a kernel load carried the code's word count as a u16, and `ferros_sys` (`Queue::kernel`, `kernel_group`) and every hand-written run cut a `usize` to it: a kernel of 65536 words or more was loaded or run short, with no word said.
+- The two requests are now ferros_gpuq `request`, which both sides read and write them by: op A#9 a kernel (A#19 bytes, A#30 with a workgroup, no other length), op A#10 a run (A#28 bytes, then the uniforms). The code's place, the word count and the workgroup storage's place are u64.
+- Ops 1 and 2 are retired, never read: this service answers them `[1]` and says so on its console, and a service from before knows no op above 8, so a client and a service of different builds fail at the first request either way.
+- The service checks the client's fields with no sum that can wrap (`Code::within`, `Group::room_within`: a count of 2^61 words made `at + 8 * words` come back to `at`).
+- Every refusal of a kernel or a run is said on the console with its numbers: outside the block, no slot, the A#16 kernels, the code room, a zero first word.
+- Callers changed: ferros_sys `Queue::kernel` and `kernel_group` (their signatures as before), and the runs written by hand in payloads/ahau, gputest, wallgen, compbench and crates/clip (ferros.rs, which writes the bytes itself as it does its syscalls).
+- Host-tested: crates/gpuq tests/request.rs (a count past 16 bits and the widest values whole, every other length and op refused, the old requests among them, the wrapping counts refused).
+
+**Still fixed, and why: the room itself.**
+- A slot's code is 64 pages of gpu-mem taken once when the service starts (serve.rs `serve`: `m.alloc(CODE_PAGES + KERNEL_PAGES)`), 32 for a call's code and 32 for every loaded kernel together, each kernel followed by 16 zero words: A#16384 words a client, less the padding. A call's code is at most A#16368 words.
+- A slot holds 16 kernels: their program descriptors and thread storage descriptors lie in its one descriptor page (`SPD_AT` G#400, 32 bytes each; `TSD_AT` G#800, 64 bytes each), their workgroups in two arrays of 16, and a kernel's handle is a u8 in the reply and in a job's record (ferros_gpuq `KERNEL`, bits 0 to 7; `Job::kernel`).
+- gpu-mem is 32 MiB the kernel maps for the service once (cachemap.rs `GPU_MEM`), and the service's allocator over it only ever takes (mem.rs `Mem::alloc`, no way to give a page back). A client's tables come from two pools of 160 pages a slot (`TABLE_PAGES`, with an assert at `space`).
+- So memory that grows with what a client loads is not the service's to find: it has none to grow into. It needs one of the two changes below, and each is a design choice, so neither is built.
+
+**Proposal A: the code in the service's own frames, asked of the kernel as kernels are loaded.**
+- The kernel gives the GPU service frames of the pool on request, as it gives a client its GPU block (ferros_sys `gpu_block_ask`, SYS_DMA x1 = 2; the GPU's fence admits them frame by frame, s2mpu `fence_gpu`), and takes them back when the service lets a slot go (serve.rs `queue_end` and `slot_for`, where `kernels` and `code_used` are set to 0 today).
+- The service maps a slot's code read-only and executable from `CODE_BIG_VA` as it grows, a kernel's two descriptors beside its code in the same frames, so the 16 goes with the 32 pages; the handle becomes a u32 (the reply, `KERNEL` bits 0 to 31, `Job::kernel`, and every caller that keeps handles in a `u8`).
+- A refusal is then the pool's: the device has no frame to give, said on the console.
+- Cost: a kernel-side change (a new SYS_DMA case for the service, the frames' accounting at the service's end and at a jump) and the tables' pools, which have to grow the same way.
+- It keeps the copy, so the words a job runs are the words the service read: what a checker of GPU code will need (the owner, 2026-12-08: "We'll work out how to check and mask later").
+
+**Proposal B: the code run where the client wrote it.**
+- No copy: the service maps the pages of the client's own block that hold a kernel a second time, read-only and executable, and the descriptor names that address. The room is the client's block, which already grows as it asks (to `GPU_BLOCK_MOST`, 512 MiB, itself a fixed size).
+- No kernel change. The descriptors still need a growing home (in the client's block too, or as in A).
+- Cost: the client's CPU side and its own jobs can write the words while a job runs them, since the block stays read-write at `ARENA_VA`. Today that reaches nothing the client could not already do (a job is held by the GPU's MMU, not by a check of its words), but it closes the door on checking a kernel once and trusting it after.
+
+The choice between them is the owner's; A is the one that fits "check and mask later".
 
 ## Workgroups (2026-11-21, GPU-KISTS.md section 3 "Workgroups and the parallel noise")
 

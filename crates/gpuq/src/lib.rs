@@ -18,6 +18,9 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// The service's requests that name a kernel's words: a kernel loaded, a run.
+pub mod request;
+
 /// A page: the header's size, and the alignment of a queue in its block.
 pub const PAGE: usize = 1 << 12;
 /// A job's record, in bytes.
