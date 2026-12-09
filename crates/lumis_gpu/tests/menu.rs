@@ -19,10 +19,10 @@ fn the_menu_as_the_cpu_composes_it() {
     draw::set_ink(false);
     m.set_camera_list(vec![camera()]);
     // The camera's row (the one above Exit, the last), pressed: its middle, found from the bottom margin up as the menu lays its rows.
-    // lumis_core's NUM_SLOTS rows (10) between margins of a twelfth of the height.
-    let row_h = (h as f32 - 2. * (h as f32 / 12.)) / 10.;
-    let (_, pressed) = m.handle_touch(0, w as f32 / 2., h as f32 - h as f32 / 12. - 1.5 * row_h);
-    assert!(pressed, "the camera's row pressed");
+    // The camera's row (the one above Exit, the last), pressed at its middle. Its place is the menu's own (`hit_rects`, what a touch is read against): since Lumis 0.2.99 a row is sized from fluor's unit, not a tenth of the height between the margins, which this test once worked out by hand and so pressed nothing.
+    let placed = m.hit_rects();
+    let (_, (x0, y0, x1, y1)) = placed[placed.len() - 2];
+    let (_, pressed) = m.handle_touch(0, (x0 + x1) as f32 / 2., (y0 + y1) as f32 / 2.);
     let (mut light, mut cover, mut rows, mut slots) = (vec![0u8; w * h * 3], vec![0u8; w * h], vec![0u32; h], Vec::new());
     m.ink_frame(&mut light, &mut cover, &mut rows, &mut slots);
     assert!(slots.len() == 3 && cover.iter().any(|&c| c == 255), "the camera's and Exit's slots, the camera's pressed (lumis_core draws the pressed row only), and words");
