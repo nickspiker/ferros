@@ -1,8 +1,9 @@
 //! The calendar puck (docs/PUCKS.md "The calendar puck"; owner, 2026-12-06: "Calendar. ideas?").
 //!
-//! - **Face**: a spiral, one turn a week, today's wedge outermost at the bottom, the month ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge lit by the sky at its moment and carrying its date, the month's name where it begins; the day names curved round the outside; today's date in the hole (ferros_faces::calendar::paint).
+//! - **Face**: a spiral, one turn a week, the day in view outermost at the bottom, the weeks ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge lit by the sky at its moment and carrying its date, the month's name where it begins; the day names curved round the outside; the viewed date in the hole; the grounds and lines in the person's theme (ferros_faces::calendar::paint).
+//! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag outside the hole turns the spiral with the finger, a week a turn. The view is kept in the puck's own vault domain at the drag's lift and read back at start.
 //! - **Place** (the location step, asked once, default off): the sky on the wedges; without it the wedges are black and the frame stands.
-//! - **Refresh**: when now's mark has moved half a pixel along the rim, or the day turns over, whichever is first (ferros_faces::calendar::deadline); a new place or a view change wakes it too. Nothing while the circle is off the glass.
+//! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a new place, a gesture or a view change wakes it too. Nothing while the circle is off the glass.
 //! - **Events**: none yet; they come from the identity space later.
 
 #![no_std]
@@ -14,17 +15,99 @@ extern crate alloc;
 mod common;
 
 use ferros_faces::calendar;
+use ferros_faces::timer;
+use ferros_puck::call;
+use vsf::file_format::{VsfHeader, VsfSection};
+use vsf::VsfType;
+
+/// The domain key of the kept view.
+const KEY: &[u8] = b"calendar";
+
+/// The view: the moment under the mark is now + `shift` seconds, and `turns` weeks fill the face.
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    shift: f64,
+    turns: f64,
+}
+
+const FIRST: View = View { shift: 0., turns: calendar::TURNS_FIRST as f64 };
+
+fn keep(domain: u64, v: &View, now: i64) -> bool {
+    let mut s = VsfSection::new("calendar");
+    s.add_field("shift", VsfType::f6(v.shift));
+    s.add_field("turns", VsfType::f6(v.turns));
+    vsf::VsfBuilder::new().creation_time_oscillations(now).provenance_only().add_section_direct(s).build().is_ok_and(|d| ferros_sys::store_set(domain, KEY, &d))
+}
+
+fn load(domain: u64) -> Option<View> {
+    let mut b = [0u8; 1 << 10];
+    let n = ferros_sys::store_get(domain, KEY, &mut b)?;
+    // WHY: the document is under 2^8 bytes; a longer value is none of this puck's.
+    if n > b.len() {
+        return None;
+    }
+    let doc = &b[..n];
+    vsf::verification::is_original(doc).ok()?;
+    let (h, end) = VsfHeader::decode(doc).ok()?;
+    let sections = h.sections(doc, end).ok()?;
+    let s = sections.iter().find(|s| s.name == "calendar")?;
+    let float = |name: &str| s.get_field(name)?.values.iter().find_map(|v| if let VsfType::f6(x) = v { Some(*x) } else { None });
+    // Read off the device's own storage, but checked as any outside input: a shift must be a time (finite), the weeks on the face a positive one, or the face has no geometry to draw.
+    let shift = float("shift").filter(|t| t.is_finite())?;
+    let turns = float("turns").filter(|t| t.is_finite() && *t > 0.)?;
+    Some(View { shift, turns })
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let link = common::start(grants, input, input_len, false);
     common::start_place(grants);
+    let domain = ferros_sys::cap(grants, common::S_DOMAIN);
+    let mut view = load(domain).unwrap_or(FIRST);
+    let mut kept = view;
+    // The drag under way: the finger's last point, and whether it began in the hole (a hole drag zooms and scrubs; one outside turns the spiral); None between drags.
+    let mut drag: Option<((i16, i16), bool)> = None;
+    let mut refused = false;
     loop {
         let seen = common::rt::bell();
+        let mut drags = [(0i16, 0i16, 0u8); call::DRAGS];
+        let nd = common::rt::drags(&mut drags);
+        for &(x, y, phase) in &drags[..nd] {
+            match (phase, drag) {
+                (call::DRAG_DOWN, _) => drag = Some(((x, y), calendar::in_hole(x, y))),
+                (_, Some(((px, py), true))) => {
+                    let (ds, zoom) = calendar::hole_drag(x - px, y - py);
+                    view.shift += ds;
+                    view.turns *= zoom as f64;
+                }
+                (_, Some(((px, py), false))) => view.shift += calendar::turn_drag(timer::unwrap(timer::angle(px, py), timer::angle(x, y))),
+                (_, None) => {}
+            }
+            if phase == call::DRAG_UP {
+                drag = None;
+            } else if let Some(d) = &mut drag {
+                d.0 = (x, y);
+            }
+        }
+        let mut taps = [(0i16, 0i16); call::TAPS];
+        let nt = common::rt::taps(&mut taps);
+        for &(x, y) in &taps[..nt] {
+            if calendar::in_hole(x, y) {
+                view.shift = 0.;
+            }
+        }
         let mut deadline = None;
         if let Some(now) = common::now_secs() {
+            // Kept the moment it changes, but for a drag under way, which is kept at its lift.
+            if view != kept && drag.is_none() {
+                if !keep(domain, &view, ferros_faces::osc(now)) && !refused {
+                    refused = true;
+                    common::say(grants, b"calendar: the vault refused its view; it shows on, and a restart starts from what was kept before\n");
+                }
+                kept = view;
+            }
             let v = common::rt::view();
-            let chart = calendar::Chart { now, zone: ferros_sys::zone(), base: ferros_sys::device_base() & 0x7F, place: common::place() };
+            let chart = calendar::Chart { now, shift: view.shift, turns: view.turns as f32, zone: ferros_sys::zone(), base: ferros_sys::device_base() & 0x7F, place: common::place(), theme: common::rt::theme() };
             if let Some(glyphs) = common::glyphs() {
                 common::show_square(link, |px, d, turn| calendar::paint(px, d, turn, &chart, glyphs));
             }

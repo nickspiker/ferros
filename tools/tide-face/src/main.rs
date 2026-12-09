@@ -1,7 +1,7 @@
 //! tide-face: the tide puck's face rendered on the host (docs/PUCKS.md "The tide puck"), to look at it without a device and to set it beside the owner's tide widget (inksurf tide-widget).
 //! The square is drawn as the puck draws it (ferros_faces::tide::paint), then trimmed by the circle's C¹ edge over black, as the display trims it on the deck, and written as one Display plane, VSF RGB, gamma2tanh at 16 bits (tools/screencap's form; tools/vsf2web makes it a web image).
-//! Usage: tide-face <station.tide.vsf> <lat> <lon> <year> <month> <day> <hour> <minute> [--d 600] [--base 10|12|16] [--zone seconds east] [--large] [--turn degrees] --out <face.vsf>
-//! With `calendar` in place of the station: the calendar puck's face (ferros_faces::calendar::paint) at that place and moment instead.
+//! Usage: tide-face <station.tide.vsf> <lat> <lon> <year> <month> <day> <hour> <minute> [--d 600] [--base 10|12|16] [--zone seconds east] [--large] [--turn degrees] [--theme 0..3] --out <face.vsf>
+//! With `calendar` in place of the station: the calendar puck's face (ferros_faces::calendar::paint) at that place and moment instead, in the device theme `--theme` names (ferros_theme::THEMES, the grey by default), its view moved by `--shift` days and showing `--turns` weeks.
 //! The moment is UTC on the command line and Eagle time from there on.
 
 use ferros_faces::tide::{paint, scale, Cache, Chart};
@@ -23,6 +23,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = Vec::new();
     let (mut d, mut base, mut zone, mut large, mut turn, mut out) = (600usize, 12u8, 0i64, false, 0f32, None);
+    let (mut theme, mut shift, mut turns) = (0usize, 0f64, ferros_faces::calendar::TURNS_FIRST);
     let mut i = 0;
     while i < a.len() {
         let v = || a.get(i + 1).cloned().unwrap_or_else(|| die(format!("{} wants a value", a[i])));
@@ -31,6 +32,9 @@ fn main() {
             "--base" => (base, i) = (num(&v(), "--base"), i + 1),
             "--zone" => (zone, i) = (num(&v(), "--zone"), i + 1),
             "--turn" => (turn, i) = (num(&v(), "--turn"), i + 1),
+            "--theme" => (theme, i) = (num(&v(), "--theme"), i + 1),
+            "--shift" => (shift, i) = (num(&v(), "--shift"), i + 1),
+            "--turns" => (turns, i) = (num(&v(), "--turns"), i + 1),
             "--out" => (out, i) = (Some(v()), i + 1),
             "--large" => large = true,
             _ => pos.push(a[i].clone()),
@@ -49,7 +53,8 @@ fn main() {
     let mut px = vec![0u64; d * d];
     let rad = turn.to_radians();
     let (name, first, again) = if station == "calendar" {
-        let chart = ferros_faces::calendar::Chart { now, zone, base, place: Some(place) };
+        let t = &ferros_theme::THEMES[theme];
+        let chart = ferros_faces::calendar::Chart { now, shift: shift * ferros_sky::DAY, turns, zone, base, place: Some(place), theme: [t.text, t.text2, t.plane, t.ring, t.lit] };
         let t0 = Instant::now();
         ferros_faces::calendar::paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut glyphs);
         ("calendar".to_string(), t0.elapsed(), t0.elapsed())

@@ -175,6 +175,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros_theme"
+version = "0.1.0"
+
+[[package]]
 name = "ferros_tide"
 version = "0.1.0"
 dependencies = [
@@ -452,6 +456,7 @@ dependencies = [
  "ferros_glyphs",
  "ferros_puck",
  "ferros_sky",
+ "ferros_theme",
  "ferros_tide",
  "vsf",
 ]
@@ -464,7 +469,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vsf"
-version = "0.11.0"
+version = "0.11.2"
 dependencies = [
  "bitvec",
  "blake3",
