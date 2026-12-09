@@ -5,20 +5,26 @@
 //! No text is parsed and nothing here panics on any input.
 //!
 //! # The form
-//! One document a kernel, its provenance hash the kernel's identity.
-//! Its first section is `kernel` (the uniform layout, the workgroup, its storage), then a `binding` section for each of the caller's uniform slots the kernel uses, with its uses as flags.
-//! Every operation after that is a section of its own, named for what it does (`fadd`, `load16`, `loop_break`), its operands named fields.
-//! A section's `at` is its place in the program: each greater than the one before, and an operand names the `at` of the value it reads, so nothing is told by position.
+//! One document a kernel, its provenance hash the kernel's identity, and one section in it, `kernel`.
+//! The section's own fields are the uniform layout, the workgroup and its storage.
+//! Nested in it, in the program's order, are a `binding` section for each of the caller's uniform slots the kernel uses (its uses as flags) and a section for every operation, named for what it does (`fadd`, `load16`, `loop_break`), its operands named fields.
+//! A nested section has no table-of-contents entry: its bytes lie inside `kernel`'s, under the document's hash.
+//! The order of the nested sections is the program's order (the format defines the order of a section's fields and of a field's values), and that is all the order says: which operation runs after which.
+//! What a value is called is not told by position: an operation's `at` is its name, each greater than the one before, and an operand names the `at` of the value it reads.
+//! So a form whose sections were moved, dropped or gathered by kind is refused by its `at`s and never read as another program.
+//! The form's own nesting is one level; a section nested any deeper is refused.
+//! A pair of f16 (a constant's or a param's two halves) is two `f4`, each half's own bits.
 //! The recorder's handles are bare words; the form's values are typed (`f32`, `f16x2` a pair of f16 in one register, `f16` a lone narrowed half, `u32` which the signed operations read as i32, `mask`), and a change of type is a section too (`as_f32` and the rest: no instruction, the same bits).
 //!
 //! # What the validator checks
 //! See [`from_vsf`]; what it leaves to the GPU's own walls is there too.
 
 use super::{Loop, Op, Rec, Recording, SHARED};
-use crate::{f16_to_f32, f32_to_f16, Cond};
+use crate::Cond;
 use alloc::vec::Vec;
+use vsf::container::skip::{section_open, skip_field, ValueKind};
 use vsf::schema::{SectionBuilder, SectionSchema, TypeConstraint};
-use vsf::VsfType;
+use vsf::{VsfField, VsfSection, VsfType, F16};
 
 #[cfg(feature = "form-check")]
 extern crate std;
@@ -44,13 +50,13 @@ pub enum Why {
     Document,
     /// A table-of-contents entry that is no section of this document's bytes.
     Entry,
-    /// A section the form does not have.
+    /// A section the form does not have: a second section of the document, or a field or a nested section of `kernel` of no kind.
     Kind,
-    /// A section's bytes are not its schema's (a field it does not have, a value of another type).
+    /// The bytes are not the schema's: a field a nested section does not have, a value of another type, a section nested deeper than the form goes, an operation's field that holds no section.
     Section,
     /// This field is missing, repeated, of the wrong VSF type or out of its range.
     Field(&'static str),
-    /// The first section is not `kernel`, or `kernel` comes again.
+    /// The document has no section, its first is not `kernel`, `kernel` comes again, or one of `kernel`'s own fields comes after a section nested in it.
     Header,
     /// An `at` not greater than the one before.
     Order,
@@ -68,8 +74,6 @@ pub enum Why {
     Shared,
     /// A param whose index is not the count of params before it.
     Param,
-    /// A constant half that is not exactly an f16.
-    Half,
     /// A loop or a block out of shape: what is wrong.
     Structure(&'static str),
     /// A barrier some invocations would never reach (in a block or a loop).
@@ -78,7 +82,8 @@ pub enum Why {
     Unwritable,
 }
 
-/// A refusal: why, and which section of the document (its place in the table of contents, from 0).
+/// A refusal: why, and which of `kernel`'s nested sections (the bindings and the operations counted together in their order, from 0).
+/// A refusal of the document or of `kernel`'s own fields says 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Refusal {
     pub why: Why,
@@ -94,7 +99,7 @@ impl core::fmt::Display for Refusal {
             Why::Kind => write!(f, "a section the kernel form does not have"),
             Why::Section => write!(f, "a section that is not its schema's"),
             Why::Field(n) => write!(f, "field `{n}` missing, repeated, of the wrong type or out of range"),
-            Why::Header => write!(f, "the first section must be `kernel`, once"),
+            Why::Header => write!(f, "the document's one section must be `kernel`, its own fields before what is nested in it"),
             Why::Order => write!(f, "an `at` not greater than the one before"),
             Why::Forward => write!(f, "an operand not made before its reader"),
             Why::Undefined => write!(f, "an operand that names no value"),
@@ -103,7 +108,6 @@ impl core::fmt::Display for Refusal {
             Why::Binding => write!(f, "a uniform slot not declared, or not for this use"),
             Why::Shared => write!(f, "workgroup storage used with none declared"),
             Why::Param => write!(f, "a param out of its order"),
-            Why::Half => write!(f, "a constant half that is not exactly an f16"),
             Why::Structure(s) => write!(f, "{s}"),
             Why::Barrier => write!(f, "a barrier not every invocation reaches"),
             Why::Unwritable => write!(f, "the recording holds what the form does not carry"),
@@ -123,15 +127,16 @@ enum Fd {
     OptUint,
     Int,
     F32,
+    /// One f16, as its bits (`f4`).
+    Half,
     Bool,
     /// Present with no value, or absent.
     Flag,
 }
 
-/// The kinds of section.
+/// The kinds of nested section.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum K {
-    Kernel,
     Binding,
     ConstF32,
     ConstU32,
@@ -167,17 +172,19 @@ enum K {
 
 const AT: (&str, Fd) = ("at", Fd::At);
 
-/// The sections with fields of their own.
+/// `kernel`'s own fields.
+const HEAD: &[(&str, Fd)] = &[("caller_slots", Fd::Uint), ("uniform_slots", Fd::Uint), ("workgroup_log2", Fd::Uint), ("shared_bytes", Fd::Uint), ("exact", Fd::Flag)];
+
+/// The nested sections with fields of their own.
 static HAND: &[(&str, K, &[(&str, Fd)])] = &[
-    ("kernel", K::Kernel, &[("caller_slots", Fd::Uint), ("uniform_slots", Fd::Uint), ("workgroup_log2", Fd::Uint), ("shared_bytes", Fd::Uint), ("exact", Fd::Flag)]),
     ("binding", K::Binding, &[("slot", Fd::Uint), ("load", Fd::Flag), ("store", Fd::Flag), ("atomic", Fd::Flag), ("value", Fd::Flag)]),
     ("const_f32", K::ConstF32, &[AT, ("value", Fd::F32)]),
     ("const_u32", K::ConstU32, &[AT, ("value", Fd::Uint)]),
     ("const_mask", K::ConstMask, &[AT, ("value", Fd::Bool)]),
-    ("const_f16x2", K::ConstH, &[AT, ("lo", Fd::F32), ("hi", Fd::F32)]),
+    ("const_f16x2", K::ConstH, &[AT, ("lo", Fd::Half), ("hi", Fd::Half)]),
     ("param_f32", K::ParamF32, &[AT, ("index", Fd::Uint), ("value", Fd::F32)]),
     ("param_u32", K::ParamU32, &[AT, ("index", Fd::Uint), ("value", Fd::Uint)]),
-    ("param_f16x2", K::ParamH, &[AT, ("index", Fd::Uint), ("lo", Fd::F32), ("hi", Fd::F32)]),
+    ("param_f16x2", K::ParamH, &[AT, ("index", Fd::Uint), ("lo", Fd::Half), ("hi", Fd::Half)]),
     ("uniform", K::Uniform, &[AT, ("binding", Fd::Uint), ("high", Fd::Flag)]),
     ("as_f32", K::As(Ty::F32), &[AT, ("of", Fd::Ref)]),
     ("as_f16x2", K::As(Ty::F16x2), &[AT, ("of", Fd::Ref)]),
@@ -272,15 +279,29 @@ static SIMPLE: &[Simple] = &[
     simple("hnarrow", F1, Ty::F16, |s| Op::HNarrow(s[0])),
 ];
 
-/// A section's kind and fields, by its name: a walk of the two tables (A#77 names).
-fn kind(name: &str) -> Option<(K, Vec<(&'static str, Fd)>)> {
-    if let Some(h) = HAND.iter().find(|h| h.0 == name) {
-        return Some((h.1, h.2.to_vec()));
+/// The kind whose schema is entry `i` of [`kinds`]: the two tables in the same order, so `i` is in one of them.
+fn kind_at(i: usize) -> K {
+    if i < HAND.len() {
+        HAND[i].1
+    } else {
+        K::Simple(i - HAND.len())
     }
-    let i = SIMPLE.iter().position(|s| s.name == name)?;
-    let mut fields = alloc::vec![AT];
-    fields.extend(SIMPLE[i].args.iter().map(|a| (a.0, Fd::Ref)));
-    Some((K::Simple(i), fields))
+}
+
+/// Every nested kind's schema, in the tables' order (A#76 names): [`HAND`], then [`SIMPLE`].
+fn kinds() -> Vec<SectionSchema> {
+    let mut all: Vec<SectionSchema> = HAND.iter().map(|h| schema(h.0, h.2)).collect();
+    for e in SIMPLE {
+        let mut fields = alloc::vec![AT];
+        fields.extend(e.args.iter().map(|a| (a.0, Fd::Ref)));
+        all.push(schema(e.name, &fields));
+    }
+    all
+}
+
+/// `kernel`'s schema: its own fields, and every kind it nests, each with its own schema.
+fn kernel_schema(kinds: &[SectionSchema]) -> SectionSchema {
+    kinds.iter().fold(schema("kernel", HEAD), |s, k| s.nested(k.clone()))
 }
 
 fn schema(name: &str, fields: &[(&'static str, Fd)]) -> SectionSchema {
@@ -289,7 +310,7 @@ fn schema(name: &str, fields: &[(&'static str, Fd)]) -> SectionSchema {
         let c = match d {
             Fd::At | Fd::Ref | Fd::Uint | Fd::OptUint | Fd::Bool => TypeConstraint::AnyUnsigned,
             Fd::Int => TypeConstraint::AnyInteger,
-            Fd::F32 => TypeConstraint::AnyFloat,
+            Fd::F32 | Fd::Half => TypeConstraint::AnyFloat,
             Fd::Flag => TypeConstraint::Any,
         };
         s = s.field(f, c);
@@ -307,12 +328,6 @@ fn simple_of(op: &Op) -> Option<(usize, [u32; 3])> {
     SIMPLE.iter().position(|e| e.args.len() == n && (e.make)(s) == *op).map(|i| (i, s))
 }
 
-/// Whether `bits` is two halves [`f16_to_f32`] and [`f32_to_f16`] carry there and back: what a `const_f16x2` can say.
-fn halves(bits: u32) -> bool {
-    let ok = |h: u16| f32_to_f16(f16_to_f32(h)) == h;
-    ok(bits as u16) && ok((bits >> 16) as u16)
-}
-
 // ---------------------------------------------------------------------------
 // The developer's side
 // ---------------------------------------------------------------------------
@@ -322,41 +337,51 @@ enum V {
     U(u64),
     I(i64),
     F(f32),
+    /// One f16, as its bits.
+    H(u16),
     B(bool),
     /// A flag: present when true.
     Flag(bool),
 }
 
+/// A section's fields set from `vals`, each checked by the section's schema as it goes in.
+fn fill(mut b: SectionBuilder, vals: &[(&'static str, V)]) -> Option<SectionBuilder> {
+    for (f, v) in vals {
+        b = match *v {
+            V::U(x) => b.set(f, VsfType::u(x as usize, false)),
+            V::I(x) => b.set(f, VsfType::i(x as isize)),
+            V::F(x) => b.set(f, VsfType::f5(x)),
+            V::H(x) => b.set(f, VsfType::f4(F16::from_bits(x))),
+            V::B(x) => b.set(f, VsfType::u0(x)),
+            V::Flag(true) => b.set_empty(f),
+            V::Flag(false) => Ok(b),
+        }
+        .ok()?;
+    }
+    Some(b)
+}
+
 struct Writer {
-    doc: vsf::VsfBuilder,
+    /// Every nested kind's schema.
+    kinds: Vec<SectionSchema>,
+    /// `kernel`, as far as it is written; `None` only after a refusal.
+    kernel: Option<SectionBuilder>,
     at: u64,
     sections: usize,
 }
 
 impl Writer {
-    /// One section, by its schema; its `at` if it has one.
+    /// One section nested in `kernel`, by its schema; its `at` if it has one (a binding has none).
     fn put(&mut self, name: &'static str, vals: &[(&'static str, V)]) -> Result<u64, Refusal> {
         let no = Refusal { why: Why::Unwritable, section: self.sections };
-        let (_, fields) = kind(name).ok_or(no)?;
-        let mut b = schema(name, &fields).build();
+        let mut b = self.kinds.iter().find(|k| k.name == name).ok_or(no)?.build();
         let at = self.at;
-        if fields.first() == Some(&AT) {
+        if name != "binding" {
             b = b.set("at", VsfType::u(at as usize, false)).map_err(|_| no)?;
             self.at += 1;
         }
-        for (f, v) in vals {
-            b = match *v {
-                V::U(x) => b.set(f, VsfType::u(x as usize, false)),
-                V::I(x) => b.set(f, VsfType::i(x as isize)),
-                V::F(x) => b.set(f, VsfType::f5(x)),
-                V::B(x) => b.set(f, VsfType::u0(x)),
-                V::Flag(true) => b.set_empty(f),
-                V::Flag(false) => Ok(b),
-            }
-            .map_err(|_| no)?;
-        }
-        let bytes = b.encode().map_err(|_| no)?;
-        self.doc = core::mem::take(&mut self.doc).add_unboxed(name, bytes);
+        let b = fill(b, vals).ok_or(no)?;
+        self.kernel = Some(self.kernel.take().ok_or(no)?.add_nested(b).map_err(|_| no)?);
         self.sections += 1;
         Ok(at)
     }
@@ -383,10 +408,9 @@ fn infer(rec: &Rec) -> Vec<Ty> {
             return false;
         }
         let ok = match (rec.nodes[src as usize], want) {
-            (_, Ty::F32 | Ty::U32) => true,
+            // Any 32 bits are an f32, a u32, or two f16 (an `f4` carries a half's bits whole).
+            (_, Ty::F32 | Ty::U32 | Ty::F16x2) => true,
             (Op::Const(b), Ty::Mask) => b == 0 || b == u32::MAX,
-            (Op::Const(b), Ty::F16x2) => halves(b),
-            (Op::Param(p), Ty::F16x2) => halves(rec.params[p as usize]),
             _ => false,
         };
         if ok {
@@ -473,10 +497,10 @@ fn infer(rec: &Rec) -> Vec<Ty> {
 pub fn to_vsf(recording: &Recording, made: i64) -> Result<Vec<u8>, Refusal> {
     let rec = &recording.rec;
     let ty = infer(rec);
-    let mut w = Writer { doc: vsf::VsfBuilder::new().creation_time_oscillations(made).provenance_only(), at: 0, sections: 0 };
-    let mut head = alloc::vec![("caller_slots", V::U(rec.reserved as u64)), ("uniform_slots", V::U(rec.slots as u64)), ("workgroup_log2", V::U(rec.wg_log2 as u64)), ("shared_bytes", V::U(rec.wls as u64))];
-    head.push(("exact", V::Flag(rec.exact)));
-    w.put("kernel", &head)?;
+    let kinds = kinds();
+    let head = [("caller_slots", V::U(rec.reserved as u64)), ("uniform_slots", V::U(rec.slots as u64)), ("workgroup_log2", V::U(rec.wg_log2 as u64)), ("shared_bytes", V::U(rec.wls as u64)), ("exact", V::Flag(rec.exact))];
+    let kernel = fill(kernel_schema(&kinds).build(), &head).ok_or(Refusal { why: Why::Unwritable, section: 0 })?;
+    let mut w = Writer { kinds, kernel: Some(kernel), at: 0, sections: 0 };
     // Each of the caller's slots the kernel uses, and how: bit 0 a load, 1 a store, 2 an atomic, 3 read as a value.
     let mut uses = alloc::vec![0u8; rec.reserved as usize];
     for op in &rec.nodes {
@@ -521,7 +545,7 @@ pub fn to_vsf(recording: &Recording, made: i64) -> Result<Vec<u8>, Refusal> {
         };
         let t = ty[i];
         let place = |slot: u8| if slot == SHARED { ("shared", V::Flag(true)) } else { ("binding", V::U(slot as u64)) };
-        let lanes = |bits: u32| (V::F(f16_to_f32(bits as u16)), V::F(f16_to_f32((bits >> 16) as u16)));
+        let lanes = |bits: u32| (V::H(bits as u16), V::H((bits >> 16) as u16));
         at[i] = match *op {
             Op::Const(bits) => match t {
                 Ty::F32 => w.put("const_f32", &[("value", V::F(f32::from_bits(bits)))])?,
@@ -628,8 +652,9 @@ pub fn to_vsf(recording: &Recording, made: i64) -> Result<Vec<u8>, Refusal> {
             }
         };
     }
-    let sections = w.sections;
-    w.doc.build().map_err(|_| Refusal { why: Why::Unwritable, section: sections })
+    let end = Refusal { why: Why::Unwritable, section: w.sections };
+    let body = w.kernel.ok_or(end)?.encode().map_err(|_| end)?;
+    vsf::VsfBuilder::new().creation_time_oscillations(made).provenance_only().add_unboxed("kernel", body).build().map_err(|_| end)
 }
 
 // ---------------------------------------------------------------------------
@@ -685,7 +710,7 @@ struct LoopSt {
 }
 
 struct State {
-    rec: Option<Rec>,
+    rec: Rec,
     /// A use mask a caller's slot.
     slots: Vec<u8>,
     /// In `at` order, as they come.
@@ -697,17 +722,17 @@ struct State {
     lp: Option<LoopSt>,
 }
 
-/// One field's values, required once.
-fn values<'a>(s: &'a SectionBuilder, name: &'static str) -> Result<Option<&'a [VsfType]>, Why> {
-    let f = s.get_fields(name);
-    match f.len() {
-        0 => Ok(None),
-        1 => Ok(Some(&f[0].values)),
+/// One field's values: absent, or there once.
+fn values<'a>(s: &'a VsfSection, name: &'static str) -> Result<Option<&'a [VsfType]>, Why> {
+    let mut named = s.fields.iter().filter(|f| f.name == name);
+    match (named.next(), named.next()) {
+        (None, _) => Ok(None),
+        (Some(f), None) => Ok(Some(&f.values)),
         _ => Err(Why::Field(name)),
     }
 }
 
-fn one<'a>(s: &'a SectionBuilder, name: &'static str) -> Result<&'a VsfType, Why> {
+fn one<'a>(s: &'a VsfSection, name: &'static str) -> Result<&'a VsfType, Why> {
     match values(s, name)? {
         Some([v]) => Ok(v),
         _ => Err(Why::Field(name)),
@@ -726,12 +751,12 @@ fn unsigned(v: &VsfType) -> Option<u64> {
     }
 }
 
-fn uint(s: &SectionBuilder, name: &'static str) -> Result<u64, Why> {
+fn uint(s: &VsfSection, name: &'static str) -> Result<u64, Why> {
     unsigned(one(s, name)?).ok_or(Why::Field(name))
 }
 
 /// A uint no greater than `most`: the range the field's place in an instruction or the back end's tables has.
-fn uint_to(s: &SectionBuilder, name: &'static str, most: u64) -> Result<u64, Why> {
+fn uint_to(s: &VsfSection, name: &'static str, most: u64) -> Result<u64, Why> {
     let v = uint(s, name)?;
     if v > most {
         return Err(Why::Field(name));
@@ -739,7 +764,7 @@ fn uint_to(s: &SectionBuilder, name: &'static str, most: u64) -> Result<u64, Why
     Ok(v)
 }
 
-fn int(s: &SectionBuilder, name: &'static str) -> Result<i64, Why> {
+fn int(s: &VsfSection, name: &'static str) -> Result<i64, Why> {
     let v = one(s, name)?;
     match *v {
         VsfType::i3(n) => Some(n as i64),
@@ -752,14 +777,14 @@ fn int(s: &SectionBuilder, name: &'static str) -> Result<i64, Why> {
     .ok_or(Why::Field(name))
 }
 
-fn float(s: &SectionBuilder, name: &'static str) -> Result<f32, Why> {
+fn float(s: &VsfSection, name: &'static str) -> Result<f32, Why> {
     match *one(s, name)? {
         VsfType::f5(x) => Ok(x),
         _ => Err(Why::Field(name)),
     }
 }
 
-fn flag(s: &SectionBuilder, name: &'static str) -> Result<bool, Why> {
+fn flag(s: &VsfSection, name: &'static str) -> Result<bool, Why> {
     match values(s, name)? {
         None => Ok(false),
         Some([]) => Ok(true),
@@ -767,27 +792,38 @@ fn flag(s: &SectionBuilder, name: &'static str) -> Result<bool, Why> {
     }
 }
 
-/// Two constant halves as the register holds them, each exactly an f16.
-fn pair(s: &SectionBuilder) -> Result<u32, Why> {
-    let half = |name| -> Result<u32, Why> {
-        let x = float(s, name)?;
-        let h = f32_to_f16(x);
-        if f16_to_f32(h).to_bits() != x.to_bits() {
-            return Err(Why::Half);
-        }
-        Ok(h as u32)
-    };
-    Ok(half("hi")? << 16 | half("lo")?)
+/// One f16's bits: an `f4` and nothing wider, so a half is said exactly or not at all.
+fn half(s: &VsfSection, name: &'static str) -> Result<u32, Why> {
+    match *one(s, name)? {
+        VsfType::f4(h) => Ok(h.to_bits() as u32),
+        _ => Err(Why::Field(name)),
+    }
+}
+
+/// Two constant halves as the register holds them.
+fn pair(s: &VsfSection) -> Result<u32, Why> {
+    Ok(half(s, "hi")? << 16 | half(s, "lo")?)
+}
+
+/// `kernel`'s own fields: the recording they start, with nothing in it yet.
+fn head(s: &VsfSection) -> Result<Rec, Why> {
+    // WHY the ranges: the back end's own (a uniform slot's index is 7 bits and the service's descriptor page holds 2^6 after its own words; a workgroup is 2^4 to 2^8 invocations), which the recorder asserts and the compiler's arithmetic relies on.
+    let reserved = uint_to(s, "caller_slots", 64)? as u8;
+    let slots = uint_to(s, "uniform_slots", 64)? as u8;
+    let wg_log2 = uint_to(s, "workgroup_log2", 8)? as u32;
+    let wls = uint_to(s, "shared_bytes", u32::MAX as u64)? as u32;
+    if slots < reserved {
+        return Err(Why::Field("uniform_slots"));
+    }
+    if wg_log2 < 4 {
+        return Err(Why::Field("workgroup_log2"));
+    }
+    Ok(Rec { nodes: Vec::new(), loops: Vec::new(), reserved, exact: flag(s, "exact")?, slots, params: Vec::new(), wg_log2, wls, open: 0 })
 }
 
 impl State {
-    fn rec(&mut self) -> &mut Rec {
-        // The header is checked present before any operation is taken (`take`).
-        self.rec.as_mut().unwrap()
-    }
-
     /// The value an operand names, made before its reader at `own`.
-    fn named(&self, s: &SectionBuilder, name: &'static str, own: u64) -> Result<Val, Why> {
+    fn named(&self, s: &VsfSection, name: &'static str, own: u64) -> Result<Val, Why> {
         let r = uint(s, name)?;
         if r >= own {
             return Err(Why::Forward);
@@ -799,7 +835,7 @@ impl State {
     }
 
     /// The value an operand names, read here: its region must still be open, so every invocation here made it.
-    fn any(&self, s: &SectionBuilder, name: &'static str, own: u64) -> Result<Val, Why> {
+    fn any(&self, s: &VsfSection, name: &'static str, own: u64) -> Result<Val, Why> {
         let v = self.named(s, name, own)?;
         if self.regions[v.home as usize].closed {
             return Err(Why::Scope);
@@ -808,7 +844,7 @@ impl State {
     }
 
     /// As [`State::any`], of one type: its node.
-    fn read(&self, s: &SectionBuilder, name: &'static str, own: u64, want: Ty) -> Result<u32, Why> {
+    fn read(&self, s: &VsfSection, name: &'static str, own: u64, want: Ty) -> Result<u32, Why> {
         let v = self.any(s, name, own)?;
         if v.ty != want {
             return Err(Why::Type { want, got: v.ty });
@@ -818,7 +854,7 @@ impl State {
 
     /// A node recorded; its index.
     fn push(&mut self, op: Op) -> Result<u32, Why> {
-        let nodes = &mut self.rec().nodes;
+        let nodes = &mut self.rec.nodes;
         // WHY: a node is named by a u32; a document of more nodes than that (2^32 sections) would wrap the name onto another node.
         let i = u32::try_from(nodes.len()).map_err(|_| Why::Structure("more operations than a u32 names"))?;
         nodes.push(op);
@@ -834,7 +870,7 @@ impl State {
     }
 
     /// A caller's slot, declared for `use_`.
-    fn slot(&self, s: &SectionBuilder, use_: u8) -> Result<u8, Why> {
+    fn slot(&self, s: &VsfSection, use_: u8) -> Result<u8, Why> {
         let slot = uint(s, "binding")?;
         // WHY: the slot indexes the declared table, and the bytes are hostile; a slot past the table was never declared.
         match self.slots.get(slot as usize) {
@@ -844,39 +880,17 @@ impl State {
     }
 
     /// Where a load or a store goes: a declared binding, or the workgroup's storage where some is declared; never both.
-    fn place(&self, s: &SectionBuilder, use_: u8) -> Result<u8, Why> {
+    fn place(&self, s: &VsfSection, use_: u8) -> Result<u8, Why> {
         let shared = flag(s, "shared")?;
         match (values(s, "binding")?.is_some(), shared) {
             (true, false) => self.slot(s, use_),
-            (false, true) if self.rec.as_ref().is_some_and(|r| r.wls != 0) => Ok(SHARED),
+            (false, true) if self.rec.wls != 0 => Ok(SHARED),
             (false, true) => Err(Why::Shared),
             _ => Err(Why::Field("binding")),
         }
     }
 
-    fn take(&mut self, k: K, s: &SectionBuilder) -> Result<(), Why> {
-        if k == K::Kernel {
-            if self.rec.is_some() {
-                return Err(Why::Header);
-            }
-            // WHY the ranges: the back end's own (a uniform slot's index is 7 bits and the service's descriptor page holds 2^6 after its own words; a workgroup is 2^4 to 2^8 invocations), which the recorder asserts and the compiler's arithmetic relies on.
-            let reserved = uint_to(s, "caller_slots", 64)? as u8;
-            let slots = uint_to(s, "uniform_slots", 64)? as u8;
-            let wg_log2 = uint_to(s, "workgroup_log2", 8)? as u32;
-            let wls = uint_to(s, "shared_bytes", u32::MAX as u64)? as u32;
-            if slots < reserved {
-                return Err(Why::Field("uniform_slots"));
-            }
-            if wg_log2 < 4 {
-                return Err(Why::Field("workgroup_log2"));
-            }
-            self.slots = alloc::vec![0; reserved as usize];
-            self.rec = Some(Rec { nodes: Vec::new(), loops: Vec::new(), reserved, exact: flag(s, "exact")?, slots, params: Vec::new(), wg_log2, wls, open: 0 });
-            return Ok(());
-        }
-        if self.rec.is_none() {
-            return Err(Why::Header);
-        }
+    fn take(&mut self, k: K, s: &VsfSection) -> Result<(), Why> {
         if k == K::Binding {
             let slot = uint(s, "slot")?;
             let mut uses = DECLARED;
@@ -914,7 +928,7 @@ impl State {
         }
         let depth = self.open.len();
         match k {
-            K::Kernel | K::Binding => {}
+            K::Binding => {}
             K::ConstF32 => {
                 let bits = float(s, "value")?.to_bits();
                 self.value(at, Op::Const(bits), Ty::F32)?
@@ -939,10 +953,10 @@ impl State {
                 };
                 // A run binds its params by index (`Compiled::bind`): each index once, in order.
                 let index = uint(s, "index")?;
-                if index != self.rec().params.len() as u64 {
+                if index != self.rec.params.len() as u64 {
                     return Err(Why::Param);
                 }
-                self.rec().params.push(bits);
+                self.rec.params.push(bits);
                 self.value(at, Op::Param(index as u32), ty)?
             }
             K::Uniform => {
@@ -1138,7 +1152,7 @@ impl State {
                 }
                 let tail = self.open.pop().unwrap();
                 self.regions[tail as usize].closed = true;
-                self.rec().loops.push(Loop { carried: lp.carried, exits: lp.exits });
+                self.rec.loops.push(Loop { carried: lp.carried, exits: lp.exits });
                 self.push(Op::LoopEnd(again))?;
             }
             K::Simple(e) => {
@@ -1162,43 +1176,108 @@ fn past_phis(lp: &Option<LoopSt>) -> bool {
 /// The kernel a form holds, checked: a [`Recording`] the back end compiles ([`Recording::try_compile`], whose refusals are the last checks), or why not.
 ///
 /// Checked here, in the document's order:
-/// - the bytes are a VSF document whose provenance hash holds (vsf's `read_verified`), and each table-of-contents entry is a section inside them;
-/// - each section is one the form has, parsed strictly by its schema (no field it does not name), each field there once with one value of its VSF type and inside its range (a shift 0 to 7, an offset the instruction's immediate, the slots and the workgroup the back end's own);
-/// - `kernel` first and once; a `binding` names a caller's slot once;
+/// - the bytes are a VSF document whose provenance hash holds (vsf's `read_verified`), with one table-of-contents entry, `kernel`, a section inside them and all of its bytes;
+/// - `kernel`'s own fields come before what is nested in it and are held strictly to their schema (vsf's `SectionSchema::check`), and each nested section to the schema of its kind: no field and no nested kind the form does not name, each value of its field's VSF type, and no section nested any deeper;
+/// - each field is there once with one value and inside its range (a shift 0 to 7, an offset the instruction's immediate, the slots and the workgroup the back end's own); a `binding` names a caller's slot once;
 /// - each `at` greater than the one before; each operand's `at` less than its reader's and one that made a value;
 /// - each operand's type is the one its operation reads, a change of type only by an `as_` section, and never of a lone narrowed half;
 /// - each value read where every invocation that gets there made it: inside the block or the loop's tail it was made in, or as the taken side of a `select` on that block's mask;
 /// - each load, store, atomic and uniform word names a slot its `binding` declares for that use, and the workgroup's storage only where the kernel declares some;
-/// - params in index order from 0; constant halves exactly f16;
+/// - params in index order from 0; a constant half an `f4`, so exactly an f16 by its type;
 /// - loops well formed (phis, head, exits, break, updates, end, in that order and at one depth, each phi updated once and left at most once, no loop in a loop), blocks closed where they were opened, nothing left open at the end;
 /// - no barrier in a block or a loop.
 ///
 /// Left to the back end, as refusals ([`super::Refused`]): the register budget, a tail that reads a phi its head changed, a branch past its reach, a kernel with nothing to run.
 /// Left to the GPU: where a load or a store lands (the client's own address space is the bound, and a fault ends its job) and whether a loop ends (the firmware's progress timer).
 /// The sizes here have no limit of their own: every table grows with the document.
+/// Nothing here recurses: vsf reads a nested section on a heap stack and drops it the same way, a schema check goes only as deep as its schema (one level), and the walk below is one loop over `kernel`'s fields.
+/// What is held at once is the recording and one nested section, never a tree of the document.
 pub fn from_vsf(doc: &[u8]) -> Result<Recording, Refusal> {
-    let (header, _) = vsf::verification::read_verified(doc, None).map_err(|_| Refusal { why: Why::Document, section: 0 })?;
-    let mut st = State { rec: None, slots: Vec::new(), vals: Vec::new(), last_at: None, regions: alloc::vec![Region { mask: None, closed: false }], open: Vec::new(), lp: None };
-    for (section, f) in header.fields.iter().enumerate() {
-        let no = |why| Refusal { why, section };
-        // WHY: the offset and the size are the document's own words; their sum may wrap, and the range may lie past the bytes.
-        let body = f.offset_bytes.checked_add(f.size_bytes).and_then(|end| doc.get(f.offset_bytes..end)).ok_or(no(Why::Entry))?;
-        if !f.inline_values.is_empty() {
-            return Err(no(Why::Entry));
-        }
-        let (k, fields) = kind(&f.name).ok_or(no(Why::Kind))?;
-        if (section == 0) != (k == K::Kernel) {
-            return Err(no(Why::Header));
-        }
-        let s = SectionBuilder::parse_strict(schema(&f.name, &fields), body).map_err(|_| no(Why::Section))?;
-        st.take(k, &s).map_err(no)?;
+    let top = |why| Refusal { why, section: 0 };
+    let (header, _) = vsf::verification::read_verified(doc, None).map_err(|_| top(Why::Document))?;
+    // One section a document: `kernel`.
+    let f = match &header.fields[..] {
+        [] => return Err(top(Why::Header)),
+        [f, ..] if f.name != "kernel" => return Err(top(Why::Header)),
+        [f] => f,
+        [_, more, ..] => return Err(top(if more.name == "kernel" { Why::Header } else { Why::Kind })),
+    };
+    // WHY: the offset and the size are the document's own words; their sum may wrap, and the range may lie past the bytes.
+    let body = f.offset_bytes.checked_add(f.size_bytes).and_then(|end| doc.get(f.offset_bytes..end)).ok_or(top(Why::Entry))?;
+    if !f.inline_values.is_empty() {
+        return Err(top(Why::Entry));
     }
-    let end = Refusal { why: Why::Structure("a loop or a block left open at the end"), section: header.fields.len() };
+    let no = |why, section| Refusal { why, section };
+    let kinds = kinds();
+    // `kernel`'s own fields as they come, held to their schema once the first nested section (or the end) says they are all there.
+    let mut own = VsfSection::try_new("kernel").map_err(|_| top(Why::Section))?;
+    let start = |own: &VsfSection| -> Result<State, Refusal> {
+        schema("kernel", HEAD).check(own, true).map_err(|_| top(Why::Section))?;
+        let rec = head(own).map_err(top)?;
+        Ok(State { slots: alloc::vec![0; rec.reserved as usize], rec, vals: Vec::new(), last_at: None, regions: alloc::vec![Region { mask: None, closed: false }], open: Vec::new(), lp: None })
+    };
+    let mut st: Option<State> = None;
+    // The section is walked a field at a time (vsf's `skip_field`), each nested section checked, taken and dropped before the next is read: no tree of the whole kernel is ever held.
+    let mut at = 0;
+    let name = section_open(body, &mut at).map_err(|_| top(Why::Section))?;
+    // A section that names itself here names `kernel`.
+    if !(name.is_empty() || name == "kernel") {
+        return Err(top(Why::Section));
+    }
+    let mut section = 0usize;
+    loop {
+        // WHY the `get`: the bytes are hostile and may end here; past the end, or at anything but a field's `(`, `skip_field` refuses.
+        if body.get(at) == Some(&b']') {
+            at += 1;
+            break;
+        }
+        let field = skip_field(body, &mut at).map_err(|_| no(Why::Section, section))?;
+        if HEAD.iter().any(|h| h.0 == field.name) {
+            // The uniform layout and the workgroup are needed before any operation is checked.
+            if st.is_some() {
+                return Err(no(Why::Header, section));
+            }
+            let mut values = Vec::new();
+            for v in field.values {
+                match v.kind {
+                    ValueKind::Other(v) => values.push(v),
+                    // A bit-packed plane or a wrapped payload: none of `kernel`'s fields is one.
+                    _ => return Err(no(Why::Section, section)),
+                }
+            }
+            own.fields.push(VsfField { name: field.name, values });
+            continue;
+        }
+        let i = kinds.iter().position(|k| k.name == field.name).ok_or(no(Why::Kind, section))?;
+        // A kind's field with no section in it says nothing.
+        if field.values.is_empty() {
+            return Err(no(Why::Section, section));
+        }
+        let state = match &mut st {
+            Some(state) => state,
+            None => st.insert(start(&own)?),
+        };
+        // A field may hold several sections; the format gives them in order.
+        for v in field.values {
+            let ValueKind::Other(VsfType::section(s)) = v.kind else { return Err(no(Why::Section, section)) };
+            // Held strictly to its kind's schema, which nests nothing: a section inside this one is an unknown field or a value of the wrong type, and is never entered.
+            kinds[i].check(&s, true).map_err(|_| no(Why::Section, section))?;
+            state.take(kind_at(i), &s).map_err(|why| no(why, section))?;
+            section += 1;
+        }
+    }
+    // The entry's bytes are the section and nothing after it.
+    if at != body.len() {
+        return Err(no(Why::Section, section));
+    }
+    let st = match st {
+        Some(st) => st,
+        None => start(&own)?,
+    };
     if st.lp.is_some() || !st.open.is_empty() {
-        return Err(end);
+        return Err(no(Why::Structure("a loop or a block left open at the end"), section));
     }
-    let rec = st.rec.ok_or(Refusal { why: Why::Header, section: 0 })?;
-    Ok(Recording { rec })
+    Ok(Recording { rec: st.rec })
 }
 
 /// Host tests: the recording compiled, and its form written, read back and compiled too, the two compared word for word (`form-check`).
@@ -1213,16 +1292,20 @@ pub(super) fn checked(rec: Rec) -> Result<super::Compiled, super::Refused> {
             return super::compile_rec(r.rec);
         }
     };
+    let start = std::time::Instant::now();
     let back = from_vsf(&doc).unwrap_or_else(|e| panic!("valhall form-check: from_vsf: {e}"));
+    let read = start.elapsed();
     assert_eq!(back.key(), r.key(), "valhall form-check: the recording read back has another key");
     let nodes = r.rec.nodes.len();
     let direct = super::compile_rec(r.rec);
+    let start = std::time::Instant::now();
     let again = super::compile_rec(back.rec);
+    let compiled = start.elapsed();
     match (&direct, &again) {
         (Ok(a), Ok(b)) => {
             let places = a.params.len() == b.params.len() && a.params.iter().zip(&b.params).all(|(x, y)| x.uniform == y.uniform && x.words == y.words);
             assert!(a.words == b.words && a.consts == b.consts && a.regs64 == b.regs64 && places && a.wg_log2 == b.wg_log2 && a.shared_bytes == b.shared_bytes, "valhall form-check: the form's kernel compiled to other words");
-            std::eprintln!("valhall form-check: A#{nodes} nodes, A#{} words, A#{} bytes of form: the same words", a.words.len(), doc.len());
+            std::eprintln!("valhall form-check: A#{nodes} nodes, A#{} words, A#{} bytes of form: the same words; from_vsf A#{} us, compile A#{} us", a.words.len(), doc.len(), read.as_micros(), compiled.as_micros());
         }
         (Err(a), Err(b)) => assert_eq!(a, b, "valhall form-check: another refusal"),
         _ => panic!("valhall form-check: one compiled and the other was refused"),

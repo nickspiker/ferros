@@ -4,8 +4,7 @@
 use valhall::sim::{run, Memory};
 use valhall::ssa::form::{from_vsf, to_vsf, Refusal, Ty, Why};
 use valhall::ssa::{self, Refused, F, H, M, U};
-use vsf::schema::{SectionSchema, TypeConstraint};
-use vsf::VsfType;
+use vsf::{VsfSection, VsfType, F16};
 
 /// The recorder holds one recording at a time.
 static RECORDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -25,25 +24,51 @@ fn i(n: i64) -> Option<VsfType> {
 fn f(x: f32) -> Option<VsfType> {
     Some(VsfType::f5(x))
 }
+/// One f16, the nearest to `x`.
+fn h(x: f32) -> Option<VsfType> {
+    Some(VsfType::f4(F16::from_f32(x)))
+}
 
-/// A document of these sections, each field as given (None: a flag), with no schema but "anything": what a hostile writer can make.
-fn doc(sections: &[Section]) -> Vec<u8> {
+/// One section, each field as given (None: a flag), by no schema: what a hostile writer can make.
+fn section((name, fields): &Section) -> VsfSection {
+    let mut s = VsfSection::new(*name);
+    for (field, v) in fields {
+        match v {
+            Some(v) => s.add_field(*field, v.clone()),
+            None => s.add_flag(*field),
+        }
+    }
+    s
+}
+
+/// A document of these sections, each with its own table-of-contents entry.
+fn file(tops: Vec<VsfSection>) -> Vec<u8> {
     let mut b = vsf::VsfBuilder::new().creation_time_oscillations(0).provenance_only();
-    for (name, fields) in sections {
-        let mut schema = SectionSchema::new(*name);
-        for (field, _) in fields {
-            schema = schema.field(*field, TypeConstraint::Any);
-        }
-        let mut s = schema.build();
-        for (field, v) in fields {
-            s = match v {
-                Some(v) => s.append_multi(field, vec![v.clone()]).unwrap(),
-                None => s.set_empty(field).unwrap(),
-            };
-        }
-        b = b.add_unboxed(*name, s.encode().unwrap());
+    for s in tops {
+        b = b.add_section_direct(s);
     }
     b.build().unwrap()
+}
+
+/// The first of `sections` with the rest nested in it, in order.
+fn nest(sections: &[Section]) -> VsfSection {
+    let mut top = section(&sections[0]);
+    for s in &sections[1..] {
+        top.add_nested_section(section(s));
+    }
+    top
+}
+
+/// A document of one section, the first of `sections`, the rest nested in it: the form's shape when the first is `kernel`.
+fn doc(sections: &[Section]) -> Vec<u8> {
+    file(vec![nest(sections)])
+}
+
+fn refused(bytes: &[u8]) -> Why {
+    match from_vsf(bytes) {
+        Ok(_) => panic!("a hostile form was taken"),
+        Err(Refusal { why, .. }) => why,
+    }
 }
 
 fn kernel(caller: u64, shared: u64) -> Section {
@@ -66,10 +91,7 @@ fn doubling() -> Vec<Section> {
 }
 
 fn why(sections: &[Section]) -> Why {
-    match from_vsf(&doc(sections)) {
-        Ok(_) => panic!("a hostile form was taken"),
-        Err(Refusal { why, .. }) => why,
-    }
+    refused(&doc(sections))
 }
 
 /// `doubling` with section `n` replaced.
@@ -212,8 +234,160 @@ fn types() {
     d[9] = ("hbroadcast", vec![("at", u(6)), ("of", u(5))]);
     d[10] = ("store", vec![("at", u(7)), ("binding", u(0)), ("shift", u(2)), ("offset", i(0)), ("index", u(0)), ("value", u(6))]);
     assert!(from_vsf(&doc(&d)).unwrap().try_compile().is_ok());
-    // A constant half that no f16 is.
-    assert_eq!(why(&with(6, ("const_f16x2", vec![("at", u(3)), ("lo", f(0.1)), ("hi", f(1.))]))), Why::Half);
+    // A constant half said as an f32 or an f64: a half is an `f4`, so what no f16 is cannot be written as one.
+    assert_eq!(why(&with(6, ("const_f16x2", vec![("at", u(3)), ("lo", f(0.1)), ("hi", h(1.))]))), Why::Field("lo"));
+    assert_eq!(why(&with(6, ("const_f16x2", vec![("at", u(3)), ("lo", h(1.)), ("hi", f(1.))]))), Why::Field("hi"));
+    assert_eq!(why(&with(6, ("const_f16x2", vec![("at", u(3)), ("lo", h(1.)), ("hi", Some(VsfType::f6(1.)))]))), Why::Field("hi"));
+    assert_eq!(why(&with(6, ("const_f16x2", vec![("at", u(3)), ("lo", h(1.)), ("hi", u(1))]))), Why::Section);
+    assert_eq!(why(&with(6, ("const_f16x2", vec![("at", u(3)), ("lo", h(1.))]))), Why::Field("hi"));
+    assert_eq!(why(&with(6, ("param_f16x2", vec![("at", u(3)), ("index", u(0)), ("lo", h(1.)), ("hi", f(1.))]))), Why::Field("hi"));
+    // An f16 where an f32 is read.
+    assert_eq!(why(&with(6, ("const_f32", vec![("at", u(3)), ("value", h(2.))]))), Why::Field("value"));
+}
+
+#[test]
+fn halves_keep_their_bits() {
+    // A quiet NaN with a payload, a signalling one, a subnormal, the greatest half and minus zero: each half's own 16 bits, there and back.
+    for (lo, hi) in [(0x7E01u16, 0x8000u16), (0x7C01, 0x0001), (0x7BFF, 0xFC00), (0x3C00, 0xFFFF)] {
+        let half = |bits: u16| Some(VsfType::f4(F16::from_bits(bits)));
+        let mut d = doubling();
+        d.insert(8, ("param_f16x2", vec![("at", u(5)), ("index", u(0)), ("lo", half(lo)), ("hi", half(hi))]));
+        d.insert(9, ("const_f16x2", vec![("at", u(6)), ("lo", half(hi)), ("hi", half(lo))]));
+        d.insert(10, ("hadd", vec![("at", u(7)), ("a", u(5)), ("b", u(6))]));
+        d[11] = ("store", vec![("at", u(8)), ("binding", u(0)), ("shift", u(2)), ("offset", i(0)), ("index", u(0)), ("value", u(7))]);
+        let back = from_vsf(&doc(&d)).unwrap();
+        assert_eq!(back.params(), [(hi as u32) << 16 | lo as u32]);
+        // Written by `to_vsf` and read again: the same kernel and the same params.
+        let again = from_vsf(&to_vsf(&back, 0).unwrap()).unwrap();
+        assert_eq!((again.key(), again.params()), (back.key(), back.params()));
+        let (a, b) = (back.try_compile().unwrap(), again.try_compile().unwrap());
+        assert!(a.words == b.words && a.consts == b.consts);
+    }
+}
+
+/// A section nested `deep` levels under itself, by no schema.
+fn chain(name: &'static str, deep: usize) -> VsfSection {
+    let mut inner = VsfSection::new(name);
+    inner.add_field("at", VsfType::u3(0));
+    for _ in 0..deep {
+        let mut outer = VsfSection::new(name);
+        outer.add_nested_section(inner);
+        inner = outer;
+    }
+    inner
+}
+
+#[test]
+fn nesting() {
+    // The form nests one level: a section inside an operation is refused wherever it sits, under a name the operation does not have, as an operand, as a flag, and under the operation's own name.
+    let inside = |op: &Section, name: &'static str| -> Why {
+        let mut top = nest(&doubling()[..7]);
+        let mut bad = section(op);
+        bad.add_nested_section_as(name, chain("gid", 0));
+        top.add_nested_section(bad);
+        refused(&file(vec![top]))
+    };
+    let fmul: Section = ("fmul", vec![("at", u(4)), ("a", u(2))]);
+    assert_eq!(inside(&fmul, "gid"), Why::Section);
+    assert_eq!(inside(&fmul, "b"), Why::Section);
+    assert_eq!(inside(&fmul, "fmul"), Why::Section);
+    assert_eq!(inside(&("hbroadcast", vec![("at", u(4)), ("of", u(2))]), "high"), Why::Field("high"));
+    assert_eq!(inside(&("binding", vec![("slot", u(1))]), "load"), Why::Field("load"));
+    // Under one of `kernel`'s own fields: a flag's place, and a number's.
+    let under = |name: &'static str, deep: usize| -> Why {
+        let mut top = section(&doubling()[0]);
+        top.add_nested_section_as(name, chain("gid", deep));
+        for s in &doubling()[1..] {
+            top.add_nested_section(section(s));
+        }
+        refused(&file(vec![top]))
+    };
+    assert_eq!(under("exact", 0), Why::Field("exact"));
+    assert_eq!(under("shared_bytes", 0), Why::Section);
+    // One of `kernel`'s own fields after a nested section: the layout must be known before any operation is checked.
+    let mut top = nest(&doubling());
+    top.add_flag("exact");
+    assert_eq!(refused(&file(vec![top])), Why::Header);
+    let mut late = doubling();
+    let shared = late[0].1.pop().unwrap();
+    let mut top = nest(&late);
+    top.add_field(shared.0, shared.1.unwrap());
+    // A field the layout needs, put last: missing where the first nested section needs it.
+    assert_eq!(refused(&file(vec![top])), Why::Field("shared_bytes"));
+    // A wrapped payload and a bit-packed plane where `kernel` has a number.
+    let mut top = section(&doubling()[0]);
+    top.add_field("exact", VsfType::v(b'e', vec![1, 2, 3]));
+    assert_eq!(refused(&file(vec![top])), Why::Section);
+    // As deep as the input is long, 2^16 levels: refused, on no more stack than any other form (vsf reads it on the heap, and the schema never enters it).
+    let mut top = nest(&doubling());
+    top.add_nested_section(chain("gid", 1 << 16));
+    assert_eq!(refused(&file(vec![top])), Why::Section);
+    assert_eq!(under("exact", 1 << 16), Why::Field("exact"));
+    // The flat form of 2026-12-08, every operation a section of the document: refused at its second section, with no reader kept for it.
+    assert_eq!(refused(&file(doubling().iter().map(section).collect())), Why::Kind);
+}
+
+#[test]
+fn order_is_the_programs_and_names_are_the_ats() {
+    // Two operations exchanged, the operations gathered by kind, one dropped: each refused, never read as another program.
+    let mut d = doubling();
+    d.swap(5, 6);
+    assert_eq!(why(&d), Why::Order);
+    let mut d = doubling();
+    d[3..].sort_by_key(|s| s.0);
+    // Gathered, `as_f32` comes first and names a load not yet made.
+    assert_eq!(why(&d), Why::Undefined);
+    // Three that read nothing, gathered: `gid` after the constants is out of its order.
+    let mut d = doubling();
+    d.truncate(4);
+    d.push(("const_u32", vec![("at", u(1)), ("value", u(1))]));
+    d.push(("gid", vec![("at", u(2))]));
+    d.push(("const_u32", vec![("at", u(3)), ("value", u(2))]));
+    assert!(from_vsf(&doc(&d)).is_ok());
+    d[3..].sort_by_key(|s| s.0);
+    assert_eq!(why(&d), Why::Order);
+    let mut d = doubling();
+    d.remove(5);
+    assert_eq!(why(&d), Why::Undefined);
+    // Two constants of one type exchanged: with operands named by count this would be another program; here it is refused.
+    let mut d = doubling();
+    d.insert(7, ("const_f32", vec![("at", u(4)), ("value", f(3.))]));
+    d[8] = ("fmul", vec![("at", u(5)), ("a", u(2)), ("b", u(3))]);
+    d[9] = ("store", vec![("at", u(6)), ("binding", u(0)), ("shift", u(2)), ("offset", i(0)), ("index", u(0)), ("value", u(5))]);
+    assert!(from_vsf(&doc(&d)).is_ok());
+    d.swap(6, 7);
+    assert_eq!(why(&d), Why::Order);
+    // A binding may come anywhere before its first use, and not after it.
+    let mut d = doubling();
+    let b = d.remove(2);
+    d.insert(3, b.clone());
+    assert!(from_vsf(&doc(&d)).is_ok());
+    let mut d = doubling();
+    d.remove(2);
+    d.push(b);
+    assert_eq!(why(&d), Why::Binding);
+    // Several sections in one field (the format's `(name:[...],[...])`) are read in their order, as if each had its own field: the same kernel.
+    let two = |first: u64, second: u64| -> Vec<u8> {
+        let mut top = nest(&doubling()[..4]);
+        let add = |at: u64, a: u64| VsfType::section(section(&("iadd", vec![("at", u(at)), ("a", u(a)), ("b", u(0))])).into());
+        top.add_field_multi("iadd", vec![add(first, 0), add(second, first)]);
+        top.add_nested_section(section(&("store", vec![("at", u(9)), ("binding", u(0)), ("shift", u(2)), ("offset", i(0)), ("index", u(0)), ("value", u(2))])));
+        file(vec![top])
+    };
+    let mut apart = doubling();
+    apart.truncate(4);
+    apart.push(("iadd", vec![("at", u(1)), ("a", u(0)), ("b", u(0))]));
+    apart.push(("iadd", vec![("at", u(2)), ("a", u(1)), ("b", u(0))]));
+    apart.push(("store", vec![("at", u(9)), ("binding", u(0)), ("shift", u(2)), ("offset", i(0)), ("index", u(0)), ("value", u(2))]));
+    assert_eq!(from_vsf(&two(1, 2)).unwrap().key(), from_vsf(&doc(&apart)).unwrap().key());
+    assert_eq!(refused(&two(2, 1)), Why::Order);
+    // A kind's field that holds no section, and one that holds a number.
+    let mut top = nest(&doubling());
+    top.add_flag("gid");
+    assert_eq!(refused(&file(vec![top])), Why::Section);
+    let mut top = nest(&doubling());
+    top.add_field("gid", VsfType::u3(9));
+    assert_eq!(refused(&file(vec![top])), Why::Section);
 }
 
 #[test]
@@ -252,9 +426,23 @@ fn sections_and_fields() {
     assert_eq!(why(&with(4, ("load32", vec![("at", u(1)), ("binding", u(1)), ("shift", u(2)), ("offset", i(40000)), ("index", u(0))]))), Why::Field("offset"));
     assert_eq!(why(&with(4, ("load32", vec![("at", u(1)), ("binding", u(1)), ("shift", u(2)), ("offset", i(-40000)), ("index", u(0))]))), Why::Field("offset"));
     assert_eq!(why(&with(6, ("const_u32", vec![("at", u(3)), ("value", u(1 << 32))]))), Why::Field("value"));
-    // The header: missing, twice, out of the back end's ranges.
+    // The header: missing (the one section is another), nested in itself, twice, with another section beside it, no section at all.
     assert_eq!(why(&doubling()[1..]), Why::Header);
-    assert_eq!(why(&with(1, kernel(2, 0))), Why::Header);
+    assert_eq!(why(&with(1, kernel(2, 0))), Why::Kind);
+    assert_eq!(refused(&file(vec![nest(&doubling()), nest(&doubling())])), Why::Header);
+    assert_eq!(refused(&file(vec![nest(&doubling()), section(&("gid", vec![("at", u(9))]))])), Why::Kind);
+    assert_eq!(refused(&file(vec![section(&("gid", vec![("at", u(9))])), nest(&doubling())])), Why::Header);
+    assert_eq!(refused(&file(vec![])), Why::Header);
+    // A field of `kernel` missing, twice, of another type, one it does not have, a flag with a value.
+    assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", u(2)), ("uniform_slots", u(16)), ("workgroup_log2", u(4))]))), Why::Field("shared_bytes"));
+    assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", u(2)), ("caller_slots", u(2)), ("uniform_slots", u(16)), ("workgroup_log2", u(4)), ("shared_bytes", u(0))]))), Why::Field("caller_slots"));
+    assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", f(2.)), ("uniform_slots", u(16)), ("workgroup_log2", u(4)), ("shared_bytes", u(0))]))), Why::Section);
+    assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", u(2)), ("uniform_slots", u(16)), ("workgroup_log2", u(4)), ("shared_bytes", u(0)), ("colour", u(0))]))), Why::Kind);
+    assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", u(2)), ("uniform_slots", u(16)), ("workgroup_log2", u(4)), ("shared_bytes", u(0)), ("exact", u(1))]))), Why::Field("exact"));
+    // A refusal says which nested section, from 0: the two bindings, then `gid`, then the load.
+    let r = from_vsf(&doc(&with(4, ("load32", vec![("at", u(1)), ("binding", u(1)), ("shift", u(8)), ("offset", i(0)), ("index", u(0))])))).err().unwrap();
+    assert_eq!((r.why, r.section), (Why::Field("shift"), 3));
+    // Out of the back end's ranges.
     assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", u(65)), ("uniform_slots", u(65)), ("workgroup_log2", u(4)), ("shared_bytes", u(0))]))), Why::Field("caller_slots"));
     assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", u(2)), ("uniform_slots", u(1)), ("workgroup_log2", u(4)), ("shared_bytes", u(0))]))), Why::Field("uniform_slots"));
     assert_eq!(why(&with(0, ("kernel", vec![("caller_slots", u(2)), ("uniform_slots", u(16)), ("workgroup_log2", u(9)), ("shared_bytes", u(0))]))), Why::Field("workgroup_log2"));
@@ -523,7 +711,7 @@ fn random_forms_never_panic() {
                     self.made(Ty::F32);
                 }
                 2 => {
-                    self.out.push(("const_f16x2", vec![("at", at), ("lo", f(1.)), ("hi", f(0.))]));
+                    self.out.push(("const_f16x2", vec![("at", at), ("lo", h(1.)), ("hi", h(0.))]));
                     self.made(Ty::F16x2);
                 }
                 3 => {
@@ -638,7 +826,7 @@ fn random_forms_never_panic() {
             g.out.push(("binding", vec![("slot", u(slot)), ("load", None), ("store", None), ("atomic", None), ("value", None)]));
         }
         // A start of each type, so most operands have something to name.
-        for (name, fields, ty) in [("gid", vec![], Ty::U32), ("const_f32", vec![("value", f(1.5))], Ty::F32), ("const_mask", vec![("value", Some(VsfType::u0(true)))], Ty::Mask), ("const_f16x2", vec![("lo", f(0.5)), ("hi", f(2.))], Ty::F16x2)] {
+        for (name, fields, ty) in [("gid", vec![], Ty::U32), ("const_f32", vec![("value", f(1.5))], Ty::F32), ("const_mask", vec![("value", Some(VsfType::u0(true)))], Ty::Mask), ("const_f16x2", vec![("lo", h(0.5)), ("hi", h(2.))], Ty::F16x2)] {
             let mut fs = vec![("at", g.at())];
             fs.extend(fields);
             g.out.push((name, fs));
