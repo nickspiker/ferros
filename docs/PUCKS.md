@@ -139,6 +139,7 @@ Owner: "Calendar. ideas?", then on the spiral: "so today is at the bottom and th
 - **Redraw**: now's mark moving half a pixel along the rim (about every 190 s on a 650 px circle), or midnight, whichever is first.
 - **Not yet**: events (the identity space, Eagle time plus the zone; an invite a Photon message carrying a typed event), reminders as real deadlines, birthdays from the roster, shared calendars, zoom of the spiral, the week ahead scaled inside the rim if the owner prefers it.
 - **Host render**: tools/tide-face with `calendar` in place of the station.
+- **Published** (2026-12-08, the owner: "Go!"): the eleven pucks (Tide, Sun, Moon, Compass, GPS, Weather, Thermometer, Battery, Timer, Depth, Calendar) as version 15 across the set, built masked at forge a117cec3 for production release ordinal 10 (the Eagle-time anchor: a puck built before e027ef63 reads a wrong time on that kernel, and one built after it a wrong time on the kernel before), each capsule and its ferros-key entry at kists.fgtw.org/capsules/<blake3>.vsf and .entry.vsf, every entry appended ("taken"); Sun, Moon, Weather, Battery and Calendar listed there for the first time. The Deck offers Update on the rest. Calendar version 15's BLAKE3 b93adfb1…; the others in the commit.
 
 ## What is built: the tide engine (2026-11-11)
 
