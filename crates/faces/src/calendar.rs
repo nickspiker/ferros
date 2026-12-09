@@ -15,7 +15,7 @@
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
-//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; `in_hole`, `hole_drag`, `turn_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag outside turns the spiral by the finger's turn about the centre, a week a turn, as if the finger held the paper. The names' ring takes no gesture of its own; taps on the wedges are kept for picking a day once events exist.
+//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; `in_hole`, `hole_drag`, `turn_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag outside turns the spiral by the finger's turn about the centre, a week a turn, as if the finger held the paper. The view follows the finger smoothly and settles once it lifts (`snap`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the shift to whole weeks and the span to whole weeks, the remaining distance halving at each shown frame. The names' ring takes no gesture of its own; taps on the wedges are kept for picking a day once events exist.
 //!
 //! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its disc, then the day names and the ring's ground under them, then the dates, then the marks, the rays, the spiral's line, and the sky under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
 
@@ -293,6 +293,23 @@ pub fn turn_drag(d: f64) -> f64 {
     d * WEEK
 }
 
+/// Where a view settles once the finger lifts (owner, 2026-12-09: "dragging in/out on the dates moves it by a week at a time when you let go, it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the shift to whole weeks, so the same weekday is under the mark at the same hour as now, and the span to whole weeks, so the hole sits on a spiral line; a span under a week has no geometry (a turn thicker than the rim to the hole), so the nearest whole is at least one.
+pub fn snap(shift: f64, turns: f64) -> (f64, f64) {
+    let t = libm::round(turns);
+    (libm::round(shift / WEEK) * WEEK, if t < 1. { 1. } else { t })
+}
+
+/// One step of the settle toward `target` for `frames` shown frames (the frame timer on shown frames every post-lift motion runs on: the remaining distance halves a frame, a missed frame counted), on a face `d` pixels across: the view after it, and whether it has landed (both remaining distances under half a pixel: the shift's along the rim, the span's at the innermost turn), on which the caller takes the target exactly.
+pub fn settle((shift, turns): (f64, f64), (ts, tt): (f64, f64), frames: u32, d: usize) -> ((f64, f64), bool) {
+    let k = exp2f(-(frames as f32)) as f64;
+    let (shift, turns) = (ts + (shift - ts) * k, tt + (turns - tt) * k);
+    let rim = rim(d) as f64;
+    let hole = d as f64 * 0.5 * (1. / (1 << HOLE_LOG2) as f64);
+    let along = libm::fabs(shift - ts) / WEEK * core::f64::consts::TAU * rim;
+    let inward = (rim - hole) * libm::fabs(turns - tt) / turns;
+    ((shift, turns), along < 0.5 && inward < 0.5)
+}
+
 /// Draw the face into `px` (`d` a side, cleared) at the view's turn.
 pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: &mut Glyphs) {
     let r = d as f32 * 0.5;
@@ -524,4 +541,35 @@ pub fn deadline(c: &Chart, d: usize) -> f64 {
     let midnight = c.now + (midnight_before(at, c.zone) + DAY - at);
     let a = c.now + half_px;
     if a < midnight { a } else { midnight }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lift_snaps_to_whole_weeks_and_a_span_of_at_least_one() {
+        assert_eq!(snap(2.6 * WEEK, 3.4), (3. * WEEK, 3.));
+        assert_eq!(snap(-0.4 * WEEK, 0.2), (0., 1.));
+    }
+
+    #[test]
+    fn the_settle_halves_each_frame_and_lands_within_a_few() {
+        let target = (WEEK, 4.);
+        let mut v = (1.9 * WEEK, 6.);
+        let mut frames = 0;
+        loop {
+            let (next, landed) = settle(v, target, 1, 650);
+            assert!((next.0 - target.0).abs() <= (v.0 - target.0).abs() * 0.5 + 1e-6);
+            v = next;
+            frames += 1;
+            if landed {
+                break;
+            }
+            assert!(frames < 16, "no landing in {frames} frames: {v:?}");
+        }
+        // Two missed frames step as two: the remaining distance quarters.
+        let (two, _) = settle((1.9 * WEEK, 6.), target, 2, 650);
+        assert!(((two.0 - target.0) - 0.9 * WEEK * 0.25).abs() < 1.);
+    }
 }
