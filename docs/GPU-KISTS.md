@@ -27,6 +27,7 @@ GPU.md is the driver as built; this is what it grows into.
 - **Build it** (2026-11-11): "I say we build it!"
 - **Source language, proposed** (owner: "Not sure on the source language, thoughts?"): the VSF form is the contract and any front end that emits it is welcome, all on the developer's machine: WGSL first (Mahere's compose is WGSL, naga parses it), Rust next (rust-gpu to SPIR-V, naga reads SPIR-V into the same form), ferros's own kernels from the `valhall` crate's recorded Rust into the same form, and a Spirix type in the form once Spirix replaces IEEE.
 - **The compose goes to the GPU, reversing 2026-11-05** (2026-11-21, on open question 13's numbers): "Reverse, yes." The GPU composites full frames, scrolling and any damage above the measured crossover; NEON keeps small damage below it (about 2^14 to 2^15 pixels at held clocks, 2^11 to 2^12 under the policy: the line comes from the measurement, never a constant someone picks). The noise needs no match between the two sides: "If it's close, literally nobody will notice. if it flickers, I'll probably like it." fluor's CPU noise_under stays for NEON's patches and the GPU uses the parallel form (open question 13 closed; relayed by the Photon session).
+- **The kernel's form in a capsule is typed VSF** (2026-12-08: "VSF kernel form is approved"; open question 0 closed): the developer's tools parse the source (WGSL, or Rust recorded) and write each kernel as a typed VSF form in the capsule; the device validates that form, compiles it to Valhall at stow and seals it with the kist, and the GPU service runs only sealed kernels. No text parser and no naga on the device. f16 is one of its types, in pairs as the fast form. With the kist's CPU code masked (SANDBOX.md "Masked std apps", started the same day: "start wall 1 now"), this is what retires the warrant's GPU (1.6).
 
 ## 0. Study
 
@@ -591,7 +592,7 @@ The owner's go ("add the memory and barriers to the GPU compiler and do all the 
 
 ## 4. Open questions for the owner
 
-0. **The kernel's form in a capsule:** WGSL text means a parser for untrusted text on the device (the rule against string parsers); proposal: WGSL parsed on the developer's side, the capsule carrying a typed form (naga's IR as VSF, or SPIR-V), validated on the device.
+0. **(Closed 2026-12-08: typed VSF, see Decided.) The kernel's form in a capsule:** WGSL text means a parser for untrusted text on the device (the rule against string parsers); proposal: WGSL parsed on the developer's side, the capsule carrying a typed form (naga's IR as VSF, or SPIR-V), validated on the device.
 1. **One source language?** System kernels stay Rust recorded (one source for NEON and GPU), or move to WGSL so every kernel takes the kist path.
 2. **The wallpaper's promise:** crates/wallpaper/src/lib.rs promises the same pixels bit for bit everywhere; on the GPU, "looks the same" or still bit for bit (which costs the fast forms)?
 3. **Keep `wallpaper.made`?** If the GPU makes it in well under a second, store it (24 MB, a 2.9 s read) or make it at each boot?
