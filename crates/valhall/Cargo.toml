@@ -6,9 +6,21 @@ license.workspace = true
 description = "Typed instruction builder for the Mali-G715's Valhall ISA (v11): GPU kernels as Rust calls, not hand-encoded words"
 
 [dependencies]
+# The kernel form (src/ssa/form.rs): a recorded kernel as a complete VSF document, by vsf's schema builders and its verified reader. no_std + alloc, as ferros_kist links it.
+vsf = { path = "../../../vsf", default-features = false, optional = true }
+# vsf hashes with blake3; pure Rust, as ferros_kist has it: its C and assembly do not build for the bare target.
+blake3 = { version = "1", default-features = false, features = ["pure"], optional = true }
 
 [features]
 # The SSA recorder and compiler (ssa.rs): needs an allocator in whatever links it.
 ssa = []
+# The kernel form (ssa/form.rs, GPU-KISTS.md Decided 2026-12-08): `to_vsf` for the developer's tools, `from_vsf` (parse and validate) for the device.
+form = ["ssa", "dep:vsf", "dep:blake3"]
+# Host tests only: every `compile` also writes the recording's form, reads it back and compares the words (it needs std to say so).
+form-check = ["form"]
 # The host emulator of Valhall words (sim.rs): host tests only, it needs std.
 sim = []
+
+[dev-dependencies]
+# tests/form.rs writes hostile forms by hand, section by section, to hand to `from_vsf`.
+vsf = { path = "../../../vsf", default-features = false }

@@ -23,6 +23,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Shl, Shr, Sub};
 
+/// A kernel as a typed VSF document, written by the developer's tools and validated on the device (GPU-KISTS.md, Decided, 2026-12-08).
+#[cfg(feature = "form")]
+pub mod form;
+
 /// An f32 per invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
@@ -41,7 +45,7 @@ pub struct U(u32);
 #[repr(transparent)]
 pub struct H(u32);
 
-#[derive(Clone, Copy, Debug, Hash)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Op {
     Const(u32),
     /// A value a run of the kernel passes ([`param`]): placed as a constant is (a uniform word, or an immediate), but never folded and never a LUT entry, so the words do not depend on it and one compiled kernel serves every value ([`Compiled::bind`]). Its index in [`Rec::params`].
@@ -1093,9 +1097,44 @@ impl Recording {
     /// Dead code goes first (the recorder runs every block `any()` guards; what reaches no store and no loop state is dropped). Constants hold no register: each use loads its constant into r54-r56 just before the instruction, so a constant made once and used everywhere costs no register across the kernel.
     /// Panics if the program still needs more value registers than r0-r53 (no spilling yet), naming how many it needed.
     pub fn compile(self) -> Compiled {
+        self.try_compile().unwrap_or_else(|e| panic!("valhall::ssa: {e}"))
+    }
+
+    /// As [`Recording::compile`], a recording the back end cannot place refused with the reason and no panic: what compiles a kernel someone else wrote ([`form::from_vsf`]).
+    pub fn try_compile(self) -> Result<Compiled, Refused> {
+        #[cfg(feature = "form-check")]
+        return form::checked(self.rec);
+        #[cfg(not(feature = "form-check"))]
         compile_rec(self.rec)
     }
 }
+
+/// Why the back end refuses a recording ([`Recording::try_compile`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// More values live at once than r0 to r53 hold (no spilling yet), at this node of this many.
+    Registers { node: usize, of: usize },
+    /// The loop's tail reads a phi its head changed: the break has written the head's output over it.
+    TailReadsPhi { phi: u32, at: usize },
+    /// More instructions than a kernel holds ([`WORDS`]).
+    Words,
+    /// Nothing to run: no store, no loop and no barrier, so no instruction to end on.
+    Empty,
+}
+
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Refused::Registers { node, of } => write!(f, "out of registers at node {node} of {of} (no spilling yet)"),
+            Refused::TailReadsPhi { phi, at } => write!(f, "the tail reads a phi the head changed (node {phi} at {at})"),
+            Refused::Words => write!(f, "more than {WORDS} instructions"),
+            Refused::Empty => write!(f, "a kernel with nothing to run"),
+        }
+    }
+}
+
+/// The instructions a compiled kernel holds at most: the builder's array (`Kernel<WORDS>`).
+const WORDS: usize = 16384;
 
 /// The value registers: r0-r53. r54-r56 take constants at their uses, r57 the loop head's write, r58:r59 the store address, r60:r61 the global id (preloaded).
 const POOL: u8 = 54;
@@ -1177,7 +1216,7 @@ fn with_sources(op: Op, s: [u32; 3]) -> Op {
     }
 }
 
-fn compile_rec(rec: Rec) -> Compiled {
+fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
     let n = rec.nodes.len();
     let mut work = rec.nodes.clone();
     // Constants by value: every source naming a constant names the first node with its bits, so one uniform word or LUT entry serves each value however often it was made (Mahere's map made 0 and 1 dozens of times, and each took a uniform word of its own).
@@ -1435,6 +1474,7 @@ fn compile_rec(rec: Rec) -> Compiled {
     }
     // An update that may take its phi's register (written after the phi's last read in the loop).
     let mut coalesce: Vec<Option<u32>> = alloc::vec![None; n];
+    let mut refused: Option<Refused> = None;
     let (mut head_at, mut loop_no) = (None, 0usize);
     for (i, op) in nodes.iter().enumerate() {
         match op {
@@ -1448,7 +1488,11 @@ fn compile_rec(rec: Rec) -> Compiled {
                     if out != phi {
                         for j in brk + 1..i {
                             if keep[j] {
-                                nodes[j].sources(|s| assert!(s != phi, "valhall::ssa: the tail reads a phi the head changed (node {phi} at {j})"));
+                                nodes[j].sources(|s| {
+                                    if s == phi {
+                                        refused = refused.or(Some(Refused::TailReadsPhi { phi, at: j }));
+                                    }
+                                });
                             }
                         }
                     }
@@ -1518,6 +1562,9 @@ fn compile_rec(rec: Rec) -> Compiled {
             _ => {}
         }
     }
+    if let Some(why) = refused {
+        return Err(why);
+    }
     // The loops' spans (head, end), and how often each constant is loaded inside each.
     let mut spans: Vec<(usize, usize)> = Vec::new();
     {
@@ -1582,7 +1629,7 @@ fn compile_rec(rec: Rec) -> Compiled {
     };
     // First without hoisting, for each loop's pressure; then each loop's most-loaded constants into the registers it leaves free (owner, 2026-11-05: the mark within a 120 Hz frame; 188 of the ball loop's 625 instructions were constant loads).
     let none: Vec<Vec<u32>> = spans.iter().map(|_| Vec::new()).collect();
-    let first = allocate(&none).unwrap_or_else(|i| panic!("valhall::ssa: out of registers at node {i} of {n} (no spilling yet)"));
+    let first = allocate(&none).map_err(|i| Refused::Registers { node: i, of: n })?;
     let loop_peak = first.3.clone();
     let mut hoist: Vec<Vec<u32>> = Vec::new();
     for (l, &(h, e)) in spans.iter().enumerate() {
@@ -1648,7 +1695,7 @@ fn compile_rec(rec: Rec) -> Compiled {
     let kept = keep.iter().filter(|&&k| k).count();
     // Emission.
     // SAFETY: an all-zero Kernel is the empty one (no words, no labels bound: None is the zero discriminant, no branches); built in place on the heap, its 128 KiB never on the stack.
-    let mut k: Box<Kernel<16384>> = unsafe { Box::<Kernel<16384>>::new_zeroed().assume_init() };
+    let mut k: Box<Kernel<WORDS>> = unsafe { Box::<Kernel<WORDS>>::new_zeroed().assume_init() };
     let (mut loop_consts, mut loop_start, mut loop_words) = (0usize, 0usize, 0usize);
     let mut top = None;
     let mut exit: Option<Label> = None;
@@ -1664,6 +1711,18 @@ fn compile_rec(rec: Rec) -> Compiled {
     for (i, op) in nodes.iter().enumerate() {
         if !keep[i] || is_imm(i as u32) {
             continue;
+        }
+        // WHY: the builder's array holds WORDS instructions and indexing past it panics; a kernel someone else wrote (`form::from_vsf`) may be any length, so it is refused here.
+        // PROOF: a node emits at most 3 constant loads, 3 words of address, 2 of its own and a NOP, and a loop's edge 2 a carried value (a ring's park and its copy) and 1 a hoisted constant, all inside `most`; the kernel's last NOP is the 1.
+        let most = 16
+            + match *op {
+                Op::LoopHead => held[loop_no].len(),
+                Op::LoopBreak(_) => 2 * rec.loops[loop_no].exits.len(),
+                Op::LoopEnd(_) => 2 * rec.loops[loop_no].carried.len(),
+                _ => 0,
+            };
+        if k.len() + most + 1 > WORDS {
+            return Err(Refused::Words);
         }
         // This instruction's constant sources, each in the cheapest place the FAU rule allows: an immediate of the LUT, a uniform word (`ufau`), or else a constant register loaded just before. The rule: one 64-bit uniform slot an instruction, and at most two distinct 32-bit uniform/LUT words, the form's own LUT zero counted (va_validate.c).
         let mut words: [u16; 2] = [u16::MAX; 2];
@@ -1993,6 +2052,10 @@ fn compile_rec(rec: Rec) -> Compiled {
             }
         }
     }
+    // WHY: a recording with nothing kept has no instruction to carry the end, and `last_flow` would index before the first word.
+    if k.is_empty() {
+        return Err(Refused::Empty);
+    }
     // A kernel whose stores are all inside its loop ends on the loop's branch, which carries its own flow (reconverge), and the loop's exit is bound past it: a NOP ends it there, the exit's landing (compbench's half-row walk, 2026-11-21).
     if k.last_flow() != 0 {
         k.nop().end();
@@ -2014,11 +2077,11 @@ fn compile_rec(rec: Rec) -> Compiled {
         }
     }
     kinds.sort_by(|a, b| b.1.cmp(&a.1));
-    Compiled { words, regs64, nodes: n, kept, peak, loop_words, loop_consts, consts, kinds, params, wg_log2: rec.wg_log2, shared_bytes: rec.wls, reserved }
+    Ok(Compiled { words, regs64, nodes: n, kept, peak, loop_words, loop_consts, consts, kinds, params, wg_log2: rec.wg_log2, shared_bytes: rec.wls, reserved })
 }
 
 /// Registers taking new values all at once (a parallel copy): each (destination, source) pair, then each (destination, constant, the param it is if one). A copy waits until no other pending copy still reads its destination, and a ring of them goes through the scratch register; constants last, as nothing reads them from a register. Used where a loop's phis take their values: a value can be another field's phi (a fold handing back a node already recorded).
-fn parallel_copy(k: &mut Kernel<16384>, mut moves: Vec<(u8, u8)>, consts: &[(u8, u32, Option<u32>)], patches: &mut Vec<(u32, u32)>) {
+fn parallel_copy(k: &mut Kernel<WORDS>, mut moves: Vec<(u8, u8)>, consts: &[(u8, u32, Option<u32>)], patches: &mut Vec<(u32, u32)>) {
     for (j, m) in moves.iter().enumerate() {
         // Two values into one register would be an allocation bug.
         assert!(!moves[..j].iter().any(|o| o.0 == m.0), "valhall::ssa: two loop copies into r{}", m.0);
@@ -2055,7 +2118,7 @@ fn fixed_zero(op: &Op) -> bool {
 }
 
 /// r58:r59 = the address in uniform `slot` plus `index << shift`, in 32 bits (the slot's high word kept: the layer arena lies below 4 GiB, so the low word's add never carries). The shift amount is a byte of the LUT's byte-index entries, so it needs no register. `hi_set`: r59 holds the slot's high word already (the last address was this slot's, on every path here).
-fn address(k: &mut Kernel<16384>, slot: u8, index: Src, shift: u8, hi_set: bool) {
+fn address(k: &mut Kernel<WORDS>, slot: u8, index: Src, shift: u8, hi_set: bool) {
     // WHY: the byte-index entries name shifts 0 to 7; a larger one would silently shift by 7.
     assert!(shift < 8, "valhall::ssa: an address shift of {shift} (0 to 7 only)");
     let (lut, byte) = match shift {
@@ -2067,6 +2130,15 @@ fn address(k: &mut Kernel<16384>, slot: u8, index: Src, shift: u8, hi_set: bool)
         5 => (Lut::BYTES_4_7, Byte::B1),
         6 => (Lut::BYTES_4_7, Byte::B2),
         _ => (Lut::BYTES_4_7, Byte::B3),
+    };
+    // An index that is a constant in a uniform word or another LUT entry goes thru the scratch register first: the shift reads the byte-index entry and the LUT's zero already, the instruction's two words (a third panics in the builder; no recorded kernel had one, so no kernel's words change).
+    let index = match index {
+        Src::Reg(_) => index,
+        Src::Lut(l) if l == Lut::ZERO || l == lut => index,
+        other => {
+            k.mov_i32(r(SCRATCH), other);
+            Src::Reg(r(SCRATCH))
+        }
     };
     k.lshift_or_i32(r(ADDR), index, lut, byte, Lut::ZERO);
     // The workgroup's storage: the WLS pointer's low word plus the offset, its high word kept (Mesa's `bi_handle_segment` on Valhall: the region never crosses 4 GiB, pan_desc.c `pan_emit_tls`).
