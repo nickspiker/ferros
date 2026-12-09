@@ -205,4 +205,6 @@ put install.ps1 "$OUT/install.ps1" text/plain no-cache
 put install.sh "$OUT/install.sh" text/plain no-cache
 # The page at the root (the owner, 2026-12-06: "a nice dedicated pointed stupid simple easy copy/paste https://get.ferros.org/"): tools/flash/install/index.html as is; the zone's redirect rule "get.ferros.org root to the install page" (made 2026-12-06 with the cache-rules token, phase http_request_dynamic_redirect) sends / to it, since an R2 custom domain serves no index on its own.
 put index.html "$(dirname "$0")/install/index.html" "text/html; charset=utf-8" no-cache
+# The notices of others' work a release carries (ST's BSD-3-Clause notice for the ranger's board values; docs/FLASHER.md "Third-party notices").
+put notices.html "$(dirname "$0")/install/notices.html" "text/html; charset=utf-8" no-cache
 echo "== uploaded to $BUCKET ($BASE)"
