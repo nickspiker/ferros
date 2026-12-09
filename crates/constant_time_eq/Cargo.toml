@@ -1,0 +1,18 @@
+[package]
+# Stands in for crates.io's constant_time_eq under [patch.crates-io] (2026-12-09), as crates/sha2_asm stands in for sha2-asm.
+# Why: constant_time_eq 0.4 wraps every compare in the CPU's DIT flag (`mrs xN, dit`, `msr dit, #1`, `msr dit, xN`), chosen when it runs, so the instructions are in the image whatever the target says.
+# A masked image may hold no system register access but the forms the checker names (docs/SANDBOX.md), and the owner's word on these was "No DIT" (2026-12-09), so the crate is replaced and the checker is left as it is.
+# blake3 calls `constant_time_eq_32` and `constant_time_eq` for a hash's `==`; the five functions of the 0.4 API are here, each a compare whose time does not follow where the bytes differ.
+name = "constant_time_eq"
+version = "0.4.2"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "constant_time_eq"
+path = "src/lib.rs"
+
+[features]
+# Named because the crate it stands in for has them; neither changes anything here.
+default = ["std"]
+std = []

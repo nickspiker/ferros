@@ -204,7 +204,7 @@ fn branch_sys(i: u32) -> Result<(), Refusal> {
             _ => Err(Refusal::System),
         };
     }
-    // System: hints, barriers, timer reads.
+    // System: hints, barriers, timer reads, the thread pointer.
     if (i >> 22) & 0x3FF == 0b1101_0101_00 {
         return system(i);
     }
@@ -224,6 +224,18 @@ fn system(i: u32) -> Result<(), Refusal> {
     let sysreg = (i >> 5) & 0xFFFF;
     if (i >> 20) & 0xFFF == 0xD53 && (sysreg == 0xDF00 || sysreg == 0xDF02) {
         return gpr_write(rd(i));
+    }
+    // TPIDR_EL0 (3,3,13,0,2), the thread pointer, read and written (the owner, 2026-12-09, on std's thread locals in a masked build: "Yes").
+    // It is the thread's own word and nothing else: the kernel keeps it per thread in the frame and never reads it for a decision, and the key shares sit in TPIDR_EL1 and TPIDR_EL2, which are other registers and stay refused, as TPIDRRO_EL0 does.
+    // MRS writes Rt, so Rt is held to the general write rule: the base, the mask and the invariant registers are never loaded from it.
+    // An address made from the value read is an address like any other and reaches memory only thru the masked forms.
+    // MSR reads Rt, any register (31 is the zero register): a process may already copy any of its registers, so nothing new leaves.
+    if sysreg == 0xDE82 {
+        return match (i >> 20) & 0xFFF {
+            0xD53 => gpr_write(rd(i)),
+            0xD51 => Ok(()),
+            _ => Err(Refusal::System),
+        };
     }
     Err(Refusal::System)
 }

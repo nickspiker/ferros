@@ -146,8 +146,24 @@ fn control_flow() {
     refuses("braa x0, x1", Refusal::System);
     refuses("msr daifset, #2", Refusal::System);
     refuses("mrs x0, midr_el1", Refusal::System);
-    refuses("mrs x0, tpidr_el0", Refusal::System);
-    refuses("msr tpidr_el0, x0", Refusal::System);
+    // The thread pointer, the thread's own word (2026-12-09): read into any register a process may write, written from any.
+    accepts("mrs x0, tpidr_el0");
+    accepts("mrs x30, tpidr_el0");
+    accepts("msr tpidr_el0, x0");
+    accepts("msr tpidr_el0, x8");
+    accepts("msr tpidr_el0, xzr");
+    refuses("mrs x28, tpidr_el0", Refusal::WritesBaseOrMask);
+    refuses("mrs x27, tpidr_el0", Refusal::WritesBaseOrMask);
+    refuses("mrs x25, tpidr_el0", Refusal::WritesInvariantRegister);
+    refuses("mrs x21, tpidr_el0", Refusal::WritesInvariantRegister);
+    // Its neighbours stay refused: the read-only one, the kernel's and the hypervisor's (the key shares), and DIT.
+    refuses("mrs x0, tpidrro_el0", Refusal::System);
+    refuses("mrs x0, tpidr_el1", Refusal::System);
+    refuses("msr tpidr_el1, x0", Refusal::System);
+    refuses("mrs x0, tpidr_el2", Refusal::System);
+    refuses("mrs x0, dit", Refusal::System);
+    refuses("msr dit, #1", Refusal::System);
+    refuses("msr dit, x0", Refusal::System);
     refuses("dc zva, x25", Refusal::System);
     refuses("ic ivau, x0", Refusal::System);
 }

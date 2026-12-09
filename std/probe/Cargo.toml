@@ -37,3 +37,5 @@ panic = "abort"
 libc = { path = "../../forks/libc" }
 # sha2-asm in pure Rust, as the workspace and std/photon patch it (crates/sha2_asm/Cargo.toml says why): sha2's `asm` feature still gives the CPU's SHA-256 thru sha2 0.10's own intrinsics, and crates.io's sha256_aarch64.S is not built (never referenced, and its round constants sit in .text, 43 words the checker refuses).
 sha2-asm = { path = "../../crates/sha2_asm" }
+# constant_time_eq without its DIT system register access, as the workspace patches it (crates/constant_time_eq/Cargo.toml says why).
+constant_time_eq = { path = "../../crates/constant_time_eq" }
