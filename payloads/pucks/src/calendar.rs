@@ -1,7 +1,7 @@
 //! The calendar puck (docs/PUCKS.md "The calendar puck"; owner, 2026-12-06: "Calendar. ideas?").
 //!
 //! - **Face**: a spiral, one turn a week, the day in view outermost at the bottom, the weeks ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge lit by the sky at its moment and carrying its date, the month's name where it begins; the day names curved round the outside; the viewed date in the hole; the grounds and lines in the person's theme (ferros_faces::calendar::paint).
-//! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag outside the hole turns the spiral with the finger, a week a turn. The view follows the finger smoothly; once it lifts, the view settles to whole weeks (the shift and the span, ferros_faces::calendar `snap`), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
+//! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view", then "in/out-week, left/right-day"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag on the dates moves the view as the paper under the finger: in and out a week per band (outward later), round the centre a day per wedge (clockwise later). The view follows the finger smoothly; once it lifts, the drag's weeks and its days settle each to the nearest whole (a span to whole weeks; ferros_faces::calendar `snap_shift`, `snap_turns`), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
 //! - **Place** (the location step, asked once, default off): the sky on the wedges; without it the wedges are black and the frame stands.
 //! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a new place, a gesture or a view change at once; a settling view at every shown frame. Nothing while the circle is off the glass.
 //! - **Events**: none yet; they come from the identity space later.
@@ -15,7 +15,6 @@ extern crate alloc;
 mod common;
 
 use ferros_faces::calendar;
-use ferros_faces::timer;
 use ferros_puck::call;
 use vsf::file_format::{VsfHeader, VsfSection};
 use vsf::VsfType;
@@ -31,6 +30,15 @@ struct View {
 }
 
 const FIRST: View = View { shift: 0., turns: calendar::TURNS_FIRST as f64 };
+
+/// A drag under way: the finger's last point (Q14 of the radius, the face's frame), whether it began in the hole (a hole drag zooms and scrubs; one on the dates moves by weeks and days), the view it began from, and the weeks and days it has moved so far, unrounded (each settles on its own at the lift).
+struct Drag {
+    last: (i16, i16),
+    hole: bool,
+    from: View,
+    weeks: f64,
+    days: f64,
+}
 
 /// What the last face was painted from: the picture is drawn again only when one of these differs, or the deadline comes.
 #[derive(Clone, Copy, PartialEq)]
@@ -78,8 +86,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let domain = ferros_sys::cap(grants, common::S_DOMAIN);
     let mut view = load(domain).unwrap_or(FIRST);
     let mut kept = view;
-    // The drag under way: the finger's last point, and whether it began in the hole (a hole drag zooms and scrubs; one outside turns the spiral); None between drags.
-    let mut drag: Option<((i16, i16), bool)> = None;
+    // The drag under way, None between drags.
+    let mut drag: Option<Drag> = None;
     // Where the view is settling to after a lift or a tap, None at rest.
     let mut settle: Option<View> = None;
     let mut painted: Option<Painted> = None;
@@ -96,22 +104,26 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let nd = common::rt::drags(&mut drags);
         for &(x, y, phase) in &drags[..nd] {
             settle = None;
-            match (phase, drag) {
-                (call::DRAG_DOWN, _) => drag = Some(((x, y), calendar::in_hole(x, y))),
-                (_, Some(((px, py), true))) => {
-                    let (ds, zoom) = calendar::hole_drag(x - px, y - py);
-                    view.shift += ds;
-                    view.turns *= zoom as f64;
-                }
-                (_, Some(((px, py), false))) => view.shift += calendar::turn_drag(timer::unwrap(timer::angle(px, py), timer::angle(x, y))),
-                (_, None) => {}
+            if phase == call::DRAG_DOWN {
+                drag = Some(Drag { last: (x, y), hole: calendar::in_hole(x, y), from: view, weeks: 0., days: 0. });
+                continue;
             }
+            // A move or a lift with no down before it (the down lost to a full ring: the display keeps the down and the up, so only a puck started mid-drag sees this) moves nothing.
+            let Some(g) = &mut drag else { continue };
+            if g.hole {
+                let (days, zoom) = calendar::hole_drag(x - g.last.0, y - g.last.1);
+                g.days += days;
+                view.turns *= zoom as f64;
+            } else {
+                let (weeks, days) = calendar::date_drag(g.last, (x, y), view.turns);
+                g.weeks += weeks;
+                g.days += days;
+            }
+            g.last = (x, y);
+            view.shift = g.from.shift + g.weeks * calendar::WEEK + g.days * ferros_sky::DAY;
             if phase == call::DRAG_UP {
+                settle = Some(View { shift: calendar::snap_shift(g.from.shift, g.weeks, g.days), turns: calendar::snap_turns(view.turns) });
                 drag = None;
-                let (shift, turns) = calendar::snap(view.shift, view.turns);
-                settle = Some(View { shift, turns });
-            } else if let Some(d) = &mut drag {
-                d.0 = (x, y);
             }
         }
         let mut taps = [(0i16, 0i16); call::TAPS];
@@ -122,7 +134,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
         }
         // The settle, a step per shown frame, until the view is within half a pixel of its target and takes it.
-        if let (Some(t), None) = (settle, drag) {
+        if let (Some(t), true) = (settle, drag.is_none()) {
             if frames > 0 {
                 let ((shift, turns), landed) = calendar::settle((view.shift, view.turns), (t.shift, t.turns), frames, v.d as usize);
                 view = if landed { t } else { View { shift, turns } };

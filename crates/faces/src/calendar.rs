@@ -15,7 +15,7 @@
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
-//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; `in_hole`, `hole_drag`, `turn_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag outside turns the spiral by the finger's turn about the centre, a week a turn, as if the finger held the paper. The view follows the finger smoothly and settles once it lifts (`snap`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the shift to whole weeks and the span to whole weeks, the remaining distance halving at each shown frame. The names' ring takes no gesture of its own; taps on the wedges are kept for picking a day once events exist.
+//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag on the dates moves the view as the paper under the finger, its radial part a week per band (outward later) and its turn about the centre a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_shift`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the drag's weeks and its days each rounded on their own, the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
 //!
 //! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its disc, then the day names and the ring's ground under them, then the dates, then the marks, the rays, the spiral's line, and the sky under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
 
@@ -282,21 +282,36 @@ pub fn in_hole(x: i16, y: i16) -> bool {
     (x as i64).pow(2) + (y as i64).pow(2) < HOLE_Q14 * HOLE_Q14
 }
 
-/// A drag step from the hole, (dx, dy) in Q14 of the radius with y down: the change of the view's shift (seconds; the paper dragged right carries the past under the mark, so right is earlier, 2^MONTH_LOG2 days per hole width) and the factor on the weeks shown (down zooms out: double per hole radius; up halves).
+/// A drag step from the hole, (dx, dy) in Q14 of the radius with y down: the days it moves the view (the paper dragged right carries the past under the mark, so right is earlier, 2^MONTH_LOG2 days per hole width) and the factor on the weeks shown (down zooms out: double per hole radius; up halves).
 pub fn hole_drag(dx: i16, dy: i16) -> (f64, f32) {
-    let shift = -(dx as f64) / (2 * HOLE_Q14) as f64 * ((1 << MONTH_LOG2) as f64 * DAY);
-    (shift, exp2f(dy as f32 / HOLE_Q14 as f32))
+    let days = -(dx as f64) / (2 * HOLE_Q14) as f64 * (1 << MONTH_LOG2) as f64;
+    (days, exp2f(dy as f32 / HOLE_Q14 as f32))
 }
 
-/// A drag step outside the hole: the finger's turn about the centre, `d` turns clockwise (ferros_faces::timer `unwrap`), carries the paper with it, a turn a week; the spiral runs counterclockwise with time, so a clockwise turn brings later times under the mark.
-pub fn turn_drag(d: f64) -> f64 {
-    d * WEEK
+/// A turn's band, radially, in Q14 of the radius, at `turns` weeks on the face: the rim (the radius less the names' ring and its margins, the same share at every size) less the hole, over the turns.
+fn band_q14(turns: f64) -> f64 {
+    let d = 1usize << 10;
+    (rim(d) as f64 / (d >> 1) as f64 * (1 << 14) as f64 - HOLE_Q14 as f64) / turns
 }
 
-/// Where a view settles once the finger lifts (owner, 2026-12-09: "dragging in/out on the dates moves it by a week at a time when you let go, it snaps to the week/bottom or whatever but during the drag ideally it's smooth"): the shift to whole weeks, so the same weekday is under the mark at the same hour as now, and the span to whole weeks, so the hole sits on a spiral line; a span under a week has no geometry (a turn thicker than the rim to the hole), so the nearest whole is at least one.
-pub fn snap(shift: f64, turns: f64) -> (f64, f64) {
+/// A drag step on the dates, from one point to the next (Q14 of the radius, the face's frame), at `turns` weeks on the face, as the paper under the finger moves (owner, 2026-12-09: "in/out-week, left/right-day"): the weeks its radial part moves the view, a band's thickness a week, outward later (a date dragged out to the rim comes under the mark); and the days its turn about the centre moves it, a wedge a day, clockwise later (the spiral runs counterclockwise with time, so the days to the right of the mark come under it).
+pub fn date_drag(from: (i16, i16), to: (i16, i16), turns: f64) -> (f64, f64) {
+    let rho = |(x, y): (i16, i16)| libm::sqrt((x as f64) * (x as f64) + (y as f64) * (y as f64));
+    let weeks = (rho(to) - rho(from)) / band_q14(turns);
+    let days = crate::timer::unwrap(crate::timer::angle(from.0, from.1), crate::timer::angle(to.0, to.1)) * 7.;
+    (weeks, days)
+}
+
+/// Where a drag settles once the finger lifts (owner, 2026-12-09: "dragging in/out on the dates moves it by a week at a time when you let go, it snaps to the week/bottom or whatever but during the drag ideally it's smooth", then "in/out-week, left/right-day"): the view the drag began from moved by its whole weeks and its whole days, each rounded on its own, the sum held to whole days so the same hour is under the mark as now.
+pub fn snap_shift(from: f64, weeks: f64, days: f64) -> f64 {
+    let s = from + libm::round(weeks) * WEEK + libm::round(days) * DAY;
+    libm::round(s / DAY) * DAY
+}
+
+/// The span a zoom settles to: whole weeks, so the hole sits on a spiral line; a span under a week has no geometry (a turn thicker than the rim to the hole), so the nearest whole is at least one.
+pub fn snap_turns(turns: f64) -> f64 {
     let t = libm::round(turns);
-    (libm::round(shift / WEEK) * WEEK, if t < 1. { 1. } else { t })
+    if t < 1. { 1. } else { t }
 }
 
 /// One step of the settle toward `target` for `frames` shown frames (the frame timer on shown frames every post-lift motion runs on: the remaining distance halves a frame, a missed frame counted), on a face `d` pixels across: the view after it, and whether it has landed (both remaining distances under half a pixel: the shift's along the rim, the span's at the innermost turn), on which the caller takes the target exactly.
@@ -548,9 +563,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lift_snaps_to_whole_weeks_and_a_span_of_at_least_one() {
-        assert_eq!(snap(2.6 * WEEK, 3.4), (3. * WEEK, 3.));
-        assert_eq!(snap(-0.4 * WEEK, 0.2), (0., 1.));
+    fn a_lift_snaps_weeks_and_days_each_on_its_own() {
+        // A third of a week in and two fifths of a day round: nothing moves.
+        assert_eq!(snap_shift(0., 0.3, 0.4), 0.);
+        // Most of a week out and most of a day round up: a week and a day later.
+        assert_eq!(snap_shift(0., 0.7, 0.6), WEEK + DAY);
+        // A view kept off whole days lands on them.
+        assert_eq!(snap_shift(0.4 * DAY, -1.2, 2.2), -WEEK + 2. * DAY);
+        assert_eq!(snap_turns(3.4), 3.);
+        assert_eq!(snap_turns(0.2), 1.);
+    }
+
+    #[test]
+    fn a_date_drag_reads_radius_as_weeks_and_turn_as_days() {
+        let band = band_q14(4.);
+        // Straight down from the hole's edge outward by one band: a week later, no days.
+        let from = (0i16, (HOLE_Q14 + 1000) as i16);
+        let to = (0i16, (HOLE_Q14 as f64 + 1000. + band) as i16);
+        let (w, d) = date_drag(from, to, 4.);
+        assert!((w - 1.).abs() < 1e-3 && d.abs() < 1e-9, "{w} {d}");
+        // A seventh of a turn clockwise at the same radius: a day later, no weeks.
+        let r = 10000f64;
+        let a = core::f64::consts::TAU / 7.;
+        let p = |t: f64| ((r * libm::sin(t)) as i16, (-r * libm::cos(t)) as i16);
+        let (w, d) = date_drag(p(core::f64::consts::PI), p(core::f64::consts::PI + a), 4.);
+        assert!(w.abs() < 1e-3 && (d - 1.).abs() < 1e-3, "{w} {d}");
     }
 
     #[test]
