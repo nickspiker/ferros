@@ -4357,7 +4357,11 @@ fn layout_build(width: usize, height: usize) {
     let (ord, n) = front_order();
     let mut layers = [fluor::layout::Layer { x0: 0, y0: 0, x1: 0, y1: 0, opaque: false }; SURFACES];
     for (i, &(k, w)) in ord[..n].iter().enumerate() {
-        layers[i] = fluor::layout::Layer { x0: w.rect.x0, y0: w.rect.y0, x1: w.rect.x1, y1: w.rect.y1, opaque: w.mode & OPAQUE != 0 };
+        // A system window over the whole screen is the only thing on the glass, whatever its pixels say (the owner, 2026-12-08: "mahere is showing between the attest orb and the keyboard"; the attest screen's keyboard was see-through above its top row, the display composed the kist behind it there and the hit map gave the kist those pixels).
+        // Taken as opaque here, the chain ends at it: nothing behind is read, composed or given a pixel's touch, and a see-through pixel of its own is black and nobody's.
+        // The system level is the system's alone (`level_not_theirs`), so no kist's window is ever cut in front of another by this.
+        let alone = w.level == ferros_sys::window::SYSTEM && w.rect == draw::Rect::full(width, height);
+        layers[i] = fluor::layout::Layer { x0: w.rect.x0, y0: w.rect.y0, x1: w.rect.x1, y1: w.rect.y1, opaque: alone || w.mode & OPAQUE != 0 };
         unsafe { ORDER[i] = (k as u8, w.format, w.mode) };
     }
     unsafe { NBANDS = fluor::layout::layout(&layers[..n], width, height, core::slice::from_raw_parts_mut(&raw mut BANDS as *mut Band, 2 * SURFACES + 1)) };
@@ -5769,7 +5773,9 @@ fn full_follow() -> bool {
     // The app in front for the kernel's stop (`FRONT`): read at power + volume down, so it follows every change of the windows, here, where `FULL` does.
     let word = front.and_then(|k| unsafe { (*(&raw const WINS))[k] }.map(|w| ferros_sys::front_word(k, w.generation))).unwrap_or(0);
     FRONT.store(word, Ordering::Release);
-    let f = front.is_some_and(|k| unsafe { (*(&raw const WINS))[k] }.is_some_and(|w| w.full));
+    // No full screen under a system window (the attest screen): the helm stays, its Back the way out of an approve, whatever the app behind asked for (op 43 is the app's own to toggle, and since 2026-12-08 an app keeps running under an approve).
+    let system = unsafe { (*(&raw const WINS)).iter().flatten().any(|w| w.level == ferros_sys::window::SYSTEM && !w.back) };
+    let f = !system && front.is_some_and(|k| unsafe { (*(&raw const WINS))[k] }.is_some_and(|w| w.full));
     unsafe {
         let was = FULL;
         FULL = f;

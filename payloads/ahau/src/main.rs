@@ -934,7 +934,27 @@ impl Ahau {
             }
             return;
         }
-        Front::write_words(window::PORCH + (y0 * self.w * 8) as u64, rows);
+        self.solid_out(window::PORCH + (y0 * self.w * 8) as u64, rows);
+    }
+
+    /// Rows onto the shown surface with nothing see-through in them (the owner, 2026-12-08: "mahere is showing between the attest orb and the keyboard").
+    /// The keyboard draws itself see-through above its top row's outline and in its edges (honeycomb `draw`), which is right for the system keyboard over an app and wrong for the attest screen: a kist's window behind showed thru the crescent over the top row, and the display's hit map gave those pixels to the kist.
+    /// Outside `Mode::Keys` every pixel leaves folded over the screen's own background, front to back: the pixel's light first, the background under it by what the pixel leaves see-through, and the flags gone.
+    /// The buffer is left as drawn, as `present` leaves it for the surround.
+    fn solid_out(&self, off: u64, rows: &[u64]) {
+        let bg = self.bg();
+        let mut off = off;
+        for row in rows.chunks_exact(self.w) {
+            // A row with no see-through pixel (every row above the keyboard, and the keys' insides) goes out as it is.
+            if row.iter().fold(0, |a, p| a | p) >> 49 == 0 {
+                Front::write_words(off, row);
+            } else {
+                for (i, &p) in row.iter().enumerate() {
+                    Front::write64(off + (i * 8) as u64, solid(p, bg));
+                }
+            }
+            off += (self.w * 8) as u64;
+        }
     }
 
     /// The surround's tops of every column (`Keyboard::surround_tops`) for the keyboard's layout and view, worked out again only when they change (a board's rows are presented at every stroke; the tops are some 2¹⁷ hex tests).
@@ -954,7 +974,14 @@ impl Ahau {
     fn put_rows(&self, tb: u64, y0: usize, y1: usize) {
         let rows = &self.surf()[y0 * self.w..y1 * self.w];
         let off = window::PORCH + (y0 * self.w * 8) as u64;
-        if tb == self.back && self.back != 0 { BackS::write_words(off, rows) } else { Front::write_words(off, rows) }
+        if tb == self.back && self.back != 0 {
+            BackS::write_words(off, rows)
+        } else if self.mode == Mode::Keys {
+            Front::write_words(off, rows)
+        } else {
+            // The shown surface of the attest screen: nothing see-through reaches it (`solid_out`).
+            self.solid_out(off, rows)
+        }
     }
 
     /// Rows y0..y1 back from surface `tb` into the buffer, with what the display drew there.
@@ -2552,14 +2579,15 @@ impl Ahau {
             window::show_changed(self.display, self.base, 0, top, self.w as u16, rows, window::INPUT, window::WORKING, (0, top, self.w as u16, rows));
             return;
         }
-        window::show(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::SYSTEM);
+        // Opaque, said to the display: it reads nothing the attest screen covers and gives every pixel's touch to it (`solid_out` keeps the promise).
+        window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::SYSTEM, window::WORKING, (0, 0, self.w as u16, self.h as u16), window::OPAQUE);
     }
 
     /// The entry line's rows alone presented (`window::show_changed`): a blinkey tick changes nothing else, and a whole show republishes the screen in every dither phase (four full-screen publishes, some 33 ms each on the X3, 2026-11-01).
     fn show_entry(&self) {
         let (b, px) = self.entry_at();
         let (y0, y1) = (b - px * 3 / 2, b + px / 2);
-        window::show_changed(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::SYSTEM, window::WORKING, (0, y0 as u16, self.w as u16, (y1 - y0) as u16));
+        window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::SYSTEM, window::WORKING, (0, y0 as u16, self.w as u16, (y1 - y0) as u16), window::OPAQUE);
     }
 
     /// The typed handle gone from memory.
@@ -4436,6 +4464,17 @@ fn board_px(b: &Board, tint: &[[u16; 3]; 64], i: usize) -> u64 {
     let (p, wt, c) = (b.base[i] as i64, b.weight[i] as i64, &tint[b.index[i] as usize]);
     let ch = |c: u16| (p * (one + (wt * (c as i64 - one) >> 14)) >> 14) as u64;
     ch(c[0]) | ch(c[1]) << 16 | ch(c[2]) << 32
+}
+
+/// Working pixel `p` over the opaque background `bg`, front to back: a clear pixel (bit 63) is the background, a partly see-through one (its transparency Q14 in bits 49-62) its own premultiplied light plus the background by that transparency, an opaque one itself; bit 48 (no dither) kept, the transparency gone.
+/// No limit on the sum: each channel is a weighted mean of the pixel's straight value and the background's, so it stays in 16 bits.
+fn solid(p: u64, bg: u64) -> u64 {
+    if p >> 63 != 0 {
+        return bg;
+    }
+    let tr = p >> 49 & 0x3FFF;
+    let ch = |sh: u32| ((p >> sh & 0xFFFF) + ((bg >> sh & 0xFFFF) * tr >> 14)) << sh;
+    (p & 1 << 48) | ch(0) | ch(16) | ch(32)
 }
 
 /// A board pixel's see-through part (`Board::clear`, 0 to 255) as the display's working transparency: Q14 in bits 49-62, or bit 63 when clear through.
