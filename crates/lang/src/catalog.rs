@@ -1064,6 +1064,42 @@ messages! {
     /// One 2 MiB frame of RAM, a cell of the picture.
     DeviceFrame,
     DeviceHeldBy,
+    // ---- the Device page's vault and disk half (2026-12-10): the vault by tenant, the disk as a picture, the plaintext scan. Written by the session that built it and not yet read by a speaker of any language but English. ----
+    /// In place of the view button while the RAM's contents are being read.
+    DeviceReading,
+    /// The section's heading, and the third form of the picture: the vault's disk, each block in its tenant's colour.
+    DeviceVault,
+    DeviceDisk,
+    /// A fact's name, its value a size: how much of the RAM or the disk one pixel of the picture stands for.
+    DevicePixel,
+    DeviceCapacity,
+    /// How many copies the vault keeps of every value: 2, or 1 followed by `DeviceDegraded` while one ring is lost.
+    DeviceCopies,
+    DeviceDegraded,
+    /// The vault's tenants: its own roots and spine; every value kept (sealed, with its index and the blocks not yet reclaimed); the part of a ring the vault has not grown into; RAW video clips; the free part of the clips' area.
+    DeviceSpine,
+    DeviceKept,
+    DeviceUngrown,
+    DeviceClips,
+    DeviceClipsFree,
+    /// The vault's two copies, as places on the disk.
+    DeviceRingA,
+    DeviceRingB,
+    /// A fact's name before a range of block numbers.
+    DeviceBlocks,
+    /// The button that starts the scan of every block for anything not encrypted, and the scan's rows: running, how much was read, that the page does not follow it by itself, and a scan that found nothing.
+    DeviceScan,
+    DeviceScanRunning,
+    DeviceScanned,
+    DeviceScanNote,
+    DeviceScanClean,
+    /// What the scan found: a document not encrypted, a kept value not encrypted, the vault's own table of where the clips lie (which it keeps unencrypted).
+    DeviceFoundBare,
+    DeviceFoundValue,
+    DeviceFoundTable,
+    /// The scan stopped at a block that did not read; the list of finds is cut short for want of memory.
+    DeviceScanFailed,
+    DeviceScanRefused,
 }
 
 /// A message with holes: names (a kist's, a device's, a network's: never translated), words typed (kept as typed), and numbers (in the person's base: a count is written by `num`, a value the caller formats arrives as a `&str` already written in it).

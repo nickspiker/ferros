@@ -8,6 +8,9 @@
 //! And the vault's half, written by the vault process and read by the deck's program:
 //! - `vault`: the vault's census (its disk by tenant, as runs) and the plaintext scan's state and finds, each one complete VSF document.
 //! - `engine` (feature `engine`, the vault process's alone): the census taken from the engine's own bookkeeping, and what the scan makes of a block.
+//!
+//! And what the page itself makes of them, pure so the host tests it:
+//! - `page`: runs laid on the curve as texels (the RAM's and the disk's), how coarse the disk's picture is, the vault's rows, and the run under a finger.
 #![no_std]
 
 extern crate alloc;
@@ -16,6 +19,7 @@ pub mod doc;
 #[cfg(feature = "engine")]
 pub mod engine;
 pub mod hilbert;
+pub mod page;
 pub mod rgb;
 pub mod vault;
 
