@@ -9,7 +9,8 @@ description = "Hardware abstraction layer for ferros — MMIO, UART, framebuffer
 ferros_layout = { path = "../layout" }
 # The 8x16 bitmap font, shared with the glass console.
 ferros_glass = { path = "../glass" }
-vsf = { path = "../../../vsf", default-features = false }
+# Optional: vsf links the `alloc` crate, and the seed (no allocator) links this crate for the UFS driver alone. The modules that read or write VSF ask for it: `ring` (the feature of that name) and `hamt` (`alloc`).
+vsf = { path = "../../../vsf", default-features = false, optional = true }
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 
 [dev-dependencies]
@@ -17,8 +18,10 @@ blake3 = { version = "1", default-features = false, features = ["pure"] }
 ferros-flash = { path = "../../tools/flash", default-features = false }
 
 [features]
-default = ["alloc"]
-alloc = []
+default = ["alloc", "ring"]
+alloc = ["dep:vsf"]
+# ring.rs, the fixed-layout spine and stem entries as VSF documents (tools/install writes them; the specs no longer have a stem). Needs vsf, so an allocator in whatever links it.
+ring = ["dep:vsf"]
 std = ["alloc"]
 # Microsoft OS 2.0 descriptors on the USB device (usb.rs): bcdUSB 2.01, a BOS naming the descriptor set, the set with compatible ID WINUSB, so Windows reaches ferros with no driver installed (docs/FLASHER.md). Off until a device has enumerated with it on Linux and Windows.
 msos = []

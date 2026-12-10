@@ -309,3 +309,94 @@ Seed:
 ```
 
 ---
+
+## As built
+
+Built 2026-12-10, on the host only. **The seed has not run on a device**: every board value in seed/src/board.rs and every hardware step below is unproven.
+
+### What runs
+
+```
+seed/src/main.rs       the entry stub, the self-check, the order of the boot, the jump
+seed/src/cold.rs       the flash, cold: the S2MPU fence, the DMA register, VCC, the link, the GPT
+seed/src/log.rs        lines into the pstore ring, the stage word
+seed/src/board.rs      every board value, one file
+crates/seedcore        the reader: root ring, spine, kernels, furrows (no allocator, host-tested)
+crates/hal ufs.rs      the UFS driver the kernel's cold path uses, linked without its allocator features
+```
+
+0. The bootloader loads the image at G#8008_0000, where the kernel is linked to run. The stub copies the seed to its own link address, G#8408_0000, and runs there with the MMU off, so the kernel can be read straight into the load address.
+1. The self-check: BLAKE3 of the copied image with the signature's 64 bytes taken as zero, Ed25519 over that hash under the built-in key. What `ferros-mkimg seed` signs.
+2. The flash, cold, by the kernel's cold steps (kernel/src/cold_ufs.rs): the S2MPU fence for the UFS pages, the non-coherent DMA bits, VCC on, `full_init`, block 0, the GPT entry named `ferros` on LU 0. The two halves are that partition's length halved, rounded down.
+3. The reader (crates/seedcore `boot`): the root ring at block 0 of a half, the spine at `at` from slot `since`, else at `was` from slot 0, the kernels of the newest spine entry, the choice, the furrows into the load address.
+4. The jump: `br` G#8008_0000 with the device tree in x0, SCTLR as found.
+
+The kernel's signature is checked before a block of it is read: Ed25519 over the 32 bytes of the kernel's BLAKE3 hash, the hash the spine entry carries. The bytes are then read, counted against the size, and hashed against that hash. A kernel is the flat image linked at G#8008_0000, the bytes `ferros-mkimg sign-kernel` hashes.
+
+Every block is read from half 0, and from half 1 only where half 0's copy does not read or does not seal.
+
+### Size
+
+```
+ELF                          280,920 bytes
+.text                         62,384 bytes
+.rodata                        7,680 bytes
+copied by the stub           131,072 bytes (to the start of .bss)
+flat image, .bss included    409,648 bytes
+.bss                         278,576 bytes: the fence table 128 KiB, the UFS buffers 38 KiB, two scratch blocks
+boot image (LZ4, unsigned)    61,440 bytes
+stack                             64 KiB
+```
+
+It links blake3 (pure), ed25519-compact, ferros_seedcore, ferros_hal (and thru it ferros_glass, tatau, ferros_layout). No allocator: the binary has no global allocator and the `alloc` crate is not in its graph.
+
+### What it reports
+
+A stage word at G#FD60_0FD0, and lines in the pstore ring (G#FD3F_F000), both read after a warm reset (tools/husky-pstore.sh). No panel output: the "display" lines above are not built.
+
+```
+G#5EED_00E0   the first instruction ran
+G#5EED_00E1   the copy is done, running at the link address
+G#5EED_0001   Rust entered
+G#5EED_0002   the self-check passed
+G#5EED_0003   the flash answers and the ferros partition is found
+G#5EED_0004   a kernel is in the load address, verified
+G#5EED_0005   the jump
+G#5EED_00F1   SEED INTEGRITY FAILURE
+G#5EED_00F2   STORAGE FAILURE (the line names the step)
+G#5EED_00F3   NO KERNEL TO START (the line names the reason)
+G#5EED_00FF   a panic
+G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0FC0, the address at G#FD60_0FC8
+```
+
+### Where the text above departs from what is built
+
+- "Runs in EL1, caches off": on husky with pKVM disabled the image is entered at EL2. The seed turns the instruction cache on at EL2 as the hv does, and puts SCTLR back before the jump. At EL1 it changes nothing, and no path enters it at EL1 today.
+- "Splash framebuffer at G#E1000000" and every "display" line: nothing is drawn.
+- Execution Flow steps 5 and 6: the signature is checked first, then the bytes are read once, straight into the load address, with no staging copy.
+- Step 7, the "try once" flag: not built. The reader takes the mark as an input and has one seam for it (seedcore `TryOnce`; the seed's `NoMark`). Today every boot reads "untried" and records nothing, so an unproven kernel is started at every boot.
+- A seed built with an all-zero key and signature checks no signature, its own or a kernel's, and says so in its first line. `ferros-mkimg seed` puts the key and the signature in.
+
+### Unproven on a device
+
+- The seed's link address G#8408_0000 and the 64 MiB of room below it for a kernel.
+- That ABL enters an image this small (BOOT.md: a 12 KiB image did not start; `ferros-mkimg --pad`).
+- The stage words' addresses being free.
+- `full_init` with the MMU off and data uncached, and how long it and the kernel's read take against the bootloader's watchdog (about 60 s; the seed does not pet it).
+- The S2MPU fence written by the seed, where the kernel's own is written later by the kernel.
+- The root ring's geometry for the Pro (board.rs has the engine's smallest; ONE-VAULT.md open item 7).
+- An odd partition length (the Pro's is odd): the last block belongs to neither half, and whatever writes the vault must halve it the same way.
+- Nothing on a device writes a vault this seed reads: the genesis writer, the kernel opening the one vault with `open_migrating`, and the kernel stored into it are all unbuilt (ONE-VAULT.md).
+- The kernel started by the seed instead of the hv or ABL: it finds the UFS link up and fenced, which its cold path has not met.
+
+### The order to prove it on the Pro
+
+A development device, unlocked, with the hv gate kept in keys/husky/images to go back to. Each step is a boot image of the seed alone, signed for AVB as tools/husky-cold.sh signs the gate, flashed on the booting slot only: a seed that dies leaves ABL to count down and fall back to the other slot's gate, where the stage word and the pstore lines are read.
+
+0. **The image is entered.** Expect G#5EED_00F3 and the line "no root entry on either half" (the partition holds no such vault yet). Nothing at all, with the stage word unchanged: ABL did not enter the image; pad it. G#5EED_00E0 and no further: the copy or the link address. G#5EED_DEAD: a fault; the two words name it.
+1. **The self-check**, with a seed signed by a development key. G#5EED_00F1 means the signed range and the copied range disagree.
+2. **The flash.** G#5EED_00F2 with the failed step: fence, link (the `full_init` step and NOP status), block 0, the table, the partition. A reset with the stage at 2 and no line: the watchdog, the link too slow uncached.
+3. **A vault to read**: a genesis and a signed kernel stored and activated on the ferros partition's two halves, by a tool not yet written. Expect stage 4, then 5.
+4. **The kernel runs** from the seed's jump. Stage 5 and no kernel line: the kernel's entry after a seed (the link already up, the fence already written).
+5. **The failures**, each made on purpose: a kernel block spoiled on half 0 (the line "bad on half 0, served by half 1"), on both (the kernel before starts), an unsigned kernel (F3, "NOT SIGNED BY THE EXPECTED KEY").
+6. Both slots, then the restart path and the try-once mark once they are designed.

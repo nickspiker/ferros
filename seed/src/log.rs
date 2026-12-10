@@ -1,0 +1,81 @@
+//! The seed's log: lines of text in Android's pstore console ring, where the kernel and the hv write theirs and where a warm reset leaves them (kernel/src/platform.rs `pstore`, `tools/husky-pstore.sh` reads it), and one stage word in the report page.
+//! Nothing is written while the ring has no signature, or with a header that points outside it: the header is another system's to make.
+
+use crate::board;
+use core::ptr::{read_volatile, write_volatile};
+
+/// A piece of a line.
+pub trait Piece {
+    fn put(&self, out: &mut dyn FnMut(u8));
+}
+
+impl Piece for &str {
+    fn put(&self, out: &mut dyn FnMut(u8)) {
+        for &b in self.as_bytes() {
+            out(b);
+        }
+    }
+}
+
+/// A number as `G#` and its hexadecimal digits, no leading zeros.
+pub struct Hex(pub u64);
+
+impl Piece for Hex {
+    fn put(&self, out: &mut dyn FnMut(u8)) {
+        out(b'G');
+        out(b'#');
+        let nibbles = (64 - (self.0 | 1).leading_zeros()).div_ceil(4);
+        for i in (0..nibbles).rev() {
+            out(b"0123456789ABCDEF"[(self.0 >> (4 * i)) as usize & 0xF]);
+        }
+    }
+}
+
+/// Bytes as hexadecimal digits: a hash's first bytes.
+pub struct Bytes<'a>(pub &'a [u8]);
+
+impl Piece for Bytes<'_> {
+    fn put(&self, out: &mut dyn FnMut(u8)) {
+        for &b in self.0 {
+            out(b"0123456789ABCDEF"[(b >> 4) as usize]);
+            out(b"0123456789ABCDEF"[(b & 0xF) as usize]);
+        }
+    }
+}
+
+/// One line into the pstore ring, its pieces in order and a newline.
+pub fn line(pieces: &[&dyn Piece]) {
+    unsafe {
+        if read_volatile(board::PSTORE as *const u32) != 0x4347_4244 {
+            return;
+        }
+        let mut start = read_volatile((board::PSTORE + 4) as *const u32);
+        let mut size = read_volatile((board::PSTORE + 8) as *const u32);
+        // WHY: the header is written by others (the bootloader, Linux, the hv). PROOF: a start or a size past the ring would put these bytes outside the 2 MiB zone, over whatever lies beyond it.
+        if start >= board::PSTORE_ROOM || size > board::PSTORE_ROOM {
+            return;
+        }
+        let mut put = |b: u8| {
+            write_volatile((board::PSTORE + 12 + start as usize) as *mut u8, b);
+            start = if start + 1 >= board::PSTORE_ROOM { 0 } else { start + 1 };
+            if size < board::PSTORE_ROOM {
+                size += 1;
+            }
+        };
+        for p in pieces {
+            p.put(&mut put);
+        }
+        put(b'\n');
+        write_volatile((board::PSTORE + 4) as *mut u32, start);
+        write_volatile((board::PSTORE + 8) as *mut u32, size);
+        core::arch::asm!("dsb sy");
+    }
+}
+
+/// The seed's stage: `G#5EED_00` and the stage number, in the report page. A reset leaves the last one written.
+pub fn stage(n: u8) {
+    unsafe {
+        write_volatile(board::STAGE as *mut u64, 0x5EED_0000 | n as u64);
+        core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) board::STAGE as u64);
+    }
+}

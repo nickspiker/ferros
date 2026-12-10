@@ -56,6 +56,7 @@ pub mod ufs;
 pub mod ufs_cal;
 #[cfg(target_arch = "aarch64")]
 pub mod qtimer;            // aarch64 QTIMER read (moved here from old vsf_mini.rs)
+#[cfg(feature = "ring")]
 pub mod ring;
 #[cfg(target_arch = "aarch64")]
 pub mod gic;

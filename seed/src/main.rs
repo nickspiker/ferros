@@ -1,68 +1,29 @@
-//! Ferros Seed — Trust Anchor
+//! Ferros Seed — Trust Anchor (docs/SEED.md)
 //!
-//! The first code that runs after ABL hands off control. Self-verifies, finds the current kernel via the kernel ring, verifies the kernel, and jumps. Nothing else.
+//! The first ferros code that runs: it verifies itself, brings the flash up cold, finds the newest kernel in the vault, verifies it and jumps. Nothing else.
 //!
-//! No alloc, no interrupts, no USB, no capability system. Sub-second runtime. Linear execution.
+//! No allocator (this binary names no global allocator and links nothing that needs one), no keys beyond the pinned public key, no interrupts, no writes to the flash.
 //!
-//! ## Boot sequence
+//! ## Sequence
 //!
-//! 1. Zero BSS, set up stack
-//! 2. Self-verify: BLAKE3(own binary with sig zeroed) + Ed25519 verify
-//! 3. Scan kernel ring on UFS (8 reads via binary search)
-//! 4. Read kernel binary from UFS to staging area
-//! 5. Verify: BLAKE3(kernel) + Ed25519 verify against ring entry
-//! 6. Cache flush + jump to kernel
+//! 0. The stub: copy the seed from where it was loaded (the kernel's own address) to where it is linked, zero .bss, take the stack.
+//! 1. Self-check: BLAKE3 of the seed's own bytes with the signature zeroed, Ed25519 under the built-in key.
+//! 2. The flash, cold (cold.rs): S2MPU fence, device power, link startup, block 0, the ferros partition from LU 0's GPT.
+//! 3. The reader (ferros_seedcore): root ring, spine, the kernel to start, its furrows into the load address, its size, hash and signature.
+//! 4. The jump: the instruction cache invalidated, the kernel entered at the load address with the device tree in x0, as the bootloader enters it.
 //!
-//! ## Fallback
-//!
-//! If kernel verification fails: try other device at same generation, then decrement generation and repeat. Halt only if all 256 exhausted.
+//! Every step is a line in the pstore ring and a stage word in the report page (log.rs). A failure is a line that names it, then a halt.
+//! None of this has run on a device (docs/SEED.md "As built").
 
 #![no_std]
 #![no_main]
 
-extern crate alloc;
+mod board;
+mod cold;
+mod log;
 
-use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicUsize, Ordering};
-use ferros_layout::{
-    BLOCK_SIZE, KERNEL_RING_BASE, KERNEL_RING_DEPTH, KERNEL_RING_SIZE, SPLASH_FB_BASE,
-};
-
-// ---------------------------------------------------------------------------
-// Bump allocator — pinned to a .bss buffer at startup.
-//
-// The seed needs alloc to use the unified vsf crate (header parsing returns Vec<HeaderField>, section parsing returns Vec<VsfField>, etc). 64 KB is plenty — kernel ring entries are <1 KB each and the seed parses at most a few of them per boot. Static .bss, zero runtime init beyond publishing the base pointer.
-// ---------------------------------------------------------------------------
-
-const HEAP_SIZE: usize = 64 * 1024;
-static mut HEAP_MEM: [u8; HEAP_SIZE] = [0u8; HEAP_SIZE];
-static HEAP_POS: AtomicUsize = AtomicUsize::new(0);
-
-struct BumpAlloc;
-
-unsafe impl GlobalAlloc for BumpAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let base = &raw mut HEAP_MEM as *mut u8;
-        loop {
-            let pos = HEAP_POS.load(Ordering::Relaxed);
-            let aligned = (pos + layout.align() - 1) & !(layout.align() - 1);
-            let new_pos = aligned + layout.size();
-            if new_pos > HEAP_SIZE {
-                return core::ptr::null_mut();
-            }
-            if HEAP_POS
-                .compare_exchange_weak(pos, new_pos, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                return unsafe { base.add(aligned) };
-            }
-        }
-    }
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
-}
-
-#[global_allocator]
-static ALLOC: BumpAlloc = BumpAlloc;
+use ferros_seedcore::{boot, Event, Fail, Halt, Mark, Scratch, Trust, TryOnce, Unread, Watch, Which};
+use log::{line, stage, Bytes, Hex};
 
 // ---------------------------------------------------------------------------
 // Linker symbols
@@ -70,36 +31,29 @@ static ALLOC: BumpAlloc = BumpAlloc;
 
 unsafe extern "C" {
     static _start: u8;
-    static __seed_end: u8;
     static __bss_start: u8;
-    static __bss_end: u8;
-    static __stack_top: u8;
 }
 
 // ---------------------------------------------------------------------------
-// Ed25519 public key (32 bytes, baked at build time)
+// Ed25519 public key (32 bytes): a build input, patched in by ferros-mkimg seed
 // ---------------------------------------------------------------------------
 
 #[unsafe(link_section = ".rodata.pubkey")]
 #[used]
-static PUBKEY: [u8; 32] = [0u8; 32]; // placeholder — patched by mkimg sign
+static PUBKEY: [u8; 32] = [0u8; 32];
 
 // ---------------------------------------------------------------------------
-// Ed25519 signature of seed binary (64 bytes, patched by mkimg sign)
+// Ed25519 signature of the seed (64 bytes): patched in by ferros-mkimg seed; zero on an unsigned development build
 // ---------------------------------------------------------------------------
 
 #[unsafe(link_section = ".rodata.sig")]
 #[used]
-static SEED_SIG: [u8; 64] = [0u8; 64]; // zeroed = unsigned dev build
-
-// ---------------------------------------------------------------------------
-// Boot entry (asm)
-// ---------------------------------------------------------------------------
+static SEED_SIG: [u8; 64] = [0u8; 64];
 
 // ========================================================================
-// PE/COFF header + ARM64 Image header + boot stub
+// PE/COFF header + ARM64 Image header, then the stub
 //
-// ABL (UEFI-based) requires PE/COFF format. Same structure as the kernel. Layout: 0x000: DOS/ARM64 header (MZ + branch + ARM64 Image fields + e_lfanew) 0x040: PE header (PE\0\0 + COFF + Optional + Section table) 0x1000: _entry (page-aligned .text section start)
+// The bootloader wants the ARM64 Image header (and a PE/COFF one behind it), as the kernel carries. The entry is page-aligned at G#1000.
 // ========================================================================
 core::arch::global_asm!(
     ".section .text.boot",
@@ -193,63 +147,93 @@ core::arch::global_asm!(
     "    .short  0",                     // NumberOfLinenumbers
     "    .long   0xE0000020",            // Characteristics
 
-    // ---------- Actual seed entry (page-aligned at RVA 0x1000) ----------
+    // ---------- The stub (page-aligned at RVA 0x1000) ----------
+    // Entered where the image was loaded (the kernel's own address) with the MMU off; linked at SEED_BASE. Everything before the branch to .Lrelocated is PC-relative.
     ".balign 0x1000",
     "_entry:",
-    // Save DTB pointer, mask interrupts
-    "    mov x19, x0",
-    "    msr daifset, #0xF",
-    // Leave MMU + caches ON — ABL sets up identity-mapped page tables that cover DRAM + MMIO. The kernel expects this state on entry. Set up exception vector so crashes are visible
-    "    adr x2, .Lseed_vectors",
-    "    msr vbar_el1, x2",
+    "    msr     daifset, #0xF",
+    "    mov     x19, x0",                  // the device tree, from the bootloader
+    // Stage G#5EED_00E0 in the report page: the first instruction ran.
+    "    movz    x9, #0x0FD0",
+    "    movk    x9, #0xFD60, lsl #16",
+    "    movz    x10, #0x00E0",
+    "    movk    x10, #0x5EED, lsl #16",
+    "    str     x10, [x9]",
+    "    dsb     sy",
+    // Copy [_start, __bss_start) from where it runs to where it is linked: the range the self-check hashes, sixteen bytes a step (both ends are page-aligned).
+    "    adrp    x1, _start",
+    "    add     x1, x1, :lo12:_start",
+    "    ldr     x2, =_start",
+    "    cmp     x1, x2",
+    "    b.eq    2f",
+    "    ldr     x3, =__bss_start",
+    "1:  ldp     x4, x5, [x1], #16",
+    "    stp     x4, x5, [x2], #16",
+    "    cmp     x2, x3",
+    "    b.lo    1b",
+    "    dsb     sy",
+    "    ic      iallu",
+    "    dsb     sy",
     "    isb",
-    // Zero BSS
-    "    adrp x1, __bss_start",
-    "    add  x1, x1, :lo12:__bss_start",
-    "    adrp x2, __bss_end",
-    "    add  x2, x2, :lo12:__bss_end",
-    "0:  cmp x1, x2",
-    "    b.ge 1f",
-    "    str xzr, [x1], #8",
-    "    b 0b",
-    "1:",
-    // Set up stack
-    "    adrp x1, __stack_top",
-    "    add  x1, x1, :lo12:__stack_top",
-    "    mov sp, x1",
-    // Call Rust entry with DTB pointer
-    "    mov x0, x19",
-    "    bl seed_main",
-    // Halt
-    "2:  wfe",
-    "    b 2b",
+    "2:  ldr     x4, =.Lrelocated",
+    "    br      x4",
+    ".Lrelocated:",
+    "    movz    x10, #0x00E1",
+    "    movk    x10, #0x5EED, lsl #16",
+    "    str     x10, [x9]",
+    "    dsb     sy",
+    // The vectors, at whichever level the seed was entered.
+    "    mrs     x20, CurrentEL",
+    "    lsr     x20, x20, #2",
+    "    adr     x2, .Lseed_vectors",
+    "    cmp     x20, #2",
+    "    b.ne    3f",
+    "    msr     vbar_el2, x2",
+    "    b       4f",
+    "3:  msr     vbar_el1, x2",
+    "4:  isb",
+    // Zero .bss, take the stack, enter Rust with the device tree and the level.
+    "    ldr     x1, =__bss_start",
+    "    ldr     x2, =__bss_end",
+    "5:  cmp     x1, x2",
+    "    b.hs    6f",
+    "    str     xzr, [x1], #8",
+    "    b       5b",
+    "6:  ldr     x1, =__stack_top",
+    "    mov     sp, x1",
+    "    mov     x0, x19",
+    "    mov     x1, x20",
+    "    bl      seed_main",
+    "7:  wfe",
+    "    b       7b",
+    ".ltorg",
 
-    // Exception vector table — crash handler fills FB with magenta (G#FF00FF)
+    // Exception vectors: every one ends in the crash stage, G#5EED_DEAD in the report page with the syndrome and the faulting address beside it in the two words below, then a halt.
     ".balign 0x800",
     ".Lseed_vectors:",
-    "    b .Lseed_crash",   // EL1t sync
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // EL1t IRQ
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // EL1t FIQ
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // EL1t SError
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // EL1h sync
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // EL1h IRQ
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // EL1h FIQ
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // EL1h SError
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // Lower sync
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // Lower IRQ
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // Lower FIQ
+    "    b .Lseed_crash",
     ".balign 0x80",
-    "    b .Lseed_crash",   // Lower SError
+    "    b .Lseed_crash",
     ".balign 0x80",
     "    b .Lseed_crash",
     ".balign 0x80",
@@ -259,159 +243,200 @@ core::arch::global_asm!(
     ".balign 0x80",
     "    b .Lseed_crash",
 
-    // Crash handler: fill top 64 rows with magenta (G#FF00FF)
     ".Lseed_crash:",
-    "    movz x8, #0x0000",
-    "    movk x8, #0xE100, lsl #16",  // splash FB base
-    "    movz w9, #0xFF00",
-    "    movk w9, #0xFFFF, lsl #16",  // FFFF_FF00 = magenta-ish
-    "    movz x10, #0x31E0",
-    "    movk x10, #0x1, lsl #16",    // 0x131E0 = 78304 ≈ 1224*64
-    "3:  str  w9, [x8], #4",
-    "    subs x10, x10, #1",
-    "    b.ne 3b",
-    "4:  wfe",
-    "    b 4b",
+    "    movz    x9, #0x0FD0",
+    "    movk    x9, #0xFD60, lsl #16",
+    "    movz    x10, #0xDEAD",
+    "    movk    x10, #0x5EED, lsl #16",
+    "    str     x10, [x9]",
+    "    mrs     x11, CurrentEL",
+    "    cmp     x11, #8",
+    "    b.ne    8f",
+    "    mrs     x12, esr_el2",
+    "    mrs     x13, elr_el2",
+    "    b       9f",
+    "8:  mrs     x12, esr_el1",
+    "    mrs     x13, elr_el1",
+    "9:  stp     x12, x13, [x9, #-16]",
+    "    dsb     sy",
+    "10: wfe",
+    "    b       10b",
 );
 
 // ---------------------------------------------------------------------------
-// Rust entry point
+// Rust entry
 // ---------------------------------------------------------------------------
 
-/// Staging address for kernel binary. 512MB into DRAM, well away from the seed at DRAM_BASE + G#80000 = G#80080000. The kernel uses PC-relative addressing (adrp) so it runs correctly from any DRAM address.
-const KERNEL_STAGE: usize = 0x8200_0000;
+/// The two blocks the reader works in. In .bss: zeroed by the stub, outside the self-check's hash.
+static mut SCRATCH: Scratch = Scratch::new();
 
-/// Seed timing record — written to DRAM for the kernel to read. Located just below KERNEL_STAGE so the kernel read doesn't clobber it.
-const SEED_TIMING_ADDR: usize = 0x81FF_FFE0;
-
-fn qtimer() -> u64 {
-    let val: u64;
-    unsafe { core::arch::asm!("mrs {}, CNTPCT_EL0", out(reg) val) };
-    val
+fn counter() -> u64 {
+    let t: u64;
+    unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) t) };
+    t
 }
 
-fn write_seed_timing(start: u64, end: u64) {
+fn counter_hz() -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+    f
+}
+
+/// SCTLR of the level the seed runs at.
+fn sctlr(el: u64) -> u64 {
+    let v: u64;
     unsafe {
-        let p = SEED_TIMING_ADDR as *mut u64;
-        core::ptr::write_volatile(p, start);
-        core::ptr::write_volatile(p.add(1), end);
-        // Magic: "SEEDTIME"
-        core::ptr::write_volatile(p.add(2), 0x454D_4954_4445_4553);
+        if el == 2 {
+            core::arch::asm!("mrs {}, sctlr_el2", out(reg) v);
+        } else {
+            core::arch::asm!("mrs {}, sctlr_el1", out(reg) v);
+        }
+    }
+    v
+}
+
+/// SCTLR set, and the instruction cache invalidated with it.
+fn set_sctlr(el: u64, v: u64) {
+    unsafe {
+        if el == 2 {
+            core::arch::asm!("msr sctlr_el2, {v}", "ic iallu", "dsb sy", "isb", v = in(reg) v);
+        } else {
+            core::arch::asm!("msr sctlr_el1, {v}", "ic iallu", "dsb sy", "isb", v = in(reg) v);
+        }
+    }
+}
+
+/// SEAM, NOT DESIGNED (docs/ONE-VAULT.md open item 0): the try-once mark on the device.
+/// Nothing is read and nothing is written: every boot reports the active kernel untried and "records" the trial nowhere, so an unproven kernel is started at every boot until it proves itself or is replaced (what the engine documents for a boot path with no mark).
+/// The seed's one write goes here when the owner has decided where the mark lives.
+struct NoMark;
+
+impl TryOnce for NoMark {
+    fn read(&mut self, _: &[u8; 32]) -> Mark {
+        Mark::Untried
+    }
+
+    fn record(&mut self, _: &[u8; 32]) -> Result<(), Unread> {
+        line(&[&"ferros seed: try-once mark NOT BUILT: this trial of an unproven kernel is recorded nowhere"]);
+        Ok(())
+    }
+}
+
+/// What the reader saw, each as a line.
+struct Lines;
+
+impl Watch for Lines {
+    fn note(&mut self, event: Event) {
+        match event {
+            Event::SecondHalfServed(block) => line(&[&"ferros seed: block ", &Hex(block), &" bad on half 0, served by half 1"]),
+            Event::BothHalvesFailed(block) => line(&[&"ferros seed: block ", &Hex(block), &" bad on both halves"]),
+            Event::Root(r) => line(&[&"ferros seed: root entry ", &Hex(r.generation), &": spine of 2^", &Hex(r.ring_log2 as u64), &" at ", &Hex(r.at), &", was ", &Hex(r.was), &", since ", &Hex(r.since)]),
+            Event::SpineHead { residence, was, generation } => line(&[&"ferros seed: spine entry ", &Hex(generation), &" in the residence at ", &Hex(residence), &if was { " (the one before: the current one holds none)" } else { "" }]),
+            Event::Trying(which) => line(&[&"ferros seed: reading ", &name(which)]),
+            Event::Failed(which, fail) => {
+                let (why, n) = fail_words(fail);
+                line(&[&"ferros seed: ", &name(which), &" REFUSED: ", &why, &Hex(n)]);
+            }
+            Event::MarkUnrecorded => line(&[&"ferros seed: the try-once mark could not be recorded"]),
+        }
+    }
+}
+
+fn name(which: Which) -> &'static str {
+    match which {
+        Which::Active => "the active kernel",
+        Which::Before => "the kernel before",
+    }
+}
+
+/// A failure in words, and the number that goes with it (the furrow's index, else 0).
+fn fail_words(fail: Fail) -> (&'static str, u64) {
+    match fail {
+        Fail::SignatureKind => ("its signature is not Ed25519 of 64 bytes ", 0),
+        Fail::Signature => ("NOT SIGNED BY THE EXPECTED KEY ", 0),
+        Fail::Destination => ("longer than the room at the load address ", 0),
+        Fail::RunPastHalf => ("a run past the half ", 0),
+        Fail::Furrow(i) => ("a furrow bad on both halves, index ", i),
+        Fail::Size => ("its furrows do not add up to its size ", 0),
+        Fail::Hash => ("its bytes do not hash to its hash ", 0),
     }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn seed_main(dtb_addr: usize) -> ! {
-    let t_start = qtimer();
-
-    // Self-verify FIRST — before any memory modifications. progress() modifies PROGRESS_X (.data), which is in the hashed range. Stack frames are excluded by hashing only _start..__bss_start.
-    if !self_verify() {
-        error("SEED INTEGRITY FAILURE");
-        halt();
+extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
+    let t0 = counter();
+    stage(1);
+    // The instruction cache on at EL2 with the MMU off, as the hv runs (hv/src/main.rs: fetches straight from DRAM cost tens of microseconds a trap); data stays uncached. Put back as found before the jump. At EL1 nothing is changed: no seed has run there.
+    let found = sctlr(el);
+    if el == 2 {
+        set_sctlr(el, found | 1 << 12);
     }
-    progress(0xFF_00FF00); // green = self-verify passed
-    progress(0xFF_FFFF00); // yellow = proceeding
+    line(&[&"ferros seed: entered at EL", &Hex(el), &", SCTLR as found ", &Hex(found), &", device tree at ", &Hex(dtb as u64)]);
 
-    // ---- Step 2: Init UFS (resume from ABL state) ----
-    let ufs = ferros_hal::ufs::UfsController::resume();
-    progress(0xFF_00FFFF); // cyan = UFS resumed
+    // ---- 1: the seed's own integrity, before anything writes .data ----
+    let public = read_pubkey();
+    match self_verify(&public) {
+        Own::Signed => line(&[&"ferros seed: self-check passed, key ", &Bytes(&public[..8])]),
+        Own::Unsigned => line(&[&"ferros seed: UNSIGNED DEVELOPMENT SEED (no key built in): no signature is checked, its own or a kernel's"]),
+        Own::Bad => halt(0xF1, &[&"ferros seed: SEED INTEGRITY FAILURE"]),
+    }
+    let trust = if public == [0u8; 32] { Trust::Unsigned } else { Trust::Pinned(&public) };
+    stage(2);
 
-    // ---- Step 3: Scan kernel ring ----
-    let found = scan_kernel_ring(&ufs);
-
-    match found {
-        Some(entry) => {
-            progress(0xFF_FF00FF); // magenta = ring entry found
-
-            // ---- Step 4: Read kernel to staging area ----
-            let kernel_size = entry.kernel_size as usize;
-            if kernel_size < 0x1000 || kernel_size > 4 * 1024 * 1024 {
-                error("KERNEL SIZE INVALID");
-                halt();
-            }
-
-            let ufs = ferros_hal::ufs::UfsController::resume();
-            let stage_dst = KERNEL_STAGE as *mut u8;
-            let blocks = (kernel_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-
-            for i in 0..blocks {
-                let lba = entry.kernel_lba + i as u32;
-                let ocs = ufs.read_block(lba);
-                if ocs != 0 {
-                    error("KERNEL READ FAILED");
-                    halt();
-                }
-                let src = ufs.data_buffer();
-                let offset = i * BLOCK_SIZE;
-                let copy_len = core::cmp::min(BLOCK_SIZE, kernel_size - offset);
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src.as_ptr(),
-                        stage_dst.add(offset),
-                        copy_len,
-                    );
-                }
-            }
-
-            progress(0xFF_FF8000); // orange = kernel read complete
-
-            // ---- Step 5: Verify kernel ----
-            let kernel_slice = unsafe {
-                core::slice::from_raw_parts(stage_dst, kernel_size)
+    // ---- 2: the flash, cold ----
+    let mut disk = match cold::bring_up() {
+        Ok(disk) => disk,
+        Err(cold) => {
+            let (why, a, b): (&str, u32, u32) = match cold {
+                cold::Cold::Fence(code) => ("the S2MPU fence failed, code ", code, 0),
+                cold::Cold::Link(step, nop) => ("the link did not come up: failed step and NOP status ", step, nop),
+                cold::Cold::NoAnswer => ("the link is up and block 0 does not read ", 0, 0),
+                cold::Cold::NoTable => ("LU 0 has no partition table this reader takes ", 0, 0),
+                cold::Cold::NoPartition => ("the partition table names no ferros partition ", 0, 0),
+                cold::Cold::Shape => ("the ferros partition is not a range the seed can read ", 0, 0),
             };
-            let hash = blake3::hash(kernel_slice);
-
-            if hash.as_bytes() != &entry.kernel_hash {
-                error("KERNEL HASH MISMATCH");
-                halt();
-            }
-
-            let pubkey = read_pubkey();
-            if pubkey != [0u8; 32] {
-                if !ed25519_verify_key(&entry.kernel_sig, hash.as_bytes(), &pubkey) {
-                    error("KERNEL SIGNATURE INVALID");
-                    halt();
-                }
-            }
-
-            progress(0xFF_0000FF); // blue = verification passed
-
-            // ---- Step 6: Cache flush + jump ---- ABL's MMU + caches are on. Flush staged kernel from D-cache to DRAM, then invalidate I-cache so CPU fetches fresh code.
-            unsafe {
-                let mut addr = KERNEL_STAGE;
-                let end = KERNEL_STAGE + kernel_size;
-                while addr < end {
-                    core::arch::asm!("dc cvau, {}", in(reg) addr);
-                    addr += 64;
-                }
-                core::arch::asm!("dsb ish");
-                addr = KERNEL_STAGE;
-                while addr < end {
-                    core::arch::asm!("ic ivau, {}", in(reg) addr);
-                    addr += 64;
-                }
-                core::arch::asm!("dsb ish");
-                core::arch::asm!("isb");
-            }
-
-            progress(0xFF_FFFFFF); // white = jumping to kernel
-
-            let t_end = qtimer();
-            write_seed_timing(t_start, t_end);
-
-            unsafe {
-                core::arch::asm!(
-                    "br {entry}",
-                    entry = in(reg) KERNEL_STAGE,
-                    in("x0") dtb_addr,
-                    options(noreturn),
-                );
-            }
+            halt(0xF2, &[&"ferros seed: STORAGE FAILURE: ", &why, &Hex(a as u64), &" ", &Hex(b as u64)]);
         }
-        None => {
-            error("NO VALID KERNEL FOUND");
-            halt();
+    };
+    stage(3);
+
+    // ---- 3: the kernel, from the vault into the load address ----
+    // The room: from the load address up to the seed itself. A kernel longer than it is refused by the reader, never cut.
+    let room = &raw const _start as usize - board::LOAD;
+    let destination = unsafe { core::slice::from_raw_parts_mut(board::LOAD as *mut u8, room) };
+    let scratch = unsafe { &mut *(&raw mut SCRATCH) };
+    let start = match boot(&mut disk, board::ROOT_GEOMETRY, trust, &mut NoMark, scratch, destination, &mut Lines) {
+        Ok(start) => start,
+        Err(reason) => {
+            let (why, n): (&str, u64) = match reason {
+                Halt::RootRingPastHalf => ("the root ring is longer than a half of the partition ", 0),
+                Halt::NoRoot => ("no root entry on either half: not a vault of this board's geometry ", 0),
+                Halt::NoSpine => ("no spine entry in either residence the root names ", 0),
+                Halt::NoKernel => ("the vault places no kernel ", 0),
+                Halt::Kernel(_, fail) => fail_words(fail),
+            };
+            let which = if let Halt::Kernel(w, _) = reason { name(w) } else { "" };
+            halt(0xF3, &[&"ferros seed: NO KERNEL TO START: ", &which, &" ", &why, &Hex(n)]);
         }
+    };
+    stage(4);
+    let ms = (counter() - t0) * 1000 / counter_hz();
+    line(&[&"ferros seed: starting ", &name(start.which), &" ", &Bytes(&start.hash[..8]), &", ", &Hex(start.size), &" bytes, spine entry ", &Hex(start.spine_generation), &", root entry ", &Hex(start.root_generation), &", after ms ", &Hex(ms)]);
+
+    // ---- 4: the jump ----
+    // The MMU is off, so the kernel's bytes are in DRAM already; the instruction cache may hold what ran at the load address before (the seed's own first instructions), so it is invalidated, by the write that puts SCTLR back as it was found.
+    set_sctlr(el, found);
+    stage(5);
+    unsafe {
+        core::arch::asm!(
+            "br {entry}",
+            entry = in(reg) board::LOAD,
+            in("x0") dtb,
+            in("x1") 0usize,
+            in("x2") 0usize,
+            in("x3") 0usize,
+            options(noreturn),
+        );
     }
 }
 
@@ -419,200 +444,53 @@ extern "C" fn seed_main(dtb_addr: usize) -> ! {
 // Self-verification
 // ---------------------------------------------------------------------------
 
-/// Read PUBKEY from memory via volatile — prevents the compiler from constant-folding the [0u8; 32] initializer (mkimg patches the bytes).
+/// The built-in key, read thru a volatile read: the compiler must not fold the zero initializer, since ferros-mkimg patches the bytes after the link.
 fn read_pubkey() -> [u8; 32] {
-    unsafe { core::ptr::read_volatile(&raw const PUBKEY as *const [u8; 32]) }
+    unsafe { core::ptr::read_volatile(&raw const PUBKEY) }
 }
 
-/// Verify seed's own integrity: BLAKE3 hash with signature zeroed, then Ed25519 verify against embedded public key.
-///
-/// Hashes _start..__bss_start (file-backed data only). This excludes BSS and stack, which are modified at runtime before this runs. MUST be called before any .data modifications (e.g. progress()).
-fn self_verify() -> bool {
+enum Own {
+    Signed,
+    /// Signature and key both all zero: an unsigned development build.
+    Unsigned,
+    Bad,
+}
+
+/// The seed's own integrity: BLAKE3 of `_start..__bss_start` (the bytes the stub copied: no .bss, no stack) with the signature's 64 bytes taken as zero, and the Ed25519 signature over that hash under the built-in key. What ferros-mkimg `seed` signs.
+/// Run before anything writes .data.
+fn self_verify(public: &[u8; 32]) -> Own {
     let start = &raw const _start as usize;
-    let end = &raw const __bss_start as usize;
-    let sig_off = SEED_SIG.as_ptr() as usize - start;
-    let size = end - start;
-
-    if size < 256 || sig_off + 64 > size {
-        return false;
-    }
-
-    let binary = unsafe { core::slice::from_raw_parts(start as *const u8, size) };
-
-    // Hash with signature region zeroed
+    let size = &raw const __bss_start as usize - start;
+    // The signature lies in .rodata, inside the range, by the linker script.
+    let at = (&raw const SEED_SIG) as usize - start;
+    let own = unsafe { core::slice::from_raw_parts(start as *const u8, size) };
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&binary[..sig_off]);
+    hasher.update(&own[..at]);
     hasher.update(&[0u8; 64]);
-    hasher.update(&binary[sig_off + 64..]);
+    hasher.update(&own[at + 64..]);
     let hash = hasher.finalize();
-
-    // Read sig and pubkey from memory (not the static — compiler may fold it)
-    let sig_bytes = &binary[sig_off..sig_off + 64];
-    let pubkey = read_pubkey();
-
-    // Dev build: all-zero signature + pubkey = skip verification
-    if sig_bytes == &[0u8; 64] && pubkey == [0u8; 32] {
-        return true;
+    let signature = &own[at..at + 64];
+    if signature == [0u8; 64] && *public == [0u8; 32] {
+        return Own::Unsigned;
     }
-
-    ed25519_verify_key(sig_bytes, hash.as_bytes(), &pubkey)
+    let (Ok(key), Ok(signature)) = (ed25519_compact::PublicKey::from_slice(public), ed25519_compact::Signature::from_slice(signature)) else { return Own::Bad };
+    if key.verify(hash.as_bytes(), &signature).is_ok() { Own::Signed } else { Own::Bad }
 }
 
 // ---------------------------------------------------------------------------
-// Ed25519 verification
+// Halt
 // ---------------------------------------------------------------------------
 
-fn ed25519_verify_key(sig_bytes: &[u8], message: &[u8], pubkey: &[u8; 32]) -> bool {
-    let pk = match ed25519_compact::PublicKey::from_slice(pubkey) {
-        Ok(pk) => pk,
-        Err(_) => return false,
-    };
-    let sig = match ed25519_compact::Signature::from_slice(sig_bytes) {
-        Ok(sig) => sig,
-        Err(_) => return false,
-    };
-    pk.verify(message, &sig).is_ok()
-}
-
-// ---------------------------------------------------------------------------
-// Kernel ring entry
-// ---------------------------------------------------------------------------
-
-// Kernel ring entries are decoded via `ferros_hal::ring::KernelRingEntry`. The same VSF document format is shared between writer (ferros_kernel) and reader (this seed), and the actual decode/hp-verify logic lives in ferros_hal so there's exactly one impl.
-use ferros_hal::ring::KernelRingEntry;
-
-/// Read just the generation field at a kernel ring position. Returns 0 on any error.
-fn read_generation(ufs: &ferros_hal::ufs::UfsController, pos: u32) -> u64 {
-    let lba = KERNEL_RING_BASE + pos;
-    if ufs.read_block(lba) != 0 {
-        return 0;
-    }
-    KernelRingEntry::from_block(ufs.data_buffer()).map(|e| e.generation).unwrap_or(0)
-}
-
-// ---------------------------------------------------------------------------
-// Kernel ring scan
-// ---------------------------------------------------------------------------
-
-fn scan_kernel_ring(ufs: &ferros_hal::ufs::UfsController) -> Option<KernelRingEntry> {
-    let mut lo: u32 = 0;
-    let mut size: u32 = KERNEL_RING_SIZE;
-
-    for _ in 0..KERNEL_RING_DEPTH {
-        let half = size >> 1;
-        let mid = (lo + half) % KERNEL_RING_SIZE;
-        let gen_lo = read_generation(ufs, lo);
-        let gen_mid = read_generation(ufs, mid);
-
-        if gen_mid > gen_lo {
-            lo = mid;
-        }
-        size = half;
-    }
-
-    let ufs_gen = read_generation(ufs, lo);
-    if ufs_gen == 0 {
-        return None;
-    }
-
-    let lba = KERNEL_RING_BASE + lo;
-    if ufs.read_block(lba) != 0 {
-        return None;
-    }
-    KernelRingEntry::from_block(ufs.data_buffer())
-}
-
-// ---------------------------------------------------------------------------
-// Progress display
-// ---------------------------------------------------------------------------
-
-/// Write a colored dot (16x16 px) at the next progress slot on the splash FB. Row 100, spaced 20px apart — visible below ABL's yellow bar. Flushes D-cache so the DPU sees the write immediately.
-static mut PROGRESS_X: usize = 16;
-fn progress(color: u32) {
-    let fb = SPLASH_FB_BASE as *mut u32;
-    let stride = 1224;
-    let base_row = 100;
-    let x0 = unsafe { PROGRESS_X };
-
-    for y in 0..16 {
-        for x in 0..16 {
-            unsafe {
-                let addr = fb.add((base_row + y) * stride + x0 + x);
-                core::ptr::write_volatile(addr, color);
-            }
-        }
-    }
-
-    // Flush the written cache lines so DPU sees them
-    unsafe {
-        for y in 0..16 {
-            let line_addr = fb as usize + ((base_row + y) * stride + x0) * 4;
-            core::arch::asm!("dc cvau, {}", in(reg) line_addr);
-        }
-        core::arch::asm!("dsb ish");
-    }
-
-    unsafe { PROGRESS_X += 20; }
-}
-
-// ---------------------------------------------------------------------------
-// Error display and halt
-// ---------------------------------------------------------------------------
-
-/// Color-coded error bar on splash FB (rows 0-63, full width).
-fn error(msg: &str) {
-    let b0 = msg.as_bytes().get(0).copied().unwrap_or(0);
-    let b7 = msg.as_bytes().get(7).copied().unwrap_or(0);
-    let b9 = msg.as_bytes().get(9).copied().unwrap_or(0);
-    let color: u32 = match b0 {
-        b'S' => 0xFF_400000, // SEED INTEGRITY = red
-        b'N' => 0xFF_FF8000, // NO VALID KERNEL = orange
-        b'K' => match (b7, b9) {
-            (b'S', b'Z') => 0xFF_FFFF00, // KERNEL SIZE = yellow
-            (b'S', b'G') => 0xFF_00FFFF, // KERNEL SIGNATURE = cyan
-            (b'R', _)    => 0xFF_800080, // KERNEL READ = purple
-            (b'H', _)    => 0xFF_0000FF, // KERNEL HASH = blue
-            _            => 0xFF_FFFFFF,
-        }
-        _ => 0xFF_FFFFFF,
-    };
-
-    let fb = SPLASH_FB_BASE as *mut u32;
-    let stride = 1224;
-    for y in 0..64 {
-        for x in 0..stride {
-            unsafe {
-                core::ptr::write_volatile(fb.add(y * stride + x), color);
-            }
-        }
-    }
-
-    // Flush error bar to display
-    unsafe {
-        for y in 0..64 {
-            let mut addr = fb as usize + y * stride * 4;
-            let end = addr + stride * 4;
-            while addr < end {
-                core::arch::asm!("dc cvau, {}", in(reg) addr);
-                addr += 64;
-            }
-        }
-        core::arch::asm!("dsb ish");
-    }
-}
-
-fn halt() -> ! {
+/// The end of a boot that starts nothing: the reason as a line, the stage, and a wait the watchdog ends with a warm reset (which leaves both for the next boot to read).
+fn halt(code: u8, pieces: &[&dyn log::Piece]) -> ! {
+    line(pieces);
+    stage(code);
     loop {
-        unsafe { core::arch::asm!("wfe"); }
+        unsafe { core::arch::asm!("wfe") };
     }
 }
-
-// ---------------------------------------------------------------------------
-// Panic handler
-// ---------------------------------------------------------------------------
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    error("SEED PANIC");
-    halt();
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    halt(0xFF, &[&"ferros seed: PANIC"]);
 }

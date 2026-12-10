@@ -3,16 +3,16 @@ name = "ferros_seed"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Ferros trust anchor — self-verify, find kernel, verify kernel, jump"
+description = "Ferros trust anchor — self-verify, bring the flash up cold, find the kernel in the vault, verify it, jump (docs/SEED.md)"
 
 [[bin]]
 name = "ferros_seed"
 path = "src/main.rs"
 
 [dependencies]
-ferros_layout = { path = "../crates/layout" }
+# The reader: root ring, spine, kernel, hash and signature. No allocator, host-tested.
+ferros_seedcore = { path = "../crates/seedcore" }
+# The UFS driver alone (ufs.rs, ufs_cal.rs, mmio.rs). No features: with none, ferros_hal links no vsf and so no `alloc` crate, and this binary names no global allocator, so anything beneath it that did link `alloc` would stop the link.
 ferros_hal = { path = "../crates/hal", default-features = false }
-vsf = { path = "../../vsf", default-features = false }
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 ed25519-compact = { version = "2", default-features = false }
-ihi = { version = "0.0.3", default-features = false }

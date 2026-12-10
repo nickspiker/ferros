@@ -89,7 +89,7 @@ dependencies = [
  "blake3",
  "ferros_glyphs",
  "honeycomb",
- "ihi 0.0.49",
+ "ihi",
  "libm",
  "unicode-normalization",
  "vsf 0.11.2",
@@ -911,7 +911,7 @@ dependencies = [
  "ferros_lang",
  "ferros_sys",
  "honeycomb",
- "ihi 0.0.49",
+ "ihi",
  "libm",
  "tapuwae",
  "tatau",
@@ -1890,7 +1890,7 @@ dependencies = [
  "ferros_tz",
  "ferros_vault",
  "fontdue",
- "ihi 0.0.49",
+ "ihi",
  "manifestus",
  "sha2",
  "tatau",
@@ -1975,9 +1975,7 @@ dependencies = [
  "blake3",
  "ed25519-compact",
  "ferros_hal",
- "ferros_layout",
- "ihi 0.0.3",
- "vsf 0.11.2",
+ "ferros_seedcore",
 ]
 
 [[package]]
@@ -2119,7 +2117,7 @@ dependencies = [
  "fips205",
  "fn-dsa",
  "fn-dsa-vrfy",
- "ihi 0.0.49",
+ "ihi",
  "num-bigint 0.4.6",
  "rand",
  "rand_chacha",
@@ -2681,19 +2679,6 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
-]
-
-[[package]]
-name = "ihi"
-version = "0.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78a8e5fe4e5a7e668507a78f0879d8d736ac4e984164d0eddfc71594feda2d7"
-dependencies = [
- "blake3",
- "i256",
- "sha2",
- "sha3",
- "spirix",
 ]
 
 [[package]]
@@ -3390,7 +3375,7 @@ dependencies = [
  "fgtw",
  "fips205",
  "fn-dsa",
- "ihi 0.0.49",
+ "ihi",
  "poly1305 0.8.0",
  "rand_chacha",
  "rand_core",
@@ -3946,17 +3931,6 @@ name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-
-[[package]]
-name = "spirix"
-version = "0.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bd4885b4680357e1b9806ba231e91a32efd934406092c8db1307969505be99d"
-dependencies = [
- "i256",
- "num-integer",
- "num-traits",
-]
 
 [[package]]
 name = "spki"
