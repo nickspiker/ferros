@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "the room sets it",
         // ---- Developer ----
         Msg::TemporalDither => "temporal dither",
+        Msg::SmoothCircleEdges => "smooth circle edges",
         Msg::LightScope => "light scope",
         Msg::ScopeRed => "red",
         Msg::ScopeVisible => "visible",

@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "ang silid ang nagtatakda nito",
         // ---- Developer ----
         Msg::TemporalDither => "temporal dither",
+        Msg::SmoothCircleEdges => "makinis na gilid ng bilog",
         Msg::LightScope => "light scope",
         Msg::ScopeRed => "pula",
         Msg::ScopeVisible => "nakikita",

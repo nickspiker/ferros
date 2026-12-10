@@ -23,6 +23,7 @@ One spec VSF document in the vault under the key `device` (ferros_kernel `settin
 | `labels` | unsigned | 0 off, 1 on | 0 |
 | `brightness` | unsigned | 32nds of a stop below the brightest white, 0-255 (whole stops 0-8 until 2026-11-08) | 2 |
 | `dither` | unsigned | 0 spatial and temporal, 1 spatial only | 0 |
+| `circle_edges` | unsigned | preference 8: 0 smooth (the smoothstep across the circles' one-pixel ring), 1 linear (fluor's ramp in the squared distance); the mark "Smooth circle edges" on the Appearance page under "Temporal dither" (owner, 2026-12-09; docs/PUCK-LAYERS.md) | 0 |
 | `theme` | unsigned | an index into ferros_sys::theme::THEMES | 0 |
 | `prox_wake` | unsigned | 0 off, 1 on | 0 |
 | `scope` | unsigned | 0 off, 1-6 the light scope's channel | 0 |

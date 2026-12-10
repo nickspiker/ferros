@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "căn phòng quyết định",
         // ---- Developer ----
         Msg::TemporalDither => "dither theo thời gian",
+        Msg::SmoothCircleEdges => "viền tròn mịn",
         Msg::LightScope => "máy soi ánh sáng",
         Msg::ScopeRed => "đỏ",
         Msg::ScopeVisible => "khả kiến",

@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "oda belirler",
         // ---- Developer ----
         Msg::TemporalDither => "zamansal dither",
+        Msg::SmoothCircleEdges => "yumuşak daire kenarları",
         Msg::LightScope => "ışık skopu",
         Msg::ScopeRed => "kırmızı",
         Msg::ScopeVisible => "görünür",

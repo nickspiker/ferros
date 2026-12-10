@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "der Raum bestimmt sie",
         // ---- Developer ----
         Msg::TemporalDither => "zeitliches Dithering",
+        Msg::SmoothCircleEdges => "weiche Kreisränder",
         Msg::LightScope => "Lichtsonde",
         Msg::ScopeRed => "Rot",
         Msg::ScopeVisible => "sichtbar",

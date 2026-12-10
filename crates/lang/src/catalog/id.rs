@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "ruangan yang mengaturnya",
         // ---- Developer ----
         Msg::TemporalDither => "dither temporal",
+        Msg::SmoothCircleEdges => "tepi lingkaran halus",
         Msg::LightScope => "pengamat cahaya",
         Msg::ScopeRed => "merah",
         Msg::ScopeVisible => "tampak",

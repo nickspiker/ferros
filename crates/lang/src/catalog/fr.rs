@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "la pièce la règle",
         // ---- Developer ----
         Msg::TemporalDither => "tramage temporel",
+        Msg::SmoothCircleEdges => "bords de cercle lisses",
         Msg::LightScope => "sonde de lumière",
         Msg::ScopeRed => "rouge",
         Msg::ScopeVisible => "visible",

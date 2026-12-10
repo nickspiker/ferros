@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "कमरा इसे तय करता है",
         // ---- Developer ----
         Msg::TemporalDither => "टेम्पोरल डिदर",
+        Msg::SmoothCircleEdges => "चिकने वृत्त किनारे",
         Msg::LightScope => "रोशनी स्कोप",
         Msg::ScopeRed => "लाल",
         Msg::ScopeVisible => "दृश्य",

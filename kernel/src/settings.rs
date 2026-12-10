@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use vsf::schema::{SectionBuilder, SectionSchema, TypeConstraint};
 use vsf::VsfType;
 
-use crate::process::{PREF_BRIGHTNESS, PREF_DITHER, PREF_DND, PREF_LABELS, PREF_LAYOUT, PREF_PROX_WAKE, PREF_RADIOS_BEFORE, PREF_RADIOS_OFF, PREF_SCALE, PREF_SCOPE, PREF_SOUND, PREF_THEME, PREF_TORCH_DUTY, PREF_TORCH_LEVEL, PREF_TORCH_STROBE, PREF_TORCH_TIMEOUT, PREF_UNLOCK_AT_BOOT, PREF_VOLUME, PREF_HELM, PREF_WHITE};
+use crate::process::{PREF_BRIGHTNESS, PREF_DITHER, PREF_DND, PREF_EDGES, PREF_LABELS, PREF_LAYOUT, PREF_PROX_WAKE, PREF_RADIOS_BEFORE, PREF_RADIOS_OFF, PREF_SCALE, PREF_SCOPE, PREF_SOUND, PREF_THEME, PREF_TORCH_DUTY, PREF_TORCH_LEVEL, PREF_TORCH_STROBE, PREF_TORCH_TIMEOUT, PREF_UNLOCK_AT_BOOT, PREF_VOLUME, PREF_HELM, PREF_WHITE};
 
 /// The vault key and the section name.
 pub const KEY: &str = "device";
@@ -13,11 +13,12 @@ const SECTION: &str = "device";
 
 /// Each kept preference: its field name and its index in the preferences block. The screen's on/off (preference 2) is not kept: it is the power key's, every boot starts lit. Do not disturb is the identity's as its service last wrote it (`dnd_identity`, as `language_identity`), never read back into the identity.
 /// The number base is not among them: preference 0 is the base in effect, and the document keeps this device's own and the identity's (`BASE`, base.rs).
-pub const FIELDS: [(&str, usize); 20] = [
+pub const FIELDS: [(&str, usize); 21] = [
     ("labels", PREF_LABELS),
     ("brightness", PREF_BRIGHTNESS),
     ("white", PREF_WHITE),
     ("dither", PREF_DITHER),
+    ("circle_edges", PREF_EDGES),
     ("theme", PREF_THEME),
     ("prox_wake", PREF_PROX_WAKE),
     ("scope", PREF_SCOPE),
@@ -41,7 +42,7 @@ const BASE_FOLLOW: &str = "base_follow";
 const BASE_IDENTITY: &str = "base_identity";
 /// The time zone: seconds east of UTC.
 const TZ: &str = "tz";
-/// What this device starts into (owner, 2026-11-21: "Start into: ferros / Android"; docs/BOOT.md "Android only by the identity's choice"): 0 ferros (the default), 1 Android, the attested identity's standing choice. Kept here and in the kernel alone, never in the preferences block: until the same day it was preference 8, which the kernel still writes as slot 0's surface generation for a display from before 2026-11-12 (process.rs `PREF_SURFACES`), so a window's generation became "Android" in the document and the 8a started into Android unasked (measured: b297-b299).
+/// What this device starts into (owner, 2026-11-21: "Start into: ferros / Android"; docs/BOOT.md "Android only by the identity's choice"): 0 ferros (the default), 1 Android, the attested identity's standing choice. Kept here and in the kernel alone, never in the preferences block: until the same day it was preference 8, which the kernel then still wrote as slot 0's surface generation for a display from before 2026-11-12, so a window's generation became "Android" in the document and the 8a started into Android unasked (measured: b297-b299). The kernel stopped writing those bytes on 2026-12-09, and byte 8 is now the circles' edges (process.rs `PREF_EDGES`), kept by its own name.
 const START_INTO: &str = "start_into";
 /// The setting in effect (`START_INTO`): set from the document at boot, by SYS_UNLOCK op 13 (the Settings page; Android only while a person is present on a device that allows it) and by `diag "start into ..."`; read by the service loop after the attest of a boot nobody answered (service.rs `START_INTO`).
 pub static START_ANDROID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

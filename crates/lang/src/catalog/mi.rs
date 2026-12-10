@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "mā te rūma e whakarite",
         // ---- Developer ----
         Msg::TemporalDither => "dither ā-wā",
+        Msg::SmoothCircleEdges => "ngā tapa porowhita māeneene",
         Msg::LightScope => "tirohanga rama",
         Msg::ScopeRed => "whero",
         Msg::ScopeVisible => "kitea",

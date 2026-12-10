@@ -1250,6 +1250,8 @@ enum Choice {
     BaseFollow,
     Labels,
     Dither,
+    /// The circles' edges, smooth or linear (PREF_EDGES).
+    Edges,
     /// The display's hit map in every fourth frame (Developer; display op 58).
     HitMap,
     /// The display's frame counter in the console's USB circle (Developer; display op 72).
@@ -4654,6 +4656,9 @@ impl Map {
                 // The temporal dither, from Developer (owner, 2026-11-12: the brightness page is where "brightness, theme, other look related items" go): checked, the four phases flip at rest; unchecked, spatial alone and the panel rests (DISPLAY-POWER.md: the flips cost nothing measurable with the 10 Hz floor).
                 let spatial = ferros_sys::pref(ferros_sys::PREF_DITHER) == 1;
                 mark(self, b, &mut y, 50, tr(Msg::TemporalDither), !spatial, Some(Choice::Dither));
+                // The circles' edges (owner, 2026-12-09: "Needs a toggle. I need to see the two but you're probably right"; docs/PUCK-LAYERS.md): checked, the smoothstep across the one-pixel ring (the default); unchecked, fluor's linear ramp.
+                let linear = ferros_sys::pref(ferros_sys::PREF_EDGES) == 1;
+                mark(self, b, &mut y, 50, tr(Msg::SmoothCircleEdges), !linear, Some(Choice::Edges));
             }
             "units" => {
                 // Whose choice rules (2026-11-22, as the language: settings flow identity to device only): the identity's, the same on all the person's devices that follow it, or this device's own. A kernel from before SYS_BASE has no such choice and shows none.
@@ -7730,6 +7735,7 @@ impl Map {
                     Some(Choice::TorchOn) => quick::torch_ask(Some(if quick::torch_now().is_some_and(|l| l > 0) { 0 } else { ferros_sys::torch::level() })),
                     Some(Choice::Theme(i)) => set(self, ferros_sys::PREF_THEME, i),
                     Some(Choice::Dither) => set(self, ferros_sys::PREF_DITHER, (ferros_sys::pref(ferros_sys::PREF_DITHER) != 1) as u8),
+                    Some(Choice::Edges) => set(self, ferros_sys::PREF_EDGES, (ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u8),
                     Some(Choice::HitMap) => self.hit_view_toggle(),
                     Some(Choice::FrameCounter) => self.frames_toggle(),
                     Some(Choice::Channel(c)) => self.channel_toggle(c),

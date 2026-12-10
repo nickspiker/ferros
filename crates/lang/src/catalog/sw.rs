@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "chumba kinaiweka",
         // ---- Developer ----
         Msg::TemporalDither => "dither ya muda",
+        Msg::SmoothCircleEdges => "kingo laini za duara",
         Msg::LightScope => "kipima mwanga",
         Msg::ScopeRed => "nyekundu",
         Msg::ScopeVisible => "inayoonekana",

@@ -429,6 +429,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::RoomSetsIt => "её задаёт комната",
         // ---- Developer ----
         Msg::TemporalDither => "временной дизеринг",
+        Msg::SmoothCircleEdges => "плавные края кругов",
         Msg::LightScope => "осциллограф света",
         Msg::ScopeRed => "красный",
         Msg::ScopeVisible => "видимый",
