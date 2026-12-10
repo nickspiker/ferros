@@ -170,10 +170,16 @@ Stored together with a flash of the matching kernel (Claude memories/stored_caps
 
 Owner, 2026-11-18: "Delete the old clock, yes. none of that business. ferros settings, kists and pucks, that's it." The display's own clock face (icon G#80) and light scope (icon G#82) are gone, with the focus op (25) they took, the gravity turn they followed and payloads/focustest; a circle on the deck is the settings circle, a kist, or a puck. The console's corner clock writes its time with `time_text`. The light scope's data path (the sensors' 16 kHz stream by preference 7, SYS_LIGHT, the Developer page's channel) stays for a scope puck.
 
+## A dragged puck at the panel's rate
+
+Owner, 2026-12-09, on the calendar at about 12 frames a second under a finger: "there's a ferros bug. when the finger is down, it should run at 120, not 10." The display put a puck's new square on the glass only at its 10 Hz dither flip, so no puck could move faster than that under a finger, however fast it drew (the calendar's paint went four times faster on the host and the glass did not change). Now the display flips at once, not at the next tenth of a second, when a puck on the glass with a finger on it (op 90, from the down to the lift) or in motion a finger started has a square newer than the one the last flip showed (display puck.rs `quick`, `flipped`; main.rs `flip_due`). The flip is the existing one: decided at the pass's top with the next phase clean, the puck's box drawn into that phase in the same pass before the present, so a phase never shows before its box is in it (the failure of akita's panel-rate flips, 2026-11-08). The motion after the lift is the puck's to say: WATCH's `wants` bit 1 (`call::MOVING`, ferros_puck::rt `moving`), set while its picture moves from a finger's gesture and cleared when it rests, so the deck goes back to 10 Hz; a puck that never sets it (the clock, whose rings move on every frame) is never held at the panel's rate. The calendar sets it from a drag's down to its settle's landing. A display without this ignores the bit; a puck without it gets the panel's rate only while the finger is down.
+
+Measured on a device by one line the display keeps in the flash log at each puck drag's lift ("display: a puck drag, A#n frames shown in A#t ms, A#r a second; A#b puck boxes, A#u us each"; read with `ferros-bridge log kept`), a line a gesture, never a line a frame. On NEON a puck's box is a clipped replay of the scene (2 to 5 ms measured for boxes of 97k to 200k pixels, Claude memories/display_frame_costs.md), so a large circle may fall short of 120 until its box is composed on the GPU; the line says by how much.
+
 ## Not built
 
 - A puck mid-hand-over when the display restarts waits for an answer that never comes, and needs a restart itself (the development loop only: kill it, restart the map).
-- Frames for a moving puck come only with the 10 Hz temporal flips; with temporal dithering off, a `FRAMES` puck is drawn only when its view changes.
+- Frames for a moving puck come only with the 10 Hz temporal flips, but for a puck under a finger or in the motion one started (below, "A dragged puck at the panel's rate"); with temporal dithering off, a `FRAMES` puck is drawn only when its view changes.
 - A puck's square sampled bilinear only: a circle much smaller than its square while a pinch outruns the puck aliases until the next square.
 - A doorbell on a sensor sample (the compass waits the sample period while shown).
 - A picked place, and LOCATION.md's passive `place` right.

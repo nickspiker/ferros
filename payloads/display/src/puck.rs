@@ -61,6 +61,9 @@ struct Entry {
     view_n: u32,
     /// Asked for every shown frame (`call::FRAMES`).
     frames: bool,
+    /// A finger on it (op 90, from its down to its lift), or its own say that its picture is in motion a finger started (`call::MOVING`): its new squares are shown at the next panel frame (`quick`).
+    finger: bool,
+    moving: bool,
     /// Taps not yet heard: (x, y) Q14 of the radius in the face's frame.
     taps: [(i16, i16); call::TAPS],
     ntaps: usize,
@@ -71,7 +74,7 @@ struct Entry {
     held: Option<[u8; 32]>,
 }
 
-const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None };
+const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None };
 static mut ENTRIES: [Entry; N] = [FREE; N];
 /// The deck's binding: icon `PUCK0 + j` is the puck with identity `BOUND[j]` (zeros: none).
 static mut BOUND: [[u8; 64]; N] = [[0; 64]; N];
@@ -240,6 +243,7 @@ pub fn drag(m: &[u8]) -> u8 {
         }
         e.drags[e.ndrags] = (x, y, phase);
         e.ndrags += 1;
+        e.finger = phase != call::DRAG_UP;
         tell(e);
     }
     unlock();
@@ -284,6 +288,7 @@ extern "C" fn receive(grants: u64) -> ! {
             call::WATCH if m.len() >= 5 => {
                 let seen = u32::from_le_bytes(m[1..5].try_into().unwrap());
                 let frames = m.get(5).is_some_and(|w| w & call::FRAMES != 0);
+                let moving = m.get(5).is_some_and(|w| w & call::MOVING != 0);
                 let es = lock();
                 let Some(e) = entry(es, &id) else {
                     unlock();
@@ -291,6 +296,7 @@ extern "C" fn receive(grants: u64) -> ! {
                     continue;
                 };
                 e.frames = frames;
+                e.moving = moving;
                 if let Some(old) = e.held.take() {
                     answer(e, &old);
                 }
@@ -387,6 +393,47 @@ pub fn scene_end() {
             tell(e);
             count(2);
         }
+    }
+    unlock();
+}
+
+/// The square each bound puck had on the glass at the last flip (its `seq`): what `quick` compares a new one with.
+static mut FLIPPED: [u32; N] = [0; N];
+
+/// Whether a flip is owed now rather than at the next 10 Hz one (owner, 2026-12-09: "when the finger is down, it should run at 120, not 10"): a puck on the glass with a finger on it, or in motion a finger started (`call::MOVING`), has a square newer than the one the last flip showed. Without it a dragged puck's squares waited for the dither's 10 Hz flip, whatever its own rate (the calendar at about 12 frames a second under a finger).
+pub fn quick() -> bool {
+    let bound = unsafe { &*(&raw const BOUND) };
+    let seen = unsafe { &*(&raw const SEEN) };
+    let flipped = unsafe { &*(&raw const FLIPPED) };
+    let es = lock();
+    let mut any = false;
+    for j in 0..N {
+        if bound[j] == [0; 64] || !seen[j].shown {
+            continue;
+        }
+        if let Some(e) = es.iter().find(|e| e.id == bound[j]) {
+            any |= (e.finger || e.moving) && e.cur.is_some() && e.seq != flipped[j];
+        }
+    }
+    unlock();
+    any
+}
+
+/// Whether a finger is on any puck now (op 90's down to its lift): the render thread measures the gesture's frames (main.rs, the kept line at its lift).
+pub fn fingered() -> bool {
+    let es = lock();
+    let any = es.iter().any(|e| e.finger);
+    unlock();
+    any
+}
+
+/// A flip showed a phase: each bound puck's square as it stands is the one on the glass (`quick`).
+pub fn flipped() {
+    let bound = unsafe { &*(&raw const BOUND) };
+    let es = lock();
+    for j in 0..N {
+        let s = es.iter().find(|e| e.id == bound[j] && bound[j] != [0; 64]).map_or(0, |e| e.seq);
+        unsafe { FLIPPED[j] = s };
     }
     unlock();
 }

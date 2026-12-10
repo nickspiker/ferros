@@ -574,11 +574,14 @@ pub mod call {
     /// The view is what the display asks the puck to draw: whether its circle is on the glass, whether it is large (at least half the panel's width across: room for the fuller face), its diameter in pixels and its turn (cos, sin, Q14: the gravity turn, or the camera's and the circle's own), and the taps that passed thru to it since, each in Q14 of the radius from the centre in the face's own frame (x right, y down its up).
     /// The drags are a finger dragged on the circle while it is the centred one (display op 90 from the deck), each point in the same frame as a tap, oldest first, with its phase (`DRAG_DOWN`, `DRAG_MOVE`, `DRAG_UP`); a reply without them (every reply from a display before drags) is no drag.
     /// `wants` bit 0 (`FRAMES`): answered at every frame the deck shows while the circle is on the glass, for a puck whose picture moves continuously (the clock's rings); without it, only when the view changes or a tap comes.
+    /// `wants` bit 1 (`MOVING`): the puck's picture is in motion a finger started (a drag, the settle after its lift): each new square goes to the glass at the next panel frame, not the next 10 Hz flip, as it does while the finger is down. Cleared when the motion ends, so the deck goes back to its idle rate.
     pub const WATCH: u8 = 1;
     /// `[SHOW][offset u32][d u16][c i16][s i16]` → `[status]`: the puck's square, `d` pixels a side drawn at turn (c, s), lies `offset` bytes past the porch of its slot (G2t16 pixels, row by row). Answered once the display has taken it: from then on the display reads that square alone until the next SHOW, so the puck draws its next one anywhere else in its slot.
     pub const SHOW: u8 = 2;
     /// WATCH's `wants`: every shown frame.
     pub const FRAMES: u8 = 1;
+    /// WATCH's `wants`: in motion a finger started; each new square shown at the next panel frame.
+    pub const MOVING: u8 = 1 << 1;
     /// The most taps one WATCH answer carries (more between two watches: the oldest kept).
     pub const TAPS: usize = 1 << 3;
     /// The most drag points one WATCH answer carries (more between two watches: the newest move takes the last move's place, so the down and the up are never lost).

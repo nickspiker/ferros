@@ -148,6 +148,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
             }
         }
+        // In motion a finger started, from the down to the settle's landing: the display shows each new square at the next panel frame, not the next 10 Hz flip (`call::MOVING`).
+        common::rt::moving(drag.is_some() || settle.is_some());
         if let Some(now) = common::now_secs() {
             // Kept once at rest: never during a drag or a settle.
             if view != kept && drag.is_none() && settle.is_none() {

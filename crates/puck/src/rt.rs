@@ -185,6 +185,15 @@ pub fn watch(link: Link, frames: bool) {
     }
 }
 
+/// Whether the puck's picture is in motion a finger started (`call::MOVING`): while it is, each new square goes to the glass at the next panel frame. Told the display at the watch's next ask, which a drag point or a frame answers.
+pub fn moving(on: bool) {
+    if on {
+        WANTS.fetch_or(call::MOVING as u64, Ordering::AcqRel);
+    } else {
+        WANTS.fetch_and(!(call::MOVING as u64), Ordering::AcqRel);
+    }
+}
+
 /// Sleep until the bell moves past `seen` (a view change, a tap, a frame, a worker's result) or Eagle time `deadline` (None: no deadline). Returns the bell's count.
 pub fn wait(seen: u64, deadline: Option<i64>) -> u64 {
     let until = deadline.map_or(u64::MAX, ticks_at);

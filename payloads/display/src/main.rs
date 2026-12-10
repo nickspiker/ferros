@@ -1351,6 +1351,8 @@ static mut SCENE_US: [u64; 3] = [1; 3];
 static mut BOX_LAST: [u64; 5] = [0; 5];
 /// The sums since the last line: the redraws, their whole µs, then `BOX_LAST`'s five.
 static mut BOX_SUM: [u64; 7] = [0; 7];
+/// A puck drag's boxes (count, µs), redrawn or published, from the finger's down: for the one kept line at its lift (`DRAG_MEASURE`).
+static mut DRAG_BOX: [u64; 2] = [0; 2];
 /// The boxes only published from the canvas (it held the square already, `puck::canvas_holds`) since the last line, and their µs; the passes that had boxes, the µs their boxes took in all, and the most one pass took.
 static mut BOX_PUB: [u64; 2] = [0; 2];
 /// The scene loop's µs in the last camera op by what each circle was: 0 a puck by bands (`Item::Puck`), 1 a puck into its sprite, 2 a puck's name, 3 anything else; and their sums over the redraws since the last line.
@@ -9964,6 +9966,8 @@ fn server(grants: u64) -> ! {
     let mut degauss: Option<Degauss> = None;
 
     let mut frames = 0u64;
+    // A puck drag under way: when the finger came down, and the frames shown by then (`puck::fingered`).
+    let mut drag_measure: Option<(u64, u64)> = None;
     // A client owns the surface from its first `begin` on; until then this process paints its own screen and clock.
     let mut client_owned = false;
     // When the map last moved its camera: while someone is touching, poll the endpoint fast enough to follow a finger; at rest, slowly, so the core sleeps.
@@ -12041,6 +12045,25 @@ fn server(grants: u64) -> ! {
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;
         let puck_due = puck::due(!flips);
+        // A puck drag measured, down to lift (owner, 2026-12-09: "when the finger is down, it should run at 120, not 10"): one line kept in the flash log at the lift, so a production device, which keeps no console, says what rate a drag ran at (read with `ferros-bridge log kept`). A line a gesture, never a line a frame.
+        let fingered = puck::fingered();
+        match (drag_measure, fingered) {
+            (None, true) => {
+                unsafe { DRAG_BOX = [0; 2] };
+                drag_measure = Some((now(), FRAMES.load(Ordering::Relaxed)));
+            }
+            (Some((t0, f0)), false) => {
+                drag_measure = None;
+                let us = ferros_sys::us_since(t0);
+                let n = FRAMES.load(Ordering::Relaxed) - f0;
+                let (nb, bus) = unsafe { (DRAG_BOX[0], DRAG_BOX[1]) };
+                // WHY the tests: a drag with no time or no boxes has no rate or average to say (and would divide by zero).
+                let rate = if us > 0 { n * 1_000_000 / us } else { 0 };
+                let each = if nb > 0 { bus / nb } else { 0 };
+                ferros_sys::console_flash(grants, alloc::format!("display: a puck drag, A#{n} frames shown in A#{} ms, A#{rate} a second; A#{nb} puck boxes, A#{each} us each\n", us / 1000).as_bytes());
+            }
+            _ => {}
+        }
         // A flight's images up (op 45 took one, COMPOSITOR.md "The flight, prerendered"): its frames hold every phase until a frame that is not one ends it, and that frame draws every puck's newest square whole; a replay now would end the flight under the map (a whole frame) or publish into its phases what it does not show (a box), so neither runs.
         let flying = unsafe { (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() };
         // The last frame, or when the glows or the scene have come since and emptied it, the last plain deck frame (`LAST_DECK`), drawn with the scene and glows as they are now.
@@ -12056,7 +12079,8 @@ fn server(grants: u64) -> ! {
             }
         }
         // A flip due this pass: the phase it will show is published and its time has come.
-        let flip_due = unsafe { CLIENT_DREW && TEMPORAL } && !screen_off && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0 && unsafe { PHASE_DIRTY[(CUR_PHASE + 1) % PHASES].is_empty() } && now() >= next_flip;
+        // Its time has come, or a puck under a finger (or in the motion one started) has a new square: then at once, so a dragged puck runs at the panel's rate, its box drawn into the phase below before the flip shows it (`puck::quick`).
+        let flip_due = unsafe { CLIENT_DREW && TEMPORAL } && !screen_off && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0 && unsafe { PHASE_DIRTY[(CUR_PHASE + 1) % PHASES].is_empty() } && (now() >= next_flip || puck::quick());
         // The pucks between frames (puck.rs): when this pass will flip, each puck whose newest square the phase about to show does not hold yet is drawn again there, its box alone (`draw::CLIP`, `CLIP_PHASE`), so a square costs its own circle's pixels, not the deck's (the 8a, 2026-11-18: a whole redraw per square was 35 to 46 ms of scene and 34 to 41 ms of publish at about ten squares a second).
         if flip_due && !screen_off && !flying && unsafe { (*(&raw const APP)).is_none() } {
             if unsafe { LAST_FRAME.1 == 0 && LAST_DECK.1 > 0 } {
@@ -12078,6 +12102,8 @@ fn server(grants: u64) -> ! {
                         unsafe {
                             BOX_PUB[0] += 1;
                             BOX_PUB[1] += ferros_sys::us_since(t_one);
+                            DRAG_BOX[0] += 1;
+                            DRAG_BOX[1] += ferros_sys::us_since(t_one);
                         }
                     } else {
                         unsafe {
@@ -12091,6 +12117,8 @@ fn server(grants: u64) -> ! {
                             draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX };
                             BOX_SUM[0] += 1;
                             BOX_SUM[1] += ferros_sys::us_since(t_one);
+                            DRAG_BOX[0] += 1;
+                            DRAG_BOX[1] += ferros_sys::us_since(t_one);
                             for q in 0..5 {
                                 BOX_SUM[2 + q] += BOX_LAST[q];
                             }
@@ -12962,12 +12990,13 @@ fn server(grants: u64) -> ! {
         // Neither when a degauss step armed this pass's frame: the bars come back in the true image, and arming again would show the step twice.
         let bars_arm = bars_present && !screen_off && RAW_HOLD.load(Ordering::Acquire) == 0 && !degauss_armed;
         if unsafe { TEMPORAL } && client_owned && !screen_off && temporal_on && next_clean && flip_due && !bars_arm && !degauss_armed {
-            // The 10 Hz flips. (akita's flips at the panel's rate, tried 2026-11-08, showed phases before their insides were published: every column the circle's top row repeated down the screen, orange in a dev build. At 10 Hz until the phases are published in step with the flips: the owner's "proper rotating synchronous dither buffer".)
+            // The 10 Hz flips, and a flip at once for a dragged puck's new square (`puck::quick`). (akita's flips at the panel's rate, tried 2026-11-08, showed phases before their insides were published: every column the circle's top row repeated down the screen, orange in a dev build. At 10 Hz until the phases are published in step with the flips: the owner's "proper rotating synchronous dither buffer". A puck's quick flip is in step: it is decided at the pass's top, the next phase clean, and the puck's box drawn into that phase in this pass before the present.)
             next_flip = now() + freq() / 10;
             pipe.settle(&mut armed, true);
             unsafe { CUR_PHASE = (CUR_PHASE + 1) % PHASES };
             pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
             let _ = pipe.present(win);
+            puck::flipped();
             frames += 1;
                         FRAMES.store(frames, Ordering::Relaxed);
             // The deck showed a frame: the pucks that move continuously (the clock) hear it and draw their next square (puck.rs `frame`). Only while the deck is what shows.
