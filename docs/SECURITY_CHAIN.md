@@ -82,7 +82,7 @@ Seed does exactly three things:
 
 Seed does NOT:
   Walk any index (it reads the root ring, the spine, the kernel)
-  Hold any keys, or write anything but one "try once" flag
+  Hold any keys, or write anything but one try-once mark
   Load any state
   Manage any capabilities
   Touch any peripheral beyond the UFS link (brought up cold) and

@@ -470,7 +470,7 @@ Ways out, each his to choose:
 With ONE-VAULT.md (decided by the owner 2026-12-10; nothing built) the boot slots hold the seed, not the kernel, and a kernel update is a vault write; the bootloader and AVB are no longer involved. The specs are SEED.md and RING.md ("Two Kernels"). It needs:
 - the kernel's runs in the spine entry beside `kernel_hash` and `kernel_sig`, and the migrating spine with its root ring;
 - the seed booting from the boot partition (bare, as above: on production the boot image is the seed alone, signed with the owner's AVB key), reading the root ring and the spine, checking the kernel against the ferros key, jumping;
-- two kernels kept in the vault, the active one and the one before, with the fallback: the seed clears a "try once" flag before it jumps to a kernel that has not proven itself, and a kernel that never proves itself is not tried again (where the flag lives is open, ONE-VAULT.md);
+- two kernels kept in the vault, the active one and the one before, with the fallback: the seed appends a try-once mark to the root ring before it jumps to a kernel that has not proven itself, and a kernel that never proves itself is not tried again (built 2026-12-10, SEED.md "The try-once mark");
 - a kernel rollback floor kept in the spine (the seed refuses a kernel below it), since AVB's index no longer covers the kernel;
 - (a) still for the seed itself, which changes rarely: one slot written and verified, then the other.
 

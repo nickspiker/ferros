@@ -974,7 +974,7 @@ One vault (decided 2026-12-10; nothing built):
     whole-partition halves
     the root ring (append ring, per-board size)
     the migrating spine with tract residences
-    kernel runs in the spine entry, two kernels, the try-once flag
+    kernel runs in the spine entry, two kernels, the try-once mark
     the kernel's own vault folded in as domains
     the flash log as ledger values
     clips as tract extents
