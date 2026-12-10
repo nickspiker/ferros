@@ -2251,6 +2251,8 @@ fn keeper() -> Option<std::sync::mpsc::Sender<Keep>> {
     std::thread::Builder::new()
         .name("lumis-keep".into())
         .spawn(move || {
+            // Off the camera thread's core, which the keeper would inherit from the camera thread that starts it (`keep_saves`): a 50 MP still kept from there (131 MB, 8.4 s in the vault) shared core 3 with the camera thread, and the driver ended the stream for want of a frame asked for while it was kept (the owner's Pro, 2026-12-10, Lumis 0.2.116: "crashed when I went to save").
+            off_camera_core();
             for (save, at, len) in rx {
                 // SAFETY: the integrator's header, shared memory for the process's life (the integrator is never dropped), written from the UI and the camera threads as ever.
                 keep_one(save, VAULT.get().map(|v| &**v), unsafe { std::slice::from_raw_parts_mut(at as *mut u64, len) });
