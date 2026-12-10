@@ -32,6 +32,26 @@ pub const SHELL: [(&[u8], &[u8], &[u64]); 12] = [
     (b"map", b"map", &[17, 18, 19, 20, 47, 107, 106, 108, 80, 44]),
 ];
 
+/// How many slots `name` is started with, at compile time: what a process the kernel hands one more slot (fgtw's `facets`, the slot after its last) counts from, so a slot added to its row moves that one with it.
+/// A name not in the shell fails the build that asks, never a run.
+pub const fn count(name: &[u8]) -> usize {
+    let mut i = 0;
+    while i < SHELL.len() {
+        let n = SHELL[i].0;
+        if n.len() == name.len() {
+            let mut j = 0;
+            while j < n.len() && n[j] == name[j] {
+                j += 1;
+            }
+            if j == n.len() {
+                return SHELL[i].2.len();
+            }
+        }
+        i += 1;
+    }
+    panic!("no such process in the shell")
+}
+
 /// The slots `name` is started with, or None for a process not in the shell.
 pub fn slots(name: &[u8]) -> Option<&'static [u64]> {
     SHELL.iter().find(|s| s.0 == name).map(|s| s.2)

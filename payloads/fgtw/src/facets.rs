@@ -1,6 +1,6 @@
 //! The facets (docs/FACETS.md "To build" 2 and 4, 2026-11-13): what a kist may know of the person, served on the `facets` endpoint to the kists the person granted be you or people, and the person's people, added on the system's add-a-person sheet and listed on the People page.
 //!
-//! **The endpoint** (grant slot 11, the receive right the kernel hands the server of `fgtw` as the slot after its last). The kernel stamps every call with the caller's kist identity, which facets the person granted it, whether the person is present, and its alias's Ed25519 key (ferros_sys::facets::Stamp); nothing the caller says names a kist or a grant.
+//! **The endpoint** (the grant slot after the service's last, `S_FACETS`, the receive right the kernel hands the server of `fgtw` as the slot after its last). The kernel stamps every call with the caller's kist identity, which facets the person granted it, whether the person is present, and its alias's Ed25519 key (ferros_sys::facets::Stamp); nothing the caller says names a kist or a grant.
 //! - Op 0, be you: the kist hands its alias's public bundle and its possession eggs; the service checks the bundle is the alias the kernel stamped and that the eggs hold it, then signs the binding (fgtw::binding) with this device's member key, every egg the chain knows it holds. The call is held until the loop signs it (SPHINCS+ is slow), and the answer kept for the run, so a relaunch is answered at once. The answer carries the handle proof and the pinned identity key (Ed25519 of the identity seed, public: what friends pinned, PHOTON.md M2) beside the binding.
 //! - Op 1, the people: all of them, or the ones the person chose for that kist (ferros_space::people_for), as fgtw::people::doc, without their fleets.
 //! - Op 2, wait for be you (2026-11-14): the doorbell of a kist launched before the person was in (Photon, which shows "waiting for your identity" until then). Answered with a count and whether be you would be answered now, at once when the count moved on since the caller's, else held until it does: the service coming to hold a fleet it is a member of with the person key handed to the kernel (so the caller's alias exists), or losing them. At most 8 held, as op 21's; a ninth is answered at once.
@@ -12,8 +12,10 @@ use super::*;
 use fgtw::people::Person;
 use ferros_sys::facets as fx;
 
-/// Grant slot 11: serve facets (the kernel's, after slot 10).
-pub const S_FACETS: u64 = 11;
+/// Serve facets: the slot after the last of this service's row in the shell, where the kernel puts the receive right (process.rs, "the server of `fgtw`").
+/// Counted from the row, never written as a number: 732dc706 (2026-12-08) added the row's eleventh slot (use display) and this stayed 11, so the receive fell on the display's send right, the kernel answered ERR at every pass, and every kist's be you, people and wait call was queued and never taken (the production Pro, 2026-12-09: Photon 0.163.0 on "waiting for your identity" for good, with no line from either side).
+pub const S_FACETS: u64 = ferros_shell::count(b"fgtw") as u64 + 1;
+const _: () = assert!(S_FACETS != S_DISPLAY, "facets must not share a slot with one of the row's own");
 
 /// Where an add stands, for the People page (op 25's first byte).
 pub mod add {
