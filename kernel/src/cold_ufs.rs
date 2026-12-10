@@ -18,6 +18,21 @@ fn wr(a: usize, v: u32) {
 /// GPIO_PERIC0 bank gpp0 (zuma.dtsi pinctrl@10840000): CON at +0 (4 bits per pin), DAT at +4. gpp0-1 switches the UFS device's VCC rail (zuma-ufs.dtsi ufs_fixed_vcc, enable-active-high).
 const GPP0: usize = 0x1084_0000;
 
+/// The HSI2 system register block (sysreg_hsi2; docs/WIFI.md's register map from zuma-pcie.dtsi, process.rs's `hsi2-sysreg` grant, and the `sysreg_ufs@13020000` of docs/UFS.md whose +G#710 `bring_up` reads and writes at every cold boot). Not the clock block CMU_HSI2 at G#1300_0000.
+const SYSREG_HSI2: usize = 0x1302_0000;
+/// HSI2_KDN_CONTROL_MONITOR (Google's ufs-pixel-crypto.c, an offset from the HSI2 system register block, read by Linux thru that block's regmap): bit 0 MKE_MONITOR (master keys enabled: wrapped keys thru the KDN), bit 1 DT_MONITOR, bit 2 RDY_MONITOR.
+const KDN_CONTROL_MONITOR: usize = SYSREG_HSI2 + 0x400;
+
+/// The UFS inline crypto block (Samsung FMP) as this boot finds it, as one kept line: two reads, nothing written, no SMC (owner, 2026-12-10: RAW clips are to be sealed by the controller's AES-256-XTS, and what ferros finds after a cold boot comes before any driver change).
+/// Why the reads are safe: the monitor word is in the 4 KiB page `bring_up` has read and written at +G#710 on this same boot (mapped, clocked, not trapped), and Linux reads it from the normal world; CAP is the controller's first standard word, which `probe` reads.
+/// CCAP (UFSHCI +G#100) is not read: nothing in ferros has read it, and a controller whose CAP has no CRYPTO bit need not have it.
+pub fn crypto_line() -> alloc::string::String {
+    let kdn = rd(KDN_CONTROL_MONITOR);
+    let cap = ferros_hal::ufs::UfsController::new(UFS_BASE).capabilities();
+    let on = |b: u32| if b != 0 { "on" } else { "off" };
+    alloc::format!("ufs inline crypto as found, read only: HSI2_KDN_CONTROL_MONITOR (G#{KDN_CONTROL_MONITOR:X}) G#{kdn:X}: MKE {} (bit A#0, master keys enabled), DT {} (bit A#1), RDY {} (bit A#2); UFSHCI CAP G#{cap:X}: CRYPTO {} (bit A#28); CCAP not read", on(kdn & 1), on(kdn & 2), on(kdn & 4), on(cap & 1 << 28))
+}
+
 /// Power the UFS device back on. ABL's UFS shutdown (reverse-engineered from ripcurrent-16.4-14540574: vendor hook stage 10, called right after it reads the boot image and before it jumps to the kernel) hibernates the link, asserts the device reset, re-purposes the gph5-0 refclk pin and drives gpp0-1 LOW — the flash device is unpowered when ferros starts. Linux's regulator framework turns it back on at probe; ferros never did, which is the whole "device silent at link startup" wall in UFS.md. Measured: gpp0 CON G#2010 (pin 1 output), DAT G#0 at handoff; with DAT bit 1 set, link startup succeeds first try (LS_RES 0, MXGR 4, two RX lanes).
 pub fn power_on_device() {
     let con = rd(GPP0);

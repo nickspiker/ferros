@@ -345,6 +345,13 @@ The safety prereq in step 1 (framebuffer breadcrumb or recoverable watchdog) is 
 
 `kernel_main` runs the read-only `read_block(1)` forensic every boot and reports `UFS_*` via DIAG (see `ufs_diag[]`). It leaves doorbell slot 0 stuck (UFS is non-functional anyway during bring-up). Remove once the command path works. The old boot-time `write_block(FERROS_PART_LBA)` (the "FERROS v3" log) is retired — it was an unverified write that never landed and polluted the partition LBA.
 
+## Inline crypto as found at boot (2026-12-10, read only)
+
+The owner has decided RAW clips are to be sealed by the controller's inline crypto (Samsung FMP, AES-256-XTS). Before any driver change, each boot says what it finds, one kept line after the flash log opens (cold_ufs.rs `crypto_line`): two reads, nothing written, no SMC.
+- `HSI2_KDN_CONTROL_MONITOR` at sysreg_hsi2 + G#400 = **G#1302_0400** (Google's ufs-pixel-crypto.c: bit 0 MKE_MONITOR, master keys enabled, wrapped keys thru the KDN; bit 1 DT_MONITOR; bit 2 RDY_MONITOR). sysreg_hsi2 is G#1302_0000, G#2000 long (WIFI.md's map from zuma-pcie.dtsi; the `sysreg_ufs@13020000` above), not CMU_HSI2 at G#1300_0000. The read is in the page `bring_up` reads and writes at +G#710 on every cold boot.
+- UFSHCI `CAP` (+0), whose bit 28 is the standard CRYPTO support.
+- Not read: `CCAP` (+G#100). Nothing in ferros has read it, and a controller without CAP's CRYPTO bit need not implement it (Exynos FMP is driven by its own registers, not the standard crypto ones).
+
 ## Misc / boot-control context (slot-rollback fix — BLOCKED on format RE)
 
 Goal was to stop ABL's A/B rollback by marking slot A "successful" (a successful slot is never decremented). Investigated 2026-08-16 from Android + Magisk root; **Pixel does NOT use the AOSP-standard layout**:

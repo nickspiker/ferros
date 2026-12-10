@@ -592,6 +592,11 @@ impl UfsController {
         Some(tsf[11] & 1 == 1)
     }
 
+    /// The controller's capabilities word (UFSHCI CAP at +0, read only; bit 28 CRYPTO, the standard inline crypto support), as `probe` reads it.
+    pub fn capabilities(&self) -> u32 {
+        self.read_reg(regs::CAP)
+    }
+
     /// Probe the UFS controller and device.
     pub fn probe(&self) -> UfsProbe {
         let mut p = UfsProbe::default();
