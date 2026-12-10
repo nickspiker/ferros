@@ -75,10 +75,13 @@ pub fn firmware_slot() -> u8 {
         2 => return b'b',
         _ => {}
     }
-    let (a, b) = (logical_extents("vendor_a").is_ok(), logical_extents("vendor_b").is_ok());
+    // A slot's vendor counts when super lists it with blocks of its own: `fastboot update` names the other slot's partitions too and leaves them empty, and an empty one read as ext4 is "Corrupt" (the Pro after its factory flash onto slot b, 2026-12-10: the board's default a was taken, and the GPU and WiFi found no firmware).
+    let (a, b) = (logical_extents("vendor_a").is_ok_and(|e| !e.is_empty()), logical_extents("vendor_b").is_ok_and(|e| !e.is_empty()));
     let s = match (a, b) {
         (true, false) => b'a',
         (false, true) => b'b',
+        // Both hold one (a development device whose Android was flashed on each slot in turn): the slot this boot came from, where the gate's Android runs; not known (a reload), or neither reads, the board's.
+        (true, true) if crate::slot::booted().is_some() => b'a' + crate::slot::booted().unwrap_or(0),
         _ if crate::board::akita() => b'b',
         _ => b'a',
     };
