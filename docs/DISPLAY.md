@@ -92,6 +92,8 @@ The owner, the Pro on the production release (10ecf136), a cold boot thru the lo
 
 What the owner should see: ABL's screens, then black with the boot ring (no logo), then the attest screen at its own brightness, with no bright flash between. Not yet seen on the glass.
 
+**The ring until the first whole frame (2026-12-10, host only).** The owner: "Thinking of keeping the boot animation on CPU, then once GPU comes up, then we GUI so there's no CPU path at all", and for a GPU that never comes up, "sticks on boot circle". The display's layer stays on the kernel's boot surface until a phase that holds a whole frame becomes the current one (main.rs `PHASE_HOLDS`, checked in `program_layer`): the bars' first publish no longer points the layer at a phase of black words, and a deck frame the GPU has not taken writes nothing (GPU-COMPOSE.md 6.16). The ring is the kernel's finished drawing (its wedges are the boot's steps, all done before init starts), kept in the boot surface the layer reads (the display writes nothing there while the phases are on) and on husky in the panel's own memory, so it neither animates nor needs anything running to stay. The first frame is still the attest screen's, which NEON composes (its window is format 0, which the GPU's kernel does not take): the hold on the GPU being ready covers the deck, not yet the attest screen (GPU-COMPOSE.md 6.16, "For the owner").
+
 ## Status
 
 The present stage as built — content, compositing, the ODT, the dither, frames and timing — is DISPLAY-DESIGN.md §6a (2026-10-24); the panel's measurements and the ODT's derivation are DISPLAY-CALIB.md. What follows is the bring-up log.

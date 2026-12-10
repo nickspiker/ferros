@@ -1,9 +1,9 @@
-//! The compose on the GPU (docs/GPU-COMPOSE.md, step 2, 2026-11-21; the owner: "build the GPU path, whilst we are we can tweak and adjust"): whole frames of today's windows composed, presented and packed into a phase by a GPU job; on at every start since 2026-12-04 (owner: "GPU compose on by default, yes."), on husky and akita alike, op 86 ("GPU compose") the developer's override. With no GPU service at the display's start (after a jump: its GPU slots empty) the setup fails and every frame is NEON's, as below the crossover.
+//! The compose on the GPU (docs/GPU-COMPOSE.md, step 2, 2026-11-21; the owner: "build the GPU path, whilst we are we can tweak and adjust"): whole frames of today's windows composed, presented and packed into a phase by a GPU job; on at every start since 2026-12-04 (owner: "GPU compose on by default, yes."), on husky and akita alike, op 86 ("GPU compose") the developer's override. With no GPU service at the display's start (after a jump: its GPU slots empty) the setup fails, said in a kept line: the windows' frames are then NEON's, as below the crossover, and the deck's are not drawn (`deck`: the deck has no CPU path; owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know the hardware...").
 //!
 //! The display is a GPU client like any other (GPU-COMPOSE.md 1.2): its own block (slot 28, grown to 64 MiB), its own queue there, its kernel recorded on the host (gpu_kernel.rs, build.rs). The kernel stamps its calls on `gpu` with its view (the phases read-write, the windows it names read-only), so its GPU space maps nothing of anyone's it does not compose, and nothing writable but its block and the phases.
 //! Two threads: the render thread composes (`compose`: one job a phase, waited for, so the phases' rules are NEON's: a phase is written only while it is neither on the glass nor armed); the GPU thread (`gpu_thread`) makes the calls (the block, the queue, the kernel, the view), so a call never holds the render thread.
 //! The present stage is the kernel's last step since 2026-12-04 (present.rs, gpu_kernel.rs `present`): the windows and the front in g2t codes, each pixel's light by its white's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for an absolute window), the panel's code, the dither; its tables and matrices copied into the block when the present changes (`present_update`), no compile.
-//! What step 2 leaves to NEON (`eligible`): format 0 (working values), blend modes, windows that overlap (a partly covered pixel over another window is composed in working values, main.rs `partial_run`), more than `WINDOWS` windows, the screencap, the hit map's development view, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those frames is published as before, so the glass never waits on the GPU.
+//! What step 2 leaves to NEON (`eligible`): format 0 (working values), blend modes, windows that overlap (a partly covered pixel over another window is composed in working values, main.rs `partial_run`), more than `WINDOWS` windows, the screencap, the hit map's development view, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
 
 use crate::gpu_layout::*;
 use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, ABSOLUTE, BAKED, CLEAR, G2T16, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
@@ -181,7 +181,7 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
         if ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == NONE {
             let ok = setup(grants);
             STATE.store(if ok { READY } else { FAILED }, Ordering::Release);
-            // Ready: the deck drawn again, so its pucks' circles go to the GPU (puck.rs `arrow`).
+            // Ready: the deck drawn again, so the frames held until now go out (main.rs `publish10x4`: none is composed before this) and its pucks' circles go to the GPU (puck.rs `arrow`). Failed: `setup` kept its line, and no deck frame is ever composed.
             if ok {
                 crate::puck::redraw();
             }
@@ -288,7 +288,7 @@ fn setup(grants: u64) -> bool {
     let log2 = BLOCK_LOG2_NOW.load(Ordering::Acquire);
     if base == ferros_sys::ERR || base == 0 || ferros_sys::gpu_block_ask(bcap, log2).is_none() {
         l.s(b"display: GPU compose: no GPU block (no GPU service at the display's start, or the pool too full)\n");
-        l.flush();
+        l.flush_flash();
         return false;
     }
     let base = ferros_sys::dma(bcap) as usize;
@@ -307,14 +307,14 @@ fn setup(grants: u64) -> bool {
             l.s(b"display: GPU compose: the queue did not open (G#");
             l.hex(e);
             l.s(b")\n");
-            l.flush();
+            l.flush_flash();
             return false;
         }
     };
     let preload = ferros_sys::gpu::PRELOAD_X | if kernel::REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
     let Some(k) = q.kernel(K_AT, kernel::WORDS.len(), preload) else {
         l.s(b"display: GPU compose: the kernel was not loaded\n");
-        l.flush();
+        l.flush_flash();
         return false;
     };
     // The layered kernel: its words after the step 2 kernel's, its workgroup's storage in the block (`SHARED_AT`).
@@ -329,7 +329,9 @@ fn setup(grants: u64) -> bool {
     let dpre = ferros_sys::gpu::PRELOAD_X | if kernel::D_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
     let dk = q.kernel(D_AT, kernel::D_WORDS.len(), dpre);
     if dk.is_none() {
-        l.s(b"display: GPU compose: the deck's kernel was not loaded (the deck stays on NEON)\n");
+        // Kept: no deck frame is composed for this display's life (`deck_held`), and a production device keeps no console.
+        l.s(b"display: GPU compose: the deck's kernel was not loaded: the deck is not drawn\n");
+        l.flush_flash();
     }
     // The deck's kernel with the pucks' circles: its words in the second half of the deck's room (`DI_AT`).
     unsafe { core::slice::from_raw_parts_mut((base + DI_AT) as *mut u64, kernel::DI_WORDS.len()).copy_from_slice(kernel::DI_WORDS) };
@@ -555,7 +557,7 @@ static BLOCK_LOG2_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 /// The deck's layers' place in the block (`block_early`).
 static mut DECK: Option<DeckLayout> = None;
 
-/// The display's GPU block grown at the display's start to hold the compose's buffers and the deck's layers (`deck_layout` for this screen, `extra` the wallpaper's record), before the canvas is placed (main.rs): the block's base and the layers' places. None with no block (no GPU service at the display's start, after a jump) or the pool too full: then the deck's layers live in the display's own regions and NEON presents them, for the display's life (GPU-COMPOSE.md step 6).
+/// The display's GPU block grown at the display's start to hold the compose's buffers and the deck's layers (`deck_layout` for this screen, `extra` the wallpaper's record), before the canvas is placed (main.rs): the block's base and the layers' places. None with no block (no GPU service at the display's start, after a jump) or the pool too full: then the deck's layers live in the display's own regions, where no job reaches them, and the deck is not drawn for the display's life (`deck_held`; GPU-COMPOSE.md step 6).
 pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Option<(usize, DeckLayout)> {
     let d = deck_layout(width, height, extra);
     let bcap = ferros_sys::cap(grants, S_BLOCK);
@@ -569,7 +571,7 @@ pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Op
 }
 
 /// The deck's frames on the GPU (GPU-COMPOSE.md step 6; owner, 2026-12-05: no CPU in the final compose path): rect `r` of the phases `mask` names composed from the front layer, the text layer (`text`, its pixel 0's address, or 0: an open circle's text, or the deck's overlay, read on the rows `text_rows` names), the canvas (`canvas`) and the wallpaper (`wall`, or 0), and presented, one job a phase, waited for; the hit map's rows written on the CPU while the jobs run.
-/// False when the GPU is not serving (not yet ready at the display's start, after a jump, op 86 off, a failed job: the caller presents on NEON) or a layer lies outside the block (the display's start found no block). No crossover: the deck is the GPU's whenever it serves.
+/// False when the GPU does not take the frame (not yet ready at the display's start, its setup failed, op 86 off, a failed job, or a layer outside the block: the display's start found none): nothing is composed on the CPU (owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know the hardware..."), the phases keep what they held, and the caller leaves the frame owed (main.rs `publish10x4`). One kept line says the first frame of a run of them and why, and one says when the GPU took a frame again (`deck_held`, `deck_taken`). No crossover: the deck is the GPU's alone.
 /// Whether the GPU composes the deck now (`deck` would take a frame): the switch on, the service ready, the deck's kernel loaded and the layers in the block.
 pub fn serving() -> bool {
     ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY && unsafe { (*(&raw const DECK)).is_some() && (*(&raw const CTX)).as_ref().is_some_and(|c| c.dkernel.is_some()) }
@@ -596,17 +598,21 @@ pub fn flip_stats() -> (u64, u64, u64, u64) {
 }
 
 pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32)) -> bool {
-    if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || r.is_empty() {
-        return false;
+    if !ON.load(Ordering::Acquire) {
+        return deck_held(|| alloc::format!("the GPU compose is switched off (op 86)"));
     }
-    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
-    let Some(dk) = c.dkernel else { return false };
+    let state = STATE.load(Ordering::Acquire);
+    if state != READY {
+        return deck_held(|| alloc::format!("the GPU is not ready for the display (state A#{state}: A#0 its setup not yet done, A#3 its setup failed)"));
+    }
+    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return deck_held(|| alloc::format!("the GPU is ready with no queue of the display's")) };
+    let Some(dk) = c.dkernel else { return deck_held(|| alloc::format!("the deck's kernel was not loaded")) };
     let va = ferros_sys::gpu::ARENA_VA;
-    // Each layer's GPU address: inside the block, or this frame is NEON's.
-    let Some(d) = (unsafe { *(&raw const DECK) }) else { return false };
+    // Each layer's GPU address: inside the block, or the GPU cannot read it.
+    let Some(d) = (unsafe { *(&raw const DECK) }) else { return deck_held(|| alloc::format!("the deck's layers are not in a GPU block (none at the display's start)")) };
     let inside = |a: usize| a >= c.block && a + d.layer <= c.block + (1 << d.log2);
     if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) || ring.is_some_and(|g| !inside(g.0)) {
-        return false;
+        return deck_held(|| alloc::format!("a layer lies outside the GPU block at G#{:X} of 2^A#{} bytes (canvas G#{canvas:X}, text G#{text:X}, wallpaper G#{wall:X}, ring G#{:X})", c.block, d.log2, ring.map_or(0, |g| g.0)));
     }
     let t0 = ferros_sys::now();
     front_update(width, height);
@@ -693,29 +699,31 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     }
     if !ok {
         let reopened = c.q.reopen();
-        // Kept in the flash log (`ferros-bridge log kept`), not only said on the console: a production device keeps no console, and this frame and what follows go to NEON (the release session, 2026-12-09: "make it loud").
-        let why = match status {
-            Some(st) => alloc::format!("job status A#{st}"),
-            None => alloc::format!("A#{nj} of A#{} jobs submitted", (mask & 15).count_ones()),
-        };
         if reach {
             ARROWS_FAILED.store(true, Ordering::Release);
         }
-        let mut circles = alloc::string::String::new();
-        if reach {
-            circles.push_str("; it composed the pucks' circles: they stay on the CPU for the display's life; its squares:");
-            // Each square the job could read (ordinal 15, 2026-12-09: a fault past a slot's first frame, which no line placed): its slot, where in it, its side, the frames it lies in and the frames the tables map.
-            for n in 0..ni {
-                let e = &table[n * ITEM_WORDS as usize..];
-                let at = e[item::SQUARE as usize] as u64 * 8;
-                let (slot, within, side) = (at / ferros_sys::PUCK_BYTES as u64, at % ferros_sys::PUCK_BYTES as u64, e[item::SIDE as usize] as u64);
-                let needs = (within + side * side * 8).div_ceil(ferros_sys::gpu::FRAME);
-                let _ = core::fmt::Write::write_fmt(&mut circles, format_args!(" slot A#{slot} at G#{within:X} side A#{side} in A#{needs} frames, A#{} mapped;", puck_mapped(slot as usize)));
+        // Kept in the flash log (`ferros-bridge log kept`), not only said on the console: a production device keeps no console, and this frame is not composed (the release session, 2026-12-09: "make it loud").
+        return deck_held(|| {
+            let why = match status {
+                Some(st) => alloc::format!("job status A#{st}"),
+                None => alloc::format!("A#{nj} of A#{} jobs submitted", (mask & 15).count_ones()),
+            };
+            let mut circles = alloc::string::String::new();
+            if reach {
+                circles.push_str("; it composed the pucks' circles: the CPU draws them into the canvas for the display's life; its squares:");
+                // Each square the job could read (ordinal 15, 2026-12-09: a fault past a slot's first frame, which no line placed): its slot, where in it, its side, the frames it lies in and the frames the tables map.
+                for n in 0..ni {
+                    let e = &table[n * ITEM_WORDS as usize..];
+                    let at = e[item::SQUARE as usize] as u64 * 8;
+                    let (slot, within, side) = (at / ferros_sys::PUCK_BYTES as u64, at % ferros_sys::PUCK_BYTES as u64, e[item::SIDE as usize] as u64);
+                    let needs = (within + side * side * 8).div_ceil(ferros_sys::gpu::FRAME);
+                    let _ = core::fmt::Write::write_fmt(&mut circles, format_args!(" slot A#{slot} at G#{within:X} side A#{side} in A#{needs} frames, A#{} mapped;", puck_mapped(slot as usize)));
+                }
             }
-        }
-        ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: a GPU deck job failed ({why}), the frame to NEON; the queue opened again: {}{circles}\n", if reopened { "yes" } else { "no" }).as_bytes());
-        return false;
+            alloc::format!("a GPU deck job failed ({why}) over A#{} by A#{} pixels of A#{} phases; the queue opened again: {}{circles}", r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), if reopened { "yes" } else { "no" })
+        });
     }
+    deck_taken();
     DECK_JOBS.fetch_add(nj as u64, Ordering::Relaxed);
     DECK_CPU_US.fetch_add((t_hits - t0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     if flip {
@@ -726,6 +734,34 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     DECK_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
     DECK_FRAMES.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// The deck's frames in a row the GPU did not take (`deck_held`), and when the first of them was (counter ticks). The render thread's alone.
+static mut HELD: (u64, u64) = (0, 0);
+
+/// A deck frame the GPU did not take: false for `deck`'s caller.
+/// One kept line for the first of a run (`why`, with its numbers), none for the rest: the frame stays owed and is asked again at every pass that would publish it, and a line each would fill the flash log.
+fn deck_held(why: impl FnOnce() -> alloc::string::String) -> bool {
+    // SAFETY: the render thread's alone, as `deck` is.
+    let h = unsafe { &mut *(&raw mut HELD) };
+    if h.0 == 0 {
+        h.1 = ferros_sys::now();
+        // The cause is worded only for the line: the heap is a bump (main.rs `ALLOC`), and a run may be long.
+        let why = why();
+        ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: a deck frame was not composed: {why}. Nothing is composed on the CPU: the glass keeps what it shows and the frame is owed until the GPU takes it\n").as_bytes());
+    }
+    h.0 += 1;
+    false
+}
+
+/// A deck frame the GPU took: after a run it did not (`deck_held`), one kept line of how many and how long ago the first was (under a window no deck frame is asked for, so the time is not all the GPU's).
+fn deck_taken() {
+    // SAFETY: as `deck_held`.
+    let h = unsafe { &mut *(&raw mut HELD) };
+    if h.0 != 0 {
+        ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: the GPU composes the deck again: A#{} frames were not composed, the first A#{} ms ago\n", h.0, ferros_sys::us_since(h.1) / 1000).as_bytes());
+        *h = (0, 0);
+    }
 }
 
 /// The deck's GPU frames since the line last said them (`deck_stats`): frames, jobs, the GPU's own µs summed, the render thread's own µs (the front, the uniforms, the hit map) and the wall µs from the call to the last job's end.

@@ -1459,7 +1459,11 @@ impl Pipe {
         mmio_write(cap(self.grants, slot), off, v);
     }
     /// The whole layer, every word, as the kernel's modeset programs it from the oracle (dpu::decon_init) — nothing inherited: window `win` non-secure, ABL's blend function for an opaque base layer (FUNC_CON_0 G#102: function 1, alpha-multiply source 2; proven on this pipe), the full raster from (0,0), no colour map; WINCON enable on channel 0 (DMA0/DPP0); the DMA linear BGRX8888 at `fb` (translation is off, so the DMA address is the physical one), stride = width, no offset, image = raster; DPP0, SRAMC0 and HDRCOMM0 told the same size.
+    /// While the phases hold no frame (`PHASE_HOLDS`) nothing is written: the layer stays on what it shows, and the frame armed after this is that one again.
     fn program_layer(&self, win: u32, fb: usize, width: u32, height: u32) {
+        if unsafe { TEMPORAL && !PHASE_HOLDS } {
+            return;
+        }
         LAYER_POINTED.store(true, Ordering::Release);
         unsafe {
             if FIRST_SHOWS_N < 4 {
@@ -1964,6 +1968,9 @@ static mut TEMPORAL: bool = false;
 static mut CLIENT_DREW: bool = false;
 /// The phase on the layer now.
 static mut CUR_PHASE: usize = 0;
+/// The phase `CUR_PHASE` names holds a frame: set where a phase that was published becomes the current one (`publish_next`, an app's show, a flip, a degauss step), or the phases were written whole some other way (the ramps, a development drawing, the layer owned after a jump).
+/// Until then the layer is not pointed at a phase (`Pipe::program_layer`): the phases start as black words, and a deck frame the GPU has not taken yet writes none (`publish10x4`), so the layer stays on the kernel's boot ring (owner, 2026-12-10: "GPU doesn't come up, sticks on boot circle").
+static mut PHASE_HOLDS: bool = false;
 
 /// The buffer the layer should show: the current phase when the temporal dither is on, else the one framebuffer.
 fn layer_fb(fb: usize) -> usize {
@@ -2121,12 +2128,13 @@ extern "C" fn pub_worker(_idx: u64) -> ! {
 /// The display's GPU block when the display's start found one (`gpu::block_early`): the deck's layers live in it and the GPU presents them; 0 none.
 static mut DECK_BLOCK: usize = 0;
 
-/// The canvas through the present stage into the phases `mask` names, over `r`: on the GPU whenever it serves (`gpu::deck`, GPU-COMPOSE.md step 6), else on NEON, in stripes taken by the workers and this thread when tall, else here.
-/// NEON's still: a flight's frames (sampled from its two images, `flight_publish_row`, not built on the GPU yet), the hit map's development view, the GPU not ready (the display's first frames, a boot with no GPU).
-fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask: u32, r: draw::Rect) {
+/// The canvas through the present stage into the phases `mask` names, over `r`: on the GPU (`gpu::deck`, GPU-COMPOSE.md step 6), and nowhere else (owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know the hardware...").
+/// Whether the phases now hold the frame there. False when the GPU did not take it (not ready yet at the display's start, its setup failed, a failed job; gpu.rs `deck_held` keeps a line): nothing is written, the phases keep what they held, and each owes `r` again (`PHASE_DIRTY`), so no flip goes to one and the next publish of it asks the GPU again.
+/// NEON's still, having no GPU path yet: a flight's frames (sampled from its two images, `flight_publish_row`) and the hit map's development view, in stripes taken by the workers and this thread when tall, else here.
+fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask: u32, r: draw::Rect) -> bool {
     let r = r.clip(width, height);
     if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
-        return;
+        return true;
     }
     let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
     // The text layer: an open circle's text on every row, or on the deck what was drawn in front of it (`over_frame`), in the ring's layer on the rows it reaches.
@@ -2134,9 +2142,14 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     let (text, text_rows) = if over { (unsafe { RING_BUF }, unsafe { OVER_ROWS }) } else { (text, [(0, height as i32), (0, 0)]) };
     // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
     let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
-    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }) {
-        // The GPU composes the deck again: the next frame's ops in front of it may go to the overlay's layer.
-        unsafe { OVER_HELD = false };
+    if !flight && !hit::view() {
+        if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }) {
+            // Not composed: each phase named owes the rect again.
+            for k in (0..PHASES).filter(|&k| mask >> k & 1 != 0) {
+                unsafe { PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r) };
+            }
+            return false;
+        }
         // The phases written hold the frame, not the background alone: NEON's block skip (`CLEAN`) must not take them for it.
         let clean_w = unsafe { CLEAN_W };
         let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
@@ -2149,18 +2162,10 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
             }
         }
         fps_dot(mask, width, height);
-        return;
+        return true;
     }
-    // The canvas holds nothing of a circle the GPU was to compose (a job that failed): the deck drawn again at the next pass with them on the CPU (puck.rs `check`). A flight's frames come from its own images.
-    if !flight {
-        puck::check(false, "a deck frame went to NEON");
-        // NEON reads no overlay: the deck drawn again at the next pass with those ops in the canvas (`OVER_HELD`), as the circles are.
-        if over {
-            unsafe { OVER_HELD = true };
-            puck::redraw();
-        }
-    }
-    // NEON reads the canvas as the screen: a ring's offset (`CANVAS_OFF`, a GPU job that failed mid-pan) undone first, the whole screen owed.
+    // A flight's frame (from its own images) or the hit map's development view, on NEON.
+    // NEON reads the canvas as the screen: a ring's offset (`CANVAS_OFF`) undone first, the whole screen owed.
     let r = if unsafe { CANVAS_OFF } != (0, 0) {
         // SAFETY: `back` is the canvas, the display's own, only this thread's; nothing else holds it across this call.
         canvas_home(unsafe { core::slice::from_raw_parts_mut(back.as_ptr() as *mut Px, width * height) }, width, height, true);
@@ -2172,7 +2177,7 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     if r.y1 - r.y0 < PUB_SPLIT_ROWS || workers == 0 {
         publish_band(back, width, height, tabs, mask, r);
         fps_dot(mask, width, height);
-        return;
+        return true;
     }
     let n = ((r.y1 - r.y0 + PUB_STRIPE - 1) / PUB_STRIPE) as usize;
     let job = PUB_JOB.load(Ordering::Acquire) + 1;
@@ -2194,6 +2199,7 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
         ferros_sys::wait(&PUB_FINISHED, f, now() + freq() / 1000);
     }
     fps_dot(mask, width, height);
+    true
 }
 
 /// Blocks of 16 a row the composed scratch holds (`codes_row`): a power of two past the widest glass's (husky's 1344 columns, 84 blocks).
@@ -2476,6 +2482,7 @@ static mut PUB_BLOCKS: [u64; 3] = [0; 3];
 
 /// Content changed inside `r`: every phase owes it; the one on the layer is paid now (with whatever it already owed).
 /// A frame into the ring: the next phase in turn, never the one on the layer (which the panel may still be reading), and it becomes the current one. Every frame goes this way — a camera op, an app's frame, the status line — so the frame after can be armed at once (the buffer it writes was on screen three frames before) and consecutive frames carry consecutive phases' thresholds: the temporal dither at whatever rate frames come, 120 Hz under a finger, 10 Hz at rest (the flip below, which publishes nothing once the ring holds the image).
+/// A frame the GPU did not take (`publish10x4` false) changes nothing: the next phase still owes it, the phase on the layer stays the current one, and the frame the caller arms after this is the one the glass already shows.
 fn publish_next(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, r: draw::Rect) {
     // The glass is the app's while one is in front (op 22 to op 23). The map's frames still draw into the back buffer but reach no phase: one that did put the map in one phase of four and the app in the rest, and the 10 Hz flips showed both (2026-10-27). Op 23 marks every phase dirty, so the map's next frame repaints all of it.
     if unsafe { (*(&raw const APP)).is_some() } {
@@ -2486,9 +2493,11 @@ fn publish_next(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, r: d
             PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r);
         }
         let k = (CUR_PHASE + 1) % PHASES;
-        publish10x4(back, width, height, tabs, 1 << k, PHASE_DIRTY[k]);
-        PHASE_DIRTY[k] = draw::Rect::EMPTY;
-        CUR_PHASE = k;
+        if publish10x4(back, width, height, tabs, 1 << k, PHASE_DIRTY[k]) {
+            PHASE_DIRTY[k] = draw::Rect::EMPTY;
+            CUR_PHASE = k;
+            PHASE_HOLDS = true;
+        }
     }
 }
 
@@ -3173,12 +3182,10 @@ static mut OVER_ON: bool = false;
 static mut RING_OURS: bool = false;
 /// The rows the overlay holds anything on, for the deck's kernel (`gpu_layout::dslot::TEXTB`): the ops in the glass's top half, and those in its bottom half.
 static mut OVER_ROWS: [(i32, i32); 2] = [(0, 0); 2];
-/// A frame with the overlay up went to NEON, which does not read it (`publish10x4`): the ops go into the canvas until a deck frame is the GPU's again.
-static mut OVER_HELD: bool = false;
 
 /// Whether a frame's ops in front of the deck go into the overlay's layer: the GPU composes the pucks' circles (else the canvas holds every circle and the ops in it are in front of them all), the frames go out thru the phases (`TEMPORAL`: the other publishes read the canvas alone), the ring's layer is there and idle (no region up or asked), no flight's image is being made, and the hit map's view is off (NEON presents it).
 fn over_wanted() -> bool {
-    let idle = unsafe { TEMPORAL && RING_BUF != 0 && !OVER_HELD && !REGION_ON && { REGION_REQ }.is_none() && FLIGHT_PRE == 0 };
+    let idle = unsafe { TEMPORAL && RING_BUF != 0 && !REGION_ON && { REGION_REQ }.is_none() && FLIGHT_PRE == 0 };
     idle && gpu::arrows() && !hit::view()
 }
 
@@ -9794,14 +9801,20 @@ fn server(grants: u64) -> ! {
     }
     // The back buffer: every frame is composited here, in cacheable memory, and copied to the framebuffer only at present. fluor reads every pixel it blends onto, and a read from the non-cacheable framebuffer costs about 300 ns: drawing straight into it took 2.7 s for one dashboard frame (2026-10-22: a screen-sized disc 394 ms, the scene 2.3 s, while clearing all 16 MB took 1 ms — the writes are combined, the reads are not).
     // The back buffer: the 16-bit canvas in its own region (8 bytes a pixel); the heap keeps its whole region.
-    // With a GPU block at the start (GPU-COMPOSE.md step 6; owner, 2026-12-05: "don't put the CPU in the final compose path"), the canvas, the sprite arena (an open circle's text) and the wallpaper live in it, where the GPU composes and presents them (gpu.rs `deck`); without one (no GPU service at the start, after a jump) in the display's own regions, and NEON presents every frame for the display's life. Chosen here, once.
+    // With a GPU block at the start (GPU-COMPOSE.md step 6; owner, 2026-12-05: "don't put the CPU in the final compose path"), the canvas, the sprite arena (an open circle's text) and the wallpaper live in it, where the GPU composes and presents them (gpu.rs `deck`); without one (no GPU service at the start, as after a jump, or the pool too full) in the display's own regions, where no GPU job reaches them: the deck is then not drawn for the display's life (gpu.rs `deck_held`; owner, 2026-12-10: "GPU doesn't come up, sticks on boot circle"), and only the windows' frames and a flight's go out. Chosen here, once.
     let gblock = gpu::block_early(grants, width, height, core::mem::size_of::<WallHeld>());
     unsafe {
         DECK_BLOCK = gblock.map_or(0, |b| b.0);
         RING_BUF = gblock.map_or(0, |(b, d)| b + d.ring);
     }
-    log.s(if gblock.is_some() { &b"display: the deck's frames: composed and presented on the GPU (its layers in the GPU block), NEON only until the GPU is ready\n"[..] } else { &b"display: the deck's frames: NEON (no GPU block at the start: no GPU service, as after a jump, or the pool too full)\n"[..] });
-    log.flush();
+    if gblock.is_some() {
+        log.s(b"display: the deck's frames: composed and presented on the GPU alone (its layers in the GPU block); none goes out until the GPU is ready\n");
+        log.flush();
+    } else {
+        // Kept: a production device keeps no console, and this start draws no deck.
+        log.s(b"display: no GPU block at the start (no GPU service, as after a jump, or the pool too full): the deck is not drawn for this display's life, nothing of it is composed on the CPU\n");
+        log.flush_flash();
+    }
     let back = match gblock {
         Some((b, d)) => (b + d.canvas) as u64,
         None => ferros_sys::dma(cap(grants, S_CANVAS)),
@@ -10092,6 +10105,8 @@ fn server(grants: u64) -> ! {
     // The modeset re-sent the panel its PPS, raster and rate, and the panel drops what it was showing: black from here to the first client frame (464 to 1033 ms after the press, measured 2026-11-05). The layer is still on the boot ring's surface, so one frame now puts the ring back until the attest screen replaces it. Armed, not waited for (the frame-start count is not running yet; waiting cost a quarter second): the main loop's settle masks the trigger once the frame has started. A cold or jumped panel has shown nothing yet: the same frame is its first.
     // After a jump there is no ring of ferros's on the layer, only what Android left there: layer 0 is made wholly ferros's first (`own_layer`), on the phase or framebuffer the first frame shows (near black until the first client frame).
     if jumped {
+        // The layer goes to phase 0 as it stands (black words), so nothing of Android's is fetched: the hold on an unwritten phase is not for this start.
+        unsafe { PHASE_HOLDS = true };
         let r = pipe.own_layer(win, layer_fb(fb), width as u32, height as u32);
         log.s(if r[0] & IDMA_OP_STATUS != 0 { b"display: layer 0 owned after the jump, but DMA0 was busy: not forced; RDMA_ENABLE " as &[u8] } else { b"display: layer 0 owned after the jump, DMA0's update forced; RDMA_ENABLE " });
         log.hex(r[0]);
@@ -11432,6 +11447,7 @@ fn server(grants: u64) -> ! {
                             // Every phase now holds the ramps; the next frame of the map starts from a clear screen (its first publish covers everything).
                             unsafe {
                                 PHASE_DIRTY = [draw::Rect::EMPTY; PHASES];
+                                PHASE_HOLDS = true;
                                 clean_reset_all();
                                 PREV_DMG = draw::Rect::full(width, height);
                             }
@@ -11466,6 +11482,8 @@ fn server(grants: u64) -> ! {
                         }
                         1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => {
                             RAW_HOLD.store(1, Ordering::Release);
+                            // The development drawings write the phases themselves.
+                            unsafe { PHASE_HOLDS = true };
                             if m[1] == 9 {
                                 // [9]: the present stage's colour ramps (`raw_present_ramps`), what each column's panel codes did said on the console.
                                 let said = raw_present_ramps(width, height);
@@ -11653,6 +11671,7 @@ fn server(grants: u64) -> ! {
                             show_parts(&mut log, t_pub, t_wait);
                             unsafe {
                                 CUR_PHASE = k;
+                                PHASE_HOLDS = true;
                                 // When the windows are gone, the map's next frame starts from a clear screen.
                                 PREV_DMG = full;
                             }
@@ -11802,6 +11821,7 @@ fn server(grants: u64) -> ! {
                             unsafe {
                                 PHASE_DIRTY[k] = draw::Rect::EMPTY;
                                 CUR_PHASE = k;
+                                PHASE_HOLDS = true;
                             }
                             ferros_sys::dma_barrier();
                             pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
@@ -13244,20 +13264,33 @@ fn server(grants: u64) -> ! {
                 let kk = unsafe { (CUR_PHASE + 1) % PHASES };
                 let last = k >= d.end;
                 unsafe { PHASE_DIRTY = [full; PHASES] };
+                // Whether phase `kk` holds this step's image: always, but for a deck's true image the GPU did not take (`publish10x4`).
+                let mut took = true;
                 if !last {
                     degauss_publish(at, width, height, &bake::now().gained(degauss::scale(k)), kk);
                     // The phase holds a step, not the screen: none of its compose-once bits hold any more.
                     clean_forget(kk);
                 } else {
                     // The true image, from what the screen holds now, as the idle fill publishes a phase.
-                    match unsafe { APP } {
-                        Some(_) => publish_app(full, &tabs, kk, width, height, hit::Write::Rows),
+                    // A deck image the GPU did not take leaves every phase owed whole (set above) and the phase on the layer the current one: the idle fill and the flips bring the true image once the GPU takes it.
+                    took = match unsafe { APP } {
+                        Some(_) => {
+                            publish_app(full, &tabs, kk, width, height, hit::Write::Rows);
+                            true
+                        }
                         None => publish10x4(pixels, width, height, &tabs, 1 << kk, full),
+                    };
+                    if took {
+                        unsafe { PHASE_DIRTY[kk] = draw::Rect::EMPTY };
                     }
-                    unsafe { PHASE_DIRTY[kk] = draw::Rect::EMPTY };
                 }
                 let (settle_us, pub_us) = ((t_step - t_settle) * 1_000_000 / freq(), ferros_sys::us_since(t_step));
-                unsafe { CUR_PHASE = kk };
+                if took {
+                    unsafe {
+                        CUR_PHASE = kk;
+                        PHASE_HOLDS = true;
+                    }
+                }
                 ferros_sys::dma_barrier();
                 pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                 armed = Some(pipe.arm(win));
@@ -13290,15 +13323,25 @@ fn server(grants: u64) -> ! {
         }
         // A stale phase first, from the back buffer, one per pass so a call waiting on the endpoint is never held up by more than one.
         let t_idle = now();
+        // The fill asked the GPU for the deck's next phase this pass and it did not take it: the wait at the pass's end does not wake for that phase (below).
+        let mut fill_refused = false;
         // Only once the frames have stopped coming (an eighth of a second without a camera op): while a finger moves, the phases wait and the frames go out spatial only, rather than every frame also paying for a stale phase.
         if unsafe { TEMPORAL } && client_owned && now().wrapping_sub(last_interaction) > freq() / 8 {
             let k = unsafe { (CUR_PHASE + 1) % PHASES };
             if unsafe { !PHASE_DIRTY[k].is_empty() } {
-                match unsafe { APP } {
-                    Some(_) => publish_app(unsafe { PHASE_DIRTY[k] }, &tabs, k, width, height, hit::Write::Rows),
+                // A deck phase the GPU did not take stays owed (`publish10x4`), asked again at the next pass that comes here.
+                let took = match unsafe { APP } {
+                    Some(_) => {
+                        publish_app(unsafe { PHASE_DIRTY[k] }, &tabs, k, width, height, hit::Write::Rows);
+                        true
+                    }
                     None => publish10x4(pixels, width, height, &tabs, 1 << k, unsafe { PHASE_DIRTY[k] }),
+                };
+                if took {
+                    unsafe { PHASE_DIRTY[k] = draw::Rect::EMPTY };
+                } else {
+                    fill_refused = true;
                 }
-                unsafe { PHASE_DIRTY[k] = draw::Rect::EMPTY };
             }
         }
         let idle_us = ferros_sys::us_since(t_idle);
@@ -13314,7 +13357,11 @@ fn server(grants: u64) -> ! {
             // The 10 Hz flips, and a flip at once for a dragged puck's new square (`puck::quick`). (akita's flips at the panel's rate, tried 2026-11-08, showed phases before their insides were published: every column the circle's top row repeated down the screen, orange in a dev build. At 10 Hz until the phases are published in step with the flips: the owner's "proper rotating synchronous dither buffer". A puck's quick flip is in step: it is decided at the pass's top, the next phase clean, and the puck's box drawn into that phase in this pass before the present.)
             next_flip = now() + freq() / 10;
             pipe.settle(&mut armed, true);
-            unsafe { CUR_PHASE = (CUR_PHASE + 1) % PHASES };
+            // The next phase is clean (`next_clean`): published whole since it was last owed anything.
+            unsafe {
+                CUR_PHASE = (CUR_PHASE + 1) % PHASES;
+                PHASE_HOLDS = true;
+            }
             pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
             let _ = pipe.present(win);
             puck::flipped();
@@ -13390,7 +13437,8 @@ fn server(grants: u64) -> ! {
             wake = now();
         }
         // Only for what the idle fill above can do this pass: the next phase owed. Woken for any owed phase, the loop never slept while one it does not fill was owed and nothing flipped (~15,700 passes a second at rest, 2026-11-05).
-        if unsafe { TEMPORAL } && client_owned && unsafe { !PHASE_DIRTY[(CUR_PHASE + 1) % PHASES].is_empty() } {
+        // Nor for a deck phase the GPU just refused (`fill_refused`): the phase stays owed, this wake would be now at every pass, and the loop would spin for as long as the GPU takes no frame (for good when it never came up). It is asked again at the next pass something else starts: the GPU thread's bell when it is ready (gpu.rs `gpu_thread`), a request, the bars, the second's tick.
+        if unsafe { TEMPORAL } && client_owned && !fill_refused && unsafe { !PHASE_DIRTY[(CUR_PHASE + 1) % PHASES].is_empty() } {
             wake = wake.min((last_interaction + freq() / 8).max(now()));
         }
         // Diagnostic (2026-11-05: ~15,700 passes a second at rest): which deadline left nothing to sleep.
