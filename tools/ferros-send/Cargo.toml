@@ -13,6 +13,13 @@ path = "src/main.rs"
 ferros-link = { path = "../ferros-link" }
 ferros_cable = { path = "../../crates/cable", features = ["std"] }
 # The offer's states and the reasons a stow is refused, in words (ferros_kist::offer), and the kist's name and version read from the capsule before it is sent.
-ferros_kist = { path = "../../crates/kist" }
+ferros_kist = { path = "../../crates/kist", features = ["native"] }
 blake3 = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# A signed offer (docs/KISTS.md "A signed offer"): this computer's key read from its VSF document (ferros_kist::secret), the two documents built (ferros_kist::host) and signed with vsf's Ed25519 signer, and the key's number in the words the device shows (ahau_core::approve::host_words).
+# `native` is ferros_kist's name for vsf's Ed25519 verify; the tool's tests check its documents with the checks the kernel runs.
+ahau_core = { path = "../../crates/ahau_core" }
+vsf = { path = "../../../vsf", features = ["crypto-verify"] }
+ed25519-dalek = "2"
+# A new key's 32 bytes, from the OS's random source as ferros-bridge draws its own (fgtw::random32 is `rand::random`).
+rand = "0.8"
