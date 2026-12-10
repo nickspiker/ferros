@@ -23,6 +23,8 @@ pub mod twin;
 pub mod seal;
 /// The kernel starting a system process again at its death: the crash-loop rule and the person's note (docs/KERNEL.md "Restarts").
 pub mod restart;
+/// A computer the person admitted, whose signed offers are stowed with no tap: the two documents, the challenge, and the update-only rule (docs/KISTS.md "A signed offer"), for the kernel, the stower, `ferros send` and the host's tests alike.
+pub mod host;
 /// Native code outside the kernel image: the ferros key's signature, the rule production runs it by (owner, 2026-12-04), for the kernel, the installer and the publish alike.
 pub mod native;
 /// The A/B updater's checks (docs/FLASHER.md "Updating while locked" (a)): the release against the ferros key, the boot image against the release, its AVB rollback index against the running image's, for the kernel, the installer and the bridge alike.
@@ -270,6 +272,8 @@ pub mod offer {
     /// Flags bit 1, beside STOWED: stowed without the person's tap, the device in developer mode (docs/KISTS.md "Stowing", auto-stow; owner, 2026-11-17: "Should be a way to auto-stow in developer mode, just sayin'").
     /// Every check passed as it does before a tap; the stower then said Stow itself, on the same path as the person's Stow.
     pub const AUTO: u8 = 1 << 1;
+    /// Flags bit 2, beside STOWED or REFUSED: the offer was signed by a computer the person admitted (`crate::host`; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"), so it was stowed without the tap or refused, never put to the person.
+    pub const HOST: u8 = 1 << 2;
     /// The part of a capsule one command carries (the bridge's `store` part form took the same): under the kernel's 6 MiB receive region with room for the command's head.
     pub const PART: usize = 1 << 22;
     /// The longest the kernel holds a host's read of an offer's state before it answers with the state unchanged, in seconds: the USB driver gives up on a kernel reply after 16 (payloads/usb `give_up`), so a hold must end well inside it, and the host asks again at once (a held call with a lease, never a timer of the host's).
@@ -305,6 +309,12 @@ pub mod offer {
         pub const NOT_CLEARED: u8 = 20;
         /// A capsule whose own signed declaration disagrees with its developer's entry (developer, option, name, version or bundle: `entry::agrees`; docs/KIST-DISTRIBUTION.md 1.0): refused, the entry dropped.
         pub const ENTRY: u8 = 21;
+        /// A signed offer of a kist not yet on this device (`crate::host::rule`): an admitted computer stows only an update of a kist the person already stowed. Send it unsigned once (`ferros send --unsigned`) and say Stow on the device.
+        pub const NEEDS_PERSON: u8 = 22;
+        /// A signed offer of a version older than the one stowed (`crate::host::rule`).
+        pub const OLDER: u8 = 23;
+        /// A signed offer whose computer is no longer admitted: the person turned it off while the offer was checked.
+        pub const NOT_ADMITTED: u8 = 24;
     }
 
     /// A reason in a person's words (English: the host tool's, and the map's Kists page until it speaks ferros_lang).
@@ -331,6 +341,9 @@ pub mod offer {
             why::NATIVE_HERE => "it is unchecked native code, which a production build does not stow",
             why::NOT_CLEARED => "it is off the deck, but what it kept for itself could not be cleared",
             why::ENTRY => "it is not the kist its developer's entry says",
+            why::NEEDS_PERSON => "a signed offer only updates a kist already stowed, and this kist is not on the device: send it unsigned once (ferros send --unsigned) and say Stow on the device",
+            why::OLDER => "it is an older version than the one stowed, which a signed offer does not replace",
+            why::NOT_ADMITTED => "the computer that signed the offer is no longer admitted on this device",
             _ => "something went wrong",
         }
     }
