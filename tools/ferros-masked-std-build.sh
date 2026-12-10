@@ -23,6 +23,13 @@ export __CARGO_TESTS_ONLY_SRC_ROOT=${FERROS_STD_SRC:-$REPO/forks/rust/library}
 # The std target (targets/aarch64-unknown-ferros.json) reserves x24 to x28 only; the masked forms also own x21 to x23, the handle pair and its offset (SANDBOX.md "Handles"), and the checker refuses any other write of them.
 # They are reserved here by flag, for every crate of the graph (build-std compiles std, core, alloc and compiler_builtins with the same flags), so the native std target is unchanged for its current callers.
 # Given as the target's rustflags and not as RUSTFLAGS: several std crates carry their own `[target.aarch64-unknown-ferros] rustflags` (getrandom's backend cfg), which RUSTFLAGS would replace and a --config array joins.
+# Measured 2026-12-09 (std/hello): none of the 18 modules rustc writes (std, core, alloc, compiler_builtins, ferros_rt, hashbrown, libc, panic_abort and the rest) names x21, x22 or x23, so the flag reaches every crate build-std compiles and the target need not change for this.
+# A lost flag never yields a bad image: code that keeps a value in x21 to x23 must write it, which the checker refuses (WritesInvariantRegister).
+# RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS in the environment replace the target's rustflags whole (cargo's order), so no assembly is written and nothing is reserved: refused here in words, where the build would end later at a missing .s.
+if [ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    echo "ferros-masked-std-build: RUSTFLAGS is set in the environment, which replaces the flags this build gives every crate (the reserved registers, the assembly output); unset it" >&2
+    exit 1
+fi
 # The branch reach and the jump tables as in ferros-masked-build.sh (the reasons are there).
 FLAGS='"-Ctarget-feature=+reserve-x21,+reserve-x22,+reserve-x23","-Cllvm-args=-aarch64-enable-compress-jump-tables=false","-Cllvm-args=-aarch64-tbz-offset-bits=13","-Cllvm-args=-aarch64-cbz-offset-bits=18","-Cllvm-args=-aarch64-bcc-offset-bits=18","--emit=asm,link"'
 # BTI=1: landing pads from rustc in every crate, and ferros-as's returns and call sites (SANDBOX.md "BTI"), as in ferros-masked-build.sh.
