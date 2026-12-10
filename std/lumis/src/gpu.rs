@@ -183,8 +183,9 @@ impl Gpu {
         u[menu::LUT as usize] = at(LUT_AT);
         u[menu::SIZE as usize] = w as u64 | ((w * h) as u64) << 32;
         u[menu::STRIDE as usize] = w as u64;
-        // The menu fills both buffers in turn: the camera screen after it draws them whole.
+        // The menu fills both buffers in turn: the camera screen after it draws them whole, and develops its image into each again (a camera opened after Back starts its image counter over, so a key of the camera before could match).
         self.drawn = None;
+        self.developed = [None, None];
         self.run(Kind::Menu, &mut u, (w * h) as u32)
     }
 

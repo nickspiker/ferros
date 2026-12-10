@@ -17,7 +17,7 @@ mod stack;
 mod sys;
 
 use fluor::coord::Coord;
-use fluor::event::{CursorIcon, ElementState, Event, MouseButton};
+use fluor::event::{CursorIcon, ElementState, Event, Key, KeyEvent, MouseButton, NamedKey};
 use fluor::host::app::{Context, FluorApp};
 use fluor::host::EventResponse;
 use fluor::paint::{self, HitId};
@@ -38,6 +38,9 @@ static BEHIND: AtomicBool = AtomicBool::new(false);
 
 /// Lumis is leaving and the camera has been (or is being) closed for it: set by whichever thread sends that CLOSE first (`close_to_leave`), so there is one, and the camera thread, back from a wait that came back empty or with a frame, reads nothing more of the view and ends.
 static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// The camera's close is for the helm's Back, not for leaving (`Lumis::back`; the owner, 2026-12-09: "go back to the previous rez picker page ... Never close via back"): set by the UI before it asks for the close, so the camera thread, finding `LEAVING`, finishes the saves on their way, frees the integrator and hands the UI back its menu (`back_to_menu`) where it would end Lumis. Both cleared there, before the UI hears, so the next camera opens as the first did.
+static BACK: AtomicBool = AtomicBool::new(false);
 
 /// Held by the camera thread whenever it may read the view (all of its turn but the driver's wait, `Source::next`), and by a thread that closes the camera for Lumis's leaving: the driver takes the view back at CLOSE, so a CLOSE sent from another thread must never land while a frame's rows are being read.
 static VIEW: Mutex<()> = Mutex::new(());
@@ -1064,9 +1067,11 @@ fn open_vault() -> Option<Arc<kete::FlatStorage>> {
 
 /// What the camera thread tells the UI once, after the open.
 enum Opened {
-    /// The integrator's memory (it lives for the process: leaked at creation, as Android's camera process keeps it until it ends).
+    /// The integrator's memory (leaked at creation, as Android's camera process keeps it until it ends; given back only by Back, `back_to_menu`, after the UI let go of it).
     Memory { ptr: usize, bytes: usize },
     Failed(String),
+    /// Closed for Back (`BACK`): the saves kept, the integrator freed, the camera thread ended; the menu again.
+    Closed,
 }
 
 /// The camera list as Lumis's menu takes it: each camera at the binning Lumis integrates it at, Camera2's conventions where Lumis's code reads them.
@@ -1471,6 +1476,10 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
             if let Some(c) = CLIP.lock().unwrap().take() {
                 end_clip(c, Some(&mut *integrator.header), "Lumis leaving");
             }
+            // Closed for Back: the menu again, Lumis staying.
+            if BACK.load(Ordering::Acquire) {
+                return back_to_menu(integrator, vault.as_deref(), &opened, &cam.name);
+            }
             finish_leaving(integrator, vault.as_deref());
         }
         if slit_later.is_some_and(|t| std::time::Instant::now() >= t) && integrator.header[CURRENT_MODE_IDX] != RawMode::Slitscan as u64 {
@@ -1649,6 +1658,10 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
             drop(reading);
             if let Some(c) = CLIP.lock().unwrap().take() {
                 end_clip(c, Some(&mut *integrator.header), "Lumis leaving");
+            }
+            // Closed for Back: the menu again, Lumis staying.
+            if BACK.load(Ordering::Acquire) {
+                return back_to_menu(integrator, vault.as_deref(), &opened, &cam.name);
             }
             finish_leaving(integrator, vault.as_deref());
         }
@@ -2358,7 +2371,7 @@ fn close_camera(name: &str) {
     gpu::camera_changed(false);
 }
 
-/// The camera closed for Lumis's leaving, once whoever asks first (`LEAVING`); the caller holds `VIEW` (the camera thread in its turn, or `close_from_behind`).
+/// The camera closed for Lumis's leaving (or for Back, `BACK`), once whoever asks first (`LEAVING`); the caller holds `VIEW` (the camera thread in its turn, `close_from_behind` or `close_for_back`).
 fn close_to_leave(name: &str) {
     if !LEAVING.swap(true, Ordering::AcqRel) {
         close_camera(name);
@@ -2383,18 +2396,60 @@ fn close_from_behind(name: String) {
     }
 }
 
+/// The camera closed for Back (`BACK` already set) from a thread of its own, as `close_from_behind` closes it: a long exposure's wait comes back empty at the CLOSE, so Back never waits on the frame. With no thread to be had, here on the UI thread: it waits once for a frame being read and the CLOSE's answer, as no turn of the camera thread would close it for Back.
+fn close_for_back(name: String) {
+    let n = name.clone();
+    let spawned = std::thread::Builder::new().name("lumis-back".into()).spawn(move || {
+        let _reading = VIEW.lock().unwrap();
+        close_to_leave(&n);
+    });
+    if spawned.is_err() {
+        println!("lumis: no thread to close the camera for Back; closed on the UI's");
+        let _reading = VIEW.lock().unwrap();
+        close_to_leave(&name);
+    }
+}
+
 /// The camera closed for Lumis's leaving while this thread waited on it (`LEAVING`): nothing more is read from the view; a save asked for is started, every save on its way finished and kept, and Lumis ends.
 fn finish_leaving(integrator: &mut lumis_core::CameraIntegrator, vault: Option<&kete::FlatStorage>) -> ! {
     println!("lumis: the camera closed for leaving; finishing the saves on their way");
+    finish_saves(integrator, vault);
+    lumis_core::platform::exit_because("sent behind");
+}
+
+/// With the camera closed: a save asked for started, and every save on its way finished and kept.
+fn finish_saves(integrator: &mut lumis_core::CameraIntegrator, vault: Option<&kete::FlatStorage>) {
     loop {
         integrator.try_save();
         keep_saves(vault, &mut *integrator.header);
         if !in_flight(integrator.header[FLAGS_IDX]) {
-            lumis_core::platform::exit_because("sent behind");
+            return;
         }
         // A save encoding on its own thread: looked at again every 2^6 ms until it is kept.
         std::thread::sleep(std::time::Duration::from_millis(1 << 6));
     }
+}
+
+/// The camera closed for Back while this thread waited on it (`LEAVING` with `BACK`): as leaving does, every save on its way finished and kept; then the integrator freed and the menu handed back (`Opened::Closed`), Lumis staying. The camera thread ends when this returns, its preview thread with it (its jobs' sender dropped; `close_camera` waited for any job to end).
+fn back_to_menu(integrator: &'static mut lumis_core::CameraIntegrator, vault: Option<&kete::FlatStorage>, opened: &Mutex<Option<Opened>>, name: &str) {
+    println!("lumis: camera {name}: closed for Back; finishing the saves on their way");
+    finish_saves(integrator, vault);
+    // The keeper's last write to the header (its save marked done) behind it too.
+    saves_settle();
+    if let Some(s) = STACK.lock().unwrap().take() {
+        end_stack(s, Some(&mut *integrator.header), "back to the menu");
+    }
+    // SAFETY: the integrator was leaked from its Box at creation (`camera_service`); nothing reads it now: the UI let go of its view of the shared memory before it set `BACK` (`Lumis::back`), the keeper is settled, no save thread holds any of it (each takes its own copy), no preview job runs (`close_camera`'s `preview_settle`) and none can start (only this thread hands them out), and the GPU stacks into it only from this thread's turn. Its shared memory, in the GPU block or on the heap (`gpu::shared_place`), is the next camera's to take.
+    drop(unsafe { Box::from_raw(integrator as *mut lumis_core::CameraIntegrator) });
+    LEAVING.store(false, Ordering::Release);
+    BACK.store(false, Ordering::Release);
+    // Sent behind since Back: the menu would only end Lumis (as going behind on it does), and the UI behind ticks only when rung, so Lumis ends here, its saves kept. Looked at under the lock the UI's `focus` looks at `Opened::Closed` under after it sets `BEHIND`: one of the two sees the other and ends Lumis.
+    let mut o = opened.lock().unwrap();
+    if BEHIND.load(Ordering::Acquire) {
+        lumis_core::platform::exit_because("sent behind");
+    }
+    println!("lumis: camera {name}: back to the menu");
+    *o = Some(Opened::Closed);
 }
 
 /// The parts of the screen lumis_core's partial draw writes (draw_screen with the controls up and nothing whole): the two exposure labels, the counters, and the progress band along the exposure slider (drawn only for an exposure longer than nothing).
@@ -2455,6 +2510,8 @@ enum Screen {
     /// The camera opening: the menu stays as it was, touches ignored.
     Opening,
     Camera(Box<UserInterface>),
+    /// The camera closing for Back (`Lumis::back`): its screen let go, the last frame shown until the camera thread hands the menu back (`Opened::Closed`), touches ignored.
+    Closing,
 }
 
 struct Lumis {
@@ -2467,6 +2524,8 @@ struct Lumis {
     menu_dirty: bool,
     /// The camera last opened, for the console.
     camera_name: String,
+    /// The readout last opened (`cameras`' index, the menu's `StartCamera`): Back from its camera screen lands on its lens's modes.
+    camera_index: usize,
     /// `DEV_OPEN` has opened its camera (once a launch).
     dev_opened: bool,
     surface: Option<PixelSurface>,
@@ -2564,7 +2623,7 @@ impl Lumis {
             let light = (v as f32 / 255.) * (v as f32 / 255.);
             *d = G2t16::ONE - vsf::colour::convert::delinearize_gamma2tanh_bits_f32(light, 16);
         }
-        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None, develop_last: None, tile_rects: None }
+        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), camera_index: 0, dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None, develop_last: None, tile_rects: None }
     }
 
     /// The screen's controls claimed into the hit map over `rects` (the frame's damage, where the host cleared the map), front to back as lumis_core lists them (`ui::hits::hit_rects`, `MainMenu::hit_rects`): the first claim at a pixel wins, as the first test in the touch path does. Ids are each rect's index in the list plus one (0 is nobody's).
@@ -2572,8 +2631,8 @@ impl Lumis {
         let list = match &self.screen {
             Screen::Camera(ui) => lumis_core::ui::hits::hit_rects(ui),
             Screen::Menu => self.menu.as_ref().map(|m| m.hit_rects()).unwrap_or_default(),
-            // The camera opening: touches ignored, nothing to claim.
-            Screen::Opening => Vec::new(),
+            // The camera opening or closing: touches ignored, nothing to claim.
+            Screen::Opening | Screen::Closing => Vec::new(),
         };
         let (w, h) = self.hits.size();
         let map: &mut [HitId] = &mut self.hits;
@@ -2601,6 +2660,7 @@ impl Lumis {
         });
         *self.opened.lock().unwrap() = None;
         self.camera_name = cam.name.clone();
+        self.camera_index = index;
         self.screen = Screen::Opening;
         let (vault, opened) = (self.vault.clone(), self.opened.clone());
         if std::thread::Builder::new().name("lumis-camera".into()).spawn(move || camera_service(cam, calibration, vault, opened)).is_err() {
@@ -2641,11 +2701,47 @@ impl Lumis {
             Screen::Menu => lumis_core::platform::exit_because("sent behind"),
             // Nothing keeps Lumis (no continuous save or calibration): the camera closed now, not at the camera thread's next frame (`close_from_behind`); the camera thread then finishes any save on its way and ends Lumis.
             Screen::Camera(ui) if !kept(ui.header[FLAGS_IDX]) => close_from_behind(self.camera_name.clone()),
-            // Kept, or still opening (the camera thread decides as its first frame comes).
+            // Closed for Back and the menu handed over, not yet taken (`tick`): ends Lumis as the menu does (`back_to_menu` looks under the same lock).
+            Screen::Closing if matches!(*self.opened.lock().unwrap(), Some(Opened::Closed)) => lumis_core::platform::exit_because("sent behind"),
+            // Kept, or still opening (the camera thread decides as its first frame comes), or closing for Back (the menu comes back behind, and Lumis ends there, `tick`).
             _ => {}
         }
     }
 
+    /// The helm's Back (its tap, Escape from the display; ferros docs/WINDOWS.md "The helm": up one page, never out of the kist; the owner, 2026-12-09: "go back to the previous rez picker page, then if again, go back to the main page. Never close via back, only close via deck button but only if not recording or capturing").
+    /// On the camera screen: the camera closed and the menu shown on its readout's lens's modes, unless a RAW video clip records, a continuous save or a calibration runs (`kept`: Back would end what is capturing; Deck keeps them too); a save on its way is finished and kept first (`back_to_menu`). On the menu: one screen up, and nothing at Main. Opening or closing: nothing.
+    fn back(&mut self) {
+        match &self.screen {
+            Screen::Menu => {
+                if let Some(menu) = self.menu.as_mut() {
+                    self.menu_dirty |= menu.back();
+                }
+            }
+            Screen::Camera(ui) => {
+                if kept(ui.header[FLAGS_IDX]) {
+                    println!("lumis: Back with a clip recording, a continuous save or a calibration running: staying on the camera");
+                    return;
+                }
+                // The UI lets go of the integrator's memory (its view of it, the plan the GPU would develop from it) before `BACK` is set: the camera thread frees it once it finds both (`back_to_menu`).
+                self.screen = Screen::Closing;
+                self.finger = None;
+                self.down_sampled = false;
+                self.pending_up = false;
+                self.develop = None;
+                self.develop_last = None;
+                self.tile_rects = None;
+                self.parts.clear();
+                ranger_want(false);
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.show_modes(self.camera_index);
+                }
+                println!("lumis: Back: camera {} closing, its modes next", self.camera_name);
+                BACK.store(true, Ordering::Release);
+                close_for_back(self.camera_name.clone());
+            }
+            Screen::Opening | Screen::Closing => {}
+        }
+    }
 }
 
 /// Whether RAW video's RECORD / STOP label wants a whole draw (`Lumis::video_label`, as last drawn whole at `drawn`), noting it as drawn when it does.
@@ -2741,8 +2837,16 @@ impl FluorApp<G2t16> for Lumis {
                             self.menu_dirty |= app::menu_touch(menu, 1, -1., -1.).redraw;
                         }
                     }
-                    Screen::Opening => {}
+                    Screen::Opening | Screen::Closing => {}
                 }
+                ctx.window.request_redraw();
+            }
+            return EventResponse::Handled;
+        }
+        // The helm's Back tap arrives as Escape (fluor's ferros host): up one page (`back`), acted on at its press.
+        if let Event::KeyboardInput { event: KeyEvent { logical_key: Key::Named(NamedKey::Escape), state, .. } } = event {
+            if *state == ElementState::Pressed {
+                self.back();
                 ctx.window.request_redraw();
             }
             return EventResponse::Handled;
@@ -2764,7 +2868,7 @@ impl FluorApp<G2t16> for Lumis {
                     self.open(index, touch.calibration);
                 }
             }
-            Screen::Opening => {}
+            Screen::Opening | Screen::Closing => {}
             Screen::Camera(_) => match action {
                 0 | 2 => {
                     if action == 0 {
@@ -2798,7 +2902,17 @@ impl FluorApp<G2t16> for Lumis {
                     self.screen = Screen::Menu;
                     self.menu_dirty = true;
                 }
-                None => {}
+                Some(Opened::Closed) | None => {}
+            }
+        }
+        // Closed for Back (`back_to_menu`): the menu, on the modes `back` put it on, drawn whole (its splash written again on the GPU: the camera screen's controls over white lay in its place, `Gpu::layers`).
+        if matches!(self.screen, Screen::Closing) && matches!(self.opened.lock().unwrap().take(), Some(Opened::Closed)) {
+            self.screen = Screen::Menu;
+            self.menu_dirty = true;
+            self.video_label = (String::new(), None, false, 0, false);
+            self.frame_seen = 0;
+            if let Some(g) = gpu::SHARED.lock().unwrap().as_mut() {
+                g.new_menu();
             }
         }
         // Behind: nothing drawn. A camera that failed to open while behind left only the menu, which ends Lumis as going behind on it does; a camera open is the camera thread's to end or keep.
@@ -2853,7 +2967,7 @@ impl FluorApp<G2t16> for Lumis {
                     }
                 }
             }
-            Screen::Opening => {}
+            Screen::Opening | Screen::Closing => {}
             Screen::Camera(ui) => {
                 use lumis_core::shared_memory::CAL_SHOW_RESULT_BIT;
                 // In RAW video (a clip recording or not), a pass only for a new preview image, a finger, or every 2^9 ms (the counters, the space bar, the UI's heartbeat, which the integrator wants within 1.6 s): a pass a display frame, a 4.3 ms draw and an 8.5 ms present with nothing new, was most of the 2 W more Lumis drew than the recorder's harness and the heat that cost a minute at 60 a second its frames (the RAW agent, 2026-11-20).
