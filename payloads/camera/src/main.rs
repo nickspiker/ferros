@@ -2942,11 +2942,27 @@ fn readback_say(g: u64) {
     say!(g, "camera: the CPU's writes read back: A#{n} readable, A#{same} holding what was written (a later write of the same register counts against the earlier)\n");
 }
 
-/// The driver's end once a stream is closed, unless a ranging session lives (2026-12-03: the kernel powers the module off with the process, and a camera holder's end took the Depth puck's live session with it; the puck then booted the ranger again): then the driver stays for the session, as `stay` keeps it.
+/// The driver's end with nothing open and no stream ever closed, unless a ranging session lives: then it stays for the session, as `stay` keeps it, and can still open a camera beside it.
+/// Never after a stream has closed (`end_after_stream`): from 2026-12-03 it was called there too, so a camera holder's end would not take the Depth puck's session, and the driver it kept answered every later open 4 (the Pro, 2026-12-09).
 fn ranger_or_exit() {
     if !tof::live() {
         ferros_sys::exit(0);
     }
+}
+
+/// A stream of this driver has closed, and the driver ends for it (docs/CAMERA.md "A driver serves one stream"; ferros_cam serve): its frame thread ended with the stream, and the front end is closed only by the kernel's switch off, which powers the module down.
+/// A ranging session is stopped first, as an open of another module stops it (its held reads answered `[3]`), and the line is kept: its clients open again on the fresh driver, the ranger booted again (1.4 s).
+/// Until 2026-12-09 the driver stayed for the session here and answered every later open 4 (the Pro, release ordinal 14: Lumis refused at each launch while the Depth puck's session lived).
+fn end_after_stream(g: u64, why: &str, clients: &mut Vec<(u64, u8, u8)>, held: &mut Vec<([u8; 32], u64)>) -> ! {
+    if tof::live() {
+        step!(g, "camera: a stream closed ({why}) beside a ranging session (generation A#{}, A#{} clients): the session stopped, this driver ends, the next call starts a fresh one\n", tof::generation(), clients.len());
+        tof::close_and_wait();
+        clients.clear();
+        for (tok, _) in held.drain(..) {
+            reply(&tok, &[3]);
+        }
+    }
+    ferros_sys::exit(0)
 }
 
 /// The ranging session's opener watched by the kernel (ferros_sys `caller_watch`, the one watch a process: a camera open moves it to the camera's holder): true when the kernel took it.
@@ -3311,8 +3327,9 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
             }
             open_cam = None;
             if !stay {
-                ranger_or_exit();
+                end_after_stream(g, "its holder's process ended", &mut range_clients, &mut range_pending);
             }
+            step!(g, "camera: this hand-spawned driver stays, closed (its holder's process ended): every later open is answered 4\n");
             closed_once = true;
             continue;
         }
@@ -3361,13 +3378,13 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                 Tried::Gone => {
                     say!(g, "camera: a frame's reply failed; its holder is gone\n");
                     close(g);
-                    ranger_or_exit();
+                    end_after_stream(g, "a frame's reply failed", &mut range_clients, &mut range_pending);
                 }
                 Tried::Waiting if ferros_sys::now() >= p.until => {
                     late(g);
                     close(g);
                     reply(&p.token, &[]);
-                    ranger_or_exit();
+                    end_after_stream(g, "no frame by its deadline", &mut range_clients, &mut range_pending);
                 }
                 Tried::Waiting => {}
             }
@@ -3440,7 +3457,7 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                     if ferros_sys::now() >= until {
                         say!(g, "camera: A#{} ms with nobody asking; its holder is gone\n", UNASKED_US / 1000);
                         close(g);
-                        ranger_or_exit();
+                        end_after_stream(g, "its holder asked nothing", &mut range_clients, &mut range_pending);
                     }
                     ferros_sys::wait_world_or_call(&DOOR, door, until);
                     continue;
@@ -3476,18 +3493,22 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                         open_cam = None;
                         reply(&token, &[3]);
                         if !stay {
-                            ranger_or_exit();
+                            end_after_stream(g, "its holder's held call had no caller", &mut range_clients, &mut range_pending);
                         }
+                        step!(g, "camera: this hand-spawned driver stays, closed (its holder's held call had no caller): every later open is answered 4\n");
                         closed_once = true;
                         continue;
                     }
                 }
+                // An open that failed after its switch came on (the sensor, the front end or the engine may have been written): this driver ends for it as it does after a stream (`end_after_stream`).
+                let mut failed_past = false;
                 let r = if c.is_none() {
                     1
                 } else if open_cam.is_some() {
                     2
                 } else if closed_once {
                     // A hand-spawned driver that stays: its frame thread ended with its first stream, so a second open is refused here rather than reaching the vault's driver (cambench's sweeps fell thru to it, 2026-11-18); a sweep spawns a driver a step (tools/cambench-sweep.sh).
+                    // Only such a driver is ever here: every other ends once a stream of its has closed (`end_after_stream`), and `closed_once` is set under `stay` alone.
                     say!(g, "camera: this hand-spawned driver has closed its one stream; spawn another for the next open\n");
                     4
                 } else {
@@ -3516,7 +3537,14 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                                 Fail::Job(e) => say!(g, "camera: the job would not move into the region ({e:?})\n"),
                                 Fail::Mode(e) => say!(g, "camera: no such mode ({e:?})\n"),
                             }
-                            if !matches!(f, Fail::Region | Fail::Switch) {
+                            // Module 0's power given back thru the holders, as `close` gives it (until 2026-12-09 the switch was asked off directly here, under a live session too, and for a failure before the switch was ever asked on).
+                            if c.id == 0 {
+                                failed_past = tof::holds(tof::HOLDER_CAMERA);
+                                if failed_past {
+                                    tof::power_give(g, tof::HOLDER_CAMERA);
+                                }
+                            } else if !matches!(f, Fail::Region | Fail::Switch) {
+                                failed_past = true;
                                 let _ = ferros_sys::power(cap(g, S_POWER), false);
                             }
                             3
@@ -3585,9 +3613,12 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                 if r == 0 && (failed || watch == ferros_sys::Watch::Gone) {
                     say!(g, "camera: the open's reply failed; its holder is gone; closing\n");
                     close(g);
-                    ranger_or_exit();
+                    end_after_stream(g, "the open's reply failed", &mut range_clients, &mut range_pending);
                 }
                 if r == 3 {
+                    if failed_past && !stay {
+                        end_after_stream(g, "an open failed past its switch on", &mut range_clients, &mut range_pending);
+                    }
                     ranger_or_exit();
                 }
             }
@@ -3760,12 +3791,17 @@ pub extern "C" fn payload_main(g: u64, input: u64, input_len: u64) -> ! {
                     reply(&p.token, &[]);
                 }
                 reply(&token, &[0]);
-                // Spawned to stay: it stays, closed, so the calls after it (a sweep's next OPEN) reach this driver and are refused, never the vault's.
-                if !stay {
-                    ranger_or_exit();
+                let streamed = open_cam.take().is_some();
+                match ferros_cam::serve::after_close(stay, streamed, tof::live()) {
+                    // Spawned to stay: it stays, closed, so the calls after it (a sweep's next OPEN) reach this driver and are refused, never the vault's.
+                    ferros_cam::serve::After::StaysClosed => {
+                        step!(g, "camera: this hand-spawned driver stays, closed (a CLOSE with {}): every later open is answered 4\n", if streamed { "a stream open" } else { "nothing open" });
+                        closed_once = true;
+                    }
+                    // A CLOSE with nothing open beside a session: nothing closed, so the session ranges on and this driver can still open (until 2026-12-09 this too marked the driver closed).
+                    ferros_cam::serve::After::Waits => {}
+                    ferros_cam::serve::After::Ends | ferros_cam::serve::After::EndsWithSession => end_after_stream(g, "a CLOSE", &mut range_clients, &mut range_pending),
                 }
-                open_cam = None;
-                closed_once = true;
             }
             // MAP `[5][release]`: the buffer `release` names given back (G#FF none), then the newest written frame past the last one handed out, held until it is given back (here, or by RELEASE, or at the close): the reply its header (`header`, bin 1: the buffer at +40, its place in the view at +48), the samples read in place thru the view. Held until that frame lands (`Want::Map`).
             5 => {

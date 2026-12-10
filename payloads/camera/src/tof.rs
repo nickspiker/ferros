@@ -634,6 +634,11 @@ pub fn power_take(g: u64, who: u64) -> bool {
     true
 }
 
+/// Whether `who` holds module 0's power now.
+pub fn holds(who: u64) -> bool {
+    POWER.load(Ordering::Acquire) & who != 0
+}
+
 /// Module 0's power given back by `who`: the switch off once nobody holds it (tried four times as `close` does: the switch can be refused from a worker core). Whether the switch went off, or stays on for the other holder.
 pub fn power_give(g: u64, who: u64) -> bool {
     let left = POWER.load(Ordering::Acquire) & !who;

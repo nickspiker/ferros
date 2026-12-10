@@ -13,6 +13,7 @@ pub mod list;
 pub mod optics;
 pub mod raw;
 pub mod rx;
+pub mod serve;
 
 /// The front end's per-frame interrupt acknowledgement, in the order a camera open does it: read the word, write the same value straight back (docs/oracle/CAMERA.md "One frame reaches the front end").
 /// Under Linux these look like bookkeeping, which is why the captured CPU program leaves them out: it stops deliberately "before the per-frame interrupt handling".
