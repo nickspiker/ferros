@@ -312,7 +312,7 @@ Seed:
 
 ## As built
 
-Built 2026-12-10. **Steps 0 to 3 below ran on husky the same day** ("Measured on husky" below); step 4's jump is taken and the kernel does not come up after it.
+Built 2026-12-10. **Every step below ran on husky the same day** ("Measured on husky" below): the seed, started from fastboot, read a signed kernel out of a vault on the ferros partition and started it, and that kernel came up whole (its own vault open, the kists running).
 
 ### What runs
 
@@ -376,6 +376,8 @@ G#5EED_00FF   a panic
 G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0FC0, the address at G#FD60_0FC8
 ```
 
+An SError the seed takes itself is no stage: its syndrome is kept at G#FD60_0F58, G#5EED_A000 above it.
+
 The time of every stage is kept too: A#12 words from G#FD60_0F60, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it.
 
 The hv's stage trail is the same word as the seed's stage (hv/src/main.rs `STAGE_TRAIL`): a boot of the development gate after a seed run shifts four of its own bytes in, and the seed's stage is then the word's upper half. One of the two has to move before a device runs both.
@@ -390,8 +392,10 @@ The seed was started from fastboot (`fastboot boot`), on the unlocked Pro, with 
 - **Step 1** passes, 0.42 s. The first run stopped in it with an alignment fault (syndrome G#9600_0021) at the read of the built-in key: a volatile read of a whole byte array is compiled to 8-byte loads whatever the target's strict alignment says, and with the MMU off an unaligned load faults. The key is now read a byte at a time.
 - **Step 2** passes: the fence 8 ms, `full_init` 45 ms with all its steps done (G#1FFFE), block 0, the partition table. The bootloader's ramdisk sits at G#8600_0000 and the device tree at G#8A00_0000, clear of the seed's copy.
 - **Step 3** passes and is far too slow: a signed kernel of 6,884,560 bytes, written by `ferros-onevault-image` and flashed to the partition, was found, verified and read into the load address in **40.5 s**, about 170 KiB a second. Data is uncached with the MMU off. The seed needs its own identity map with the caches on; not built.
-- **Step 4** fails: the seed reaches the jump (stage 5) 41 s after its first stage and the kernel never answers on USB before the watchdog ends the boot about a minute later. The same kernel image started by the bootloader answers in 15 s. Where it stops is not measured yet.
-- **A privileged-register call to EL3 after the UFS link is up never returns** (the call that writes the PMU's reboot-mode word, G#8200_0504 on G#1546_0810): the same call returns before the link's startup. It was a diagnostic and is gone from the seed; the cause is not looked into.
+- **Step 4** passes once a waiting SError is taken first: the kernel answered on USB 56 s after `fastboot boot`, 41 s of that the read above.
+- **The flash's bring-up leaves an SError waiting at the core** (ISR_EL1.A; syndrome G#BE00_0011, an error answer to some access). None waits before the fence, after it, or after the device's power; one waits by the end of `full_init`'s device-init step (step G#E). What answers with the error is not found. The seed runs with SErrors masked, so it waits, and it poisons every call into EL3 after it (kernel/src/platform.rs `take_serror`): a PSCI_VERSION call returned G#1_0001 before the link's startup and never returned after it, and the kernel started with the SError waiting stopped after its line "cache map on", where its first firmware call is (the big core's start).
+- The seed now takes it, after the bring-up and again before the jump (main.rs `take_serror`): SErrors unmasked for one instruction, the vector keeps the syndrome at G#FD60_0F58 and returns. At EL2 that needs HCR_EL2.AMO set for the instruction: the bootloader leaves it clear, which routes a physical SError below EL2, and one routed below the running level is never taken, unmasked or not (the first build unmasked alone and nothing came).
+- The kernel the seed started logged one stall at its boot: core A#8 silent 510 ms, interrupts masked. Not looked into, and not compared with a boot from the bootloader.
 - With no vault on the partition the seed halts as built: stage G#F3, NO KERNEL TO START.
 
 ### Where the text above departs from what is built

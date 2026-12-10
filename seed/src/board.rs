@@ -38,3 +38,6 @@ pub const STAGE: usize = 0xFD60_0FD0;
 /// Board value: the times of the stages a boot passes, A#12 words in the same page from G#FD60_0F60 up to the crash words (log.rs `stage`).
 /// Read on husky 2026-12-10 before the seed wrote there: all ones with decayed bits, so nothing else had written them since power on.
 pub const TIMES: usize = 0xFD60_0F60;
+
+/// Board value: the syndrome of the last SError the seed took (main.rs `take_serror`), G#5EED_A000 above it, in the same page.
+pub const SERROR: usize = 0xFD60_0F58;

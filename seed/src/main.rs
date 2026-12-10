@@ -217,7 +217,15 @@ core::arch::global_asm!(
     ".balign 0x80",
     "    b .Lseed_crash",
     ".balign 0x80",
+    "    b .Lseed_serror",
+    ".balign 0x80",
     "    b .Lseed_crash",
+    ".balign 0x80",
+    "    b .Lseed_crash",
+    ".balign 0x80",
+    "    b .Lseed_crash",
+    ".balign 0x80",
+    "    b .Lseed_serror",
     ".balign 0x80",
     "    b .Lseed_crash",
     ".balign 0x80",
@@ -234,14 +242,23 @@ core::arch::global_asm!(
     "    b .Lseed_crash",
     ".balign 0x80",
     "    b .Lseed_crash",
-    ".balign 0x80",
-    "    b .Lseed_crash",
-    ".balign 0x80",
-    "    b .Lseed_crash",
-    ".balign 0x80",
-    "    b .Lseed_crash",
-    ".balign 0x80",
-    "    b .Lseed_crash",
+
+    // An SError at the seed's own level: its syndrome into the report page and back, every register as it was (`take_serror`, the one place they are unmasked).
+    ".Lseed_serror:",
+    "    stp     x9, x10, [sp, #-16]!",
+    "    movz    x9, #0x0F58",
+    "    movk    x9, #0xFD60, lsl #16",
+    "    mrs     x10, CurrentEL",
+    "    cmp     x10, #8",
+    "    b.ne    11f",
+    "    mrs     x10, esr_el2",
+    "    b       12f",
+    "11: mrs     x10, esr_el1",
+    "12: movk    x10, #0xA000, lsl #32",
+    "    movk    x10, #0x5EED, lsl #48",
+    "    str     x10, [x9]",
+    "    ldp     x9, x10, [sp], #16",
+    "    eret",
 
     ".Lseed_crash:",
     "    movz    x9, #0x0FD0",
@@ -280,6 +297,30 @@ fn counter_hz() -> u64 {
     let f: u64;
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
     f
+}
+
+/// An SError this core had waiting (ISR_EL1.A), taken here, with its syndrome; None when none waited.
+/// Why: the seed runs with SErrors masked, and one left waiting poisons every later call into EL3: the firmware sees it on entry, returns to the call, and the call never completes (kernel/src/platform.rs `take_serror`, read from the Pro's BL31).
+/// Measured on husky 2026-12-10: after the flash's bring-up one waits (first seen as `full_init`'s device-init step ends), a firmware call made after it never returned, and the kernel started with it waiting stopped at its first firmware call.
+/// What answers with the error is not found yet.
+/// Taken as the kernel takes it: unmasked for one instruction, the vector keeps the syndrome in the report page (`board::SERROR`) and returns.
+/// At EL2 the bootloader's HCR_EL2 routes a physical SError to EL1 (AMO clear), and one routed below the running level is never taken, unmasked or not: measured the same day, the first build of this unmasked and nothing came.
+/// So AMO is set for that one instruction and put back.
+fn take_serror(el: u64) -> Option<u32> {
+    let isr: u64;
+    unsafe { core::arch::asm!("dsb sy", "isb", "mrs {i}, isr_el1", i = out(reg) isr) };
+    if isr & (1 << 8) == 0 {
+        return None;
+    }
+    unsafe {
+        core::ptr::write_volatile(board::SERROR as *mut u64, 0);
+        if el == 2 {
+            core::arch::asm!("mrs {h}, hcr_el2", "orr {a}, {h}, #0x20", "msr hcr_el2, {a}", "isb", "mrs {d}, daif", "msr daifclr, #4", "isb", "msr daif, {d}", "msr hcr_el2, {h}", "isb", h = out(reg) _, a = out(reg) _, d = out(reg) _);
+        } else {
+            core::arch::asm!("mrs {d}, daif", "msr daifclr, #4", "isb", "msr daif, {d}", d = out(reg) _);
+        }
+        Some(core::ptr::read_volatile(board::SERROR as *const u64) as u32)
+    }
 }
 
 /// SCTLR of the level the seed runs at.
@@ -398,6 +439,9 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
             halt(0xF2, &[&"ferros seed: STORAGE FAILURE: ", &why, &Hex(a as u64), &" ", &Hex(b as u64)]);
         }
     };
+    if let Some(syndrome) = take_serror(el) {
+        line(&[&"ferros seed: an SError was waiting after the flash came up, taken here: syndrome ", &Hex(syndrome as u64)]);
+    }
     stage(3);
 
     // ---- 3: the kernel, from the vault into the load address ----
@@ -425,6 +469,9 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
 
     // ---- 4: the jump ----
     // The MMU is off, so the kernel's bytes are in DRAM already; the instruction cache may hold what ran at the load address before (the seed's own first instructions), so it is invalidated, by the write that puts SCTLR back as it was found.
+    if let Some(syndrome) = take_serror(el) {
+        line(&[&"ferros seed: an SError was waiting before the jump, taken here: syndrome ", &Hex(syndrome as u64)]);
+    }
     set_sctlr(el, found);
     stage(5);
     unsafe {
