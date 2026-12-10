@@ -1105,6 +1105,7 @@ dependencies = [
  "ferros_heap",
  "ferros_kept",
  "ferros_session",
+ "ferros_shell",
  "ferros_space",
  "ferros_sys",
  "fgtw",
