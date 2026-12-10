@@ -12,7 +12,7 @@
 //
 // tools/ ├── ferros-bridge/ ── host-side USB tool (tokio + nusb) │   ├── main.rs ── CLI: diag, read, reload, reboot, status │   │   cmd_diag(), cmd_read(), cmd_reload() │   │   pt_send() — blast mode, 512-byte padded OUT, COMPLETE wait │   │   pt_recv() — receive outbound response, no SPEC ACK │   └── usb.rs ── UsbLink { interface, ep_out, ep_in } │       ::open(), send() (512-byte pad), recv() └── mkimg/ ── ELF → flat binary → boot.img v3 main.rs ── PE/COFF header, boot.img v3 packing
 //
-//! Ferros kernel — bare-metal aarch64. Targets: Pixel 8 (pixel8, default) and M1 MacBook (m1).
+//! Ferros kernel — bare-metal aarch64. Target: Pixel 8 (pixel8, the default feature).
 
 #![no_std]
 #![no_main]
@@ -213,11 +213,6 @@ const HEAP_SIZE: usize = 12 * 1024 * 1024;
 #[cfg(shim_handoff)]
 const HEAP_SIZE: usize = 4 * 1024 * 1024;
 
-#[cfg_attr(feature = "pixel8", allow(dead_code))]
-static HEAP_BASE: AtomicUsize = AtomicUsize::new(0);
-#[cfg_attr(feature = "pixel8", allow(dead_code))]
-static HEAP_POS: AtomicUsize = AtomicUsize::new(0);
-
 /// The kernel heap's first region, as every boot path lays it: the page after the kernel stack (the linker's `__stack_top`), `HEAP_SIZE` long.
 pub fn heap_bounds() -> (usize, usize) {
     unsafe extern "C" {
@@ -226,35 +221,6 @@ pub fn heap_bounds() -> (usize, usize) {
     let b = (unsafe { &__stack_top as *const u8 as usize } + 0xFFF) & !0xFFF;
     (b, b + HEAP_SIZE)
 }
-
-#[cfg_attr(feature = "pixel8", allow(dead_code))]
-struct BumpAlloc;
-
-unsafe impl GlobalAlloc for BumpAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let base = HEAP_BASE.load(Ordering::Relaxed) as *mut u8;
-        if base.is_null() {
-            return core::ptr::null_mut();
-        }
-        loop {
-            let pos = HEAP_POS.load(Ordering::Relaxed);
-            let aligned = (pos + layout.align() - 1) & !(layout.align() - 1);
-            let new_pos = aligned + layout.size();
-            if new_pos > HEAP_SIZE {
-                return core::ptr::null_mut();
-            }
-            if HEAP_POS.compare_exchange_weak(pos, new_pos, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-                return unsafe { base.add(aligned) };
-            }
-        }
-    }
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
-}
-
-// m1 keeps the lean leak-forever bump: its allocation is bounded and set up once.
-#[cfg(not(feature = "pixel8"))]
-#[global_allocator]
-static ALLOC: BumpAlloc = BumpAlloc;
 
 // Both Pixel boot paths run the long-lived PT service (and the handoff the vault, whose commits do many alloc/free cycles); a leak-forever bump would exhaust the 4 MiB heap, so they get a freeing allocator: TLSF since 2026-11-12 (ferros_heap kernel.rs, ferros_rt's tlsf.rs), the first-fit free list before. The free list walked every free block under the lock at each alloc, and grew a Vec only by a new block and a copy; TLSF is a few bit operations whatever the free blocks, grows in place, and records a refused allocation for the panic report (`diag heap`).
 #[cfg(feature = "pixel8")]
@@ -450,7 +416,7 @@ _entry:
     lsr     x20, x20, #2
 
     // ================================================================
-    // Check if MMU is already off. If so, skip the teardown entirely. ABL (Tensor G3, m1n1) disables MMU + caches before jumping. FP5/QCM6490 ABL leaves them enabled. Attempting cache clean + MMU disable when already off faults on Tensor G3 (Apple SPRR, Samsung SCTLR behavior).
+    // Check if MMU is already off. If so, skip the teardown entirely. ABL (Tensor G3) disables MMU + caches before jumping. FP5/QCM6490 ABL leaves them enabled. Attempting cache clean + MMU disable when already off faults on Tensor G3 (Apple SPRR, Samsung SCTLR behavior).
     // ================================================================
     cmp     x20, #2
     b.ne    .Lcheck_el1_mmu
@@ -464,16 +430,6 @@ _entry:
     tst     x21, #1
     b.eq    .Lsctlr_done        // MMU already off — skip teardown
     b       .Ldo_cache_clean_el1
-
-// ---------- M1 entry: explicit skip (kept for m1n1-boot.py compatibility) ----------
-.global _m1_entry
-_m1_entry:
-    mov     x19, x0
-    msr     daifset, #0xF
-    mrs     x20, CurrentEL
-    lsr     x20, x20, #2
-    mov     x21, #0             // no saved SCTLR
-    b       .Lsctlr_done
 
     // ================================================================
     // Cache clean + MMU disable — only reached if MMU was on.
@@ -1376,23 +1332,6 @@ ferros_el0_resume:
 
 #[unsafe(no_mangle)]
 static mut __exception_count: u64 = 0;
-/// M1 has no processes yet; the shared vector table still names the EL0 trap handler, so a stand-in ends anything that could ever reach it.
-#[cfg(not(feature = "pixel8"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn ferros_el0_trap(_frame: *mut u64) -> u64 {
-    1
-}
-#[cfg(not(feature = "pixel8"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn ferros_el0_preempt(_frame: *mut u64) -> u64 {
-    1
-}
-/// M1 has no profiler; `.Lirq_prof` still names the tick handler, and a tick (never armed here) would only need the timer stopped.
-#[cfg(not(feature = "pixel8"))]
-#[unsafe(no_mangle)]
-pub extern "C" fn ferros_prof_tick(_elr: u64, _spsr: u64, _fp: u64, _lr: u64) {
-    unsafe { core::arch::asm!("msr S3_4_C14_C3_1, xzr", "isb") };
-}
 
 /// Set by `.Lirq_power` when the power key is pressed.
 #[unsafe(no_mangle)]
@@ -1416,7 +1355,7 @@ pub static mut __irq_stage: [u64; 16] = [0; 16];
 pub static mut __core_dump: [[u64; 16]; 16] = [[0; 16]; 16];
 #[unsafe(no_mangle)]
 static mut __boot_el: u64 = 0;
-/// Fault sink for the sync exception handler: 0 = skip-and-count (cold/m1 boots); nonzero = physical address of a ramoops result block that the FIRST fault is recorded into before a PSCI warm reset (shim path, see `.Lexc_recover`).
+/// Fault sink for the sync exception handler: 0 = skip-and-count (cold boots); nonzero = physical address of a ramoops result block that the FIRST fault is recorded into before a PSCI warm reset (shim path, see `.Lexc_recover`).
 #[unsafe(no_mangle)]
 pub static mut __exc_sink: u64 = 0;
 /// The core drawing or holding a panic's screen, plus one; 0 none (glass.rs `claim`, platform.rs `report_panic`).
@@ -1440,493 +1379,6 @@ fn boot_el() -> u64 {
 #[cfg_attr(not(feature = "pixel8"), allow(dead_code))]
 fn boot_sctlr() -> u64 {
     unsafe { core::ptr::read_volatile(&raw const __boot_sctlr) }
-}
-
-// ---------------------------------------------------------------------------
-// M1 kernel entry
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "m1")]
-#[unsafe(no_mangle)]
-pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
-    // Init DRAM heap.
-    unsafe extern "C" { static __stack_top: u8; }
-    let stack_top = unsafe { &__stack_top as *const u8 as usize };
-    let heap_base = (stack_top + 0xFFF) & !0xFFF;
-    HEAP_BASE.store(heap_base, Ordering::SeqCst);
-
-    // Parse DTB for simplefb — m1n1 always provides one.
-    let fb_cfg = if dtb_addr != 0 {
-        unsafe { ferros_hal::dtb::Dtb::from_ptr(dtb_addr as *const u8) }
-            .and_then(|dtb| dtb.parse_simplefb())
-    } else {
-        None
-    };
-
-    // Set up framebuffer console from DTB simplefb, or spin if not found. M1 DCP uses 10:10:10:2 pixel format (R10:G10:B10:X2, little-endian u32). White = G#FFFFFFFC, Black = G#00000000.
-    let mut con = if let Some(cfg) = fb_cfg {
-        unsafe {
-            ferros_hal::console::Console::new(
-                cfg.phys_base as *mut u32,
-                cfg.width as usize,
-                cfg.height as usize,
-                (cfg.stride / 4) as usize, // stride in pixels
-                0xFFFF_FFFC,               // white text (10:10:10:2)
-                0x0000_0000,               // black background
-                (32, 32, 32, 32),          // margins
-            )
-        }
-    } else {
-        // No framebuffer — spin. Connect serial via m1n1 proxy to debug.
-        loop { core::hint::spin_loop(); }
-    };
-
-    con.clear();
-    con.puts("ferros on M1\n");
-    con.puts("============\n\n");
-    // --- USB init --- TODO: read actual addresses from ADT. These are placeholders. Boot into m1n1 proxy and run m1n1-boot.py to dump real values. Probe DWC3 before full init — check if controller is powered
-    let dwc3_base: usize = 0x3_8228_0000;
-    con.puts("DWC3 probe:    ");
-    let snpsid = unsafe { ferros_hal::mmio::read32(dwc3_base + 0xC120) };
-    con.put_hex32(snpsid);
-    con.puts("\n");
-
-    con.puts("GCTL:          ");
-    let gctl = unsafe { ferros_hal::mmio::read32(dwc3_base + 0xC110) };
-    con.put_hex32(gctl);
-    con.puts("\n");
-
-    con.puts("DSTS:          ");
-    let dsts = unsafe { ferros_hal::mmio::read32(dwc3_base + 0xC70C) };
-    con.put_hex32(dsts);
-    con.puts("\n");
-
-    let usb_addrs = ferros_hal_m1::usb::M1UsbAddrs {
-        dwc3:      0x3_8228_0000,
-        pipe:      0x3_82A8_4000,
-        atcphy:    0x3_82A9_0000,
-        dart_base0: 0x3_82F8_0000,
-        dart_base1: 0x3_82F0_0000,
-        dart_sid:  0,
-    };
-
-    // DART page tables: use fixed addresses after the heap base. __stack_top is at ~kernel+0x23000. Heap starts there. We reserve the first 64KB of heap for DART page tables. L1 at heap+0, L2 at heap+16KB. Then bump HEAP_POS past them.
-    con.puts("DART alloc:    ");
-    let l1_base = (heap_base + 0x3FFF) & !0x3FFF; // 16KB align
-    let l2_base = l1_base + 16384;
-    // Bump heap position past the page tables
-    HEAP_POS.store(l2_base + 16384 - heap_base, Ordering::SeqCst);
-    con.puts("OK\n");
-
-    con.puts("DART tables:   ");
-    let min_page = ferros_hal_m1::usb::dma_buffer_min_page();
-    let iova_base: usize = 0xF000_0000;
-    let l1_idx = (iova_base >> 25) & 0x1FFF;
-    unsafe {
-        // Zero tables
-        let l1 = l1_base as *mut u64;
-        let l2 = l2_base as *mut u64;
-        for i in 0..2048 { core::ptr::write_volatile(l1.add(i), 0); }
-        for i in 0..2048 { core::ptr::write_volatile(l2.add(i), 0); }
-        // L1 entry → L2
-        let l1_entry = ((l2_base as u64) >> 14) << 14 | (0xFFF_u64 << 40) | (1 << 1) | 1;
-        core::ptr::write_volatile(l1.add(l1_idx), l1_entry);
-        // L2 entries → buffer pages
-        for i in 0..32usize {
-            let phys = min_page + i * 16384;
-            let iova = iova_base + i * 16384;
-            let l2_idx = (iova >> 14) & 0x7FF;
-            let pte = ((phys as u64) >> 14) << 14 | (0xFFF_u64 << 40) | (1 << 1) | 1;
-            core::ptr::write_volatile(l2.add(l2_idx), pte);
-        }
-        core::arch::asm!("dsb sy");
-    }
-    con.puts("OK\n");
-
-    con.puts("DART hw:       ");
-    let ttbr_val = (1u32 << 31) | ((l1_base >> 12) as u32 & 0x7FFF_FFFF);
-    unsafe {
-        for dart_base in [usb_addrs.dart_base0, usb_addrs.dart_base1] {
-            ferros_hal::mmio::write32(dart_base + 0xFC, 0xFFFF); // enable streams
-            for s in 0..16u32 {
-                let off = 0x200 + (s as usize) * 16;
-                ferros_hal::mmio::write32(dart_base + off, ttbr_val);
-                for t in 1..4u32 { ferros_hal::mmio::write32(dart_base + off + (t as usize) * 4, 0); }
-            }
-            for s in 0..16u32 {
-                ferros_hal::mmio::write32(dart_base + 0x100 + (s as usize) * 4, 0x80);
-            }
-            // TLB invalidate
-            ferros_hal::mmio::write32(dart_base + 0x34, 0xFFFF);
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            ferros_hal::mmio::write32(dart_base + 0x20, 1 << 20);
-            for _ in 0..100_000u32 {
-                if ferros_hal::mmio::read32(dart_base + 0x20) & (1 << 2) == 0 { break; }
-            }
-        }
-    }
-    let dma_offset: i64 = iova_base as i64 - min_page as i64;
-    con.puts("OK\n");
-
-    con.puts("USB init:      ");
-    match ferros_hal_m1::usb::M1Usb::init(&usb_addrs, dma_offset) {
-        Some(mut usb) => {
-            con.puts("OK\n");
-            // Post-init register dump
-            unsafe {
-                con.puts("DCTL:          ");
-                con.put_hex32(ferros_hal::mmio::read32(dwc3_base + 0xC704));
-                con.puts("\n");
-                con.puts("DALEPENA:      ");
-                con.put_hex32(ferros_hal::mmio::read32(dwc3_base + 0xC720));
-                con.puts("\n");
-                con.puts("GUSB2PHYCFG:   ");
-                con.put_hex32(ferros_hal::mmio::read32(dwc3_base + 0xC200));
-                con.puts("\n");
-                con.puts("GUSB3PIPECTL:  ");
-                con.put_hex32(ferros_hal::mmio::read32(dwc3_base + 0xC2C0));
-                con.puts("\n");
-                con.puts("GEVNTCOUNT:    ");
-                con.put_hex32(ferros_hal::mmio::read32(dwc3_base + 0xC40C));
-                con.puts("\n");
-                con.puts("DART ERR:      ");
-                con.put_hex32(ferros_hal::mmio::read32(usb_addrs.dart_base0 + 0x40));
-                con.puts("\n");
-                // Event buffer DMA address
-                con.puts("GEVNTADR:      ");
-                con.put_hex32(ferros_hal::mmio::read32(dwc3_base + 0xC404));
-                con.puts("_");
-                con.put_hex32(ferros_hal::mmio::read32(dwc3_base + 0xC400));
-                con.puts("\n");
-            }
-            con.puts("DART cfg:      ");
-            con.put_hex32(usb.dart_config);
-            con.puts("\n");
-            con.puts("DART TCR b/a:  ");
-            con.put_hex32(usb.dart_tcr_before);
-            con.puts(" -> ");
-            con.put_hex32(usb.dart_tcr_after);
-            con.puts("\n");
-            con.puts("DART TTBR b/a: ");
-            con.put_hex32(usb.dart_ttbr_before);
-            con.puts(" -> ");
-            con.put_hex32(usb.dart_ttbr_after);
-            con.puts("\n");
-            con.puts("dma_offset:    ");
-            con.put_hex32((usb.dma_offset_val >> 32) as u32);
-            con.puts("_");
-            con.put_hex32(usb.dma_offset_val as u32);
-            con.puts("\n");
-            // Read back L1 entry for IOVA 0xF0000000 L1 index = (0xF0000000 >> 25) & 0x1FFF = 0x780 TTBR after has L1 phys = (ttbr & 0x7FFFFFFF) << 12
-            let l1_phys = ((usb.dart_ttbr_after & 0x7FFF_FFFF) as usize) << 12;
-            con.puts("\nL1 phys:       ");
-            con.put_hex32((usb.l1_phys >> 32) as u32);
-            con.puts("_");
-            con.put_hex32(usb.l1_phys as u32);
-            con.puts("\nmin_buf_page:  ");
-            con.put_hex32((usb.min_buf_page >> 32) as u32);
-            con.puts("_");
-            con.put_hex32(usb.min_buf_page as u32);
-            // L1 readback immediately after dart.map() (inside USB init)
-            con.puts("\nL1 immed:      ");
-            con.put_hex32((usb.l1_readback >> 32) as u32);
-            con.puts("_");
-            con.put_hex32(usb.l1_readback as u32);
-            // Read back L1 entry now (from kernel_main)
-            let l1_addr = usb.l1_phys as usize;
-            if l1_addr != 0 {
-                let l1_entry_addr = l1_addr + 0x780 * 8;
-                let l1_lo = unsafe { core::ptr::read_volatile(l1_entry_addr as *const u32) };
-                let l1_hi = unsafe { core::ptr::read_volatile((l1_entry_addr + 4) as *const u32) };
-                con.puts("\nL1 now:        ");
-                con.put_hex32(l1_hi);
-                con.puts("_");
-                con.put_hex32(l1_lo);
-            }
-            con.puts("\nSETUP buf DMA: ");
-            con.put_hex32((usb.setup_buf_dma >> 32) as u32);
-            con.puts("_");
-            con.put_hex32(usb.setup_buf_dma as u32);
-            con.puts("\nSETUP trb DMA: ");
-            con.put_hex32((usb.setup_trb_dma >> 32) as u32);
-            con.puts("_");
-            con.put_hex32(usb.setup_trb_dma as u32);
-            con.puts("\n");
-            con.puts("ep_cmd ok=");
-            con.put_hex32(usb.ep_cmd_ok);
-            con.puts(" fail=");
-            con.put_hex32(usb.ep_cmd_fail);
-            con.puts("\n");
-            if usb.ep_cmd_fail > 0 {
-                con.puts("last_cmd:      ");
-                con.put_hex32(usb.last_cmd_status);
-                con.puts("\n");
-            }
-            con.puts("Waiting for host...\n");
-
-            // Run event loop with diagnostics
-            use ferros_hal::UsbBulk;
-            let mut loop_count = 0u32;
-            loop {
-                match usb.poll_event() {
-                    ferros_hal::UsbEvent::None => {
-                        loop_count += 1;
-                        if loop_count == 10_000_000 {
-                            con.puts("\n--- 10M polls ---\n");
-                            con.puts("evt_count:     ");
-                            con.put_hex32(usb.evt_count);
-                            con.puts("\n");
-                            con.puts("setup_count:   ");
-                            con.put_hex32(usb.setup_count);
-                            con.puts("\n");
-                            con.puts("GEVNTCOUNT:    ");
-                            con.put_hex32(usb.read_reg(0xC40C));
-                            con.puts("\n");
-                            con.puts("DSTS:          ");
-                            con.put_hex32(usb.read_reg(0xC70C));
-                            con.puts("\n");
-                            con.puts("DCTL:          ");
-                            con.put_hex32(usb.read_reg(0xC704));
-                            con.puts("\n");
-                            // Dump raw events
-                            con.puts("raw evts:      ");
-                            for i in 0..8 {
-                                con.put_hex32(usb.raw_evts[i]);
-                                con.puts(" ");
-                            }
-                            con.puts("\n");
-                            // Read DART error addr
-                            con.puts("DART ERR_ADDR: ");
-                            unsafe {
-                                con.put_hex32(ferros_hal::mmio::read32(usb_addrs.dart_base0 + 0x54));
-                                con.puts("_");
-                                con.put_hex32(ferros_hal::mmio::read32(usb_addrs.dart_base0 + 0x50));
-                            }
-                            con.puts("\n");
-                        }
-                        for _ in 0..64u32 { core::hint::spin_loop(); }
-                    }
-                    ferros_hal::UsbEvent::Reset => {
-                        con.puts("  USB reset\n");
-                        usb.handle_reset();
-                    }
-                    ferros_hal::UsbEvent::ConnectDone { speed } => {
-                        con.puts("  connected spd=");
-                        con.put_hex32(speed);
-                        con.puts("\n");
-                        usb.handle_connect_done();
-                    }
-                    ferros_hal::UsbEvent::Disconnect => {
-                        con.puts("  disconnected\n");
-                        usb.handle_disconnect();
-                    }
-                    ferros_hal::UsbEvent::Ep0Setup { request } => {
-                        con.puts("  SETUP: ");
-                        for b in &request {
-                            con.put_hex32(*b as u32);
-                            con.puts(" ");
-                        }
-                        con.puts("\n");
-                        if !usb.handle_setup(&request) {
-                            usb.ep0_stall();
-                        }
-                    }
-                    ferros_hal::UsbEvent::TransferComplete { ep } => {
-                        con.puts("  XferDone ep=");
-                        con.put_hex32(ep as u32);
-                        con.puts("\n");
-                    }
-                    ferros_hal::UsbEvent::TransferNotReady { ep } => {
-                        con.puts("  XferNRdy ep=");
-                        con.put_hex32(ep as u32);
-                        con.puts("\n");
-                    }
-                }
-            }
-        }
-        None => {
-            con.puts("FAIL\n");
-            con.puts("USB init failed. Halted.\n");
-        }
-    }
-
-    loop { core::hint::spin_loop(); }
-}
-
-/// M1 USB event loop with PT command dispatch.
-#[cfg(feature = "m1")]
-fn m1_usb_event_loop(
-    usb: &mut ferros_hal_m1::usb::M1Usb,
-    con: &mut ferros_hal::console::Console,
-) {
-    use ferros_hal::{UsbBulk, UsbEvent};
-    use ferros_cable::{packet, transfer::InboundTransfer};
-
-    // PT state
-    let mut pt_data_buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    let mut pt_bitmap_buf: alloc::vec::Vec<ferros_cable::BitmapWord> = alloc::vec::Vec::new();
-    let mut pt_inbound: Option<InboundTransfer<'_>> = None;
-    let mut pt_seq_width: usize = 0;
-    let mut pt_out_data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-
-    // Cap hashes
-    let cap_diag = ferros_cable::command::dev_cap(ferros_cable::command::caps::DIAG);
-    let cap_reload = ferros_cable::command::dev_cap(ferros_cable::command::caps::RELOAD);
-    let cap_reboot = ferros_cable::command::dev_cap(ferros_cable::command::caps::REBOOT);
-
-    // Staging area for hot-reload (use high DRAM, well above kernel)
-    const RELOAD_STAGE: usize = 0x8_2000_0000;
-    let mut reload_size: usize = 0;
-
-    // Boot log buffer for DIAG command
-    let mut boot_log: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    boot_log.extend_from_slice(b"ferros on M1\nUSB: connected\n");
-
-    loop {
-        match usb.poll_event() {
-            UsbEvent::None => {
-                // Pump outbound data if pending
-                if !pt_out_data.is_empty() && usb.bulk_in_is_idle() {
-                    let len = pt_out_data.len().min(512);
-                    let chunk: alloc::vec::Vec<u8> = pt_out_data.drain(..len).collect();
-                    usb.bulk_in_send(&chunk);
-                }
-                for _ in 0..64u32 { core::hint::spin_loop(); }
-            }
-            UsbEvent::Reset => {
-                con.puts("  USB reset\n");
-                usb.handle_reset();
-                pt_inbound = None;
-                pt_seq_width = 0;
-                pt_out_data.clear();
-            }
-            UsbEvent::ConnectDone { speed } => {
-                con.puts("  connected spd=");
-                con.put_hex32(speed);
-                con.puts("\n");
-                usb.handle_connect_done();
-                usb.ep0_start_setup();
-                usb.bulk_out_arm();
-            }
-            UsbEvent::Disconnect => {
-                con.puts("  disconnected\n");
-                usb.handle_disconnect();
-                pt_inbound = None;
-                pt_seq_width = 0;
-                pt_out_data.clear();
-            }
-            UsbEvent::Ep0Setup { request } => {
-                if !usb.handle_setup(&request) {
-                    usb.ep0_stall();
-                }
-            }
-            UsbEvent::TransferComplete { ep } => {
-                if ep == 2 {
-                    // Bulk OUT — PT packet
-                    let mut tmp = [0u8; 512];
-                    let mut n = 0usize;
-                    if let Some(data) = usb.bulk_out_read() {
-                        n = data.len().min(512);
-                        tmp[..n].copy_from_slice(&data[..n]);
-                    }
-                    if n > 0 {
-                        if ferros_cable::is_data_packet(tmp[0]) {
-                            // DATA packet
-                            if let Some(ref mut xfer) = pt_inbound {
-                                if let Some((_sid, seq, hash, payload)) = packet::decode_data(&tmp[..n], pt_seq_width) {
-                                    xfer.handle_data(seq, &hash, payload);
-                                    if xfer.all_received() {
-                                        let mut complete_buf = [0u8; 512];
-                                        let clen = xfer.finish(&mut complete_buf);
-                                        if clen > 0 {
-                                            usb.bulk_in_send(&complete_buf[..clen]);
-                                        }
-                                        // Command dispatch
-                                        let payload = xfer.payload();
-                                        if let Some(cmd) = ferros_cable::command::parse(payload) {
-                                            if cmd.cap == cap_diag && cmd.op == ferros_cable::Op::Read {
-                                                con.puts("  CMD: DIAG\n");
-                                                pt_out_data.clear();
-                                                pt_out_data.extend_from_slice(&boot_log);
-                                            } else if cmd.cap == cap_reload && cmd.op == ferros_cable::Op::Write {
-                                                let data = cmd.params;
-                                                unsafe {
-                                                    core::ptr::copy_nonoverlapping(
-                                                        data.as_ptr(),
-                                                        (RELOAD_STAGE + reload_size) as *mut u8,
-                                                        data.len(),
-                                                    );
-                                                }
-                                                reload_size += data.len();
-                                                con.puts("  RELOAD +");
-                                                con.put_hex32(data.len() as u32);
-                                                con.puts(" total=");
-                                                con.put_hex32(reload_size as u32);
-                                                con.puts("\n");
-                                            } else if cmd.cap == cap_reload && cmd.op == ferros_cable::Op::Exec {
-                                                con.puts("  RELOAD EXEC ");
-                                                con.put_hex32(reload_size as u32);
-                                                con.puts(" bytes\n");
-                                                // TODO: verify + jump For now, just acknowledge
-                                            } else if cmd.cap == cap_reboot && cmd.op == ferros_cable::Op::Exec {
-                                                con.puts("  REBOOT\n");
-                                                // PSCI SYSTEM_RESET
-                                                unsafe {
-                                                    core::arch::asm!(
-                                                        "mov x0, #0x84000000",
-                                                        "movk x0, #0x0009, lsl #16",
-                                                        "hvc #0",
-                                                        options(noreturn)
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        pt_inbound = None;
-                                        pt_seq_width = 0;
-                                    }
-                                }
-                            }
-                        } else if ferros_cable::is_control_packet(tmp[0]) {
-                            // SPEC packet — start new inbound transfer
-                            if let Some(spec) = packet::Spec::decode(&tmp[..n]) {
-                                pt_seq_width = ferros_ledger::ewe::seq_width(spec.count);
-                                let bitmap_words = ferros_cable::transfer::bitmap_words(spec.count);
-                                pt_data_buf = alloc::vec![0u8; spec.total as usize];
-                                pt_bitmap_buf = alloc::vec![0u64; bitmap_words];
-                                // SAFETY: pt_data_buf and pt_bitmap_buf live as long as pt_inbound
-                                let xfer = unsafe {
-                                    InboundTransfer::new(
-                                        &spec,
-                                        core::slice::from_raw_parts_mut(pt_data_buf.as_mut_ptr(), pt_data_buf.len()),
-                                        core::slice::from_raw_parts_mut(pt_bitmap_buf.as_mut_ptr(), pt_bitmap_buf.len()),
-                                    )
-                                };
-                                if let Some(xfer) = xfer {
-                                    // Send SPEC ACK (seq=MAX means "ready")
-                                    let ack = packet::Ack { sid: spec.sid, seq: u64::MAX };
-                                    let mut ack_buf = [0u8; 64];
-                                    let ack_len = ack.encode(&mut ack_buf);
-                                    if ack_len > 0 {
-                                        usb.bulk_in_send(&ack_buf[..ack_len]);
-                                    }
-                                    pt_inbound = Some(xfer);
-                                    con.puts("  SPEC sid=");
-                                    con.put_hex32(spec.sid.0 as u32);
-                                    con.puts(" cnt=");
-                                    con.put_hex32(spec.count as u32);
-                                    con.puts("\n");
-                                }
-                            }
-                        }
-                    }
-                    usb.bulk_out_arm();
-                } else if ep == 3 {
-                    // Bulk IN complete — nothing to do, bulk_in_idle set by poll_event
-                }
-            }
-            UsbEvent::TransferNotReady { .. } => {}
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2679,12 +2131,6 @@ fn psci_reboot() -> ! {
             options(noreturn)
         );
     }
-}
-
-#[cfg(not(feature = "pixel8"))]
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop { unsafe { core::arch::asm!("wfe") }; }
 }
 
 // Both Pixel boot paths: a silent wfe loop is indistinguishable from a hang and only the watchdog gets us out. Report the panic (message head, file, line, last crumb) into the ramoops result block and warm-reset, so the next boot (Linux on slot a, or the next cold ferros's DIAG) shows it.

@@ -116,7 +116,6 @@ ferros targets ARM devices today and custom silicon tomorrow. x86 is explicitly 
 
 ### Development Targets
 - **Pixel 8 Pro (husky, Tensor G3)** - Primary target and daily driver. ARMv9, `fastboot oem pkvm disable` gives EL2 ownership, full hardware access without fighting TrustZone
-- **Apple M1 / Asahi** - Secondary dev target. m1n1 proxy gives live hardware exploration at EL2 without reflashing
 - **Any ARM device** - HAL trait abstraction means drivers are portable across supported hardware
 
 ### Glyph (Production Target)

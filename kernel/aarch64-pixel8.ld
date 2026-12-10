@@ -4,8 +4,7 @@
  * Identical to aarch64.ld EXCEPT the link base: ABL loads the boot.img kernel
  * at DRAM base + text_offset = 0x8008_0000 (measured on husky). The image is
  * statically linked, so absolute addresses in its data (vtables, function
- * pointers) are only right if it runs where it is linked; aarch64.ld's 0x80000
- * stays for m1 (m1n1 places the raw image itself).
+ * pointers) are only right if it runs where it is linked.
  *
  * Memory map (after ABL hands off):
  *   0x8008_0000 - ...          : ferros kernel (.text, .rodata, .data, .bss)

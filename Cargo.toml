@@ -11,7 +11,6 @@ members = [
     "crates/hal",
     "crates/dsc",
     "crates/dsi",
-    "crates/hal_m1",
     "crates/vault",
     "crates/store",
     "crates/sha2_asm",

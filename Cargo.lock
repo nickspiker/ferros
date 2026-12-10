@@ -1806,13 +1806,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferros_hal_m1"
-version = "0.1.0"
-dependencies = [
- "ferros_hal",
-]
-
-[[package]]
 name = "ferros_heap"
 version = "0.0.0"
 dependencies = [
@@ -1883,7 +1876,6 @@ dependencies = [
  "ferros_f2fs",
  "ferros_glass",
  "ferros_hal",
- "ferros_hal_m1",
  "ferros_heap",
  "ferros_kist",
  "ferros_layout",
