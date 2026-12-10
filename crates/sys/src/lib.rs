@@ -680,7 +680,13 @@ pub mod gpu {
     /// The pucks' squares in the display's GPU view (docs/PUCK-LAYERS.md, 2026-12-09): puck slot j read-only at `PUCKS_VA + j * PUCK_BYTES`, reckoned from `SURFACES_PA` as a window is, so a square lies at the same distance from a window in the GPU's view as in the display's CPU view (G#50_3600_0000 plus j times 64 MiB).
     pub const PUCKS_VA: u64 = SURFACES_VA + (super::PUCKS_WINDOW - SURFACES_PA);
     /// The most frames behind one puck slot: its addresses' (the kernel's PUCK_FRAMES).
+    /// The GPU's view adds no bound of its own: `PUCKS_VA` mirrors the kernel's pucks' window exactly (cachemap PUCK_VA, `PUCK_SLOTS` slots of `PUCK_BYTES`, since 2026-11-18), so every frame a slot can hold has its place, and every slot.
+    /// What binds is the window's: a square's side is at most ferros_puck `SIDE_MAX` (2^11 - 1), two squares of it 2 × 2047² × 8 = 67043344 bytes plus the 64-byte porch, under the slot's 67108864.
+    /// A circle shown wider than that is drawn from the largest square scaled (display puck.rs `seen`), not refused; a puck asking past the slot is refused by the kernel with a console line (process.rs `puck_ask`); a seventeenth puck's spawn is refused (`puck_take`, "all sixteen are in use").
     pub const PUCK_FRAMES: usize = super::PUCK_BYTES / FRAME as usize;
+    const _: () = assert!(2 * 2047 * 2047 * 8 + 64 <= super::PUCK_BYTES && PUCKS_VA + (super::PUCK_SLOTS * super::PUCK_BYTES) as u64 <= CALL_VA_FLOOR, "two squares of the largest side fit a slot, and the slots' GPU addresses stay under the service's own");
+    /// The lowest GPU address the service keeps for itself (payloads/gpu serve.rs `CALL_VA`, 2^39): the client's view lies under it.
+    const CALL_VA_FLOOR: u64 = 1 << 39;
     /// The reply's status bytes past [status][µs u32] when the job reached outside the client's memory (status `OUTSIDE`): [the GPU address u64][the GPU MMU's fault status u32].
     pub const OUTSIDE: u8 = 4;
     /// Status 5: a kist's job on a production build with no warrant of the ferros key (its GPU code is unchecked; a warranted kist's runs, as its native code does, since 2026-12-08).
