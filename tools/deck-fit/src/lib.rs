@@ -1,4 +1,4 @@
-//! The map's camera geometry on the host: payloads/map/src/camera.rs itself, tested.
+//! The map's camera geometry on the host: payloads/map/src/camera.rs itself, tested; and the steps of the deck's undo, payloads/map/src/steps.rs itself (`steps_tests`).
 //! `cargo test --release --manifest-path tools/deck-fit/Cargo.toml -- --nocapture` prints what the fit before 2026-11-15 lost on the same layouts.
 
 #[path = "../../../payloads/map/src/camera.rs"]
@@ -8,6 +8,12 @@ pub mod camera;
 #[path = "../../../payloads/map/src/jam.rs"]
 #[allow(dead_code)]
 pub mod jam;
+
+extern crate alloc;
+
+#[path = "../../../payloads/map/src/steps.rs"]
+#[allow(dead_code)]
+pub mod steps;
 
 #[cfg(test)]
 mod tests {
@@ -654,5 +660,258 @@ mod tests {
             }
         }
         println!("  the largest hole: radius A#{hole:.1} px (the smallest circle A#{:.1} px)", r.iter().fold(f64::MAX, |a, &b| a.min(b)) * got.k);
+    }
+}
+
+/// The deck's undo on the host: payloads/map/src/steps.rs itself, driven by the edges the map's loop gives it (a finger down, a finger up, a motion's end) and by Back and Again.
+#[cfg(test)]
+mod steps_tests {
+    use super::steps::{Did, Edge, Stood, Steps};
+
+    /// A deck for the test: a place for each circle and the camera, as numbers.
+    #[derive(Clone, PartialEq, Debug)]
+    struct Deck {
+        circles: Vec<i64>,
+        cam: i64,
+    }
+    impl Stood for Deck {
+        fn same(&self, other: &Self) -> bool {
+            self == other
+        }
+        fn did(from: &Self, to: &Self, pack: bool) -> Did {
+            if pack {
+                Did::Pack
+            } else if from.circles != to.circles {
+                Did::Move
+            } else {
+                Did::Zoom
+            }
+        }
+    }
+    fn deck(a: i64, b: i64, cam: i64) -> Deck {
+        Deck { circles: vec![a, b], cam }
+    }
+
+    /// The map's loop as the undo sees it: the deck on the glass, and the edges the loop calls at.
+    struct Bench {
+        s: Steps<Deck>,
+        deck: Deck,
+    }
+    impl Bench {
+        fn new(deck: Deck) -> Bench {
+            Bench { s: Steps::default(), deck }
+        }
+        /// A finger lands.
+        fn down(&mut self) {
+            self.s.edge(self.deck.clone(), Edge::Down);
+        }
+        /// The fingers take the deck to `to`.
+        fn drag(&mut self, to: Deck) {
+            self.s.gesture = true;
+            self.deck = to;
+        }
+        /// One of several fingers lifts.
+        fn up_one(&mut self) {
+            self.s.edge(self.deck.clone(), Edge::Up);
+        }
+        /// The last finger lifts: with the deck still coasting the lift alone, else its rest too.
+        fn lift(&mut self, coasting: bool) {
+            self.s.edge(self.deck.clone(), if coasting { Edge::Up } else { Edge::Rest });
+        }
+        /// The deck coasts to `to` and rests there.
+        fn coast(&mut self, to: Deck) {
+            self.deck = to;
+            self.s.edge(self.deck.clone(), Edge::Rest);
+        }
+        /// One drag by one finger, at rest at its lift.
+        fn gesture(&mut self, to: Deck) {
+            self.down();
+            self.drag(to);
+            self.lift(false);
+        }
+        /// A still tap on the plane that moves nothing.
+        fn tap(&mut self) {
+            self.down();
+            self.lift(false);
+        }
+        /// Back's tap: its finger lands, the step is taken at its lift, the deck travels there and rests.
+        fn back(&mut self) -> Option<(Deck, Did)> {
+            self.down();
+            let r = self.s.back(self.deck.clone());
+            if let Some((to, _)) = &r {
+                self.deck = to.clone();
+            }
+            self.s.edge(self.deck.clone(), Edge::Rest);
+            r
+        }
+        /// Again's swipe, likewise.
+        fn again(&mut self) -> Option<(Deck, Did)> {
+            self.down();
+            let r = self.s.again(self.deck.clone());
+            if let Some((to, _)) = &r {
+                self.deck = to.clone();
+            }
+            self.s.edge(self.deck.clone(), Edge::Rest);
+            r
+        }
+        fn back_to(&mut self) -> Option<Deck> {
+            self.back().map(|r| r.0)
+        }
+        fn again_to(&mut self) -> Option<Deck> {
+            self.again().map(|r| r.0)
+        }
+    }
+
+    /// Three drags, each at rest at its lift: Back walks all three and stops, Again walks them forward.
+    #[test]
+    fn back_walks_every_gesture() {
+        let (a, b, c, d) = (deck(0, 0, 0), deck(1, 0, 0), deck(1, 2, 0), deck(1, 2, 3));
+        let mut m = Bench::new(a.clone());
+        m.gesture(b.clone());
+        m.gesture(c.clone());
+        m.gesture(d.clone());
+        assert_eq!(m.back_to(), Some(c.clone()));
+        assert_eq!(m.back_to(), Some(b.clone()));
+        assert_eq!(m.back_to(), Some(a.clone()));
+        assert_eq!(m.back_to(), None);
+        assert_eq!(m.again_to(), Some(b));
+        assert_eq!(m.again_to(), Some(c));
+        assert_eq!(m.again_to(), Some(d));
+        assert_eq!(m.again_to(), None);
+    }
+
+    /// A drag let go coasting is two edges, the lift and the fling's end: Back goes to where the finger lifted, then to before the drag.
+    #[test]
+    fn a_fling_is_the_lift_and_its_end() {
+        let (a, b, c) = (deck(0, 0, 0), deck(0, 0, 4), deck(0, 0, 9));
+        let mut m = Bench::new(a.clone());
+        m.down();
+        m.drag(b.clone());
+        m.lift(true);
+        m.coast(c);
+        assert_eq!(m.back_to(), Some(b));
+        assert_eq!(m.back_to(), Some(a));
+        assert_eq!(m.back_to(), None);
+    }
+
+    /// Fingers added and lifted within one session are edges: a drag, a second finger's pinch, one finger lifted, a drag on.
+    #[test]
+    fn every_finger_down_and_up_is_an_edge() {
+        let (a, b, c, d) = (deck(0, 0, 0), deck(5, 0, 0), deck(5, 0, 7), deck(6, 0, 7));
+        let mut m = Bench::new(a.clone());
+        m.down();
+        m.drag(b.clone());
+        m.down();
+        m.drag(c.clone());
+        m.up_one();
+        m.drag(d);
+        m.lift(false);
+        assert_eq!(m.back_to(), Some(c));
+        assert_eq!(m.back_to(), Some(b));
+        assert_eq!(m.back_to(), Some(a));
+        assert_eq!(m.back_to(), None);
+    }
+
+    /// Edges with the deck as it was add nothing: taps between gestures take no level from Back.
+    #[test]
+    fn taps_take_no_level() {
+        let (a, b, c) = (deck(0, 0, 0), deck(1, 0, 0), deck(1, 1, 0));
+        let mut m = Bench::new(a.clone());
+        m.tap();
+        assert_eq!(m.back_to(), None);
+        m.gesture(b.clone());
+        for _ in 0..1 << 4 {
+            m.tap();
+        }
+        m.gesture(c);
+        for _ in 0..1 << 4 {
+            m.tap();
+        }
+        assert_eq!(m.back_to(), Some(b));
+        assert_eq!(m.back_to(), Some(a));
+        assert_eq!(m.back_to(), None);
+    }
+
+    /// Back and Again move along the steps and add none; a new gesture after a Back lets go of what Again held and keeps what is behind.
+    #[test]
+    fn back_adds_nothing_and_a_gesture_ends_again() {
+        let (a, b, c, e) = (deck(0, 0, 0), deck(1, 0, 0), deck(1, 1, 0), deck(8, 8, 8));
+        let mut m = Bench::new(a.clone());
+        m.gesture(b.clone());
+        m.gesture(c.clone());
+        assert_eq!(m.back_to(), Some(b.clone()));
+        assert_eq!(m.again_to(), Some(c.clone()));
+        assert_eq!(m.back_to(), Some(b.clone()));
+        assert_eq!(m.back_to(), Some(a.clone()));
+        assert_eq!(m.again_to(), Some(b.clone()));
+        m.gesture(e);
+        assert_eq!(m.again_to(), None);
+        assert_eq!(m.back_to(), Some(b));
+        assert_eq!(m.back_to(), Some(a));
+        assert_eq!(m.back_to(), None);
+    }
+
+    /// The helm's pack: set going by a swipe, its finger lifting while the circles travel (the deck taken as where it is headed), then its rest. One step, a pack.
+    #[test]
+    fn a_pack_is_one_step() {
+        let (a, b, p) = (deck(0, 0, 0), deck(3, 0, 0), deck(7, 7, 7));
+        let mut m = Bench::new(a.clone());
+        m.gesture(b.clone());
+        m.down();
+        m.s.gesture = true;
+        m.s.pack = true;
+        m.deck = p.clone();
+        m.lift(true);
+        m.coast(p.clone());
+        assert_eq!(m.back(), Some((b.clone(), Did::Pack)));
+        assert_eq!(m.back_to(), Some(a));
+        assert_eq!(m.back_to(), None);
+        assert_eq!(m.again_to(), Some(b));
+        assert_eq!(m.again(), Some((p, Did::Pack)));
+    }
+
+    /// A finger that catches a fling: the place it was caught is an edge.
+    #[test]
+    fn a_fling_caught_is_an_edge() {
+        let (a, b, c) = (deck(0, 0, 0), deck(0, 0, 4), deck(0, 0, 6));
+        let mut m = Bench::new(a.clone());
+        m.down();
+        m.drag(b.clone());
+        m.lift(true);
+        m.deck = c;
+        m.tap();
+        assert_eq!(m.back_to(), Some(b));
+        assert_eq!(m.back_to(), Some(a));
+        assert_eq!(m.back_to(), None);
+    }
+
+    /// A motion that is no gesture (a tap's flight) is no step: the start moves along with it, so the step before it is undone from where the flight landed.
+    #[test]
+    fn a_flight_is_no_step() {
+        let (a, b, f, c) = (deck(0, 0, 0), deck(1, 0, 0), deck(1, 0, 5), deck(2, 0, 5));
+        let mut m = Bench::new(a.clone());
+        m.gesture(b);
+        m.down();
+        m.deck = f.clone();
+        m.lift(true);
+        m.coast(f.clone());
+        m.gesture(c);
+        assert_eq!(m.back_to(), Some(f));
+        assert_eq!(m.back_to(), Some(a));
+        assert_eq!(m.back_to(), None);
+    }
+
+    /// No ceiling: a long run of gestures is walked back whole.
+    #[test]
+    fn a_long_run_walks_back_whole() {
+        let n = 1 << 10;
+        let mut m = Bench::new(deck(0, 0, 0));
+        for i in 1..=n {
+            m.gesture(deck(i, 0, 0));
+        }
+        for i in (0..n).rev() {
+            assert_eq!(m.back_to(), Some(deck(i, 0, 0)));
+        }
+        assert_eq!(m.back_to(), None);
     }
 }

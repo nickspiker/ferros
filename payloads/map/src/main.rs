@@ -47,6 +47,8 @@ mod look;
 mod sheet;
 /// The deck's undo (owner, 2026-12-04): Back's tap on the plane reverses the last gesture, Again redoes it, one step kept.
 mod undo;
+// The undo's steps, with no map in them (the host tests them, tools/deck-fit).
+mod steps;
 // The Device page (owner, 2026-12-09; docs/DEVICE-PAGE.md): the RAM as a picture and who holds it, from the kernel's census.
 mod device;
 
@@ -8692,6 +8694,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut prev = [(false, 0i64, 0i64); 16];
     // The touch session: from the first finger down to the last one up.
     let mut down = false;
+    // The fingers held at the last pass, a bit each by its id (the ids are 0 to 15): a finger landing or lifting is an edge of the deck's undo (undo.rs).
+    let mut fingers_was = 0u16;
     let mut most = 0usize;
     let mut moved = false;
     // A session that began on one of the helm's corner circles (the display's op 41: 8 deck, 9 back; 0 none), and where its first finger is now: the system's gesture, never a pan (owner, 2026-11-07: from the deck circle to the centre and let go, full screen on or off).
@@ -9389,12 +9393,18 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
         }
 
+        // The deck's undo takes its steps at the edges (undo.rs; owner, 2026-12-10: "Edges being any finger up or down or at the end of a motion"): a finger landed, or one of several lifted. The last finger's lift is taken below, once the lift has done what it does.
+        let fingers = ids[..held].iter().fold(0u16, |m, &id| m | 1 << id);
+        if fingers & !fingers_was != 0 {
+            map.undo_edge(undo::Edge::Down);
+        } else if fingers_was & !fingers != 0 && held > 0 {
+            map.undo_edge(undo::Edge::Up);
+        }
+        fingers_was = fingers;
         // The session: when it began, how many fingers it ever held, where each landed, and whether any went further than a resting finger does.
         if held > 0 && !down {
             down = true;
             map.touching = true;
-            // The deck's undo needs a start for the first step (undo.rs).
-            map.undo_seed();
             most = 0;
             moved = false;
             start = [(false, 0, 0); 16];
@@ -9411,7 +9421,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.pans = [(0, 0); 3];
             map.panned = false;
             map.pan = None;
-            map.settling = map.target.is_some();
+            // A travel with no flight (an undo of circles moved, the camera where it was) is paused the same way and goes on at the lift: until 2026-12-10 only a flight kept the settle, so a finger landing on such a travel, Back's own next tap among them, left the circles standing part of the way and the travel held until some other motion stepped it.
+            map.settling = map.target.is_some() || map.travel.is_some();
             // A finger down during a flight between two scenes on the plane: the rest of it is drawn whole, so a pan or a circle moved under the finger shows as it happens (the display's images hold neither); its next whole frame ends the display's flight.
             if map.view == View::Map {
                 map.fast = false;
@@ -9725,8 +9736,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 console(grants, l.as_str().as_bytes());
                 map.draw();
             }
-            // A flight a touch paused goes on from this frame.
-            if map.target.is_some() {
+            // A flight a touch paused goes on from this frame, and a travel likewise.
+            if map.target.is_some() || map.travel.is_some() {
                 map.settling = true;
                 map.frame_seen = Some(frame_count);
             }
@@ -9755,10 +9766,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.tap(most, sx / k, sy / k);
                 }
             }
-            // At rest at the lift (nothing coasting, flying or travelling): a gesture is a step of the deck's undo (undo.rs), taken from what the deck was at its last rest; the vault took what it is now just above.
-            if !map.settling {
-                map.undo_rest();
-            }
+            // The last finger's lift is an edge of the deck's undo (undo.rs; owner, 2026-12-10: "Edges being any finger up or down or at the end of a motion"), taken here, once the lift has done what it does (a drop on a target has put the deck back, so it is no step); the vault took what the deck is now just above.
+            // At rest at the lift (nothing coasting, flying or travelling) the gesture is over; else its motion goes on to its own rest, the next edge.
+            map.undo_edge(if map.settling { undo::Edge::Up } else { undo::Edge::Rest });
         }
 
         // The quick row this pass (QUICK.md): stepped by the frames the panel showed since its last step; its state to the display when anything in it moved.
@@ -10027,11 +10037,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             if steps > 0 {
                 map.draw();
             }
-            // Come to rest after the lift (a fling, a flight): the view into the vault if it moved, as the lift does for what the fingers left, and the circles a travel landed (a pack, an undo); then the deck's undo takes its step (undo.rs).
+            // Come to rest after the lift (a fling, a flight): the view into the vault if it moved, as the lift does for what the fingers left, and the circles a travel landed (a pack, an undo); then the deck's undo takes the motion's end as an edge (undo.rs).
             if !moving {
                 map.keep_view(&mut saved_view);
                 map.save_arranged();
-                map.undo_rest();
+                map.undo_edge(undo::Edge::Rest);
             }
         }
     }
