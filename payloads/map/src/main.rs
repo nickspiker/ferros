@@ -47,6 +47,8 @@ mod look;
 mod sheet;
 /// The deck's undo (owner, 2026-12-04): Back's tap on the plane reverses the last gesture, Again redoes it, one step kept.
 mod undo;
+// The Device page (owner, 2026-12-09; docs/DEVICE-PAGE.md): the RAM as a picture and who holds it, from the kernel's census.
+mod device;
 
 use alloc::vec::Vec;
 use camera::spring_at;
@@ -1408,6 +1410,8 @@ enum Choice {
     TagRemove(u8),
     /// The WiFi page's picker (wifi.rs): a network's row, its buttons.
     Wifi(wifi::Act),
+    /// The Device page's taps (device.rs).
+    Device(device::Act),
     /// A live note's page (notes.rs `live_page`, docs/NOTIFY.md "The live takeover"): Answer opens its kist at the note, Decline lets it go.
     LiveAnswer,
     LiveDecline,
@@ -1416,16 +1420,16 @@ enum Choice {
 /// The ring's keys, written once: `$android` is the Android page's, there only when the Android paths are compiled in.
 macro_rules! pages {
     ($($android:literal)?) => {
-        ["appearance", "units", "keyboard", "security", $($android,)? "deck", "helm", "permissions", "fleet", "people", "power", "connections", "cellular", "WiFi", "Bluetooth", "NFC", "GPS", "USB", "battery", "sound", "torch", "clock", "language", "about", "log", "developer"]
+        ["appearance", "units", "keyboard", "security", $($android,)? "deck", "helm", "permissions", "fleet", "people", "power", "connections", "cellular", "WiFi", "Bluetooth", "NFC", "GPS", "USB", "battery", "sound", "torch", "clock", "language", "about", "device", "log", "developer"]
     };
 }
 /// The settings pages, the ring a swipe goes round (Photon's split, photon docs/settings-panel.md; owner, 2026-11-05: "I like the page scopes and your organization"); a page for each link after Connections (owner, 2026-11-07: a radio's numbers and config, reached from its console circle by a drag toward the centre, or from Connections). Developer is a page only on development builds, or once the twelve taps made it one. The torch after the battery (owner, 2026-11-11: its brightness, strobe, lit share and timeout; QUICK.md "Quick pages"), opened by a tap on its quick circle as well (a drag down from it, since 2026-11-12, is its level), as Appearance, the look's one page, is by a tap on the brightness ring. The clock after them (docs/RADIO-CONTROLS.md): its time, zone and sources. The language after the clock, as the zone's twin (SETTINGS.md). The Deck, first named Items (owner, 2026-11-12: "make sure it says items in settings, not kists"): everything on the deck as a circle, by kind, each row opening its card. These are the pages' keys (the code finds a page by them); what a person reads is `page_title`.
 /// A production build (FERROS_PRODUCTION, cfg ferros_production from build.rs as the kernel's) has no Android page: its kernel compiles out the Android launch, the start-into launch and the recovery yes (docs/BOOT.md "Production: pure ferros, no Android"), so the page's controls would ask for what it no longer does.
 #[cfg(not(ferros_production))]
-const PAGES: [&str; 26] = pages!("Android");
+const PAGES: [&str; 27] = pages!("Android");
 /// The same ring on a production build, without the Android page.
 #[cfg(ferros_production)]
-const PAGES: [&str; 25] = pages!();
+const PAGES: [&str; 26] = pages!();
 /// Whether this is a development build (the display's own test, `FERROS_PRODUCTION` unset): Developer is always a page there.
 const DEV: bool = option_env!("FERROS_PRODUCTION").is_none();
 /// Whether it starts looking like one (the orange hairlines, as the display's): FERROS_RELEASE_LOOK set gives a development build the release look for screen captures (owner, 2026-11-10), its tools kept.
@@ -1466,6 +1470,7 @@ fn page_title(key: &'static str) -> &'static str {
         "clock" => Msg::PageClock,
         "language" => Msg::PageLanguage,
         "about" => Msg::PageAbout,
+        "device" => Msg::PageDevice,
         "log" => Msg::PageLog,
         "battery" => Msg::Battery,
         "sound" => Msg::PageSound,
@@ -3939,6 +3944,10 @@ impl Map {
         if !(matches!(self.view, View::Open(0)) && PAGES[self.page] == "permissions") {
             self.perm_snap = None;
         }
+        // Off the Device page its snapshot is let go (device.rs): the next visit takes its own.
+        if !(matches!(self.view, View::Open(0)) && PAGES[self.page] == "device") {
+            device::leave();
+        }
         // Flying to or from the open circle on the display's prerendered images, or between two scenes on the plane: the camera now and the fade, nothing drawn (op 46; byte 21 of 2 for the plane's form).
         let scenes = self.fast_scenes && self.view == View::Map;
         if self.fast && self.target.is_some() && (scenes || (!self.fast_scenes && matches!(self.view, View::Open(_)))) {
@@ -5918,6 +5927,8 @@ impl Map {
                 }
                 notes(b, &mut y, tr(Msg::UpdateNote));
             }
+            // The device as its kernel counts it (owner, 2026-12-09; device.rs, docs/DEVICE-PAGE.md).
+            "device" => device::draw(self, b, sh, &mut y, p),
             "log" => {
                 // The kernel's console as it keeps it (owner, 2026-12-03: "we do need to show the log in settings"; what `diag console kept` shows), the newest line last, each line wrapped as a row's words are, a line's height apart, on one card of its own.
                 // Drawn only where it falls within a reach of the band: the lines above and below are counted for the page's height and cost the display nothing.
@@ -7932,6 +7943,7 @@ impl Map {
                         self.tag_said = 0;
                     }
                     Some(Choice::Wifi(a)) => self.wifi_tap(a),
+                    Some(Choice::Device(a)) => device::tap(a, sx, sy),
                     // A neighbour's title: that page, coming in from its side and settling as a swipe does.
                     Some(Choice::Link(k)) => {
                         // Connections' row: that link's own page, straight there.

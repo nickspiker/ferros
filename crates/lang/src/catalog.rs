@@ -1021,6 +1021,41 @@ messages! {
     ItemGenesisRam,
     /// A kind this build has no words for.
     ItemOther,
+    // ---- the Device page (payloads/map device.rs, docs/DEVICE-PAGE.md; 2026-12-09): the RAM as a picture, who holds it, the device's facts. Written by the session that built the page and not yet read by a speaker of any language but English. ----
+    PageDevice,
+    /// The button that reads the RAM's contents into the picture.
+    DeviceViewRam,
+    DeviceRefresh,
+    /// The picture's two forms: each frame in its holder's colour, or the bytes themselves as colours.
+    DeviceHolders,
+    DeviceContents,
+    /// A fact's name, its value a time: how long the census took.
+    DeviceSnapshot,
+    /// How many bytes of RAM the contents picture was made from, and how long reading them took.
+    DeviceRamRead,
+    DeviceRamTook,
+    DeviceMemory,
+    DeviceKernel,
+    /// A program's own code, stack and heap.
+    DeviceArc,
+    DeviceWindows,
+    DeviceCamera,
+    /// Memory shared between programs.
+    DeviceShared,
+    DeviceSystem,
+    /// RAM that is the firmware's and not ferros's.
+    DeviceReserved,
+    /// Frames given back, waiting to be wiped.
+    DeviceWiping,
+    /// Frames kept out of use.
+    DeviceHeld,
+    DeviceCommit,
+    DeviceBootSlot,
+    DeviceBoot,
+    DeviceTapNote,
+    /// One 2 MiB frame of RAM, a cell of the picture.
+    DeviceFrame,
+    DeviceHeldBy,
 }
 
 /// A message with holes: names (a kist's, a device's, a network's: never translated), words typed (kept as typed), and numbers (in the person's base: a count is written by `num`, a value the caller formats arrives as a `&str` already written in it).

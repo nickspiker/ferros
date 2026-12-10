@@ -79,12 +79,12 @@ fn lin(c: u32, sh: u32) -> f32 {
 }
 
 /// A theme colour's photopic luminance (VSF RGB's weights on its light).
-fn luminance(c: u32) -> f32 {
+pub fn luminance(c: u32) -> f32 {
     ferros_glow::photopic([lin(c, 16), lin(c, 8), lin(c, 0)])
 }
 
 /// Linear VSF RGB as codes at gamma 2 (as the display's `state_glow` writes them). Every colour here comes from `ferros_glow::at_luminance`, whose brightest channel is at most full, or a blend of two such, so each code is at most 255.
-fn code(l: [f32; 3]) -> u32 {
+pub fn code(l: [f32; 3]) -> u32 {
     let c = |v: f32| (libm::sqrtf(v) * 255. + 0.5) as u32;
     c(l[0]) << 16 | c(l[1]) << 8 | c(l[2])
 }
@@ -97,7 +97,7 @@ fn hue_of(c: u32) -> [f32; 3] {
 }
 
 /// A wavelength's own colour: its positive channels (a primary's other channels, the matrix's rounding, at nought as ferros_glow `spec` takes them), at a photopic luminance of one.
-fn hue(nm: f32) -> [f32; 3] {
+pub fn hue(nm: f32) -> [f32; 3] {
     let c = ferros_glow::line(nm);
     // WHY the floor: `ROUNDING`, a primary's other channels are the matrix's rounding, not light.
     let floor = c[0].max(c[1]).max(c[2]) * ferros_glow::ROUNDING;

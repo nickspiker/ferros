@@ -18,6 +18,8 @@ ferros_detail = { path = "../../crates/detail" }
 ferros_heap = { path = "../../crates/heap", features = ["process"] }
 # The map's copy (its places, the view, Developer) as VSF documents (docs/VSF-AUDIT.md P17), one definition with ferros_space's sync.
 ferros_kept = { path = "../../crates/kept" }
+# The Device page (docs/DEVICE-PAGE.md): the kernel's census document, the curve its frames are drawn on.
+ferros_census = { path = "../../crates/census" }
 # Each circle as a thing (`ht`) and its icon by content (`hp`).
 ferros_thing = { path = "../../crates/thing" }
 libm = "0.2"
