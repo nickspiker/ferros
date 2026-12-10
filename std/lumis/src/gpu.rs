@@ -227,11 +227,13 @@ impl Gpu {
                     _ => merged.push((y0, y1)),
                 }
             }
-            for (y0, y1) in merged {
+            for &(y0, y1) in &merged {
                 if !(done.0 <= y0 && y1 <= done.1) {
                     self.develop_into(dst, &words, src_at, (y0, y1))?;
                 }
             }
+            // The controls composed over each span whole, once: the develop wrote the span's whole width, so a control in those rows beside the rect that changed was wiped and is put back here (0.2.114 composed only the changed rects, and on the Pro a button sharing their rows was there on one surface and gone on the other: "The butons flicker"); and the spans do not overlap, so no pixel is composed twice in place (the tiles kernel composes over what the surface holds).
+            rects = merged.iter().map(|&(y0, y1)| (0, y0, self.w, y1)).collect();
         }
         let at = |o: usize| ARENA_VA + o as u64;
         for (j, &(x0, y0, x1, y1)) in rects.iter().enumerate() {
