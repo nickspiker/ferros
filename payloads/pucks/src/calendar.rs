@@ -4,7 +4,7 @@
 //! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view", then "in/out-week, left/right-day"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag on the dates moves them as the paper under the finger: in and out the days slide a week per band without the face turning (outward later; owner: "Should move the days in and out and then snap to the week"), round the centre the spiral turns a day per wedge (clockwise later). The view follows the finger smoothly; once it lifts, the slide settles to whole weeks and the turn stays where the finger left it (owner: "Week snap is good, day snap is unwanted"; a span to whole weeks; ferros_faces::calendar `snap_slide`, `snap_turns`), the slide then folded into the shift (the same picture), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
 //! - **Place** (the location step, asked once, default off): the sky on the wedges; without it the wedges are black and the frame stands.
 //! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a new place, a gesture or a view change at once; a settling view at every shown frame. Nothing while the circle is off the glass.
-//! - **Paint** (owner, 2026-12-10, on 13 frames a second under a finger, one core: "Lol, single core. Yeah, that'll do it. Plus anything else that could get rearranged or optimized"): the face's pixel pass in stripes of rows taken by this thread and three workers, the four A715s (ferros_puck::rt `stripes`); one line in the flash log at the end of each motion says the squares, their side, the paint's µs and the whole square's (`Cost`).
+//! - **Paint** (owner, 2026-12-10, on 13 frames a second under a finger, one core: "Lol, single core. Yeah, that'll do it. Plus anything else that could get rearranged or optimized"): the face's pixel pass a row at a time, taken by this thread and three workers on the four A715s from the middle row outward, and while the face moves under a finger by four more on the A510s from the top and bottom rows inward (ferros_puck::rt `stripes`; owner, the same evening: "if it's center and focused, why not 8 of 9 threads?", then "Small cores on the outside since they wil likely draw less? (circle and all)"); one line in the flash log at the end of each motion says the squares, their side, the paint's µs and the whole square's, and the rows the A510s took (`Cost`).
 //! - **Events**: none yet; they come from the identity space later.
 
 #![no_std]
@@ -39,6 +39,9 @@ struct Cost {
     paint: u64,
     longest: u64,
     whole: u64,
+    /// The rows painted, and the A510 workers' count of theirs when the motion began (ferros_puck::rt `stripe_little_rows`): what the small cores took of it.
+    rows: u64,
+    little_at: u64,
 }
 
 const FIRST: View = View { shift: 0., slide: 0., turns: calendar::TURNS_FIRST as f64 };
@@ -166,13 +169,15 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if !moving && cost.n > 0 {
             let us = |ticks: u64| ticks * 1_000_000 / ferros_sys::freq();
             let line = alloc::format!(
-                "calendar: a motion, A#{} squares A#{} pixels a side, painted in A#{} us each (A#{} us the longest), out to the display in A#{} us each, on A#{} stripe workers and this thread\n",
+                "calendar: a motion, A#{} squares A#{} pixels a side, painted in A#{} us each (A#{} us the longest), out to the display in A#{} us each, on A#{} stripe workers and this thread, the A510s A#{} of A#{} rows\n",
                 cost.n,
                 cost.d,
                 us(cost.paint / cost.n),
                 us(cost.longest),
                 us(cost.whole / cost.n),
-                common::rt::stripe_workers()
+                common::rt::stripe_workers(),
+                common::rt::stripe_little_rows() - cost.little_at,
+                cost.rows
             );
             ferros_sys::console_flash(grants, line.as_bytes());
             cost = Cost::default();
@@ -192,14 +197,18 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             // Painted when the picture would differ from the last: its inputs changed, or the deadline came; a frame alone (the deck's flip with nothing moving) draws nothing.
             if v.shown && (painted != Some(from) || deadline.is_some_and(|t| now >= t)) {
                 if let Some(glyphs) = common::glyphs() {
-                    let (t0, mut paint) = (ferros_sys::now(), 0);
+                    let (t0, mut paint, little_at) = (ferros_sys::now(), 0, common::rt::stripe_little_rows());
                     common::show_square(link, |px, d, turn| {
                         let t = ferros_sys::now();
                         calendar::paint(px, d, turn, &chart, &mut cache, glyphs, common::rt::stripes);
                         paint = ferros_sys::now() - t;
                     });
                     if moving && paint > 0 {
+                        if cost.n == 0 {
+                            cost.little_at = little_at;
+                        }
                         cost.n += 1;
+                        cost.rows += v.d as u64;
                         cost.d = v.d;
                         cost.paint += paint;
                         cost.longest = cost.longest.max(paint);

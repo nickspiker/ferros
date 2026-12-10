@@ -213,70 +213,89 @@ pub fn wait_ticks(seen: u64, until: u64) -> u64 {
 
 // ---------------------------------------------------------------- the stripe workers
 //
-// A face painted per pixel (the calendar's) cut into stripes of rows that this thread and the workers take until none are left (`crate::Stripes`; the display's publish workers are the pattern, payloads/display main.rs "the publish workers"). Taken, not dealt: a core that is busy or slow takes fewer, and nothing waits on a share it was given. The caller waits until every stripe taken has been finished, never giving up on one, so the square is never handed over half drawn.
-// A stripe is claimed by a compare-and-swap on the claim word (job << 32 | next stripe). The job's stripe count and its function are published before the claim word that names the job (Release, read Acquire), and when the job ends its claim word is closed (next = all ones) before anything of the next job is written, so a worker whose swap succeeds holds a stripe of the job still under way: its count and function, read before the swap, are that job's, and the function lives until the caller returns, which is after this stripe finishes.
+// A face painted per pixel (the calendar's) cut into rows that this thread and the workers take until none are left (`crate::Stripes`; the display's publish workers are the pattern, payloads/display main.rs "the publish workers"). Taken, not dealt: a core that is busy or slow takes fewer, and nothing waits on a share it was given. The caller waits until every row taken has been finished, never giving up on one, so the square is never handed over half drawn.
+// Eight of the nine cores (owner, 2026-12-10, on the calendar still slow: "if it's center and focused, why not 8 of 9 threads?"): the X3 is left to the display's render thread, which draws the frames the face is painted for; the four A715s take rows always, the four A510s while the face is in a motion a finger started (`moving`: a drag on the centred circle and the settle after it), so a face at rest never wakes the small cores.
+// The rows are taken from both ends of one order (owner, the same evening: "Small cores on the outside since they wil likely draw less? (circle and all)"): the order runs from the square's middle row outward, alternately below and above (`stripe_row`); the A715s take from its start, the middle rows, where the circle is widest and the face's dearest pixels are, and the A510s from its end, the rows at the top and bottom, where the circle is a short chord and past it nothing is drawn. The row an A510 still holds when the rest are done, which the frame waits for, is then one of the cheapest.
+// A row is claimed by a compare-and-swap on the claim word (job << 32 | front << 16 | back: the rows not yet taken are the order's places front to back). The job's row count and its function are published before the claim word that names the job (Release, read Acquire), and when the job ends its claim word is closed (front all ones, back 0) before anything of the next job is written, so a worker whose swap succeeds holds a row of the job still under way: its count and function, read before the swap, are that job's, and the function lives until the caller returns, which is after this row finishes.
 
-/// Workers beside the painting thread: three, with it the four A715s every puck thread may run on (ferros_sys `pin`: the workers by default; KERNEL.md "Cores").
-const STRIPE_WORKERS: usize = 3;
-/// Rows a stripe: small enough that the cores' different rates even out, large enough that claiming is noise (the display's publish stripe).
-const STRIPE_ROWS: usize = 1 << 5;
-/// A worker's stack: the stripe's own frame only, the face's pixel pass (16 KiB, the kernel's least a thread should have).
+/// Workers on the A715s beside the painting thread: three, with it the four every puck thread may run on (ferros_sys `pin`: the workers by default; KERNEL.md "Cores").
+const STRIPE_MID: usize = 3;
+/// Workers pinned to the A510s (`CORES_LITTLE`): their four.
+const STRIPE_LITTLE: usize = 4;
+const STRIPE_WORKERS: usize = STRIPE_MID + STRIPE_LITTLE;
+/// A worker's stack: the row's own frame only, the face's pixel pass (16 KiB, the kernel's least a thread should have).
 const STRIPE_STACK: usize = 1 << 14;
 static mut STRIPE_STACKS: [[u8; STRIPE_STACK]; STRIPE_WORKERS] = [[0; STRIPE_STACK]; STRIPE_WORKERS];
-/// Workers started; spawned at the first stripes call, none when the kernel refuses (the painting thread then takes every stripe).
+/// Workers started; spawned at the first stripes call, none when the kernel refuses (the painting thread then takes every row).
 static STRIPE_UP: AtomicU64 = AtomicU64::new(0);
 static STRIPE_SPAWNED: AtomicU64 = AtomicU64::new(0);
-/// The newest job's number, the workers' doorbell.
+/// The newest job's number, the A715 workers' doorbell; the A510 workers' is its own, rung only for a job painted in motion, so a wake meant for the A715s never lands on a small core that would skip the job.
 static STRIPE_JOB: AtomicU64 = AtomicU64::new(0);
-/// The claim word: job << 32 | the next stripe, the low half all ones once the job has ended.
+static STRIPE_JOB_LITTLE: AtomicU64 = AtomicU64::new(0);
+/// The claim word: job << 32 | front << 16 | back; closed once the job has ended.
 static STRIPE_CLAIM: AtomicU64 = AtomicU64::new(0);
-/// Stripes of the current job finished.
+const STRIPE_CLOSED: u64 = 0xFFFF << 16;
+/// Rows of the current job finished.
 static STRIPE_DONE: AtomicU64 = AtomicU64::new(0);
-/// The current job's stripe count, its rows, and its function (the data and vtable halves of the `&dyn Fn`), each published before the claim word.
+/// Rows the A510s painted, all jobs: a motion's measure of what the small cores added (`stripe_little_rows`).
+static STRIPE_LITTLE_ROWS: AtomicU64 = AtomicU64::new(0);
+/// The current job's rows and its function (the data and vtable halves of the `&dyn Fn`), each published before the claim word.
 static STRIPE_N: AtomicU64 = AtomicU64::new(0);
-static STRIPE_ROWS_N: AtomicU64 = AtomicU64::new(0);
 static STRIPE_F: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-const STRIPE_CLOSED: u64 = 0xFFFF_FFFF;
 
-/// Take stripes of job `job` until none are left; each one finished is counted.
-fn stripe_take(job: u64) {
+/// The row at place k of the order over n rows: the middle row (n / 2), then one below it and one above, outward to rows n − 1 and 0. A bijection of 0..n: the even places run from the middle down to row n − 1 (the last even place is n − 2 for an even n, n − 1 for an odd one, both landing there), the odd ones from the row above the middle up to row 0 (the last odd place n − 1 or n − 2 likewise), so the subtraction never passes 0.
+fn stripe_row(k: u64, n: u64) -> usize {
+    let c = n >> 1;
+    (if k & 1 == 0 { c + (k >> 1) } else { c - ((k + 1) >> 1) }) as usize
+}
+
+/// Take rows of job `job` until none are left, from the order's start (the middle) or, `little` (an A510 worker, its rows counted), from its end (the top and bottom); each one finished is counted, and the one that finishes the job wakes the painting thread (a wake a row would be a kernel call a row).
+fn stripe_take(job: u64, little: bool) {
     loop {
         let c = STRIPE_CLAIM.load(Ordering::Acquire);
         if c >> 32 != job & 0xFFFF_FFFF {
             return;
         }
-        let i = c & 0xFFFF_FFFF;
-        let n = STRIPE_N.load(Ordering::Acquire);
-        if i >= n {
+        let (front, back) = (c >> 16 & 0xFFFF, c & 0xFFFF);
+        if front >= back {
             return;
         }
-        let rows = STRIPE_ROWS_N.load(Ordering::Acquire) as usize;
+        let n = STRIPE_N.load(Ordering::Acquire);
         let f = [STRIPE_F[0].load(Ordering::Acquire), STRIPE_F[1].load(Ordering::Acquire)];
-        if STRIPE_CLAIM.compare_exchange(c, c + 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        let (k, next) = if little { (back - 1, c - 1) } else { (front, c + (1 << 16)) };
+        if STRIPE_CLAIM.compare_exchange(c, next, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             continue;
         }
-        // SAFETY: the swap succeeded on (job, i) with i under the job's count, so the job has not ended (its claim word is closed only after every stripe is finished): `f` is the job's function, published before its claim word and alive until `stripes` returns, which waits for this stripe.
+        // SAFETY: the swap succeeded on the job's own word with a row left in it, so the job has not ended (its claim word is closed only after every row is finished): `f` is the job's function, published before its claim word and alive until `stripes` returns, which waits for this row.
         let f: &(dyn Fn(usize, usize) + Sync) = unsafe { core::mem::transmute::<[u64; 2], &(dyn Fn(usize, usize) + Sync)>(f) };
-        let y0 = i as usize * STRIPE_ROWS;
-        // WHY the min: the last stripe ends at the rows' end, which a stripe's height need not divide.
-        f(y0, (y0 + STRIPE_ROWS).min(rows));
-        STRIPE_DONE.fetch_add(1, Ordering::AcqRel);
-        ferros_sys::wake(&STRIPE_DONE, 1);
+        let y = stripe_row(k, n);
+        f(y, y + 1);
+        if little {
+            STRIPE_LITTLE_ROWS.fetch_add(1, Ordering::Relaxed);
+        }
+        if STRIPE_DONE.fetch_add(1, Ordering::AcqRel) + 1 == n {
+            ferros_sys::wake(&STRIPE_DONE, 1);
+        }
     }
 }
 
-extern "C" fn stripe_worker(_: u64) -> ! {
+extern "C" fn stripe_worker(k: u64) -> ! {
+    let little = k as usize >= STRIPE_MID;
+    if little {
+        ferros_sys::pin(ferros_sys::CORES_LITTLE);
+    }
     STRIPE_UP.fetch_add(1, Ordering::AcqRel);
+    let bell = if little { &STRIPE_JOB_LITTLE } else { &STRIPE_JOB };
     let mut seen = 0u64;
     loop {
-        let job = STRIPE_JOB.load(Ordering::Acquire);
+        let job = bell.load(Ordering::Acquire);
         if job == seen {
             // The next job comes when a finger moves a face: a wait on the world.
-            ferros_sys::wait_world(&STRIPE_JOB, job, 0);
+            ferros_sys::wait_world(bell, job, 0);
             continue;
         }
         seen = job;
-        stripe_take(job);
+        stripe_take(job, little);
     }
 }
 
@@ -285,40 +304,50 @@ pub fn stripe_workers() -> u64 {
     STRIPE_UP.load(Ordering::Acquire)
 }
 
-/// [`crate::Stripes`] over the workers: rows 0 to `n` in stripes of `STRIPE_ROWS`, taken by this thread and the workers, every one finished before it returns. One painting thread calls it at a time (a puck's main loop).
+/// Rows the A510 workers have painted since the puck started, for a puck's measures (the difference across a motion is the small cores' share of it).
+pub fn stripe_little_rows() -> u64 {
+    STRIPE_LITTLE_ROWS.load(Ordering::Relaxed)
+}
+
+/// [`crate::Stripes`] over the workers: rows 0 to `n` one at a time, taken by this thread and the workers, every one finished before it returns. One painting thread calls it at a time (a puck's main loop).
 pub fn stripes(n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     if STRIPE_SPAWNED.swap(1, Ordering::AcqRel) == 0 {
         for k in 0..STRIPE_WORKERS {
-            // A refused spawn leaves fewer workers; the stripes are taken by whoever is up, this thread at least.
+            // A refused spawn leaves fewer workers; the rows are taken by whoever is up, this thread at least.
             let _ = ferros_sys::thread_spawn(stripe_worker, unsafe { &mut (*(&raw mut STRIPE_STACKS))[k] }, k as u64);
         }
     }
-    let count = n.div_ceil(STRIPE_ROWS) as u64;
-    if count <= 1 || STRIPE_UP.load(Ordering::Acquire) == 0 {
+    if n <= 1 || STRIPE_UP.load(Ordering::Acquire) == 0 {
         f(0, n);
         return;
     }
+    // WHY: the claim word holds a place in 16 bits; a puck's square is at most SIDE_MAX (2^11 − 1) rows (`show_with`), so a longer job is a caller's bug, said here rather than wrapped into rows painted twice and rows never painted.
+    assert!(n < 0xFFFF, "stripes: {n} rows, more than the claim word holds");
     let job = STRIPE_JOB.load(Ordering::Acquire) + 1;
     // SAFETY: a `&dyn Fn` is two words, its data and its vtable; the workers turn them back into the same reference only while this call waits (`stripe_take`).
     let words = unsafe { core::mem::transmute::<&(dyn Fn(usize, usize) + Sync), [u64; 2]>(f) };
-    STRIPE_N.store(count, Ordering::Release);
-    STRIPE_ROWS_N.store(n as u64, Ordering::Release);
+    STRIPE_N.store(n as u64, Ordering::Release);
     STRIPE_F[0].store(words[0], Ordering::Release);
     STRIPE_F[1].store(words[1], Ordering::Release);
     STRIPE_DONE.store(0, Ordering::Release);
-    STRIPE_CLAIM.store((job & 0xFFFF_FFFF) << 32, Ordering::Release);
+    STRIPE_CLAIM.store((job & 0xFFFF_FFFF) << 32 | n as u64, Ordering::Release);
     STRIPE_JOB.store(job, Ordering::Release);
-    ferros_sys::wake(&STRIPE_JOB, STRIPE_WORKERS as u64);
-    stripe_take(job);
-    // Every stripe taken, finished: no deadline, a stripe in a worker's hands is being written.
+    ferros_sys::wake(&STRIPE_JOB, STRIPE_MID as u64);
+    // The small cores join only while the face moves under a finger or settles after one.
+    if WANTS.load(Ordering::Acquire) & call::MOVING as u64 != 0 {
+        STRIPE_JOB_LITTLE.store(job, Ordering::Release);
+        ferros_sys::wake(&STRIPE_JOB_LITTLE, STRIPE_LITTLE as u64);
+    }
+    stripe_take(job, false);
+    // Every row taken, finished: no deadline, a row in a worker's hands is being written.
     loop {
         let done = STRIPE_DONE.load(Ordering::Acquire);
-        if done >= count {
+        if done >= n as u64 {
             break;
         }
         ferros_sys::wait(&STRIPE_DONE, done, 0);
     }
-    // The job closed before the next one's count or function is written (the argument above `STRIPE_WORKERS`).
+    // The job closed before the next one's count or function is written (the argument above `STRIPE_MID`).
     STRIPE_CLAIM.store((job & 0xFFFF_FFFF) << 32 | STRIPE_CLOSED, Ordering::Release);
 }
 
