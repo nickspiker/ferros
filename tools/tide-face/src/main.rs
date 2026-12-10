@@ -1,7 +1,7 @@
 //! tide-face: the tide puck's face rendered on the host (docs/PUCKS.md "The tide puck"), to look at it without a device and to set it beside the owner's tide widget (inksurf tide-widget).
 //! The square is drawn as the puck draws it (ferros_faces::tide::paint), then trimmed by the circle's C¹ edge over black, as the display trims it on the deck, and written as one Display plane, VSF RGB, gamma2tanh at 16 bits (tools/screencap's form; tools/vsf2web makes it a web image).
 //! Usage: tide-face <station.tide.vsf> <lat> <lon> <year> <month> <day> <hour> <minute> [--d 600] [--base 10|12|16] [--zone seconds east] [--large] [--turn degrees] [--theme 0..3] --out <face.vsf>
-//! With `calendar` in place of the station: the calendar puck's face (ferros_faces::calendar::paint) at that place and moment instead, in the device theme `--theme` names (ferros_theme::THEMES, the grey by default), its view moved by `--shift` days, its days slid in or out by `--slide` weeks, and showing `--turns` weeks.
+//! With `calendar` in place of the station: the calendar puck's face (ferros_faces::calendar::paint) at that place and moment instead (the place unused: the calendar draws no sky since 2026-12-10), in the device theme `--theme` names (ferros_theme::THEMES, the grey by default), its view moved by `--shift` days, its days slid in or out by `--slide` weeks, and showing `--turns` weeks.
 //! The moment is UTC on the command line and Eagle time from there on.
 
 use ferros_faces::tide::{paint, scale, Cache, Chart};
@@ -55,7 +55,7 @@ fn main() {
     let rad = turn.to_radians();
     let (name, first, again) = if station == "calendar" {
         let t = &ferros_theme::THEMES[theme];
-        let chart = ferros_faces::calendar::Chart { now, shift: shift * ferros_sky::DAY, slide: slide * ferros_faces::calendar::WEEK, turns, zone, base, place: Some(place), theme: [t.text, t.text2, t.plane, t.ring, t.lit] };
+        let chart = ferros_faces::calendar::Chart { now, shift: shift * ferros_sky::DAY, slide: slide * ferros_faces::calendar::WEEK, turns, zone, base, theme: [t.text, t.text2, t.plane, t.ring, t.lit] };
         let t0 = Instant::now();
         ferros_faces::calendar::paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut ferros_faces::calendar::Cache::new(), &mut glyphs, ferros_puck::one);
         ("calendar".to_string(), t0.elapsed(), t0.elapsed())

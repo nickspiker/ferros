@@ -1,9 +1,8 @@
 //! The calendar puck (docs/PUCKS.md "The calendar puck"; owner, 2026-12-06: "Calendar. ideas?").
 //!
-//! - **Face**: a spiral, one turn a week, the day in view outermost at the bottom, the weeks ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge lit by the sky at its moment and carrying its date, the month's name where it begins; the day names curved round the outside; the viewed date in the hole; the grounds and lines in the person's theme (ferros_faces::calendar::paint).
+//! - **Face**: a spiral, one turn a week, the day in view outermost at the bottom, the weeks ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge black and carrying its date in white, the month's name where it begins; the day names curved round the outside; the viewed date in the hole; the grounds and lines in the person's theme (ferros_faces::calendar::paint).
 //! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view", then "in/out-week, left/right-day"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag on the dates moves them as the paper under the finger: in and out the days slide a week per band without the face turning (outward later; owner: "Should move the days in and out and then snap to the week"), round the centre the spiral turns a day per wedge (clockwise later). The view follows the finger smoothly; once it lifts, the slide settles to whole weeks and the turn stays where the finger left it (owner: "Week snap is good, day snap is unwanted"; a span to whole weeks; ferros_faces::calendar `snap_slide`, `snap_turns`), the slide then folded into the shift (the same picture), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
-//! - **Place** (the location step, asked once, default off): the sky on the wedges; without it the wedges are black and the frame stands.
-//! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a new place, a gesture or a view change at once; a settling view at every shown frame. Nothing while the circle is off the glass.
+//! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a gesture or a view change at once; a settling view at every shown frame. Nothing while the circle is off the glass.
 //! - **Paint** (owner, 2026-12-10, on 13 frames a second under a finger, one core: "Lol, single core. Yeah, that'll do it. Plus anything else that could get rearranged or optimized"): the face's pixel pass a row at a time, taken by this thread and three workers on the four A715s from the middle row outward, and while the face moves under a finger by four more on the A510s from the top and bottom rows inward (ferros_puck::rt `stripes`; owner, the same evening: "if it's center and focused, why not 8 of 9 threads?", then "Small cores on the outside since they wil likely draw less? (circle and all)"); one line in the flash log at the end of each motion says the squares, their side, the paint's µs and the whole square's, and the rows the A510s took (`Cost`).
 //! - **Events**: none yet; they come from the identity space later.
 
@@ -63,7 +62,6 @@ struct Painted {
     s: i16,
     zone: i64,
     base: u8,
-    place: Option<(f64, f64)>,
     theme: [u32; 5],
     view: View,
 }
@@ -97,7 +95,6 @@ fn load(domain: u64) -> Option<View> {
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let link = common::start(grants, input, input_len, true);
-    common::start_place(grants);
     let domain = ferros_sys::cap(grants, common::S_DOMAIN);
     let mut view = load(domain).unwrap_or(FIRST);
     let mut kept = view;
@@ -191,9 +188,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
                 kept = view;
             }
-            let place = common::place();
-            let chart = calendar::Chart { now, shift: view.shift, slide: view.slide, turns: view.turns as f32, zone: ferros_sys::zone(), base: ferros_sys::device_base() & 0x7F, place, theme: common::rt::theme() };
-            let from = Painted { d: v.d, c: v.c, s: v.s, zone: chart.zone, base: chart.base, place: place.map(|p| (p.lat, p.lon)), theme: chart.theme, view };
+            let chart = calendar::Chart { now, shift: view.shift, slide: view.slide, turns: view.turns as f32, zone: ferros_sys::zone(), base: ferros_sys::device_base() & 0x7F, theme: common::rt::theme() };
+            let from = Painted { d: v.d, c: v.c, s: v.s, zone: chart.zone, base: chart.base, theme: chart.theme, view };
             // Painted when the picture would differ from the last: its inputs changed, or the deadline came; a frame alone (the deck's flip with nothing moving) draws nothing.
             if v.shown && (painted != Some(from) || deadline.is_some_and(|t| now >= t)) {
                 if let Some(glyphs) = common::glyphs() {

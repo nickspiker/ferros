@@ -23,7 +23,7 @@ pucks=(
     "Battery|puck_battery|bc974417c04be4f3ee7a8ca423a2492529cea089c2860ad2d4de7be4fbecfa9e"
     "Timer|puck_timer|8332ee5dc9f6cd5c529e4d73d3f10bc5770a49cd5b6b9969a2aebc5543fc0f65"
     "Depth|puck_depth|43b4900c2a3df4159958a84925c4bdb03b26480904408671a0abd7f35e60dee3|camera|the distances its laser ranger measures, while you look"
-    "Calendar|puck_calendar|dc0b6618960a1828c6161e37e25242eaa610cefda02770f82467f897b6e8c318|gps|the daylight on each day where you are"
+    "Calendar|puck_calendar|dc0b6618960a1828c6161e37e25242eaa610cefda02770f82467f897b6e8c318"
 )
 for p in "${pucks[@]}"; do
     IFS='|' read -r name bin option rest <<< "$p"

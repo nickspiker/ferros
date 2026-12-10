@@ -4,20 +4,20 @@
 //!   The view is now until a finger moves it (`Chart::shift`, `Chart::turns`; owner, 2026-12-09): `TURNS_FIRST` weeks fill the circle from the rim to the hole at first.
 //! - **Seven rays.** A day's boundary is a ray, and with a turn a week the same seven rays serve every turn, so the weekdays line up by construction. Hairlines, the C¹ edge, in the theme's ring colour at the tide's opacity; a ray stops at the hole.
 //! - **Months thicker, not coloured.** The ray's segment where a month begins is twice as wide and twice as opaque (as the tide draws local midnight), a year's twice that again. Colour is kept for what means something.
-//! - **Light on the days.** Each wedge is coloured by the sky at its moment, as the tide's sky is: the sun up lights the red and the green, the moon up the blue (yellow day, white day with the moon up, blue moonlit night, black night), so the daylight is a lighter sector of the wedge from sunrise to sunset, and the wedges brighten across the year. No place yet: black.
+//! - **Black days.** The wedges are black and the dates on them white (owner, 2026-12-10, on the sun and the moon the face had borrowed from the tide puck: "I also never said it. I said calendar. Don't we have a tide puck?"). Until then each wedge was the sky at its moment where the person was, yellow with the sun up and blue with the moon, which needed their place; the face asks for none now.
 //! - **The spiral's line** between the turns, a hairline the same colour, and the hole's edge the innermost.
 //! - **The mark** is the vertical line at the bottom, from the outermost band's inner edge to the rim, white with black edges as the tide's now bar; the face turns under it. With the view moved off now, now itself shows as the same mark in the theme's lit colour where its band falls on the face.
 //! - **The hole** holds the day of the month in view large, in the person's base, and its month above it as the clock corner writes it: its dozenal digit (from Zil) in base twelve, its three letters otherwise, in the theme's text colour.
 //! - **The names round the outside** (owner, 2026-12-08: "We should be able to curve each letter and wrap day names around the outside so we leave a smidgle of margin, then throw some dates and month names around"): a ring outside the spiral's rim, a margin of 2^-5 of the radius inside the circle's edge and the same inside it against the spiral, holds the seven day names, each curved round its wedge's angle letter by letter, every letter turned to the tangent where it stands (`arc`). Full names where the widest fits its wedge's arc with an em to spare, else the three-letter ones, the same cut for all seven.
-//! - **The dates** on the wedges: each wedge of the weeks ahead and of the week behind carries its day of the month, curved along the middle of its turn's band, in the person's base; the wedge where a month begins carries the month's name after the date ("1 December", or "1 Dec" where the full name does not fit its arc, or the date alone on the tightest inner turn). Each glyph flips the sky under it (as the tide's times do), so a date reads on the day and on the night alike.
+//! - **The dates** on the wedges: each wedge of the weeks ahead and of the week behind carries its day of the month, curved along the middle of its turn's band, in the person's base; the wedge where a month begins carries the month's name after the date ("1 December", or "1 Dec" where the full name does not fit its arc, or the date alone on the tightest inner turn). White on the black wedges.
 //! - **One orientation, as a bezel's**: every letter is on its arc, turned to the tangent with its top toward the centre, reading counterclockwise (owner, 2026-12-08: "Uniformity looks def better"; "flip both"), so the lettering is upright at the bottom (the day in view and the days beside it) and upside down at the top, a half week out, and the face turns under the mark with nothing ever flipping; the names' ring turns with the wedges it names. A flip at the horizontal would snap twice a week per name, and a continuous roll between the two orientations has to pass thru a radial stack of letters no ring this thin can hold.
-//! - **The theme** (owner, 2026-12-09: "Smidge of colour and shading to follow the user/device theme for each too plz"): the ring's and the hole's grounds are the theme's plane colour, shaded a quarter darker toward the circle's edge and toward the hole's centre along a C∞ curve (`shade`); the lines its ring colour; the names and the hole's numbers its text colour; now off the view its lit colour. The sky and the dates on it keep their own colours, which mean something.
+//! - **The theme** (owner, 2026-12-09: "Smidge of colour and shading to follow the user/device theme for each too plz"): the ring's and the hole's grounds are the theme's plane colour, shaded a quarter darker toward the circle's edge and toward the hole's centre along a C∞ curve (`shade`); the lines its ring colour; the names and the hole's numbers its text colour; now off the view its lit colour. The wedges stay black and the dates white.
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
 //! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag on the dates moves them as the paper under the finger: its radial part slides the days in and out a week per band without turning the face (outward later; `Chart::slide`; owner: "now the in/out spins very fast … Should move the days in and out and then snap to the week"), its turn about the centre turns the spiral a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_slide`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth", then "Week snap is good, day snap is unwanted"): the turn stays where the finger left it, the slide settles to whole weeks (then folded into the shift: a whole turn of the spiral is the same picture as a band of slide), the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
 //!
-//! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its disc, then the day names and the ring's ground under them, then the dates, then the marks, the rays, the spiral's line, and the sky under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
+//! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its disc, then the day names and the ring's ground under them, then the dates, then the marks, the rays, the spiral's line, and the black of the wedges under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
 
 use alloc::vec::Vec;
 use ferros_glyphs::Glyphs;
@@ -26,7 +26,7 @@ use ferros_puck::fmt;
 use ferros_puck::square::{cover, under, Theme};
 use ferros_puck::theme;
 use ferros_puck::Stripes;
-use ferros_sky::{Body, Place, DAY, EAGLE_EPOCH_UNIX_SECS, SUNRISE};
+use ferros_sky::{DAY, EAGLE_EPOCH_UNIX_SECS};
 use libm::{atan2f, cosf, exp2f, floor, sinf, sqrtf, tanhf};
 
 /// What the face is drawn from.
@@ -41,8 +41,6 @@ pub struct Chart {
     /// The zone's offset the days are cut by (seconds east, ferros_sys::zone) and the person's base.
     pub zone: i64,
     pub base: u8,
-    /// The place, for the sky on the wedges; none, black wedges.
-    pub place: Option<Place>,
     /// The person's theme (ferros_puck::rt `theme`): text, text2, plane, ring, lit.
     pub theme: Theme,
 }
@@ -56,9 +54,6 @@ const HOLE_LOG2: i32 = 2;
 pub const HOLE_Q14: i64 = (1 << 14) >> HOLE_LOG2;
 /// What a hole's width of horizontal drag from the hole moves the view: 2^5 days, about a month.
 const MONTH_LOG2: i32 = 5;
-/// The sky's samples: one per 2^10 s (17 minutes) at the finest, the altitude linear between them, so a sunrise lands within its minute on the outer turn; about 2^13 of them over a span wider than that asks (`Sky::build`).
-const SAMPLE_LOG2: i32 = 10;
-const SAMPLES_LOG2: i32 = 13;
 /// A wedge: a seventh of a turn.
 const WEDGE: f32 = core::f32::consts::TAU / 7.;
 /// The margin round the names' ring, each side: 2^-5 of the radius.
@@ -135,9 +130,6 @@ fn arc(glyphs: &mut Glyphs, s: &str, size: f32, rho: f32, theta: f32, r: f32, (t
     }
 }
 
-// The palette, the tide's: linear light (R, G, B), as gamma-2 codes once drawn.
-const SKY_SUN: [f32; 3] = [1., 1., 0.];
-const SKY_MOON: [f32; 3] = [0., 0., 1.];
 /// The lines' opacities: a day's ray at 2^-2, a month's at 2^-1, a year's at 1; the spiral's line a day's.
 const DAY_ALPHA_LOG2: i32 = 2;
 const MONTH_ALPHA_LOG2: i32 = 1;
@@ -230,75 +222,15 @@ pub fn civil(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
 }
 
-/// The sky's samples over the face's weeks: the sun's and the moon's altitudes on a grid of `step` seconds from `first`.
-struct Sky {
-    place: Place,
-    first: f64,
-    step: f64,
-    /// 1 / step: exact, the step being a power of two of seconds, so `at` multiplies where it divided.
-    per: f64,
-    /// The sun's and the moon's altitudes at each sample, side by side, so a lookup reads one place.
-    alt: Vec<[f32; 2]>,
-}
-
-impl Sky {
-    /// The grid a span asks for: the span cut into 2^SAMPLES_LOG2, never finer than 2^SAMPLE_LOG2 s, rounded up to a power of two of seconds so a zoom keeps one grid across a doubling of the span and the cache serves it. WHY the floor: both are resolutions, not bounds; finer than 17 minutes shows nothing more on the face, and without it a face zoomed out to a year would take a sample per 17 minutes of every day of it, which no frame has time for.
-    fn step(from: f64, to: f64) -> f64 {
-        let cut = (to - from) * (1. / (1u64 << SAMPLES_LOG2) as f64);
-        let fine = (1u64 << SAMPLE_LOG2) as f64;
-        let want = if cut > fine { cut } else { fine };
-        libm::exp2(libm::ceil(libm::log2(want)))
-    }
-    fn build(place: Place, from: f64, to: f64, step: f64) -> Sky {
-        let first = floor(from / step) * step;
-        let n = ((to - first) / step) as usize + 2;
-        let alt = (0..n)
-            .map(|i| {
-                let t = first + i as f64 * step;
-                [ferros_sky::altitude(Body::Sun, t, place) as f32, ferros_sky::altitude(Body::Moon, t, place) as f32]
-            })
-            .collect();
-        Sky { place, first, step, per: 1. / step, alt }
-    }
-    /// The sky at t (within the samples' span by construction: the face asks only for its own weeks): bit 0 the sun up, bit 1 the moon up, an index into the four skies (`skies`).
-    fn at(&self, t: f64) -> usize {
-        self.at_u(((t - self.first) * self.per) as f32)
-    }
-    /// `at` with the moment as samples on from the first, which the pixel pass makes from its turns (`Sky::grid`): the same sky without a 64-bit sum a pixel. In f32 the place among some 2^14 samples keeps 2^-10 of a sample, a second or so of the finest grid's 17 minutes.
-    fn at_u(&self, u: f32) -> usize {
-        let i = u as usize;
-        let a = u - i as f32;
-        let (p, q) = (self.alt[i], self.alt[i + 1]);
-        let sun = p[0] + (q[0] - p[0]) * a;
-        let moon = p[1] + (q[1] - p[1]) * a;
-        (sun > SUNRISE as f32) as usize | ((moon > 0.) as usize) << 1
-    }
-    /// The samples at the moment `at` and per turn (a week) on from it: u = origin + turns · per_turn for `at_u`.
-    fn grid(&self, at: f64) -> (f32, f32) {
-        (((at - self.first) * self.per) as f32, (WEEK * self.per) as f32)
-    }
-    /// Whether these samples serve a face asking for [from, to] at `step`: the same place and grid, and the span inside them (`at` reads a sample and the next).
-    fn covers(&self, place: Place, from: f64, to: f64, step: f64) -> bool {
-        self.place == place && self.step == step && from >= self.first && to < self.first + (self.alt.len() - 1) as f64 * self.step
-    }
-}
-
-/// The four skies as opaque pixels, by `Sky::at`'s index, and each flipped (a date's glyph over it): the sun lights the red and the green, the moon the blue, each channel's light the sum, as gamma-2 codes. Four colours, so the tanh of each is taken once a paint, not once a pixel.
-fn skies() -> ([u64; 4], [u64; 4]) {
-    let light = |k: usize| -> [f32; 3] { core::array::from_fn(|ch| (k & 1) as f32 * SKY_SUN[ch] + (k >> 1) as f32 * SKY_MOON[ch]) };
-    (core::array::from_fn(|k| opaque(light(k).map(sqrtf))), core::array::from_fn(|k| opaque(light(k).map(|l| sqrtf(1. - l)))))
-}
-
-/// What the face keeps from one paint to the next: the sky's samples, rebuilt only when the place, the grid or a span outside them asks (a drag moves the view a little at a time, and the altitudes are a third of a paint).
+/// What the face keeps from one paint to the next.
 pub struct Cache {
-    sky: Option<Sky>,
     /// The grounds' shades, the hole's and the ring's, for a face this many pixels across in this plane colour: neither moves with the view, so they are made once a size and theme, not once a paint.
     grounds: Option<(usize, u32, Ramp, Ramp)>,
 }
 
 impl Cache {
     pub const fn new() -> Cache {
-        Cache { sky: None, grounds: None }
+        Cache { grounds: None }
     }
 }
 
@@ -332,12 +264,13 @@ impl Spiral {
     }
     /// The time whose turn passes just outside the point at radius `rho` and angle `theta` (clockwise from the top), and the point's place across that turn's band (0 at its inner edge, 1 at its outer): the wedge the point is in.
     /// Between the rim and the spiral's first turn the band is the week behind the moment in view, cut by the rim.
-    /// None in the hole.
+    /// None in the hole. The tests' form; the pixel pass takes `turns_at`.
+    #[cfg(test)]
     fn at(&self, rho: f32, theta: f32) -> Option<(f64, f32)> {
         let (w, p) = self.turns_at(rho, theta)?;
         Some((self.at + w as f64 * WEEK, p))
     }
-    /// `at` in turns on from the moment in view (weeks, f32) rather than Eagle seconds: the pixel pass's form, which finds the sky from it without a 64-bit sum.
+    /// `at` in turns on from the moment in view (weeks, f32) rather than Eagle seconds: the pixel pass's form, without a 64-bit sum.
     fn turns_at(&self, rho: f32, theta: f32) -> Option<(f32, f32)> {
         if rho < self.hole {
             return None;
@@ -413,30 +346,14 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
     let r = d as f32 * 0.5;
     let hair = hair(d);
     let sp = Spiral::new(c.now + c.shift, c.zone, d, c.turns, c.slide);
-    // The moments the pixels ask for: a point's turn is within one turn past the rim's own (rho ≤ r + 1, so s + m < 1 + 1 / thick) and no further back than the hole's (s + m ≥ −turns), both moved by the slide; the samples reach a week past either.
-    let (from, to) = (sp.day_start + c.slide - 2. * WEEK, sp.day_start + c.slide + (c.turns as f64 + 2.) * WEEK);
-    let sky = c.place.map(|p| {
-        let step = Sky::step(from, to);
-        if !cache.sky.as_ref().is_some_and(|k| k.covers(p, from, to, step)) {
-            // Built half the span wider each side, so a drag stays inside it for a while.
-            let half = 0.5 * (to - from);
-            cache.sky = Some(Sky::build(p, from - half, to + half, step));
-        }
-        cache.sky.as_ref().unwrap()
-    });
-    let (sky_px, flip_px) = skies();
     let viewed = day_of(sp.at, c.zone);
     // The hole names the day a lift would settle on: the slide's nearest whole week on from the moment in view (`snap_slide`), so a drag in or out shows where it will land.
     let (_, month, day) = civil(viewed + 7 * libm::round(c.slide / WEEK) as i64);
     let plane = codes(c.theme[theme::PLANE as usize]);
     let (text, line, lit) = (opaque(codes(c.theme[theme::TEXT as usize])), opaque(codes(c.theme[theme::RING as usize])), opaque(codes(c.theme[theme::LIT as usize])));
 
-    // Face point to the square's pixels, and back.
+    // Face point to the square's pixels (the pixel pass turns the other way itself).
     let to_square = |fx: f32, fy: f32| (r + (fx - r) * tc - (fy - r) * ts, r + (fx - r) * ts + (fy - r) * tc);
-    let to_face = |sx: f32, sy: f32| {
-        let (dx, dy) = (sx - r, sy - r);
-        (r + dx * tc + dy * ts, r + dy * tc - dx * ts)
-    };
 
     let (white, black) = (opaque([1.; 3]), opaque([0.; 3]));
     let dd = d as i64;
@@ -504,21 +421,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
             }
         });
     }
-    // The sky's colour under a point of the face, linear light: black in the hole, past the rim and without a place.
-    let ground = |fx: f32, fy: f32| -> usize {
-        let (dx, dy) = (fx - r, fy - r);
-        let rho = sqrtf(dx * dx + dy * dy);
-        let theta = {
-            let a = atan2f(dx, -dy);
-            if a < 0. { a + core::f32::consts::TAU } else { a }
-        };
-        match (sky, sp.at(rho, theta)) {
-            (Some(k), Some((t, _))) if rho <= sp.r => k.at(t),
-            _ => 0,
-        }
-    };
-
-    // The dates on the wedges of the weeks ahead and the week behind, each curved along the middle of its turn's band, the sky under each glyph flipped; the wedge a month begins in names the month after its date, as long a name as its arc holds.
+    // The dates on the wedges of the weeks ahead and the week behind, each curved along the middle of its turn's band, white on the black; the wedge a month begins in names the month after its date, as long a name as its arc holds.
     let size = sp.thick * 0.5;
     // The days on the face: the week behind the rim to the hole's turn, moved by the slide's days.
     let o = floor(c.slide / DAY) as i64;
@@ -546,10 +449,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
         arc(glyphs, label.as_str(), size, rho, theta, r, (tc, ts), |x, y, a| {
             // WHY the bounds: as the names', a turned glyph's outline can reach past the square.
             if x >= 0 && y >= 0 && x < dd && y < dd && !on_ground(x, y) {
-                let (gx, gy) = to_face(x as f32 + 0.5, y as f32 + 0.5);
-                let s = ground(gx, gy);
                 let i = y as usize * d + x as usize;
-                px[i] = under(px[i], cover(flip_px[s], a));
+                px[i] = under(px[i], cover(white, a));
             }
         });
     }
@@ -558,10 +459,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
     let now_mark = (c.shift != 0. || c.slide != 0.).then(|| (sp.angle(c.now), sp.radius(c.now)));
     // The angle of the ray at the day in view's first moment, from which the nearest ray is a whole number of wedges.
     let ray0 = sp.angle(sp.day_start);
-    // The sky's samples from the moment in view and per turn (`Sky::grid`).
-    let grid = sky.map_or((0., 0.), |k| k.grid(sp.at));
 
-    // Every pixel, in stripes of rows across the cores (`stripes`), front to back under what the lettering left: on the hole, its disc's edge line and its ground; on the names' ring, the rim's line and its ground (owner, 2026-12-08: "I'd do the same going out. under the days"); on the spiral, the marks, the rays, the spiral's line, the sky. Past the circle's edge and a pixel, nothing: the display trims it.
+    // Every pixel, in stripes of rows across the cores (`stripes`), front to back under what the lettering left: on the hole, its disc's edge line and its ground; on the names' ring, the rim's line and its ground (owner, 2026-12-08: "I'd do the same going out. under the days"); on the spiral, the marks, the rays, the spiral's line, the black of the wedges. Past the circle's edge and a pixel, nothing: the display trims it.
     // The two grounds were passes of their own before 2026-12-10, each over its own pixels before the dates; the dates now skip the grounds' pixels (`on_ground`), so one pass after them lays the same layers in the same order, its pixel's radius taken once.
     let base = px.as_mut_ptr() as usize;
     let edge2 = (r + 1.) * (r + 1.);
@@ -643,12 +542,8 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
                 if cov > 0. {
                     acc = under(acc, cover(line, a16(cov)));
                 }
-                // The sky at this moment, opaque.
-                let s = match sky {
-                    Some(k) => k.at_u(grid.0 + w * grid.1),
-                    None => 0,
-                };
-                rows[i] = under(acc, sky_px[s]);
+                // The wedge, black and opaque.
+                rows[i] = under(acc, black);
             }
         }
     };
