@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Onayla: uzaktan kontrolü aç.\nBundan sonra diğer cihazların bu cihazı kontrol edebilir.",
         Msg::ApproveRemoteControlOff => "Onayla: uzaktan kontrolü kapat.\nBundan sonra diğer cihazların bu cihazı kontrol edemez.",
         Msg::ShreddingDevice => "Bu cihazın anahtarları yok ediliyor, sonra doğrulama ekranında yeniden başlar.",
+        Msg::AttestUpdateWriting => "ferros güncelleniyor: önyükleme yuvası yazılıyor",
+        Msg::AttestUpdateReading => "ferros güncelleniyor: geri okunuyor",
+        Msg::AttestUpdateWritten => "ferros güncelleniyor: yazıldı; başlatmak için yeniden başlat",
+        Msg::AttestUpdateNotWritten => "ferros güncelleniyor: YAZILMADI; şu an çalışan yuva açılan yuva olarak kalır",
         Msg::JoiningButton => "katılınıyor",
         Msg::Join => "katıl",
         Msg::WaitingConnectivity => "Bağlantı bekleniyor.",
@@ -653,6 +657,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Onayla: şarj sınırı {mv}."),
         Say::UpdateRunning(c) => write!(o, "çalışan: {c}"),
         Say::UpdateRelease(c) => write!(o, "sürüm: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("ferros güncelleniyor: programları ")?;
+            num(o, f, done)?;
+            o.write_str(" / ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "{mv} değerinde şarj döngülerinin yaklaşık {share} kadarı"),
         Say::Throttled(t) => write!(o, "{t}  kısıldı"),
         Say::NotAskedYet(what) => write!(o, "{what} (henüz sorulmadı)"),

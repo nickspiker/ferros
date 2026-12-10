@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Idhinisha: washa udhibiti wa mbali.\nBaada ya hii, vifaa vyako vingine vinaweza kudhibiti kifaa hiki.",
         Msg::ApproveRemoteControlOff => "Idhinisha: zima udhibiti wa mbali.\nBaada ya hii, vifaa vyako vingine haviwezi kudhibiti kifaa hiki.",
         Msg::ShreddingDevice => "Funguo za kifaa hiki zinaharibiwa, kisha kinaanza upya kwenye skrini ya uthibitisho.",
+        Msg::AttestUpdateWriting => "inasasisha ferros: inaandika nafasi ya kuwasha",
+        Msg::AttestUpdateReading => "inasasisha ferros: inaisoma tena",
+        Msg::AttestUpdateWritten => "inasasisha ferros: imeandikwa; washa upya ili kulianzisha",
+        Msg::AttestUpdateNotWritten => "inasasisha ferros: HAIJAANDIKWA; nafasi inayoendesha sasa inabaki kuwa ya kuwasha",
         Msg::JoiningButton => "inajiunga",
         Msg::Join => "jiunge",
         Msg::WaitingConnectivity => "Inasubiri muunganisho.",
@@ -652,6 +656,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Idhinisha: chaji hadi {mv}."),
         Say::UpdateRunning(c) => write!(o, "inaendesha: {c}"),
         Say::UpdateRelease(c) => write!(o, "toleo: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("inasasisha ferros: programu zake ")?;
+            num(o, f, done)?;
+            o.write_str(" kati ya ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "takriban {share} ya mizunguko ya chaji kwa {mv}"),
         Say::Throttled(t) => write!(o, "{t}  imepunguzwa kasi"),
         Say::NotAskedYet(what) => write!(o, "{what} (bado haijaulizwa)"),

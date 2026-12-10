@@ -6051,7 +6051,8 @@ fn approve_settle(r: Result<u64, ()>, present: bool, unlock: fn(u8, Option<&[u8;
     wake_word_waiters();
 }
 
-/// The A/B updater (update.rs; docs/FLASHER.md "Updating while locked" (a)), SYS_UNLOCK ops 24 to 30. Under the kernel lock.
+/// The A/B updater (update.rs; docs/FLASHER.md "Updating while locked" (a)), SYS_UNLOCK ops 24 to 30 and 33. Under the kernel lock.
+/// 33 the write's progress (Settings, Unlock or Stow; update.rs `progress`, "The write's progress") into the buffer at x2, x3 its room → the record's whole length (what fits is written). Its changes ring `BELL_UPDATE`.
 /// 24 the update's state (Settings, Unlock or Stow): its record (update.rs `state`) into the buffer at x2, x3 its room → the record's whole length (what fits is written).
 /// 25 a release offered (the Stow right, never a kist: the stower's fetch, payloads/kists): x2 the document, x3 its length → 0, ERR refused (said on the flash log).
 /// 26 a piece of its boot image (the Stow right): x2 the bytes, x3 their length, x4 the byte it starts at → the bytes taken so far, ERR refused. The last one is checked before the answer (update.rs `check_staged`, the kernel lock let go).
@@ -6095,6 +6096,14 @@ fn update_syscall(p: &Process, f: &Frame) -> u64 {
             }
             Err(_) => ERR,
         },
+        33 if settings || unlock_right || stow => {
+            let mut r = alloc::vec::Vec::new();
+            crate::update::progress(&mut r);
+            // WHY the min: x3 is the caller's room; only what it holds is written, and the whole length is returned.
+            let n = r.len().min(f.x[3] as usize);
+            p.write(f.x[2], &r[..n]);
+            r.len() as u64
+        }
         29 if settings || unlock_right || stow => {
             let mut r = alloc::vec::Vec::new();
             crate::update::programs(&mut r);
@@ -7759,8 +7768,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             identity_bell();
             0
         }
-        // The A/B updater, ops 24 to 30 (`update_syscall`; docs/FLASHER.md "Updating while locked" (a), "The programs ride with the kernel").
-        SYS_UNLOCK if (24..=30).contains(&f.x[1]) => {
+        // The A/B updater, ops 24 to 30 and the write's progress, op 33 (`update_syscall`; docs/FLASHER.md "Updating while locked" (a), "The programs ride with the kernel").
+        SYS_UNLOCK if (24..=30).contains(&f.x[1]) || f.x[1] == 33 => {
             f.x[0] = update_syscall(p, f);
             0
         }
@@ -8315,6 +8324,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 bell_register(p, pi, source, f.x[1], BELL_COUNT[source].load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_CONSOLE && !p.kist && caller_holds(p) & CALLER_SETTINGS != 0 {
                 bell_register(p, pi, source, f.x[1], CONSOLE_RUNG.load(core::sync::atomic::Ordering::Acquire))
+            } else if source == BELL_UPDATE && !p.kist && p.cspace.iter().any(|c| matches!(c.object, Object::Unlock) && c.rights & RIGHT_SEND != 0) {
+                bell_register(p, pi, source, f.x[1], BELL_COUNT[source].load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_SESSION && !p.kist && p.name.as_slice() == b"fgtw" {
                 bell_register(p, pi, source, f.x[1], SESSION_RUNG.load(core::sync::atomic::Ordering::Acquire))
             } else if source == BELL_FRONT && holds_surfaces(p) {
@@ -9550,7 +9561,9 @@ const BELL_FRONT: usize = 17;
 pub const BELL_CONSOLE: usize = 18;
 /// The fleet session's (2026-12-07, session.rs), for the identity service alone: its word a count, one more at each device log built for it and each document a host sent over the cable (`session_bell`).
 pub const BELL_SESSION: usize = 19;
-const BELLS: usize = 20;
+/// The update's write (2026-12-09, update.rs "The write's progress"), for an Unlock holder that is not a kist (the attest screen): its word a count, one more at each move of the write (a program kept, a run written or read back, the switch, its end), whose numbers are op 33's.
+pub const BELL_UPDATE: usize = 20;
+const BELLS: usize = 21;
 /// The console's write position last rung into its bell (`console_bell`).
 static CONSOLE_RUNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -9570,6 +9583,13 @@ static SESSION_RUNG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 pub fn session_bell(count: u64) {
     SESSION_RUNG.store(count, core::sync::atomic::Ordering::Release);
     bell_ring(BELL_SESSION, count);
+}
+/// The update's bell rung (`BELL_UPDATE`, update.rs `tell`): its count one more. Whether a live process holds a word for it, so the kernel knows a screen draws the write (with none it writes its own line on the glass). Under the kernel lock.
+pub fn update_bell() -> bool {
+    let n = BELL_COUNT[BELL_UPDATE].fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
+    bell_ring(BELL_UPDATE, n);
+    // After the ring: it dropped the words of processes that ended.
+    unsafe { &*(&raw const BELL_WORDS) }.iter().any(|w| w.3 == BELL_UPDATE)
 }
 /// The lock epoch last rung into the identity's bell (`identity_bell`).
 static IDENTITY_RUNG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

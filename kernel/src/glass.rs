@@ -260,7 +260,7 @@ pub fn notice(note: Note, glass: bool) {
 /// The newest notice is the update's line (`notice_update`), so its next line takes its place. Under the kernel lock.
 static mut LAST_UPDATE: bool = false;
 
-/// The A/B updater's line while it keeps the programs and writes the slot (update.rs `say_count`): drawn as a notice, even over a serving display, and each new count taking the place of the last, so the glass shows one line that counts, not one line a program.
+/// The A/B updater's line while it keeps the programs and writes the slot (update.rs `say_count`), only when no attest screen listens for the write's progress (update.rs "The write's progress": since 2026-12-09 the attest screen draws a bar and this line's words itself): drawn as a notice, even over a serving display, and each new count taking the place of the last, so the glass shows one line that counts, not one line a program.
 /// Under the kernel lock.
 pub fn notice_update(note: Note) {
     // SAFETY: under the kernel lock (as `NOTES`).

@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Aprubahan: i-on ang remote control.\nPagkatapos nito, makokontrol na ng iba mong device ang device na ito.",
         Msg::ApproveRemoteControlOff => "Aprubahan: i-off ang remote control.\nPagkatapos nito, hindi na makokontrol ng iba mong device ang device na ito.",
         Msg::ShreddingDevice => "Sinisira ang mga susi ng device na ito, saka magre-restart ito sa screen ng pagpapatunay.",
+        Msg::AttestUpdateWriting => "ina-update ang ferros: isinusulat ang boot slot",
+        Msg::AttestUpdateReading => "ina-update ang ferros: binabasa pabalik",
+        Msg::AttestUpdateWritten => "ina-update ang ferros: naisulat na; mag-restart para simulan ito",
+        Msg::AttestUpdateNotWritten => "ina-update ang ferros: HINDI naisulat; ang slot na tumatakbo ngayon pa rin ang magbo-boot",
         Msg::JoiningButton => "sumasali",
         Msg::Join => "sumali",
         Msg::WaitingConnectivity => "Hinihintay ang koneksyon.",
@@ -651,6 +655,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Aprubahan: mag-charge hanggang {mv}."),
         Say::UpdateRunning(c) => write!(o, "tumatakbo: {c}"),
         Say::UpdateRelease(c) => write!(o, "ang release: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("ina-update ang ferros: mga program nito ")?;
+            num(o, f, done)?;
+            o.write_str(" sa ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "mga {share} ng charge cycle sa {mv}"),
         Say::Throttled(t) => write!(o, "{t}  pinabagal"),
         Say::NotAskedYet(what) => write!(o, "{what} (hindi pa naitatanong)"),

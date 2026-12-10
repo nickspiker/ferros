@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Approve: device remote control on.\nAfter this, your other devices can control this one.",
         Msg::ApproveRemoteControlOff => "Approve: device remote control off.\nAfter this, your other devices cannot control this one.",
         Msg::ShreddingDevice => "This device's keys are being destroyed, then it restarts at the attest screen.",
+        Msg::AttestUpdateWriting => "updating ferros: writing the boot slot",
+        Msg::AttestUpdateReading => "updating ferros: reading it back",
+        Msg::AttestUpdateWritten => "updating ferros: written; restart to start it",
+        Msg::AttestUpdateNotWritten => "updating ferros: NOT written; the slot running now stays the one that boots",
         Msg::JoiningButton => "joining",
         Msg::Join => "join",
         Msg::WaitingConnectivity => "Waiting for connectivity.",
@@ -650,6 +654,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Approve: charge to {mv}."),
         Say::UpdateRunning(c) => write!(o, "running: {c}"),
         Say::UpdateRelease(c) => write!(o, "the release: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("updating ferros: its programs ")?;
+            num(o, f, done)?;
+            o.write_str(" of ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "about {share} of the charge cycles at {mv}"),
         Say::Throttled(t) => write!(o, "{t}  throttled"),
         Say::NotAskedYet(what) => write!(o, "{what} (not asked yet)"),

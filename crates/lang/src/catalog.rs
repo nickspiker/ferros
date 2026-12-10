@@ -854,6 +854,11 @@ messages! {
     ApproveRemoteControlOff,
     /// The attest screen while an approved shred runs: the person's data erased here, then the restart.
     ShreddingDevice,
+    /// The attest screen while an approved update is written (ahau_core::update; the owner, 2026-12-09: the bar's line says "what the old amber and black terminal text did"): the boot slot being written, read back, the write's end, and a write that did not reach its end. One line each, the kernel's own words for them.
+    AttestUpdateWriting,
+    AttestUpdateReading,
+    AttestUpdateWritten,
+    AttestUpdateNotWritten,
     /// The button while a network is being joined.
     JoiningButton,
     Join,
@@ -1047,6 +1052,8 @@ pub enum Say<'a> {
     /// The About page's update rows: the running kernel's commit, and the release's, each written already (G# and its first four bytes).
     UpdateRunning(&'a str),
     UpdateRelease(&'a str),
+    /// The attest screen while an approved update is written, its first step: the release's programs kept so far, of all it carries.
+    AttestUpdatePrograms { done: u64, all: u64 },
     /// Above the default: the share of the default's charge cycles (written already) and the default voltage (written already, with its unit).
     ChargeCapCycles { share: &'a str, mv: &'a str },
     /// The chip's temperature (written already, with its unit) while its clock is held down for heat.

@@ -167,7 +167,7 @@ fn drop_old(s: &mut ShimStore, running: &Set) {
     crate::flashlog::line(&alloc::format!("system: the update started and marked this slot successful: dropped {}, A#{dropped} capsules no set names and A#{plain} plain names the set replaces", said.join(", ")));
 }
 
-/// The glass's line while an update stores its programs and writes the slot: "updating ferros: its programs 12 of 22", the numbers in the device's base.
+/// The glass's line while an update stores its programs and writes the slot, when no attest screen draws it (update.rs "The write's progress"): "updating ferros: its programs 12 of 22", the numbers in the device's base.
 pub fn programs_note(done: u64, all: u64) -> crate::glass::Note {
     use ferros_glass::{Num, Say};
     let mut n = crate::glass::Note::new();

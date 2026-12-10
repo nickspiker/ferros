@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Zatwierdź: włącz zdalne sterowanie.\nPotem twoje inne urządzenia będą mogły sterować tym urządzeniem.",
         Msg::ApproveRemoteControlOff => "Zatwierdź: wyłącz zdalne sterowanie.\nPotem twoje inne urządzenia nie będą już mogły sterować tym urządzeniem.",
         Msg::ShreddingDevice => "Klucze tego urządzenia są niszczone, potem uruchomi się ponownie na ekranie potwierdzenia.",
+        Msg::AttestUpdateWriting => "aktualizacja ferros: zapisywanie slotu rozruchowego",
+        Msg::AttestUpdateReading => "aktualizacja ferros: odczyt kontrolny",
+        Msg::AttestUpdateWritten => "aktualizacja ferros: zapisano; uruchom ponownie, aby ją uruchomić",
+        Msg::AttestUpdateNotWritten => "aktualizacja ferros: NIE zapisano; obecny slot pozostaje tym, który się uruchamia",
         Msg::JoiningButton => "łączenie",
         Msg::Join => "dołącz",
         Msg::WaitingConnectivity => "Czekanie na łączność.",
@@ -662,6 +666,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Zatwierdź: ładuj do {mv}."),
         Say::UpdateRunning(c) => write!(o, "działa: {c}"),
         Say::UpdateRelease(c) => write!(o, "wydanie: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("aktualizacja ferros: programy ")?;
+            num(o, f, done)?;
+            o.write_str(" z ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "około {share} cykli ładowania przy {mv}"),
         Say::Throttled(t) => write!(o, "{t}  spowolniony"),
         Say::NotAskedYet(what) => write!(o, "{what} (jeszcze nie pytano)"),

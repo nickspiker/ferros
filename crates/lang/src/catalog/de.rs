@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Bestätigen: Fernsteuerung einschalten.\nDanach können deine anderen Geräte dieses hier steuern.",
         Msg::ApproveRemoteControlOff => "Bestätigen: Fernsteuerung ausschalten.\nDanach können deine anderen Geräte dieses hier nicht mehr steuern.",
         Msg::ShreddingDevice => "Die Schlüssel dieses Geräts werden zerstört, dann startet es am Ausweis-Bildschirm neu.",
+        Msg::AttestUpdateWriting => "ferros wird aktualisiert: der Boot-Slot wird geschrieben",
+        Msg::AttestUpdateReading => "ferros wird aktualisiert: wird zurückgelesen",
+        Msg::AttestUpdateWritten => "ferros wird aktualisiert: geschrieben; zum Starten neu starten",
+        Msg::AttestUpdateNotWritten => "ferros wird aktualisiert: NICHT geschrieben; der laufende Slot bleibt der, der startet",
         Msg::JoiningButton => "verbindet",
         Msg::Join => "verbinden",
         Msg::WaitingConnectivity => "Warte auf Verbindung.",
@@ -651,6 +655,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Bestätigen: laden bis {mv}."),
         Say::UpdateRunning(c) => write!(o, "läuft: {c}"),
         Say::UpdateRelease(c) => write!(o, "das Release: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("ferros wird aktualisiert: seine Programme ")?;
+            num(o, f, done)?;
+            o.write_str(" von ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "etwa {share} der Ladezyklen bei {mv}"),
         Say::Throttled(t) => write!(o, "{t}  gedrosselt"),
         Say::NotAskedYet(what) => write!(o, "{what} (noch nicht gefragt)"),

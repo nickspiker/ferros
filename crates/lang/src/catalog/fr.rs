@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Approuver : activer le contrôle à distance.\nAprès ça, tes autres appareils peuvent contrôler celui-ci.",
         Msg::ApproveRemoteControlOff => "Approuver : désactiver le contrôle à distance.\nAprès ça, tes autres appareils ne peuvent plus contrôler celui-ci.",
         Msg::ShreddingDevice => "Les clés de cet appareil sont en cours de destruction, puis il redémarre sur l’écran d’identification.",
+        Msg::AttestUpdateWriting => "mise à jour de ferros : écriture de l'emplacement de démarrage",
+        Msg::AttestUpdateReading => "mise à jour de ferros : relecture",
+        Msg::AttestUpdateWritten => "mise à jour de ferros : écrite ; redémarrez pour la lancer",
+        Msg::AttestUpdateNotWritten => "mise à jour de ferros : NON écrite ; l'emplacement actuel reste celui qui démarre",
         Msg::JoiningButton => "connexion",
         Msg::Join => "rejoindre",
         Msg::WaitingConnectivity => "En attente de connexion.",
@@ -651,6 +655,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Approuver : charger jusqu’à {mv}."),
         Say::UpdateRunning(c) => write!(o, "en cours : {c}"),
         Say::UpdateRelease(c) => write!(o, "la version : {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("mise à jour de ferros : ses programmes ")?;
+            num(o, f, done)?;
+            o.write_str(" sur ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "environ {share} des cycles de charge à {mv}"),
         Say::Throttled(t) => write!(o, "{t}  bridée"),
         Say::NotAskedYet(what) => write!(o, "{what} (pas encore demandé)"),

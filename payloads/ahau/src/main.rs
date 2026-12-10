@@ -523,6 +523,12 @@ const TEXT: u16 = 16384;
 const QUIET: u16 = 7000;
 /// VSF RGB's primary green (0, 1, 0) as a working pixel (gamma 2, white Q14, green in bits 16-31): the bound screen's background (owner, 2026-11-10: "background should change from black to VSF primary green at (0.,1.,0.)").
 const GREEN: u64 = 16384 << 16;
+/// The update's bar (`update_screen`): its track the grey of a button at rest, its fill the mark's.
+const BAR_TRACK: u64 = 2600;
+const BAR_FILL: u64 = MARK;
+/// The update's bell's word (ferros_sys::BELL_UPDATE): the kernel writes a count into it at each move of an approved update's write and wakes what waits there. Whether the kernel took it (one from before 2026-12-09 has no such bell and writes its own line on the glass).
+static UPDATE_BELL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static UPDATE_HEARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// A pill under a finger (the network page's rows and buttons): about twice the brightest pill at rest.
 const PRESSED: u64 = 1 << 13;
 /// The flat dark grey behind the network picked on the network page.
@@ -804,6 +810,10 @@ enum Mode {
     Removing,
     /// After an approve's removal that could not start: why, on the status line, and the button that closes the screen (`told`).
     Told,
+    /// An approved update is being written (`update_screen`; the owner, 2026-12-09: "keep the attest screen but nix the keyboard and the blinkie/words and put a progress bar and centered text below it"): the mark as it stood, the bar where the status was, one line under it, no entry, no button, no keyboard.
+    Updating,
+    /// The write has ended, written or refused: the bar where it stopped, the line saying which, and the button that closes the screen.
+    Updated,
     /// After attest, waiting for words to be wanted, the window gone.
     Hosting,
     /// After attest, the system keyboard for the app in front (WINDOWS.md "The keyboard"): the keys alone, docked at the screen's bottom at the input level, each stroke typed into that app thru the display (op 70), never kept here.
@@ -1055,6 +1065,11 @@ impl Ahau {
             return (self.button_top() - px * 31 / 10 - self.w / 64, px);
         }
         let (_, cy, r) = self.mark_at();
+        // The update's screen: its bar is where the status stood, and its line two of its own sizes under the bar's foot (`update_bar`).
+        if matches!(self.mode, Mode::Updating | Mode::Updated) {
+            let (bar, px) = (self.update_bar(), self.k(self.w / 34));
+            return ((bar.cy + bar.half) as usize + 2 * px, px);
+        }
         (cy + r + self.w / 16, self.k(self.w / 34))
     }
 
@@ -1196,8 +1211,8 @@ impl Ahau {
             // An approve (owner, 2026-11-24: "the button instead of attest ... should say 'approve'"), the one button of the screen, and it stays so after any failed try (owner, 2026-12-08: "Approve should be the dominant button that gives infinite tries and no timers"). No Decline was the rule of 2026-11-24; since 2026-12-08 the helm's Back cancels (`go_back`), and no button is added for it.
             Mode::Fresh if self.approve.is_some() => Some(t(Msg::Approve)),
             Mode::Fresh => Some(t(Msg::Attest)),
-            Mode::Told => Some(t(Msg::Done)),
-            Mode::Removing => None,
+            Mode::Told | Mode::Updated => Some(t(Msg::Done)),
+            Mode::Removing | Mode::Updating => None,
             Mode::Mint => Some(t(Msg::Mint)),
             Mode::Wrong | Mode::Owned => Some(t(Msg::StartOver)),
             // A WiFi passphrase's screen is the network's own page (`wifi_head`): its button is Connect; the way back is the helm's Back (`keyboard`'s loop).
@@ -2560,8 +2575,8 @@ impl Ahau {
             Mode::Removing if self.shredding => tx(Msg::ShreddingDevice),
             Mode::Removing => tx(Msg::RemovingDevice),
             Mode::Told => tx(self.told),
-            // The network page writes its own lines (`net_status`).
-            Mode::Networks | Mode::Pass => Line::new(),
+            // The network page writes its own lines (`net_status`); the update's screen its one line under the bar (`update_screen`).
+            Mode::Networks | Mode::Pass | Mode::Updating | Mode::Updated => Line::new(),
         }
     }
 
@@ -2673,6 +2688,12 @@ impl Ahau {
                     self.shredding = true;
                     self.remove_approved(&mut seed);
                     return;
+                }
+                // An update approved: the screen stays while the kernel writes it, the bar and its line in place of the entry and the keyboard (`update_screen`), and goes after as it would have gone at the approve.
+                ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| r.kind == ahau_core::approve::UPDATE) && UPDATE_HEARD.load(core::sync::atomic::Ordering::Acquire) => {
+                    console(self.grants, b"ahau: approved: the update; the screen stays while the kernel writes it
+");
+                    self.update_approved(present, &mut seed)
                 }
                 // Approved with the person present all along, and nothing of it for the identity service to take with the roots (ahau_core::approve `hands_roots`): the screen goes and they are where they were, the identity service and everything else as it was (owner, 2026-12-08: "So back button needs to actually go back").
                 ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| !r.hands_roots()) && self.approve_goes(present) => {
@@ -2790,6 +2811,12 @@ impl Ahau {
                 self.shredding = true;
                 self.remove_approved(&mut seed);
                 true
+            }
+            // An update approved by the tag: drawn as after a typed handle (`update_approved`).
+            ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| r.kind == ahau_core::approve::UPDATE) && UPDATE_HEARD.load(core::sync::atomic::Ordering::Acquire) => {
+                console(self.grants, b"ahau: approved by a kept tag: the update; the screen stays while the kernel writes it
+");
+                self.update_approved(present, &mut seed)
             }
             // Approved by the tag with the person present all along: the screen goes, as after a typed handle (`attest`).
             ferros_sys::Unlock::Opened(_) if approving.is_some_and(|r| !r.hands_roots()) && self.approve_goes(present) => {
@@ -2958,6 +2985,173 @@ impl Ahau {
     /// Otherwise the screen stays for an attest: a device locked meanwhile, or a service with no roots, which the handle typed hands over (AUTH.md "Never stuck").
     fn approve_goes(&self, present: bool) -> bool {
         present && ahau_core::approve::screen_goes(present, service_state(self.grants))
+    }
+
+    /// An update approved (`attest`, `tag_attest`): the write drawn (`update_screen`), then the screen goes as it would have at the approve.
+    /// The person present all along (`approve_goes`): the seed is wiped now, the screen stays at the write's end until its button is pressed, and then leaves the glass to what was under it.
+    /// A device locked meanwhile, which the approve's attest unlocked: the seed is owed to the identity service (`unlocked_known`), so it is held only for the write itself and the screen goes at the write's end with no press waited for, the hand-over following at once.
+    fn update_approved(&mut self, present: bool, seed: &mut [u8; 32]) -> ! {
+        let goes = self.approve_goes(present);
+        if goes {
+            scrub(seed);
+        }
+        self.update_screen(goes);
+        if goes { self.host_words() } else { self.unlocked_known(seed) }
+    }
+
+    /// The update's bar (ahau_core::update `Bar`), from the screen's width and the scale: its middle on the row the status line stood on, a sixteenth of the width under the mark.
+    fn update_bar(&self) -> ahau_core::update::Bar {
+        let (_, cy, r) = self.mark_at();
+        ahau_core::update::Bar::new(self.w as f32, (cy + r + self.w / 16) as f32, libm::exp2f(self.scale.get() * (1. / (1 << 6) as f32)))
+    }
+
+    /// The bar's rows drawn at fraction `f` and put on the shown surface: every pixel whole (the fill, the track under it, the background under both; `Bar::pixel`), so nothing of the last drawing is read.
+    fn update_draw(&self, f: f32) -> (usize, usize) {
+        let bar = self.update_bar();
+        let (y0, y1) = bar.rows();
+        let bg = self.bg() & 0xFFFF;
+        let s = self.surf();
+        for y in y0..y1 {
+            for (x, p) in s[y * self.w..(y + 1) * self.w].iter_mut().enumerate() {
+                *p = grey(bar.pixel(x, y, f, BAR_FILL, BAR_TRACK, bg));
+            }
+        }
+        self.present(y0, y1);
+        (y0, y1)
+    }
+
+    /// The line under the bar for what the write is at: the words the kernel's own line on the glass had (its system.rs `programs_note`, its update.rs), in the person's language, the programs' count in their base.
+    fn update_words(p: &ahau_core::update::Progress) -> Line {
+        use ahau_core::update as up;
+        use ferros_lang::Msg;
+        match p.step {
+            up::PROGRAMS => sx(ferros_lang::Say::AttestUpdatePrograms { done: p.kept, all: p.programs }),
+            up::WRITE => tx(Msg::AttestUpdateWriting),
+            // The set, the record and the switch follow the read back in a few milliseconds and have no line of their own.
+            up::READ | up::SWITCH => tx(Msg::AttestUpdateReading),
+            up::WRITTEN => tx(Msg::AttestUpdateWritten),
+            _ => tx(Msg::AttestUpdateNotWritten),
+        }
+    }
+
+    /// The attest screen while an approved update is written (the owner, 2026-12-09: "can we keep the attest screen but nix the keyboard and the blinkie/words and put a progress bar and centered text below it showing what the old amber and black terminal text did?"): the mark and the background stay as they are; the status, the entry, the button and the keyboard go; the bar stands where the status was, its one line under it.
+    /// Told by the kernel, never asked on a timer: the update's bell (`UPDATE_BELL`) is rung at each move of the write, and each ring's numbers are read (SYS_UNLOCK op 33) and drawn. Rings that come while a drawing is made are one drawing, the newest numbers.
+    /// The write is the kernel's service loop's, off its lock; this process, the display and the GPU all run on beside it, so every step is drawn as it happens. The whole write is under a second on the Pro (2026-12-09: 495 to 674 ms), so what a person reads is its end: the bar whole and "written; restart to start it", or the bar where it stopped and "NOT written".
+    /// `wait`: the end stays until the person presses its button (Done), which lets the screen go; without it this returns as the write ends.
+    fn update_screen(&mut self, wait: bool) {
+        use core::sync::atomic::Ordering::Acquire;
+        let unlock = cap(self.grants, S_UNLOCK);
+        // The handle typed is wiped as after any attest; its copy for the mark is left (`wipe` publishes an empty one), so the mark stays as it stood at the approve.
+        for b in self.handle.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        (self.len, self.chars, self.caret) = (0, 0, 0);
+        self.mode = Mode::Updating;
+        self.pressed.set(None);
+        self.denied.set(false);
+        // Everything under the mark cleared: the status, the entry, the button, the keyboard.
+        let (cx, cy, r) = self.mark_at();
+        let top = cy + r + 2;
+        self.surf()[top * self.w..].fill(self.bg());
+        self.present(top, self.h);
+        self.status_lines.set(0);
+        let mut mark_shown = None;
+        let mut said: Option<(u8, u64)> = None;
+        let mut whole = true;
+        let ended = loop {
+            ferros_sys::pet();
+            // The bell's word before the numbers: a move after this read finds the word changed and the wait below returns at once.
+            let rung = UPDATE_BELL.load(Acquire);
+            let Some(p) = ferros_sys::update::progress(unlock).map(|b| ahau_core::update::Progress::read(&b)) else {
+                console(self.grants, b"ahau: the update's progress was not given (no right?): the screen goes
+");
+                return;
+            };
+            // The mark's last frame, if one was finished since it was last put on the glass.
+            let done = FRESH_DONE.load(Acquire);
+            if mark_shown != Some(done) {
+                draw_mark(self.surf(), self.w, cx, cy, r);
+                self.present(cy - r - 2, cy + r + 2);
+                mark_shown = Some(done);
+                whole = true;
+            }
+            let (y0, _) = self.update_draw(p.fraction());
+            let mut y1 = self.update_bar().rows().1;
+            if said != Some((p.step, p.kept)) {
+                said = Some((p.step, p.kept));
+                self.status(Self::update_words(&p).as_str());
+                // The line's rows, and those a longer line before it took (`status` cleared them): everything under the bar is said changed.
+                y1 = self.h;
+            }
+            if core::mem::take(&mut whole) {
+                self.show();
+            } else {
+                window::show_full(self.display, self.base, 0, 0, self.w as u16, self.h as u16, window::SYSTEM, window::WORKING, (0, y0 as u16, self.w as u16, (y1 - y0) as u16), window::OPAQUE);
+            }
+            // No write waits (the approve named no image the kernel holds): said as a write that did not happen.
+            if p.ended() || !p.any() {
+                break p;
+            }
+            ferros_sys::wait_world(&UPDATE_BELL, rung, 0);
+        };
+        let mut l = Line::new();
+        let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: the update's write ended: step A#{}, programs A#{} of A#{}, blocks written A#{} read back A#{} of A#{}\n", ended.step, ended.kept, ended.programs, ended.written, ended.read, ended.blocks));
+        console(self.grants, l.as_bytes());
+        if !wait {
+            return;
+        }
+        // The end: the button that closes the screen, lit under a finger and acting at its lift while still on it, as every button here.
+        self.mode = Mode::Updated;
+        self.button();
+        self.show();
+        let touch = cap(self.grants, S_TOUCH);
+        let mut r = [0u8; 256];
+        // Whether the touch server holds a call until a contact comes (its op 2, bit 0): one from before 2026-11-28 answers at once, and is asked at the main loop's pace.
+        let waits = call(touch, &[2], &mut r) as usize >= 6 && r[5] & 1 != 0;
+        // What was touched while the write ran is not a press of the button: read and dropped.
+        while { let n = call(touch, &[0], &mut r); n != ferros_sys::ERR && n >= 1 && r[0] != 0 } {}
+        let inside = |(x0, y0, x1, y1): (usize, usize, usize, usize), x: i64, y: i64| (x0 as i64..x1 as i64).contains(&x) && (y0 as i64..y1 as i64).contains(&y);
+        // The contact that landed on the button.
+        let mut on: Option<u8> = None;
+        loop {
+            ferros_sys::pet();
+            let n = call(touch, if waits { &[0, 1] } else { &[0] }, &mut r) as usize;
+            // WHY the bounds: the count and the length are the touch server's answer, another process's; the records read are those the reply holds.
+            let count = if n >= 1 && n != ferros_sys::ERR as usize { (r[0] as usize).min(16) } else { 0 };
+            let mut k = 0;
+            while k < count && 1 + (k + 1) * 12 <= n {
+                let rec = &r[1 + k * 12..1 + (k + 1) * 12];
+                let (id, phase, x, y) = (rec[0], rec[1], u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
+                k += 1;
+                let at = inside(self.button_at(), x, y);
+                match (phase, on) {
+                    // A landing on the button with no other finger on it: lit.
+                    (0, None) if at => {
+                        on = Some(id);
+                        self.pressed.set(Some(0));
+                        self.button();
+                        self.show();
+                    }
+                    // Slid off: at rest again, and its lift does nothing.
+                    (1, Some(f)) if f == id && !at => {
+                        on = None;
+                        self.pressed.set(None);
+                        self.button();
+                        self.show();
+                    }
+                    // Let go on it: done.
+                    (2, Some(f)) if f == id => {
+                        self.pressed.set(None);
+                        console(self.grants, b"ahau: the update's screen closed by its button\n");
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if !waits {
+                sleep_until(now() + freq() / 240);
+            }
+        }
     }
 
     /// A person this device knows: the screen closes now, then the handle proof is made behind it and the roots go to the identity service (fgtw) (made again until it takes them: it starts once the space is open), then this process ends.
@@ -3950,6 +4144,14 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
         let mut l = Line::new();
         let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: an approve waits (kind A#{}, A#{}), the person {}: the button says approve\n", r.kind, r.arg, if unlocked { "present, nothing locked" } else { "not present, the device locked" }));
         console(grants, l.as_bytes());
+    }
+    // An update's approve: the write's bell registered now, before any try, so the kernel knows from the write's first step that this screen draws it (`update_screen`) and writes no line of its own over the glass.
+    if approve.is_some_and(|r| r.kind == ahau_core::approve::UPDATE) {
+        let heard = ferros_sys::bell(ferros_sys::BELL_UPDATE, &UPDATE_BELL);
+        UPDATE_HEARD.store(heard, core::sync::atomic::Ordering::Release);
+        console(grants, if heard { b"ahau: the approve is an update's: its write is drawn here, told by the kernel's bell
+".as_slice() } else { b"ahau: the approve is an update's; this kernel has no bell for its write (one from before 2026-12-09): the screen goes at the approve as before
+" });
     }
     // No screen only with none waiting.
     let at_boot = at_boot && approve.is_none();

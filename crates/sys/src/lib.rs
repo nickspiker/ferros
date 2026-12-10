@@ -1904,6 +1904,8 @@ pub const BELL_CONSOLE: u64 = 18;
 
 /// The fleet session's bell source (`bell`; 2026-12-07, kernel session.rs), for the identity service alone: a count, one more at each device log the kernel built for it and each document a host sent over the cable.
 pub const BELL_SESSION: u64 = 19;
+/// The update's write's bell source (`bell`; kernel ≥ 2026-12-09), for an Unlock holder that is not a kist (the attest screen): a count, one more at each move of an approved update's write, whose numbers are `update::progress`'s. False from a kernel before, which writes its own line on the glass.
+pub const BELL_UPDATE: u64 = 20;
 
 /// The fleet session's kernel gate (kernel SYS_SESSION, session.rs; docs/FLEET-SESSION.md "The first slice"), for the identity service alone (the process named `fgtw`): what a session it verified reaches in the kernel.
 /// The kernel takes its word that a verified session asks; in this slice the log and the restart also need a person present on the device.
@@ -4087,6 +4089,15 @@ pub mod update {
         let mut st = State { phase: b[0], got: u64::from_le_bytes(b[1..9].try_into().unwrap()), size: u64::from_le_bytes(b[9..17].try_into().unwrap()), release: b[17..37].try_into().unwrap(), running: b[37..57].try_into().unwrap(), arg: u64::from_le_bytes(b[57..65].try_into().unwrap()), booted: b[65], image: b[66..98].try_into().unwrap(), words: [0; 1 << 9], words_len: n - HEAD };
         st.words[..n - HEAD].copy_from_slice(&b[HEAD..n]);
         Some(st)
+    }
+
+    /// The write's progress record's length (the kernel's update.rs `progress`; ahau_core::update `Progress::read` reads it): the step, then five counts.
+    pub const PROGRESS: usize = 1 + 5 * 8;
+
+    /// Op 33 (the Settings, the Unlock or the Stow right; kernel ≥ 2026-12-09): what an approved update's write has done so far, as the kernel's record. Its changes ring `BELL_UPDATE`. None without the right or from a kernel before.
+    pub fn progress(cap: u64) -> Option<[u8; PROGRESS]> {
+        let mut b = [0u8; PROGRESS];
+        (svc(nr::UNLOCK, cap, 33, off(b.as_mut_ptr()), PROGRESS as u64, 0) == PROGRESS as u64).then_some(b)
     }
 
     /// Op 25 (the Stow right): a release offered; true when taken (signed by the ferros key, naming this board's boot image).

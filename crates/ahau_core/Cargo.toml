@@ -7,10 +7,14 @@ description = "ahau's identity derivation without std: a handle typed on the hon
 
 [dependencies]
 blake3 = { version = "1", default-features = false }
+# The update's bar (update.rs): a cube root and a tanh for its outline and its fill's edge.
+libm = "0.2"
 
 [dev-dependencies]
 vsf = { version = "0.11", path = "../../../vsf", default-features = false, features = ["text-encode"] }
 ihi = { path = "../../../ihi" }
+# The update's screen rendered on the host for a look (update.rs `dump`): its line in the display's own face.
+ferros_glyphs = { path = "../glyphs" }
 
 # The encoder table is generated from the keyboard and the frozen codebook (build.rs).
 [build-dependencies]

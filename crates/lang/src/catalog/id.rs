@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Setujui: aktifkan kendali jarak jauh.\nSetelah ini, perangkatmu yang lain dapat mengendalikan perangkat ini.",
         Msg::ApproveRemoteControlOff => "Setujui: nonaktifkan kendali jarak jauh.\nSetelah ini, perangkatmu yang lain tidak dapat lagi mengendalikan perangkat ini.",
         Msg::ShreddingDevice => "Kunci perangkat ini sedang dihancurkan, lalu ia mulai ulang di layar pembuktian.",
+        Msg::AttestUpdateWriting => "memperbarui ferros: menulis slot boot",
+        Msg::AttestUpdateReading => "memperbarui ferros: membacanya kembali",
+        Msg::AttestUpdateWritten => "memperbarui ferros: tertulis; mulai ulang untuk menjalankannya",
+        Msg::AttestUpdateNotWritten => "memperbarui ferros: TIDAK tertulis; slot yang berjalan sekarang tetap yang dipakai untuk boot",
         Msg::JoiningButton => "bergabung",
         Msg::Join => "gabung",
         Msg::WaitingConnectivity => "Menunggu sambungan.",
@@ -651,6 +655,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Setujui: isi sampai {mv}."),
         Say::UpdateRunning(c) => write!(o, "berjalan: {c}"),
         Say::UpdateRelease(c) => write!(o, "rilis: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("memperbarui ferros: programnya ")?;
+            num(o, f, done)?;
+            o.write_str(" dari ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "sekitar {share} dari siklus pengisian pada {mv}"),
         Say::Throttled(t) => write!(o, "{t}  diperlambat"),
         Say::NotAskedYet(what) => write!(o, "{what} (belum ditanyakan)"),

@@ -14,7 +14,11 @@
 //! - At the offer they are read against the vault (`resolve`, off the kernel lock): one kept as an object at its BLAKE3, or under its plain name with the same bytes, is held and not asked for; the rest are wanted, each sent in pieces in order (the door's Write [16], SYS_UNLOCK op 30). A release lacking a program the device runs is refused there, before anything is written.
 //! - The check (step 2) waits for the image and every wanted program whole; each is checked against the release's BLAKE3 and then as the vault's store checks a capsule (service.rs `native_store`): native code by the ferros key's rule, masked code by the gate and the sandbox checker, its seal kept for the write. The running image already this one is nothing to update only when the running set is the release's too (a device on its plain names takes the same image again, with its programs).
 //! - The write (step 4), after the approve: each wanted program kept as an object (kvault `object_put`, read back whole against its hash), a held plain one copied to its object, the seals added; then the image; then the set bound to the slot written (system.rs `bind`, read back); then the record and the switch. The running system reads none of it until the restart (system.rs `CHOSEN`).
-//! - The words count them as they go ("ferros's programs: A#12 of A#22"), in the state, on the flash log and on the glass.
+//! - The words count them as they go ("ferros's programs: A#12 of A#22"), in the state and on the flash log.
+//!
+//! **The write's progress** (the owner, 2026-12-09, of the amber line the kernel wrote over the glass: "can we keep the attest screen but nix the keyboard and the blinkie/words and put a progress bar and centered text below it"): what step 4 has done so far, as numbers (`Progress`: the step, the programs kept of all, the blocks written and read back of all), read by op 33 and rung on the update's bell (process.rs `BELL_UPDATE`) at each change, a push and never a poll.
+//! - The attest screen registers the bell before the approve's try and draws the bar and its line itself (payloads/ahau `update_screen`; the fraction and its weights are ahau_core::update's, host-tested). Every process runs on during the write: it is the service loop's, off the kernel lock, the vault's lock held a program at a time and the UFS lock a run at a time.
+//! - With no word registered for the bell (an attest screen from before 2026-12-09, or one that ended), the kernel writes the line on the glass itself as it did (glass.rs `notice_update`), and one more when the write fails.
 //!
 //! **Board values ride with the programs** (docs/FLASHER.md "Board values", 2026-12-09; ferros_kist::update, ferros_kist::system): the release's `value` sections for the board, each a full vault name under an allowed scope (`cam.`), its length and its BLAKE3, signed with everything else in the release.
 //! - They stand in the stage beside the programs (`Program::value`), each object once: one the vault holds as an object at its BLAKE3 is held and neither sent nor written again; the rest are asked for and sent by the same record and the same pieces (the door's Read [15] and Write [16], SYS_UNLOCK op 29 and 30), any length.
@@ -25,6 +29,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering::{Acquire, Release};
 use ferros_kist::system::{Held, OBJECTS};
 use ferros_kist::update::{Capsule, Offer, Rollback};
 
@@ -108,6 +114,41 @@ impl Stage {
     fn count_words(&self) -> String {
         ferros_kist::system::programs_words(self.here(), self.programs.len() as u64)
     }
+}
+
+/// The write's steps (`Progress::step`, op 33's first byte; ahau_core::update reads the same numbers).
+pub const P_NONE: u8 = 0;
+pub const P_PROGRAMS: u8 = 1;
+pub const P_WRITE: u8 = 2;
+pub const P_READ: u8 = 3;
+pub const P_SWITCH: u8 = 4;
+pub const P_WRITTEN: u8 = 5;
+pub const P_REFUSED: u8 = 6;
+
+/// What the write has done so far (module docs "The write's progress"): the step, the programs kept and in all, the boot image's blocks written, read back and in all.
+/// Stored by the service loop alone (and `approved`, under the kernel lock, before the service loop takes the stage), read by anyone: each a whole word, so a reader sees numbers that were each true at some moment, and the step last.
+struct Progress {
+    step: AtomicU64,
+    kept: AtomicU64,
+    programs: AtomicU64,
+    written: AtomicU64,
+    read: AtomicU64,
+    blocks: AtomicU64,
+}
+static PROGRESS: Progress = Progress { step: AtomicU64::new(P_NONE as u64), kept: AtomicU64::new(0), programs: AtomicU64::new(0), written: AtomicU64::new(0), read: AtomicU64::new(0), blocks: AtomicU64::new(0) };
+
+/// The progress record (op 33): [step u8][programs kept u64 LE][programs in all u64 LE][blocks written u64 LE][blocks read back u64 LE][blocks in all u64 LE].
+pub fn progress(out: &mut Vec<u8>) {
+    out.push(PROGRESS.step.load(Acquire) as u8);
+    for w in [&PROGRESS.kept, &PROGRESS.programs, &PROGRESS.written, &PROGRESS.read, &PROGRESS.blocks] {
+        out.extend_from_slice(&w.load(Acquire).to_le_bytes());
+    }
+}
+
+/// The write moved: `step` kept and the update's bell rung, so the attest screen draws it (module docs "The write's progress"). Whether a screen listens: with none, the caller writes its line on the glass. Takes the kernel lock.
+fn tell(step: u8) -> bool {
+    PROGRESS.step.store(step as u64, Release);
+    crate::process::with_lock(crate::process::update_bell)
 }
 
 /// Under the kernel lock only.
@@ -311,10 +352,26 @@ pub fn approved(arg: u64) -> bool {
     match stage().as_mut() {
         Some(s) if s.phase == READY && ahau_core::approve::image_arg(&s.offer.approve_id()) == arg => {
             s.phase = WRITING;
+            // The progress from nothing, with what is to do, before the service loop takes the stage: the attest screen reads the totals as its try returns.
+            PROGRESS.kept.store(0, Release);
+            PROGRESS.programs.store(s.programs.len() as u64, Release);
+            PROGRESS.written.store(0, Release);
+            PROGRESS.read.store(0, Release);
+            PROGRESS.blocks.store(s.offer.size / BLOCK as u64, Release);
+            PROGRESS.step.store(P_PROGRAMS as u64, Release);
+            crate::process::update_bell();
             unsafe { core::arch::asm!("sev") };
             true
         }
-        _ => false,
+        _ => {
+            // Nothing is written: a screen that waits for this approve's write is told so, with nothing done, never left reading the last write's end.
+            for w in [&PROGRESS.kept, &PROGRESS.programs, &PROGRESS.written, &PROGRESS.read, &PROGRESS.blocks] {
+                w.store(0, Release);
+            }
+            PROGRESS.step.store(P_REFUSED as u64, Release);
+            crate::process::update_bell();
+            false
+        }
     }
 }
 
@@ -456,7 +513,11 @@ pub fn step(store: &mut Option<crate::vault_boot::ShimStore>) {
     let Some((offer, image, target, progs)) = take else { return };
     let r = match target {
         Some((part, slot, rb)) => write(&offer, &image, &progs, part, slot, rb, store),
-        None => Err(String::from("no checked target")),
+        None => {
+            // No write began: the screen that waits for it is told so (a write that began told its own end).
+            tell(P_REFUSED);
+            Err(String::from("no checked target"))
+        }
     };
     drop(image);
     drop(progs);
@@ -493,7 +554,7 @@ fn check(offer: &Offer, image: &[u8]) -> Result<(&'static str, u8, Rollback, Str
     // The running image already this one and the running set the release's: nothing to update (its partition read and hashed once, a run at a time). The same image with other programs (a device on its plain names, the first update that carries them) is written to the other slot again with its set, so the bootloader's fallback still has the slot it came from.
     let me = crate::partfs::find(mine).ok_or_else(|| refuse("no partition of the running slot's boot name"))?;
     let same_set = crate::system::running_id() == offer.set_id();
-    if same_set && (me.last - me.first + 1) * BLOCK as u64 == offer.size && hash_part(me.lun, me.first, me.last - me.first + 1).as_ref() == Some(&offer.blake3) {
+    if same_set && (me.last - me.first + 1) * BLOCK as u64 == offer.size && hash_part(me.lun, me.first, me.last - me.first + 1, |_| {}).as_ref() == Some(&offer.blake3) {
         return Err(refuse("the release's boot image and programs are the ones this device runs: nothing to update"));
     }
     crate::slot::update_ready(running as usize).map_err(refuse)?;
@@ -502,8 +563,8 @@ fn check(offer: &Offer, image: &[u8]) -> Result<(&'static str, u8, Rollback, Str
     Ok((target, 1 - running, rb, words))
 }
 
-/// A partition's blocks hashed a run at a time; None when a read is refused.
-fn hash_part(lun: u8, first: u64, blocks: u64) -> Option<[u8; 32]> {
+/// A partition's blocks hashed a run at a time, `done` told the blocks read after each run; None when a read is refused.
+fn hash_part(lun: u8, first: u64, blocks: u64, mut done: impl FnMut(u64)) -> Option<[u8; 32]> {
     let mut h = blake3::Hasher::new();
     let mut buf = alloc::vec![0u8; ferros_hal::ufs::RUN_MAX * BLOCK];
     let mut k = 0u64;
@@ -516,6 +577,7 @@ fn hash_part(lun: u8, first: u64, blocks: u64) -> Option<[u8; 32]> {
         }
         h.update(&buf[..n as usize * BLOCK]);
         k += n;
+        done(k);
     }
     Some(*h.finalize().as_bytes())
 }
@@ -524,6 +586,10 @@ fn hash_part(lun: u8, first: u64, blocks: u64) -> Option<[u8; 32]> {
 fn write(offer: &Offer, image: &[u8], progs: &[(Capsule, Have)], target: &'static str, slot: u8, rb: Rollback, store: &mut Option<crate::vault_boot::ShimStore>) -> Result<String, String> {
     let fail = |why: String| {
         crate::flashlog::line(&alloc::format!("update: NOT written to the end: {why}"));
+        // The attest screen says it, the bar left where it stopped; with no screen listening, the glass (the reason is the flash log's, above).
+        if !tell(P_REFUSED) {
+            crate::process::with_lock(|| crate::glass::notice_update(crate::glass::Note::words("updating ferros: NOT written; the slot running now stays the one that boots")));
+        }
         why
     };
     // The slot and the partition found again: the check was a pass ago, and the running slot must still be what it was.
@@ -570,17 +636,24 @@ fn write(offer: &Offer, image: &[u8], progs: &[(Capsule, Have)], target: &'stati
             return Err(fail(alloc::format!("the flash refused a write of {target} at its block A#{k}; the slot is not switched, and the running slot stays the one that boots")));
         }
         k += n;
+        PROGRESS.written.store(k, Release);
+        tell(P_WRITE);
     }
     if !crate::process::ufs_sync(p.lun) {
         return Err(fail(alloc::format!("the flash did not flush {target}; the slot is not switched")));
     }
     let written = crate::platform::cntpct();
-    match hash_part(p.lun, p.first, blocks) {
+    let back = hash_part(p.lun, p.first, blocks, |k| {
+        PROGRESS.read.store(k, Release);
+        tell(P_READ);
+    });
+    match back {
         Some(h) if h == offer.blake3 => {}
         Some(_) => return Err(fail(alloc::format!("{target} did not read back as the release's BLAKE3; the slot is not switched"))),
         None => return Err(fail(alloc::format!("{target} unreadable after the write; the slot is not switched"))),
     }
     let read = crate::platform::cntpct();
+    tell(P_SWITCH);
     // The set bound to the slot just written (its kernel's commit and the release's programs), read back, before the switch: a boot of that slot always finds it.
     let set = ferros_kist::system::Set { slot, kernel: offer.built, release: offer.commit, capsules: offer.capsules.clone(), values: offer.values.clone() };
     crate::process::VAULT.with(|| match store.as_mut() {
@@ -612,7 +685,9 @@ fn write(offer: &Offer, image: &[u8], progs: &[(Capsule, Have)], target: &'stati
         if slot == 0 { 'a' } else { 'b' }
     );
     crate::flashlog::line(&alloc::format!("update: {words}"));
-    crate::process::with_lock(|| crate::glass::notice_update(crate::glass::Note::words("updating ferros: written; restart to start it")));
+    if !tell(P_WRITTEN) {
+        crate::process::with_lock(|| crate::glass::notice_update(crate::glass::Note::words("updating ferros: written; restart to start it")));
+    }
     Ok(words)
 }
 
@@ -645,15 +720,19 @@ fn keep_program(st: &mut crate::vault_boot::ShimStore, c: &Capsule, have: &Have)
     }
 }
 
-/// The programs kept so far, said in the stage's words, on the flash log and on the glass (system.rs `programs_note`).
+/// The programs kept so far, said in the stage's words and on the flash log, and told to the attest screen (`tell`); on the glass by the kernel (system.rs `programs_note`) only when no screen listens.
 fn say_count(done: u64, all: u64) {
     let w = ferros_kist::system::programs_words(done, all);
     crate::flashlog::line(&alloc::format!("update: {w}"));
+    PROGRESS.kept.store(done, Release);
+    let heard = tell(P_PROGRAMS);
     crate::process::with_lock(|| {
         if let Some(s) = stage().as_mut() {
             s.words = alloc::format!("approved; keeping {w}, then the boot slot");
         }
-        crate::glass::notice_update(crate::system::programs_note(done, all));
+        if !heard {
+            crate::glass::notice_update(crate::system::programs_note(done, all));
+        }
     });
 }
 

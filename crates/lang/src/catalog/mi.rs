@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Whakaae: whakakāngia te mana tawhiti.\nI muri i tēnei, ka taea e ō atu pūrere tēnei pūrere te whakahaere.",
         Msg::ApproveRemoteControlOff => "Whakaae: whakawetohia te mana tawhiti.\nI muri i tēnei, kāore e taea e ō atu pūrere tēnei pūrere te whakahaere.",
         Msg::ShreddingDevice => "Kei te whakangaromia ngā kī o tēnei pūrere, kātahi ka tīmata anō ki te mata whakaatu.",
+        Msg::AttestUpdateWriting => "e whakahou ana i a ferros: e tuhi ana i te wāhi whakaoho",
+        Msg::AttestUpdateReading => "e whakahou ana i a ferros: e pānui anō ana",
+        Msg::AttestUpdateWritten => "e whakahou ana i a ferros: kua tuhia; whakaara anō kia tīmata ai",
+        Msg::AttestUpdateNotWritten => "e whakahou ana i a ferros: KĀORE i tuhia; ka noho tonu te wāhi e rere ana ināianei hei wāhi whakaoho",
         Msg::JoiningButton => "e hono ana",
         Msg::Join => "hono",
         Msg::WaitingConnectivity => "E tatari ana ki te hononga.",
@@ -657,6 +661,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Whakaae: whakakī ki {mv}."),
         Say::UpdateRunning(c) => write!(o, "e rere ana: {c}"),
         Say::UpdateRelease(c) => write!(o, "te tukunga: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("e whakahou ana i a ferros: ōna hōtaka ")?;
+            num(o, f, done)?;
+            o.write_str(" o te ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "tata ki te {share} o ngā huringa whakakī i {mv}"),
         Say::Throttled(t) => write!(o, "{t}  kua whakapōturihia"),
         Say::NotAskedYet(what) => write!(o, "{what} (kāore anō kia pātaitia)"),

@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "मंज़ूर करो: रिमोट कंट्रोल चालू।\nइसके बाद तुम्हारे दूसरे डिवाइस इस डिवाइस को नियंत्रित कर सकते हैं।",
         Msg::ApproveRemoteControlOff => "मंज़ूर करो: रिमोट कंट्रोल बंद।\nइसके बाद तुम्हारे दूसरे डिवाइस इस डिवाइस को नियंत्रित नहीं कर सकते।",
         Msg::ShreddingDevice => "इस डिवाइस की चाबियाँ नष्ट हो रही हैं, फिर यह पहचान वाली स्क्रीन पर फिर से शुरू होगा।",
+        Msg::AttestUpdateWriting => "ferros अपडेट हो रहा है: बूट स्लॉट लिखा जा रहा है",
+        Msg::AttestUpdateReading => "ferros अपडेट हो रहा है: वापस पढ़ा जा रहा है",
+        Msg::AttestUpdateWritten => "ferros अपडेट हो रहा है: लिख दिया गया; शुरू करने के लिए रीस्टार्ट करो",
+        Msg::AttestUpdateNotWritten => "ferros अपडेट हो रहा है: लिखा नहीं गया; अभी चल रहा स्लॉट ही बूट होता रहेगा",
         Msg::JoiningButton => "जुड़ रहा है",
         Msg::Join => "जुड़ो",
         Msg::WaitingConnectivity => "कनेक्शन का इंतज़ार।",
@@ -652,6 +656,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "मंज़ूर करो: {mv} तक चार्ज करें।"),
         Say::UpdateRunning(c) => write!(o, "चल रहा है: {c}"),
         Say::UpdateRelease(c) => write!(o, "रिलीज़: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("ferros अपडेट हो रहा है: इसके प्रोग्राम ")?;
+            num(o, f, all)?;
+            o.write_str(" में से ")?;
+            num(o, f, done)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "{mv} पर लगभग {share} चार्ज चक्र"),
         Say::Throttled(t) => write!(o, "{t}  धीमा किया गया"),
         Say::NotAskedYet(what) => write!(o, "{what} (अभी पूछा नहीं)"),

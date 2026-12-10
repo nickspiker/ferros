@@ -87,8 +87,10 @@ name = "ahau_core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ferros_glyphs",
  "honeycomb",
  "ihi 0.0.49",
+ "libm",
  "unicode-normalization",
  "vsf 0.11.2",
 ]

@@ -516,6 +516,10 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ApproveRemoteControlOn => "Chấp thuận: bật điều khiển từ xa.\nSau đó, các thiết bị khác của bạn có thể điều khiển thiết bị này.",
         Msg::ApproveRemoteControlOff => "Chấp thuận: tắt điều khiển từ xa.\nSau đó, các thiết bị khác của bạn không thể điều khiển thiết bị này.",
         Msg::ShreddingDevice => "Các khóa của thiết bị này đang bị hủy, rồi nó khởi động lại ở màn hình xác minh.",
+        Msg::AttestUpdateWriting => "đang cập nhật ferros: đang ghi khe khởi động",
+        Msg::AttestUpdateReading => "đang cập nhật ferros: đang đọc lại",
+        Msg::AttestUpdateWritten => "đang cập nhật ferros: đã ghi; khởi động lại để chạy",
+        Msg::AttestUpdateNotWritten => "đang cập nhật ferros: KHÔNG ghi được; khe đang chạy vẫn là khe khởi động",
         Msg::JoiningButton => "đang kết nối",
         Msg::Join => "kết nối",
         Msg::WaitingConnectivity => "Đang chờ kết nối mạng.",
@@ -652,6 +656,12 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::ApproveChargeCap(mv) => write!(o, "Chấp thuận: sạc đến {mv}."),
         Say::UpdateRunning(c) => write!(o, "đang chạy: {c}"),
         Say::UpdateRelease(c) => write!(o, "bản phát hành: {c}"),
+        Say::AttestUpdatePrograms { done, all } => {
+            o.write_str("đang cập nhật ferros: chương trình ")?;
+            num(o, f, done)?;
+            o.write_str(" trên ")?;
+            num(o, f, all)
+        }
         Say::ChargeCapCycles { share, mv } => write!(o, "khoảng {share} số chu kỳ sạc ở {mv}"),
         Say::Throttled(t) => write!(o, "{t}  bị hạ xung"),
         Say::NotAskedYet(what) => write!(o, "{what} (chưa hỏi)"),
