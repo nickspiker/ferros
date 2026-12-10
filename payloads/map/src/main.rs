@@ -1073,6 +1073,19 @@ impl Batch {
         m.extend_from_slice(list);
         self.op(&m);
     }
+    /// A picture the display holds under `name` (display op 98, device.rs): `cols` by `rows` texels with its top left at (x, y), one texel a panel pixel.
+    fn picture(&mut self, x: i64, y: i64, cols: u32, rows: u32, name: &[u8; 32]) {
+        let mut m = [0u8; 45];
+        m[0] = device::OP_PICTURE;
+        let y = y + self.dy;
+        // The clamps are the fields' own ranges, as for every op the display reads (a page sliding off an edge has its picture's corner past it).
+        m[1..3].copy_from_slice(&(x.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[3..5].copy_from_slice(&(y.clamp(-32768, 32767) as i16).to_le_bytes());
+        m[5..9].copy_from_slice(&cols.to_le_bytes());
+        m[9..13].copy_from_slice(&rows.to_le_bytes());
+        m[13..45].copy_from_slice(name);
+        self.op(&m);
+    }
     fn disc(&mut self, x: i64, y: i64, r: i64, colour: u32) {
         let mut m = [0u8; 11];
         m[0] = 16;
@@ -3948,7 +3961,7 @@ impl Map {
         }
         // Off the Device page its snapshot is let go (device.rs): the next visit takes its own.
         if !(matches!(self.view, View::Open(0)) && PAGES[self.page] == "device") {
-            device::leave();
+            device::leave(self.display);
         }
         // Flying to or from the open circle on the display's prerendered images, or between two scenes on the plane: the camera now and the fade, nothing drawn (op 46; byte 21 of 2 for the plane's form).
         let scenes = self.fast_scenes && self.view == View::Map;
@@ -7597,6 +7610,8 @@ impl Map {
         ferros_sys::console_flash(self.grants, alloc::format!("map: the display started again (frames A#{frames}); the window in front {}", if at.1 != 0 { alloc::format!("surface A#{} generation A#{}", at.0, at.1) } else { alloc::string::String::from("none") }).as_bytes());
         // Marked in front again by the eight-a-second look once its window shows (its show comes as it makes its frame again).
         self.app_front = false;
+        // The new display holds no picture of the Device page's (device.rs): handed over again at the next draw.
+        device::display_new();
         self.send_scene();
         self.draw();
         true
@@ -8520,6 +8535,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         let _ = write!(l, "map: {kept} circle(s) where the owner put them\n");
         console(grants, l.as_str().as_bytes());
     }
+    // A picture a map before this one left in the display (it ended on the Device page) is let go (device.rs).
+    device::drop_picture(map.display);
     map.send_scene();
     map.cam = map.deck_fit();
     t_start[4] = now();

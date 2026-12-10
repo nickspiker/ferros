@@ -2,19 +2,21 @@
 //! The system's own view of itself lives in the system (the same evening: "keep the system shit in system"), so this is a settings page and no kist.
 //!
 //! Everything here is the kernel's typed answer (SYS_CENSUS, kernel census.rs, ferros_census): the census document for who holds each 2 MiB frame, and the RAM image for what is in them, read by the kernel and averaged before it leaves it.
-//! This page asks for no pixel finer than a frame cut `sub` times each way, a mean over hundreds of KiB; the call itself goes down to a byte a pixel (the zoom to come), and its gate, not the averaging, is what keeps it the deck's program's alone.
+//! This page asks for no pixel finer than a frame cut `sub` times each way, a pixel a panel pixel (8 KiB a pixel on husky); the call itself goes down to a byte a pixel (the zoom to come), and its gate, not the averaging, is what keeps it the deck's program's alone.
 //!
 //! A snapshot is taken when the page opens and at each tap on Refresh, and is dropped when the page is left (`leave`): no timer, no polling.
-//! The picture is rectangles (display op 3), a run of equal colour in a row one rectangle: the display has no image op for a page, so the contents picture is as fine as a rectangle a fifth of a unit allows and no finer (docs/DEVICE-PAGE.md "Not built").
+//! The picture is texels, one a panel pixel (owner, 2026-12-10: "I just expected way more resolution. It's super chunky", then "just always use the screen width for the image in pixels and literally draw it 1:1"): made here, handed to the display once by their BLAKE3 (its ops 95 and 96, ferros_kept::picture) and named by one short page op (98), the same bytes every frame, so a scroll draws only the rows coming into view.
+//! Both forms are that one picture, as many pixels across as the widest cut of the curve the page holds (`Layout::sub_fit`), centred, never scaled; the display lets it go when this page is left (op 97, `leave`).
 
 use super::sheet::Sheet;
-use super::{look, mark_look, tr, white, wrap_lines, Batch, Choice, Map};
+use super::{call, console, look, mark_look, tr, white, wrap_lines, Batch, Choice, Map};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use ferros_census::doc::{self, Census, Class};
 use ferros_census::hilbert::Layout;
 use ferros_census::{op, PIXEL};
+use ferros_kept::picture::TEXEL;
 use ferros_lang::Msg;
 use ferros_sys::{freq, now};
 use tatau::Style;
@@ -43,20 +45,26 @@ struct Image {
     ticks: u64,
 }
 
-/// Where the picture was last drawn on the page on show, in screen pixels: its left, its top, its width, the `sub` it was drawn at, and a fifth of the unit then.
+/// Where the picture was last drawn on the page on show, in screen pixels: its left, its top, the `sub` it was drawn at (a pixel of it is a panel pixel), and the `sub` this page's width takes (`Layout::sub_fit`: what a contents pass is read at).
 #[derive(Clone, Copy)]
 struct Place {
     x: i64,
     y: i64,
-    wide: i64,
     sub: u32,
-    fifth: i64,
+    fit: u32,
 }
 
-/// A run of one colour in one row of the picture: its first column, the column after its last, its row, its colour.
-type Rect = [u32; 4];
-/// What a kept list of runs was made for: the form, the theme, the page's ground.
-type Key = (u8, usize, u32);
+/// What a picture's texels were made for: the form, the theme, the page's ground, the `sub`.
+type Key = (u8, usize, u32, u32);
+
+/// Display ops for a page's picture (payloads/display, ferros_kept::picture): whether it holds one whole, by its name; a piece of one's texels; the one held let go; and the page op that draws it.
+const OP_PICTURE_HAVE: u8 = 95;
+const OP_PICTURE_PUT: u8 = 96;
+const OP_PICTURE_DROP: u8 = 97;
+pub(super) const OP_PICTURE: u8 = 98;
+/// The texels in one `OP_PICTURE_PUT`: 64 KiB, so a picture of some MiB is some tens of calls, each waited on (the display answers a piece once its render thread has taken it).
+/// The display takes a message at its length (its `Room`s, as a long page's batch).
+const PICTURE_PIECE: usize = 1 << 16;
 
 /// One snapshot.
 struct Shot {
@@ -71,16 +79,39 @@ struct Shot {
     /// The cell last tapped.
     picked: Option<u64>,
     place: Option<Place>,
-    runs: Option<(Key, Vec<Rect>)>,
+    /// The picture last made: what for, its name, and whether the display holds it (false: refused, said once, and not tried again for the same texels).
+    sent: Option<(Key, [u8; 32], bool)>,
 }
 
 /// The snapshot on show, None off the page.
 /// A static and no field of `Map`: the page is this file's alone.
 static SHOT: ferros_heap::SpinLock<Option<Shot>> = ferros_heap::SpinLock::new(None);
 
-/// The page left: the snapshot let go, so the next visit takes its own.
-pub(super) fn leave() {
+/// A picture was handed to the display and not yet let go.
+static HANDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The page left: the snapshot let go, so the next visit takes its own, and the display told to let go of the picture (op 97: it wipes the texels), once.
+/// The picture is the person's memory: it is in the display only while this page is the one on show.
+pub(super) fn leave(display: u64) {
     *SHOT.lock() = None;
+    if HANDED.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        drop_picture(display);
+    }
+}
+
+/// The display told to let go of whatever picture it holds.
+/// Also said at this program's own start: a map that ended on this page left its picture in the display, and the one started in its place lets it go.
+pub(super) fn drop_picture(display: u64) {
+    let mut r = [0u8; 1];
+    call(display, &[OP_PICTURE_DROP], &mut r);
+}
+
+/// The display started again: it holds no picture, so the next draw hands it over anew.
+pub(super) fn display_new() {
+    HANDED.store(false, core::sync::atomic::Ordering::Relaxed);
+    if let Some(s) = SHOT.lock().as_mut() {
+        s.sent = None;
+    }
 }
 
 /// The census, taken now.
@@ -101,11 +132,11 @@ fn take() -> Option<Shot> {
     let ticks = now() - t0;
     // A device with no frame of RAM runs nothing: `Layout::of` panics on none, loud.
     let layout = Layout::of(census.cells());
-    Some(Shot { rows: layout.height(0), census, layout, ticks, image: None, form: 0, picked: None, place: None, runs: None })
+    Some(Shot { rows: layout.height(0), census, layout, ticks, image: None, form: 0, picked: None, place: None, sent: None })
 }
 
 /// The contents picture at `sub`, read now: one call, the whole of RAM, this program waiting in it.
-/// A pixel is a frame's bytes over 4^sub; the kernel refuses a `sub` that leaves a pixel no byte (its `log` check), which no panel reaches (`sub_for`).
+/// A pixel is a frame's bytes over 4^sub; the kernel refuses a `sub` that leaves a pixel no byte (its `log` check), which `Layout::sub_fit` never asks.
 fn image(c: &Census, layout: Layout, sub: u32) -> Option<Image> {
     let n = layout.pixels(sub);
     let mut px = alloc::vec![0u8; n as usize * PIXEL];
@@ -113,16 +144,6 @@ fn image(c: &Census, layout: Layout, sub: u32) -> Option<Image> {
     let t0 = now();
     let read = ferros_sys::census(op::IMAGE, &mut px, n, 0, log as u64)?;
     Some(Image { sub, px, read, ticks: now() - t0 })
-}
-
-/// How fine the contents picture is drawn: the most cuts that leave a pixel wider than a fifth of a unit, `wide` the picture's width and `cols` its cells across.
-/// It ends: each cut halves the pixel's width, which reaches nought, and nought is wider than no fifth.
-fn sub_for(wide: i64, fifth: i64, cols: i64) -> u32 {
-    let mut sub = 0;
-    while wide / (cols << (sub + 1)) > fifth {
-        sub += 1;
-    }
-    sub
 }
 
 /// The colours that are the theme's.
@@ -189,47 +210,72 @@ fn name(class: Class) -> &'static str {
     }
 }
 
-/// The picture as runs of one colour, row by row.
-fn rects(s: &Shot, p: &Paint) -> Vec<Rect> {
-    // Each cell's colour by its holder: the census's runs cover every cell once, in order.
-    let mut cell = Vec::with_capacity(s.census.cells() as usize);
+/// The picture's texels at `sub`, row by row from the top left (ferros_kept::picture: red, green, blue): each cell's square in its holder's colour, and in the contents form each pixel the kernel read any of in its bytes' mean colour over that.
+/// A place past the last frame, where no cell lies, is `none` (the page's ground, which is what lies behind the picture).
+/// None when this program's heap has no room for them.
+fn texels(s: &Shot, p: &Paint, sub: u32, none: u32) -> Option<Vec<u8>> {
+    let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+    let (w, h, side) = (s.layout.width(sub) as usize, (s.rows << sub) as usize, 1usize << sub);
+    let mut t = Vec::new();
+    t.try_reserve_exact(w * h * TEXEL).ok()?;
+    let none = rgb(none);
+    for _ in 0..w * h {
+        t.extend_from_slice(&none);
+    }
+    // Each cell's square by its holder: the census's runs cover every cell once, in order, and a cell cut `sub` times is the square of that side at its own place (ferros_census `a_cell_is_a_square_block_of_the_finer_picture`).
+    let mut cell = 0u64;
     for r in &s.census.runs {
-        let c = colour(p, r.class, r.owner);
+        let c = rgb(colour(p, r.class, r.owner));
         for _ in 0..r.cells {
-            cell.push(c);
+            let (x, y) = s.layout.at(0, cell);
+            for j in 0..side {
+                let row = ((y as usize * side + j) * w + x as usize * side) * TEXEL;
+                for k in 0..side {
+                    t[row + k * TEXEL..row + (k + 1) * TEXEL].copy_from_slice(&c);
+                }
+            }
+            cell += 1;
         }
     }
-    let (sub, px) = match (s.form, &s.image) {
-        (1, Some(i)) => (i.sub, Some(&i.px)),
-        _ => (0, None),
-    };
-    let w = s.layout.width(sub);
-    let mut out = Vec::new();
-    for j in 0..s.rows << sub {
-        let mut open: Option<(u32, u32)> = None;
-        // One column past the last: no pixel lies there (`Layout::pixel`), which ends the row's last run.
-        for x in 0..=w {
-            let c = s.layout.pixel(sub, x, j).map(|q| {
-                let at = q as usize * PIXEL;
-                match px {
-                    // A pixel the kernel read any of: its bytes' mean, red, green and blue as the display's codes.
-                    Some(px) if px[at + 3] != 0 => (px[at] as u32) << 16 | (px[at + 1] as u32) << 8 | px[at + 2] as u32,
-                    // The holders' form, and a pixel the kernel does not read: its cell's holder.
-                    _ => cell[(q >> (2 * sub)) as usize],
-                }
-            });
-            match (open, c) {
-                (Some((_, c0)), Some(c1)) if c0 == c1 => {}
-                _ => {
-                    if let Some((x0, c0)) = open {
-                        out.push([x0, x, j as u32, c0]);
-                    }
-                    open = c.map(|c| (x, c));
-                }
+    // The contents over them: a pixel the kernel read none of keeps its holder's colour.
+    if let (1, Some(i)) = (s.form, &s.image) {
+        for q in 0..s.layout.pixels(sub) {
+            let at = q as usize * PIXEL;
+            if i.px[at + 3] != 0 {
+                let (x, y) = s.layout.at(sub, q);
+                let o = (y as usize * w + x as usize) * TEXEL;
+                t[o..o + TEXEL].copy_from_slice(&i.px[at..at + TEXEL]);
             }
         }
     }
-    out
+    Some(t)
+}
+
+/// A picture's texels to the display under their name: asked first whether it holds them (op 95), else handed over in pieces, in order (op 96).
+/// Whether the display holds them now; a refusal (no room in the display, or not the system's) is said on the console with the display's status.
+fn hand(m: &Map, name: &[u8; 32], t: &[u8]) -> bool {
+    let mut q = [0u8; 33];
+    q[0] = OP_PICTURE_HAVE;
+    q[1..].copy_from_slice(name);
+    let mut r = [0u8; 1];
+    if call(m.display, &q, &mut r) >= 1 && r[0] == 1 {
+        return true;
+    }
+    let mut msg = alloc::vec![0u8; 49 + PICTURE_PIECE];
+    msg[0] = OP_PICTURE_PUT;
+    msg[1..33].copy_from_slice(name);
+    msg[33..41].copy_from_slice(&(t.len() as u64).to_le_bytes());
+    // The answer: 0 more due, 1 whole, 2 no room, 3 refused, 4 not the system's.
+    for (k, piece) in t.chunks(PICTURE_PIECE).enumerate() {
+        msg[41..49].copy_from_slice(&((k * PICTURE_PIECE) as u64).to_le_bytes());
+        msg[49..49 + piece.len()].copy_from_slice(piece);
+        let n = call(m.display, &msg[..49 + piece.len()], &mut r);
+        if n < 1 || r[0] > 1 {
+            console(m.grants, alloc::format!("map: device: the display refused the picture at piece A#{k} of A#{} bytes: answer A#{n} bytes, status A#{}\n", t.len(), r[0]).as_bytes());
+            return false;
+        }
+    }
+    r[0] == 1
 }
 
 /// A size in the person's base.
@@ -329,7 +375,7 @@ fn under(b: &mut Batch, sh: &Sheet, y: &mut i64, t: &str) {
 /// The page `p`, drawn from baseline `y` down (main.rs `draw_page`, which closes the last card and takes the height).
 pub(super) fn draw(m: &mut Map, b: &mut Batch, sh: &Sheet, y: &mut i64, p: usize) {
     let f = ferros_sys::numbers(Style::Glyphs);
-    let (gut, edge) = (sh.gutter(), sh.edge());
+    let gut = sh.gutter();
     let current = p == m.page;
     let mut g = SHOT.lock();
     // The page on show with no snapshot has just been opened: its census is taken here, once.
@@ -366,46 +412,58 @@ pub(super) fn draw(m: &mut Map, b: &mut Batch, sh: &Sheet, y: &mut i64, p: usize
         }
         sh.close(b, y);
     }
-    // The picture: the frames on the curve (ferros_census `hilbert`), as wide as the card's rows, a pixel square.
+    // The picture: the frames on the curve (ferros_census `hilbert`), one of its pixels one panel pixel, as many across as the widest cut the page's width holds, centred on the page's ground between two cards.
+    // Never scaled: a page narrower than the cells themselves shows the middle of it.
+    sh.close(b, y);
     let pt = paint(sh);
-    let key = (s.form, ferros_sys::theme::index(), sh.look.ground);
-    if !s.runs.as_ref().is_some_and(|r| r.0 == key) {
-        let r = rects(s, &pt);
-        s.runs = Some((key, r));
-    }
+    // The page's width: the cards' and the unit each side of them (sheet.rs `Sheet::new`), the cards' right past their left.
+    let fit = s.layout.sub_fit((sh.cr - sh.cl + 2 * (sh.uq >> 8)) as u64, s.census.frame.ilog2());
+    // The contents are drawn at the cut they were read at, which is the page's own unless its width has changed since.
     let sub = match (s.form, &s.image) {
         (1, Some(i)) => i.sub,
-        _ => 0,
+        _ => fit,
     };
-    let (cols, wide) = (s.layout.width(sub) as i64, edge - gut);
-    // Column or row `k`'s edge: the width shared out by one division, so neighbours meet with no gap at any scale.
-    let at = |k: i64| k * wide / cols;
-    sh.row(b, *y);
-    let top = *y - sh.uu(1, 1);
-    let high = at((s.rows << sub) as i64);
+    let (wide, high, side) = (s.layout.width(sub) as i64, (s.rows << sub) as i64, 1i64 << sub);
+    let (left, top) = (sh.cx - wide / 2, *y - sh.uu(2, 1));
     // The cell last tapped, in front of the picture (what is sent first is in front): a white dot in a ring of the page's ground, so it shows on any colour.
     if let Some(c) = s.picked {
         let (x, r) = s.layout.at(0, c);
-        let side = at(1 << sub);
-        let (px, py) = (gut + at((x as i64) << sub) + side / 2, top + at((r as i64) << sub) + side / 2);
+        let (px, py) = (left + x as i64 * side + side / 2, top + r as i64 * side + side / 2);
         b.disc(px, py, side / 4, white());
         b.disc(px, py, side / 4 + sh.uu(1, 8), sh.look.ground);
     }
-    // Sent only into a batch that is drawn: a page's height is laid out first into one that is thrown away (main.rs `settings`), which no scroll band opens.
+    // Made and sent only for a batch that is drawn: a page's height is laid out first into one that is thrown away (main.rs `settings`), which no scroll band opens.
     if b.scrolled {
-        if let Some((_, runs)) = &s.runs {
-            for r in runs {
-                sh.rect(b, gut + at(r[0] as i64), top + at(r[2] as i64), gut + at(r[1] as i64), top + at(r[2] as i64 + 1), r[3]);
-            }
+        let key = (s.form, ferros_sys::theme::index(), sh.look.ground, sub);
+        if !s.sent.as_ref().is_some_and(|x| x.0 == key) {
+            // The texels made and handed over once for this snapshot, form and theme; after that the op alone names them.
+            let t0 = now();
+            s.sent = match texels(s, &pt, sub, sh.look.ground) {
+                Some(t) => {
+                    let name = ferros_kept::picture::name(&t);
+                    let held = hand(m, &name, &t);
+                    if held {
+                        HANDED.store(true, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    console(m.grants, alloc::format!("map: device: picture A#{wide} by A#{high}, A#{} bytes, {} in A#{} us\n", t.len(), if held { "handed to the display" } else { "not held by the display" }, ns(now() - t0) / 1000).as_bytes());
+                    Some((key, name, held))
+                }
+                None => {
+                    console(m.grants, alloc::format!("map: device: no room for a picture A#{wide} by A#{high}\n").as_bytes());
+                    Some((key, [0; 32], false))
+                }
+            };
+        }
+        if let Some((_, name, true)) = &s.sent {
+            b.picture(left, top, wide as u32, high as u32, name);
         }
         if current {
-            s.place = Some(Place { x: gut, y: top, wide, sub, fifth: sh.uu(1, 5) });
+            s.place = Some(Place { x: left, y: top, sub, fit });
         }
     }
     if sh.hit {
-        m.push_row(gut, gut + wide, top, top + high, Choice::Device(Act::Picture));
+        m.push_row(left, left + wide, top, top + high, Choice::Device(Act::Picture));
     }
-    sh.at(top + high - sh.uu(1, 2));
     *y = top + high + sh.uu(3, 1);
     // What is under the finger: the frame's address, its number, its holder.
     let frame = s.census.frame;
@@ -503,11 +561,10 @@ pub(super) fn tap(a: Act, sx: i64, sy: i64) {
             if let Some(s) = g.as_mut() {
                 // The button is on a page that was drawn, so the picture has a place.
                 if let Some(pl) = s.place {
-                    s.image = image(&s.census, s.layout, sub_for(pl.wide, pl.fifth, s.layout.width(0) as i64));
+                    s.image = image(&s.census, s.layout, pl.fit);
                     if s.image.is_some() {
                         s.form = 1;
                     }
-                    s.runs = None;
                 }
             }
         }
@@ -519,9 +576,8 @@ pub(super) fn tap(a: Act, sx: i64, sy: i64) {
         Act::Picture => {
             if let Some(s) = g.as_mut() {
                 if let Some(pl) = s.place {
-                    // The tap is inside the picture's own rectangle, laid out by the draw that kept this place: neither difference is negative, and the width is not nought.
-                    let cols = s.layout.width(pl.sub) as i64;
-                    let (x, y) = ((sx - pl.x) * cols / pl.wide, (sy - pl.y) * cols / pl.wide);
+                    // The tap is inside the picture's own rectangle, laid out by the draw that kept this place: neither difference is negative, and a panel pixel from its corner is that pixel of the picture.
+                    let (x, y) = (sx - pl.x, sy - pl.y);
                     // None where no cell lies: the rows past the last frame.
                     s.picked = s.layout.pixel(pl.sub, x as u32, y as u64).map(|q| q >> (2 * pl.sub));
                 }

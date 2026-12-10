@@ -40,6 +40,11 @@
 //! - 73 `puck bind [count u8][count x (developer 32, option 32)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
 //! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving paper.
 //! - 94 `screen` (2026-12-08, docs/FLEET-SESSION.md "The screen"): the finished frame for a fleet session, the identity service's alone: [94][0] takes one fresh → [0][number u32][width u16][height u16]; [94][1][number u32][byte u64] → its bytes from there on.
+//! - 95 to 98, a picture on a page (2026-12-10, docs/DEVICE-PAGE.md "The picture op"; ferros_kept::picture), the system's alone: texels of 3 bytes (red, green, blue, the codes a page op's colour carries), row by row, named by their BLAKE3, held one picture at a time and drawn one texel a panel pixel.
+//!   - 95 `picture have [name 32]` → [1] held whole, [0] not.
+//!   - 96 `picture put [name 32][length u64][offset u64][texels…]`: a piece, in order from 0; a piece at 0 lets go of the picture held and asks the arc for room for `length` → [0] more due, [1] whole, [2] no room, [3] refused (out of order, past the length, or whole and not its name's), [4] not the system's.
+//!   - 97 `picture drop`: the picture held let go, its bytes wiped.
+//!   - 98 `picture [x i16][y i16][columns u32][rows u32][name 32]`: a page op, the picture `name` with its top left at (x, y), under what is drawn in front of it; nothing when that picture is not held whole at that size.
 //! - 90 `puck drag [scene index u8][x u16][y u16][phase u8]`: a finger dragged on the centred puck's circle (phase 0 where it landed, 1 each frame it moves, 2 where it lifted), passed thru to the puck's held watch in the face's own frame as op 74's taps are (puck.rs `drag`); the system's alone.
 //! The scene is retained here so a frame costs the client three numbers rather than one call per circle: nothing on the map ever moves, so between scene changes only the camera does.
 //! fluor's order holds inside a frame: what a client sends first is on top.
@@ -1153,6 +1158,13 @@ struct IconSlot {
 static mut ICON_SLOT: Option<&'static mut [IconSlot]> = None;
 static mut ICON_CACHE: Option<ferros_kept::icon::Cache<()>> = None;
 static mut ICON_PIECES: Option<ferros_kept::icon::Pieces> = None;
+
+/// The one picture a page shows (ops 95 to 98, ferros_kept::picture; docs/DEVICE-PAGE.md "The picture op"): which it is and how much of it has come, and the room its texels lie in.
+/// The room is asked of the arc at the length the put names (no size of its own), and is this display's from then on, as every `Room` is: let go, the picture's bytes are wiped in it and the next picture is taken into it.
+/// Let go when the map says so (op 97: the Device page left, a map started again) and when another picture's first piece comes (op 96 at offset 0).
+/// Touched on the render thread only (the ops run there, and `page_op` draws there).
+static mut PICTURE: ferros_kept::picture::Held = ferros_kept::picture::Held::NONE;
+static mut PICTURE_ROOM: Room = NO_ROOM;
 
 /// The slot a scene icon names, when it is a slot that holds an icon.
 fn icon_slot(icon: u8) -> Option<usize> {
@@ -2818,6 +2830,27 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             }
             Some(draw::Rect { x0: (x - r - 2) as i32, y0: (y - r - 2) as i32, x1: (x + r + 3) as i32, y1: (y + r + 3) as i32 })
         }
+        // 98 `picture [x i16][y i16][columns u32][rows u32][name 32]` (2026-12-10; owner: "literally draw it 1:1"): the picture held under that name (ops 95 and 96) with its top left at (x, y), one texel a pixel, each texel the pixel an op 3 rectangle of its colour makes, under what is there.
+        // Nothing is drawn when that picture is not held whole; the rectangle is the op's either way, so the op's rows are the same every frame.
+        Some(98) if m.len() >= 45 => {
+            let (x, y) = (i16le(1), i16le(3));
+            let u32le = |i: usize| u32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]) as i64;
+            let (cols, rows) = (u32le(5), u32le(9));
+            // WHY the test: the op is the client's. PROOF: a picture of no texel has no rectangle, and a side past 2^30 added to its corner wraps the rectangle's i32 fields, which hold a screen's coordinates.
+            if cols == 0 || rows == 0 || cols > 1 << 30 || rows > 1 << 30 {
+                return None;
+            }
+            if let Some(px) = px {
+                let name: &[u8; 32] = m[13..45].try_into().expect("32 bytes, by the arm's guard");
+                // SAFETY: the render thread's alone (`PICTURE`).
+                let (held, room) = unsafe { (&*(&raw const PICTURE), &*(&raw const PICTURE_ROOM)) };
+                // WHY the length's test: the sides are the client's. PROOF: with any other count of texels than the picture holds, a row's texels would be read from another row or past the room.
+                if held.whole(name) && (cols * rows) as usize * ferros_kept::picture::TEXEL == held.len() {
+                    ferros_kept::picture::draw(px, width, draw::bounds(width, height), x, y, cols as usize, rows as usize, room.get(held.len()), draw::opaque, draw::under);
+                }
+            }
+            Some(draw::Rect { x0: x as i32, y0: y as i32, x1: (x + cols) as i32, y1: (y + rows) as i32 })
+        }
         // 91 `logo [cx i16][cy i16][r u16]`: the ferros logo upright in a circle of radius r at (cx, cy), antialiased (the page picker's head; owner, 2026-11-28: "just put the ferros logo up top, no words").
         Some(91) if m.len() >= 7 => {
             let (x, y, r) = (i16le(1), i16le(3), u16le(5));
@@ -3122,7 +3155,7 @@ static mut RING_MATCHED: Room = NO_ROOM;
 static mut RING_ROWS: Room = NO_ROOM;
 static mut RING_OP: Room = NO_ROOM;
 
-/// Op `m` with its rows moved by `dy` into `out` (a page op's y: bytes 3 and 4, signed, for text, discs, turned text, buttons, marks, icons, the logo and dials; the slider's at 5 and 6; a rectangle's, unsigned, cut first to the rows `keep` so it never goes negative): None for an op that has none of these, or no room.
+/// Op `m` with its rows moved by `dy` into `out` (a page op's y: bytes 3 and 4, signed, for text, discs, turned text, buttons, marks, icons, the logo, dials and a picture; the slider's at 5 and 6; a rectangle's, unsigned, cut first to the rows `keep` so it never goes negative): None for an op that has none of these, or no room.
 /// No overflow: a scroll band's ops are in the page's rows mod 2^14 plus the glass's (under 2^15), and the rows they move to are the glass's.
 fn op_moved<'a>(m: &[u8], dy: i32, keep: (i32, i32), out: &'a mut Room) -> Option<&'a [u8]> {
     if !out.fit(m.len()) {
@@ -3135,7 +3168,7 @@ fn op_moved<'a>(m: &[u8], dy: i32, keep: (i32, i32), out: &'a mut Room) -> Optio
         o[at..at + 2].copy_from_slice(&(v as i16).to_le_bytes());
     };
     match m[0] {
-        2 | 16 | 19 | 47 | 49 | 50 | 77 | 91 | 92 if m.len() >= 5 => mv(o, 3),
+        2 | 16 | 19 | 47 | 49 | 50 | 77 | 91 | 92 | 98 if m.len() >= 5 => mv(o, 3),
         48 if m.len() >= 7 => mv(o, 5),
         3 if m.len() >= 9 => {
             let (t, h) = (u16::from_le_bytes([m[3], m[4]]) as i32, u16::from_le_bytes([m[7], m[8]]) as i32);
@@ -4142,10 +4175,10 @@ static mut RING_HOLDS: [u64; RING] = [0; RING];
 /// How many ops were refused as not the caller's, for the console (a line at the 1st, 2nd, 4th, 8th...: an app that keeps asking does not flood it, and no clock is needed).
 static NOT_YOURS_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// The ops that name a surface or act on another's window, or carry such ops (a batch, a flight), the system's own (78 and 79, the icon cache; 80, the windows as they stood; 87, the loading pies) and the system's alone on a release build (58 the hit view, 84 the screenshot, 85 the offer): their caller's holdings are asked of the kernel as they arrive.
+/// The ops that name a surface or act on another's window, or carry such ops (a batch, a flight), the system's own (78 and 79, the icon cache; 80, the windows as they stood; 87, the loading pies; 95 to 98, a page's picture) and the system's alone on a release build (58 the hit view, 84 the screenshot, 85 the offer): their caller's holdings are asked of the kernel as they arrive.
 /// An op left off this list runs with holdings 0, so a system-only op left off is refused to everyone (2026-11-20: 78 and 79 were, and no kist icon ever reached the glass).
 fn names_surface(op: u8) -> bool {
-    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90)
+    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90 | 95 | 96 | 97 | 98)
 }
 
 /// What the process behind the call holds (kernel SYS_CALLER: bit `CALLER_SURFACE0` + k surface slot k, `CALLER_SETTINGS`, `CALLER_KIST`), asked with its reply token before the reply; 0 when the kernel says nothing (a kernel from before the call: every op that names a surface is then refused, never trusted to the client's word).
@@ -9080,7 +9113,7 @@ extern "C" fn facts_bell(_: u64) -> ! {
 
 /// Ops whose reply carries the render thread's result (a DSI read, whether a frame moved, full screen's new state, the glass's columns, an icon's slot): the receive thread waits for them. An op left out is answered 0 at once and its reply dropped (2026-11-08: op 43's state and op 53's columns never reached the map and the keyboard; 2026-11-20: ops 78 and 79, so no icon slot ever came back).
 fn op_is_sync(op: u8) -> bool {
-    matches!(op, 4 | 6 | 7 | 8 | 9 | 10 | 11 | 21 | 26 | 28 | 29 | 30 | 31 | 43 | 45 | 53 | 59 | 60 | 61 | 67 | 68 | 70 | 71 | 78 | 79)
+    matches!(op, 4 | 6 | 7 | 8 | 9 | 10 | 11 | 21 | 26 | 28 | 29 | 30 | 31 | 43 | 45 | 53 | 59 | 60 | 61 | 67 | 68 | 70 | 71 | 78 | 79 | 95 | 96)
 }
 
 extern "C" fn receive(grants: u64) -> ! {
@@ -10168,7 +10201,9 @@ fn server(grants: u64) -> ! {
                         out[0] = 2;
                     }
                 }
-                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91) => {
+                // A picture (98) is the system's alone, as its texels are (ops 95 to 97): [4] (`NOT_YOURS`) from another caller, alone or inside a batch, and nothing drawn.
+                Some(98) if !system(unsafe { HOLDS }) => out[0] = NOT_YOURS,
+                Some(2 | 3 | 16 | 19 | 47 | 48 | 49 | 50 | 77 | 91 | 98) => {
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     let band = unsafe { PAGE_BAND };
                     if collect && unsafe { SCROLLED } {
@@ -10358,6 +10393,54 @@ fn server(grants: u64) -> ! {
                                 }
                             }
                         }
+                    }
+                }
+                // 95 `picture have [name 32]` → [1] the picture of that name is held whole, [0] it is not (the map then hands it over, op 96), or the caller is not the system's.
+                Some(95) if m.len() >= 33 => {
+                    let name: &[u8; 32] = m[1..33].try_into().expect("32 bytes, by the arm's guard");
+                    // SAFETY: the render thread's alone, between frames.
+                    out[0] = (system(unsafe { HOLDS }) && unsafe { (*(&raw const PICTURE)).whole(name) }) as u8;
+                }
+                // 96 `picture put [name 32][length u64][offset u64][texels…]`: a piece of a picture's texels (ferros_kept::picture: 3 bytes a texel, row by row), in order from 0. → [0] more due, [1] whole, [2] no room (the arc refused the length), [3] refused (out of order, past the length, a length of nought, or whole with bytes that are not its name's), [4] (`NOT_YOURS`) not the system's.
+                // A piece at offset 0 begins a picture: the one held is let go first, its bytes wiped, and the room fitted to the new length by the arc; there is one picture at a time and no size of the display's own.
+                // The system's alone (the map, which made the texels from the kernel's census): the picture is the person's memory, and a kist's pieces would put its pixels on the system's page.
+                Some(96) if m.len() >= 49 => {
+                    let name: &[u8; 32] = m[1..33].try_into().expect("32 bytes, by the arm's guard");
+                    let u64le = |i: usize| u64::from_le_bytes(m[i..i + 8].try_into().expect("8 bytes, by the arm's guard")) as usize;
+                    let (length, offset) = (u64le(33), u64le(41));
+                    // SAFETY: the render thread's alone, between frames.
+                    let (held, room) = unsafe { (&mut *(&raw mut PICTURE), &mut *(&raw mut PICTURE_ROOM)) };
+                    out[0] = if !system(unsafe { HOLDS }) {
+                        ferros_sys::console(unsafe { PANIC_GRANTS }, alloc::format!("display: picture put refused: the caller is not the system (holds G#{:X})\n", unsafe { HOLDS }).as_bytes());
+                        NOT_YOURS
+                    } else {
+                        let mut room_ok = true;
+                        if offset == 0 {
+                            held.drop(room.get_mut(held.len()));
+                            // WHY the first test: the length is the client's, and `Room::fit` asks the arc for the next power of two. PROOF: past 2^63 there is none, the ask would wrap to nought, be granted, and the room be taken for `length` bytes it does not have.
+                            room_ok = length.checked_next_power_of_two().is_some() && room.fit(length) && held.begin(name, length);
+                        }
+                        if !room_ok {
+                            // A length of nought is no picture (3); any other is one the arc gave no room for (2).
+                            held.drop(&mut []);
+                            if length == 0 { 3 } else { 2 }
+                        } else {
+                            match held.take(room.get_mut(held.len()), name, length, offset, &m[49..]) {
+                                ferros_kept::picture::Took::More => 0,
+                                ferros_kept::picture::Took::Whole => 1,
+                                ferros_kept::picture::Took::Refused => 3,
+                            }
+                        }
+                    };
+                }
+                // 97 `picture drop`: the picture held let go, its bytes wiped (the map, leaving the Device page, and at its own start). The system's alone; from another caller nothing is done.
+                Some(97) => {
+                    if system(unsafe { HOLDS }) {
+                        // SAFETY: the render thread's alone, between frames.
+                        let (held, room) = unsafe { (&mut *(&raw mut PICTURE), &mut *(&raw mut PICTURE_ROOM)) };
+                        held.drop(room.get_mut(held.len()));
+                    } else {
+                        out[0] = NOT_YOURS;
                     }
                 }
                 Some(57) if m.len() >= 2 => {
