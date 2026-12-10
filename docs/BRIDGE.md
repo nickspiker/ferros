@@ -125,6 +125,7 @@ Hot-reloads a kernel into RAM and jumps to it. No storage write, no signature ch
 ferros-bridge install <kernel.signed>
 ```
 Persists a **signed** kernel to UFS and writes a signed stem (boot) entry. This is the durable counterpart to `reload`.
+(As built. Decided 2026-12-10, not built: there is no stem. An install is a vault write: the new kernel is an extent in the tract, named by the next spine entry and tried once, with the kernel before kept; RING.md "Two Kernels".)
 
 The `.signed` file carries a A#108-byte trailer: `[size:4 LE][hash:32][sig:64]["FERROSIG"]`.
 The bridge verifies the FERROSIG magic and the local BLAKE3 before sending anything.
@@ -272,8 +273,8 @@ The right carries a profile: which links and which caps that sender may use on t
 
 ### A reload that does not come back
 A failed reload over the fleet cuts its own connection, with nobody at a cable to recover.
-- **`reload` (RAM) over the fleet arms a return.** The new kernel must rejoin the fleet and receive the sender's confirm before a deadline. If it doesn't, the device reboots into the kernel installed on storage (the stem's), which is known to boot. This deadline is a real one, so a timer is right here (Claude memories/feedback_no_polling.md).
-- **`install` over the fleet keeps the prior kernel.** The new stem entry is committed only after the new kernel has booted and been confirmed the same way; until then the next boot takes the prior entry.
+- **`reload` (RAM) over the fleet arms a return.** The new kernel must rejoin the fleet and receive the sender's confirm before a deadline. If it doesn't, the device reboots into the kernel installed on storage (the vault's active kernel since 2026-12-10, RING.md "Two Kernels"; the stem's as built), which is known to boot. This deadline is a real one, so a timer is right here (Claude memories/feedback_no_polling.md).
+- **`install` over the fleet keeps the prior kernel.** The new kernel is tried once and the kernel before is kept (RING.md "Two Kernels", decided 2026-12-10; this line named a stem entry committed only after the confirm): until the new kernel has booted and been confirmed the same way, the next boot takes the kernel before.
 - The confirm is the sender's signed command, not the device's own report, so a kernel that boots but cannot reach the network still falls back.
 
 ### What stays on the cable

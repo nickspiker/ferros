@@ -53,7 +53,8 @@ trust chain.
 
 ```
 Seed is:
-  A small binary flashed to the boot partition
+  A small binary flashed to the two boot slots, one copy each
+  (the only fixed-size thing on storage; SEED.md, revised 2026-12-10)
   Contains the developer's Ed25519 public key (baked in at flash time)
   Contains its own Ed25519 signature at a known offset
 
@@ -62,15 +63,17 @@ Seed does exactly three things:
      Compute BLAKE3(seed_code) at runtime
      Ed25519_verify(seed_signature, computed_hash, embedded_pubkey)
      Same mechanism as kernel check — signature proves origin
-     If fail → try copy B (see Redundancy below)
-     If both copies fail → display "SEED INTEGRITY COMPROMISED", halt
+     If fail → display "SEED INTEGRITY COMPROMISED", halt
+     (the other copy is the other boot slot, the bootloader's to try)
 
   2. Verify kernel binary
-     Located at known DRAM address (loaded by ABL as part of boot image)
+     Read from the vault: root ring → spine → the kernel's block runs
+     (the seed brings the UFS link up cold and walks no index)
      Compute BLAKE3(kernel_binary) at runtime
      Ed25519_verify(kernel_signature, computed_hash, embedded_pubkey)
-     If fail → try copy B
-     If both copies fail → display "KERNEL INTEGRITY COMPROMISED"
+     Hash and signature from the spine entry that names the kernel
+     If fail → read the same blocks from the other half
+     If both halves fail → display "KERNEL INTEGRITY COMPROMISED"
      User can override (it's their device) or halt
 
   3. Jump to kernel
@@ -78,37 +81,31 @@ Seed does exactly three things:
      Seed's job is done
 
 Seed does NOT:
-  Scan any ring or storage
+  Walk any index (it reads the root ring, the spine, the kernel)
+  Hold any keys, or write anything but one "try once" flag
   Load any state
   Manage any capabilities
-  Touch any peripheral beyond framebuffer (for warnings)
+  Touch any peripheral beyond the UFS link (brought up cold) and
+  the framebuffer (for warnings)
   Know what the kernel will do after jump
 
-Redundancy (4x on UFS, 2x on SD):
-  Each critical binary has two copies per device, spaced >= 1MB apart.
-  Physical separation protects against localized flash block failure.
+Redundancy (revised 2026-12-10; RING.md "Partition Layout"):
+  The seed: two independent copies, the device's two boot slots.
+  The bootloader verifies the slot it boots.
+  Not measured: whether it falls back when a slot marked good
+  fails verification.
 
-  UFS layout:
-    Seed copy A    @ LBA offset 0MB
-    Seed copy B    @ LBA offset 2MB    (>= 1MB separation)
-    Kernel copy A  @ LBA offset 4MB
-    Kernel copy B  @ LBA offset 8MB    (>= 1MB separation)
-
-  SD layout (mirror):
-    Seed copy A    @ LBA offset 0MB
-    Seed copy B    @ LBA offset 2MB
-    Kernel copy A  @ LBA offset 4MB
-    Kernel copy B  @ LBA offset 8MB
+  The kernel: an extent in the vault's tract, so on both halves of
+  the ferros partition like every committed block. Two kernels are
+  kept, the active one and the one before.
 
   Verification order:
-    Try UFS copy A → fail → try UFS copy B
-    Both UFS fail → try SD copy A → fail → try SD copy B
-    All four fail → halt with integrity error
+    Read the active kernel from one half → fail → the other half
+    A kernel that never proves itself is tried once, then the seed
+    starts the kernel before
+    Nothing verifies → halt with integrity error
 
-  Total: 4 copies on UFS + SD combined, 2 copies per device
   Any single flash block failure: survivable
-  Any single device failure: survivable
-  Cost: ~4MB total (negligible on 232GB UFS + 953GB SD)
 ```
 
 ### Link 2: Kernel / Bootloader First Stage
@@ -154,11 +151,12 @@ Every userspace process:
   Cannot access hardware directly (kernel mediates all I/O)
 
 Critical partition protection:
-  Seed partition: NO cap issued for read or write
-  Spine: kernel-only, no userspace cap exists
+  The seed's boot slots: NO cap issued for read or write
+  Root ring, spine: kernel-only, no userspace cap exists
   UFS raw blocks: kernel mediates all I/O, no direct access
   Even kernel privilege denies raw read/write to seed/bootloader regions
-  Only the flash tool (ferros-mkimg via fastboot) can write the seed
+  Only a seed update (one slot written and verified, then the other)
+  or the flash tool (via fastboot) can write the seed
 
 Ledger server:
   Cap<Write, Ledger::*> categories
@@ -258,22 +256,20 @@ Link 0 failure (ABL):
 
 Link 1 failure (Seed self-check):
   Compute BLAKE3(seed), verify Ed25519 signature
-  Copy A fails → try copy B (same device)
-  Both copies on UFS fail → try SD copies (A then B)
-  All four fail:
+  The two copies are the two boot slots; the bootloader picks
+  Both slots fail:
     Cause: flash corruption, incomplete flash, bit rot, tampering
     Action: display "SEED INTEGRITY COMPROMISED" on FB, halt
     Recovery: reflash seed via fastboot
     Cannot proceed — trust anchor is broken
-  One copy fails, others pass:
-    Boot succeeds from good copy
-    Log degraded copy location for repair on next write
+  One slot fails, the other passes:
+    Boot succeeds from the good slot
+    Log the degraded slot for repair by the next seed update
 
 Link 1 failure (Kernel verification):
   Compute BLAKE3(kernel), verify Ed25519 signature
-  Copy A fails → try copy B (same device)
-  Both copies on UFS fail → try SD copies (A then B)
-  All four fail:
+  One half fails → read the same blocks from the other half
+  Both halves fail:
     Cause: kernel corrupted, modified, signed by wrong key, or unsigned
     Action: display "KERNEL INTEGRITY COMPROMISED"
     User choice: override and boot anyway, or halt
@@ -286,6 +282,8 @@ Link 1 failure (Kernel verification):
 Link 2 failure (Spine scan):
   No valid entries found:
     Cause: first boot, or all entries corrupt
+    (the seed found a spine to read this kernel from, so on a
+     device booted thru the seed this is damage since that read)
     Action: genesis — create first spine entry
     System boots into fresh state
 

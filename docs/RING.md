@@ -2,21 +2,21 @@
 **Version:** Zila (1)
 **Author:** Nick Spiker
 **Principle:** The ring is the index. Binary search finds the head. VSF is the format.
+**Revised 2026-12-10** (owner: "do the rewrite to match"): the one-vault layout. The seed in the boot slots is the only fixed-size thing; the partition is two halves, each a root ring copy and then the tract; the spine's residences, the kernels and everything else are tract content. The stem, the state ring, the ledger ring and the fixed spine region are gone. Nothing of this is built yet (docs/ONE-VAULT.md has the plan and what is still open).
 
 ---
 
 ## What The Ring Is
 
-A ring is a fixed-size array of generation-numbered entries on persistent
+A ring is a power-of-two array of generation-numbered entries on persistent
 storage. Binary search finds the most recent valid entry in O(log2 N)
 reads. Rings are the foundation of all ferros persistent state.
 
 ```
 Instances:
-  Stem      kernel ring       256 entries    1MB      block G#C00
-  Spine     vault root ring   65536 entries  256MB    block G#2000
-  State     state ring        262144 entries 1GB      block G#40000
-  Ledger    ledger ring       262144 entries 1GB      block G#80000
+  Root ring   where the spine lives now   per-board size      start of each half, two copies
+  Spine       vault root ring             2^r entries         a residence in the tract, migrating
+                                          (r in the root entry; the Pro: 2^8 = 1MB)
 ```
 
 The spine is the primary example. It stores committed vault state.
@@ -27,39 +27,63 @@ Find:     the most recent valid entry (highest generation)
 Method:   binary search on generation numbers — O(log2 N) reads
 Fallback: previous entry always findable via prev_hash chain
 
-Spine points to: current HAMT root, plow position, ledger head
-Stem points to:  current kernel binary location, hash, signature
+Root ring points to: the spine's current residence, and the one before
+Spine points to:     current HAMT root, plow position, ledger head,
+                     the kernel (hash, signature, block runs)
 ```
 
 The ring does not store objects, enforce capabilities, manage
 namespaces, or know what its entries mean. It finds the most
 recent valid one. That is all.
 
-The seed scans the stem after self-verification.
-The kernel scans the spine after the seed jumps.
+There is no kernel ring. The kernel is an ordinary extent in the tract,
+and the spine entry names its blocks (see Spine Entry Format).
+
+The seed reads the root ring, then the spine, then the kernel the
+newest spine entry names. It walks no index.
+The kernel scans the root ring and the spine again after the seed jumps.
 See SEED.md and BOOT.md for the full trust model.
 
 ---
 
 ## Ring Structure
 
-The vault root is a fixed-size ring of N entries, where N is a
-power of two. Each entry is one 4KB block — the natural write unit
+The vault root is a ring of N entries, where N is a power of two.
+Each entry is one 4KB block — the natural write unit
 for both UFS (4KB logical block) and SD card (4KB aligned for FTL
 efficiency).
 
 ```
-Ring layout (N = 65536 = 256MB total):
+Ring layout (N = 2^8 = 256 entries = 1MB, the Pro):
 
 ┌────┬────┬────┬────┬────┬ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┬─────┬─────┐
-│  0 │  1 │  2 │  3 │  4 │                     │65534│65535│
+│  0 │  1 │  2 │  3 │  4 │                     │ 254 │ 255 │
 └────┴────┴────┴────┴────┴ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┴─────┴─────┘
  4KB  4KB  4KB  4KB  4KB                         4KB   4KB
 
 Each entry: one 4KB block, one VSF document
 Write position: generation % N
 Wraps: after N writes, overwrites oldest entry
-Binary search: 16 reads to find newest (log2 65536 = 16)
+Binary search: 8 reads to find newest (log2 256 = 8)
+```
+
+**N is per device.** It is recorded as an exponent in the root entry
+(`ring`, see Root entry format), chosen at genesis, the same at every
+residence.
+
+```
+The Pro (UFS, managed flash):   N = 2^8
+  Only the last K generations are restorable (the rollback fence,
+  VAULT.md), so a longer ring buys no history.
+  Managed flash levels itself underneath.
+  2^8 already outlasts the device (The wear tree, below).
+  65536 was weighed and dropped (owner, 2026-12-10).
+
+Raw NAND:                       N chosen from the erase block at genesis
+  A residence is a whole number of erase blocks.
+  Example: 4MB erase blocks, 4KB pages → 2^10 or more.
+  No such target exists yet: erase-block size, bad blocks and ECC
+  are unmeasured.
 ```
 
 ---
@@ -80,15 +104,27 @@ SD:  block N = sector N×8 thru N×8+7 (8 × 512-byte sectors)
 Same block numbers, same layout, same code path.
 ```
 
+On a device with one medium (the Pixel: UFS only, BOOT.md "Mirror
+Media") the two copies are the two halves of the ferros partition,
+and the same rule holds between them:
+
+```
+Block p of half 0  ↔  block p of half 1
+
+Same block numbers within each half, same layout, same code path.
+```
+
 ---
 
 ## GPT Partition Type
 
-ferros uses a single GPT partition per device. All internal
-structure — seed, stem, spine, state, ledger, tract — lives at
-fixed block offsets within that one partition. No sub-partitions,
-no filesystem, no allocation table. Just hardcoded power-of-two-
-aligned geometry from byte zero of the partition.
+ferros uses a single GPT partition per device. It is two halves of
+equal length, the length read from the GPT at boot. Each half starts
+with its copy of the root ring; the rest of each half is the tract.
+Nothing else sits at a fixed offset: no sub-partitions, no filesystem,
+no allocation table, no stem, no state ring, no ledger ring, no
+region of any preset size. The seed is not in the partition; it is
+in the device's boot slots.
 
 The partition type GUID is deterministic: BLAKE3("ferros")
 truncated to 128 bits.
@@ -113,31 +149,60 @@ at partition creation time — standard GPT behavior.
 
 ## Partition Layout
 
-All offsets are in 4KB blocks. All boundaries are power-of-two
-aligned. All copies are >256 blocks (1MB) apart.
+One fixed-size thing: the seed. The rest is all field.
 
 ```
-Block range             Size     Purpose
-────────────────────────────────────────────────────────
-G#000 - G#3FF           4MB      Reserved (ABL, GPT)
-G#400 - G#403           16KB     Seed copy A
-G#800 - G#803           16KB     Seed copy B (4MB from A)
-G#C00 - G#CFF           1MB      Stem (kernel ring, 256 entries)
-G#2000 - G#11FFF        256MB    Spine (vault root ring, 65536 entries)
-G#40000 - G#7FFFF       1GB      State ring (running procs, caps, display)
-G#80000 - G#BFFFF       1GB      Ledger ring (categorized events)
-G#C0000+                ~230GB   Tract (vault objects, plow-managed)
+Boot slots (the device's own A/B):
+  slot a      the seed            one copy
+  slot b      the seed            one copy
+  Two independent copies. The bootloader verifies the slot it boots.
+  Not the vault's mirror. See SEED.md.
 
-SD card: identical layout, identical block numbers.
-No seed copies on SD (seed is in ABL boot partition).
+The ferros partition, two halves of equal length (from the GPT at boot):
+
+  half 0                                    half 1
+┌───────────┬────────────────────────┐    ┌───────────┬────────────────────────┐
+│ root ring │         tract          │    │ root ring │         tract          │
+│  copy 0   │                        │    │  copy 1   │                        │
+└───────────┴────────────────────────┘    └───────────┴────────────────────────┘
+ board value  the rest of the half         board value  the rest of the half
+
+Root ring:  an append ring, the same size in each half, a board value
+            the seed is built with (see The root ring).
+Tract:      tract position p is block p of each half.
+            Every committed block is on both halves, write-verified
+            (see Mirror Protocol).
 ```
 
-Each kernel/seed copy includes its VSF signature document:
+What used to have a place of its own is tract content now, found
+from the spine like everything else:
+
+```
+The spine          a residence in the tract's own clean space, named by
+                   the newest root entry (see Migrating Rings)
+The kernel         two kept, the active one and the one before, ordinary
+                   extents; their block runs in the spine entry
+State              cap tables, process snapshots, display state:
+                   vault objects under the HAMT root
+The ledger         ledger values; the flash log's lines among them
+The kernel's own   its names (init, sealed, capsules, its scopes) are
+store              domains of the one vault
+RAW clips          extents in the tract
+```
+
+No stem at a fixed block, no state ring, no ledger ring, no separate
+kernel vault, no flash-log ring, no clips area.
+
+SD card: no target with a second medium exists today (the FP5 is
+dropped), and this layout is not specified for one.
+
+The seed carries its VSF signature document:
 ```
 [binary: N bytes, 4KB-aligned]
 [VSF signature: hp + ge + ke + u (see SEED.md)]
 [padding to 4KB alignment]
 ```
+The kernel's hash and signature are in the spine entry that names it.
 
 ---
 
@@ -160,10 +225,22 @@ RÅ<hp(entry_hash)>
   [ledger_head(hp{hash})]            ledger chain head provenance
   [kernel_hash(hb{hash})]            kernel rolling hash (BLAKE3)
   [kernel_sig(ge{sig})]              kernel Ed25519 signature
+  [the kernel's block runs]          (start, count) pairs in the tract,
+                                     as an extent leaf's (VAULT.md "Extent")
   [eagle_time(ei{t})]                physics-bounded timestamp
 
 Remainder of 4KB block: zeroed (reserved for future fields)
 ```
+
+**The kernel lives in the vault** (owner, 2026-12-10). The entry carries
+the kernel's block runs beside `kernel_hash` and `kernel_sig`, so the
+seed reads root ring, spine, kernel and walks no index. The kernel is
+an ordinary extent: the reap moves it like any other value, and the
+commit that moves it writes the new runs. Two kernels are kept, the
+active one and the one before, and the entry names both, each with its
+hash, its signature and its runs (see Two Kernels). The field names for
+the runs and for the second kernel are not fixed yet (ONE-VAULT.md,
+"Open, the owner's").
 
 **Heartbeat generations.** A heartbeat is an entry that re-asserts the
 head's state — same root, same reap, same geometry — under a new
@@ -217,7 +294,7 @@ O(log2 N) reads.
 ```
 Finding the most recent valid entry:
 
-  The ring has N = 2^k entries (k=16 for N=65536).
+  The ring has N = 2^r entries (r = 8 on the Pro).
   Generations increase monotonically and wrap: the ring always
   contains entries spanning a range of N consecutive generations
   (or fewer if < N writes have occurred).
@@ -233,9 +310,9 @@ Algorithm:
   4. Subdivide that half, repeat
   5. After log2(N) reads: found the newest entry
 
-  N = 65536 → 16 reads to find newest entry
-  Each read: one 4KB block from UFS or SD
-  Total boot I/O for vault scan: 16 × 4KB = 64KB
+  N = 2^8 → 8 reads to find newest entry
+  Each read: one 4KB block
+  Total boot I/O for the spine scan: 8 × 4KB = 32KB
 
 Validation at each read:
   VsfType::hp(BLAKE3, entry_hash) valid?
@@ -264,6 +341,8 @@ Edge cases:
     prev_hash chain finds previous valid entry
 ```
 
+The root ring is searched the same way (see The root ring).
+
 ---
 
 ## DISCARD Strategy
@@ -276,30 +355,40 @@ FTL "this region is no longer in use, you can reclaim it."
 UFS erase block: 4MB (1 allocation unit = 1 segment)
 SD erase:        FTL handles it (ERASE_BLK_EN=1)
 
-Vault root ring: 256MB = 64 × 4MB erase blocks
+No ring has a region of its own to discard: a spine residence is
+tract space, and a retired residence goes back to the tract as
+clean space.
 
 DISCARD pattern:
-  As the ring wraps past each 4MB-aligned boundary:
-    DISCARD the 4MB region that was just fully overwritten
+  As the reap retires tract space past each 4MB-aligned boundary:
+    DISCARD the 4MB span the retirement completed, on both halves
     FTL reclaims the underlying NAND pages
     Always 4MB-aligned to match UFS erase blocks
 
-  No DISCARD during normal writes — only on wrap boundaries
-  Sequential overwrites within each 4MB segment are FTL-optimal
+  No DISCARD during normal writes — only on spans wholly retired
+  Sequential appends within each 4MB segment are FTL-optimal
+
+Not built: nothing issues DISCARD today. It follows the first
+genesis (ONE-VAULT.md).
 ```
 
 ---
 
 ## Mirror Protocol
 
-Both UFS and SD carry identical vault root rings at identical
-block addresses. Mirroring provides redundancy: either device
-alone contains the complete boot state.
+Both copies carry identical rings and identical tract blocks at
+identical block addresses: UFS and SD where a device has two media,
+the partition's two halves where it has one (the Pixel). The root
+ring is mirrored the same way, one copy at the start of each half.
+Mirroring provides redundancy: either copy alone contains the
+complete boot state. Below, "UFS" is the first copy and "SD" the
+second.
 
 ```
 Write protocol (write-verify-then-mirror):
   1. Construct new VSF entry (generation N+1)
   2. Write to UFS at block (ring_base + generation % ring_size)
+     ring_base = the spine's current residence
   3. Read back from UFS, BLAKE3 verify
   4. If verify fails → retry or mark UFS position bad, do not proceed
   5. UFS verified → write to SD at same block address
@@ -330,52 +419,63 @@ Resync protocol (after boot):
 Device replacement:
   Remove SD → system runs on UFS only
   Insert new SD → full ring copy from UFS, then normal mirror
-  UFS dies → boot from SD, buy new phone, SD has everything
+  UFS dies → boot from SD, buy new device, SD has everything
 ```
+
+RAW clips are the one exception to the mirror: one copy, split across
+both halves, no read-back (ONE-VAULT.md section 2).
 
 ---
 
-## Dual-Slot (A/B)
+## Two Kernels (A/B in the vault)
 
-Two independent boot paths, like Android A/B but for the vault root.
-Each slot points to a different kernel+state combination.
+The boot slots hold the seed, not the kernel (SEED.md). The kernel's
+A/B lives in the vault: two kernels are kept, the active one and the
+one before.
 
 ```
-Slot A: current production state
-Slot B: update staging area
-
 Kernel update flow:
-  1. Write new kernel to slot B's block range
-  2. Write-verify on UFS
-  3. Write-verify on SD
-  4. Write new vault root entry pointing to slot B state
-  5. Write-verify vault root on both media
-  6. Mark slot B as active
-  7. Reboot → seed loads slot B kernel
-  8. If boot succeeds: slot B becomes new production
-  9. If boot fails: fall back to slot A (previous state)
+  0. Write the new kernel into the tract as an extent
+     (write-verify-then-mirror, like every value)
+  1. Commit a spine entry naming it as the active kernel and the
+     kernel that was active as the one before; the "try once" flag
+     is set for the new one
+  2. Restart → a jump to the seed (SEED.md)
+  3. The seed finds the active kernel marked "try once" and unproven:
+     it clears the flag (the seed's one write), then jumps to it
+  4. The kernel proves itself: it stays the active kernel
+  5. It never proves itself: at the next start the seed finds the flag
+     already cleared and no proof, does not try it again, and starts
+     the kernel before
 
-Slot metadata in vault root entry:
-  VsfType::d("active_slot")  → VsfType::u(0 or 1)    A or B
+A kernel update is a vault write. The bootloader and the boot slots
+are not involved. Only a seed update touches the boot slots.
+
+Slot metadata in the spine entry:
+  VsfType::d("active_slot")  → VsfType::u(0 or 1)    which of the two is active
 ```
+
+Where the "try once" flag lives, how the seed's write of it is made
+safe, and what records a kernel's proof are not designed
+(ONE-VAULT.md, "Open, the owner's").
 
 ---
 
-## Migrating Rings (dumb-flash profile)
+## Migrating Rings
 
-Everything above assumes the ring's location is fixed, which is free on managed
-flash: an FTL remaps logical blocks to physical cells, so a fixed logical region
-does not pin physical silicon and the device wear-levels globally underneath us.
-On RAW NAND — no FTL, cells are addresses — a fixed ring region is the one place
-in the design where wear concentrates. This profile removes it with one more
-level of the same idea: a ring that records where the ring is.
+A fixed ring region is the one place in a design like this where wear
+concentrates: on RAW NAND — no FTL, cells are addresses — a fixed
+region pins physical silicon. And a fixed region is a preset size on
+storage, which the founding rule forbids. So the spine has no fixed
+place on any device. One more level of the same idea removes it: a
+ring that records where the ring is.
 
 ### The wear tree
 
 ```
-Level 0   root ring     4 slots, fixed        written once per MIGRATION
-Level 1   spine ring    N slots, migrating    written once per COMMIT
-Level 2   tract         rest of device        written once per LAP (reap)
+Level 0   root ring     per-board size, start of each half   appended once per MIGRATION
+Level 1   spine ring    N = 2^r slots, residence in tract    written once per COMMIT
+Level 2   tract         rest of each half                    written once per LAP (reap)
 ```
 
 Each level writes ~1/(slots × residency) as often as the level below, so the
@@ -387,12 +487,14 @@ Fixed residency R rotations per residence, then migrate:
 
   spine slot wear per residence:  R          ≤ P/E
   root writes:                    rotations / R
-  root budget (4 slots):          4 × P/E migrations
+  root budget (S entries a lap):  S × P/E migrations
 
-  total commits ≤ 4 × P/E × R × N,  R ≤ P/E
-                ≤ 4 × N × P/E²
+  total commits ≤ S × P/E × R × N,  R ≤ P/E
+                ≤ S × N × P/E²
 
-  N = 65536, P/E = 3000:  ~2.4 × 10¹² commits — 75,000 years at 1/second.
+  S = 4, N = 2^8, P/E = 3000:  ~9.2 × 10⁹ commits — about 290 years at 1/second.
+  (S = 4 is the count the fixed four slots had; a root ring of two
+   erase blocks holds more.)
 ```
 
 NOT geometric residency (1 rotation, then 2, then 4… to save root writes):
@@ -400,15 +502,66 @@ that schedule makes residence k absorb 2^k rotations, slamming the final
 residence into the cell limit at 2^log2(P/E) total rotations — it recreates the
 hotspot at the end of the sequence. Fixed residency at R ≈ P/E is strictly
 better; the squaring already ends the conversation, and the root ring's own
-4-slot rotation cubes it if anyone ever asks.
+rotation cubes it if anyone ever asks.
+
+### The root ring
+
+The root ring is the one structure in the partition with a known
+place: the start of each half. It is mirrored, one copy a half. It is
+an append ring of per-board size, not four fixed 4KB slots (owner,
+2026-12-10: "assume we have fixed NAND please").
+
+```
+One copy (two erase blocks, the least a copy may be):
+
+  erase block 0                        erase block 1
+┌────┬────┬────┬────┬ ─ ─ ┬────┐     ┌────┬────┬────┬────┬ ─ ─ ┬────┐
+│ g  │g+1 │g+2 │    │     │    │     │    │    │    │    │     │    │
+└────┴────┴────┴────┴ ─ ─ ┴────┘     └────┴────┴────┴────┴ ─ ─ ┴────┘
+  appended page after page              erased, waiting
+
+Size:     at least two erase blocks a copy; a board value
+Write:    each entry is appended to the next page of an erased block
+Full:     when a block fills, writing moves to the other block and
+          the first is erased
+Always:   one block holds the newest entry intact
+Find:     the newest entry by the same binary search the spine uses
+          (an erased page is empty, and empty sorts below every
+          valid generation)
+```
+
+Why not four fixed slots:
+
+```
+Raw NAND cannot rewrite a page in place.
+Four adjacent 4KB slots share one erase block: rewriting one erases
+  the newest valid entry with it.
+The same cells would take every erase.
+A fixed address that goes bad cannot be remapped.
+```
+
+The ring's size is a board value the seed is built with: the seed must
+know it before it reads anything. On managed flash (the Pro) the
+smallest size serves.
+
+Only the newest root entry points at the live spine. The older entries
+are not copies of it and are not a fallback.
+
+Losing both copies of the root ring is not losing the vault. Spine
+entries describe themselves, so a tool or the kernel can find the
+newest by reading the whole tract: the recovery scan. It is the
+backstop, and it stays out of the seed.
+
+Raw NAND's erase-block size, bad blocks and ECC are unmeasured: no
+such target exists yet.
 
 ### Root entry format
 
 ```
 RÅ<hp(entry_hash)>
-  [gen(u{root_generation})]        EWE, monotonic, slot = gen & 3
+  [gen(u{root_generation})]        EWE, monotonic, appended in order
   [prev(hp{hash})]                 previous root entry's body hash
-  [ring(u{log2})]                  spine ring exponent
+  [ring(u{log2})]                  spine ring exponent, per device
   [at(u{block})]                   CURRENT spine residence base
   [was(u{block})]                  PREVIOUS spine residence base
   [since(u{generation})]           spine generation at arrival (residency counter)
@@ -421,17 +574,22 @@ Migrate when that reaches R.
 ### Migration ordering (the A/B pattern)
 
 ```
-1. Zero the next residence (it may hold a retired ring's stale entries).
-2. Append a root entry: at = new base, was = old base, since = head.gen + 1.
-3. Spine commits continue at the new base — prev_hash chains straight across
+At arrival in a residence, the next one is reserved from the tract's
+clean space. So when the time comes:
+
+0. Zero the next residence (already reserved; it is clean tract space
+   and may hold stale blocks).
+1. Append a root entry: at = new base, was = old base, since = head.gen + 1.
+2. Spine commits continue at the new base — prev_hash chains straight across
    the migration; the generation sequence never breaks.
-4. The old residence is reclaimable after the first commit verifies at the
-   new base.
+3. After the first commit verifies at the new base: the old residence
+   goes back to the tract as clean space, and the residence after this
+   one is reserved.
 
 Boot: newest valid root entry → scan spine at `at`; nothing valid there →
 scan `was`. Crash at any step lands in exactly one of those two scans:
-  before 2:  root points at old residence — intact, nothing lost
-  after 2, before any new commit:  `at` is empty → fall back to `was`
+  before 1:  root points at old residence — intact, nothing lost
+  after 1, before any new commit:  `at` is empty → fall back to `was`
   after first new commit:  `at` has the head
 No torn state is representable. Same classification machinery, same seal
 rule, no new verification path.
@@ -439,46 +597,55 @@ rule, no new verification path.
 
 ### Residence pool
 
-v1: a dedicated band of M residences directly after the root ring —
-`[root: 4][band: M × N][tract]` — keeping tract-relative lbas stable forever.
-Balance arithmetic: perfect spine/tract wear parity wants M × N ≈ tract/3
-(commits carry ~3 tract blocks each); smaller bands are still an absolute
-budget of M × N × P/E commits, which at M = 16 is a century of 1Hz commits.
+Residences come from the tract's own clean space, and retired
+residences go back to the tract as clean space — one wear pool, the
+whole device, spine included. E[writes(p1)] = E[writes(p2)] over every
+block of the medium. There is no dedicated band (owner, 2026-12-10;
+this was the "endgame" here, deferred until a raw-NAND target, and is
+now the only form).
 
-Endgame: residences allocated from the tract's own clean space via the reap,
-and retired residences handed back as clean tract space — one wear pool, the
-whole device, spine included. E[writes(p1)] = E[writes(p2)] over every block
-of the medium. This couples ring allocation to VAULT.md's reap and is
-deliberately deferred until the raw-NAND target is real.
+```
+A residence:   N = 2^r contiguous tract blocks, on both halves
+               raw NAND: a whole number of erase blocks
+Reserved:      the NEXT residence, at the moment the spine arrives
+               in the current one
+Why ahead:     a migration is never refused for want of a clean run
+Retired:       back to the tract as clean space
+```
 
-### Host / managed-flash profile
+This couples ring allocation to VAULT.md's plow and reap. How the
+reservation is recorded, and what the reap does when it reaches a
+residence, are not designed (ONE-VAULT.md, "Open, the owner's").
 
-The degenerate case: spine fixed at block 0, R = ∞, no root ring. Existing
-vaults ARE this profile and remain valid; bootstrap distinguishes the layouts
-by schema at block 0 (root entry vs spine entry) — self-describing, no flag,
-no superblock.
+### Host profile
+
+manifestus on a host file (Photon's kete, Cairn) is the degenerate
+case: spine fixed at block 0, R = ∞, no root ring. Those vaults remain
+valid; bootstrap distinguishes the layouts by schema at block 0 (root
+entry vs spine entry) — self-describing, no flag, no superblock.
+A ferros device's vault is never this profile.
 
 ---
 
 ## Wear Distribution
 
 ```
-Ring of 65536 entries, power of two
+Within a residence: ring of N = 2^r entries
 Write rotation: strict generation order, (generation % N)
 Each position: written exactly once per N writes
-Wear: perfectly uniform across the ring
+Wear: perfectly uniform across the residence
 
-At 1 write per second (aggressive):
-  65536 seconds = ~18 hours per full rotation
-  UFS rated 3000+ P/E cycles
-  3000 × 18 hours = 54,000 hours = ~6 years
-  SD rated 500+ P/E cycles
-  500 × 18 hours = 9,000 hours = ~1 year
+After R rotations the spine moves to the next residence, and the old
+one is tract space again. No block is the spine's for longer than
+R × N commits.
+
+The Pro, N = 2^8, at 1 write per second (aggressive):
+  256 seconds per full rotation
+  On managed flash the controller levels underneath as well
+  Total budget: the wear tree's S × N × P/E² (above)
 
 At 1 write per boot (typical):
-  65536 boots per full rotation
-  UFS: 3000 × 65536 = 196M boots — effectively unlimited
-  SD: 500 × 65536 = 32M boots — effectively unlimited
+  256 boots per full rotation — effectively unlimited
 ```
 
 ---
@@ -487,13 +654,13 @@ At 1 write per boot (typical):
 
 ```
 SEED.md:
-  Seed verifies kernel → jumps
-  Kernel scans spine on boot
-  Spine is the FIRST thing the bootloader reads
+  Seed reads root ring → spine → kernel, verifies kernel → jumps
+  Kernel scans root ring and spine on boot
+  The root ring is the FIRST thing the seed reads
 
 BOOT.md:
-  Stage 2 of kernel boot = spine scan
-  Genesis boot creates the initial ring
+  Stage 2 of kernel boot = root ring read + spine scan
+  Genesis creates the root ring, the first residence and the tract
 
 HAMT.md:
   Spine entry.hamt_root → HAMT root node (hash, lba)
@@ -502,7 +669,7 @@ HAMT.md:
 
 VAULT.md:
   Spine is the entry point into the vault
-  Spine entry holds HAMT root + plow position + ledger head
+  Spine entry holds HAMT root + plow position + ledger head + the kernel
   Tract is the physical storage, plow-managed
   Everything in the vault is reachable from the spine
 
@@ -512,8 +679,11 @@ LEDGER.md:
 
 SECURITY_CHAIN.md:
   Seed → kernel → spine: the trust chain
-  Spine entries contain kernel hash + signature
+  Spine entries contain kernel hash + signature + block runs
   Each generation proves the kernel that wrote it was authentic
+
+ONE-VAULT.md:
+  The plan from what is built to this layout, and what is still open
 ```
 
 ---
@@ -526,7 +696,7 @@ Theorem VaultRoot_FindNewest:
     binary_search(ring) → entry with highest valid generation
     in exactly k reads (one per binary search level)
     O(log2 N) deterministic
-    k=16 for N=65536: 16 reads, 64KB I/O
+    k=8 for N=256: 8 reads, 32KB I/O
 
 Theorem VaultRoot_KillswitchReady:
   ∀ kill instant t:

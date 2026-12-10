@@ -2,6 +2,7 @@
 **Version:** 0.0  
 **Author:** Nick Spiker  
 **Principle:** The address space is the index. The tree is arithmetic.
+**Revised 2026-12-10** (owner: "do the rewrite to match"): where the root space is, and the open questions answered. The arithmetic is unchanged.
 
 ---
 
@@ -19,6 +20,12 @@ Point to: current state in ferros_vault
 Nothing else. Vault root does not store objects, enforce
 capabilities, manage namespaces, or know what a boot snapshot
 contains. It finds the most recent valid one. That is all.
+
+The root space is the spine's current residence (RING.md). It has no
+fixed place on storage: the residence is a run of the tract's own
+clean space, and the newest entry of the root ring names it. Within a
+residence everything below holds as written. The root ring itself is
+searched by the same arithmetic.
 
 ---
 
@@ -285,26 +292,26 @@ Theorem VaultRoot_GenerationIntegrity:
 
 ---
 
-## Open Questions
+## Open Questions, Answered (2026-12-10)
 
 ```
-1. N (number of blocks in root space)
-   Determines: tree depth, boot read count, rotation period
-   Constraint: power of two, fits wear budget
-   Candidate: 4MB / 4KB = 1024 blocks, log_2(1024) = 10 reads
-   Decision: pending hardware target
+0. N (number of blocks in root space)
+   Per device, a power of two, recorded as an exponent in the root
+   entry and chosen at genesis.
+   The Pro (UFS, managed flash): 2^8, log_2 = 8 reads.
+   Raw NAND: chosen from the erase block, a residence being a whole
+   number of erase blocks (4MB / 4KB = 1024 blocks or more).
+   No raw-NAND target exists yet.
 
-2. Representative block selection per half
-   During traversal: which block in each half do we read?
-   Options: midpoint, first block, last block, fixed offset
-   Must be: deterministic, same answer every boot
-   Decision: pending
+1. Representative block selection per half
+   The ring's own search, as the engine does it
+   (RING.md "Binary Search"). Deterministic, same answer every boot.
 
-3. Mirror interaction
-   Both devices have independent root spaces
-   Higher valid generation wins
-   Sync protocol: after successful boot, resync lower device
-   Formal spec: pending
+2. Mirror interaction
+   Both copies have their own root space at the same block addresses.
+   Higher valid generation wins.
+   After boot the lower copy is resynced from the higher
+   (RING.md "Mirror Protocol").
 ```
 
 ---

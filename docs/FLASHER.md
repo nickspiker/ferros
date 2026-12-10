@@ -465,14 +465,14 @@ Ways out, each his to choose:
 - **The switch and the attest screen's words (built 2026-12-04, payloads/map, payloads/ahau, ferros_lang):** the Security page's "allow unlocking" checkbox under attest at boot reads the flag thru op 23, and a tap asks for the approve with the other value, either way (the kernel applies it itself, so nothing is held for the map to take); under it "asks for an approve on the attest screen", then the guide's note: "off, this device's bootloader cannot be unlocked by anyone, including you; on, fastboot flashing unlock is allowed and erases the device". While op 23 has no answer the row reads "allow unlocking: not read yet" and takes no tap; the page follows op 23 at the map's wakes, so the new value shows once the kernel has written it. The attest screen says "Approve: allow unlocking on." with "fastboot flashing unlock is then allowed, and it erases this device.", or "Approve: allow unlocking off." with "This device's bootloader then cannot be unlocked by anyone, including you." (ahau `approve_words`; until then kind 13 fell to developer mode's words). All sixteen languages. Seen on the Pro 2026-12-04: the page draws the row, unread, as its running kernel predated frp.rs (op 23 answered nothing, `diag frp` unknown); a real flag read, the tap and its approve are not yet seen on a device.
 - **Decided (owner, 2026-11-24: "Sure!"):** keep ferros's device-only secret (the salt of the device-class keys) in the small userdata partition the carve leaves. The bootloader's unlock erases userdata, so an unlock becomes the key shred by the bootloader's own hand ("Claude memories/feedback_no_needless_writes.md": destroying data is destroying its keys), and the device-class data a thief would read after unlocking is noise.
 
-### (c) Kernel updates thru the vault's kernel ring
+### (c) Kernel updates as vault writes
 
-With ONE-VAULT.md the boot slots hold the seed, not the kernel, and a kernel update is a vault write; the bootloader and AVB are no longer involved. It needs:
-- ONE-VAULT decision 0 (the kernel's runs in the spine entry beside `kernel_hash` and `kernel_sig`) and the migrating spine with its root ring;
-- the seed booting from the boot partition (bare, as above), reading the root ring and the spine, checking the kernel against the ferros key, jumping;
-- kernel A/B by `active_slot` in the spine entry, with a fallback when the new kernel does not mark itself good;
+With ONE-VAULT.md (decided by the owner 2026-12-10; nothing built) the boot slots hold the seed, not the kernel, and a kernel update is a vault write; the bootloader and AVB are no longer involved. The specs are SEED.md and RING.md ("Two Kernels"). It needs:
+- the kernel's runs in the spine entry beside `kernel_hash` and `kernel_sig`, and the migrating spine with its root ring;
+- the seed booting from the boot partition (bare, as above: on production the boot image is the seed alone, signed with the owner's AVB key), reading the root ring and the spine, checking the kernel against the ferros key, jumping;
+- two kernels kept in the vault, the active one and the one before, with the fallback: the seed clears a "try once" flag before it jumps to a kernel that has not proven itself, and a kernel that never proves itself is not tried again (where the flag lives is open, ONE-VAULT.md);
 - a kernel rollback floor kept in the spine (the seed refuses a kernel below it), since AVB's index no longer covers the kernel;
-- (a) still for the seed itself, which changes rarely.
+- (a) still for the seed itself, which changes rarely: one slot written and verified, then the other.
 
 ## Re-lock: what it needs
 

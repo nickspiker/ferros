@@ -173,15 +173,17 @@ Stage 0: Hardware Init (EL2/EL1, no allocator)
   - Log: "ferros v{version}"
   ↓
 Stage 1: Storage Init (per target)
-  - Pixel 8: UFS — verify HCE=1, HCS link up (ABL left it running), set up UTRD list, NOP OUT ping
+  - Pixel 8: UFS — ABL leaves the flash powered off; the seed brings the link up cold to read the kernel (SEED.md), set up UTRD list, NOP OUT ping
   - M1: NVMe via ANS2 (future — bring-up uses USB only, no persistent storage yet)
   - [FP5 legacy, dropped: SDC2 clocks, RPMh LDO, SDHCI/SD probe]
   ↓
 Stage 2: Spine Scan
-  - Read spine (vault root ring) from primary storage
+  - Read the root ring at the start of a half: the newest valid entry names the spine's residence (RING.md)
+  - Read spine (vault root ring) at that residence
   - Binary search for highest valid generation (BLAKE3 verified)
-  - If primary spine corrupt → fall back to mirror medium (see Mirror Media below)
-  - If all copies corrupt → genesis boot (first boot ever)
+  - If a copy is corrupt → fall back to the other copy (see Mirror Media below)
+  - The seed made the same reads to find this kernel, so a kernel that runs has a spine to find
+  - Both root ring copies lost → the recovery scan (RING.md "The root ring")
   - Extract: HAMT root (hash, lba), plow position, ledger head
   ↓
 Stage 3: PAC Key Init
@@ -235,7 +237,8 @@ What the second medium is depends on the hardware:
 
 ```
 FP5 (dropped):  UFS primary + SD card mirror        [the original design; SD code is legacy]
-Pixel 8:        UFS only — no SD slot.               Mirror = second copy on UFS (placement-diverse)
+Pixel 8:        UFS only — no SD slot.               Mirror = the ferros partition's two halves (placement-diverse):
+                                                     block p of half 0 and block p of half 1 (RING.md "Partition Layout")
                 + generation ring depth + off-device (custodian Shamir / NFC anchor, future)
 M1:             ferros partition (disk0s9) only.     Same single-device reality as Pixel.
 ```
@@ -247,7 +250,17 @@ On single-device targets the two on-device copies do not protect against whole-d
 ## Dual Boot (Pixel 8): mirrored ferros slots + Android chainload
 
 Decision (2026-08-14): **both boot slots are ferros. Android is a payload, not a peer.**
-`boot_a` = `boot_b` = identical ferros seed+kernel image.
+`boot_a` and `boot_b` each hold the ferros seed.
+
+### The slots hold the seed, the kernel lives in the vault (decided 2026-12-10; not built)
+
+The owner, 2026-12-10: "the priority is the seed. Open questions for me so we can get that built. Everything rests on that." The specs are SEED.md, RING.md and VAULT.md; the plan and what is still open are in ONE-VAULT.md. For this document it means:
+- **The two boot slots are the seed's two copies**, independent, each verified by the bootloader when it boots it. On production the boot image is the seed alone, signed with the owner's AVB key; the hv is a development thing. Not yet measured: whether the bootloader falls back when a slot marked good fails verification (the fallback measured below, 2026-10-28, is from a slot that hangs before it is marked).
+- **The kernel is read from the vault by the seed** on every boot, by its block runs in the newest spine entry. Two kernels are kept, the active one and the one before.
+- **A kernel update is a vault write.** Only a seed update touches the boot slots: one slot written and verified, then the other.
+- **A bad kernel:** the seed clears a "try once" flag before it jumps to a kernel that has not proven itself; a kernel that never proves itself is not tried again, and the seed starts the kernel before.
+- **A restart is a jump to the seed**, which verifies the kernel from the vault every time.
+- **What is built below is not this yet.** "A/B updates", "The slot proves itself" and "The kernel's own kept copy" describe today's code, where a boot slot holds the kernel: the boot-slot writer is what a seed update needs, the slot's proving is the nearest thing built to a kernel proving itself (what proves a kernel in the vault is open, ONE-VAULT.md), and the restart from the kept copy is not the jump to the seed. They stay as the record of what runs until the seed does.
 A=Android/B=ferros is rejected — it spends the slot mirror on the wrong thing (one corrupt ferros slot would "fall back" to Android, i.e. ferros redundancy zero).
 
 ```
@@ -260,7 +273,7 @@ ABL (Google's, immovable)
 
 ### Slot mirroring
 
-- Identical seed+kernel image flashed to both slots.
+- The seed flashed to both slots (as built today the slots carry the kernel; see above).
 - ABL's A/B rollback (observed working) = hardware-enforced fallback between our two copies — write-verify-then-mirror implemented by the bootloader itself.
 - Slot updates follow the vault protocol literally: write slot B, verify, only then slot A. Never both dirty at once.
 
@@ -350,8 +363,8 @@ How a boot goes:
 The owner, 2026-11-24: "Default pure ferros, we do not support Android dual boot. Period. This will be the first legit production build and deploy." And: "if they want to enable the development gate that lets them run Android and build it themselves, they can but we do not host built OS images that run Android in any way."
 - A production build has no way into Android or its recovery: the hv's gate honours neither ANDROID_ONCE nor RECOVERY_ONCE (ferros, or fastboot with no ferros packed); the kernel's ANDROID_ONCE writer (platform::android_once), the boot-time Android branch, the Start into launch, the Android launch and the recovery "yes" are compiled out (`cfg(ferros_production)`), so a production path that still reached them would not compile.
 - The Android code below stays in the source, behind the development build, for people who build it themselves.
-- The hosted image is proposed bare (ferros alone with its AVB footer, no hv, no Linux Image): docs/FLASHER.md "Production images".
-- Updating a locked phone (the in-ferros A/B updater, "Allow unlocking" in Security, kernel updates thru the vault's kernel ring) is designed in docs/FLASHER.md "Updating while locked", for the owner.
+- The hosted image is bare (no hv, no Linux Image): docs/FLASHER.md "Production images". Decided 2026-12-10: on production the boot image is the seed alone, signed with the owner's AVB key; until the seed is built it is the kernel with its AVB footer.
+- Updating a locked phone (the in-ferros A/B updater, "Allow unlocking" in Security, kernel updates as vault writes) is designed in docs/FLASHER.md "Updating while locked", for the owner.
 
 ### Android only by the identity's choice (decided 2026-11-21; development builds only since 2026-11-24)
 
@@ -482,19 +495,23 @@ What remains, in order of cost: (1) **signed and unlocked** — images signed wi
 ## Genesis Boot (First Boot Ever)
 
 ```
-No spine exists on any medium:
-  1. Format spine on primary storage (write ring header + generation 0)
+No root ring entry and no spine exist on any medium:
+  1. Write root entry 0 to the root ring: the spine's first residence,
+     a run of the tract's clean space; reserve the next residence
   2. Write second copy per Mirror Media table
   3. Generate root capability (BLAKE3 of TRNG seed)
   4. Write genesis spine entry:
      - generation: 0
      - HAMT root: nil
-     - plow: G#C0000 (tract start)
+     - plow: the tract's start, as the engine sets it at genesis
      - prev_hash: hp(BLAKE3, [0; 32])
+     - the kernel: its hash, signature and block runs
   5. Derive initial kernel caps from root cap
   6. Continue to Stage 5 (USB init)
   7. System is bootable, state will accumulate
 ```
+
+The seed finds the kernel thru the vault, so the vault and a kernel in it must exist before the first boot thru the seed. Who writes the first genesis is open (ONE-VAULT.md, "Open, the owner's"). The Pro starts from a fresh genesis: no old layout is migrated (owner, 2026-12-10).
 
 ---
 
@@ -525,6 +542,9 @@ A boot that dies between the UFS link and the ira is covered by the glass consol
 ```
 Cold boot (power cycle):
   Seed runs → kernel loads fresh → full Stage 0-8
+
+Restart (decided 2026-12-10; not built):
+  A jump to the seed → the seed verifies the kernel from the vault → full Stage 0-8
 
 Hot reload (ferros-bridge reload — works on any target with live USB):
   Kernel receives new binary over USB PT
@@ -575,7 +595,7 @@ Watchdog: Tensor G3 hardware watchdog fires at ~60s — kernel must pet it befor
 Spine corrupt on primary:
   → Fall back to mirror copy (per Mirror Media table)
   → If mirror valid, restore from it, repair primary
-  → If all copies corrupt, genesis boot
+  → If both root ring copies are lost, the recovery scan (RING.md "The root ring")
 
 Spine generation mismatch between copies:
   → Use higher generation (more recent)
@@ -597,7 +617,7 @@ Process snapshot corrupt:
   → Corrupt process must be restarted manually
 
 Boot slot corrupt (Pixel 8):
-  → ABL marks slot failed, falls back to the other (identical ferros) slot
+  → ABL marks slot failed, falls back to the other slot (the seed's other copy)
   → Recovered slot re-flashed from the good one at next ferros boot (future)
 ```
 
@@ -626,7 +646,7 @@ Validated and closed: mkimg LZ4, pad/image_size, entry guard, cluster watchdog d
 
 ```
 SEED.md:        Seed verifies kernel, jumps to Stage 0
-RING.md:        Ring format, generation numbering, spine/stem entries
+RING.md:        Ring format, generation numbering, root ring and spine entries, partition layout
 VAULT.md:       Persistent object store: tract, plow, HAMT, spine (manifestus engine)
 LEDGER.md:      Pre-boot buffer format, ledger server bootstrap
 KERNEL.md:      Running kernel responsibilities (post-boot)

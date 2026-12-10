@@ -2,6 +2,7 @@
 **Version:** Zilor (2)
 **Author:** Nick Spiker
 **Principle:** Everything that persists lives in the vault. VSF is the format. The spine is the only way in.
+**Revised 2026-12-10** (owner: "do the rewrite to match"): the one-vault layout. The partition is two halves, each a root ring copy and then the tract; the spine's residences, the kernels, the ledger, the kernel's own names and RAW clips are tract content. The one vault is not built yet (Implementation Status; docs/ONE-VAULT.md).
 
 ---
 
@@ -52,9 +53,22 @@ VSF objects:        anything else that needs to persist
 
 System programs:    the release's capsules, once each by BLAKE3,
                     a set per boot slot naming them (below)
+
+The kernel:         two kept, the active one and the one before
+                    ordinary extents the reap moves
+                    their block runs in the spine entry (RING.md)
+                    signed, not sealed: the seed holds no keys
+
+The spine:          its residences are tract space (RING.md
+                    "Migrating Rings"); only the root ring is outside
+
+RAW clips:          extents in the tract
+                    the one-copy split write: ONE-VAULT.md section 2
 ```
 
 ### The system's programs by content address (the kernel's vault, 2026-12-07)
+
+Decided 2026-12-10: the kernel's own vault is folded into the one vault before the first genesis, its names becoming domains there (ONE-VAULT.md). What follows is what is built today, in kvault's two fixed regions.
 
 The capsules the boot and init start (init, display, map, gpu, pcie1, ...) are kept in the kernel's own vault (kvault.rs), device class, in two shapes (docs/FLASHER.md "The programs ride with the kernel"; ferros_kist system.rs, kernel system.rs):
 - **Plain names** (`init`, `display`, ...): as the install door stores them and the development loop's `store put` does. Every device was installed so, and a boot with no set for its slot starts these.
@@ -69,8 +83,8 @@ The capsules the boot and init start (init, display, map, gpu, pcie1, ...) are k
 
 ```
 Keys in plaintext:  never. CSR only. Always.
-Seed binary:        protected partition, no cap issued for R/W
-Kernel code:        stem (kernel ring), not a vault concern
+Seed binary:        the boot slots, no cap issued for R/W
+Root ring:          the start of each half; it says where the spine is
 Ephemeral IPC:      in-memory, dies on kill, not persisted
 Display buffers:    VSF compositor manages its own memory
 Logs as files:      ferros_ledger is the log, not vault objects
@@ -138,8 +152,8 @@ the **tract** and the **HAMT**.
 └──────────────────────────────────────────────────────────────┘
 ```
 
-The **tract** is a log-structured ring covering the entire HAMT region
-(block G#C0000 onward — approximately 230GB on UFS). It carries two
+The **tract** is a log-structured ring covering each half of the
+partition after its root ring copy (Storage Layout, below). It carries two
 cursors in the same monotone domain: the **plow** (append head) and the
 **reap** (cleaning head), with `reap ≤ plow ≤ reap + len`. The region
 between reap and plow is occupied — a mix of live blocks and dead ones
@@ -154,10 +168,13 @@ provenance hashes to physical block locations. HAMT nodes are themselves
 blocks in the tract — they are subject to the plow just like data
 objects. The index indexes itself.
 
-The **spine** (vault root ring, 65536 entries at block G#2000) records
-commit points. Each spine entry stores the current HAMT root, plow
-position, and ledger head. The spine is the boot entry point —
-binary search finds the latest committed generation.
+The **spine** (vault root ring, 2^r entries, r per device and recorded
+in the root entry; 2^8 on the Pro) records commit points. Its residence
+is a run of the tract's own clean space, named by the newest root ring
+entry, and it migrates (RING.md "Migrating Rings"). Each spine entry
+stores the current HAMT root, plow position, ledger head, and the
+kernel's hash, signature and block runs. The spine is the boot entry
+point — binary search finds the latest committed generation.
 
 ---
 
@@ -238,6 +255,9 @@ fence = min over the last K spine entries of (reap_i + len_i)
 appends allowed while plow < fence
 ```
 
+The engine's K is 4 today. Whether 4 is the owner's choice or a
+placeholder is open (ONE-VAULT.md).
+
 Why this is sufficient: appends only land in space that was
 already clean at every generation still in the window, and clean
 space contains nothing those generations reference (the invariant
@@ -258,18 +278,24 @@ head survives, because they only ever repeat committed values.
 ### Tract Capacity
 
 ```
-UFS total:            60.8M blocks × 4KB = 232GB
-Fixed regions:        786,432 blocks (seeds, stem, spine, state, ledger)
-Tract:                ~60M blocks ≈ 230GB
+The ferros partition:  two halves, the length from the GPT at boot
+Each half:             its root ring copy (a board value), then the tract
+Tract:                 a half less its root ring copy
+                       every committed block is on both halves
+Nothing else is taken out. No fixed regions.
+The spine's residences, both kernels, the ledger and RAW clips
+are tract content and count against it like any value.
 
 Per live object (small):
   object block:       1 block
   HAMT path:          ~4 blocks (COW: leaf + 3 internal nodes)
   total:              ~5 blocks
 
-Live capacity:        ~12M small objects in 230GB
+Live capacity:        tract blocks / ~5 small objects
                       fewer large objects, proportional to size
                       HAMT overhead constant regardless of object size
+Full:                 a clear refusal (the engine's TractFull),
+                      never a guessed constant
 ```
 
 ---
@@ -344,10 +370,11 @@ in a large object is detected independently.
 
 ## The Spine (Commit Log)
 
-The spine is the vault root ring (65536 entries × 4KB at block
-G#2000). It records committed vault state. Each entry is a VSF
-document. See RING.md for binary search mechanics, mirror protocol,
-and wear analysis.
+The spine is the vault root ring (2^r entries × 4KB, r per device;
+2^8 on the Pro). It records committed vault state. Each entry is a VSF
+document. It lives in a residence in the tract and migrates. See
+RING.md for binary search mechanics, the root ring, migration, mirror
+protocol, and wear analysis.
 
 ### Spine Entry Format
 
@@ -361,8 +388,12 @@ RÅ<hp(entry_hash)>
   [ledger_head(hp{hash})]
   [kernel_hash(hb{hash})]
   [kernel_sig(ge{sig})]
+  [the kernel's block runs]        (start, count) pairs, as an extent leaf's
   [eagle_time(ei{t})]
 ```
+
+Two kernels are named, the active one and the one before (RING.md
+"Two Kernels").
 
 An entry missing the reap field (pre-extent format) contributes the
 maximally restrictive fence value (`plow_i - len_i`, i.e. zero append
@@ -395,13 +426,16 @@ HAMT paths, depending on available kernel RAM).
 ### Spine Capacity
 
 ```
-65536 entries, wraps.
-At 1 commit/second:                  ~18 hours of history
-At 1 commit/second, batched per 5s:  ~91 days of history
+2^r entries, wraps. The Pro: 2^8 = 256.
+At 1 commit/second:                  ~4 minutes of entries
+At 1 commit/second, batched per 5s:  ~21 minutes of entries
+Restorable:                          the last K generations (the fence)
 ```
 
 The spine never blocks — it wraps and tramples old entries.
 Current state is the latest entry. History is the ledger's job.
+A longer ring buys no restorable history, only entries behind the
+fence; that is why the Pro's is 2^8 (RING.md "Ring Structure").
 
 ---
 
@@ -536,9 +570,10 @@ App namespace:
   Minted at stow, revoked at unstow
 
 Protected regions (NO cap ever issued):
-  Seed partition: kernel denies all read/write caps
-  Spine: kernel-only, no userspace cap
-  Only the flash tool (ferros-mkimg via fastboot) can write the seed
+  The seed's boot slots: kernel denies all read/write caps
+  Root ring, spine: kernel-only, no userspace cap
+  Only a seed update (one slot written and verified, then the
+  other) or the flash tool (via fastboot) writes the seed
   See SECURITY_CHAIN.md for trust model
 ```
 
@@ -684,7 +719,7 @@ boot_key         ChaCha20(device_key, boot_nonce)
 
 namespace_key    BLAKE3(boot_key || namespace_hash)
                  per-namespace, deterministic from boot_key
-                 system namespaces (Boot, Ledger, Stem) use boot_key directly
+                 system namespaces (Boot, Ledger) use boot_key directly
 
 content_key      random, per-namespace (or per-object for isolation)
                  wrapped in access() section per-reader
@@ -701,14 +736,18 @@ VSF encrypted object:
   nonce:       u(n) EWE, per-object, never reused
 
 System namespaces (no per-reader keys):
-  Boot, Ledger, Stem → encrypted with boot_key
+  Boot, Ledger → encrypted with boot_key
   Only the kernel reads these, no multi-party access
+
+Signed, not sealed (read before any key is held):
+  The kernel → the seed reads it and holds no keys
+  It is code, not a secret; the owner's signature is its proof
 
 User namespaces (per-reader keys):
   App, shared → encrypted with content_key
   content_key wrapped per-reader in access() section
 
-Nothing hits storage without encryption.
+Nothing else hits storage without encryption.
 Nothing hits storage without a BLAKE3 hash.
 Both properties: structural, not policy.
 ```
@@ -718,32 +757,43 @@ Both properties: structural, not policy.
 ## Storage Layout
 
 ```
-Physical storage (each device — UFS and SD mirror):
+Boot slots (the device's own A/B):
+  slot a, slot b          the seed, one copy each (SEED.md)
+                          the only fixed-size thing on storage
 
-Block range             Size     Purpose
-────────────────────────────────────────────────────────
-G#000 - G#3FF           4MB      Reserved (ABL, GPT)
-G#400 - G#403           16KB     Seed copy A
-G#800 - G#803           16KB     Seed copy B (4MB from A)
-G#C00 - G#CFF           1MB      Stem (kernel ring, 256 entries)
-G#2000 - G#11FFF        256MB    Spine (vault root ring, 65536 entries)
-G#40000 - G#7FFFF       1GB      State ring
-G#80000 - G#BFFFF       1GB      Ledger ring
-G#C0000+                ~230GB   Tract (vault objects, plow-managed)
+The ferros partition, two halves of equal length (from the GPT at boot):
 
-SD card: identical layout, identical block numbers.
+  half 0                                    half 1
+┌───────────┬────────────────────────┐    ┌───────────┬────────────────────────┐
+│ root ring │         tract          │    │ root ring │         tract          │
+│  copy 0   │                        │    │  copy 1   │                        │
+└───────────┴────────────────────────┘    └───────────┴────────────────────────┘
+
+Root ring:   an append ring of per-board size (RING.md "The root ring")
+Tract:       the rest of each half; tract position p is block p of each half
+             plow-managed, vault objects
+
+In the tract, found from the spine like every value:
+  the spine's residences, the kernels, state, the ledger (the flash
+  log's lines among them), the kernel's own names, RAW clips
+
+No stem, no fixed spine region, no state ring, no ledger ring,
+no separate kernel vault, no flash-log ring, no clips area.
 
 Mirror protocol:
-  Write to UFS → read back → BLAKE3 verify
-  Then write to SD → read back → BLAKE3 verify
+  Write to half 0 → read back → BLAKE3 verify
+  Then write to half 1 at the same block → read back → BLAKE3 verify
   Both verified → committed
-  SD mirrors exact UFS procedure and bit representation
-  immediately after UFS is in a known good committed state
+  The second copy mirrors the first's exact procedure and bit
+  representation immediately after the first is in a known good
+  committed state
+  (a device with a second medium mirrors UFS to SD the same way;
+   "UFS" and "SD" elsewhere in this spec are the first copy and
+   the second)
 
-Hardware:
-  UFS: 232GB, 4KB blocks, 4MB erase blocks, full wear leveling
-  SD:  953GB, 512B blocks (4KB aligned writes), FTL wear leveling
-  Common write unit: 4KB (natural for both)
+Hardware (the Pro):
+  UFS, 4KB blocks, 4MB erase blocks, full wear leveling (managed flash)
+  No SD slot: both copies on UFS, placement-diverse (BOOT.md "Mirror Media")
 ```
 
 ---
@@ -839,14 +889,15 @@ Theorem Vault_WearUniformity:
 
 ```
 SECURITY_CHAIN.md:
-  Seed verifies kernel → kernel scans spine
-  Spine is the FIRST thing the bootloader reads
-  Protected regions: no cap for seed or spine
+  Seed reads root ring → spine → kernel, verifies kernel → kernel scans spine
+  The root ring is the FIRST thing the seed reads
+  Protected regions: no cap for seed, root ring or spine
 
 RING.md:
   Ring mechanics: generation numbering, binary search, mirror protocol
-  Spine = vault root ring instance
-  Stem = kernel ring instance
+  Spine = vault root ring instance, migrating
+  Root ring = where the spine lives now
+  Partition layout, the two kernels
 
 HAMT.md:
   Object index: provenance hash → block location
@@ -917,6 +968,19 @@ manifestus (host profile):  the engine, complete and kill-tested
   Bad-block relocation design (relocate-don't-repair)
   62 tests / 9 suites, four kill -9 harnesses
   Consumers: Photon (kete/FlatStorage), Cairn
+
+One vault (decided 2026-12-10; nothing built):
+  Before the first genesis, everything that fixes where blocks live:
+    whole-partition halves
+    the root ring (append ring, per-board size)
+    the migrating spine with tract residences
+    kernel runs in the spine entry, two kernels, the try-once flag
+    the kernel's own vault folded in as domains
+    the flash log as ledger values
+    clips as tract extents
+  After it: the split fast write, DISCARD, the RAM ceilings
+  The Pro starts from a fresh genesis; no old layout is migrated
+  See ONE-VAULT.md
 
 ferros kernel profile:
   ferros_vault (legacy crate):  what the kernel links TODAY — frozen,

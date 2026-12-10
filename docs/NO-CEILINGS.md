@@ -205,7 +205,7 @@ The owner's order holds (memory, the kernel, slot tables). Stacks come after the
 
 | Row | Bound | Why it stays |
 |---|---|---|
-| S14 | spine ring 2^8, four root blocks | RING.md; ONE-VAULT decision 4 |
+| S14 | the spine ring's exponent, per device (2^8 on the Pro), and the root ring's per-board size (the four fixed root blocks are gone, 2026-12-10) | RING.md "Ring Structure", "The root ring"; ONE-VAULT decisions 4 and 8 |
 | S15 | the seed's 64 KiB heap | founding rule 2: the seed is the one fixed thing |
 | S16 | 1 MiB a UFS command, 8 queued | a transfer chunk, streamed |
 | M16 | the frame bitmap, 2^13 frames (16 GiB; frames.rs:92) | sized past both boards and panics loud past them; better made from each board's map at build, so a new board never meets it |

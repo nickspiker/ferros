@@ -48,7 +48,7 @@ No JSON or base64 exists device-side.
 ## Plan (proposed)
 
 - Wave 0: Eagle time in both vault engines (P10, P14); every bare value and list as a VSF document (P11-P13, P15, P17-P19); old values converted once at first boot, their readers removed the same day. One flash with matching capsules.
-- Wave 1: install's stem and genesis entries thru the builders (P2, P3), so the seed reads what install writes.
+- Wave 1: install's stem and genesis entries thru the builders (P2, P3), so the seed reads what install writes. (Since 2026-12-10 there is no stem: the kernel's runs ride in the spine entry, RING.md; P3's fix is that entry's builder, and install's stem writer goes with ferros_layout's table.)
 - Wave 2: our image headers and asset bundles (P5-P7, P9, P16, P20); the legacy vault crate (P8).
 - Wave 3: bridge commands and replies as VSF control messages (W1-W3), with BRIDGE.md B2's signed commands.
 
