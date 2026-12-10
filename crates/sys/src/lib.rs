@@ -1194,7 +1194,7 @@ pub mod gpu {
                 self.view_pucks(surfaces, &[])
             }
 
-            /// `view`, and the pucks' squares it composes (docs/PUCK-LAYERS.md, 2026-12-09): each puck slot with the generation its square was taken under (`BELL_PUCKS`), at most `PUCK_SLOTS`. The kernel stamps each one whose puck still lives under that generation with the frames it holds, read-only, and the service maps them from `PUCKS_VA`. Called when the shown pucks change or a square grows, never a frame. An empty list names none (as `view` does). A kernel and service from before take the windows and ignore the pucks.
+            /// `view`, and the pucks' squares it composes (docs/PUCK-LAYERS.md, 2026-12-09): each puck slot with the generation its square was taken under (`BELL_PUCKS`), at most `PUCK_SLOTS`. The kernel stamps each one whose puck still lives under that generation with the frames it holds, read-only, and the service maps them from `PUCKS_VA`; the display's jobs go in thru the queue, no call, so they read what the last call's stamp mapped. Called when the shown pucks change or a square is handed over after its slot's frames changed (the puck stamp's change count, display puck.rs `due`), never a frame. The service answers the display `[0][camera]` then each puck slot's frames its tables map (2026-12-09); this form reads the first two. An empty list names none (as `view` does). A kernel and service from before take the windows and ignore the pucks.
             pub fn view_pucks(&self, surfaces: &[(u8, u8)], pucks: &[(u8, u8)]) -> bool {
                 let mut msg = [0u8; 4 + 2 * (super::super::SURFACE_SLOTS + super::super::PUCK_SLOTS)];
                 // WHY the mins: the lists are the caller's; past the slots there is nothing to name.

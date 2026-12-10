@@ -1552,10 +1552,18 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
                         // None: no page of the room for the new tables (said in `remake`); the old ones stay, and the request is refused.
                         remake(s, &mut st.slots[k], k, true, false)?;
                     }
-                    Some(st.slots[k].camera)
+                    let sl = &st.slots[k];
+                    Some((sl.camera, sl.display, sl.pk_n))
                 });
                 match cam {
-                    Some(c) => ferros_sys::reply(&token, &[0, c as u8]),
+                    // The display's (docs/PUCK-LAYERS.md "The frames a square needs", 2026-12-09): after the two bytes, each puck slot's frames its tables map, from the stamp they were made from; a deck job is no call and carries no stamp, so this is what its jobs read until the display's next call. A caller that asked two bytes gets two.
+                    Some((c, true, pk_n)) => {
+                        let mut r = [0u8; 2 + ferros_sys::PUCK_SLOTS];
+                        r[1] = c as u8;
+                        r[2..].copy_from_slice(&pk_n);
+                        ferros_sys::reply(&token, &r)
+                    }
+                    Some((c, false, _)) => ferros_sys::reply(&token, &[0, c as u8]),
                     None => ferros_sys::reply(&token, &[1, 0]),
                 };
                 continue;

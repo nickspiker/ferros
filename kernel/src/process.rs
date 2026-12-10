@@ -4616,9 +4616,11 @@ struct PuckSlot {
     n: usize,
     frames: [u32; PUCK_FRAMES],
     admitted: usize,
+    /// Counts every change of its frames (`puck_resize`), wrapping, in the stamp on its puck's calls (`puck_stamp`): the display's GPU tables map a slot's frames as the kernel stamped them at the display's last call, so a square handed over after a change is read by the GPU only once a later stamp carried it (display puck.rs `due`).
+    resizes: u16,
 }
 /// Every slot. Under the kernel lock.
-static mut PUCKS: [PuckSlot; PUCK_SLOTS] = [PuckSlot { owner: 0, generation: 0, n: 0, frames: [0; PUCK_FRAMES], admitted: 0 }; PUCK_SLOTS];
+static mut PUCKS: [PuckSlot; PUCK_SLOTS] = [PuckSlot { owner: 0, generation: 0, n: 0, frames: [0; PUCK_FRAMES], admitted: 0, resizes: 0 }; PUCK_SLOTS];
 /// A slot's frame count travels in the display's view as a byte (`dv_stamp`): the slot's own addresses bound it.
 const _: () = assert!(PUCK_FRAMES < 1 << 8, "a puck slot's frames fit the view's byte");
 /// The squares' bell word as last rung (`BELL_PUCKS`): bits 4j to 4j + 3 slot j's generation while its puck lives, 0 for a slot nobody holds.
@@ -4700,6 +4702,10 @@ fn puck_resize(j: usize, want: usize) -> Result<(), &'static str> {
         }
         s.admitted = s.admitted.min(want);
     }
+    if want != s.n {
+        // WHY wrapping: a count, never a size; the display compares two of them by their difference, which stays far under 2^15 (a square past the display's last stamp is held until its next, and a held puck waits in its call and resizes nothing).
+        s.resizes = s.resizes.wrapping_add(1);
+    }
     s.n = want;
     Ok(())
 }
@@ -4763,13 +4769,13 @@ fn pucks_ring() {
     }
 }
 
-/// The square process `p` holds, for the stamp on its `puck` calls (`puck_stamp`): its slot, generation and the bytes it holds past the porch; None when it holds none.
-fn puck_held(p: &Process) -> Option<(u8, u8, u32)> {
+/// The square process `p` holds, for the stamp on its `puck` calls (`puck_stamp`): its slot, generation, the bytes it holds past the porch and its frames' changes (`PuckSlot::resizes`); None when it holds none.
+fn puck_held(p: &Process) -> Option<(u8, u8, u32, u16)> {
     let p0 = puck0();
     p.cspace.iter().find_map(|c| match c.object {
         Object::Dma(i) if i >= p0 && i < p0 + PUCK_SLOTS => {
             let s = unsafe { &(*(&raw const PUCKS))[i - p0] };
-            (s.owner == p.epoch).then(|| ((i - p0) as u8, s.generation, square_bytes(s.n) as u32))
+            (s.owner == p.epoch).then(|| ((i - p0) as u8, s.generation, square_bytes(s.n) as u32, s.resizes))
         }
         _ => None,
     })
@@ -4991,9 +4997,10 @@ fn puck_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(PUCK_STAMP + msg.len());
     out.extend_from_slice(&developer);
     out.extend_from_slice(&option);
-    // Its square as the kernel holds it (2026-11-18): slot, generation, a zero, then the bytes past the porch, u32; slot G#FF when it holds none.
-    let (slot, generation, bytes) = puck_held(p).unwrap_or((0xFF, 0, 0));
-    out.extend_from_slice(&[slot, generation, 0, 0]);
+    // Its square as the kernel holds it (2026-11-18): slot, generation, its frames' changes u16 (2026-12-09; zeros before), then the bytes past the porch, u32; slot G#FF when it holds none.
+    let (slot, generation, bytes, resizes) = puck_held(p).unwrap_or((0xFF, 0, 0, 0));
+    out.extend_from_slice(&[slot, generation]);
+    out.extend_from_slice(&resizes.to_le_bytes());
     out.extend_from_slice(&bytes.to_le_bytes());
     out.extend_from_slice(&msg);
     out

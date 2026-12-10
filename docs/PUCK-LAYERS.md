@@ -98,6 +98,17 @@ The reads are the one place a branch could pay:
 - **The new case: a shrink.** `puck_size` gives frames back while the puck lives. A viewed slot's dropped frames stay held until the settle.
 - **When op 5 is called**: when the shown pucks change or a slot grows, never per frame. Until the view names a grown slot's frames, the arrow stays on the square it had.
 
+### A square's frames (ordinal 15, 2026-12-09)
+
+As first built, the second half of "When op 5 is called" was missing. Op 5 went out only when the set of (slot, generation) changed, and a slot growing changes neither. A deck job goes in thru the queue, not a call, so it carries no stamp and reads the tables the display's last call made. On the production Pro the deck packed into the screen, a circle grew, its square was drawn past its slot's first 2 MiB frame, and the next deck job faulted (TRANSLATION_FAULT at slot 1, G#250480). The circles then fell to the CPU for the display's life.
+
+- **The count.** The kernel counts each change of a slot's frames (`PuckSlot::resizes`, u16, wrapping) and stamps it on every call the puck makes, in the two bytes that were zeros.
+- **The stamp's count.** The display keeps the latest count per slot, never going back (`gpu::puck_seen`). It reads it just before each op 5: that op's stamp carried at least those changes (`PUCK_STAMPED`).
+- **The hold.** A square handed over under a count past the last op 5's is not taken while the GPU composes its circle (`puck::due`). The GPU thread sends op 5 again; the square is taken at the next pass after. The puck waits in its SHOW call meanwhile, so the square the display has stays whole and is shown, resampled. That is the same lag as any slow puck: one op 5 per frame boundary the square crosses, not per size.
+- **Why a later change cannot hurt a held square.** Growing appends frames. A slot shrinks only right after its puck is answered for a square at the slot's start, down to twice that square (ferros_puck rt.rs `show_with`), and that square is the newest the display has.
+- **The check as well.** The service now answers op 5 with each puck slot's frames its tables map. A square must also lie inside those. If one is stamped and still does not, that should never happen: it is kept in the flash log (slot, frames needed, frames mapped) and that circle goes to the CPU for the scene.
+- **At a failed deck job with circles**, the kept line names each square in the job's table: slot, where in it, side, frames needed, frames mapped.
+
 ## Do circles on the deck overlap? (from the map's code)
 
 - **At rest, never; they touch.** After a hold, `push_apart` (payloads/map main.rs) pushes every overlapping pair apart until they touch with a hair of air (`AIR`, 4 world units Q8), the held circle never moving. A pack (jam.rs, the Lubachevsky-Stillinger compression) lands each circle on whole world units "touching without overlapping", where under `TOUCH` (1/16 pixel) of overlap counts as touching, and it logs the most overlap left.

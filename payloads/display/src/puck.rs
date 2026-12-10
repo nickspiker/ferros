@@ -19,7 +19,7 @@ pub const N: usize = 1 << 4;
 const _: () = assert!(N == crate::gpu_layout::ITEMS_MAX as usize, "the deck kernel's walk is recorded for every puck the deck holds");
 /// The `puck` endpoint (init's slot 9, the old heap region's: kernel service.rs `home_grants`).
 pub const S_PUCK: u64 = 9;
-/// The kernel's stamp ahead of every call: identity 64, then the square: slot, generation, two zeros, bytes held u32.
+/// The kernel's stamp ahead of every call: identity 64, then the square: slot, generation, its frames' change count u16 (process.rs `PuckSlot::resizes`, zeros from a kernel before 2026-12-09), bytes held u32.
 const STAMP: usize = 72;
 
 /// Whether a scene icon is a puck's.
@@ -27,11 +27,12 @@ pub fn is_puck(icon: u8) -> bool {
     (PUCK0..PUCK0 + N as u8).contains(&icon)
 }
 
-/// A square handed over: where in the puck's slot (slot, generation), how far past its porch, its side and the turn it was drawn at (Q14).
+/// A square handed over: where in the puck's slot (slot, generation, and the count of its frames' changes then), how far past its porch, its side and the turn it was drawn at (Q14).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Square {
     slot: u8,
     generation: u8,
+    resizes: u16,
     off: u32,
     d: u16,
     c: i16,
@@ -285,7 +286,11 @@ extern "C" fn receive(grants: u64) -> ! {
             ferros_sys::reply(&tok, &[call::NOT_ON_DECK]);
             continue;
         }
-        let (slot, generation, held) = (msg[64], msg[65], u32::from_le_bytes(msg[68..72].try_into().unwrap()) as u64);
+        let (slot, generation, resizes, held) = (msg[64], msg[65], u16::from_le_bytes([msg[66], msg[67]]), u32::from_le_bytes(msg[68..72].try_into().unwrap()) as u64);
+        // The slot's frames as this call found them, for the GPU's tables (gpu.rs `puck_seen`); G#FF: it holds no square.
+        if (slot as usize) < ferros_sys::PUCK_SLOTS {
+            crate::gpu::puck_seen(slot as usize, resizes);
+        }
         let m = &msg[STAMP..n];
         match m[0] {
             call::WATCH if m.len() >= 5 => {
@@ -315,6 +320,7 @@ extern "C" fn receive(grants: u64) -> ! {
                 let sq = Square {
                     slot,
                     generation,
+                    resizes,
                     off: u32::from_le_bytes(m[1..5].try_into().unwrap()),
                     d: u16::from_le_bytes([m[5], m[6]]),
                     c: i16::from_le_bytes([m[7], m[8]]),
@@ -410,8 +416,21 @@ fn readable(j: usize, named: bool) -> Option<Square> {
     let es = lock();
     let got = es.iter().find(|e| e.id == id && id != [0; 64]).and_then(|e| e.cur.filter(|sq| live(sq) && sq.off as u64 + sq.d as u64 * sq.d as u64 * 8 <= e.bytes));
     unlock();
-    got.filter(|sq| !named || crate::gpu::puck_named(sq.slot as usize, sq.generation))
+    got.filter(|sq| !named || (crate::gpu::puck_named(sq.slot as usize, sq.generation) && mapped(sq)))
 }
+
+/// The frames of its slot a square lies in, from the slot's start (its porch, then its offset and its pixels).
+fn frames(sq: &Square) -> u64 {
+    (64 + sq.off as u64 + sq.d as u64 * sq.d as u64 * 8).div_ceil(ferros_sys::gpu::FRAME)
+}
+
+/// Whether the GPU's tables map a square (docs/PUCK-LAYERS.md "A square's frames"): made from a stamp that carried its slot's frames as they were when it was handed over (gpu.rs `puck_stamped`), and, checked as well, inside the frames the service said they map.
+fn mapped(sq: &Square) -> bool {
+    crate::gpu::puck_stamped(sq.slot as usize, sq.resizes) && frames(sq) <= crate::gpu::puck_mapped(sq.slot as usize) as u64
+}
+
+/// The last square said not to lie in its frames though its stamp was taken (`arrow`): (slot, frames needed, frames mapped), so a line is kept once each time it happens, not once a scene.
+static mut UNMAPPED_SAID: (u8, u64, u8) = (0xFF, 0, 0);
 
 /// Puck j's circle in this whole scene (after `seen`): composed by the GPU (`on`: the GPU serves the deck's circles, `gpu::arrows`, and the circle is not loading) when its square is readable and named, else drawn on the CPU; a readable square not yet named is asked for (`WANT`), and the deck is drawn again once it is. `partial`: this frame redraws only strips of the canvas (a pan's), so a circle that changes hands is drawn again whole at the next pass (the strips would leave the other's pixels, or none, where it is not redrawn).
 pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, plane: u64, partial: bool) {
@@ -421,7 +440,20 @@ pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, pl
     }
     let d = ((2 * sr) >> 8) as u32;
     // The square's corner on the glass, floored (owner, 2026-12-09: "you know I like to floor things"): the circle's centre less half its side, so the circle's centre is the square's by construction.
-    let a = sq.filter(|sq| crate::gpu::puck_named(sq.slot as usize, sq.generation)).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
+    let named = sq.filter(|sq| crate::gpu::puck_named(sq.slot as usize, sq.generation));
+    // A square handed over since the stamp the GPU's tables were made from: on the CPU this scene, op 5 sent again (`due` holds the next one until it is carried).
+    if let Some(sq) = named.filter(|sq| !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes)) {
+        crate::gpu::puck_wait(sq.slot as usize, sq.resizes);
+    }
+    // Stamped and still outside the frames the service maps: never meant to be (the stamp carries every frame the slot holds), so said in the kept log, the circle on the CPU (the owner, 2026-12-09: "Loud, should def tell if theres' a GPU issue").
+    if let Some(sq) = named.filter(|sq| crate::gpu::puck_stamped(sq.slot as usize, sq.resizes) && !mapped(sq)) {
+        let said = (sq.slot, frames(&sq), crate::gpu::puck_mapped(sq.slot as usize));
+        if unsafe { UNMAPPED_SAID } != said {
+            unsafe { UNMAPPED_SAID = said };
+            ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: puck slot A#{} has a square needing A#{} frames, its GPU tables map A#{}: that circle on the CPU\n", said.0, said.1, said.2).as_bytes());
+        }
+    }
+    let a = named.filter(|sq| mapped(sq)).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
     let was = unsafe { ARROWS[j] };
     unsafe { ARROWS[j] = a };
     if partial && was.is_some() != a.is_some() {
@@ -591,8 +623,17 @@ pub fn frame() {
 /// The top of a render pass: every square handed over is taken (from here on this server reads it, and its puck may draw elsewhere: answered), and a square whose puck has ended is dropped. Whether the deck must be drawn again whole (a binding, a puck gone, or `whole`: a new square too, for a display with no flips to carry it); a new square alone is otherwise drawn into each phase at its flip (`phase_due`), the puck's box alone.
 pub fn due(whole: bool) -> bool {
     let mut any = DIRTY.swap(false, Ordering::AcqRel);
+    let bound = unsafe { &*(&raw const BOUND) };
     let es = lock();
     for e in es.iter_mut() {
+        // A square the GPU composes, handed over since the stamp its tables were made from (its slot grew or shrank, docs/PUCK-LAYERS.md "A square's frames"): not taken until op 5 carries the change (gpu.rs `puck_wait`), so no job reads a frame its tables do not map (ordinal 15, 2026-12-09: a TRANSLATION_FAULT on a square past its slot's first frame, after the deck packed and the circles grew). Its puck waits in its call meanwhile, so the square the display has stays whole and is shown, resampled.
+        if let Some((sq, _)) = e.pending {
+            let arrow = bound.iter().position(|b| *b == e.id && e.id != [0; 64]).is_some_and(is_arrow);
+            if arrow && !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes) {
+                crate::gpu::puck_wait(sq.slot as usize, sq.resizes);
+                continue;
+            }
+        }
         if let Some((sq, tok)) = e.pending.take() {
             e.cur = Some(sq);
             e.seq = e.seq.wrapping_add(1);
