@@ -7156,6 +7156,20 @@ impl Map {
             self.draw();
             return "map: back: the WiFi network's view closed";
         }
+        // The Deck page's levels, innermost first, as the WiFi page's: the unstow sheet back to the card it stands over, then a kist's card back to the list of them (owner, 2026-12-09: Back on the deck page "does not go to the main menu... The literal 'back' button up top does").
+        // Until then the helm's Back skipped both and went to the page picker, and only the buttons drawn on them went a level.
+        if self.view == View::Open(0) && !self.picker && PAGES[self.page] == "deck" && self.sheet.is_some() {
+            self.sheet = None;
+            self.scroll = 0;
+            self.draw();
+            return "map: back: the unstow sheet closed";
+        }
+        if self.view == View::Open(0) && !self.picker && PAGES[self.page] == "deck" && self.card.is_some() {
+            self.card = None;
+            self.scroll = 0;
+            self.draw();
+            return "map: back: the kist's card closed";
+        }
         if self.view == View::Open(0) && !self.picker {
             self.picker = true;
             self.draw();
