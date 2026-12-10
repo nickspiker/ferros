@@ -9598,7 +9598,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 continue;
             }
             // An app in front: its own touches, nothing for the map.
-            if map.app_front {
+            // A finger that landed on a window is that window's until it lifts, so its lift is no tap of the map's even when the window went away under it (owner, 2026-12-09: Lumis panicked under a finger and the lift launched the circle beneath).
+            if map.app_front || map.landed_front {
                 continue;
             }
             // A drag on the open settings lifted: the strip snaps, the fling carries on, stepped from the last frame the drag saw.
@@ -9673,7 +9674,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         }
         qr.send();
         // A corner's session moves nothing on the map; with an app in front the map does nothing else at all, reading touches only for the corners. While a corner session or the quick row is under way, each pass starts as the panel's next frame does (op 24, as a drag's), so the row and a press move by shown frames; otherwise a sixty-fourth of a second between looks while an app is in front.
-        if corner != 0 || map.app_front {
+        // The same holds for a finger still down that landed on a window since gone: it moves nothing on the map.
+        if corner != 0 || map.app_front || (down && map.landed_front) {
             prev = cur;
             if corner != 0 || qr.settling {
                 let mut fr = [0u8; 4];
