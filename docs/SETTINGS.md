@@ -146,7 +146,7 @@ The names are the owner's of 2026-12-05 ("Paper is the better word for the full 
 
 In a dark room, or under a filament, the estimate's weight falls and the white goes back to E at the set stop smoothly. A window that declares its colour absolute (the camera's preview, a picture, a video: WINDOWS.md "Absolute windows") keeps E at the set stop whatever this says.
 
-Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day (kernel process.rs `SURFACES_OLD_PREFS`): both preference blocks were otherwise full.
+Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day: both preference blocks were otherwise full. Bytes 8 to 10, the other slots' generations, were retired 2026-12-09 (preference 8, `circle_edges`, and two free).
 
 ## How a process sees and changes them
 

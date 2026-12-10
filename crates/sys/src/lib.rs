@@ -437,7 +437,7 @@ pub const PREF_THEME: u64 = 5;
 pub const PREF_SCOPE: u64 = 7;
 /// Preference 6: the proximity wake, 0 off or 1 on (the kernel refuses a wake press while proximity reads near).
 pub const PREF_PROX_WAKE: u64 = 6;
-/// Preference 11: the display's white (owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"; SETTINGS.md "The display's white"): `WHITE_ABSOLUTE` (0, the default: E at the set stop, as always), `WHITE_AMBIENT` ("ambient": the white point follows the room's light, the slider sets the level) or `WHITE_PAPER` ("paper": the white point and the white's level both follow the room, as a sheet of paper in the room's light would). The owner's names since 2026-12-05 ("Paper is the better word for the full mode, and ambient belongs to the middle one"): mode 1 was "colour" and mode 2 "relative" until then, mode 2 "paper" until 2026-12-04. Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day (kernel process.rs `SURFACES_OLD`).
+/// Preference 11: the display's white (owner, 2026-12-04: "add two options under appearance in addition to the current absolute ODT"; SETTINGS.md "The display's white"): `WHITE_ABSOLUTE` (0, the default: E at the set stop, as always), `WHITE_AMBIENT` ("ambient": the white point follows the room's light, the slider sets the level) or `WHITE_PAPER` ("paper": the white point and the white's level both follow the room, as a sheet of paper in the room's light would). The owner's names since 2026-12-05 ("Paper is the better word for the full mode, and ambient belongs to the middle one"): mode 1 was "colour" and mode 2 "relative" until then, mode 2 "paper" until 2026-12-04. Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day (the kernel stopped writing it; that display's other paths retired 2026-12-09).
 pub const PREF_WHITE: u64 = 11;
 pub const WHITE_ABSOLUTE: u8 = 0;
 pub const WHITE_AMBIENT: u8 = 1;
@@ -1962,8 +1962,7 @@ pub fn status_track(k: usize, word: u64) -> u64 {
 
 /// The facts' bell source (`bell`): the facts a settings page shows (the battery's share and whether it charges, the processes alive, the vault's keys, the hottest part of the chip and its throttle). Sources 0-5 are the links in the facts' order.
 pub const BELL_FACTS: u64 = 6;
-/// The windows' owners' bell source (`bell`) in its old form, for the holder of the `surfaces` region alone (the display server): byte k slot k's live generation for slots 0 to 3, and a change count above bit 32. Kept for a display from before 2026-11-12; `BELL_SLOTS` carries every slot.
-pub const BELL_SURFACES: u64 = 9;
+// Bell source 9 was the windows' owners in their old form (slots 0 to 3, for a display from before 2026-11-12), retired 2026-12-09: a kernel since answers it ERR, and the number is not given again.
 /// The surface slots' bell source (`bell`, since 2026-11-12), for the holder of the `surfaces` region alone (the display server): the word is not a count but every slot's live generation, bits 4k to 4k + 3 slot k's (1 to 15 while the process it was given to is alive, 0 once it has ended, however it ended, or while the slot is free; `surface_generation`). A window shown on a surface under a generation its slot no longer holds belongs to a process that has ended.
 pub const BELL_SLOTS: u64 = 12;
 /// The identity's lock bell source (`bell`, since 2026-11-17): the word is the kernel's lock epoch, which moves at every lock of the identity (the lock op, an unlock that locks what was open first, a release).
@@ -3119,7 +3118,7 @@ pub const CALLER_ALARM: u64 = 1 << 11;
 pub const CALLER_VOICE: u64 = 1 << 12;
 /// `caller`'s answer: the caller is the identity service, the process named `fgtw` and no kist (2026-12-08; the kernel's word, as SYS_SESSION's gate): the display hands its screen to this caller alone (display op 94, docs/FLEET-SESSION.md "The screen"). A kernel from before never sets it.
 pub const CALLER_IDENTITY: u64 = 1 << 13;
-/// `caller`'s answer: bit `CALLER_SURFACE0 + k` for surface slot k (bits 32 to 47 since 2026-11-12, sixteen slots; bits 0 to 3 for four surfaces before, which the kernel still sets for slots 0 to 3).
+/// `caller`'s answer: bit `CALLER_SURFACE0 + k` for surface slot k (bits 32 to 47 since 2026-11-12, sixteen slots; bits 0 to 3 for four surfaces before, which a kernel set as well for slots 0 to 3 until 2026-12-09 and leaves clear since).
 pub const CALLER_SURFACE0: u32 = 32;
 
 /// Whether `caller`'s answer `h` holds surface slot k.
