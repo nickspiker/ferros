@@ -33,6 +33,9 @@ static BELL: AtomicU64 = AtomicU64::new(0);
 /// The windows' surfaces the view should name and does name: a nibble a surface slot, its generation (0 not named).
 static VIEW_WANT: AtomicU64 = AtomicU64::new(0);
 static VIEW_NAMED: AtomicU64 = AtomicU64::new(0);
+/// The pucks' squares the view should name and does name (docs/PUCK-LAYERS.md "How the GPU reaches a kist's memory"): a nibble a puck slot, the generation its square was taken under (0 not named). Wanted from each whole scene's circles the GPU composes (`pucks_want`), sent with the windows when either changes, never a frame.
+static PUCK_WANT: AtomicU64 = AtomicU64::new(0);
+static PUCK_NAMED: AtomicU64 = AtomicU64::new(0);
 /// The phases on the GPU (docs/GPU.md "GPU-cached buffers (2026-12-03)"): wanted GPU-cached (1, the default) or coherent (0, op 86's 6, the measure against it), and what the GPU service was last told (`UNSAID` before the first).
 /// They qualify for the cached mapping because no CPU cache ever holds a line of them: the CPU maps them non-cacheable (the kernel's cachemap `DISPLAY_PHASES`), so NEON's writes, the check's reads and the glass console's spans all go to DRAM, and the GPU's land there at each job's end flush, before its `DONE`, where the panel's engine reads them.
 /// Nothing else of the display's is declared cached: its block holds what the CPU writes and the GPU reads (the front layer, the tables, the kernels' words) and what the GPU writes and the CPU reads (the check), and the windows it composes are read by NEON too.
@@ -45,8 +48,9 @@ struct Ctx {
     kernel: u32,
     /// The layered window's kernel (gpu_layers.rs, step 4), when it loaded.
     lkernel: Option<u32>,
-    /// The deck's kernel (gpu_deck.rs, step 6), when it loaded.
+    /// The deck's kernel (gpu_deck.rs, step 6), when it loaded; and the one with the pucks' circles (`record(true)`).
     dkernel: Option<u32>,
+    dikernel: Option<u32>,
     block: usize,
     /// The bake's generation whose tables lie in the block (`tables_update`).
     tables: u32,
@@ -94,8 +98,9 @@ pub fn op(what: u8) -> [u8; 3] {
     if on != was {
         ON.store(on, Ordering::Release);
         if !on {
-            // Off: the view named empty, so every window's surface may go back to the pool as its owner gives it.
+            // Off: the view named empty, so every window's surface may go back to the pool as its owner gives it, and every puck's frames as it drops them.
             VIEW_WANT.store(0, Ordering::Release);
+            PUCK_WANT.store(0, Ordering::Release);
         }
         ring();
     }
@@ -110,6 +115,18 @@ pub fn windows_changed() {
         VIEW_WANT.store(keep, Ordering::Release);
         ring();
     }
+}
+
+/// The pucks' squares a whole scene composes on the GPU (puck.rs `scene_end`): a nibble a puck slot, its generation; the GPU thread names them when they differ from what the view names.
+pub fn pucks_want(set: u64) {
+    if PUCK_WANT.swap(set, Ordering::AcqRel) != set {
+        ring();
+    }
+}
+
+/// Whether the view names puck slot `slot` under generation `g`, so a job may read its square.
+pub fn puck_named(slot: usize, g: u8) -> bool {
+    g != 0 && (PUCK_NAMED.load(Ordering::Acquire) >> (4 * slot)) & 15 == g as u64
 }
 
 /// The nibbles of `set` whose surface is still live under the same generation.
@@ -130,11 +147,17 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
         if ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == NONE {
             let ok = setup(grants);
             STATE.store(if ok { READY } else { FAILED }, Ordering::Release);
+            // Ready: the deck drawn again, so its pucks' circles go to the GPU (puck.rs `arrow`).
+            if ok {
+                crate::puck::redraw();
+            }
         }
         if STATE.load(Ordering::Acquire) == READY {
             let want = VIEW_WANT.load(Ordering::Acquire);
-            if want != VIEW_NAMED.load(Ordering::Acquire) {
-                let mut msg = [0u8; 3 + 2 * SURFACES];
+            let pwant = PUCK_WANT.load(Ordering::Acquire);
+            if want != VIEW_NAMED.load(Ordering::Acquire) || pwant != PUCK_NAMED.load(Ordering::Acquire) {
+                // [5][1][n][n × (surface slot, generation)], then the pucks' [q][q × (puck slot, generation)] when there are any (ferros_sys::gpu `Queue::view_pucks`).
+                let mut msg = [0u8; 4 + 2 * (SURFACES + ferros_sys::PUCK_SLOTS)];
                 let mut n = 0;
                 for j in 0..SURFACES {
                     let g = (want >> (4 * j)) & 15;
@@ -145,10 +168,29 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                     }
                 }
                 msg[..3].copy_from_slice(&[5, 1, n as u8]);
+                let mut len = 3 + 2 * n;
+                if pwant != 0 {
+                    let at = len;
+                    let mut q = 0;
+                    for j in 0..ferros_sys::PUCK_SLOTS {
+                        let g = (pwant >> (4 * j)) & 15;
+                        if g != 0 {
+                            msg[at + 1 + 2 * q] = j as u8;
+                            msg[at + 2 + 2 * q] = g as u8;
+                            q += 1;
+                        }
+                    }
+                    msg[at] = q as u8;
+                    len = at + 1 + 2 * q;
+                }
                 let mut r = [1u8; 2];
-                let got = ferros_sys::call(ferros_sys::cap(grants, S_GPU), &msg[..3 + 2 * n], &mut r);
+                let got = ferros_sys::call(ferros_sys::cap(grants, S_GPU), &msg[..len], &mut r);
                 if got == 2 && r[0] == 0 {
                     VIEW_NAMED.store(want, Ordering::Release);
+                    // A puck's square newly named: the deck drawn again, so its circle goes to the GPU (puck.rs `arrow`).
+                    if PUCK_NAMED.swap(pwant, Ordering::AcqRel) != pwant {
+                        crate::puck::redraw();
+                    }
                 } else {
                     let mut l = crate::Log { grants, buf: [0; 256], n: 0 };
                     l.s(b"display: the GPU service refused the view\n");
@@ -232,7 +274,14 @@ fn setup(grants: u64) -> bool {
     if dk.is_none() {
         l.s(b"display: GPU compose: the deck's kernel was not loaded (the deck stays on NEON)\n");
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
+    // The deck's kernel with the pucks' circles: its words in the second half of the deck's room (`DI_AT`).
+    unsafe { core::slice::from_raw_parts_mut((base + DI_AT) as *mut u64, kernel::DI_WORDS.len()).copy_from_slice(kernel::DI_WORDS) };
+    let dipre = ferros_sys::gpu::PRELOAD_X | if kernel::DI_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
+    let dik = q.kernel(DI_AT, kernel::DI_WORDS.len(), dipre);
+    if dik.is_none() {
+        l.s(b"display: GPU compose: the deck's kernel with the pucks' circles was not loaded (the pucks stay on the CPU)\n");
+    }
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
     l.dec(1 << (log2 - 20));
     l.s(b" MiB, kernel A#");
@@ -469,6 +518,26 @@ pub fn serving() -> bool {
     ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY && unsafe { (*(&raw const DECK)).is_some() && (*(&raw const CTX)).as_ref().is_some_and(|c| c.dkernel.is_some()) }
 }
 
+/// Whether the GPU composes the pucks' circles now (puck.rs `arrow`): the deck served, its kernel with the circles loaded, a kernel that says which squares live (`BELL_PUCKS`).
+pub fn arrows() -> bool {
+    serving() && !ARROWS_FAILED.load(Ordering::Acquire) && unsafe { (*(&raw const CTX)).as_ref().is_some_and(|c| c.dikernel.is_some()) } && crate::puck::bell()
+}
+
+/// A job with the pucks' circles failed (a square the GPU's view did not map: a service from before the pucks' view, which takes op 5 and ignores its pucks, or a slot shrunk under a job): the circles stay on the CPU for the display's life, so a fault is not met again at every frame.
+static ARROWS_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The deck's jobs over a puck's flip are counted apart (`FLIP` set by the caller around them, main.rs): for the flips' kept line (docs/PUCK-LAYERS.md "What is measured").
+pub static FLIP: AtomicBool = AtomicBool::new(false);
+static FLIP_JOBS: AtomicU64 = AtomicU64::new(0);
+static FLIP_GPU_US: AtomicU64 = AtomicU64::new(0);
+static FLIP_PX: AtomicU64 = AtomicU64::new(0);
+static FLIP_CPU_US: AtomicU64 = AtomicU64::new(0);
+
+/// The flips' jobs since the last read, each back to zero: (jobs, the GPU's µs summed, pixels summed, the render thread's own µs summed: the front, the table, the uniforms, the hit map).
+pub fn flip_stats() -> (u64, u64, u64, u64) {
+    (FLIP_JOBS.swap(0, Ordering::Relaxed), FLIP_GPU_US.swap(0, Ordering::Relaxed), FLIP_PX.swap(0, Ordering::Relaxed), FLIP_CPU_US.swap(0, Ordering::Relaxed))
+}
+
 pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32)) -> bool {
     if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || r.is_empty() {
         return false;
@@ -486,6 +555,19 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     front_update(width, height);
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
     present_update(c);
+    // The pucks' circles (docs/PUCK-LAYERS.md): the arrow table written for this job (no job is in flight: each is waited for), and the kernel with the circles only when one reaches the owed rect.
+    // SAFETY: the table lies in the block (gpu_layout.rs `ITEMS_AT`, `ITEMS_MAX` entries of `ITEM_WORDS` u32, under `FRONT_AT`), this thread its one writer.
+    let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * ITEM_WORDS) as usize) };
+    let ni = if c.dikernel.is_some() { crate::puck::table(table) } else { 0 };
+    let reach = (0..ni).any(|n| {
+        let e = &table[n * ITEM_WORDS as usize..];
+        let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
+        x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
+    });
+    let dk = match (reach, c.dikernel) {
+        (true, Some(k)) => k,
+        _ => dk,
+    };
     let blocks = (r.x1 - r.x0 + 15) as u32 >> 4;
     let rows = (r.y1 - r.y0) as u32;
     let cm = crate::CHANNELS.load(Ordering::Relaxed);
@@ -506,9 +588,14 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         u[dslot::RING as usize] = gva(a);
         u[dslot::RINGB as usize] = (y0 as u64 | (y1 as u64) << 16) | (o as u64) << 32;
     }
+    u[dslot::ITEMS as usize] = va + ITEMS_AT as u64;
+    // The edge's curve (preference 8, `circle_edges`): the smoothstep unless the person chose fluor's linear ramp (1).
+    u[dslot::ITEMN as usize] = ni as u64 | ((ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u64) << 32;
+    u[dslot::PUCKS as usize] = ferros_sys::gpu::PUCKS_VA;
     present_words(c, &mut u, dslot::PLIGHT, dslot::PCODE, Some(dslot::SET), None, None);
-    let nu = dslot::RESERVED as usize + kernel::D_CONSTS.len();
-    u[dslot::RESERVED as usize..nu].copy_from_slice(kernel::D_CONSTS);
+    let consts = if reach { kernel::DI_CONSTS } else { kernel::D_CONSTS };
+    let nu = dslot::RESERVED as usize + consts.len();
+    u[dslot::RESERVED as usize..nu].copy_from_slice(consts);
     let mut jobs = [0u64; crate::PHASES];
     let mut nj = 0;
     for k in 0..crate::PHASES {
@@ -529,10 +616,15 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     hit::refresh(width, height, r);
     let t_hits = ferros_sys::now();
     let mut ok = nj == (mask & 15).count_ones() as usize;
+    let flip = FLIP.load(Ordering::Relaxed);
     for &j in &jobs[..nj] {
         let e = c.q.wait(j);
         ok &= e.status == S_DONE;
-        DECK_GPU_US.fetch_add(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+        let us = e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq();
+        DECK_GPU_US.fetch_add(us, Ordering::Relaxed);
+        if flip {
+            FLIP_GPU_US.fetch_add(us, Ordering::Relaxed);
+        }
     }
     if !ok {
         let reopened = c.q.reopen();
@@ -540,11 +632,20 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         l.s(b"display: a GPU deck job failed; the queue opened again: ");
         l.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
         l.s(b"\n");
+        if reach {
+            ARROWS_FAILED.store(true, Ordering::Release);
+            l.s(b"display: it composed the pucks' circles: they stay on the CPU from here\n");
+        }
         l.flush();
         return false;
     }
     DECK_JOBS.fetch_add(nj as u64, Ordering::Relaxed);
     DECK_CPU_US.fetch_add((t_hits - t0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+    if flip {
+        FLIP_JOBS.fetch_add(nj as u64, Ordering::Relaxed);
+        FLIP_PX.fetch_add(nj as u64 * ((r.x1 - r.x0) * (r.y1 - r.y0)) as u64, Ordering::Relaxed);
+        FLIP_CPU_US.fetch_add((t_hits - t0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
+    }
     DECK_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
     DECK_FRAMES.fetch_add(1, Ordering::Relaxed);
     true

@@ -16,6 +16,7 @@ use ferros_puck::call;
 pub const PUCK0: u8 = 0x90;
 /// How many pucks the deck can hold (and how many squares are kept).
 pub const N: usize = 1 << 4;
+const _: () = assert!(N == crate::gpu_layout::ITEMS_MAX as usize, "the deck kernel's walk is recorded for every puck the deck holds");
 /// The `puck` endpoint (init's slot 9, the old heap region's: kernel service.rs `home_grants`).
 pub const S_PUCK: u64 = 9;
 /// The kernel's stamp ahead of every call: identity 64, then the square: slot, generation, two zeros, bytes held u32.
@@ -72,9 +73,11 @@ struct Entry {
     ndrags: usize,
     /// A watch held: its reply token.
     held: Option<[u8; 32]>,
+    /// The bytes its slot held past the porch at its last call (the kernel's stamp): a square the GPU reads must lie inside them (`table`), since a slot shrunk since its square was handed over no longer maps the rest.
+    bytes: u64,
 }
 
-const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None };
+const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None, bytes: 0 };
 static mut ENTRIES: [Entry; N] = [FREE; N];
 /// The deck's binding: icon `PUCK0 + j` is the puck with identity `BOUND[j]` (zeros: none).
 static mut BOUND: [[u8; 64]; N] = [[0; 64]; N];
@@ -297,6 +300,7 @@ extern "C" fn receive(grants: u64) -> ! {
                 };
                 e.frames = frames;
                 e.moving = moving;
+                e.bytes = held;
                 if let Some(old) = e.held.take() {
                     answer(e, &old);
                 }
@@ -328,6 +332,7 @@ extern "C" fn receive(grants: u64) -> ! {
                     ferros_sys::reply(&tok, &[call::NOT_ON_DECK]);
                     continue;
                 };
+                e.bytes = held;
                 // A call waits for its answer, so a puck has at most one square handed over at a time; an earlier one still pending was never taken (the render thread was away): answered now, the newer replaces it.
                 if let Some((_, old)) = e.pending.take() {
                     ferros_sys::reply(&old, &[call::OK]);
@@ -357,6 +362,7 @@ pub fn scene_start() {
     unsafe {
         SEEN = [HIDDEN; N];
         BY_SCENE = [0xFF; 256];
+        WANT = 0;
     }
 }
 
@@ -371,12 +377,144 @@ pub fn seen(j: usize, i: usize, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, wid
     }
 }
 
+/// A puck's circle the GPU composes (docs/PUCK-LAYERS.md "An item"): its square on the glass (the corner, floored, and the side d, the shown diameter), the face's turn (Q14) and the plane's pixel; the canvas holds nothing of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Arrow {
+    x0: i32,
+    y0: i32,
+    d: u32,
+    fc: i16,
+    fs: i16,
+    plane: u64,
+}
+
+/// Each bound puck's circle as the last whole scene left it to the GPU (`arrow`), None where the CPU draws it (no GPU, its square not named yet, loading) or it is not on the glass. Set and read by the render thread alone.
+static mut ARROWS: [Option<Arrow>; N] = [None; N];
+/// The squares the scene being drawn gives the GPU: a nibble a puck slot, its generation (`gpu::pucks_want` at the scene's end).
+static mut WANT: u64 = 0;
+
+/// Whether the kernel says which squares live (`BELL_PUCKS`): the GPU's view names a square by its generation, which only that bell gives.
+pub fn bell() -> bool {
+    LIVE_BELL.load(Ordering::Acquire)
+}
+
+/// The deck drawn again whole at the next pass (`due`): a square newly named in the GPU's view, or a circle that could not be composed.
+pub fn redraw() {
+    DIRTY.store(true, Ordering::Release);
+    ring_bell();
+}
+
+/// Puck j's newest square when the GPU may read it: it lives, it lies inside what its slot holds now, and (`named`) the GPU's view names its slot under its generation.
+fn readable(j: usize, named: bool) -> Option<Square> {
+    let id = unsafe { &*(&raw const BOUND) }[j];
+    let es = lock();
+    let got = es.iter().find(|e| e.id == id && id != [0; 64]).and_then(|e| e.cur.filter(|sq| live(sq) && sq.off as u64 + sq.d as u64 * sq.d as u64 * 8 <= e.bytes));
+    unlock();
+    got.filter(|sq| !named || crate::gpu::puck_named(sq.slot as usize, sq.generation))
+}
+
+/// Puck j's circle in this whole scene (after `seen`): composed by the GPU (`on`: the GPU serves the deck's circles, `gpu::arrows`, and the circle is not loading) when its square is readable and named, else drawn on the CPU; a readable square not yet named is asked for (`WANT`), and the deck is drawn again once it is. `partial`: this frame redraws only strips of the canvas (a pan's), so a circle that changes hands is drawn again whole at the next pass (the strips would leave the other's pixels, or none, where it is not redrawn).
+pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, plane: u64, partial: bool) {
+    let sq = if on && bell() { readable(j, false) } else { None };
+    if let Some(sq) = sq {
+        unsafe { WANT |= (sq.generation as u64) << (4 * sq.slot as usize) };
+    }
+    let d = ((2 * sr) >> 8) as u32;
+    // The square's corner on the glass, floored (owner, 2026-12-09: "you know I like to floor things"): the circle's centre less half its side, so the circle's centre is the square's by construction.
+    let a = sq.filter(|sq| crate::gpu::puck_named(sq.slot as usize, sq.generation)).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
+    let was = unsafe { ARROWS[j] };
+    unsafe { ARROWS[j] = a };
+    if partial && was.is_some() != a.is_some() {
+        redraw();
+    }
+}
+
+/// Where puck j's circle lies when the GPU composes it: centre and radius, Q8 pixels (the square's, so its glow meets its ring).
+pub fn arrow_circle(j: usize) -> Option<(i64, i64, i64)> {
+    unsafe { ARROWS[j] }.map(|a| (((a.x0 as i64) << 8) + ((a.d as i64) << 7), ((a.y0 as i64) << 8) + ((a.d as i64) << 7), (a.d as i64) << 7))
+}
+
+/// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone, the hit map's view, which NEON presents), the deck is drawn again so the CPU draws them.
+pub fn check(on: bool) {
+    if !on && unsafe { (*(&raw const ARROWS)).iter().any(|a| a.is_some()) } {
+        unsafe { ARROWS = [None; N] };
+        redraw();
+    }
+}
+
+/// Whether the GPU composes puck j's circle (the canvas holds nothing of it).
+pub fn is_arrow(j: usize) -> bool {
+    unsafe { ARROWS[j] }.is_some()
+}
+
+/// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
+pub fn table(out: &mut [u32]) -> usize {
+    use crate::gpu_layout::{item as e, ITEM_WORDS};
+    let mut order = [(0u32, 0usize); N];
+    let mut n = 0;
+    for j in 0..N {
+        if let Some(a) = unsafe { ARROWS[j] } {
+            order[n] = (a.d, j);
+            n += 1;
+        }
+    }
+    // The smaller in front (owner, 2026-12-09: "Interesting, smaller one in front, cool."); a sort of at most `N`.
+    order[..n].sort_unstable();
+    let mut k = 0;
+    for &(_, j) in &order[..n] {
+        let a = unsafe { ARROWS[j] }.unwrap();
+        let Some(sq) = readable(j, true) else {
+            redraw();
+            continue;
+        };
+        let w = &mut out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize];
+        w.fill(0);
+        let d = a.d as u64;
+        w[e::X0 as usize] = a.x0 as u32;
+        w[e::Y0 as usize] = a.y0 as u32;
+        w[e::D as usize] = a.d;
+        w[e::DD as usize] = (d * d) as u32;
+        w[e::INNER as usize] = ((d - 2) * (d - 2)) as u32;
+        // d is at least 2: the scene draws no circle under a pixel of radius (main.rs, `sr < 256`), so 4d − 4 is never 0.
+        w[e::RECIP as usize] = ((1u64 << 32) / (4 * d - 4)) as u32;
+        w[e::SQUARE as usize] = ((sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) / 8) as u32;
+        w[e::SIDE as usize] = sq.d as u32;
+        // One to one when the square was drawn at this size and turn; else sampled thru the turn between the two and the scale, as `draw_into` (its Q16 steps), until the puck's next square lands.
+        if sq.d as u32 != a.d || sq.c != a.fc || sq.s != a.fs {
+            let (fc, fs) = (a.fc as f32 / 16384., a.fs as f32 / 16384.);
+            let (sc, ss) = (sq.c as f32 / 16384., sq.s as f32 / 16384.);
+            let (kc, ks) = (sc * fc + ss * fs, ss * fc - sc * fs);
+            let k = sq.d as f32 / a.d as f32;
+            let (half, d0) = (sq.d as f32 * 0.5, 0.5 - a.d as f32 * 0.5);
+            let q16 = |v: f32| (v * 65536.) as i32 as u32;
+            w[e::RESAMPLE as usize] = 1;
+            w[e::U0 as usize] = q16((d0 * kc - d0 * ks) * k + half - 0.5);
+            w[e::V0 as usize] = q16((d0 * ks + d0 * kc) * k + half - 0.5);
+            w[e::CU as usize] = q16(kc * k);
+            w[e::SU as usize] = q16(ks * k);
+        }
+        w[e::PLANE_LO as usize] = a.plane as u32;
+        w[e::PLANE_HI as usize] = (a.plane >> 32) as u32;
+        k += 1;
+    }
+    k
+}
+
 /// The person's base as the last scene saw it (ferros_sys `device_base`).
 static BASE_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// The scene is drawn: each bound puck's view compared with what it heard last, and told on a change: shown or hidden, large or not, a pixel of diameter, or a turn of half a pixel at its rim.
-pub fn scene_end() {
+/// The scene is drawn (`deck`: the deck's own canvas, not a flight's image): each bound puck's view compared with what it heard last, and told on a change: shown or hidden, large or not, a pixel of diameter, or a turn of half a pixel at its rim.
+pub fn scene_end(deck: bool) {
     let seen = unsafe { SEEN };
+    // A circle not on the glass this scene is composed by nobody; the squares this scene gives the GPU are what its view should name. Not for a flight's image (`deck` false), which the CPU draws whole into a surface of its own.
+    if deck {
+        for j in 0..N {
+            if !seen[j].shown {
+                unsafe { ARROWS[j] = None };
+            }
+        }
+        crate::gpu::pucks_want(unsafe { WANT });
+    }
     let es = lock();
     let bound = unsafe { &*(&raw const BOUND) };
     // The person's base changed (Settings, Units): every puck hears its view again, so a face written in the base is written anew (owner, 2026-11-18, on basecalc: "It doesn't seem to pull my base setting").

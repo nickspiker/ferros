@@ -568,11 +568,96 @@ fn under16(f: u64, b: u64) -> u64 {
     })
 }
 
-/// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, an open circle's text in front of the canvas, the wallpaper under both, the present; with the text and the wallpaper each on and off. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
+/// A puck's circle as the arrow table holds it (gpu_layout.rs `item`), for the reference: corner, side d, the square's pixel 0 (u64 index) and side, the resample's transform (None one to one), the plane's pixel.
+struct Item {
+    x0: i64,
+    y0: i64,
+    d: i64,
+    square: usize,
+    side: i64,
+    xf: Option<(i32, i32, i32, i32)>,
+    plane: u64,
+}
+
+impl Item {
+    /// Its table entry.
+    fn words(&self) -> [u32; gpu_layout::ITEM_WORDS as usize] {
+        use gpu_layout::item as e;
+        let mut w = [0u32; gpu_layout::ITEM_WORDS as usize];
+        let d = self.d as u64;
+        w[e::X0 as usize] = self.x0 as u32;
+        w[e::Y0 as usize] = self.y0 as u32;
+        w[e::D as usize] = d as u32;
+        w[e::DD as usize] = (d * d) as u32;
+        w[e::INNER as usize] = ((d - 2) * (d - 2)) as u32;
+        w[e::RECIP as usize] = ((1u64 << 32) / (4 * d - 4)) as u32;
+        w[e::SQUARE as usize] = self.square as u32;
+        w[e::SIDE as usize] = self.side as u32;
+        if let Some((u0, v0, cu, su)) = self.xf {
+            w[e::RESAMPLE as usize] = 1;
+            w[e::U0 as usize] = u0 as u32;
+            w[e::V0 as usize] = v0 as u32;
+            w[e::CU as usize] = cu as u32;
+            w[e::SU as usize] = su as u32;
+        }
+        w[e::PLANE_LO as usize] = self.plane as u32;
+        w[e::PLANE_HI as usize] = (self.plane >> 32) as u32;
+        w
+    }
+
+    /// Its coverage at glass (x, y), Q15 (docs/PUCK-LAYERS.md "The per-pixel test"), None outside its circle.
+    fn coverage(&self, x: i64, y: i64, smooth: bool) -> Option<u64> {
+        let (i, j, d) = (x - self.x0, y - self.y0, self.d);
+        if i < 0 || j < 0 || i >= d || j >= d {
+            return None;
+        }
+        let (xx, yy) = (2 * i + 1 - d, 2 * j + 1 - d);
+        let q4 = xx * xx + yy * yy;
+        if q4 >= d * d {
+            return None;
+        }
+        if q4 <= (d - 2) * (d - 2) {
+            return Some(1 << 15);
+        }
+        let t = ((d * d - q4) as u64 * ((1u64 << 32) / (4 * d as u64 - 4))) >> 17;
+        let s = ((t * t) >> 15) * (3 * (1 << 15) - 2 * t) >> 15;
+        Some(if smooth { s } else { t })
+    }
+
+    /// Its square's pixel under glass (x, y) (G2t16): one to one, or bilinear thru the transform with each neighbour outside the square nothing (puck.rs `draw_into`'s sampling).
+    fn sample(&self, sq: &[u64], x: i64, y: i64) -> u64 {
+        let (i, j) = (x - self.x0, y - self.y0);
+        let Some((u0, v0, cu, su)) = self.xf else { return sq[(j * self.side + i) as usize] };
+        let u = u0 as i64 + i * cu as i64 - j * su as i64;
+        let v = v0 as i64 + i * su as i64 + j * cu as i64;
+        let (iu, iv, fu, fv) = (u >> 16, v >> 16, (u >> 8 & 255) as u64, (v >> 8 & 255) as u64);
+        let at = |a: i64, b: i64| if a >= 0 && b >= 0 && a < self.side && b < self.side { sq[(b * self.side + a) as usize] } else { 0 };
+        let p = [at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1)];
+        let w = [(256 - fu) * (256 - fv) >> 8, fu * (256 - fv) >> 8, (256 - fu) * fv >> 8, fu * fv >> 8];
+        (0..4).fold(0u64, |a, c| a | ((0..4).map(|n| (p[n] >> (16 * c) & 0xFFFF) * w[n]).sum::<u64>() >> 8) << (16 * c))
+    }
+}
+
+/// A G2t16 pixel's light as the canvas holds it: each channel α less its darkness, held at 0 (bake.rs `g2t_identity`), R G B α.
+fn g2t_light(g: u64) -> u64 {
+    let a = g >> 48;
+    let c = |sh: u32| a.saturating_sub(g >> sh & 0xFFFF);
+    c(32) | c(16) << 16 | c(0) << 32 | a << 48
+}
+
+/// Every lane times `c` (Q15), floored.
+fn scale16(p: u64, c: u64) -> u64 {
+    (0..4).fold(0u64, |a, k| a | ((p >> (16 * k) & 0xFFFF) * c >> 15) << (16 * k))
+}
+
+/// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, an open circle's text in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
 fn deck(pres: &Pres) -> (usize, u32, usize) {
     use gpu_layout::dslot as ds;
-    let k = gpu_deck::record();
-    println!("the deck's kernel: {} words, peak {} registers", k.words.len(), k.peak);
+    // Both kernels: without the circles (D) and with them (DI, gpu.rs `deck` runs it where a circle reaches the job's rect).
+    let kernels = [gpu_deck::record(false), gpu_deck::record(true)];
+    for (name, k) in ["D", "DI"].iter().zip(&kernels) {
+        println!("the deck's kernel {name}: {} words, peak {} registers", k.words.len(), k.peak);
+    }
     let n = W * H;
     let (front_at, blue_at, canvas_at, text_at, wall_at, phase_at, ring_at) = (0usize, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 5 << 20, 6 << 20);
     let (plight_at, pcode_at) = (8 << 20, (8 << 20) + (256 << 10));
@@ -620,12 +705,52 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     put(&mut mem, text_at, &text);
     put(&mut mem, wall_at, &wall);
     put(&mut mem, ring_at, &ring);
+    // The pucks' circles (docs/PUCK-LAYERS.md): squares of premultiplied G2t16 (a few with a darkness past their α, as a careless puck might write), the plane opaque under them, smallest first as the display orders them:
+    // one to one, partly off the glass's left edge, resampled at a turn and a scale (its rim's neighbours past the square's side), two overlapping (the smaller in front), one of side 2 (no interior), one even and one odd.
+    let (items_at, pucks_at) = (7usize << 20, (7usize << 20) + (64 << 10));
+    let mut squares: Vec<u64> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, s: &mut u64| {
+        let square = squares.len();
+        for _ in 0..side * side {
+            let r = rng(s);
+            let a = if r >> 62 == 0 { 0xFFFF } else { r >> 46 & 0xFFFF };
+            let g = (0..3).fold(a << 48, |acc, c| acc | (if rng(s) % 61 == 0 { rng(s) & 0xFFFF } else { rng(s) % (a + 1) }) << (16 * c));
+            squares.push(g);
+        }
+        let plane = (0..3).fold(0xFFFFu64 << 48, |acc, c| acc | (rng(s) & 0xFFFF) << (16 * c));
+        items.push(Item { x0, y0, d, square, side, xf, plane });
+    };
+    add(70, 30, 2, 2, None, &mut s);
+    add(62, 12, 9, 9, None, &mut s);
+    add(-6, 20, 15, 15, None, &mut s);
+    add(60, 8, 14, 14, None, &mut s);
+    add(8, 3, 21, 21, None, &mut s);
+    // Shown at 30 from a square of 26 turned about 0.2 radians: square position (u, v) = centre + k R (i + 1/2 − 15, j + 1/2 − 15) − 1/2, Q16.
+    {
+        let (k, th) = (26. / 30., 0.2f64);
+        let (cu, su) = (k * th.cos(), k * th.sin());
+        let (dx0, dy0) = (0.5 - 15., 0.5 - 15.);
+        let u0 = dx0 * cu - dy0 * su + 13. - 0.5;
+        let v0 = dx0 * su + dy0 * cu + 13. - 0.5;
+        let q = |v: f64| (v * 65536.) as i32;
+        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), &mut s);
+    }
+    for (n, it) in items.iter().enumerate() {
+        for (k, w) in it.words().iter().enumerate() {
+            let at = items_at + 4 * (n * gpu_layout::ITEM_WORDS as usize + k);
+            mem.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    put(&mut mem, pucks_at, &squares);
     for y in 0..16 {
         mem.bytes[blue_at + 16 * y..blue_at + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
     }
     let (x0, y0, x1, y1) = (5usize, 2usize, 93usize, 37usize);
     let (mut wrong, mut far, mut outside) = (0usize, 0u32, 0usize);
-    for (layers, phase, cm) in [(0u64, 0usize, 0b111u32), (1, 1, 0b111), (2, 2, 0b110), (3, 3, 0b111), (4, 0, 0b111), (7, 1, 0b111)] {
+    // Each run without circles by both kernels (DI with an empty table must be D), each with circles by DI.
+    let runs = [(0u64, 0usize, 0b111u32, 0usize, true), (1, 1, 0b111, 0, true), (2, 2, 0b110, 0, true), (3, 3, 0b111, 0, true), (4, 0, 0b111, 0, true), (7, 1, 0b111, 0, true), (0, 0, 0b111, items.len(), true), (2, 1, 0b111, items.len(), false), (7, 2, 0b111, items.len(), true), (3, 3, 0b011, 3, false)];
+    for (layers, phase, cm, nit, smooth, k) in runs.iter().flat_map(|&(l, p, c, n, sm)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || ki == 1).map(move |(_, k)| (l, p, c, n, sm, k))) {
         let marker = 0x5A5A_5A5Au32;
         for i in 0..n {
             mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
@@ -648,6 +773,9 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         u[ds::CANVAS_OFF as usize] = cox as u64 | (coy as u64) << 32;
         u[ds::RING as usize] = VA + ring_at as u64;
         u[ds::RINGB as usize] = (ry0 as u64 | (ry1 as u64) << 16) | (ro as u64) << 32;
+        u[ds::ITEMS as usize] = VA + items_at as u64;
+        u[ds::ITEMN as usize] = nit as u64 | (smooth as u64) << 32;
+        u[ds::PUCKS as usize] = VA + pucks_at as u64;
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
         let ns = gpu_layout::SET_SLOTS as usize;
@@ -675,6 +803,15 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                     if layers & 4 != 0 && y >= ry0 && y < ry1 && open(p) {
                         let row = ry0 + (y - ry0 + ro) % (ry1 - ry0);
                         p = under16(p, ring[row * W + x]);
+                    }
+                    for it in &items[..nit] {
+                        if !open(p) {
+                            break;
+                        }
+                        if let Some(c) = it.coverage(x as i64, y as i64, smooth) {
+                            let g = it.sample(&squares[it.square..it.square + (it.side * it.side) as usize], x as i64, y as i64);
+                            p = under16(p, scale16(under16(g2t_light(g), it.plane), c));
+                        }
                     }
                     if open(p) {
                         p = under16(p, canvas[((y + coy) % H) * W + (x + cox) % W]);

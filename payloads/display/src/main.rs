@@ -1353,6 +1353,9 @@ static mut BOX_LAST: [u64; 5] = [0; 5];
 static mut BOX_SUM: [u64; 7] = [0; 7];
 /// A puck drag's boxes (count, µs), redrawn or published, from the finger's down: for the one kept line at its lift (`DRAG_MEASURE`).
 static mut DRAG_BOX: [u64; 2] = [0; 2];
+/// The circles' flips on the GPU (docs/PUCK-LAYERS.md "What is measured"): flips, their deck jobs, the GPU's µs, pixels and the render thread's own µs, summed; over a puck drag (its kept line at the lift) and since the ten-second line.
+static mut DRAG_FLIP: [u64; 5] = [0; 5];
+static mut FLIP_SUM: [u64; 5] = [0; 5];
 /// The boxes only published from the canvas (it held the square already, `puck::canvas_holds`) since the last line, and their µs; the passes that had boxes, the µs their boxes took in all, and the most one pass took.
 static mut BOX_PUB: [u64; 2] = [0; 2];
 /// The scene loop's µs in the last camera op by what each circle was: 0 a puck by bands (`Item::Puck`), 1 a puck into its sprite, 2 a puck's name, 3 anything else; and their sums over the redraws since the last line.
@@ -2130,6 +2133,10 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
         }
         fps_dot(mask, width, height);
         return;
+    }
+    // The canvas holds nothing of a circle the GPU was to compose (a job that failed): the deck drawn again at the next pass with them on the CPU (puck.rs `check`). A flight's frames come from its own images.
+    if !flight {
+        puck::check(false);
     }
     // NEON reads the canvas as the screen: a ring's offset (`CANVAS_OFF`, a GPU job that failed mid-pan) undone first, the whole screen owed.
     let r = if unsafe { CANVAS_OFF } != (0, 0) {
@@ -10621,6 +10628,9 @@ fn server(grants: u64) -> ! {
                         puck::scene_start();
                         let discs = hit::discs();
                         let mut n = 0;
+                        // The pucks' circles the GPU composes this frame (docs/PUCK-LAYERS.md): while it serves the deck, not for the hit map's view (NEON presents it) nor a flight's image (a surface of the CPU's own).
+                        let arrows_on = pre != 2 && gpu::arrows() && !hit::view();
+                        let plane = draw::opaque(ferros_sys::theme::current().plane & 0x00FF_FFFF);
                         for i in 0..scene_n {
                             let cir = unsafe { SCENE[i] };
                             let (dx, dy) = (((cir.x as i64) << 8) - cx, ((cir.y as i64) << 8) - cy);
@@ -10636,11 +10646,15 @@ fn server(grants: u64) -> ! {
                                 let (cc, cs) = (cir.c as i64, cir.s as i64);
                                 let (fc, fs) = ((rc * cc - rs * cs) >> 14, (rs * cc + rc * cs) >> 14);
                                 puck::seen((cir.icon - puck::PUCK0) as usize, i, sx, sy, sr, fc, fs, width);
+                                if pre != 2 {
+                                    let loading = cir.pie != ferros_glow::pie::Shares::DONE;
+                                    puck::arrow((cir.icon - puck::PUCK0) as usize, arrows_on && !loading, sx, sy, sr, fc, fs, plane, shift.is_some());
+                                }
                             }
                             discs[n] = (i as u16, sx, sy, sr);
                             n += 1;
                         }
-                        puck::scene_end();
+                        puck::scene_end(pre != 2);
                         let disc = region.map(|q| { let (gx, gy, gr, _) = ground(&q); (gx, gy, gr) });
                         hit::scene(n, disc);
                     }
@@ -10676,14 +10690,16 @@ fn server(grants: u64) -> ! {
                                     continue;
                                 }
                             }
+                            // A puck's circle the GPU composes: its glow about the circle's square (puck.rs `arrow_circle`), so it meets the ring the GPU makes, half a pixel off the centre for an even side.
+                            let (gx, gy, gr) = if puck::is_puck(cir.icon) && pre != 2 { puck::arrow_circle((cir.icon - puck::PUCK0) as usize).unwrap_or((sx, sy, sr)) } else { (sx, sy, sr) };
                             // Its glow, before the visibility cut: a circle just off the screen still lights its edge.
                             if sr >= 256 && nglow < glows.len() {
                                 if let Some((colour, peak, frac, dark)) = state {
-                                    glows[nglow] = Item::Glow(sx, sy, sr, colour, peak, frac, dark);
+                                    glows[nglow] = Item::Glow(gx, gy, gr, colour, peak, frac, dark);
                                     nglow += 1;
                                 } else if cir.ring > 0 {
                                     let colour = if cir.lit != 0 { th.lit & 0x00FF_FFFF } else { th.ring & 0x00FF_FFFF };
-                                    glows[nglow] = Item::Glow(sx, sy, sr, colour, th.glow_peak[(cir.ring as usize).min(2)], GLOW_FRACTION, 0);
+                                    glows[nglow] = Item::Glow(gx, gy, gr, colour, th.glow_peak[(cir.ring as usize).min(2)], GLOW_FRACTION, 0);
                                     nglow += 1;
                                 }
                             }
@@ -10699,6 +10715,11 @@ fn server(grants: u64) -> ! {
                             // Loading (op 87): the pie, below, in place of a puck's square or the plain icon.
                             let loading = cir.pie != ferros_glow::pie::Shares::DONE;
                             // A puck (puck.rs, docs/PUCKS.md): the square its kist drew, trimmed to its circle and placed, turned and scaled from the turn and size it was drawn at to the face's now, the theme's plane under it; cached as an icon is while its key (the square, the size, the turn) stays, drawn straight onto the canvas while the circle moves.
+                            // A puck's circle the GPU composes from its square (docs/PUCK-LAYERS.md): nothing of it on the canvas, not its plane either; its box owed.
+                            if puck::is_puck(cir.icon) && !loading && pre != 2 && puck::is_arrow((cir.icon - puck::PUCK0) as usize) {
+                                unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
+                                continue;
+                            }
                             if puck::is_puck(cir.icon) && !loading {
                                 let j = (cir.icon - puck::PUCK0) as usize;
                                 let (cc, cs) = (cir.c as i64, cir.s as i64);
@@ -12042,6 +12063,8 @@ fn server(grants: u64) -> ! {
         // The pucks (puck.rs): an app in front hides every puck's circle and the deck coming back shows them (`covered`); a binding, a puck gone or, without the flips, a new square (`due`): the deck's last frame drawn again, the pucks' sprites keyed afresh. Only when the deck is what shows; under an app the next frame of the deck draws them.
         let app_up = unsafe { (*(&raw const APP)).is_some() };
         puck::covered(app_up || screen_off);
+        // Circles left to the GPU when it no longer composes them: the deck drawn again with them on the CPU (puck.rs `check`).
+        puck::check(gpu::arrows() && !hit::view());
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;
         let puck_due = puck::due(!flips);
@@ -12050,6 +12073,7 @@ fn server(grants: u64) -> ! {
         match (drag_measure, fingered) {
             (None, true) => {
                 unsafe { DRAG_BOX = [0; 2] };
+                unsafe { DRAG_FLIP = [0; 5] };
                 drag_measure = Some((now(), FRAMES.load(Ordering::Relaxed)));
             }
             (Some((t0, f0)), false) => {
@@ -12061,6 +12085,13 @@ fn server(grants: u64) -> ! {
                 let rate = if us > 0 { n * 1_000_000 / us } else { 0 };
                 let each = if nb > 0 { bus / nb } else { 0 };
                 ferros_sys::console_flash(grants, alloc::format!("display: a puck drag, A#{n} frames shown in A#{} ms, A#{rate} a second; A#{nb} puck boxes, A#{each} us each\n", us / 1000).as_bytes());
+                // The circles' flips on the GPU in the same gesture (docs/PUCK-LAYERS.md "What is measured"): the flips that published a new square, their jobs, each job's GPU µs and pixels, and the render thread's own µs a flip.
+                let [flips, jobs, gus, px, cus] = unsafe { DRAG_FLIP };
+                if flips > 0 {
+                    // WHY the test: as above, a gesture whose flips' jobs all failed counted none, and has no average.
+                    let (g, p) = if jobs > 0 { (gus / jobs, px / jobs / 1000) } else { (0, 0) };
+                    ferros_sys::console_flash(grants, alloc::format!("display: puck flips, A#{n} shown in A#{} ms, A#{rate} a second; A#{jobs} jobs, A#{g} us GPU a job, A#{p} kpx a job; render thread A#{} us a flip\n", us / 1000, cus / flips).as_bytes());
+                }
             }
             _ => {}
         }
@@ -12091,9 +12122,21 @@ fn server(grants: u64) -> ! {
                 let mut boxes = [(0usize, draw::Rect::EMPTY); puck::N];
                 let nb = puck::phase_due(k, width, height, &mut boxes);
                 let t_box = now();
+                // The circles the GPU composes (docs/PUCK-LAYERS.md): each new square one deck job over its circle's box into this phase, read straight from the puck's memory by the arrow table; nothing drawn on the CPU.
+                let arrow_flip = boxes[..nb].iter().any(|&(j, c)| !c.is_empty() && puck::is_arrow(j));
+                if arrow_flip {
+                    gpu::FLIP.store(true, Ordering::Relaxed);
+                    let _ = gpu::flip_stats();
+                }
                 for &(j, clip) in boxes[..nb].iter().filter(|(_, c)| !c.is_empty()) {
                     puck::count(4);
                     let t_one = now();
+                    if puck::is_arrow(j) {
+                        // SAFETY: as below: the canvas, the display's own, only read.
+                        let canvas = unsafe { core::slice::from_raw_parts(back as *const Px, width * height) };
+                        publish10x4(canvas, width, height, &tabs, 1 << k, clip);
+                        continue;
+                    }
                     // The canvas holds this square whole already (an earlier phase drew it, or the last whole frame did): the box published into this phase from it, nothing drawn again (2026-11-20: each phase sampled the same square again, 16 ms a box).
                     if puck::canvas_holds(j) {
                         // SAFETY: `back` is the canvas, a full screen of the display's own, which only this thread writes; the publish only reads it.
@@ -12169,6 +12212,16 @@ fn server(grants: u64) -> ! {
                             BOX_PUB = [0; 2];
                             BOX_PARTS = [0; 4];
                             BOX_PASS = [0; 3];
+                        }
+                    }
+                }
+                if arrow_flip {
+                    gpu::FLIP.store(false, Ordering::Relaxed);
+                    let (jobs, gus, px, cus) = gpu::flip_stats();
+                    unsafe {
+                        for (q, v) in [1, jobs, gus, px, cus].into_iter().enumerate() {
+                            DRAG_FLIP[q] += v;
+                            FLIP_SUM[q] += v;
                         }
                     }
                 }
@@ -12657,6 +12710,15 @@ fn server(grants: u64) -> ! {
                 }
                 // The compose on the GPU (gpu.rs, op 86): its jobs, the GPU's own and the queue's round each, and the frames it left to NEON while on.
                 // The deck on the GPU (gpu.rs `deck`, step 6): its frames and their costs, a line of its own.
+                let [ff, fj, fg, fp, fc] = unsafe { FLIP_SUM };
+                unsafe { FLIP_SUM = [0; 5] };
+                if ff > 0 {
+                    tlog.s(b"\n");
+                    tlog.flush();
+                    // WHY the max: a flip whose job failed counts no job, and a divide by 0 would panic the display.
+                    tlog.s(alloc::format!("display: puck flips A#{ff}, A#{fj} jobs: the GPU A#{} us a job, A#{} kpx a job; render thread A#{} us a flip\n", fg / fj.max(1), fp / fj.max(1) / 1000, fc / ff).as_bytes());
+                    tlog.flush();
+                }
                 let (df, dj, dg, dc, dw) = gpu::deck_stats();
                 if df > 0 {
                     // A line of its own, flushed before and after: the line before fills the log's 256 bytes.

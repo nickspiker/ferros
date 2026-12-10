@@ -34,8 +34,9 @@ pub const SET_SLOTS: u8 = 8;
 /// The layered kernel's workgroup storage, 2^`SHARED_ROOM_LOG2` bytes set aside (as compbench's, for every core's workgroups: about 3.2 MiB on the Pro).
 pub const SHARED_AT: usize = 50 << 20;
 pub const SHARED_ROOM_LOG2: u8 = 23;
-/// The deck's kernel's words (gpu_deck.rs, 2^16 bytes of room).
+/// The deck's kernels' words (gpu_deck.rs, 2^16 bytes of room): without the pucks' circles from `D_AT`, with them from `DI_AT`, half the room each.
 pub const D_AT: usize = 512 << 10;
+pub const DI_AT: usize = D_AT + (K_ROOM >> 1);
 /// The block's size, log 2, for the compose's buffers alone (64 MiB, GPU-COMPOSE.md knob 20): the block grows past it to hold the deck's layers (`deck_layout`).
 pub const BLOCK_LOG2: u32 = 26;
 
@@ -120,7 +121,36 @@ pub mod dslot {
     pub const PLIGHT: u8 = 13;
     pub const PCODE: u8 = 14;
     pub const SET: u8 = 15;
-    pub const RESERVED: u8 = SET + super::SET_SLOTS;
+    /// The pucks' circles (docs/PUCK-LAYERS.md "An item"): the arrow table's entry 0 (`ITEMS_AT`), [how many entries][the edge's curve: 0 fluor's linear ramp, else the smoothstep (preference 8, `ferros_sys::PREF_EDGES`)], and the pucks' squares' base in the GPU's view (ferros_sys::gpu `PUCKS_VA`).
+    pub const ITEMS: u8 = SET + super::SET_SLOTS;
+    pub const ITEMN: u8 = ITEMS + 1;
+    pub const PUCKS: u8 = ITEMN + 1;
+    pub const RESERVED: u8 = PUCKS + 1;
+}
+
+/// The arrow table (docs/PUCK-LAYERS.md "The flip: the arrow"): an entry a puck's circle the deck's kernel composes, `ITEM_WORDS` u32 each, the smallest circle first; written by the render thread before each deck job (no job is in flight then: each is waited for), read by the deck's kernel.
+/// The entry's words (`item::*`), all integers: the circle's square on the glass (its corner, floored, and its side d, the shown diameter), d² and (d − 2)² (the ring's outer and inner bounds on q4), ⌊2^32 / (4d − 4)⌋ (the ring's ramp by a multiply), the puck's square (its pixel 0 as a u64 index from `PUCKS`, its side, the stride), whether it is resampled, the resample's transform (Q16), and the plane's colour under it (the canvas's pixel: R | G << 16, B | α << 16).
+pub const ITEMS_AT: usize = 768 << 10;
+pub const ITEM_WORDS: u32 = 16;
+/// The most entries: the deck's pucks (puck.rs `N`), the walk's bound recorded into the kernel (valhall's `iterate` takes it at record time).
+pub const ITEMS_MAX: u32 = 1 << 4;
+pub mod item {
+    pub const X0: u32 = 0;
+    pub const Y0: u32 = 1;
+    pub const D: u32 = 2;
+    pub const DD: u32 = 3;
+    pub const INNER: u32 = 4;
+    pub const RECIP: u32 = 5;
+    pub const SQUARE: u32 = 6;
+    pub const SIDE: u32 = 7;
+    pub const RESAMPLE: u32 = 8;
+    /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at square position (u, v), Q16, two's complement.
+    pub const U0: u32 = 9;
+    pub const V0: u32 = 10;
+    pub const CU: u32 = 11;
+    pub const SU: u32 = 12;
+    pub const PLANE_LO: u32 = 13;
+    pub const PLANE_HI: u32 = 14;
 }
 
 /// The layered window's kernel's uniform slots (gpu_layers.rs, step 4).
