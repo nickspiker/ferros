@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "memperbarui ferros: membacanya kembali",
         Msg::AttestUpdateWritten => "memperbarui ferros: tertulis; mulai ulang untuk menjalankannya",
         Msg::AttestUpdateNotWritten => "memperbarui ferros: TIDAK tertulis; slot yang berjalan sekarang tetap yang dipakai untuk boot",
+        Msg::DeckNoGpu => "GPU tidak menyala, jadi dek tidak dapat digambar.",
+        Msg::DeckNoGpuCause => "Penyebabnya, seperti yang dicatat log perangkat:",
         Msg::JoiningButton => "bergabung",
         Msg::Join => "gabung",
         Msg::WaitingConnectivity => "Menunggu sambungan.",

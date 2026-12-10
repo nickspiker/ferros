@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "ferros अपडेट हो रहा है: वापस पढ़ा जा रहा है",
         Msg::AttestUpdateWritten => "ferros अपडेट हो रहा है: लिख दिया गया; शुरू करने के लिए रीस्टार्ट करो",
         Msg::AttestUpdateNotWritten => "ferros अपडेट हो रहा है: लिखा नहीं गया; अभी चल रहा स्लॉट ही बूट होता रहेगा",
+        Msg::DeckNoGpu => "GPU शुरू नहीं हुआ, इसलिए डेक नहीं बनाया जा सकता।",
+        Msg::DeckNoGpuCause => "कारण, जैसा डिवाइस के लॉग में दर्ज है:",
         Msg::JoiningButton => "जुड़ रहा है",
         Msg::Join => "जुड़ो",
         Msg::WaitingConnectivity => "कनेक्शन का इंतज़ार।",

@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "aggiornamento di ferros: rilettura",
         Msg::AttestUpdateWritten => "aggiornamento di ferros: scritto; riavvia per avviarlo",
         Msg::AttestUpdateNotWritten => "aggiornamento di ferros: NON scritto; lo slot attuale resta quello che si avvia",
+        Msg::DeckNoGpu => "La GPU non si è avviata, quindi il ponte non può essere disegnato.",
+        Msg::DeckNoGpuCause => "La causa, come la conserva il registro del dispositivo:",
         Msg::JoiningButton => "connessione",
         Msg::Join => "connetti",
         Msg::WaitingConnectivity => "In attesa di connettività.",

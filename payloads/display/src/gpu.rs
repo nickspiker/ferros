@@ -599,20 +599,22 @@ pub fn flip_stats() -> (u64, u64, u64, u64) {
 
 pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32)) -> bool {
     if !ON.load(Ordering::Acquire) {
-        return deck_held(|| alloc::format!("the GPU compose is switched off (op 86)"));
+        return deck_held(Held::Off, || alloc::string::String::from(Held::Off.words()));
     }
     let state = STATE.load(Ordering::Acquire);
     if state != READY {
-        return deck_held(|| alloc::format!("the GPU is not ready for the display (state A#{state}: A#0 its setup not yet done, A#3 its setup failed)"));
+        // Its setup failed for good (`gpu_thread` runs it once), or is not yet done: the words apart, since only the first is told on the glass (`untaken`).
+        let cause = if state == FAILED { Held::Failed } else { Held::Starting };
+        return deck_held(cause, || alloc::format!("{} (state A#{state})", cause.words()));
     }
-    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return deck_held(|| alloc::format!("the GPU is ready with no queue of the display's")) };
-    let Some(dk) = c.dkernel else { return deck_held(|| alloc::format!("the deck's kernel was not loaded")) };
+    let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return deck_held(Held::NoQueue, || alloc::string::String::from(Held::NoQueue.words())) };
+    let Some(dk) = c.dkernel else { return deck_held(Held::NoKernel, || alloc::string::String::from(Held::NoKernel.words())) };
     let va = ferros_sys::gpu::ARENA_VA;
     // Each layer's GPU address: inside the block, or the GPU cannot read it.
-    let Some(d) = (unsafe { *(&raw const DECK) }) else { return deck_held(|| alloc::format!("the deck's layers are not in a GPU block (none at the display's start)")) };
+    let Some(d) = (unsafe { *(&raw const DECK) }) else { return deck_held(Held::NoBlock, || alloc::string::String::from(Held::NoBlock.words())) };
     let inside = |a: usize| a >= c.block && a + d.layer <= c.block + (1 << d.log2);
     if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) || ring.is_some_and(|g| !inside(g.0)) {
-        return deck_held(|| alloc::format!("a layer lies outside the GPU block at G#{:X} of 2^A#{} bytes (canvas G#{canvas:X}, text G#{text:X}, wallpaper G#{wall:X}, ring G#{:X})", c.block, d.log2, ring.map_or(0, |g| g.0)));
+        return deck_held(Held::Outside, || alloc::format!("{} at G#{:X} of 2^A#{} bytes (canvas G#{canvas:X}, text G#{text:X}, wallpaper G#{wall:X}, ring G#{:X})", Held::Outside.words(), c.block, d.log2, ring.map_or(0, |g| g.0)));
     }
     let t0 = ferros_sys::now();
     front_update(width, height);
@@ -703,7 +705,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             ARROWS_FAILED.store(true, Ordering::Release);
         }
         // Kept in the flash log (`ferros-bridge log kept`), not only said on the console: a production device keeps no console, and this frame is not composed (the release session, 2026-12-09: "make it loud").
-        return deck_held(|| {
+        return deck_held(Held::Job, || {
             let why = match status {
                 Some(st) => alloc::format!("job status A#{st}"),
                 None => alloc::format!("A#{nj} of A#{} jobs submitted", (mask & 15).count_ones()),
@@ -720,7 +722,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
                     let _ = core::fmt::Write::write_fmt(&mut circles, format_args!(" slot A#{slot} at G#{within:X} side A#{side} in A#{needs} frames, A#{} mapped;", puck_mapped(slot as usize)));
                 }
             }
-            alloc::format!("a GPU deck job failed ({why}) over A#{} by A#{} pixels of A#{} phases; the queue opened again: {}{circles}", r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), if reopened { "yes" } else { "no" })
+            alloc::format!("{} ({why}) over A#{} by A#{} pixels of A#{} phases; the queue opened again: {}{circles}", Held::Job.words(), r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), if reopened { "yes" } else { "no" })
         });
     }
     deck_taken();
@@ -738,11 +740,55 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
 
 /// The deck's frames in a row the GPU did not take (`deck_held`), and when the first of them was (counter ticks). The render thread's alone.
 static mut HELD: (u64, u64) = (0, 0);
+/// Why the last of them was not taken, and whether the GPU ever took a deck frame for this display's life (`deck_taken`). The render thread's alone.
+static mut HELD_WHY: Held = Held::Starting;
+static mut TAKEN: bool = false;
+
+/// Why the GPU did not take a deck frame: each cause's words open its kept line (`deck_held`) and are the ones the notice on the glass shows (main.rs `notice_draw`), so what the person reads out is what the flash log holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Off,
+    /// The setup under way (`gpu_thread`): ends ready or failed.
+    Starting,
+    Failed,
+    NoQueue,
+    NoKernel,
+    NoBlock,
+    Outside,
+    Job,
+}
+
+impl Held {
+    /// The cause in the log's words, English as every kept line is.
+    pub fn words(self) -> &'static str {
+        match self {
+            Held::Off => "the GPU compose is switched off (op 86)",
+            Held::Starting => "the GPU is not ready for the display: its setup is not yet done",
+            Held::Failed => "the GPU is not ready for the display: its setup failed",
+            Held::NoQueue => "the GPU is ready with no queue of the display's",
+            Held::NoKernel => "the deck's kernel was not loaded",
+            Held::NoBlock => "the deck's layers are not in a GPU block (none at the display's start)",
+            Held::Outside => "a layer lies outside the GPU block",
+            Held::Job => "a GPU deck job failed",
+        }
+    }
+}
+
+/// The cause to tell the person on the glass (main.rs, the notice): the last deck frame asked was not taken, and the GPU has never taken one for this display's life.
+/// None once a deck frame was ever composed: the glass then holds a real deck frame, and a later refusal keeps its line alone.
+/// None while the setup is under way (`Held::Starting`): a start whose attest ends before the GPU is ready would show the notice for the frames until it is, on a GPU that is coming up.
+pub fn untaken() -> Option<Held> {
+    // SAFETY: the render thread's alone, as `deck_held`.
+    let (run, why, taken) = unsafe { (HELD.0, HELD_WHY, TAKEN) };
+    if taken || run == 0 || why == Held::Starting { None } else { Some(why) }
+}
 
 /// A deck frame the GPU did not take: false for `deck`'s caller.
-/// One kept line for the first of a run (`why`, with its numbers), none for the rest: the frame stays owed and is asked again at every pass that would publish it, and a line each would fill the flash log.
-fn deck_held(why: impl FnOnce() -> alloc::string::String) -> bool {
+/// One kept line for the first of a run (`why`, with its numbers, opening with `cause`'s words), none for the rest: the frame stays owed and is asked again at every pass that would publish it, and a line each would fill the flash log.
+/// The cause is kept at every one (a word, no heap): a run that began before the setup's end may go on after its failure.
+fn deck_held(cause: Held, why: impl FnOnce() -> alloc::string::String) -> bool {
     // SAFETY: the render thread's alone, as `deck` is.
+    unsafe { HELD_WHY = cause };
     let h = unsafe { &mut *(&raw mut HELD) };
     if h.0 == 0 {
         h.1 = ferros_sys::now();
@@ -758,6 +804,7 @@ fn deck_held(why: impl FnOnce() -> alloc::string::String) -> bool {
 fn deck_taken() {
     // SAFETY: as `deck_held`.
     let h = unsafe { &mut *(&raw mut HELD) };
+    unsafe { TAKEN = true };
     if h.0 != 0 {
         ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: the GPU composes the deck again: A#{} frames were not composed, the first A#{} ms ago\n", h.0, ferros_sys::us_since(h.1) / 1000).as_bytes());
         *h = (0, 0);

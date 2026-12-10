@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "обновление ferros: контрольное чтение",
         Msg::AttestUpdateWritten => "обновление ferros: записано; перезапустите, чтобы запустить",
         Msg::AttestUpdateNotWritten => "обновление ferros: НЕ записано; загружаться будет текущий слот",
+        Msg::DeckNoGpu => "GPU не запустился, поэтому палубу нельзя нарисовать.",
+        Msg::DeckNoGpuCause => "Причина, как она записана в журнале устройства:",
         Msg::JoiningButton => "подключение",
         Msg::Join => "подключиться",
         Msg::WaitingConnectivity => "Ждём связи.",

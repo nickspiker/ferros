@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "đang cập nhật ferros: đang đọc lại",
         Msg::AttestUpdateWritten => "đang cập nhật ferros: đã ghi; khởi động lại để chạy",
         Msg::AttestUpdateNotWritten => "đang cập nhật ferros: KHÔNG ghi được; khe đang chạy vẫn là khe khởi động",
+        Msg::DeckNoGpu => "GPU không khởi động, nên không thể vẽ boong.",
+        Msg::DeckNoGpuCause => "Nguyên nhân, như nhật ký của thiết bị ghi lại:",
         Msg::JoiningButton => "đang kết nối",
         Msg::Join => "kết nối",
         Msg::WaitingConnectivity => "Đang chờ kết nối mạng.",

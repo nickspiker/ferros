@@ -873,6 +873,9 @@ messages! {
     AttestUpdateReading,
     AttestUpdateWritten,
     AttestUpdateNotWritten,
+    /// The display's notice when the GPU never took a deck frame after attest (payloads/display `notice_draw`; owner, 2026-12-10: "it'd be nice to print something and tell the user rather than just black if the GPU is not online after they attest"): a sentence the display wraps, then the heading over the cause, which follows in the flash log's own English words.
+    DeckNoGpu,
+    DeckNoGpuCause,
     /// The button while a network is being joined.
     JoiningButton,
     Join,

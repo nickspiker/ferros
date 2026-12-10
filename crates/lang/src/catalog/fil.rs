@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "ina-update ang ferros: binabasa pabalik",
         Msg::AttestUpdateWritten => "ina-update ang ferros: naisulat na; mag-restart para simulan ito",
         Msg::AttestUpdateNotWritten => "ina-update ang ferros: HINDI naisulat; ang slot na tumatakbo ngayon pa rin ang magbo-boot",
+        Msg::DeckNoGpu => "Hindi nagsimula ang GPU, kaya hindi maiguhit ang kubyerta.",
+        Msg::DeckNoGpuCause => "Ang sanhi, ayon sa tala ng device:",
         Msg::JoiningButton => "sumasali",
         Msg::Join => "sumali",
         Msg::WaitingConnectivity => "Hinihintay ang koneksyon.",

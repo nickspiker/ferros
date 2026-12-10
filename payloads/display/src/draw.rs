@@ -82,6 +82,13 @@ pub fn opaque(colour: u32) -> Px {
     ALPHA | crate::bake::now().rgb8(colour)
 }
 
+/// G#RRGGBB as an opaque pixel of working values, not baked (VSF RGB at gamma 2, white at Q14: the code over 255 of 2^14, rounded): for a frame that goes out thru the bake a row at a time, as the screenshot's offer does (main.rs `degauss_rows`, `notice_draw`).
+#[inline(always)]
+pub fn working(colour: u32) -> Px {
+    let ch = |sh: u32| ((((colour >> sh & 0xFF) as u64) << 14) + 127) / 255;
+    ALPHA | ch(16) | ch(8) << 16 | ch(0) << 32
+}
+
 pub fn clear(px: &mut [Px], width: usize, r: Rect) {
     if r.is_empty() {
         return;

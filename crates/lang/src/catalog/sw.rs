@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "inasasisha ferros: inaisoma tena",
         Msg::AttestUpdateWritten => "inasasisha ferros: imeandikwa; washa upya ili kulianzisha",
         Msg::AttestUpdateNotWritten => "inasasisha ferros: HAIJAANDIKWA; nafasi inayoendesha sasa inabaki kuwa ya kuwasha",
+        Msg::DeckNoGpu => "GPU haikuanza, kwa hivyo sitaha haiwezi kuchorwa.",
+        Msg::DeckNoGpuCause => "Sababu, kama kumbukumbu ya kifaa inavyoihifadhi:",
         Msg::JoiningButton => "inajiunga",
         Msg::Join => "jiunge",
         Msg::WaitingConnectivity => "Inasubiri muunganisho.",

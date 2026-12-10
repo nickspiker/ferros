@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "ferros güncelleniyor: geri okunuyor",
         Msg::AttestUpdateWritten => "ferros güncelleniyor: yazıldı; başlatmak için yeniden başlat",
         Msg::AttestUpdateNotWritten => "ferros güncelleniyor: YAZILMADI; şu an çalışan yuva açılan yuva olarak kalır",
+        Msg::DeckNoGpu => "GPU başlamadı, bu yüzden güverte çizilemiyor.",
+        Msg::DeckNoGpuCause => "Neden, cihazın günlüğünde tutulduğu gibi:",
         Msg::JoiningButton => "katılınıyor",
         Msg::Join => "katıl",
         Msg::WaitingConnectivity => "Bağlantı bekleniyor.",

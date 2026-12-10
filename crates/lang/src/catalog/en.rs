@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "updating ferros: reading it back",
         Msg::AttestUpdateWritten => "updating ferros: written; restart to start it",
         Msg::AttestUpdateNotWritten => "updating ferros: NOT written; the slot running now stays the one that boots",
+        Msg::DeckNoGpu => "The GPU did not start, so the deck cannot be drawn.",
+        Msg::DeckNoGpuCause => "The cause, as the device's log keeps it:",
         Msg::JoiningButton => "joining",
         Msg::Join => "join",
         Msg::WaitingConnectivity => "Waiting for connectivity.",

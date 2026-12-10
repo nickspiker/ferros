@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "atualizando ferros: lendo de volta",
         Msg::AttestUpdateWritten => "atualizando ferros: gravada; reinicie para iniciá-la",
         Msg::AttestUpdateNotWritten => "atualizando ferros: NÃO gravada; o slot atual continua sendo o que inicia",
+        Msg::DeckNoGpu => "A GPU não iniciou, então o convés não pode ser desenhado.",
+        Msg::DeckNoGpuCause => "A causa, como o registro do dispositivo a guarda:",
         Msg::JoiningButton => "conectando",
         Msg::Join => "conectar",
         Msg::WaitingConnectivity => "Esperando conectividade.",

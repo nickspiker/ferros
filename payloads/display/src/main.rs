@@ -5866,6 +5866,67 @@ fn clean_forget(k: usize) {
     }
 }
 
+/// The notice that the GPU did not start, drawn into the plane image's buffer (`PLANE`, the display's scratch screen: no flight frame is being shown from it, the caller's condition) as working values, for `degauss_publish`: its address.
+/// Owner, 2026-12-10: "Not opposed to having the CPU draw attest, I think we have a GPU worker run the orb... I'd say it'd be nice to print something and tell the user rather than just black if the GPU is not online after they attest."
+/// Not a compose of the deck: words on the theme's field (`Theme::field`, what the deck shows with no wallpaper), front to back, the words first and the field under them (`draw::under`), every pixel opaque.
+/// The fixed words in the person's language (ferros_lang), then the cause in the flash log's own words (`gpu::Held::words`, English as the log is), so what the person reads out is what `ferros-bridge log kept` shows.
+/// Sizes from the screen's span (the harmonic mean of its sides): the text a 2^5th of it, the margins a 2^4th, the block centred between the top and the bottom.
+fn notice_draw(width: usize, height: usize, cause: gpu::Held) -> usize {
+    // The buffer is taken, as a capture takes it: a flight's plane image held there is made again when it is next wanted.
+    if let Some(f) = unsafe { (*(&raw mut FLIGHT)).as_mut() } {
+        f.plane = None;
+    }
+    let buf = plane_image(width, height);
+    buf.fill(0);
+    let th = ferros_sys::theme::current();
+    let span = 2. * width as f32 * height as f32 / (width + height) as f32;
+    let px = span * (1. / (1 << 5) as f32);
+    let margin = span * (1. / (1 << 4) as f32);
+    let pitch = px * (1. + 1. / (1 << 2) as f32);
+    let room = width as f32 - 2. * margin;
+    let g = glyph_engine();
+    let (ascent, _) = g.line_metrics(px);
+    let gap = g.width(" ", px);
+    // Each paragraph, its colour and the lines left empty above it.
+    let paragraphs = [(ferros_lang::t(ferros_lang::Msg::DeckNoGpu), th.text, 0usize), (ferros_lang::t(ferros_lang::Msg::DeckNoGpuCause), th.text2, 1), (cause.words(), th.text2, 0)];
+    // The words laid out a line at a time, a word that does not fit the line's room opening the next: counted first (`top` None), then drawn from `top`. Returns the lines.
+    let mut lay = |top: Option<f32>| -> usize {
+        let mut line = 0;
+        for (text, colour, above) in paragraphs {
+            line += above;
+            let solid = draw::working(colour);
+            let mut x = 0f32;
+            for word in text.split([' ', '\n']).filter(|w| !w.is_empty()) {
+                let w = g.width(word, px);
+                if x > 0. && x + w > room {
+                    line += 1;
+                    x = 0.;
+                }
+                if let Some(top) = top {
+                    g.cover(word, margin + x, top + line as f32 * pitch + ascent, px, (1., 0.), |sx, sy, a| {
+                        // WHY the bounds: a word wider than the line's room (a long word of a translation on a narrow glass) runs past the margin and may pass the glass's edge, and a glyph's pixels come from its outline, so the index could fall past the row or the buffer.
+                        if sx >= 0 && sy >= 0 && sx < width as i64 && sy < height as i64 {
+                            let p = &mut buf[sy as usize * width + sx as usize];
+                            *p = draw::under(*p, draw::cover(solid, a));
+                        }
+                    });
+                }
+                x += w + gap;
+            }
+            line += 1;
+        }
+        line
+    };
+    let lines = lay(None);
+    lay(Some((height as f32 - lines as f32 * pitch) * 0.5));
+    // The field under the words, and the fourth lane off: it is the presenter's flags there (bit 48 no dither, `present_app16`), and every pixel of this frame is dithered.
+    let field = draw::working(th.field());
+    for p in buf.iter_mut() {
+        *p = draw::under(*p, field) & ((1 << 48) - 1);
+    }
+    buf.as_ptr() as usize
+}
+
 /// The hit map's rows no longer match the windows' layout (`layout_build` sets it, an app publish of the whole screen with the hit map's rows clears it): an app's show writes them whole only then, and otherwise only its own window's ids in the rows it composes (hit.rs `Write::Ids`).
 static mut HITS_STALE: bool = true;
 
@@ -10126,6 +10187,8 @@ fn server(grants: u64) -> ! {
     let mut bars_step: Option<(Step, u64)> = None;
     // The screenshot's degauss while it runs (`Degauss`, degauss.rs).
     let mut degauss: Option<Degauss> = None;
+    // The notice that the GPU did not start (`notice_draw`): the cause it was drawn for while it is what the glass shows, None while it is not up or something else has written the phases since (a window, a flight, a degauss, a development drawing).
+    let mut notice: Option<gpu::Held> = None;
 
     let mut frames = 0u64;
     // A puck drag under way: when the finger came down, and the frames shown by then (`puck::fingered`).
@@ -13345,6 +13408,36 @@ fn server(grants: u64) -> ! {
             }
         }
         let idle_us = ferros_sys::us_since(t_idle);
+        // The notice that the GPU did not start (owner, 2026-12-10: "it'd be nice to print something and tell the user rather than just black if the GPU is not online after they attest").
+        // Up when all of these hold: the last deck frame asked was refused and the GPU has never taken one for this display's life, for a cause that is not the setup still under way (`gpu::untaken`); the layer is off the kernel's boot ring (`PHASE_HOLDS`: a window's frame, the attest screen's, was shown; before that the ring stays, owner: "GPU doesn't come up, sticks on boot circle"); and nothing else owns the glass (no window, no flight's frame, no degauss, no development drawing), the panel lit.
+        // Drawn once, and again only for another cause or after something else wrote the phases: no timer and no redraw, this is asked at each pass that something else started.
+        // As a degauss step goes out: one whole frame into the next phase in turn, which becomes the current one, armed. Every phase owes the whole screen (that phase holds the notice, not the deck, and the rest owed it already), so no flip moves off it, the idle fill keeps asking the GPU for the deck, and the first deck frame the GPU takes replaces it whole (`publish_next`, then the fill for the other phases).
+        let mut notice_armed = false;
+        let glass_taken = unsafe { (*(&raw const APP)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() } || degauss.is_some() || RAW_HOLD.load(Ordering::Acquire) == 1;
+        if glass_taken {
+            notice = None;
+        } else if ten && unsafe { TEMPORAL && PHASE_HOLDS } && !screen_off {
+            if let Some(cause) = gpu::untaken().filter(|&c| notice != Some(c)) {
+                let full = draw::Rect::full(width, height);
+                let at = notice_draw(width, height, cause);
+                pipe.settle(&mut armed, true);
+                let kk = unsafe { (CUR_PHASE + 1) % PHASES };
+                unsafe { PHASE_DIRTY = [full; PHASES] };
+                degauss_publish(at, width, height, &bake::now().gained(1.), kk);
+                // The phase holds the notice, not the screen: none of its compose-once bits hold any more.
+                clean_forget(kk);
+                unsafe { CUR_PHASE = kk };
+                ferros_sys::dma_barrier();
+                pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
+                armed = Some(pipe.arm(win));
+                frames += 1;
+                FRAMES.store(frames, Ordering::Relaxed);
+                notice_armed = true;
+                notice = Some(cause);
+                // Kept: the log says the person was told, and in which words.
+                ferros_sys::console_flash(grants, alloc::format!("display: the notice that the GPU did not start is on the glass, with the cause: {}\n", cause.words()).as_bytes());
+            }
+        }
         let t_flip = now();
         let next_clean = unsafe { PHASE_DIRTY[(CUR_PHASE + 1) % PHASES].is_empty() };
         // Spatial only (preference 4): no flips, so the panel can rest at its idle floor; the phase on the layer already carries a complete spatial dither.
@@ -13352,7 +13445,8 @@ fn server(grants: u64) -> ! {
         // The flip this pass decided at its top, when the pucks' boxes were drawn into the phase it shows: re-reading the time here would flip, now and then, to a phase they had not been drawn into (the display's old clock showed its edge 400 ms behind, 2026-10-24).
         // Bars that changed this pass go out armed, not on a flip (below): a flip's present holds this thread until its frame starts, and the next step of a slide with it.
         // Neither when a degauss step armed this pass's frame: the bars come back in the true image, and arming again would show the step twice.
-        let bars_arm = bars_present && !screen_off && RAW_HOLD.load(Ordering::Acquire) == 0 && !degauss_armed;
+        // Nor when the notice armed it (above): the bars are not in that frame, and nothing of the deck is on the glass for them to be in front of.
+        let bars_arm = bars_present && !screen_off && RAW_HOLD.load(Ordering::Acquire) == 0 && !degauss_armed && !notice_armed;
         if unsafe { TEMPORAL } && client_owned && !screen_off && temporal_on && next_clean && flip_due && !bars_arm && !degauss_armed {
             // The 10 Hz flips, and a flip at once for a dragged puck's new square (`puck::quick`). (akita's flips at the panel's rate, tried 2026-11-08, showed phases before their insides were published: every column the circle's top row repeated down the screen, orange in a dev build. At 10 Hz until the phases are published in step with the flips: the owner's "proper rotating synchronous dither buffer". A puck's quick flip is in step: it is decided at the pass's top, the next phase clean, and the puck's box drawn into that phase in this pass before the present.)
             next_flip = now() + freq() / 10;

@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "e whakahou ana i a ferros: e pānui anō ana",
         Msg::AttestUpdateWritten => "e whakahou ana i a ferros: kua tuhia; whakaara anō kia tīmata ai",
         Msg::AttestUpdateNotWritten => "e whakahou ana i a ferros: KĀORE i tuhia; ka noho tonu te wāhi e rere ana ināianei hei wāhi whakaoho",
+        Msg::DeckNoGpu => "Kāore te GPU i tīmata, nō reira kāore e taea te tā i te papa.",
+        Msg::DeckNoGpuCause => "Te take, e ai ki te rārangi o te pūrere:",
         Msg::JoiningButton => "e hono ana",
         Msg::Join => "hono",
         Msg::WaitingConnectivity => "E tatari ana ki te hononga.",

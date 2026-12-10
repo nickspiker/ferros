@@ -527,6 +527,8 @@ pub fn text(m: Msg) -> &'static str {
         Msg::AttestUpdateReading => "ferros wird aktualisiert: wird zurückgelesen",
         Msg::AttestUpdateWritten => "ferros wird aktualisiert: geschrieben; zum Starten neu starten",
         Msg::AttestUpdateNotWritten => "ferros wird aktualisiert: NICHT geschrieben; der laufende Slot bleibt der, der startet",
+        Msg::DeckNoGpu => "Die GPU ist nicht gestartet, daher kann das Deck nicht gezeichnet werden.",
+        Msg::DeckNoGpuCause => "Die Ursache, wie das Protokoll des Geräts sie festhält:",
         Msg::JoiningButton => "verbindet",
         Msg::Join => "verbinden",
         Msg::WaitingConnectivity => "Warte auf Verbindung.",
