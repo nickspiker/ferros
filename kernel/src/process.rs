@@ -4038,6 +4038,7 @@ fn gpu_cam_stamp(p: &Process) -> Option<((usize, usize), Vec<u64>)> {
 /// - The phases (`display-phases`, fixed memory), read-write, for the caller that holds them (the display alone): admitted to the GPU's fence from its first stamp until its view is let go (`dv_drop`), so no other space can reach them (none maps them: the service maps a space from its stamp alone).
 /// - The windows it composes, read-only: the surface slots its last op 5 named with their generations (`named`), stamped while each is still held under that generation by a live owner (`gpu_stamp`). The display reads every surface on the CPU already; its GPU view is less (read-only, only what it composes).
 /// - A surface given back while a stamp named it (`viewed`) keeps its frames held and admitted (`held`) until the GPU service says the display's installed tables, made from a stamp at or after the last that named it, map it no more (SYS_DMA x1 = 10, `dv_settled`): then it is wiped back into the pool. So no compose job reads a frame that is someone else's by then (the proof: GPU-COMPOSE.md 2.2).
+/// - The pucks' squares it composes, read-only (docs/PUCK-LAYERS.md, 2026-12-09): the puck slots op 5 named after its windows, with their generations, each stamped with the frames it holds while its puck lives under that generation, admitted thru the fence read-only from the first stamp that names them. A slot's frames change while its puck lives (`puck_size` grows and shrinks it), so a frame dropped while a stamp named its slot is held (`puck_held`, with the last stamp that named it) until a settle from a later stamp, whose tables were made without it (the service makes them again when a slot's frame count changes: its key carries it). The same rule as a surface's, frame by frame.
 /// Under the kernel lock.
 struct DispView {
     /// The display whose stamps carry the view (0: none since the last `dv_drop`).
@@ -4052,12 +4053,40 @@ struct DispView {
     held: u32,
     /// The phases admitted to the GPU's fence.
     phases: bool,
+    /// Each puck slot's generation as the last op 5 named it, 0 not named; the last stamp that named each; the slots some stamp named and no settle has said gone; the frames given back while viewed, each with the last stamp that named its slot, held and admitted until a settle from a later stamp.
+    pucks: [u8; PUCK_SLOTS],
+    puck_last: [u64; PUCK_SLOTS],
+    pucks_viewed: u32,
+    puck_held: Vec<(u32, u64)>,
     /// Its display ended (or the GPU service did) with GPU work that may still run: what stamps up to `end_seq` named goes at the service's next request (`gpu_drained`) once `end_epoch` holds no GPU work, or at the service's letting go of `end_epoch` (`gpu_released`; 0 for the service's own end).
     ending: bool,
     end_seq: u64,
     end_epoch: u64,
 }
-static mut DV: DispView = DispView { epoch: 0, named: [0; SURFACE_SLOTS], seq: 0, last: [0; SURFACE_SLOTS], viewed: 0, held: 0, phases: false, ending: false, end_seq: 0, end_epoch: 0 };
+static mut DV: DispView = DispView { epoch: 0, named: [0; SURFACE_SLOTS], seq: 0, last: [0; SURFACE_SLOTS], viewed: 0, held: 0, phases: false, pucks: [0; PUCK_SLOTS], puck_last: [0; PUCK_SLOTS], pucks_viewed: 0, puck_held: Vec::new(), ending: false, end_seq: 0, end_epoch: 0 };
+
+/// The held puck frames no table of the display's maps any more (`dv_settled`: those whose last naming stamp is before `seq`; `dv_drop`: at or before `upto`, given as `seq = upto + 1`), each shut out of the GPU's fence and given back to the pool, and every slot last named before `seq` no longer viewed. How many went. Under the lock.
+fn dv_pucks_settle(seq: u64) -> usize {
+    let dv = unsafe { &mut *(&raw mut DV) };
+    for j in 0..PUCK_SLOTS {
+        if dv.puck_last[j] < seq {
+            dv.pucks_viewed &= !(1 << j);
+        }
+    }
+    let gone: Vec<u32> = dv.puck_held.iter().filter(|h| h.1 < seq).map(|h| h.0).collect();
+    if gone.is_empty() {
+        return 0;
+    }
+    dv.puck_held.retain(|h| h.1 >= seq);
+    for &f in &gone {
+        crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), false);
+    }
+    crate::s2mpu::gpu_sync();
+    for &f in &gone {
+        crate::frames::give(f as usize);
+    }
+    gone.len()
+}
 
 /// Surface slot k's frames back to the pool, as its owner and any GPU job of its owner's are done with them: at once (`surface_release`), or, while the display's GPU view may map them (`DV.viewed`), held until its settle (`dv_settled`). Under the lock.
 fn surface_give_back(s: usize) {
@@ -4096,17 +4125,19 @@ fn dv_drop(why: &str, upto: u64) {
             }
         }
     }
+    let squares = dv_pucks_settle(upto + 1);
     dv.ending = false;
     let none_since = dv.seq <= upto;
     if none_since {
         dv.epoch = 0;
         dv.named = [0; SURFACE_SLOTS];
+        dv.pucks = [0; PUCK_SLOTS];
         if dv.phases {
             dv.phases = false;
             dv_phases(false);
         }
     }
-    let line = alloc::format!("display view: let go to its stamp A#{upto} ({why}), A#{back} held surfaces back to the pool{}\n", if none_since { ", the phases shut out of the GPU's fence" } else { "" });
+    let line = alloc::format!("display view: let go to its stamp A#{upto} ({why}), A#{back} held surfaces and A#{squares} held puck frames back to the pool{}\n", if none_since { ", the phases shut out of the GPU's fence" } else { "" });
     k().console.extend_from_slice(line.as_bytes());
 }
 
@@ -4139,11 +4170,17 @@ fn dv_settled(seq: u64, mask: u64) -> u64 {
             }
         }
     }
+    // The pucks' squares: tables made from stamp `seq` map each named slot's frames as that stamp listed them, so a frame dropped before it and every slot it did not name are no longer mapped.
+    let squares = dv_pucks_settle(seq);
+    if squares > 0 {
+        let line = alloc::format!("puck squares: the display's GPU view settled, A#{squares} held frames back to the pool\n");
+        k().console.extend_from_slice(line.as_bytes());
+    }
     0
 }
 
-/// The display's view for its GPU stamp (`gpu_stamp`), when `p` holds the phases: [0][seq u64][the phases' base u64][bytes u64][m u8][m × (slot, generation)][m × 16 frames] (ferros_sys::gpu `View`). An op 5 with a list (`[5][cached][n][n × (slot u8, generation u8)]`, ferros_sys `Queue::view`) names the windows anew; every other call carries what the last one named, less what has gone since. The phases admitted to the GPU's fence at the first. None for any other caller. Under the lock.
-fn dv_stamp(p: &Process, msg: &[u8]) -> Option<Vec<u8>> {
+/// The display's view for its GPU stamp (`gpu_stamp`), when `p` holds the phases: [0][seq u64][the phases' base u64][bytes u64][m u8][m × (slot, generation)][m × 16 frames] (ferros_sys::gpu `View`), and when any puck slot it named is shown, [q u8][q × (puck slot, generation, frames u8)][each one's frames u64 in slot order] after it (the second value true: the stamp's bit 5). An op 5 with a list (`[5][cached][n][n × (slot u8, generation u8)]`, then optionally `[q][q × (puck slot u8, generation u8)]`, ferros_sys `Queue::view`) names the windows and the pucks anew; every other call carries what the last one named, less what has gone since. The phases admitted to the GPU's fence at the first, a puck slot's frames read-only at the first stamp that names them. None for any other caller. Under the lock.
+fn dv_stamp(p: &Process, msg: &[u8]) -> Option<(Vec<u8>, bool)> {
     let phases = p.cspace.iter().find_map(|c| match c.object {
         Object::Dma(i) if DMA[i].name == "display-phases" => Some(region(i)),
         _ => None,
@@ -4165,6 +4202,18 @@ fn dv_stamp(p: &Process, msg: &[u8]) -> Option<Vec<u8>> {
             let (k, g) = (msg[3 + 2 * j] as usize, msg[4 + 2 * j]);
             if k < SURFACE_SLOTS {
                 dv.named[k] = g;
+            }
+        }
+        // The pucks after the windows, when the list carries them (a display from before names none).
+        // WHY the checks: the list is the caller's bytes, as the windows' above.
+        dv.pucks = [0; PUCK_SLOTS];
+        let at = 3 + 2 * msg[2] as usize;
+        if msg.len() > at && msg.len() >= at + 1 + 2 * msg[at] as usize {
+            for j in 0..msg[at] as usize {
+                let (k, g) = (msg[at + 1 + 2 * j] as usize, msg[at + 2 + 2 * j]);
+                if k < PUCK_SLOTS {
+                    dv.pucks[k] = g;
+                }
             }
         }
     }
@@ -4191,7 +4240,38 @@ fn dv_stamp(p: &Process, msg: &[u8]) -> Option<Vec<u8>> {
             out.extend_from_slice(&(crate::frames::pa(fr as usize) as u64).to_le_bytes());
         }
     }
-    Some(out)
+    // The pucks' squares named and live under the generation named: each slot's frames as it holds them now, admitted read-only from here on.
+    let squares = unsafe { &mut *(&raw mut PUCKS) };
+    let kk = k();
+    let live = |o: u64| o != 0 && kk.procs.iter().flatten().any(|q| q.epoch == o && !q.dying);
+    let named: Vec<usize> = (0..PUCK_SLOTS).filter(|&j| dv.pucks[j] != 0 && squares[j].generation == dv.pucks[j] && squares[j].n > 0 && live(squares[j].owner)).collect();
+    if named.is_empty() {
+        return Some((out, false));
+    }
+    let mut admit = false;
+    for &j in &named {
+        let s = &mut squares[j];
+        for b in s.admitted..s.n {
+            crate::s2mpu::gpu_admit_ro(crate::frames::pa(s.frames[b] as usize));
+            admit = true;
+        }
+        s.admitted = s.n;
+    }
+    if admit {
+        crate::s2mpu::gpu_sync();
+    }
+    out.push(named.len() as u8);
+    for &j in &named {
+        out.extend_from_slice(&[j as u8, squares[j].generation, squares[j].n as u8]);
+        dv.pucks_viewed |= 1 << j;
+        dv.puck_last[j] = dv.seq;
+    }
+    for &j in &named {
+        for &fr in &squares[j].frames[..squares[j].n] {
+            out.extend_from_slice(&(crate::frames::pa(fr as usize) as u64).to_le_bytes());
+        }
+    }
+    Some((out, true))
 }
 
 /// The view taken back (the driver's close, SYS_DMA x1 = 5; either end of it ending, `cam_free`; a new view given): every block of it the blank frame (still read-only, so a reader in a frame as it goes reads zeros of nobody's, process.rs `blank_frame`), every TLB told, then the holder's capability gone, so SYS_DMA on its token answers ERR. Under the lock.
@@ -4542,16 +4622,19 @@ const fn puck_slot(j: usize) -> Dma {
     Dma { name: "puck", base: crate::cachemap::PUCK_VA.0 + j * crate::cachemap::PUCK_SIZE, size: crate::cachemap::PUCK_SIZE }
 }
 
-/// A slot of the pucks' window: whose (a process epoch, 0 free), its generation (1 to 15, new at each hand-out, as a surface slot's), and the frames it holds from its start.
+/// A slot of the pucks' window: whose (a process epoch, 0 free), its generation (1 to 15, new at each hand-out, as a surface slot's), the frames it holds from its start, and how many of those from the start are admitted thru the GPU's fence read-only (`admitted`: a display's GPU view named them, `dv_stamp`; docs/PUCK-LAYERS.md "How the GPU reaches a kist's memory").
 #[derive(Clone, Copy)]
 struct PuckSlot {
     owner: u64,
     generation: u8,
     n: usize,
     frames: [u32; PUCK_FRAMES],
+    admitted: usize,
 }
 /// Every slot. Under the kernel lock.
-static mut PUCKS: [PuckSlot; PUCK_SLOTS] = [PuckSlot { owner: 0, generation: 0, n: 0, frames: [0; PUCK_FRAMES] }; PUCK_SLOTS];
+static mut PUCKS: [PuckSlot; PUCK_SLOTS] = [PuckSlot { owner: 0, generation: 0, n: 0, frames: [0; PUCK_FRAMES], admitted: 0 }; PUCK_SLOTS];
+/// A slot's frame count travels in the display's view as a byte (`dv_stamp`): the slot's own addresses bound it.
+const _: () = assert!(PUCK_FRAMES < 1 << 8, "a puck slot's frames fit the view's byte");
 /// The squares' bell word as last rung (`BELL_PUCKS`): bits 4j to 4j + 3 slot j's generation while its puck lives, 0 for a slot nobody holds.
 static PUCKS_LIVE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -4569,6 +4652,7 @@ fn puck_take(epoch: u64) -> Result<usize, &'static str> {
     s.generation = s.generation % 15 + 1;
     s.owner = epoch;
     s.n = 0;
+    s.admitted = 0;
     pucks_ring();
     Ok(j)
 }
@@ -4605,9 +4689,30 @@ fn puck_resize(j: usize, want: usize) -> Result<(), &'static str> {
             crate::cachemap::puck_map(va + b * crate::frames::FRAME, blank);
         }
         crate::cachemap::surface_unmapped(va + want * crate::frames::FRAME, (s.n - want) * crate::frames::FRAME);
-        for &f in &s.frames[want..s.n] {
-            crate::frames::give(f as usize);
+        // A frame the display's GPU view may still map is held, admitted, until the GPU service's tables say no more (`dv_settled`); one admitted and no longer viewed is shut out of the fence first; the rest go back now.
+        let dv = unsafe { &mut *(&raw mut DV) };
+        let viewed = dv.pucks_viewed >> j & 1 == 1;
+        let mut shut = false;
+        for b in want..s.n {
+            let f = s.frames[b];
+            if viewed && b < s.admitted {
+                dv.puck_held.push((f, dv.puck_last[j]));
+            } else {
+                if b < s.admitted {
+                    crate::s2mpu::gpu_admit(crate::frames::pa(f as usize), false);
+                    shut = true;
+                }
+                crate::frames::give(f as usize);
+            }
         }
+        if shut {
+            crate::s2mpu::gpu_sync();
+        }
+        if viewed && s.admitted > want {
+            let line = alloc::format!("puck square A#{j}: A#{} frames given back while the display's GPU view names them, held until the GPU service unmaps them\n", s.admitted - want);
+            k().console.extend_from_slice(line.as_bytes());
+        }
+        s.admitted = s.admitted.min(want);
     }
     s.n = want;
     Ok(())
@@ -4943,7 +5048,7 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + 16 * regions.len() + 8 * frames.len() + msg.len());
     out.extend_from_slice(&p.epoch.to_le_bytes());
     // Bit 4 (2026-12-08): the kist's native code launched by the ferros key's rule, so the service runs its jobs on a production build.
-    out.push(p.kist as u8 | (cfg!(ferros_production) as u8) << 1 | 1 << 2 | (view.is_some() as u8) << 3 | (p.warranted as u8) << 4);
+    out.push(p.kist as u8 | (cfg!(ferros_production) as u8) << 1 | 1 << 2 | (view.is_some() as u8) << 3 | (p.warranted as u8) << 4 | (view.as_ref().is_some_and(|v| v.1) as u8) << 5);
     // WHY no check: a process holds a handful of DMA grants (init, the most, about a dozen), far under the byte's 255.
     out.push(regions.len() as u8);
     for (b, n) in regions {
@@ -4953,7 +5058,7 @@ fn gpu_stamp(p: &Process, msg: Vec<u8>) -> Vec<u8> {
     for f in frames {
         out.extend_from_slice(&f.to_le_bytes());
     }
-    if let Some(v) = view {
+    if let Some((v, _)) = view {
         out.extend_from_slice(&v);
     }
     out.extend_from_slice(&msg);
