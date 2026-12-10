@@ -8747,6 +8747,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let (mut stower_seen, mut stower_done, mut kists_shown) = (0u32, 0u64, false);
     // The sizer's answer last taken (stower.rs `size_take`).
     let mut size_seen = 0u32;
+    // The Device page's worker's count last taken (device.rs `done`).
+    let mut device_seen = 0u32;
     // GPS's claims as the permissions and GPS pages were last drawn with them (CLAIMS_WORD, the kernel's doorbell): a change draws them again.
     let mut claims_seen = 0u64;
     // The Sound page's live levels as last drawn (sound.rs `pass`).
@@ -8803,6 +8805,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The quick row's slow calls (the torch, the identity service's do not disturb), on a thread of their own (quick.rs `worker`).
     static mut QUICK_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(quick::worker, unsafe { &mut *(&raw mut QUICK_STACK) }, grants);
+    // The Device page's long work (device.rs `worker`): the RAM's contents pass, the vault's documents, the picture's making and its hand-over, asleep until the page asks.
+    // Its stack holds a VSF document's parse and BLAKE3 over the picture's texels, whose depth grows with the logarithm of their length; the texels and the documents themselves are on the heap.
+    static mut DEVICE_STACK: [u8; 1 << 16] = [0; 1 << 16];
+    ferros_sys::thread_spawn(device::worker, unsafe { &mut *(&raw mut DEVICE_STACK) }, grants);
     // The Sound page's tests (devtest.rs): their calls, and the microphones' meter, each on a thread of its own.
     static mut TEST_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(devtest::worker, unsafe { &mut *(&raw mut TEST_STACK) }, grants);
@@ -9028,6 +9034,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             size_seen = seq;
             map.sheet_size = Some((capsule, size));
             if map.sheet.is_some_and(|s| s.capsule == capsule) && matches!(map.view, View::Open(_)) && PAGES[map.page] == "deck" && !map.settling {
+                map.draw();
+            }
+        }
+        // The Device page's worker finished something (the contents pass, the vault's documents, the picture handed over): the page drawn again while it shows, as for the sizer above.
+        if let Some(n) = device::done(device_seen) {
+            device_seen = n;
+            if matches!(map.view, View::Open(_)) && PAGES[map.page] == "device" && !map.settling {
                 map.draw();
             }
         }

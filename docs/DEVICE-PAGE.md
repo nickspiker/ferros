@@ -1,6 +1,6 @@
 # The Device page: the device as its kernel counts it
 
-Status: the RAM half is built (kernel, ferros_census, the map, the display's picture ops, the strings) and has NOT RUN ON A DEVICE. The vault and disk half has its vault side (the vault process's census and extents, the plaintext scan, the kernel's gate, the reader; 2026-12-10), host-tested and built, NOT RUN ON A DEVICE, and no page yet ("The vault and disk half" below).
+Status: the RAM half is built (kernel, ferros_census, the map, the display's picture ops, the strings) and has NOT RUN ON A DEVICE. The vault and disk half has its vault side (the vault process's census and extents, the plaintext scan, the kernel's gate, the reader) and its page (the vault's rows, the disk's picture, the scan's button and rows; "The page" below), both of 2026-12-10, host-tested where pure and built, NOT RUN ON A DEVICE. The page's long work (the contents pass, the vault's documents, the picture's making and hand-over) is on a thread of its own since the same day ("Off the main loop").
 
 The owner, 2026-12-09:
 - "proper system monitor, vault, all the things. the only thing I thought of is literally tracing out the entire disk and same for ram into the GUI under a view button, you'd be surprised how much that helps."
@@ -14,20 +14,25 @@ So the page is a settings page of the deck's program (payloads/map), shipped in 
 
 The page's key is `device`, after About in the settings ring (payloads/map/src/device.rs).
 
-0. **Refresh**, and **View RAM** until the contents have been read once.
+0. **Refresh**, and **View RAM** until the contents have been read once; while the pass runs, "reading RAM" in the button's place.
 1. How long the census took (the call and its parse, by the timer). After a contents pass: the bytes of RAM read and how long the pass took.
-2. **The picture.** One cell a 2 MiB frame of DRAM, every frame of both banks (about 6,000 on husky's 12 GB), laid on a Hilbert curve over the frame's index: squares of the curve stacked downward. It is drawn one picture pixel a panel pixel, never scaled ("The picture op" below): as many pixels across as the widest cut of the curve the page's width holds (1024 on husky's 1344, a cell 16 pixels square), centred on the page's ground between two cards.
+2. **Which picture**, once there is more than one to show: who holds it, what is in it (after View RAM), disk (once the vault has answered). The display holds one picture, so the page shows one, at one place.
+3. **The picture.** Of the RAM: one cell a 2 MiB frame of DRAM, every frame of both banks (about 6,000 on husky's 12 GB), laid on a Hilbert curve over the frame's index: squares of the curve stacked downward. It is drawn one picture pixel a panel pixel, never scaled ("The picture op" below): as many pixels across as the widest cut of the curve the page's width holds (1024 on husky's 1344, a cell 16 pixels square), centred on the page's ground between two cards.
    - Who holds it: each cell in its holder's colour. A process's arc is that process's own hue (a wavelength from 448 to 640 nm, stepped by the golden ratio so neighbours stand apart). The classes a process holds beside its arc, and the classes no process holds, are fixed softer hues. Free is the page's ground, the kernel and the firmware's memory the theme's greys.
    - What is in it (after View RAM): each pixel the mean colour of the bytes under it (8 KiB a pixel on husky), a byte read as RRRGGGBB. A pixel the kernel does not read is drawn in its cell's holder's colour.
    - The two forms are on the same curve at orders that nest, so a frame is the same square in both.
-3. **A tap on the picture** names what is under the finger: the frame's address (G#), its number, its holder and class. A white dot marks it.
-4. **Memory** by class: free, kernel, code and data (the arcs), windows, pucks, GPU, camera, shared, system programs, being wiped, held back, firmware, and the total.
-5. **Processes**, the one holding most first: all it holds, and under it each class when it holds more than one. A kist is named from the person's own list by its thing; a system program by the kernel's name for it.
-6. **The device**: the commit the kernel was built from, the boot slot, this boot's number in the flash log, the time since power on.
+   - Disk: the vault's blocks on the same kind of curve, each in its tenant's colour ("The page" below).
+   - While a picture is being made and handed over its place is the page's ground at its size, so nothing below it moves when it comes.
+4. **One pixel**: how much of the RAM or the disk a pixel stands for (8 KiB of RAM, 32 KiB of disk on husky).
+5. **A tap on the picture** names what is under the finger: of the RAM the frame's address (G#), its number, its holder and class; of the disk the run's tenant (and a clip's owner), its area and block numbers, its size. A white dot marks it.
+6. **Memory** by class: free, kernel, code and data (the arcs), windows, pucks, GPU, camera, shared, system programs, being wiped, held back, firmware, and the total.
+7. **Processes**, the one holding most first: all it holds, and under it each class when it holds more than one. A kist is named from the person's own list by its thing; a system program by the kernel's name for it.
+8. **The vault**: capacity, free, copies (2, or "1, degraded"); every tenant with its swatch and size, the clips' owners under the clips; the plaintext scan's button and rows ("The page" below).
+9. **The device**: the commit the kernel was built from, the boot slot, this boot's number in the flash log, the time since power on.
 
-Every figure in 4 and 5 is a sum over the census's runs, the same runs the picture is drawn from, so the list and the picture cannot disagree.
+Every figure in 6 and 7 is a sum over the census's runs, the same runs the picture is drawn from, so the list and the picture cannot disagree.
 
-A snapshot is taken when the page becomes the page on show and at each Refresh. It is dropped when another page, or the plane, is on show. Nothing polls and no timer runs.
+A snapshot is taken when the page becomes the page on show and at each Refresh: the kernel's census at once, the vault's two documents by the worker. It is dropped when another page, or the plane, is on show. Nothing polls and no timer runs. At a Refresh what was read before (the vault's rows, the contents) stays on the page until its like comes, so the page does not fold up and open again.
 
 ## The calls
 
@@ -49,7 +54,7 @@ The owner, 2026-12-10, on the picture drawn as rectangles (128 by 192 on husky):
 So the picture is texels, one a panel pixel, held by the display and named by one short page op. The rectangles are gone; both forms go this one way.
 
 - **How fine** (ferros_census `Layout::sub_fit`): the most cuts of a cell whose picture is no wider in pixels than the page (the curve's width is a power of two, so on husky 64 cells cut four times, 1024 of the page's 1344), and none past the kernel's own rule that a pixel holds a byte. Whatever the page has left is margin either side. A page narrower than the cells themselves shows the middle of the picture; nothing is ever scaled, so a texel never straddles two pixels and never repeats.
-- **The texels** (payloads/map/src/device.rs `texels`): 3 bytes each (red, green, blue, the codes a page op's colour carries), row by row. Each cell's square in its holder's colour; in the contents form each pixel the kernel read any of in its bytes' mean colour over that; where no cell lies (past the last frame) the page's ground. Made once for a snapshot, form, theme and cut, and named by the BLAKE3 of the bytes.
+- **The texels** (ferros_census `page::texels` and `page::contents`, tested on the host; until 2026-12-10 payloads/map/src/device.rs `texels`): 3 bytes each (red, green, blue, the codes a page op's colour carries), row by row. Each cell's square in its holder's colour; in the contents form each pixel the kernel read any of in its bytes' mean colour over that; where no cell lies (past the last frame) the page's ground. Made once for a snapshot, form, theme and cut, and named by the BLAKE3 of the bytes.
 - **The hand-over** (the display's ops, payloads/display/src/main.rs; the pure halves in ferros_kept `picture`, tested on the host), as an icon's (ops 78 and 79):
   - 95 `picture have [name 32]` → [1] held whole, [0] not.
   - 96 `picture put [name 32][length u64][offset u64][texels…]`: a piece, in order from 0, 64 KiB at a time from the map → [0] more due, [1] whole, [2] no room, [3] refused (out of order, past the length, a length of nought, or whole with bytes that are not its name's), [4] not the system's.
@@ -91,8 +96,8 @@ Not measured, anywhere:
 
 ## Known limits
 
-- **The deck's program waits in the contents pass.** It is one call; for its second or so the deck takes no touch. The call takes any window, so the pass can be cut into pieces with a frame between; that needs a way to ask for the next frame without a timer, which is a design for the map's owner.
-- **The picture's opening cost is the map's.** The texels are made and handed over inside the draw that first needs them; the deck takes no touch for that long.
+- **The census itself is still the main loop's**: op 0 and its parse, some milliseconds, at the page's opening and at Refresh. The contents pass, the vault's documents and the picture are the worker's ("Off the main loop").
+- **The draw holds the snapshot's lock**, and the worker spins for it when it has an answer to put in: a draw's length at most, on a core of its own.
 - **A picture taller or wider than a page op's fields reach** (16-bit coordinates, as every page op's; a scroll band's rows mod 2^14) is not drawn right: husky's is 1536 rows. A device with many times the RAM needs the page ops' own coordinates widened first.
 - **The census and the contents are two moments.** The holders are as of the census, the contents as of the pass after it.
 - **A frame the kernel took and no table names is counted as the kernel's.**
@@ -102,13 +107,26 @@ Not measured, anywhere:
 - The zoom to a byte. Neither built nor forbidden: op 1 takes the window and the scale.
 - More than one core for the pass.
 - CPU shares, the GPU's slots, battery and temperatures (docs/KUAHA-DEVICE.md "The system").
-- The vault and disk half's page (its vault side is built: below).
 
-## The vault and disk half (the vault's side built 2026-12-10, no page yet)
+## Off the main loop (2026-12-10)
+
+Measured on the Pro that day: the contents pass (op 1) took 3.1 to 3.3 s for 10.3 GB, and the deck took no touch for all of it, because the page made the call inside the tap on the map's one main thread; the 4.5 MiB of texels were made and handed over inside the first draw that needed them.
+
+The map already had the way: a thread of its own asleep on a word, woken by the main loop, its answer taken by the main loop at its next pass by a count (the stower's sizer, the quick row's worker, the Sound page's). The Device page has one such thread (device.rs `worker`, a 64 KiB stack in main.rs):
+
+- The page asks by marking the snapshot (the scan's start, the vault's documents, the contents pass, a picture wanted) and waking the worker; the worker does each in that order, the picture last since each of the others changes it.
+- The worker puts its answer in the snapshot it was asked for and moves a count; an answer for a snapshot that is gone (the page left, or refreshed) is dropped. The main loop sees the count at its next pass and draws the page again while it shows.
+- A picture's colours are found on the main loop's thread, a run at a time, when the picture is asked for; the worker's part is whole numbers (the texels, their BLAKE3, the hand-over).
+- The hand-over stops between pieces when the page is left; whatever of the picture the display then has, the worker tells it to let go (op 97), so the person's memory is in the display only while the page shows it. A display that started again in the middle is handed the picture anew at the next draw.
+- The display's picture ops are now called from the worker while the main loop makes its own calls to the display. Argued, not run: every call is answered to its own caller, as the map's several threads already call the identity service at once.
+
+No timer and no poll were added: the main loop's rest is the one it had.
+
+## The vault and disk half (the vault's side and the page built 2026-12-10)
 
 The owner, 2026-12-10: no warrant and no permission a person grants; this lives only on the system's page, and the check is structural and unseen.
 
-Built: the vault process answers three questions, the kernel lets the deck's program alone ask them, and ferros_census holds the two documents and their reader. Not built: the page (another session is rewriting the Device page's picture; this half's picture and list go in after it), and the tenants the vault's bookkeeping cannot tell apart ("What is not attributed" below).
+Built: the vault process answers three questions, the kernel lets the deck's program alone ask them, ferros_census holds the two documents and their reader, and the page shows them ("The page" below). Not built: the tenants the vault's bookkeeping cannot tell apart ("What is not attributed" below).
 
 ### The calls
 
@@ -118,7 +136,7 @@ Three more ops of `SYS_CENSUS` (ferros_census `op`), behind the same gate as the
 - **Op 3, start the plaintext scan.** Answered 0 started, 1 one is running already.
 - **Op 4, the scan's document**, asked as op 2 is: where the scan stands and, once it has ended, what it found.
 
-The vault makes a document when offset 0 is asked and hands that same one out from every later offset, so a document read in pieces is one document. `ferros_census::vault::fetch` reads one whole from a closure over `ferros_sys::census`; `vault::parse` and `vault::parse_scan` read them. The map calls none of them yet.
+The vault makes a document when offset 0 is asked and hands that same one out from every later offset, so a document read in pieces is one document. `ferros_census::vault::fetch` reads one whole from a closure over `ferros_sys::census`; `vault::parse` and `vault::parse_scan` read them. The map's worker calls them (device.rs `disk`, `fetch`).
 
 ### Who may ask, and why nothing else can
 
@@ -201,13 +219,36 @@ Known limits:
 - A scan cannot be stopped once started.
 - The rings are assumed laid out alike (the engine writes every block to both), so ring B's runs are ring A's.
 
-### Left for the page
+### The page (payloads/map/src/device.rs; the pure halves in ferros_census `page`)
 
-0. A second picture under the RAM's, the runs on the same curve (`hilbert::Layout` over `capacity()` cells, or a coarser cell), each tenant a colour, a clip's owner a hue.
-1. The list: capacity, free, copies, the tenants, the events; a clip's owner named by the kernel or left a hash (the map cannot turn the hash into a kist: that is 1 above).
-2. The scan's button, its progress at each refresh, its finds.
-3. The strings (ferros_lang) for all of it.
+**The vault's rows**, under Processes:
+- capacity (the areas' blocks), free (every block nothing is kept in: a tract's clean space, a ring's part not grown into, the clips area's free blocks), copies: 2, or "1, degraded".
+- one row a tenant, in the table's order, with its colour on the picture and its size; a tenant of no block is left out, free aside. They are `page::rows`, a regrouping of the runs, and come to the capacity exactly (tested).
+- under the clips, each owner with its hue and its blocks, the one holding most first. An owner is shown as the first four bytes of its hash (G#), as a kist's card shortens a key: the vault names an owner by the BLAKE3 of its domain's address key, which the map cannot turn into a kist ("What is not attributed" 1).
+
+**The disk's picture**, the third choice over the picture:
+- The runs on the same curve as the RAM (`hilbert::Layout`), 2^cut blocks a cell, the cut the least whose layout is no wider than the page (`page::cut`), then cut finer to pixels only while a pixel still holds a byte (`Layout::sub_fit`, the RAM's rule). Never scaled.
+- On husky: 16,777,216 blocks, 8 blocks a cell, 1024 across and 2048 down (two squares, one under the other), a pixel 32 KiB; the page says so in its "one pixel" row. 6 MiB of texels.
+- A cell wholly one run's is that tenant's colour exactly; a cell several runs share (8 blocks hold a run's end) is the mean light of its blocks' colours (`page::texels`, tested against a block at a time).
+- The colours: free and the clips area's free blocks the page's ground, the vault's own records and what did not read the theme's greys, a ring's part not grown into a faint grey, what is kept one soft hue, a clip its owner's hue (the golden-ratio steps the processes have).
+- A tap names the run holding most of the cell's blocks, the earliest among equals (`page::under`, tested a block at a time): its tenant and a clip's owner, its area with the numbers of its first and last block counted from the area's first, its size.
+
+**One picture at a time.** The display holds one picture, so the page has one place for it and a choice over it (who holds it, what is in it, disk), each choice shown once there is something to draw it from. A change of choice makes that picture's texels and hands them over, which lets go of the one before; the display was not changed.
+
+**The scan**, in a card under the tenants:
+- its button (not shown while a scan runs, or while the start is on its way: it cannot be stopped, and none is offered);
+- running: how much it has read of the whole, and "refresh to update";
+- ended: how much was scanned, then "nothing in the clear", or each find: what it is (a document, a value, the clips' table) and its area, and under it its block numbers and, for a value, the first four bytes of the engine's key; a read that failed and a list cut short for want of memory are said.
+- Nothing rings when the scan ends and nothing polls: the scan's document is read when the page opens, at Refresh and right after a start.
+
+**The strings**: 25 messages in ferros_lang, all sixteen languages, written by the session that built the page and read by no speaker.
+
+Not on the page: the engine's events (retried, relocated, averted, reaps), generation, live and settled, which the document carries; how long a scan took (its two Eagle times are in the document); the finds are listed whole, however many.
+
+Tested on the host (`cargo test -p ferros_census`, `page`): the cut (the finest no wider than the page, every block in a cell), the texels against a block at a time at several cuts and subs, the contents laid over only what was read, the rows coming to the capacity and the owners to the clips, the run under a finger against the census's own walks. Built only: device.rs and the worker. NOT RUN ON A DEVICE: no frame of it has been seen, and the vault's answers have never reached the page.
 
 ## For a release
 
 Programs changed: the kernel (SYS_CENSUS, frames, cachemap, share), ferros_sys, the new crate ferros_census, the map, the display (ops 95 to 98; a map with the picture op needs a display with it, else the picture is not drawn and the map says the refusal), ferros_kept (`picture`), and ferros_lang (24 messages, which every program built with the catalogue carries: the map, ahau, the display, the hive). The translations of the 24 were written by the session that built the page and read by no speaker.
+
+The vault and disk half adds: the vault process and the kernel (ops 2 to 4), ferros_census (`vault`, `engine`, `page`), the map again, and 25 more messages in ferros_lang (so ahau, the display and the hive again), their translations unread by a speaker too.
