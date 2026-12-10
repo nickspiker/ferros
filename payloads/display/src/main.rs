@@ -3200,9 +3200,16 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
             // The ops that came, went or changed: their rows in the window.
             let mt = matched.get_mut(old.k);
             mt.fill(0);
+            // The search for each op starts just past the last match and goes once round (owner, 2026-12-10: the Device page's contents picture, some 24,000 rectangles, "super laggy when you scroll").
+            // A scrolled page sends the same ops in the same order, so each is found at the first place looked: one pass, where a search from 0 each time walked every op already matched, n squared over 2 flag tests a frame.
+            // The same rows are owed either way: equal ops have equal rectangles (`page_op` of the same bytes), and any pairing of equals leaves the same count of each unmatched on both sides.
+            let mut from = 0;
             for i in 0..new.k {
-                match (0..old.k).find(|&j| mt[j] == 0 && old.op(j) == new.op(i)) {
-                    Some(j) => mt[j] = 1,
+                match (from..old.k).chain(0..from).find(|&j| mt[j] == 0 && old.op(j) == new.op(i)) {
+                    Some(j) => {
+                        mt[j] = 1;
+                        from = j + 1;
+                    }
                     None => {
                         let r = new.ops()[i].r;
                         owed[n] = cut((r.y0, r.y1));
