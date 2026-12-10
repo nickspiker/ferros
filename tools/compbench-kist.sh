@@ -1,13 +1,13 @@
 #!/bin/bash
 # The circle benchmark (compbench mode 25, docs/PUCK-LAYERS.md "The measurement") as a kist, so a production device can run it: a tap on its circle runs the five circle kernels once, keeps every line in the flash log (read back with `ferros-bridge log kept`) and ends.
-# Native, not masked: a production build gives a masked kist three empty GPU slots (docs/GPU-KISTS.md 1.6, KISTS.md "Native kists warranted by the ferros key"), and the benchmark is nothing but GPU work. Signed by the ferros project key as its developer, so the ferros key's rule accepts it with no warrant (as Kūaha is); compbench is ferros's own test.
+# Native, not masked: a production build gives a masked kist three empty GPU slots (docs/GPU-KISTS.md 1.6, KISTS.md "Native kists warranted by the ferros key"), and the benchmark is nothing but GPU work. Signed by the owner's developer key, as his other native kists are (FERROS_DEV_KEY, default keys/developer-nick.key.vsf; the path is passed, the key never leaves the bridge's process). A production build runs it only with the ferros key's warrant (`kistcat warrant`), which is made on the owner's word in the session that signs with that key, never by this script.
 # Its rights: none asked. The GPU's three slots follow the implicit six (ferros_sys::gpu `kist_slots`), which the feature `kist` reads.
 # The option is the kist's identity across versions (ORACLE.md section 5): blake3 of "ferros kist circle bench", minted 2026-12-09; never change it. Raise VERSION with every capsule offered.
 # Built in its own target directory (the `el0` alias spelled out), checked (tools/payload-check.sh), flattened, signed to target/kists/compbench.capsule.vsf. Not stowed: the owner stows it (`cargo run -p ferros-send -- send <capsule>`).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$here"
-key=${FERROS_PROJECT_KEY:-/mnt/Harbor/Code/keys/ferros.key.vsf}
+key=${FERROS_DEV_KEY:-/mnt/Harbor/Code/keys/developer-nick.key.vsf}
 T=$here/target/compbench-kist
 R=$T/aarch64-unknown-none/release
 out=$here/target/kists/compbench.capsule.vsf
