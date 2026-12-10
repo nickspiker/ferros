@@ -124,6 +124,14 @@ pub static mut SOUND_NODES: Vec<SoundNode> = Vec::new();
 /// The field a node is kept as.
 const KIST_SOUND: &str = "kist_sound";
 
+/// The computers the person admitted (docs/KISTS.md "A signed offer", ferros_kist::host; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"): a signed offer from one of them, of an update to a kist the person already stowed, is stowed with no tap.
+/// The list is the switch: none admitted is off, and there is no boolean beside it. Kept in the document as one `cli_host` field a computer: its Ed25519 key (`ke`), the name it gave (`a`) and when the person admitted it (`e`). As many as the person admitted: a list, no table.
+/// Written only by an approved HOST_ADMIT, cleared only by an approved HOST_OFF and by the kernel itself where it turns device remote control off for a device that changes hands (process.rs `approve_settle`, `hosts_off`). This device's own: nothing of the identity's carries it.
+/// Read live at every use (the cable's challenge, a signed offer, the stower's question), so off is immediate. Touched under the kernel lock.
+pub static mut HOSTS: Vec<ferros_kist::host::Host> = Vec::new();
+/// The field an admitted computer is kept as, its values written and read by ferros_kist::host (`kept_values`, `kept_read`), which the host tests.
+const CLI_HOST: &str = ferros_kist::host::KEPT;
+
 fn schema() -> SectionSchema {
     let mut s = SectionSchema::new(SECTION);
     for (name, _) in FIELDS {
@@ -134,6 +142,8 @@ fn schema() -> SectionSchema {
     }
     // A node's thing and its two numbers, in one field a kist.
     s = s.field(KIST_SOUND, TypeConstraint::OneOf(alloc::vec![TypeConstraint::Thing, TypeConstraint::AnyUnsigned]));
+    // An admitted computer's key, its name and when it was admitted, in one field a computer.
+    s = s.field(CLI_HOST, ferros_kist::host::kept_constraint());
     s = s.field(TZ, TypeConstraint::AnySigned).field(START_INTO, TypeConstraint::AnyUnsigned).field(GUARDS_FIELD, TypeConstraint::AnyUnsigned).field(REMOTE_CONTROL_FIELD, TypeConstraint::AnyUnsigned);
     for name in [ZONE, ZONE_IDENTITY, ZONE_FOUND] {
         s = s.field(name, TypeConstraint::AsciiText);
@@ -204,6 +214,9 @@ pub fn document(change: Option<(usize, u8)>) -> Option<Vec<u8>> {
     for n in unsafe { (*(&raw const SOUND_NODES)).iter() } {
         b = b.append_multi(KIST_SOUND, alloc::vec![VsfType::ht(n.thing.to_vec()), VsfType::u(n.down as usize, false), VsfType::u(n.muted as usize, false)]).ok()?;
     }
+    for h in unsafe { (*(&raw const HOSTS)).iter() } {
+        b = b.append_multi(CLI_HOST, ferros_kist::host::kept_values(h)?).ok()?;
+    }
     let section = b.encode().ok()?;
     vsf::VsfBuilder::new().creation_time_oscillations(eagle_now()).provenance_only().add_unboxed(SECTION, section).build().ok()
 }
@@ -259,8 +272,19 @@ pub fn apply(doc: &[u8], held: bool) -> Option<usize> {
             }
         }
     }
+    // The admitted computers, each a key, a name and a time (ferros_kist::host `kept_read`); one that is not three such values, whose key is not 32 bytes, whose name is not one, or that names a key twice, is no computer.
+    // WHY the checks: this reads the device's own document, and one stored from a development build's bridge or thru the install door of a device not yet installed; the kernel clears the list when a device is newly bound, so a list put there before a person came admits nothing for them.
+    let mut hosts: Vec<ferros_kist::host::Host> = Vec::new();
+    for f in section.get_fields(CLI_HOST) {
+        if let Some(h) = ferros_kist::host::kept_read(&f.values).filter(|h| !hosts.iter().any(|x| x.key == h.key)) {
+            hosts.push(h);
+        }
+    }
     // The table is the kernel lock's (SYS_SOUND, the audio OPEN's mark): swapped in under it.
-    let swap = move || unsafe { *(&raw mut SOUND_NODES) = read };
+    let swap = move || unsafe {
+        *(&raw mut SOUND_NODES) = read;
+        *(&raw mut HOSTS) = hosts;
+    };
     if held {
         swap();
     } else {

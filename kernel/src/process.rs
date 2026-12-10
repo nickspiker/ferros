@@ -2362,8 +2362,10 @@ const SYS_BELL: u64 = 38;
 const SYS_NOT_STARTED: u64 = 39;
 /// arc(op, bytes): the caller's own arc grows or shrinks (ARCS.md step 2; owner, 2026-11-11: "why we cannot scale on demand, that was the whole point of ring memory"). No capability: a process reaches only its own arc, and only as far as its ceiling (`Arc::ceiling`: the most its build declared, its header's heap counted whole; fixed mode's size). Op 0 `ARC_GROW`: at least x1 more bytes (native: whole frames; ring: the mask doubles until they fit; exact: the limit moves) → x0 the new top (the arc's size, exact mode's limit), x1 the old one; the bytes between are new, zeroed, the process's. Op 1 `ARC_SHRINK`: keep the first x1 bytes (rounded up as the mode needs; never under what the process was spawned with) and give the rest back → x0 the new top, x1 the old. Op 2 `ARC_SIZE` → x0 the top, x1 the ceiling. Op 3 `ARC_RELEASE`: the frames wholly inside x2 bytes from arc offset x1 given back while the arc keeps its size (step 4; never the first frame, nor one the kernel holds a word in): a hole the process must not touch again until a grow over it → x0 the bytes given back, x1 the top. Ops 4 `ARC_GUARD` and 5 `ARC_UNGUARD` (2026-11-14): the page at arc offset x1 (4 KiB aligned) made kernel-only, the guard under a thread's stack (ferros_rt `thread::spawn`), or made the process's data again → x0 0; guard takes only a page the process may write and keeps its permission bits, unguard puts them back and only on a page it guarded (never the grants page, its code, the entry stack's guard or a masked arc's), a release or a shrink over a guard forgets it; a kernel from before refuses both (`ARC_WHY_OP`), and the stack goes unguarded. Op 6 `ARC_FREE` (docs/NO-CEILINGS.md 0.5): x0 the bytes the frame pool has free now, x1 the pool's bytes: what a process sizing a large ask, or saying why one was refused, reads once (never on a timer); a kernel from before refuses it (`ARC_WHY_OP`). A masked arc's grow or shrink while another of its threads runs elsewhere holds the process off the cores first (`hold`, step 3): its mask or limit changes in every thread at once. Refused: x0 = ERR, x1 the reason (`ARC_WHY_*`), said on the console too.
 const SYS_ARC: u64 = 40;
-/// offer(op, stow, …): the kist offered over USB to stow (`OFFER`; docs/KISTS.md "Stowing", ferros_kist::offer; owner, 2026-11-11: "Just seems to me that we should just make a proper checked path and start using it"), for the stower alone: x1 the offset of its Stow token (`Object::Stow`). Op 0: the offers' doorbell, x2 a word in the caller's arc: the offers' change count written there now and whenever a host offers a kist, its waiters woken (`bell_register`, `BELL_OFFERS`) → 0. Op 1: the offer not yet ended, x2/x3 a buffer and its length (40 at least) → 0 with [capsule 32][length u64 LE] written (an offer still OFFERED becomes CHECKING), NOTHING when there is none. Op 2: its state as the stower has it, x2/x3 [capsule 32][state u8][why u8][flags u8] → 0, NOTHING when that capsule is not the offer or the offer has ended; the service loop answers a host's held read (`offer_state`). ERR without the Stow right, or for no such op.
+/// offer(op, stow, …): the kist offered over USB to stow (`OFFER`; docs/KISTS.md "Stowing", ferros_kist::offer; owner, 2026-11-11: "Just seems to me that we should just make a proper checked path and start using it"), for the stower alone: x1 the offset of its Stow token (`Object::Stow`). Op 0: the offers' doorbell, x2 a word in the caller's arc: the offers' change count written there now and whenever a host offers a kist, its waiters woken (`bell_register`, `BELL_OFFERS`) → 0. Op 1: the offer not yet ended, x2/x3 a buffer and its length (40 at least) → 0 with [capsule 32][length u64 LE] written (an offer still OFFERED becomes CHECKING), NOTHING when there is none. Op 2: its state as the stower has it, x2/x3 [capsule 32][state u8][why u8][flags u8] → 0, NOTHING when that capsule is not the offer or the offer has ended; the service loop answers a host's held read (`offer_state`). Op 3: the admitted computer that signed the offer of the capsule at x2 (docs/KISTS.md "A signed offer"), x2/x3 a buffer of `HOST_RECORD` bytes at least, [capsule 32] in → 0 with [key 32][name length u8][name] written; 1 a computer signed it that is no longer admitted; NOTHING that capsule is not the offer or its offer was not signed. ERR without the Stow right, or for no such op.
 const SYS_OFFER: u64 = 41;
+/// SYS_OFFER op 3's record: a key, a length byte and the longest name (ferros_kist::host `NAME_MAX`).
+const HOST_RECORD: usize = 32 + 1 + ferros_kist::host::NAME_MAX;
 /// caller(reply): what the process behind a call holds that its server decides by (2026-11-12, the display's isolation: until then any app could show, draw into, raise or read the events of another app's surface by naming it). x0 the offset of a reply token the caller holds (SYS_RECV's, not yet replied) → bits 32 to 47 the surface slots that process holds (slot k as its own, or inside a region holding it whole: the display server's and the GPU service's `surfaces`; bits 0 to 3 for four surfaces until 2026-11-12, set as well for slots 0 to 3 until 2026-12-09 for a display from before, and clear since), bit 8 the Settings capability (the map, the attest screen: the system's window management), bit 9 a kist (`CALLER_*`); NOTHING for a token that is no reply this process holds, or one for the kernel's own call. No capability: the token is the proof, and only the server the call came to holds it. A kernel from before answers ERR (no such syscall), which a server takes as a refusal.
 /// x1, since 2026-11-18 (docs/CAMERA.md "Serving while a frame waits"; the Pro that day: the camera driver sat 14 years in a frame's wait for a holder already gone): a word in the server's arc, 8-aligned as SYS_WAIT takes one (0 none, as before): the end of the process behind the call watched (`end_watch`). When that process ends, any way (`end_process`, `kill_locked`), the kernel sets bit 63 of the word (an atomic or, so a count the server keeps in the low bits stays whole) and wakes the server's threads waiting on it (`end_watch_ring`), so a server learns its holder is gone in the wait it already makes, with no poll and no call to fail first. The answer then carries `CALLER_WATCHED`; a kernel from before ignores x1 and never sets it. One watch a process: a second moves it.
 /// x2 = 1, since 2026-11-28 (payloads/touch, a cursor per reader): which process is behind the call, as `CALLER_PROCESS` | its epoch, a number no other process ever gets (`EPOCH`, counted up at every spawn, never reused) and the same for every call it makes; x1 is not read then. The reply token itself names nothing (a keyed hash with a fresh nonce, `mint`), and the holds `caller` answers are not one process's. A kernel from before ignores x2 and answers the holds, which never carry bit 63.
@@ -5948,6 +5950,7 @@ fn export_route(p: &Process, f: &Frame) -> Option<Result<usize, ()>> {
 /// 23 "Allow unlocking" (Settings or Unlock): the OEM-unlocking flag kept in frp (frp.rs) → 1 on, 0 off, NOTHING not read. Changed only by an approve (op 16, ahau_core::approve::ALLOW_UNLOCK, 1 on or 0 off).
 /// 31 cancel (the Unlock right, never a kist: the attest screen's Back; owner, 2026-12-08: "just back should cancel"): the request waiting dropped, nothing applied, nothing locked and nothing unlocked: a person present stays present. → 1 dropped, 0 none waited.
 /// 32 device remote control (the owner, 2026-12-08: "hence why it's off by default for a new device."; settings.rs `REMOTE_CONTROL`): whether it is on (Settings or Unlock) → 1 on, 0 off. Read only: on and off are each an approve (op 16, REMOTE_CONTROL_ON and _OFF).
+/// 34 the admitted computers (Settings or Unlock; docs/KISTS.md "A signed offer"): their records into the buffer at x2, x3 its room → the records' whole length. Read only: admitting is an approve the kernel asks for from the cable (HOST_ADMIT), forgetting them all an approve (op 16, HOST_OFF).
 fn approve_syscall(p: &Process, f: &Frame) -> u64 {
     use ahau_core::approve::{self, Request};
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
@@ -5991,6 +5994,10 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
             match waiting {
                 Some(req) if after.waiting.is_none() && APPROVAL.compare_exchange(req.word(), 0, AcqRel, Acquire).is_ok() => {
                     crate::flashlog::line(&alloc::format!("approve: kind A#{} (A#{}) cancelled with Back; nothing applied, {}", req.kind, req.arg, if after.present { "the person stays present and the screen goes" } else { "the device stays locked" }));
+                    // An admit cancelled: the computer that waited is pending no longer, so no later ask finds it.
+                    if req.kind == approve::HOST_ADMIT {
+                        unsafe { *(&raw mut HOST_PENDING) = None };
+                    }
                     // The pages asleep on a word look again: the one that asked sees its request gone (op 20 answers neither).
                     wake_word_waiters();
                     1
@@ -6006,6 +6013,15 @@ fn approve_syscall(p: &Process, f: &Frame) -> u64 {
         // 32, device remote control (settings.rs `REMOTE_CONTROL`; docs/FLEET-SESSION.md "Device remote control, the switch"): read, for the Fleet page (Settings) and the identity service at each hello (Unlock).
         // There is no write here, on or off: each is an approve (op 16, REMOTE_CONTROL_ON and _OFF; the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"), applied by `approve_settle` alone.
         32 if settings || unlock_right => crate::settings::REMOTE_CONTROL.load(Acquire) as u64,
+        // 34, the admitted computers (settings.rs `HOSTS`; docs/KISTS.md "A signed offer"): read, for the Fleet page. Their records (`hosts_records`) into the buffer at x2, x3 its room → the records' whole length (what fits is written).
+        // There is no write here: a computer is admitted by an approve the kernel asks for itself (HOST_ADMIT, from the cable), and all are forgotten by an approve (op 16, HOST_OFF).
+        34 if settings || unlock_right => {
+            let r = hosts_records();
+            // WHY the min: x3 is the caller's room; only what it holds is written, and the whole length is returned.
+            let n = r.len().min(f.x[3] as usize);
+            p.write(f.x[2], &r[..n]);
+            r.len() as u64
+        }
         19 if f.x[2] == 0 && (settings || unlock_right) => crate::settings::GUARDS.load(Acquire),
         19 if f.x[2] == 1 && settings && !p.kist && approve::guard::known(f.x[3]) => {
             let was = crate::settings::GUARDS.fetch_or(1 << f.x[3], AcqRel);
@@ -6058,6 +6074,8 @@ pub fn approve_ask(req: ahau_core::approve::Request) -> Result<(), &'static str>
         approve::START_INTO => req.arg == 0 || crate::service::ANDROID_ALLOWED.load(Acquire) == 2,
         // An update's approve names the image checked and waiting (update.rs), never one to come.
         approve::UPDATE => crate::update::ready_arg() == Some(req.arg),
+        // Admitting a computer is asked for a key whose possession the kernel checked and holds pending (`host_admit_ask`), never for a number a process chose.
+        approve::HOST_ADMIT => unsafe { (*(&raw const HOST_PENDING)).as_ref() }.is_some_and(|(key, _)| approve::host_arg(key) == req.arg),
         _ => true,
     };
     if !fits {
@@ -6114,6 +6132,9 @@ fn approve_settle(r: Result<u64, ()>, present: bool, unlock: fn(u8, Option<&[u8;
             keep_settings()
         }
         approve::REMOTE_CONTROL_OFF => remote_control_off("approved by the person's attest"),
+        // A computer admitted, and all of them forgotten (settings.rs `HOSTS`; docs/KISTS.md "A signed offer"; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"): the only way the list gains a key, and the person's way to empty it.
+        approve::HOST_ADMIT => host_admit_apply(req.arg),
+        approve::HOST_OFF => hosts_off("approved by the person's attest"),
         approve::CHARGE_CAP if charge_cv_ok(req.arg) => {
             CONTROL[CONTROL_BATTERY][CONTROL_CHARGE_CV].store(req.arg, Relaxed);
             CONTROL_GEN[CONTROL_BATTERY].fetch_add(1, Relaxed);
@@ -7852,8 +7873,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             };
             0
         }
-        // Attest to approve, ops 16 to 20, the plain lock, op 21, "Allow unlocking"'s flag, op 23, the approve's cancel, op 31, and device remote control's read, op 32 (`approve_syscall`).
-        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 || f.x[1] == 31 || f.x[1] == 32 => {
+        // Attest to approve, ops 16 to 20, the plain lock, op 21, "Allow unlocking"'s flag, op 23, the approve's cancel, op 31, and device remote control's read, op 32, and the admitted computers' read, op 34 (`approve_syscall`).
+        SYS_UNLOCK if (16..=21).contains(&f.x[1]) || f.x[1] == 23 || f.x[1] == 31 || f.x[1] == 32 || f.x[1] == 34 => {
             f.x[0] = approve_syscall(p, f);
             // Op 21 locked the identity (an ask locks nothing since 2026-12-08, and the bell then has nothing to say).
             identity_bell();
@@ -8497,16 +8518,50 @@ fn el0_trap(f: &mut Frame) -> u64 {
                     let b = p.read(f.x[2], 35);
                     match offer.as_mut().filter(|o| o.capsule[..] == b[..32] && !ferros_kist::offer::finished(o.state)) {
                         Some(o) => {
-                            if (o.state, o.why, o.flags) != (b[32], b[33], b[34]) {
-                                crate::flashlog::line(&alloc::format!("kist offer: the stower says {} (why A#{}, flags A#{})", ferros_kist::offer::state_name(b[32]), b[33], b[34]));
+                            // A signed offer (`Offer::host`) says so in its flags whatever the stower wrote there: the kernel verified the signature, so the host's read hears it from the kernel. An offer not signed keeps the stower's flags as they are.
+                            let flags = b[34] | if o.host.is_some() { ferros_kist::offer::HOST } else { 0 };
+                            if (o.state, o.why, o.flags) != (b[32], b[33], flags) {
+                                crate::flashlog::line(&alloc::format!("kist offer: the stower says {} (why A#{}, flags A#{})", ferros_kist::offer::state_name(b[32]), b[33], flags));
+                                // A signed offer's end is never silent (docs/KISTS.md "A signed offer"): stowed, a note for the Deck, posted by the service loop with the lock let go; refused, a kept line with the computer and the reason. The stower's own kept line names the kist and its version.
+                                if let Some(key) = o.host.filter(|_| ferros_kist::offer::finished(b[32])) {
+                                    let name = hosts().iter().find(|h| h.key == key).map_or(alloc::string::String::from("a computer no longer admitted"), |h| h.name.clone());
+                                    let c = o.capsule;
+                                    if b[32] == ferros_kist::offer::STOWED {
+                                        crate::flashlog::line(&alloc::format!("kist offer: stowed with no tap, signed by the admitted computer {name} ({}): capsule G#{:02X}{:02X}{:02X}{:02X}", ferros_kist::native::key_words(&key), c[0], c[1], c[2], c[3]));
+                                        unsafe { (*(&raw mut HOST_NOTES)).push((c, name)) };
+                                        HOST_NOTE_DUE.store(true, core::sync::atomic::Ordering::Release);
+                                    } else {
+                                        crate::flashlog::line(&alloc::format!("kist offer: the signed offer from the admitted computer {name} ({}) ended {}: {} (capsule G#{:02X}{:02X}{:02X}{:02X}); nothing was put to the person", ferros_kist::native::key_words(&key), ferros_kist::offer::state_name(b[32]), ferros_kist::offer::words(b[33]), c[0], c[1], c[2], c[3]));
+                                    }
+                                }
                             }
                             o.state = b[32];
                             o.why = b[33];
-                            o.flags = b[34];
+                            o.flags = flags;
                             // The service loop answers a host's held read now, not at its next event.
                             unsafe { core::arch::asm!("sev") };
                             0
                         }
+                        None => NOTHING,
+                    }
+                }
+                // The admitted computer that signed the offer of the capsule at x2 (docs/KISTS.md "A signed offer"), looked up in the live list at this call: 0 with [key 32][name length u8][name] written over the buffer; 1 when a computer signed it that is admitted no longer (the stower refuses it); NOTHING when that capsule is not the offer under way or its offer was not signed (the stower asks the person, as before).
+                // WHY the length: the buffer is the caller's; it holds the capsule's address coming in and the record going out, written whole.
+                3 if stow(f.x[1]) && f.x[3] >= HOST_RECORD as u64 => {
+                    let b = p.read(f.x[2], 32);
+                    match offer.as_ref().filter(|o| o.capsule[..] == b[..] && !ferros_kist::offer::finished(o.state)).and_then(|o| o.host) {
+                        Some(key) => match hosts().iter().find(|h| h.key == key) {
+                            Some(h) => {
+                                // The name is at most `NAME_MAX` bytes: only `admit_check` and the settings reader put one in the list, and both hold it to `name_ok`.
+                                let mut out = [0u8; HOST_RECORD];
+                                out[..32].copy_from_slice(&key);
+                                out[32] = h.name.len() as u8;
+                                out[33..33 + h.name.len()].copy_from_slice(h.name.as_bytes());
+                                p.write(f.x[2], &out);
+                                0
+                            }
+                            None => 1,
+                        },
                         None => NOTHING,
                     }
                 }
@@ -11780,20 +11835,149 @@ pub struct Offer {
     pub state: u8,
     pub why: u8,
     pub flags: u8,
+    /// The admitted computer that signed it (settings.rs `HOSTS`, ferros_kist::host; docs/KISTS.md "A signed offer"), its key: set only after `host_offer_signer` verified the signed document for this capsule, this length and the device's challenge. None for an offer not signed, which waits on the person's tap as before.
+    /// The stower asks for it (SYS_OFFER op 3), answered only while that key is still in the live list.
+    pub host: Option<[u8; 32]>,
 }
 static mut OFFER: Option<Offer> = None;
 
 /// A host offers the capsule it carried in whole: kept as OFFERED and the offers' bell rung (the stower takes it). Err while another offer has not ended (the person has not answered it yet).
-pub fn offer_put(capsule: [u8; 32], len: u64) -> Result<(), &'static str> {
+/// `host`: the admitted computer whose signed document the service loop verified for this capsule (`host_offer_signer`), None for an offer not signed. The key is looked up in the live list again here, under the lock the list changes under: a computer forgotten between the check and now signs nothing.
+pub fn offer_put(capsule: [u8; 32], len: u64, host: Option<[u8; 32]>) -> Result<(), &'static str> {
     with_lock(|| {
         let o = unsafe { &mut *(&raw mut OFFER) };
         if o.as_ref().is_some_and(|o| !ferros_kist::offer::finished(o.state)) {
             return Err("another kist is offered and waiting on the person");
         }
-        *o = Some(Offer { capsule, len, state: ferros_kist::offer::OFFERED, why: 0, flags: 0 });
+        if host.is_some_and(|key| !hosts().iter().any(|h| h.key == key)) {
+            return Err("the computer that signed the offer is no longer admitted");
+        }
+        *o = Some(Offer { capsule, len, state: ferros_kist::offer::OFFERED, why: 0, flags: 0, host });
         bell_count(BELL_OFFERS);
         Ok(())
     })
+}
+
+/// The computers the person admitted (settings.rs `HOSTS`; docs/KISTS.md "A signed offer"). Under the kernel lock.
+fn hosts() -> &'static mut Vec<ferros_kist::host::Host> {
+    unsafe { &mut *(&raw mut crate::settings::HOSTS) }
+}
+
+/// The one challenge a signed offer is checked against (ferros_kist::host `Challenge`): given to an admitted computer that reads `ferros.host`, taken by the next signed offer whatever it turns out to be, replaced by the next read, and none at a start (a static: a restart begins with none, so nothing signed before it is taken after). In RAM alone. Under the kernel lock.
+static mut HOST_CHALLENGE: ferros_kist::host::Challenge = ferros_kist::host::Challenge::new();
+/// The challenges' counter: each is the wairua's keyed stream over the next number (`keys::stream`, as the entropy syscall's), so no two in a power session are the same and none from a session before repeats.
+static HOST_CHALLENGE_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const HOST_CHALLENGE_CONTEXT: &str = "ferros 2026-12-09 host challenge v0";
+/// The computer whose admit waits on the person's approve (ahau_core::approve::HOST_ADMIT): its key, whose possession the service loop checked (ferros_kist::host `admit_check`), and the name it gave. Held in RAM from the ask to the approve or its Back; the approve admits exactly this key, and only when the request's number is this key's. Under the kernel lock.
+static mut HOST_PENDING: Option<([u8; 32], alloc::string::String)> = None;
+/// Signed offers stowed with no tap whose note is not posted yet: the capsule and the computer's name, for the service loop (`host_notes_take`), which posts off the kernel lock. Under the kernel lock.
+static mut HOST_NOTES: Vec<([u8; 32], alloc::string::String)> = Vec::new();
+/// Whether `HOST_NOTES` holds one: the service loop looks at this alone on each pass and takes the lock only when it is set.
+static HOST_NOTE_DUE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A challenge for the admitted computer `key` (the cable's `ferros.host` Read): fresh random bytes held as the one challenge. Err in words when that key is not admitted (nothing is made and the challenge held is left as it was) or the device has no randomness. Takes the kernel lock.
+pub fn host_challenge(key: &[u8; 32]) -> Result<[u8; 32], &'static str> {
+    let admitted = || hosts().iter().any(|h| h.key == *key);
+    if !with_lock(admitted) {
+        return Err("this computer is not admitted on this device (admit it first: ferros admit <name>, then approve it on the device)");
+    }
+    let mut c = [0u8; 32];
+    let n = HOST_CHALLENGE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if !crate::wairua::draw() || !crate::keys::stream(HOST_CHALLENGE_CONTEXT, &n.to_le_bytes(), &mut c) {
+        return Err("the device has no randomness for a challenge");
+    }
+    // Looked up again under the lock the challenge is kept under: a computer forgotten meanwhile gets none.
+    with_lock(|| if admitted() { Ok(unsafe { (*(&raw mut HOST_CHALLENGE)).issue(c) }) } else { Err("this computer is not admitted on this device") })
+}
+
+/// A computer asks to be admitted (the cable's `ferros.host` Exec, its document checked by `ferros_kist::host::admit_check`: the sender holds `key`): the person is asked to approve that key on the attest screen (`approve_ask`, HOST_ADMIT, its number the key's first seven bytes). Ok(true) asked; Ok(false) that key is admitted already, nothing asked; Err in words (nobody present on a bound device, another approve waits). Nothing is admitted here. Takes the kernel lock.
+pub fn host_admit_ask(key: [u8; 32], name: alloc::string::String) -> Result<bool, &'static str> {
+    with_lock(|| {
+        if hosts().iter().any(|h| h.key == key) {
+            return Ok(false);
+        }
+        let req = ahau_core::approve::Request::new(ahau_core::approve::HOST_ADMIT, ahau_core::approve::host_arg(&key)).ok_or("no request of that number")?;
+        // The ask takes only a request for the key that is pending (`approve_ask`), so it is set first; a refused ask (another approve waits, which may be an earlier admit's) puts back what was pending.
+        let pending = unsafe { &mut *(&raw mut HOST_PENDING) };
+        let was = pending.replace((key, name));
+        match approve_ask(req) {
+            Ok(()) => Ok(true),
+            Err(why) => {
+                *pending = was;
+                Err(why)
+            }
+        }
+    })
+}
+
+/// An approved HOST_ADMIT applied (`approve_settle`): the pending computer joins the list when the request's number is its key's, stamped now, and the document is kept at the trap's end. Whether it is admitted and kept. Under the kernel lock.
+fn host_admit_apply(arg: u64) -> bool {
+    match unsafe { (*(&raw mut HOST_PENDING)).take() } {
+        Some((key, name)) if ahau_core::approve::host_arg(&key) == arg => {
+            crate::flashlog::line(&alloc::format!("admitted computers: {name} ({}) admitted, approved by the person's attest; its signed offer of an update to a kist already stowed is stowed with no tap", ferros_kist::native::key_words(&key)));
+            if !hosts().iter().any(|h| h.key == key) {
+                hosts().push(ferros_kist::host::Host { key, name, admitted: crate::settings::eagle_now() });
+            }
+            wake_word_waiters();
+            keep_settings()
+        }
+        _ => {
+            crate::flashlog::line("admitted computers: an approve with no computer pending for its number; nothing admitted");
+            false
+        }
+    }
+}
+
+/// Every admitted computer forgotten (settings.rs `HOSTS`), and why in words for the flash log: the person's approve of it (`approve_settle`, HOST_OFF), the device newly bound to an identity, or its device-only secret renewed (service.rs, beside `remote_control_off`). The kernel's own act each time. Under the kernel lock.
+/// The challenge held and an admit pending go with them. An offer one of them signed that is still being checked is refused by the stower at its next question (SYS_OFFER op 3).
+/// Whether none is admitted and that is kept: true too when none was, which changes nothing and writes nothing.
+pub fn hosts_off(why: &str) -> bool {
+    unsafe {
+        (*(&raw mut HOST_CHALLENGE)).take();
+        *(&raw mut HOST_PENDING) = None;
+    }
+    if hosts().is_empty() {
+        return true;
+    }
+    crate::flashlog::line(&alloc::format!("admitted computers: all A#{} forgotten ({why}); every kist sent over USB waits on the person's tap", hosts().len()));
+    hosts().clear();
+    wake_word_waiters();
+    keep_settings()
+}
+
+/// A signed offer's document checked (the cable's `ferros.kist.offer` Exec with a `host_offer` after its length; ferros_kist::host `offer_check`, whose order of refusals the host tests): the admitted computer that signed it, for `capsule` and `len` as carried in.
+/// None admitted: refused at once, the document unread and the challenge left as it was. Else the challenge is taken out from under the lock with a copy of the list, and the signature is verified with the lock let go; `offer_put` looks the key up in the live list again. Takes the kernel lock.
+pub fn host_offer_signer(doc: &[u8], capsule: &[u8; 32], len: u64) -> Result<[u8; 32], ferros_kist::host::Refused> {
+    let Some((list, mut challenge)) = with_lock(|| (!hosts().is_empty()).then(|| (hosts().clone(), core::mem::take(unsafe { &mut *(&raw mut HOST_CHALLENGE) })))) else {
+        return Err(ferros_kist::host::Refused::NoneAdmitted);
+    };
+    let who = ferros_kist::host::offer_check(doc, &list, &mut challenge, capsule, len)?;
+    Ok(list[who].key)
+}
+
+/// Whether a signed offer's note waits to be posted (`HOST_NOTES`): one atomic read, for every pass of the service loop.
+pub fn host_note_due() -> bool {
+    HOST_NOTE_DUE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The notes waiting, taken: each a capsule stowed with no tap and the name of the computer that signed its offer. Takes the kernel lock.
+pub fn host_notes_take() -> Vec<([u8; 32], alloc::string::String)> {
+    with_lock(|| {
+        HOST_NOTE_DUE.store(false, core::sync::atomic::Ordering::Release);
+        core::mem::take(unsafe { &mut *(&raw mut HOST_NOTES) })
+    })
+}
+
+/// The admitted computers as SYS_UNLOCK op 34 writes them, for the Fleet page: a record a computer, [key 32][admitted i64 LE, Eagle oscillations][name length u8][name]. Under the kernel lock.
+fn hosts_records() -> Vec<u8> {
+    let mut r = Vec::new();
+    for h in hosts().iter() {
+        r.extend_from_slice(&h.key);
+        r.extend_from_slice(&h.admitted.to_le_bytes());
+        r.push(h.name.len() as u8);
+        r.extend_from_slice(h.name.as_bytes());
+    }
+    r
 }
 
 /// Whether an offer has not ended yet (no part of another capsule is taken meanwhile).

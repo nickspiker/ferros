@@ -1204,6 +1204,8 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
             // Device remote control starts off for the person a device is newly bound to (the owner, 2026-12-08: "hence why it's off by default for a new device."), whatever the device document held from a person before.
             if !was {
                 crate::process::remote_control_off("the device was newly bound to an identity");
+                // No computer is admitted for the person a device is newly bound to (docs/KISTS.md "A signed offer"), whatever the device document held from a person before.
+                crate::process::hosts_off("the device was newly bound to an identity");
             }
             Ok(0)
         }
@@ -1233,6 +1235,8 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
             crate::flashlog::line("identity: the device-only secret renewed (one write): everything of the person's here is sealed under keys that can no longer be made; nothing deleted");
             // An unbound or shredded device answers no fleet session: off now, and off again at the bind that follows (op 3), which is the write that is sure to be kept (the restart or the power off below may come before this one's).
             crate::process::remote_control_off("the device-only secret was renewed");
+            // And no computer stays admitted on it, off again at the bind that follows as the switch above is.
+            crate::process::hosts_off("the device-only secret was renewed");
             if op == 19 {
                 RELEASE_OFF.store(true, core::sync::atomic::Ordering::Release);
                 crate::flashlog::line("identity unbound (the person typed their handle on this device, the fleet consented): the device powers off");
@@ -3423,6 +3427,7 @@ pub fn run(mut b: Boot) -> ! {
     let cap_door = ferros_cable::command::dev_cap(ferros_cable::command::caps::DOOR);
     // The fleet session's carrier (session.rs, docs/FLEET-SESSION.md): the session's own documents, carried to and from the identity service; a production build answers it too.
     let cap_session = ferros_cable::command::dev_cap(ferros_cable::command::caps::SESSION);
+    let cap_host = ferros_cable::command::dev_cap(ferros_cable::command::caps::HOST);
     // RELOAD and RUN share STAGE; at most one of these is set, so a payload can never be jumped to as a kernel or vice versa.
     let mut reload_ok = false;
     let mut reload_size = 0usize;
@@ -3729,6 +3734,16 @@ pub fn run(mut b: Boot) -> ! {
                 let r = crate::process::note_post_notice(name, &words);
                 if r == crate::process::ERR || r == crate::process::NOTHING {
                     crate::flashlog::line(&alloc::format!("restarts: the note \"{words}\" was not kept (G#{r:X})"));
+                }
+            }
+        }
+        // A signed offer stowed with no tap (docs/KISTS.md "A signed offer"; process.rs SYS_OFFER op 2): a status note on the kist's own circle, so a stow nobody tapped is never invisible on the Deck. From the system on the kist's behalf (its source the capsule just stowed), a glow and never a sound. The stower's tell woke this loop (`sev`), never a timer; one atomic read a pass until then.
+        if crate::process::host_note_due() {
+            for (capsule, name) in crate::process::host_notes_take() {
+                let words = alloc::format!("updated with no tap, sent by the computer {name}");
+                let r = crate::process::note_post_system(capsule, ferros_kist::note::STATUS, false, &words);
+                if r == crate::process::ERR || r == crate::process::NOTHING {
+                    crate::flashlog::line(&alloc::format!("kist offer: the note \"{words}\" was not kept (G#{r:X}); the flash log's line stands"));
                 }
             }
         }
@@ -4456,7 +4471,8 @@ pub fn run(mut b: Boot) -> ! {
             // And the install door (install.rs, docs/FLASHER.md "The install door"): its own ops, which answer their state, the A/B update and the person's device log (Read [14], only while a person is attested) always and act on the flash only while the door is open, and the store's put, get, list and remove while it is open.
             let door = cmd.cap == cap_door || (cfg!(ferros_production) && cmd.cap == cap_store && store_door_op(cmd.op, cmd.params) && crate::install::State::read(&mut store).open());
             // And the fleet session's carrier (`ferros.fleet.session`, session.rs): the cable carries the session's documents to the identity service, which answers only a member of the person's fleet attested now; the kernel reads none of them.
-            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_cable::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_cable::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door || cmd.cap == cap_session;
+            // And a computer asking to be admitted, or reading its challenge (`ferros.host`; docs/KISTS.md "A signed offer"): the ask only raises the person's approve on the attest screen, and the challenge goes only to a key the person already admitted.
+            let open = !cfg!(ferros_production) || (cmd.cap == cap_reboot && cmd.op == ferros_cable::Op::Exec) || (cmd.cap == cap_diag && cmd.op == ferros_cable::Op::Read && cmd.params.is_empty()) || cmd.cap == cap_offer || cmd.cap == cap_held || door || cmd.cap == cap_session || cmd.cap == cap_host;
             // The install door's line under the ring (checklist.rs `door`, doorwords.rs): a store command taken while it is up is the installer's firmware or programs station, said as it arrives.
             if open && cmd.cap == cap_store && crate::checklist::door_up() {
                 let sop = match cmd.op {
@@ -4469,7 +4485,7 @@ pub fn run(mut b: Boot) -> ! {
                 }
             }
             if !open {
-                queue_pt_response(&mut pt_out_data, b"closed: a production build answers only a reboot, a plain DIAG, a kist offered to stow and the install door (its state, the update and, while a person is attested, the device's log; the rest while the device is not installed) over USB\n");
+                queue_pt_response(&mut pt_out_data, b"closed: a production build answers only a reboot, a plain DIAG, a kist offered to stow, a computer's admit and the install door (its state, the update and, while a person is attested, the device's log; the rest while the device is not installed) over USB\n");
             } else if cmd.cap == cap_door {
                 // The install door's ops (install.rs): the kernel's own vault and the flash, never the vault process's channel, so a long command at work does not hold them.
                 let resp = crate::install::command(cmd.op, cmd.params, &mut store);
@@ -4493,6 +4509,56 @@ pub fn run(mut b: Boot) -> ! {
                     ferros_cable::Op::Read => session_hold = Some(cntpct() + lease),
                     ferros_cable::Op::Exec => queue_pt_response(&mut pt_out_data, &held_status(3, "ferros.fleet.session takes Write [a document] and Read")),
                 }
+            } else if cmd.cap == cap_host {
+                // A computer the person may admit (docs/KISTS.md "A signed offer", ferros_kist::host; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"). Every answer [status][...]: 0 done, 1 nobody present, 2 refused (words), 3 not an op of this capability or not its form.
+                // Every byte of the parameters is the cable's: the admit is read only by `admit_check` (vsf's verified reader, the signer pinned to the key the document names), and a read's key is taken only at exactly 32 bytes.
+                // Each refusal on the flash log too, one line.
+                let say = |status: u8, words: &str| {
+                    crate::flashlog::line(&alloc::format!("admitted computers: the cable's request refused (A#{status}): {words}"));
+                    let mut r = alloc::vec![status];
+                    r.extend_from_slice(words.as_bytes());
+                    r
+                };
+                let resp = match cmd.op {
+                    // The challenge for a signed offer, only to a key in the live list.
+                    // WHY the length: the key is the host's (external input); `try_from` takes exactly 32 bytes and refuses any other length.
+                    ferros_cable::Op::Read => match <[u8; 32]>::try_from(cmd.params) {
+                        Ok(key) => match crate::process::host_challenge(&key) {
+                            Ok(challenge) => {
+                                let mut r = alloc::vec![0];
+                                r.extend_from_slice(&challenge);
+                                r
+                            }
+                            Err(why) => say(2, why),
+                        },
+                        Err(_) => say(3, "a read is [the computer's Ed25519 key, 32 bytes]"),
+                    },
+                    // The admit: possession of the key checked here, then the person asked. Only with a person present (the approve is theirs; `approve_ask` holds to a person present on a bound device besides).
+                    ferros_cable::Op::Exec if !crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) => say(1, "nobody is present: attest on the device first"),
+                    ferros_cable::Op::Exec => match ferros_kist::host::admit_check(cmd.params) {
+                        Ok((key, name)) => {
+                            let mut number = alloc::string::String::new();
+                            let _ = ahau_core::approve::host_words(ahau_core::approve::host_arg(&key), &mut number);
+                            match crate::process::host_admit_ask(key, name.clone()) {
+                                Ok(true) => {
+                                    crate::flashlog::line(&alloc::format!("admitted computers: {name} ({number}) asks to be admitted over USB, its key's possession checked; the person's approve is asked on the attest screen"));
+                                    let mut r = alloc::vec![0, 0];
+                                    r.extend_from_slice(alloc::format!("asked: the device's approve screen comes up over what is on its glass and shows {number}; approve it there only if that is the number this computer shows (Back on it cancels)").as_bytes());
+                                    r
+                                }
+                                Ok(false) => {
+                                    let mut r = alloc::vec![0, 1];
+                                    r.extend_from_slice(alloc::format!("admitted already: {number}").as_bytes());
+                                    r
+                                }
+                                Err(why) => say(2, why),
+                            }
+                        }
+                        Err(r) => say(2, r.words()),
+                    },
+                    ferros_cable::Op::Write => say(3, "ferros.host takes Exec [a host_admit document] and Read [the computer's key]"),
+                };
+                queue_pt_response(&mut pt_out_data, &resp);
             } else if cmd.cap == cap_held {
                 // The end of the command answered STILL: kept already, or held until the job ends or this read's lease does (the top of the loop answers it), or NOTHING when no command is held.
                 if let Some(resp) = job_end.take() {
@@ -4577,10 +4643,28 @@ pub fn run(mut b: Boot) -> ! {
                         } else if !crate::process::running(b"kists") {
                             queue_pt_response(&mut pt_out_data, &say(4, "the stower is not running"));
                         } else {
+                            // A signed offer (docs/KISTS.md "A signed offer"): whatever follows the length is a `host_offer` document, the cable's bytes every one, checked by `host_offer_signer` before anything is offered: refused at once when no computer is admitted, else read only thru vsf's verified reader against the admitted keys, the device's one challenge, this capsule and this length.
+                            // A refused document offers nothing (status 5, the line kept by `say`): it is never taken as an offer without a signature, which would put to the person what the sender meant to be stowed or refused.
+                            // An offer with nothing after its length is not signed and goes on exactly as before.
+                            // WHY the `get`: the parameters are the host's; 40 bytes are there (`len` read them), and past them may be nothing.
+                            let signed = cmd.params.get(40..).filter(|d| !d.is_empty());
+                            let host = match signed {
+                                None => None,
+                                Some(doc) => match crate::process::host_offer_signer(doc, &c, len.unwrap()) {
+                                    Ok(key) => Some(key),
+                                    Err(r) => {
+                                        queue_pt_response(&mut pt_out_data, &say(5, r.words()));
+                                        continue;
+                                    }
+                                },
+                            };
                             offer_rx = None;
-                            match crate::process::offer_put(c, len.unwrap()) {
+                            match crate::process::offer_put(c, len.unwrap(), host) {
                                 Ok(()) => {
                                     crate::flashlog::line(&alloc::format!("kist offered over USB to stow: A#{} bytes", len.unwrap()));
+                                    if let Some(key) = host {
+                                        crate::flashlog::line(&alloc::format!("kist offer: signed by an admitted computer ({}), its challenge taken: it is stowed with no tap or refused, never put to the person", ferros_kist::native::key_words(&key)));
+                                    }
                                     queue_pt_response(&mut pt_out_data, &[0]);
                                 }
                                 Err(e) => queue_pt_response(&mut pt_out_data, &say(2, e)),

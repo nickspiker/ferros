@@ -2533,6 +2533,14 @@ impl Ahau {
             // Device remote control, on and off (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways").
             (ap::REMOTE_CONTROL_ON, _) => tx(Msg::ApproveRemoteControlOn),
             (ap::REMOTE_CONTROL_OFF, _) => tx(Msg::ApproveRemoteControlOff),
+            // A computer admitted (docs/KISTS.md "A signed offer"; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"): the first bytes of its key, from the request's number alone (`host_words`, the same the computer prints), so the person approves the computer in front of them and no other. Never its name: that is the computer's own text.
+            (ap::HOST_ADMIT, _) => {
+                let mut number = Line::new();
+                let _ = ap::host_words(r.arg, &mut number);
+                sx(ferros_lang::Say::ApproveHostAdmit(number.as_str()))
+            }
+            // Every admitted computer forgotten.
+            (ap::HOST_OFF, _) => tx(Msg::ApproveHostOff),
             _ => tx(Msg::ApproveDeveloper),
         };
         // The state line first, as on the plain screen (owner, 2026-11-24), then what is approved under it.

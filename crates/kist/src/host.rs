@@ -151,6 +151,27 @@ pub fn offer_unsigned(key: &[u8; 32], capsule: &[u8; 32], length: u64, challenge
     vsf::VsfBuilder::new().creation_time_oscillations(made).signature_ed25519(*key, [0; 64]).add_unboxed(OFFER, section).build()
 }
 
+/// The field an admitted computer is kept as in the device's settings document (ferros_kernel settings.rs), one field a computer: its key (`ke`), its name (`a`) and when it was admitted (`e`).
+pub const KEPT: &str = "cli_host";
+
+/// What that field's values may be, for the document's schema.
+pub fn kept_constraint() -> TypeConstraint {
+    TypeConstraint::OneOf(alloc::vec![TypeConstraint::Ed25519Key, TypeConstraint::AsciiText, TypeConstraint::AnyEagleTime])
+}
+
+/// A computer as the field's values. None for a name that is not ASCII (none in the list is: `name_ok`).
+pub fn kept_values(h: &Host) -> Option<Vec<VsfType>> {
+    Some(alloc::vec![VsfType::ke(h.key.to_vec()), VsfType::a(vsf::Ascii::from_bytes(h.name.as_bytes())?), VsfType::e(vsf::EtType::e6(h.admitted))])
+}
+
+/// A computer from the field's values: exactly a 32-byte key, a name that is one ([`name_ok`]) and a time, each by its own type marker. None for anything else.
+/// WHY the checks: the values are a stored document's, which a development build's bridge and the install door of a device not yet installed can write.
+pub fn kept_read(values: &[VsfType]) -> Option<Host> {
+    let [VsfType::ke(k), VsfType::a(name), VsfType::e(vsf::EtType::e6(at))] = values else { return None };
+    let key = <[u8; 32]>::try_from(k.as_slice()).ok()?;
+    name_ok(name.as_str()).then(|| Host { key, name: String::from(name.as_str()), admitted: *at })
+}
+
 /// The Ed25519 key a document's header names as its signer, when it also carries an Ed25519 signature. A claim only: [`verified`] checks it.
 #[cfg(feature = "native")]
 fn signer(doc: &[u8]) -> Result<[u8; 32], Refused> {
@@ -423,6 +444,27 @@ mod tests {
         assert_eq!(offer_check(&offer(&HOST_SEED, &[6; 32], LEN, &c), &admitted(), &mut ch, &CAPSULE_HASH, LEN), Err(Refused::Capsule));
         let c = ch.issue([9; 32]);
         assert_eq!(offer_check(&offer(&HOST_SEED, &CAPSULE_HASH, LEN + 1, &c), &admitted(), &mut ch, &CAPSULE_HASH, LEN), Err(Refused::Length));
+    }
+
+    /// The settings document's field: a computer written and read back the same, in a section with the field's constraint; values of another shape, a short key and a name that is not one are no computer.
+    #[test]
+    fn a_kept_computer_round_trips() {
+        let h = Host { key: public(&HOST_SEED), name: String::from("bench"), admitted: 77 };
+        let schema = || SectionSchema::new("device").field(KEPT, kept_constraint());
+        let section = schema().build().append_multi(KEPT, kept_values(&h).unwrap()).unwrap().append_multi(KEPT, kept_values(&admitted()[0]).unwrap()).unwrap().encode().unwrap();
+        let doc = vsf::VsfBuilder::new().creation_time_oscillations(1).provenance_only().add_unboxed("device", section).build().unwrap();
+        let s = SectionBuilder::parse_document(schema(), &doc, None).unwrap();
+        let read: Vec<Host> = s.get_fields(KEPT).iter().filter_map(|f| kept_read(&f.values)).collect();
+        assert_eq!(read, [h.clone(), admitted()[0].clone()]);
+        let good = kept_values(&h).unwrap();
+        assert_eq!(kept_read(&good), Some(h));
+        assert_eq!(kept_read(&good[..2]), None);
+        assert_eq!(kept_read(&[good[1].clone(), good[0].clone(), good[2].clone()]), None);
+        assert_eq!(kept_read(&[VsfType::ke(alloc::vec![1; 31]), good[1].clone(), good[2].clone()]), None);
+        assert_eq!(kept_read(&[VsfType::kx(alloc::vec![1; 32]), good[1].clone(), good[2].clone()]), None);
+        assert_eq!(kept_read(&[good[0].clone(), VsfType::a(vsf::Ascii::new("two\nlines").unwrap()), good[2].clone()]), None);
+        assert_eq!(kept_read(&[good[0].clone(), VsfType::a(vsf::Ascii::new(&"n".repeat(NAME_MAX + 1)).unwrap()), good[2].clone()]), None);
+        assert_eq!(kept_read(&[good[0].clone(), good[1].clone(), VsfType::u6(77)]), None);
     }
 
     fn version(parts: &[u64]) -> Version {
