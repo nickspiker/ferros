@@ -4010,7 +4010,7 @@ struct Win {
     mode: u8,
     /// Behind (op 60; owner, 2026-11-11: "Home backgrounds the kist so depending on how it was designed, like Photon, it doesn't die but it stops rendering everything"): kept in the table with its surface and its process, never composed, never an owner in the hit map, its shows taken (place and format) but published nowhere, until op 59 brings it to the front.
     back: bool,
-    /// Full screen for this window (op 43, deck's swipe; the quick row's middle circle from 2026-11-11 to 2026-11-26, permissions since): no bars while it is the app in front, the privacy indicators alone kept (`bar_line`; `FULL` follows the front app window's).
+    /// Full screen for this window (op 43, deck's swipe; the quick row's middle circle from 2026-11-11 to 2026-11-26, permissions since): no bars and no privacy indicators while it is the app in front (`bar_line`; `FULL` follows the front app window's); the system's alone to switch since 2026-12-10.
     full: bool,
 }
 /// A surface of fluor's 16-bit pixels (fluor `pixel::G2t16`): α in bits 48-63, then each channel's darkness (the top code less the channel's VSF `g2t` code, scaled by α) in bits 32-47 (R), 16-31 (G) and 0-15 (B); α 0 is see-through.
@@ -4084,7 +4084,7 @@ const CLEAR: u64 = 1 << 63;
 static mut CHROME_TOP: usize = 0;
 /// The console's rows, the bars' top band: `CHROME_TOP`, or down to the quick row's floor where that is lower (quick.rs `rows`; since 2026-11-11 the row reaches past the chrome rows to touch the glass's sides).
 static mut BAR_TOP: usize = 0;
-/// Full screen (owner, 2026-11-07, then the deck swipe; 2026-11-11 the quick row's middle circle too, and later that day the deck swipe again with an app in front: "the swipe in on home whilist in a kist needs to show/hide controls"; since 2026-11-26 the deck swipe alone, the middle circle permissions): the console and the helm hidden (the app's circle no longer clips anything since 2026-11-12, "Drawn under the controls", so full screen is only the controls hidden), only the glass's edge left (black, and orange on development builds). The app window in front's own flag (`Win::full`, switched by op 43), followed by `full_follow` whenever the windows change; off with no app in front. The helm is hidden but stays the system's on the hit map, undrawn, so deck's swipe there switches it back; the console and the quick row are gone, not drawn (`bar_line`) and not on the hit map (hit.rs `row`, which reads the bars' ids on the helm's rows alone while this is on), so the app has those pixels and their touches (owner, 2026-11-11, on the Pro: "helm should be functional but not visible in full screen, whilist console should be gone gone"), but for the privacy indicators beside the camera, drawn in full screen too and on no pixel of the hit map (owner, 2026-11-26: a full-screen app must not hide a live microphone; indicators.rs). The map shuts the quick row at once when it turns this on itself (deck's swipe).
+/// Full screen (owner, 2026-11-07, then the deck swipe; 2026-11-11 the quick row's middle circle too, and later that day the deck swipe again with an app in front: "the swipe in on home whilist in a kist needs to show/hide controls"; since 2026-11-26 the deck swipe alone, the middle circle permissions): the console and the helm hidden (the app's circle no longer clips anything since 2026-11-12, "Drawn under the controls", so full screen is only the controls hidden), only the glass's edge left (black, and orange on development builds). The app window in front's own flag (`Win::full`, switched by op 43), followed by `full_follow` whenever the windows change; off with no app in front. The helm is hidden but stays the system's on the hit map, undrawn, so deck's swipe there switches it back; the console and the quick row are gone, not drawn (`bar_line`) and not on the hit map (hit.rs `row`, which reads the bars' ids on the helm's rows alone while this is on), so the app has those pixels and their touches (owner, 2026-11-11, on the Pro: "helm should be functional but not visible in full screen, whilist console should be gone gone"), and the privacy indicators beside the camera go with them (owner, 2026-12-10; until then drawn in full screen too, 2026-11-26, so that a full-screen app could not hide a live microphone: answered since by op 43 being the system's alone, so only the person hides the controls). The map shuts the quick row at once when it turns this on itself (deck's swipe).
 static mut FULL: bool = false;
 static mut CHROME_BOT: usize = 0;
 /// The bars (owner, 2026-11-07): the console, the circles at the top of the screen (the radios' switches and the system's indicators), over the `BAR_TOP` rows (the quick row with them), then the helm, deck and back at the bottom, over the `CHROME_BOT` rows. They are the frontmost layer but the glass's edge, over the deck and every app alike, in screen coordinates, so nothing transforms them. Drawn as fluor draws: front to back from empty, into fluor's 16-bit α + darkness (`G2T16`), by fluor's one `under`; redrawn only when what they show changes (`console_draw`, `helm_draw`).
@@ -4134,14 +4134,9 @@ fn bar_row(y: usize, height: usize) -> Option<usize> {
 #[inline]
 fn bar_line(y: usize, width: usize, height: usize) -> ((usize, usize), &'static [u64]) {
     // Full screen: the bars hidden, the quick row with them, every publish passing their rows untouched (owner, 2026-11-11: the console "gone gone"; until then its rows showed while the bars held any of the quick row, pulled from the doorway, so the row's circle could switch full screen off; deck's swipe is the way back now).
-    // But not the privacy indicators (owner, 2026-11-26: a full-screen app must not be able to hide a live microphone): on the hole's rows the columns the bars hold of them (indicators.rs `shown`, swapped with the bars), nothing else; empty while none is lit or missed. The quick row is shut in full screen and the console's circles stand clear of the beads (indicators.rs `geometry`'s check), so those columns hold the indicators alone.
+    // The privacy indicators go with them (owner, 2026-12-10: "The ring around the cam needs to go, same with any other permissions indicators or anything else while the controls are hidden").
+    // That is safe because only the person hides the controls: op 43 is the system's alone since the same day (the owner's choice, "Apps can't hide controls"), so no app can hide a live microphone by itself, which was the 2026-11-26 worry.
     if unsafe { FULL } {
-        if y < unsafe { BAR_TOP } {
-            let (a, z) = indicators::shown(y);
-            if a < z {
-                return ((a, z), unsafe { core::slice::from_raw_parts((BAR_W as *const u64).add(y * width), width) });
-            }
-        }
         return ((0, 0), &[]);
     }
     match bar_row(y, height) {
@@ -5832,7 +5827,7 @@ fn full_follow() -> bool {
     // The app in front for the kernel's stop (`FRONT`): read at power + volume down, so it follows every change of the windows, here, where `FULL` does.
     let word = front.and_then(|k| unsafe { (*(&raw const WINS))[k] }.map(|w| ferros_sys::front_word(k, w.generation))).unwrap_or(0);
     FRONT.store(word, Ordering::Release);
-    // No full screen under a system window (the attest screen): the helm stays, its Back the way out of an approve, whatever the app behind asked for (op 43 is the app's own to toggle, and since 2026-12-08 an app keeps running under an approve).
+    // No full screen under a system window (the attest screen): the helm stays, its Back the way out of an approve, whatever the person had hidden over the app behind (op 43 is the system's alone since 2026-12-10, and since 2026-12-08 an app keeps running under an approve).
     let system = unsafe { (*(&raw const WINS)).iter().flatten().any(|w| w.level == ferros_sys::window::SYSTEM && !w.back) };
     let f = !system && front.is_some_and(|k| unsafe { (*(&raw const WINS))[k] }.is_some_and(|w| w.full));
     unsafe {
@@ -11614,7 +11609,8 @@ fn server(grants: u64) -> ! {
                 Some(43) => {
                     // Full screen on or off for the app window in front (`Win::full`, `FULL`; deck's swipe, and the quick row's middle circle from 2026-11-11, owner: full screen "moves to a quick-row circle", until 2026-11-26, when that circle became permissions): every phase republished, the bars gone or back, the window told its safe area (`safe_follow`), and with the publish every row of the hit map written again (hit.rs `row`: the console's rows the app's in full screen, the helm's still the system's). Replies the new state; status 3 and the state unchanged with no app in front (the deck always has its bars), 4 (`NOT_YOURS`) when the app in front is neither the caller's nor the caller the system's.
                     match front_app() {
-                        Some(k) if !manages(unsafe { HOLDS }, k) => out[0] = not_yours(43, k),
+                        // The system's alone (owner, 2026-12-10: "Apps can't hide controls"): deck's swipe thru the map; a window's own holder is refused, since hiding the controls hides the privacy indicators too.
+                        Some(k) if unsafe { HOLDS } & ferros_sys::CALLER_SETTINGS == 0 => out[0] = not_yours(43, k),
                         Some(k) => unsafe {
                             if let Some(w) = (*(&raw mut WINS))[k].as_mut() {
                                 w.full = !w.full;

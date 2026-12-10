@@ -283,13 +283,6 @@ pub fn swap() {
     unsafe { core::mem::swap(&mut *(&raw mut SPAN), &mut *(&raw mut SPAN_BACK)) };
 }
 
-/// The columns of the bars' top row `b` (a screen row) holding the layer, as the bars on the screen hold them, (0, 0) for none: what `bar_line` gives in full screen.
-#[inline]
-pub fn shown(b: usize) -> (usize, usize) {
-    let s = unsafe { *(SPAN as *const (u16, u16)).add(b) };
-    (s.0 as usize, s.1 as usize)
-}
-
 // ---- the quick row's permissions circle (QUICK.md) ----
 
 /// The pattern's reach in its circle: the beads' outer edge at this share of the circle's inner radius (inside the vessel's rim), three quarters.
