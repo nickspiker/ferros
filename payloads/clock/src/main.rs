@@ -4,7 +4,7 @@
 //!   Decimal: seconds, minutes and the twelve-hour ring (the afternoon in the lighter fill), the digits h:mm:ss and am or pm under them.
 //!   Dozenal: the day in twelfths, four places, the last places that are zil dropped; on a large circle six places, two rows of three.
 //!   Hex: the seconds since midnight, four rings of sixteen.
-//! - **When it is drawn**: at every frame the deck shows while the circle is on the glass (the watch's `FRAMES`: the rings move continuously), at the size and turn the display asks for; off the glass, never.
+//! - **When it is drawn** (owner, 2026-12-09: "clock governed to 10fps is plentyfine when centered/focused and even 1fps when not centered/focused"): while the circle is on the glass, at each tenth of a second of the time of day while it is large (at least half the panel across: a tapped puck is flown centred, tangent to the panel's sides, so a centred clock is a large one) and at each second otherwise, by its own deadline in the counter's ticks, and at once on a change of its view; at the size and turn the display asks for; off the glass, never. It asks for no frames (`FRAMES` until version 2), so a clock on the glass never holds the deck at the panel's rate.
 //! - **Its turn**: gravity's, or the camera's and the circle's own, as the display gives every puck.
 //!
 //! Stow: tools/clock-kist.sh (the owner's developer key, the clock's option since 2026-11-10, so the puck is the next version of the clock kist).
@@ -244,7 +244,7 @@ fn face(px: &mut [u64], d: usize, (tc, ts): (f32, f32), tm: &Time, th: &ferros_s
 
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
-    let link = common::start(grants, input, input_len, true);
+    let link = common::start(grants, input, input_len, false);
     let mut shown = 0u64;
     loop {
         let seen = common::rt::bell();
@@ -264,13 +264,30 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
             }
         }
-        // The next frame the deck shows (the watch's FRAMES), a view change, or nothing while off the glass.
-        common::wait(seen, None);
+        // The next tenth of a second of the time of day while large, the next second otherwise, or a view change; off the glass a view change only.
+        if v.shown {
+            common::rt::wait_ticks(seen, next_draw(v.large));
+        } else {
+            common::rt::wait(seen, None);
+        }
     }
 }
 
 // The arc grows on demand to 2^26 (64 MiB of addresses): the scratch its square is drawn in before it goes thru the handle, as large as its circle asks (ferros_puck::rt `scratch`; at most two squares of `SIDE_MAX` fill the slot, one fills half of this).
 ferros_sys::entry!(payload_main, grows ferros_sys::HEAP_DEVICE, starts common::HEAP_START_LOG2);
+
+/// Draws a second while the circle is large (centred or focused) and while it is not: the owner's 10 and 1.
+const RATE_LARGE: u64 = 10;
+const RATE_SMALL: u64 = 1;
+
+/// The counter tick of the clock's next square: the next whole tenth of a second of the time of day while large, the next whole second otherwise, so a digit changes on the square that shows it.
+fn next_draw(large: bool) -> u64 {
+    let hz = ferros_sys::freq();
+    let period = hz / if large { RATE_LARGE } else { RATE_SMALL };
+    let (civil, sub) = ferros_sys::civil_now_or_epoch();
+    let t = civil.second_of_day as u64 * hz + sub;
+    ferros_sys::now() + period - t % period
+}
 
 /// `v` in decimal digits, for a console line.
 fn dec(v: u64) -> alloc::vec::Vec<u8> {

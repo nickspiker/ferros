@@ -103,6 +103,7 @@ pub fn show_square(link: Link, paint: impl FnOnce(&mut [u64], usize, (f32, f32))
 }
 
 /// Sleep until the bell moves (the view, a tap, a frame, a worker), the content's own `deadline`, or the last face's next move, whichever is first.
+#[allow(dead_code)]
 pub fn wait(seen: u64, deadline: Option<i64>) -> u64 {
     let next = unsafe { NEXT };
     let at = match (deadline, next) {

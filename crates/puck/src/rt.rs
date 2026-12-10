@@ -203,6 +203,14 @@ pub fn wait(seen: u64, deadline: Option<i64>) -> u64 {
     BELL.load(Ordering::Acquire)
 }
 
+/// Sleep until the bell moves past `seen` or the counter reaches tick `until`, for a puck whose deadline is in the counter's ticks rather than Eagle time (the clock: its rate is its own, and it runs before Eagle time is known). Returns the bell's count.
+pub fn wait_ticks(seen: u64, until: u64) -> u64 {
+    if BELL.load(Ordering::Acquire) == seen {
+        ferros_sys::wait(&BELL, seen, until);
+    }
+    BELL.load(Ordering::Acquire)
+}
+
 /// The bell's count now (the `seen` the next `wait` takes).
 pub fn bell() -> u64 {
     BELL.load(Ordering::Acquire)
