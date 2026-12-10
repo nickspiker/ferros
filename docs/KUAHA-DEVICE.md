@@ -54,7 +54,7 @@ Order: 0, then 4 with what 0 and today's `usage()` give, then 1, then 2 and 3.
 
 ## Who may see it (the owner, 2026-12-09)
 
-Kūaha is the system kist: in the owner's view the one kist that ships in final production builds, always warranted by the ferros key, so it holds the access to show the person exactly what is going on with their device. The calls above are granted to that warrant (Kūaha's developer and option, the ferros project key's), not to a right any kist may ask for, and there is no floor on the RAM image's zoom: the person sees their own device's memory down to the byte.
+Kūaha is a system kist: in the owner's view one of the few kists that ship in final production builds ("Settings too, if that's a kist ... a couple others but ideally identity and system related only"), always warranted by the ferros key, so it holds the access to show the person exactly what is going on with their device. The calls above are granted to that warrant (Kūaha's developer and option, the ferros project key's), not to a right any kist may ask for, and there is no floor on the RAM image's zoom: the person sees their own device's memory down to the byte.
 
 ## Open, for the owner
 
