@@ -102,7 +102,7 @@ impl BlockDev for HalfDev {
 
 // ------------------------------------------------------------------------------------------------------------------------------------------ the making
 
-/// One kernel to store: the flat image the seed hashes and its Ed25519 signature over the 32 bytes of that hash.
+/// One kernel to store: the flat image the seed hashes and its Ed25519 signature over the labelled message for that hash (`ferros_seedcore::message`, the label "ferros kernel zil").
 #[derive(Clone)]
 pub struct Kernel {
     pub image: Vec<u8>,
@@ -116,8 +116,7 @@ impl Kernel {
 
     /// Whether the signature is the one the seed takes under `public`.
     pub fn signed_by(&self, public: &[u8; 32]) -> bool {
-        let (Ok(key), Ok(signature)) = (ed25519_compact::PublicKey::from_slice(public), ed25519_compact::Signature::from_slice(&self.signature)) else { return false };
-        key.verify(self.hash(), &signature).is_ok()
+        ferros_seedcore::signed(ferros_seedcore::KERNEL_LABEL, public, &self.hash(), &self.signature)
     }
 
     /// A kernel from `ferros-mkimg sign-kernel`'s package: the flat image, then its length (four bytes, low byte first), its BLAKE3, the signature and the eight letters FERROSIG.

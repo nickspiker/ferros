@@ -650,7 +650,13 @@ fn cmd_keygen(args: &[String]) {
     eprintln!("  Fingerprint: {}", &fingerprint.to_hex()[..16]);
 }
 
-/// Sign a kernel binary: ELF → flat → BLAKE3 → Ed25519 → .signed package.
+/// The ferros signature on a seed or a kernel: Ed25519 over the label, one zero byte and the BLAKE3 (`ferros_seedcore::message`), never over the bare hash.
+/// The seed's self-check and its kernel check verify exactly these bytes, by the same function.
+fn sign_labelled(sk: &ed25519_compact::SecretKey, label: &[u8], hash: &[u8; 32]) -> [u8; 64] {
+    *sk.sign(ferros_seedcore::message(label, hash).as_bytes(), None)
+}
+
+/// Sign a kernel binary: ELF → flat → BLAKE3 → Ed25519 over the labelled hash → .signed package.
 fn cmd_sign_kernel(args: &[String]) {
     if args.is_empty() {
         eprintln!("Usage: ferros-mkimg sign-kernel <kernel.elf> --key <secret> -o <output>");
@@ -675,8 +681,7 @@ fn cmd_sign_kernel(args: &[String]) {
     let mut sig = [0u8; 64];
     if let Some(kp) = key_path {
         let sk = load_secret_key(kp);
-        let signature = sk.sign(hash.as_bytes(), None);
-        sig.copy_from_slice(signature.as_ref());
+        sig = sign_labelled(&sk, ferros_seedcore::KERNEL_LABEL, hash.as_bytes());
         eprintln!("  Ed25519: signed");
     } else {
         eprintln!("  Ed25519: unsigned (dev build)");
@@ -769,10 +774,10 @@ fn cmd_seed(args: &[String]) {
         eprintln!("  BLAKE3 (..bss): {}", &hash.to_hex()[..16]);
 
         // Sign
-        let signature = sk.sign(hash.as_bytes(), None);
+        let signature = sign_labelled(&sk, ferros_seedcore::SEED_LABEL, hash.as_bytes());
 
         // Patch signature
-        flat[sig_off..sig_off + 64].copy_from_slice(signature.as_ref());
+        flat[sig_off..sig_off + 64].copy_from_slice(&signature);
         eprintln!("  Patched signature at G#{:X}", sig_off);
     } else {
         eprintln!("  Unsigned dev build (pubkey and sig zeroed)");
@@ -787,6 +792,22 @@ fn cmd_seed(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `seed` and `sign-kernel` sign is what the seed verifies, each under its own label, and neither is a signature over the bare hash.
+    #[test]
+    fn the_signatures_are_over_labelled_hashes() {
+        use ferros_seedcore::{signed, KERNEL_LABEL, SEED_LABEL};
+        let pair = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([7; 32]));
+        let hash = *blake3::hash(b"an image").as_bytes();
+        let kernel = sign_labelled(&pair.sk, KERNEL_LABEL, &hash);
+        let seed = sign_labelled(&pair.sk, SEED_LABEL, &hash);
+        assert!(signed(KERNEL_LABEL, &pair.pk, &hash, &kernel));
+        assert!(signed(SEED_LABEL, &pair.pk, &hash, &seed));
+        assert!(!signed(KERNEL_LABEL, &pair.pk, &hash, &seed));
+        assert!(!signed(SEED_LABEL, &pair.pk, &hash, &kernel));
+        let signature = ed25519_compact::Signature::from_slice(&kernel).unwrap();
+        assert!(pair.pk.verify(hash, &signature).is_err());
+    }
 
     /// Round-trip the LZ4 legacy frame: compress >8 MiB (forces multiple blocks), re-parse the frame, decompress each block, compare byte-exact.
     #[test]

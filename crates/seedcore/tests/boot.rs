@@ -323,6 +323,39 @@ fn the_signature_is_held_to_the_pinned_key() {
     assert_eq!(run(&a, &b, SMALLEST, &owner.pk, Mark::Untried).result, Err(Halt::Kernel(Which::Active, Fail::SignatureKind)));
 }
 
+/// A kernel's signature is over the label, a zero byte and the hash: the owner's signature over the bare hash, or over the seed's label, starts nothing.
+#[test]
+fn a_signature_without_the_kernels_label_is_no_signature() {
+    use ferros_seedcore::{message, signed, KERNEL_LABEL, SEED_LABEL};
+    let owner = keypair(1);
+    let k0 = kernel(0, 20000);
+    let hash = *blake3::hash(&k0).as_bytes();
+    // The bytes signed, spelled out: this is the form, and a change to it fails here.
+    let mut expected = b"ferros kernel zil\0".to_vec();
+    expected.extend_from_slice(&hash);
+    assert_eq!(message(KERNEL_LABEL, &hash).as_bytes(), &expected[..]);
+    let mut expected = b"ferros seed zil\0".to_vec();
+    expected.extend_from_slice(&hash);
+    assert_eq!(message(SEED_LABEL, &hash).as_bytes(), &expected[..]);
+
+    let bare = owner.sk.sign(hash, None);
+    let as_seed = owner.sk.sign(message(SEED_LABEL, &hash).as_bytes(), None);
+    let as_kernel = owner.sk.sign(message(KERNEL_LABEL, &hash).as_bytes(), None);
+    assert!(signed(KERNEL_LABEL, &owner.pk, &hash, &*as_kernel));
+    assert!(signed(SEED_LABEL, &owner.pk, &hash, &*as_seed));
+    for (label, signature) in [(KERNEL_LABEL.as_slice(), &bare), (KERNEL_LABEL.as_slice(), &as_seed), (SEED_LABEL.as_slice(), &bare), (SEED_LABEL.as_slice(), &as_kernel)] {
+        assert!(!signed(label, &owner.pk, &hash, &**signature));
+    }
+
+    // In a vault: the old unlabelled signature and a seed's signature are refused before a furrow is read.
+    for signature in [bare, as_seed] {
+        let (mut v, a, b) = vault(1024, SMALLEST, R_LOG2, 2);
+        let stored = v.store_kernel(&k0, 2).unwrap();
+        v.activate_kernel(&stored, VsfType::ge(signature.to_vec()), 3).unwrap();
+        assert_eq!(run(&a, &b, SMALLEST, &owner.pk, Mark::Untried).result, Err(Halt::Kernel(Which::Active, Fail::Signature)));
+    }
+}
+
 /// The newest spine entry as the engine decodes it, changed by `change`, sealed again by the engine's own encoder and put on both halves as the next generation.
 fn forge(v: &Vault<Ram, Ram>, a: &Ram, b: &Ram, change: impl FnOnce(&mut SpineEntry)) -> manifestus::Block {
     let root = v.root().unwrap();

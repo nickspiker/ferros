@@ -325,10 +325,39 @@ fn furrow(block: &Block, key: &[u8; 32], index: u64) -> Option<(usize, usize)> {
     payload
 }
 
-/// The Ed25519 check the seed has always made: the signature is over the 32 bytes of the kernel's BLAKE3.
-fn signed(public: &[u8; 32], hash: &[u8; 32], signature: &[u8]) -> bool {
+/// The label in the bytes a seed's signature is over: English, the version word last (zil, the first).
+pub const SEED_LABEL: &[u8; 15] = b"ferros seed zil";
+/// The label in the bytes a kernel's signature is over.
+pub const KERNEL_LABEL: &[u8; 17] = b"ferros kernel zil";
+
+/// The bytes a ferros signature is over: the label, one zero byte, then the 32 bytes of the BLAKE3 of the thing signed.
+/// A signature made for one kind of thing is then no signature on another, and none on a bare hash signed for some other purpose under the same key.
+/// The zero byte ends the label (no label holds one), so no label's message is the start of another's.
+pub struct Message {
+    bytes: [u8; 64],
+    length: usize,
+}
+
+impl Message {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+/// The message for `label` (SEED_LABEL or KERNEL_LABEL) and `hash`.
+/// A label longer than 31 bytes does not fit the 64 and panics here, at the first use of a new label, in a test.
+pub fn message(label: &[u8], hash: &[u8; 32]) -> Message {
+    let mut bytes = [0u8; 64];
+    bytes[..label.len()].copy_from_slice(label);
+    bytes[label.len() + 1..label.len() + 33].copy_from_slice(hash);
+    Message { bytes, length: label.len() + 33 }
+}
+
+/// Whether `signature` is `public`'s Ed25519 signature over the labelled message for `hash`.
+/// The one check, for the seed's own bytes and for a kernel's; there is no reader for a signature over the bare hash.
+pub fn signed(label: &[u8], public: &[u8; 32], hash: &[u8; 32], signature: &[u8]) -> bool {
     let (Ok(key), Ok(signature)) = (ed25519_compact::PublicKey::from_slice(public), ed25519_compact::Signature::from_slice(signature)) else { return false };
-    key.verify(hash, &signature).is_ok()
+    key.verify(message(label, hash).as_bytes(), &signature).is_ok()
 }
 
 /// Read and verify one kernel a spine entry places, into the start of `destination`.
@@ -345,7 +374,7 @@ pub fn load<D: Blocks, W: Watch>(dev: &mut D, watch: &mut W, geometry: Geometry,
             return Err(Fail::SignatureKind);
         }
         // The place's position and length were taken from this same block's walk (`spine`), inside it.
-        if !signed(public, &place.hash, &scratch.head[place.signature_at..place.signature_at + place.signature_len]) {
+        if !signed(KERNEL_LABEL, public, &place.hash, &scratch.head[place.signature_at..place.signature_at + place.signature_len]) {
             return Err(Fail::Signature);
         }
     }

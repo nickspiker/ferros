@@ -144,9 +144,9 @@ pub fn keypair(n: u8) -> ed25519_compact::KeyPair {
     ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([n; 32]))
 }
 
-/// The signature the seed checks: Ed25519 over the 32 bytes of the kernel's BLAKE3, as a VSF `ge`.
+/// The signature the seed checks: Ed25519 over the kernel's labelled message, as a VSF `ge`.
 pub fn sign(key: &ed25519_compact::KeyPair, hash: &[u8; 32]) -> VsfType {
-    VsfType::ge(key.sk.sign(hash, None).to_vec())
+    VsfType::ge(key.sk.sign(ferros_seedcore::message(ferros_seedcore::KERNEL_LABEL, hash).as_bytes(), None).to_vec())
 }
 
 /// A kernel of `bytes` bytes, every byte a function of `seed` and its place.

@@ -189,7 +189,8 @@ Key generation:
 Signing flow (both seed and kernel use the same mechanism):
   ferros-mkimg builds the binary (seed or kernel)
   Computes: BLAKE3(binary)
-  Signs: Ed25519_sign(private_key, BLAKE3(binary))
+  Signs: Ed25519_sign(private_key, label + G#00 + BLAKE3(binary))
+         label "ferros seed zil" or "ferros kernel zil" (SEED.md, "What is signed")
   Embeds signature at known offset in the binary
 
   Seed binary contains:

@@ -13,7 +13,7 @@ fn keypair(n: u8) -> ed25519_compact::KeyPair {
 /// A kernel of `bytes` bytes, every byte a function of `seed` and its place, signed as the seed checks: Ed25519 over the 32 bytes of its BLAKE3.
 fn kernel(key: &ed25519_compact::KeyPair, seed: u8, bytes: usize) -> Kernel {
     let image: Vec<u8> = (0..bytes).map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[2] ^ seed).collect();
-    let signature = key.sk.sign(blake3::hash(&image).as_bytes(), None);
+    let signature = key.sk.sign(ferros_seedcore::message(ferros_seedcore::KERNEL_LABEL, blake3::hash(&image).as_bytes()).as_bytes(), None);
     Kernel { image, signature: signature.as_ref().try_into().unwrap() }
 }
 

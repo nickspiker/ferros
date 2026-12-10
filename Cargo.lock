@@ -893,6 +893,7 @@ dependencies = [
  "blake3",
  "ed25519-compact",
  "ferros_kist",
+ "ferros_seedcore",
  "flate2",
  "lz4_flex",
  "rand",

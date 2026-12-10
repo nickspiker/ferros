@@ -21,3 +21,5 @@ rand = "0.8"
 vsf = { path = "../../../vsf" }
 # The ferros key as VSF (keys/ferros.key.vsf): its one reader and writer, ferros_kist::secret, shared with the bridge and kistcat. No features: the secret module needs only vsf.
 ferros_kist = { path = "../../crates/kist" }
+# The labelled message a seed's and a kernel's signature is over: one definition, shared with the verifier.
+ferros_seedcore = { path = "../../crates/seedcore" }

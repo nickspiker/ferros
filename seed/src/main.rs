@@ -503,7 +503,7 @@ enum Own {
     Bad,
 }
 
-/// The seed's own integrity: BLAKE3 of `_start..__bss_start` (the bytes the stub copied: no .bss, no stack) with the signature's 64 bytes taken as zero, and the Ed25519 signature over that hash under the built-in key. What ferros-mkimg `seed` signs.
+/// The seed's own integrity: BLAKE3 of `_start..__bss_start` (the bytes the stub copied: no .bss, no stack) with the signature's 64 bytes taken as zero, and the Ed25519 signature under the built-in key over the labelled message for that hash (`ferros_seedcore::message`, the label "ferros seed zil"). What ferros-mkimg `seed` signs.
 /// Run before anything writes .data.
 fn self_verify(public: &[u8; 32]) -> Own {
     let start = &raw const _start as usize;
@@ -520,8 +520,7 @@ fn self_verify(public: &[u8; 32]) -> Own {
     if signature == [0u8; 64] && *public == [0u8; 32] {
         return Own::Unsigned;
     }
-    let (Ok(key), Ok(signature)) = (ed25519_compact::PublicKey::from_slice(public), ed25519_compact::Signature::from_slice(signature)) else { return Own::Bad };
-    if key.verify(hash.as_bytes(), &signature).is_ok() { Own::Signed } else { Own::Bad }
+    if ferros_seedcore::signed(ferros_seedcore::SEED_LABEL, public, hash.as_bytes(), signature) { Own::Signed } else { Own::Bad }
 }
 
 // ---------------------------------------------------------------------------

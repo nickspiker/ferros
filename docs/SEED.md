@@ -331,12 +331,12 @@ tools/onevault-image   the first vault for the seed to read, as an image for fas
 ```
 
 0. The bootloader loads the image at G#8008_0000, where the kernel is linked to run. The stub copies the seed to its own link address, G#8408_0000, with the MMU off, so the kernel can be read straight into the load address. Rust then turns the seed's own map on (below) and everything up to the jump runs under it.
-1. The self-check: BLAKE3 of the copied image with the signature's 64 bytes taken as zero, Ed25519 over that hash under the built-in key. What `ferros-mkimg seed` signs.
+1. The self-check: BLAKE3 of the copied image with the signature's 64 bytes taken as zero, Ed25519 under the built-in key over the labelled message for that hash ("What is signed" below). What `ferros-mkimg seed` signs.
 2. The flash, cold, by the kernel's cold steps (kernel/src/cold_ufs.rs): the S2MPU fence for the UFS pages, the non-coherent DMA bits, VCC on, `full_init`, block 0, the GPT entry named `ferros` on LU 0. The two halves are that partition's length halved, rounded down.
 3. The reader (crates/seedcore `boot`): the root ring at block 0 of a half, the spine at `at` from slot `since`, else at `was` from slot 0, the kernels of the newest spine entry, the choice, the furrows into the load address. Then, for an unproven kernel the root ring's mark does not name, the try-once mark is written ("The try-once mark" below).
 4. The jump: everything the seed wrote thru the data cache written to DRAM and dropped, the MMU and the caches off, the translation registers and SCTLR as found, the TLB and the instruction cache invalidated, then `br` G#8008_0000 with the device tree in x0.
 
-The kernel's signature is checked before a block of it is read: Ed25519 over the 32 bytes of the kernel's BLAKE3 hash, the hash the spine entry carries. The bytes are then read, counted against the size, and hashed against that hash. A kernel is the flat image linked at G#8008_0000, the bytes `ferros-mkimg sign-kernel` hashes.
+The kernel's signature is checked before a block of it is read: Ed25519 over the labelled message for the kernel's BLAKE3 hash ("What is signed" below), the hash the spine entry carries. The bytes are then read, counted against the size, and hashed against that hash. A kernel is the flat image linked at G#8008_0000, the bytes `ferros-mkimg sign-kernel` hashes.
 
 Every block is read from half 0, and from half 1 only where half 0's copy does not read or does not seal.
 
@@ -455,6 +455,27 @@ What to measure on the device to prove it (the stage times at G#FD60_0F60):
 - The first line must say "its own map is on, MMU and caches".
 - A failure: G#5EED_0001 and no further, or G#5EED_DEAD right after 1, is the map's turn-on (the syndrome and address say which access; a translation fault at a register's address means board.rs `DEVICE_BLOCKS` misses a block). G#5EED_DEAD later with a data abort's syndrome names an address the map lacks. Stage 5 and never 6 is the write-out or the turn-off. Stage 6 and no kernel line is the kernel's entry after the seed. A kernel that starts and then misbehaves in memory near G#8408_0000 points at the write-out of the seed's own lines.
 - A kernel refused for its hash ("its bytes do not hash to its hash") that read well before points at stale lines in the room.
+
+### What is signed
+
+Owner, 2026-12-10: "Yes on the label". A ferros signature on a seed or a kernel is never over a bare hash. The bytes signed are:
+
+```
+label            English, ASCII, the version word last
+one zero byte    ends the label (no label holds one)
+32 bytes         BLAKE3 of the thing signed
+
+a seed     "ferros seed zil"   + G#00 + BLAKE3(_start..__bss_start, the signature's 64 bytes as zero)   A#48 bytes
+a kernel   "ferros kernel zil" + G#00 + BLAKE3(the flat kernel image)                                  A#50 bytes
+```
+
+- One definition, `ferros_seedcore::message` with `SEED_LABEL` and `KERNEL_LABEL`, and one check, `ferros_seedcore::signed`: `ferros-mkimg seed` and `sign-kernel` sign with it, the seed's self-check and its kernel check verify with it, `ferros-onevault-image` checks a kernel with it before it writes an image.
+- So a kernel's signature is not a signature on a seed with the same hash, nor the other way, and neither is a signature on 32 bytes signed for any other purpose under the same key.
+- "zil" is the form's version, in the signed bytes: a later form takes the next word, and a seed checks the one form it was built for.
+- **There is no reader for the old form.** A seed or kernel signed over the bare hash (everything signed before this) does not verify: sign it again with this ferros-mkimg. The `.signed` package's layout is unchanged (`[flat][size][hash][sig][FERROSIG]`), so tools that only carry the signature (ferros-install, ferros-bridge) are unchanged.
+- A development seed with no key built in checks no signature, so an unsigned seed still starts a kernel signed either way or not at all.
+- The label and the zero-byte separator are a choice **for the owner to confirm** (the decision was the label; its spelling was left open).
+- Not changed, and not kernel signatures: the release document's signature (tools/flash release.rs, ferros_kist::update), AVB's RSA signature on the boot image (tools/mkimg avb.rs), kist and capsule signatures.
 
 ### The try-once mark
 
