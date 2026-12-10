@@ -51,6 +51,31 @@ pub const REMOTE_CONTROL_ON: u8 = 15;
 /// Device remote control off: a pair with on, as attest at boot's two are (the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"). Applied by the kernel; every open session ends as it is.
 pub const REMOTE_CONTROL_OFF: u8 = 16;
 
+/// Admit a computer (docs/KISTS.md "A signed offer", ferros_kist::host; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"): its signed offers of an update to a kist the person already stowed are then stowed with no tap. The number is the first seven bytes of the computer's Ed25519 key (`host_arg`), which the attest screen shows (`host_words`) for the person to compare with what the computer shows. Asked only by the kernel, for a key whose possession it has checked (the cable's `ferros.host`); applied by the kernel, which keeps the key in the device's settings document.
+pub const HOST_ADMIT: u8 = 17;
+/// Every admitted computer forgotten: after it no offer is stowed without the person's tap. A pair with `HOST_ADMIT`, behind the approve as device remote control's off is. Applied by the kernel.
+pub const HOST_OFF: u8 = 18;
+
+/// An admitted computer's request number: the first seven bytes of its key, big-endian, as a device's is (`device_arg`).
+pub const fn host_arg(key: &[u8; 32]) -> u64 {
+    device_arg(key)
+}
+
+/// A computer's request number in the words the attest screen, the Fleet page and the computer itself all show: `G#` and the seven bytes as fourteen hexadecimal digits in groups of four, the first byte first.
+/// One function for every place it is shown, so the person compares like with like.
+pub fn host_words(arg: u64, o: &mut impl core::fmt::Write) -> core::fmt::Result {
+    o.write_str("G#")?;
+    // The seven bytes are bits 55 to 0 of the number (`device_arg`), four bits a digit, fourteen digits.
+    for digit in 0..14u32 {
+        if digit != 0 && digit & 3 == 0 {
+            o.write_char(' ')?;
+        }
+        let nibble = (arg >> (52 - digit * 4)) as u8 & 15;
+        o.write_char(b"0123456789ABCDEF"[nibble as usize] as char)?;
+    }
+    Ok(())
+}
+
 /// An image's request number: the first seven bytes of its BLAKE3, big-endian, as a device's is of its key (`device_arg`). Seven bytes tell two images apart but by a 2^-56 chance a pair, and the kernel checks the whole BLAKE3 against the release besides.
 pub const fn image_arg(blake3: &[u8; 32]) -> u64 {
     device_arg(blake3)
@@ -104,8 +129,8 @@ impl Request {
     /// The kernel checks again what only it can know (a cap the battery takes, Android allowed here).
     pub const fn new(kind: u8, arg: u64) -> Option<Request> {
         let ok = match kind {
-            ATTEST_AT_BOOT_ON | ATTEST_AT_BOOT_OFF | ANDROID_ON | REMOVE_DEVICE | DEVELOPER | FLEET_ADD | SHRED | REMOTE_CONTROL_ON | REMOTE_CONTROL_OFF => arg == 0,
-            REVOKE | REINSTATE | UPDATE => arg <= ARG_MAX,
+            ATTEST_AT_BOOT_ON | ATTEST_AT_BOOT_OFF | ANDROID_ON | REMOVE_DEVICE | DEVELOPER | FLEET_ADD | SHRED | REMOTE_CONTROL_ON | REMOTE_CONTROL_OFF | HOST_OFF => arg == 0,
+            REVOKE | REINSTATE | UPDATE | HOST_ADMIT => arg <= ARG_MAX,
             GUARD_OFF => guard::known(arg),
             // A cap in mV: the battery's own range is the kernel's check (process.rs `charge_cv_ok`); here only that it is a number a word carries.
             CHARGE_CAP => arg != 0 && arg <= ARG_MAX,
@@ -240,7 +265,9 @@ mod tests {
     }
 
     /// Every kind there is, with a number it takes.
-    const EVERY: [Request; 17] = [
+    const EVERY: [Request; 19] = [
+        Request { kind: HOST_ADMIT, arg: host_arg(&[G; 32]) },
+        Request { kind: HOST_OFF, arg: 0 },
         Request { kind: ATTEST_AT_BOOT_ON, arg: 0 },
         Request { kind: ATTEST_AT_BOOT_OFF, arg: 0 },
         Request { kind: ANDROID_ON, arg: 0 },
@@ -445,6 +472,9 @@ mod tests {
             Request { kind: UPDATE, arg: image_arg(&[G; 32]) },
             Request { kind: REMOTE_CONTROL_ON, arg: 0 },
             Request { kind: REMOTE_CONTROL_OFF, arg: 0 },
+            Request { kind: HOST_ADMIT, arg: host_arg(&[G; 32]) },
+            Request { kind: HOST_ADMIT, arg: 0 },
+            Request { kind: HOST_OFF, arg: 0 },
         ];
         for r in all {
             assert_eq!(Request::new(r.kind, r.arg), Some(r));
@@ -456,7 +486,7 @@ mod tests {
     #[test]
     fn refused() {
         assert_eq!(Request::from_word(0), None);
-        for kind in [NONE, 17, 255] {
+        for kind in [NONE, 19, 255] {
             assert_eq!(Request::new(kind, 0), None, "{kind}");
         }
         assert_eq!(Request::new(ATTEST_AT_BOOT_ON, 1), None);
@@ -465,6 +495,9 @@ mod tests {
         // Device remote control's two take no number.
         assert_eq!(Request::new(REMOTE_CONTROL_ON, 1), None);
         assert_eq!(Request::new(REMOTE_CONTROL_OFF, 1), None);
+        // Admitting a computer takes a key's number, no more than seven bytes of it; forgetting them all takes none.
+        assert_eq!(Request::new(HOST_ADMIT, ARG_MAX + 1), None);
+        assert_eq!(Request::new(HOST_OFF, 1), None);
         assert_eq!(Request::new(REVOKE, ARG_MAX + 1), None);
         assert_eq!(Request::new(GUARD_OFF, 3), None);
         assert_eq!(Request::new(GUARD_OFF, 64), None);
@@ -508,5 +541,35 @@ mod tests {
         assert!(Request::new(GUARD_OFF, 1).unwrap().kernel());
         assert!(Request::new(ALLOW_UNLOCK, 1).unwrap().kernel());
         assert!(Request::new(UPDATE, 1).unwrap().kernel());
+        // Admitting a computer and forgetting them all: the kernel's own, never held for a process, and under no guard.
+        assert!(Request::new(HOST_ADMIT, 5).unwrap().kernel());
+        assert!(Request::new(HOST_OFF, 0).unwrap().kernel());
+        assert_eq!(Request::new(HOST_ADMIT, 5).unwrap().guard(), None);
+        assert_eq!(Request::new(HOST_OFF, 0).unwrap().guard(), None);
+    }
+
+    /// A computer's number in words: the key's first seven bytes, the first byte first, the same for every key that shares them and different for one that does not.
+    #[test]
+    fn host_numbers_in_words() {
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8) << 4 | (15 - (i as u8 & 15));
+        }
+        let words = |k: &[u8; 32]| {
+            let mut s = std::string::String::new();
+            host_words(host_arg(k), &mut s).unwrap();
+            s
+        };
+        assert_eq!(words(&key), "G#0F1E 2D3C 4B5A 69");
+        assert_eq!(words(&[0xFF; 32]), "G#FFFF FFFF FFFF FF");
+        assert_eq!(words(&[0; 32]), "G#0000 0000 0000 00");
+        let was = words(&key);
+        key[7] ^= 1;
+        assert_eq!(words(&key), was, "the eighth byte on is not in the number");
+        key[6] ^= 1;
+        assert_ne!(words(&key), was);
+        // The word round trip keeps the number, so the screen shows what the kernel was asked.
+        let r = Request::new(HOST_ADMIT, host_arg(&key)).unwrap();
+        assert_eq!(Request::from_word(r.word()).unwrap().arg, host_arg(&key));
     }
 }

@@ -408,6 +408,12 @@ messages! {
     RemoteControl,
     /// Two lines under it.
     RemoteControlNote,
+    /// The Fleet page's heading over the computers the person admitted (docs/KISTS.md "A signed offer"; owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"): each one's signed offer of an update to a kist already stowed is stowed with no tap.
+    HostStow,
+    /// Two lines under it.
+    HostStowNote,
+    /// The button under the admitted computers that forgets them all: an approve (ahau_core::approve::HOST_OFF).
+    HostStowOff,
     /// Two lines under the Fleet page's Remove: what removing this device does (owner, 2026-11-22; docs/AUTH.md "Remove this device").
     RemoveNote,
     /// The keyboard's status once the removal started: the fleet told, the erase, the power off.
@@ -854,6 +860,8 @@ messages! {
     /// Device remote control on and off (ahau_core::approve::REMOTE_CONTROL_ON, REMOTE_CONTROL_OFF): two lines each, as the others.
     ApproveRemoteControlOn,
     ApproveRemoteControlOff,
+    /// Every admitted computer forgotten (ahau_core::approve::HOST_OFF): two lines, as the others.
+    ApproveHostOff,
     /// The attest screen while an approved shred runs: the person's data erased here, then the restart.
     ShreddingDevice,
     /// The attest screen while an approved update is written (ahau_core::update; the owner, 2026-12-09: the bar's line says "what the old amber and black terminal text did"): the boot slot being written, read back, the write's end, and a write that did not reach its end. One line each, the kernel's own words for them.
@@ -1086,6 +1094,10 @@ pub enum Say<'a> {
     ChargeCapDefault(&'a str),
     /// The attest screen's approve of a guarded charge cap: the cap, written already in the person's base (mV).
     ApproveChargeCap(&'a str),
+    /// The attest screen's approve of a computer (ahau_core::approve::HOST_ADMIT): its key's first bytes, written already (`ahau_core::approve::host_words`), the same the computer shows. Two lines.
+    ApproveHostAdmit(&'a str),
+    /// An admitted computer's row on the Fleet page: the name it gave, its key's first bytes and when the person admitted it, each written already.
+    HostAdmitted { name: &'a str, number: &'a str, when: &'a str },
     /// The About page's update rows: the running kernel's commit, and the release's, each written already (G# and its first four bytes).
     UpdateRunning(&'a str),
     UpdateRelease(&'a str),
