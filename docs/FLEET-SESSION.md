@@ -364,6 +364,16 @@ The kernel turns it off itself, with no approve since no person is asking, when 
 **Not tested anywhere:** the kernel's op 32, the two approves' applying, its bell at off, the reset at a bind, the document's field thru a boot, the identity service's asking, the Fleet page's row, the attest screen's words.
 **To look at on a device:** a device after this build says "device remote control is off on that device" to `ferros-bridge session facts`; the Fleet page's row ticked after its approve, and `session facts` then answers; off approved, the next `session facts` is refused, the flash log saying "device remote control: off" (the approve's own lock has already ended every session by then); on thru a restart; off after an unbind and a new bind.
 
+## Beside the session: a computer admitted to stow with no tap (built 2026-12-09; host tested; not run on a device)
+
+The owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me. Ideally proper thru photon transport". The whole of it is KISTS.md "A signed offer"; this section says only where it stands against the session.
+
+- **It is not a fleet session and not a member of the fleet.** The computer is admitted on ONE device, by that device's person on its attest screen, into that device's own settings document (SETTINGS.md `cli_host`). Nothing of it is in the identity space, nothing syncs, and the identity service (payloads/fgtw) neither reads nor writes it.
+- **The same key file.** The computer signs with the Ed25519 half of the device key ferros-bridge keeps for the session (section 5; `$FERROS_BRIDGE_KEY`, else the keys directory's `bridge/device.key.vsf`), so a computer has one key. Being admitted here makes it no fleet device, and being a fleet device admits it to nothing here.
+- **It does one thing.** A signed offer of an update to a kist already stowed is stowed with no tap. No op of section 3 answers the admitted key: no log, no update, no console, and nothing that adds or removes a device. Those stay the session's, behind device remote control.
+- **Its carrier is the cable alone** (`ferros.host` and the offer's Exec, USB.md). No LAN or WAN carrier takes a signed offer.
+- **Device remote control is untouched**, on and off. The kernel forgets the admitted computers at the same two moments it turns remote control off: the device newly bound to an identity, and its device-only secret renewed.
+
 ## The screen (built 2026-12-08; host tested; not run on a device)
 
 The owner named it first (2026-12-07: "Remote screenshot, everything a user might want.").

@@ -94,7 +94,7 @@ Its states and reasons are ferros_kist `offer`, shared by the kernel, the stower
 | Op | Params | Answer |
 |---|---|---|
 | Write | [capsule's blake3 32][offset u64 LE][more u8][bytes] | [0] kept; or [status][words] |
-| Exec | [capsule 32][length u64 LE] | [0] offered; or [status][words] |
+| Exec | [capsule 32][length u64 LE], then nothing, or a `host_offer` document ("A computer the person admitted" below) | [0] offered; or [status][words] |
 | Read | [capsule 32][the state last seen u8] | [state][why][flags], held |
 
 - **Write** carries a part (at most `offer::PART`, 4 MiB, under the kernel's 6 MiB receive region) into the device's `capsules.` under the capsule's address, the bridge's part form of `store` underneath (a `VaultJob` put, now built into production too). Parts come in order from offset 0; a part at 0 starts the capsule afresh. A part that comes while a kist job holds the kernel's channel to the vault waits for it, its answer with it.
@@ -102,11 +102,31 @@ Its states and reasons are ferros_kist `offer`, shared by the kernel, the stower
 - **Read** answers at once when the state is not the one last seen, else holds the answer until the stower tells another state or `offer::HOLD_SECONDS` (8 s) pass, then answers it as it stands. WHY the lease: this USB driver gives up on a kernel reply after 16 s (payloads/usb `give_up`), and while it waits it asks the kernel for the reply on its own short sleep, as it does for every reply (the store's long puts too). The host asks again at once; it never waits on a timer of its own.
 - **Statuses** (Write, Exec): 1 nobody present (the identity half of the vault is closed: attest first), 2 another offer is waiting on the person, 3 not as the protocol says (a part out of order, an offer not carried in whole), 4 no stower running (or the vault process not serving), anything else the vault's own (a store reply's status).
 - **States** (Read): 0 offered, 1 checking, 2 asking (on the glass), 3 stowed, 4 refused (`why`, `offer::words`), 5 cancelled, 6 gone (another replaced it, the device restarted, or the person left: an offer not answered never outlives the person present). Flags bit 0: native code, unchecked (development builds only). Flags bit 1 (`offer::AUTO`, 2026-11-17), beside stowed: the device was in developer mode and stowed it without the person's tap once every check passed (KISTS.md "Stowing", auto-stow); such an offer never reaches asking.
-- **The stower's side** is `SYS_OFFER` (41), for the holder of the Stow right alone: op 0 the offers' doorbell, op 1 take the offer not yet ended (a restarted stower takes it again), op 2 tell its state.
+- **The stower's side** is `SYS_OFFER` (41), for the holder of the Stow right alone: op 0 the offers' doorbell, op 1 take the offer not yet ended (a restarted stower takes it again), op 2 tell its state, op 3 the offer's signer (since 2026-12-09, "A computer the person admitted" below).
 - **The host's side** is tools/ferros-send (`ferros send <capsule>`), on tools/ferros-link, the link the bridge uses too. It says each part as the device keeps it, then "offered", then each state, and at ASKING "waiting for the person to say Stow or Cancel on the device"; each line flushed as it is said. Since 2026-11-12 it ends there (exit 3) and lets the interface go, so the bridge and every other host tool reach the device while the person decides; `ferros sent <capsule>` is one Read with no state seen (`u8::MAX`), answered at once (KISTS.md "Stowing", step 6).
 - **A killed send** (2026-11-12): the next host session starts with the session request (BRIDGE.md "Transport contract"), and the USB driver drops what the killed one left. A USB driver that ended with a command still with the kernel (its 16 s give-up) leaves the kernel's reply dropped too (ptlink.rs `epoch`), and the next process's command waits in the inbox until the last one's vault work is done, never meeting it on the kernel's one channel to the vault.
 - **Where an offer stopped:** each stage is one line. The kernel's go to the flash log (`diag log`, kept across console reads): the first part come, carried in whole (with the last part's time), offered, the stower took it, each state the stower says, gone when the person left, each refusal with its words. Each part's time is on the console (a part waits for the vault, and the USB driver gives up on a reply at 16 s). The stower's on the console: read back and hashed, every egg checked, the kernel's check, waiting on the person, refused and why, a state the kernel no longer had. The map's: the offer reached the page (or did not read), the Kists page opened on it, or it waits for the app in front to go behind.
 - **Measured on the Pro (2026-11-12):** Mahere's 51 MiB capsule went in as 13 parts in under 66 s (the dev `kist stow` of the same capsule took about a minute), the stower's check (read back, every egg, the kernel's native check) was done 1.5 s after the offer, and the host then read the state every 8 s for 15 minutes (the lease) without it changing: the offer waited on the person, whose screen never showed it (KISTS.md "Stowing", the first run).
+
+## A computer the person admitted (built 2026-12-09; host tested; not run on a device)
+
+The owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me. Ideally proper thru photon transport".
+A second PT capability that is no development door: `ferros.host` (ferros_cable `caps::HOST`). A production build answers it too, because nothing it carries does anything the person has not approved on the attest screen (KISTS.md "A signed offer").
+Every byte of its parameters is the cable's: the kernel reads the admit only thru vsf's verified reader (ferros_kist::host `admit_check`) and takes a read's key only at exactly 32 bytes.
+
+| Op | Params | Answer |
+|---|---|---|
+| Exec | [a `host_admit` document] | [0][0][words] the person is asked; [0][1][words] that key is admitted already; or [status][words] |
+| Read | [the computer's Ed25519 key 32] | [0][challenge 32]; or [status][words] |
+
+- **Exec** carries a complete VSF file: one section `host_admit` with the computer's name (ASCII, 1 to 64 printing characters), signed by the Ed25519 key its header names, at most 1024 bytes. The kernel verifies the signature, holds the key and name in RAM as the one admit pending, and asks the person (`HOST_ADMIT`, the key's first seven bytes its number). Nothing is admitted before the approve.
+- **Read** gives the challenge for a signed offer, only to a key in the list: 32 bytes of the kernel's own randomness, the ONE challenge held in RAM until a signed offer takes it, another read replaces it, or the device restarts.
+- **Statuses:** 1 nobody present (attest on the device first), 2 refused (words: not admitted, a signature that does not verify, a name not as above, another approve waiting), 3 not an op or a form of this capability.
+- **The signed offer** itself rides `ferros.kist.offer`'s Exec: [capsule 32][length u64 LE][a `host_offer` document]. Status 5 is the document refused (words), and then nothing is offered, signed or not. With nothing after the length the offer is unsigned and goes as before.
+- **The stower's side** is `SYS_OFFER` op 3, for the holder of the Stow right: one buffer of A#97 bytes (x2, its length x3), in the offer's capsule in its first 32, out the record. It answers 0 and writes [key 32][name length u8][name] when the offer was signed by a computer still in the list, 1 when its signer has been forgotten since, and NOTHING for an offer with no signature. A kernel from before this answers NOTHING too.
+- **Flags bit 2** (`offer::HOST`) beside stowed or refused in the offer's state: the offer was signed by an admitted computer.
+- **The host's side** is `ferros admit <name>` and `ferros send [--unsigned] <capsule>` (tools/ferros-send).
+- **Each refusal is one line** on the flash log, beginning "admitted computers:" or "kist offer:".
 
 ## Long commands (2026-11-13)
 

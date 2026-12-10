@@ -546,6 +546,55 @@ The checks are the directory's, nothing skipped: every egg against the developer
 
 **Not yet:** the stower's reasons for a refusal in ferros_lang (ferros_kist `offer::words`, English still); an offer's bytes left in `capsules.` (named by no list, inert) when the device restarts mid-offer; `ferros send` on macOS and Windows (written portable, built on Linux only).
 
+## A signed offer (built 2026-12-09; host tested; not run on a device)
+
+The owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me. Ideally proper thru photon transport".
+
+A computer the person **admitted** on the device may send a **signed** offer, and the device stows it with no tap. Every check of "Stowing" above stays, in the same order, and two measures are added. A signed offer never asks the person: it is stowed or it is refused. An offer with no signature goes exactly as before.
+
+**Admitting.** The list of admitted computers is the switch: empty, and no signed offer is read at all.
+- The computer's key is its own Ed25519 key, the file ferros-bridge keeps for the fleet session (`$FERROS_BRIDGE_KEY`, else `keys/bridge/device.key.vsf` in the owner's keys directory, ferros_kist::secret form, label `FERROS_BRIDGE_DEVICE`). `ferros admit <name>` makes it at the first admit when the computer has none, owner-only, never over a file that exists.
+- `ferros admit <name>` sends a `host_admit` document (a complete VSF file: one section, the name as ASCII text, 1 to 64 printing characters, signed by the key its header names) over the cable's `ferros.host` capability (USB.md "A computer the person admitted"). The kernel checks the signature (possession of the key), holds the key and name in RAM, and asks the person on the attest screen (`ahau_core::approve::HOST_ADMIT`, AUTH.md "Approve on the attest screen").
+- The attest screen shows the key's number, `G#` and the first seven bytes of the key as fourteen hexadecimal digits in groups of four (`ahau_core::approve::host_words`); the tool prints the same number. The person approves only when the two match. Back cancels and nothing is admitted.
+- At the approve the kernel adds the computer to the device's settings document (SETTINGS.md `cli_host`: the key, the name, when) and keeps it at once. A person must be present on a bound device for the ask to be taken at all.
+- **Off.** The Fleet settings page lists each admitted computer by name, number and when, and its "admit none" row asks for the approve that forgets them all (`HOST_OFF`). The kernel forgets them itself wherever it turns device remote control off: the device newly bound to an identity, or its device-only secret renewed.
+- The list is this device's alone. It is never synced, never read from the identity, and the identity service has no part in any of this.
+
+**The signed offer.** `ferros send <capsule>` on a computer with a key file:
+0. reads the device's challenge for its key (`ferros.host` Read): 32 random bytes of the kernel's own, given only to an admitted key. The kernel holds ONE challenge, in RAM: another read replaces it, a signed offer takes it, a restart loses it.
+1. carries the capsule in as ever.
+2. offers it with a `host_offer` document after the length (USB.md "Offering a kist"): a complete VSF file, one section carrying the capsule's blake3 (`hb`), its length and the challenge (`hR`), signed by the computer's key.
+
+The kernel checks it before anything is offered (ferros_kist::host `offer_check`), refusing at the first thing wrong, each refusal a line on the flash log and status 5 to the host:
+- no computer admitted: refused before the document is read;
+- the document longer than 1024 bytes;
+- no challenge held (never asked for, taken already, or the device restarted);
+- the header's signer not an admitted key;
+- the signature, or the document's form (vsf's verified reader against the schema, the signer pinned);
+- the challenge not the one held; the capsule's hash or its length not the ones carried in.
+
+The one challenge is taken by any signed attempt that reaches it, right or wrong: a replayed document finds none. A refused document offers nothing: it is never taken as an unsigned offer.
+
+**In the stower** (payloads/kists). The kernel gives the offer's signer on the stower's question (`SYS_OFFER` op 3), looked up in the live list each time it is asked. Every check an unsigned offer gets runs first, unchanged. Then, for a signed offer:
+- **Only an update.** The person's list must already hold a kist of the same developer key and option (ferros_kist::host `rule_for`). A new kist is refused (`why::NEEDS_PERSON`): the first stow of a kist is the person's own tap, with an unsigned send.
+- **Never older.** The offered version must not be older than the one stowed (`why::OLDER`; the same version again is taken).
+- A computer forgotten while its offer was being checked: refused (`why::NOT_ADMITTED`). The stower asks again just before it stows.
+
+Passing both, it is stowed on the path the person's Stow takes, the offer's flags carrying `offer::HOST` (not `AUTO`, which stays developer mode's). The two measures hold in developer mode too: a signed offer is held to them whatever the device's mode.
+
+**What is kept of it.** A stow with no tap is never silent:
+- the flash log: "kist offer: stowed with no tap, signed by the admitted computer NAME (key): capsule G#....", and the stower's own line naming the computer, the kist, its version and the capsule's first bytes;
+- a status note on the kist's circle from the system: "updated with no tap, sent by the computer NAME" (NOTIFY.md);
+- a refused signed offer keeps a line with its reason, in the kernel and in the stower.
+
+**What it is not.** The admitted key stows updates and nothing else: no log, update or console operation answers it, no LAN or WAN carrier takes it, and nothing of the fleet (adding or removing a device) is reachable from it. Device remote control is untouched.
+
+**The host tool.** `ferros send` signs whenever the key file exists. If the device does not give that key a challenge (not admitted, or a kernel from before this), the tool says why, sends nothing and exits 1: it never falls back to an unsigned offer by itself. `ferros send --unsigned <capsule>` is the unsigned offer, for the person's tap. A computer with no key file sends the unsigned offer as it always did.
+
+**Old against new.** A kernel from before this answers no `ferros.host`, so a tool with a key is told and sends nothing. A stower from before this never asks op 3, so a signed offer the kernel verified is put to the person for their tap. An attest screen from before this has no words for kinds 17 and 18: the kernel and payloads/ahau ship together.
+
+**Proved on the host** (crates/kist host.rs tests, tools/ferros-send tests): each refusal above and the accept, the replay, the challenge from before a restart, the update-only and never-older rule, and that the documents the tool signs are the ones the kernel's check takes. **Read, not run:** the kernel's and the stower's paths, the attest screen's words, the Fleet page's rows. Nothing here has run on a device.
+
 ## Restoring from the web (2026-11-24)
 
 The owner, 2026-11-24: "Would be nice to factory reset this thing, have it pull my list o shit and settings from my fleet, then fetch from fgtw.org for hashes that match the kists and pucks I have, and then get pointed to the servers/nodes accordingly for everything on my deck to show back up." Phase 1's web rung of docs/KIST-DISTRIBUTION.md, built.
