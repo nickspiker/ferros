@@ -6,6 +6,7 @@
 //! Spawn: `ferros-bridge spawn compbench.bin [mode [seconds]] --name compbench --use gpu --dma layers-32`
 //! Grant slots: 0 console, 1 gpu (use), 2 its GPU block (grown to 2^28 bytes).
 //! Since 2026-11-21 also the noise in its parallel form (noise.rs, kernel.rs `record_par`: a workgroup a half-row, its scan in shared storage), measured and checked on the device in mode 0 beside the serial kernels, and the memory floor (a pane copied).
+//! Mode 25 (2026-12-09, docs/PUCK-LAYERS.md): one puck's circle composed into a phase by five kernels (circle.rs), each checked against the first and timed over 2^10 jobs; its own kernels loaded in place of the rest.
 //! Modes: none or 0 every measure (the console has the lines); 1 the frame as fast as it goes up to 120 a second on NEON for the seconds given (default 2^4); 2 the same with the GPU making the baked frame and NEON presenting it; 3 the GPU making the phases' words itself; 4 nothing at all for the seconds (the power's floor); 5 and 6 to 9 the clip kernel checked on the device; 10 the queue's uniforms against calls over 2^10 jobs, 11 a NEON patch ending mid-line then a GPU job writing the rest of its lines, 2^6 times each way, 12 where any byte changed under such a patch would come from, 13 data the CPU writes between jobs (a pane, the same uniforms every job) over 2^10 jobs each way (GPU-KISTS.md section 3, "The queue's uniforms read stale"); 14 as 2 and 15 as 3 with the parallel kernels; 16 the whole frame into one phase a job (the phases in turn) at up to 120 a second, one job at a time, 17 the same with two in flight, 18 a hostile client beside them (whole-frame jobs back to back, two in flight; GPU-COMPOSE.md step 0); for 16 to 18 a third byte of 1 runs it as a kist (the service's op 7); 19 to 21 probe the display's GPU view (step 1, `view_test`); 23 a full-screen BAKED window scrolled on its ring (step 2's bench client, `window`); 24 the same window in the layered form, a chrome, the content and the noise (step 4's, `layered`). The rects and patches of mode 0 run thru calls, chosen while the queue read stale uniforms (fixed 2026-11-21 by `ferros_gpuq::END_FLUSH`).
 #![no_std]
 #![no_main]
@@ -18,6 +19,8 @@ mod layout;
 mod tables;
 #[allow(dead_code)]
 mod noise;
+#[allow(dead_code)]
+mod circle;
 #[path = "../../display/src/neon.rs"]
 #[allow(dead_code)]
 mod neon;
@@ -551,6 +554,10 @@ extern "C" fn compbench_main(grants: u64, input: u64, input_len: u64) -> ! {
             exit(1);
         }
     };
+    // Mode 25 loads its own kernels in place of the rest (circle.rs).
+    if mode == 25 {
+        circle_bench(q, seconds);
+    }
     let mut handles = [0u32; KERNELS];
     for (i, h) in handles.iter_mut().enumerate() {
         let kk = kernel(i);
@@ -1555,5 +1562,102 @@ fn layered(grants: u64, seconds: u64) -> ! {
         }
     }
     say!("compbench layered: A#{frames} shows in A#{} ms, A#{late} past their slot\n", us(ferros_sys::now() - start) / 1000);
+    exit(0);
+}
+
+/// Mode 25 (docs/PUCK-LAYERS.md, circle.rs): the circle's inputs laid out, its five kernels loaded (in place of the rest, at the first rooms), each variant run once into the phase and checked word for word against the box's (the resample at the identity), then each timed over 2^10 jobs, one at a time and waited for as the display waits its jobs: the round and the GPU's own µs (least/median/99th/most), and the resample again thru a turn.
+fn circle_bench(q: Queue, _seconds: u64) -> ! {
+    use circle::*;
+    let t0 = ferros_sys::now();
+    for y in 0..H as u32 {
+        for x in 0..W as u32 {
+            let i = (y as usize) * W + x as usize;
+            px(FRONT_AT, W * H)[i] = front_px(x, y);
+            px(PAGE_AT, W * H)[i] = page_px(x, y);
+            px(WALL_AT, W * H)[i] = wall_px(x, y);
+        }
+    }
+    let n = (D * D) as usize;
+    // The square, and the margins of nothing either side of it that the resample's rim reads land in.
+    px(SQUARE_AT - 8 * MARGIN as usize, MARGIN as usize).fill(0);
+    let sq = px(SQUARE_AT, n + 2 * D as usize);
+    for k in 0..n + 2 * D as usize {
+        sq[k] = flat(k as u32);
+    }
+    let packed = pack(|k, p| px(PACKED_AT, n)[k] = p, |j, off, first| {
+        let w = unsafe { core::slice::from_raw_parts_mut(at::<u32>(SPANS_AT), 2 * D as usize) };
+        w[2 * j] = off;
+        w[2 * j + 1] = first;
+    });
+    let table = block_table(|k, e| unsafe { *at::<u32>(TABLE_AT + 4 * k) = e });
+    say!("compbench circle: d A#{D} at A#{X0},A#{Y0}: A#{packed} pixels inside of A#{n}, A#{table} blocks touch it of A#{}; inputs made in A#{} ms\n", D * BLOCKS, us(ferros_sys::now() - t0) / 1000);
+    let kernels = [&kernels::CIRCLE_BOX, &kernels::CIRCLE_SPANS, &kernels::CIRCLE_BLOCKS, &kernels::CIRCLE_RESAMPLE, &kernels::CIRCLE_EVERY_LANE];
+    let mut handles = [0u32; VARIANTS];
+    for (v, h) in handles.iter_mut().enumerate() {
+        let kk = kernels[v];
+        px(K_AT + v * K_ROOM, kk.words.len()).copy_from_slice(kk.words);
+        let preload = ferros_sys::gpu::PRELOAD_X | if kk.regs64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
+        match q.kernel(K_AT + v * K_ROOM, kk.words.len(), preload) {
+            Some(x) => *h = x,
+            None => {
+                say!("compbench circle: kernel A#{v} not loaded\n");
+                exit(1);
+            }
+        }
+        say!("compbench circle: {}: A#{} words\n", NAMES[v], kk.words.len());
+    }
+    let mut q = q;
+    let odt = tables::odt_scaled(ferros_sys::akita());
+    let run = |q: &mut Queue, v: usize, x: Xform| -> ferros_sys::gpu::queue::Ended {
+        let mut u = [0u64; 64];
+        let nu = uniforms(&mut u, v, ferros_sys::gpu::ARENA_VA, x, true, &odt, tables::TURN[0] as u32, kernels[v].consts);
+        let Some(j) = q.submit(&Job { kernel: handles[v], groups: (groups(v, table), 1), uniforms: &u[..nu] }) else {
+            say!("compbench circle: a submit refused (the queue ended A#{})\n", q.ended());
+            exit(1);
+        };
+        let e = q.wait(j);
+        if e.status != S_DONE {
+            say!("compbench circle: {}: status A#{}, GPU address G#{:X}, AS_FAULTSTATUS G#{:X}\n", NAMES[v], e.status, e.fault_address, e.fault_status);
+            exit(1);
+        }
+        e
+    };
+    // The square's rows of the phase, as words: what a variant wrote, against the box's.
+    let words = |k: usize| unsafe { *at::<u32>(PHASE_AT + 4 * ((Y0 as usize + k / D as usize) * W + X0 as usize + k % D as usize)) };
+    let keep = unsafe { core::slice::from_raw_parts_mut(at::<u32>(KEEP_AT), n) };
+    let clear = || {
+        for k in 0..n {
+            unsafe { *at::<u32>(PHASE_AT + 4 * ((Y0 as usize + k / D as usize) * W + X0 as usize + k % D as usize)) = 0 };
+        }
+    };
+    clear();
+    run(&mut q, BOX, IDENTITY);
+    let mut written = 0;
+    for k in 0..n {
+        keep[k] = words(k);
+        written += (keep[k] != 0) as u32;
+    }
+    say!("compbench circle: the box wrote A#{written} words (A#{packed} inside)\n");
+    for v in 1..VARIANTS {
+        clear();
+        run(&mut q, v, IDENTITY);
+        let off = (0..n).filter(|&k| words(k) != keep[k]).count();
+        say!("compbench circle: {} at the identity: A#{off} of A#{n} words differ from the box's\n", NAMES[v]);
+    }
+    for (v, x) in [(BOX, IDENTITY), (SPANS, IDENTITY), (BLOCKS_TABLE, IDENTITY), (RESAMPLE, IDENTITY), (RESAMPLE, TURNED), (EVERY_LANE, IDENTITY)] {
+        let runs = 1 << 10;
+        let start = ferros_sys::now();
+        for k in 0..runs {
+            let e = run(&mut q, v, x);
+            unsafe {
+                ROUNDS[k] = us(e.round_ticks()) as u32;
+                GPU_US[k] = us(e.gpu_ticks().unwrap_or(0)) as u32;
+            }
+        }
+        let wall = us(ferros_sys::now() - start);
+        let r = quantiles(unsafe { &mut *(&raw mut ROUNDS) }, runs);
+        let g = quantiles(unsafe { &mut *(&raw mut GPU_US) }, runs);
+        say!("compbench circle: {}{}: A#{runs} jobs in A#{} ms; round A#{}/A#{}/A#{}/A#{} us, the GPU's own A#{}/A#{}/A#{}/A#{} us (least/median/99th/most)\n", NAMES[v], if v == RESAMPLE && x.su != 0 { " thru a turn" } else { "" }, wall / 1000, r.0, r.1, r.2, r.3, g.0, g.1, g.2, g.3);
+    }
     exit(0);
 }

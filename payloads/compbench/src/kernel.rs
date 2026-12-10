@@ -414,3 +414,103 @@ pub fn record_probe(store: bool) -> Compiled {
     ssa::store_at(slot::OUT, g, 2, 0, v);
     ssa::compile()
 }
+
+/// Bilinear between four G2t16 pixels, each lane by its own weights in 256ths, floored (circle.rs `bilerp`): the four lanes taken apart, so no product passes 2^24.
+fn bilerp(p: [W; 4], fu: U, fv: U) -> W {
+    let c = U::splat(256);
+    let w = [(c - fu).wrapping_mul(c - fv) >> 8, fu.wrapping_mul(c - fv) >> 8, (c - fu).wrapping_mul(fv) >> 8, fu.wrapping_mul(fv) >> 8];
+    let f = U::splat(0xFFFF);
+    let lane = |get: fn(W, U) -> U| -> U {
+        let s = (0..4).fold(U::splat(0), |s, n| s + get(p[n], f).wrapping_mul(w[n]));
+        s >> 8
+    };
+    let lo = (lane(|q, _| q.lo >> 16) << 16) | lane(|q, f| q.lo & f);
+    let hi = (lane(|q, _| q.hi >> 16) << 16) | lane(|q, f| q.hi & f);
+    W { lo, hi }
+}
+
+/// Every lane of `p` times `c` (Q15, at most 2^15), floored (circle.rs `scale`): a lane under 2^16 times it stays under 2^31.
+fn scale(p: W, c: U) -> W {
+    let f = U::splat(0xFFFF);
+    let one = |x: U| x.wrapping_mul(c) >> 15;
+    W { lo: (one(p.lo >> 16) << 16) | one(p.lo & f), hi: (one(p.hi >> 16) << 16) | one(p.hi & f) }
+}
+
+/// Mode 25's kernels (circle.rs, docs/PUCK-LAYERS.md): one puck's circle composed into one phase, variant `v` (`circle::BOX` to `EVERY_LANE`).
+/// Grid: 16 invocations a workgroup; a block's row and column from the workgroup (the box: row-major over the square's rows, the block table: its entry), the lane its column in the block.
+/// Every step in integers but the present's bake: the doubled coordinates' q4, the ring's t by the reciprocal multiply, the smoothstep, the scale, each floored as circle.rs `coverage` and `scale` do.
+pub fn record_circle(v: usize) -> Compiled {
+    use crate::circle::{self as c, cs};
+    ssa::begin();
+    ssa::reserve(slot::RESERVED);
+    ssa::uniform_slots(64);
+    let gid = ssa::gid();
+    let lane = gid & U::splat(15);
+    let b = gid >> 4;
+    let (d, blocks) = (ssa::uniform(cs::SIZE, 0), ssa::uniform(cs::SIZE, 1));
+    let (i, j) = if v == c::BLOCKS_TABLE {
+        let e = ssa::load(cs::TABLE, b, 2, 0);
+        (((e & U::splat(0xFFFF)) << 4) + lane, e >> 16)
+    } else {
+        // The row from the workgroup by the reciprocal, as the deck's kernel works it out (exact while rows × blocks stays far under 2^23).
+        let inv = F::from_bits(ssa::uniform(cs::RECIP, 1));
+        let row = ((F::from_u32(b) + F::splat(0.5)) * inv).floor().to_u32();
+        (((b - row.wrapping_mul(blocks)) << 4) + lane, row)
+    };
+    // Doubled coordinates from the circle's centre: X = 2i + 1 − d, two's complement; its square is the same bits either sign.
+    let one = U::splat(1);
+    let xx = (i << 1) + one - d;
+    let yy = (j << 1) + one - d;
+    let q4 = xx.wrapping_mul(xx) + yy.wrapping_mul(yy);
+    let (dd, inner) = (ssa::uniform(cs::RADII, 0), ssa::uniform(cs::RADII, 1));
+    let gx = ssa::uniform(cs::CORNER, 0) + i;
+    let gy = ssa::uniform(cs::CORNER, 1) + j;
+    let at = gy.wrapping_mul(U::splat(crate::layout::W as u32)) + gx;
+    let odt: [F; 9] = core::array::from_fn(|k| F::from_bits(ssa::uniform(slot::ODT + (k / 2) as u8, (k % 2) as u8)));
+    // Outside the circle nothing is written: a warp with no lane inside skips the whole pixel.
+    ssa::when(q4.lt(dd), (), || {
+        let item = if v == c::SPANS {
+            let off = ssa::load(cs::TABLE, j, 3, 0);
+            let first = ssa::load(cs::TABLE, j, 3, 4);
+            load_px(cs::ITEM, off + i - first)
+        } else if v == c::RESAMPLE {
+            let (cu, su) = (ssa::uniform(cs::STEP, 0), ssa::uniform(cs::STEP, 1));
+            let u = ssa::uniform(cs::ORIGIN, 0) + i.wrapping_mul(cu) - j.wrapping_mul(su);
+            let w = ssa::uniform(cs::ORIGIN, 1) + i.wrapping_mul(su) + j.wrapping_mul(cu);
+            let n = (w >> 16).wrapping_mul(d) + (u >> 16);
+            let p = [load_px(cs::ITEM, n), load_px(cs::ITEM, n + one), load_px(cs::ITEM, n + d), load_px(cs::ITEM, n + d + one)];
+            bilerp(p, (u >> 8) & U::splat(255), (w >> 8) & U::splat(255))
+        } else {
+            load_px(cs::ITEM, j.wrapping_mul(d) + i)
+        };
+        let item = under(item, wuniform(cs::PLANE));
+        // The ring's coverage, Q15: t = (d² − q4) · ⌊2^32 / (4d − 4)⌋ >> 17, fluor's linear ramp, or t²(3 − 2t) by the curve's uniform (both made, one chosen by a select: no branch); the interior's whole by a select.
+        let t = (dd - q4).wrapping_mul(ssa::uniform(cs::RECIP, 0)) >> 17;
+        let s = (t.wrapping_mul(t) >> 15).wrapping_mul(U::splat(3 << 15) - (t << 1)) >> 15;
+        let ring = U::select(ssa::uniform(cs::CURVE, 0).ne(U::splat(0)), s, t);
+        let cov = U::select(inner.ge(q4), U::splat(1 << 15), ring);
+        let acc = under(load_px(cs::FRONT, at), scale(item, cov));
+        // Behind, where the edge or a see-through front leaves room: the glow at the edge, the page, the wallpaper. `under` keeps an opaque top, so reading them in every lane (E) gives the same words as skipping an opaque warp (the rest).
+        let behind = |acc: W| {
+            let acc = under(acc, wuniform(cs::GLOW));
+            let acc = under(acc, load_px(cs::PAGE, at));
+            under(acc, load_px(cs::WALL, at))
+        };
+        let acc = if v == c::EVERY_LANE {
+            behind(acc)
+        } else {
+            let open = !(acc.hi >> 16).eq(U::splat(0xFFFF));
+            ssa::when(open, acc, || behind(acc))
+        };
+        // The present into the one phase (as `put`'s `Out::Phase1`).
+        let [cr, cg, cb] = bake(acc, &odt);
+        let tk = ssa::load8(slot::BLUE, ((gy & U::splat(15)) << 4) + (gx & U::splat(15)), 0, 0) ^ ssa::uniform(slot::FRAME, 1);
+        let code = |c: U| {
+            let s = c + tk;
+            (s >> 8) - (s >> 16)
+        };
+        let word = (code(cb) << 24) | (code(cg) << 14) | (code(cr) << 4) | U::splat(3);
+        ssa::store_at(slot::PHASE, at, 2, 0, word);
+    });
+    ssa::compile()
+}

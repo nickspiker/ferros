@@ -13,6 +13,9 @@ mod kernel;
 #[path = "../../../payloads/compbench/src/tables.rs"]
 #[allow(dead_code)]
 mod tables;
+#[path = "../../../payloads/compbench/src/circle.rs"]
+#[allow(dead_code)]
+mod circle;
 
 use fluor::canvas::{Canvas, Damage};
 use fluor::paint::Clip;
@@ -91,6 +94,10 @@ fn main() {
     let f16 = |h: u16| valhall::f16_to_f32(h);
     // The rows checked: spread over the frame, the chrome's edge and its shadow among them.
     let rows: Vec<usize> = (0..check_rows).map(|i| (i * H / check_rows + i * 7) % H).chain([0, CHROME_ROWS - 1, CHROME_ROWS, H - 1]).collect();
+    if std::env::args().nth(2).is_some_and(|a| a == "circle") {
+        circle_check(&mut mem, &odt, &light, &code);
+        return;
+    }
     let par_only = std::env::args().nth(2).is_some_and(|a| a == "par");
     if par_only {
         par(&mut mem, &rows, walk, &odt, &light, &code, &bare);
@@ -381,5 +388,112 @@ fn par(mem: &mut Memory, rows: &[usize], walk: (u64, u64, u64), odt: &[f32; 9], 
     for (j, name) in names.iter().enumerate() {
         let rel = if j < 18 { format!("{:+.2} %", (b[j] - a[j]) / a[j] * 100.) } else { format!("{:+.4}", b[j] - a[j]) };
         println!("  {name:>12}: {:10.4} {:10.4}  {rel}", a[j], b[j]);
+    }
+}
+
+/// Mode 25's kernels (payloads/compbench circle.rs, kernel.rs `record_circle`) in the emulator over a spread of the square's rows (its top and bottom, where the ring runs along the row, and its middle), against circle.rs `composite` and the CPU's bake: each variant at the identity and both edge curves, the resample also thru a turn. The composite is integers throughout, so any difference is the bake's float rounding (the most said) or a real one (a word outside the circle written, or a code far off).
+fn circle_check(mem: &mut Memory, odt: &[f32; 9], light: &[u16], code: &[f32]) {
+    use circle::*;
+    let f16 = |h: u16| valhall::f16_to_f32(h);
+    for y in 0..H as u32 {
+        for x in 0..W as u32 {
+            let i = 8 * (y as usize * W + x as usize);
+            put64(mem, FRONT_AT + i, front_px(x, y));
+            put64(mem, PAGE_AT + i, page_px(x, y));
+            put64(mem, WALL_AT + i, wall_px(x, y));
+        }
+    }
+    for k in 0..MARGIN as usize {
+        put64(mem, SQUARE_AT - 8 * MARGIN as usize + 8 * k, 0);
+    }
+    for k in 0..(D * D + 2 * D) {
+        put64(mem, SQUARE_AT + 8 * k as usize, flat(k));
+    }
+    pack(|k, p| put64(mem, PACKED_AT + 8 * k, p), |_, _, _| {});
+    let mut spans = Vec::new();
+    for j in 0..D {
+        spans.push(span(j));
+    }
+    let mut off = 0u32;
+    for (j, &(first, n)) in spans.iter().enumerate() {
+        mem.bytes[SPANS_AT + 8 * j..SPANS_AT + 8 * j + 4].copy_from_slice(&off.to_le_bytes());
+        mem.bytes[SPANS_AT + 8 * j + 4..SPANS_AT + 8 * j + 8].copy_from_slice(&first.to_le_bytes());
+        off += n;
+    }
+    let mut entries = Vec::new();
+    let table = block_table(|_, e| entries.push(e));
+    for (k, e) in entries.iter().enumerate() {
+        mem.bytes[TABLE_AT + 4 * k..TABLE_AT + 4 * k + 4].copy_from_slice(&e.to_le_bytes());
+    }
+    let rows: Vec<u32> = vec![0, 1, 2, 5, 13, 37, 100, 150, 299, 300, 450, 520, 597, 598, 599];
+    let kernels: Vec<valhall::ssa::Compiled> = (0..VARIANTS).map(kernel::record_circle).collect();
+    let cases = [(BOX, None, true), (BOX, None, false), (SPANS, None, true), (BLOCKS_TABLE, None, true), (RESAMPLE, Some(IDENTITY), true), (RESAMPLE, Some(TURNED), true), (EVERY_LANE, None, true), (EVERY_LANE, None, false)];
+    for (v, x, smooth) in cases {
+        let k = &kernels[v];
+        let sentinel = 0x5555_5555u32;
+        for &j in &rows {
+            for i in 0..BLOCKS * 16 {
+                let at = PHASE_AT + 4 * ((Y0 + j) as usize * W + (X0 + i) as usize);
+                mem.bytes[at..at + 4].copy_from_slice(&sentinel.to_le_bytes());
+            }
+        }
+        let mut u = [0u64; 64];
+        let n = uniforms(&mut u, v, VA, x.unwrap_or(IDENTITY), smooth, odt, tables::TURN[0] as u32, &k.consts);
+        let t0 = std::time::Instant::now();
+        let mut steps = 0u64;
+        if v == BLOCKS_TABLE {
+            for (e, &entry) in entries.iter().enumerate() {
+                if rows.contains(&(entry >> 16)) {
+                    for lane in 0..16 {
+                        steps += run(&k.words, &u[..n], [e as u32 * 16 + lane, 0], mem);
+                    }
+                }
+            }
+        } else {
+            for &j in &rows {
+                for g in j * BLOCKS * 16..(j + 1) * BLOCKS * 16 {
+                    steps += run(&k.words, &u[..n], [g, 0], mem);
+                }
+            }
+        }
+        let (mut wrong, mut stray, mut most, mut first) = (0usize, 0usize, 0u32, None);
+        let mut inside_n = 0usize;
+        for &j in &rows {
+            for i in 0..BLOCKS * 16 {
+                let (gx, gy) = (X0 + i, Y0 + j);
+                let at = PHASE_AT + 4 * (gy as usize * W + gx as usize);
+                let got = u32::from_le_bytes(mem.bytes[at..at + 4].try_into().unwrap());
+                match composite(i, j, x, smooth) {
+                    None => stray += (got != sentinel) as usize,
+                    Some(p) => {
+                        inside_n += 1;
+                        let want = tables::word(tables::bake_px(p, light, code, odt, f16), (tables::BLUE[gy as usize & 15][gx as usize & 15] ^ tables::TURN[0]) as u32);
+                        let mut far = 0;
+                        for sh in [4u32, 14, 24] {
+                            far = far.max(((got >> sh) & 255).abs_diff((want >> sh) & 255));
+                        }
+                        if got & 3 != 3 {
+                            far = far.max(1 << 8);
+                        }
+                        if far != 0 {
+                            wrong += 1;
+                            most = most.max(far);
+                            first.get_or_insert((i, j, got, want));
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "circle {}{}{}: {} words, {} rows emulated ({} instructions, {:.1} s, {table} blocks in the table): {wrong} of {inside_n} inside off the CPU's by up to {most} in a code's high byte, {stray} outside written{}",
+            NAMES[v],
+            if x.is_some_and(|x| x.su != 0) { " thru a turn" } else { "" },
+            if smooth { ", smoothstep" } else { ", linear" },
+            k.words.len(),
+            rows.len(),
+            steps,
+            t0.elapsed().as_secs_f32(),
+            first.map_or(String::new(), |(i, j, g, w)| format!(" (the first at {i},{j}: {g:08X} against {w:08X})"))
+        );
     }
 }
