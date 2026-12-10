@@ -131,6 +131,9 @@ pub enum Event {
     /// The spine's newest entry: its residence's first block, whether that is the residence before (`was`), its generation.
     SpineHead { residence: u64, was: bool, generation: u64 },
     Trying(Which),
+    /// The first `size` bytes of the destination are about to be written with this kernel: its size fits the destination and its signature has passed.
+    /// The device prepares that memory's cache lines on this (seed/src/main.rs), before the first byte lands.
+    Filling(Which, u64),
     Failed(Which, Fail),
     /// The mark's write failed.
     MarkUnrecorded,
@@ -350,6 +353,7 @@ pub fn load<D: Blocks, W: Watch>(dev: &mut D, watch: &mut W, geometry: Geometry,
             return Err(Fail::Signature);
         }
     }
+    watch.note(Event::Filling(which, place.size));
     let key = kernel_key(&place.hash);
     let tract_base = geometry.pages();
     let mut hasher = blake3::Hasher::new();

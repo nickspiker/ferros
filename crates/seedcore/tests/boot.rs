@@ -561,3 +561,30 @@ fn a_partition_is_halved_rounding_down() {
     let e = manifestus::RootGeometry::new(g.block_pages_log2(), g.blocks_log2()).unwrap();
     assert_eq!((e.block_pages_log2(), e.blocks_log2(), e.pages()), (5, 3, g.pages()));
 }
+
+/// The reader says what it is about to fill before a byte of a kernel lands, once a kernel tried, and only for a kernel whose size fits the destination and whose signature passed: the device prepares that memory's cache lines on it (seed/src/main.rs).
+#[test]
+fn the_fill_is_announced_before_the_first_byte_and_only_for_a_kernel_that_fits() {
+    let (v, a, b, kp, k0, k1) = two_kernels(4096);
+    let fills = |ran: &Ran| ran.seen.0.iter().filter_map(|e| if let Event::Filling(w, s) = e { Some((*w, *s)) } else { None }).collect::<Vec<_>>();
+    assert_eq!(fills(&run(&a, &b, SMALLEST, &kp.pk, Mark::Untried)), vec![(Which::Active, k1.len() as u64)]);
+    assert_eq!(fills(&run(&a, &b, SMALLEST, &kp.pk, Mark::Tried)), vec![(Which::Before, k0.len() as u64)]);
+    // The active kernel bad on both halves part way: both fills are said, the active one's first.
+    let block = furrow_blocks(SMALLEST, &v.kernels().unwrap().active.clone().unwrap())[3];
+    a.flip(block, 2000);
+    b.flip(block, 2000);
+    let ran = run(&a, &b, SMALLEST, &kp.pk, Mark::Untried);
+    assert_eq!(fills(&ran), vec![(Which::Active, k1.len() as u64), (Which::Before, k0.len() as u64)]);
+    let at = |e: &Event| ran.seen.0.iter().position(|x| x == e).unwrap();
+    assert!(at(&Event::Filling(Which::Active, k1.len() as u64)) < at(&Event::BothHalvesFailed(block)));
+    // A key that signed neither: no fill is said, since nothing is written.
+    assert!(fills(&run(&a, &b, SMALLEST, &keypair(3).pk, Mark::Untried)).is_empty());
+    // A kernel longer than the destination: refused before any fill.
+    let mut scratch = Box::new(ferros_seedcore::Scratch::new());
+    let mut seen = Seen::default();
+    let mut small = vec![0u8; 1000];
+    let key: [u8; 32] = *kp.pk;
+    let result = ferros_seedcore::boot(&mut Halves::of(&a, &b), seed_geometry(SMALLEST), Trust::Pinned(&key), &mut Marks::new(Mark::Tried), &mut scratch, &mut small, &mut seen);
+    assert_eq!(result, Err(Halt::Kernel(Which::Before, Fail::Destination)));
+    assert!(!seen.0.iter().any(|e| matches!(e, Event::Filling(..))));
+}

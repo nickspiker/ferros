@@ -313,12 +313,14 @@ Seed:
 ## As built
 
 Built 2026-12-10. **Every step below ran on husky the same day** ("Measured on husky" below): the seed, started from fastboot, read a signed kernel out of a vault on the ferros partition and started it, and that kernel came up whole (its own vault open, the kists running).
+That run was with the MMU off. **The seed's own map, built after it the same day, has not run on a device** ("The seed's own map" below).
 
 ### What runs
 
 ```
 seed/src/main.rs       the entry stub, the self-check, the order of the boot, the jump
 seed/src/cold.rs       the flash, cold: the S2MPU fence, the DMA register, VCC, the link, the GPT
+seed/src/map.rs        the seed's own identity map, the caches on, and all of it put back at the jump (not run on a device)
 seed/src/log.rs        lines into the pstore ring, the stage word
 seed/src/board.rs      every board value, one file
 crates/seedcore        the reader: root ring, spine, kernels, furrows (no allocator, host-tested)
@@ -326,11 +328,11 @@ crates/hal ufs.rs      the UFS driver the kernel's cold path uses, linked withou
 tools/onevault-image   the first vault for the seed to read, as an image for fastboot (a host tool, below)
 ```
 
-0. The bootloader loads the image at G#8008_0000, where the kernel is linked to run. The stub copies the seed to its own link address, G#8408_0000, and runs there with the MMU off, so the kernel can be read straight into the load address.
+0. The bootloader loads the image at G#8008_0000, where the kernel is linked to run. The stub copies the seed to its own link address, G#8408_0000, with the MMU off, so the kernel can be read straight into the load address. Rust then turns the seed's own map on (below) and everything up to the jump runs under it.
 1. The self-check: BLAKE3 of the copied image with the signature's 64 bytes taken as zero, Ed25519 over that hash under the built-in key. What `ferros-mkimg seed` signs.
 2. The flash, cold, by the kernel's cold steps (kernel/src/cold_ufs.rs): the S2MPU fence for the UFS pages, the non-coherent DMA bits, VCC on, `full_init`, block 0, the GPT entry named `ferros` on LU 0. The two halves are that partition's length halved, rounded down.
 3. The reader (crates/seedcore `boot`): the root ring at block 0 of a half, the spine at `at` from slot `since`, else at `was` from slot 0, the kernels of the newest spine entry, the choice, the furrows into the load address.
-4. The jump: `br` G#8008_0000 with the device tree in x0, SCTLR as found.
+4. The jump: everything the seed wrote thru the data cache written to DRAM and dropped, the MMU and the caches off, the translation registers and SCTLR as found, the TLB and the instruction cache invalidated, then `br` G#8008_0000 with the device tree in x0.
 
 The kernel's signature is checked before a block of it is read: Ed25519 over the 32 bytes of the kernel's BLAKE3 hash, the hash the spine entry carries. The bytes are then read, counted against the size, and hashed against that hash. A kernel is the flat image linked at G#8008_0000, the bytes `ferros-mkimg sign-kernel` hashes.
 
@@ -339,14 +341,14 @@ Every block is read from half 0, and from half 1 only where half 0's copy does n
 ### Size
 
 ```
-ELF                          280,920 bytes
-.text                         62,384 bytes
-.rodata                        7,680 bytes
+ELF                          282,152 bytes
+.text                         64,836 bytes
+.rodata                        8,064 bytes
 copied by the stub           131,072 bytes (to the start of .bss)
 flat image, .bss included    409,648 bytes
-.bss                         278,576 bytes: the fence table 128 KiB, the UFS buffers 38 KiB, two scratch blocks
+.bss                         278,576 bytes: the fence table 128 KiB, the UFS buffers 38 KiB, the map's eight tables 32 KiB (in the room the fence table's alignment left), two scratch blocks
 boot image (LZ4, unsigned)    61,440 bytes
-stack                             64 KiB
+stack                             64 KiB, above one guard page the map leaves unmapped
 ```
 
 It links blake3 (pure), ed25519-compact, ferros_seedcore, ferros_hal (and thru it ferros_glass, tatau, ferros_layout). No allocator: the binary has no global allocator and the `alloc` crate is not in its graph.
@@ -359,6 +361,7 @@ A stage word at G#FD60_0FD0, and lines in the pstore ring (G#FD3F_F000), both re
 G#5EED_00E0   the first instruction ran
 G#5EED_00E1   the copy is done, running at the link address
 G#5EED_0001   Rust entered
+G#5EED_0011   the seed's map is on, MMU and caches (or was not made: the first line says which)
 G#5EED_0002   the self-check passed
 G#5EED_0021   the flash: the S2MPU fence is next
 G#5EED_0022   the fence is set
@@ -368,7 +371,8 @@ G#5EED_0025   block 0 reads
 G#5EED_0026   the partition table names the ferros partition
 G#5EED_0003   the flash answers and the ferros partition is found
 G#5EED_0004   a kernel is in the load address, verified
-G#5EED_0005   the jump
+G#5EED_0005   the jump is next: the caches are about to be written out and turned off
+G#5EED_0006   the MMU and the caches are off and the registers are as found; the next instruction is the branch to the kernel
 G#5EED_00F1   SEED INTEGRITY FAILURE
 G#5EED_00F2   STORAGE FAILURE (the line names the step)
 G#5EED_00F3   NO KERNEL TO START (the line names the reason)
@@ -378,7 +382,7 @@ G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0FC0, the address at G#
 
 An SError the seed takes itself is no stage: its syndrome is kept at G#FD60_0F58, G#5EED_A000 above it.
 
-The time of every stage is kept too: A#12 words from G#FD60_0F60, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it.
+The time of every stage is kept too: A#12 words from G#FD60_0F60, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it. A boot that starts a kernel passes exactly A#12 (1, G#11, 2, G#21 to G#26, 3, 4, 5), so the words are full: stage 6 is the stage word alone, with no time, and another timed stage needs a word found for it first.
 
 The hv's stage trail is the same word as the seed's stage (hv/src/main.rs `STAGE_TRAIL`): a boot of the development gate after a seed run shifts four of its own bytes in, and the seed's stage is then the word's upper half. One of the two has to move before a device runs both.
 
@@ -391,7 +395,7 @@ The seed was started from fastboot (`fastboot boot`), on the unlocked Pro, with 
 - **Step 0** passes: the copy, the link address G#8408_0000, Rust entered at EL2.
 - **Step 1** passes, 0.42 s. The first run stopped in it with an alignment fault (syndrome G#9600_0021) at the read of the built-in key: a volatile read of a whole byte array is compiled to 8-byte loads whatever the target's strict alignment says, and with the MMU off an unaligned load faults. The key is now read a byte at a time.
 - **Step 2** passes: the fence 8 ms, `full_init` 45 ms with all its steps done (G#1FFFE), block 0, the partition table. The bootloader's ramdisk sits at G#8600_0000 and the device tree at G#8A00_0000, clear of the seed's copy.
-- **Step 3** passes and is far too slow: a signed kernel of 6,884,560 bytes, written by `ferros-onevault-image` and flashed to the partition, was found, verified and read into the load address in **40.5 s**, about 170 KiB a second. Data is uncached with the MMU off. The seed needs its own identity map with the caches on; not built.
+- **Step 3** passes and is far too slow: a signed kernel of 6,884,560 bytes, written by `ferros-onevault-image` and flashed to the partition, was found, verified and read into the load address in **40.5 s**, about 170 KiB a second. Data is uncached with the MMU off. The seed needs its own identity map with the caches on: built since, not run ("The seed's own map" below).
 - **Step 4** passes once a waiting SError is taken first: the kernel answered on USB 56 s after `fastboot boot`, 41 s of that the read above.
 - **The flash's bring-up leaves an SError waiting at the core** (ISR_EL1.A; syndrome G#BE00_0011, an error answer to some access). None waits before the fence, after it, or after the device's power; one waits by the end of `full_init`'s device-init step (step G#E). What answers with the error is not found. The seed runs with SErrors masked, so it waits, and it poisons every call into EL3 after it (kernel/src/platform.rs `take_serror`): a PSCI_VERSION call returned G#1_0001 before the link's startup and never returned after it, and the kernel started with the SError waiting stopped after its line "cache map on", where its first firmware call is (the big core's start).
 - The seed now takes it, after the bring-up and again before the jump (main.rs `take_serror`): SErrors unmasked for one instruction, the vector keeps the syndrome at G#FD60_0F58 and returns. At EL2 that needs HCR_EL2.AMO set for the instruction: the bootloader leaves it clear, which routes a physical SError below EL2, and one routed below the running level is never taken, unmasked or not (the first build unmasked alone and nothing came).
@@ -400,13 +404,59 @@ The seed was started from fastboot (`fastboot boot`), on the unlocked Pro, with 
 
 ### Where the text above departs from what is built
 
-- "Runs in EL1, caches off": on husky with pKVM disabled the image is entered at EL2. The seed turns the instruction cache on at EL2 as the hv does, and puts SCTLR back before the jump. At EL1 it changes nothing, and no path enters it at EL1 today.
+- "Runs in EL1, caches off": on husky with pKVM disabled the image is entered at EL2, and there the seed runs under its own map with the MMU and both caches on, all put back before the jump ("The seed's own map" below). At EL1 it makes no map and changes nothing, and no path enters it at EL1 today.
 - "Splash framebuffer at G#E1000000" and every "display" line: nothing is drawn.
 - Execution Flow steps 5 and 6: the signature is checked first, then the bytes are read once, straight into the load address, with no staging copy.
 - Step 7, the "try once" flag: not built. The reader takes the mark as an input and has one seam for it (seedcore `TryOnce`; the seed's `NoMark`). Today every boot reads "untried" and records nothing, so an unproven kernel is started at every boot.
 - A seed built with an all-zero key and signature checks no signature, its own or a kernel's, and says so in its first line. `ferros-mkimg seed` puts the key and the signature in.
 
+### The seed's own map
+
+Built 2026-12-10, after the run above. **Not run on a device.** seed/src/map.rs; the kernel's map (kernel/src/cachemap.rs) is the nearest working code for this SoC and the register values are its non-VHE ones.
+
+An identity map (virtual = physical) at EL2 stage 1, 4 KiB granule, 39-bit addresses, with SCTLR_EL2's M, C and I set from the start of Rust to the jump. Eight tables, static in .bss, no allocator. What is mapped, and nothing else is:
+
+```
+G#8000_0000 to the seed    the kernel's room: Normal write-back, read and write, never executable
+the seed's text            Normal write-back, read-only, executable
+the seed's .rodata         Normal write-back, read-only, never executable
+the seed's .data, .bss     Normal write-back, read and write, never executable
+.bss.dma.ufs (A#10 pages)  Normal NON-cacheable: the UFS driver's descriptors, UPIUs and its one data block
+one page below the stack   unmapped: a stack that overruns faults
+the stack (64 KiB)         Normal write-back
+G#FD3F_F000, 2 MiB         the pstore ring: Normal NON-cacheable, its pages alone
+G#FD60_0000, one page      the report page: Normal NON-cacheable
+G#1080_0000, 2 MiB         Device: gpp0
+G#1300_0000, 2 MiB         Device: the HSI2 clock unit, system register, gph5, S2MPU
+G#1320_0000, 2 MiB         Device: UFS, its vendor registers, M-PHY, UniPro
+```
+
+An access anywhere else is a translation fault: stage G#5EED_DEAD with the syndrome and the address in the two words below it.
+
+The choices in it:
+
+- **The UFS driver's pages are non-cacheable, as the kernel maps them** (cachemap.rs keeps `.bss.dma` uncached "so DMA never needs cache maintenance"). The driver's own cache upkeep round every command (crates/hal/src/mmio.rs `cache_clean`, `cache_invalidate`) still runs and does nothing there. It is the configuration the kernel has run this driver in. The kernel's bytes are never DMA'd into the load address: each block lands in the driver's data block and is copied out, once, into cached memory, where the hashing happens.
+- **The pstore ring and the report page are non-cacheable**, not cacheable: both must be in DRAM at a reset the seed does not see coming (the watchdog's), and the crash vector stores there with no cache upkeep.
+- **The fence table is cached** and written out to DRAM before the S2MPU is pointed at it (cold.rs already did: `cache_clean`).
+- **Stale lines.** Before the map goes on, every data cache line over the seed is dropped (`dc ivac`, as the kernel does over its window): the stub's copy went to DRAM under the cache. The kernel's room is not swept whole (64 MiB of lines: the kernel measured about 235 ms for 26 MiB): the reader says how many bytes it is about to fill (seedcore `Event::Filling`) and those lines are dropped then.
+- **Before the jump** one block of assembly, which touches no memory, the stack included: `dc civac` over the load address for as many bytes as any kernel of this boot filled (a refused one's remains too), over the seed from its first byte to the guard page, and over the stack; then SCTLR_EL2, TTBR0_EL2, TCR_EL2 and MAIR_EL2 as found, `tlbi alle2`, `ic iallu`, the stage word 6, the branch. Why the seed's own lines too: a dirty line left in a cache that is off would be written to DRAM when the kernel's map evicts it, over whatever the kernel keeps there by then.
+- **Where it fits:** EL2, HCR_EL2.E2H clear, the MMU off as found. That is how the bootloader enters on husky. **At EL1, or under VHE, or with the MMU already on, no map is made and nothing is changed**: the seed runs as it was measured above, MMU off and slow, and its first line says "NO MAP OF ITS OWN HERE". No path enters that way today; an EL1 map is not built.
+- The seed's text is read-only so that SCTLR's WXN, whatever a bootloader leaves it, cannot take the seed's own code away.
+
+What to measure on the device to prove it (the stage times at G#FD60_0F60):
+
+- Stage G#11 is new, between 1 and 2: the tables and the sweep of the seed's own lines. Expect milliseconds.
+- **Stage 2 less stage G#11, the self-check: 0.42 s before.** It hashes 128 KiB and checks one signature; it should fall to a few tens of milliseconds.
+- Stages G#21 to G#26 are register work and the link's own waits (fence 8 ms, `full_init` 45 ms before): expect them little changed.
+- **Stage 4 less stage 3, the kernel read and verified: 40.5 s before.** Expect about a second or under for the same kernel; the line "starting ... after ms" says the whole.
+- Stage 5 to the kernel's first line now holds the write-out of the kernel's bytes (about 108,000 lines for 6.9 MB).
+- The first line must say "its own map is on, MMU and caches".
+- A failure: G#5EED_0001 and no further, or G#5EED_DEAD right after 1, is the map's turn-on (the syndrome and address say which access; a translation fault at a register's address means board.rs `DEVICE_BLOCKS` misses a block). G#5EED_DEAD later with a data abort's syndrome names an address the map lacks. Stage 5 and never 6 is the write-out or the turn-off. Stage 6 and no kernel line is the kernel's entry after the seed. A kernel that starts and then misbehaves in memory near G#8408_0000 points at the write-out of the seed's own lines.
+- A kernel refused for its hash ("its bytes do not hash to its hash") that read well before points at stale lines in the room.
+
 ### Unproven on a device
+
+- The seed's own map, all of it (above).
 
 - The seed's link address G#8408_0000 and the 64 MiB of room below it for a kernel.
 - That ABL starts the seed from a flashed boot slot (started so far by `fastboot boot` alone).
@@ -473,7 +523,7 @@ A development device, unlocked, with the hv gate kept in keys/husky/images to go
 
 0. **The image is entered.** Expect G#5EED_00F3 and the line "no root entry on either half" (the partition holds no such vault yet). Nothing at all, with the stage word unchanged: ABL did not enter the image; pad it. G#5EED_00E0 and no further: the copy or the link address. G#5EED_DEAD: a fault; the two words name it.
 1. **The self-check**, with a seed signed by a development key. G#5EED_00F1 means the signed range and the copied range disagree.
-2. **The flash.** G#5EED_00F2 with the failed step: fence, link (the `full_init` step and NOP status), block 0, the table, the partition. A reset with the stage at 2 and no line: the watchdog, the link too slow uncached.
+2. **The flash.** G#5EED_00F2 with the failed step: fence, link (the `full_init` step and NOP status), block 0, the table, the partition.
 3. **A vault to read**: a genesis and a signed kernel stored and activated on the ferros partition's two halves, flashed as an image from `ferros-onevault-image` ("The first vault for the seed to read", below). Expect stage 4, then 5.
 4. **The kernel runs** from the seed's jump. Stage 5 and no kernel line: the kernel's entry after a seed (the link already up, the fence already written).
 5. **The failures**, each made on purpose: a kernel block spoiled on half 0 (the line "bad on half 0, served by half 1"), on both (the kernel before starts), an unsigned kernel (F3, "NOT SIGNED BY THE EXPECTED KEY").

@@ -10,10 +10,11 @@
 //! 1. Self-check: BLAKE3 of the seed's own bytes with the signature zeroed, Ed25519 under the built-in key.
 //! 2. The flash, cold (cold.rs): S2MPU fence, device power, link startup, block 0, the ferros partition from LU 0's GPT.
 //! 3. The reader (ferros_seedcore): root ring, spine, the kernel to start, its furrows into the load address, its size, hash and signature.
-//! 4. The jump: the instruction cache invalidated, the kernel entered at the load address with the device tree in x0, as the bootloader enters it.
+//! 4. The jump: the caches cleaned and off, the kernel entered at the load address with the device tree in x0, as the bootloader enters it.
 //!
+//! From the start of Rust to the jump the seed runs under its own identity map with the MMU and both caches on (map.rs), at EL2; that map has not run on a device.
 //! Every step is a line in the pstore ring and a stage word in the report page (log.rs). A failure is a line that names it, then a halt.
-//! None of this has run on a device (docs/SEED.md "As built").
+//! What has run on a device and what has not: docs/SEED.md "As built".
 
 #![no_std]
 #![no_main]
@@ -21,6 +22,7 @@
 mod board;
 mod cold;
 mod log;
+mod map;
 
 use ferros_seedcore::{boot, Event, Fail, Halt, Mark, Scratch, Trust, TryOnce, Unread, Watch, Which};
 use log::{line, stage, Bytes, Hex};
@@ -323,30 +325,6 @@ fn take_serror(el: u64) -> Option<u32> {
     }
 }
 
-/// SCTLR of the level the seed runs at.
-fn sctlr(el: u64) -> u64 {
-    let v: u64;
-    unsafe {
-        if el == 2 {
-            core::arch::asm!("mrs {}, sctlr_el2", out(reg) v);
-        } else {
-            core::arch::asm!("mrs {}, sctlr_el1", out(reg) v);
-        }
-    }
-    v
-}
-
-/// SCTLR set, and the instruction cache invalidated with it.
-fn set_sctlr(el: u64, v: u64) {
-    unsafe {
-        if el == 2 {
-            core::arch::asm!("msr sctlr_el2, {v}", "ic iallu", "dsb sy", "isb", v = in(reg) v);
-        } else {
-            core::arch::asm!("msr sctlr_el1, {v}", "ic iallu", "dsb sy", "isb", v = in(reg) v);
-        }
-    }
-}
-
 /// SEAM, NOT DESIGNED (docs/ONE-VAULT.md open item 0): the try-once mark on the device.
 /// Nothing is read and nothing is written: every boot reports the active kernel untried and "records" the trial nowhere, so an unproven kernel is started at every boot until it proves itself or is replaced (what the engine documents for a boot path with no mark).
 /// The seed's one write goes here when the owner has decided where the mark lives.
@@ -363,8 +341,13 @@ impl TryOnce for NoMark {
     }
 }
 
-/// What the reader saw, each as a line.
-struct Lines;
+/// What the reader saw, each as a line, and the kernel's room kept right for the data cache as the reader fills it.
+struct Lines {
+    /// Whether the seed's map is on: the room is cached memory then.
+    mapped: bool,
+    /// The most bytes from the load address any kernel of this boot was about to fill: what the jump writes out of the cache and drops.
+    most: usize,
+}
 
 impl Watch for Lines {
     fn note(&mut self, event: Event) {
@@ -374,6 +357,16 @@ impl Watch for Lines {
             Event::Root(r) => line(&[&"ferros seed: root entry ", &Hex(r.generation), &": spine of 2^", &Hex(r.ring_log2 as u64), &" at ", &Hex(r.at), &", was ", &Hex(r.was), &", since ", &Hex(r.since)]),
             Event::SpineHead { residence, was, generation } => line(&[&"ferros seed: spine entry ", &Hex(generation), &" in the residence at ", &Hex(residence), &if was { " (the one before: the current one holds none)" } else { "" }]),
             Event::Trying(which) => line(&[&"ferros seed: reading ", &name(which)]),
+            Event::Filling(_, size) => {
+                // The reader sends this only for a size that fits the room (ferros_seedcore `load`), so the range is mapped and is the room's.
+                let size = size as usize;
+                if size > self.most {
+                    self.most = size;
+                }
+                if self.mapped {
+                    map::discard(board::LOAD, board::LOAD + size);
+                }
+            }
             Event::Failed(which, fail) => {
                 let (why, n) = fail_words(fail);
                 line(&[&"ferros seed: ", &name(which), &" REFUSED: ", &why, &Hex(n)]);
@@ -407,12 +400,14 @@ fn fail_words(fail: Fail) -> (&'static str, u64) {
 extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
     let t0 = counter();
     stage(1);
-    // The instruction cache on at EL2 with the MMU off, as the hv runs (hv/src/main.rs: fetches straight from DRAM cost tens of microseconds a trap); data stays uncached. Put back as found before the jump. At EL1 nothing is changed: no seed has run there.
-    let found = sctlr(el);
-    if el == 2 {
-        set_sctlr(el, found | 1 << 12);
+    // The seed's own map, with the MMU and both caches on from here to the jump (map.rs).
+    // Where it does not fit (EL1, where no path enters today; EL2 under VHE or with the MMU already on, which no bootloader of ours leaves) nothing is changed: the MMU stays off, data is uncached, and the read of a kernel is as slow as it was measured on 2026-12-10.
+    let found = if map::fits(el) { Some(map::on()) } else { None };
+    stage(0x11);
+    match &found {
+        Some(f) => line(&[&"ferros seed: entered at EL", &Hex(el), &", SCTLR as found ", &Hex(f.sctlr), &", device tree at ", &Hex(dtb as u64), &"; its own map is on, MMU and caches"]),
+        None => line(&[&"ferros seed: entered at EL", &Hex(el), &", device tree at ", &Hex(dtb as u64), &"; NO MAP OF ITS OWN HERE: MMU off, data uncached, slow"]),
     }
-    line(&[&"ferros seed: entered at EL", &Hex(el), &", SCTLR as found ", &Hex(found), &", device tree at ", &Hex(dtb as u64)]);
 
     // ---- 1: the seed's own integrity, before anything writes .data ----
     let public = read_pubkey();
@@ -449,7 +444,8 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
     let room = &raw const _start as usize - board::LOAD;
     let destination = unsafe { core::slice::from_raw_parts_mut(board::LOAD as *mut u8, room) };
     let scratch = unsafe { &mut *(&raw mut SCRATCH) };
-    let start = match boot(&mut disk, board::ROOT_GEOMETRY, trust, &mut NoMark, scratch, destination, &mut Lines) {
+    let mut lines = Lines { mapped: found.is_some(), most: 0 };
+    let start = match boot(&mut disk, board::ROOT_GEOMETRY, trust, &mut NoMark, scratch, destination, &mut lines) {
         Ok(start) => start,
         Err(reason) => {
             let (why, n): (&str, u64) = match reason {
@@ -468,22 +464,28 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
     line(&[&"ferros seed: starting ", &name(start.which), &" ", &Bytes(&start.hash[..8]), &", ", &Hex(start.size), &" bytes, spine entry ", &Hex(start.spine_generation), &", root entry ", &Hex(start.root_generation), &", after ms ", &Hex(ms)]);
 
     // ---- 4: the jump ----
-    // The MMU is off, so the kernel's bytes are in DRAM already; the instruction cache may hold what ran at the load address before (the seed's own first instructions), so it is invalidated, by the write that puts SCTLR back as it was found.
     if let Some(syndrome) = take_serror(el) {
         line(&[&"ferros seed: an SError was waiting before the jump, taken here: syndrome ", &Hex(syndrome as u64)]);
     }
-    set_sctlr(el, found);
     stage(5);
-    unsafe {
-        core::arch::asm!(
-            "br {entry}",
-            entry = in(reg) board::LOAD,
-            in("x0") dtb,
-            in("x1") 0usize,
-            in("x2") 0usize,
-            in("x3") 0usize,
-            options(noreturn),
-        );
+    match &found {
+        // Everything the seed wrote thru the cache goes to DRAM and out of the cache, the kernel's bytes above all; then the MMU and the caches off and the registers as found (map.rs).
+        Some(found) => map::off_and_jump(found, lines.most, dtb),
+        // No map was made and nothing was changed: the kernel's bytes are in DRAM already. The instruction cache may hold what ran at the load address before (the seed's own first instructions), so it is invalidated.
+        None => unsafe {
+            core::arch::asm!(
+                "ic iallu",
+                "dsb sy",
+                "isb",
+                "br {entry}",
+                entry = in(reg) board::LOAD,
+                in("x0") dtb,
+                in("x1") 0usize,
+                in("x2") 0usize,
+                in("x3") 0usize,
+                options(noreturn),
+            )
+        },
     }
 }
 

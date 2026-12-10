@@ -26,6 +26,12 @@ pub const SYSREG_UFS_DMA: usize = 0x1302_0710;
 /// Board value: GPIO bank gpp0 (zuma pinctrl@10840000): CON at +0, four bits a pin; DAT at +4. Pin 1 switches the UFS device's VCC rail, which the bootloader leaves off.
 pub const GPP0: usize = 0x1084_0000;
 
+/// Board value: the 2 MiB blocks of registers the seed's map makes reachable, as Device memory (map.rs); a register outside them is a fault.
+/// G#1080_0000: gpp0 (`GPP0`).
+/// G#1300_0000: the HSI2 clock unit (G#1300_2110 and G#1300_30C4, read by `full_init`), the HSI2 system register (`SYSREG_UFS_DMA`), gph5 (G#1306_0000, the device's reset pad, set by `full_init`), the HSI2 S2MPU (`S2MPU_HSI2`, with its tables' registers up to G#131F_5000).
+/// G#1320_0000: the UFS host controller (`UFS`), its vendor registers (G#1320_1100), its M-PHY (G#1320_4000) and UniPro (G#1328_0000), as crates/hal/src/ufs_cal.rs `base` names them.
+pub const DEVICE_BLOCKS: [usize; 3] = [0x1080_0000, 0x1300_0000, 0x1320_0000];
+
 /// Board value: Android's pstore console ring (ramoops, 2 MiB at G#FD3F_F000): the log the kernel and the hv write and that survives a warm reset (kernel/src/platform.rs `pstore`).
 pub const PSTORE: usize = 0xFD3F_F000;
 pub const PSTORE_ROOM: u32 = 0x20_0000 - 12;
