@@ -221,19 +221,35 @@ const CHUNK_DONT_CARE: u16 = 0xCAC3;
 
 /// One sparse image of a partition of `total_blocks`, carrying `bytes` (whole blocks) at block `at` and nothing elsewhere.
 pub fn sparse(total_blocks: u32, at: u32, bytes: &[u8]) -> Vec<u8> {
-    debug_assert!(bytes.len() % BLOCK == 0);
-    let n = (bytes.len() / BLOCK) as u32;
+    sparse_runs(total_blocks, &[(at, bytes)])
+}
+
+/// The bytes a sparse image of `runs` runs takes beyond the blocks it carries, at most: the header, a raw chunk a run, and a don't-care chunk before each run and after the last.
+pub const fn sparse_overhead(runs: usize) -> usize {
+    28 + 12 * (2 * runs + 1)
+}
+
+/// One sparse image of a partition of `total_blocks`, carrying each run's bytes (whole blocks) raw at its block and don't-care everywhere else, so the bootloader writes the runs and nothing between them.
+/// The runs are in rising order and do not touch or overlap: the caller's to give so, and a run that does not follow the one before it is a bug in the caller, said at once.
+pub fn sparse_runs(total_blocks: u32, runs: &[(u32, &[u8])]) -> Vec<u8> {
     let mut chunks: Vec<(u16, u32, &[u8])> = Vec::new();
-    if at > 0 {
-        chunks.push((CHUNK_DONT_CARE, at, &[]));
+    let mut at = 0u32;
+    for &(start, bytes) in runs {
+        assert!(bytes.len() % BLOCK == 0 && start >= at, "sparse runs: whole blocks, in rising order");
+        let n = (bytes.len() / BLOCK) as u32;
+        if start > at {
+            chunks.push((CHUNK_DONT_CARE, start - at, &[]));
+        }
+        if n > 0 {
+            chunks.push((CHUNK_RAW, n, bytes));
+        }
+        at = start + n;
     }
-    if n > 0 {
-        chunks.push((CHUNK_RAW, n, bytes));
+    assert!(at <= total_blocks, "sparse runs: past the partition's end");
+    if at < total_blocks {
+        chunks.push((CHUNK_DONT_CARE, total_blocks - at, &[]));
     }
-    if at + n < total_blocks {
-        chunks.push((CHUNK_DONT_CARE, total_blocks - at - n, &[]));
-    }
-    let mut out = Vec::with_capacity(28 + 12 * chunks.len() + bytes.len());
+    let mut out = Vec::with_capacity(28 + 12 * chunks.len() + runs.iter().map(|r| r.1.len()).sum::<usize>());
     out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -279,19 +295,40 @@ pub fn pieces(meta: &Metadata, image: &[u8], super_bytes: u64, max: usize) -> Re
     Ok(out)
 }
 
-/// A sparse image read back into the blocks it carries (for the tests, and to check a piece before it is sent).
+/// A sparse image read back into the blocks it carries (for the tests, to check a piece before it is sent, and to read an image file back).
+/// The image may be a file from anywhere, so every length in it is held to the bytes there are.
 pub fn unsparse(img: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, String> {
     if img.len() < 28 || u32at(img, 0) != SPARSE_MAGIC {
         return Err("not a sparse image".into());
     }
+    // WHY: the header is the file's own. PROOF: every chunk below is walked in strides of the sizes this reader knows (a header of 28 bytes, a chunk header of 12, blocks of 4 KiB); an image that says others would be read at the wrong places.
+    if u16at(img, 8) != 28 || u16at(img, 10) != 12 || u32at(img, 12) as usize != BLOCK {
+        return Err("a sparse image of another header or block size".into());
+    }
     let (count, mut p, mut at) = (u32at(img, 20), 28usize, 0u32);
     let mut out = Vec::new();
     for _ in 0..count {
-        let (ty, blocks, size) = (u16at(img, p), u32at(img, p + 4), u32at(img, p + 8) as usize);
-        if ty == CHUNK_RAW {
-            out.push((at, img[p + 12..p + size].to_vec()));
+        // WHY: the chunk's header and size are the file's. PROOF: a header past the end, or a size that is less than a header or reaches past the end, would index outside the image (a panic), and a raw chunk whose bytes are not its blocks would put later bytes at the wrong blocks.
+        if img.len() - p < 12 {
+            return Err("a sparse chunk's header is cut short".into());
         }
-        at += blocks;
+        let (ty, blocks, size) = (u16at(img, p), u32at(img, p + 4), u32at(img, p + 8) as usize);
+        if size < 12 || size > img.len() - p {
+            return Err("a sparse chunk reaches past the image".into());
+        }
+        match ty {
+            CHUNK_RAW => {
+                if (size - 12) as u64 != blocks as u64 * BLOCK as u64 {
+                    return Err("a raw sparse chunk's bytes are not its blocks".into());
+                }
+                out.push((at, img[p + 12..p + size].to_vec()));
+            }
+            CHUNK_DONT_CARE => {}
+            // A fill or a checksum chunk: this writer makes neither, and reading one as don't-care would lose what it writes.
+            _ => return Err(format!("a sparse chunk of a type this reader does not take (G#{ty:X})")),
+        }
+        // WHY: the block counts are the file's. PROOF: their sum is compared with the header's total below, and a sum that wraps 32 bits could pass that comparison with chunks that lie about where they are.
+        at = at.checked_add(blocks).ok_or("the sparse chunks cover more than 2^32 blocks")?;
         p += size;
     }
     if at != u32at(img, 16) || p != img.len() {
@@ -386,6 +423,42 @@ mod tests {
         assert!(m.for_slot('a', "vendor_b", 1 << 24, 1 << 33).is_err());
         assert!(m.with_one_image(&["vendor_a"], (1 << 30) + 4096, 1 << 33).is_err());
         assert!(m.with_one_image(&["vendor_a"], 1 << 24, 1 << 24).is_err());
+    }
+
+    #[test]
+    fn several_runs_in_one_sparse_image() {
+        let (a, b) = (vec![1u8; 2 * BLOCK], vec![2u8; BLOCK]);
+        let img = sparse_runs(100, &[(0, &a), (7, &b), (99, &b)]);
+        assert!(img.len() <= sparse_overhead(3) + 4 * BLOCK);
+        assert_eq!(unsparse(&img).unwrap(), vec![(0, a.clone()), (7, b.clone()), (99, b.clone())]);
+        // One run is the image `sparse` always made.
+        assert_eq!(sparse(100, 7, &b), sparse_runs(100, &[(7, &b)]));
+        // No run at all is one don't-care chunk over the whole partition.
+        assert_eq!(unsparse(&sparse_runs(100, &[])).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn a_malformed_sparse_image_is_refused_not_indexed() {
+        let b = vec![2u8; BLOCK];
+        let img = sparse_runs(100, &[(7, &b)]);
+        // Cut anywhere, it is refused.
+        for cut in [0, 27, 28, 39, 40, 52, 60, img.len() - 13, img.len() - 1] {
+            assert!(unsparse(&img[..cut]).is_err(), "cut at {cut}");
+        }
+        // A chunk size under a header, one past the end, a raw chunk whose bytes are not its blocks, a block size that is not 4 KiB, a fill chunk.
+        let patched = |at: usize, v: u32| {
+            let mut i = img.clone();
+            i[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            unsparse(&i)
+        };
+        assert!(patched(28 + 8, 4).is_err());
+        assert!(patched(40 + 8, u32::MAX).is_err());
+        assert!(patched(40 + 4, 2).is_err());
+        assert!(patched(12, 512).is_err());
+        let mut fill = img.clone();
+        fill[40..42].copy_from_slice(&0xCAC2u16.to_le_bytes());
+        assert!(unsparse(&fill).is_err());
+        assert!(unsparse(&img).is_ok());
     }
 
     #[test]
