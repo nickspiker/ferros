@@ -323,6 +323,7 @@ seed/src/log.rs        lines into the pstore ring, the stage word
 seed/src/board.rs      every board value, one file
 crates/seedcore        the reader: root ring, spine, kernels, furrows (no allocator, host-tested)
 crates/hal ufs.rs      the UFS driver the kernel's cold path uses, linked without its allocator features
+tools/onevault-image   the first vault for the seed to read, as an image for fastboot (a host tool, below)
 ```
 
 0. The bootloader loads the image at G#8008_0000, where the kernel is linked to run. The stub copies the seed to its own link address, G#8408_0000, and runs there with the MMU off, so the kernel can be read straight into the load address.
@@ -385,9 +386,58 @@ G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0FC0, the address at G#
 - `full_init` with the MMU off and data uncached, and how long it and the kernel's read take against the bootloader's watchdog (about 60 s; the seed does not pet it).
 - The S2MPU fence written by the seed, where the kernel's own is written later by the kernel.
 - The root ring's geometry for the Pro (board.rs has the engine's smallest; ONE-VAULT.md open item 7).
-- An odd partition length (the Pro's is odd): the last block belongs to neither half, and whatever writes the vault must halve it the same way.
-- Nothing on a device writes a vault this seed reads: the genesis writer, the kernel opening the one vault with `open_migrating`, and the kernel stored into it are all unbuilt (ONE-VAULT.md).
+- An odd partition length (the Pro's is odd): the last block belongs to neither half. The halving is one function (crates/seedcore `half_blocks`, `half_first`) that the seed and the image tool below both call.
+- Nothing on a device writes a vault this seed reads: the kernel opening the one vault with `open_migrating` and storing a kernel into it are unbuilt (ONE-VAULT.md). The first vault comes from the host, as an image (below).
 - The kernel started by the seed instead of the hv or ABL: it finds the UFS link up and fenced, which its cold path has not met.
+
+### The first vault for the seed to read
+
+`tools/onevault-image` (`ferros-onevault-image`), built 2026-12-10, host only, not run against a device. A development bring-up tool for step 3 of the order below, for an unlocked development device. It is not the installer's genesis: who writes the first genesis on a production install is still open (ONE-VAULT.md "Open, the owner's", item 14).
+
+What it does:
+
+0. Halves the partition with the seed's own function (an odd length rounded down, the last block in neither half).
+1. Runs the engine itself (manifestus `Vault::open_migrating` on a mirror of two devices in RAM, then `store_kernel`, `activate_kernel` and, where asked, `prove_kernel`). The root ring's geometry is the seed's board value (seed/src/board.rs `ROOT_GEOMETRY`, the file itself compiled into the tool); the spine ring is 2^8 entries unless told otherwise; the residency defaults to 2^11 rotations, a placeholder until the owner gives the Pro's (ONE-VAULT.md open item 6).
+2. Writes an Android sparse image covering the whole partition: every block the engine wrote is a raw chunk at its place, the blocks it erased as raw zeros (an older layout's bytes left in a ring slot would be read as a damaged entry), and everything else is don't-care, so the flash touches the named blocks and no others. An image larger than `--max-download` is cut into several files.
+3. Reads the image back over a partition of random bytes, standing for whatever was there, runs the seed's reader (`ferros_seedcore::boot`) on it for both states of the try-once mark, and writes no file unless a kernel starts.
+
+The commands, on the host, with the device in fastboot:
+
+```
+fastboot getvar partition-size:ferros
+    (bytes, in hex; the block count is that over 4096: G#1FFFFFB000 bytes is 33554427 blocks)
+ferros-mkimg sign-kernel ferros_kernel --key <development key> -o kernel.signed
+ferros-onevault-image make --blocks 33554427 --signed kernel.signed --pubkey <ferros.pub> -o onevault.img
+fastboot flash ferros onevault.img
+ferros-onevault-image check onevault.img --blocks 33554427 --pubkey <ferros.pub>
+```
+
+`--pubkey` is the 32 bytes the seed is built with: with it the signatures are checked as the seed checks them, without it the read back checks none and says so. A kernel may also be given as `--kernel <flat image> --sig <64 bytes>`. The cases of the seed's choice: `--proven` marks the kernel proven; `--before-signed <package>` (or `--before` with `--before-sig`) stores a second kernel first and proves it, so it is "the one before", and the active one is then left unproven or, with `--proven`, proven. `check` reads any such image back and prints what the seed would start: which kernel, its hash and size, the root and spine generations.
+
+What a default image writes, for one kernel of 6,884,560 bytes on a partition of 33554427 blocks (each half 16777213 blocks, block 33554426 in neither):
+
+```
+half 0   bytes G#0 to G#102000                 the root ring (2 blocks) and the spine's residence (256 blocks)
+         bytes G#202000 to G#8DD000            the kernel's furrows, its leaf, the index (1755 blocks)
+half 1   bytes G#FFFFFD000 to G#10000FF000     the same blocks of the second half
+         bytes G#10001FF000 to G#10008DA000
+```
+
+16,490,496 bytes in all. The 256 blocks between the two runs of each half are the residence reserved for the spine's next move, which nothing has written yet. The tool prints these ranges for the image it makes.
+
+The older layout is still what today's development kernel writes (ONE-VAULT.md section 0), so the tool holds each written range against it and refuses to make the image, unless `--force`, where a range lies inside a region that kernel still writes:
+
+```
+bytes G#0 to G#100000                the old ferros_vault file (256 blocks): only a Linux handoff build opens it (kernel/src/shim.rs); not refused
+bytes G#40000000 to G#44000000       the old text log (kernel/src/flashlog.rs OLD_OFFSET, OLD_BLOCKS)
+bytes G#44000000 to G#4C000000       the flash log's ring, two copies (flashlog.rs OFFSET, HALF)
+bytes G#80000000 to G#A0000000       the kernel's own vault, two regions (kernel/src/kvault.rs MIRROR_OFFSET, REGION_BLOCKS)
+bytes G#100000000 to G#500000000     the vault process's window (kernel/src/process.rs WINDOWS `vault`)
+bytes G#600000000 to G#1200000000    the clips window (process.rs CLIPS_OFFSET, CLIPS_BLOCKS)
+bytes G#1200000000 to G#1A00000000   the rawbench window, development builds (process.rs RAWBENCH_OFFSET)
+```
+
+Half 0's blocks lie in the old ferros_vault file's place and nowhere else. **Half 1 begins at the partition's middle, which on both boards is inside the clips window** (64 GiB in on the Pro, 38.8 GiB in on akita; the window is 24 GiB to 72 GiB): the image is refused there without `--force`. With `--force` the image is made, and two things follow while the older layout's kernel still runs on the device: a RAW clip whose extent reaches the middle of the partition writes over half 1 of this vault (the seed then reads half 0 alone), and a clip already lying there loses the blocks the image writes. Neither touches the flash log, the kernel's vault or the vault process's window.
 
 ### The order to prove it on the Pro
 
@@ -396,7 +446,7 @@ A development device, unlocked, with the hv gate kept in keys/husky/images to go
 0. **The image is entered.** Expect G#5EED_00F3 and the line "no root entry on either half" (the partition holds no such vault yet). Nothing at all, with the stage word unchanged: ABL did not enter the image; pad it. G#5EED_00E0 and no further: the copy or the link address. G#5EED_DEAD: a fault; the two words name it.
 1. **The self-check**, with a seed signed by a development key. G#5EED_00F1 means the signed range and the copied range disagree.
 2. **The flash.** G#5EED_00F2 with the failed step: fence, link (the `full_init` step and NOP status), block 0, the table, the partition. A reset with the stage at 2 and no line: the watchdog, the link too slow uncached.
-3. **A vault to read**: a genesis and a signed kernel stored and activated on the ferros partition's two halves, by a tool not yet written. Expect stage 4, then 5.
+3. **A vault to read**: a genesis and a signed kernel stored and activated on the ferros partition's two halves, flashed as an image from `ferros-onevault-image` ("The first vault for the seed to read", below). Expect stage 4, then 5.
 4. **The kernel runs** from the seed's jump. Stage 5 and no kernel line: the kernel's entry after a seed (the link already up, the fence already written).
 5. **The failures**, each made on purpose: a kernel block spoiled on half 0 (the line "bad on half 0, served by half 1"), on both (the kernel before starts), an unsigned kernel (F3, "NOT SIGNED BY THE EXPECTED KEY").
 6. Both slots, then the restart path and the try-once mark once they are designed.

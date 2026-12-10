@@ -1,0 +1,26 @@
+[package]
+name = "ferros-onevault-image"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "A development bring-up tool for the seed's proof (docs/SEED.md): the first one-vault contents of a device's ferros partition, made by the engine itself over the two halves the seed reads, as an Android sparse image fastboot writes, and read back the way the seed will see it"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferros-onevault-image"
+path = "src/main.rs"
+
+[dependencies]
+# The engine writes every block of the image: nothing here encodes a root entry, a spine entry or a furrow.
+manifestus = { path = "../../../manifestus" }
+# A kernel's signature as the spine entry carries it (`ge`), and the clock a commit is stamped with.
+vsf = { path = "../../../vsf" }
+# The seed's own reader: the halving, the geometry, and the read back that says what the seed would start.
+ferros_seedcore = { path = "../../crates/seedcore" }
+# The sparse image's writer and reader, the ones the installer sends super with (superimg.rs). No features: no USB.
+ferros-flash = { path = "../flash", default-features = false }
+blake3 = "1"
+# The signature checked before an image is made, when the caller gives the public key the seed pins.
+ed25519-compact = "2"

@@ -21,6 +21,7 @@ members = [
     "crates/seedcore",
     "seed",
     "tools/mkimg",
+    "tools/onevault-image",
     "tools/ferros-bridge",
     "tools/ferros-link",
     "tools/ferros-send",

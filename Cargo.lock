@@ -902,6 +902,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros-onevault-image"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "ed25519-compact",
+ "ferros-flash",
+ "ferros_seedcore",
+ "manifestus",
+ "vsf 0.11.2",
+]
+
+[[package]]
 name = "ferros-payload-ahau"
 version = "0.1.0"
 dependencies = [
