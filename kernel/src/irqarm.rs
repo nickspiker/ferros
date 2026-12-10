@@ -47,6 +47,11 @@ pub fn arm(slot: usize, intid: u32, base: usize, ops: &[Op], epoch: u64) {
         c.store(0, Ordering::Relaxed);
     }
     runs_reset(None);
+    // The kernel lock's longest hold and wait are since this arm, and the line a close for no frame says is owed once more (`late_say`).
+    for a in SPAN_HOLD.iter().chain(SPAN_WAIT.iter()) {
+        a.store(0, Ordering::Relaxed);
+    }
+    SAID[slot].store(false, Ordering::Relaxed);
 }
 
 /// Line `slot` (INTID `intid`) disarmed: the byte first, so `.Lirq` stops calling, then the program.
@@ -102,6 +107,84 @@ static STOP: [[AtomicU64; 4]; STOPS] = [const { [const { AtomicU64::new(0) }; 4]
 static LAST_ACT: [AtomicU64; LINES] = [const { AtomicU64::new(0) }; LINES];
 static GAP_MOST: [AtomicU64; LINES] = [const { AtomicU64::new(0) }; LINES];
 static GAP_HIST: [[AtomicU64; 16]; LINES] = [const { [const { AtomicU64::new(0) }; 16] }; LINES];
+/// Per slot, for the line said at a close for no frame (`late_say`): the counter at its first acted run since the arm, and the last gap between acted runs (ticks).
+static FIRST_ACT: [AtomicU64; LINES] = [const { AtomicU64::new(0) }; LINES];
+static GAP_LAST: [AtomicU64; LINES] = [const { AtomicU64::new(0) }; LINES];
+/// Per core (MPIDR Aff1), its last waits and holds of the locks, each a start (the counter) and a length (ticks), written by process.rs `lock`, `unlock` and `Rank`: [0] to [3] its last wait for the kernel lock with the holder it waited behind (its site, its `devsched::WHAT`), [4] and [5] its last hold of the kernel lock, then four words a storage lock in rank order (rank 1 to 5): its last wait for it and its last hold of it.
+/// Why (2026-12-10, the Pro's production release): a camera stream died on LATE_CONFIG during a large vault save, its interrupt most likely taken late, and nothing kept said whether its core was waiting for the kernel lock, writing a flash log line, waiting for the UFS, or at EL0.
+/// What it costs: four stores a contended take of the kernel lock (the path that already reads the counter twice), two stores an unlock, two stores a contended take of a storage lock and two a give; the uncontended takes store nothing.
+const CORE_LOCK_W: usize = 6 + 4 * 5;
+static CORE_LOCK: [[AtomicU64; CORE_LOCK_W]; 16] = [const { [const { AtomicU64::new(0) }; CORE_LOCK_W] }; 16];
+/// The kernel lock since the last arm: the longest hold [ticks, site, what], and the longest wait [ticks, core, the holder's site, its what].
+/// Both are written by the core that holds the lock (the hold at its unlock before the lock is free, the wait once its ticket is served), so two never race; an arm's zeroing may lose to one of them, which then says a hold from just before the arm.
+/// What it costs: one load and one compare an unlock and a contended take, three or four stores when it is the longest so far.
+static SPAN_HOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SPAN_WAIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Per slot, the run that ended its longest gap between acted runs: [0] the counter at that run, [1] at the acted run before it, [2] the gap before that one (ticks, 0 none), [3] the core that took it; then that core's last crumbs as they stood (platform.rs `CORE_CRUMBS`, the last one written before the interrupt was taken) and its `CORE_LOCK`.
+/// `LATE_SEQ` counts round each write (odd while one is under way), so the reader can say a record that moved under it.
+/// What it costs: one swap every acted run (`GAP_LAST`), and at a run whose gap is the longest so far, 4 + `CORE_CRUMBS`' 17 + `CORE_LOCK`'s 26 loads and stores (a stream's first few runs, then only a run later than every one before it).
+const LATE_W: usize = 4 + 2 * crate::platform::CORE_CRUMB_N + 1 + CORE_LOCK_W;
+static LATE: [[AtomicU64; LATE_W]; LINES] = [const { [const { AtomicU64::new(0) }; LATE_W] }; LINES];
+static LATE_SEQ: [AtomicU32; LINES] = [const { AtomicU32::new(0) }; LINES];
+/// Per slot, whether `late_say` has said its line since the arm: once a stream.
+static SAID: [AtomicBool; LINES] = [const { AtomicBool::new(false) }; LINES];
+
+/// This core waited `waited` ticks from `t0` for the kernel lock, behind the hold at `site` doing `what` (process.rs `lock`, its ticket served: the lock is this core's now).
+pub fn lock_waited(core: usize, t0: u64, waited: u64, site: u64, what: u64) {
+    // `core` is process.rs `core()`, four bits of MPIDR: under 16.
+    let c = &CORE_LOCK[core];
+    for (a, v) in c.iter().zip([t0, waited, site, what]) {
+        a.store(v, Ordering::Relaxed);
+    }
+    if waited > SPAN_WAIT[0].load(Ordering::Relaxed) {
+        for (a, v) in SPAN_WAIT.iter().zip([waited, core as u64, site, what]) {
+            a.store(v, Ordering::Relaxed);
+        }
+    }
+}
+/// This core held the kernel lock `held` ticks from `at` (process.rs `unlock`, still holding it). True when it is the longest since the last arm: the caller then names it (`lock_longest`).
+pub fn lock_held(core: usize, at: u64, held: u64) -> bool {
+    let c = &CORE_LOCK[core];
+    c[4].store(at, Ordering::Relaxed);
+    c[5].store(held, Ordering::Relaxed);
+    held > SPAN_HOLD[0].load(Ordering::Relaxed)
+}
+/// The longest hold since the last arm, named (process.rs `unlock`, after `lock_held` said so).
+pub fn lock_longest(held: u64, site: u64, what: u64) {
+    for (a, v) in SPAN_HOLD.iter().zip([held, site, what]) {
+        a.store(v, Ordering::Relaxed);
+    }
+}
+/// This core waited `waited` ticks from `t0` for the storage lock of `rank` (process.rs `Rank::take`).
+pub fn rank_waited(core: usize, rank: u32, t0: u64, waited: u64) {
+    // `rank` is one of process.rs `RANKED`'s, 1 to 5, the only `Rank`s there are: the four words at 6 + 4 * (rank - 1) are inside `CORE_LOCK_W`.
+    let c = &CORE_LOCK[core];
+    let k = 2 + 4 * rank as usize;
+    c[k].store(t0, Ordering::Relaxed);
+    c[k + 1].store(waited, Ordering::Relaxed);
+}
+/// This core held the storage lock of `rank` for `held` ticks from `at` (process.rs `Rank::give`).
+pub fn rank_held(core: usize, rank: u32, at: u64, held: u64) {
+    let c = &CORE_LOCK[core];
+    let k = 2 + 4 * rank as usize;
+    c[k + 2].store(at, Ordering::Relaxed);
+    c[k + 3].store(held, Ordering::Relaxed);
+}
+
+/// The run at `t` ended slot's longest gap so far (the acted run before it at `last`, the gap before that `before`): kept with what its core was doing (`LATE`).
+fn late_keep(slot: usize, t: u64, last: u64, before: u64) {
+    let core = crate::process::core();
+    let l = &LATE[slot];
+    LATE_SEQ[slot].fetch_add(1, Ordering::AcqRel);
+    for (a, v) in l.iter().zip([t, last, before, core as u64]) {
+        a.store(v, Ordering::Relaxed);
+    }
+    for (a, b) in l[4..].iter().zip(crate::platform::CORE_CRUMBS[core].iter().chain(CORE_LOCK[core].iter())) {
+        a.store(b.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    LATE_SEQ[slot].fetch_add(1, Ordering::Release);
+}
+
 /// `diag "irqs freeze <us>"` (0 off): `RUN` stops taking entries half its length after the first gap between acted runs longer than this, so the runs around the first late one stay to be read. `FROZEN` holds that run's number plus one (0 none yet).
 pub static FREEZE_US: AtomicU64 = AtomicU64::new(0);
 static FROZEN: AtomicU64 = AtomicU64::new(0);
@@ -219,7 +302,12 @@ pub extern "C" fn ferros_irq_armed(intid: u64) -> u64 {
     let last = LAST_ACT[slot].swap(t, Ordering::Relaxed);
     if last != 0 {
         let us = (t - last) * 1_000_000 / crate::platform::cntfrq();
-        GAP_MOST[slot].fetch_max(us, Ordering::Relaxed);
+        let most = GAP_MOST[slot].fetch_max(us, Ordering::Relaxed);
+        let before = GAP_LAST[slot].swap(t - last, Ordering::Relaxed);
+        // The longest gap so far: this run and what its core was doing, kept for the line a close for no frame says (`late_say`).
+        if us > most {
+            late_keep(slot, t, last, before);
+        }
         // WHY the min: the histogram has 2^4 bins, a gap of 2^15 us or more lands in the last.
         GAP_HIST[slot][((64 - us.leading_zeros()) as usize).min(15)].fetch_add(1, Ordering::Relaxed);
         let f = FREEZE_US.load(Ordering::Relaxed);
@@ -230,6 +318,8 @@ pub extern "C" fn ferros_irq_armed(intid: u64) -> u64 {
             snapshot(t);
             crate::devsched::FROZEN.store(true, Ordering::Relaxed);
         }
+    } else {
+        FIRST_ACT[slot].store(t, Ordering::Relaxed);
     }
     // WHY the min: as above. An acted run that leaves the line open records end G#40.
     record(t, slot, (open as u32) << 6, &vals, nv.min(4));
@@ -320,6 +410,9 @@ fn runs_reset(slot: Option<usize>) {
         for h in GAP_HIST[s].iter() {
             h.store(0, Ordering::Relaxed);
         }
+        FIRST_ACT[s].store(0, Ordering::Relaxed);
+        GAP_LAST[s].store(0, Ordering::Relaxed);
+        LATE[s][0].store(0, Ordering::Relaxed);
     }
 }
 pub fn runs_reset_all() {
@@ -351,4 +444,90 @@ pub fn report(out: &mut alloc::vec::Vec<u8>) {
         out.extend_from_slice(b" none armed");
     }
     out.push(b'\n');
+}
+
+/// SYS_IRQ_ARM's say form (process.rs: x3 all ones, x2 the frame period the driver expects in us): one kept line for line `slot`, once an arm, said by the camera driver when it closes a stream for no frame.
+/// Why (2026-12-10, the Pro's production release, which has no `diag`): a stream died on LATE_CONFIG during a large vault save, the interrupt most likely taken late, and the kept lines could not tell a core spinning for the kernel lock with its interrupts masked from one writing a flash log line behind the UFS lock or one at EL0 with its interrupts open.
+/// What it says: the runs since the arm; the longest gap between acted runs against the driver's period (a gap at the period says no interrupt was taken late), the gap before it, the mean and the last; the core that took that run and its last crumbs as the interrupt found them (platform.rs `crumb`: the low byte G#90 + n entering syscall n, G#70 + n leaving it, so a leave a few us before the take is a trap that held the interrupt off, and its enter says for how long; a last crumb long before the take is a core at EL0 or idle with its interrupts open); that core's last wait for and hold of the kernel lock and of each storage lock when they ended inside the gap; and the kernel lock's longest hold and wait on any core since the arm.
+/// Each of those is the core's last of its kind, not every one in the gap.
+/// Under the kernel lock (a syscall's), so the line is written once this core lets it go (flashlog.rs `DEFERRED`).
+pub fn late_say(slot: usize, period_us: u64) {
+    if SAID[slot].swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let f = crate::platform::cntfrq();
+    let us = |t: u64| t * 1_000_000 / f;
+    let c = &COUNTS[slot];
+    // `slot` is the line's index in process.rs `IRQS` (the capability's `Object::Irq`).
+    let line = &crate::process::IRQS[slot];
+    let mut s = alloc::format!("armed line {} (INTID A#{}) at a close for no frame: A#{} acted, A#{} stopped by a test, A#{} left mid-arm since its arm; ", line.name, line.intid, c[1].load(Ordering::Relaxed), c[2].load(Ordering::Relaxed), c[3].load(Ordering::Relaxed));
+    let gaps: u64 = GAP_HIST[slot].iter().map(|h| h.load(Ordering::Relaxed)).sum();
+    let seq = LATE_SEQ[slot].load(Ordering::Acquire);
+    let w: [u64; LATE_W] = core::array::from_fn(|k| LATE[slot][k].load(Ordering::Relaxed));
+    let moved = seq & 1 != 0 || LATE_SEQ[slot].load(Ordering::Acquire) != seq;
+    if gaps == 0 || w[0] == 0 {
+        s.push_str("fewer than two acted runs, so no gap between them");
+    } else {
+        let (t, last, before, core) = (w[0], w[1], w[2], w[3]);
+        // Signed: a stamp read on another core is not ordered against this run's.
+        let ago = |x: u64| (t as i64 - x as i64) * 1_000_000 / f as i64;
+        let gap = us(t - last);
+        let against = if period_us == 0 {
+            alloc::string::String::from("no period given")
+        } else if gap >= period_us {
+            alloc::format!("the driver's period A#{period_us} us, A#{} us over", gap - period_us)
+        } else {
+            alloc::format!("the driver's period A#{period_us} us, A#{} us under", period_us - gap)
+        };
+        // The mean of the gaps: the first acted run to the last over their count (not zero here).
+        let mean = us(LAST_ACT[slot].load(Ordering::Relaxed) - FIRST_ACT[slot].load(Ordering::Relaxed)) / gaps;
+        s.push_str(&alloc::format!("acted to acted A#{gap} us the longest against {against} (the gap before it A#{} us, the mean of A#{gaps} gaps A#{mean} us, the last gap A#{} us); that run was A#{} us before this line, on core A#{core}; the core's crumbs as the interrupt found it, oldest first (crumb@us before):", us(before), us(GAP_LAST[slot].load(Ordering::Relaxed)), us(crate::platform::cntpct() - t)));
+        let n = crate::platform::CORE_CRUMB_N;
+        let cr = &w[4..4 + 2 * n + 1];
+        let at = cr[2 * n] as usize;
+        for j in 0..n {
+            let i = (at + j) & (n - 1);
+            if cr[2 * i + 1] != 0 {
+                s.push_str(&alloc::format!(" G#{:X}@{}", cr[2 * i], ago(cr[2 * i + 1])));
+            }
+        }
+        // The core's last wait and hold of each lock, those that ended after the acted run before this one (inside the gap).
+        let lk = &w[4 + 2 * n + 1..];
+        let inside = |start: u64, len: u64| start != 0 && start + len > last;
+        let mut any = false;
+        let mut item = |s: &mut alloc::string::String, text: alloc::string::String| {
+            s.push_str(if any { ", " } else { "; in the gap that core " });
+            s.push_str(&text);
+            any = true;
+        };
+        if inside(lk[0], lk[1]) {
+            item(&mut s, alloc::format!("waited A#{} us for the kernel lock until A#{} us before, behind {}", us(lk[1]), ago(lk[0] + lk[1]), crate::devsched::what_text(lk[3], lk[2])));
+        }
+        if inside(lk[4], lk[5]) {
+            item(&mut s, alloc::format!("held the kernel lock A#{} us until A#{} us before", us(lk[5]), ago(lk[4] + lk[5])));
+        }
+        for r in crate::process::RANKED {
+            let k = 2 + 4 * r.rank() as usize;
+            if inside(lk[k], lk[k + 1]) {
+                item(&mut s, alloc::format!("waited A#{} us for the {} lock until A#{} us before", us(lk[k + 1]), r.name, ago(lk[k] + lk[k + 1])));
+            }
+            if inside(lk[k + 2], lk[k + 3]) {
+                item(&mut s, alloc::format!("held the {} lock A#{} us until A#{} us before", r.name, us(lk[k + 3]), ago(lk[k + 2] + lk[k + 3])));
+            }
+        }
+        if !any {
+            s.push_str("; in the gap that core's last wait or hold of no lock ended");
+        }
+        if moved {
+            s.push_str(" (the record was being rewritten as it was read)");
+        }
+    }
+    let (h, wt) = (&SPAN_HOLD, &SPAN_WAIT);
+    s.push_str(&alloc::format!("; the kernel lock since the arm: the longest hold A#{} us by {}", us(h[0].load(Ordering::Relaxed)), crate::devsched::what_text(h[2].load(Ordering::Relaxed), h[1].load(Ordering::Relaxed))));
+    if wt[0].load(Ordering::Relaxed) != 0 {
+        s.push_str(&alloc::format!(", the longest wait A#{} us on core A#{} behind {}", us(wt[0].load(Ordering::Relaxed)), wt[1].load(Ordering::Relaxed), crate::devsched::what_text(wt[3].load(Ordering::Relaxed), wt[2].load(Ordering::Relaxed))));
+    } else {
+        s.push_str(", no wait for it");
+    }
+    crate::flashlog::line(&s);
 }

@@ -2735,6 +2735,10 @@ static WORDS_TEST: AtomicU64 = AtomicU64::new(0);
 fn late(g: u64) {
     STOPPED.store(1, Ordering::Relaxed);
     say!(g, "camera: no frame in A#{} ms (A#{} so far; A#{} answers, A#{} on the line; image status bits seen G#{:X}; ring frames unseen A#{}); closing\n", late_us() / 1000, FRAMES.load(Ordering::Relaxed), ANSWERED.load(Ordering::Relaxed), ON_LINE.load(Ordering::Relaxed), IMG_SEEN.load(Ordering::Relaxed), UNSEEN.load(Ordering::Relaxed));
+    // The kernel says what it measured on the front end's line since the arm, one kept line (kernel irqarm.rs `late_say`): the longest gap between the interrupts it took against this frame period, and what the core that took that one was doing. A kernel from before the form refuses it, and nothing is said.
+    if ARMED.load(Ordering::Relaxed) != 0 {
+        ferros_sys::irq_arm_say(cap(g, S_IRQ), cap(g, S_FE), PERIOD_NS.load(Ordering::Relaxed) / 1000);
+    }
 }
 
 /// The camera's CSI link as it stands, said: at a stream that stopped (`late`) and at every close, so a run says which channels the sensor sent (frame starts per channel at +G#24) and whether the link took them whole (+G#14: G#20 ERR_CRC_PH).

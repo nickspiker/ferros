@@ -111,6 +111,8 @@ fn lock() {
         let waited = crate::platform::cntpct() - t0;
         w[0].fetch_add(1, Ordering::Relaxed);
         w[1].fetch_add(waited, Ordering::Relaxed);
+        // This core's last wait, and the longest since an armed line's arm (irqarm.rs `CORE_LOCK`, `SPAN_WAIT`: the line a camera's close for no frame says).
+        crate::irqarm::lock_waited(core(), t0, waited, by.0, by.1);
         // A thread running for its device's interrupt waited: the part of a device's deadline the lock took, and behind whom.
         if ON_IRQ[core()].load(Ordering::Relaxed) {
             crate::devsched::irq_lock_wait(waited, by.0, by.1);
@@ -132,6 +134,10 @@ fn unlock() {
     if held > LOCK_HOLD_MAX.load(Relaxed) {
         LOCK_HOLD_MAX.store(held, Relaxed);
         LOCK_HOLD_SITE.store(LOCK_SITE.load(Relaxed), Relaxed);
+    }
+    // This core's last hold, and the longest since an armed line's arm (irqarm.rs `CORE_LOCK`, `SPAN_HOLD`).
+    if crate::irqarm::lock_held(core(), LOCK_AT.load(Relaxed), held) {
+        crate::irqarm::lock_longest(held, LOCK_SITE.load(Relaxed), crate::devsched::WHAT.load(Relaxed));
     }
     // Every hold past 1/128 s, the last LONG_HOLDS of them: when (the counter at the take), how long, from where (`diag`'s lock lines).
     if held > crate::platform::cntfrq() >> 7 {
@@ -247,8 +253,10 @@ impl Rank {
                     crate::platform::stall_check();
                 }
             }
+            let waited = crate::platform::cntpct() - t0;
+            // This core's last wait for this lock (irqarm.rs `CORE_LOCK`).
+            crate::irqarm::rank_waited(c, self.rank, t0, waited);
             if HOLDER.load(Relaxed) == c + 1 {
-                let waited = crate::platform::cntpct() - t0;
                 let w = &self.kernel_waits;
                 w[0].fetch_add(1, Relaxed);
                 w[1].fetch_add(waited, Relaxed);
@@ -272,6 +280,8 @@ impl Rank {
             self.max.store(held, Relaxed);
             self.max_site.store(self.site.load(Relaxed), Relaxed);
         }
+        // This core's last hold of this lock (irqarm.rs `CORE_LOCK`).
+        crate::irqarm::rank_held(core(), self.rank, self.at.load(Relaxed), held);
         RANKS[core()].fetch_and(!(1 << self.rank), Relaxed);
         self.holder.store(0, Relaxed);
         self.word.store(false, Release);
@@ -7217,6 +7227,11 @@ fn el0_trap(f: &mut Frame) -> u64 {
             let line = p.lookup(&lt).map(|i| p.cspace[i].object);
             let hw = p.lookup(&ht).map(|i| p.cspace[i].object);
             f.x[0] = match (line, hw) {
+                // The say form (x3 all ones, never a program's length; x2 the frame period the driver expects, us): the line's record since its arm as one kept line, once an arm (irqarm.rs `late_say`). Nothing is armed, disarmed or read from the caller.
+                (Some(Object::Irq(i)), _) if f.x[3] == u64::MAX => {
+                    crate::irqarm::late_say(i, f.x[2]);
+                    0
+                }
                 (Some(Object::Irq(i)), _) if f.x[3] == 0 => {
                     crate::irqarm::disarm(i, IRQS[i].intid);
                     0

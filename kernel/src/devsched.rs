@@ -120,7 +120,7 @@ fn site_text(w: u64) -> alloc::string::String {
 }
 
 /// A hold's "what" as text: the syscall, its x1's low byte and the thread's name, or the site alone.
-fn what_text(what: u64, site: u64) -> alloc::string::String {
+pub fn what_text(what: u64, site: u64) -> alloc::string::String {
     if what >> 63 != 0 {
         alloc::format!("syscall {} (A#{}, x1 G#{:X}) by {}", nr_name(what & 0xFF), what & 0xFF, what >> 8 & 0xFF, alloc::string::String::from_utf8_lossy(&crate::process::thread_name_of((what >> 16 & 0xFFFF) as usize)))
     } else {

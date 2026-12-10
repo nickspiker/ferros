@@ -3150,6 +3150,11 @@ pub fn irq_arm(line: u64, hw: u64, program: &[u8]) -> u64 {
     svc(nr::IRQ_ARM, line, hw, off(program.as_ptr()), program.len() as u64, 0)
 }
 
+/// The line's record since its arm said by the kernel as one kept line, once an arm (kernel irqarm.rs `late_say`): a driver closing its stream for no frame, with the frame period it expected in us. A kernel from before the form refuses it (a length past any program's).
+pub fn irq_arm_say(line: u64, hw: u64, period_us: u64) -> u64 {
+    svc(nr::IRQ_ARM, line, hw, period_us, u64::MAX, 0)
+}
+
 /// The cores this thread may run on from now (`CORES_*`; 0 = the workers). Threads it spawns later inherit it.
 pub fn pin(mask: u64) -> u64 {
     svc(nr::PIN, mask, 0, 0, 0, 0)
