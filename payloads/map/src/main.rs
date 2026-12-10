@@ -1355,6 +1355,8 @@ enum Choice {
     DeckSync,
     /// The Fleet page's device remote control checkbox (docs/FLEET-SESSION.md "Device remote control, the switch"): the value it would have after the tap. Either way is an approve on the attest screen.
     RemoteControl(bool),
+    /// The Fleet page's "admit none" under the computers admitted to stow with no tap (docs/KISTS.md "A signed offer"): an approve on the attest screen (ahau_core::approve::HOST_OFF), which forgets them all.
+    HostOff,
     /// A link on Connections: its own page (LINKS order).
     Link(u8),
     /// A radio's page: its switch, as its console circle's tap (preference 15).
@@ -4973,6 +4975,40 @@ impl Map {
                     mark(self, b, &mut y, 50, tr(Msg::RemoteControl), control, Some(Choice::RemoteControl(!control)));
                     notes(b, &mut y, tr(Msg::RemoteControlNote));
                 }
+                // The computers admitted to stow with no tap (docs/KISTS.md "A signed offer"; the owner, 2026-12-09: "get that tap to stow thing gone so you can do it without me"): each by its name, its number (the one the attest screen showed when it was admitted) and when.
+                // Nothing here admits one: that is asked from the computer itself and approved on the attest screen. The row under them asks for the approve that forgets them all (ahau_core::approve::HOST_OFF), and the kernel applies it once the attest settles.
+                // Shown whenever any is admitted, so they can always be forgotten; the kernel's records are read whole (asked again with the room it names, since one may be admitted between the two calls).
+                let mut admitted: Vec<u8> = Vec::new();
+                loop {
+                    let whole = ferros_sys::approve::hosts(cap(self.grants, S_SETTINGS), &mut admitted);
+                    if whole == admitted.len() {
+                        break;
+                    }
+                    admitted.resize(whole, 0);
+                }
+                if !admitted.is_empty() {
+                    split(b, &mut y);
+                    row(self, b, &mut y, small, white(), tr(Msg::HostStow), None);
+                    let f = ferros_sys::numbers(Style::Glyphs);
+                    let mut at = 0;
+                    // The records are the kernel's own, whole (the loop above): [key 32][admitted i64 LE][name length u8][name], so every index below is inside them.
+                    while at < admitted.len() {
+                        let key: [u8; 32] = admitted[at..at + 32].try_into().unwrap();
+                        let when_at = i64::from_le_bytes(admitted[at + 32..at + 40].try_into().unwrap());
+                        let n = admitted[at + 40] as usize;
+                        // The kernel admits a name of printing ASCII only (ferros_kist::host::name_ok), so it is always text.
+                        let name = core::str::from_utf8(&admitted[at + 41..at + 41 + n]).unwrap();
+                        at += 41 + n;
+                        let mut number = Line::new();
+                        let _ = ahau_core::approve::host_words(ahau_core::approve::host_arg(&key), &mut number);
+                        let mut when = Line::new();
+                        // Eagle time to the wall clock in the zone, for the eye only.
+                        let _ = ferros_sys::date_time(&mut when, f, when_at, ferros_sys::zone());
+                        rows(self, b, &mut y, small, grey(), say(Say::HostAdmitted { name, number: number.as_str(), when: when.as_str() }).as_str());
+                    }
+                    button(self, b, &mut y, tr(Msg::HostStowOff), false, Some(Choice::HostOff));
+                    notes(b, &mut y, tr(Msg::HostStowNote));
+                }
                 // Adding a device, and approving a sibling's departure (fgtw::sponsor, through payloads/fgtw ops 8-15): a member of the fleet only, a card under the members'.
                 split(b, &mut y);
                 if f.state == Some(3) {
@@ -7886,6 +7922,7 @@ impl Map {
                     }
                     // Device remote control: an approve on the attest screen either way (the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways"); the approve's screen comes up over this page, nothing locked, and the kernel applies it once the attest settles.
                     Some(Choice::RemoteControl(on)) => self.approve_ask(if on { ahau_core::approve::REMOTE_CONTROL_ON } else { ahau_core::approve::REMOTE_CONTROL_OFF }, 0),
+                    Some(Choice::HostOff) => self.approve_ask(ahau_core::approve::HOST_OFF, 0),
                     Some(Choice::DeckSync) => {
                         let on = self.fleet.deck.is_some_and(|h| h.0);
                         self.fleet.add_op(cap(self.grants, S_FGTW), &[18, !on as u8]);

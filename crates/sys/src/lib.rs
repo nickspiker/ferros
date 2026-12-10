@@ -4130,6 +4130,16 @@ pub mod approve {
         svc(nr::UNLOCK, cap, 32, 0, 0, 0) == 1
     }
 
+    /// The computers admitted to stow with no tap (SYS_UNLOCK op 34, the Settings or the Unlock right; docs/KISTS.md "A signed offer"), for the Fleet page: their records into `into`, a record a computer, [key 32][admitted i64 LE, Eagle oscillations][name length u8][name].
+    /// The records' whole length comes back, and only what `into` holds is written: a caller with too little room asks again with that much (the kernel sets no ceiling on how many are admitted).
+    /// Zero from a kernel before 2026-12-09, which has no such op, and without the right: read as none admitted.
+    /// Nothing here writes the list: a computer is admitted by an approve the kernel asks for itself, and all are forgotten by `ask` with ahau_core::approve::HOST_OFF.
+    pub fn hosts(cap: u64, into: &mut [u8]) -> usize {
+        let n = svc(nr::UNLOCK, cap, 34, into.as_mut_ptr() as u64, into.len() as u64, 0);
+        // A refusal (no right) and an older kernel (no such op) answer NOTHING or all ones, never a length: no records.
+        if n >= crate::NOTHING { 0 } else { n as usize }
+    }
+
     /// What became of an approval asked for (`take`).
     pub enum Taken {
         /// Approved: the word, now this caller's to carry out.
