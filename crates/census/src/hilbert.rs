@@ -80,6 +80,17 @@ impl Layout {
         }
         (full * self.width(0) as u64 + rows) << sub
     }
+    /// How fine a picture drawn one pixel a panel pixel is: the most cuts whose width in pixels is no more than `wide` panel pixels, a pixel still holding a byte of a frame of 2^`frame_log` bytes (owner, 2026-12-10: "just always use the screen width for the image in pixels and literally draw it 1:1").
+    /// 0 when the cells alone are wider than `wide`: the picture is then cut by the page's edges, never scaled.
+    /// It ends: each cut takes two from what `frame_log` has left, which runs out.
+    pub fn sub_fit(&self, wide: u64, frame_log: u32) -> u32 {
+        let mut sub = 0;
+        // The second test is the kernel's own rule for the RAM image (census.rs: a pixel is 2^(frame_log - 2 sub) bytes, and one of no byte is refused).
+        while (self.width(sub + 1) as u64) <= wide && 2 * (sub + 1) <= frame_log {
+            sub += 1;
+        }
+        sub
+    }
     /// Where pixel `p` lies, at `sub`: (x across, y down from the first square's top).
     pub fn at(&self, sub: u32, p: u64) -> (u32, u64) {
         let o = self.order + sub;
@@ -201,6 +212,49 @@ mod tests {
             for q in 0..1u64 << (2 * sub) {
                 let (x, y) = l.at(sub, (c << (2 * sub)) + q);
                 assert_eq!((x >> sub, y >> sub), (cx, cy));
+            }
+        }
+    }
+
+    #[test]
+    fn sub_fit_is_the_widest_that_fits() {
+        // 6,144 frames: 64 cells across.
+        let l = Layout::of(6144);
+        assert_eq!(l.width(0), 64);
+        // A panel 1344 across takes 1024 pixels, one of 1024 the same, one of 1023 half that.
+        assert_eq!(l.sub_fit(1344, 21), 4);
+        assert_eq!(l.sub_fit(1024, 21), 4);
+        assert_eq!(l.sub_fit(1023, 21), 3);
+        // Narrower than the cells: no cut, never under nought.
+        assert_eq!(l.sub_fit(63, 21), 0);
+        assert_eq!(l.sub_fit(0, 21), 0);
+        // The frame's bytes bound it: a 2 MiB frame is cut at most ten times (a pixel a byte), a frame of one byte never.
+        assert_eq!(l.sub_fit(u64::MAX >> 1, 21), 10);
+        assert_eq!(l.sub_fit(1 << 20, 0), 0);
+        assert_eq!(l.sub_fit(1 << 20, 1), 0);
+        assert_eq!(l.sub_fit(1 << 20, 2), 1);
+        // What it answers fits, and one more cut would not.
+        for wide in [64u64, 100, 128, 500, 1080, 1344, 4096] {
+            let s = l.sub_fit(wide, 21);
+            assert!(l.width(s) as u64 <= wide);
+            assert!(l.width(s + 1) as u64 > wide);
+        }
+    }
+
+    #[test]
+    fn a_cell_is_a_square_block_of_the_finer_picture() {
+        // The Device page fills a cell's block in its holder's colour and marks the cell tapped: every pixel of cell c lies in the square 2^sub on a side at c's own place, and a pixel there is c's.
+        for cells in [1u64, 5, 16, 100, 6144] {
+            let l = Layout::of(cells);
+            for sub in 0..3 {
+                for c in 0..cells {
+                    let (x, y) = l.at(0, c);
+                    for k in 0..1u64 << (2 * sub) {
+                        let (px, py) = l.at(sub, (c << (2 * sub)) + k);
+                        assert_eq!((px >> sub, py >> sub), (x, y));
+                    }
+                    assert_eq!(l.pixel(sub, x << sub, y << sub).map(|q| q >> (2 * sub)), Some(c));
+                }
             }
         }
     }

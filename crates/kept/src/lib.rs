@@ -31,6 +31,7 @@ pub mod gnss;
 pub mod gps;
 pub mod icon;
 pub mod map;
+pub mod picture;
 pub mod secret;
 pub mod sponsor;
 
