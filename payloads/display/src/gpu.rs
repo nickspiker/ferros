@@ -617,9 +617,14 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let t_hits = ferros_sys::now();
     let mut ok = nj == (mask & 15).count_ones() as usize;
     let flip = FLIP.load(Ordering::Relaxed);
+    // The first job's status that was not done, for the kept line below.
+    let mut status = None;
     for &j in &jobs[..nj] {
         let e = c.q.wait(j);
         ok &= e.status == S_DONE;
+        if e.status != S_DONE && status.is_none() {
+            status = Some(e.status);
+        }
         let us = e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq();
         DECK_GPU_US.fetch_add(us, Ordering::Relaxed);
         if flip {
@@ -628,15 +633,16 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     }
     if !ok {
         let reopened = c.q.reopen();
-        let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
-        l.s(b"display: a GPU deck job failed; the queue opened again: ");
-        l.s(if reopened { &b"yes"[..] } else { &b"no"[..] });
-        l.s(b"\n");
+        // Kept in the flash log (`ferros-bridge log kept`), not only said on the console: a production device keeps no console, and this frame and what follows go to NEON (the release session, 2026-12-09: "make it loud").
+        let why = match status {
+            Some(st) => alloc::format!("job status A#{st}"),
+            None => alloc::format!("A#{nj} of A#{} jobs submitted", (mask & 15).count_ones()),
+        };
         if reach {
             ARROWS_FAILED.store(true, Ordering::Release);
-            l.s(b"display: it composed the pucks' circles: they stay on the CPU from here\n");
         }
-        l.flush();
+        let circles = if reach { "; it composed the pucks' circles: they stay on the CPU for the display's life" } else { "" };
+        ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: a GPU deck job failed ({why}), the frame to NEON; the queue opened again: {}{circles}\n", if reopened { "yes" } else { "no" }).as_bytes());
         return false;
     }
     DECK_JOBS.fetch_add(nj as u64, Ordering::Relaxed);

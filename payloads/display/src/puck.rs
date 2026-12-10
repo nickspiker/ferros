@@ -434,11 +434,13 @@ pub fn arrow_circle(j: usize) -> Option<(i64, i64, i64)> {
     unsafe { ARROWS[j] }.map(|a| (((a.x0 as i64) << 8) + ((a.d as i64) << 7), ((a.y0 as i64) << 8) + ((a.d as i64) << 7), (a.d as i64) << 7))
 }
 
-/// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone, the hit map's view, which NEON presents), the deck is drawn again so the CPU draws them.
-pub fn check(on: bool) {
+/// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone, the hit map's view, which NEON presents), the deck is drawn again so the CPU draws them; `why` says which, in the kept line.
+pub fn check(on: bool, why: &str) {
     if !on && unsafe { (*(&raw const ARROWS)).iter().any(|a| a.is_some()) } {
         unsafe { ARROWS = [None; N] };
         redraw();
+        // Kept in the flash log, once a fall: a production device keeps no console, and without it slow frames would have no cause to read.
+        ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: the pucks' circles fall to the CPU: {why}\n").as_bytes());
     }
 }
 

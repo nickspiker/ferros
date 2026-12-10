@@ -2136,7 +2136,7 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     }
     // The canvas holds nothing of a circle the GPU was to compose (a job that failed): the deck drawn again at the next pass with them on the CPU (puck.rs `check`). A flight's frames come from its own images.
     if !flight {
-        puck::check(false);
+        puck::check(false, "a deck frame went to NEON");
     }
     // NEON reads the canvas as the screen: a ring's offset (`CANVAS_OFF`, a GPU job that failed mid-pan) undone first, the whole screen owed.
     let r = if unsafe { CANVAS_OFF } != (0, 0) {
@@ -12064,7 +12064,7 @@ fn server(grants: u64) -> ! {
         let app_up = unsafe { (*(&raw const APP)).is_some() };
         puck::covered(app_up || screen_off);
         // Circles left to the GPU when it no longer composes them: the deck drawn again with them on the CPU (puck.rs `check`).
-        puck::check(gpu::arrows() && !hit::view());
+        puck::check(gpu::arrows() && !hit::view(), if hit::view() { "the hit map's view, which NEON presents" } else { "the GPU no longer composes the deck (op 86 off, the service not ready, or a failed job with circles)" });
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;
         let puck_due = puck::due(!flips);
