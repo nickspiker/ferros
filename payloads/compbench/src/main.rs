@@ -52,8 +52,17 @@ use fluor::paint::Clip;
 use fluor::pixel::{Blend, BlendMode};
 use layout::*;
 
+/// The GPU service's grant and the GPU block's: slots 1 and 2 as a system program; as a kist (feature `kist`, tools/compbench-kist.sh) the GPU's three after the implicit six (ferros_sys::gpu `kist_slots`), a capsule with no wants.
+#[cfg(not(feature = "kist"))]
 const S_GPU: u64 = 1;
+#[cfg(not(feature = "kist"))]
 const S_BLOCK: u64 = 2;
+#[cfg(feature = "kist")]
+const S_GPU: u64 = ferros_sys::gpu::kist_slots(ferros_sys::kist::LEADING).0;
+#[cfg(feature = "kist")]
+const S_BLOCK: u64 = ferros_sys::gpu::kist_slots(ferros_sys::kist::LEADING).1;
+/// The grants, for the kist's kept lines.
+static mut GRANTS: u64 = 0;
 
 struct Line([u8; 384], usize);
 impl core::fmt::Write for Line {
@@ -71,7 +80,12 @@ macro_rules! say {
     ($($a:tt)*) => {{
         let mut l = Line([0; 384], 0);
         let _ = core::fmt::write(&mut l, format_args!($($a)*));
-        console(0, &l.0[..l.1]);
+        // As a kist, every line is kept in the flash log too, so a production device's results come back thru `ferros-bridge log kept` (a tap starts it; there is no console to read there).
+        if cfg!(feature = "kist") {
+            ferros_sys::console_flash(unsafe { GRANTS }, &l.0[..l.1]);
+        } else {
+            console(0, &l.0[..l.1]);
+        }
     }};
 }
 
@@ -499,7 +513,9 @@ fn byte(input: u64, len: u64, i: u64) -> Option<u8> {
 extern "C" fn compbench_main(grants: u64, input: u64, input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     ferros_sys::panic_grants(grants);
-    let mode = byte(input, input_len, 0).unwrap_or(0);
+    unsafe { GRANTS = grants };
+    // A kist is started by a tap, with no input: it runs the circle benchmark (mode 25) once and ends.
+    let mode = byte(input, input_len, 0).unwrap_or(if cfg!(feature = "kist") { 25 } else { 0 });
     let seconds = byte(input, input_len, 1).map_or(1 << 4, |s| s as u64);
     unsafe { GRANTS_GPU = cap(grants, S_GPU) };
     if ferros_sys::gpu_block_ask(cap(grants, S_BLOCK), BLOCK_LOG2).is_none() {

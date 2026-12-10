@@ -8,6 +8,10 @@ license.workspace = true
 name = "compbench"
 path = "src/main.rs"
 
+[features]
+# Built as a kist (tools/compbench-kist.sh): the GPU's grants where a kist has them, mode 25 with no input, every line kept in the flash log.
+kist = []
+
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
 # The NEON path is fluor's own: its `under` (scalar here: fluor's SIMD needs std; main.rs has the same kernel in NEON) and its background noise (noise_under), as Photon runs them.
