@@ -4,11 +4,12 @@
 //! 0. Searches the root ring at block 0 of a half, of the geometry the board gives, for the newest valid root entry.
 //! 1. Searches the spine's residence the root entry names (`at`), from the slot its first entry went to; if nothing valid is there, the residence before it (`was`).
 //! 2. Reads the kernels' places from that one spine entry.
-//! 3. Chooses a kernel as the engine's `Kernels::to_start` does (`first_choice`).
+//! 3. Chooses a kernel as the engine's `Kernels::to_start` does (`first_choice`), the try-once mark read from the root entry of step 0.
 //! 4. Reads its furrows in order into the destination, each held to its seal, its owner key and its index, then the whole to the place's size, BLAKE3 and Ed25519 signature.
+//! 5. For an unproven active kernel not tried before: appends the root entry that marks it tried (mark.rs), before it is returned to be started.
 //!
 //! No allocator: two 4 KiB buffers the caller gives (`Scratch`), the destination slice, and small values on the stack.
-//! No keys beyond the pinned public key. No writes: the one write SEED.md allows is behind the `TryOnce` seam and is not built.
+//! No keys beyond the pinned public key. One write: the try-once mark, a root entry appended before an unproven kernel is started (mark.rs).
 //!
 //! The two halves (docs/ONE-VAULT.md open item 10, not answered): a block is read from half 0, and from half 1 only when half 0's copy cannot be read or fails its checks (the boot read path's rule).
 //! An erased block on half 0 is not a failure, so a half 0 that is validly behind half 1 is believed; the engine's own open reads both root rings and keeps the higher generation.
@@ -18,8 +19,10 @@
 #![no_std]
 
 mod entry;
+mod mark;
 mod walk;
 
+pub use mark::{marked, record, Unwritten, Writes};
 pub use entry::{root, search_head, spine, Geometry, Place, Probe, Root, Runs, Spine, Which, FURROW_CAPACITY};
 pub use walk::{sealed, Block, BLOCK};
 
@@ -59,22 +62,11 @@ pub trait Blocks {
     fn read(&mut self, half: Half, block: u64, into: &mut Block) -> Result<(), Unread>;
 }
 
-/// Whether a boot has already tried the active kernel while it stands unproven (manifestus `TryOnceMark`).
+/// Whether a boot has already tried the active kernel while it stands unproven (manifestus `TryOnceMark`): `Tried` where the newest root entry's mark names the active kernel's hash (`Root::tried`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
     Untried,
     Tried,
-}
-
-/// SEAM, NOT DESIGNED (docs/ONE-VAULT.md open item 0): the try-once mark.
-/// Where it lives on storage and how its write is made safe are the owner's to decide; the proposal on his desk is a small "tried kernel <hash>" entry appended to the root ring by the ring's own append.
-/// The core reads the mark here before it chooses a kernel and records it here before it returns an unproven active kernel to be started.
-/// This trait is the only place either happens.
-pub trait TryOnce {
-    /// Whether the active kernel of this hash, unproven, has been tried by a boot before this one.
-    fn read(&mut self, active: &[u8; 32]) -> Mark;
-    /// Record that this boot is about to try it: the seed's one write, made before the jump.
-    fn record(&mut self, active: &[u8; 32]) -> Result<(), Unread>;
 }
 
 /// How a kernel's signature is checked.
@@ -135,6 +127,10 @@ pub enum Event {
     /// The device prepares that memory's cache lines on this (seed/src/main.rs), before the first byte lands.
     Filling(Which, u64),
     Failed(Which, Fail),
+    /// The try-once mark is recorded: the root entry of this generation, appended by this boot.
+    Marked(u64),
+    /// The mark is on half 0 and half 1 did not take it.
+    MarkOnOneHalf,
     /// The mark's write failed.
     MarkUnrecorded,
 }
@@ -180,7 +176,7 @@ pub struct Start {
     pub size: u64,
     pub root_generation: u64,
     pub spine_generation: u64,
-    /// The mark was recorded for this start (an unproven active kernel, not tried before).
+    /// The mark was recorded by this boot for this start (an unproven active kernel, not tried before).
     pub marked: bool,
 }
 
@@ -206,7 +202,7 @@ pub fn after_failure(failed: Which, before_exists: bool) -> Option<Which> {
     }
 }
 
-/// POLICY, the owner's to change with the mark's design: what follows a mark that could not be recorded for an unproven active kernel that is otherwise ready to start.
+/// POLICY, the owner's to change: what follows a mark that could not be recorded for an unproven active kernel that is otherwise ready to start.
 /// As built: the kernel before is started instead when there is one (an unrecorded trial could repeat at every boot); the only kernel there is starts all the same.
 pub fn after_unrecorded_mark(before_exists: bool) -> Which {
     if before_exists { Which::Before } else { Which::Active }
@@ -216,7 +212,7 @@ pub fn after_unrecorded_mark(before_exists: bool) -> Which {
 
 /// Read one block and hold it to `good`: half 0's copy, and half 1's only when half 0's cannot be read or is not good.
 /// The buffer holds the copy the answer is about.
-fn read_good<D: Blocks, W: Watch, T>(dev: &mut D, watch: &mut W, block: u64, buffer: &mut Block, good: &mut dyn FnMut(&Block) -> Option<T>) -> Option<T> {
+pub(crate) fn read_good<D: Blocks, W: Watch, T>(dev: &mut D, watch: &mut W, block: u64, buffer: &mut Block, good: &mut dyn FnMut(&Block) -> Option<T>) -> Option<T> {
     if dev.read(Half::Zero, block, buffer).is_ok() {
         if let Some(t) = good(buffer) {
             return Some(t);
@@ -387,16 +383,17 @@ pub fn load<D: Blocks, W: Watch>(dev: &mut D, watch: &mut W, geometry: Geometry,
     Ok(())
 }
 
-/// Everything, in order: the root ring, the spine, the choice, the kernel read and verified into `destination`, the mark recorded for an unproven kernel.
+/// Everything, in order: the root ring, the spine, the choice, the kernel read and verified into `destination`, the mark recorded for an unproven kernel (the one write: `record`).
+/// `root_generation` in the answer is the root entry the boot read, not the mark's own entry (`Event::Marked` has that).
 /// `Ok`: the destination's first `size` bytes are a kernel to start. `Err`: nothing in the destination may be started.
-pub fn boot<D: Blocks, M: TryOnce, W: Watch>(dev: &mut D, geometry: Geometry, trust: Trust, mark: &mut M, scratch: &mut Scratch, destination: &mut [u8], watch: &mut W) -> Result<Start, Halt> {
+pub fn boot<D: Writes, W: Watch>(dev: &mut D, geometry: Geometry, trust: Trust, scratch: &mut Scratch, destination: &mut [u8], watch: &mut W) -> Result<Start, Halt> {
     let root = find_root(dev, watch, geometry, &mut scratch.block)?;
     watch.note(Event::Root(root));
     let spine = find_spine(dev, watch, &root, scratch)?;
     let active = spine.active.ok_or(Halt::NoKernel)?;
     let before_exists = spine.before.is_some();
-    // The mark matters only to an unproven active kernel, and is read only for one.
-    let seen = if spine.proven { Mark::Untried } else { mark.read(&active.hash) };
+    // The mark: tried where the newest root entry names the active kernel. It matters only to an unproven active kernel.
+    let seen = if root.tried == Some(active.hash) { Mark::Tried } else { Mark::Untried };
     let mut which = first_choice(&spine, seen).ok_or(Halt::NoKernel)?;
     // Whether the mark's write has failed: the kernel before is then being started in the active one's place, and a failure of it ends the boot.
     let mut unrecorded = false;
@@ -411,12 +408,18 @@ pub fn boot<D: Blocks, M: TryOnce, W: Watch>(dev: &mut D, geometry: Geometry, tr
             Ok(()) => {
                 let mut marked = false;
                 if which == Which::Active && !spine.proven && seen == Mark::Untried && !unrecorded {
-                    if mark.record(&active.hash).is_ok() {
+                    // The kernel is whole in the destination and both of the scratch's blocks are free: the spine entry's runs have been walked.
+                    if let Ok(generation) = record(dev, watch, geometry, &root, &active.hash, scratch) {
+                        watch.note(Event::Marked(generation));
                         marked = true;
                     } else {
                         watch.note(Event::MarkUnrecorded);
                         unrecorded = true;
                         if after_unrecorded_mark(before_exists) == Which::Before {
+                            // The spine's newest entry again: the mark's write worked in both of the scratch's blocks, and the kernel before is read by the runs in that entry.
+                            if find_spine(dev, watch, &root, scratch)?.generation != spine.generation {
+                                return Err(Halt::NoSpine);
+                            }
                             which = Which::Before;
                             continue;
                         }

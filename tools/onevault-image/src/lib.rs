@@ -6,10 +6,10 @@
 //! 0. The partition is halved by the seed's own function (ferros_seedcore `half_blocks`, `half_first`).
 //! 1. The engine (manifestus) runs a genesis of the migrating profile over two devices in RAM that keep only the blocks written, then stores, activates and proves the kernels as asked.
 //! 2. Every block the engine wrote, its zeros too, becomes a raw chunk of an Android sparse image at its place in the partition; everything else is don't-care, so the flash writes those blocks and no others.
-//! 3. The image is parsed back over a background of random bytes, standing for whatever an older layout left, and the seed's reader (ferros_seedcore `boot`) is run on it: what it starts is what the device will start.
+//! 3. The image is parsed back over a background of random bytes, standing for whatever an older layout left, and the seed's reader (ferros_seedcore `boot`) is run on it, twice, the second boot over what the first wrote (the try-once mark): what each starts is what the device will start.
 
 use ferros_flash::superimg::{sparse_overhead, sparse_runs, unsparse};
-use ferros_seedcore::{boot, half_blocks, half_first, Blocks, Event, Geometry, Half, Halt, Mark, Scratch, Start, Trust, TryOnce, Unread, Watch};
+use ferros_seedcore::{boot, half_blocks, half_first, Blocks, Event, Geometry, Half, Halt, Scratch, Start, Trust, Unread, Unwritten, Watch, Writes};
 use manifestus::{Block, BlockDev, DeletePolicy, Mirror, RootGeometry, TryOnceMark, Vault, BLOCK, ZERO_BLOCK};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -216,7 +216,7 @@ pub fn build(spec: &Spec) -> Result<Built, String> {
     if kernels.active.as_ref().map(|k| k.hash) != Some(active) || kernels.before.as_ref().map(|k| k.hash) != before || kernels.proven != spec.proven {
         return Err("the engine's newest entry does not place the kernels as asked".into());
     }
-    if kernels.to_start(TryOnceMark::Untried).map(|k| k.hash) != Some(active) {
+    if v.try_once_mark() != TryOnceMark::Untried || kernels.to_start(v.try_once_mark()).map(|k| k.hash) != Some(active) {
         return Err("the engine would not start the active kernel".into());
     }
     if v.degraded() {
@@ -425,33 +425,61 @@ fn background(stale: &[u8; 32], block: u64) -> Block {
     out
 }
 
-/// The two halves as the seed reads them (seed/src/cold.rs `Disk`): the same halving, block for block.
-struct SeedView<'a> {
-    flashed: &'a Flashed,
+/// The flashed partition as a device: the two halves as the seed reads and writes them (seed/src/cold.rs `Disk`: the same halving, block for block), and as the engine opens them.
+/// Writes are kept in RAM over the flashed blocks, so a second boot reads what the first wrote, and the engine opens what the seed left.
+pub struct Device {
+    partition_blocks: u64,
+    halves: [HalfDev; 2],
 }
 
-impl Blocks for SeedView<'_> {
+impl Device {
+    pub fn of(flashed: &Arc<Flashed>) -> Device {
+        Device { partition_blocks: flashed.partition_blocks, halves: [flashed.half_dev(Half::Zero), flashed.half_dev(Half::One)] }
+    }
+
+    /// One half, for the engine: the same blocks the seed reads and writes.
+    pub fn half(&self, half: Half) -> HalfDev {
+        match half {
+            Half::Zero => self.halves[0].clone(),
+            Half::One => self.halves[1].clone(),
+        }
+    }
+
+    /// The blocks written since the flash, by block number within the partition.
+    pub fn written(&self) -> BTreeMap<u64, Block> {
+        let mut out = self.halves[0].written();
+        let first = half_first(self.partition_blocks, Half::One);
+        out.extend(self.halves[1].written().into_iter().map(|(block, bytes)| (first + block, bytes)));
+        out
+    }
+
+    fn dev(&mut self, half: Half) -> &mut HalfDev {
+        match half {
+            Half::Zero => &mut self.halves[0],
+            Half::One => &mut self.halves[1],
+        }
+    }
+}
+
+impl Blocks for Device {
     fn half_blocks(&self) -> u64 {
-        half_blocks(self.flashed.partition_blocks)
+        half_blocks(self.partition_blocks)
     }
 
     fn read(&mut self, half: Half, block: u64, into: &mut ferros_seedcore::Block) -> Result<(), Unread> {
         // The seed's reader reads only blocks below `half_blocks`; one past it would be a block of the other half or of no half, and the read back must say so, not answer it.
         assert!(block < self.half_blocks(), "the seed's reader read block {block} of a half of {} blocks", self.half_blocks());
-        *into = self.flashed.block(half_first(self.flashed.partition_blocks, half) + block);
-        Ok(())
+        self.dev(half).read(block, into).map_err(|_| Unread)
     }
 }
 
-/// The mark the read back is run with: what the seam reads, every record taken.
-struct FixedMark(Mark);
-
-impl TryOnce for FixedMark {
-    fn read(&mut self, _: &[u8; 32]) -> Mark {
-        self.0
+impl Writes for Device {
+    fn write(&mut self, half: Half, block: u64, from: &ferros_seedcore::Block) -> Result<(), Unwritten> {
+        assert!(block < self.half_blocks(), "the seed's reader wrote block {block} of a half of {} blocks", self.half_blocks());
+        self.dev(half).write(block, from).map_err(|_| Unwritten)
     }
 
-    fn record(&mut self, _: &[u8; 32]) -> Result<(), Unread> {
+    fn flush(&mut self) -> Result<(), Unwritten> {
         Ok(())
     }
 }
@@ -465,7 +493,7 @@ impl Watch for Events {
     }
 }
 
-/// What the seed's reader did with a flashed partition.
+/// What one boot of the seed's reader did with the device.
 pub struct Read {
     pub result: Result<Start, Halt>,
     /// The kernel it loaded, where it started one.
@@ -473,12 +501,12 @@ pub struct Read {
     pub events: Vec<Event>,
 }
 
-/// Run the seed's reader over the flashed partition, with `room` bytes for the kernel.
-pub fn seed_reads(flashed: &Flashed, geometry: Geometry, trust: Trust, mark: Mark, room: usize) -> Read {
+/// One boot: the seed's reader over the device as it stands, with `room` bytes for the kernel. What it writes (the try-once mark) stays on the device for the boot after.
+pub fn seed_boots(device: &mut Device, geometry: Geometry, trust: Trust, room: usize) -> Read {
     let mut scratch = Box::new(Scratch::new());
     let mut destination = vec![0u8; room];
     let mut events = Events::default();
-    let result = boot(&mut SeedView { flashed }, geometry, trust, &mut FixedMark(mark), &mut scratch, &mut destination, &mut events);
+    let result = boot(device, geometry, trust, &mut scratch, &mut destination, &mut events);
     let kernel = match &result {
         Ok(start) => destination[..start.size as usize].to_vec(),
         Err(_) => Vec::new(),

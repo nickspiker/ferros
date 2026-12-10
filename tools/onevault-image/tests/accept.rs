@@ -1,8 +1,8 @@
 //! The tool's acceptance: an image made by the engine, written as sparse images, parsed back over random bytes, starts the expected kernel under the seed's own reader, for every case of the seed's choice.
 
-use ferros_onevault_image::{board, build, engine_geometry, images, overlaps, seed_reads, Built, Flashed, Kernel, Spec, OLD_LAYOUT, SEED_BASE, SEED_ROOM};
-use ferros_seedcore::{half_blocks, half_first, Fail, Half, Halt, Mark, Trust, Which, FURROW_CAPACITY};
-use manifestus::{kernel_key, DeletePolicy, Mirror, Vault, BLOCK, ZERO_BLOCK};
+use ferros_onevault_image::{board, build, engine_geometry, images, overlaps, seed_boots, Built, Device, Flashed, Kernel, Spec, OLD_LAYOUT, SEED_BASE, SEED_ROOM};
+use ferros_seedcore::{half_blocks, half_first, Event, Fail, Half, Halt, Trust, Which, FURROW_CAPACITY};
+use manifestus::{append_tried, kernel_key, DeletePolicy, Mirror, TryOnceMark, Vault, BLOCK, ZERO_BLOCK};
 use std::sync::Arc;
 
 /// A test signing key: made here from a fixed seed, used nowhere else.
@@ -22,61 +22,97 @@ fn stale(n: u8) -> [u8; 32] {
 }
 
 /// The built vault as sparse images of at most `max` bytes, read back over a random background.
-fn flash(built: &Built, max: usize, background: u8) -> Flashed {
+fn flash(built: &Built, max: usize, background: u8) -> Arc<Flashed> {
     let images = built.images(max).unwrap();
     assert!(images.iter().all(|i| i.len() <= max), "an image longer than the download limit");
     let views: Vec<&[u8]> = images.iter().map(|i| i.as_slice()).collect();
-    Flashed::of(built.partition_blocks, &views, stale(background)).unwrap()
+    Arc::new(Flashed::of(built.partition_blocks, &views, stale(background)).unwrap())
 }
 
-/// What the seed's reader starts from the flashed partition under the pinned test key: which kernel, and its bytes.
-fn starts(flashed: &Flashed, public: &ed25519_compact::PublicKey, mark: Mark) -> (Which, Vec<u8>) {
+/// One boot of the seed's reader over the device under the pinned test key: which kernel it starts, its bytes, and whether this boot wrote the try-once mark.
+fn boots(device: &mut Device, public: &ed25519_compact::PublicKey) -> (Which, Vec<u8>, bool) {
     let key: [u8; 32] = public.as_ref().try_into().unwrap();
-    let read = seed_reads(flashed, board::ROOT_GEOMETRY, Trust::Pinned(&key), mark, SEED_ROOM);
+    let read = seed_boots(device, board::ROOT_GEOMETRY, Trust::Pinned(&key), SEED_ROOM);
     let start = read.result.unwrap_or_else(|halt| panic!("the seed's reader halted: {halt:?}, having seen {:?}", read.events));
     assert_eq!(start.hash, *blake3::hash(&read.kernel).as_bytes());
     assert_eq!(start.size, read.kernel.len() as u64);
-    (start.which, read.kernel)
+    assert_eq!(start.marked, read.events.iter().any(|e| matches!(e, Event::Marked(_))));
+    (start.which, read.kernel, start.marked)
 }
 
-/// Every case of the seed's choice, on an even and an odd partition, with kernels of one furrow and of many: the image starts the expected kernel.
+/// The engine over the device as the seed left it.
+fn engine(device: &Device) -> Vault<ferros_onevault_image::HalfDev, ferros_onevault_image::HalfDev> {
+    Vault::open_migrating(Mirror::new(device.half(Half::Zero), device.half(Half::One)), engine_geometry(board::ROOT_GEOMETRY).unwrap(), 1, 1, 10, DeletePolicy::UnlinkOnly).unwrap()
+}
+
+/// Every case of the seed's choice, on an even and an odd partition, with kernels of one furrow and of many: the image starts the expected kernel, the try-once mark is written when and only when an unproven kernel is first started, and the same vault read again starts what the mark says.
 #[test]
 fn the_image_starts_the_expected_kernel_in_every_case() {
     let key = keypair(1);
     let cap = FURROW_CAPACITY as usize;
+    let pages = engine_geometry(board::ROOT_GEOMETRY).unwrap().pages();
     // An even partition, an odd one (its last block in neither half), and one whose halves are not a power of two.
     for (n, partition_blocks) in [1u64 << 13, (1 << 13) + 1, 20_357].into_iter().enumerate() {
         let (k0, k1) = (kernel(&key, 0, 9 * cap + 777), kernel(&key, 1, 23 * cap + 5));
         // A kernel of one furrow, and of one byte: the smallest the engine stores.
         let (small, byte) = (kernel(&key, 2, cap), kernel(&key, 3, 1));
         let spec = |active: &Kernel, proven: bool, before: Option<&Kernel>| Spec { proven, before: before.cloned(), ..Spec::of(partition_blocks, active.clone(), 1_000) };
-        let both = [Mark::Untried, Mark::Tried];
+        let second = half_first(partition_blocks, Half::One);
+        // The blocks of the partition a mark's write may touch: the root ring's pages of each half.
+        let in_root_rings = |device: &Device| device.written().keys().all(|&b| b < pages || (b >= second && b < second + pages));
 
-        // One kernel, unproven: it is the only kernel there is, started whatever the mark.
-        // One kernel, proven: the same.
-        for proven in [false, true] {
-            for k in [&k1, &small, &byte] {
-                let built = build(&spec(k, proven, None)).unwrap();
-                let flashed = flash(&built, 1 << 28, n as u8);
-                for mark in both {
-                    assert_eq!(starts(&flashed, &key.pk, mark), (Which::Active, k.image.clone()), "one kernel of {} bytes, proven {proven}, {mark:?}", k.image.len());
-                }
+        for k in [&k1, &small, &byte] {
+            // One kernel, proven: started at every boot, and the seed writes nothing.
+            let built = build(&spec(k, true, None)).unwrap();
+            let mut device = Device::of(&flash(&built, 1 << 28, n as u8));
+            for boot in 0..3 {
+                assert_eq!(boots(&mut device, &key.pk), (Which::Active, k.image.clone(), false), "one proven kernel of {} bytes, boot {boot}", k.image.len());
             }
+            assert!(device.written().is_empty(), "a proven kernel got a mark");
+
+            // One kernel, unproven: marked at its first boot and started; it is the only kernel there is, so it is started again at every boot, and nothing more is written.
+            let built = build(&spec(k, false, None)).unwrap();
+            let mut device = Device::of(&flash(&built, 1 << 28, n as u8));
+            assert_eq!(boots(&mut device, &key.pk), (Which::Active, k.image.clone(), true), "one unproven kernel of {} bytes", k.image.len());
+            let written = device.written();
+            assert!(!written.is_empty() && in_root_rings(&device));
+            for boot in 1..3 {
+                assert_eq!(boots(&mut device, &key.pk), (Which::Active, k.image.clone(), false), "one unproven kernel of {} bytes, boot {boot}", k.image.len());
+            }
+            assert_eq!(device.written(), written);
         }
 
-        // Two kernels, the active one proven: the active one, whatever the mark.
+        // Two kernels, the active one proven: the active one at every boot, no mark; and with a mark naming it all the same (a proven kernel is started whatever the mark).
         let built = build(&spec(&k1, true, Some(&k0))).unwrap();
-        let flashed = flash(&built, 1 << 28, n as u8);
-        for mark in both {
-            assert_eq!(starts(&flashed, &key.pk, mark), (Which::Active, k1.image.clone()), "two kernels, the active proven, {mark:?}");
+        let mut device = Device::of(&flash(&built, 1 << 28, n as u8));
+        for boot in 0..2 {
+            assert_eq!(boots(&mut device, &key.pk), (Which::Active, k1.image.clone(), false), "two kernels, the active proven, boot {boot}");
         }
+        assert!(device.written().is_empty(), "a proven kernel got a mark");
+        append_tried(&mut Mirror::new(device.half(Half::Zero), device.half(Half::One)), engine_geometry(board::ROOT_GEOMETRY).unwrap(), &k1.hash()).unwrap();
+        assert_eq!(boots(&mut device, &key.pk), (Which::Active, k1.image.clone(), false), "two kernels, the active proven and marked");
 
-        // Two kernels, the active one unproven: the active one while it is untried, the one before once it was tried.
+        // Two kernels, the active one unproven: untried, it gets the mark written and is started; the same vault read again starts the one before; and again.
         for (active, before) in [(&k1, &k0), (&byte, &k0), (&k1, &small)] {
             let built = build(&spec(active, false, Some(before))).unwrap();
-            let flashed = flash(&built, 1 << 28, n as u8);
-            assert_eq!(starts(&flashed, &key.pk, Mark::Untried), (Which::Active, active.image.clone()), "two kernels, the active unproven and untried");
-            assert_eq!(starts(&flashed, &key.pk, Mark::Tried), (Which::Before, before.image.clone()), "two kernels, the active unproven and tried");
+            let mut device = Device::of(&flash(&built, 1 << 28, n as u8));
+            assert_eq!(boots(&mut device, &key.pk), (Which::Active, active.image.clone(), true), "two kernels, the active unproven and untried");
+            let written = device.written();
+            // The mark is on both halves, in the root rings and nowhere else.
+            assert!(written.keys().any(|&b| b < pages) && written.keys().any(|&b| b >= second) && in_root_rings(&device));
+            for boot in 1..3 {
+                assert_eq!(boots(&mut device, &key.pk), (Which::Before, before.image.clone(), false), "two kernels, the active unproven and tried, boot {boot}");
+            }
+            assert_eq!(device.written(), written, "a boot after the mark wrote again");
+            // The engine opens what the seed wrote, reads the mark as the seed does, and a proof makes the active kernel the one to start.
+            let mut v = engine(&device);
+            assert_eq!(v.root().unwrap().r#gen, built.root_generation + 1);
+            assert_eq!(v.root().unwrap().tried, Some(active.hash()));
+            assert_eq!(v.try_once_mark(), TryOnceMark::Tried);
+            assert_eq!(v.kernel_to_start(v.try_once_mark()).unwrap().hash, before.hash());
+            v.prove_kernel(2_000).unwrap();
+            drop(v);
+            assert_eq!(boots(&mut device, &key.pk), (Which::Active, active.image.clone(), false), "proven after its trial");
         }
     }
 }
@@ -89,12 +125,14 @@ fn another_key_starts_nothing() {
     let built = build(&Spec::of(1 << 13, k.clone(), 5)).unwrap();
     let flashed = flash(&built, 1 << 28, 0);
     let wrong: [u8; 32] = other.pk.as_ref().try_into().unwrap();
-    let read = seed_reads(&flashed, board::ROOT_GEOMETRY, Trust::Pinned(&wrong), Mark::Untried, SEED_ROOM);
+    let mut device = Device::of(&flashed);
+    let read = seed_boots(&mut device, board::ROOT_GEOMETRY, Trust::Pinned(&wrong), SEED_ROOM);
     assert_eq!(read.result.unwrap_err(), Halt::Kernel(Which::Active, Fail::Signature));
     assert!(k.signed_by(key.pk.as_ref().try_into().unwrap()) && !k.signed_by(&wrong));
     // A kernel longer than the room the seed has is refused by the reader, never cut.
-    let read = seed_reads(&flashed, board::ROOT_GEOMETRY, Trust::Unsigned, Mark::Untried, 29_999);
+    let read = seed_boots(&mut device, board::ROOT_GEOMETRY, Trust::Unsigned, 29_999);
     assert_eq!(read.result.unwrap_err(), Halt::Kernel(Which::Active, Fail::Destination));
+    assert!(device.written().is_empty(), "a kernel that was not started was marked tried");
 }
 
 /// The image writes the engine's blocks and no others: each half's root ring and whole residence are in it, zeros and all, both halves alike at the places the seed's halving gives, and everything else is left as it was.
@@ -149,8 +187,9 @@ fn a_small_download_limit_splits_the_image() {
         assert!(pieces.len() > 1 && pieces.iter().all(|p| p.len() <= max), "limit {max}");
         let flashed = flash(&built, max, 1);
         assert_eq!(flashed.runs(), built.runs(), "limit {max}");
-        assert_eq!(starts(&flashed, &key.pk, Mark::Untried), (Which::Active, k1.image.clone()));
-        assert_eq!(starts(&flashed, &key.pk, Mark::Tried), (Which::Before, k0.image.clone()));
+        let mut device = Device::of(&flashed);
+        assert_eq!(boots(&mut device, &key.pk), (Which::Active, k1.image.clone(), true));
+        assert_eq!(boots(&mut device, &key.pk), (Which::Before, k0.image.clone(), false));
         // Any one piece missing, and the partition is not the vault: the pieces carry different blocks.
         let views: Vec<&[u8]> = pieces[1..].iter().map(|p| p.as_slice()).collect();
         assert_ne!(Flashed::of(built.partition_blocks, &views, stale(1)).unwrap().runs(), built.runs());
@@ -169,7 +208,7 @@ fn the_engine_opens_the_flashed_vault_and_goes_on() {
     let key = keypair(1);
     let (k0, k1, k2) = (kernel(&key, 0, 90_000), kernel(&key, 1, 1), kernel(&key, 2, 120_000));
     let built = build(&Spec { before: Some(k0.clone()), ..Spec::of((1 << 13) + 1, k1.clone(), 9) }).unwrap();
-    let flashed = Arc::new(flash(&built, 1 << 28, 5));
+    let flashed = flash(&built, 1 << 28, 5);
     let geometry = engine_geometry(board::ROOT_GEOMETRY).unwrap();
     let open = |a, b| Vault::open_migrating(Mirror::new(a, b), geometry, 1, 1, 10, DeletePolicy::UnlinkOnly).unwrap();
     let (a, b) = (flashed.half_dev(Half::Zero), flashed.half_dev(Half::One));

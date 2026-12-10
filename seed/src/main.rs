@@ -2,14 +2,14 @@
 //!
 //! The first ferros code that runs: it verifies itself, brings the flash up cold, finds the newest kernel in the vault, verifies it and jumps. Nothing else.
 //!
-//! No allocator (this binary names no global allocator and links nothing that needs one), no keys beyond the pinned public key, no interrupts, no writes to the flash.
+//! No allocator (this binary names no global allocator and links nothing that needs one), no keys beyond the pinned public key, no interrupts, and one write to the flash: the try-once mark (step 3).
 //!
 //! ## Sequence
 //!
 //! 0. The stub: copy the seed from where it was loaded (the kernel's own address) to where it is linked, zero .bss, take the stack.
 //! 1. Self-check: BLAKE3 of the seed's own bytes with the signature zeroed, Ed25519 under the built-in key.
 //! 2. The flash, cold (cold.rs): S2MPU fence, device power, link startup, block 0, the ferros partition from LU 0's GPT.
-//! 3. The reader (ferros_seedcore): root ring, spine, the kernel to start, its furrows into the load address, its size, hash and signature.
+//! 3. The reader (ferros_seedcore): root ring, spine, the kernel to start, its furrows into the load address, its size, hash and signature; then, for an unproven kernel not tried before, the try-once mark: a root entry appended on both halves (the seed's one write).
 //! 4. The jump: the caches cleaned and off, the kernel entered at the load address with the device tree in x0, as the bootloader enters it.
 //!
 //! From the start of Rust to the jump the seed runs under its own identity map with the MMU and both caches on (map.rs), at EL2; that map has not run on a device.
@@ -24,7 +24,7 @@ mod cold;
 mod log;
 mod map;
 
-use ferros_seedcore::{boot, Event, Fail, Halt, Mark, Scratch, Trust, TryOnce, Unread, Watch, Which};
+use ferros_seedcore::{boot, Event, Fail, Halt, Scratch, Trust, Watch, Which};
 use log::{line, stage, Bytes, Hex};
 
 // ---------------------------------------------------------------------------
@@ -325,22 +325,6 @@ fn take_serror(el: u64) -> Option<u32> {
     }
 }
 
-/// SEAM, NOT DESIGNED (docs/ONE-VAULT.md open item 0): the try-once mark on the device.
-/// Nothing is read and nothing is written: every boot reports the active kernel untried and "records" the trial nowhere, so an unproven kernel is started at every boot until it proves itself or is replaced (what the engine documents for a boot path with no mark).
-/// The seed's one write goes here when the owner has decided where the mark lives.
-struct NoMark;
-
-impl TryOnce for NoMark {
-    fn read(&mut self, _: &[u8; 32]) -> Mark {
-        Mark::Untried
-    }
-
-    fn record(&mut self, _: &[u8; 32]) -> Result<(), Unread> {
-        line(&[&"ferros seed: try-once mark NOT BUILT: this trial of an unproven kernel is recorded nowhere"]);
-        Ok(())
-    }
-}
-
 /// What the reader saw, each as a line, and the kernel's room kept right for the data cache as the reader fills it.
 struct Lines {
     /// Whether the seed's map is on: the room is cached memory then.
@@ -354,7 +338,12 @@ impl Watch for Lines {
         match event {
             Event::SecondHalfServed(block) => line(&[&"ferros seed: block ", &Hex(block), &" bad on half 0, served by half 1"]),
             Event::BothHalvesFailed(block) => line(&[&"ferros seed: block ", &Hex(block), &" bad on both halves"]),
-            Event::Root(r) => line(&[&"ferros seed: root entry ", &Hex(r.generation), &": spine of 2^", &Hex(r.ring_log2 as u64), &" at ", &Hex(r.at), &", was ", &Hex(r.was), &", since ", &Hex(r.since)]),
+            Event::Root(r) => {
+                line(&[&"ferros seed: root entry ", &Hex(r.generation), &": spine of 2^", &Hex(r.ring_log2 as u64), &" at ", &Hex(r.at), &", was ", &Hex(r.was), &", since ", &Hex(r.since)]);
+                if let Some(tried) = r.tried {
+                    line(&[&"ferros seed: root entry: a boot before this one tried kernel ", &Bytes(&tried[..8])]);
+                }
+            }
             Event::SpineHead { residence, was, generation } => line(&[&"ferros seed: spine entry ", &Hex(generation), &" in the residence at ", &Hex(residence), &if was { " (the one before: the current one holds none)" } else { "" }]),
             Event::Trying(which) => line(&[&"ferros seed: reading ", &name(which)]),
             Event::Filling(_, size) => {
@@ -371,7 +360,9 @@ impl Watch for Lines {
                 let (why, n) = fail_words(fail);
                 line(&[&"ferros seed: ", &name(which), &" REFUSED: ", &why, &Hex(n)]);
             }
-            Event::MarkUnrecorded => line(&[&"ferros seed: the try-once mark could not be recorded"]),
+            Event::Marked(generation) => line(&[&"ferros seed: this kernel is unproven and untried: marked tried, root entry ", &Hex(generation)]),
+            Event::MarkOnOneHalf => line(&[&"ferros seed: the try-once mark is on half 0 alone: half 1 did not take it"]),
+            Event::MarkUnrecorded => line(&[&"ferros seed: THE TRY-ONCE MARK COULD NOT BE WRITTEN: this unproven kernel is not started while there is one before it"]),
         }
     }
 }
@@ -445,7 +436,7 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
     let destination = unsafe { core::slice::from_raw_parts_mut(board::LOAD as *mut u8, room) };
     let scratch = unsafe { &mut *(&raw mut SCRATCH) };
     let mut lines = Lines { mapped: found.is_some(), most: 0 };
-    let start = match boot(&mut disk, board::ROOT_GEOMETRY, trust, &mut NoMark, scratch, destination, &mut lines) {
+    let start = match boot(&mut disk, board::ROOT_GEOMETRY, trust, scratch, destination, &mut lines) {
         Ok(start) => start,
         Err(reason) => {
             let (why, n): (&str, u64) = match reason {

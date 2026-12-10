@@ -129,7 +129,7 @@ The owner: split across both rings, one half in each, with a custom marker recor
 
 ## 3. The kernel's early boot
 
-- The seed reads only what it needs: the root ring, the spine's newest entry, and the kernel by the runs that entry carries. It holds no keys and writes nothing but the "try once" flag (decision 7). The kernel is code, not a secret, and carries the owner's signature (SEED.md).
+- The seed reads only what it needs: the root ring, the spine's newest entry, and the kernel by the runs that entry carries. It holds no keys and writes nothing but the try-once mark, a root ring entry (decision 7; "The try-once mark, as built"). The kernel is code, not a secret, and carries the owner's signature (SEED.md).
 - The kernel reads the vault process's capsule, init and the USB rescue the same way. These are signed values, so they are readable before keys are held.
 - Sealed values wait for the ira, as they do now.
 
@@ -181,11 +181,31 @@ No migration. The Pro is to be unlocked and wiped and goes back to a development
 
 RAW clips' one-copy split write (section 2) stands as written, with clips as extents in the tract; it is not one of the first genesis's must-haves.
 
+## The try-once mark, as built (2026-12-10)
+
+The owner: "add the try once mark". The design as decided: before starting an unproven kernel the seed appends an entry "tried kernel <hash>" to the root ring; the kernel marks itself proven by a commit (the engine's `prove_kernel`); a kernel that is tried and unproven is passed over for the one before.
+Built in manifestus (`RootEntry::tried`, `append_tried`, `Vault::try_once_mark`), in crates/seedcore (mark.rs: `marked`, `record`, the `Writes` trait) and in the seed (seed/src/cold.rs `Writes for Disk`). Host-tested; **the seed's write has not run on a device**. RING.md "Root entry format" has the record.
+
+The choices made where the decision left the shape open, each the smallest that fits the root ring's entry format, **for the owner to confirm**:
+
+0. **The record is a field of an ordinary root entry, not a new kind of entry.** The mark's entry is the newest root entry again (same `at`, `was`, `since`, `next`, `stay`, geometry) with `tried(hb)` added, so the newest root entry always still points at the live spine and no reader needs a second kind of block.
+1. **The mark names the hash and nothing else.** It counts only while it names the active kernel and that kernel is unproven.
+2. **Its time is the entry before's**, copied: the seed has no clock.
+3. **Later root entries carry it forward** (a spine move does not forget a trial).
+4. **Activating the kernel the mark names drops the mark** (one root append by the engine): that is how a kernel that was tried and given up on is tried again, the same bytes included. Without it, a tried kernel could never be retried.
+5. **Half 0 must take the write or the mark is not recorded; half 1 failing leaves the mark on half 0 alone** and the boot goes on (the engine's mirror rule: the first copy must hold, a failed second copy is dropped). The seed reads half 0 first, so it finds the mark; if half 0's page later goes bad, half 1's older entry is read and the kernel is tried once more.
+6. **A mark that cannot be written:** the kernel before is started instead when there is one, and the only kernel there is starts all the same (seedcore `after_unrecorded_mark`, a policy function of its own).
+7. **The only kernel there is, unproven, is marked too** (one write, at its first boot) and started at every boot after: there is nothing to pass it over for.
+8. **A power cut during the write** leaves the mark or no mark, never a broken ring; no mark means one more trial. So "once" is "once, or twice across a power cut in the few milliseconds of the write".
+9. **Each write is flushed (SYNCHRONIZE CACHE), read back and compared, and tried twice**, as the engine's own verified write is.
+
+What is still not built round it: **nothing on a device marks a kernel proven** (the kernel does not open the one vault yet), so on a device today an unproven kernel with one before it is started once and then passed over at every boot until it is activated again from outside; and open item 1 below (what proves a kernel) is unanswered.
+
 ## Open, the owner's
 
 What the decisions above do not settle and the specs do not say. Nothing below is in the specs as fact.
 
-0. **The "try once" flag:** where it lives, and how the seed's one write of it is made safe (a torn write, the two halves, raw NAND's no rewrite in place).
+0. **The "try once" flag:** ANSWERED 2026-12-10 (the owner: "add the try once mark") and built: a root ring entry naming the kernel tried. "The try-once mark, as built" below has it, with the choices left for the owner to confirm.
 1. **What proves a kernel,** and what records the proof where the seed can read it (the three proofs of BOOT.md "The slot proves itself", or others).
 2. **K, the fence depth:** whether the engine's 4 is the owner's choice or a placeholder.
 3. **The spine entry's new fields:** their names and forms for the kernel's runs and for the second kernel; how `active_slot` and the try-once flag relate; how the kernel's byte length is given (a size beside the runs, or a hash over whole blocks); whether a kernel's extent also carries SEED.md's signature document.

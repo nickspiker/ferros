@@ -316,5 +316,31 @@ Theorem VaultRoot_GenerationIntegrity:
 
 ---
 
+## The try-once mark (2026-12-10)
+
+The root ring (RING.md "The root ring"), which names where this root
+space lives, also carries the one thing the seed writes: the try-once
+mark (owner, 2026-12-10: "add the try once mark").
+
+```
+Before the seed starts a kernel that has not proven itself, it appends
+a root entry: the newest root entry again, plus
+
+  [tried(hb{hash})]     BLAKE3 of the kernel about to be started
+
+At the next boot:
+  active kernel proven                      → start it (mark not read)
+  active kernel unproven, tried ≠ its hash  → write the mark, start it
+  active kernel unproven, tried = its hash  → start the kernel before
+                                              (the only kernel there
+                                              is starts all the same)
+```
+
+The entry's shape, how its write is made safe, who carries it and who
+drops it: RING.md "Root entry format". The choices in it left for the
+owner to confirm: ONE-VAULT.md "The try-once mark, as built".
+
+---
+
 *VAULT_ROOT 0.0 — The address space is the index. The tree is arithmetic.*
 *Author: Nick Spiker*

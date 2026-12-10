@@ -1,15 +1,15 @@
-//! The flash brought up cold, for reads: the bootloader leaves the UFS device powered off (kernel/src/cold_ufs.rs has how that was found).
+//! The flash brought up cold: the bootloader leaves the UFS device powered off (kernel/src/cold_ufs.rs has how that was found).
 //!
 //! The same steps the kernel takes on a cold boot, in the same order, with the same driver (ferros_hal ufs.rs `full_init`, `read_block_lun`):
 //! the S2MPU fence, the DMA made non-coherent, the device's VCC on, the link from a host reset, one read of block 0, then the ferros partition found by name in LU 0's GPT.
 //! The fence and the power-on are the kernel's (kernel/src/s2mpu.rs `fill` and `install`, cold_ufs.rs `power_on_device`), copied here because they live in the kernel and not in ferros_hal; the fence is narrower, UFS's own pages and nothing else.
-//! Nothing here writes the flash.
+//! One thing here writes the flash: `Disk`'s `Writes`, which the reader calls for the try-once mark and nothing else (ferros_seedcore mark.rs: pages of the root ring, on both halves).
 
 use crate::board;
 use crate::log::{line, Hex};
 use core::ptr::{read_volatile, write_volatile};
 use ferros_hal::ufs::UfsController;
-use ferros_seedcore::{Block, Blocks, Half, Unread};
+use ferros_seedcore::{Block, Blocks, Half, Unread, Unwritten, Writes};
 
 unsafe extern "C" {
     static __dma_ufs_start: u8;
@@ -156,22 +156,45 @@ pub struct Disk {
     half: u32,
 }
 
+impl Disk {
+    /// A half's block as a block of LU 0.
+    /// The core reads and writes only blocks below `half_blocks`, and `bring_up` proved both halves end at or below the partition's last block, itself below 2^32: the sum cannot wrap and cannot leave the partition.
+    fn lba(&self, half: Half, block: u64) -> u32 {
+        let base = match half {
+            Half::Zero => self.starts[0],
+            Half::One => self.starts[1],
+        };
+        base + block as u32
+    }
+}
+
 impl Blocks for Disk {
     fn half_blocks(&self) -> u64 {
         self.half as u64
     }
 
     fn read(&mut self, half: Half, block: u64, into: &mut Block) -> Result<(), Unread> {
-        // The core reads only blocks below `half_blocks`, and `bring_up` proved both halves end at or below the partition's last block, itself below 2^32: the sum cannot wrap and cannot leave the partition.
-        let base = match half {
-            Half::Zero => self.starts[0],
-            Half::One => self.starts[1],
-        };
-        if self.ufs.read_block_lun(0, base + block as u32) != 0 || self.ufs.last_response_status() != 0 {
+        if self.ufs.read_block_lun(0, self.lba(half, block)) != 0 || self.ufs.last_response_status() != 0 {
             return Err(Unread);
         }
         into.copy_from_slice(self.ufs.data_buffer());
         Ok(())
+    }
+}
+
+/// The seed's one write, by the driver's write path as the kernel uses it: WRITE(10) of one block from the driver's data block, then SYNCHRONIZE CACHE, so the page is on the medium before the reader reads it back (the owner, 2026-11-22: a cache flush per commit).
+/// NOT RUN ON A DEVICE.
+impl Writes for Disk {
+    fn write(&mut self, half: Half, block: u64, from: &Block) -> Result<(), Unwritten> {
+        self.ufs.data_buffer_mut().copy_from_slice(from);
+        if self.ufs.write_block_lun(0, self.lba(half, block)) != 0 || self.ufs.last_response_status() != 0 {
+            return Err(Unwritten);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Unwritten> {
+        if self.ufs.sync_cache_lun(0) { Ok(()) } else { Err(Unwritten) }
     }
 }
 

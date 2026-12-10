@@ -52,6 +52,8 @@ pub struct Root {
     pub was: u64,
     /// The first spine generation written at `at`.
     pub since: u64,
+    /// The try-once mark: the hash of the kernel a boot was about to start while it stood unproven (mark.rs), or None where the entry carries none.
+    pub tried: Option<[u8; 32]>,
 }
 
 /// A hash that is present must be 32 bytes: the engine refuses the block otherwise (None here), and a field of another type is no hash at all.
@@ -63,10 +65,13 @@ fn whole(hash: &[u8]) -> Option<bool> {
 pub fn root(block: &Block, geometry: Geometry) -> Option<Root> {
     let mut f = Fields::open(block, b"manifestus.root")?;
     let (mut generation, mut prev, mut erase, mut blocks, mut ring, mut at, mut was, mut since, mut stay, mut time) = (None, false, None, None, None, None, None, None, false, false);
+    let mut tried = None;
     for (name, value) in &mut f {
         match (name, value) {
             (b"gen", Value::Unsigned(v)) => generation = Some(v),
             (b"prev", Value::Hash(b'p', h)) => prev = whole(h)?,
+            // A mark that is not 32 bytes is no hash, and the engine refuses the entry.
+            (b"tried", Value::Hash(b'b', h)) => tried = Some(h.try_into().ok()?),
             (b"erase", Value::Unsigned(v)) => erase = Some(v),
             (b"blocks", Value::Unsigned(v)) => blocks = Some(v),
             (b"ring", Value::Unsigned(v)) => ring = Some(v),
@@ -89,7 +94,7 @@ pub fn root(block: &Block, geometry: Geometry) -> Option<Root> {
     if Geometry::new(erase as u8, blocks as u8)? != geometry {
         return None;
     }
-    Some(Root { generation: generation?, ring_log2: ring as u8, at: at?, was: was?, since: since? })
+    Some(Root { generation: generation?, ring_log2: ring as u8, at: at?, was: was?, since: since?, tried })
 }
 
 /// Which of the two kernels a spine entry places.

@@ -58,8 +58,10 @@ The bootloader loads the seed from the boot slot it chose
    - If that also fails → display "KERNEL INTEGRITY FAILURE", halt
    ↓
 7. An unproven kernel is tried once
-   - "try once" flag set → clear it (the seed's one write), go on
-   - Flag already cleared and the kernel never proved itself →
+   - Not named by the root ring's try-once mark → append the mark,
+     a root entry naming this kernel as tried (the seed's one
+     write), go on
+   - Named by the mark and never proven →
      do not try it again: start the kernel before (from step 5)
    ↓
 8. Jump to kernel entry point
@@ -192,7 +194,7 @@ Kernel corrupt on one half:
   User can re-flash via fastboot
 
 A kernel that never proves itself:
-  Tried once (the flag is cleared before the jump)
+  Tried once (the try-once mark is written before the jump)
   Not tried again: the seed starts the kernel before
 
 Signature mismatch (tampering):
@@ -240,7 +242,7 @@ This eliminates supply chain trust:
 ```
 - No memory allocation (static buffers only)
 - No keys (the kernel is code, not a secret; it is signed, not sealed)
-- No writes, but one: clearing the "try once" flag
+- No writes, but one: the try-once mark, a root ring entry
 - No index walk (root ring, spine, kernel runs; never the HAMT)
 - No recovery scan (a tool's or the kernel's)
 - No USB (no host communication needed)
@@ -266,7 +268,7 @@ The code budget (under 512 lines of Rust, under 16KB) is dropped (owner, 2026-12
 The seed is held instead to three things:
 
 ```
-Reads only      one exception: the "try once" flag (Execution Flow, step 7)
+Reads only      one exception: the try-once mark (Execution Flow, step 7)
 No allocator    no_std, no_alloc, static buffers
 No keys         nothing sealed is read, nothing is decrypted
 
@@ -277,7 +279,7 @@ Dependencies:
   - Framebuffer write (error messages only)
 ```
 
-Where the "try once" flag lives and how its write is made safe are not designed (ONE-VAULT.md, "Open, the owner's").
+The try-once mark is a root ring entry naming the kernel tried, written by the ring's own append (RING.md "Root entry format"; ONE-VAULT.md "The try-once mark, as built").
 
 ---
 
@@ -331,7 +333,7 @@ tools/onevault-image   the first vault for the seed to read, as an image for fas
 0. The bootloader loads the image at G#8008_0000, where the kernel is linked to run. The stub copies the seed to its own link address, G#8408_0000, with the MMU off, so the kernel can be read straight into the load address. Rust then turns the seed's own map on (below) and everything up to the jump runs under it.
 1. The self-check: BLAKE3 of the copied image with the signature's 64 bytes taken as zero, Ed25519 over that hash under the built-in key. What `ferros-mkimg seed` signs.
 2. The flash, cold, by the kernel's cold steps (kernel/src/cold_ufs.rs): the S2MPU fence for the UFS pages, the non-coherent DMA bits, VCC on, `full_init`, block 0, the GPT entry named `ferros` on LU 0. The two halves are that partition's length halved, rounded down.
-3. The reader (crates/seedcore `boot`): the root ring at block 0 of a half, the spine at `at` from slot `since`, else at `was` from slot 0, the kernels of the newest spine entry, the choice, the furrows into the load address.
+3. The reader (crates/seedcore `boot`): the root ring at block 0 of a half, the spine at `at` from slot `since`, else at `was` from slot 0, the kernels of the newest spine entry, the choice, the furrows into the load address. Then, for an unproven kernel the root ring's mark does not name, the try-once mark is written ("The try-once mark" below).
 4. The jump: everything the seed wrote thru the data cache written to DRAM and dropped, the MMU and the caches off, the translation registers and SCTLR as found, the TLB and the instruction cache invalidated, then `br` G#8008_0000 with the device tree in x0.
 
 The kernel's signature is checked before a block of it is read: Ed25519 over the 32 bytes of the kernel's BLAKE3 hash, the hash the spine entry carries. The bytes are then read, counted against the size, and hashed against that hash. A kernel is the flat image linked at G#8008_0000, the bytes `ferros-mkimg sign-kernel` hashes.
@@ -341,12 +343,12 @@ Every block is read from half 0, and from half 1 only where half 0's copy does n
 ### Size
 
 ```
-ELF                          282,152 bytes
-.text                         64,836 bytes
-.rodata                        8,064 bytes
+ELF                          283,408 bytes
+.text                         69,304 bytes
+.rodata                       12,544 bytes (4,096 of them the erased page the mark compares against)
 copied by the stub           131,072 bytes (to the start of .bss)
-flat image, .bss included    409,648 bytes
-.bss                         278,576 bytes: the fence table 128 KiB, the UFS buffers 38 KiB, the map's eight tables 32 KiB (in the room the fence table's alignment left), two scratch blocks
+flat image, .bss included    409,664 bytes
+.bss                         278,592 bytes: the fence table 128 KiB, the UFS buffers 38 KiB, the map's eight tables 32 KiB (in the room the fence table's alignment left), two scratch blocks
 boot image (LZ4, unsigned)    61,440 bytes
 stack                             64 KiB, above one guard page the map leaves unmapped
 ```
@@ -407,7 +409,7 @@ The seed was started from fastboot (`fastboot boot`), on the unlocked Pro, with 
 - "Runs in EL1, caches off": on husky with pKVM disabled the image is entered at EL2, and there the seed runs under its own map with the MMU and both caches on, all put back before the jump ("The seed's own map" below). At EL1 it makes no map and changes nothing, and no path enters it at EL1 today.
 - "Splash framebuffer at G#E1000000" and every "display" line: nothing is drawn.
 - Execution Flow steps 5 and 6: the signature is checked first, then the bytes are read once, straight into the load address, with no staging copy.
-- Step 7, the "try once" flag: not built. The reader takes the mark as an input and has one seam for it (seedcore `TryOnce`; the seed's `NoMark`). Today every boot reads "untried" and records nothing, so an unproven kernel is started at every boot.
+- Step 7, the try-once mark: built 2026-12-10 after the run above, host-tested, its write not run on a device ("The try-once mark" below).
 - A seed built with an all-zero key and signature checks no signature, its own or a kernel's, and says so in its first line. `ferros-mkimg seed` puts the key and the signature in.
 
 ### The seed's own map
@@ -454,9 +456,23 @@ What to measure on the device to prove it (the stage times at G#FD60_0F60):
 - A failure: G#5EED_0001 and no further, or G#5EED_DEAD right after 1, is the map's turn-on (the syndrome and address say which access; a translation fault at a register's address means board.rs `DEVICE_BLOCKS` misses a block). G#5EED_DEAD later with a data abort's syndrome names an address the map lacks. Stage 5 and never 6 is the write-out or the turn-off. Stage 6 and no kernel line is the kernel's entry after the seed. A kernel that starts and then misbehaves in memory near G#8408_0000 points at the write-out of the seed's own lines.
 - A kernel refused for its hash ("its bytes do not hash to its hash") that read well before points at stale lines in the room.
 
+### The try-once mark
+
+Built 2026-12-10 (owner: "add the try once mark"). Host-tested against the engine; **the write has not run on a device.** The record and its rules: RING.md "Root entry format"; the choices left for the owner to confirm: ONE-VAULT.md "The try-once mark, as built".
+
+- The reader takes the mark from the root entry it already read: `tried` equal to the active kernel's hash is "tried".
+- For an unproven active kernel that is not named, after the kernel is whole and verified in the load address, the reader makes the next root entry from the newest one's own bytes (crates/seedcore mark.rs `marked`: no allocator, no VSF encoder but a name, an unsigned and a 32-byte hash) and writes it (`record`): the page its generation names, erased first where it begins an erase block (on the Pro's smallest geometry every page does), half 0 then half 1, each write flushed, read back, compared, tried twice.
+- The entry is byte for byte what the engine's `append_tried` makes (crates/seedcore tests/mark.rs holds the two together, with a power cut at every write).
+- On the device the write is `Writes for Disk` (seed/src/cold.rs): WRITE(10) of one block from the UFS driver's data block, then SYNCHRONIZE CACHE, by crates/hal/src/ufs.rs. The S2MPU fence already let the controller read and write the driver's pages.
+- With the smallest geometry the seed writes, at most, one zero page and one entry to page 0 or 1 of each half: four block writes, four flushes, four reads back.
+- The lines: "marked tried, root entry G#..." when it is written; "a boot before this one tried kernel ..." when the root entry carries one; "THE TRY-ONCE MARK COULD NOT BE WRITTEN" when half 0 refuses (the kernel before is then started when there is one).
+- No stage of its own (the stage times' words are full): the write is inside stage 3 to stage 4.
+- **Nothing on a device proves a kernel yet** (the kernel does not open the one vault), so on a device an unproven kernel with one before it is started once and then passed over at every boot, until it is activated again (`ferros-onevault-image make` anew). A vault with one kernel starts it at every boot.
+
 ### Unproven on a device
 
 - The seed's own map, all of it (above).
+- The try-once mark's write: the first write this seed makes to the flash (above).
 
 - The seed's link address G#8408_0000 and the 64 MiB of room below it for a kernel.
 - That ABL starts the seed from a flashed boot slot (started so far by `fastboot boot` alone).
@@ -477,7 +493,7 @@ What it does:
 0. Halves the partition with the seed's own function (an odd length rounded down, the last block in neither half).
 1. Runs the engine itself (manifestus `Vault::open_migrating` on a mirror of two devices in RAM, then `store_kernel`, `activate_kernel` and, where asked, `prove_kernel`). The root ring's geometry is the seed's board value (seed/src/board.rs `ROOT_GEOMETRY`, the file itself compiled into the tool); the spine ring is 2^8 entries unless told otherwise; the residency defaults to 2^11 rotations, a placeholder until the owner gives the Pro's (ONE-VAULT.md open item 6).
 2. Writes an Android sparse image covering the whole partition: every block the engine wrote is a raw chunk at its place, the blocks it erased as raw zeros (an older layout's bytes left in a ring slot would be read as a damaged entry), and everything else is don't-care, so the flash touches the named blocks and no others. An image larger than `--max-download` is cut into several files.
-3. Reads the image back over a partition of random bytes, standing for whatever was there, runs the seed's reader (`ferros_seedcore::boot`) on it for both states of the try-once mark, and writes no file unless a kernel starts.
+3. Reads the image back over a partition of random bytes, standing for whatever was there, runs the seed's reader (`ferros_seedcore::boot`) on it twice, the second boot over what the first wrote (the try-once mark, kept in RAM), says which blocks the seed would write, and writes no file unless a kernel starts both times.
 
 The commands, on the host, with the device in fastboot:
 
@@ -527,4 +543,5 @@ A development device, unlocked, with the hv gate kept in keys/husky/images to go
 3. **A vault to read**: a genesis and a signed kernel stored and activated on the ferros partition's two halves, flashed as an image from `ferros-onevault-image` ("The first vault for the seed to read", below). Expect stage 4, then 5.
 4. **The kernel runs** from the seed's jump. Stage 5 and no kernel line: the kernel's entry after a seed (the link already up, the fence already written).
 5. **The failures**, each made on purpose: a kernel block spoiled on half 0 (the line "bad on half 0, served by half 1"), on both (the kernel before starts), an unsigned kernel (F3, "NOT SIGNED BY THE EXPECTED KEY").
-6. Both slots, then the restart path and the try-once mark once they are designed.
+6. **The try-once mark**: a vault with two kernels, the active one unproven (`--before-signed`). First boot: the line "marked tried, root entry", the active kernel starts. Reset: the line "a boot before this one tried kernel", the kernel before starts. `ferros-onevault-image check` says the same of the image before it is flashed.
+7. Both slots, then the restart path once it is designed.

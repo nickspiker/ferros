@@ -4,8 +4,9 @@
 //!
 //! A development bring-up tool for the seed's proof (docs/SEED.md "The first vault for the seed to read"), not the installer's genesis.
 
-use ferros_onevault_image::{board, build, overlaps, seed_reads, Built, Flashed, Kernel, Run, Spec, MAX_DOWNLOAD, OLD_LAYOUT, RESIDENCY, SEED_ROOM, SPINE_LOG2};
-use ferros_seedcore::{half_blocks, half_first, Event, Geometry, Half, Mark, Trust};
+use ferros_onevault_image::{board, build, overlaps, seed_boots, Built, Device, Flashed, Kernel, Run, Spec, MAX_DOWNLOAD, OLD_LAYOUT, RESIDENCY, SEED_ROOM, SPINE_LOG2};
+use ferros_seedcore::{half_blocks, half_first, Event, Geometry, Half, Trust};
+use std::sync::Arc;
 use manifestus::BLOCK;
 use std::process::exit;
 
@@ -139,8 +140,8 @@ fn say_overlaps(runs: &[Run]) -> bool {
     found.iter().any(|o| o.region.written_today)
 }
 
-/// What the seed would start from the flashed partition, for each state of the try-once mark. Returns whether both runs started a kernel.
-fn say_seed(flashed: &Flashed, geometry: Geometry, public: Option<&[u8; 32]>) -> bool {
+/// What the seed would start from the flashed partition at its first boot and, over what that boot wrote (the try-once mark), at the boot after. Returns whether both started a kernel.
+fn say_seed(flashed: &Arc<Flashed>, geometry: Geometry, public: Option<&[u8; 32]>) -> bool {
     let trust = match public {
         Some(key) => Trust::Pinned(key),
         None => Trust::Unsigned,
@@ -149,9 +150,11 @@ fn say_seed(flashed: &Flashed, geometry: Geometry, public: Option<&[u8; 32]>) ->
         Some(key) => println!("The seed's reader over the image, the rest of the partition random bytes, signatures checked under G#{}:", hex(key)),
         None => println!("The seed's reader over the image, the rest of the partition random bytes, NO SIGNATURE CHECKED (no --pubkey: as a seed built with no key reads it):"),
     }
+    let mut device = Device::of(flashed);
     let mut good = true;
-    for (mark, name) in [(Mark::Untried, "the active kernel not tried before"), (Mark::Tried, "the active kernel tried before  ")] {
-        let read = seed_reads(flashed, geometry, trust, mark, SEED_ROOM);
+    for name in ["the first boot                    ", "the boot after, if it comes back  "] {
+        let before = device.written().len();
+        let read = seed_boots(&mut device, geometry, trust, SEED_ROOM);
         match read.result {
             Ok(start) => {
                 println!("  {name}: starts {:?}, hash G#{}, A#{} bytes, root generation A#{}, spine generation A#{}", start.which, hex(&start.hash), start.size, start.root_generation, start.spine_generation);
@@ -170,8 +173,15 @@ fn say_seed(flashed: &Flashed, geometry: Geometry, public: Option<&[u8; 32]>) ->
                 Event::SecondHalfServed(block) => println!("    block G#{block:X}: half 0's copy bad, served by half 1"),
                 Event::BothHalvesFailed(block) => println!("    block G#{block:X}: bad on both halves"),
                 Event::Failed(which, why) => println!("    {which:?} could not be started: {why:?}"),
+                Event::Marked(generation) => println!("    the kernel is unproven and untried: the seed writes the try-once mark first, root entry A#{generation}"),
+                Event::MarkOnOneHalf => println!("    the mark is on half 0 alone"),
+                Event::MarkUnrecorded => println!("    THE MARK COULD NOT BE WRITTEN"),
                 _ => {}
             }
+        }
+        let written = device.written();
+        if written.len() != before {
+            println!("    blocks of the partition the seed wrote: {}", written.keys().map(|b| format!("G#{b:X}")).collect::<Vec<_>>().join(", "));
         }
     }
     good
@@ -225,7 +235,7 @@ fn make(args: &[String]) {
     let images = built.images(max).unwrap_or_else(|e| fail(&e));
     // The read back is of the images' own bytes, the ones about to be written to the files.
     let views: Vec<&[u8]> = images.iter().map(|i| i.as_slice()).collect();
-    let flashed = Flashed::of(partition_blocks, &views, *blake3::hash(b"ferros-onevault-image stale background").as_bytes()).unwrap_or_else(|e| fail(&e));
+    let flashed = Arc::new(Flashed::of(partition_blocks, &views, *blake3::hash(b"ferros-onevault-image stale background").as_bytes()).unwrap_or_else(|e| fail(&e)));
     if flashed.runs() != runs {
         fail("the images read back do not write the blocks the engine wrote");
     }
@@ -265,7 +275,7 @@ fn check(args: &[String]) {
     }
     let files: Vec<Vec<u8>> = paths.iter().map(|p| read(p)).collect();
     let views: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
-    let flashed = Flashed::of(partition_blocks, &views, *blake3::hash(b"ferros-onevault-image stale background").as_bytes()).unwrap_or_else(|e| fail(&e));
+    let flashed = Arc::new(Flashed::of(partition_blocks, &views, *blake3::hash(b"ferros-onevault-image stale background").as_bytes()).unwrap_or_else(|e| fail(&e)));
     println!("A ferros partition of A#{partition_blocks} blocks, each half A#{} blocks", half_blocks(partition_blocks));
     println!("What the image writes:");
     let runs = flashed.runs();

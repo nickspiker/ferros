@@ -437,15 +437,17 @@ one before.
 Kernel update flow:
   0. Write the new kernel into the tract as an extent
      (write-verify-then-mirror, like every value)
-  1. Commit a spine entry naming it as the active kernel and the
-     kernel that was active as the one before; the "try once" flag
-     is set for the new one
+  1. Commit a spine entry naming it as the active kernel, unproven,
+     and the kernel that was active as the one before
   2. Restart → a jump to the seed (SEED.md)
-  3. The seed finds the active kernel marked "try once" and unproven:
-     it clears the flag (the seed's one write), then jumps to it
-  4. The kernel proves itself: it stays the active kernel
-  5. It never proves itself: at the next start the seed finds the flag
-     already cleared and no proof, does not try it again, and starts
+  3. The seed finds the active kernel unproven and not named by the
+     root ring's try-once mark: it appends the mark, a root entry
+     naming that kernel as tried (the seed's one write; see Root entry
+     format), then jumps to it
+  4. The kernel proves itself (a commit that marks it proven): it
+     stays the active kernel, and the mark no longer matters
+  5. It never proves itself: at the next start the seed finds it
+     unproven and named by the mark, does not try it again, and starts
      the kernel before
 
 A kernel update is a vault write. The bootloader and the boot slots
@@ -455,9 +457,10 @@ Slot metadata in the spine entry:
   VsfType::d("active_slot")  → VsfType::u(0 or 1)    which of the two is active
 ```
 
-Where the "try once" flag lives, how the seed's write of it is made
-safe, and what records a kernel's proof are not designed
-(ONE-VAULT.md, "Open, the owner's").
+The try-once mark is a root ring entry (Root entry format, below). A
+kernel's proof is the spine entry's `kproven`, set by a commit
+(the engine's `prove_kernel`); what a kernel must have done before it
+makes that commit is not designed (ONE-VAULT.md, "Open, the owner's").
 
 ---
 
@@ -566,7 +569,49 @@ RÅ<hp(entry_hash)>
   [was(u{block})]                  PREVIOUS spine residence base
   [since(u{generation})]           spine generation at arrival (residency counter)
   [time(e{t})]
+  [tried(hb{hash})]                the try-once mark: the kernel a boot tried, unproven
+                                   (written only when there is one; always last)
 ```
+
+As built the entry also carries the root ring's own geometry (`erase`,
+`blocks`), the rotations a residence serves (`stay`) and, when one is
+reserved, the next residence (`next`): manifestus src/ring.rs
+`RootEntry`.
+
+**The try-once mark** (owner, 2026-12-10: "add the try once mark";
+built the same day, in the engine, the seed's reader and the seed; the
+seed's write has not run on a device). Before the seed starts a kernel
+that has not proven itself, it appends a root entry that is the newest
+root entry again, with `tried` naming that kernel's hash. A boot that
+finds the active kernel unproven and named by the newest root entry's
+`tried` passes it over for the kernel before (see Two Kernels).
+
+```
+Where:     the root ring, by the ring's own append: the next page,
+           its erase block erased first when the page is the block's
+           first, a page that does not read erased passed over;
+           both halves, half 0 first, each write flushed, read back
+           and compared
+What:      the newest entry's every pair as it stands (its time too:
+           the seed has no clock), a new generation, `prev` chained to
+           the entry before, `tried` last
+Torn:      the entry before is intact at every step (the page written
+           is never its page, the block erased never its block), so a
+           cut leaves either the mark or no mark; no mark means the
+           kernel is tried once more
+Carried:   every later root entry (a move of the spine, a reservation)
+           carries `tried` forward as it stands
+Read:      it says something only while it names the ACTIVE kernel and
+           that kernel is unproven; naming any other kernel it is
+           history
+Dropped:   activating the kernel it names (again, or anew) appends a
+           root entry without it: that kernel is to be tried again
+Wear:      one root append per unproven kernel started, not per boot
+```
+
+The choices in this that the decisions did not spell out, for the
+owner to confirm, are listed in ONE-VAULT.md ("The try-once mark, as
+built").
 
 Rotations at the current residence = (spine_head.gen − since) / N.
 Migrate when that reaches R.

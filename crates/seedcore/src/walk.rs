@@ -68,6 +68,11 @@ impl<'a> Fields<'a> {
         Some(f)
     }
 
+    /// Where the cursor stands in the block: the first byte of the next pair, or of the padding after the last.
+    pub fn position(&self) -> usize {
+        self.at
+    }
+
     /// A cursor at the end of a block: it yields nothing.
     pub fn ended(block: &'a Block) -> Fields<'a> {
         Fields { data: &block[..], at: BLOCK, malformed: false }

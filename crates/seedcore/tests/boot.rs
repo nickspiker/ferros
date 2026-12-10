@@ -93,55 +93,6 @@ fn nothing_to_start_is_said_by_kind() {
     assert_eq!(run(&tiny_a, &tiny_b, (2, 2), &kp.pk, Mark::Untried).result, Err(Halt::RootRingPastHalf));
 }
 
-/// The choice the engine's `Kernels::to_start` makes, and the mark's one record.
-#[test]
-fn the_mark_chooses_between_the_active_kernel_and_the_one_before() {
-    let (mut v, a, b, kp, k0, k1) = two_kernels(4096);
-    let h1 = *blake3::hash(&k1).as_bytes();
-    // Untried: the active kernel, and the trial is recorded before it is returned.
-    let mut marks = Marks::new(Mark::Untried);
-    let ran = run_with(&mut Halves::of(&a, &b), SMALLEST, Trust::Pinned(&kp.pk), &mut marks);
-    assert_eq!((ran.result.unwrap().which, &ran.kernel), (Which::Active, &k1));
-    assert!(ran.result.unwrap().marked);
-    assert_eq!(marks.recorded, vec![h1]);
-    // Tried and never proven: the kernel before, and nothing recorded.
-    let mut marks = Marks::new(Mark::Tried);
-    let ran = run_with(&mut Halves::of(&a, &b), SMALLEST, Trust::Pinned(&kp.pk), &mut marks);
-    assert_eq!((ran.result.unwrap().which, &ran.kernel), (Which::Before, &k0));
-    assert!(!ran.result.unwrap().marked && marks.recorded.is_empty());
-    // The mark's write failing: the kernel before, since an unrecorded trial could repeat at every boot.
-    let mut marks = Marks { write_fails: true, ..Marks::new(Mark::Untried) };
-    let ran = run_with(&mut Halves::of(&a, &b), SMALLEST, Trust::Pinned(&kp.pk), &mut marks);
-    assert_eq!((ran.result.unwrap().which, &ran.kernel), (Which::Before, &k0));
-    assert!(ran.seen.0.contains(&Event::MarkUnrecorded));
-    // The seed agrees with the engine about which kernel, both ways.
-    assert_eq!(v.kernel_to_start(manifestus::TryOnceMark::Untried).unwrap().hash, h1);
-    assert_eq!(v.kernel_to_start(manifestus::TryOnceMark::Tried).unwrap().hash, *blake3::hash(&k0).as_bytes());
-    // Proven: the active kernel whatever the mark, and nothing recorded.
-    v.prove_kernel(9).unwrap();
-    for mark in [Mark::Untried, Mark::Tried] {
-        let mut marks = Marks::new(mark);
-        let ran = run_with(&mut Halves::of(&a, &b), SMALLEST, Trust::Pinned(&kp.pk), &mut marks);
-        assert_eq!((ran.result.unwrap().which, &ran.kernel), (Which::Active, &k1));
-        assert!(!ran.result.unwrap().marked && marks.recorded.is_empty());
-    }
-}
-
-/// The only kernel there is starts whether or not it was tried, and with the mark's write failing.
-#[test]
-fn the_only_kernel_is_started_whatever_the_mark() {
-    let kp = keypair(1);
-    let (mut v, a, b) = vault(1024, SMALLEST, R_LOG2, 2);
-    let k = kernel(3, 20000);
-    install(&mut v, &kp, &k, 2);
-    for (mark, write_fails) in [(Mark::Untried, false), (Mark::Tried, false), (Mark::Untried, true)] {
-        let mut marks = Marks { write_fails, ..Marks::new(mark) };
-        let ran = run_with(&mut Halves::of(&a, &b), SMALLEST, Trust::Pinned(&kp.pk), &mut marks);
-        assert_eq!((ran.result.unwrap().which, &ran.kernel), (Which::Active, &k));
-        assert_eq!(ran.result.unwrap().marked, mark == Mark::Untried && !write_fails);
-    }
-}
-
 /// The reap moves the kernels' furrows and the spine moves from residence to residence: after every commit the seed reads both kernels from the newest entry, as the engine's own test of this reads them with its allocating reader.
 #[test]
 fn the_kernels_are_found_across_reap_moves_and_spine_migrations() {
@@ -210,9 +161,9 @@ fn a_bad_block_on_half_0_is_served_by_half_1() {
             assert!(!served.is_empty() && served.iter().all(|&s| s == block), "{what}, byte {byte}: half 1 served {served:?}");
         }
         // The same block unreadable (the device's own error) rather than damaged.
-        let mut halves = Halves::of(&a, &b);
+        let mut halves = Halves::of(&a.fork(), &b.fork());
         halves.unreadable.push(block);
-        let ran = run_with(&mut halves, SMALLEST, Trust::Pinned(&kp.pk), &mut Marks::new(Mark::Untried));
+        let ran = run_with(&mut halves, SMALLEST, Trust::Pinned(&kp.pk));
         assert_eq!(ran.kernel, k1, "{what} unreadable");
         assert!(ran.seen.second_half().contains(&block), "{what} unreadable");
     }
@@ -226,11 +177,10 @@ fn a_kernel_bad_on_both_halves_falls_to_the_one_before_or_halts() {
     let block = furrow_blocks(SMALLEST, &active)[3];
     a.flip(block, 2000);
     b.flip(block, 2001);
-    let mut marks = Marks::new(Mark::Untried);
-    let ran = run_with(&mut Halves::of(&a, &b), SMALLEST, Trust::Pinned(&kp.pk), &mut marks);
+    let ran = run(&a, &b, SMALLEST, &kp.pk, Mark::Untried);
     assert_eq!((ran.result.unwrap().which, &ran.kernel), (Which::Before, &k0));
     assert!(ran.seen.0.contains(&Event::Failed(Which::Active, Fail::Furrow(3))) && ran.seen.0.contains(&Event::BothHalvesFailed(block)));
-    assert!(marks.recorded.is_empty(), "a kernel that was not started is not marked tried");
+    assert!(ran.writes.is_empty() && !ran.result.unwrap().marked, "a kernel that was not started is not marked tried");
     // The kernel before bad on both halves as well: nothing to start.
     let before = v.kernels().unwrap().before.clone().unwrap();
     let block = furrow_blocks(SMALLEST, &before)[0];
@@ -287,7 +237,8 @@ fn a_torn_root_entry_leaves_the_root_before_it() {
     fa.poke(block, &torn);
     let ran = run(&fa, &fb, SMALLEST, &kp.pk, Mark::Untried);
     assert_eq!((ran.result.unwrap().root_generation, &ran.kernel), (root.r#gen, &k));
-    assert_eq!(ran.seen.second_half(), vec![block]);
+    // Twice: found by the search, and read again as the entry the try-once mark is made from (the kernel is unproven and untried).
+    assert_eq!(ran.seen.second_half(), vec![block, block]);
     // Torn on both: the root entry before it names the residence the spine left, whose newest entry is the last one written there.
     fb.poke(block, &torn);
     let ran = run(&fa, &fb, SMALLEST, &kp.pk, Mark::Untried);
@@ -357,7 +308,7 @@ fn the_signature_is_held_to_the_pinned_key() {
     // A key that signed neither: nothing starts.
     assert_eq!(run(&a, &b, SMALLEST, &keypair(3).pk, Mark::Untried).result, Err(Halt::Kernel(Which::Before, Fail::Signature)));
     // A development seed with no key built in checks the hash alone.
-    let ran = run_with(&mut Halves::of(&a, &b), SMALLEST, Trust::Unsigned, &mut Marks::new(Mark::Untried));
+    let ran = run_with(&mut Halves::of(&a.fork(), &b.fork()), SMALLEST, Trust::Unsigned);
     assert_eq!((ran.result.unwrap().which, &ran.kernel), (Which::Active, &k1));
 
     // A signature of a kind the seed does not check (the engine carries any of VSF's): refused by kind.
@@ -442,7 +393,7 @@ fn a_forged_entry_reads_nothing_outside_the_half_and_starts_nothing_unverified()
     let (v, a, b, _k) = fresh();
     let mut scratch = Box::new(ferros_seedcore::Scratch::new());
     let mut small = vec![0u8; 6 * 3900 - 1];
-    let got = ferros_seedcore::boot(&mut Halves::of(&a, &b), seed_geometry(SMALLEST), Trust::Pinned(&kp.pk), &mut Marks::new(Mark::Untried), &mut scratch, &mut small, &mut ferros_seedcore::Unwatched);
+    let got = ferros_seedcore::boot(&mut Halves::of(&a, &b), seed_geometry(SMALLEST), Trust::Pinned(&kp.pk), &mut scratch, &mut small, &mut ferros_seedcore::Unwatched);
     assert_eq!(got, Err(Halt::Kernel(Which::Active, Fail::Destination)));
     drop(v);
 }
@@ -584,7 +535,9 @@ fn the_fill_is_announced_before_the_first_byte_and_only_for_a_kernel_that_fits()
     let mut seen = Seen::default();
     let mut small = vec![0u8; 1000];
     let key: [u8; 32] = *kp.pk;
-    let result = ferros_seedcore::boot(&mut Halves::of(&a, &b), seed_geometry(SMALLEST), Trust::Pinned(&key), &mut Marks::new(Mark::Tried), &mut scratch, &mut small, &mut seen);
+    let hash = active_hash(&a, &b, SMALLEST).unwrap();
+    manifestus::append_tried(&mut manifestus::Mirror::new(a.clone(), b.clone()), engine_geometry(SMALLEST), &hash).unwrap();
+    let result = ferros_seedcore::boot(&mut Halves::of(&a, &b), seed_geometry(SMALLEST), Trust::Pinned(&key), &mut scratch, &mut small, &mut seen);
     assert_eq!(result, Err(Halt::Kernel(Which::Before, Fail::Destination)));
     assert!(!seen.0.iter().any(|e| matches!(e, Event::Filling(..))));
 }

@@ -1,7 +1,7 @@
 //! What the seed core's tests share: two RAM devices the engine writes a vault to (the two halves), the same two as the seed reads them, a test signing key, and the hands that damage a block.
 #![allow(dead_code)]
 
-use ferros_seedcore::{boot, Blocks, Event, Geometry, Half, Halt, Mark, Scratch, Start, Trust, TryOnce, Unread, Watch};
+use ferros_seedcore::{boot, find_root, find_spine, Blocks, Event, Geometry, Half, Halt, Mark, Scratch, Start, Trust, Unread, Unwatched, Unwritten, Watch, Writes};
 use manifestus::{Block, BlockDev, DeletePolicy, Mirror, RootGeometry, Vault, ZERO_BLOCK};
 use std::sync::{Arc, Mutex};
 use vsf::types::VsfType;
@@ -58,18 +58,24 @@ impl BlockDev for Ram {
     }
 }
 
-/// The two halves as the seed reads them, counting its reads of each and refusing the reads a test asks it to.
+/// The two halves as the seed reads and writes them, counting its reads of each and refusing the reads and writes a test asks it to.
 pub struct Halves {
     pub a: Ram,
     pub b: Ram,
+    /// Reads of each half made before the seed's first write: the reads that find and verify a kernel.
     pub reads: [u64; 2],
     /// Blocks of half 0 whose read fails outright (a medium error).
     pub unreadable: Vec<u64>,
+    /// Every write the seed made, in order: the half and the block.
+    pub writes: Vec<(Half, u64)>,
+    /// A half whose writes fail outright.
+    pub unwritable: Option<Half>,
 }
 
 impl Halves {
+    /// The two devices themselves: the seed's writes land on them.
     pub fn of(a: &Ram, b: &Ram) -> Halves {
-        Halves { a: a.clone(), b: b.clone(), reads: [0; 2], unreadable: Vec::new() }
+        Halves { a: a.clone(), b: b.clone(), reads: [0; 2], unreadable: Vec::new(), writes: Vec::new(), unwritable: None }
     }
 }
 
@@ -80,16 +86,17 @@ impl Blocks for Halves {
 
     fn read(&mut self, half: Half, block: u64, into: &mut ferros_seedcore::Block) -> Result<(), Unread> {
         assert!(block < self.half_blocks(), "the core read block {block} of a half of {} blocks", self.half_blocks());
+        let counted = self.writes.is_empty() as u64;
         let dev = match half {
             Half::Zero => {
-                self.reads[0] += 1;
+                self.reads[0] += counted;
                 if self.unreadable.contains(&block) {
                     return Err(Unread);
                 }
                 &self.a
             }
             Half::One => {
-                self.reads[1] += 1;
+                self.reads[1] += counted;
                 &self.b
             }
         };
@@ -98,29 +105,21 @@ impl Blocks for Halves {
     }
 }
 
-/// A mark held by the test: what the seam reads, and every record made thru it.
-pub struct Marks {
-    pub mark: Mark,
-    pub recorded: Vec<[u8; 32]>,
-    pub write_fails: bool,
-}
-
-impl Marks {
-    pub fn new(mark: Mark) -> Marks {
-        Marks { mark, recorded: Vec::new(), write_fails: false }
-    }
-}
-
-impl TryOnce for Marks {
-    fn read(&mut self, _: &[u8; 32]) -> Mark {
-        self.mark
-    }
-
-    fn record(&mut self, active: &[u8; 32]) -> Result<(), Unread> {
-        if self.write_fails {
-            return Err(Unread);
+impl Writes for Halves {
+    fn write(&mut self, half: Half, block: u64, from: &ferros_seedcore::Block) -> Result<(), Unwritten> {
+        assert!(block < self.half_blocks(), "the core wrote block {block} of a half of {} blocks", self.half_blocks());
+        self.writes.push((half, block));
+        if self.unwritable == Some(half) {
+            return Err(Unwritten);
         }
-        self.recorded.push(*active);
+        match half {
+            Half::Zero => self.a.poke(block, from),
+            Half::One => self.b.poke(block, from),
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Unwritten> {
         Ok(())
     }
 }
@@ -178,29 +177,48 @@ pub fn vault(blocks: u64, geometry: (u8, u8), ring_log2: u8, residency: u64) -> 
     (v, a, b)
 }
 
-/// What one run of the seed core gave: its answer, the destination's bytes up to the kernel's size, what it saw, its reads of each half.
+/// What one run of the seed core gave: its answer, the destination's bytes up to the kernel's size, what it saw, its reads of each half before its first write, its writes, and the two halves as it left them.
 pub struct Ran {
     pub result: Result<Start, Halt>,
     pub kernel: Vec<u8>,
     pub seen: Seen,
     pub reads: [u64; 2],
+    pub writes: Vec<(Half, u64)>,
+    pub a: Ram,
+    pub b: Ram,
 }
 
-/// The seed core over the two halves as they stand.
-pub fn run_with(halves: &mut Halves, geometry: (u8, u8), trust: Trust, marks: &mut Marks) -> Ran {
+/// The seed core over the two halves as they stand; its writes land on them.
+pub fn run_with(halves: &mut Halves, geometry: (u8, u8), trust: Trust) -> Ran {
     let mut scratch = Box::new(Scratch::new());
     let mut destination = vec![0xEEu8; 1 << 20];
     let mut seen = Seen::default();
-    let result = boot(halves, seed_geometry(geometry), trust, marks, &mut scratch, &mut destination, &mut seen);
+    let result = boot(halves, seed_geometry(geometry), trust, &mut scratch, &mut destination, &mut seen);
     let kernel = match &result {
         Ok(s) => destination[..s.size as usize].to_vec(),
         Err(_) => Vec::new(),
     };
-    Ran { result, kernel, seen, reads: halves.reads }
+    Ran { result, kernel, seen, reads: halves.reads, writes: halves.writes.clone(), a: halves.a.clone(), b: halves.b.clone() }
 }
 
+/// The hash of the active kernel the newest spine entry places, read as the seed reads it.
+pub fn active_hash(a: &Ram, b: &Ram, geometry: (u8, u8)) -> Option<[u8; 32]> {
+    let mut scratch = Box::new(Scratch::new());
+    let mut halves = Halves::of(a, b);
+    let root = find_root(&mut halves, &mut Unwatched, seed_geometry(geometry), &mut scratch.block).ok()?;
+    Some(find_spine(&mut halves, &mut Unwatched, &root, &mut scratch).ok()?.active?.hash)
+}
+
+/// The seed core over copies of the two halves, so a vault can be run again and again from the same state.
+/// `Mark::Tried`: a boot before this one tried the active kernel, recorded here by the engine's own append (manifestus `append_tried`) on the copies.
 pub fn run(a: &Ram, b: &Ram, geometry: (u8, u8), public: &[u8; 32], mark: Mark) -> Ran {
-    run_with(&mut Halves::of(a, b), geometry, Trust::Pinned(public), &mut Marks::new(mark))
+    let (a, b) = (a.fork(), b.fork());
+    if mark == Mark::Tried {
+        if let Some(hash) = active_hash(&a, &b, geometry) {
+            manifestus::append_tried(&mut Mirror::new(a.clone(), b.clone()), engine_geometry(geometry), &hash).unwrap();
+        }
+    }
+    run_with(&mut Halves::of(&a, &b), geometry, Trust::Pinned(public))
 }
 
 /// A block's seal written again over its body as it now stands: a damaged block that still passes its seal, as anyone who can write the medium can make.
