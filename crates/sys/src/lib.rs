@@ -116,6 +116,7 @@ pub mod nr {
     pub const CONSOLE: u64 = 51;
     pub const SESSION: u64 = 52;
     pub const PROVED: u64 = 53;
+    pub const CENSUS: u64 = 54;
 }
 
 /// A boot slot proving itself before the kernel marks it successful (kernel proving.rs, SYS_PROVED; ferros_kist::proving has the rules; docs/BOOT.md "The slot proves itself"): each proof is one event, said once by the system process whose job it is, and taken from no other.
@@ -2078,6 +2079,13 @@ pub fn bell(source: u64, word: &core::sync::atomic::AtomicU64) -> bool {
 pub fn console_since(buf: &mut [u8], at: &core::sync::atomic::AtomicU64) -> Option<usize> {
     let r = svc(nr::CONSOLE, off(buf.as_mut_ptr()), buf.len() as u64, off(at as *const _ as *const u8), 0, 0);
     (r != ERR).then_some(r as usize)
+}
+
+/// The Device page's census (kernel SYS_CENSUS, census.rs; 2026-12-09, docs/DEVICE-PAGE.md), for the deck's program alone (the process named `map`, never a kist, holding Settings): op `op` with its buffer and three words, as ferros_census names them (`op::DOCUMENT`: the census document into `buf`, x2 its room, answered its length and written only when it fits whole; `op::IMAGE`: x2 pixels of the RAM image into `buf`, each the mean colour of 2^x4 bytes of DRAM from byte x3, answered the bytes read).
+/// None from a kernel without it, for anyone else, or for words it refuses.
+pub fn census(op: u64, buf: &mut [u8], x2: u64, x3: u64, x4: u64) -> Option<u64> {
+    let r = svc(nr::CENSUS, op, off(buf.as_mut_ptr()), x2, x3, x4);
+    (r != ERR).then_some(r)
 }
 
 /// The kist launches that did not start (kernel SYS_NOT_STARTED; owner, 2026-11-11: Mahere's circle tapped, nothing opened, "it looked stuck"). Init answers a launch "started" as soon as it is queued (ferros_kist::launch::STARTED); the kernel then reads the capsule from the vault, checks it and sizes its arc, and a launch that fails there is kept here, one record a capsule, until that kist next starts; a kist that started and then ended by a fault, a panic or a kill from outside is kept the same way; and the kists alive now (`live`). For the Settings holder alone (the map), as the claims' users list.

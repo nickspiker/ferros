@@ -94,6 +94,7 @@ members = [
     "payloads/camtest",
     "payloads/cambench",
     "crates/kist",
+    "crates/census",
     "crates/lang",
     "crates/idea",
     "crates/items",

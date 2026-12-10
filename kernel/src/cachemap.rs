@@ -941,6 +941,21 @@ pub fn frame_service(pa: usize, on: bool) {
     mapped();
 }
 
+/// Whether the 2 MiB block at `pa` is, at its own address in the kernel's map now, one block of Normal write-back memory: a frame of the pool the kernel holds alone (`frame_block`), a block of the kernel's window, or a Normal block a system program was given at boot.
+/// What the census's RAM image reads, and all it reads (census.rs, docs/DEVICE-PAGE.md "What is read"): a read of such a block is a read of ordinary DRAM thru a valid cacheable entry, which cannot fault and changes nothing.
+/// False for everything else: Device memory, non-cacheable memory (a DMA buffer, a frame the GPU service holds: `frame_service`), a block cut into pages (the kernel's DMA pages), an entry made invalid while its attributes change, and every GiB that is one Device block.
+/// Under the kernel lock, and the answer holds only while it is held: `frame_service` rewrites a frame's own entry under that lock, thru an invalid entry.
+pub fn own_normal(pa: usize) -> bool {
+    let Some(t) = next_table(unsafe { (*(&raw const L1)).0[pa / GIB] }) else { return false };
+    let e = unsafe { (*(t as *const [u64; 512]))[(pa / MIB2) % 512] };
+    e & 0b11 == BLOCK && e & (7 << 2) == ATTR_NORMAL && e & OA == pa as u64
+}
+
+/// The kernel's window (its image, stack, heap, staging slot and the heap's second region), for the census's classes.
+pub fn window() -> (usize, usize) {
+    WINDOW
+}
+
 /// The shared regions' window (2026-11-24, docs/KERNEL.md "Shared regions"): each server's pool a GiB of addresses here, pool j at `SHARE_VA.0 + j * GIB`, its frames mapped from the GiB's start as it grows (share.rs `pool`), Normal write-back, EL0 read/write, never executable, as a GPU block's.
 /// Its upper half is the pools' views (2026-11-26, KERNEL.md "Views"): pool j's frames again at `SHARE_VA.0 + (j + SHARE_POOLS) * GIB`, EL0 read-only (AP[2], which binds EL2 too in the VHE regime), never executable, so a holder given a run read-only reaches it thru a pair into this mirror and cannot write it.
 /// The same address in every process (one map for all, as the surfaces' and the blocks' windows), so a word of a ring is one waiting address whoever waits on it, and a masked holder reaches its run thru a handle (a run of a power of two at an offset aligned to it, inside a GiB aligned to a GiB).

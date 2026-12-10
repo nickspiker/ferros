@@ -2392,6 +2392,8 @@ const SYS_CONSOLE: u64 = 51;
 const SYS_SESSION: u64 = 52;
 /// proved(what, failed, detail) (2026-12-09; proving.rs, docs/BOOT.md "The slot proves itself"): a system process says the proof it owes this boot's slot is in (x1 = 0) or failed (x1 = 1, x2 a number for the flash log). x0 the proof (ferros_kist::proving): 0 the GPU service ran a job to its end, 1 the display's frame started on the panel, 2 the attest screen's process is up. → 0, or ERR for any caller but the one whose job it is (`proved_by`).
 const SYS_PROVED: u64 = 53;
+/// census(op, …) (2026-12-09, docs/DEVICE-PAGE.md; census.rs has the ops): the Device page's typed answers, for the deck's program alone (the process named `map`, never a kist, holding Settings): op 0 the census document (who holds each 2 MiB frame of DRAM, the processes, the device) into x1/x2 → its length; op 1 the RAM image, x2 pixels into x1, each the mean colour of 2^x4 bytes of DRAM from byte x3 → the bytes read. ERR for any other caller.
+const SYS_CENSUS: u64 = 54;
 
 /// Whether `p` is the process that owes proof `what` (ferros_kist::proving `WHO`): the system process of that name, never a kist, holding what only that service is given: the GPU service its blocks' window (`arena`), the display its endpoint's receive right, the attest screen the Unlock capability.
 fn proved_by(p: &Process, what: u64) -> bool {
@@ -2408,6 +2410,8 @@ fn proved_by(p: &Process, what: u64) -> bool {
 }
 #[path = "share.rs"]
 mod share;
+#[path = "census.rs"]
+mod census;
 #[path = "notify.rs"]
 mod notify;
 pub use notify::{clear as notes_clear, kind_name as note_kind_name, kist_named as note_kist_named, post_notice as note_post_notice, post_system as note_post_system, report as notes_report};
@@ -8512,6 +8516,11 @@ fn el0_trap(f: &mut Frame) -> u64 {
         }
         SYS_SHARE => {
             share::syscall(f, p);
+            0
+        }
+        SYS_CENSUS => {
+            // It lets the kernel lock go between its holds (census.rs): no reference into the tables taken above is used after it.
+            census::syscall(f, cur);
             0
         }
         SYS_SOUND => {

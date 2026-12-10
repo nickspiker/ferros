@@ -68,6 +68,13 @@ pub fn map() -> &'static [(usize, usize)] {
     }
 }
 
+/// This board's DRAM, every bank [start, end) in address order: memblock's memory as the proofs at the top of this file read it ("Early memory node ranges"): husky's 12 GiB (G#8000_0000-G#FFFF_FFFF and G#8_8000_0000-G#A_FFFF_FFFF), akita's 8 GiB (G#8000_0000-G#FFFF_FFFF and G#8_8000_0000-G#9_FFFF_FFFF).
+/// The census's cells (census.rs, docs/DEVICE-PAGE.md): one a 2 MiB frame of these in this order, the pool's frames and the rest alike.
+/// Nothing is read or written by this list: what the kernel reads is decided by its own map, block by block (cachemap `own_normal`).
+pub fn dram() -> &'static [(usize, usize)] {
+    if crate::board::akita() { &[(0x8000_0000, 0x1_0000_0000), (0x8_8000_0000, 0xA_0000_0000)] } else { &[(0x8000_0000, 0x1_0000_0000), (0x8_8000_0000, 0xB_0000_0000)] }
+}
+
 /// A `FERROS_FRAMES_JUMP_HOLD=1` build holds the frames outside the old pools (`LOW`) after a jump from Android (or a ferros restart, jump style): in the map and mapped, never given to an arc until `diag frames release`, so the tripwire (`trip_arm`, `trip_check`) can watch Android's memory for writes before any process lives there.
 /// Every build did so from 2026-11-11 (the Pro: a boot that came from a jump ran about a minute after attest and reset with no panic recorded, read as a DMA master Android left running) until 2026-11-15, when the tripwire on the jumped Pro and every bus master accounted for (HV.md "The high bank after a jump") gave the high bank back to jumped sessions.
 fn held_after_jump(a: usize) -> bool {
@@ -549,6 +556,51 @@ pub fn map_bytes() -> usize {
 /// Every frame the map holds, the tables' too (`test_frame`'s range).
 pub fn total() -> usize {
     pool().total
+}
+
+/// What the pool says of a frame (`holds`): free, one of the first frames that hold the level-3 tables, held out of the pool after a jump, given back and waiting to be wiped, or taken (by an arc, a surface, the kernel's heap or any other taker: the pool keeps no owner, the census finds it from the takers' own tables).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Hold {
+    Free,
+    Tables,
+    Held,
+    Returning,
+    Taken,
+}
+
+/// Every frame's hold, by index, for the census (census.rs). Under the kernel lock.
+pub fn holds() -> alloc::vec::Vec<Hold> {
+    let p = pool();
+    let mut v = alloc::vec::Vec::with_capacity(p.total);
+    for f in 0..p.total {
+        let b = 1u64 << (f % 64);
+        v.push(if f < p.table_frames {
+            Hold::Tables
+        } else if p.held[f / 64] & b != 0 {
+            Hold::Held
+        } else if p.used[f / 64] & b != 0 {
+            Hold::Taken
+        } else {
+            Hold::Free
+        });
+    }
+    // A frame given back stays marked used until it is wiped (`RETURNING`).
+    for &f in returning().iter() {
+        v[f] = Hold::Returning;
+    }
+    v
+}
+
+/// The frame at address `a`, None for an address in no range of the map: `of_pa` for a caller that walks all of DRAM (the census), where an address outside the pool is no bug.
+pub fn at(a: usize) -> Option<usize> {
+    let mut k = 0;
+    for &(lo, hi) in map() {
+        if a >= lo && a < hi {
+            return Some(k + (a - lo) / FRAME);
+        }
+        k += (hi - lo) / FRAME;
+    }
+    None
 }
 
 /// `diag frames`'s second half: how the pool stands.

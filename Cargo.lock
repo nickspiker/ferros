@@ -1689,6 +1689,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros_census"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "vsf 0.11.2",
+]
+
+[[package]]
 name = "ferros_compass"
 version = "0.1.0"
 dependencies = [
@@ -1860,6 +1868,7 @@ dependencies = [
  "ed25519-dalek",
  "ferros_cable",
  "ferros_cam",
+ "ferros_census",
  "ferros_console",
  "ferros_ext4",
  "ferros_f2fs",

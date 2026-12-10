@@ -326,6 +326,15 @@ pub(super) fn gone(epoch: u64) {
     pools()[j].owner = 0;
 }
 
+/// Every frame a pool holds, with its server's epoch, for the census (census.rs). Under the kernel lock.
+pub(super) fn frames_each(mut each: impl FnMut(u64, usize)) {
+    for x in pools().iter() {
+        for &f in &x.frames {
+            each(x.owner, f as usize);
+        }
+    }
+}
+
 /// `diag arcs`'s pools: each held one, its server, its size and its views.
 pub(super) fn report(s: &mut alloc::string::String) {
     for (j, x) in pools().iter().enumerate().filter(|(_, x)| x.owner != 0) {

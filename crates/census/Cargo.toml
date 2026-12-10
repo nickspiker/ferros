@@ -1,0 +1,14 @@
+[package]
+name = "ferros_census"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The Device page's census (docs/DEVICE-PAGE.md): the typed VSF document the kernel answers with (who holds each 2 MiB frame of RAM, the processes, the device), the Hilbert layout its picture is drawn on, and the RRRGGGBB reduction of the RAM image. One definition for the kernel that writes and the deck's program that reads; pure, tested on the host."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+vsf = { path = "../../../vsf", default-features = false }
+# vsf hashes with blake3; pure Rust, as the display has it: its C and assembly do not build for the bare target.
+blake3 = { version = "1", default-features = false, features = ["pure"] }
