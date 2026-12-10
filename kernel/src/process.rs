@@ -2565,6 +2565,36 @@ pub fn ufs_write_run(lun: u8, lba: u32, src: &[u8]) -> bool {
         u.write_run_lun(lun, lba, n, run)
     })
 }
+/// The boot's trial of the inline-encryption PRDT format (owner, 2026-12-10: "the boot time trial test comes first, then maybe writes"): reads only, nothing written to the flash, no key, no encryption.
+/// Step 0, the stride as this boot has it, probed afresh (`probe_prdt_stride`: after a cold boot 16).
+/// Step 1, the one firmware call Linux makes for the format on every boot and every resume (Google's ufs-exynos-crypto.c and ufs-exynos-swkeys.c, branch android-gs-shusky-6.1-android16: `exynos_smc(SMC_CMD_FMP_SECURITY, 0, SMU_EMBEDDED, CFG_DESCTYPE_3)`, G#C2001810 with 0, 0, 3, "sets DESCTYPE to 0x3 in the FMPSECURITY0 register"), and not its second (SMC_CMD_SMU SMU_INIT, which Linux says inline encryption itself needs): this trial asks only whether the format can be had.
+/// Step 2, the stride probed again: 128 says the controller took the format.
+/// Step 3, the link into hibernate and out, and the stride probed a last time: whether the format holds across ferros's own idle (Linux sends the call again only after a system suspend).
+/// Why nothing can be harmed: every probe's table points only into the run bounce under either reading of it, and the driver's stride is left at what the last probe measured, so every later command is built for the format the controller is really in (128 is the stride every boot after a jump from Android ran on).
+/// A probe that fails leaves 1: a block a command, whose one entry lies at offset 0 under either stride.
+/// Called while the slot is still proving itself and before any process runs (main.rs), so a boot the trial breaks is never marked and the bootloader falls back.
+pub fn ufs_format_trial() -> alloc::string::String {
+    use core::sync::atomic::Ordering::Relaxed;
+    use ferros_hal::ufs::PRDT_STRIDE;
+    let Some((base, _)) = crate::ufs_device::part() else {
+        return alloc::string::String::from("ufs format trial: not run, no ferros partition");
+    };
+    UFS.with(|| {
+        let u = ferros_hal::ufs::UfsController::new(0x1320_0000);
+        let run = (&raw mut UFS_RUN) as usize;
+        let probe = || {
+            PRDT_STRIDE.store(0, Relaxed);
+            u.probe_prdt_stride(0, base, run)
+        };
+        let was = PRDT_STRIDE.load(Relaxed);
+        let s0 = probe();
+        let r = crate::ffa::smc8([0xC200_1810, 0, 0, 3, 0, 0, 0, 0]);
+        let s1 = probe();
+        let slept = u.h8_enter_if_idle(0);
+        let s2 = probe();
+        alloc::format!("ufs format trial, reads only: stride before A#{was}, probed A#{s0}; SMC_CMD_FMP_SECURITY (G#C2001810; 0, 0, DESCTYPE 3) returned G#{:X} G#{:X} G#{:X} G#{:X}; stride probed after A#{s1}; link hibernated {slept}, stride probed after the wake A#{s2}, which the driver keeps (A#16 standard, A#128 the encryption format, A#1 a block a command, A#0 not learned)", r[0], r[1], r[2], r[3])
+    })
+}
 /// `lun`'s write cache to the medium (ferros_hal `sync_cache_lun`, under `DURABLE`), under the UFS lock: kvault's flush and SYS_BLOCK's (op bit 6).
 pub fn ufs_sync(lun: u8) -> bool {
     UFS.with(|| ferros_hal::ufs::UfsController::new(0x1320_0000).sync_cache_lun(lun))

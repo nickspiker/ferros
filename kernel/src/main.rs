@@ -2535,6 +2535,12 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         slot::SlotMark { slot: 0xFF, before: 0, after: 0, other: 0, result: 0xFF }
     };
     checklist::step(checklist::Step::Slot);
+    // The inline-encryption format's trial (process.rs `ufs_format_trial`: reads only), on husky and only while this slot is still proving itself: a boot it breaks is never marked, and the bootloader goes back to the other slot.
+    // The crypto block's words again after it, beside the ones the boot found.
+    if mark.result == slot::UNPROVEN && !board::akita() {
+        flashlog::line(&process::ufs_format_trial());
+        flashlog::line(&cold_ufs::crypto_line());
+    }
     // An update the last boots wrote and switched to (update.rs): judged by the slot this boot came from, said on the ledger (started, or failed and fallen back), its record removed; kept while the slot it wrote is still proving itself.
     // After an update this slot started from and an earlier boot marked successful (a reset between the mark and the drop), the old set dropped now (system.rs).
     if let Some(s) = store.as_mut() {
