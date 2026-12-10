@@ -196,6 +196,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWritten => "escrita: arranca en el próximo reinicio",
         Msg::UpdateRestart => "reiniciar con ella",
         Msg::UpdateLater => "más tarde",
+        Msg::Ok => "OK",
         Msg::UpdateNotInstalled => "no instalada:",
         Msg::UpdateNote => "de get.ferros.org, firmada con la clave de ferros;\nel dispositivo comprueba cada byte, y la ranura actual queda de respaldo",
         Msg::StartInto => "arrancar en",

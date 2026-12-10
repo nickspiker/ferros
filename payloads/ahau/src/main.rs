@@ -521,6 +521,8 @@ const WORD_CHARS: usize = (1 << 9) - (1 << 6);
 const MARK: u64 = 9000;
 const TEXT: u16 = 16384;
 const QUIET: u16 = 7000;
+/// A warning label's red (owner, 2026-12-10: "a red warning label about why"): half of white in the red lane alone, the text on it the full white.
+const WARN: u64 = 1 << 13;
 /// VSF RGB's primary green (0, 1, 0) as a working pixel (gamma 2, white Q14, green in bits 16-31): the bound screen's background (owner, 2026-11-10: "background should change from black to VSF primary green at (0.,1.,0.)").
 const GREEN: u64 = 16384 << 16;
 /// The update's bar (`update_screen`): its track the grey of a button at rest, its fill the mark's.
@@ -1221,7 +1223,8 @@ impl Ahau {
             // An approve (owner, 2026-11-24: "the button instead of attest ... should say 'approve'"), the one button of the screen, and it stays so after any failed try (owner, 2026-12-08: "Approve should be the dominant button that gives infinite tries and no timers"). No Decline was the rule of 2026-11-24; since 2026-12-08 the helm's Back cancels (`go_back`), and no button is added for it.
             Mode::Fresh if self.approve.is_some() => Some(t(Msg::Approve)),
             Mode::Fresh => Some(t(Msg::Attest)),
-            Mode::Told | Mode::Updated => Some(t(Msg::Done)),
+            Mode::Told => Some(t(Msg::Done)),
+            Mode::Updated => Some(t(Msg::Ok)),
             Mode::Written => Some(t(Msg::UpdateRestart)),
             Mode::Removing | Mode::Updating => None,
             Mode::Mint => Some(t(Msg::Mint)),
@@ -1343,6 +1346,10 @@ impl Ahau {
         let mut keep = ([0u8; 256], t.len().min(256));
         keep.0[..keep.1].copy_from_slice(&t.as_bytes()[..keep.1]);
         self.status_text.set(keep);
+        // A write that did not happen: the same line as a warning (`status_warn`).
+        if self.mode == Mode::Updated {
+            return self.status_warn(t);
+        }
         let (b, px) = self.status_at();
         let mut lines = [(0usize, 0usize); 32];
         let n = self.wrap(px, t.as_bytes(), (self.w * 13 / 16) as i64, &mut lines);
@@ -1353,6 +1360,29 @@ impl Ahau {
         self.compose(y0, y1, || {
             for (k, &(s, e)) in lines[..n].iter().enumerate() {
                 self.centred(b + k * px * 13 / 10, px, QUIET, core::str::from_utf8(&t.as_bytes()[s..e]).unwrap_or(""));
+            }
+        });
+    }
+
+    /// The status as a warning label (owner, 2026-12-10: "A failed write upon update should probably show a red warning label about why and then have an OK button"): its lines in the full white on a red label a sixteenth of the width in from each side, where the status stands.
+    /// The label is the button's shape drawn in grey and kept in its red lane alone (R is bits 0 to 15 of a working pixel): the background here is black (`bg` in this mode), so every edge pixel stays its coverage of the red.
+    fn status_warn(&self, t: &str) {
+        let (b, px) = self.status_at();
+        let mut lines = [(0usize, 0usize); 32];
+        // `wrap` gives every text at least one line.
+        let n = self.wrap(px, t.as_bytes(), (self.w * 3 / 4) as i64, &mut lines);
+        self.status_lines.set(n);
+        // The status's own top (a size and a half over the first baseline, under the bar's foot) and three quarters of a size under the last baseline.
+        let (y0, y1) = (b - px * 3 / 2, b + (n - 1) * px * 13 / 10 + px * 3 / 4);
+        let s = self.surf();
+        s[y0 * self.w..y1 * self.w].fill(self.bg());
+        pill(s, self.w, self.w / 16, y0, self.w * 15 / 16, y1, WARN, px);
+        for p in s[y0 * self.w..y1 * self.w].iter_mut() {
+            *p &= 0xFFFF;
+        }
+        self.compose(y0, y1, || {
+            for (k, &(a, e)) in lines[..n].iter().enumerate() {
+                self.centred(b + k * px * 13 / 10, px, TEXT, core::str::from_utf8(&t.as_bytes()[a..e]).unwrap_or(""));
             }
         });
     }
@@ -3136,9 +3166,18 @@ impl Ahau {
             return;
         }
         // The end: the button that closes the screen, lit under a finger and acting at its lift while still on it, as every button here.
-        // Written: restart into it, or later. Not written: the one button that closes the screen.
+        // Written: restart into it, or later. Not written: the warning and the one button (OK) that closes the screen.
         let written = ended.step == ahau_core::update::WRITTEN;
         self.mode = if written { Mode::Written } else { Mode::Updated };
+        // Not written: why, in the kernel's own words for its last step (SYS_UNLOCK op 24), under the heading, as a warning.
+        if !written {
+            let mut why = alloc::string::String::from(ferros_lang::t(ferros_lang::Msg::AttestUpdateNotWritten));
+            if let Some(st) = ferros_sys::update::state(unlock) {
+                why.push('\n');
+                why.push_str(st.words());
+            }
+            self.status(&why);
+        }
         self.button();
         self.show();
         let touch = cap(self.grants, S_TOUCH);

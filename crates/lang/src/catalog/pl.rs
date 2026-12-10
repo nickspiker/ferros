@@ -196,6 +196,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWritten => "zapisano: uruchomi się przy następnym restarcie",
         Msg::UpdateRestart => "uruchom ponownie z nią",
         Msg::UpdateLater => "później",
+        Msg::Ok => "OK",
         Msg::UpdateNotInstalled => "nie zainstalowano:",
         Msg::UpdateNote => "z get.ferros.org, podpisane kluczem ferros;\nurządzenie sprawdza każdy bajt, a obecny slot zostaje zapasowym",
         Msg::StartInto => "uruchamiaj w",

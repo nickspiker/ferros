@@ -196,6 +196,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWritten => "записано: запустится при следующем перезапуске",
         Msg::UpdateRestart => "перезапустить в него",
         Msg::UpdateLater => "позже",
+        Msg::Ok => "ОК",
         Msg::UpdateNotInstalled => "не установлено:",
         Msg::UpdateNote => "с get.ferros.org, подписано ключом ferros;\nустройство проверяет каждый байт, а текущий слот остаётся запасным",
         Msg::StartInto => "загружаться в",

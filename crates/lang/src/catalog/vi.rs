@@ -196,6 +196,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWritten => "đã ghi: khởi động ở lần khởi động lại tới",
         Msg::UpdateRestart => "khởi động lại vào đó",
         Msg::UpdateLater => "để sau",
+        Msg::Ok => "OK",
         Msg::UpdateNotInstalled => "chưa cài:",
         Msg::UpdateNote => "từ get.ferros.org, ký bằng khóa ferros;\nthiết bị kiểm tra từng byte, và khe đang chạy giữ làm dự phòng",
         Msg::StartInto => "khởi động vào",

@@ -196,6 +196,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWritten => "scritta: parte al prossimo riavvio",
         Msg::UpdateRestart => "riavvia con essa",
         Msg::UpdateLater => "più tardi",
+        Msg::Ok => "OK",
         Msg::UpdateNotInstalled => "non installata:",
         Msg::UpdateNote => "da get.ferros.org, firmata con la chiave di ferros;\nil dispositivo controlla ogni byte, e lo slot attuale resta di riserva",
         Msg::StartInto => "avvia in",

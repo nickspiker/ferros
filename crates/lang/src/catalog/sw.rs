@@ -196,6 +196,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWritten => "imeandikwa: itaanza utakapowasha upya tena",
         Msg::UpdateRestart => "washa upya ndani yake",
         Msg::UpdateLater => "baadaye",
+        Msg::Ok => "sawa",
         Msg::UpdateNotInstalled => "haijasakinishwa:",
         Msg::UpdateNote => "kutoka get.ferros.org, imesainiwa kwa ufunguo wa ferros;\nkifaa kinakagua kila baiti, na nafasi inayoendesha sasa inabaki kuwa akiba",
         Msg::StartInto => "washa kwenye",

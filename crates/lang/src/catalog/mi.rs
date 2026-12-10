@@ -196,6 +196,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWritten => "kua tuhia: ka tīmata ā te whakaara anō e whai ake nei",
         Msg::UpdateRestart => "whakaarahia anō ki roto",
         Msg::UpdateLater => "ā muri ake",
+        Msg::Ok => "ka pai",
         Msg::UpdateNotInstalled => "kāore i tāutahia:",
         Msg::UpdateNote => "nō get.ferros.org, kua hainatia ki te kī o ferros;\nka arotakengia e te pūrere ia paita, ā, ka noho te wāhi e rere ana ināianei hei taunaki",
         Msg::StartInto => "tīmata ki",
