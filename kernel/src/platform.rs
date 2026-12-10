@@ -653,7 +653,15 @@ pub fn detect_jump(x0: u64) {
     let (mark, tel) = unsafe { (read_volatile(g as *const u64), read_volatile((g + 8) as *const u64)) };
     let hv = mark == 0x4741_5445_464F_5252;
     let reload_jumped = !hv && x0 & 1 == 1 && reload_in_jumped_session();
-    JUMPED.store((hv && matches!(tel & 0xFF, 6 | 7)) || reload_jumped, core::sync::atomic::Ordering::Relaxed);
+    // The kernel's own restart on a boot with no hv (restart.rs `early`: its armed record and `x0` its kept device tree): the same hardware a running ferros left, so the same path as the hv's answer 7, and fact 31 says 7 as it does there.
+    #[cfg(all(feature = "pixel8", not(shim_handoff)))]
+    let own = !hv && crate::restart::early(x0);
+    #[cfg(not(all(feature = "pixel8", not(shim_handoff))))]
+    let own = false;
+    JUMPED.store((hv && matches!(tel & 0xFF, 6 | 7)) || reload_jumped || own, core::sync::atomic::Ordering::Relaxed);
+    if own {
+        crate::ready::GATE_TELEMETRY.store(crate::restart::ANSWER_RESTART, core::sync::atomic::Ordering::Relaxed);
+    }
     FROM_ANDROID.store(hv && tel & 0xFF == 6, core::sync::atomic::Ordering::Relaxed);
     if reload_jumped {
         crate::ready::GATE_TELEMETRY.store(6, core::sync::atomic::Ordering::Relaxed);
@@ -897,7 +905,8 @@ pub fn scrub_memory() {
     reset_step(2);
     let regions: [(usize, usize); 10] = [
         (hb, he),
-        crate::cachemap::HEAP2,
+        // Less the kernel's kept copy at its start (restart.rs): the image and the device tree a restart starts from, nothing a session decrypted, and sealed read-only.
+        crate::cachemap::heap2(),
         crate::cachemap::DMA_POOL,
         crate::cachemap::USB_DMA,
         crate::cachemap::DISPLAY_FB,

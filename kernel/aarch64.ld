@@ -55,6 +55,11 @@ SECTIONS
     __pagetable = .;
     . = . + 0x2000;
 
+    /* No kept copy on this path (aarch64-pixel8.ld has it): an empty range, so `_entry`'s copy of the data's first values moves nothing. */
+    __data_start = .;
+    __data_end = .;
+    __data_snap = .;
+
     __kernel_end = .;
     __kernel_size = __kernel_end - _start;
 

@@ -6346,6 +6346,9 @@ pub fn run(mut b: Boot) -> ! {
                 resp.extend_from_slice(if crate::board::akita() { b"ferros on Pixel 8a (Tensor G3), ".as_slice() } else { b"ferros on Pixel 8 Pro (Tensor G3), ".as_slice() });
                 resp.extend_from_slice(match b.kind {
                     BootKind::Handoff => b"chainloaded from Linux\n".as_slice(),
+                    // The kernel's own restart answers 7 with no hv in it (platform.rs `detect_jump`).
+                    #[cfg(not(shim_handoff))]
+                    BootKind::Cold if crate::restart::warm().is_some() => b"ferros's own restart from the kernel's kept copy, no bootloader\n",
                     BootKind::Cold if crate::ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed) != 0 => b"through the hv's gate\n",
                     BootKind::Cold => b"cold boot from ABL\n",
                 });
@@ -7022,6 +7025,12 @@ pub fn run(mut b: Boot) -> ! {
                     }
                     // Only returns on failure: platform::WATCHDOG_DID_NOT_FIRE, or the EL3 monitor's refusal (nonzero, negative = error). Kept in report slot r[23] so the exit report says which.
                     FASTBOOT_FAIL.store(platform::reboot_to_bootloader(), core::sync::atomic::Ordering::Relaxed);
+                }
+                // A plain restart of this same release: from the kernel's kept copy with no bootloader when nothing waits on one (restart.rs `refusal`; owner, 2026-12-10), the session's report written as the exit below writes it.
+                #[cfg(not(shim_handoff))]
+                if !fastboot && crate::restart::refusal().is_none() {
+                    report(&b, EXIT_REBOOT);
+                    crate::restart::asked("the cable's reboot");
                 }
                 leave(&b, EXIT_REBOOT, &st);
             }

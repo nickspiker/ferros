@@ -29,7 +29,11 @@ SECTIONS
     }
 
     .data : ALIGN(4096) {
+        /* The data as the loader left it, word by word: `_entry` copies [__data_start, __data_end) to `__data_snap` before anything writes here, and the kernel keeps that for its own restart (restart.rs). */
+        __data_start = .;
         *(.data .data.*)
+        . = ALIGN(8);
+        __data_end = .;
     }
 
     .bss : ALIGN(4096) {
@@ -55,6 +59,11 @@ SECTIONS
     /* Page tables for identity mapping (2 × 4KB: L0 + L1) */
     __pagetable = .;
     . = . + 0x2000;
+
+    /* The data's first values (see .data): as long as .data itself, whatever that is in this build, inside the image's own extent so the loader and the cache map count it as the kernel's. Not zeroed with .bss: `_entry` fills it first. */
+    __data_snap = .;
+    . = . + (__data_end - __data_start);
+    . = ALIGN(4096);
 
     __kernel_end = .;
     __kernel_size = __kernel_end - _start;

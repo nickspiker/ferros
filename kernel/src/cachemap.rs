@@ -118,8 +118,9 @@ const WINDOW: (usize, usize) = (0x8000_0000, 0x8400_0000);
 pub fn heap2_prepare() {
     unsafe {
         asm!("dsb sy");
-        let mut a = HEAP2.0;
-        while a < HEAP2.1 {
+        // Not the copy the kernel keeps at the region's start (`heap2`): it is written whole before it is read, and it is the next restart's image.
+        let (mut a, end) = heap2();
+        while a < end {
             asm!("dc ivac, {}", in(reg) a);
             a += 64;
         }
@@ -130,6 +131,37 @@ pub fn heap2_prepare() {
 /// The kernel heap's second region (cold only): the window's top above the staging slot (STAGE G#8208_0000 + its 4 MiB, to the next 2 MiB) up to the display framebuffer. The first 12 MiB heap sits between the image and the arc pool and cannot grow; storing a 2.78 MB value needs a vault working set several times its size, and ran the heap out (2026-10-26).
 #[cfg(not(shim_handoff))]
 pub const HEAP2: (usize, usize) = (0x8260_0000, 0x8300_0000);
+/// The heap's second region as the heap gets it: `HEAP2` less what the kernel keeps at its start for its own restart (restart.rs `keep`; nothing on a boot that keeps none, so the whole region then).
+#[cfg(not(shim_handoff))]
+pub fn heap2() -> (usize, usize) {
+    (HEAP2.0 + crate::restart::kept(), HEAP2.1)
+}
+/// The window's 2 MiB blocks in `[lo, hi)` made read-only (`ro`) or the kernel's to write again, never executable either way: the kernel's kept copy (restart.rs), sealed once it is written so no stray store of the kernel's own can change the image the next restart runs, and opened again only by the hand-over.
+/// Only the permission bits of a valid block change (same address, same size, same memory type), which needs no break before make; every core's TLB forgets the blocks before this returns.
+#[cfg(not(shim_handoff))]
+pub fn seal(lo: usize, hi: usize, ro: bool) {
+    let v = vhe();
+    let l2 = unsafe { &mut (*(&raw mut L2)).0 };
+    let mut a = lo;
+    while a < hi {
+        l2[(a / MIB2) % 512] = frame_block(v, a) | if ro { AP_RO } else { 0 };
+        a += MIB2;
+    }
+    unsafe {
+        asm!("dsb ish");
+        let mut a = lo;
+        while a < hi {
+            // The kernel's regime is EL2's own without VHE, and the EL1 form names it with VHE (as `surface_unmapped`).
+            if v {
+                asm!("tlbi vae1is, {x}", x = in(reg) (a as u64) >> 12);
+            } else {
+                asm!("tlbi vae2is, {x}", x = in(reg) (a as u64) >> 12);
+            }
+            a += MIB2;
+        }
+        tlbi_done();
+    }
+}
 /// The end of the RELOAD/RUN staging slot (service.rs `Boot::stage`, the link base plus 32 MiB): the memory up to the heap's second region, where a kernel is staged for RELOAD's MMU-off copy and a RUN payload executes at EL2. A REAL bound of that memory (docs/NO-CEILINGS.md step 4): every other staged image lies in the kernel heap at its own length.
 #[cfg(not(shim_handoff))]
 pub const STAGE_END: usize = HEAP2.0;
@@ -634,6 +666,11 @@ pub fn is_on() -> bool {
 pub fn off_for_handover() {
     if !is_on() {
         return;
+    }
+    // The kernel's kept copy opened again: the walk below cleans and drops every line of the window, the copy's among them, and the hand-over's last words go into its record.
+    #[cfg(not(shim_handoff))]
+    if crate::restart::kept() != 0 {
+        seal(HEAP2.0, HEAP2.0 + crate::restart::kept(), false);
     }
     let (w0, w1) = WINDOW;
     unsafe {

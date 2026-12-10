@@ -255,8 +255,12 @@ fn words_held() -> Option<[u32; 2]> {
     Some([b[SLOT_WORDS] as u32 | (b[SLOT_WORDS + 1] as u32) << 8, b[SLOT_WORDS + 4] as u32 | (b[SLOT_WORDS + 5] as u32) << 8])
 }
 
+/// Whether this session tried to change which slot the bootloader boots next (`set_active`, `switch_for_update`), whatever came of it: from then on a restart goes thru the bootloader, never from the kernel's kept copy of this slot's image (restart.rs `refusal`).
+pub static SWITCHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Make `slot` (0 = a, 1 = b) the one ABL boots next: its active flag set with 3 retries (what `fastboot --set-active` writes), the other slot's active flag cleared, everything else byte for byte; verified by reading back. The gate's Android choice (ready.rs) uses it for slot a before a reset. Returns a result code as `mark_booted_slot` does.
 pub fn set_active(slot: usize) -> u32 {
+    SWITCHED.store(true, core::sync::atomic::Ordering::Release);
     crate::process::UFS.with(|| set_active_held(slot))
 }
 fn set_active_held(slot: usize) -> u32 {
@@ -314,6 +318,7 @@ pub fn update_ready(running: usize) -> Result<(), &'static str> {
 /// - the old slot is not marked de-activated (bit 3): ABL refuses a slot carrying it (measured 2026-10-17 and 2026-10-23), and the fallback is proven only onto a slot without it; its successful flag and retries stay as they are.
 /// The new slot gets 3 retries and the active flag, the old slot loses the active flag; then the UFS boot LU (bBootLunEn) is switched as `set_active` does, without which ABL boots the old letter and writes devinfo back. Everything else in the block byte for byte, read back. A result code as `set_active`'s.
 pub fn switch_for_update(slot: usize) -> u32 {
+    SWITCHED.store(true, core::sync::atomic::Ordering::Release);
     crate::process::UFS.with(|| switch_for_update_held(slot))
 }
 fn switch_for_update_held(slot: usize) -> u32 {

@@ -1,0 +1,9 @@
+[package]
+name = "keep-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The kernel's kept copy for its own restart on the host: kernel/src/keep.rs itself, tested."
+
+# Standalone, outside the ferros workspace's lock.
+[workspace]

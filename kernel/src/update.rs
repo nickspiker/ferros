@@ -375,6 +375,11 @@ pub fn approved(arg: u64) -> bool {
     }
 }
 
+/// Whether an update is being written into the other slot or is written there (WRITING, DONE): a restart then goes thru the bootloader, which is what boots the new slot (restart.rs `refusal`). Takes the kernel lock.
+pub fn in_the_slot() -> bool {
+    crate::process::with_lock(|| stage().as_ref().is_some_and(|s| s.phase == WRITING || s.phase == DONE))
+}
+
 /// The restart into a written update (SYS_UNLOCK op 28): only once it is DONE. Whether it was taken.
 pub fn restart() -> bool {
     if stage().as_ref().is_some_and(|s| s.phase == DONE) {

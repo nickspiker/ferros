@@ -150,6 +150,10 @@ pub fn step() {
     });
     if restart {
         crate::flashlog::line("fleet session: a restart asked by a verified session (the identity service's word)");
+        // This same release again: from the kernel's kept copy with no bootloader when nothing waits on one, else the reset it was (restart.rs `asked`; owner, 2026-12-10).
+        #[cfg(all(feature = "pixel8", not(shim_handoff)))]
+        crate::restart::asked("a verified fleet session");
+        #[cfg(not(all(feature = "pixel8", not(shim_handoff))))]
         crate::platform::reboot();
     }
     let Some(ask) = ask else { return };

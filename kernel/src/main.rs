@@ -134,6 +134,9 @@ mod coresight;
 // Power + volume up inside ferros: kill everything and start again from the image the hv kept, no bootloader (restart.rs).
 #[cfg(all(feature = "pixel8", not(shim_handoff)))]
 mod restart;
+// What the kernel keeps of itself for that restart on a boot with no hv: the layout and the record (keep.rs; tools/keep-check runs it on the host).
+#[cfg(all(feature = "pixel8", not(shim_handoff)))]
+mod keep;
 // The static cache map: one identity table at boot so ferros's own memory is cacheable (KERNEL.md, Execution Model).
 #[cfg(feature = "pixel8")]
 mod cachemap;
@@ -237,7 +240,9 @@ pub fn heap2_join() {
         return;
     }
     cachemap::heap2_prepare();
-    unsafe { KERNEL_HEAP.add(cachemap::HEAP2.0, cachemap::HEAP2.1 - cachemap::HEAP2.0) };
+    // What the kernel keeps at the region's start for its own restart stays out (cachemap `heap2`).
+    let (lo, hi) = cachemap::heap2();
+    unsafe { KERNEL_HEAP.add(lo, hi - lo) };
     // The window after it (docs/NO-CEILINGS.md 1, step 4), so the window is the heap's last region and grows as one.
     kheap::open();
 }
@@ -499,6 +504,23 @@ _entry:
     isb
 
 .Lsctlr_done:
+
+    // The data's first values, kept before anything writes them: [__data_start, __data_end) copied to __data_snap, eight bytes a step, for the kernel's own restart (restart.rs `keep`: the image as the loader left it, with no second copy of the kernel on the flash and no decoder).
+    // Nothing above stores into the image (the breadcrumb goes to its own scratch), no Rust has run and no stack is set, so these are the values the loader put there; the MMU is off, so the copy lands in DRAM.
+    // The range is empty on the paths with no kept copy (aarch64.ld, aarch64-shim.ld), and a whole number of words where it is not (aarch64-pixel8.ld aligns its end).
+    adrp    x1, __data_start
+    add     x1, x1, :lo12:__data_start
+    adrp    x2, __data_end
+    add     x2, x2, :lo12:__data_end
+    adrp    x3, __data_snap
+    add     x3, x3, :lo12:__data_snap
+.Ldata_snap:
+    cmp     x1, x2
+    b.hs    .Ldata_snap_done
+    ldr     x4, [x1], #8
+    str     x4, [x3], #8
+    b       .Ldata_snap
+.Ldata_snap_done:
 
     adr     x2, .Lvectors
     cmp     x20, #2
@@ -1741,7 +1763,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // No USB at the gate: the kernel has none of its own since 2026-11-01 (USB.md); the USB process comes with init, after the press. Dev builds answer the gate themselves after a second.
     // The hv's gate answers volume down (how 3, development builds) with ferros, which leaves ANDROID_ONCE and resets below: the hv starts Android only on that word (ferros_hv gate.rs `ask`).
     let hv_how = ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed) & 0xFF;
-    let (pressed_at, gate_choice) = if hv_answered {
+    // ferros's own restart from the kernel's kept copy is no boot to ask about either: the person asked for ferros again.
+    let (pressed_at, gate_choice) = if restart::warm().is_some() {
+        (platform::cntpct(), ready::Choice::Ferros)
+    } else if hv_answered {
         (platform::cntpct(), if cfg!(not(ferros_production)) && hv_how == 3 { ready::Choice::Android } else { ready::Choice::Ferros })
     } else if real_boot {
         ready::wait()
@@ -1812,8 +1837,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     // The board's CDT and MLB for the sensor registry scripts (sensorlink.rs, SYS_SENSORS op 1), while ABL's device tree is still where it put it: after the ring's first frame, so the walk (~120 ms before, uncached) is not between the press and the glass.
     if real_boot {
         // ABL's device tree lies outside the cached window (cachemap.rs: Device memory there), so every byte the walks read was a bus round trip: 554 ms for the two (2026-11-01). One copy into cached memory, eight bytes a load, then both walks on the copy.
-        let copy = dtb_cached_copy(dtb_addr);
-        let at = copy.as_ref().map_or(dtb_addr, |v| v.as_ptr() as u64);
+        // On a boot with no hv that one copy goes into what the kernel keeps for its own restart, with the image and the bootconfig beside it (restart.rs `keep`), and the walks read it there; after such a restart `x0` is that kept tree already.
+        let kept = restart::keep(dtb_addr, cached);
+        let copy = if kept.is_none() { dtb_cached_copy(dtb_addr) } else { None };
+        let at = kept.unwrap_or(copy.as_ref().map_or(dtb_addr, |v| v.as_ptr() as u64));
         sensorlink::read_board(at);
         modem::read_board(at);
         modem::keep_bootconfig(at);
@@ -1888,6 +1915,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
             flashlog::line(&alloc::format!("bootloader saw: {}", platform::abl_reset_lines()));
         }
     }
+    // Whether this boot is ferros's own restart from the kernel's kept copy, and what it keeps for the next (restart.rs `said`): the kept log's word for the path this boot took.
+    flashlog::line(&restart::said());
     // The charger's fast-charge safety timer off at every boot, as Android's driver does at probe (hsi2c.rs `charger::safety_timer_off`, docs/CHARGING.md; owner, 2026-11-24: "Turn the safety timer off, yes."). One try: a failure is said and the boot goes on.
     flashlog::line(&match hsi2c::charger::safety_timer_off() {
         Ok((b, a, p)) if a & hsi2c::charger::FCHGTIME_MASK == 0 => alloc::format!("charger safety timer off: CHG_CNFG_01 G#{b:02X} -> G#{a:02X} (CHG_CNFG_06 G#{p:02X})"),
@@ -1980,6 +2009,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         let m = slot::mark_booted_slot(dtb_addr, prove);
         if m.result == slot::MARKED || m.result == slot::ALREADY {
             checklist::mark(checklist::Item::Slot);
+            // Only a boot whose slot is marked good may later restart from the kernel's kept copy (restart.rs `refusal`).
+            restart::slot_good();
         }
         if m.result == slot::UNPROVEN {
             checklist::suffix(checklist::Item::Slot, b"proving");
