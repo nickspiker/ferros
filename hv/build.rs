@@ -7,8 +7,8 @@ fn main() {
         println!("cargo:rustc-cfg=hv_akita");
     }
     let out_dir = std::env::var("OUT_DIR").unwrap();
-    // With it the image size its headers declare (the ARM64 header and the PE stub's three fields, header.s): the pad (G#18_0000) and the board's Android kernel's image_size, rounded up to 2 MiB (husky's G#226_0000 gives G#240_0000; akita's G#22A_0000 gives G#260_0000). One number for all four fields: an ARM64 size that disagrees with the PE stub's hangs akita's bootloader before the hv's first instruction (2026-11-06). `ferros-mkimg gate` checks it against the Image it packs.
-    std::fs::write(std::path::Path::new(&out_dir).join("hv_base.ld"), if akita { "HV_BASE = 0x900000000;\n__hv_image_size = 0x2600000;\n" } else { "HV_BASE = 0xAFC000000;\n__hv_image_size = 0x2400000;\n" }).unwrap();
+    // With it the image size its headers declare (the ARM64 header and the PE stub's three fields, header.s): the pad (G#18_0000) and the board's Android kernel's image_size, rounded up to 2 MiB (husky's kernel of cp1a.260505.005, the build the Pro runs since 2026-12-10, gives G#260_0000, where its October kernel's G#226_0000 gave G#240_0000; akita's G#22A_0000 gives G#260_0000). One number for all four fields: an ARM64 size that disagrees with the PE stub's hangs akita's bootloader before the hv's first instruction (2026-11-06). `ferros-mkimg gate` checks it against the Image it packs.
+    std::fs::write(std::path::Path::new(&out_dir).join("hv_base.ld"), if akita { "HV_BASE = 0x900000000;\n__hv_image_size = 0x2600000;\n" } else { "HV_BASE = 0xAFC000000;\n__hv_image_size = 0x2600000;\n" }).unwrap();
     println!("cargo:rustc-link-arg=-L{out_dir}");
     println!("cargo:rustc-link-arg=-Thv/hv.ld");
     println!("cargo:rerun-if-changed=hv/hv.ld");
