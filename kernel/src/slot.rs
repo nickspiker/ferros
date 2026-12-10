@@ -373,6 +373,24 @@ pub fn misc_request() -> Result<(u8, alloc::vec::Vec<u8>), u32> {
     })
 }
 
+/// The first words of misc's vendor area as one line for the flash log, read only (owner, 2026-12-10, on the white Google logo the bootloader shows before ferros: whether it has a dark one to choose comes before any write).
+/// Offset A#2048 of misc held the ASCII text `theme-dark` when Android last ran on husky (docs/UFS.md, 2026-08-16); the lead, unverified, is that Android's misc_writer sets it and the bootloader's splash follows it.
+/// The A#32 bytes are in the block `misc_read` already reads at every boot, so nothing new is asked of the flash.
+pub fn misc_vendor_line() -> alloc::string::String {
+    let Some(p) = crate::partfs::find("misc") else { return alloc::string::String::from("misc vendor area: no misc partition") };
+    crate::process::UFS.with(|| {
+        let ufs = UfsController::new(UFS_BASE);
+        let Some(block) = misc_read(&ufs, p) else { return alloc::string::String::from("misc vendor area: misc not read") };
+        let v = &block[2048..2048 + 32];
+        let text: alloc::string::String = v.iter().map(|&c| if (0x20..0x7F).contains(&c) { c as char } else { '.' }).collect();
+        let mut hex = alloc::string::String::new();
+        for b in v {
+            let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{b:02X}"));
+        }
+        alloc::format!("misc vendor area, offset A#2048, A#32 bytes, read only: G#{hex} \"{text}\" (`theme-dark` here is the lead for the bootloader's dark splash)")
+    })
+}
+
 /// Clear Android's recovery request in misc: the bootloader message's command and its arguments, nothing else in the partition (owner, 2026-11-02: a "no" to a recovery request clears the command and arguments; 2026-11-22: only the person's own "no" on ferros's screen, never a launch of Android on the way past it; docs/BOOT.md "Recovery requests from Android").
 /// Without it a recovery request Android left (a `reboot recovery`, RescueParty, a factory reset) makes every boot a recovery boot, which the hv's gate refuses without RECOVERY_ONCE: Android unreachable, every start bounced to ferros (the 8a, 2026-11-21).
 /// MARKED when cleared (read back), ALREADY when there was nothing to clear, else why not (READ_FAILED, WRITE_FAILED, VERIFY_FAILED, NO_MISC).

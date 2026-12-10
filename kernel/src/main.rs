@@ -1875,6 +1875,9 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         // Android's recovery request in misc (a factory reset, a rescue, an update), which the gate refused to boot: kept for the person to answer after the attest (service.rs `RECOVERY_ASK`; owner, 2026-11-22), never cleared here.
         #[cfg(not(shim_handoff))]
         service::recovery_ask_read();
+        // The bootloader's splash theme as misc holds it (slot.rs `misc_vendor_line`: read only).
+        #[cfg(not(shim_handoff))]
+        flashlog::line(&slot::misc_vendor_line());
         // What ABL said about pKVM this boot (modem.rs `KVM_SIGNS`): after a wipe, set beside a boot before it (docs/BOOT.md "Recovery requests from Android").
         if real_boot {
             let s = unsafe { &*(&raw const modem::KVM_SIGNS) };
