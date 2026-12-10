@@ -21,7 +21,7 @@
 //! - 13 `scene add [count u8][count x circle]`: append circles, each 30 bytes — `x i32`, `y i32` (world units), `r u16`, `ring u8` (0 none, 1 thin, 2 heavy — importance), `lit u8` (1 = changed since last seen, the only colour on the map), `icon u8` (n = the n-th icon in the embedded bundle, 7 the ferros mark the display draws itself, 0 = none), `len u8`, `label [16]`.
 //! - 14 `camera [cx i32][cy i32][zoom u32, 16.16]`, the centre in world units ×256 (24.8, so a pan at high zoom moves by a pixel, not a world unit): draw the scene through the camera and present. Reply byte 1 = whether DECON advanced.
 //!   Optional flag byte 13, bit 0: keep the frame's overlay (see 15). Optional bytes 14-17: the turn, `[cos i16][sin i16]` in Q14 (world to screen is that rotation, then the zoom); absent = upright.
-//! - 15 `batch [len u16][op…]…`: several ops in one call, in order — a frame with an overlay is `begin`, its text and rects and discs, then `camera` with the keep flag, which draws the scene under them and presents. One call per frame rather than one per op: each call is a round trip through the scheduler. The reply is the last op's, its status the first failure's.
+//! - 15 `batch [len u16][op…]…`: several ops in one call, in order — a frame with an overlay is `begin`, its text and rects and discs, then `camera` with the keep flag, which draws the scene under them and presents. One call per frame rather than one per op: each call is a round trip through the scheduler. While the GPU composes the pucks' circles, a plain frame's page ops before its camera op are a layer of their own in front of those circles too (`over_frame`, docs/PUCK-LAYERS.md "The deck's overlay": the map's drop targets), no longer part of the canvas. The reply is the last op's, its status the first failure's.
 //! - 16 `disc [x i16][y i16][r u16][colour]`: a filled circle in panel pixels (the shell's shapes are circles; a ring is a smaller disc of the ground colour sent first, since what is sent first is on top).
 //! - 17 `scene move [index u8][x i32][y i32][r u16]` (optionally `[cos i16][sin i16]`, the circle's own turn in Q14): one circle of the scene moved, resized and turned in place (the owner arranging by hand).
 //! - 57 `scene state [count u8][count x (index u8, glow u8, count u16)]`: circles' states as the colour of their glow (ferros_glow; owner, 2026-11-11: "black-none, running, 500nm, stopped, 600 and for you 400"): `glow` 0 none (the theme's glow by `ring`), 1 not running (no light: a ring of darkness, half of what is behind at the rim), 2 running, 3 stopped, 4 for you (`count` things waiting widen its reach), 5 system (the settings circle, 703 nm, VSF red; owner, 2026-11-11: "For the ferros settings specifically, I think 703nm"). The map sends its kist circles' states and the settings circle's on every scene and at every change of a kist's state. Cleared with the scene (op 12); kept by `scene move`.
@@ -2129,9 +2129,14 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
         return;
     }
     let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
+    // The text layer: an open circle's text on every row, or on the deck what was drawn in front of it (`over_frame`), in the ring's layer on the rows it reaches.
+    let over = over_up();
+    let (text, text_rows) = if over { (unsafe { RING_BUF }, unsafe { OVER_ROWS }) } else { (text, [(0, height as i32), (0, 0)]) };
     // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
     let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
-    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, wall, ring, unsafe { CANVAS_OFF }) {
+    if !flight && !hit::view() && gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }) {
+        // The GPU composes the deck again: the next frame's ops in front of it may go to the overlay's layer.
+        unsafe { OVER_HELD = false };
         // The phases written hold the frame, not the background alone: NEON's block skip (`CLEAN`) must not take them for it.
         let clean_w = unsafe { CLEAN_W };
         let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
@@ -2149,6 +2154,11 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     // The canvas holds nothing of a circle the GPU was to compose (a job that failed): the deck drawn again at the next pass with them on the CPU (puck.rs `check`). A flight's frames come from its own images.
     if !flight {
         puck::check(false, "a deck frame went to NEON");
+        // NEON reads no overlay: the deck drawn again at the next pass with those ops in the canvas (`OVER_HELD`), as the circles are.
+        if over {
+            unsafe { OVER_HELD = true };
+            puck::redraw();
+        }
     }
     // NEON reads the canvas as the screen: a ring's offset (`CANVAS_OFF`, a GPU job that failed mid-pan) undone first, the whole screen owed.
     let r = if unsafe { CANVAS_OFF } != (0, 0) {
@@ -3052,6 +3062,11 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
 /// The front layer brought to this frame's ops (`FRONT_NEW`) from last frame's (`FRONT_OLD`): an op sent again byte for byte stays as drawn; the rectangles of the ops that went and of the ops that came, merged until no two overlap, are cleared and every op touching one is drawn again inside it, in the frame's order (front first). Returns their union, the frame's damage; `FRONT_NEW` becomes `FRONT_OLD`.
 fn front_frame(front: &mut [Px], width: usize, height: usize) -> draw::Rect {
     let (old, new) = unsafe { (&mut *(&raw mut FRONT_OLD), &mut *(&raw mut FRONT_NEW)) };
+    ops_frame(front, old, new, width, height)
+}
+
+/// `front_frame`'s work on any layer of kept ops: `front` brought from the ops `old` lists to the ops `new` lists, the two swapped. The open circle's front layer and the deck's overlay (`over_frame`) both go thru it, one after the other on the render thread, so they share its working lists.
+fn ops_frame(front: &mut [Px], old: &mut FrontOps, new: &mut FrontOps, width: usize, height: usize) -> draw::Rect {
     let (mroom, droom) = unsafe { (&mut *(&raw mut FRONT_MATCHED), &mut *(&raw mut FRONT_DMG)) };
     let rect = core::mem::size_of::<draw::Rect>();
     // Refused by the arc (the device out of memory): the whole front drawn again, which needs no lists.
@@ -3140,6 +3155,94 @@ fn front_frame(front: &mut [Px], width: usize, height: usize) -> draw::Rect {
     all
 }
 
+// ---------------------------------------------------------------- the deck's overlay
+//
+// docs/PUCK-LAYERS.md "The deck's overlay" (owner, 2026-12-10: "The about, kill and unstow options are not in front of all the deck items..."): what a client draws in front of the deck (a `begin`, its page ops, the camera op: the map's drop targets) is a layer of its own in front of the pucks' circles while the GPU composes them.
+// Until then those ops went into the canvas, in front of every circle the CPU draws there and behind every circle the GPU composes from its puck's square, so a puck under a target covered it.
+// The layer is the ring's (`RING_BUF`), idle while no region is up; the deck's kernel reads it as the text layer, on the rows the ops reach alone (`OVER_ROWS`).
+// Its ops are kept and drawn at the frame's end as the open circle's front layer is (`ops_frame`): a frame that sends the same ops again draws nothing.
+
+/// The overlay's ops as the layer holds them (`OVER_OLD`) and this frame's, being received (`OVER_NEW`).
+static mut OVER_OLD: FrontOps = FrontOps::EMPTY;
+static mut OVER_NEW: FrontOps = FrontOps::EMPTY;
+/// Where this frame's ops in front of the deck go: 0 not yet chosen (none has come), 1 the overlay's layer, 2 the canvas (as before the layer, `over_wanted` false at the first of them).
+static mut OVER_PICK: u8 = 0;
+/// The last finished frame's choice was the layer: a box redrawn between frames (`CLIP_PHASE`) then draws none of those ops into the canvas.
+static mut OVER_ON: bool = false;
+/// The ring's layer holds nothing but what `OVER_OLD` lists: false until the overlay's first use clears it, and again once a page's ring has drawn in it (`ring_frame`).
+static mut RING_OURS: bool = false;
+/// The rows the overlay holds anything on, for the deck's kernel (`gpu_layout::dslot::TEXTB`): the ops in the glass's top half, and those in its bottom half.
+static mut OVER_ROWS: [(i32, i32); 2] = [(0, 0); 2];
+/// A frame with the overlay up went to NEON, which does not read it (`publish10x4`): the ops go into the canvas until a deck frame is the GPU's again.
+static mut OVER_HELD: bool = false;
+
+/// Whether a frame's ops in front of the deck go into the overlay's layer: the GPU composes the pucks' circles (else the canvas holds every circle and the ops in it are in front of them all), the frames go out thru the phases (`TEMPORAL`: the other publishes read the canvas alone), the ring's layer is there and idle (no region up or asked), no flight's image is being made, and the hit map's view is off (NEON presents it).
+fn over_wanted() -> bool {
+    let idle = unsafe { TEMPORAL && RING_BUF != 0 && !OVER_HELD && !REGION_ON && { REGION_REQ }.is_none() && FLIGHT_PRE == 0 };
+    idle && gpu::arrows() && !hit::view()
+}
+
+/// Whether the overlay holds anything a publish must read.
+fn over_up() -> bool {
+    unsafe { OVER_ON && OVER_OLD.k > 0 && !REGION_ON }
+}
+
+/// The overlay brought to this frame's ops, at the frame's end (its camera op, or op 4): drawn only where they changed. Returns the glass's damage.
+fn over_frame(width: usize, height: usize) -> draw::Rect {
+    let (old, new) = unsafe { (&mut *(&raw mut OVER_OLD), &mut *(&raw mut OVER_NEW)) };
+    // The frame's choice kept for the boxes between frames, and the next frame's not yet made.
+    unsafe {
+        OVER_ON = OVER_PICK == 1;
+        OVER_PICK = 0;
+    }
+    // Nothing held and nothing sent: every frame without an overlay ends here.
+    if old.k == 0 && new.k == 0 {
+        return draw::Rect::EMPTY;
+    }
+    // SAFETY: `RING_BUF` is a full screen of pixels in the GPU block (`deck_layout`), the render thread's alone; an op is kept only while it is not 0 (`over_wanted`), and what is held was kept.
+    let layer = unsafe { core::slice::from_raw_parts_mut(RING_BUF as *mut Px, width * height) };
+    // A page's ring drew here since (or nothing ever cleared it): the whole layer cleared once, and nothing of the overlay is in it.
+    if !unsafe { RING_OURS } {
+        layer.fill(0);
+        old.k = 0;
+        old.n = 0;
+        unsafe { RING_OURS = true };
+    }
+    let dmg = ops_frame(layer, old, new, width, height);
+    // The lists swapped: `old` is this frame's, and the next frame's start empty.
+    new.k = 0;
+    new.n = 0;
+    // The rows for the kernel: each op's by the half of the glass its middle row lies in, so the three targets (two at the bottom's corners, one at the top) leave the rows between unread.
+    let mut rows = [(i32::MAX, i32::MIN); 2];
+    for o in old.ops() {
+        let r = o.r.clip(width, height);
+        if r.is_empty() {
+            continue;
+        }
+        // The middle row at or past the glass's: twice it is the two ends' sum.
+        let b = &mut rows[((r.y0 + r.y1) as usize >= height) as usize];
+        // WHY the min and max: a band is the union of its ops' rows.
+        *b = (b.0.min(r.y0), b.1.max(r.y1));
+    }
+    // A half no op reaches is still (most, least): said as the empty band.
+    unsafe { OVER_ROWS = rows.map(|b| if b.0 < b.1 { b } else { (0, 0) }) };
+    dmg
+}
+
+/// A region is asked (op 18): the ring's layer is the page's from here, so the overlay holds nothing and its next use clears the layer.
+fn over_drop() {
+    unsafe {
+        OVER_OLD.k = 0;
+        OVER_OLD.n = 0;
+        OVER_NEW.k = 0;
+        OVER_NEW.n = 0;
+        OVER_PICK = 0;
+        OVER_ON = false;
+        OVER_ROWS = [(0, 0); 2];
+        RING_OURS = false;
+    }
+}
+
 /// The region ends (a camera op with no region op before it: the flight out, the plane): the canvas is the map's again and every phase owes the whole screen once.
 /// The scrolled page (op 93, 2026-12-05, GPU-COMPOSE.md 6.14): the ops a scroll band holds, in the page's own coordinates (the scroll mod 2^14 added by the map, `Batch::scroll_band`), this frame's and last frame's; the band and scroll this frame asked (`SCROLL_REQ`) and the ring as drawn (`PAGE_RING`); whether the ops being received are in the band (`SCROLLED`).
 static mut RING_NEW: FrontOps = FrontOps::EMPTY;
@@ -3207,6 +3310,8 @@ fn ring_frame(width: usize, height: usize) -> draw::Rect {
         return was.map_or(draw::Rect::EMPTY, |(a, b, _)| draw::Rect { x0: 0, y0: a, x1: width as i32, y1: b });
     }
     let ring = unsafe { core::slice::from_raw_parts_mut(RING_BUF as *mut Px, width * height) };
+    // The layer is the page's: the deck's overlay clears it before its next use (`over_frame`).
+    unsafe { RING_OURS = false };
     let win = (y0 + sc, y1 + sc);
     let (rows, matched, opr) = unsafe { (&mut *(&raw mut RING_ROWS), &mut *(&raw mut RING_MATCHED), &mut *(&raw mut RING_OP)) };
     let pair = core::mem::size_of::<(i32, i32)>();
@@ -10158,6 +10263,14 @@ fn server(grants: u64) -> ! {
                         PAGE_BAND = NO_BAND;
                         SCROLL_REQ = None;
                         SCROLLED = false;
+                        // The ops in front of the deck (`over_frame`): a frame's start empty and their place not yet chosen; a box redrawn between frames follows the frame it replays (the layer holds them, or the canvas does); the ops that make a flight's image go where they went, the overlay as it stands.
+                        if { CLIP_PHASE }.is_some() {
+                            OVER_PICK = if OVER_ON { 1 } else { 2 };
+                        } else if FLIGHT_PRE == 0 {
+                            OVER_NEW.k = 0;
+                            OVER_NEW.n = 0;
+                            OVER_PICK = 0;
+                        }
                     }
                     // Only what the last frame drew needs clearing; the rest of the back buffer is still empty. Between frames (the clock's redraw), only the clip.
                     unsafe {
@@ -10183,6 +10296,8 @@ fn server(grants: u64) -> ! {
                         PAGE_BAND = band;
                         SCROLL_REQ = Some((band.y0, band.y1, i32::from_le_bytes([m[5], m[6], m[7], m[8]])));
                         SCROLLED = true;
+                        // The deck's overlay keeps no band: the ops from here go into the canvas, behind the frame's ops before them as their order asks.
+                        OVER_PICK = 2;
                     }
                 }
                 Some(20) if m.len() >= 5 => {
@@ -10190,6 +10305,8 @@ fn server(grants: u64) -> ! {
                     unsafe {
                         PAGE_BAND = band;
                         SCROLLED = false;
+                        // As op 93: the overlay keeps no band.
+                        OVER_PICK = 2;
                     }
                     let collect = unsafe { { REGION_REQ }.is_some() } && front_layer(width, height).is_some();
                     if collect && !unsafe { &mut *(&raw mut FRONT_NEW) }.push(m, band) {
@@ -10218,7 +10335,19 @@ fn server(grants: u64) -> ! {
                             Some(_) => out[0] = 2,
                             None => out[0] = 1,
                         }
+                    } else if unsafe { OVER_PICK == 1 && { CLIP_PHASE }.is_some() } {
+                        // A box redrawn between frames, the frame's ops in front of the deck in the overlay's layer: it holds them as the frame drew them, and nothing of them goes into the canvas.
+                    } else if unsafe { { CLIP_PHASE }.is_none() && (OVER_PICK == 1 || (OVER_PICK == 0 && over_wanted())) } {
+                        // In front of the deck while the GPU composes the pucks' circles (`over_frame`): kept for the overlay's layer, drawn at the frame's end where they changed; the canvas is not drawn on.
+                        unsafe { OVER_PICK = 1 };
+                        match page_op(m, None, width, height) {
+                            Some(r) if unsafe { &mut *(&raw mut OVER_NEW) }.push(m, r) => {}
+                            Some(_) => out[0] = 2,
+                            None => out[0] = 1,
+                        }
                     } else {
+                        // Into the canvas, and every op after it in this frame: one put in the overlay's layer later would lie in front of this one, sent before it.
+                        unsafe { OVER_PICK = 2 };
                         // The frame's held clear first: something is drawn into the canvas, so the frame is whole.
                         unsafe {
                             if { CLIP_PHASE }.is_none() {
@@ -10260,6 +10389,7 @@ fn server(grants: u64) -> ! {
                     q.copy_from_slice(&m[1..11]);
                     unsafe {
                         REGION_REQ = Some(q);
+                        over_drop();
                         FRONT_NEW.k = 0;
                         FRONT_NEW.n = 0;
                         RING_NEW.k = 0;
@@ -10287,6 +10417,8 @@ fn server(grants: u64) -> ! {
                             CLEAR_PENDING = false;
                         }
                     }
+                    // The frame's ops in front of the deck, when they went to the overlay's layer (the whole screen is published below).
+                    let _ = over_frame(width, height);
                     // The finished frame to the framebuffer: reads from cache, writes combined.
                     if ten && unsafe { TEMPORAL } { publish_next(pixels, width, height, &tabs, draw::Rect::full(width, height)) } else if ten { publish10(pixels, screen, width, &tabs) } else { publish(pixels, screen) }
                     ferros_sys::dma_barrier();
@@ -10625,6 +10757,19 @@ fn server(grants: u64) -> ! {
                         None => (cx, cy, (0, 0)),
                     };
                     // Flag bit 0: keep what the frame already holds (a `begin` and the client's overlay, sent first in the same batch), so the scene goes under it; without it the frame starts from the last frame's rectangle cleared.
+                    // The frame's ops in front of the deck brought into the overlay's layer (`over_frame`); a frame that keeps nothing (flag bit 0 clear) keeps none of them. Not a box between frames (the layer stands), nor a flight's image.
+                    let over_dmg = if clip_k.is_none() && pre == 0 {
+                        if m.get(13).copied().unwrap_or(0) & 1 == 0 {
+                            unsafe {
+                                OVER_NEW.k = 0;
+                                OVER_NEW.n = 0;
+                                OVER_PICK = 0;
+                            }
+                        }
+                        over_frame(width, height)
+                    } else {
+                        draw::Rect::EMPTY
+                    };
                     if m.get(13).copied().unwrap_or(0) & 1 == 0 && pre != 2 {
                         let t_c = now();
                         unsafe {
@@ -11027,7 +11172,8 @@ fn server(grants: u64) -> ! {
                     if clip_k.is_none() {
                         unsafe { CANVAS_CAM = if region.is_none() && !REGION_ON { Some(cam_key) } else { None } };
                     }
-                    let changed = if flight_ended { draw::Rect::full(width, height) } else { changed };
+                    // And where the overlay's layer changed.
+                    let changed = if flight_ended { draw::Rect::full(width, height) } else { changed.union(over_dmg) };
                     // The finished frame out. Temporal: into the next phase, armed without waiting for it to go out (only for the previous frame to have started); the layer flips to it at the next TE.
                     if ten && unsafe { TEMPORAL } {
                         pipe.settle(&mut armed, true);
@@ -11917,7 +12063,14 @@ fn server(grants: u64) -> ! {
                                             under_px = draw::under(unsafe { *(RING_BUF as *const u64).add(row as usize * width + x) }, under_px);
                                         }
                                     }
-                                    let canvas = if unsafe { REGION_ON } { draw::under(unsafe { *(ARENA as *const u64).add(y * width + x) }, under_px) } else { under_px };
+                                    let canvas = if unsafe { REGION_ON } {
+                                        draw::under(unsafe { *(ARENA as *const u64).add(y * width + x) }, under_px)
+                                    } else if over_up() {
+                                        // The deck's overlay (`over_frame`) in front of the canvas, as the deck's kernel reads it.
+                                        draw::under(unsafe { *(RING_BUF as *const u64).add(y * width + x) }, under_px)
+                                    } else {
+                                        under_px
+                                    };
                                     let scene = if unsafe { WALL_ON } { draw::under(canvas, unsafe { *(WALL_BUF as *const u64).add(y * width + x) }) } else { canvas };
                                     s[y * width + x] = glass_front(x, g, edge_px, c, scene & ((1 << 48) - 1));
                                 }
@@ -12262,6 +12415,7 @@ fn server(grants: u64) -> ! {
                         replay(&mut handle);
                         unsafe {
                             CLIP_PHASE = None;
+                            OVER_PICK = 0;
                             draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX };
                             BOX_SUM[0] += 1;
                             BOX_SUM[1] += ferros_sys::us_since(t_one);

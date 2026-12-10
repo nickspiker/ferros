@@ -41,6 +41,7 @@ pub const DI_AT: usize = D_AT + (K_ROOM >> 1);
 pub const BLOCK_LOG2: u32 = 26;
 
 /// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record and a scrolled page's ring (6.14), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
+/// With no region up the ring's layer is the deck's overlay (main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay"): what the map draws in front of the deck (its drop targets), read as the text layer, in front of the pucks' circles.
 pub const DECK_LAYERS: usize = 4;
 
 /// Where the deck's layers lie and how big the block must be, from the screen (no constant: a larger glass or another layer makes the block larger):
@@ -125,7 +126,10 @@ pub mod dslot {
     pub const ITEMS: u8 = SET + super::SET_SLOTS;
     pub const ITEMN: u8 = ITEMS + 1;
     pub const PUCKS: u8 = ITEMN + 1;
-    pub const RESERVED: u8 = PUCKS + 1;
+    /// The rows the text layer holds anything on, two bands: [y0 | y1 << 16][y0 | y1 << 16], a band with y0 = y1 empty.
+    /// An open circle's text names every row in the first; the deck's overlay (main.rs `over_frame`) names the rows its ops reach at the top of the glass and at the bottom, so the rows between read nothing of the layer.
+    pub const TEXTB: u8 = PUCKS + 1;
+    pub const RESERVED: u8 = TEXTB + 1;
 }
 
 /// The arrow table (docs/PUCK-LAYERS.md "The flip: the arrow"): an entry a puck's circle the deck's kernel composes, `ITEM_WORDS` u32 each, the smallest circle first; written by the render thread before each deck job (no job is in flight then: each is waited for), read by the deck's kernel.

@@ -650,7 +650,7 @@ fn scale16(p: u64, c: u64) -> u64 {
     (0..4).fold(0u64, |a, k| a | ((p >> (16 * k) & 0xFFFF) * c >> 15) << (16 * k))
 }
 
-/// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, an open circle's text in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
+/// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, the text layer on its rows (an open circle's text, or the deck's overlay on its two bands) in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
 fn deck(pres: &Pres) -> (usize, u32, usize) {
     use gpu_layout::dslot as ds;
     // Both kernels: without the circles (D) and with them (DI, gpu.rs `deck` runs it where a circle reaches the job's rect).
@@ -749,8 +749,11 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let (x0, y0, x1, y1) = (5usize, 2usize, 93usize, 37usize);
     let (mut wrong, mut far, mut outside) = (0usize, 0u32, 0usize);
     // Each run without circles by both kernels (DI with an empty table must be D), each with circles by DI.
-    let runs = [(0u64, 0usize, 0b111u32, 0usize, true), (1, 1, 0b111, 0, true), (2, 2, 0b110, 0, true), (3, 3, 0b111, 0, true), (4, 0, 0b111, 0, true), (7, 1, 0b111, 0, true), (0, 0, 0b111, items.len(), true), (2, 1, 0b111, items.len(), false), (7, 2, 0b111, items.len(), true), (3, 3, 0b011, 3, false)];
-    for (layers, phase, cm, nit, smooth, k) in runs.iter().flat_map(|&(l, p, c, n, sm)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || ki == 1).map(move |(_, k)| (l, p, c, n, sm, k))) {
+    // The text layer's rows (`TEXTB`), two bands: every row (an open circle's text), or the deck's overlay's (the top rows and the bottom rows, the rows between reading nothing of the layer, its pixels there never seen), or one band alone, or none.
+    let whole = [(0usize, H), (0, 0)];
+    let edges = [(0usize, 9), (27, H)];
+    let runs = [(0u64, 0usize, 0b111u32, 0usize, true, whole), (1, 1, 0b111, 0, true, whole), (2, 2, 0b110, 0, true, whole), (3, 3, 0b111, 0, true, whole), (4, 0, 0b111, 0, true, whole), (7, 1, 0b111, 0, true, whole), (0, 0, 0b111, items.len(), true, whole), (2, 1, 0b111, items.len(), false, whole), (7, 2, 0b111, items.len(), true, whole), (3, 3, 0b011, 3, false, whole), (1, 0, 0b111, 0, true, edges), (3, 1, 0b111, items.len(), true, edges), (7, 3, 0b111, items.len(), false, [(0, 0), (11, 23)]), (1, 2, 0b111, items.len(), true, [(0, 0), (0, 0)])];
+    for (layers, phase, cm, nit, smooth, tb, k) in runs.iter().flat_map(|&(l, p, c, n, sm, tb)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || ki == 1).map(move |(_, k)| (l, p, c, n, sm, tb, k))) {
         let marker = 0x5A5A_5A5Au32;
         for i in 0..n {
             mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
@@ -776,6 +779,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         u[ds::ITEMS as usize] = VA + items_at as u64;
         u[ds::ITEMN as usize] = nit as u64 | (smooth as u64) << 32;
         u[ds::PUCKS as usize] = VA + pucks_at as u64;
+        u[ds::TEXTB as usize] = (tb[0].0 as u64 | (tb[0].1 as u64) << 16) | (tb[1].0 as u64 | (tb[1].1 as u64) << 16) << 32;
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
         let ns = gpu_layout::SET_SLOTS as usize;
@@ -797,7 +801,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                 let mut p = 0u64;
                 let open = |p: u64| p >> 48 < 0xFFFF;
                 if front[i] >> 49 != 0 {
-                    if layers & 1 != 0 {
+                    if layers & 1 != 0 && tb.iter().any(|&(a, b)| y >= a && y < b) {
                         p = text[i];
                     }
                     if layers & 4 != 0 && y >= ry0 && y < ry1 && open(p) {

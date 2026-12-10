@@ -2,7 +2,7 @@
 //! The CPU still draws the deck's layers (the canvas: the circles, the pucks, the scene; an open circle's front layer, its text; the wallpaper), each in the display's GPU block (gpu_layout.rs `deck_layout`), and the GPU composes them and presents every frame the deck shows: no NEON in the final compose path.
 //! One invocation a pixel of the owed rect, 16 neighbouring pixels a warp, as the step 2 kernel. Each pixel, front to back:
 //! 0. The front layer (the glass's edge, the hole's knockout, the bars), as the step 2 kernel reads it (gpu.rs `front_row`).
-//! 1. The scene: an open circle's text (when one is up) in front of a scrolled page's ring (its rows read at the scroll, 6.14) in front of the pucks' circles (the arrow table, docs/PUCK-LAYERS.md: each puck's square straight from its own memory, the smallest circle first) in front of the canvas, the wallpaper (when there is one) under all, each `under` the accumulator (draw.rs `under`, neon.rs `under2`: each channel the front's plus the back's times what the front leaves, (65535 − α), over 65535, rounded as `under2` rounds, held at 65535 as its saturating add holds it).
+//! 1. The scene: the text layer on its rows (an open circle's text when one is up, on the deck what the map draws in front of it: its drop targets, main.rs `over_frame`) in front of a scrolled page's ring (its rows read at the scroll, 6.14) in front of the pucks' circles (the arrow table, docs/PUCK-LAYERS.md: each puck's square straight from its own memory, the smallest circle first) in front of the canvas, the wallpaper (when there is one) under all, each `under` the accumulator (draw.rs `under`, neon.rs `under2`: each channel the front's plus the back's times what the front leaves, (65535 − α), over 65535, rounded as `under2` rounds, held at 65535 as its saturating add holds it).
 //! 2. The scene under the front, as the step 2 kernel: `PASS` sends the scene out whole; else each channel the front's plus the scene's by what still shows (Q14), the front's no-dither bit.
 //! 3. The present (gpu_kernel.rs `present`, the room's set alone): the light, the matrix, the roll-off on the pixel's norm, the code, the dither, the pack.
 //!
@@ -136,6 +136,10 @@ pub fn record(items: bool) -> Compiled {
     let hgt = ssa::uniform(slot::LAYERS, 1);
     let (rb, ro) = (ssa::uniform(slot::RINGB, 0), ssa::uniform(slot::RINGB, 1));
     let (ry0, ry1) = (rb & low, rb >> 16);
+    // The text layer's rows (`TEXTB`): a warp on a row neither band names reads nothing of it (a row is one y across a warp, so the skip is the warp's).
+    // WHY the two compares a band: they guard no memory (every row of the layer lies in the block) and change no pixel (the layer is clear on the rows no band names); they are the frame's cost alone, a whole glass of the deck's overlay being read for three discs at its edges otherwise (docs/PUCK-LAYERS.md "The deck's overlay").
+    let rows_of = |b: U| y.ge(b & low) & y.lt(b >> 16);
+    let text_here: M = text_on & (rows_of(ssa::uniform(slot::TEXTB, 0)) | rows_of(ssa::uniform(slot::TEXTB, 1)));
     ssa::when(x.lt(x1), (), || {
         // 0. The front.
         let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
@@ -146,7 +150,7 @@ pub fn record(items: bool) -> Compiled {
         let open = |a: (U, U)| (a.1 >> 16).lt(low);
         let in_ring: M = ring_on & y.ge(ry0) & y.lt(ry1);
         let p = ssa::when(t.ne(zero), empty, || {
-            let acc = ssa::when(text_on, empty, || (ssa::load(slot::TEXT, at, 3, 0), ssa::load(slot::TEXT, at, 3, 4)));
+            let acc = ssa::when(text_here, empty, || (ssa::load(slot::TEXT, at, 3, 0), ssa::load(slot::TEXT, at, 3, 4)));
             let acc = ssa::when(in_ring & open(acc), acc, || {
                 let r = y - ry0 + ro;
                 let hh = ry1 - ry0;

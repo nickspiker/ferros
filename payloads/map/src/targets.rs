@@ -254,6 +254,7 @@ impl Map {
     }
 
     /// The targets into the deck's frame, front to back: each one's word, then its disc, then its edge; nothing at rest.
+    /// First in the frame, so in front of every circle, the dragged one included: the display keeps these ops in a layer in front of the pucks' circles the GPU composes (display main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay").
     pub fn drop_draw(&self, b: &mut Batch) {
         if self.drop.level <= 0. {
             return;

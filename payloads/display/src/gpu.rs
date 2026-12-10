@@ -568,7 +568,7 @@ pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Op
     Some((ferros_sys::dma(bcap) as usize, d))
 }
 
-/// The deck's frames on the GPU (GPU-COMPOSE.md step 6; owner, 2026-12-05: no CPU in the final compose path): rect `r` of the phases `mask` names composed from the front layer, an open circle's text (`text`, its pixel 0's address, or 0), the canvas (`canvas`) and the wallpaper (`wall`, or 0), and presented, one job a phase, waited for; the hit map's rows written on the CPU while the jobs run.
+/// The deck's frames on the GPU (GPU-COMPOSE.md step 6; owner, 2026-12-05: no CPU in the final compose path): rect `r` of the phases `mask` names composed from the front layer, the text layer (`text`, its pixel 0's address, or 0: an open circle's text, or the deck's overlay, read on the rows `text_rows` names), the canvas (`canvas`) and the wallpaper (`wall`, or 0), and presented, one job a phase, waited for; the hit map's rows written on the CPU while the jobs run.
 /// False when the GPU is not serving (not yet ready at the display's start, after a jump, op 86 off, a failed job: the caller presents on NEON) or a layer lies outside the block (the display's start found no block). No crossover: the deck is the GPU's whenever it serves.
 /// Whether the GPU composes the deck now (`deck` would take a frame): the switch on, the service ready, the deck's kernel loaded and the layers in the block.
 pub fn serving() -> bool {
@@ -595,7 +595,7 @@ pub fn flip_stats() -> (u64, u64, u64, u64) {
     (FLIP_JOBS.swap(0, Ordering::Relaxed), FLIP_GPU_US.swap(0, Ordering::Relaxed), FLIP_PX.swap(0, Ordering::Relaxed), FLIP_CPU_US.swap(0, Ordering::Relaxed))
 }
 
-pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32)) -> bool {
+pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32)) -> bool {
     if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || r.is_empty() {
         return false;
     }
@@ -649,6 +649,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // The edge's curve (preference 8, `circle_edges`): the smoothstep unless the person chose fluor's linear ramp (1).
     u[dslot::ITEMN as usize] = ni as u64 | ((ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u64) << 32;
     u[dslot::PUCKS as usize] = ferros_sys::gpu::PUCKS_VA;
+    // The text layer's rows (`text_rows`, each within the glass by the caller): the kernel reads the layer on those alone.
+    let band = |b: (i32, i32)| b.0 as u64 | (b.1 as u64) << 16;
+    u[dslot::TEXTB as usize] = band(text_rows[0]) | band(text_rows[1]) << 32;
     present_words(c, &mut u, dslot::PLIGHT, dslot::PCODE, Some(dslot::SET), None, None);
     let consts = if reach { kernel::DI_CONSTS } else { kernel::D_CONSTS };
     let nu = dslot::RESERVED as usize + consts.len();

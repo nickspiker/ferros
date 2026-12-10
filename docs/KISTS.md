@@ -294,6 +294,7 @@ So the settings circle's Kists page is the **Deck** (owner, 2026-11-12, of names
 
 The owner's design with ferros-52's, accepted: while an item is dragged on the deck (a kist's circle or a puck), targets grow for the length of the drag (payloads/map/src/targets.rs).
 Back and Deck cannot be pressed mid-drag anyway, so their marks fade while the targets show (display op 54, corner 10).
+The targets are in front of every circle on the deck, the dragged one included, a kist's and a puck's alike: the display keeps what the map draws in front of the deck in a layer in front of the pucks' circles the GPU composes (docs/PUCK-LAYERS.md "The deck's overlay"; owner, 2026-12-10: "The about, kill and unstow options are not in front of all the deck items...").
 
 - **About**, out of the bottom-left corner: the item's card on the Deck page (permissions, version, storage, its own settings). The settings circle's About is the About page.
 - **Unstow**, out of the bottom-right corner, never at once: the card with its unstow asked, a kist's sheet or a puck's two taps. The settings circle shows no Unstow.
