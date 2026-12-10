@@ -194,12 +194,17 @@ mod alias_cache {
 }
 
 /// The alias's signing bundle: the one kept sealed when it opens and is this alias's (no keygen), else derived and sealed for the next launch. With whether it was the kept one.
-fn alias_signer(alias: &[u8; 32]) -> (fgtw::pq::SigningBundle, bool) {
-    if let Some(b) = alias_cache::open(alias) {
+fn alias_signer(alias: &[u8; 32], began: std::time::Instant) -> (fgtw::pq::SigningBundle, bool) {
+    let kept = alias_cache::open(alias);
+    println!("photon: keys: step 1 done at {} ms: the kept bundle read from Photon's domain and {}", began.elapsed().as_millis(), if kept.is_some() { "opened" } else { "not opened (none kept, or not this alias's)" });
+    if let Some(b) = kept {
         return (b, true);
     }
     let b = fgtw::alias::bundle(alias);
-    if !alias_cache::seal(alias, &b) {
+    println!("photon: keys: step 2 at {} ms: the alias's bundle made (the Falcon and SPHINCS+ keygens), its seal next", began.elapsed().as_millis());
+    let sealed = alias_cache::seal(alias, &b);
+    println!("photon: keys: step 2 done at {} ms: the bundle {} in Photon's domain", began.elapsed().as_millis(), if sealed { "kept sealed" } else { "not kept" });
+    if !sealed {
         println!("photon: the alias's bundle could not be kept sealed; the next launch derives it again");
     }
     (b, false)
@@ -207,7 +212,13 @@ fn alias_signer(alias: &[u8; 32]) -> (fgtw::pq::SigningBundle, bool) {
 
 /// The person as Photon's messenger knows them on ferros (docs/PHOTON.md "Photon's own key: the migration"): its alias from the kernel, and from the identity service the handle proof, the pinned identity key and the binding of the alias to the person (be you, op 0 on `facets`). None without the alias or without be you: Photon then waits for them (`wait_for_person`), on its "waiting for your identity" line, never a handle screen. Never the identity seed: ferros hands no kist a root, so `legacy_seed` is None.
 fn photon_keys() -> Option<PhotonKeys> {
-    let Some(alias) = sys::alias(IRA) else {
+    // Each step said as it ends, with the ms since this began (2026-12-09, the production Pro: the waiter came up and said nothing more, no refusal and no answer), so one launch's lines name the step that holds.
+    // The steps from 0: the alias from the kernel, the kept bundle read and opened, the bundle made and sealed when none opened, the possession eggs, the identity service's answer.
+    let began = std::time::Instant::now();
+    println!("photon: keys: begun; step 0 asks the kernel for the alias");
+    let alias = sys::alias(IRA);
+    println!("photon: keys: step 0 done at {} ms: the kernel {}", began.elapsed().as_millis(), if alias.is_some() { "gave the alias" } else { "gave no alias" });
+    let Some(alias) = alias else {
         println!("photon: no alias from the kernel (before attest, or the person key not handed in yet)");
         return None;
     };
@@ -215,19 +226,25 @@ fn photon_keys() -> Option<PhotonKeys> {
     // A kept bundle whose binding comes back for another bundle is dropped and the bundle made again, once.
     for again in [false, true] {
         let t0 = std::time::Instant::now();
-        let (signer, kept) = if again { (fgtw::alias::bundle(&alias), false) } else { alias_signer(&alias) };
+        let (signer, kept) = if again { (fgtw::alias::bundle(&alias), false) } else { alias_signer(&alias, began) };
+        if again {
+            println!("photon: keys: step 2 done at {} ms: the alias's bundle made again, not kept", began.elapsed().as_millis());
+        }
         let public = signer.public();
         let bundle = public.to_bytes();
         let t1 = std::time::Instant::now();
         let eggs = fgtw::binding::possession(&signer, &public);
         let t2 = std::time::Instant::now();
+        println!("photon: keys: step 3 done at {} ms: the possession eggs signed", began.elapsed().as_millis());
         let mut req = Vec::with_capacity(3 + bundle.len() + eggs.len());
         req.push(0);
         req.extend_from_slice(&(bundle.len() as u16).to_le_bytes());
         req.extend_from_slice(&bundle);
         req.extend_from_slice(&eggs);
         let mut reply = vec![0u8; 1 << 16];
+        println!("photon: keys: step 4 at {} ms: be you asked of the identity service ({} bytes), the call held until it answers", began.elapsed().as_millis(), req.len());
         let answered = sys::call(BE_YOU, &req, &mut reply);
+        println!("photon: keys: step 4 done at {} ms: the call came back ({})", began.elapsed().as_millis(), if answered.is_some() { "answered" } else { "refused by the kernel" });
         println!(
             "photon: be you took {} ms: the alias's bundle {} ms ({}), its possession {} ms, the identity service's answer {} ms",
             t0.elapsed().as_millis(),
