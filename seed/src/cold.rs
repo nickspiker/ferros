@@ -150,8 +150,8 @@ fn fence() -> Result<(), Cold> {
 /// The ferros partition's two halves over the live link.
 pub struct Disk {
     ufs: UfsController,
-    /// The partition's first block on LU 0.
-    first: u32,
+    /// Each half's first block on LU 0.
+    starts: [u32; 2],
     /// One half's length in blocks.
     half: u32,
 }
@@ -164,8 +164,8 @@ impl Blocks for Disk {
     fn read(&mut self, half: Half, block: u64, into: &mut Block) -> Result<(), Unread> {
         // The core reads only blocks below `half_blocks`, and `bring_up` proved both halves end at or below the partition's last block, itself below 2^32: the sum cannot wrap and cannot leave the partition.
         let base = match half {
-            Half::Zero => self.first,
-            Half::One => self.first + self.half,
+            Half::Zero => self.starts[0],
+            Half::One => self.starts[1],
         };
         if self.ufs.read_block_lun(0, base + block as u32) != 0 || self.ufs.last_response_status() != 0 {
             return Err(Unread);
@@ -270,7 +270,11 @@ pub fn bring_up() -> Result<Disk, Cold> {
         return Err(Cold::Shape);
     }
     // Two halves of the same length, the partition's length halved and rounded down: half 0 from its first block, half 1 right after it. An odd block at the end belongs to neither.
-    let half = ((last - first + 1) >> 1) as u32;
-    line(&[&"ferros seed: partition at block ", &Hex(first), &", ", &Hex(last - first + 1), &" blocks, each half ", &Hex(half as u64)]);
-    Ok(Disk { ufs, first: first as u32, half })
+    // The halving is the reader's own (ferros_seedcore `half_blocks`, `half_first`), the one a vault's writer uses too.
+    // The casts keep every bit: the check above holds `last` to 32 bits, and a half's length and each half's first block are at most `last`.
+    let length = last - first + 1;
+    let half = ferros_seedcore::half_blocks(length) as u32;
+    let starts = [Half::Zero, Half::One].map(|h| (first + ferros_seedcore::half_first(length, h)) as u32);
+    line(&[&"ferros seed: partition at block ", &Hex(first), &", ", &Hex(length), &" blocks, each half ", &Hex(half as u64)]);
+    Ok(Disk { ufs, starts, half })
 }

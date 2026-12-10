@@ -541,3 +541,23 @@ fn the_seed_reads_no_entry_the_engine_refuses() {
     // The engine alone: a value of a type the seed's walker does not read, or a ring exponent above 32 that the engine narrows to eight bits. Few, and each a block no engine writes.
     assert!(engine_only < both / 8, "the seed refuses too much of what the engine takes: {engine_only} of {both}");
 }
+
+/// The halving every writer of a vault shares with the seed: the length halved and rounded down, half 1 right after half 0, an odd partition's last block in neither.
+#[test]
+fn a_partition_is_halved_rounding_down() {
+    use ferros_seedcore::{half_blocks, half_first, Half};
+    // The Pro's partition is odd (A#33554427 blocks).
+    for (blocks, half) in [(2u64, 1u64), (3, 1), (4096, 2048), (4097, 2048), (33_554_427, 16_777_213), (1 << 32, 1 << 31)] {
+        assert_eq!(half_blocks(blocks), half, "{blocks} blocks");
+        assert_eq!(half_first(blocks, Half::Zero), 0);
+        assert_eq!(half_first(blocks, Half::One), half);
+        // Both halves end inside the partition, and at most one block is left over.
+        let end = half_first(blocks, Half::One) + half_blocks(blocks);
+        assert!(end <= blocks && blocks - end <= 1, "{blocks} blocks");
+        assert_eq!(blocks - end, blocks & 1);
+    }
+    // The getters give the engine's exponents back.
+    let g = ferros_seedcore::Geometry::new(5, 3).unwrap();
+    let e = manifestus::RootGeometry::new(g.block_pages_log2(), g.blocks_log2()).unwrap();
+    assert_eq!((e.block_pages_log2(), e.blocks_log2(), e.pages()), (5, 3, g.pages()));
+}

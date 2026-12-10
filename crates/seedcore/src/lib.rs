@@ -32,6 +32,21 @@ pub enum Half {
     One,
 }
 
+/// The length in blocks of each half of a partition of `partition_blocks` blocks: the length halved, rounded down.
+/// An odd partition's last block belongs to neither half.
+/// The one place the halving is written: the seed reads its halves thru it (seed/src/cold.rs) and whatever writes a vault for the seed to read places its halves thru it too (tools/onevault-image).
+pub const fn half_blocks(partition_blocks: u64) -> u64 {
+    partition_blocks >> 1
+}
+
+/// The first block of `half`, counted from the partition's first block: half 0 at the start, half 1 right after half 0.
+pub const fn half_first(partition_blocks: u64, half: Half) -> u64 {
+    match half {
+        Half::Zero => 0,
+        Half::One => half_blocks(partition_blocks),
+    }
+}
+
 /// A read that did not return a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unread;

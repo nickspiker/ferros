@@ -25,6 +25,16 @@ impl Geometry {
         Some(Geometry { block_pages_log2, blocks_log2 })
     }
 
+    /// Pages in one erase block, as an exponent: the engine's `RootGeometry::block_pages_log2`.
+    pub const fn block_pages_log2(&self) -> u8 {
+        self.block_pages_log2
+    }
+
+    /// Erase blocks in the ring, as an exponent: the engine's `RootGeometry::blocks_log2`.
+    pub const fn blocks_log2(&self) -> u8 {
+        self.blocks_log2
+    }
+
     /// Pages in the whole ring: blocks `0..pages()` of each half, and the tract's first block.
     pub const fn pages(&self) -> u64 {
         1u64 << (self.block_pages_log2 + self.blocks_log2)
