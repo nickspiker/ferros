@@ -19,15 +19,15 @@
 //!
 //! Compositing is front to back with `under` alone (ferros_puck::square, never Porter-Duff over): the hole's numbers, then its disc, then the day names and the ring's ground under them, then the dates, then the marks, the rays, the spiral's line, and the sky under all of it; a date that reaches the hole or the ring lands nothing there, so the week behind rolls out under the ring as its band leaves the rim.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use ferros_glyphs::Glyphs;
 use ferros_puck::draw::edge;
 use ferros_puck::fmt;
 use ferros_puck::square::{cover, under, Theme};
 use ferros_puck::theme;
+use ferros_puck::Stripes;
 use ferros_sky::{Body, Place, DAY, EAGLE_EPOCH_UNIX_SECS, SUNRISE};
-use libm::{atan2f, cosf, exp2f, floor, floorf, sinf, sqrtf, tanhf};
+use libm::{atan2f, cosf, exp2f, floor, sinf, sqrtf, tanhf};
 
 /// What the face is drawn from.
 pub struct Chart {
@@ -147,6 +147,14 @@ fn hair(d: usize) -> f32 {
     d as f32 * (1. / (1 << 9) as f32)
 }
 
+/// floor for the pixel pass, branchless (owner, 2026-12-10: "anything else that could get rearranged or optimized"): the truncation toward zero, one instruction, less one where it rounded a negative up; libm's `floorf` is a software routine on aarch64 with branches, a few percent of a paint on its own.
+/// Exact for |x| under 2^31, which every caller's is: a turn's share (|v| ≤ 1/2, `Spiral::at`), the turns from the anchor out to a pixel (under the weeks on the face plus the slide's, both far under 2^31), a ray's wedge from the day's first (under 2), an angle's turns (`wrap`, under 2).
+#[inline]
+fn floor_px(x: f32) -> f32 {
+    let t = x as i32 as f32;
+    t - (t > x) as i32 as f32
+}
+
 /// The coverage of the band [a, b] at the point c, by the C¹ edge on each side.
 #[inline]
 fn band(c: f32, a: f32, b: f32) -> f32 {
@@ -227,8 +235,10 @@ struct Sky {
     place: Place,
     first: f64,
     step: f64,
-    sun: Vec<f32>,
-    moon: Vec<f32>,
+    /// 1 / step: exact, the step being a power of two of seconds, so `at` multiplies where it divided.
+    per: f64,
+    /// The sun's and the moon's altitudes at each sample, side by side, so a lookup reads one place.
+    alt: Vec<[f32; 2]>,
 }
 
 impl Sky {
@@ -242,26 +252,34 @@ impl Sky {
     fn build(place: Place, from: f64, to: f64, step: f64) -> Sky {
         let first = floor(from / step) * step;
         let n = ((to - first) / step) as usize + 2;
-        let (mut sun, mut moon) = (vec![0f32; n], vec![0f32; n]);
-        for i in 0..n {
-            let t = first + i as f64 * step;
-            sun[i] = ferros_sky::altitude(Body::Sun, t, place) as f32;
-            moon[i] = ferros_sky::altitude(Body::Moon, t, place) as f32;
-        }
-        Sky { place, first, step, sun, moon }
+        let alt = (0..n)
+            .map(|i| {
+                let t = first + i as f64 * step;
+                [ferros_sky::altitude(Body::Sun, t, place) as f32, ferros_sky::altitude(Body::Moon, t, place) as f32]
+            })
+            .collect();
+        Sky { place, first, step, per: 1. / step, alt }
     }
     /// The sky at t (within the samples' span by construction: the face asks only for its own weeks): bit 0 the sun up, bit 1 the moon up, an index into the four skies (`skies`).
     fn at(&self, t: f64) -> usize {
-        let u = (t - self.first) / self.step;
+        self.at_u(((t - self.first) * self.per) as f32)
+    }
+    /// `at` with the moment as samples on from the first, which the pixel pass makes from its turns (`Sky::grid`): the same sky without a 64-bit sum a pixel. In f32 the place among some 2^14 samples keeps 2^-10 of a sample, a second or so of the finest grid's 17 minutes.
+    fn at_u(&self, u: f32) -> usize {
         let i = u as usize;
-        let a = (u - i as f64) as f32;
-        let sun = self.sun[i] * (1. - a) + self.sun[i + 1] * a;
-        let moon = self.moon[i] * (1. - a) + self.moon[i + 1] * a;
+        let a = u - i as f32;
+        let (p, q) = (self.alt[i], self.alt[i + 1]);
+        let sun = p[0] + (q[0] - p[0]) * a;
+        let moon = p[1] + (q[1] - p[1]) * a;
         (sun > SUNRISE as f32) as usize | ((moon > 0.) as usize) << 1
+    }
+    /// The samples at the moment `at` and per turn (a week) on from it: u = origin + turns · per_turn for `at_u`.
+    fn grid(&self, at: f64) -> (f32, f32) {
+        (((at - self.first) * self.per) as f32, (WEEK * self.per) as f32)
     }
     /// Whether these samples serve a face asking for [from, to] at `step`: the same place and grid, and the span inside them (`at` reads a sample and the next).
     fn covers(&self, place: Place, from: f64, to: f64, step: f64) -> bool {
-        self.place == place && self.step == step && from >= self.first && to < self.first + (self.sun.len() - 1) as f64 * self.step
+        self.place == place && self.step == step && from >= self.first && to < self.first + (self.alt.len() - 1) as f64 * self.step
     }
 }
 
@@ -274,11 +292,13 @@ fn skies() -> ([u64; 4], [u64; 4]) {
 /// What the face keeps from one paint to the next: the sky's samples, rebuilt only when the place, the grid or a span outside them asks (a drag moves the view a little at a time, and the altitudes are a third of a paint).
 pub struct Cache {
     sky: Option<Sky>,
+    /// The grounds' shades, the hole's and the ring's, for a face this many pixels across in this plane colour: neither moves with the view, so they are made once a size and theme, not once a paint.
+    grounds: Option<(usize, u32, Ramp, Ramp)>,
 }
 
 impl Cache {
     pub const fn new() -> Cache {
-        Cache { sky: None }
+        Cache { sky: None, grounds: None }
     }
 }
 
@@ -291,6 +311,8 @@ struct Spiral {
     r0: f32,
     hole: f32,
     thick: f32,
+    /// 1 / thick, for the pixel pass's lookup.
+    per_thick: f32,
 }
 
 impl Spiral {
@@ -298,7 +320,7 @@ impl Spiral {
         let r = rim(d);
         let hole = d as f32 * 0.5 * (1. / (1 << HOLE_LOG2) as f32);
         let thick = (r - hole) / turns;
-        Spiral { at, day_start: midnight_before(at, zone), r, r0: r + (slide / WEEK) as f32 * thick, hole, thick }
+        Spiral { at, day_start: midnight_before(at, zone), r, r0: r + (slide / WEEK) as f32 * thick, hole, thick, per_thick: 1. / thick }
     }
     /// The radius of the spiral's outer edge at time t: the rim at the moment in view (moved by the slide), a turn's thickness inward a week.
     fn radius(&self, t: f64) -> f32 {
@@ -312,23 +334,27 @@ impl Spiral {
     /// Between the rim and the spiral's first turn the band is the week behind the moment in view, cut by the rim.
     /// None in the hole.
     fn at(&self, rho: f32, theta: f32) -> Option<(f64, f32)> {
+        let (w, p) = self.turns_at(rho, theta)?;
+        Some((self.at + w as f64 * WEEK, p))
+    }
+    /// `at` in turns on from the moment in view (weeks, f32) rather than Eagle seconds: the pixel pass's form, which finds the sky from it without a 64-bit sum.
+    fn turns_at(&self, rho: f32, theta: f32) -> Option<(f32, f32)> {
         if rho < self.hole {
             return None;
         }
         // Turns on from the moment in view to this angle, counterclockwise, in [0, 1).
         let v = (core::f32::consts::PI - theta) / core::f32::consts::TAU;
-        let s = v - floorf(v);
+        let s = v - floor_px(v);
         // The greatest whole turn m with the spiral at s + m turns outside rho: r0 − (s + m)·thick ≥ rho.
-        let m = floorf((self.r0 - rho) / self.thick - s);
-        let t = self.at + ((s + m) as f64) * WEEK;
+        let m = floor_px((self.r0 - rho) * self.per_thick - s);
         let outer = self.r0 - (s + m) * self.thick;
-        Some((t, 1. - (outer - rho) / self.thick))
+        Some((s + m, 1. - (outer - rho) * self.per_thick))
     }
 }
 
 /// An angle's difference the short way round, in [−π, π).
 fn wrap(a: f32) -> f32 {
-    a - core::f32::consts::TAU * floorf((a + core::f32::consts::PI) / core::f32::consts::TAU)
+    a - core::f32::consts::TAU * floor_px((a + core::f32::consts::PI) * (1. / core::f32::consts::TAU))
 }
 
 /// Whether a tap or a drag point (Q14 of the radius, the face's frame) is in the hole.
@@ -382,8 +408,8 @@ pub fn settle((shift, slide, turns): Pose, (ts, tl, tt): Pose, frames: u32, d: u
     ((shift, slide, turns), along < 0.5 && across < 0.5 && inward < 0.5)
 }
 
-/// Draw the face into `px` (`d` a side, cleared) at the view's turn.
-pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &mut Cache, glyphs: &mut Glyphs) {
+/// Draw the face into `px` (`d` a side, cleared) at the view's turn, its pixel pass in the stripes `stripes` makes (ferros_puck `Stripes`: the device's workers, or the caller's thread alone).
+pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &mut Cache, glyphs: &mut Glyphs, stripes: Stripes) {
     let r = d as f32 * 0.5;
     let hair = hair(d);
     let sp = Spiral::new(c.now + c.shift, c.zone, d, c.turns, c.slide);
@@ -435,32 +461,30 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
         });
     }
 
-    // The hole's disc, the theme's plane shaded darker toward its centre, with its edge line, composited next, so it stands over any lettering reaching it (owner, 2026-12-08: "make sure the center circle gets drawn first so it's over the lettering").
     let (da, ma) = (1. / (1 << DAY_ALPHA_LOG2) as f32, 1. / (1 << MONTH_ALPHA_LOG2) as f32);
     let a16 = |v: f32| (v * 65535.) as u32;
-    {
-        // The hole is centred on the square whatever the turn: its pixels are the rows and columns within its radius of the centre.
-        let (lo, hi) = ((r - sp.hole) as usize, (r + sp.hole) as usize + 1);
+    let plane_rgb = c.theme[theme::PLANE as usize];
+    if !cache.grounds.as_ref().is_some_and(|g| g.0 == d && g.1 == plane_rgb) {
         let hole2 = sp.hole * sp.hole;
-        // Darker toward the centre: w is 1 at it and 0 at the edge.
-        let hole_ramp = Ramp::new(plane, 0., sp.hole, |rho| 1. - rho * rho / hole2);
-        for y in lo..hi {
-            for x in lo..hi {
-                let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
-                let rho2 = dx * dx + dy * dy;
-                if rho2 < hole2 {
-                    let rho = sqrtf(rho2);
-                    let i = y * d + x;
-                    let mut acc = px[i];
-                    let cov = band(rho, sp.hole - 0.5 * hair, sp.hole + 0.5 * hair);
-                    if cov > 0. {
-                        acc = under(acc, cover(line, a16(cov * da)));
-                    }
-                    px[i] = under(acc, hole_ramp.at(rho));
-                }
-            }
-        }
+        let ring_w = r - sp.r;
+        // The hole darker toward its centre: w is 1 at it and 0 at the edge. The ring darker toward the circle's edge: w is 0 at the rim and 1 at the edge, for radii in (rim, r + 1].
+        let hole = Ramp::new(plane, 0., sp.hole, |rho| 1. - rho * rho / hole2);
+        let ring = Ramp::new(plane, sp.r, r + 1., |rho| ((rho - sp.r) / ring_w) * ((rho - sp.r) / ring_w));
+        cache.grounds = Some((d, plane_rgb, hole, ring));
     }
+    // Made just above when missing.
+    let (hole_ramp, ring_ramp) = cache.grounds.as_ref().map(|g| (&g.2, &g.3)).unwrap();
+    let hole2 = sp.hole * sp.hole;
+    // Whether a square pixel lies on one of the two grounds, which are opaque: the hole's disc and the names' ring out to the circle's edge and a pixel past. The lettering that comes after them in the layering (the dates) lands nothing there.
+    let on_ground = |x: i64, y: i64| {
+        let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+        let rho2 = dx * dx + dy * dy;
+        if rho2 < hole2 {
+            return true;
+        }
+        let rho = sqrtf(rho2);
+        rho > sp.r && rho <= r + 1.
+    };
 
     // The day names round the outside, the theme's text colour on the ring: each centred on its wedge's angle (the day in view straddling the bottom, the days ahead counterclockwise, left to right along the bottom; the wedge is the same weekday on every turn), the three-letter names when the widest full one does not fit a wedge's arc with an em to spare.
     let size = names_size(d);
@@ -480,26 +504,6 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
             }
         });
     }
-    // The ring's ground under the names, the theme's plane shaded darker toward the circle's edge, with the spiral's outermost line's outer half along the rim, composited before the dates (owner, 2026-12-08: "I'd do the same going out. under the days"), so a date on the week behind rolls out under it where its band leaves the rim, and nothing past the circle's edge, which the display trims.
-    let ring_w = r - sp.r;
-    // Darker toward the circle's edge: w is 0 at the rim and 1 at the edge; the loop below draws radii in (rim, r + 1].
-    let ring_ramp = Ramp::new(plane, sp.r, r + 1., |rho| ((rho - sp.r) / ring_w) * ((rho - sp.r) / ring_w));
-    for y in 0..d {
-        for x in 0..d {
-            let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
-            let rho = sqrtf(dx * dx + dy * dy);
-            if rho > sp.r && rho <= r + 1. {
-                let i = y * d + x;
-                let mut acc = px[i];
-                let cov = band(rho, sp.r - 0.5 * hair, sp.r + 0.5 * hair);
-                if cov > 0. {
-                    acc = under(acc, cover(line, a16(cov * da)));
-                }
-                px[i] = under(acc, ring_ramp.at(rho));
-            }
-        }
-    }
-
     // The sky's colour under a point of the face, linear light: black in the hole, past the rim and without a place.
     let ground = |fx: f32, fy: f32| -> usize {
         let (dx, dy) = (fx - r, fy - r);
@@ -541,7 +545,7 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
         }
         arc(glyphs, label.as_str(), size, rho, theta, r, (tc, ts), |x, y, a| {
             // WHY the bounds: as the names', a turned glyph's outline can reach past the square.
-            if x >= 0 && y >= 0 && x < dd && y < dd {
+            if x >= 0 && y >= 0 && x < dd && y < dd && !on_ground(x, y) {
                 let (gx, gy) = to_face(x as f32 + 0.5, y as f32 + 0.5);
                 let s = ground(gx, gy);
                 let i = y as usize * d + x as usize;
@@ -552,77 +556,103 @@ pub fn paint(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, cache: &
 
     // Now itself, when the view has moved off it: its angle and the outer edge of its band, for the lit mark where that band falls on the face.
     let now_mark = (c.shift != 0. || c.slide != 0.).then(|| (sp.angle(c.now), sp.radius(c.now)));
+    // The angle of the ray at the day in view's first moment, from which the nearest ray is a whole number of wedges.
+    let ray0 = sp.angle(sp.day_start);
+    // The sky's samples from the moment in view and per turn (`Sky::grid`).
+    let grid = sky.map_or((0., 0.), |k| k.grid(sp.at));
 
-    // Every pixel: the marks, the rays, the spiral's line, the sky.
-    for y in 0..d {
-        for x in 0..d {
-            let i = y * d + x;
-            if px[i] >> 48 == 0xFFFF {
-                continue;
-            }
-            let (gx, gy) = to_face(x as f32 + 0.5, y as f32 + 0.5);
-            let (dx, dy) = (gx - r, gy - r);
-            let rho = sqrtf(dx * dx + dy * dy);
-            // Past the rim the display trims it: nothing drawn.
-            if rho > r + 1. {
-                continue;
-            }
-            let mut acc = px[i];
-            // The names' ring past the rim is opaque already (above): every pixel here is on the spiral.
-            if rho > sp.r {
-                continue;
-            }
-            let theta = {
-                let a = atan2f(dx, -dy);
-                if a < 0. { a + core::f32::consts::TAU } else { a }
-            };
-            // The hole is opaque already (above), so every pixel here is on the spiral.
-            let Some((t, p)) = sp.at(rho, theta) else { continue };
-            // The mark, straight down from the rim thru the outermost band: a hair of white in a band of black three hairs wide, one layer.
-            if rho >= sp.r - sp.thick {
-                let s = rho * (theta - core::f32::consts::PI);
-                let (cw, cb) = (band(s, -0.5 * hair, 0.5 * hair), band(s, -1.5 * hair, 1.5 * hair));
-                if cb > 0. {
-                    acc = under(acc, cover(white, a16(cw)) + cover(black, a16(cb - cw)));
+    // Every pixel, in stripes of rows across the cores (`stripes`), front to back under what the lettering left: on the hole, its disc's edge line and its ground; on the names' ring, the rim's line and its ground (owner, 2026-12-08: "I'd do the same going out. under the days"); on the spiral, the marks, the rays, the spiral's line, the sky. Past the circle's edge and a pixel, nothing: the display trims it.
+    // The two grounds were passes of their own before 2026-12-10, each over its own pixels before the dates; the dates now skip the grounds' pixels (`on_ground`), so one pass after them lays the same layers in the same order, its pixel's radius taken once.
+    let base = px.as_mut_ptr() as usize;
+    let edge2 = (r + 1.) * (r + 1.);
+    let pass = |y0: usize, y1: usize| {
+        // SAFETY: rows y0 to y1 of the d × d square, which `stripes` hands to one call only; no other stripe touches them, and `px` outlives `stripes`, which returns once every stripe has run.
+        let rows = unsafe { core::slice::from_raw_parts_mut((base as *mut u64).add(y0 * d), (y1 - y0) * d) };
+        for y in y0..y1 {
+            for x in 0..d {
+                let i = (y - y0) * d + x;
+                if rows[i] >> 48 == 0xFFFF {
+                    continue;
                 }
-            }
-            // Now, off the view: the same mark in the lit colour, thru now's own band.
-            if let Some((na, nr)) = now_mark {
-                if rho <= nr && rho >= nr - sp.thick {
-                    let s = rho * wrap(theta - na);
+                let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+                let rho2 = dx * dx + dy * dy;
+                if rho2 > edge2 {
+                    continue;
+                }
+                let rho = sqrtf(rho2);
+                let mut acc = rows[i];
+                // The hole's disc with its edge line, over any lettering reaching it (owner, 2026-12-08: "make sure the center circle gets drawn first so it's over the lettering").
+                if rho2 < hole2 {
+                    let cov = band(rho, sp.hole - 0.5 * hair, sp.hole + 0.5 * hair);
+                    if cov > 0. {
+                        acc = under(acc, cover(line, a16(cov * da)));
+                    }
+                    rows[i] = under(acc, hole_ramp.at(rho));
+                    continue;
+                }
+                // The names' ring, with the outer half of the spiral's outermost line along the rim.
+                if rho > sp.r {
+                    let cov = band(rho, sp.r - 0.5 * hair, sp.r + 0.5 * hair);
+                    if cov > 0. {
+                        acc = under(acc, cover(line, a16(cov * da)));
+                    }
+                    rows[i] = under(acc, ring_ramp.at(rho));
+                    continue;
+                }
+                // The spiral, in the face's own frame: the radius is the square's, the angle turned back by the view.
+                let (fx, fy) = (dx * tc + dy * ts, dy * tc - dx * ts);
+                let theta = {
+                    let a = atan2f(fx, -fy);
+                    if a < 0. { a + core::f32::consts::TAU } else { a }
+                };
+                let Some((w, p)) = sp.turns_at(rho, theta) else { continue };
+                // The mark, straight down from the rim thru the outermost band: a hair of white in a band of black three hairs wide, one layer.
+                if rho >= sp.r - sp.thick {
+                    let s = rho * (theta - core::f32::consts::PI);
                     let (cw, cb) = (band(s, -0.5 * hair, 0.5 * hair), band(s, -1.5 * hair, 1.5 * hair));
                     if cb > 0. {
-                        acc = under(acc, cover(lit, a16(cw)) + cover(black, a16(cb - cw)));
+                        acc = under(acc, cover(white, a16(cw)) + cover(black, a16(cb - cw)));
                     }
                 }
-            }
-            // The nearest ray: the day boundary it marks on this turn, a month's or a year's thicker and stronger.
-            let v = (theta - sp.angle(sp.day_start)) / WEDGE;
-            let delta = (v - libm::roundf(v)) * WEDGE;
-            // Only near a ray is its date looked up: the widest, a year's, reaches two hairs and the edge's half pixel from its centre, and past that every ray's coverage is exactly 0.
-            if libm::fabsf(rho * delta) < 2. * hair + 0.5 {
-                let t_ray = t + (delta / core::f32::consts::TAU) as f64 * WEEK;
-                let (_, m_ray, d_ray) = civil(day_of(t_ray + 0.5 * DAY, c.zone));
-                let (w, alpha) = if d_ray == 1 { if m_ray == 1 { (4., 1.) } else { (2., ma) } } else { (1., da) };
-                let cov = band(rho * delta, -0.5 * w * hair, 0.5 * w * hair) * alpha;
+                // Now, off the view: the same mark in the lit colour, thru now's own band.
+                if let Some((na, nr)) = now_mark {
+                    if rho <= nr && rho >= nr - sp.thick {
+                        let s = rho * wrap(theta - na);
+                        let (cw, cb) = (band(s, -0.5 * hair, 0.5 * hair), band(s, -1.5 * hair, 1.5 * hair));
+                        if cb > 0. {
+                            acc = under(acc, cover(lit, a16(cw)) + cover(black, a16(cb - cw)));
+                        }
+                    }
+                }
+                // The nearest ray: the day boundary it marks on this turn, a month's or a year's thicker and stronger.
+                let v = (theta - ray0) * (1. / WEDGE);
+                let delta = (v - floor_px(v + 0.5)) * WEDGE;
+                // Only near a ray is its date looked up: the widest, a year's, reaches two hairs and the edge's half pixel from its centre, and past that every ray's coverage is exactly 0.
+                if libm::fabsf(rho * delta) < 2. * hair + 0.5 {
+                    let t_ray = sp.at + (w + delta * (1. / core::f32::consts::TAU)) as f64 * WEEK;
+                    let (_, m_ray, d_ray) = civil(day_of(t_ray + 0.5 * DAY, c.zone));
+                    let (w, alpha) = if d_ray == 1 { if m_ray == 1 { (4., 1.) } else { (2., ma) } } else { (1., da) };
+                    let cov = band(rho * delta, -0.5 * w * hair, 0.5 * w * hair) * alpha;
+                    if cov > 0. {
+                        acc = under(acc, cover(line, a16(cov)));
+                    }
+                }
+                // The spiral's line: this band's inner and outer edges.
+                let (inner, outer) = ((1. - p) * sp.thick, p * sp.thick);
+                let cov = (band(inner, -0.5 * hair, 0.5 * hair) + band(outer, -0.5 * hair, 0.5 * hair)) * da;
                 if cov > 0. {
                     acc = under(acc, cover(line, a16(cov)));
                 }
+                // The sky at this moment, opaque.
+                let s = match sky {
+                    Some(k) => k.at_u(grid.0 + w * grid.1),
+                    None => 0,
+                };
+                rows[i] = under(acc, sky_px[s]);
             }
-            // The spiral's line: this band's inner and outer edges.
-            let (inner, outer) = ((1. - p) * sp.thick, p * sp.thick);
-            let cov = (band(inner, -0.5 * hair, 0.5 * hair) + band(outer, -0.5 * hair, 0.5 * hair)) * da;
-            if cov > 0. {
-                acc = under(acc, cover(line, a16(cov)));
-            }
-            // The sky at this moment, opaque.
-            let s = match sky {
-                Some(k) => k.at(t),
-                None => 0,
-            };
-            px[i] = under(acc, sky_px[s]);
         }
-    }
+    };
+    stripes(d, &pass);
 }
 
 /// When the face next changes (Eagle seconds): the face moving half a pixel along the rim under the mark, or the day in view turning over, whichever is first.

@@ -24,6 +24,15 @@ pub mod rt;
 #[cfg(test)]
 mod tests;
 
+/// A square painted in stripes of rows (owner, 2026-12-10, on the calendar's paint at 13 frames a second under a finger, one core: "Lol, single core. Yeah, that'll do it."): `stripes(n, f)` calls `f(y0, y1)` for row ranges that together cover rows 0 to n once each, any of them on another thread at the same time, and returns once every one has run.
+/// A face that paints per pixel takes one and calls it for its pass whose rows are independent; on the device it is `rt::stripes` (the workers), on the host [`one`].
+pub type Stripes = fn(usize, &(dyn Fn(usize, usize) + Sync));
+
+/// [`Stripes`] on the caller's thread: the rows as one stripe (the host tools, the tests).
+pub fn one(n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    f(0, n)
+}
+
 /// The list's form; a list of another version is refused whole.
 pub const VERSION: u8 = 0;
 /// The most bytes a list may hold: one call to the display, with room for the kernel's 64-byte stamp and the call's own header inside a 4 KiB message.

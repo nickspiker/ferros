@@ -4,6 +4,7 @@
 //! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view", then "in/out-week, left/right-day"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag on the dates moves them as the paper under the finger: in and out the days slide a week per band without the face turning (outward later; owner: "Should move the days in and out and then snap to the week"), round the centre the spiral turns a day per wedge (clockwise later). The view follows the finger smoothly; once it lifts, the slide settles to whole weeks and the turn stays where the finger left it (owner: "Week snap is good, day snap is unwanted"; a span to whole weeks; ferros_faces::calendar `snap_slide`, `snap_turns`), the slide then folded into the shift (the same picture), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
 //! - **Place** (the location step, asked once, default off): the sky on the wedges; without it the wedges are black and the frame stands.
 //! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a new place, a gesture or a view change at once; a settling view at every shown frame. Nothing while the circle is off the glass.
+//! - **Paint** (owner, 2026-12-10, on 13 frames a second under a finger, one core: "Lol, single core. Yeah, that'll do it. Plus anything else that could get rearranged or optimized"): the face's pixel pass in stripes of rows taken by this thread and three workers, the four A715s (ferros_puck::rt `stripes`); one line in the flash log at the end of each motion says the squares, their side, the paint's µs and the whole square's (`Cost`).
 //! - **Events**: none yet; they come from the identity space later.
 
 #![no_std]
@@ -28,6 +29,16 @@ struct View {
     shift: f64,
     slide: f64,
     turns: f64,
+}
+
+/// What a motion's squares cost (from a finger's down to the settle's landing), kept as one line in the flash log when it ends (owner, 2026-12-10, on the paint across the cores: "Plus anything else that could get rearranged or optimized"), so the production device says what the paint takes there: the squares, the side of the last, the paint's ticks (all and the longest) and the whole square's, the paint plus its way out to the display.
+#[derive(Default)]
+struct Cost {
+    n: u64,
+    d: u16,
+    paint: u64,
+    longest: u64,
+    whole: u64,
 }
 
 const FIRST: View = View { shift: 0., slide: 0., turns: calendar::TURNS_FIRST as f64 };
@@ -96,6 +107,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut frames_seen = common::rt::view().count;
     let mut cache = calendar::Cache::new();
     let mut refused = false;
+    let mut cost = Cost::default();
     loop {
         let seen = common::rt::bell();
         let v = common::rt::view();
@@ -149,7 +161,22 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
         }
         // In motion a finger started, from the down to the settle's landing: the display shows each new square at the next panel frame, not the next 10 Hz flip (`call::MOVING`).
-        common::rt::moving(drag.is_some() || settle.is_some());
+        let moving = drag.is_some() || settle.is_some();
+        common::rt::moving(moving);
+        if !moving && cost.n > 0 {
+            let us = |ticks: u64| ticks * 1_000_000 / ferros_sys::freq();
+            let line = alloc::format!(
+                "calendar: a motion, A#{} squares A#{} pixels a side, painted in A#{} us each (A#{} us the longest), out to the display in A#{} us each, on A#{} stripe workers and this thread\n",
+                cost.n,
+                cost.d,
+                us(cost.paint / cost.n),
+                us(cost.longest),
+                us(cost.whole / cost.n),
+                common::rt::stripe_workers()
+            );
+            ferros_sys::console_flash(grants, line.as_bytes());
+            cost = Cost::default();
+        }
         if let Some(now) = common::now_secs() {
             // Kept once at rest: never during a drag or a settle.
             if view != kept && drag.is_none() && settle.is_none() {
@@ -165,7 +192,19 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             // Painted when the picture would differ from the last: its inputs changed, or the deadline came; a frame alone (the deck's flip with nothing moving) draws nothing.
             if v.shown && (painted != Some(from) || deadline.is_some_and(|t| now >= t)) {
                 if let Some(glyphs) = common::glyphs() {
-                    common::show_square(link, |px, d, turn| calendar::paint(px, d, turn, &chart, &mut cache, glyphs));
+                    let (t0, mut paint) = (ferros_sys::now(), 0);
+                    common::show_square(link, |px, d, turn| {
+                        let t = ferros_sys::now();
+                        calendar::paint(px, d, turn, &chart, &mut cache, glyphs, common::rt::stripes);
+                        paint = ferros_sys::now() - t;
+                    });
+                    if moving && paint > 0 {
+                        cost.n += 1;
+                        cost.d = v.d;
+                        cost.paint += paint;
+                        cost.longest = cost.longest.max(paint);
+                        cost.whole += ferros_sys::now() - t0;
+                    }
                 }
                 painted = Some(from);
                 deadline = Some(calendar::deadline(&chart, v.d as usize));
