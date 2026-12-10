@@ -9975,6 +9975,8 @@ fn server(grants: u64) -> ! {
     let mut frames = 0u64;
     // A puck drag under way: when the finger came down, and the frames shown by then (`puck::fingered`).
     let mut drag_measure: Option<(u64, u64)> = None;
+    // A scaling measured, first stretched frame to the last (puck.rs `stretched`): when it began and the frame count then.
+    let mut scale_measure: Option<(u64, u64)> = None;
     // A client owns the surface from its first `begin` on; until then this process paints its own screen and clock.
     let mut client_owned = false;
     // When the map last moved its camera: while someone is touching, poll the endpoint fast enough to follow a finger; at rest, slowly, so the core sleeps.
@@ -12092,6 +12094,23 @@ fn server(grants: u64) -> ! {
                     let (g, p) = if jobs > 0 { (gus / jobs, px / jobs / 1000) } else { (0, 0) };
                     ferros_sys::console_flash(grants, alloc::format!("display: puck flips, A#{n} shown in A#{} ms, A#{rate} a second; A#{jobs} jobs, A#{g} us GPU a job, A#{p} kpx a job; render thread A#{} us a flip\n", us / 1000, cus / flips).as_bytes());
                 }
+            }
+            _ => {}
+        }
+        // A scaling measured (the owner, 2026-12-09, on a puck that lags a zoom: "I'd keep render stats fo sho"): from the first frame that shows a circle at a size its square was not drawn at (resampled) to the first that shows none, one line kept in the flash log: the frames shown, how many squares the pucks answered with and how long each took (from the frame that first stretched it to the square taken, a hold for its stamp included, docs/PUCK-LAYERS.md "A square's frames"), and how far a square was shrunk or stretched at most. A line a scaling, never a line a frame.
+        let stretched = puck::stretched();
+        match (scale_measure, stretched) {
+            (None, true) => {
+                scale_measure = Some((now(), FRAMES.load(Ordering::Relaxed)));
+            }
+            (Some((t0, f0)), false) => {
+                scale_measure = None;
+                let us = ferros_sys::us_since(t0);
+                let n = FRAMES.load(Ordering::Relaxed) - f0;
+                let [answers, sum, most, shrunk, grown] = puck::scale_stats();
+                // WHY the test: a scaling that ended with no square taken (its circles went back to their squares' sizes) has no average.
+                let each = if answers > 0 { sum / answers / 1000 } else { 0 };
+                ferros_sys::console_flash(grants, alloc::format!("display: pucks scaled, A#{n} frames shown resampled in A#{} ms; A#{answers} squares answered, A#{each} ms each, A#{} ms the longest; a square shrunk to A#{shrunk} and stretched to A#{grown} 256ths of its side at most\n", us / 1000, most / 1000).as_bytes());
             }
             _ => {}
         }

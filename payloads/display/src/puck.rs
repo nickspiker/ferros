@@ -76,9 +76,11 @@ struct Entry {
     held: Option<[u8; 32]>,
     /// The bytes its slot held past the porch at its last call (the kernel's stamp): a square the GPU reads must lie inside them (`table`), since a slot shrunk since its square was handed over no longer maps the rest.
     bytes: u64,
+    /// When a scene first showed its circle at a size its newest square was not drawn at (`ferros_sys::now`), 0 while it is not: the time to its next square is the puck's answer to a size (`scale_stats`).
+    stretched_at: u64,
 }
 
-const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None, bytes: 0 };
+const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None, bytes: 0, stretched_at: 0 };
 static mut ENTRIES: [Entry; N] = [FREE; N];
 /// The deck's binding: icon `PUCK0 + j` is the puck with identity `BOUND[j]` (zeros: none).
 static mut BOUND: [[u8; 64]; N] = [[0; 64]; N];
@@ -557,6 +559,10 @@ pub fn scene_end(deck: bool) {
     for (j, b) in bound.iter().enumerate().filter(|(_, b)| **b != [0; 64]) {
         let Some(e) = es.iter_mut().find(|e| &e.id == b) else { continue };
         let (a, n) = (e.view, seen[j]);
+        // Shown at a size its newest square was not drawn at: stretched (resampled) until the puck's next square lands (`due`).
+        if deck && n.shown && e.cur.is_some_and(|sq| sq.d != n.d) && e.stretched_at == 0 {
+            e.stretched_at = ferros_sys::now();
+        }
         // sin of the angle between the two turns, Q28, times the radius in pixels: past half a pixel at the rim (2^27 · d, in the same units) the face would draw differently.
         let sin = (a.c as i64 * n.s as i64 - a.s as i64 * n.c as i64).abs();
         let turned = sin * n.d as i64 >= 1 << 28;
@@ -589,6 +595,39 @@ pub fn quick() -> bool {
     }
     unlock();
     any
+}
+
+/// A scaling measured (main.rs, the kept line when it ends; the owner, 2026-12-09: "I'd keep render stats fo sho"): the squares the pucks answered a size with, the µs those answers took summed and the most, and how far the shown circles stood from their squares, Q8 of the side: the most a square was shrunk to its circle (square over circle) and the most it was stretched (circle over square). Set and read by the render thread alone.
+static mut SCALE: [u64; 5] = [0; 5];
+
+/// Whether any circle on the glass is shown at a size its square was not drawn at (resampled), and the most its square is shrunk and stretched now, folded into `SCALE`.
+pub fn stretched() -> bool {
+    let seen = unsafe { &*(&raw const SEEN) };
+    let bound = unsafe { &*(&raw const BOUND) };
+    let st = unsafe { &mut *(&raw mut SCALE) };
+    let es = lock();
+    let mut any = false;
+    for j in 0..N {
+        let n = seen[j];
+        let Some(sq) = es.iter().find(|e| e.id == bound[j] && bound[j] != [0; 64]).and_then(|e| e.cur) else { continue };
+        if !n.shown || sq.d == n.d {
+            continue;
+        }
+        any = true;
+        // No divide by zero: a shown circle's side is at least 2 (the scene draws none under a pixel of radius) and a square of side 0 is refused at its SHOW.
+        st[3] = st[3].max(((sq.d as u64) << 8) / n.d as u64);
+        st[4] = st[4].max(((n.d as u64) << 8) / sq.d as u64);
+    }
+    unlock();
+    any
+}
+
+/// The scaling's numbers (`SCALE`), taken and reset: answers, their µs summed, the longest, the most shrunk and the most stretched (Q8).
+pub fn scale_stats() -> [u64; 5] {
+    let st = unsafe { &mut *(&raw mut SCALE) };
+    let out = *st;
+    *st = [0; 5];
+    out
 }
 
 /// Whether a finger is on any puck now (op 90's down to its lift): the render thread measures the gesture's frames (main.rs, the kept line at its lift).
@@ -635,6 +674,15 @@ pub fn due(whole: bool) -> bool {
             }
         }
         if let Some((sq, tok)) = e.pending.take() {
+            // The puck's answer to a size its circle was shown at: from the scene that first stretched its square to this one taken (a hold for its stamp included, above).
+            if e.stretched_at != 0 {
+                let us = ferros_sys::us_since(e.stretched_at);
+                e.stretched_at = 0;
+                let st = unsafe { &mut *(&raw mut SCALE) };
+                st[0] += 1;
+                st[1] += us;
+                st[2] = st[2].max(us);
+            }
             e.cur = Some(sq);
             e.seq = e.seq.wrapping_add(1);
             ferros_sys::reply(&tok, &[call::OK]);

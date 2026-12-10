@@ -201,6 +201,7 @@ If C beats A by little, the box launch with a test stays. B is only worth it if 
 
 - **A kept line per gesture and per burst of flips** (the flash log, `ferros-bridge log kept`): `display: puck flips, A#n shown in A#t ms, A#r a second; A#j jobs, A#g us GPU a job, A#p kpx a job; render thread A#c us a flip`.
 - **The idle ten-second line** gains the circle jobs and their GPU µs beside the deck's.
+- **A kept line per scaling** (the owner, 2026-12-09, on a puck that lags a zoom: "I'd keep render stats fo sho"), from the first frame that shows a circle at a size its square was not drawn at to the first that shows none: `display: pucks scaled, A#n frames shown resampled in A#t ms; A#k squares answered, A#a ms each, A#m ms the longest; a square shrunk to A#s and stretched to A#g 256ths of its side at most`. An answer runs from the frame that first stretched a square to the next square taken, a hold for its stamp included ("A square's frames"). Shrunk past 512 (half the side) is where bilinear's four taps start to shimmer; the owner expects a lagging puck's next square to close the gap before that shows.
 - **The compbench mode above** for the storage and launch question, on the Pro, before the display's kernel is written.
 - **The bar**: the Calendar under a finger at the panel's rate, its jobs under 1 ms, the render thread under 1 ms a flip. If the rate stays near 13, the Calendar's own paint is the bound (its squares taken a second say so), and that is the puck's to make faster.
 
