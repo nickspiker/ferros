@@ -3013,6 +3013,49 @@ pub mod offer {
         b[34] = flags;
         svc(nr::OFFER, 2, stow, off(b.as_ptr()), b.len() as u64, 0) == 0
     }
+
+    /// The longest name an admitted computer has (ferros_kist::host `NAME_MAX`; ferros_sys does not depend on that crate, and the kernel's record is sized by the same number).
+    pub const NAME_MAX: usize = 1 << 6;
+    /// SYS_OFFER op 3's record: [key 32][name length u8][name].
+    const HOST_RECORD: usize = 32 + 1 + NAME_MAX;
+
+    /// Who signed an offer, as the kernel has it now (`signer`).
+    pub enum Signer {
+        /// Nobody: an offer with no signature (or a capsule that is not the offer under way, or a kernel from before signed offers). It waits on the person's tap.
+        Unsigned,
+        /// A computer the person admitted, still admitted now: its key and the name it gave. Its offer is stowed with no tap or refused, never put to the person.
+        Admitted { key: [u8; 32], name: [u8; NAME_MAX], name_len: usize },
+        /// A computer signed it that the person has forgotten since: the stower refuses it.
+        Forgotten,
+    }
+
+    impl Signer {
+        /// The admitted computer's name; empty for the other two.
+        pub fn name(&self) -> &str {
+            match self {
+                // The kernel keeps only names of printing ASCII (ferros_kist::host `name_ok`); one that were not is shown as none.
+                Signer::Admitted { name, name_len, .. } => core::str::from_utf8(&name[..*name_len]).unwrap_or(""),
+                _ => "",
+            }
+        }
+    }
+
+    /// The admitted computer that signed the offer of `capsule` (SYS_OFFER op 3; docs/KISTS.md "A signed offer"), looked up in the kernel's live list at this call: the stower asks at each point it would act on it, so a computer the person forgot meanwhile signs nothing.
+    pub fn signer(stow: u64, capsule: &[u8; 32]) -> Signer {
+        let mut b = [0u8; HOST_RECORD];
+        b[..32].copy_from_slice(capsule);
+        match svc(nr::OFFER, 3, stow, off(b.as_mut_ptr()), b.len() as u64, 0) {
+            0 => {
+                let mut name = [0u8; NAME_MAX];
+                // The length is the kernel's own, at most `NAME_MAX`: a longer one would be a kernel bug, and the slice then panics rather than hides it.
+                let name_len = b[32] as usize;
+                name[..name_len].copy_from_slice(&b[33..33 + name_len]);
+                Signer::Admitted { key: b[..32].try_into().unwrap(), name, name_len }
+            }
+            1 => Signer::Forgotten,
+            _ => Signer::Unsigned,
+        }
+    }
 }
 
 /// End this process; its arc and capabilities cease to exist.
