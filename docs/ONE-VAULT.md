@@ -223,6 +223,20 @@ The choices made, each the smallest that fits, **for the owner to confirm**:
 5. **rawbench's window is gone,** and with it SYS_BLOCK's op bit 2 (the queued commands it alone ran on); std/rawbench's flash jobs have no window to run on, and ferros_hal's `run_queued` has no caller.
 6. **A kernel built with a linker script that keeps no first values of .data** (aarch64.ld, aarch64-shim.ld) cannot take its image's hash and proves nothing.
 
+## The engine's lazy migrating open and extents in the tract, as built (2026-12-10)
+
+Built in manifestus and host-tested there; **ferros does not use either yet** (the vault process still opens the host profile and keeps its clips in the area beside the vault, payloads/vault `CLIPS_AREA`), and neither has run on a device.
+
+- **The lazy open of the migrating profile** (`Vault::open_migrating_lazy`, manifestus 1101d01): the root ring, the head, an unfinished move and the held residences are dealt with before it returns; the walk that finds what is live is the caller's to step (`settle_step`), and every write finishes it first. Same guarantees as `open_migrating`, tested with the power cut at every write (manifestus tests/migrating_lazy.rs).
+- **Extents in the tract** (manifestus src/vault/extents.rs, tests/tract_extent.rs), **mirrored only**: `extent_reserve(name, owner, blocks, now)`, `extent_write(name, at_block, blocks)`, `extent_read`, `extent_seal(name, bytes, hash, now)`, `extent_remove`, `extent_remove_owner`, `extent`, `extents`, `extent_room`, `extent_blocks`, `extent_tend`. The calls take what the vault process's handler takes of the old table today (a name, an owner tag, a block inside the extent, a length and a BLAKE3 at the seal).
+- **How it differs from section 2's plan,** each for the owner to confirm:
+  0. **The reap respects an extent, it does not move it.** An extent's run is a held run of the tract, as a spine residence is: the plow steps over it and the reap passes over it unread. Section 2 has the reap move a clip as a run with its BLAKE3 checked on the move. Held, a standing extent's blocks are never rewritten (no wear spent on moving gigabytes, and nothing reads a writer's raw bytes as if they were the vault's blocks), but they are not wear-rotated either, and the room between long-lived extents is in pieces: a reservation needs one run of consecutive blocks.
+  1. **The leaf is a schema of its own** (`manifestus.raw`: key, name, owner, one run, length, BLAKE3 once sealed, time), not an extent leaf with one more field: an extent leaf's runs name furrows, sealed block by block, and these name raw blocks.
+  2. **A removed extent's run waits for the rollback fence.** Its leaf becomes a tombstone and the run stays held until every generation the fence covers has the removal (the head nine generations past the one the removal was written for); then the next write's commit gives it back. The same for the tail a seal cuts off.
+  3. **A reserve may reap, commit and grow** the tract to find its run, and says `TractFull` when it cannot.
+  4. **Not built:** the one-copy split write, the split field, the per-ring read (section 2); raw NAND for extents (a run is not erased before it is written); a move of a standing extent.
+- **For the kernel's grant** (`extent_give(first, blocks)`): a tract extent's `first` is a tract position, so its device blocks are `tract_base() + first` on each copy.
+
 ## Open, the owner's
 
 What the decisions above do not settle and the specs do not say. Nothing below is in the specs as fact.
