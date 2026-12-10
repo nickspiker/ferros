@@ -1,0 +1,20 @@
+[package]
+name = "ferros_seedcore"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The seed's reader (docs/SEED.md): the root ring, the spine's newest entry, the kernel it places, its furrows, its BLAKE3 and its Ed25519 signature, over a read-only block trait. no_std, no allocator, no vsf crate: the seed binary links it on the device and the host tests run it against vaults the engine (manifestus) wrote."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# Pure Rust, as everything bare-metal here has it: blake3's C and assembly do not build for aarch64-unknown-none.
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+# The check the seed has always made; no default features, so no random source and no std.
+ed25519-compact = { version = "2", default-features = false }
+
+[dev-dependencies]
+# The engine itself writes every image the tests read: nothing here is a hand-made fixture but the crafted blocks, and those are made with the engine's own encoder.
+manifestus = { path = "../../../manifestus" }
+vsf = { path = "../../../vsf" }

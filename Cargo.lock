@@ -1981,6 +1981,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros_seedcore"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-compact",
+ "manifestus",
+ "vsf 0.11.2",
+]
+
+[[package]]
 name = "ferros_session"
 version = "0.1.0"
 dependencies = [
