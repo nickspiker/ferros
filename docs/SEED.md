@@ -343,8 +343,8 @@ Every block is read from half 0, and from half 1 only where half 0's copy does n
 ### Size
 
 ```
-ELF                          283,408 bytes
-.text                         69,304 bytes
+ELF                          283,320 bytes
+.text                         69,184 bytes
 .rodata                       12,544 bytes (4,096 of them the erased page the mark compares against)
 copied by the stub           131,072 bytes (to the start of .bss)
 flat image, .bss included    409,664 bytes
@@ -476,6 +476,22 @@ a kernel   "ferros kernel zil" + G#00 + BLAKE3(the flat kernel image)           
 - A development seed with no key built in checks no signature, so an unsigned seed still starts a kernel signed either way or not at all.
 - The label and the zero-byte separator are a choice **for the owner to confirm** (the decision was the label; its spelling was left open).
 - Not changed, and not kernel signatures: the release document's signature (tools/flash release.rs, ferros_kist::update), AVB's RSA signature on the boot image (tools/mkimg avb.rs), kist and capsule signatures.
+
+### A production seed
+
+Owner, 2026-12-10: "Also yes on the 0". A seed built with `FERROS_PRODUCTION` set (seed/build.rs and crates/seedcore/build.rs: cfg `ferros_production`, as the kernel's build.rs takes it) has no unsigned path:
+
+```
+FERROS_PRODUCTION=1 cargo build -p ferros_seed --target aarch64-unknown-none --release
+ferros-mkimg seed <seed.elf> --key <secret> -o seed.img
+```
+
+- **In the seed:** `Own::Unsigned` and `Trust::Unsigned` are not compiled. A key of all zeros is refused by name at the self-check, whatever the signature's bytes: "SEED INTEGRITY FAILURE", stage word G#5EED_00F1, halt. Every kernel is held to the built-in key.
+- **In ferros-mkimg:** a production seed carries the symbol `FERROS_SEED_PRODUCTION` (kept by the linker script). `ferros-mkimg seed` finds it and refuses to make the image without `--key`, or with a public key of all zeros; it says "Production seed" when it finds it. Nothing is written on a refusal.
+- **A development seed is as before:** key and signature both zero is the unsigned development seed, which says so in its first lines and checks no signature.
+- seedcore takes the cfg only in the bare-metal build, so the host tools and tests read development vaults whatever the environment holds.
+- Checked on the host: the production ELF holds the symbol and not the unsigned line's text; mkimg refused it with no key and made it with a scratch key. **The production seed's halt on a zero key has not run on a device** (an image with a zero key can only be made by patching one by hand, mkimg will not).
+- Not built: no production script builds a seed yet (tools/akita-production.sh and tools/production-capsules.sh build the kernel and capsules); the one that comes to build it sets `FERROS_PRODUCTION=1` as above.
 
 ### The try-once mark
 

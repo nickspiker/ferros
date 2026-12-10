@@ -31,6 +31,7 @@ SECTIONS
         /* Ed25519 signature: 64 bytes, zero at build, patched by ferros-mkimg seed */
         . = ALIGN(64);
         KEEP(*(.rodata.sig))
+        KEEP(*(.rodata.production))  /* the mark of a production seed, when built so: ferros-mkimg reads the symbol */
     }
 
     .data : ALIGN(4096) {

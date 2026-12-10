@@ -699,6 +699,21 @@ fn cmd_sign_kernel(args: &[String]) {
         output, signed.len(), flat.len());
 }
 
+/// The symbol a seed built with FERROS_PRODUCTION carries (seed/src/main.rs `FERROS_SEED_PRODUCTION`).
+const PRODUCTION_SYMBOL: &str = "FERROS_SEED_PRODUCTION";
+
+/// Why `seed` will not make this image, if it will not: a production seed is given a key, and the key patched into it is not all zeros.
+/// The seed itself halts on a zero key (SEED INTEGRITY FAILURE); this keeps such an image from being made at all.
+/// `key` is the public key that would be patched in, None when no `--key` was given. A development seed is never refused.
+fn production_refusal(production: bool, key: Option<&[u8; 32]>) -> Option<&'static str> {
+    match (production, key) {
+        (false, _) => None,
+        (true, None) => Some("a production seed (built with FERROS_PRODUCTION) is not made without a key: give --key"),
+        (true, Some(key)) if *key == [0u8; 32] => Some("a production seed is not made with a public key of all zeros"),
+        (true, Some(_)) => None,
+    }
+}
+
 /// Build signed seed boot.img: ELF → patch pubkey+sig → boot.img.
 fn cmd_seed(args: &[String]) {
     if args.is_empty() {
@@ -761,6 +776,16 @@ fn cmd_seed(args: &[String]) {
         process::exit(1);
     }
 
+    // A production seed (built with FERROS_PRODUCTION: it carries this symbol) never leaves here unkeyed.
+    let production = elf_find_symbol(&elf_data, PRODUCTION_SYMBOL).is_some();
+    if production {
+        eprintln!("  Production seed ({} in the ELF)", PRODUCTION_SYMBOL);
+    }
+    if let Some(why) = production_refusal(production, key_path.map(|kp| *load_secret_key(kp).public_key()).as_ref()) {
+        eprintln!("Error: {}", why);
+        process::exit(1);
+    }
+
     if let Some(kp) = key_path {
         let sk = load_secret_key(kp);
         let pk = sk.public_key();
@@ -792,6 +817,18 @@ fn cmd_seed(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A production seed is refused without a key and with a key of all zeros; a development seed is made either way.
+    #[test]
+    fn a_production_seed_is_not_made_with_a_zero_key() {
+        let key = [7u8; 32];
+        assert!(production_refusal(true, None).is_some());
+        assert!(production_refusal(true, Some(&[0u8; 32])).is_some());
+        assert!(production_refusal(true, Some(&key)).is_none());
+        assert!(production_refusal(false, None).is_none());
+        assert!(production_refusal(false, Some(&[0u8; 32])).is_none());
+        assert!(production_refusal(false, Some(&key)).is_none());
+    }
 
     /// What `seed` and `sign-kernel` sign is what the seed verifies, each under its own label, and neither is a signature over the bare hash.
     #[test]

@@ -52,6 +52,16 @@ static PUBKEY: [u8; 32] = [0u8; 32];
 #[used]
 static SEED_SIG: [u8; 64] = [0u8; 64];
 
+// ---------------------------------------------------------------------------
+// The mark of a production seed (FERROS_PRODUCTION at the build): ferros-mkimg seed finds this symbol and refuses to make the image without a key
+// ---------------------------------------------------------------------------
+
+#[cfg(ferros_production)]
+#[unsafe(link_section = ".rodata.production")]
+#[unsafe(no_mangle)]
+#[used]
+static FERROS_SEED_PRODUCTION: u8 = 1;
+
 // ========================================================================
 // PE/COFF header + ARM64 Image header, then the stub
 //
@@ -404,9 +414,14 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
     let public = read_pubkey();
     match self_verify(&public) {
         Own::Signed => line(&[&"ferros seed: self-check passed, key ", &Bytes(&public[..8])]),
+        #[cfg(not(ferros_production))]
         Own::Unsigned => line(&[&"ferros seed: UNSIGNED DEVELOPMENT SEED (no key built in): no signature is checked, its own or a kernel's"]),
         Own::Bad => halt(0xF1, &[&"ferros seed: SEED INTEGRITY FAILURE"]),
     }
+    // A production seed got here only by a signature that verified under its key, and holds every kernel to that key: it has no other trust to choose.
+    #[cfg(ferros_production)]
+    let trust = Trust::Pinned(&public);
+    #[cfg(not(ferros_production))]
     let trust = if public == [0u8; 32] { Trust::Unsigned } else { Trust::Pinned(&public) };
     stage(2);
 
@@ -498,7 +513,8 @@ fn read_pubkey() -> [u8; 32] {
 
 enum Own {
     Signed,
-    /// Signature and key both all zero: an unsigned development build.
+    /// Signature and key both all zero: an unsigned development build. A production seed has no such state.
+    #[cfg(not(ferros_production))]
     Unsigned,
     Bad,
 }
@@ -517,8 +533,14 @@ fn self_verify(public: &[u8; 32]) -> Own {
     hasher.update(&own[at + 64..]);
     let hash = hasher.finalize();
     let signature = &own[at..at + 64];
+    #[cfg(not(ferros_production))]
     if signature == [0u8; 64] && *public == [0u8; 32] {
         return Own::Unsigned;
+    }
+    // WHY: a production seed refuses a key of all zeros by name, before any arithmetic on it. PROOF: the key is 32 bytes a tool patched into the image, and all zeros is what an image nobody keyed holds; the refusal must not rest on how a library treats that point, since a key that verified here would be trusted for every kernel.
+    #[cfg(ferros_production)]
+    if *public == [0u8; 32] {
+        return Own::Bad;
     }
     if ferros_seedcore::signed(ferros_seedcore::SEED_LABEL, public, hash.as_bytes(), signature) { Own::Signed } else { Own::Bad }
 }

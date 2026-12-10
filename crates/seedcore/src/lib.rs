@@ -75,6 +75,8 @@ pub enum Trust<'a> {
     /// Ed25519 under the public key the seed is built with.
     Pinned(&'a [u8; 32]),
     /// A development seed with no key built in (the key bytes all zero, as the seed has always treated them): the hash alone is checked.
+    /// Not in a production seed (cfg ferros_production, build.rs): there every kernel is held to the built-in key.
+    #[cfg(not(ferros_production))]
     Unsigned,
 }
 
@@ -369,14 +371,18 @@ pub fn load<D: Blocks, W: Watch>(dev: &mut D, watch: &mut W, geometry: Geometry,
         return Err(Fail::Destination);
     }
     let size = place.size as usize;
-    if let Trust::Pinned(public) = trust {
-        if place.signature_kind != b'e' || place.signature_len != 64 {
-            return Err(Fail::SignatureKind);
+    match trust {
+        Trust::Pinned(public) => {
+            if place.signature_kind != b'e' || place.signature_len != 64 {
+                return Err(Fail::SignatureKind);
+            }
+            // The place's position and length were taken from this same block's walk (`spine`), inside it.
+            if !signed(KERNEL_LABEL, public, &place.hash, &scratch.head[place.signature_at..place.signature_at + place.signature_len]) {
+                return Err(Fail::Signature);
+            }
         }
-        // The place's position and length were taken from this same block's walk (`spine`), inside it.
-        if !signed(KERNEL_LABEL, public, &place.hash, &scratch.head[place.signature_at..place.signature_at + place.signature_len]) {
-            return Err(Fail::Signature);
-        }
+        #[cfg(not(ferros_production))]
+        Trust::Unsigned => {}
     }
     watch.note(Event::Filling(which, place.size));
     let key = kernel_key(&place.hash);
