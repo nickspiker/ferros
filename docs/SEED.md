@@ -312,7 +312,7 @@ Seed:
 
 ## As built
 
-Built 2026-12-10, on the host only. **The seed has not run on a device**: every board value in seed/src/board.rs and every hardware step below is unproven.
+Built 2026-12-10. **Steps 0 to 3 below ran on husky the same day** ("Measured on husky" below); step 4's jump is taken and the kernel does not come up after it.
 
 ### What runs
 
@@ -360,6 +360,12 @@ G#5EED_00E0   the first instruction ran
 G#5EED_00E1   the copy is done, running at the link address
 G#5EED_0001   Rust entered
 G#5EED_0002   the self-check passed
+G#5EED_0021   the flash: the S2MPU fence is next
+G#5EED_0022   the fence is set
+G#5EED_0023   the device's power is on, the link's startup is next
+G#5EED_0024   `full_init` returned
+G#5EED_0025   block 0 reads
+G#5EED_0026   the partition table names the ferros partition
 G#5EED_0003   the flash answers and the ferros partition is found
 G#5EED_0004   a kernel is in the load address, verified
 G#5EED_0005   the jump
@@ -369,6 +375,24 @@ G#5EED_00F3   NO KERNEL TO START (the line names the reason)
 G#5EED_00FF   a panic
 G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0FC0, the address at G#FD60_0FC8
 ```
+
+The time of every stage is kept too: A#12 words from G#FD60_0F60, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it.
+
+The hv's stage trail is the same word as the seed's stage (hv/src/main.rs `STAGE_TRAIL`): a boot of the development gate after a seed run shifts four of its own bytes in, and the seed's stage is then the word's upper half. One of the two has to move before a device runs both.
+
+### Measured on husky, 2026-12-10
+
+The seed was started from fastboot (`fastboot boot`), on the unlocked Pro, with pKVM disabled, and read after the watchdog's reset from the development gate (`ferros-bridge read G#FD600F60 80`).
+
+- **`fastboot boot` takes a whole signed partition image and nothing less.** The bare boot image (`ferros-mkimg boot` or `seed`, with or without `--pad 16`) answers "Booting OKAY" and the device is back in fastboot four seconds later with nothing run; the development kernel alone does the same. The same image inside a 64 MiB partition image with its footer (`ferros-mkimg avb-footer`, the AVB key) starts. So the image's size was never the question on this path.
+- **The watchdog's reset keeps DRAM**, the report page with it. Only the resets of the refused images above left it decayed.
+- **Step 0** passes: the copy, the link address G#8408_0000, Rust entered at EL2.
+- **Step 1** passes, 0.42 s. The first run stopped in it with an alignment fault (syndrome G#9600_0021) at the read of the built-in key: a volatile read of a whole byte array is compiled to 8-byte loads whatever the target's strict alignment says, and with the MMU off an unaligned load faults. The key is now read a byte at a time.
+- **Step 2** passes: the fence 8 ms, `full_init` 45 ms with all its steps done (G#1FFFE), block 0, the partition table. The bootloader's ramdisk sits at G#8600_0000 and the device tree at G#8A00_0000, clear of the seed's copy.
+- **Step 3** passes and is far too slow: a signed kernel of 6,884,560 bytes, written by `ferros-onevault-image` and flashed to the partition, was found, verified and read into the load address in **40.5 s**, about 170 KiB a second. Data is uncached with the MMU off. The seed needs its own identity map with the caches on; not built.
+- **Step 4** fails: the seed reaches the jump (stage 5) 41 s after its first stage and the kernel never answers on USB before the watchdog ends the boot about a minute later. The same kernel image started by the bootloader answers in 15 s. Where it stops is not measured yet.
+- **A privileged-register call to EL3 after the UFS link is up never returns** (the call that writes the PMU's reboot-mode word, G#8200_0504 on G#1546_0810): the same call returns before the link's startup. It was a diagnostic and is gone from the seed; the cause is not looked into.
+- With no vault on the partition the seed halts as built: stage G#F3, NO KERNEL TO START.
 
 ### Where the text above departs from what is built
 
@@ -381,9 +405,9 @@ G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0FC0, the address at G#
 ### Unproven on a device
 
 - The seed's link address G#8408_0000 and the 64 MiB of room below it for a kernel.
-- That ABL enters an image this small (BOOT.md: a 12 KiB image did not start; `ferros-mkimg --pad`).
+- That ABL starts the seed from a flashed boot slot (started so far by `fastboot boot` alone).
 - The stage words' addresses being free.
-- `full_init` with the MMU off and data uncached, and how long it and the kernel's read take against the bootloader's watchdog (about 60 s; the seed does not pet it).
+- The seed against the bootloader's watchdog, which it does not pet: the reset came about 100 s after the seed's start on every run.
 - The S2MPU fence written by the seed, where the kernel's own is written later by the kernel.
 - The root ring's geometry for the Pro (board.rs has the engine's smallest; ONE-VAULT.md open item 7).
 - An odd partition length (the Pro's is odd): the last block belongs to neither half. The halving is one function (crates/seedcore `half_blocks`, `half_first`) that the seed and the image tool below both call.

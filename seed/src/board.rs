@@ -34,3 +34,7 @@ pub const PSTORE_ROOM: u32 = 0x20_0000 - 12;
 /// The two words below it (G#FD60_0FC0 and G#FD60_0FC8) take the syndrome and the faulting address when a vector is taken (main.rs, the crash stage).
 /// None of the three is known to be free of every other use: to be checked on the device.
 pub const STAGE: usize = 0xFD60_0FD0;
+
+/// Board value: the times of the stages a boot passes, A#12 words in the same page from G#FD60_0F60 up to the crash words (log.rs `stage`).
+/// Read on husky 2026-12-10 before the seed wrote there: all ones with decayed bits, so nothing else had written them since power on.
+pub const TIMES: usize = 0xFD60_0F60;

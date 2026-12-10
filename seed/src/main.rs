@@ -444,9 +444,16 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
 // Self-verification
 // ---------------------------------------------------------------------------
 
-/// The built-in key, read thru a volatile read: the compiler must not fold the zero initializer, since ferros-mkimg patches the bytes after the link.
+/// The built-in key, read thru volatile reads: the compiler must not fold the zero initializer, since ferros-mkimg patches the bytes after the link.
+/// A byte a read: a volatile read of the whole array is compiled to 8-byte loads whatever the target's strict alignment says, the key sits where the linker puts a byte array (not on an 8-byte boundary), and with the MMU off such a load is an alignment fault.
+/// Measured on husky 2026-12-10: the seed's first run stopped here, syndrome G#9600_0021 at the `ldp` of the key.
 fn read_pubkey() -> [u8; 32] {
-    unsafe { core::ptr::read_volatile(&raw const PUBKEY) }
+    let mut key = [0u8; 32];
+    let at = &raw const PUBKEY as *const u8;
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = unsafe { core::ptr::read_volatile(at.add(i)) };
+    }
+    key
 }
 
 enum Own {

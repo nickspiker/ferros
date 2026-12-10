@@ -72,9 +72,20 @@ pub fn line(pieces: &[&dyn Piece]) {
     }
 }
 
+/// How many stages this boot has passed, which is where the next one's time goes.
+static mut PASSED: usize = 0;
+
 /// The seed's stage: `G#5EED_00` and the stage number, in the report page. A reset leaves the last one written.
+/// Beside it the time of every stage, in the order passed: the stage number in the top byte and the counter (CNTPCT) below it, a word a stage from `board::TIMES`.
+/// A boot passes at most A#12 stages (1, 2, G#21 to G#26, 3, 4, 5, or a halt in place of the rest), and `board::TIMES` has that many words below the crash words, so the count needs no check.
 pub fn stage(n: u8) {
     unsafe {
+        let t: u64;
+        core::arch::asm!("mrs {}, cntpct_el0", out(reg) t);
+        let at = board::TIMES + 8 * PASSED;
+        PASSED += 1;
+        write_volatile(at as *mut u64, (n as u64) << 56 | t & 0x00FF_FFFF_FFFF_FFFF);
+        core::arch::asm!("dc civac, {a}", a = in(reg) at as u64);
         write_volatile(board::STAGE as *mut u64, 0x5EED_0000 | n as u64);
         core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) board::STAGE as u64);
     }

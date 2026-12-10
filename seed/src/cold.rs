@@ -226,9 +226,12 @@ fn partition(ufs: &UfsController) -> Result<(u64, u64), Cold> {
 }
 
 /// The storage, from the state the bootloader leaves it in to block reads of the ferros partition's two halves. Every step is a line in the log before and after.
+/// Each step is a stage mark too (G#21 to G#26, log.rs `stage`), since the bootloader starts the log's ring anew and the marks are what a reset leaves.
 pub fn bring_up() -> Result<Disk, Cold> {
     line(&[&"ferros seed: UFS: S2MPU fence"]);
+    crate::log::stage(0x21);
     fence()?;
+    crate::log::stage(0x22);
     // Non-coherent DMA, as the kernel runs UFS: the driver does its own cache upkeep round every command.
     wr(board::SYSREG_UFS_DMA, rd(board::SYSREG_UFS_DMA) & !0x3);
     unsafe { core::arch::asm!("dsb sy") };
@@ -241,9 +244,11 @@ pub fn bring_up() -> Result<Disk, Cold> {
     unsafe { core::arch::asm!("dsb sy") };
     settle(8);
 
+    crate::log::stage(0x23);
     line(&[&"ferros seed: UFS: link startup"]);
     let ufs = UfsController::new(board::UFS);
     let report = ufs.full_init();
+    crate::log::stage(0x24);
     line(&[&"ferros seed: UFS: full_init steps ", &Hex(report.steps as u64), &" failed step ", &Hex(report.fail_step as u64), &" NOP ", &Hex(report.nop_ocs as u64), &" link startup tries ", &Hex(report.linkstartup_tries as u64)]);
     if report.fail_step != 0 && report.nop_ocs != 0 {
         return Err(Cold::Link(report.fail_step, report.nop_ocs));
@@ -262,9 +267,11 @@ pub fn bring_up() -> Result<Disk, Cold> {
     if !answers {
         return Err(Cold::NoAnswer);
     }
+    crate::log::stage(0x25);
     line(&[&"ferros seed: UFS: block 0 reads"]);
 
     let (first, last) = partition(&ufs)?;
+    crate::log::stage(0x26);
     // WHY: the partition's ends are read from the table. PROOF: an end below the start wraps the length; an end past 2^32 is cut to 32 bits by READ(10), so a block of another partition would be read; a partition under two blocks has halves of none.
     if last < first || last > u32::MAX as u64 || last - first < 1 {
         return Err(Cold::Shape);
