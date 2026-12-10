@@ -206,12 +206,30 @@ impl Gpu {
             let rows = if damage.is_none() || self.developed[k].is_none() { (0, self.h) } else { (plan.offset_y.min(self.h), (plan.offset_y + (plan.eh as f32 * plan.scale).ceil() as usize).min(self.h)) };
             let words = Self::plan_words(plan);
             let key = (words, src_at, rows, plan.counter);
+            let mut done = (0, 0);
             if self.developed[k].as_ref() != Some(&key) {
                 self.develop_into(dst, &words, src_at, rows)?;
                 self.developed[k] = Some(key);
+                done = rows;
                 // The rows written again are composed again, whole: the controls that lie in them, in or out of the image.
                 if damage.is_some() {
                     rects.push((0, rows.0, self.w, rows.1));
+                }
+            }
+            // The rows under the controls that changed (this pass's and the pass before's, which this surface has not seen) developed again, whatever `developed` says: the tiles kernel composes the controls in place over what the surface holds and leaves a tile they no longer touch as it is, so without this an old label stayed under the new one, and one taken away stayed wherever the develop did not write those rows again (the owner, 2026-12-09, Lumis 0.2.113 on the production Pro: "text stays behind on the buffer"). Outside the image the develop writes black, so a row anywhere is put back.
+            let mut spans: Vec<(usize, usize)> = rects.iter().map(|r| (r.1, r.3)).collect();
+            spans.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for (y0, y1) in spans {
+                match merged.last_mut() {
+                    // WHY the max: two overlapping spans joined, the union's end is the later of the two (a union, not a bound).
+                    Some(m) if y0 <= m.1 => m.1 = m.1.max(y1),
+                    _ => merged.push((y0, y1)),
+                }
+            }
+            for (y0, y1) in merged {
+                if !(done.0 <= y0 && y1 <= done.1) {
+                    self.develop_into(dst, &words, src_at, (y0, y1))?;
                 }
             }
         }
