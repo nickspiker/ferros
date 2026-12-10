@@ -1,6 +1,7 @@
 # Kūaha's device page: a system monitor and the whole vault (design, scoped 2026-12-09)
 
 Status: scoped with the owner 2026-12-09; nothing built.
+Superseded in part the same evening (the owner, in the release session): "ideally we drop the warrants all together and keep the system shit in system. RAM and disk view, shit like that?" No warrant-gated calls, for Kūaha or anything else. The views that read system internals (the RAM owner map and content image, the vault and disk as the system sees them, other processes' memory, CPU and GPU) are a system page shipped in the release, the release session's to build; Kūaha keeps what a kist may be given by a right (the hold's `usage()` under `items`, its own usage). "Who may see it" below is withdrawn.
 
 The owner, 2026-12-09:
 - "I feel Kuaha is a bit lean. I'd like to see system usage and really a whole snapshot of the vault"
