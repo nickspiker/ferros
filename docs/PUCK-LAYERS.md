@@ -198,7 +198,7 @@ If C beats A by little, the box launch with a test stays. B is only worth it if 
 0. compbench: mode 25, A to E. Built and checked on the host (above); the Pro's numbers wait for a run there.
 1. The clock's pacing, per the owner's ruling: 10 a second large, 1 otherwise, by its own deadline (payloads/clock). Done.
 2. The edge toggle: preference 8 in the kernel (bytes 8 to 10 freed from the old display's surface generations) and the map's mark on the Appearance page. Done; read by nothing until step 5.
-3. Kernel: puck slots in the display's view (`dv_stamp`, held and settled as surfaces, shrink included).
+3. Kernel: puck slots in the display's view (`dv_stamp`, held and settled as surfaces, shrink included). Done: op 5's `[q][q × (puck slot, generation)]` after its windows (ferros_sys `Queue::view_pucks`), the stamp's bit 5 with each slot's frames, admitted read-only; the GPU service maps slot j at `PUCKS_VA` + j × 64 MiB (G#50_3600_0000 on), its key carrying each slot's frame count so a shrink makes its tables again. The kernel and the service go to a device together, before any display that names pucks.
 4. Pucks: the square drawn at exactly d for the circle at its floored corner (crates/puck rt).
 5. Display: the arrow table in the block, the deck kernel's items (interior, ring, glow, smallest first; flip jobs over a circle, tile lists for whole frames), the page without the pucks' discs, publish into the next phase plus dirty, `CURVE` from the preference, the kept line. tools/compose-check against the CPU.
 6. Retire the box path on the GPU path, keep it for NEON.

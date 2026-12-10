@@ -73,6 +73,8 @@ const CALL_STAMPS: usize = 0x278;
 const BLOCK_RO: u64 = 0x4C1;
 /// The display's read-only windows' frames a slot keeps (`Slot::ro_frames`): every surface slot's 16.
 const RO_FRAMES: usize = ferros_sys::SURFACE_SLOTS * ferros_sys::gpu::SURFACE_FRAMES;
+/// The most puck frames a view names: every slot full (the kernel's pucks' window, one GiB).
+const PK_FRAMES: usize = ferros_sys::PUCK_SLOTS * ferros_sys::gpu::PUCK_FRAMES;
 /// The display's slot (GPU-COMPOSE.md 2.4, 2026-11-21): slot 0 (group 0, address space 1, doorbell 1) is the display's alone and never given to another client, so no number of kists can take the compositor's GPU.
 const DISPLAY_SLOT: usize = 0;
 
@@ -151,6 +153,10 @@ struct Slot {
     phases: (u64, u64),
     ro: u32,
     ro_frames: [u64; RO_FRAMES],
+    /// The pucks' squares it composes (docs/PUCK-LAYERS.md, 2026-12-09): the slots (`pk`), each one's frame count, and their frames in slot order, read-only from `PUCKS_VA`.
+    pk: u32,
+    pk_n: [u8; ferros_sys::PUCK_SLOTS],
+    pk_frames: [u64; PK_FRAMES],
     /// Its client asked to run as a kist runs (op 7, a measure: a client may only give up its standing), until the slot is given to another client.
     demoted: bool,
     /// Its group's priority now, and when its client was last served among the kists (`rotate`).
@@ -178,7 +184,7 @@ struct Slot {
 }
 
 impl Slot {
-    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, stale: false, dirty: false, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], demoted: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, kfree: 0, klive: 0, code_next: KCODE_VA, call_pages: 0, queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
+    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, stale: false, dirty: false, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], pk: 0, pk_n: [0; ferros_sys::PUCK_SLOTS], pk_frames: [0; PK_FRAMES], demoted: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, kfree: 0, klive: 0, code_next: KCODE_VA, call_pages: 0, queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
 }
 
 struct State {
@@ -956,6 +962,18 @@ fn bind(s: &Svc, sl: &mut Slot, k: usize, stamp: &Stamp, bbase: u64, bsize: u64)
             }
         }
     }
+    // The pucks' squares (bit 5): their frames as the stamp lists them, each slot no more than its addresses hold (`Stamp::read` refused any other).
+    sl.pk = v.map_or(0, |v| v.pk);
+    sl.pk_n = v.map_or([0; ferros_sys::PUCK_SLOTS], |v| v.pk_n);
+    let mut at = 0;
+    for j in 0..ferros_sys::PUCK_SLOTS {
+        if let Some(v) = v.filter(|v| v.pk >> j & 1 == 1) {
+            for pa in v.puck_frames_of(j) {
+                sl.pk_frames[at] = pa;
+                at += 1;
+            }
+        }
+    }
     remake(s, sl, k, true, false)
 }
 
@@ -1074,6 +1092,18 @@ fn tables(s: &Svc, sl: &mut Slot, root: usize, camera: bool) -> bool {
             for j in 0..ferros_sys::gpu::SURFACE_FRAMES {
                 // Coherent whatever its owner declared (GPU.md "GPU-cached buffers"): the display also composes windows on NEON thru its CPU caches, so a line of a window can sit there, and only a snooping read sees what the CPU holds.
                 ok = ok && put(base + j as u64 * ferros_sys::gpu::FRAME, sl.ro_frames[at] as usize, 0, BLOCK_RO | COHERENT | NX);
+                at += 1;
+            }
+        }
+        // Each puck's square it composes, read-only and never executable at its place from `PUCKS_VA`, frame by frame from the slot's start, in 2 MiB blocks; coherent, as a window is: the puck writes it thru the CPU's caches.
+        let mut at = 0;
+        for j in 0..ferros_sys::PUCK_SLOTS {
+            if sl.pk >> j & 1 == 0 {
+                continue;
+            }
+            let base = ferros_sys::gpu::PUCKS_VA + (j * ferros_sys::PUCK_BYTES) as u64;
+            for b in 0..sl.pk_n[j] as usize {
+                ok = ok && put(base + b as u64 * ferros_sys::gpu::FRAME, sl.pk_frames[at] as usize, 0, BLOCK_RO | COHERENT | NX);
                 at += 1;
             }
         }

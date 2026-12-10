@@ -677,6 +677,10 @@ pub mod gpu {
     /// The apps' surfaces in a client's GPU view: a surface it holds at `SURFACES_VA` plus its address's distance from `SURFACES_PA`; a surface it does not hold is not mapped. `SURFACES_PA` was the four surfaces' physical base until 2026-11-12, and stays the point the view is reckoned from (Mahere's build computes it so): a surface's address is now in the surfaces' window (`super::SURFACES_WINDOW`), its frames anywhere in the pool, so slot k's view is G#50_0000_0000 plus k times 32 MiB.
     pub const SURFACES_VA: u64 = 0xC000_0000;
     pub const SURFACES_PA: u64 = 0xCA00_0000;
+    /// The pucks' squares in the display's GPU view (docs/PUCK-LAYERS.md, 2026-12-09): puck slot j read-only at `PUCKS_VA + j * PUCK_BYTES`, reckoned from `SURFACES_PA` as a window is, so a square lies at the same distance from a window in the GPU's view as in the display's CPU view (G#50_3600_0000 plus j times 64 MiB).
+    pub const PUCKS_VA: u64 = SURFACES_VA + (super::PUCKS_WINDOW - SURFACES_PA);
+    /// The most frames behind one puck slot: its addresses' (the kernel's PUCK_FRAMES).
+    pub const PUCK_FRAMES: usize = super::PUCK_BYTES / FRAME as usize;
     /// The reply's status bytes past [status][µs u32] when the job reached outside the client's memory (status `OUTSIDE`): [the GPU address u64][the GPU MMU's fault status u32].
     pub const OUTSIDE: u8 = 4;
     /// Status 5: a kist's job on a production build with no warrant of the ferros key (its GPU code is unchecked; a warranted kist's runs, as its native code does, since 2026-12-08).
@@ -711,7 +715,7 @@ pub mod gpu {
         pub view: Option<View<'a>>,
     }
 
-    /// The display's GPU view as its stamp names it (flags bit 3): [0 u8, so an older service takes the section for a malformed request and refuses it][seq u64][the phases' base u64][their bytes u64][m u8][m × (surface slot u8, generation u8)][m × 16 frames u64, each surface's in order].
+    /// The display's GPU view as its stamp names it (flags bit 3): [0 u8, so an older service takes the section for a malformed request and refuses it][seq u64][the phases' base u64][their bytes u64][m u8][m × (surface slot u8, generation u8)][m × 16 frames u64, each surface's in order]; with flags bit 5 (2026-12-09, docs/PUCK-LAYERS.md) the pucks' squares it composes after that: [q u8][q × (puck slot u8, generation u8, frames u8)][each one's frames u64, in slot order], each read-only at its place from `PUCKS_VA`.
     /// The phases are mapped read-write at `PHASES_VA` (fixed memory: the base is their physical address, side by side); each named surface read-only at its place from `SURFACES_VA`, as its owner's space has it. Nothing else of any window.
     /// `seq` numbers the display's stamps (the kernel's count): the service tells the kernel which stamp its installed tables came from (SYS_DMA x1 = 10 on `arena`), and only a surface no stamp since names and no table maps goes back to the pool (GPU-COMPOSE.md 2.2).
     #[derive(Clone, Copy)]
@@ -724,6 +728,11 @@ pub mod gpu {
         pub ro_gen: u64,
         /// The named surfaces' frames, 16 a surface, in slot order, 8 bytes a frame.
         frames: &'a [u8],
+        /// Bit j: puck slot j named read-only; its generation in bits 4j to 4j + 3; its frame count; their frames in slot order, 8 bytes a frame.
+        pub pk: u32,
+        pub pk_gen: u64,
+        pub pk_n: [u8; super::PUCK_SLOTS],
+        pk_frames: &'a [u8],
     }
 
     impl<'a> View<'a> {
@@ -732,6 +741,15 @@ pub mod gpu {
             let named = k < super::SURFACE_SLOTS && self.ro >> k & 1 == 1;
             let at = if named { (self.ro & ((1u32 << k) - 1)).count_ones() as usize * SURFACE_FRAMES } else { 0 };
             let bytes: &'a [u8] = if named { &self.frames[8 * at..8 * (at + SURFACE_FRAMES)] } else { &[] };
+            bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        }
+
+        /// The frames of puck slot `j` (a slot `pk` names): its physical addresses in order, from the slot's start; none for any other slot.
+        pub fn puck_frames_of(&self, j: usize) -> impl Iterator<Item = u64> + 'a {
+            let named = j < super::PUCK_SLOTS && self.pk >> j & 1 == 1;
+            let at: usize = if named { self.pk_n[..j].iter().map(|&n| n as usize).sum() } else { 0 };
+            let n = if named { self.pk_n[j] as usize } else { 0 };
+            let bytes: &'a [u8] = &self.pk_frames[8 * at..8 * (at + n)];
             bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()))
         }
     }
@@ -862,6 +880,10 @@ pub mod gpu {
         pub display: bool,
         pub ro: u32,
         pub ro_gen: u64,
+        /// The pucks' squares it views: the slots, their generations and each one's frame count (a square shrinks and grows while its puck lives, so the count is part of the memory).
+        pub pk: u32,
+        pub pk_gen: u64,
+        pub pk_n: [u8; super::PUCK_SLOTS],
     }
 
     /// Whether a region lies in a window of frames: a surface (the surfaces' window) or a GPU block (the blocks' window, since 2026-11-13), whose frames the stamp carries.
@@ -938,8 +960,37 @@ pub mod gpu {
                 ro |= 1 << k;
                 ro_gen |= (g & 15) << (4 * k);
             }
-            s.view = Some(View { seq, phases, ro, ro_gen, frames: &m[end + FIXED + 2 * n..after] });
-            Some((s, &m[after..]))
+            let mut v = View { seq, phases, ro, ro_gen, frames: &m[end + FIXED + 2 * n..after], pk: 0, pk_gen: 0, pk_n: [0; super::PUCK_SLOTS], pk_frames: &[] };
+            if m[8] & 32 == 0 {
+                s.view = Some(v);
+                return Some((s, &m[after..]));
+            }
+            // The pucks' squares (bit 5): each slot once, in slot order, no more frames than its addresses hold.
+            // WHY each check: the counts are the kernel's, and a message cut short or naming past the slots is refused whole, never mapped in part.
+            let Some(&q) = m.get(after) else { return None };
+            let heads = after + 1;
+            let q = q as usize;
+            if q > super::PUCK_SLOTS || m.len() < heads + 3 * q {
+                return None;
+            }
+            let mut nf = 0;
+            for i in 0..q {
+                let (j, g, n) = (m[heads + 3 * i] as usize, m[heads + 3 * i + 1] as u64, m[heads + 3 * i + 2] as usize);
+                if j >= super::PUCK_SLOTS || v.pk >> j != 0 || n > PUCK_FRAMES {
+                    return None;
+                }
+                v.pk |= 1 << j;
+                v.pk_gen |= (g & 15) << (4 * j);
+                v.pk_n[j] = n as u8;
+                nf += n;
+            }
+            let at = heads + 3 * q;
+            if m.len() < at + 8 * nf {
+                return None;
+            }
+            v.pk_frames = &m[at..at + 8 * nf];
+            s.view = Some(v);
+            Some((s, &m[at + 8 * nf..]))
         }
 
         /// The regions it names.
@@ -950,7 +1001,8 @@ pub mod gpu {
         /// Its client's memory as a key: the same key, the same memory.
         pub fn key(&self) -> Key {
             let (ro, ro_gen) = self.view.map_or((0, 0), |v| (v.ro, v.ro_gen));
-            Key { epoch: self.epoch, kist: self.kist, n: self.n, regions: self.regions, display: self.view.is_some(), ro, ro_gen }
+            let (pk, pk_gen, pk_n) = self.view.map_or((0, 0, [0; super::PUCK_SLOTS]), |v| (v.pk, v.pk_gen, v.pk_n));
+            Key { epoch: self.epoch, kist: self.kist, n: self.n, regions: self.regions, display: self.view.is_some(), ro, ro_gen, pk, pk_gen, pk_n }
         }
 
         /// The frames of region `i` when it is in a window (a surface, a GPU block), in order: its physical memory, 2 MiB a frame; none for any other region.
@@ -1133,16 +1185,33 @@ pub mod gpu {
 
             /// The display's view named (GPU-COMPOSE.md 2.1, 2026-11-21; op 5 with a list): the windows it composes, each surface slot with the generation its window was shown under, at most `SURFACE_SLOTS`. The kernel stamps each one its owner still holds under that generation, read-only, and the service makes the display's GPU space from it: those surfaces at their places from `SURFACES_VA`, the phases at `PHASES_VA`. A slot left out is unmapped, and its frames go back to the pool only once no table of the display's maps them. Called when the windows change, never a frame; for a caller that is not the display the list is ignored. Whether the service took it.
             pub fn view(&self, surfaces: &[(u8, u8)]) -> bool {
-                let mut msg = [0u8; 3 + 2 * super::super::SURFACE_SLOTS];
-                // WHY the min: the list is the caller's; past the slots there is nothing to name.
+                self.view_pucks(surfaces, &[])
+            }
+
+            /// `view`, and the pucks' squares it composes (docs/PUCK-LAYERS.md, 2026-12-09): each puck slot with the generation its square was taken under (`BELL_PUCKS`), at most `PUCK_SLOTS`. The kernel stamps each one whose puck still lives under that generation with the frames it holds, read-only, and the service maps them from `PUCKS_VA`. Called when the shown pucks change or a square grows, never a frame. An empty list names none (as `view` does). A kernel and service from before take the windows and ignore the pucks.
+            pub fn view_pucks(&self, surfaces: &[(u8, u8)], pucks: &[(u8, u8)]) -> bool {
+                let mut msg = [0u8; 4 + 2 * (super::super::SURFACE_SLOTS + super::super::PUCK_SLOTS)];
+                // WHY the mins: the lists are the caller's; past the slots there is nothing to name.
                 let n = surfaces.len().min(super::super::SURFACE_SLOTS);
+                let q = pucks.len().min(super::super::PUCK_SLOTS);
                 msg[..3].copy_from_slice(&[5, 1, n as u8]);
                 for (j, &(k, g)) in surfaces[..n].iter().enumerate() {
                     msg[3 + 2 * j] = k;
                     msg[4 + 2 * j] = g;
                 }
+                let at = 3 + 2 * n;
+                let len = if q == 0 {
+                    at
+                } else {
+                    msg[at] = q as u8;
+                    for (j, &(k, g)) in pucks[..q].iter().enumerate() {
+                        msg[at + 1 + 2 * j] = k;
+                        msg[at + 2 + 2 * j] = g;
+                    }
+                    at + 1 + 2 * q
+                };
                 let mut reply = [1u8; 2];
-                let r = super::super::call_live(self.service, &msg[..3 + 2 * n], &mut reply);
+                let r = super::super::call_live(self.service, &msg[..len], &mut reply);
                 r == 2 && reply[0] == 0
             }
 
