@@ -59,7 +59,7 @@ const KEPT_BLOCKS: usize = ((REPORT + MIB2) & !(MIB2 - 1)) - KEPT_FIRST >> 21;
 const _: () = {
     assert!(REPORT >= PSTORE.1, "the report page above the pstore ring");
     assert!(KEPT_FIRST / GIB == (REPORT + PAGE - 1) / GIB, "the pstore ring and the report page in one GiB");
-    assert!(board::TIMES & !(PAGE - 1) == REPORT && board::SERROR & !(PAGE - 1) == REPORT, "the stage's words in one page");
+    assert!(board::REPORT_BLOCK & !(PAGE - 1) == REPORT && board::REPORT_BLOCK % 64 == 0, "the seed's sixteen words in one page");
     let mut i = 0;
     while i < board::DEVICE_BLOCKS.len() {
         assert!(board::DEVICE_BLOCKS[i] % MIB2 == 0 && board::DEVICE_BLOCKS[i] / GIB == board::DEVICE_BLOCKS[0] / GIB, "the registers in whole 2 MiB blocks of one GiB");
@@ -223,7 +223,7 @@ pub fn off_and_jump(found: &Found, wrote: usize, dtb: usize) -> ! {
             // The three walks count in registers of their own (x9, x10, x11), never in an operand's.
             // An operand given as `in` is the compiler's to share: the first build walked `x4`, which held the load address as `{entry}` does, the compiler gave both one register, and the jump went to the end of the kernel's bytes instead of its start (measured on husky 2026-12-10: an undefined instruction at G#8071_0D00).
             // Every operand below is in a named register for the same reason, none of them x9 to x11, and the jump is thru x4, which nothing writes.
-            // The stage word's address is `board::STAGE`, made here from its two halves.
+            // The stage word's address is `board::STAGE`, made at the end from its two halves (board.rs proves it has no more).
             "    mov     x9, x4",
             "    mov     x10, x6",
             "    mov     x11, x8",
@@ -257,11 +257,13 @@ pub fn off_and_jump(found: &Found, wrote: usize, dtb: usize) -> ! {
             "    isb",
             "    movz    x9, #0x0006",
             "    movk    x9, #0x5EED, lsl #16",
-            "    movz    x10, #0x0FD0",
-            "    movk    x10, #0xFD60, lsl #16",
+            "    movz    x10, #{stage_lo}",
+            "    movk    x10, #{stage_hi}, lsl #16",
             "    str     x9, [x10]",
             "    dsb     sy",
             "    br      x4",
+            stage_lo = const board::STAGE & 0xFFFF,
+            stage_hi = const board::STAGE >> 16,
             in("x4") board::LOAD,
             in("x5") board::LOAD + wrote,
             in("x6") start,

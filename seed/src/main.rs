@@ -166,8 +166,8 @@ core::arch::global_asm!(
     "    msr     daifset, #0xF",
     "    mov     x19, x0",                  // the device tree, from the bootloader
     // Stage G#5EED_00E0 in the report page: the first instruction ran.
-    "    movz    x9, #0x0FD0",
-    "    movk    x9, #0xFD60, lsl #16",
+    "    movz    x9, #{stage_lo}",
+    "    movk    x9, #{stage_hi}, lsl #16",
     "    movz    x10, #0x00E0",
     "    movk    x10, #0x5EED, lsl #16",
     "    str     x10, [x9]",
@@ -258,8 +258,8 @@ core::arch::global_asm!(
     // An SError at the seed's own level: its syndrome into the report page and back, every register as it was (`take_serror`, the one place they are unmasked).
     ".Lseed_serror:",
     "    stp     x9, x10, [sp, #-16]!",
-    "    movz    x9, #0x0F58",
-    "    movk    x9, #0xFD60, lsl #16",
+    "    movz    x9, #{serror_lo}",
+    "    movk    x9, #{serror_hi}, lsl #16",
     "    mrs     x10, CurrentEL",
     "    cmp     x10, #8",
     "    b.ne    11f",
@@ -273,8 +273,8 @@ core::arch::global_asm!(
     "    eret",
 
     ".Lseed_crash:",
-    "    movz    x9, #0x0FD0",
-    "    movk    x9, #0xFD60, lsl #16",
+    "    movz    x9, #{stage_lo}",
+    "    movk    x9, #{stage_hi}, lsl #16",
     "    movz    x10, #0xDEAD",
     "    movk    x10, #0x5EED, lsl #16",
     "    str     x10, [x9]",
@@ -290,6 +290,11 @@ core::arch::global_asm!(
     "    dsb     sy",
     "10: wfe",
     "    b       10b",
+    // The report words' addresses, in the two halves a `movz` and a `movk` take (board.rs proves they have no more).
+    stage_lo = const board::STAGE & 0xFFFF,
+    stage_hi = const board::STAGE >> 16,
+    serror_lo = const board::SERROR & 0xFFFF,
+    serror_hi = const board::SERROR >> 16,
 );
 
 // ---------------------------------------------------------------------------

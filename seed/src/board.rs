@@ -36,14 +36,44 @@ pub const DEVICE_BLOCKS: [usize; 3] = [0x1080_0000, 0x1300_0000, 0x1320_0000];
 pub const PSTORE: usize = 0xFD3F_F000;
 pub const PSTORE_ROOM: u32 = 0x20_0000 - 12;
 
-/// Board value: the seed's stage word, in the report page that survives a warm reset (G#FD60_0000), beside the hv's entry marks at +G#FD8.
-/// The two words below it (G#FD60_0FC0 and G#FD60_0FC8) take the syndrome and the faulting address when a vector is taken (main.rs, the crash stage).
-/// None of the three is known to be free of every other use: to be checked on the device.
-pub const STAGE: usize = 0xFD60_0FD0;
+/// Board value: the seed's own block in the report page (G#FD60_0000, DRAM that survives a warm reset): sixteen words from G#FD60_0800, which nothing else in the tree writes.
+/// The page's users, by offset, as the tree stood on 2026-12-10 (grep `FD60_0`, `RAMOOPS_RESULT` and the hv's `REPORT`); a word added to the page is added to this list:
+/// +G#000 to +G#180: the kernel's result block (kernel/src/platform.rs `RAMOOPS_RESULT`, shim.rs, vault_boot.rs, service.rs), with the hv's crumbs in it from +G#40 to +G#E0 (hv/src/main.rs `report`).
+/// +G#100 to +G#180: the kernel's notes and the boot before's (platform.rs `NOTES`), and the hv's per-core words (hv/src/main.rs `REPORT + 0x100`).
+/// +G#180 to +G#210: each core's last register access and the boot before's (platform.rs `MMIO_NOTES`).
+/// +G#200 to +G#240: the hv's per-core entry words (hv/src/main.rs `REPORT + 0x200`).
+/// +G#240, +G#248: the kernel's mark trail and the session before's (platform.rs `MARK_TRAIL`).
+/// +G#250, +G#258: the reset scrub's count and time (platform.rs).
+/// +G#260 to +G#2C0: the stall record and the boot before's (platform.rs `STALL`).
+/// +G#2C0, +G#2C8: the handover stamp (platform.rs `HANDOVER_STAMP`, written by the hv's jump too).
+/// +G#2D0, +G#2D8: the boot span and the door's mark (kernel/src/checklist.rs `SPAN_AT`, `INSTALLED_AT`).
+/// +G#400 to +G#4C8: each core's last crumb and the boot before's (platform.rs `CORE_CRUMB_LAST`).
+/// +G#800 to +G#880: the seed (this block).
+/// +G#B00, +G#B80, +G#C00, +G#C80, a word a core each: the workers' progress and arrivals after a jump (platform.rs) and the hv core's trace (hv/src/main.rs `TRACE`).
+/// +G#D00 to +G#E00: the hv core's counters (hv/src/main.rs `STATS`, read by platform.rs).
+/// +G#E00 to +G#F28: the hv's UFS firewall counters (hv/src/main.rs `UFS_STATS`).
+/// +G#F00, +G#F08: the kernel's reset steps (platform.rs), inside the firewall counters' words G#20 and G#21.
+/// +G#F40 to +G#FC0: the hv's suspend trail, sixteen words (hv/src/main.rs `SUSP`).
+/// +G#FC0, +G#FC8: the syndrome and the address of an unexpected trap in the hv (hv/src/main.rs `hv_unexpected`).
+/// +G#FD0: the hv's stage trail (hv/src/main.rs `STAGE_TRAIL`); +G#FD8: the hv's entry marks.
+/// +G#FE8, +G#FF0, +G#FF8: the gate's one-shot words (hv/src/gate.rs).
+/// The pages above it hold the kernel's panic and fault records (+G#1000, +G#1400) and the hv's oracle mark (+G#FF00).
+pub const REPORT_BLOCK: usize = 0xFD60_0800;
 
-/// Board value: the times of the stages a boot passes, A#12 words in the same page from G#FD60_0F60 up to the crash words (log.rs `stage`).
-/// Read on husky 2026-12-10 before the seed wrote there: all ones with decayed bits, so nothing else had written them since power on.
-pub const TIMES: usize = 0xFD60_0F60;
+/// Board value: the times of the stages a boot passes, A#12 words from the block's first (log.rs `stage`).
+pub const TIMES: usize = REPORT_BLOCK;
+/// How many stage times the block has room for.
+pub const TIMES_WORDS: usize = 12;
 
-/// Board value: the syndrome of the last SError the seed took (main.rs `take_serror`), G#5EED_A000 above it, in the same page.
-pub const SERROR: usize = 0xFD60_0F58;
+/// Board value: the syndrome of the last SError the seed took (main.rs `take_serror`), G#5EED_A000 above it: the word after the times.
+pub const SERROR: usize = REPORT_BLOCK + 0x60;
+
+/// Board value: the syndrome and the faulting address when a vector is taken (main.rs, the crash stage): the two words below the stage word.
+pub const CRASH: usize = REPORT_BLOCK + 0x68;
+
+/// Board value: the seed's stage word, the block's last.
+/// The hand-written stores (main.rs's stub and vectors, map.rs `off_and_jump`) build these addresses from their two 16-bit halves, taken from these constants.
+pub const STAGE: usize = REPORT_BLOCK + 0x78;
+
+// The stage word's address is built by a `movz` and one `movk`, and the crash words are stored at -16 from it: both hold only for an address below 2^32 with the crash words right under the stage word.
+const _: () = assert!(STAGE >> 32 == 0 && SERROR >> 32 == 0 && CRASH + 16 == STAGE && TIMES + 8 * TIMES_WORDS == SERROR);

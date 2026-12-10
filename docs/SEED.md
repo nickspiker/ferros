@@ -357,7 +357,7 @@ It links blake3 (pure), ed25519-compact, ferros_seedcore, ferros_hal (and thru i
 
 ### What it reports
 
-A stage word at G#FD60_0FD0, and lines in the pstore ring (G#FD3F_F000), both read after a warm reset (tools/husky-pstore.sh). No panel output: the "display" lines above are not built.
+A stage word at G#FD60_0878, and lines in the pstore ring (G#FD3F_F000), both read after a warm reset (tools/husky-pstore.sh). No panel output: the "display" lines above are not built.
 
 ```
 G#5EED_00E0   the first instruction ran
@@ -379,14 +379,14 @@ G#5EED_00F1   SEED INTEGRITY FAILURE
 G#5EED_00F2   STORAGE FAILURE (the line names the step)
 G#5EED_00F3   NO KERNEL TO START (the line names the reason)
 G#5EED_00FF   a panic
-G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0FC0, the address at G#FD60_0FC8
+G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0868, the address at G#FD60_0870
 ```
 
-An SError the seed takes itself is no stage: its syndrome is kept at G#FD60_0F58, G#5EED_A000 above it.
+An SError the seed takes itself is no stage: its syndrome is kept at G#FD60_0860, G#5EED_A000 above it.
 
-The time of every stage is kept too: A#12 words from G#FD60_0F60, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it. A boot that starts a kernel passes exactly A#12 (1, G#11, 2, G#21 to G#26, 3, 4, 5), so the words are full: stage 6 is the stage word alone, with no time, and another timed stage needs a word found for it first.
+The time of every stage is kept too: A#12 words from G#FD60_0800, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it. A boot that starts a kernel passes exactly A#12 (1, G#11, 2, G#21 to G#26, 3, 4, 5), so the words are full: stage 6 is the stage word alone, with no time, and another timed stage needs a word found for it first.
 
-The hv's stage trail is the same word as the seed's stage (hv/src/main.rs `STAGE_TRAIL`): a boot of the development gate after a seed run shifts four of its own bytes in, and the seed's stage is then the word's upper half. One of the two has to move before a device runs both.
+The seed's sixteen words are one block, G#FD60_0800 to G#FD60_0880 (seed/src/board.rs `REPORT_BLOCK`: the times, the SError word, the two crash words, the stage word), which nothing else in the tree writes; board.rs lists the whole page's users. Until 2026-12-10 they were at G#FD60_0F58 to G#FD60_0FD8, which the hv writes too: the stage word was the hv's stage trail (hv/src/main.rs `STAGE_TRAIL`), the crash words the hv's own trap words, and the times and the SError word lay in the hv's suspend trail (`SUSP`, sixteen words from G#FD60_0F40). The measurements below were read at the old addresses. The move has not run on a device.
 
 ### Measured on husky, 2026-12-10
 
@@ -400,7 +400,7 @@ The seed was started from fastboot (`fastboot boot`), on the unlocked Pro, with 
 - **Step 3** passes and is far too slow: a signed kernel of 6,884,560 bytes, written by `ferros-onevault-image` and flashed to the partition, was found, verified and read into the load address in **40.5 s**, about 170 KiB a second. Data is uncached with the MMU off. The seed needs its own identity map with the caches on: built since, not run ("The seed's own map" below).
 - **Step 4** passes once a waiting SError is taken first: the kernel answered on USB 56 s after `fastboot boot`, 41 s of that the read above.
 - **The flash's bring-up leaves an SError waiting at the core** (ISR_EL1.A; syndrome G#BE00_0011, an error answer to some access). None waits before the fence, after it, or after the device's power; one waits by the end of `full_init`'s device-init step (step G#E). What answers with the error is not found. The seed runs with SErrors masked, so it waits, and it poisons every call into EL3 after it (kernel/src/platform.rs `take_serror`): a PSCI_VERSION call returned G#1_0001 before the link's startup and never returned after it, and the kernel started with the SError waiting stopped after its line "cache map on", where its first firmware call is (the big core's start).
-- The seed now takes it, after the bring-up and again before the jump (main.rs `take_serror`): SErrors unmasked for one instruction, the vector keeps the syndrome at G#FD60_0F58 and returns. At EL2 that needs HCR_EL2.AMO set for the instruction: the bootloader leaves it clear, which routes a physical SError below EL2, and one routed below the running level is never taken, unmasked or not (the first build unmasked alone and nothing came).
+- The seed now takes it, after the bring-up and again before the jump (main.rs `take_serror`): SErrors unmasked for one instruction, the vector keeps the syndrome in the report page (then G#FD60_0F58, now G#FD60_0860) and returns. At EL2 that needs HCR_EL2.AMO set for the instruction: the bootloader leaves it clear, which routes a physical SError below EL2, and one routed below the running level is never taken, unmasked or not (the first build unmasked alone and nothing came).
 - The kernel the seed started logged one stall at its boot: core A#8 silent 510 ms, interrupts masked. Not looked into, and not compared with a boot from the bootloader.
 - With no vault on the partition the seed halts as built: stage G#F3, NO KERNEL TO START.
 
@@ -457,7 +457,7 @@ The choices in it:
 - **Where it fits:** EL2, HCR_EL2.E2H clear, the MMU off as found. That is how the bootloader enters on husky. **At EL1, or under VHE, or with the MMU already on, no map is made and nothing is changed**: the seed runs as it was measured above, MMU off and slow, and its first line says "NO MAP OF ITS OWN HERE". No path enters that way today; an EL1 map is not built.
 - The seed's text is read-only so that SCTLR's WXN, whatever a bootloader leaves it, cannot take the seed's own code away.
 
-What to measure on the device to prove it (the stage times at G#FD60_0F60):
+What to measure on the device to prove it (the stage times, now at G#FD60_0800):
 
 - Stage G#11 is new, between 1 and 2: the tables and the sweep of the seed's own lines. Expect milliseconds.
 - **Stage 2 less stage G#11, the self-check: 0.42 s before.** It hashes 128 KiB and checks one signature; it should fall to a few tens of milliseconds.
