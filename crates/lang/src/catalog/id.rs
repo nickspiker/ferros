@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "menulisnya ke slot lain",
         Msg::UpdateWritten => "tertulis: mulai pada mulai ulang berikutnya",
         Msg::UpdateRestart => "mulai ulang ke sana",
+        Msg::UpdateLater => "nanti",
         Msg::UpdateNotInstalled => "tidak terpasang:",
         Msg::UpdateNote => "dari get.ferros.org, ditandatangani dengan kunci ferros;\nperangkat memeriksa setiap byte, dan slot yang berjalan sekarang tetap menjadi cadangan",
         Msg::StartInto => "mulai ke",

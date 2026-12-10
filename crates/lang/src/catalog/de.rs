@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "wird in den anderen Slot geschrieben",
         Msg::UpdateWritten => "geschrieben: startet beim nächsten Neustart",
         Msg::UpdateRestart => "neu starten",
+        Msg::UpdateLater => "später",
         Msg::UpdateNotInstalled => "nicht installiert:",
         Msg::UpdateNote => "von get.ferros.org, mit dem ferros-Schlüssel signiert;\ndas Gerät prüft jedes Byte, und der laufende Slot bleibt als Rückfall",
         Msg::StartInto => "starten in",

@@ -814,6 +814,8 @@ enum Mode {
     Updating,
     /// The write has ended, written or refused: the bar where it stopped, the line saying which, and the button that closes the screen.
     Updated,
+    /// A written update's end (owner, 2026-12-10: "On the update screen, once the progres bar completes, shouldn't we have two options?", "Yes, restart and later"): the button restarts into it, and a second one under it (`later_at`) lets the screen go.
+    Written,
     /// After attest, waiting for words to be wanted, the window gone.
     Hosting,
     /// After attest, the system keyboard for the app in front (WINDOWS.md "The keyboard"): the keys alone, docked at the screen's bottom at the input level, each stroke typed into that app thru the display (op 70), never kept here.
@@ -1066,7 +1068,7 @@ impl Ahau {
         }
         let (_, cy, r) = self.mark_at();
         // The update's screen: its bar is where the status stood, and its line two of its own sizes under the bar's foot (`update_bar`).
-        if matches!(self.mode, Mode::Updating | Mode::Updated) {
+        if matches!(self.mode, Mode::Updating | Mode::Updated | Mode::Written) {
             let (bar, px) = (self.update_bar(), self.k(self.w / 34));
             return ((bar.cy + bar.half) as usize + 2 * px, px);
         }
@@ -1137,6 +1139,14 @@ impl Ahau {
         }
         let half = self.k(self.w * 3 / 16);
         (self.w / 2 - half, y0, self.w / 2 + half, y0 + hgt)
+    }
+
+    /// The second button of a written update's end (Later): the first one's rectangle, half its height below it.
+    /// The rows are free: the keyboard is not drawn while an update is written or said (`update_screen` clears everything under the mark).
+    fn later_at(&self) -> (usize, usize, usize, usize) {
+        let (x0, y0, x1, y1) = self.button_at();
+        let hgt = y1 - y0;
+        (x0, y1 + hgt / 2, x1, y1 + hgt / 2 + hgt)
     }
 
     /// Whether Connect is live on a WiFi passphrase's screen: the text typed can be a WPA2 passphrase.
@@ -1212,6 +1222,7 @@ impl Ahau {
             Mode::Fresh if self.approve.is_some() => Some(t(Msg::Approve)),
             Mode::Fresh => Some(t(Msg::Attest)),
             Mode::Told | Mode::Updated => Some(t(Msg::Done)),
+            Mode::Written => Some(t(Msg::UpdateRestart)),
             Mode::Removing | Mode::Updating => None,
             Mode::Mint => Some(t(Msg::Mint)),
             Mode::Wrong | Mode::Owned => Some(t(Msg::StartOver)),
@@ -1262,6 +1273,21 @@ impl Ahau {
             }
         }
         });
+        // A written update's second button (`later_at`), lit under a finger as the first (`pressed` 1).
+        if self.mode == Mode::Written {
+            let (x0, y0, x1, y1) = self.later_at();
+            let s = self.surf();
+            for y in y0..y1 {
+                s[y * self.w..(y + 1) * self.w].fill(self.bg());
+            }
+            pill(s, self.w, x0, y0, x1, y1, if self.pressed.get() == Some(1) { PRESSED } else { 2600 }, self.k(self.w / 24));
+            self.compose(y0, y1, || {
+                let px = self.k(self.w / 24);
+                let line = ferros_lang::t(ferros_lang::Msg::UpdateLater).as_bytes();
+                let x = self.centre_x((x0 + x1) as i64 / 2, px, line);
+                window::text(self.display, self.text_to.get(), x as i16, ((y0 + y1) / 2 + px * 35 / 100) as i16, px as u16, TEXT, line);
+            });
+        }
     }
 
     /// The entry's baseline and size: above the button, an entry size over its top, so a larger scale grows them upward, never into the keyboard (2026-11-09: grown downward, a scaled-up button's foot ran into the keyboard's rows and stayed there as a line).
@@ -2584,7 +2610,7 @@ impl Ahau {
             Mode::Removing => tx(Msg::RemovingDevice),
             Mode::Told => tx(self.told),
             // The network page writes its own lines (`net_status`); the update's screen its one line under the bar (`update_screen`).
-            Mode::Networks | Mode::Pass | Mode::Updating | Mode::Updated => Line::new(),
+            Mode::Networks | Mode::Pass | Mode::Updating | Mode::Updated | Mode::Written => Line::new(),
         }
     }
 
@@ -3045,7 +3071,8 @@ impl Ahau {
     /// The attest screen while an approved update is written (the owner, 2026-12-09: "can we keep the attest screen but nix the keyboard and the blinkie/words and put a progress bar and centered text below it showing what the old amber and black terminal text did?"): the mark and the background stay as they are; the status, the entry, the button and the keyboard go; the bar stands where the status was, its one line under it.
     /// Told by the kernel, never asked on a timer: the update's bell (`UPDATE_BELL`) is rung at each move of the write, and each ring's numbers are read (SYS_UNLOCK op 33) and drawn. Rings that come while a drawing is made are one drawing, the newest numbers.
     /// The write is the kernel's service loop's, off its lock; this process, the display and the GPU all run on beside it, so every step is drawn as it happens. The whole write is under a second on the Pro (2026-12-09: 495 to 674 ms), so what a person reads is its end: the bar whole and "written; restart to start it", or the bar where it stopped and "NOT written".
-    /// `wait`: the end stays until the person presses its button (Done), which lets the screen go; without it this returns as the write ends.
+    /// `wait`: the end stays until the person presses a button; without it this returns as the write ends.
+    /// A written update ends on two (owner, 2026-12-10: "restart and later"): the button restarts into it (SYS_UNLOCK op 28, which the kernel takes from this screen's right), and Later under it lets the screen go. A write that did not happen ends on Done alone.
     fn update_screen(&mut self, wait: bool) {
         use core::sync::atomic::Ordering::Acquire;
         let unlock = cap(self.grants, S_UNLOCK);
@@ -3109,7 +3136,9 @@ impl Ahau {
             return;
         }
         // The end: the button that closes the screen, lit under a finger and acting at its lift while still on it, as every button here.
-        self.mode = Mode::Updated;
+        // Written: restart into it, or later. Not written: the one button that closes the screen.
+        let written = ended.step == ahau_core::update::WRITTEN;
+        self.mode = if written { Mode::Written } else { Mode::Updated };
         self.button();
         self.show();
         let touch = cap(self.grants, S_TOUCH);
@@ -3119,8 +3148,8 @@ impl Ahau {
         // What was touched while the write ran is not a press of the button: read and dropped.
         while { let n = call(touch, &[0], &mut r); n != ferros_sys::ERR && n >= 1 && r[0] != 0 } {}
         let inside = |(x0, y0, x1, y1): (usize, usize, usize, usize), x: i64, y: i64| (x0 as i64..x1 as i64).contains(&x) && (y0 as i64..y1 as i64).contains(&y);
-        // The contact that landed on the button.
-        let mut on: Option<u8> = None;
+        // The contact that landed on a button, and which (0 the button, 1 Later).
+        let mut on: Option<(u8, u8)> = None;
         loop {
             ferros_sys::pet();
             let n = call(touch, if waits { &[0, 1] } else { &[0] }, &mut r) as usize;
@@ -3131,24 +3160,35 @@ impl Ahau {
                 let rec = &r[1 + k * 12..1 + (k + 1) * 12];
                 let (id, phase, x, y) = (rec[0], rec[1], u16::from_le_bytes([rec[4], rec[5]]) as i64, u16::from_le_bytes([rec[6], rec[7]]) as i64);
                 k += 1;
-                let at = inside(self.button_at(), x, y);
+                let at = if inside(self.button_at(), x, y) { Some(0u8) } else if written && inside(self.later_at(), x, y) { Some(1) } else { None };
                 match (phase, on) {
-                    // A landing on the button with no other finger on it: lit.
-                    (0, None) if at => {
-                        on = Some(id);
-                        self.pressed.set(Some(0));
+                    // A landing on a button with no other finger on one: lit.
+                    (0, None) if at.is_some() => {
+                        on = at.map(|b| (id, b));
+                        self.pressed.set(at);
                         self.button();
                         self.show();
                     }
                     // Slid off: at rest again, and its lift does nothing.
-                    (1, Some(f)) if f == id && !at => {
+                    (1, Some((f, b))) if f == id && at != Some(b) => {
                         on = None;
                         self.pressed.set(None);
                         self.button();
                         self.show();
                     }
-                    // Let go on it: done.
-                    (2, Some(f)) if f == id => {
+                    // Let go on Restart: the kernel restarts into the update (SYS_UNLOCK op 28), and nothing returns; refused, said in the log and the buttons stay.
+                    (2, Some((f, 0))) if f == id && written => {
+                        on = None;
+                        self.pressed.set(None);
+                        self.button();
+                        self.show();
+                        console(self.grants, b"ahau: restart into the update asked by its button\n");
+                        if !ferros_sys::update::restart(unlock) {
+                            console(self.grants, b"ahau: the restart into the update was refused\n");
+                        }
+                    }
+                    // Let go on the other one (Later, or Done after a write that did not happen): the screen goes.
+                    (2, Some((f, _))) if f == id => {
                         self.pressed.set(None);
                         console(self.grants, b"ahau: the update's screen closed by its button\n");
                         return;

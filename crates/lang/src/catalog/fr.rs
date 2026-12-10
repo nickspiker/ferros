@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "écriture dans l'autre emplacement",
         Msg::UpdateWritten => "écrite : elle démarre au prochain redémarrage",
         Msg::UpdateRestart => "redémarrer dessus",
+        Msg::UpdateLater => "plus tard",
         Msg::UpdateNotInstalled => "non installée :",
         Msg::UpdateNote => "depuis get.ferros.org, signée avec la clé ferros ;\nl'appareil vérifie chaque octet, et l'emplacement actuel reste le recours",
         Msg::StartInto => "démarrer dans",

@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "diğer yuvaya yazılıyor",
         Msg::UpdateWritten => "yazıldı: bir sonraki yeniden başlatmada açılır",
         Msg::UpdateRestart => "onunla yeniden başlat",
+        Msg::UpdateLater => "sonra",
         Msg::UpdateNotInstalled => "kurulmadı:",
         Msg::UpdateNote => "get.ferros.org'dan, ferros anahtarıyla imzalı;\ncihaz her baytı denetler, şu an çalışan yuva yedek olarak kalır",
         Msg::StartInto => "açılış",

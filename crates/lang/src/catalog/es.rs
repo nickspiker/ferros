@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "escribiéndola en la otra ranura",
         Msg::UpdateWritten => "escrita: arranca en el próximo reinicio",
         Msg::UpdateRestart => "reiniciar con ella",
+        Msg::UpdateLater => "más tarde",
         Msg::UpdateNotInstalled => "no instalada:",
         Msg::UpdateNote => "de get.ferros.org, firmada con la clave de ferros;\nel dispositivo comprueba cada byte, y la ranura actual queda de respaldo",
         Msg::StartInto => "arrancar en",

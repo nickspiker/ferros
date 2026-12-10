@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "दूसरे स्लॉट में लिखा जा रहा है",
         Msg::UpdateWritten => "लिखा गया: यह अगले रीस्टार्ट पर शुरू होगा",
         Msg::UpdateRestart => "इसमें रीस्टार्ट करो",
+        Msg::UpdateLater => "बाद में",
         Msg::UpdateNotInstalled => "इंस्टॉल नहीं हुआ:",
         Msg::UpdateNote => "get.ferros.org से, ferros की कुंजी से हस्ताक्षरित;\nडिवाइस हर बाइट जाँचता है, और अभी चल रहा स्लॉट बैकअप रहता है",
         Msg::StartInto => "शुरू होने पर खोलो",

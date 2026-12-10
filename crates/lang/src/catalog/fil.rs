@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "isinusulat sa kabilang slot",
         Msg::UpdateWritten => "naisulat na: magsisimula ito sa susunod na restart",
         Msg::UpdateRestart => "i-restart dito",
+        Msg::UpdateLater => "mamaya",
         Msg::UpdateNotInstalled => "hindi na-install:",
         Msg::UpdateNote => "mula sa get.ferros.org, pirmado ng susi ng ferros;\nsinusuri ng device ang bawat byte, at ang slot na tumatakbo ngayon ang reserba",
         Msg::StartInto => "magsimula sa",

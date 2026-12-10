@@ -195,6 +195,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::UpdateWriting => "gravando no outro slot",
         Msg::UpdateWritten => "gravada: inicia no próximo reinício",
         Msg::UpdateRestart => "reiniciar nela",
+        Msg::UpdateLater => "depois",
         Msg::UpdateNotInstalled => "não instalada:",
         Msg::UpdateNote => "de get.ferros.org, assinada com a chave do ferros;\no dispositivo verifica cada byte, e o slot atual fica de reserva",
         Msg::StartInto => "iniciar em",

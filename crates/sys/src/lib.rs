@@ -4264,7 +4264,7 @@ pub mod update {
         svc(nr::UNLOCK, cap, 27, 0, 0, 0) == 0
     }
 
-    /// Op 28 (the Settings right, a person present): the restart into a written update; false when none is written.
+    /// Op 28 (the Settings right with a person present, or the attest screen's unlock right): the restart into a written update; false when none is written.
     pub fn restart(settings: u64) -> bool {
         svc(nr::UNLOCK, settings, 28, 0, 0, 0) == 0
     }

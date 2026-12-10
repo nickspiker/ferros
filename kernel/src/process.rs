@@ -6287,10 +6287,11 @@ fn update_syscall(p: &Process, f: &Frame) -> u64 {
                 ERR
             }
         }
-        28 if settings && !p.kist => {
-            let present = unsafe { UNLOCK }.is_some_and(|u| u(0, None).is_ok_and(|s| s & 1 == 1));
+        // The attest screen too (owner, 2026-12-10: "restart and later" at the end of the update it just had approved), whoever is present: its button is on the glass only at the end of a write the handle approved, and a restart is no more than the power key gives anyone holding the device.
+        28 if (settings || unlock_right) && !p.kist => {
+            let present = unlock_right || unsafe { UNLOCK }.is_some_and(|u| u(0, None).is_ok_and(|s| s & 1 == 1));
             if present && crate::update::restart() {
-                crate::flashlog::line("update: the person asked to restart into the update (the Settings page)");
+                crate::flashlog::line(if unlock_right { "update: the person asked to restart into the update (the attest screen)" } else { "update: the person asked to restart into the update (the Settings page)" });
                 0
             } else {
                 ERR

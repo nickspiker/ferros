@@ -334,6 +334,8 @@ messages! {
     UpdateWritten,
     /// The button once written: the restart into it.
     UpdateRestart,
+    /// The attest screen's other button once written (owner, 2026-12-10: "restart and later"): the screen goes and the update starts at the next restart.
+    UpdateLater,
     /// A refusal's heading; the kernel's own words follow it.
     UpdateNotInstalled,
     /// Two lines in the guide's voice: where it comes from, what is checked, the fallback.
