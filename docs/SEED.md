@@ -315,14 +315,14 @@ Seed:
 ## As built
 
 Built 2026-12-10. **Every step below ran on husky the same day** ("Measured on husky" below): the seed, started from fastboot, read a signed kernel out of a vault on the ferros partition and started it, and that kernel came up whole (its own vault open, the kists running).
-That run was with the MMU off. **The seed's own map, built after it the same day, has not run on a device** ("The seed's own map" below).
+That run was with the MMU off. The seed's own map, the try-once mark's write and the labelled signatures, built after it the same day, ran on husky that afternoon ("Measured on husky, with the map on" below).
 
 ### What runs
 
 ```
 seed/src/main.rs       the entry stub, the self-check, the order of the boot, the jump
 seed/src/cold.rs       the flash, cold: the S2MPU fence, the DMA register, VCC, the link, the GPT
-seed/src/map.rs        the seed's own identity map, the caches on, and all of it put back at the jump (not run on a device)
+seed/src/map.rs        the seed's own identity map, the caches on, and all of it put back at the jump
 seed/src/log.rs        lines into the pstore ring, the stage word
 seed/src/board.rs      every board value, one file
 crates/seedcore        the reader: root ring, spine, kernels, furrows (no allocator, host-tested)
@@ -404,12 +404,24 @@ The seed was started from fastboot (`fastboot boot`), on the unlocked Pro, with 
 - The kernel the seed started logged one stall at its boot: core A#8 silent 510 ms, interrupts masked. Not looked into, and not compared with a boot from the bootloader.
 - With no vault on the partition the seed halts as built: stage G#F3, NO KERNEL TO START.
 
+### Measured on husky, with the map on, 2026-12-10
+
+The same start (`fastboot boot` of the signed partition image), the seed at forge after its map, the try-once mark and the labels, signed with a bring-up key, the vault image made by `ferros-onevault-image` with one unproven kernel.
+
+- **ferros answers on USB 16 s after `fastboot boot`**, as it does when the bootloader starts the kernel itself.
+- **The seed takes 0.88 s from its first stage to the jump**: the map on 20 ms in, the self-check under 1 ms more, the flash 47 ms, the kernel found, read and verified in 0.82 s (it was 40.5 s with the MMU off), the try-once write inside that.
+- **The first build of the map's jump went to the wrong address**: an undefined instruction at G#8071_0D00, the end of the kernel's bytes. The block walked the cache lines in an operand that held the load address, the compiler had put the jump's target in the same register, and so the jump went where the walk ended. The walks now count in registers of their own and every operand is a named register (map.rs `off_and_jump`).
+- **The try-once mark is written**: "this kernel is unproven and untried: marked tried, root entry G#1" on the first boot, and on the next boot of the same vault "a boot before this one tried kernel E645E197686DDBF3", the lone kernel started again as built.
+- **No SError waits with the map on.** The one the MMU-off runs always found after `full_init`'s device-init step did not come in two runs. So what answered with an error is something the driver does only where memory is not mapped as memory; not found further.
+- **The seed's lines are read from the pstore ring** when the kernel it started is the one asked (`ferros-bridge read G#FD3FF000 10000`): no bootloader has run in between to start the ring anew.
+- The stall at the kernel's boot (core A#8 silent about 510 ms, interrupts masked) is the kernel's own: the bootloader's start of the same kernel without the hv logs it too, and the development gate's boots do not.
+
 ### Where the text above departs from what is built
 
 - "Runs in EL1, caches off": on husky with pKVM disabled the image is entered at EL2, and there the seed runs under its own map with the MMU and both caches on, all put back before the jump ("The seed's own map" below). At EL1 it makes no map and changes nothing, and no path enters it at EL1 today.
 - "Splash framebuffer at G#E1000000" and every "display" line: nothing is drawn.
 - Execution Flow steps 5 and 6: the signature is checked first, then the bytes are read once, straight into the load address, with no staging copy.
-- Step 7, the try-once mark: built 2026-12-10 after the run above, host-tested, its write not run on a device ("The try-once mark" below).
+- Step 7, the try-once mark: built 2026-12-10 after the run above, host-tested, and its write ran on husky the same day ("The try-once mark" below).
 - A seed built with an all-zero key and signature checks no signature, its own or a kernel's, and says so in its first line. `ferros-mkimg seed` puts the key and the signature in.
 
 ### The seed's own map
@@ -495,7 +507,7 @@ ferros-mkimg seed <seed.elf> --key <secret> -o seed.img
 
 ### The try-once mark
 
-Built 2026-12-10 (owner: "add the try once mark"). Host-tested against the engine; **the write has not run on a device.** The record and its rules: RING.md "Root entry format"; the choices left for the owner to confirm: ONE-VAULT.md "The try-once mark, as built".
+Built 2026-12-10 (owner: "add the try once mark"). Host-tested against the engine, and the write ran on husky the same day ("Measured on husky, with the map on"). The record and its rules: RING.md "Root entry format"; the choices left for the owner to confirm: ONE-VAULT.md "The try-once mark, as built".
 
 - The reader takes the mark from the root entry it already read: `tried` equal to the active kernel's hash is "tried".
 - For an unproven active kernel that is not named, after the kernel is whole and verified in the load address, the reader makes the next root entry from the newest one's own bytes (crates/seedcore mark.rs `marked`: no allocator, no VSF encoder but a name, an unsigned and a 32-byte hash) and writes it (`record`): the page its generation names, erased first where it begins an erase block (on the Pro's smallest geometry every page does), half 0 then half 1, each write flushed, read back, compared, tried twice.

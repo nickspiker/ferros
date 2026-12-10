@@ -406,8 +406,8 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
     let found = if map::fits(el) { Some(map::on()) } else { None };
     stage(0x11);
     match &found {
-        Some(f) => line(&[&"ferros seed: entered at EL", &Hex(el), &", SCTLR as found ", &Hex(f.sctlr), &", device tree at ", &Hex(dtb as u64), &"; its own map is on, MMU and caches"]),
-        None => line(&[&"ferros seed: entered at EL", &Hex(el), &", device tree at ", &Hex(dtb as u64), &"; NO MAP OF ITS OWN HERE: MMU off, data uncached, slow"]),
+        Some(f) => line(&[&"ferros seed: entered at EL ", &Hex(el), &", SCTLR as found ", &Hex(f.sctlr), &", device tree at ", &Hex(dtb as u64), &"; its own map is on, MMU and caches"]),
+        None => line(&[&"ferros seed: entered at EL ", &Hex(el), &", device tree at ", &Hex(dtb as u64), &"; NO MAP OF ITS OWN HERE: MMU off, data uncached, slow"]),
     }
 
     // ---- 1: the seed's own integrity, before anything writes .data ----
