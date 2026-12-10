@@ -540,7 +540,7 @@ pub fn scene_end(deck: bool) {
 /// The square each bound puck had on the glass at the last flip (its `seq`): what `quick` compares a new one with.
 static mut FLIPPED: [u32; N] = [0; N];
 
-/// Whether a flip is owed now rather than at the next 10 Hz one (owner, 2026-12-09: "when the finger is down, it should run at 120, not 10"): a puck on the glass with a finger on it, or in motion a finger started (`call::MOVING`), has a square newer than the one the last flip showed. Without it a dragged puck's squares waited for the dither's 10 Hz flip, whatever its own rate (the calendar at about 12 frames a second under a finger).
+/// Whether a flip is owed now rather than at the next 10 Hz one (owner, 2026-12-09: "when the finger is down, it should run at 120, not 10"): a puck on the glass has a square newer than the one the last flip showed, and either the GPU composes its circle (docs/PUCK-LAYERS.md "The four phases": a puck's rate is its own flips', each shown at the next panel frame, its cost one job over its circle) or, on the CPU's path, a finger is on it or it is in motion a finger started (`call::MOVING`), where each flip costs a box redrawn on the CPU and the rest wait for the 10 Hz one. Without it a dragged puck's squares waited for the dither's 10 Hz flip, whatever its own rate (the calendar at about 12 frames a second under a finger).
 pub fn quick() -> bool {
     let bound = unsafe { &*(&raw const BOUND) };
     let seen = unsafe { &*(&raw const SEEN) };
@@ -552,7 +552,7 @@ pub fn quick() -> bool {
             continue;
         }
         if let Some(e) = es.iter().find(|e| e.id == bound[j]) {
-            any |= (e.finger || e.moving) && e.cur.is_some() && e.seq != flipped[j];
+            any |= (is_arrow(j) || e.finger || e.moving) && e.cur.is_some() && e.seq != flipped[j];
         }
     }
     unlock();
