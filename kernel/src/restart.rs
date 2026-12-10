@@ -35,6 +35,9 @@ fn kept_hv() -> Option<(usize, usize)> {
 static KEPT: AtomicUsize = AtomicUsize::new(0);
 static KEPT_IMAGE: AtomicUsize = AtomicUsize::new(0);
 static KEPT_TREE: AtomicUsize = AtomicUsize::new(0);
+/// Where the kept device tree and bootconfig end in the copy, and their BLAKE3 as `adopt` found them (`whole` takes it again before a restart).
+static KEPT_END: AtomicUsize = AtomicUsize::new(0);
+static KEPT_HASH: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// The restarts this power-on has taken from the kept copy when this boot is one of them, else `u64::MAX`.
 static WARM: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Why nothing is kept, for the boot's line in the log (`said`).
@@ -105,7 +108,7 @@ pub fn early(x0: u64) -> bool {
 /// The kept copy made (a bootloader's boot) or taken up again (the kernel's own restart), then sealed read-only; the device tree's address in it for the boot's readers, None when nothing is kept (`said` has why).
 /// Once, from main.rs at the board's read, where the bootloader's tree was copied into cached memory before: the same one pass over it, now into the kept copy, and the image beside it (about 2 MiB of cached copy).
 /// Before the heap's second region joins the heap (main.rs `heap2_join`, from the service loop), so nothing else has the memory.
-/// No line of it is discarded first as the heap's part is (cachemap `heap2_prepare`): every byte read from the copy was written thru the same map before, and nothing reads it from DRAM until the hand-over has cleaned the whole window there.
+/// No line of it is discarded first as the heap's part is (cachemap `heap2_prepare`): on a bootloader's boot every byte read from the copy was written thru the same map before, on the kernel's own restart the kernel before cleaned and discarded the whole window's lines at its hand-over (cachemap `off_for_handover`) so the map reads DRAM, and nothing reads it from DRAM until the next hand-over has cleaned the window again.
 pub fn keep(x0: u64, cached: bool) -> Option<u64> {
     let b = base();
     if warm().is_some() {
@@ -220,8 +223,22 @@ pub fn keep(x0: u64, cached: bool) -> Option<u64> {
 fn adopt(l: &keep::Layout) {
     KEPT_IMAGE.store(l.image_len, Ordering::Release);
     KEPT_TREE.store(l.tree, Ordering::Release);
+    KEPT_END.store(l.bootconfig + l.bootconfig_len, Ordering::Release);
+    for (k, w) in tail_hash().iter().enumerate() {
+        KEPT_HASH[k].store(*w, Ordering::Release);
+    }
     KEPT.store(l.total, Ordering::Release);
     crate::cachemap::seal(base(), base() + l.total, true);
+}
+
+/// BLAKE3 of the kept device tree and bootconfig, from the tree's first byte to the bootconfig's last (the page padding between them too), as four words.
+/// The next boot reads its slot, its board and the modem's hand-over out of these, and nothing else the kernel holds says what they were.
+fn tail_hash() -> [u64; 4] {
+    let (from, to) = (base() + KEPT_TREE.load(Ordering::Acquire), base() + KEPT_END.load(Ordering::Acquire));
+    // SAFETY: inside the kept copy, the kernel's own mapped memory, at the lengths `adopt` took from the layout.
+    let h = blake3::hash(unsafe { core::slice::from_raw_parts(from as *const u8, to - from) });
+    let b = h.as_bytes();
+    core::array::from_fn(|k| u64::from_le_bytes(core::array::from_fn(|j| b[8 * k + j])))
 }
 
 /// This boot's line for the kept log (main.rs, once the flash log is up): whether it is the kernel's own restart, and what it keeps for the next.
@@ -235,20 +252,20 @@ pub fn said() -> alloc::string::String {
         (n, _) => alloc::format!("the kernel keeps A#{n} bytes at G#{:X} for a restart with no bootloader (image A#{}, sealed read-only)", base(), KEPT_IMAGE.load(Ordering::Acquire)),
     };
     match warm() {
-        Some(g) => alloc::format!("restart: this boot is ferros's own restart from the kernel's kept copy, no bootloader: restart A#{g} of this power-on; {keeps}"),
+        Some(g) => alloc::format!("restart: this boot is ferros's own restart from the kernel's kept copy, no bootloader: restart A#{g} of this power-on, A#{} us from the kernel before's last watchdog pet to this one's first; {keeps}", crate::platform::HANDOVER_GAP_US.load(Ordering::Relaxed)),
         None => alloc::format!("restart: {keeps}"),
     }
 }
 
 /// Whether the kept copy still is what the kernel runs: its text and read-only data byte for byte the running ones, its data the values `_entry` kept, and its record the lengths adopted.
-/// A plain compare, no hash: about 2 MiB of cached reads.
+/// The image by a plain compare, about 2 MiB of cached reads; the device tree and bootconfig, which have no second copy to compare with, by their BLAKE3 against the one `adopt` took.
 fn whole() -> bool {
     let (s, ds, de, snap) = (&raw const _start as usize, &raw const __data_start as usize, &raw const __data_end as usize, &raw const __data_snap as usize);
     let image = base() + keep::PAGE;
     let rec = record();
     // SAFETY: both sides of each compare are the kernel's own mapped memory at the lengths the linker gives.
     let same = |a: usize, b: usize, n: usize| unsafe { core::slice::from_raw_parts(a as *const u8, n) == core::slice::from_raw_parts(b as *const u8, n) };
-    rec[keep::W_MAGIC] == keep::MAGIC && rec[keep::W_IMAGE] as usize == KEPT_IMAGE.load(Ordering::Acquire) && KEPT_IMAGE.load(Ordering::Acquire) == de - s && rec[keep::W_ARMED] == 0 && same(s, image, ds - s) && same(snap, image + (ds - s), de - ds)
+    rec[keep::W_MAGIC] == keep::MAGIC && rec[keep::W_IMAGE] as usize == KEPT_IMAGE.load(Ordering::Acquire) && KEPT_IMAGE.load(Ordering::Acquire) == de - s && rec[keep::W_ARMED] == 0 && same(s, image, ds - s) && same(snap, image + (ds - s), de - ds) && tail_hash().iter().zip(&KEPT_HASH).all(|(now, then)| *now == then.load(Ordering::Acquire))
 }
 
 /// Why a restart may not start from the kernel's own kept copy and goes thru the bootloader instead; None when it may.
@@ -263,6 +280,10 @@ pub fn refusal() -> Option<&'static str> {
     }
     if crate::proving::proving() {
         return Some("this slot is still proving itself");
+    }
+    // A boot that has not shown what a new slot must show (the GPU ran a job, a frame reached the panel, the attest screen's process is up) may be one nobody can use; a restart from the copy would lead to the same boot again, where the bootloader's is a full power-on of every block.
+    if crate::proving::proofs() & ferros_kist::proving::ALL != ferros_kist::proving::ALL {
+        return Some("this boot has not yet run a GPU job, put a frame on the panel and started the attest screen");
     }
     if crate::slot::SWITCHED.load(Ordering::Acquire) || crate::update::in_the_slot() {
         return Some("an update or a slot switch was written this session");

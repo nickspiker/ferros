@@ -1891,7 +1891,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     if link_up {
         // In the ferros partition (1 GiB in, ufs_device::locate), on both boards. Never akita's `klog` again (2026-11-06): that partition is the bootloader's, its first block ABL's own record, which the flash log's header overwrote at every boot; ABL then booted without its persistent record ("unable to get a real pram"), left the display down, and every ferros boot died before its gate, a power cycle not helping. `klog` was put back from the morning's backup.
         let ok = flashlog::init();
-        flashlog::line(&alloc::format!("boot cold, flash log init {ok}"));
+        flashlog::line(&alloc::format!("boot {}, flash log init {ok}", if restart::warm().is_some() { "from the kernel's kept copy" } else { "cold" }));
         // The UFS inline crypto block as this boot finds it (cold_ufs.rs `crypto_line`: two reads, nothing written).
         flashlog::line(&cold_ufs::crypto_line());
         // The gate's one-shot words as this boot finds them (ferros_hv gate.rs: FERROS_ONCE, RECOVERY_ONCE, ANDROID_ONCE at G#FD60_0FE8, F0, F8), which the hv's gate clears before it starts ferros: anything but zeros here says a clear did not hold (the 8a, 2026-11-21).

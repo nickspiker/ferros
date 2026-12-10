@@ -13,6 +13,10 @@ fn main() {
         "kernel/aarch64.ld"
     };
     println!("cargo:rustc-link-arg=-T{}", ld);
+    // A section the Pixel script does not name stops the link: one the linker placed past `__data_end` by itself would be loaded by the bootloader and left out of the copy the kernel keeps of its own image (restart.rs `keep`), so a restart from the copy would run without it.
+    if pixel8 && !shim {
+        println!("cargo:rustc-link-arg=--orphan-handling=error");
+    }
     if shim {
         println!("cargo:rustc-cfg=shim_handoff");
     }

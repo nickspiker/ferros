@@ -73,6 +73,12 @@ SECTIONS
     . = . + 0x80000;
     __stack_top = .;
 
+    /* The linker's own tables and the debugger's sections, named so that any section this script does not place stops the link (build.rs, --orphan-handling=error). None of these is loaded. */
+    .symtab 0 : { *(.symtab) }
+    .strtab 0 : { *(.strtab) }
+    .shstrtab 0 : { *(.shstrtab) }
+    .debug 0 : { *(.debug*) }
+
     /DISCARD/ : {
         *(.comment)
         *(.note*)

@@ -66,6 +66,11 @@ fn restartable() -> bool {
     rules::fallback(OTHER.load(Ordering::Acquire)) && rules::within(from, crate::flashlog::boot(), crate::slot::UPDATE_RETRIES)
 }
 
+/// The proofs this boot has been given, a bit each, armed or not (restart.rs `refusal`).
+pub fn proofs() -> u8 {
+    PROOFS.load(Ordering::Acquire)
+}
+
 /// Whether this boot's slot is still proving itself.
 pub fn proving() -> bool {
     ARMED.load(Ordering::Acquire) && !DONE.load(Ordering::Acquire)

@@ -273,7 +273,7 @@ pub fn arm_safety() {
     let now = cntpct();
     unsafe {
         let kind = read_volatile((HANDOVER_STAMP + 8) as *const u64);
-        if kind == b'J' as u64 || kind == b'R' as u64 {
+        if kind == b'J' as u64 || kind == b'R' as u64 || kind == b'X' as u64 {
             let stamp = read_volatile(HANDOVER_STAMP as *const u64);
             HANDOVER_GAP_US.store(now.wrapping_sub(stamp) * 1_000_000 / cntfrq(), core::sync::atomic::Ordering::Relaxed);
             HANDOVER_KIND.store(kind, core::sync::atomic::Ordering::Relaxed);
@@ -306,7 +306,7 @@ pub static PET_GAP_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 pub static PET_GAP_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static PETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Where a hand-over leaves its last pet for the next kernel, which no running code can pet through: the hv's re-arm at the jump ('J') and a reload's hand-off to the copy stub ('R'). The counter at G#2C0, the kind at G#2C8; the next kernel's arm_safety turns them into WDT_HANDOVER_US and clears the kind.
+/// Where a hand-over leaves its last pet for the next kernel, which no running code can pet through: the hv's re-arm at the jump ('J'), a reload's hand-off to the copy stub ('R') and the kernel's restart from its kept copy ('X', restart.rs). The counter at G#2C0, the kind at G#2C8; the next kernel's arm_safety turns them into WDT_HANDOVER_US and clears the kind.
 pub const HANDOVER_STAMP: usize = RAMOOPS_RESULT + 0x2C0;
 /// The last hand-over's gap in microseconds and its kind (0 none), from arm_safety.
 pub static HANDOVER_GAP_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
