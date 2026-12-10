@@ -19,6 +19,7 @@ members = [
     "crates/heap",
     "crates/pieces",
     "crates/seedcore",
+    "crates/onevault",
     "seed",
     "tools/mkimg",
     "tools/onevault-image",

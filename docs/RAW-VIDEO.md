@@ -50,7 +50,7 @@ Everything the code writes there, by the code that places it (partition-relative
 The kernel bounds every SYS_BLOCK call to its window and every window to the partition; no other branch adds a window (searched every remote branch); the hv never writes UFS (its firewall only reads Android's commands); ferros_hal ring.rs's absolute LBAs (an old M1-era layout) have no caller on husky.
 One stray found: shim.rs writes and restores absolute LBA A#30000000 (partition block A#1118080, inside the vault process's window) in `FERROS_SHIM_HANDOFF` builds only; harmless while nobody builds that, but it should move.
 
-The measurements below wrote only to a development window, `rawbench` (process.rs `WINDOWS`, development builds only): 2^23 blocks from 2^23 in, 32 GiB to 64 GiB, inside the free stretch on both boards (akita's partition is 77.7 GiB).
+The measurements below wrote only to a development window, `rawbench` (process.rs `WINDOWS`, development builds only): 2^23 blocks from 2^23 in, 32 GiB to 64 GiB, inside the free stretch on both boards (akita's partition is 77.7 GiB). That window was removed on 2026-12-10, with SYS_BLOCK's op bit 2: it lay over the partition's middle, where the one vault's second half begins (docs/ONE-VAULT.md); std/rawbench's flash jobs have no window until one is given back. The `clips` window was cut the same day from 48 GiB to 12 GiB (24 GiB to 36 GiB in) for the same reason.
 Its blocks now hold the bench's patterns; nothing reads them.
 
 ### The link and the device

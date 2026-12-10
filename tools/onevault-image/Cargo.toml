@@ -19,6 +19,8 @@ manifestus = { path = "../../../manifestus" }
 vsf = { path = "../../../vsf" }
 # The seed's own reader: the halving, the geometry, and the read back that says what the seed would start.
 ferros_seedcore = { path = "../../crates/seedcore" }
+# The older layout's regions: the one table of them, shared with the kernel's guard.
+ferros_onevault = { path = "../../crates/onevault" }
 # The sparse image's writer and reader, the ones the installer sends super with (superimg.rs). No features: no USB.
 ferros-flash = { path = "../flash", default-features = false }
 blake3 = "1"

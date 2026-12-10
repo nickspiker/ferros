@@ -101,6 +101,7 @@ mod partfs;
 mod flashlog;
 #[cfg(feature = "pixel8")]
 mod kvault;
+mod onevault;
 #[cfg(feature = "pixel8")]
 mod modem;
 // The PCIe links' guard: an access that never comes back ended by its link going down, and the links crowbarred at a reload or a jump (pcie_guard.rs, WIFI.md).
@@ -1936,6 +1937,10 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
             Ok(eagle) => alloc::format!("wall clock read before the vault opens: Eagle second A#{eagle}"),
             Err(e) => alloc::format!("wall clock NOT read before the vault opens (G#{e:X}): its commits are stamped 0, the Eagle epoch, until the service reads it"),
         });
+    }
+    // The one vault (docs/ONE-VAULT.md, the first stage of the move, 2026-12-10): opened if the partition holds one, a line on what it holds and on where this kernel stands in it; no vault is made, and the older regions below are as they were (onevault.rs).
+    if link_up {
+        onevault::boot();
     }
     // akita too since 2026-11-06: its ira's sources read alike across eight boots (`diag "ira sources"`), its ira under its own context (ira.rs), its vault in its own ferros partition (ufs_device::locate; refused without one). Not with no link: the ira's sources include a read of the flash (devinfo), which could then wait past the cluster watchdog.
     let (probe, mut store) = if board::akita() && !link_up { (vault_boot::VaultProbe::none(), None) } else { vault_boot::vault_probe(link_up) };

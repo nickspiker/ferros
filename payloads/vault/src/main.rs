@@ -96,7 +96,8 @@ const EOP_DROP_ORPHAN: u8 = 9;
 const LIST_ROW: usize = 8 + 8 + 8 + 1 + 8 + 32;
 /// Grant slot 5: the `clips` block window, the extents' area (process.rs WINDOWS; a kernel from before grants none, and every extent op is refused).
 const S_CLIPS: u64 = 5;
-/// The area's blocks: process.rs CLIPS_BLOCKS (48 GiB); the kernel bounds every call to the window whatever this says.
+/// The area's blocks as the extent table was first made over them (48 GiB); the kernel bounds every call to its window whatever this says.
+/// The kernel's window is 12 GiB since 2026-12-10 (process.rs CLIPS_BLOCKS: cut to end below the partition's middle, docs/ONE-VAULT.md), so an extent the table places past that is refused there. This number stays until the owner sets the area's size: the engine refuses a table recorded over another area size.
 const CLIPS_AREA: u64 = 12 << 20;
 /// The largest extent transfer (process.rs EXTENT_MAX): one UFS command.
 const EXTENT_MAX: usize = 1 << 20;

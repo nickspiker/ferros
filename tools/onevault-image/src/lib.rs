@@ -317,29 +317,9 @@ pub fn images(partition_blocks: u64, runs: &[Run], max: usize) -> Result<Vec<Vec
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the older layout
 
-/// A region of the partition the layout before the one vault uses, in blocks from the partition's first block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Region {
-    pub name: &'static str,
-    pub first: u64,
-    pub blocks: u64,
-    /// Whether today's development kernel writes it: an image that writes inside such a region is refused without `--force`.
-    pub written_today: bool,
-    /// Where the kernel places it.
-    pub source: &'static str,
-}
-
-/// The older layout, as the kernel's code places it today (docs/ONE-VAULT.md section 0; kernel/src/process.rs's comment over `WINDOWS` lists the same).
-/// A test holds every number here to the constant's text in the kernel's source.
-pub const OLD_LAYOUT: &[Region] = &[
-    Region { name: "the old ferros_vault file", first: 0, blocks: 1 << 8, written_today: false, source: "kernel/src/shim.rs: only a Linux handoff build opens it, thru UfsDevice::ferros_windowed; the kernel's store has been kvault.rs since 2026-10-20" },
-    Region { name: "the old text log", first: 1 << 18, blocks: 1 << 14, written_today: true, source: "kernel/src/flashlog.rs OLD_OFFSET, OLD_BLOCKS: read for the converter, then erased" },
-    Region { name: "the flash log's ring, two copies", first: (1 << 18) + (1 << 14), blocks: 2 << 14, written_today: true, source: "kernel/src/flashlog.rs OFFSET, HALF" },
-    Region { name: "the kernel's own vault, two regions", first: 1 << 19, blocks: 2 << 16, written_today: true, source: "kernel/src/kvault.rs MIRROR_OFFSET, REGION_BLOCKS" },
-    Region { name: "the vault process's window", first: 1 << 20, blocks: 1 << 22, written_today: true, source: "kernel/src/process.rs WINDOWS `vault`" },
-    Region { name: "the clips window (RAW video extents)", first: 6 << 20, blocks: 12 << 20, written_today: true, source: "kernel/src/process.rs CLIPS_OFFSET, CLIPS_BLOCKS" },
-    Region { name: "the rawbench window (development builds)", first: 18 << 20, blocks: 1 << 23, written_today: true, source: "kernel/src/process.rs RAWBENCH_OFFSET" },
-];
+/// The older layout's regions: the one table of them, which the kernel's own guard refuses one-vault writes by (crates/onevault).
+/// The test here that holds every number to the constant's text in the kernel's source is tests/accept.rs `the_older_layout_is_the_kernels`.
+pub use ferros_onevault::{Region, OLD_LAYOUT};
 
 /// A written run that lies in part or whole inside a region of the older layout: the blocks the two share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

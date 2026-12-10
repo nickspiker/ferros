@@ -5,6 +5,7 @@
 //! - **A failure** is an event too: one of those says its proof failed, or ends by itself (an exit, a panic, a fault; never a kill from outside) before it gave its proof (`ended`, from process.rs `end_process`).
 //! - **The service loop** (`step`) acts on them, woken by the event, never a timer: every proof in, the slot is marked (slot.rs `mark_proven`) and a pending update settled (update.rs `proved`, system.rs `drop_after_update`); a failure with a proven slot to fall back to, the reason goes to the flash log (outside the vault, shared by both slots, so the boot after the fallback holds it) and the device restarts at once; a failure with none, it is said and the device stays up.
 //! - **Never armed** on a slot an earlier boot marked, on the plain names, after a jump, a reload or a handoff: those boots are as they were. A marked slot is never unmarked and never restarted by this.
+//! - **The one vault's kernel** (2026-12-10, docs/ONE-VAULT.md): when the running image is the active kernel of the one vault and stands unproven there, the same proofs, all in, mark it proven in the vault (onevault.rs `prove`, the engine's `prove_kernel`), armed or not: the seed starts an unproven kernel once and passes it over after, so this is what lets it start again.
 //! - **No deadline:** a boot where nothing reports and nothing ends stays up, unmarked (docs/BOOT.md has what that leaves and the choices put to the owner).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -90,9 +91,14 @@ fn fail(what: u8, ended: bool, detail: u64) {
 pub fn report(what: u8, ok: bool, detail: u64) {
     let bit = 1u8 << what;
     if ok {
-        if PROOFS.fetch_or(bit, Ordering::AcqRel) & bit == 0 && proving() {
-            crate::flashlog::line(&alloc::format!("proving: {}: {}", name(what), rules::WORDS[what as usize]));
-            unsafe { core::arch::asm!("sev") };
+        if PROOFS.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+            if proving() {
+                crate::flashlog::line(&alloc::format!("proving: {}: {}", name(what), rules::WORDS[what as usize]));
+            }
+            // The service loop woken for `step` when either waits on the proofs: the boot slot's mark, or the one vault's.
+            if proving() || crate::onevault::owes() {
+                unsafe { core::arch::asm!("sev") };
+            }
         }
         return;
     }
@@ -116,6 +122,10 @@ pub fn ended(who: &[u8], kist: bool, value: u64) {
 
 /// The service loop's pass (service.rs, off the kernel lock): the decision (ferros_kist::proving `decide`) on what has come in, and its act.
 pub fn step(store: &mut Option<crate::vault_boot::ShimStore>) {
+    // The one vault's active kernel proves itself by the same proofs, whether or not the boot slot is proving itself: a boot the seed started runs from a slot marked long ago (onevault.rs `prove`, once a boot, and only when the running image is that kernel).
+    if PROOFS.load(Ordering::Acquire) & rules::ALL == rules::ALL {
+        crate::onevault::prove();
+    }
     if !proving() {
         return;
     }

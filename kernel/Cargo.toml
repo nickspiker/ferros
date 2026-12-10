@@ -31,6 +31,8 @@ sha2 = { version = "0.10", default-features = false }
 ferros_vault = { path = "../crates/vault", default-features = false }
 # The storage engine (the owner's, shared with Photon and the rest of the stack): mirrored 4 KiB blocks, generation ring, plow-managed tract, COW HAMT. no_std core; the kernel backs its BlockDev with UFS (kvault.rs).
 manifestus = { path = "../../manifestus", default-features = false }
+# The one vault as the kernel holds it (docs/ONE-VAULT.md): the halves as the engine's devices, the guard on the older regions, the running kernel's standing. Host-tested there.
+ferros_onevault = { path = "../crates/onevault" }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 ferros_ledger = { path = "../crates/ledger", features = ["ring"] }
 ferros_cable = { path = "../crates/cable", features = ["alloc"] }

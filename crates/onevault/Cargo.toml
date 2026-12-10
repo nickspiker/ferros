@@ -1,0 +1,22 @@
+[package]
+name = "ferros_onevault"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "The kernel's hold of the one vault (docs/ONE-VAULT.md): the two halves of the ferros partition as the engine's devices, the older layout's regions a one-vault write must stay out of, whether a partition holds a one vault at all, and whether the running kernel is the one the vault calls active. no_std + alloc, with nothing of the device in it: the kernel gives it the flash (kernel/src/onevault.rs) and the host tests give it an image the engine made."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The engine opens the vault and marks the kernel proven: nothing here decodes or encodes one of its blocks.
+manifestus = { path = "../../../manifestus", default-features = false }
+# The seed's own reader: the halving, the root ring's geometry, and the read that says whether a one vault is there before the engine is given the partition.
+ferros_seedcore = { path = "../seedcore" }
+# The running kernel's hash, as ferros-mkimg sign-kernel takes it. Pure Rust, as everything bare-metal here has it.
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+
+[dev-dependencies]
+# The tests' vaults are made by the tool that makes the device's (its library), flashed images and all.
+ferros-onevault-image = { path = "../../tools/onevault-image" }
+ed25519-compact = "2"

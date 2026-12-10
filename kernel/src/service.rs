@@ -5404,7 +5404,7 @@ pub fn run(mut b: Boot) -> ! {
                         }
                     }
                     match crate::slot::words() {
-                        Some([a, b]) => resp.extend_from_slice(alloc::format!("slot a G#{a:04X}  slot b G#{b:04X}\n{}\n", crate::proving::words()).as_bytes()),
+                        Some([a, b]) => resp.extend_from_slice(alloc::format!("slot a G#{a:04X}  slot b G#{b:04X}\n{}\n{}\n", crate::proving::words(), crate::onevault::words()).as_bytes()),
                         None => resp.extend_from_slice(b"devinfo not readable\n"),
                     }
                     queue_pt_response(&mut pt_out_data, &resp);

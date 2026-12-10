@@ -516,7 +516,7 @@ Built 2026-12-10 (owner: "add the try once mark"). Host-tested against the engin
 - With the smallest geometry the seed writes, at most, one zero page and one entry to page 0 or 1 of each half: four block writes, four flushes, four reads back.
 - The lines: "marked tried, root entry G#..." when it is written; "a boot before this one tried kernel ..." when the root entry carries one; "THE TRY-ONCE MARK COULD NOT BE WRITTEN" when half 0 refuses (the kernel before is then started when there is one).
 - No stage of its own (the stage times' words are full): the write is inside stage 3 to stage 4.
-- **Nothing on a device proves a kernel yet** (the kernel does not open the one vault), so on a device an unproven kernel with one before it is started once and then passed over at every boot, until it is activated again (`ferros-onevault-image make` anew). A vault with one kernel starts it at every boot.
+- **The kernel proves itself, built 2026-12-10 and not yet run on a device** (ONE-VAULT.md "The kernel opens the one vault, as built"): a kernel that finds its own image is the vault's active one, unproven, marks it proven with the engine's `prove_kernel` once the boot's three proofs are in. A kernel from before that build proves nothing: an unproven kernel with one before it is started once and then passed over at every boot, until it is activated again (`ferros-onevault-image make` anew). A vault with one kernel starts it at every boot.
 
 ### Unproven on a device
 
@@ -576,11 +576,10 @@ bytes G#40000000 to G#44000000       the old text log (kernel/src/flashlog.rs OL
 bytes G#44000000 to G#4C000000       the flash log's ring, two copies (flashlog.rs OFFSET, HALF)
 bytes G#80000000 to G#A0000000       the kernel's own vault, two regions (kernel/src/kvault.rs MIRROR_OFFSET, REGION_BLOCKS)
 bytes G#100000000 to G#500000000     the vault process's window (kernel/src/process.rs WINDOWS `vault`)
-bytes G#600000000 to G#1200000000    the clips window (process.rs CLIPS_OFFSET, CLIPS_BLOCKS)
-bytes G#1200000000 to G#1A00000000   the rawbench window, development builds (process.rs RAWBENCH_OFFSET)
+bytes G#600000000 to G#900000000     the clips window (process.rs CLIPS_OFFSET, CLIPS_BLOCKS)
 ```
 
-Half 0's blocks lie in the old ferros_vault file's place and nowhere else. **Half 1 begins at the partition's middle, which on both boards is inside the clips window** (64 GiB in on the Pro, 38.8 GiB in on akita; the window is 24 GiB to 72 GiB): the image is refused there without `--force`. With `--force` the image is made, and two things follow while the older layout's kernel still runs on the device: a RAW clip whose extent reaches the middle of the partition writes over half 1 of this vault (the seed then reads half 0 alone), and a clip already lying there loses the blocks the image writes. Neither touches the flash log, the kernel's vault or the vault process's window.
+Half 0's blocks lie in the old ferros_vault file's place and nowhere else. **Half 1 begins at the partition's middle, which is past every region of the older layout on both boards** (64 GiB in on the Pro, 38.8 GiB in on akita) since 2026-12-10: the clips window was 24 GiB to 72 GiB and the development rawbench window 72 GiB to 104 GiB, both over the middle, so an image was refused there without `--force`; the clips window now ends 36 GiB in and rawbench's is gone (kernel/src/process.rs, which holds the clips window below the smallest partition's middle at build time). A kernel from before that change still writes clips and rawbench's bytes over half 1. The table is one, crates/onevault `OLD_LAYOUT`: the kernel refuses its own one-vault writes by it too.
 
 ### The order to prove it on the Pro
 

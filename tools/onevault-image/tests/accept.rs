@@ -279,10 +279,9 @@ fn the_older_layout_is_the_kernels() {
     }
     for line in [
         "BlockWindow { name: \"vault\", offset: 1 << 20, blocks: 1 << 22 }",
-        "BlockWindow { name: \"rawbench\", offset: RAWBENCH_OFFSET, blocks: 1 << 23 }",
+        "BlockWindow { name: \"clips\", offset: CLIPS_OFFSET, blocks: CLIPS_BLOCKS }];",
         "pub const CLIPS_OFFSET: u64 = 6 << 20;",
-        "pub const CLIPS_BLOCKS: u64 = 12 << 20;",
-        "pub const RAWBENCH_OFFSET: u64 = 18 << 20;",
+        "pub const CLIPS_BLOCKS: u64 = 3 << 20;",
     ] {
         assert!(process.contains(line), "kernel/src/process.rs no longer says `{line}`: the older layout moved");
     }
@@ -297,8 +296,12 @@ fn the_older_layout_is_the_kernels() {
     assert_eq!((region("flash log").first, region("flash log").blocks), ((1 << 18) + (1 << 14), 2 * (1 << 14)));
     assert_eq!((region("kernel's own vault").first, region("kernel's own vault").blocks), (524_288, 2 * 65_536));
     assert_eq!((region("vault process").first, region("vault process").blocks), (1 << 20, 1 << 22));
-    assert_eq!((region("clips").first, region("clips").blocks), (6 << 20, 12 << 20));
-    assert_eq!((region("rawbench").first, region("rawbench").blocks), (18 << 20, 1 << 23));
+    assert_eq!((region("clips").first, region("clips").blocks), (6 << 20, 3 << 20));
+    // The rawbench window is gone (2026-12-10): no window of that name, and the table has no region past the clips window.
+    assert!(!process.contains("name: \"rawbench\"") && !process.contains("RAWBENCH_OFFSET"), "kernel/src/process.rs has a rawbench window again: the older layout moved");
+    assert_eq!(OLD_LAYOUT.last().unwrap().name, region("clips").name);
+    // No region the kernel still writes reaches the middle of the smallest partition (akita's), so half 1 of every partition is clear of them.
+    assert!(OLD_LAYOUT.iter().all(|r| r.first + r.blocks <= half_blocks(20_357_627)));
     // The regions are apart and in rising order, so a written block lies in at most one.
     assert!(OLD_LAYOUT.windows(2).all(|w| w[0].first + w[0].blocks <= w[1].first));
     // The room for a kernel is the seed's own: its link address in the linker script, less the load address.
@@ -306,7 +309,7 @@ fn the_older_layout_is_the_kernels() {
     assert_eq!(SEED_ROOM, 1 << 26);
 }
 
-/// The overlap check on the two boards' partitions: half 0's start lies in the old ferros_vault file's place, which nothing writes today, and half 1's start lies where the partition's length puts it.
+/// The overlap check on the two boards' partitions: half 0's start lies in the old ferros_vault file's place, which nothing writes today, and half 1's start lies past every region.
 #[test]
 fn a_written_range_inside_the_older_layout_is_found() {
     let one = |block: u64, blocks: usize| vec![(block, vec![0u8; blocks * BLOCK])];
@@ -314,16 +317,16 @@ fn a_written_range_inside_the_older_layout_is_found() {
     let found = overlaps(&one(0, 300));
     assert_eq!(found.len(), 1);
     assert_eq!((found[0].first, found[0].blocks, found[0].region.written_today), (0, 256, false));
-    // The Pro (A#33554427 blocks): half 1 begins at block A#16777213, inside the clips window.
+    // The Pro (A#33554427 blocks): half 1 begins at block A#16777213, past every region of the older layout since the clips window was cut (2026-12-10).
     let pro = half_first(33_554_427, Half::One);
     assert_eq!(pro, 16_777_213);
-    let found = overlaps(&one(pro, 300));
-    assert_eq!(found.len(), 1);
-    assert!(found[0].region.name.contains("clips") && found[0].region.written_today);
-    assert_eq!((found[0].first, found[0].blocks), (pro, 300));
-    // akita (A#20357627 blocks): half 1 begins at block A#10178813, inside the clips window too.
-    let found = overlaps(&one(half_first(20_357_627, Half::One), 300));
-    assert!(found.len() == 1 && found[0].region.name.contains("clips"));
+    assert!(overlaps(&one(pro, 300)).is_empty());
+    // akita (A#20357627 blocks): half 1 begins at block A#10178813, past them too.
+    assert!(overlaps(&one(half_first(20_357_627, Half::One), 300)).is_empty());
+    // The clips window itself, at its last block and the block after.
+    let found = overlaps(&one((9 << 20) - 1, 2));
+    assert!(found.len() == 1 && found[0].region.name.contains("clips") && found[0].region.written_today);
+    assert_eq!((found[0].first, found[0].blocks), ((9 << 20) - 1, 1));
     // A run across a region's edge shares only the blocks inside it, and a run across two regions is found in both.
     let found = overlaps(&one((1 << 18) - 10, 30));
     assert_eq!((found.len(), found[0].first, found[0].blocks), (1, 1 << 18, 20));
