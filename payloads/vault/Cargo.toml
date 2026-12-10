@@ -16,6 +16,8 @@ ferros_store = { path = "../../crates/store" }
 ferros_items = { path = "../../crates/items" }
 # The person's list of stowed kists (`kists.list`), read for the hold's usage call: each kist's name beside its domain's size.
 ferros_kist = { path = "../../crates/kist" }
+# The Device page's vault half (docs/DEVICE-PAGE.md): the census and the scan's documents, taken and read by the one definition the deck's program parses with.
+ferros_census = { path = "../../crates/census", features = ["engine"] }
 manifestus = { path = "../../../manifestus", default-features = false }
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 vsf = { path = "../../../vsf", default-features = false }

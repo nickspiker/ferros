@@ -12,3 +12,19 @@ path = "src/lib.rs"
 vsf = { path = "../../../vsf", default-features = false }
 # vsf hashes with blake3; pure Rust, as the display has it: its C and assembly do not build for the bare target.
 blake3 = { version = "1", default-features = false, features = ["pure"] }
+# The engine whose bookkeeping the vault's census is taken from and whose sealed blocks the scan knows (`engine`): the vault process's alone.
+manifestus = { path = "../../../manifestus", default-features = false, optional = true }
+
+[features]
+# The vault process's side: the census from the engine's bookkeeping, the scan's reading of a block.
+engine = ["dep:manifestus"]
+
+[dev-dependencies]
+# The host harness (tests/vault_host.rs): a real vault on two files, values sealed into it as the vault process seals them.
+manifestus = { path = "../../../manifestus" }
+ferros_store = { path = "../store" }
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+
+[[test]]
+name = "vault_host"
+required-features = ["engine"]

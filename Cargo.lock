@@ -1576,6 +1576,7 @@ name = "ferros-payload-vault"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ferros_census",
  "ferros_heap",
  "ferros_items",
  "ferros_kist",
@@ -1699,6 +1700,8 @@ name = "ferros_census"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ferros_store",
+ "manifestus",
  "vsf 0.11.2",
 ]
 

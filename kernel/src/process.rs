@@ -5926,6 +5926,8 @@ pub const VOP_EXPORT: u8 = 5;
 pub const VOP_SIZE: u8 = 6;
 /// A single-copy extent (`extent_forward`): name the caller's, rest [extent op][block u64][length u32][bytes]. The value and reply by op (`EOP_*`).
 pub const VOP_EXTENT: u8 = 7;
+/// The Device page's questions of the vault (census.rs `vault_forward`, from `SYS_CENSUS` alone and so from the deck's program alone; no `SYS_STORE` call makes it): no domain stamped, name empty, rest [what is asked, ferros_census `ask`][offset u64][length u32]. The value: a document's whole length, or a start's answer, or ERR; the bytes a document's from the offset. 8 is the hold's (`VOP_ITEMS`).
+pub const VOP_CENSUS: u8 = 9;
 
 /// `SYS_UNLOCK` op 5 while the vault process serves, for a caller holding the Unlock right: its endpoint.
 fn export_route(p: &Process, f: &Frame) -> Option<Result<usize, ()>> {
@@ -8574,9 +8576,8 @@ fn el0_trap(f: &mut Frame) -> u64 {
             0
         }
         SYS_CENSUS => {
-            // It lets the kernel lock go between its holds (census.rs): no reference into the tables taken above is used after it.
-            census::syscall(f, cur);
-            0
+            // It lets the kernel lock go between its holds (census.rs): no reference into the tables taken above is used after it. Its vault ops are a call on the vault process, the caller parked for the reply as for a forwarded store call.
+            census::syscall(f, cur)
         }
         SYS_SOUND => {
             let settings = |at: u64| {

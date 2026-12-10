@@ -2082,6 +2082,7 @@ pub fn console_since(buf: &mut [u8], at: &core::sync::atomic::AtomicU64) -> Opti
 }
 
 /// The Device page's census (kernel SYS_CENSUS, census.rs; 2026-12-09, docs/DEVICE-PAGE.md), for the deck's program alone (the process named `map`, never a kist, holding Settings): op `op` with its buffer and three words, as ferros_census names them (`op::DOCUMENT`: the census document into `buf`, x2 its room, answered its length and written only when it fits whole; `op::IMAGE`: x2 pixels of the RAM image into `buf`, each the mean colour of 2^x4 bytes of DRAM from byte x3, answered the bytes read).
+/// The vault's half (2026-12-10, docs/DEVICE-PAGE.md "The vault and disk half"), asked of the vault process by the kernel for this caller: `op::VAULT` the vault's census document and `op::SCAN` the plaintext scan's document, each into `buf` (x2 its room) from offset x3 of the document, answered the document's whole length, one transfer at most a call (ferros_census `vault::fetch` reads one whole, `vault::parse` and `vault::parse_scan` read them); `op::SCAN_START` starts the scan, answered 0 started or 1 already running.
 /// None from a kernel without it, for anyone else, or for words it refuses.
 pub fn census(op: u64, buf: &mut [u8], x2: u64, x3: u64, x4: u64) -> Option<u64> {
     let r = svc(nr::CENSUS, op, off(buf.as_mut_ptr()), x2, x3, x4);

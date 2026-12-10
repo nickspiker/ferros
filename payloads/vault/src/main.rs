@@ -4,6 +4,8 @@
 //!
 //! Requests come only from the kernel: each is a process's `SYS_STORE` call (process.rs `store_forward`) or the kernel's own call (`vault_call`: the bridge's store commands, and op 4, drop, at release), or a process's export (`SYS_UNLOCK` op 5, forwarded: op 5 here), stamped with the domain keys of its scope, one transfer at most. [op: 0 set, 1 get, 2 delete, 3 list][flags: bit 0 old entries wait in the kernel's vault][lock epoch u32 LE][domains][per domain: class (1 the person's), address key, sealing key][name length][name: within the scope, or 1 and a 32-byte address][rest]. Rest: set [offset u64][more u8][bytes]; get [offset u64][length u32]; list [offset u64][length u32][addresses u8]. The reply: [the syscall's value u64 LE][the bytes for the caller's buffer].
 //!
+//! The Device page's questions (docs/DEVICE-PAGE.md "The vault and disk half") come the same way, as op 9 with no domain stamped, forwarded by the kernel from `SYS_CENSUS` for the deck's program alone: the vault's census, the plaintext scan's start, and the scan's document (`census`).
+//!
 //! Keys live for the request they came with: zeroed after it, and the store's cache knows a key only by its hash. When the lock epoch moves (the person locked), the cache's plaintext and any write of the person's in progress go.
 //!
 //! Migration (VAULT-OUT.md): whenever a stamp says old entries wait (from boot, after a bridge `store put`, at unlock), the vault takes each old entry of the kernel's vault that belongs here (`SYS_VAULT`): its domain keys and its value, written into its domain, then removed from the kernel's vault once committed.
@@ -75,6 +77,8 @@ const OP_SIZE: u8 = 6;
 const OP_EXTENT: u8 = 7;
 /// A call on the hold (process.rs `VOP_ITEMS`, `items_forward`; docs/STORE.md "The calls"): the person's items domain stamped, rest [the caller's stamp][the call]; answered by ferros_items `serve::Server` (`items`).
 const OP_ITEMS: u8 = 8;
+/// The Device page's questions (process.rs `VOP_CENSUS`; docs/DEVICE-PAGE.md "The vault and disk half"): the kernel forwards them from `SYS_CENSUS` for the deck's program alone (census.rs `vault_forward`), never from a `SYS_STORE` call, and stamps no domain: rest [what is asked, ferros_census `ask`][offset u64][length u32]; see `census`.
+const OP_CENSUS: u8 = 9;
 /// The extent ops (process.rs `EOP_*`).
 const EOP_OPEN: u8 = 0;
 const EOP_WRITE: u8 = 1;
@@ -290,9 +294,19 @@ macro_rules! say {
 struct EngineEvents;
 impl manifestus::EventSink for EngineEvents {
     fn emit(&mut self, e: manifestus::StorageEvent) {
+        // Counted for the vault's census (`census`), the health the Device page shows: since this process started.
+        match e {
+            manifestus::StorageEvent::VerifyRetried { .. } => EVENTS[0].fetch_add(1, Relaxed),
+            manifestus::StorageEvent::BlockRelocated { .. } => EVENTS[1].fetch_add(1, Relaxed),
+            manifestus::StorageEvent::LiveLapAverted { .. } => EVENTS[2].fetch_add(1, Relaxed),
+            manifestus::StorageEvent::ReapWindow { .. } => EVENTS[3].fetch_add(1, Relaxed),
+            _ => 0,
+        };
         say!("vault: engine: {:?}", e);
     }
 }
+/// The engine's events counted since the process started: verify retries, relocations, averted laps, reap windows (ferros_census `vault::Events`).
+static EVENTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vault_main(g: u64, input: u64, input_len: u64) -> ! {
@@ -1061,6 +1075,12 @@ extern "C" fn work(_: u64) -> ! {
     } else {
         READER_UP.store(true, Relaxed);
     }
+    // The plaintext scan's thread (`scanner`), idle until the Device page asks for a scan.
+    if ferros_sys::thread_spawn(scanner, unsafe { &mut *SCAN_STACK.0.get() }, 0) == ERR {
+        say!("vault: the scanner did not start; a plaintext scan is refused");
+    } else {
+        SCANNER_UP.store(true, Relaxed);
+    }
     if ferros_sys::thread_spawn(recoverer, unsafe { &mut *RECOVER_STACK_MEM.0.get() }, 0) == ERR {
         say!("vault: the recoverer did not start; clips left open are closed inside the extent requests");
     } else {
@@ -1240,6 +1260,8 @@ fn serve(store: &mut St, writers: &mut Vec<Pending>, export: &mut Option<Vec<u8>
             wipe(d);
         }
         r
+    } else if op == OP_CENSUS {
+        census(store, rest, out, &mut data)
     } else if op == OP_DROP {
         // Release (the kernel's own call): each stamped domain dropped whole (ferros_store `drop_domain`), any write of it in progress with it. How many values went.
         let (mut n, mut ok) = (0u64, true);
@@ -2102,6 +2124,159 @@ impl ferros_items::serve::Clips<St> for ItemClips<'_> {
     }
 }
 
+/// The document being handed out to the Device page (`census`): which one (ferros_census `ask`) and its bytes, made when offset 0 is asked and kept until the next is made, so every later offset reads the same document. The serving thread's alone.
+/// It holds nothing of the person's: block counts, the hashes that name the clips' owners, and where the scan's finds lie.
+static mut CENSUS_DOC: Option<(u8, Vec<u8>)> = None;
+
+/// One of the Device page's questions (`OP_CENSUS`): its value, with a document's bytes in `out[8..]` (their count in `data`).
+/// - The census (ferros_census `vault::VaultCensus`, taken by `engine::take`): from what the engine holds in memory and the clips' table, no block read for it but the table's own first read.
+/// - The scan's start (`scan_start`) and the scan's document (`scan_document`).
+fn census(store: &mut St, rest: &[u8], out: &mut [u8], data: &mut usize) -> u64 {
+    use ferros_census::{ask, engine, vault};
+    // WHY the length: the request is the kernel's (census.rs `vault_forward`), which always sends the 13 bytes. PROOF: a kernel that sent fewer would index past the message here and end the vault process for every other caller.
+    if rest.len() < 13 {
+        return ERR;
+    }
+    let (what, offset, len) = (rest[0], u64::from_le_bytes(rest[1..9].try_into().unwrap()) as usize, u32::from_le_bytes(rest[9..13].try_into().unwrap()) as usize);
+    if what == ask::SCAN_START {
+        return scan_start();
+    }
+    if what != ask::DOCUMENT && what != ask::SCAN {
+        return ERR;
+    }
+    // SAFETY: the serving thread's alone, as SERVING is.
+    let kept = unsafe { &mut *(&raw mut CENSUS_DOC) };
+    if offset == 0 {
+        let doc = if what == ask::DOCUMENT {
+            let n = |k: usize| EVENTS[k].load(Relaxed);
+            let events = vault::Events { retried: n(0), relocated: n(1), averted: n(2), reaps: n(3) };
+            let table = extents(store).map(|t| &*t);
+            let taken = engine::take(store.engine(), HALF, CLIPS_AREA, table, events);
+            if taken.is_none() {
+                say!("vault: census: the engine's numbers describe no ring, or the clips' table no area; refused");
+            }
+            taken.and_then(|c| vault::build(&c, eagle()))
+        } else {
+            scan_document()
+        };
+        *kept = doc.map(|d| (what, d));
+    }
+    match kept {
+        Some((w, doc)) if *w == what => {
+            // WHY the mins: the offset and the length are the caller's, and the offset may lie past the end (nothing to send then); the length is bounded by the kernel to one transfer, which `out` holds. PROOF: without them a slice past the document's end or past `out` panics and ends the vault process.
+            let from = offset.min(doc.len());
+            *data = (doc.len() - from).min(len).min(out.len() - 8);
+            out[8..8 + *data].copy_from_slice(&doc[from..from + *data]);
+            doc.len() as u64
+        }
+        _ => ERR,
+    }
+}
+
+/// The plaintext scan (docs/KUAHA-DEVICE.md "The plaintext scan"; owner, 2026-12-09: "every 4 KiB block read"): every block of both rings and the clips area read on the scanner's own thread, never the serving thread's, so the vault serves on while it runs; what each block is, by ferros_census `engine::classify`.
+/// It reads and counts: it writes no block (the only block calls it makes are `block_read`), and it draws nothing.
+/// Its result is kept here in memory, so it outlives the page that asked and not the vault process: a restart of the vault process, or of the device, forgets it (state `Never`).
+/// The jobs posted and finished (a sequence each; equal: the scanner idle), as the recoverer's.
+static SCAN_REQ: AtomicU64 = AtomicU64::new(0);
+static SCAN_DONE: AtomicU64 = AtomicU64::new(0);
+/// The running scan's progress for `scan_document`: blocks read so far, and when it began (Eagle time, the bits of an i64).
+static SCAN_READ: AtomicU64 = AtomicU64::new(0);
+static SCAN_BEGAN: AtomicU64 = AtomicU64::new(0);
+/// The last finished scan: written by the scanner before SCAN_DONE moves, read by the serving thread only while SCAN_DONE equals SCAN_REQ (no scan running), and a new scan is posted only by the serving thread.
+static mut SCAN_OUT: Option<ferros_census::vault::Scan> = None;
+static SCANNER_UP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SCAN_STACK: Region<{ 1 << 16 }> = Region(UnsafeCell::new([0; 1 << 16]));
+/// The blocks a scan reads: both rings' halves whole (what the tract has not grown into too: the vault has written nothing there, and the scan says what is there) and the clips area.
+const SCAN_BLOCKS: u64 = 2 * HALF + CLIPS_AREA;
+
+extern "C" fn scanner(_: u64) -> ! {
+    // An A510, as the recoverer: a scan is minutes of reading, at the vault's own pace and never at the big cores' heat.
+    ferros_sys::pin(ferros_sys::CORES_LITTLE);
+    let mut seen = 0;
+    loop {
+        let r = SCAN_REQ.load(Acquire);
+        if r == seen {
+            ferros_sys::wait(&SCAN_REQ, r, 0);
+            continue;
+        }
+        seen = r;
+        let t0 = now();
+        let out = scan_run();
+        say!("vault: scan: {:?} in {} ms: {} of {} blocks read; {} all zeros, {} not VSF-headed, {} the engine's sealed blocks, {} named in {} finds", out.state, (now() - t0) * 1000 / freq(), out.read, out.total, out.zero, out.opaque, out.sealed, out.named(), out.found.len());
+        // SAFETY: the serving thread reads SCAN_OUT only once SCAN_DONE says this job is done.
+        unsafe { *(&raw mut SCAN_OUT) = Some(out) };
+        SCAN_DONE.store(r, Release);
+    }
+}
+
+/// One scan, on the scanner: each area read a run at a time and every block fed to the tally. A read that fails ends it where it stands (`Failed`), as does a refused allocation (`Refused`); it never panics on either, since a panic here would end the vault process.
+fn scan_run() -> ferros_census::vault::Scan {
+    use ferros_census::vault::{Area, ScanState};
+    let mut t = ferros_census::engine::Tally::new(SCAN_BLOCKS, eagle());
+    // The most blocks a read takes: the kernel's largest run, dropped to the next smaller when a kernel from before refuses it (`run_down`), in this scan's own count so a failing read here never slows the serving thread's reads.
+    let mut run = RUN_MAX;
+    let mut buf: Vec<u8> = Vec::new();
+    if buf.try_reserve_exact(run << 12).is_err() {
+        t.scan.state = ScanState::Refused;
+        t.end(eagle());
+        return t.scan;
+    }
+    buf.resize(run << 12, 0);
+    'areas: for (area, slot, base, blocks) in [(Area::RingA, S_BLOCKS, 0, HALF), (Area::RingB, S_BLOCKS, HALF, HALF), (Area::Clips, S_CLIPS, 0, CLIPS_AREA)] {
+        let mut at = 0u64;
+        while at < blocks {
+            // WHY the min: an area's last run is what is left of it. PROOF: a whole run there reads past the window and the kernel refuses the call, ending the scan short.
+            let n = (blocks - at).min(run as u64) as usize;
+            if ferros_sys::block_read(cap(grants(), slot), base + at, &mut buf[..n << 12]) != 0 {
+                match run_down(run) {
+                    Some(smaller) => {
+                        run = smaller;
+                        continue;
+                    }
+                    None => break 'areas,
+                }
+            }
+            for (k, b) in buf[..n << 12].chunks_exact(4096).enumerate() {
+                if !t.feed(area, at + k as u64, b.try_into().unwrap()) {
+                    break 'areas;
+                }
+            }
+            at += n as u64;
+            SCAN_READ.store(t.scan.read, Relaxed);
+        }
+    }
+    t.end(eagle());
+    t.scan
+}
+
+/// The scan asked for (ferros_census `ask::SCAN_START`): 0 when it starts, 1 when one is running already (that one goes on), ERR when the scanner's thread did not start.
+fn scan_start() -> u64 {
+    if !SCANNER_UP.load(Relaxed) {
+        return ERR;
+    }
+    if SCAN_DONE.load(Acquire) != SCAN_REQ.load(Acquire) {
+        return 1;
+    }
+    SCAN_READ.store(0, Relaxed);
+    SCAN_BEGAN.store(eagle() as u64, Relaxed);
+    SCAN_REQ.fetch_add(1, Release);
+    ferros_sys::wake(&SCAN_REQ, 1);
+    0
+}
+
+/// The scan's document as it stands: running (how far it has read; its counts and finds come when it ends), the last finished scan, or none yet.
+fn scan_document() -> Option<Vec<u8>> {
+    use ferros_census::vault::{build_scan, Scan, ScanState};
+    if SCAN_DONE.load(Acquire) != SCAN_REQ.load(Acquire) {
+        return build_scan(&Scan { state: ScanState::Running, began: SCAN_BEGAN.load(Relaxed) as i64, total: SCAN_BLOCKS, read: SCAN_READ.load(Relaxed), ..Scan::default() }, eagle());
+    }
+    // SAFETY: no scan is running (the sequences are equal) and only this thread posts one, so the scanner does not write SCAN_OUT while this reads it.
+    match unsafe { (*(&raw const SCAN_OUT)).as_ref() } {
+        Some(s) => build_scan(s, eagle()),
+        None => build_scan(&Scan::default(), eagle()),
+    }
+}
+
 /// The largest value an export carries, and the largest export: the document is built whole in this process's heap. A value past the first is left out and named on the console (the person's made wallpaper, `map.wallpaper.made`, is 24 MB and belongs to this device's screen alone); an export past the second is refused.
 const EXPORT_VALUE_MAX: u64 = 1 << 20;
 const EXPORT_MAX: u64 = 1 << 22;
@@ -2227,6 +2402,7 @@ fn op_name(op: u8) -> &'static str {
         OP_SIZE => "a size",
         OP_EXTENT => "an extent call",
         OP_ITEMS => "a call on the hold",
+        OP_CENSUS => "a census call",
         OP_MIGRATE => "the migration",
         _ => "no request",
     }

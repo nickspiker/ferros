@@ -1,6 +1,6 @@
 # The Device page: the device as its kernel counts it
 
-Status: the RAM half is built (kernel, ferros_census, the map, the display's picture ops, the strings) and has NOT RUN ON A DEVICE. The vault and disk half is not started ("The vault and disk half" below says what it needs).
+Status: the RAM half is built (kernel, ferros_census, the map, the display's picture ops, the strings) and has NOT RUN ON A DEVICE. The vault and disk half has its vault side (the vault process's census and extents, the plaintext scan, the kernel's gate, the reader; 2026-12-10), host-tested and built, NOT RUN ON A DEVICE, and no page yet ("The vault and disk half" below).
 
 The owner, 2026-12-09:
 - "proper system monitor, vault, all the things. the only thing I thought of is literally tracing out the entire disk and same for ram into the GUI under a view button, you'd be surprised how much that helps."
@@ -102,17 +102,111 @@ Not measured, anywhere:
 - The zoom to a byte. Neither built nor forbidden: op 1 takes the window and the scale.
 - More than one core for the pass.
 - CPU shares, the GPU's slots, battery and temperatures (docs/KUAHA-DEVICE.md "The system").
-- The vault and disk half.
+- The vault and disk half's page (its vault side is built: below).
 
-## The vault and disk half (not started)
+## The vault and disk half (the vault's side built 2026-12-10, no page yet)
 
-The RAM half has not run on a device, so this half was not begun. What it needs, none of which exists:
+The owner, 2026-12-10: no warrant and no permission a person grants; this lives only on the system's page, and the check is structural and unseen.
 
-0. **A vault census call**, in the vault process (payloads/vault and crates/vault), answered as a typed VSF document as op 0 is: capacity, free, copies (2, or 1 degraded), each ring's health, and bytes per tenant summing to the capacity (the hold's items, the clips area, each kist's domain, each capsule, the system programs, the kernel ring, the logs, the kernel's own store).
-1. **The extents by tenant**, from the bookkeeping and not the disk: runs of (blocks, tenant) in disk order, as the census's runs are for frames, so the disk draws on the same curve with the same code (ferros_census `hilbert` and `Layout` take any count of cells).
-2. **Who may ask.** The vault serves processes by capability; the deck's program needs a way to ask it that a kist cannot use, the equal of `allowed`. That is a gate design for the owner.
-3. **The plaintext scan** (minutes): every 4 KiB block read by the vault process and any block starting with VSF's magic outside the places meant to be plaintext named. It needs a way to run without holding the page, and a result that outlives the page.
-4. **The page**: a second picture and list under the RAM's, from 0 and 1.
+Built: the vault process answers three questions, the kernel lets the deck's program alone ask them, and ferros_census holds the two documents and their reader. Not built: the page (another session is rewriting the Device page's picture; this half's picture and list go in after it), and the tenants the vault's bookkeeping cannot tell apart ("What is not attributed" below).
+
+### The calls
+
+Three more ops of `SYS_CENSUS` (ferros_census `op`), behind the same gate as the RAM half's (`allowed` in kernel/src/census.rs: not a kist, named `map`, holding Settings):
+
+- **Op 2, the vault's census.** x1 the buffer, x2 its room, x3 an offset into the document. Answered the document's whole length; its bytes from the offset written, one transfer at most (2^18 bytes).
+- **Op 3, start the plaintext scan.** Answered 0 started, 1 one is running already.
+- **Op 4, the scan's document**, asked as op 2 is: where the scan stands and, once it has ended, what it found.
+
+The vault makes a document when offset 0 is asked and hands that same one out from every later offset, so a document read in pieces is one document. `ferros_census::vault::fetch` reads one whole from a closure over `ferros_sys::census`; `vault::parse` and `vault::parse_scan` read them. The map calls none of them yet.
+
+### Who may ask, and why nothing else can
+
+The vault process takes requests on one endpoint, and the kernel gives the right to call it to no process: a grant of `use vault` is refused at spawn (process.rs, "the vault endpoint is the kernel's to call"). Every request it serves is a message the kernel made: a process's `SYS_STORE` call stamped with its own scope's keys, the kernel's own calls, and now `VOP_CENSUS` (9).
+
+`VOP_CENSUS` is made in one place, census.rs `vault_forward`, reached only from `SYS_CENSUS` past `allowed`. No `SYS_STORE` path makes it: those make ops 0 to 8 by their own rules and take no op from the caller. So a kist, and every program but the deck's, is answered ERR by the kernel and the vault never hears of it. The request carries no domain, so no key: the vault answers from its own bookkeeping and its own reads.
+
+This is the mechanism the vault already tells its callers apart by (the kernel's stamp), and the gate the RAM half already has; nothing new was added to either.
+
+### The census document
+
+One complete VSF document, section `vault_census` (ferros_census `vault::VaultCensus`), taken from what the engine holds in memory and the clips' table (`engine::take`). No block is read for it.
+
+- `block` (a block's bytes), `generation` (commits lived), `copies` (2, or 1 while a ring is lost), `settled` (whether the count of live blocks is whole yet after an open).
+- `tract` (a tract's blocks), `live` (of them live, as the engine counts), `plow` and `reap` (blocks ever appended and ever reaped).
+- `retried`, `relocated`, `averted`, `reaps`: the engine's events since the vault process started (a write whose read-back differed, a block written again further on, an append refused over a live block, a reap window done).
+- nested `area`, in disk order: `kind` (0 ring A, 1 ring B, 2 the clips area), `blocks`.
+- nested `owner`: `domain` (`hb`), the BLAKE3 of a domain's address key, which is how the clips' table names who holds a clip.
+- nested `run`: `blocks`, `tenant`, and for a clip `owner` (its place among the owners, from 0).
+
+The runs cover every block of every area once, in disk order, and none crosses from one area into the next; `parse` refuses a document where they do not. The blocks per tenant are sums over the runs (`tenants`), so they come to the capacity exactly and the list and the picture cannot disagree. The extents ride in the same document as the census because they are the census: a second op would be a second moment, and the two could disagree.
+
+The tenants, as told apart today:
+
+| tenant | what |
+|---|---|
+| 0 free | a tract's clean space |
+| 1 spine | the vault's own roots and spine ring at each ring's start |
+| 2 held | a tract's blocks between its reap and its plow |
+| 3 ungrown | the rest of a ring's half, which the tract grows into |
+| 4 clip | a clip's extent, its owner named |
+| 5 clip free | the clips area's free blocks |
+| 6 unread | the clips area when its table did not read |
+
+The capacity is what the vault process owns: its two rings (8 GiB each) and the clips area (48 GiB), 64 GiB. The document holds no offsets into the partition: the vault process knows its windows by block and not where the kernel put them.
+
+### What is not attributed, and what it would take
+
+Held (tenant 2) is everything the vault keeps for anyone: every domain's sealed values (the hold's items, each kist's domain, each capsule, settings, the identity spaces), their index, and blocks dead until the reap passes them. It is one honest tenant because the vault's bookkeeping cannot say more without guessing:
+
+0. **Live from dead, a block at a time.** The engine holds it (manifestus `LiveSet`: which positions are live, and which are the index's own) and `Vault` does not hand it out. Needs an accessor on `manifestus::Vault` for its live set (the set's own iterators are public already). With it the held run splits into live and dead exactly, with no block read.
+1. **Whose a live block is.** A block carries its engine key, a hash made under its domain's address key; the vault holds a domain's keys only for the length of that domain's own request. Needs the kernel to stamp a census request with every domain it can derive (each scope in both classes, the items domain, each stowed kist's domain and capsule; the person's only while they are present), and the vault to list each domain's values and locate their blocks (`Store::names`, each head for its pieces, `Vault::locate_many`). That walks the whole index, seconds to tens of seconds on a full vault, so it would be a pass of its own as the scan is, not part of the document asked at each refresh.
+2. **Which ring is lost** when `copies` is 1: `Vault` says degraded and not which (`Mirror::has_a` and `has_b` are not reachable thru it).
+3. **What lies outside the vault process's windows**: the kernel ring, the flash log, the kernel's own vault (the system programs, the board values), the seed, the boot images. They are the kernel's, and a kernel-side document of the partition's layout would name them.
+
+### The plaintext scan
+
+Run by the vault process on a thread of its own (`scanner`, a little core, as the clip recoverer), so the vault serves while it runs. Every 4 KiB block of both rings' halves and the clips area is read, 4,194,304 + 12,582,912 blocks (64 GiB), and each is one of (ferros_census `engine::classify`):
+
+- all zeros;
+- not starting with VSF's magic: ciphertext, or anything else;
+- the engine's own sealed block (the magic, the hash of its body, its fields) whose value does not start with the magic;
+- **named**: the engine's sealed block whose value does start with the magic (kind 1, a value kept in the clear, its engine key given; kind 2 when that key is the engine's own table of the clips' extents);
+- **named**: any other block starting with the magic (kind 0).
+
+What is meant to be in the clear inside the vault process's windows is one thing: the engine's envelope. Every block manifestus writes starts with VSF's magic and its body's hash, then the key it is kept under (a hash), its place, and its value; everything the vault process stores as a value is ciphertext sealed by ferros_store. So "starts with the magic" alone would name every block the vault holds; the scan looks inside the envelope instead. The seed and the boot images, the other places meant to be in the clear, lie outside the vault process's windows: it cannot read them and the scan says nothing of them.
+
+Two things it will name on a device as built, both true and neither a fault of the scan:
+- the engine's table of the clips' extents (manifestus `extent`), which the engine keeps in the clear: where each clip lies, its length, its hash, and the hashes that name it and its owner. Once in each ring for every version of it not yet reaped.
+- a clip itself, where it starts with VSF's magic: clips are written once in the clear to the clips area (docs/RAW-VIDEO.md).
+
+The document, section `vault_scan` (`vault::Scan`): `state` (0 never run, 1 running, 2 done, 3 a read failed, 4 no memory for the finds), `began` and `ended` (Eagle time), `total` and `read` (blocks), and once it has ended `zero`, `opaque`, `sealed` and nested `found` (`area`, `first`, `blocks`, `kind`, `key`), neighbours found alike joined into one. `parse_scan` refuses a finished document whose counts do not come to the blocks read.
+
+It writes nothing: its only block calls are reads. Its result is kept in the vault process's memory, so it outlives the page and not the vault process: a restart of the vault process or of the device forgets it. Kept in the vault it would be a write for every scan, by the ordinary write path; not done, for the owner to say. Nothing rings when it ends: the page asks again when the person refreshes.
+
+### Tested, built, argued
+
+Tested on the host (`cargo test -p ferros_census`, and `--features engine` for the harness):
+- the documents' round trips, the tenants summing to the capacity, the runs covering every block once (walked a block at a time), a ring in every shape of its two cursors, the clips in every shape, every refusal of `parse` and `parse_scan`, a document fetched in pieces;
+- tests/vault_host.rs: a real manifestus vault on two files laid out as the vault process's windows, values sealed into it by ferros_store, a clips file and its table; the census taken by the code the vault process runs, and the scan fed every block of the three files. It names the value put in the clear, the engine's table and the clip's first block, in both rings alike, and nothing the store sealed.
+
+Built only (production profile, payload check): the vault process's `census`, `scanner` and `scan_run`, and the kernel's `vault_forward`. The path from the syscall to the vault's reply has never run.
+
+Argued, not tested: that no `SYS_STORE` call can make op 9 (read from process.rs: each forward picks its op itself); that the scanner's reads beside the serving thread's are safe (the recoverer and the read-ahead's reader already read beside it); that the two sequences keep the scanner and the serving thread off the kept result at once.
+
+Not measured: the scan's time (64 GiB read on a little core: minutes), its heat, what it costs a recording or a large read running beside it, and the census's time (expected well under a millisecond past the table's first read).
+
+Known limits:
+- A scan that finds very many separate blocks builds a large document in the vault process's heap; the list of finds stops at a refused allocation (state 4), the document's own building does not.
+- A scan cannot be stopped once started.
+- The rings are assumed laid out alike (the engine writes every block to both), so ring B's runs are ring A's.
+
+### Left for the page
+
+0. A second picture under the RAM's, the runs on the same curve (`hilbert::Layout` over `capacity()` cells, or a coarser cell), each tenant a colour, a clip's owner a hue.
+1. The list: capacity, free, copies, the tenants, the events; a clip's owner named by the kernel or left a hash (the map cannot turn the hash into a kist: that is 1 above).
+2. The scan's button, its progress at each refresh, its finds.
+3. The strings (ferros_lang) for all of it.
 
 ## For a release
 

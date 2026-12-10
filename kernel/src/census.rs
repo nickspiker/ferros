@@ -1,8 +1,9 @@
 //! The census (docs/DEVICE-PAGE.md; owner, 2026-12-09: "proper system monitor, vault, all the things", "literally tracing out the entire disk and same for ram into the GUI under a view button", and the same evening "keep the system shit in system"): what the Device page of Settings shows, answered by the kernel to the deck's program alone.
 //!
-//! Two ops (ferros_census `op`), both read only:
+//! Five ops (ferros_census `op`), all read only:
 //! - the document: who holds each 2 MiB frame of DRAM, the processes and the device's facts, one typed VSF document (ferros_census `doc`), where `diag frames` and `diag arcs` were text for the development bridge;
 //! - the RAM image: the kernel reads the memory it may read and writes a picture of it into the caller's buffer, each pixel the mean colour of the bytes under it (ferros_census `rgb`).
+//! - the vault's census, the plaintext scan's start and the scan's document (ferros_census `vault`): asked of the vault process on the caller's behalf (`vault_forward`), the kernel adding nothing but the gate.
 //! No process is ever mapped RAM by this.
 //! A pixel is the mean of as many bytes as the caller asks a pixel to stand for, down to one (the owner, docs/KUAHA-DEVICE.md: the person sees their own device's memory down to the byte), and at one byte a pixel the pixel is the byte itself: what keeps that from a kist is the gate (`allowed`), not the averaging.
 //!
@@ -28,21 +29,54 @@ fn still(cur: usize, epoch: u64) -> Option<&'static mut Process> {
     proc_of(cur).filter(|q| q.epoch == epoch && !q.dying)
 }
 
-pub(super) fn syscall(f: &mut Frame, cur: usize) {
+/// The syscall: answered in `f.x[0]`, and the dispatcher's value returned (0, or a caller parked on the vault process: `call_endpoint`'s).
+pub(super) fn syscall(f: &mut Frame, cur: usize) -> u64 {
     let Some(p) = proc_of(cur) else {
         f.x[0] = ERR;
-        return;
+        return 0;
     };
     if !allowed(p) {
         f.x[0] = ERR;
-        return;
+        return 0;
     }
     let epoch = p.epoch;
+    use ferros_census::{ask, op};
     f.x[0] = match f.x[0] {
-        ferros_census::op::DOCUMENT => document(cur, epoch, f.x[1], f.x[2]),
-        ferros_census::op::IMAGE => image(cur, epoch, f.x[1], f.x[2], f.x[3], f.x[4]),
+        op::DOCUMENT => document(cur, epoch, f.x[1], f.x[2]),
+        op::IMAGE => image(cur, epoch, f.x[1], f.x[2], f.x[3], f.x[4]),
+        op::VAULT => return vault_forward(f, cur, ask::DOCUMENT),
+        op::SCAN_START => return vault_forward(f, cur, ask::SCAN_START),
+        op::SCAN => return vault_forward(f, cur, ask::SCAN),
         _ => ERR,
     };
+    0
+}
+
+/// A vault op (docs/DEVICE-PAGE.md "The vault and disk half"): the question forwarded to the vault process as a call from the caller, who waits for the reply as for a forwarded store call (`store_forward`).
+/// This is the only place a `VOP_CENSUS` request is made, and it is reached only past `allowed` above: the vault process takes requests from the kernel alone (its endpoint's send right is given to no process), so nothing but the deck's program can ask it these, and no right a person grants a kist leads here.
+/// The request carries no domain and so no key: the vault answers from its own bookkeeping and its own reads.
+/// x1 the caller's buffer, x2 its room, x3 the offset into the document; a start has no buffer.
+fn vault_forward(f: &mut Frame, cur: usize, what: u8) -> u64 {
+    // No vault process serving (none started this boot, or it ended): refused, the kernel's own vault has no such answer.
+    let Some(Ok(ep)) = vault_route() else {
+        f.x[0] = ERR;
+        return 0;
+    };
+    // WHY the min: the room is the caller's, and the vault answers one transfer at most (SYS_REPLY reads no more): a larger buffer takes its first transfer and the caller asks again from the next offset (ferros_census `vault::fetch`).
+    let len = if what == ferros_census::ask::SCAN_START { 0 } else { (f.x[2] as usize).min(STORE_MAX) };
+    let mut rest = Vec::with_capacity(13);
+    rest.push(what);
+    rest.extend_from_slice(&f.x[3].to_le_bytes());
+    rest.extend_from_slice(&(len as u32).to_le_bytes());
+    let Some(msg) = stamp_domains(VOP_CENSUS, &[], &[], &rest) else {
+        f.x[0] = ERR;
+        return 0;
+    };
+    if let Some(t) = th(cur) {
+        t.called = crate::platform::cntpct();
+        t.what = VOP_CENSUS as u64 | (len as u64) << 8;
+    }
+    call_endpoint(f, cur, ep, msg, f.x[1], len as u64 | STORE_REPLY)
 }
 
 /// A block of DRAM outside the pool, by the kernel's own map of it (cachemap.rs): the kernel's window, a fixed region a system program was given, or not ferros's at all.
