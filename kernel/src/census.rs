@@ -3,7 +3,8 @@
 //! Two ops (ferros_census `op`), both read only:
 //! - the document: who holds each 2 MiB frame of DRAM, the processes and the device's facts, one typed VSF document (ferros_census `doc`), where `diag frames` and `diag arcs` were text for the development bridge;
 //! - the RAM image: the kernel reads the memory it may read and writes a picture of it into the caller's buffer, each pixel the mean colour of the bytes under it (ferros_census `rgb`).
-//! No process is ever mapped RAM by this, and none is given a byte of another's: a pixel is the mean of at least as many bytes as the caller asks a pixel to stand for.
+//! No process is ever mapped RAM by this.
+//! A pixel is the mean of as many bytes as the caller asks a pixel to stand for, down to one (the owner, docs/KUAHA-DEVICE.md: the person sees their own device's memory down to the byte), and at one byte a pixel the pixel is the byte itself: what keeps that from a kist is the gate (`allowed`), not the averaging.
 //!
 //! A child of process.rs, as share.rs is: it reads the tables the kernel lock guards, and adds none of its own.
 

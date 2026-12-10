@@ -2,7 +2,7 @@
 //! The system's own view of itself lives in the system (the same evening: "keep the system shit in system"), so this is a settings page and no kist.
 //!
 //! Everything here is the kernel's typed answer (SYS_CENSUS, kernel census.rs, ferros_census): the census document for who holds each 2 MiB frame, and the RAM image for what is in them, read by the kernel and averaged before it leaves it.
-//! This program never sees a byte of another's memory, only the mean colour of at least a frame's quarter.
+//! This page asks for no pixel finer than a frame cut `sub` times each way, a mean over hundreds of KiB; the call itself goes down to a byte a pixel (the zoom to come), and its gate, not the averaging, is what keeps it the deck's program's alone.
 //!
 //! A snapshot is taken when the page opens and at each tap on Refresh, and is dropped when the page is left (`leave`): no timer, no polling.
 //! The picture is rectangles (display op 3), a run of equal colour in a row one rectangle: the display has no image op for a page, so the contents picture is as fine as a rectangle a fifth of a unit allows and no finer (docs/DEVICE-PAGE.md "Not built").
