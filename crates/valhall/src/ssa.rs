@@ -116,6 +116,8 @@ enum Op {
     Store { slot: u8, shift: u8, offset: i16, index: u32, value: u32, atom: bool },
     /// *(uniform slot's address + (index << shift) + offset), 32 bits.
     Load { slot: u8, shift: u8, offset: i16, index: u32, size: u8 },
+    /// One channel of a sample of a 2D texture at level 0 thru a sampler ([`sample`]; TEX_SINGLE): the texture and sampler the handle in the 64-bit uniform `slot` names, at (`s`, `t`), as an f32.
+    Sample { slot: u8, channel: u8, s: u32, t: u32 },
     /// Every invocation of the workgroup waits here for the rest, and the workgroup storage written before it is seen after it ([`barrier`]).
     Barrier,
     /// A shift fused with the logic operation that reads it: `a` shifted left or right by `s`, then and, or or xor `b` (kind 0, 1, 2). Made by the compiler from a shift that operation alone reads (LSHIFT_OR, RSHIFT_XOR and the rest: one instruction for two).
@@ -146,6 +148,10 @@ impl Op {
                 f(value)
             }
             Load { index, .. } => f(index),
+            Sample { s, t, .. } => {
+                f(s);
+                f(t)
+            }
             ShiftOp { a, s, b, .. } => {
                 f(a);
                 f(s);
@@ -202,6 +208,7 @@ impl Op {
             Sel(a, b, c) => Sel(f(a), f(b), f(c)),
             Store { slot, shift, offset, index, value, atom } => Store { slot, shift, offset, index: f(index), value: f(value), atom },
             Load { slot, shift, offset, index, size } => Load { slot, shift, offset, index: f(index), size },
+            Sample { slot, channel, s, t } => Sample { slot, channel, s: f(s), t: f(t) },
             ShiftOp { left, kind, a, s, b } => ShiftOp { left, kind, a: f(a), s: f(s), b: f(b) },
         }
     }
@@ -259,6 +266,7 @@ impl Op {
             LoopBreak(_) => "loopbreak",
             Store { .. } => "store",
             Load { .. } => "load",
+            Sample { .. } => "sample",
             Barrier => "barrier",
             ShiftOp { .. } => "shiftop",
         }
@@ -453,6 +461,18 @@ pub fn load8(slot: u8, index: U, shift: u8, offset: i16) -> U {
 pub fn load16(slot: u8, index: U, shift: u8, offset: i16) -> U {
     let (index, offset) = split_index(index.0, shift, offset);
     U(push(Op::Load { slot, shift, offset, index, size: 1 }))
+}
+
+/// Channel `channel` (0 red to 3 alpha) of a 2D texture sampled at (`s`, `t`) at level 0, thru the texture and the sampler the handle in the caller's 64-bit uniform `slot` names (`tex_handle` in its low word, 0 in its high; owner, 2026-12-10: "we need the sampler anyways, I just do not want any polygonal floating point triangle raster disaster").
+/// The job must name a resource table for the handle to mean anything (ferros_gpuq `submit_tabled`; GPU.md "The sampler"): the coordinates are the sampler's, 0 to 1 or in texels.
+/// One instruction and two copies: the texture unit reads s and t from two registers side by side, which the values' own registers are not, so they are copied into the address pair first.
+/// A recording with a sample has no form (`form::to_vsf` refuses it): a stowed kist's kernel is read from its form, and a kist has no sampler.
+pub fn sample(slot: u8, s: F, t: F, channel: u8) -> F {
+    // WHY: the channel becomes one bit of the instruction's four-bit write mask; a fifth would shift into the register type beside it.
+    assert!(channel < 4, "valhall::ssa: a texture has channels 0 to 3");
+    // WHY: slots from `reserved` up hold the kernel's own constants; one read as the handle would name whatever texture a constant's bits spell.
+    assert!(slot < rec().reserved, "valhall::ssa: sample's handle in uniform {slot}, outside the caller's slots");
+    F(push(Op::Sample { slot, channel, s: s.0, t: t.0 }))
 }
 
 /// `value` added to the 32-bit word at the address in uniform `slot` plus `index << shift` plus `offset` bytes, atomically across every invocation (ATOM.i32.aadd, no value back; 2026-11-20, a layer's tile coverage, a histogram).
@@ -2056,6 +2076,15 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
                 if !batched {
                     pl.wait(Slot::S0);
                 }
+            }
+            Op::Sample { slot, channel, s, t } => {
+                // The staging registers are two side by side: the address pair, whose address (if it held one) is forgotten.
+                k.mov_i32(r(ADDR), rr(s));
+                k.mov_i32(r(ADDR + 1), rr(t));
+                at_addr = None;
+                hi_slot = None;
+                // The wait on the instruction itself, as a load's: the next one sees the channel.
+                k.tex_single_2d(d, 1 << channel, r(ADDR), u(slot), Slot::S0).wait(Slot::S0);
             }
         }
     }

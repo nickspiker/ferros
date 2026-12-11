@@ -398,7 +398,7 @@ fn infer(rec: &Rec) -> Vec<Ty> {
         .map(|op| match *op {
             Op::Gid | Op::Uniform(..) | Op::FrexpE(..) | Op::Load { .. } => Some(Ty::U32),
             Op::HBroadcast(..) => Some(Ty::F16x2),
-            Op::HWiden(..) => Some(Ty::F32),
+            Op::HWiden(..) | Op::Sample { .. } => Some(Ty::F32),
             _ => simple_of(op).map(|(i, _)| SIMPLE[i].out),
         })
         .collect();
@@ -451,6 +451,7 @@ fn infer(rec: &Rec) -> Vec<Ty> {
                 Op::FrexpE(a, ..) => changed |= offer(&mut ty, a, Ty::F32),
                 Op::HWiden(a, _) | Op::HBroadcast(a, _) => changed |= offer(&mut ty, a, Ty::F16x2),
                 Op::Load { index, .. } => changed |= offer(&mut ty, index, Ty::U32),
+                Op::Sample { s, t, .. } => changed |= offer(&mut ty, s, Ty::F32) | offer(&mut ty, t, Ty::F32),
                 Op::Store { index, value, atom, .. } => {
                     changed |= offer(&mut ty, index, Ty::U32);
                     if atom {
@@ -493,7 +494,7 @@ fn infer(rec: &Rec) -> Vec<Ty> {
 }
 
 /// The kernel as a complete VSF document, stamped `made` (Eagle time, in oscillations).
-/// Errs only for a recording that holds what the form does not carry (a compare the recorder never makes, a uniform slot past the caller's used as an address).
+/// Errs only for a recording that holds what the form does not carry (a compare the recorder never makes, a uniform slot past the caller's used as an address, a texture sample: a form is a stowed kist's kernel, and a kist has no sampler).
 pub fn to_vsf(recording: &Recording, made: i64) -> Result<Vec<u8>, Refusal> {
     let rec = &recording.rec;
     let ty = infer(rec);
@@ -642,6 +643,8 @@ pub fn to_vsf(recording: &Recording, made: i64) -> Result<Vec<u8>, Refusal> {
             }
             // The compiler's own fused node: never in a recording.
             Op::ShiftOp { .. } => return Err(Refusal { why: Why::Unwritable, section: w.sections }),
+            // A sample has no section in the form, and `from_vsf` knows none: a stowed kist's kernel is read from its form, and a kist has no sampler (owner, 2026-12-10; GPU.md "The sampler").
+            Op::Sample { .. } => return Err(Refusal { why: Why::Unwritable, section: w.sections }),
             _ => {
                 let (e, s) = simple_of(op).ok_or(Refusal { why: Why::Unwritable, section: w.sections })?;
                 let mut vals: Vec<(&'static str, V)> = Vec::new();

@@ -1428,7 +1428,7 @@ const S_TABLE: usize = 4 << 20;
 const S_DESCS: usize = S_TABLE + (4 << 10);
 const S_PLANES: usize = S_TABLE + (32 << 10);
 const S_TEXELS: usize = 5 << 20;
-/// The descriptor table's descriptors: three textures, one the fault cases rewrite, three samplers; and a texture's descriptor far past the table's bytes, to see whether the GPU holds an index to them.
+/// The descriptor table's descriptors: three textures, one the fault cases rewrite, three samplers, the corners' texture; and a texture's descriptor far past the table's bytes, to see whether the GPU holds an index to them.
 const D_GRADIENT: u32 = 0;
 const D_RAMP: u32 = 1;
 const D_FOUR: u32 = 2;
@@ -1436,7 +1436,8 @@ const D_BROKEN: u32 = 3;
 const D_LINEAR: u32 = 4;
 const D_NEAREST: u32 = 5;
 const D_REPEAT: u32 = 6;
-const D_COUNT: usize = 7;
+const D_CORNERS: u32 = 7;
+const D_COUNT: usize = 8;
 const D_PAST: u32 = 500;
 /// The gradient's side, and the four-channel texture's.
 const GRADIENT: u32 = 1 << 6;
@@ -1523,6 +1524,7 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     let at_gradient = S_TEXELS;
     let at_ramp = S_TEXELS + (16 << 10);
     let at_four = S_TEXELS + (32 << 10);
+    let at_corners = S_TEXELS + (48 << 10);
     for y in 0..GRADIENT as usize {
         for x in 0..GRADIENT as usize {
             w16(at_gradient + 2 * (y * GRADIENT as usize + x), gradient(x as i64, y as i64));
@@ -1537,18 +1539,25 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
             }
         }
     }
+    // The corners: 2 by 2, texel (x, y) all of channel x + 2y and none of the others, so a sample's four channels are the four texels' weights themselves.
+    for t in 0..4 {
+        for c in 0..4 {
+            w16(at_corners + 8 * t + 2 * c, if c == t { 65535 } else { 0 });
+        }
+    }
     // The planes and the textures over them, the samplers, the resource table of one entry.
     let planes = [
         Plane { format: Format::R16, width: GRADIENT, height: GRADIENT, row_bytes: 2 * GRADIENT, texels: va(at_gradient) },
         Plane { format: Format::R16, width: 2, height: 1, row_bytes: 64, texels: va(at_ramp) },
         Plane { format: Format::Rgba16, width: FOUR, height: FOUR, row_bytes: 8 * FOUR, texels: va(at_four) },
+        Plane { format: Format::Rgba16, width: 2, height: 2, row_bytes: 16, texels: va(at_corners) },
     ];
     let plane_at = |i: usize| S_PLANES + tex::DESC * i;
     let desc_at = |i: u32| S_DESCS + tex::DESC * i as usize;
     let texture = |i: usize| Texture { format: planes[i].format, width: planes[i].width, height: planes[i].height, plane: va(plane_at(i)) };
     for (i, p) in planes.iter().enumerate() {
         words(plane_at(i), &p.words());
-        words(desc_at(i as u32), &texture(i).words());
+        words(desc_at([D_GRADIENT, D_RAMP, D_FOUR, D_CORNERS][i]), &texture(i).words());
     }
     words(desc_at(D_LINEAR), &Sampler { nearest: false, wrap: Wrap::Edge, normalized: false }.words());
     words(desc_at(D_NEAREST), &Sampler { nearest: true, wrap: Wrap::Edge, normalized: false }.words());
@@ -1597,8 +1606,10 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
             back += (v < f32::from_bits(first_ramp[g - 1])) as u32;
         }
     }
-    say!(grants, "gputest sampler: the ramp, 2^12 places from texel 0's centre to texel 1's: status A#{}, GPU A#{} us; ends G#{:08X} and G#{:08X}; A#{distinct} distinct values, A#{back} steps back, the first changes at places A#{} A#{} A#{} A#{}; A#{differ} differ from the model (2^-8 weights, ties to even), the most by A#{most} of 2^24; from the straight line the most A#{line_most} of 2^24\n", d.status, d.gpu_ticks().map_or(0, us), first_ramp[0], first_ramp[RAMP - 1], changes[0], changes[1], changes[2], changes[3]);
-    ok &= d.status == S_DONE;
+    say!(grants, "gputest sampler: the ramp, 2^12 places between two texels' centres: status A#{}, GPU A#{} us; ends G#{:08X} G#{:08X}; A#{distinct} distinct values, A#{back} steps back, the first changes at A#{} A#{} A#{} A#{}\n", d.status, d.gpu_ticks().map_or(0, us), first_ramp[0], first_ramp[RAMP - 1], changes[0], changes[1], changes[2], changes[3]);
+    say!(grants, "gputest sampler: the ramp: A#{differ} differ from the model, the most by A#{most} of 2^24; from the straight line the most A#{line_most} of 2^24\n");
+    // The model is the Pro's own filter since 2026-12-10 (`tex::linear`), so a value apart from it is no longer a thing to read off but a thing gone wrong.
+    ok &= d.status == S_DONE && differ == 0;
 
     // 1 to 3: the gradient at a lattice of 2^7 by 2^7 places that runs off every edge: linear, nearest, and linear with repeat in normalized coordinates.
     let (step, start) = ((2731i64, 2099i64), (-2 * 4096i64, -3000i64));
@@ -1619,7 +1630,7 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
             most = most.max(apart(v, m));
         }
         say!(grants, "gputest sampler: the gradient, {name}: status A#{}, GPU A#{} us; A#{differ} of A#{} differ from the model, the most by A#{most} of 2^24 (the first at A#{})\n", d.status, d.gpu_ticks().map_or(0, us), 1 << 14, first.map_or(-1, |g| g as i64));
-        ok &= d.status == S_DONE;
+        ok &= d.status == S_DONE && differ == 0;
     }
 
     // 4: a fetch of every texel of the gradient: exact.
@@ -1640,7 +1651,61 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
         }
     }
     say!(grants, "gputest sampler: four channels, linear: status A#{}; A#{differ} of A#{} values differ from the model, the most by A#{most} of 2^24\n", d.status, 4 << 10);
-    ok &= d.status == S_DONE;
+    ok &= d.status == S_DONE && differ == 0;
+
+    // 6: the four texels' weights at every pair of 2^-8 fractions, measured whole.
+    // On the Pro (2026-12-10) the ramp, which has a fraction along x alone, matched the fractions' exact products to the bit, and the gradient, with a fraction on both axes, differed at 11153 of 16384 places by up to 33257 of 2^24, half a 2^-8 step of a texel's range.
+    // One rule gives those numbers on the host and is now the model (`tex::linear`): the far texel's weight the product rounded to 8 bits, a half up, the other three kept to each fraction's sum; this is that rule seen directly, each weight by itself, beside the rules it was told from.
+    // Place (a, b) is a/256 right of and b/256 below texel (0, 0)'s centre; channel x + 2y of the answer is texel (x, y)'s weight.
+    let d = job(&mut q, k4, 8, 1 << 8, (16, 16), (2048, 2048), 1., tex_handle(0, D_CORNERS, 0, D_LINEAR), Some(srt));
+    let weight = |a: usize, b: usize, c: usize| out(b << 8 | a, c, 4);
+    // The fractions' exact products, in 2^-16.
+    let exact = |a: u32, b: u32| [(256 - a) * (256 - b), a * (256 - b), (256 - a) * b, a * b];
+    // Rules for 8-bit weights, each from the exact products: cut, rounded up at a half, rounded to even at a half, and the model's (the far texel's rounded, the others made to keep each fraction's own sum).
+    let rules: [(&str, fn([u32; 4], u32, u32) -> [u32; 4]); 4] = [
+        ("cut", |p, _, _| p.map(|x| x >> 8)),
+        ("half up", |p, _, _| p.map(|x| (x + 128) >> 8)),
+        ("half to even", |p, _, _| p.map(|x| (x >> 8) + ((x & 255) > 128 || ((x & 255) == 128 && (x >> 8) & 1 == 1)) as u32)),
+        ("the model's", |p, a, b| {
+            let w = (p[3] + 128) >> 8;
+            [256 + w - a - b, a - w, b - w, w]
+        }),
+    ];
+    let (mut not8, mut not16, mut sum_off, mut is_exact) = (0u32, 0u32, 0u32, 0u32);
+    let mut fits = [0u32; 4];
+    for b in 0..256usize {
+        for a in 0..256usize {
+            let w: [f32; 4] = core::array::from_fn(|c| weight(a, b, c));
+            // Each weight to its nearest 2^-16, so a conversion's last bit does not hide the rule; how many are not a whole one to begin with is counted beside.
+            let q = w.map(|v| (v * 65536. + 0.5) as u32);
+            not16 += (0..4).any(|c| w[c] * 65536. != q[c] as f32) as u32;
+            not8 += q.iter().any(|v| v & 255 != 0) as u32;
+            sum_off += (q[0] + q[1] + q[2] + q[3] != 1 << 16) as u32;
+            let p = exact(a as u32, b as u32);
+            is_exact += (q == p) as u32;
+            for (k, (_, rule)) in rules.iter().enumerate() {
+                fits[k] += (q == rule(p, a as u32, b as u32).map(|x| x << 8)) as u32;
+            }
+        }
+    }
+    say!(grants, "gputest sampler: the four weights at 2^16 pairs of fractions: status A#{}; A#{not8} have a weight that is no whole 2^-8, A#{not16} one that is no whole 2^-16, A#{sum_off} do not sum to 1; A#{is_exact} are the exact products\n", d.status);
+    say!(grants, "gputest sampler: the weights as 8 bits, pairs that fit: {} A#{}, {} A#{}, {} A#{}, {} A#{}\n", rules[0].0, fits[0], rules[1].0, fits[1], rules[2].0, fits[2], rules[3].0, fits[3]);
+    // A few pairs whole, to the nearest 2^-16, for a rule none of those is.
+    for (a, b) in [(1usize, 1usize), (3, 5), (16, 16), (17, 200), (100, 100), (128, 127), (200, 31), (255, 255)] {
+        let w: [u32; 4] = core::array::from_fn(|c| (weight(a, b, c) * 65536. + 0.5) as u32);
+        let p = exact(a as u32, b as u32);
+        say!(grants, "gputest sampler: fractions A#{a} A#{b}: weights A#{} A#{} A#{} A#{} of 2^16 (the products A#{} A#{} A#{} A#{})\n", w[0], w[1], w[2], w[3], p[0], p[1], p[2], p[3]);
+    }
+    ok &= d.status == S_DONE && fits[3] == 1 << 16;
+    // The same pairs thru normalized coordinates with repeat: the same weights, or how many pairs differ.
+    let mut plain = alloc::vec![0u32; 4 << 16];
+    for (i, v) in plain.iter_mut().enumerate() {
+        *v = r32(OUT + 4 * i);
+    }
+    let d = job(&mut q, k4, 8, 1 << 8, (16, 16), (2048, 2048), 2., tex_handle(0, D_CORNERS, 0, D_REPEAT), Some(srt));
+    let differ = (0..1usize << 16).filter(|&g| (0..4).any(|c| r32(OUT + 16 * g + 4 * c) != plain[4 * g + c])).count();
+    say!(grants, "gputest sampler: the same pairs in normalized coordinates with repeat: status A#{}, A#{differ} of A#{} pairs have other weights than in texels\n", d.status, 1 << 16);
+    ok &= d.status == S_DONE && differ == 0;
 
     // After a job that may have ended the queue: the queue opened again if it ended, and the empty kernel's status.
     let after = |q: &mut Queue| -> (u64, bool, u64) {
@@ -1670,8 +1735,8 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     say!(grants, "gputest sampler: the probe, whole: status A#{}, its first value G#{v:08X} (a half is G#{half:08X})\n", d.status);
     ok &= d.status == S_DONE;
     // 6: the plane's texels outside the client's space: a fault as a load's is.
-    words(plane_at(3), &Plane { texels: outside, ..planes[1] }.words());
-    words(desc_at(D_BROKEN), &Texture { plane: va(plane_at(3)), ..texture(1) }.words());
+    words(plane_at(4), &Plane { texels: outside, ..planes[1] }.words());
+    words(desc_at(D_BROKEN), &Texture { plane: va(plane_at(4)), ..texture(1) }.words());
     ok &= bad(&mut q, "a plane whose texels lie outside the client's space", tex_handle(0, D_BROKEN, 0, D_LINEAR), Some(srt), Some(S_OUTSIDE));
     // 7: the texture's plane descriptor outside.
     words(desc_at(D_BROKEN), &Texture { plane: outside, ..texture(1) }.words());

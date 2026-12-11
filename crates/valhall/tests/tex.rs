@@ -316,6 +316,22 @@ fn gputests_lattice_is_the_model() {
             assert_eq!(mem.read32(OUT + 16 * g as u64 + 4 * c as u64), m[c].to_bits(), "four channels place {g} channel {c}");
         }
     }
+    // The corners as input 17 runs them: texel (x, y) is all of channel x + 2y, so the four channels are the four weights: the far one's the product rounded to 8 bits, the rest by the fractions' sums.
+    let (mut mem, srt) = scene(Format::Rgba16, 2, 2, 16, |x, y, c| if c == x + 2 * y { 65535 } else { 0 });
+    // 2^16 places of 16 bytes from OUT.
+    mem.bytes.resize((OUT - BASE) as usize + (16 << 16), 0);
+    for (sampler, norm) in [(0u32, 1f32), (2, 2.)] {
+        let u = uniforms(8, (16, 16), (2048, 2048), norm, tex_handle(0, 0, 0, 1 + sampler));
+        for g in 0..1u32 << 16 {
+            run_srt(&k4, &u, [g, 0], &mut mem, srt);
+            let (a, b) = (g & 255, g >> 8);
+            let w = (a * b + 128) >> 8;
+            let p = [256 + w - a - b, a - w, b - w, w];
+            for c in 0..4 {
+                assert_eq!(f32::from_bits(mem.read32(OUT + 16 * g as u64 + 4 * c as u64)), p[c] as f32 / 256., "corners, sampler {sampler}, fractions {a} {b}, channel {c}");
+            }
+        }
+    }
     // The ramp as input 17 runs it: 2^12 places from texel 0's centre to texel 1's, 257 values, the weight moving every 16 places from the ninth.
     let (mut mem, srt) = scene(Format::R16, 2, 1, 64, |x, _, _| if x == 0 { 0 } else { 65535 });
     let u = uniforms(12, (1, 0), (2048, 2048), 1., tex_handle(0, 0, 0, 1));
@@ -327,4 +343,73 @@ fn gputests_lattice_is_the_model() {
         .collect();
     let changes: Vec<usize> = (1..ramp.len()).filter(|&g| ramp[g] != ramp[g - 1]).collect();
     assert_eq!((changes.len() + 1, &changes[..3]), (257, &[9, 24, 41][..]));
+}
+
+/// A kernel recorded thru the SSA layer samples as the hand-written one does: `ssa::sample`'s two copies into the staging pair and its one instruction, one channel a sample, each against the model at the same places; and a value live across a sample keeps its register.
+#[cfg(feature = "ssa")]
+#[test]
+fn a_recorded_kernel_samples() {
+    use valhall::ssa::{self, F};
+    let four = |x: i64, y: i64| -> [u16; 4] { core::array::from_fn(|c| (x * 4099 + y * 257 + c as i64 * 9001 + 77) as u16) };
+    let (mut mem, srt) = scene(Format::Rgba16, 8, 8, 64, |x, y, c| four(x as i64, y as i64)[c as usize]);
+    // Places in 2^-12 of a texel, both axes with fractions, off the edges at both ends.
+    let (step, start) = ((1365i64, 911i64), (-4096i64, -2000i64));
+    ssa::begin();
+    ssa::reserve(2);
+    let g = ssa::gid();
+    let (x, y) = (F::from_u32(g & ssa::U::splat(31)), F::from_u32(g >> 5));
+    let s = x * (step.0 as f32 / 4096.) + start.0 as f32 / 4096.;
+    let t = y * (step.1 as f32 / 4096.) + start.1 as f32 / 4096.;
+    let red = ssa::sample(1, s, t, 0);
+    let alpha = ssa::sample(1, s, t, 3);
+    let green = ssa::sample(1, s, t, 1);
+    ssa::store(0, 4, 0, red.to_bits());
+    ssa::store(0, 4, 4, alpha.to_bits());
+    // `red` and `s` are still wanted after two more samples have used the staging pair.
+    ssa::store(0, 4, 8, (green + red).to_bits());
+    ssa::store(0, 4, 12, s.to_bits());
+    let comp = ssa::compile();
+    assert_eq!(comp.kinds.iter().find(|k| k.0 == "sample").map(|k| k.1), Some(3), "{:?}", comp.kinds);
+    let mut uniforms = vec![OUT, tex_handle(0, 0, 0, 1)];
+    uniforms.extend_from_slice(&comp.consts);
+    for g in 0..1u32 << 10 {
+        run_srt(&comp.words, &uniforms, [g, 0], &mut mem, srt);
+        let p = ((g & 31) as i64 * step.0 + start.0, (g >> 5) as i64 * step.1 + start.1);
+        let m = tex::linear(tex::fixed(p.0, false), tex::fixed(p.1, false), (8, 8), Wrap::Edge, four);
+        let at = OUT + 16 * g as u64;
+        assert_eq!(mem.read32(at), m[0].to_bits(), "red at {g}");
+        assert_eq!(mem.read32(at + 4), m[3].to_bits(), "alpha at {g}");
+        assert_eq!(mem.read32(at + 8), (m[1] + m[0]).to_bits(), "green and red at {g}");
+        assert_eq!(mem.read32(at + 12), (p.0 as f32 / 4096.).to_bits(), "s at {g}");
+    }
+}
+
+/// The filter's weights are the Pro's: its sampler's values for gputest's gradient, counted on the device against the fractions' exact products (2026-12-10, forge 0e975426), are what this model gives counted the same way.
+/// Linear with edge in texels: 11153 of 2^14 places apart, the most by 33257 of 2^24, the first at 388; linear with repeat in normalized coordinates: 15639, 34761, 1.
+/// Rounding the far texel's weight to even at a half gives 34762 for the fifth; rounding each weight by itself or cutting any gives other counts.
+#[test]
+fn the_weights_are_the_pros() {
+    let gradient = |x: i64, y: i64| (x * 40503 + y * 30011 + x * y * 977 + 12345) as u16;
+    let texel = |x: i64, y: i64| [gradient(x, y), 0, 0, 65535];
+    // What the device's run compared with: the four texels by the two fractions' products, exact, rounded once.
+    let products = |fx: i64, fy: i64, wrap: Wrap| {
+        let (fx, fy) = (fx - 128, fy - 128);
+        let (x, y, a, b) = (fx >> 8, fy >> 8, (fx & 255) as u64, (fy & 255) as u64);
+        let t = |i: i64, j: i64| gradient(wrap.texel(x + i, 64), wrap.texel(y + j, 64)) as u64;
+        (((t(0, 0) * (256 - a) + t(1, 0) * a) * (256 - b) + (t(0, 1) * (256 - a) + t(1, 1) * a) * b) as f64 / (65536. * 65535.)) as f32
+    };
+    let (step, start) = ((2731i64, 2099i64), (-2 * 4096i64, -3000i64));
+    for (wrap, pros) in [(Wrap::Edge, (11153, 33257, Some(388))), (Wrap::Repeat, (15639, 34761, Some(1)))] {
+        let (mut differ, mut most, mut first) = (0u32, 0u32, None);
+        for g in 0..1usize << 14 {
+            let (fx, fy) = (tex::fixed((g & 127) as i64 * step.0 + start.0, false), tex::fixed((g >> 7) as i64 * step.1 + start.1, false));
+            let (v, m) = (tex::linear(fx, fy, (64, 64), wrap, texel)[0], products(fx, fy, wrap));
+            if v.to_bits() != m.to_bits() {
+                differ += 1;
+                first.get_or_insert(g);
+            }
+            most = most.max(((v - m).abs() * (1 << 24) as f32) as u32);
+        }
+        assert_eq!((differ, most, first), pros);
+    }
 }

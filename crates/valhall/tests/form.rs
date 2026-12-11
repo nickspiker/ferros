@@ -170,6 +170,17 @@ fn a_recording_comes_back_to_the_same_words() {
     assert_eq!(to_vsf(&from_vsf(&form).unwrap(), 0).unwrap(), form);
 }
 
+/// A recording with a texture sample has no form: a form is what a stowed kist's kernel is read from, and a kist has no sampler.
+#[test]
+fn a_sample_has_no_form() {
+    let _turn = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    ssa::begin();
+    ssa::reserve(2);
+    let x = F::from_u32(ssa::gid());
+    ssa::store(0, 2, 0, ssa::sample(1, x, x, 0).to_bits());
+    assert_eq!(to_vsf(&ssa::finish(), 0).map_err(|r| r.why), Err(Why::Unwritable));
+}
+
 fn first_key(form: &[u8]) -> u64 {
     from_vsf(form).unwrap().key()
 }

@@ -100,7 +100,7 @@ impl Wrap {
 }
 
 /// A place along a texture given in 2^-12 of a texel, in the 2^-8 of a texel the filter works in: to the nearest, a tie to the even one, for a linear filter (the sampler's "round to nearest even"); down for a nearest one.
-/// The emulator's model (sim.rs) and a CPU's reference for the device share it; the precision is Mesa's account (panvk_vX_sampler.c:120-124), not a measure.
+/// The emulator's model (sim.rs) and a CPU's reference for the device share it; the precision is Mesa's account (panvk_vX_sampler.c:120-124), and the Pro's ramp agreed with it at every one of 2^12 places (2026-12-10: 257 values, the changes at 9, 24, 41, 56).
 pub const fn fixed(p: i64, nearest: bool) -> i64 {
     let (q, r) = (p >> 4, p & 15);
     if nearest { q } else { q + (r > 8 || (r == 8 && q & 1 == 1)) as i64 }
@@ -116,16 +116,20 @@ pub fn nearest(fx: i64, fy: i64, size: (i64, i64), wrap: Wrap, texel: impl Fn(i6
     texel(wrap.texel(fx >> 8, size.0), wrap.texel(fy >> 8, size.1)).map(unorm)
 }
 
-/// A linear sample at the place (`fx`, `fy`) in 2^-8 of a texel: the four texels whose centres lie round it, half a texel back, weighed by its 8 bits each way; the sum exact (48 bits at most) and rounded once to f32.
-/// The model of the device's filter, as `fixed` says.
+/// A linear sample at the place (`fx`, `fy`) in 2^-8 of a texel: the four texels whose centres lie round it, half a texel back, each weighed by a whole number of 256ths, the four summing to 256; the sum exact and rounded once to f32.
+/// The weights are the Pro's (Mali-G715, 2026-12-10), not the two fractions' products: the far texel's is the product of the fractions rounded to 8 bits, a half up, and the other three are what keeps each fraction's own sum (the two right texels' weights sum to `a`, the two lower ones' to `b`).
+/// How that was found: gputest's input 17 put a 64 by 64 gradient thru the Pro's sampler at 2^14 places and counted against exact products 11153 places apart, the most by 33257 of 2^24, the first at 388 (15639, 34761 and 1 with repeat in normalized coordinates); of the rules tried on the host this one alone gives those six numbers (tests/tex.rs `the_weights_are_the_pros`; rounding the product to even gives 34762 for the fifth).
+/// With one fraction 0 the weights are the other's 8 bits themselves, which is why a ramp along one axis could not show it.
 pub fn linear(fx: i64, fy: i64, size: (i64, i64), wrap: Wrap, texel: impl Fn(i64, i64) -> [u16; 4]) -> [f32; 4] {
     let (fx, fy) = (fx - 128, fy - 128);
     let (x, y, a, b) = (fx >> 8, fy >> 8, (fx & 255) as u64, (fy & 255) as u64);
     let (x0, x1, y0, y1) = (wrap.texel(x, size.0), wrap.texel(x + 1, size.0), wrap.texel(y, size.1), wrap.texel(y + 1, size.1));
     let (t00, t10, t01, t11) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+    // The far texel's weight; never more than either fraction (a * b + 128 is at most 255 * a + 128, under 256 * (a + 1)), and 256 + w is never less than a + b ((256 - a) * (256 - b) is not negative), so the three differences below are whole numbers from 0.
+    let w = (a * b + 128) >> 8;
     core::array::from_fn(|i| {
-        let sum = (t00[i] as u64 * (256 - a) + t10[i] as u64 * a) * (256 - b) + (t01[i] as u64 * (256 - a) + t11[i] as u64 * a) * b;
-        (sum as f64 / (65536. * 65535.)) as f32
+        let sum = t00[i] as u64 * (256 + w - a - b) + t10[i] as u64 * (a - w) + t01[i] as u64 * (b - w) + t11[i] as u64 * w;
+        (sum as f64 / (256. * 65535.)) as f32
     })
 }
 
