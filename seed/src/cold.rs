@@ -249,7 +249,7 @@ fn partition(ufs: &UfsController) -> Result<(u64, u64), Cold> {
 }
 
 /// The storage, from the state the bootloader leaves it in to block reads of the ferros partition's two halves. Every step is a line in the log before and after.
-/// Each step is a stage mark too (G#21 to G#26, log.rs `stage`), since the bootloader starts the log's ring anew and the marks are what a reset leaves.
+/// Each step is a stage mark too (G#21 to G#26, and G#27 in place of G#23 where the rail was found on; log.rs `stage`), since the bootloader starts the log's ring anew and the marks are what a reset leaves.
 pub fn bring_up() -> Result<Disk, Cold> {
     line(&[&"ferros seed: UFS: S2MPU fence"]);
     crate::log::stage(0x21);
@@ -260,14 +260,27 @@ pub fn bring_up() -> Result<Disk, Cold> {
     unsafe { core::arch::asm!("dsb sy") };
 
     // The device's VCC: gpp0-1 an output, driven high, then 1/256 s for the rail (the kernel waits 4 ms).
-    let con = rd(board::GPP0);
-    line(&[&"ferros seed: UFS: device power on (gpp0 CON ", &Hex(con as u64), &" DAT ", &Hex(rd(board::GPP0 + 4) as u64), &" as found)"]);
+    let (con, dat) = (rd(board::GPP0), rd(board::GPP0 + 4));
+    // The rail found on: something before the seed powered the device (a kernel that restarts by a jump to the seed, or an hv's jump), and its link may be live with a command of its own in it.
+    // Nothing of it is adopted: the rail is cut first, so the device forgets the link and whatever it was doing, and the cold path below starts it from nothing.
+    // The rule and the time are the kernel's (kernel/src/cold_ufs.rs `bring_up`, the jump's path): `full_init` on a live link with no cut came up, served the first reads, "then lost a command minutes later, every time" (2026-10-23), and with VCC off for 1/64 s first it brought the disk up on every jump (2026-11-03, 2026-11-04).
+    // The bootloader leaves the rail off (DAT bit 1 clear), and a boot from it takes the path it always took, no cut and no wait.
+    let live = dat & (1 << 1) != 0;
     wr(board::GPP0, (con & !(0xF << 4)) | (1 << 4));
+    if live {
+        line(&[&"ferros seed: UFS: the device's VCC was found on (gpp0 CON ", &Hex(con as u64), &" DAT ", &Hex(dat as u64), &"): cut for 1/64 s, nothing of the link before adopted, then the cold power-on"]);
+        wr(board::GPP0 + 4, dat & !(1 << 1));
+        unsafe { core::arch::asm!("dsb sy") };
+        settle(6);
+    } else {
+        line(&[&"ferros seed: UFS: device power on (gpp0 CON ", &Hex(con as u64), &" DAT ", &Hex(dat as u64), &" as found: the rail off)"]);
+    }
     wr(board::GPP0 + 4, rd(board::GPP0 + 4) | (1 << 1));
     unsafe { core::arch::asm!("dsb sy") };
     settle(8);
 
-    crate::log::stage(0x23);
+    // The stage says which path ran: G#23 the rail found off, G#27 the rail found on and cut first.
+    crate::log::stage(if live { 0x27 } else { 0x23 });
     line(&[&"ferros seed: UFS: link startup"]);
     let ufs = UfsController::new(board::UFS);
     let report = ufs.full_init();

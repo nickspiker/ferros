@@ -77,7 +77,7 @@ static mut PASSED: usize = 0;
 
 /// The seed's stage: `G#5EED_00` and the stage number, in the report page. A reset leaves the last one written.
 /// Beside it the time of every stage, in the order passed: the stage number in the top byte and the counter (CNTPCT) below it, a word a stage from `board::TIMES`.
-/// A boot passes at most A#12 stages (1, G#11, 2, G#21 to G#26, 3, 4, 5, or a halt in place of the rest), and `board::TIMES_WORDS` is exactly that many, the words after them being the seed's own SError, crash and stage words, so the count needs no check; a stage added to that path needs a word found for it first.
+/// A boot passes at most A#12 stages (1, G#11, 2, G#21 to G#26 with G#27 in place of G#23 where the flash was found powered, 3, 4, 5, or a halt in place of the rest), and `board::TIMES_WORDS` is exactly that many, the words after them being the seed's own SError, crash and stage words, so the count needs no check; a stage added to that path needs a word found for it first.
 /// The page is mapped non-cacheable under the seed's map (map.rs), so both stores are in DRAM as they are made, map or no map.
 pub fn stage(n: u8) {
     unsafe {

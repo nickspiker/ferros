@@ -368,6 +368,7 @@ G#5EED_0002   the self-check passed
 G#5EED_0021   the flash: the S2MPU fence is next
 G#5EED_0022   the fence is set
 G#5EED_0023   the device's power is on, the link's startup is next
+G#5EED_0027   the same, in place of G#23: the device's power was found on, cut for 1/64 s, then put on again ("The flash found powered" below)
 G#5EED_0024   `full_init` returned
 G#5EED_0025   block 0 reads
 G#5EED_0026   the partition table names the ferros partition
@@ -387,6 +388,16 @@ An SError the seed takes itself is no stage: its syndrome is kept at G#FD60_0860
 The time of every stage is kept too: A#12 words from G#FD60_0800, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it. A boot that starts a kernel passes exactly A#12 (1, G#11, 2, G#21 to G#26, 3, 4, 5), so the words are full: stage 6 is the stage word alone, with no time, and another timed stage needs a word found for it first.
 
 The seed's sixteen words are one block, G#FD60_0800 to G#FD60_0880 (seed/src/board.rs `REPORT_BLOCK`: the times, the SError word, the two crash words, the stage word), which nothing else in the tree writes; board.rs lists the whole page's users. Until 2026-12-10 they were at G#FD60_0F58 to G#FD60_0FD8, which the hv writes too: the stage word was the hv's stage trail (hv/src/main.rs `STAGE_TRAIL`), the crash words the hv's own trap words, and the times and the SError word lay in the hv's suspend trail (`SUSP`, sixteen words from G#FD60_0F40). The measurements below were read at the old addresses. The move has not run on a device.
+
+### The flash found powered
+
+Built 2026-12-11, **built, not run on a device**. seed/src/cold.rs `bring_up`.
+
+The bootloader leaves the UFS device's VCC off (gpp0 DAT bit 1 clear), and a boot from it is as it was: the rail on, 1/256 s, `full_init`, stage G#23.
+Where the seed finds the rail on, something before it powered the device and its link may be live: a kernel that restarts by a jump to the seed, or an hv's jump. Nothing of that link is adopted. The rail is driven low for 1/64 s, then the same cold power-on runs, and the stage is G#27 in place of G#23, with the line "the device's VCC was found on ... cut for 1/64 s".
+The rule and the time are the kernel's, measured (kernel/src/cold_ufs.rs `bring_up`): `full_init` on a live link with no cut came up, served the first reads and lost a command minutes later, every time (2026-10-23); with VCC off for 1/64 s first it brought the disk up on every jump from Android (2026-11-03, 2026-11-04).
+What it does not do is the kernel's other path, the adoption of a link found up on a reload: the seed never adopts.
+A boot that passes G#27 passes it in G#23's place, so the stage times stay A#12 words.
 
 ### Measured on husky, 2026-12-10
 
