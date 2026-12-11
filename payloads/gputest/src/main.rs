@@ -1636,7 +1636,7 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     // 4: a fetch of every texel of the gradient: exact.
     let d = job(&mut q, kf, 6, 1 << 6, (0, 0), (0, 0), 1., tex_handle(0, D_GRADIENT, 0, D_LINEAR), Some(srt));
     let differ = (0..1usize << 12).filter(|&g| out(g, 0, 2).to_bits() != tex::unorm(gradient((g & 63) as i64, (g >> 6) as i64)).to_bits()).count();
-    say!(grants, "gputest sampler: a fetch of every texel: status A#{}, A#{differ} of A#{} differ from the texel\n", d.status, 1 << 12);
+    say!(grants, "gputest sampler: a fetch of every texel: status A#{}, GPU A#{} us; A#{differ} of A#{} differ from the texel\n", d.status, d.gpu_ticks().map_or(0, us), 1 << 12);
     ok &= d.status == S_DONE && differ == 0;
 
     // 5: four channels, linear, at the centres and halfway between them, off the edges too.
@@ -1650,7 +1650,7 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
             most = most.max(apart(out(g, c, 4), m[c]));
         }
     }
-    say!(grants, "gputest sampler: four channels, linear: status A#{}; A#{differ} of A#{} values differ from the model, the most by A#{most} of 2^24\n", d.status, 4 << 10);
+    say!(grants, "gputest sampler: four channels, linear: status A#{}, GPU A#{} us; A#{differ} of A#{} values differ from the model, the most by A#{most} of 2^24\n", d.status, d.gpu_ticks().map_or(0, us), 4 << 10);
     ok &= d.status == S_DONE && differ == 0;
 
     // 6: the corners' texture, probed before it is measured with.
@@ -1804,7 +1804,16 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     // 15: the ramp again after all of that: the same values.
     let d = job(&mut q, k1, 12, 1, (1, 0), (2048, 2048), 1., tex_handle(0, D_RAMP, 0, D_LINEAR), Some(srt));
     let differ = (0..RAMP).filter(|&g| r32(OUT + 4 * g) != first_ramp[g]).count();
-    say!(grants, "gputest sampler: the ramp again: status A#{}, A#{differ} of A#{RAMP} differ from the first run\n", d.status);
+    say!(grants, "gputest sampler: the ramp again: status A#{}, GPU A#{} us; A#{differ} of A#{RAMP} differ from the first run\n", d.status, d.gpu_ticks().map_or(0, us));
+    // The GPU's own time a job, told apart by order and by sampler: on the Pro's first two runs it read 16 to 24 us for the linear gradient jobs and 360 to 391 us for the ramp (the first job) and the nearest gradient, the same kernel over the same 2^14 places.
+    // So the gradient six times back to back, with nothing between the jobs but their waits: linear, nearest, nearest, linear, linear, nearest.
+    let mut times = [0u64; 6];
+    for (i, sampler) in [D_LINEAR, D_NEAREST, D_NEAREST, D_LINEAR, D_LINEAR, D_NEAREST].into_iter().enumerate() {
+        let d = job(&mut q, k1, 7, 1 << 7, step, start, 1., tex_handle(0, D_GRADIENT, 0, sampler), Some(srt));
+        times[i] = d.gpu_ticks().map_or(0, us);
+        ok &= d.status == S_DONE;
+    }
+    say!(grants, "gputest sampler: the gradient's GPU time, back to back: linear A#{} us, nearest A#{}, nearest A#{}, linear A#{}, linear A#{}, nearest A#{}\n", times[0], times[1], times[2], times[3], times[4], times[5]);
     ok &= d.status == S_DONE && differ == 0;
     // 16: as a kist, a job that names a table is refused.
     let kist = q.as_kist();
