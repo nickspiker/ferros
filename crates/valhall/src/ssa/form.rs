@@ -398,7 +398,7 @@ fn infer(rec: &Rec) -> Vec<Ty> {
         .map(|op| match *op {
             Op::Gid | Op::Uniform(..) | Op::FrexpE(..) | Op::Load { .. } => Some(Ty::U32),
             Op::HBroadcast(..) => Some(Ty::F16x2),
-            Op::HWiden(..) | Op::Sample { .. } => Some(Ty::F32),
+            Op::HWiden(..) | Op::Sample { .. } | Op::Sample4 { .. } | Op::Chan { .. } => Some(Ty::F32),
             _ => simple_of(op).map(|(i, _)| SIMPLE[i].out),
         })
         .collect();
@@ -644,7 +644,7 @@ pub fn to_vsf(recording: &Recording, made: i64) -> Result<Vec<u8>, Refusal> {
             // The compiler's own fused node: never in a recording.
             Op::ShiftOp { .. } => return Err(Refusal { why: Why::Unwritable, section: w.sections }),
             // A sample has no section in the form, and `from_vsf` knows none: a stowed kist's kernel is read from its form, and a kist has no sampler (owner, 2026-12-10; GPU.md "The sampler").
-            Op::Sample { .. } => return Err(Refusal { why: Why::Unwritable, section: w.sections }),
+            Op::Sample { .. } | Op::Sample4 { .. } | Op::Chan { .. } => return Err(Refusal { why: Why::Unwritable, section: w.sections }),
             _ => {
                 let (e, s) = simple_of(op).ok_or(Refusal { why: Why::Unwritable, section: w.sections })?;
                 let mut vals: Vec<(&'static str, V)> = Vec::new();

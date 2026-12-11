@@ -384,6 +384,70 @@ fn a_recorded_kernel_samples() {
     }
 }
 
+/// A recorded kernel that takes all four channels in one sample, thru a handle it works out itself (`ssa::sample4`): two textures in one table, each invocation choosing its own by its place, every channel against the model, with values held across the sample still right after it.
+#[test]
+fn four_channels_thru_a_handle_from_a_value() {
+    use valhall::ssa::{self, F, U};
+    let four = |x: i64, y: i64| -> [u16; 4] { core::array::from_fn(|c| (x * 4099 + y * 257 + c as i64 * 9001 + 77) as u16) };
+    // The second texture: the first's texels with the channels turned round, so a wrong handle shows in every channel.
+    let turned = |x: i64, y: i64| -> [u16; 4] {
+        let f = four(x, y);
+        [f[3], f[0], f[1], f[2]]
+    };
+    let (mut mem, _) = scene(Format::Rgba16, 8, 8, 64, |x, y, c| four(x as i64, y as i64)[c as usize]);
+    // The table's one entry again, its descriptors now three: the first texture, a sampler (linear, held at the edge), the second texture.
+    let (texels, plane) = (TEXELS + 0x1000, PLANE + 0x100);
+    put(&mut mem, TABLE, &tex::entry(DESCS, (tex::DESC * 3) as u64));
+    put(&mut mem, DESCS + tex::DESC as u64, &SAMPLERS[0].words());
+    put(&mut mem, DESCS + 2 * tex::DESC as u64, &Texture { format: Format::Rgba16, width: 8, height: 8, plane }.words());
+    put(&mut mem, plane, &Plane { format: Format::Rgba16, width: 8, height: 8, row_bytes: 64, texels }.words());
+    for y in 0..8i64 {
+        for x in 0..8i64 {
+            for (c, v) in turned(x, y).iter().enumerate() {
+                let at = (texels - BASE) as usize + (y * 64 + x * 8) as usize + 2 * c;
+                mem.bytes[at..at + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let srt = tex::srt(TABLE, 1);
+    let (step, start) = ((1365i64, 911i64), (-4096i64, -2000i64));
+    ssa::begin();
+    ssa::reserve(1);
+    let g = ssa::gid();
+    let (x, y) = (F::from_u32(g & U::splat(31)), F::from_u32(g >> 5));
+    let s = x * (step.0 as f32 / 4096.) + start.0 as f32 / 4096.;
+    let t = y * (step.1 as f32 / 4096.) + start.1 as f32 / 4096.;
+    // Odd rows read the second texture: the handle is a value, the two handles' difference added on those rows.
+    let (h0, h1) = (tex_handle(0, 0, 0, 1) as u32, tex_handle(0, 2, 0, 1) as u32);
+    let odd = (g >> 5) & U::splat(1);
+    let handle = U::splat(h0) + odd.wrapping_mul(U::splat(h1.wrapping_sub(h0)));
+    let kept = s * t;
+    let c = ssa::sample4(handle, s, t);
+    ssa::store(0, 5, 0, c[0].to_bits());
+    ssa::store(0, 5, 4, c[1].to_bits());
+    ssa::store(0, 5, 8, c[2].to_bits());
+    ssa::store(0, 5, 12, c[3].to_bits());
+    // `kept` was worked out before the sample and is wanted after it.
+    ssa::store(0, 5, 16, kept.to_bits());
+    ssa::store(0, 5, 20, (c[3] + c[0]).to_bits());
+    let comp = ssa::compile();
+    assert_eq!(comp.kinds.iter().find(|k| k.0 == "sample4").map(|k| k.1), Some(1), "{:?}", comp.kinds);
+    let mut uniforms = vec![OUT];
+    uniforms.extend_from_slice(&comp.consts);
+    for g in 0..1u32 << 10 {
+        run_srt(&comp.words, &uniforms, [g, 0], &mut mem, srt);
+        let p = ((g & 31) as i64 * step.0 + start.0, (g >> 5) as i64 * step.1 + start.1);
+        let (ps, pt) = (tex::fixed(p.0, false), tex::fixed(p.1, false));
+        let m = if (g >> 5) & 1 == 1 { tex::linear(ps, pt, (8, 8), Wrap::Edge, turned) } else { tex::linear(ps, pt, (8, 8), Wrap::Edge, four) };
+        let at = OUT + 32 * g as u64;
+        for c in 0..4 {
+            assert_eq!(mem.read32(at + 4 * c as u64), m[c].to_bits(), "channel {c} at {g}");
+        }
+        assert_eq!(mem.read32(at + 16), ((p.0 as f32 / 4096.) * (p.1 as f32 / 4096.)).to_bits(), "the value kept across the sample at {g}");
+        assert_eq!(mem.read32(at + 20), (m[3] + m[0]).to_bits(), "alpha and red at {g}");
+    }
+}
+
 /// The filter's weights are the Pro's: its sampler's values for gputest's gradient, counted on the device against the fractions' exact products (2026-12-10, forge 0e975426), are what this model gives counted the same way.
 /// Linear with edge in texels: 11153 of 2^14 places apart, the most by 33257 of 2^24, the first at 388; linear with repeat in normalized coordinates: 15639, 34761, 1.
 /// Rounding the far texel's weight to even at a half gives 34762 for the fifth; rounding each weight by itself or cutting any gives other counts.

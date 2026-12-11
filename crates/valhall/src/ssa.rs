@@ -118,6 +118,10 @@ enum Op {
     Load { slot: u8, shift: u8, offset: i16, index: u32, size: u8 },
     /// One channel of a sample of a 2D texture at level 0 thru a sampler ([`sample`]; TEX_SINGLE): the texture and sampler the handle in the 64-bit uniform `slot` names, at (`s`, `t`), as an f32.
     Sample { slot: u8, channel: u8, s: u32, t: u32 },
+    /// All four channels of one sample thru a handle that is a value, not a uniform ([`sample4`]; one TEX_SINGLE): the node's own value is the first channel, and the other three are read by the `Chan` nodes recorded right after it.
+    Sample4 { handle: u32, s: u32, t: u32 },
+    /// Channel `c` (1 to 3) of the `Sample4` node `of`, which is the node recorded just before the first of them.
+    Chan { of: u32, c: u8 },
     /// Every invocation of the workgroup waits here for the rest, and the workgroup storage written before it is seen after it ([`barrier`]).
     Barrier,
     /// A shift fused with the logic operation that reads it: `a` shifted left or right by `s`, then and, or or xor `b` (kind 0, 1, 2). Made by the compiler from a shift that operation alone reads (LSHIFT_OR, RSHIFT_XOR and the rest: one instruction for two).
@@ -152,6 +156,12 @@ impl Op {
                 f(s);
                 f(t)
             }
+            Sample4 { handle, s, t } => {
+                f(handle);
+                f(s);
+                f(t)
+            }
+            Chan { of, .. } => f(of),
             ShiftOp { a, s, b, .. } => {
                 f(a);
                 f(s);
@@ -209,6 +219,8 @@ impl Op {
             Store { slot, shift, offset, index, value, atom } => Store { slot, shift, offset, index: f(index), value: f(value), atom },
             Load { slot, shift, offset, index, size } => Load { slot, shift, offset, index: f(index), size },
             Sample { slot, channel, s, t } => Sample { slot, channel, s: f(s), t: f(t) },
+            Sample4 { handle, s, t } => Sample4 { handle: f(handle), s: f(s), t: f(t) },
+            Chan { of, c } => Chan { of: f(of), c },
             ShiftOp { left, kind, a, s, b } => ShiftOp { left, kind, a: f(a), s: f(s), b: f(b) },
         }
     }
@@ -267,6 +279,8 @@ impl Op {
             Store { .. } => "store",
             Load { .. } => "load",
             Sample { .. } => "sample",
+            Sample4 { .. } => "sample4",
+            Chan { .. } => "chan",
             Barrier => "barrier",
             ShiftOp { .. } => "shiftop",
         }
@@ -473,6 +487,16 @@ pub fn sample(slot: u8, s: F, t: F, channel: u8) -> F {
     // WHY: slots from `reserved` up hold the kernel's own constants; one read as the handle would name whatever texture a constant's bits spell.
     assert!(slot < rec().reserved, "valhall::ssa: sample's handle in uniform {slot}, outside the caller's slots");
     F(push(Op::Sample { slot, channel, s: s.0, t: t.0 }))
+}
+
+/// All four channels (red, green, blue, alpha) of a 2D texture sampled at (`s`, `t`) at level 0, thru the texture and the sampler `handle` names (`tex_handle`), the handle a value worked out in the kernel: a circle's own texture among several, read from a table (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed").
+/// One texture instruction for the four, where `sample` is one a channel; the job must name a resource table, as for `sample`.
+/// How it is lowered: the instruction writes four registers side by side, r54 to r57 (the constants' three and the scratch, which hold nothing across instructions), reads s and t from the address pair as `sample` does, and reads the handle from the pair r62:r63 with r63 zero; each channel is then copied to its own value's register. So a kernel with a `sample4` leaves r62 and r63 out of the pool (55 registers for values, where others have 57).
+/// The four nodes are recorded here one after another and nothing can come between them, so r55 to r57 still hold their channels when the copies read them.
+/// A recording with one has no form, as with `sample`.
+pub fn sample4(handle: U, s: F, t: F) -> [F; 4] {
+    let of = push(Op::Sample4 { handle: handle.0, s: s.0, t: t.0 });
+    [F(of), F(push(Op::Chan { of, c: 1 })), F(push(Op::Chan { of, c: 2 })), F(push(Op::Chan { of, c: 3 }))]
 }
 
 /// `value` added to the 32-bit word at the address in uniform `slot` plus `index << shift` plus `offset` bytes, atomically across every invocation (ATOM.i32.aadd, no value back; 2026-11-20, a layer's tile coverage, a histogram).
@@ -1179,6 +1203,8 @@ const HOIST_POOL: usize = 54;
 const CONST_REGS: [u8; 3] = [54, 55, 56];
 const SCRATCH: u8 = 57;
 const ADDR: u8 = 58;
+/// The pair a `sample4`'s handle is read from, its second register zero: out of the pool in a kernel that has one.
+const HANDLE: u8 = 62;
 
 /// f16 1.0 in both lanes.
 const H_ONE: u32 = 0x3C00_3C00;
@@ -1618,10 +1644,12 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
     // Registers: linear scan over the kept nodes that hold a value (constants and the global id excepted), with `hoist[l]` the constants loop l holds in registers from its head to its end. Returns the registers, the highest used, the peak, and each loop's peak.
     // A block needs nothing of its own here: an invocation that branches over it runs none of it, so a register freed or taken inside it is the block's business; what is read after it is the select of its values and the values from before it, which live across it as any value does.
     // Returns the registers, the highest used, the peak, each loop's peak, and each loop's hoisted constants with the register each holds (a constant is one node however many loops use it, so its register is the loop's, not the node's).
+    let handled = nodes.iter().enumerate().any(|(i, op)| keep[i] && matches!(op, Op::Sample4 { .. }));
     let allocate = |hoist: &[Vec<u32>]| -> Result<(Vec<u8>, u8, usize, Vec<usize>, Vec<Vec<(u32, u8)>>), usize> {
         let mut reg = alloc::vec![u8::MAX; n];
         // Taken from the end: r0 first, r61 to r63 last.
-        let mut free: Vec<u8> = POOL.iter().rev().copied().collect();
+        // A kernel with a `sample4` keeps r62:r63 for its handle (`HANDLE`).
+        let mut free: Vec<u8> = POOL.iter().rev().copied().filter(|&r| !(handled && (r == HANDLE || r == HANDLE + 1))).collect();
         let mut live: Vec<(usize, u8)> = Vec::new();
         let (mut high, mut peak) = (0u8, 0usize);
         let mut loop_peak = alloc::vec![0usize; spans.len()];
@@ -2085,6 +2113,21 @@ fn compile_rec(rec: Rec) -> Result<Compiled, Refused> {
                 hi_slot = None;
                 // The wait on the instruction itself, as a load's: the next one sees the channel.
                 k.tex_single_2d(d, 1 << channel, r(ADDR), u(slot), Slot::S0).wait(Slot::S0);
+            }
+            Op::Sample4 { handle, s, t } => {
+                k.mov_i32(r(ADDR), rr(s));
+                k.mov_i32(r(ADDR + 1), rr(t));
+                at_addr = None;
+                hi_slot = None;
+                // The handle in the pair's first register, zero in its second (the image source's high word: the fields a 2D sample at level 0 has none of).
+                k.mov_i32(r(HANDLE), rr(handle));
+                k.mov_i32(r(HANDLE + 1), Lut::ZERO);
+                k.tex_single_2d(r(CONST_REGS[0]), 0xF, r(ADDR), pair(HANDLE), Slot::S0).wait(Slot::S0);
+                k.mov_i32(d, r(CONST_REGS[0]));
+            }
+            // The channel from where the instruction left it: r55 to r57, CONST_REGS[1], [2] and SCRATCH, which are side by side.
+            Op::Chan { c, .. } => {
+                k.mov_i32(d, r(CONST_REGS[0] + c));
             }
         }
     }
