@@ -42,12 +42,17 @@ pub const ENDED: usize = 9;
 pub const GONE: u64 = 1 << 63;
 
 /// A record's words, by u64 index from the record's start.
-/// - `KERNEL`: the kernel's handle (from the service's load) in bits 0-31 (bits 0-7 until 2026-12-09, when a client's kernels stopped being 16), the uniforms it passes in bits 32-63.
+/// - `KERNEL`: the kernel's handle (from the service's load) in bits 0-31 (bits 0-7 until 2026-12-09, when a client's kernels stopped being 16), the uniforms it passes from bit 32, and `TABLED` (2026-12-10).
+/// - `RESOURCES`: the job's resource table as the GPU's SRT register takes it (valhall::tex `srt`: its address, 64-aligned, with the count of its entries in the low six bits), read only where `KERNEL` carries `TABLED`: what a texture instruction of the kernel reads its texture and sampler thru.
 /// - `GRID`: workgroups in x (bits 0-31; 16 invocations each) and y (bits 32-63).
 /// - `UNIFORMS`: the uniform words, read by the GPU from the record itself (no copy).
 /// - the result's line: `STATUS`, the GPU's own stamps of the job's start and end (`STARTED`, `ENDED_AT`, counter ticks once the service has ended the job), when the service rang the doorbell (`SUBMITTED`) and saw it end (`SEEN`), and a fault's GPU address and the GPU MMU's status (`FAULT_ADDRESS`, `FAULT_STATUS`).
 pub const KERNEL: usize = 0;
 pub const GRID: usize = 1;
+pub const RESOURCES: usize = 2;
+/// Bit 63 of `KERNEL`: the record names a resource table in `RESOURCES` (owner, 2026-12-10: "we need the sampler anyways"; the descriptors in the client's own block, design A of docs/GPU.md "The sampler").
+/// A bit of a word every client has always written whole, not the `RESOURCES` word alone: a client built before 2026-12-10 never wrote that word, so whatever its block held there is not read as a table; and a service from before reads the bit as 2^31 uniforms and refuses the job, said, never run without its table.
+pub const TABLED: u64 = 1 << 63;
 pub const UNIFORMS: usize = 8;
 pub const STATUS: usize = 72;
 pub const STARTED: usize = 73;
@@ -188,10 +193,18 @@ impl<'a> Ring<'a> {
     /// Job `n` written into its record and submitted (`SUBMIT` = n + 1, released after the record's words): false, and nothing written, when there is no room for it, it has too many uniforms, or the queue has ended.
     /// The caller then wakes `submit_word` (SYS_WAKE), which is the service's doorbell.
     pub fn submit(&self, n: u64, job: &Job) -> bool {
+        self.submit_tabled(n, job, None)
+    }
+
+    /// As `submit`, the job naming its resource table (`resources`: valhall::tex `srt`, the table in the client's own block at its GPU address), which its kernel's texture instructions read thru; None is `submit`.
+    pub fn submit_tabled(&self, n: u64, job: &Job, resources: Option<u64>) -> bool {
         if !self.room(n) || job.uniforms.len() > UNIFORMS_MOST || self.ended() != 0 || self.submit_gone() {
             return false;
         }
-        self.rec(n, KERNEL).store(job.kernel as u64 | (job.uniforms.len() as u64) << 32, Ordering::Relaxed);
+        if let Some(t) = resources {
+            self.rec(n, RESOURCES).store(t, Ordering::Relaxed);
+        }
+        self.rec(n, KERNEL).store(job.kernel as u64 | (job.uniforms.len() as u64) << 32 | if resources.is_some() { TABLED } else { 0 }, Ordering::Relaxed);
         self.rec(n, GRID).store(job.groups.0 as u64 | (job.groups.1 as u64) << 32, Ordering::Relaxed);
         for (k, &u) in job.uniforms.iter().enumerate() {
             self.rec(n, UNIFORMS + k).store(u, Ordering::Relaxed);
@@ -215,12 +228,13 @@ impl<'a> Ring<'a> {
 
     // The service's side.
 
-    /// Job `n`'s request as the client wrote it: (kernel handle, uniforms, groups), read after its `SUBMIT` (acquire).
-    /// Nothing here is checked: the client wrote it, and the service checks every field before a word of the command stream is written (`check`).
-    pub fn request(&self, n: u64) -> (u64, u64, (u32, u32)) {
+    /// Job `n`'s request as the client wrote it: (kernel handle, uniforms, groups, its resource table when it names one), read after its `SUBMIT` (acquire).
+    /// Nothing here is checked: the client wrote it, and the service checks every field before a word of the command stream is written (`check`, `table_within`).
+    pub fn request(&self, n: u64) -> (u64, u64, (u32, u32), Option<u64>) {
         let k = self.rec(n, KERNEL).load(Ordering::Relaxed);
         let g = self.rec(n, GRID).load(Ordering::Relaxed);
-        (k & 0xFFFF_FFFF, k >> 32, (g as u32, (g >> 32) as u32))
+        let t = (k & TABLED != 0).then(|| self.rec(n, RESOURCES).load(Ordering::Relaxed));
+        (k & 0xFFFF_FFFF, (k & !TABLED) >> 32, (g as u32, (g >> 32) as u32), t)
     }
 
     /// The job's result written (its `STARTED` and `ENDED_AT` the GPU's raw stamps less `stamp_offset`, the GPU's timestamp's lead on the CPU's counter; left 0 when the GPU stamped nothing), then nothing more: `DONE` moves by `finish`.
@@ -268,6 +282,15 @@ pub fn check(kernel: u64, uniforms: u64, groups: (u32, u32), kernels: u64) -> bo
 
 // The command stream (CSF, Mali-G715): each instruction a u64, the opcode in bits 63:56 (Mesa's v11 genxml, the words the device ran since 2026-11-04, GPU.md).
 
+/// Whether the resource table a job names (`srt`: its address with the count of its entries in the low six bits, 16 bytes an entry, valhall::tex) lies whole in the client's block, `block` bytes at the GPU address `arena`, and has an entry.
+/// The service asks this before the table's address reaches the command stream: the table is then memory the client itself wrote.
+/// It bounds nothing the GPU reads after the table (a descriptor table's address, a plane's): those are bounded as a kernel's loads are, by the client's address space, which maps nothing but the client's own memory and the service's read-only pages for it.
+/// WHY the subtractions, not `at + bytes <= arena + block`: `srt` is another process's word, any u64, and the sum wraps for a large one, as `request::Code::within` says of a kernel's place.
+pub fn table_within(srt: u64, arena: u64, block: u64) -> bool {
+    let (at, entries) = (srt & !63, srt & 63);
+    entries > 0 && at >= arena && at - arena <= block && entries * 16 <= block - (at - arena)
+}
+
 /// MOVE48: register pair `r` = a 48-bit immediate.
 pub const fn mv48(r: u64, v: u64) -> u64 {
     0x01 << 56 | r << 48 | (v & 0xFFFF_FFFF_FFFF)
@@ -290,6 +313,8 @@ pub const REGS_USED: u32 = STAMP_REG as u32 + 2;
 pub struct Dispatch {
     pub spd: u64,
     pub tsd: u64,
+    /// The resource table (address | entries, valhall::tex `srt`) the kernel's texture instructions read thru, 0 for a job with none (every job before 2026-12-10).
+    pub srt: u64,
     pub fau: u64,
     pub uniforms: u32,
     pub groups: (u32, u32),
@@ -312,7 +337,7 @@ pub const END_FLUSH: u64 = 0x2400_4A00_0000_0233;
 pub const JOB_WORDS_MOST: usize = 32;
 
 /// The job's command-stream words into `out`; how many.
-/// - REQ_RESOURCE compute; the scoreboard entries (endpoint 3, other 0); SRT 0, the FAU (address | count << 56), SPD, TSD; the workgroup 2^wg_log2 x 1 x 1, merged as asked (16 with merging for every job before 2026-11-21); job offsets 0; the grid in workgroups.
+/// - REQ_RESOURCE compute; the scoreboard entries (endpoint 3, other 0); the SRT (r0:r1, the job's resource table or 0), the FAU (address | count << 56), SPD, TSD; the workgroup 2^wg_log2 x 1 x 1, merged as asked (16 with merging for every job before 2026-11-21); job offsets 0; the grid in workgroups.
 /// - With stamps: r76:r77 = the result line, its timestamp at + 8 before the run.
 /// - RUN_COMPUTE (the task's axis and size as Mesa's gallium chooses them, pan_csf.c: along X while the threads fit the core's limit, a task of every workgroup when they all fit; a row a task for a grid of more than one row); WAIT on its entry.
 /// - With stamps: the timestamp at + 16, after the run's WAIT.
@@ -335,7 +360,7 @@ pub fn job_words(d: &Dispatch, out: &mut [u64; JOB_WORDS_MOST]) -> usize {
     put(0x2200_0000_0000_0001);
     put(0x1C00_0000_0000_0003);
     put(0x1C00_0001_0000_0000);
-    put(mv48(0, 0));
+    put(mv48(0, d.srt));
     put(mv32(8, d.fau as u32));
     put(mv32(9, (d.fau >> 32) as u32 | d.uniforms << 24));
     put(mv48(16, d.spd));

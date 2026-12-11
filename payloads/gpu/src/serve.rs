@@ -3,6 +3,7 @@
 //!
 //! Two ways in, one path: a call (op 10, a job run and answered, as since 2026-11-05) and a queue (ops 9, 3 and 4, ferros_gpuq: a client's jobs submitted from its own thread into a ring in its own block, no call a job).
 //! Both write the same command-stream words (ferros_gpuq `job_words`) into the client's own stream, end with the same sequence word, and are ended by the same thread at the GPU's job interrupt (`events`).
+//! A queue's job may name a resource table (2026-12-10, GPU.md "The sampler"): the descriptors its kernel's texture instructions read, in the client's own block; a call's names none.
 //!
 //! The threads:
 //! - the main thread takes the calls (`serve`): a run, a kernel loaded, a queue opened or closed.
@@ -159,6 +160,8 @@ struct Slot {
     pk_frames: [u64; PK_FRAMES],
     /// Its client asked to run as a kist runs (op 7, a measure: a client may only give up its standing), until the slot is given to another client.
     demoted: bool,
+    /// A job of its client's was refused for the resource table it named, and the console has said so (once a client: the record's status tells the client each time).
+    table_said: bool,
     /// Its group's priority now, and when its client was last served among the kists (`rotate`).
     prio: u32,
     turn: u64,
@@ -184,7 +187,7 @@ struct Slot {
 }
 
 impl Slot {
-    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, stale: false, dirty: false, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], pk: 0, pk_n: [0; ferros_sys::PUCK_SLOTS], pk_frames: [0; PK_FRAMES], demoted: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, kfree: 0, klive: 0, code_next: KCODE_VA, call_pages: 0, queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
+    const EMPTY: Slot = Slot { mem: SlotMem { susp_va: 0, uio_va: 0, uio: 0 }, ring: 0, desc: 0, flag: 0, regions: [(0, 0); ferros_sys::gpu::REGIONS], nregions: 0, frames: [0; ferros_sys::gpu::FRAMES], nframes: 0, camera: false, camera_cached: true, cached: Cached::COHERENT, root: 0, stale: false, dirty: false, insert: 0, client: None, block: (0, 0), kist: false, display: false, phases: (0, 0), ro: 0, ro_frames: [0; RO_FRAMES], pk: 0, pk_n: [0; ferros_sys::PUCK_SLOTS], pk_frames: [0; PK_FRAMES], demoted: false, table_said: false, prio: 0, turn: 0, used: 0, running: false, kernels: 0, kfree: 0, klive: 0, code_next: KCODE_VA, call_pages: 0, queue: None, seq: 1, flight: [Flight { seq: 0, job: 0, refused: false, submitted: 0 }; FLIGHT], head: 0, len: 0, head_since: 0 };
 }
 
 struct State {
@@ -884,16 +887,23 @@ extern "C" fn slot_thread(k: u64) -> ! {
                     say!(s.grants, "gpu: slot {k}'s client submitted past its queue's depth: the queue ended\n");
                     return (&SLOT_BELL[k] as *const AtomicU64, SLOT_BELL[k].load(Ordering::Acquire));
                 }
-                let (kern, nu, groups) = r.request(n);
+                let (kern, nu, groups, table) = r.request(n);
+                // A job's resource table (owner, 2026-12-10, GPU.md "The sampler", design A): the descriptors a texture instruction reads lie in the client's own block.
+                // WHY the two refusals: the table's address is the client's word, and it reaches the command stream only when the table lies whole in the client's own block; and a kist's job names none at all, the sampler being the system's own clients' until a kist's use of it is judged with the Pro's measurements (the texture unit parses a descriptor the client can rewrite after any check, and what the hardware does with a hostile one is not known).
+                let tabled = table.is_none_or(|t| !as_kist(&st.slots[k]) && q::table_within(t, ARENA_VA, st.slots[k].block.1));
+                if !tabled && !st.slots[k].table_said {
+                    st.slots[k].table_said = true;
+                    say!(s.grants, "gpu: slot {k}'s job A#{n} refused: it names a resource table (G#{:X}) {}; its later ones are refused without a line\n", table.unwrap_or(0), if as_kist(&st.slots[k]) { "and its client runs as a kist, which has no sampler" } else { "that does not lie whole in its block" });
+                }
                 // WHY the record's own look: the handle is the client's word; under the count it names a record the service made, which may be a freed one.
                 let kr = q::check(kern, nu, groups, st.slots[k].kernels as u64).then(|| rec(st.slots[k].root, kern as u32)).flatten().filter(|&a| rd32(a + R_STATE) == LIVE);
-                let ok = kr.is_some() && ensure_running(s, &mut st.slots[k], k) && settle(s, &mut st.slots[k], k);
+                let ok = kr.is_some() && tabled && ensure_running(s, &mut st.slots[k], k) && settle(s, &mut st.slots[k], k);
                 let seq = st.slots[k].seq;
                 if let Some(a) = kr.filter(|_| ok) {
                     let rec = qu.gpu + r.record_offset(n) as u64;
                     let (wg, wls) = (rd32(a + R_WG), rd32(a + R_WLS) != 0);
                     let kva = rec_va(kern as u32);
-                    let d = q::Dispatch { spd: kva + R_SPD as u64, tsd: kva + R_TSD as u64, fau: rec + (q::UNIFORMS * 8) as u64, uniforms: nu as u32, groups, max_threads: s.max_threads, stamps: s.stamps.then_some(rec + q::RESULT_BYTES as u64), sync: OUT_VA + SEQ_AT as u64, value: seq, wg_log2: wg, merge: !wls && wg == 4 };
+                    let d = q::Dispatch { spd: kva + R_SPD as u64, tsd: kva + R_TSD as u64, srt: table.unwrap_or(0), fau: rec + (q::UNIFORMS * 8) as u64, uniforms: nu as u32, groups, max_threads: s.max_threads, stamps: s.stamps.then_some(rec + q::RESULT_BYTES as u64), sync: OUT_VA + SEQ_AT as u64, value: seq, wg_log2: wg, merge: !wls && wg == 4 };
                     let mut words = [0u64; q::JOB_WORDS_MOST];
                     let len = q::job_words(&d, &mut words);
                     append(s, &mut st.slots[k], k, &words[..len]);
@@ -1137,6 +1147,7 @@ fn slot_for(st: &mut State, stamp: &Stamp, bbase: u64, bsize: u64) -> Option<usi
     // The last client's kernels and call code back to the room (already gone when it ended with a queue, `queue_end`).
     own_free(s, &mut st.slots[k]);
     st.slots[k].demoted = false;
+    st.slots[k].table_said = false;
     st.slots[k].turn = 0;
     // A new client's memory as every client's starts: coherent (op 8) and its camera cached (op 5), whatever the slot's last client said.
     st.slots[k].cached = Cached::COHERENT;
@@ -1692,7 +1703,7 @@ pub fn serve(g: &Gpu, sh: &Shared, m: &mut Mem, slot_mem: [SlotMem; SLOTS], core
             wr64(sl.flag + CALL_STAMPS + 8, 0);
             wr64(sl.flag + CALL_STAMPS + 16, 0);
             let seq = sl.seq;
-            let d = q::Dispatch { spd: DESC_VA, tsd: DESC_VA + 0x40, fau: DESC_VA + 0x80, uniforms: nu as u32, groups, max_threads: s.max_threads, stamps: s.stamps.then_some(OUT_VA + CALL_STAMPS as u64), sync: OUT_VA + SEQ_AT as u64, value: seq, wg_log2: 4, merge: true };
+            let d = q::Dispatch { spd: DESC_VA, tsd: DESC_VA + 0x40, srt: 0, fau: DESC_VA + 0x80, uniforms: nu as u32, groups, max_threads: s.max_threads, stamps: s.stamps.then_some(OUT_VA + CALL_STAMPS as u64), sync: OUT_VA + SEQ_AT as u64, value: seq, wg_log2: 4, merge: true };
             let mut jw = [0u64; q::JOB_WORDS_MOST];
             let len = q::job_words(&d, &mut jw);
             append(s, sl, k, &jw[..len]);

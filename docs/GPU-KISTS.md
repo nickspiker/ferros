@@ -98,7 +98,7 @@ Lacking:
 | In | Out, and why |
 |---|---|
 | `@compute`, `global_invocation_id` | vertex and fragment stages: no raster |
-| storage arrays and structs (read, one `read_write`), `var<uniform>` | textures and samplers: integer loads from buffers keep the layout the CPU sees, and Mahere's and Lumis's loads are integer already |
+| storage arrays and structs (read, one `read_write`), `var<uniform>` | textures and samplers: integer loads from buffers keep the layout the CPU sees, and Mahere's and Lumis's loads are integer already (2026-12-10: the system's own clients have a sampler, GPU.md "The sampler"; a kist's job that names one is refused until the owner decides it with the Pro's measurements) |
 | f32, f16 in pairs (v2f16, built 2026-11-12: the fifth pass below), i32, u32, vectors, matrices, `bitcast`, pack | f64 (no hardware) |
 | arithmetic, compares, `select`, bit ops, sqrt, exp2, log2, sin, cos, atan2, floor, fma | `dpdx` and the other derivatives: fragment only |
 | `if`, loops, `break`, functions (inlined) | pointers past function scope |

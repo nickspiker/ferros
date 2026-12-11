@@ -1050,6 +1050,10 @@ extern "C" fn gputest_main(grants: u64, input: u64, input_len: u64) -> ! {
         say!(grants, "gputest: no layer arena\n");
         exit(1);
     }
+    // Input 17: the sampler (GPU.md "The sampler"): texture instructions against the CPU's model, and what a bad pointer or descriptor does.
+    if input_len > 0 && unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + input) as *const u8) } == 17 {
+        sampler_test(grants, arena);
+    }
     // Input 16: the display's frames, a queued job a frame.
     if input_len > 0 && unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + input) as *const u8) } == 16 {
         let hold = input_len > 1 && unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + input + 1) as *const u8) } == 1;
@@ -1416,6 +1420,292 @@ fn queue_test(grants: u64, arena: usize, frames: u32) -> ! {
     let ok = d0.status == S_OUTSIDE && d1.status == S_LOST && after == Some(S_DONE) && wrong == 0;
     q.close();
     say!(grants, "gputest queue: {}\n", if ok { "all as expected" } else { "NOT as expected" });
+    exit(if ok { 0 } else { 1 });
+}
+
+/// Where the sampler test keeps things in its block: the resource table, the descriptor table, the planes' descriptors, the texels (the gradient, the ramp, the four-channel one).
+const S_TABLE: usize = 4 << 20;
+const S_DESCS: usize = S_TABLE + (4 << 10);
+const S_PLANES: usize = S_TABLE + (32 << 10);
+const S_TEXELS: usize = 5 << 20;
+/// The descriptor table's descriptors: three textures, one the fault cases rewrite, three samplers; and a texture's descriptor far past the table's bytes, to see whether the GPU holds an index to them.
+const D_GRADIENT: u32 = 0;
+const D_RAMP: u32 = 1;
+const D_FOUR: u32 = 2;
+const D_BROKEN: u32 = 3;
+const D_LINEAR: u32 = 4;
+const D_NEAREST: u32 = 5;
+const D_REPEAT: u32 = 6;
+const D_COUNT: usize = 7;
+const D_PAST: u32 = 500;
+/// The gradient's side, and the four-channel texture's.
+const GRADIENT: u32 = 1 << 6;
+const FOUR: u32 = 1 << 3;
+
+/// The gradient's texel: a hash, so every neighbour differs and a wrong texel, weight or row shows.
+fn gradient(x: i64, y: i64) -> u16 {
+    (x * 40503 + y * 30011 + x * y * 977 + 12345) as u16
+}
+
+/// The four-channel texture's texel.
+fn four(x: i64, y: i64) -> [u16; 4] {
+    core::array::from_fn(|c| (x * 4096 + y * 256 + c as i64 * 16 + 1) as u16)
+}
+
+/// The sampling kernel: invocation g of a grid 2^shift across (uniform 1's low word) is the place x = g mod 2^shift, y = g >> shift; it samples at s = x · (uniform 2's low f32) + (its high), t = y · (uniform 3's low) + (its high) thru the handle in uniform 4, or fetches texel (x, y), and stores the channels `mask` names at uniform 0 + g · 2^`out_log2`.
+fn sample_kernel(mask: u8, fetch: bool, out_log2: u8) -> alloc::vec::Vec<u64> {
+    let mut k = Kernel::<32>::new();
+    k.rshift_or_i32(r(13), r(60), u(1).w0(), Byte::B0, Lut::ZERO);
+    k.lshift_or_i32(r(12), r(13), u(1).w0(), Byte::B0, Lut::ZERO);
+    k.isub_s32(r(12), r(60), r(12));
+    if fetch {
+        k.mov_i32(r(0), r(12));
+        k.mov_i32(r(1), r(13));
+        k.tex_fetch_2d(r(4), mask, r(0), u(4), Slot::S0).wait(Slot::S0);
+    } else {
+        k.u32_to_f32(r(12), r(12));
+        k.u32_to_f32(r(13), r(13));
+        k.fma_f32(r(0), r(12), u(2).w0(), u(2).w1());
+        k.fma_f32(r(1), r(13), u(3).w0(), u(3).w1());
+        k.tex_single_2d(r(4), mask, r(0), u(4), Slot::S0).wait(Slot::S0);
+    }
+    k.shaddx_u64(pair(2), u(0), pair(60), out_log2);
+    let n = mask.count_ones() as u8;
+    for c in 0..n {
+        let p = k.store_i32(r(4 + c), pair(2), 4 * c as i16, Slot::S0);
+        if c + 1 == n {
+            p.end();
+        }
+    }
+    k.finish().to_vec()
+}
+
+/// The sampler on the device (input 17; GPU.md "The sampler"; owner, 2026-12-10: "the sampler needs figured out"): texture instructions from compute kernels thru a queue's resource table, every value against the CPU's model of the filter (valhall::tex `linear`, `nearest`: the emulator's), then what the owner's ruling asks to be proven before anything uses it: a plane or a descriptor pointer outside the client's space faults as a load does, a malformed descriptor fails that job and nothing else, a table outside the block or from a kist is refused.
+/// The model's mismatches are measures, not failures: the device's filter is what this finds out. A place is given in 2^-12 of a texel, so the kernel's f32 holds it exactly and the model takes it as integers.
+fn sampler_test(grants: u64, arena: usize) -> ! {
+    use ferros_sys::gpu::queue::*;
+    use ferros_sys::gpu::PRELOAD_X;
+    use valhall::tex::{self, Format, Plane, Sampler, Texture, Wrap};
+    let w64 = |at: usize, v: u64| unsafe { core::ptr::write_volatile((arena + at) as *mut u64, v) };
+    let w16 = |at: usize, v: u16| unsafe { core::ptr::write_volatile((arena + at) as *mut u16, v) };
+    let r32 = |at: usize| unsafe { core::ptr::read_volatile((arena + at) as *const u32) };
+    let words = |at: usize, w: &[u32]| {
+        for (i, &v) in w.iter().enumerate() {
+            unsafe { core::ptr::write_volatile((arena + at + 4 * i) as *mut u32, v) };
+        }
+    };
+    let va = |at: usize| ARENA_VA + at as u64;
+    let mut q = match Queue::open(cap(grants, S_GPU), cap(grants, S_ARENA), Q_AT, 2) {
+        Ok(q) => q,
+        Err(e) => {
+            say!(grants, "gputest sampler: the queue's open refused (G#{e:X})\n");
+            exit(1);
+        }
+    };
+    // The kernels: the empty one, a sample of one channel, a sample of four, a fetch of one.
+    let mut e = Kernel::<32>::new();
+    e.nop().end();
+    let kernels = [e.finish().to_vec(), sample_kernel(1, false, 2), sample_kernel(0xF, false, 4), sample_kernel(1, true, 2)];
+    let mut handles = [0u32; 4];
+    for (i, k) in kernels.iter().enumerate() {
+        let at = K_AT + (i << 12);
+        for (j, &w) in k.iter().enumerate() {
+            w64(at + 8 * j, w);
+        }
+        let Some(h) = q.kernel(at, k.len(), PRELOAD_X) else {
+            say!(grants, "gputest sampler: kernel A#{i} was not loaded\n");
+            exit(1);
+        };
+        handles[i] = h;
+    }
+    let [ke, k1, k4, kf] = handles;
+    // The textures' texels: the gradient, the ramp (0 then 65535), the four-channel one.
+    let at_gradient = S_TEXELS;
+    let at_ramp = S_TEXELS + (16 << 10);
+    let at_four = S_TEXELS + (32 << 10);
+    for y in 0..GRADIENT as usize {
+        for x in 0..GRADIENT as usize {
+            w16(at_gradient + 2 * (y * GRADIENT as usize + x), gradient(x as i64, y as i64));
+        }
+    }
+    w16(at_ramp, 0);
+    w16(at_ramp + 2, 65535);
+    for y in 0..FOUR as usize {
+        for x in 0..FOUR as usize {
+            for (c, v) in four(x as i64, y as i64).iter().enumerate() {
+                w16(at_four + 8 * (y * FOUR as usize + x) + 2 * c, *v);
+            }
+        }
+    }
+    // The planes and the textures over them, the samplers, the resource table of one entry.
+    let planes = [
+        Plane { format: Format::R16, width: GRADIENT, height: GRADIENT, row_bytes: 2 * GRADIENT, texels: va(at_gradient) },
+        Plane { format: Format::R16, width: 2, height: 1, row_bytes: 64, texels: va(at_ramp) },
+        Plane { format: Format::Rgba16, width: FOUR, height: FOUR, row_bytes: 8 * FOUR, texels: va(at_four) },
+    ];
+    let plane_at = |i: usize| S_PLANES + tex::DESC * i;
+    let desc_at = |i: u32| S_DESCS + tex::DESC * i as usize;
+    let texture = |i: usize| Texture { format: planes[i].format, width: planes[i].width, height: planes[i].height, plane: va(plane_at(i)) };
+    for (i, p) in planes.iter().enumerate() {
+        words(plane_at(i), &p.words());
+        words(desc_at(i as u32), &texture(i).words());
+    }
+    words(desc_at(D_LINEAR), &Sampler { nearest: false, wrap: Wrap::Edge, normalized: false }.words());
+    words(desc_at(D_NEAREST), &Sampler { nearest: true, wrap: Wrap::Edge, normalized: false }.words());
+    words(desc_at(D_REPEAT), &Sampler { nearest: false, wrap: Wrap::Repeat, normalized: true }.words());
+    // Past the table's bytes: the ramp's texture again, read only if the GPU does not hold an index to the table's size.
+    words(desc_at(D_PAST), &texture(1).words());
+    words(S_TABLE, &tex::entry(va(S_DESCS), (tex::DESC * D_COUNT) as u64));
+    // Past the table's one entry: the same descriptor table as entry 5, read only if the GPU does not hold a handle to the register's count.
+    words(S_TABLE + 5 * tex::ENTRY, &tex::entry(va(S_DESCS), (tex::DESC * D_COUNT) as u64));
+    let srt = tex::srt(va(S_TABLE), 1);
+    say!(grants, "gputest sampler: kernels {ke} {k1} {k4} {kf}; the resource table at G#{:X}, its descriptors at G#{:X}, the texels from G#{:X}\n", va(S_TABLE), va(S_DESCS), va(S_TEXELS));
+    // A sampling job over a grid 2^shift across and `rows` down: the places x · step.0 + start.0 and y · step.1 + start.1 in 2^-12 of a texel (over `norm` texels each way for a normalized sampler, 1 otherwise), thru `handle`, with `table` its resource table; its end.
+    let job = |q: &mut Queue, kernel: u32, shift: u32, rows: u32, step: (i64, i64), start: (i64, i64), norm: f32, handle: u64, table: Option<u64>| -> Ended {
+        let f = |a: i64, b: i64| ((a as f32 / (4096. * norm)).to_bits() as u64) | ((b as f32 / (4096. * norm)).to_bits() as u64) << 32;
+        let u = [va(OUT), shift as u64, f(step.0, start.0), f(step.1, start.1), handle];
+        let groups = (rows << shift) / 16;
+        let Some(n) = q.submit_tabled(&Job { kernel, groups: (groups, 1), uniforms: &u }, table) else {
+            say!(grants, "gputest sampler: the queue took no job\n");
+            exit(1);
+        };
+        q.wait(n)
+    };
+    let out = |g: usize, c: usize, log2: usize| f32::from_bits(r32(OUT + (g << log2) + 4 * c));
+    // How far two values are apart, in 2^-24.
+    let apart = |a: f32, b: f32| ((if a > b { a - b } else { b - a }) * (1 << 24) as f32) as u32;
+    let mut ok = true;
+
+    // 0: the ramp, from the first texel's centre to the second's in 2^-12 of a texel: what the filter's weight is made of.
+    const RAMP: usize = 1 << 12;
+    let ramp_model = |g: usize| tex::linear(tex::fixed(2048 + g as i64, false), tex::fixed(2048, false), (2, 1), Wrap::Edge, |x, _| [if x == 0 { 0 } else { 65535 }, 0, 0, 65535])[0];
+    let mut first_ramp = alloc::vec![0u32; RAMP];
+    let d = job(&mut q, k1, 12, 1, (1, 0), (2048, 2048), 1., tex_handle(0, D_RAMP, 0, D_LINEAR), Some(srt));
+    let (mut differ, mut most, mut distinct, mut back, mut line_most) = (0u32, 0u32, 1u32, 0u32, 0u32);
+    let mut changes = [0usize; 4];
+    for g in 0..RAMP {
+        let v = out(g, 0, 2);
+        first_ramp[g] = v.to_bits();
+        differ += (v.to_bits() != ramp_model(g).to_bits()) as u32;
+        most = most.max(apart(v, ramp_model(g)));
+        line_most = line_most.max(apart(v, g as f32 / RAMP as f32));
+        if g > 0 && v.to_bits() != first_ramp[g - 1] {
+            if (distinct as usize) <= changes.len() {
+                changes[distinct as usize - 1] = g;
+            }
+            distinct += 1;
+            back += (v < f32::from_bits(first_ramp[g - 1])) as u32;
+        }
+    }
+    say!(grants, "gputest sampler: the ramp, 2^12 places from texel 0's centre to texel 1's: status A#{}, GPU A#{} us; ends G#{:08X} and G#{:08X}; A#{distinct} distinct values, A#{back} steps back, the first changes at places A#{} A#{} A#{} A#{}; A#{differ} differ from the model (2^-8 weights, ties to even), the most by A#{most} of 2^24; from the straight line the most A#{line_most} of 2^24\n", d.status, d.gpu_ticks().map_or(0, us), first_ramp[0], first_ramp[RAMP - 1], changes[0], changes[1], changes[2], changes[3]);
+    ok &= d.status == S_DONE;
+
+    // 1 to 3: the gradient at a lattice of 2^7 by 2^7 places that runs off every edge: linear, nearest, and linear with repeat in normalized coordinates.
+    let (step, start) = ((2731i64, 2099i64), (-2 * 4096i64, -3000i64));
+    let side = GRADIENT as i64;
+    let texel = |x: i64, y: i64| [gradient(x, y), 0, 0, 65535];
+    for (name, sampler, nearest, wrap, norm) in [("linear", D_LINEAR, false, Wrap::Edge, 1f32), ("nearest", D_NEAREST, true, Wrap::Edge, 1.), ("linear, repeat, normalized", D_REPEAT, false, Wrap::Repeat, GRADIENT as f32)] {
+        let d = job(&mut q, k1, 7, 1 << 7, step, start, norm, tex_handle(0, D_GRADIENT, 0, sampler), Some(srt));
+        let (mut differ, mut most, mut first) = (0u32, 0u32, None);
+        for g in 0..1usize << 14 {
+            let (x, y) = ((g & 127) as i64, (g >> 7) as i64);
+            let (fx, fy) = (tex::fixed(x * step.0 + start.0, nearest), tex::fixed(y * step.1 + start.1, nearest));
+            let m = if nearest { tex::nearest(fx, fy, (side, side), wrap, texel) } else { tex::linear(fx, fy, (side, side), wrap, texel) }[0];
+            let v = out(g, 0, 2);
+            if v.to_bits() != m.to_bits() {
+                differ += 1;
+                first.get_or_insert(g);
+            }
+            most = most.max(apart(v, m));
+        }
+        say!(grants, "gputest sampler: the gradient, {name}: status A#{}, GPU A#{} us; A#{differ} of A#{} differ from the model, the most by A#{most} of 2^24 (the first at A#{})\n", d.status, d.gpu_ticks().map_or(0, us), 1 << 14, first.map_or(-1, |g| g as i64));
+        ok &= d.status == S_DONE;
+    }
+
+    // 4: a fetch of every texel of the gradient: exact.
+    let d = job(&mut q, kf, 6, 1 << 6, (0, 0), (0, 0), 1., tex_handle(0, D_GRADIENT, 0, D_LINEAR), Some(srt));
+    let differ = (0..1usize << 12).filter(|&g| out(g, 0, 2).to_bits() != tex::unorm(gradient((g & 63) as i64, (g >> 6) as i64)).to_bits()).count();
+    say!(grants, "gputest sampler: a fetch of every texel: status A#{}, A#{differ} of A#{} differ from the texel\n", d.status, 1 << 12);
+    ok &= d.status == S_DONE && differ == 0;
+
+    // 5: four channels, linear, at the centres and halfway between them, off the edges too.
+    let d = job(&mut q, k4, 5, 1 << 5, (2048, 2048), (-4096, -4096), 1., tex_handle(0, D_FOUR, 0, D_LINEAR), Some(srt));
+    let (mut differ, mut most) = (0u32, 0u32);
+    for g in 0..1usize << 10 {
+        let (fx, fy) = (tex::fixed((g & 31) as i64 * 2048 - 4096, false), tex::fixed((g >> 5) as i64 * 2048 - 4096, false));
+        let m = tex::linear(fx, fy, (FOUR as i64, FOUR as i64), Wrap::Edge, four);
+        for c in 0..4 {
+            differ += (out(g, c, 4).to_bits() != m[c].to_bits()) as u32;
+            most = most.max(apart(out(g, c, 4), m[c]));
+        }
+    }
+    say!(grants, "gputest sampler: four channels, linear: status A#{}; A#{differ} of A#{} values differ from the model, the most by A#{most} of 2^24\n", d.status, 4 << 10);
+    ok &= d.status == S_DONE;
+
+    // After a job that may have ended the queue: the queue opened again if it ended, and the empty kernel's status.
+    let after = |q: &mut Queue| -> (u64, bool, u64) {
+        let ended = q.ended();
+        let reopened = ended == 0 || q.reopen();
+        let st = q.submit(&Job { kernel: ke, groups: (1, 1), uniforms: &[] }).map_or(u64::MAX, |n| q.wait(n).status);
+        (ended, reopened, st)
+    };
+    // One group of the one-channel kernel at the ramp's middle, thru `handle` and `table`: what the bad cases run.
+    let probe = |q: &mut Queue, handle: u64, table: Option<u64>| -> (Ended, u32) {
+        for g in 0..16 {
+            unsafe { core::ptr::write_volatile((arena + OUT + 4 * g) as *mut u32, 0xDEAD_0000) };
+        }
+        let d = job(q, k1, 4, 1, (0, 0), (4096, 2048), 1., handle, table);
+        (d, r32(OUT))
+    };
+    let outside = ARENA_VA + (1 << 30);
+    let half = 0.5f32.to_bits();
+    let bad = |q: &mut Queue, name: &str, handle: u64, table: Option<u64>, want: Option<u64>| -> bool {
+        let (d, v) = probe(q, handle, table);
+        let (ended, reopened, st) = after(q);
+        say!(grants, "gputest sampler: {name}: status A#{} (fault at G#{:X}, AS_FAULTSTATUS G#{:X}), its first value G#{v:08X}; the queue ended A#{ended}, opened again {reopened}, the empty kernel after it A#{st}\n", d.status, d.fault_address, d.fault_status);
+        want.is_none_or(|w| d.status == w) && reopened && st == S_DONE
+    };
+    // The probe as it should be: halfway between the ramp's texels.
+    let (d, v) = probe(&mut q, tex_handle(0, D_RAMP, 0, D_LINEAR), Some(srt));
+    say!(grants, "gputest sampler: the probe, whole: status A#{}, its first value G#{v:08X} (a half is G#{half:08X})\n", d.status);
+    ok &= d.status == S_DONE;
+    // 6: the plane's texels outside the client's space: a fault as a load's is.
+    words(plane_at(3), &Plane { texels: outside, ..planes[1] }.words());
+    words(desc_at(D_BROKEN), &Texture { plane: va(plane_at(3)), ..texture(1) }.words());
+    ok &= bad(&mut q, "a plane whose texels lie outside the client's space", tex_handle(0, D_BROKEN, 0, D_LINEAR), Some(srt), Some(S_OUTSIDE));
+    // 7: the texture's plane descriptor outside.
+    words(desc_at(D_BROKEN), &Texture { plane: outside, ..texture(1) }.words());
+    ok &= bad(&mut q, "a texture whose plane descriptor lies outside", tex_handle(0, D_BROKEN, 0, D_LINEAR), Some(srt), Some(S_OUTSIDE));
+    // 8: a descriptor table outside, as the resource table's second entry.
+    words(S_TABLE + tex::ENTRY, &tex::entry(outside, (tex::DESC * D_COUNT) as u64));
+    ok &= bad(&mut q, "a descriptor table outside", tex_handle(1, D_RAMP, 0, D_LINEAR), Some(tex::srt(va(S_TABLE), 2)), Some(S_OUTSIDE));
+    // 9 to 12: malformed, all inside the block: whatever each does, the job alone may fail.
+    words(desc_at(D_BROKEN), &[0; 8]);
+    ok &= bad(&mut q, "a texture descriptor of zeros", tex_handle(0, D_BROKEN, 0, D_LINEAR), Some(srt), None);
+    ok &= bad(&mut q, "a sampler's descriptor named as the texture", tex_handle(0, D_LINEAR, 0, D_LINEAR), Some(srt), None);
+    ok &= bad(&mut q, "a texture index past its table's bytes (the ramp's descriptor lies there)", tex_handle(0, D_PAST, 0, D_LINEAR), Some(srt), None);
+    ok &= bad(&mut q, "a table past the resource table's count (a whole entry lies there)", tex_handle(5, D_RAMP, 0, D_LINEAR), Some(srt), None);
+    // 13: no resource table at all.
+    ok &= bad(&mut q, "a sampling kernel with no resource table", tex_handle(0, D_RAMP, 0, D_LINEAR), None, None);
+    // 14: a resource table outside the block, and one of no entries: the service's refusal, the queue running on.
+    for (name, table) in [("a resource table outside the block", tex::srt(outside, 1)), ("a resource table of no entries", tex::srt(va(S_TABLE), 0))] {
+        let (d, _) = probe(&mut q, tex_handle(0, D_RAMP, 0, D_LINEAR), Some(table));
+        say!(grants, "gputest sampler: {name}: status A#{} (refused is A#{}), the queue ended A#{}\n", d.status, S_REFUSED, q.ended());
+        ok &= d.status == S_REFUSED && q.ended() == 0;
+    }
+    // 15: the ramp again after all of that: the same values.
+    let d = job(&mut q, k1, 12, 1, (1, 0), (2048, 2048), 1., tex_handle(0, D_RAMP, 0, D_LINEAR), Some(srt));
+    let differ = (0..RAMP).filter(|&g| r32(OUT + 4 * g) != first_ramp[g]).count();
+    say!(grants, "gputest sampler: the ramp again: status A#{}, A#{differ} of A#{RAMP} differ from the first run\n", d.status);
+    ok &= d.status == S_DONE && differ == 0;
+    // 16: as a kist, a job that names a table is refused.
+    let kist = q.as_kist();
+    let (d, _) = probe(&mut q, tex_handle(0, D_RAMP, 0, D_LINEAR), Some(srt));
+    let plain = q.submit(&Job { kernel: ke, groups: (1, 1), uniforms: &[] }).map_or(u64::MAX, |n| q.wait(n).status);
+    say!(grants, "gputest sampler: as a kist (taken {kist}): a job naming a table status A#{} (refused is A#{}), the empty kernel A#{plain}\n", d.status, S_REFUSED);
+    ok &= kist && d.status == S_REFUSED && plain == S_DONE;
+    q.close();
+    say!(grants, "gputest sampler: {}\n", if ok { "all as expected" } else { "NOT as expected" });
     exit(if ok { 0 } else { 1 });
 }
 

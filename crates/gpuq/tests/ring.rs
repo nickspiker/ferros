@@ -41,7 +41,7 @@ fn old_words(spd: u64, tsd: u64, fau: u64, nu: u32, groups: (u32, u32), max_thre
 #[test]
 fn words_without_stamps_are_the_old_ones() {
     for (groups, mt) in [((1u32, 1u32), 1024u32), ((1024, 1), 1024), ((84, 2992), 1024), ((24576, 1), 768), ((3, 1), 1024)] {
-        let d = Dispatch { spd: 0x3100_0000, tsd: 0x3100_0040, fau: 0x3100_0080, uniforms: 7, groups, max_threads: mt, stamps: None, sync: 0x3200_0200, value: 1, wg_log2: 4, merge: true };
+        let d = Dispatch { spd: 0x3100_0000, tsd: 0x3100_0040, srt: 0, fau: 0x3100_0080, uniforms: 7, groups, max_threads: mt, stamps: None, sync: 0x3200_0200, value: 1, wg_log2: 4, merge: true };
         let mut out = [0u64; JOB_WORDS_MOST];
         let n = job_words(&d, &mut out);
         assert_eq!(&out[..n], &old_words(d.spd, d.tsd, d.fau, 7, groups, mt, d.sync)[..], "{groups:?}");
@@ -55,7 +55,7 @@ fn field(w: u64, start: u32, size: u32) -> u64 {
 
 #[test]
 fn stamps_are_store_state_timestamps() {
-    let d = Dispatch { spd: 0x3100_0400, tsd: 0x3100_0040, fau: 0x8000_1040, uniforms: 3, groups: (256, 1), max_threads: 1024, stamps: Some(0x8000_1240), sync: 0x3200_0240, value: 0x1234_5678, wg_log2: 4, merge: true };
+    let d = Dispatch { spd: 0x3100_0400, tsd: 0x3100_0040, srt: 0, fau: 0x8000_1040, uniforms: 3, groups: (256, 1), max_threads: 1024, stamps: Some(0x8000_1240), sync: 0x3200_0240, value: 0x1234_5678, wg_log2: 4, merge: true };
     let mut out = [0u64; JOB_WORDS_MOST];
     let n = job_words(&d, &mut out);
     let w = &out[..n];
@@ -102,7 +102,7 @@ fn ring_round_trip() {
     // Four of four in flight: no room for the fifth.
     assert!(!r.submit(4, &Job { kernel: 1, groups: (8, 2), uniforms: &u }));
     assert_eq!(r.submitted(), 4);
-    assert_eq!(r.request(2), (1, 3, (8, 2)));
+    assert_eq!(r.request(2), (1, 3, (8, 2), None));
     assert!(r.result(0).is_none());
     // The GPU's stamps, then the service's end of the first two.
     for n in 0..2u64 {
@@ -118,7 +118,7 @@ fn ring_round_trip() {
     // Room again: job 4 reuses job 0's record.
     assert!(r.submit(4, &Job { kernel: 0, groups: (1, 1), uniforms: &[] }));
     assert_eq!(r.record_offset(4), r.record_offset(0));
-    assert_eq!(r.request(4), (0, 0, (1, 1)));
+    assert_eq!(r.request(4), (0, 0, (1, 1), None));
     // A fault ends the queue: the failing job's result, the rest lost, DONE caught up.
     r.end(2, S_OUTSIDE, 900, 1200, (0xDEAD_0000, 0x4C3), 100);
     r.end(3, S_LOST, 900, 1200, (0, 0), 100);
@@ -167,7 +167,7 @@ fn threads() {
         while next < total {
             let s = r.submitted();
             while next < s {
-                let (k, nu, g) = r.request(next);
+                let (k, nu, g, _) = r.request(next);
                 assert!(check(k, nu, g, 4));
                 r.end(next, S_DONE, next, next + 1, (0, 0), 0);
                 next += 1;
@@ -237,7 +237,7 @@ fn coverage_map() {
 /// A workgroup of 2^7 with shared storage (2026-11-21): the workgroup register holds 127 with merging off, and a task holds max_threads / 128 workgroups along x; the rest of the words as a warp's.
 #[test]
 fn a_workgroup_dispatch() {
-    let d = Dispatch { spd: 0x3100_0400, tsd: 0x3100_0800, fau: 0x8000_1040, uniforms: 3, groups: (5984, 1), max_threads: 2048, stamps: None, sync: 0x3200_0240, value: 9, wg_log2: 7, merge: false };
+    let d = Dispatch { spd: 0x3100_0400, tsd: 0x3100_0800, srt: 0, fau: 0x8000_1040, uniforms: 3, groups: (5984, 1), max_threads: 2048, stamps: None, sync: 0x3200_0240, value: 9, wg_log2: 7, merge: false };
     let mut w = [0u64; JOB_WORDS_MOST];
     let n = job_words(&d, &mut w);
     assert!(w[..n].contains(&mv32(33, 127)), "the workgroup register");
@@ -247,4 +247,44 @@ fn a_workgroup_dispatch() {
     let m = job_words(&warp, &mut v);
     assert_eq!(m, n);
     assert!(v[..m].contains(&mv32(33, 0x8000_000F)));
+}
+
+/// A job's resource table (2026-12-10): named by a bit of the `KERNEL` word and read from `RESOURCES` only with it, so a record whose client never wrote that word names none, whatever lies there; in the command stream it is the SRT register's pair, 0 for a job with none.
+#[test]
+fn a_jobs_resource_table() {
+    let depth = 1;
+    let w = words(bytes(depth) / 8);
+    let r = Ring::new(&w, depth).unwrap();
+    r.open();
+    let srt = 0x8040_0000u64 | 3;
+    // Whatever the block held in the record's `RESOURCES` word before the queue was there.
+    w[r.record_offset(0) / 8 + RESOURCES].store(0xDEAD_BEEF_0000_0041, Ordering::Relaxed);
+    assert!(r.submit(0, &Job { kernel: 5, groups: (2, 1), uniforms: &[7, 8] }));
+    assert_eq!(r.request(0), (5, 2, (2, 1), None));
+    assert!(r.submit_tabled(1, &Job { kernel: 5, groups: (2, 1), uniforms: &[7, 8] }, Some(srt)));
+    assert_eq!(r.request(1), (5, 2, (2, 1), Some(srt)));
+    // A service from before reads the uniforms' count with the bit in it, and its check refuses the job.
+    let raw = w[r.record_offset(1) / 8 + KERNEL].load(Ordering::Relaxed);
+    assert!(!check(raw & 0xFFFF_FFFF, raw >> 32, (2, 1), 6));
+    assert!(check(5, 2, (2, 1), 6));
+    // The table whole in the client's block, 64 MiB at G#8000_0000: three entries are 48 bytes.
+    let (arena, block) = (0x8000_0000u64, 64u64 << 20);
+    assert!(table_within(srt, arena, block));
+    assert!(table_within((arena + block - 64) | 3, arena, block));
+    assert!(table_within((arena + block - 64) | 4, arena, block));
+    // No entry; below the block; its last entry past the block's end; at the end; far above; an address near 2^64, whose sum with its bytes wraps.
+    assert!(!table_within(arena + 64, arena, block));
+    assert!(!table_within((arena - 64) | 1, arena, block));
+    assert!(!table_within((arena + block - 64) | 5, arena, block));
+    assert!(!table_within((arena + block) | 1, arena, block));
+    assert!(!table_within((1 << 40) | 1, arena, block));
+    assert!(!table_within(!63 | 63, arena, block));
+    // The stream: MOVE48 of the SRT pair (r0), the table for a job with one and 0 for one without, every other word the same.
+    let d = Dispatch { spd: 0x3100_0400, tsd: 0x3100_0040, srt: 0, fau: 0x8000_1040, uniforms: 2, groups: (2, 1), max_threads: 1024, stamps: None, sync: 0x3200_0240, value: 1, wg_log2: 4, merge: true };
+    let (mut a, mut b) = ([0u64; JOB_WORDS_MOST], [0u64; JOB_WORDS_MOST]);
+    let (na, nb) = (job_words(&d, &mut a), job_words(&Dispatch { srt, ..d }, &mut b));
+    assert_eq!(na, nb);
+    let differ: Vec<usize> = (0..na).filter(|&i| a[i] != b[i]).collect();
+    assert_eq!(differ.len(), 1);
+    assert_eq!((a[differ[0]], b[differ[0]]), (mv48(0, 0), mv48(0, srt)));
 }

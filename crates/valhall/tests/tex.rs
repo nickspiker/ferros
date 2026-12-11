@@ -2,7 +2,7 @@
 #![cfg(feature = "sim")]
 
 use valhall::sim::{run_srt, Memory};
-use valhall::tex::{self, Format, Plane, Sampler, Texture, Wrap};
+use valhall::tex::{self, unorm, Format, Plane, Sampler, Texture, Wrap};
 use valhall::*;
 
 const BASE: u64 = 0x8000_0000;
@@ -74,11 +74,6 @@ fn row(mem: &mut Memory, srt: u64, sampler: u32, n: u32, scale: f32, offset: f32
             f32::from_bits(mem.read32(OUT + 16 * x as u64))
         })
         .collect()
-}
-
-/// A 16-bit texel as the f32 the texture unit gives.
-fn unorm(v: u16) -> f32 {
-    (v as f64 / 65535.) as f32
 }
 
 /// Each descriptor's words against the fields' places in genxml/v11.xml, worked out by hand, and each read back as it was written.
@@ -238,4 +233,98 @@ fn what_the_emulator_refuses() {
     assert!(refused(tex_handle(0, 1, 0, 1), None, 0.5).contains("not a texture descriptor"));
     assert!(refused(tex_handle(0, 0, 0, 0), None, 0.5).contains("not a sampler descriptor"));
     assert!(refused(tex_handle(0, 0, 0, 1), None, f32::NAN).contains("not finite"));
+}
+
+/// A place given in 2^-12 of a texel goes to 2^-8 as the emulator takes an f32's: to the nearest with a tie to the even one for a linear filter, down for a nearest one, either side of 0.
+#[test]
+fn a_place_in_4096ths() {
+    for p in -70000i64..70000 {
+        let x = p as f64 / 4096. * 256.;
+        assert_eq!(tex::fixed(p, false), x.round_ties_even() as i64, "linear {p}");
+        assert_eq!(tex::fixed(p, true), x.floor() as i64, "nearest {p}");
+    }
+}
+
+/// gputest's sampling kernel (payloads/gputest `sample_kernel`, input 17), instruction for instruction: invocation g of a grid 2^shift across is the place (g mod 2^shift, g >> shift), sampled at x · step + start each way or fetched, the channels `mask` names stored at uniform 0 + g · 2^`out_log2`.
+fn gputest_kernel(mask: u8, fetch: bool, out_log2: u8) -> Vec<u64> {
+    let mut k = Kernel::<32>::new();
+    k.rshift_or_i32(r(13), r(60), u(1).w0(), Byte::B0, Lut::ZERO);
+    k.lshift_or_i32(r(12), r(13), u(1).w0(), Byte::B0, Lut::ZERO);
+    k.isub_s32(r(12), r(60), r(12));
+    if fetch {
+        k.mov_i32(r(0), r(12));
+        k.mov_i32(r(1), r(13));
+        k.tex_fetch_2d(r(4), mask, r(0), u(4), Slot::S0).wait(Slot::S0);
+    } else {
+        k.u32_to_f32(r(12), r(12));
+        k.u32_to_f32(r(13), r(13));
+        k.fma_f32(r(0), r(12), u(2).w0(), u(2).w1());
+        k.fma_f32(r(1), r(13), u(3).w0(), u(3).w1());
+        k.tex_single_2d(r(4), mask, r(0), u(4), Slot::S0).wait(Slot::S0);
+    }
+    k.shaddx_u64(pair(2), u(0), pair(60), out_log2);
+    let n = mask.count_ones() as u8;
+    for c in 0..n {
+        let p = k.store_i32(r(4 + c), pair(2), 4 * c as i16, Slot::S0);
+        if c + 1 == n {
+            p.end();
+        }
+    }
+    k.finish().to_vec()
+}
+
+/// What gputest's input 17 compares the device with, run here first: its kernel over its lattice of places given in 2^-12 of a texel (off every edge), thru the emulator, against the model taken as integers (`tex::fixed`, `tex::linear`, `tex::nearest`), every value the same bits: linear, nearest, linear with repeat in normalized coordinates, a fetch, four channels.
+/// So a difference on the device is the device's filter, not the test's arithmetic: the kernel's f32 holds each place exactly.
+#[test]
+fn gputests_lattice_is_the_model() {
+    let gradient = |x: i64, y: i64| (x * 40503 + y * 30011 + x * y * 977 + 12345) as u16;
+    let (mut mem, srt) = scene(Format::R16, 64, 64, 128, |x, y, _| gradient(x as i64, y as i64));
+    let uniforms = |shift: u32, step: (i64, i64), start: (i64, i64), norm: f32, handle: u64| {
+        let f = |a: i64, b: i64| ((a as f32 / (4096. * norm)).to_bits() as u64) | ((b as f32 / (4096. * norm)).to_bits() as u64) << 32;
+        [OUT, shift as u64, f(step.0, start.0), f(step.1, start.1), handle]
+    };
+    let (step, start) = ((2731i64, 2099i64), (-2 * 4096i64, -3000i64));
+    let texel = |x: i64, y: i64| [gradient(x, y), 0, 0, 65535];
+    let k1 = gputest_kernel(1, false, 2);
+    // SAMPLERS: 0 linear, edge, texels; 1 nearest, edge, texels; 2 linear, repeat, normalized.
+    for (sampler, nearest, wrap, norm) in [(0u32, false, Wrap::Edge, 1f32), (1, true, Wrap::Edge, 1.), (2, false, Wrap::Repeat, 64.)] {
+        let u = uniforms(7, step, start, norm, tex_handle(0, 0, 0, 1 + sampler));
+        for g in 0..1u32 << 14 {
+            run_srt(&k1, &u, [g, 0], &mut mem, srt);
+            let (x, y) = ((g & 127) as i64, (g >> 7) as i64);
+            let (fx, fy) = (tex::fixed(x * step.0 + start.0, nearest), tex::fixed(y * step.1 + start.1, nearest));
+            let m = if nearest { tex::nearest(fx, fy, (64, 64), wrap, texel) } else { tex::linear(fx, fy, (64, 64), wrap, texel) }[0];
+            assert_eq!(mem.read32(OUT + 4 * g as u64), m.to_bits(), "sampler {sampler} place {g}");
+        }
+    }
+    let kf = gputest_kernel(1, true, 2);
+    let u = uniforms(6, (0, 0), (0, 0), 1., tex_handle(0, 0, 0, 1));
+    for g in 0..1u32 << 12 {
+        run_srt(&kf, &u, [g, 0], &mut mem, srt);
+        assert_eq!(mem.read32(OUT + 4 * g as u64), unorm(gradient((g & 63) as i64, (g >> 6) as i64)).to_bits(), "fetch {g}");
+    }
+    // Four channels, at the centres and halfway between them, off the edges too.
+    let four = |x: i64, y: i64| -> [u16; 4] { core::array::from_fn(|c| (x * 4096 + y * 256 + c as i64 * 16 + 1) as u16) };
+    let (mut mem, srt) = scene(Format::Rgba16, 8, 8, 64, |x, y, c| four(x as i64, y as i64)[c as usize]);
+    let k4 = gputest_kernel(0xF, false, 4);
+    let u = uniforms(5, (2048, 2048), (-4096, -4096), 1., tex_handle(0, 0, 0, 1));
+    for g in 0..1u32 << 10 {
+        run_srt(&k4, &u, [g, 0], &mut mem, srt);
+        let (fx, fy) = (tex::fixed((g & 31) as i64 * 2048 - 4096, false), tex::fixed((g >> 5) as i64 * 2048 - 4096, false));
+        let m = tex::linear(fx, fy, (8, 8), Wrap::Edge, four);
+        for c in 0..4 {
+            assert_eq!(mem.read32(OUT + 16 * g as u64 + 4 * c as u64), m[c].to_bits(), "four channels place {g} channel {c}");
+        }
+    }
+    // The ramp as input 17 runs it: 2^12 places from texel 0's centre to texel 1's, 257 values, the weight moving every 16 places from the ninth.
+    let (mut mem, srt) = scene(Format::R16, 2, 1, 64, |x, _, _| if x == 0 { 0 } else { 65535 });
+    let u = uniforms(12, (1, 0), (2048, 2048), 1., tex_handle(0, 0, 0, 1));
+    let ramp: Vec<u32> = (0..1u32 << 12)
+        .map(|g| {
+            run_srt(&k1, &u, [g, 0], &mut mem, srt);
+            mem.read32(OUT + 4 * g as u64)
+        })
+        .collect();
+    let changes: Vec<usize> = (1..ramp.len()).filter(|&g| ramp[g] != ramp[g - 1]).collect();
+    assert_eq!((changes.len() + 1, &changes[..3]), (257, &[9, 24, 41][..]));
 }

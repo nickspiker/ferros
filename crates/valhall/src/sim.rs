@@ -6,7 +6,7 @@
 //! The v2f16 forms (FADD, FMA, FMIN, FMAX), an f32 operand widened from an f16 half, FADD.f32 narrowing into a half register, and the destination clamps are emulated from ISA.xml and Mesa's test vectors, each lane rounded to f16 once (an FMA from its exact f64 product and sum); not yet checked against the device, whose f16 denormals and NaNs it does not claim.
 //!
 //! A texture instruction (TEX_SINGLE, TEX_FETCH; 2026-12-10) reads the descriptors the run's resource table names (`run_srt`), each by the code that writes it (tex.rs), and the texels from `Memory` as the device's texture unit reads them thru the job's address space.
-//! Its filter is a model, not the device's: the place in texels rounded to 2^-8 of a texel (to the nearest, ties to even, as the sampler's "round to nearest even" says; Mesa's account of it, panvk_vX_sampler.c:120-124, is the only word on the precision), the four texels round it weighed by those 8 bits, the sum exact and rounded once to f32.
+//! Its filter is a model, not the device's: the place in texels rounded to 2^-8 of a texel (to the nearest, ties to even, as the sampler's "round to nearest even" says; Mesa's account of it, panvk_vX_sampler.c:120-124, is the only word on the precision), the four texels round it weighed by those 8 bits, the sum exact and rounded once to f32 (`tex::linear`, which a CPU's reference for the device shares).
 //! A descriptor this crate does not write, an index outside its table, a fetch outside the texture are panics here; what the device does with each is not measured.
 //!
 //! An invocation runs alone, so a divergent branch is a plain jump: the per-thread result is the warp's, since nothing here reads another lane.
@@ -15,7 +15,7 @@
 
 extern crate std;
 
-use crate::tex::{DESC, ENTRY, Format, Plane, Sampler, TABLE_ALIGN, Texture, Wrap};
+use crate::tex::{DESC, ENTRY, Format, Plane, Sampler, TABLE_ALIGN, Texture};
 use crate::{LUT, f16_to_f32, f32_to_f16};
 
 /// The memory a kernel sees: `bytes` at GPU virtual address `base`.
@@ -557,12 +557,12 @@ fn texel(mem: &Memory, srt: u64, handle: u32, sampled: bool, st: [u32; 2], pc: u
     let pl = Plane::read(words(tx.plane)).unwrap_or_else(|e| panic!("valhall::sim: {e} at {pc}"));
     assert!((pl.format, pl.width, pl.height) == (tx.format, tx.width, tx.height), "valhall::sim: a texture and its plane differ in format or size at {pc}");
     let (wd, ht) = (tx.width as i64, tx.height as i64);
-    // The texel at (x, y), inside the texture: its channels 0 to 1, the ones the format has none of as the order RGB1 gives them.
-    let at = |x: i64, y: i64| -> [f64; 4] {
+    // The texel at (x, y), inside the texture: its four channels, the ones the format has none of as the order RGB1 gives them.
+    let at = |x: i64, y: i64| -> [u16; 4] {
         let va = pl.texels + y as u64 * pl.row_bytes as u64 + x as u64 * tx.format.texel_bytes() as u64;
-        let ch = |i: u64| mem.read16(va + 2 * i) as f64 / 65535.;
+        let ch = |i: u64| mem.read16(va + 2 * i);
         match tx.format {
-            Format::R16 => [ch(0), 0., 0., 1.],
+            Format::R16 => [ch(0), 0, 0, 65535],
             Format::Rgba16 => [ch(0), ch(1), ch(2), ch(3)],
         }
     };
@@ -570,29 +570,10 @@ fn texel(mem: &Memory, srt: u64, handle: u32, sampled: bool, st: [u32; 2], pc: u
         let (x, y) = (st[0] as i32 as i64, st[1] as i32 as i64);
         // WHY: a fetch names a texel by its integers; one outside the texture reads nothing defined on the device.
         assert!(x >= 0 && x < wd && y >= 0 && y < ht, "valhall::sim: a fetch of texel ({x}, {y}) outside a texture of {wd} by {ht} at {pc}");
-        return at(x, y).map(|c| c as f32);
+        return at(x, y).map(crate::tex::unorm);
     }
     let sm = Sampler::read(desc(handle >> 11 & 31, handle & 0x7FF)).unwrap_or_else(|e| panic!("valhall::sim: {e} at {pc}"));
-    // A coordinate off the texture, by the sampler's wrap: the texture unit's own rule, which is the edge's texel for `Edge` (a clamp that is the hardware's, not a guard).
-    let wrap = |i: i64, n: i64| -> i64 {
-        match sm.wrap {
-            Wrap::Repeat => i.rem_euclid(n),
-            Wrap::Edge => {
-                if i < 0 {
-                    0
-                } else if i >= n {
-                    n - 1
-                } else {
-                    i
-                }
-            }
-            Wrap::Mirror => {
-                let m = i.rem_euclid(2 * n);
-                if m >= n { 2 * n - 1 - m } else { m }
-            }
-        }
-    };
-    // The place in 2^-8 of a texel.
+    // The place in 2^-8 of a texel, as `tex::fixed` rounds one given in 2^-12: here from the f32 itself.
     let fixed = |c: u32, n: i64| -> i64 {
         let x = f32::from_bits(c) as f64;
         // WHY: a coordinate that is no number names no texel; the kernel's arithmetic made it, and the device's answer to it is not known.
@@ -601,15 +582,7 @@ fn texel(mem: &Memory, srt: u64, handle: u32, sampled: bool, st: [u32; 2], pc: u
         if sm.nearest { x.floor() as i64 } else { x.round_ties_even() as i64 }
     };
     let (fx, fy) = (fixed(st[0], wd), fixed(st[1], ht));
-    if sm.nearest {
-        return at(wrap(fx >> 8, wd), wrap(fy >> 8, ht)).map(|c| c as f32);
-    }
-    // Linear: the four texels whose centres lie round the place, half a texel back, weighed by its 8 bits each way.
-    let (fx, fy) = (fx - 128, fy - 128);
-    let (x, y, a, b) = (fx >> 8, fy >> 8, (fx & 255) as f64, (fy & 255) as f64);
-    let (x0, x1, y0, y1) = (wrap(x, wd), wrap(x + 1, wd), wrap(y, ht), wrap(y + 1, ht));
-    let (t00, t10, t01, t11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
-    core::array::from_fn(|i| (((t00[i] * (256. - a) + t10[i] * a) * (256. - b) + (t01[i] * (256. - a) + t11[i] * a) * b) / 65536.) as f32)
+    if sm.nearest { crate::tex::nearest(fx, fy, (wd, ht), sm.wrap, at) } else { crate::tex::linear(fx, fy, (wd, ht), sm.wrap, at) }
 }
 
 /// A load's or store's address: the pair in 7:0 plus the signed offset in 23:8.

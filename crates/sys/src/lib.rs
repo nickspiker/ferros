@@ -1125,8 +1125,14 @@ pub mod gpu {
             /// `job` submitted, and the service's doorbell rung (SYS_WAKE on `SUBMIT`): its number, which `wait` and `result` take. None when 2^depth jobs are not yet ended (wait for the oldest first), it passes more than `UNIFORMS_MOST` uniforms, or the queue has ended (`ended`).
             /// The uniforms are read by the GPU from the job's record, so a job's own buffers' addresses go here as `ARENA_VA` plus their offsets in the block.
             pub fn submit(&mut self, job: &Job) -> Option<u64> {
+                self.submit_tabled(job, None)
+            }
+
+            /// As `submit`, the job naming its resource table (valhall::tex `srt`: the table's address, `ARENA_VA` plus its offset in the block, 64-aligned, with the count of its entries), which its kernel's texture instructions read their texture and sampler thru (2026-12-10, docs/GPU.md "The sampler").
+            /// The service refuses the job (`S_REFUSED`) when the table does not lie whole in the block, and any table from a kist.
+            pub fn submit_tabled(&mut self, job: &Job, resources: Option<u64>) -> Option<u64> {
                 let n = self.next;
-                if !self.ring.submit(n, job) {
+                if !self.ring.submit_tabled(n, job, resources) {
                     return None;
                 }
                 self.next = n + 1;

@@ -76,6 +76,59 @@ pub enum Wrap {
     Mirror = 12,
 }
 
+impl Wrap {
+    /// Texel `i` of `n` along one way as this wrap reads it.
+    /// WHY the clamp in `Edge`: it is the wrap itself, the texture unit's rule for a place off the texture (the edge's own texel), not a guard on an index.
+    pub const fn texel(self, i: i64, n: i64) -> i64 {
+        match self {
+            Wrap::Repeat => i.rem_euclid(n),
+            Wrap::Edge => {
+                if i < 0 {
+                    0
+                } else if i >= n {
+                    n - 1
+                } else {
+                    i
+                }
+            }
+            Wrap::Mirror => {
+                let m = i.rem_euclid(2 * n);
+                if m >= n { 2 * n - 1 - m } else { m }
+            }
+        }
+    }
+}
+
+/// A place along a texture given in 2^-12 of a texel, in the 2^-8 of a texel the filter works in: to the nearest, a tie to the even one, for a linear filter (the sampler's "round to nearest even"); down for a nearest one.
+/// The emulator's model (sim.rs) and a CPU's reference for the device share it; the precision is Mesa's account (panvk_vX_sampler.c:120-124), not a measure.
+pub const fn fixed(p: i64, nearest: bool) -> i64 {
+    let (q, r) = (p >> 4, p & 15);
+    if nearest { q } else { q + (r > 8 || (r == 8 && q & 1 == 1)) as i64 }
+}
+
+/// A 16-bit channel as the f32 a texture instruction gives: 0 to 65535 as 0 to 1.
+pub fn unorm(v: u16) -> f32 {
+    (v as f64 / 65535.) as f32
+}
+
+/// A nearest sample at the place (`fx`, `fy`) in 2^-8 of a texel (`fixed`) of a texture of `size` texels: the texel it falls in, `texel(x, y)` its four channels (the ones its format has none of as the texture's order gives them: 0, and 65535 for alpha).
+pub fn nearest(fx: i64, fy: i64, size: (i64, i64), wrap: Wrap, texel: impl Fn(i64, i64) -> [u16; 4]) -> [f32; 4] {
+    texel(wrap.texel(fx >> 8, size.0), wrap.texel(fy >> 8, size.1)).map(unorm)
+}
+
+/// A linear sample at the place (`fx`, `fy`) in 2^-8 of a texel: the four texels whose centres lie round it, half a texel back, weighed by its 8 bits each way; the sum exact (48 bits at most) and rounded once to f32.
+/// The model of the device's filter, as `fixed` says.
+pub fn linear(fx: i64, fy: i64, size: (i64, i64), wrap: Wrap, texel: impl Fn(i64, i64) -> [u16; 4]) -> [f32; 4] {
+    let (fx, fy) = (fx - 128, fy - 128);
+    let (x, y, a, b) = (fx >> 8, fy >> 8, (fx & 255) as u64, (fy & 255) as u64);
+    let (x0, x1, y0, y1) = (wrap.texel(x, size.0), wrap.texel(x + 1, size.0), wrap.texel(y, size.1), wrap.texel(y + 1, size.1));
+    let (t00, t10, t01, t11) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+    core::array::from_fn(|i| {
+        let sum = (t00[i] as u64 * (256 - a) + t10[i] as u64 * a) * (256 - b) + (t01[i] as u64 * (256 - a) + t11[i] as u64 * a) * b;
+        (sum as f64 / (65536. * 65535.)) as f32
+    })
+}
+
 /// The resource table as the command stream's SRT register names it: its address with the count of its entries in the low six bits (panvk_vX_cmd_desc_state.c:272, `ptr.gpu | res_count`).
 pub const fn srt(table: u64, entries: u32) -> u64 {
     // WHY: the count shares the address's low six bits, which an aligned address leaves zero; a table off its alignment or a count of 64 would name another table or another count.
