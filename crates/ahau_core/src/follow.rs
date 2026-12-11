@@ -57,8 +57,10 @@ pub const SOUND_SILENT: u8 = 17;
 pub const SOUND_SLEEP: u8 = 18;
 /// The three guards, the charge cap's first: `GUARD` + the guard ([`crate::approve::guard`]).
 pub const GUARD: u8 = 19;
+/// Whether an alert's level follows the music's loudness (docs/AUDIO.md "The alert follows the music"; owner, 2026-12-11: "Alerts follow music, sure"), after the guards so no number before it moved.
+pub const SOUND_ALERT_MUSIC: u8 = 22;
 /// How many there are.
-pub const COUNT: usize = 22;
+pub const COUNT: usize = 23;
 /// Not one of [`ALL`]: every kist's sound level and mute, as many as there are kists, which have one follow switch between them (the kernel's `kist_sound_follow`) and this number in the calls that read and set a switch.
 pub const KIST_SOUND: u8 = COUNT as u8;
 
@@ -87,6 +89,8 @@ pub const ALL: [Setting; COUNT] = [
     s("guard_charge_cap", "guard_charge_cap_identity", "guard_charge_cap_follow", Store::Guard(crate::approve::guard::CHARGE_CAP), false),
     s("guard_start_into", "guard_start_into_identity", "guard_start_into_follow", Store::Guard(crate::approve::guard::START_INTO), false),
     s("guard_developer", "guard_developer_identity", "guard_developer_follow", Store::Guard(crate::approve::guard::DEVELOPER), false),
+    // The device document's own field for it is `sound_follow`, which reads as a follow switch here, so its two fields take another stem (as the mode's).
+    s("sound_alert_music", "sound_alert_music_identity", "sound_alert_music_follow", Store::Knob(SOUND_LINK, 9), false),
 ];
 
 /// The kists' sound's two fields in the device's document: the identity's nodes as last written (one field a kist: its thing, its level, muted) and the one follow switch.
@@ -130,6 +134,8 @@ pub fn ok(setting: u8, value: u64) -> bool {
         SOUND_SILENT | SOUND_SLEEP => value < 1 << 4,
         // GUARD's three: on or off.
         19..=21 => value < 2,
+        // On or off.
+        SOUND_ALERT_MUSIC => value < 2,
         _ => false,
     }
 }
@@ -167,7 +173,8 @@ mod tests {
         for g in [crate::approve::guard::CHARGE_CAP, crate::approve::guard::START_INTO, crate::approve::guard::DEVELOPER] {
             assert_eq!(ALL[(GUARD + g) as usize].store, Store::Guard(g));
         }
-        assert_eq!(GUARD as usize + 3, COUNT);
+        assert_eq!(ALL[SOUND_ALERT_MUSIC as usize].store, Store::Knob(SOUND_LINK, 9));
+        assert_eq!(SOUND_ALERT_MUSIC as usize + 1, COUNT);
     }
 
     #[test]
@@ -219,7 +226,7 @@ mod tests {
         assert_eq!(of_pref(46), None, "the volume is the moment's level, this device's");
         assert_eq!(of_knob(9, 3), Some(SOUND_DOWN + 2));
         assert_eq!(of_knob(9, 7), None, "a sink is this device's hardware");
-        assert_eq!(of_knob(9, 9), None, "the alerts' follow of the music stays the device's");
+        assert_eq!(of_knob(9, 9), Some(SOUND_ALERT_MUSIC), "the alerts' follow of the music is the person's");
         assert_eq!(of_knob(7, 1), None, "the charge cap is this device's battery");
     }
 
@@ -232,6 +239,7 @@ mod tests {
         assert!(ok(SOUND_DOWN + 3, 255) && !ok(SOUND_DOWN + 3, 256));
         assert!(ok(SOUND_SLEEP, 15) && !ok(SOUND_SLEEP, 16));
         assert!(ok(GUARD + 2, 1) && !ok(GUARD + 2, 2));
+        assert!(ok(SOUND_ALERT_MUSIC, 0) && ok(SOUND_ALERT_MUSIC, 1) && !ok(SOUND_ALERT_MUSIC, 2));
         assert!(!ok(KIST_SOUND, 0) && !ok(200, 0));
     }
 }

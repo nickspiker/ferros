@@ -32,7 +32,7 @@ const fn of(name: &'static str, kind: &'static Kind, which: u8) -> Setting {
 }
 
 /// Every setting that follows the person, by the name ahau_core::follow gives it.
-pub const ALL: [Setting; 22] = [
+pub const ALL: [Setting; 23] = [
     one("layout", &kinds::KEYBOARD_LAYOUT),
     one("white", &kinds::DISPLAY_WHITE),
     one("theme", &kinds::THEME),
@@ -55,6 +55,7 @@ pub const ALL: [Setting; 22] = [
     of("guard_charge_cap", &kinds::REQUIRE_ATTEST, 0),
     of("guard_start_into", &kinds::REQUIRE_ATTEST, 1),
     of("guard_developer", &kinds::REQUIRE_ATTEST, 2),
+    one("sound_alert_music", &kinds::SOUND_ALERTS_FOLLOW_MEDIA),
 ];
 
 /// The setting of that name, if one follows the person.

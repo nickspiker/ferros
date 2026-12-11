@@ -1853,7 +1853,7 @@ fn follow_group(page: &str) -> &'static [u8] {
         "helm" => &[HELM],
         "keyboard" => &[LAYOUT],
         "power" => &[PROX_WAKE],
-        "sound" => &[SOUND_MODE, SOUND_DOWN, SOUND_DOWN + 1, SOUND_DOWN + 2, SOUND_DOWN + 3, SOUND_SILENT, SOUND_SLEEP, KIST_SOUND],
+        "sound" => &[SOUND_MODE, SOUND_DOWN, SOUND_DOWN + 1, SOUND_DOWN + 2, SOUND_DOWN + 3, SOUND_SILENT, SOUND_SLEEP, SOUND_ALERT_MUSIC, KIST_SOUND],
         "torch" => &[TORCH_LEVEL, TORCH_STROBE, TORCH_DUTY, TORCH_TIMEOUT],
         _ => &[],
     }
@@ -7984,6 +7984,8 @@ impl Map {
                         let on = sound::knobs().follow;
                         if !ferros_sys::control(cap(self.grants, S_SETTINGS), ferros_sys::control::SOUND, ferros_sys::control::SOUND_FOLLOW, !on as u64) {
                             console(self.grants, b"map: the kernel did not take the alerts' follow\n");
+                        } else {
+                            follow_tell(ahau_core::follow::SOUND_ALERT_MUSIC, !on as u64);
                         }
                     }
                     // A kist's mute, kept by the kernel and heard by the audio service at once (the worker).

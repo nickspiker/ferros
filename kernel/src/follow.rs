@@ -44,6 +44,8 @@ const _: () = {
         assert!(matches!(ALL[i].store, Store::Knob(l, k) if l as usize == p::CONTROL_SOUND && k as usize == p::CONTROL_SOUND_DOWN + i - prefs.len()));
         i += 1;
     }
+    // The alerts' follow of the music: the sound's knob 9 (settings.rs `KNOBS`, `sound_follow`).
+    assert!(matches!(ALL[ahau_core::follow::SOUND_ALERT_MUSIC as usize].store, Store::Knob(l, 9) if l as usize == p::CONTROL_SOUND));
     assert!(COUNT <= 32);
 };
 
