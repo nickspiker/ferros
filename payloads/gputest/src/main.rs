@@ -1764,6 +1764,40 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     say!(grants, "gputest sampler: a glyph table's page (A#1024 by A#660 texels of one channel, rows of A#2048 bytes, descriptor A#14) at 2^14 places over all of it: status A#{}, GPU A#{} us; A#{differ} of A#16384 differ from the model, the most by A#{most} of 2^24 (the first at A#{})\n", d.status, d.gpu_ticks().map_or(0, us), first.map_or(-1, |g| g as i64));
     ok &= d.status == S_DONE && differ == 0;
 
+    // A puck's square at its largest on the Pro, laid out as the sampler needs it (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed"): four channels of 16 bits, 1347 texels a side (a circle opened to the glass's width; no multiple of 8), each row padded to 1352 texels (10816 bytes, 169 times 64), the padding all ones so a read of it shows. Descriptor 13. Said, and no part of the verdict.
+    // Twice: one to one, 2^14 places on texels' own centres (every tenth texel each way), where what is asked is whether the value is the texel's to the bit (the model's, and the texel back from the float); then at 8.7 texels a step from 2.2 texels before the square to past its last texel and its padding, against the model with the edge held at 1347.
+    const BIG: i64 = 1347;
+    const BIG_ROW: i64 = 1352;
+    let at_big = 10 << 20;
+    for y in 0..BIG {
+        for x in 0..BIG_ROW {
+            for (c, v) in square(x, y).iter().enumerate() {
+                w16(at_big + 8 * (y * BIG_ROW + x) as usize + 2 * c, if x < BIG { *v } else { 65535 });
+            }
+        }
+    }
+    let bg = Plane { format: Format::Rgba16, width: BIG as u32, height: BIG as u32, row_bytes: 8 * BIG_ROW as u32, texels: va(at_big) };
+    words(plane_at(11), &bg.words());
+    words(desc_at(13), &Texture { format: bg.format, width: bg.width, height: bg.height, plane: va(plane_at(11)) }.words());
+    for (name, bg_step, bg_start) in [("one to one, on every tenth texel's centre", 40960i64, 2048 + 4096 * 38i64), ("at A#8.7 texels a step across its edges and its padding", 35635, -9000)] {
+        let d = job(&mut q, k4, 7, 1 << 7, (bg_step, bg_step), (bg_start, bg_start), 1., tex_handle(0, 13, 0, D_LINEAR), Some(srt));
+        let (mut differ, mut most, mut not_texel) = (0u32, 0u32, 0u32);
+        for g in 0..1usize << 14 {
+            let (x, y) = ((g & 127) as i64, (g >> 7) as i64);
+            let (px, py) = (x * bg_step + bg_start, y * bg_step + bg_start);
+            let m = tex::linear(tex::fixed(px, false), tex::fixed(py, false), (BIG, BIG), Wrap::Edge, square);
+            // The texel the place lies in, for the one to one run: the value back as 16 bits, rounded.
+            let t = square(px >> 12, py >> 12);
+            for c in 0..4 {
+                let v = out(g, c, 4);
+                differ += (v.to_bits() != m[c].to_bits()) as u32;
+                most = most.max(apart(v, m[c]));
+                not_texel += ((v * 65535. + 0.5) as u32 != t[c] as u32) as u32;
+            }
+        }
+        say!(grants, "gputest sampler: a puck's square at A#1347 texels a side in rows of A#10816 bytes (descriptor A#13), {name}: status A#{}, GPU A#{} us; A#{differ} of A#65536 values differ from the model, the most by A#{most} of 2^24; A#{not_texel} are not their place's texel back as 16 bits\n", d.status, d.gpu_ticks().map_or(0, us));
+    }
+
     if let Some((desc, t)) = chosen {
         words(desc_at(desc), &t.words());
         // 7: the four texels' weights at every pair of 2^-8 fractions, measured whole, thru the first descriptor that read the probe right.
