@@ -220,6 +220,7 @@ pub const TEX_PLANES_AT: usize = TEX_TABLE_AT + (1 << 10);
 pub const TEX_SAMPLER: u32 = 0;
 pub const TEX_FIRST: u32 = 1;
 /// Item 0's handle (valhall `tex_handle`: the table 0, the texture's index at bit 16, the sampler's at bit 0): item i's is this plus i << 16, the index's field holding `TEX_FIRST` + `ITEMS_MAX` with room (10 bits).
+#[allow(dead_code)]
 pub const TEX_HANDLE: u32 = TEX_FIRST << 16;
 pub const ITEM_WORDS: u32 = 16;
 /// The most entries: the deck's pucks (puck.rs `N`), the walk's bound recorded into the kernel (valhall's `iterate` takes it at record time).

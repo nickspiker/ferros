@@ -18,7 +18,7 @@
 //! - 9 `dcs [bytes…]`: one raw DCS write (dev). 10 `read [reg u8][len u8]` → the bytes (dev).
 //! - 11 `testcard`: the highlight shoulder on the glass (DISPLAY-CALIB.md, DISPLAY-DESIGN.md §6): a log ramp of scene light from −6 to +3.3 stops; the top half through the max-brightness curve (encoded gamma2tanh value as the gamma-2 signal: white at 57 % of peak, highlights rolled by tanh), the bottom half linear with a hard clip at the same white; ticks at 1×, 2×, 4×, 8× white; everything through the panel's measured 2.185. Replaces the frame; `begin` takes it back.
 //! - 12 `scene clear`: empty the map's retained scene (SHELL.md: the device is a map of your life).
-//! - 13 `scene add [count u8][count x circle]`: append circles, each 30 bytes — `x i32`, `y i32` (world units), `r u16`, `ring u8` (0 none, 1 thin, 2 heavy — importance), `lit u8` (1 = changed since last seen, the only colour on the map), `icon u8` (n = the n-th icon in the embedded bundle, 7 the ferros mark the display draws itself, 0 = none), `len u8`, `label [16]`.
+//! - 13 `scene add [count u8][count x circle]`: append circles, each 30 bytes — `x i32`, `y i32` (world units), `r u16`, `ring u8` (0 none, 1 thin, 2 heavy — importance), `lit u8` (1 = changed since last seen, the only colour on the map), `icon u8` (n = the n-th icon in the embedded bundle, 7 the ferros mark the display draws itself, 0 = none), `len u8`, `label [16]`. Since 2026-12-11 no circle shows a name (every kist and puck has an icon; a circle with none is slate grey): a circle's name bytes (13 to 29) are not read.
 //! - 14 `camera [cx i32][cy i32][zoom u32, 16.16]`, the centre in world units ×256 (24.8, so a pan at high zoom moves by a pixel, not a world unit): draw the scene through the camera and present. Reply byte 1 = whether DECON advanced.
 //!   Optional flag byte 13, bit 0: keep the frame's overlay (see 15). Optional bytes 14-17: the turn, `[cos i16][sin i16]` in Q14 (world to screen is that rotation, then the zoom); absent = upright.
 //! - 15 `batch [len u16][op…]…`: several ops in one call, in order — a frame with an overlay is `begin`, its text and rects and discs, then `camera` with the keep flag, which draws the scene under them and presents. One call per frame rather than one per op: each call is a round trip through the scheduler. While the GPU composes the pucks' circles, a plain frame's page ops before its camera op are a layer of their own in front of those circles too (`over_frame`, docs/PUCK-LAYERS.md "The deck's overlay": the map's drop targets), no longer part of the canvas. The reply is the last op's, its status the first failure's.
@@ -37,7 +37,7 @@
 //! - 56 `quick [offset i32][flags u8][torch level u8][held u8][unused u8][brightness ring u16 Q16][torch ring u16 Q16][unused u16]`: the quick row's state from the map (quick.rs `set`, docs/QUICK.md): its slide offset in whole pixels and its circles' looks, composed by the console's worker; answered at once with [0][the slide's length u16]. Op 41 answers the row's circles (32 + k, then x, y, r u16) while it is open, its doorway (10), the top's other ground (11) and behind it (12).
 //! - 27 `whose point` and 41 `what of the system's` read the hit map (hit.rs: a u16 a pixel, the owner the compose wrote there, front to back); 58 `hit view [0 off, 1 on, 2 toggle, 3 ask]` → [0][on]: the map shown in the fourth temporal phase, a new palette each redraw (development builds; status 1 on a release build).
 //! - 24 `frame wait`: returns once the panel's next frame has started, or after a hundred-and-twentieth of a second when no frame is in flight (a command-mode panel starts a frame only when one is armed); the reply is the frame-start count, u32. A client that draws once per return is locked to the panel's refresh: it reads its input right after a frame starts and its update is ready for the next one (the map, while a finger is down).
-//! - 73 `puck bind [count u8][count x (developer 32, option 32)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
+//! - 73 `puck bind [count u8][count x (developer 32, option 32, icon u8)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md), each with its own icon as a scene icon (a slot of the icon cache as a kist's circle names one, 0 none: what its circle shows until its first square is ready, 2026-12-11); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
 //! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving paper.
 //! - 94 `screen` (2026-12-08, docs/FLEET-SESSION.md "The screen"): the finished frame for a fleet session, the identity service's alone: [94][0] takes one fresh → [0][number u32][width u16][height u16]; [94][1][number u32][byte u64] → its bytes from there on.
 //! - 95 to 98, a picture on a page (2026-12-10, docs/DEVICE-PAGE.md "The picture op"; ferros_kept::picture), the system's alone: texels of 3 bytes (red, green, blue, the codes a page op's colour carries), row by row, named by their BLAKE3, held one picture at a time and drawn one texel a panel pixel.
@@ -1075,11 +1075,6 @@ static ALLOC: Bump = BUMP_NONE;
 /// Oxanium (OFL, assets/fonts), the owner's choice for ferros's face — the same family as the "Ready?" screen — in its +glyphs cut, which adds tatau's twelve dozenal digit glyphs at G#10–G#1B, so numbers draw in the device base as glyphs (SETTINGS.md).
 static FONT: &[u8] = include_bytes!("../../../assets/fonts/Oxanium-Regular+glyphs.ttf");
 
-/// An opaque colour in the layer's own byte order, which fluor blends linearly like any other word.
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32
-}
-
 /// One circle of the map (SHELL.md), in world units.
 #[derive(Clone, Copy)]
 struct Circle {
@@ -1089,8 +1084,6 @@ struct Circle {
     ring: u8,
     lit: u8,
     icon: u8,
-    len: u8,
-    label: [u8; 16],
     /// The circle's own turn (its icon), (cos, sin) in Q14, on top of the camera's: set by `scene move`.
     c: i16,
     s: i16,
@@ -1100,7 +1093,7 @@ struct Circle {
     /// Its loading pie (op 87, ferros_glow::pie): the three stages' shares, `Shares::DONE` while it is not loading (all three whole is the icon itself).
     pie: ferros_glow::pie::Shares,
 }
-const NO_CIRCLE: Circle = Circle { x: 0, y: 0, r: 0, ring: 0, lit: 0, icon: 0, len: 0, label: [0; 16], c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
+const NO_CIRCLE: Circle = Circle { x: 0, y: 0, r: 0, ring: 0, lit: 0, icon: 0, c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
 
 /// A circle's state glow (owner, 2026-11-11, on the device: "we just need to change the colour and add the multiply for the negative channel"; then "black-none, running, 500nm, stopped, 600 and for you 400"): the theme's glow (`draw::glow_log`, its falloff, its reach of 1/`GLOW_FRACTION` of the radius, its peaks) with its colour, peak and multiply from ferros_glow, as (colour, peak, reach divisor, multiply Q16). None for a circle with no state; not running is no light, a ring of darkness (owner, 2026-11-11, on the Pro: "Glow states are perfect except for the black, needs more cowbell").
 /// - Colour: the state's wavelength, its positive channels (linear VSF RGB) at the photopic luminance of the theme's ring colour (the glow every circle had), as 8-bit gamma 2 codes as the theme's colours are.
@@ -1305,39 +1298,8 @@ fn text_turned_centre(pixels: &mut [Px], width: usize, height: usize, s: &str, c
     glyph_draw(g, pixels, width, height, s, cx + tc * fx - ts * fy, cy + ts * fx + tc * fy, px, turn, colour);
 }
 
-/// A puck with no square yet (waiting on its first tap's permissions, or not yet up): its name in its circle, turned with its face, as wide as a chord of three quarters of the circle allows, so the circle reads as that puck rather than an empty one (owner, 2026-11-18, on the 8a: "only the calculator puck shows").
-#[allow(clippy::too_many_arguments)]
-fn puck_name(px: &mut [Px], width: usize, height: usize, cir: &Circle, cx: i64, cy: i64, r: i64, tc: i64, ts: i64, colour: u32) {
-    let Ok(name) = core::str::from_utf8(&cir.label[..cir.len as usize]) else { return };
-    if name.is_empty() {
-        return;
-    }
-    let room = (r >> 8) as f32 * 1.5;
-    // WHY the floor: a name with no advance in the typeface would give a width of 0 to divide by.
-    let w = text_width(&Font, name, 100.).max(1.);
-    // As big as the chord allows, and never past a fifth of the circle's height: a smooth minimum, so the size does not kink as the circle grows.
-    let fit = room / w * 100.;
-    let cap = (r >> 8) as f32 * 0.4;
-    let size = fit * cap / libm::sqrtf(fit * fit + cap * cap);
-    text_turned_centre(px, width, height, name, (cx >> 8) as f32 + 0.5, (cy >> 8) as f32 + 0.5, size, (tc as f32 / 16384., ts as f32 / 16384.), 0xFF00_0000 | colour);
-    ALLOC.reset();
-}
-
-/// A circle's name in its circle (a kist with no icon the display holds, a loading puck, or every circle when names are on), turned with its face as its icon, its pie and a squareless puck's name are (the coordinator for the owner, 2026-12-07; until then upright on the glass whatever the face's turn, so the same circle could show it at two angles).
-/// A third of the radius high at every zoom; a long name shrinks to 0.8 of the diameter, so it stays inside its circle, and both sides grow with the radius, so a name keeps one proportion: no kink as it zooms.
-/// Front to back, under what is there: drawn before its circle's own body and after every circle in front of it (`scene_before`).
-#[allow(clippy::too_many_arguments)]
-fn circle_name(px: &mut [Px], width: usize, height: usize, cir: &Circle, cx: i64, cy: i64, r: i64, tc: i64, ts: i64, colour: u32) {
-    let Ok(name) = core::str::from_utf8(&cir.label[..cir.len as usize]) else { return };
-    let mut size = (r >> 8) as f32 * 0.32;
-    let tw = text_width(&Font, name, size);
-    let room = (r >> 8) as f32 * 1.6;
-    if tw > room {
-        size *= room / tw;
-    }
-    text_turned_centre(px, width, height, name, (cx >> 8) as f32, (cy >> 8) as f32, size, (tc as f32 / 16384., ts as f32 / 16384.), colour);
-    ALLOC.reset();
-}
+/// A circle with no art's colour, slate grey (G#708090; owner, 2026-12-11: "slate grey for the blanks"): a kist or a puck whose icon the display does not hold.
+const SLATE: u32 = 0x70_8090;
 
 /// The map's retained scene. A static, not a heap vector: this process's heap is a bump allocator that every op resets to the mark after the typeface, so anything kept across calls on it would be overwritten by the next text op.
 static mut SCENE: [Circle; 256] = [NO_CIRCLE; 256];
@@ -1385,7 +1347,6 @@ const GLOW_FRACTION: i64 = 12;
 /// A row's icon on a page (op 77's longer form) carries its state glow reaching 1/`PAGE_GLOW` of its radius past its edge: the deck's twelfth is a hairline at a row's size. A tunable, by eye on the Pro.
 const PAGE_GLOW: i64 = 1 << 2;
 const GLOW_OCT_LOG2: u32 = 2;
-const BLACK: u32 = rgb(0, 0, 0);
 
 struct Log {
     grants: u64,
@@ -1618,10 +1579,6 @@ struct Font;
 fn text(c: &mut Canvas, _font: &Font, s: &str, x: f32, baseline: f32, px: f32, colour: u32) -> f32 {
     let (w, h) = (c.width, c.height);
     glyph_draw(glyph_engine(), c.pixels, w, h, s, x, baseline, px, (1.0, 0.0), colour)
-}
-
-fn text_width(_font: &Font, s: &str, px: f32) -> f32 {
-    glyph_engine().width(s, px)
 }
 
 /// Square root by Newton on plain multiplies and divides. On husky, 2026-10-17, both `libm::sqrtf` and an inline `fsqrt` returned 0 for every input in this process while `libm::tanhf`/`exp2f`/`log2f` and fontdue's arithmetic were right — unexplained; `fsqrt_probe` records it per boot.
@@ -2834,10 +2791,18 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
                 let full = draw::Rect::full(width, height);
                 // Loading: its pie, as the deck shows it (op 87).
                 if cir.pie != ferros_glow::pie::Shares::DONE {
-                    draw::pie(px, width, height, cx, cy, rr, 1 << 14, 0, icon_mips(cir.icon), cir.pie);
+                    draw::pie(px, width, height, cx, cy, rr, 1 << 14, 0, icon_mips(if puck::is_puck(cir.icon) { puck::icon((cir.icon - puck::PUCK0) as usize) } else { cir.icon }), cir.pie);
                 } else if puck::is_puck(cir.icon) {
+                    // Its square, or until one is ready its own icon, or the slate where it has none (as the deck draws it).
                     if !puck::draw_into(px, width, full, (cir.icon - puck::PUCK0) as usize, cx, cy, rr, 1 << 14, 0) {
-                        draw::disc(px, width, height, cx, cy, rr, th.plane & 0x00FF_FFFF);
+                        match icon_mips(puck::icon((cir.icon - puck::PUCK0) as usize)) {
+                            Some(mp) => {
+                                draw::icon(px, width, height, cx, cy, rr, 1 << 14, 0, mp);
+                            }
+                            None => {
+                                draw::disc(px, width, height, cx, cy, rr, SLATE);
+                            }
+                        }
                     }
                 } else if cir.icon == ICON_FERROS {
                     draw::logo(px, width, height, cx, cy, rr, 1 << 14, 0, true);
@@ -3681,16 +3646,6 @@ fn scene_push(it: Item, px: &mut [Px], width: usize, height: usize) {
         } else {
             it.draw(px, width, height);
         }
-    }
-}
-
-/// Before something is drawn straight into the canvas on rows [y0, y1) in the middle of a scene (a circle's name, which the render thread's glyph engine draws): the list drawn first when anything on it reaches those rows, so the circles in front of this one are in the canvas before its name goes under them.
-/// Until 2026-12-07 a name went in at once and every body waited on the list, so a circle's name showed thru any circle in front of it where the two overlapped.
-fn scene_before(px: &mut [Px], width: usize, height: usize, y0: i64, y1: i64) {
-    // WHY the test: an item on other rows cannot be in front of anything drawn on these, and drawing the list costs a turn of every worker; it is the geometry, not a guard.
-    let reaches = unsafe { (&*(&raw const SCENE_ITEMS))[..SCENE_NI].iter().any(|it| { let (a, b) = it.rows(); b > y0 && a < y1 }) };
-    if reaches {
-        scene_split(px, width, height);
     }
 }
 
@@ -9572,7 +9527,7 @@ extern "C" fn receive(grants: u64) -> ! {
             ferros_sys::reply(&tok, &[0]);
             continue;
         }
-        // 73 `puck bind [count u8][count × (developer 32, option 32)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on `puck` (puck.rs; docs/PUCKS.md). The system's alone: [4] (`NOT_YOURS`) from anyone else.
+        // 73 `puck bind [count u8][count × (developer 32, option 32, icon u8)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on `puck` (puck.rs; docs/PUCKS.md). The system's alone: [4] (`NOT_YOURS`) from anyone else.
         if op == 73 {
             let r = if system(h) { puck::bind(&m[1..n]) } else { NOT_YOURS };
             ferros_sys::reply(&tok, &[r]);
@@ -10750,9 +10705,8 @@ fn server(grants: u64) -> ! {
                             break;
                         }
                         let i32le = |i: usize| i32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
-                        let mut label = [0u8; 16];
-                        label.copy_from_slice(&m[at + 14..at + 30]);
-                        let c = Circle { x: i32le(at), y: i32le(at + 4), r: u16::from_le_bytes([m[at + 8], m[at + 9]]), ring: m[at + 10], lit: m[at + 11], icon: m[at + 12], len: m[at + 13].min(16), label, c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
+                        // Bytes 13 to 29 were the circle's name; no circle shows one since 2026-12-11 (owner: every kist and puck has an icon, and names on the deck are gone), and they are not read.
+                        let c = Circle { x: i32le(at), y: i32le(at + 4), r: u16::from_le_bytes([m[at + 8], m[at + 9]]), ring: m[at + 10], lit: m[at + 11], icon: m[at + 12], c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
                         unsafe {
                             SCENE[SCENE_N] = c;
                             SCENE_N += 1;
@@ -11239,7 +11193,8 @@ fn server(grants: u64) -> ! {
                                 unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
                                 continue;
                             }
-                            if puck::is_puck(cir.icon) && !loading {
+                            // Only once its square is ready: until then its circle is drawn below as a kist's is, from the puck's own icon (`puck::icon`), or the slate where it has none.
+                            if puck::is_puck(cir.icon) && !loading && puck::has_square((cir.icon - puck::PUCK0) as usize) {
                                 let j = (cir.icon - puck::PUCK0) as usize;
                                 let (cc, cs) = (cir.c as i64, cir.s as i64);
                                 // The face's turn, as `puck::seen` gave it to the puck: the camera's and the circle's own.
@@ -11255,21 +11210,15 @@ fn server(grants: u64) -> ! {
                                     part = 1;
                                     let (spr, ext) = sprite(i, key, d, |px, d| {
                                         let c = ((d as i64 / 2) << 8) | 128;
-                                        if !puck::draw_into(px, d, draw::Rect::full(d, d), j, c, c, ri, tc, ts) {
-                                            puck_name(px, d, d, &cir, c, c, ri, tc, ts, th.text2);
-                                        }
+                                        // A square gone since the test above (its puck ended) leaves the plane alone, for this one drawing.
+                                        let _ = puck::draw_into(px, d, draw::Rect::full(d, d), j, c, c, ri, tc, ts);
                                         draw::disc(px, d, d, c, c, ri, plane);
                                     });
                                     scene_push(Item::Blit(spr.as_ptr() as usize, ext.as_ptr() as usize, d, (sx >> 8) - d as i64 / 2, (sy >> 8) - d as i64 / 2), pixels, width, height);
-                                } else if puck::has_square(j) {
+                                } else {
                                     // Its square by bands across the threads, with the rest of the list (`Item::Puck`), the plane under it.
                                     part = 0;
                                     scene_push(Item::Puck(j, sx, sy, ri, tc, ts), pixels, width, height);
-                                    scene_push(Item::Disc(sx, sy, ri, plane, moving), pixels, width, height);
-                                } else {
-                                    part = 2;
-                                    scene_before(pixels, width, height, (sy - sr) >> 8, ((sy + sr) >> 8) + 3);
-                                    puck_name(pixels, width, height, &cir, sx, sy, ri, tc, ts, th.text2);
                                     scene_push(Item::Disc(sx, sy, ri, plane, moving), pixels, width, height);
                                 }
                                 let whole = puck::box_of(sx, sy, sr, width, height);
@@ -11283,28 +11232,25 @@ fn server(grants: u64) -> ! {
                             }
                             // Front to back: the name, the icon, the fill, the ring's larger disc beneath them all.
                             // Zoom is semantic: a name appears only once the circle is big enough to read it (36 px of radius).
-                            let named = sr >= 36 << 8 && cir.len > 0;
-                            let ink = if lit { BLACK } else { 0xFF00_0000 | th.text };
                             let t_i = now();
                             let (cc, cs) = (cir.c as i64, cir.s as i64);
                             // The face's turn, the camera's and the circle's own: the name's too (`circle_name`).
                             let (tc, ts) = ((rc * cc - rs * cs) >> 14, (rs * cc + rc * cs) >> 14);
-                            let fill = if lit { th.lit & 0x00FF_FFFF } else { th.plane & 0x00FF_FFFF };
-                            let mp = icon_mips(cir.icon);
+                            // A circle with no art (a kist or a puck whose icon the display does not hold): slate grey (owner, 2026-12-11: "slate grey for the blanks").
+                            let fill = if lit { th.lit & 0x00FF_FFFF } else { SLATE };
+                            // Its art: a kist's icon, or a puck's own (the bind's) while its square is not ready or it loads.
+                            let art = if puck::is_puck(cir.icon) { puck::icon((cir.icon - puck::PUCK0) as usize) } else { cir.icon };
+                            let mp = icon_mips(art);
                             let d = (2 * ((sr >> 8) + 3)) as usize;
                             let mut r = draw::Rect::EMPTY;
                             // The loading pie's shares ride in the key beside `lit` (48 bits above it), so a sprite is drawn again whenever a stage moves.
-                            let key = [sr, stroke, tc, ts, lit as i64 | (cir.pie.key() as i64) << 1, cir.icon as i64];
+                            let key = [sr, stroke, tc, ts, lit as i64 | (cir.pie.key() as i64) << 1, cir.icon as i64 | (art as i64) << 8];
                             let still = unsafe { LAST_KEY[i] == key };
                             unsafe { LAST_KEY[i] = key };
                             if d <= SPRITE_MAX && still && !unsafe { REGION_ON } && sprite_room(i, d) {
                                 // Cached: drawn at the sprite's centre pixel, then blitted.
                                 let (spr, ext) = sprite(i, key, d, |px, d| {
                                     let c = ((d as i64 / 2) << 8) | 128;
-                                    // Its name first, in the sprite with its body: in the circle's own place in the scene's order, under every circle in front of it.
-                                    if named {
-                                        circle_name(px, d, d, &cir, c, c, ri, tc, ts, ink);
-                                    }
                                     // The fill only where there is no art: under an icon it showed as a dark rim along the edge.
                                     match mp {
                                         // Loading: its icon (or the grey, for a puck or an icon not held) under its three sweeps.
@@ -11330,11 +11276,7 @@ fn server(grants: u64) -> ! {
                                 scene_push(Item::Blit(spr.as_ptr() as usize, ext.as_ptr() as usize, d, (sx >> 8) - d as i64 / 2, (sy >> 8) - d as i64 / 2), pixels, width, height);
                                 unsafe { SCENE_US[1] += ferros_sys::us_since(t_b) };
                             } else {
-                                // Drawn straight: its name now, after the bodies of the circles in front of it (`scene_before`), then its own body on the list.
-                                if named {
-                                    scene_before(pixels, width, height, (sy - sr) >> 8, ((sy + sr) >> 8) + 3);
-                                    circle_name(pixels, width, height, &cir, sx, sy, ri, tc, ts, ink);
-                                }
+                                // Drawn straight: its body on the list.
                                 if loading {
                                     scene_push(Item::Pie(sx, sy, ri, tc, ts, mp.map_or(0, |m| m as *const draw::Mips as usize), cir.pie.key()), pixels, width, height);
                                 } else if cir.icon == ICON_FERROS {

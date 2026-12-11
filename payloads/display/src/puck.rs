@@ -85,6 +85,8 @@ const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view:
 static mut ENTRIES: [Entry; N] = [FREE; N];
 /// The deck's binding: icon `PUCK0 + j` is the puck with identity `BOUND[j]` (zeros: none).
 static mut BOUND: [[u8; 64]; N] = [[0; 64]; N];
+/// Each bound puck's own icon as a scene icon (a slot of the display's icon cache, as a kist's circle names one; 0 none), from the bind: what its circle shows until its first square is ready (owner, 2026-12-11: "draws the icon until we get a buffer that's ready to rock from the puck").
+static mut BOUND_ICON: [u8; N] = [0; N];
 /// What the scene being drawn has shown so far, per bound puck j: its view, and where (centre x, y and radius Q8, turn Q14) for the deck's taps.
 static mut SEEN: [View; N] = [HIDDEN; N];
 static mut GEOM: [(i64, i64, i64, i64, i64); N] = [(0, 0, 0, 1 << 14, 0); N];
@@ -169,17 +171,20 @@ fn tell(e: &mut Entry) {
     }
 }
 
-/// Op 73 from the deck (the system's alone): `[count u8][count × (developer 32, option 32)]`, its pucks in order, the j-th drawn for icon `PUCK0 + j`. Answers the status.
+/// Op 73 from the deck (the system's alone): `[count u8][count × (developer 32, option 32, icon u8)]`, its pucks in order, the j-th drawn for icon `PUCK0 + j`, each with its own icon's scene icon (0 none). Answers the status.
 pub fn bind(m: &[u8]) -> u8 {
     let Some(&n) = m.first() else { return 1 };
     let n = n as usize;
-    if n > N || m.len() != 1 + 64 * n {
+    if n > N || m.len() != 1 + 65 * n {
         return 1;
     }
     let es = lock();
     let bound = unsafe { &mut *(&raw mut BOUND) };
     for (j, b) in bound.iter_mut().enumerate() {
-        *b = if j < n { m[1 + 64 * j..65 + 64 * j].try_into().unwrap() } else { [0; 64] };
+        *b = if j < n { m[1 + 65 * j..65 + 65 * j].try_into().unwrap() } else { [0; 64] };
+    }
+    for (j, i) in unsafe { &mut *(&raw mut BOUND_ICON) }.iter_mut().enumerate() {
+        *i = if j < n { m[65 + 65 * j] } else { 0 };
     }
     let _ = es;
     unlock();
@@ -797,6 +802,11 @@ fn seq_of(j: usize) -> Option<u32> {
 }
 
 /// Whether puck j has a square to draw (else its circle shows its name on the plane).
+/// Puck j's own icon as a scene icon (the bind's), 0 for none. The render thread's read; the bind writes it under the table's lock on the receive thread, one byte.
+pub fn icon(j: usize) -> u8 {
+    unsafe { (*(&raw const BOUND_ICON))[j] }
+}
+
 pub fn has_square(j: usize) -> bool {
     seq_of(j).is_some()
 }
