@@ -5139,8 +5139,9 @@ pub fn run(mut b: Boot) -> ! {
                     continue;
                 }
                 if cmd.params == b"boot" {
-                    // `diag boot`: reset-to-entry, then each boot step's time since ferros was entered (checklist.rs).
+                    // `diag boot`: reset-to-entry, then each boot step's time since ferros was entered (checklist.rs); then which way this kernel was entered and the seed's own timeline as it was found at entry (platform.rs `entered`, `seed_line`).
                     resp.extend_from_slice(crate::checklist::boot_times().as_bytes());
+                    resp.extend_from_slice(alloc::format!("{}\n{}\n", platform::entered(), platform::seed_line()).as_bytes());
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }
@@ -6851,7 +6852,11 @@ pub fn run(mut b: Boot) -> ! {
                 // A kernel update as a vault write (docs/ONE-VAULT.md decision 9; onevault.rs `install`, `status`). Answers [status][words]: 0 done, 2 refused, 3 a request not as below.
                 // Exec [signature 64][signer 32]: the flat image RELOAD's Write staged in the slot, which that Write held to its hash, installed into the one vault. Nothing here jumps anywhere: the seed starts the kernel at the next start.
                 // Read: the kernels the vault places; the first answer is the host's proof a development kernel waits for (onevault.rs `host_proved`).
-                let (status, words) = if cmd.op == ferros_cable::Op::Read {
+                // Read [1]: whether a restart asked for now is a jump to the seed onto this vault (onevault.rs `restart_words`), for the host's `reload` to ask before it changes anything; it is no proof.
+                let (status, words) = if cmd.op == ferros_cable::Op::Read && cmd.params.first() == Some(&1) {
+                    let (ok, words) = crate::onevault::restart_words(&mut store);
+                    (if ok { 0u8 } else { 2 }, words)
+                } else if cmd.op == ferros_cable::Op::Read {
                     let (ok, words) = crate::onevault::status(&mut store);
                     (if ok { 0u8 } else { 2 }, words)
                 } else if cmd.params.len() != 96 {
@@ -7058,9 +7063,9 @@ pub fn run(mut b: Boot) -> ! {
                     // Only returns on failure: platform::WATCHDOG_DID_NOT_FIRE, or the EL3 monitor's refusal (nonzero, negative = error). Kept in report slot r[23] so the exit report says which.
                     FASTBOOT_FAIL.store(platform::reboot_to_bootloader(), core::sync::atomic::Ordering::Relaxed);
                 }
-                // A plain restart of this same release: from the kernel's kept copy with no bootloader when nothing waits on one (restart.rs `refusal`; owner, 2026-12-10), the session's report written as the exit below writes it.
+                // A plain restart: a jump to the hv's kept seed where there is one (restart.rs `seed_refusal`; owner, 2026-12-11: a restart is a jump to the seed, which verifies the kernel from the vault every time), else this same release from the kernel's kept copy with no bootloader when nothing waits on one (`refusal`; owner, 2026-12-10); the session's report written as the exit below writes it.
                 #[cfg(not(shim_handoff))]
-                if !fastboot && crate::restart::refusal().is_none() {
+                if !fastboot && (crate::restart::seed_refusal().is_none() || crate::restart::refusal().is_none()) {
                     report(&b, EXIT_REBOOT);
                     crate::restart::asked("the cable's reboot");
                 }

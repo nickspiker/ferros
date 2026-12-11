@@ -1242,10 +1242,10 @@ extern "C" fn hv_primary(dtb: u64) -> ! {
     if gate::ask(dtb as usize) == gate::Choice::Ferros {
         trail(0xBF);
         pstore::log(&[b"\nferros hv: gate -- ferros\n"]);
-        // Kept for ferros's own restart (power + volume up inside ferros), as the Android path keeps them for the jump.
-        if cfg!(hv_core) {
-            hvcore::keep_for_restart(dtb as usize);
-        }
+        // Kept for ferros's own restart (power + volume up inside ferros, the cable's reboot), as the Android path keeps them for the jump.
+        // On every build since 2026-12-11, where it was FERROS_HV_CORE builds alone: a restart is a jump to the seed (ONE-VAULT.md decision 9), the packed image is the seed, and the kernel has nowhere else to find one.
+        // The keep is three copies into the hv's own reservation and one record, before the gate starts anything; nothing of the hv's core (its interrupts, its counters' clearing, Linux's device tree) is in it.
+        hvcore::keep_for_restart(dtb as usize);
         gate::start_ferros(dtb);
     }
     // Android, from either slot: it lives on slot a, so the slot suffix ABL wrote into bootconfig becomes _a (gate.rs).
@@ -2612,9 +2612,10 @@ mod hvcore {
         keep(dtb);
     }
 
-    /// The ferros restart's record (ferros_kernel restart.rs, owner 2026-11-10: power + volume up inside ferros restarts it "jump style", no bootloader): in the bootconfig's MiB past the 64 KiB it uses, [magic "FERROSKP", the image's length, the bootconfig's length], written last, once all three are in place.
+    /// The ferros restart's record (ferros_kernel restart.rs, owner 2026-11-10: power + volume up inside ferros restarts it "jump style", no bootloader): in the bootconfig's MiB past the 64 KiB it uses, [magic "FERROSK1", the image's length, the bootconfig's length], written last, once all three are in place.
+    /// The magic was "FERROSKP" while only FERROS_HV_CORE builds wrote the record. An hv that writes "FERROSK1" writes it, or zeroes it, at every boot that goes to ferros, so a kernel that finds it under this boot's gate mark has this boot's image; a record an older hv left in DRAM before a warm reset is no longer taken.
     const KEPT: usize = JUMP_BOOTCONFIG + 0x8_0000;
-    const KEPT_MAGIC: u64 = 0x504B_534F_5252_4546;
+    const KEPT_MAGIC: u64 = 0x314B_534F_5252_4546;
 
     /// On ferros's own path, before the gate starts it: the same three kept as for the jump, so a restart from ferros finds them, the counters left for ferros to read as before.
     pub fn keep_for_restart(dtb: usize) {
@@ -2912,8 +2913,9 @@ mod hvcore {
         }
         let (mut hd, mut hs) = ([0u8; 16], [0u8; 16]);
         super::pstore::log(&[b"ferros hv: jump -- TRNG pool: ", super::pstore::hex(drawn as u64, &mut hd), b" words, last status ", super::pstore::hex(status, &mut hs), b"\n"]);
-        // The re-arm's count (owner, 2026-11-05: measure the jump, then lower it): 750 ticks of 1.333 ms (prescaler G#FF, divider 128), the kernel's own 1 s window (platform.rs WDT_COUNT). The jump's stretch from this re-arm to ferros's arm_safety measured 323 ms on the first chord after the stamp went in (DIAG WDT_HANDOVER_US); until then the re-arm was G#FFFF, ~87 s.
-        const JUMP_WDT_COUNT: u32 = 750;
+        // The re-arm's count (owner, 2026-11-05: measure the jump, then lower it): ticks of 1.333 ms (prescaler G#FF, divider 128). It was 750, the kernel's own 1 s window (platform.rs WDT_COUNT), while the kept image was a kernel: the jump's stretch from this re-arm to ferros's arm_safety measured 323 ms on the first chord after the stamp went in (DIAG WDT_HANDOVER_US); until then the re-arm was G#FFFF, ~87 s.
+        // Since 2026-12-11 the kept image is the seed, which runs about 0.9 s before the kernel it starts has run an instruction and feeds nothing, so 1 s would end every jump inside the seed. 2^12 ticks, 5.46 s, is the kernel's own count for its restart thru the seed, with the arithmetic there (ferros_kernel platform.rs SEED_WDT_COUNT). The jump into the seed has not run on a device.
+        const JUMP_WDT_COUNT: u32 = 1 << 12;
         // The cluster watchdogs re-armed (ferros's own arm_safety setting: prescaler G#FF, divider 128, the count above): Android's daemon ran them with its own timeout, and between the freeze and ferros's `arm_safety` (the cache clean, the copy, ferros's first steps with the MMU off) that timeout ran out on some jumps: the APC watchdog before ferros had rotated its notes (the eleventh and fourteenth jumps, 2026-11-01). Stopping them instead left a failed jump hung for good, killswitch and all (the sixteenth jump). ferros re-arms them the same way.
         for &w in &WATCHDOGS {
             wr(w, 0);

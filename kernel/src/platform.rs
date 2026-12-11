@@ -273,7 +273,7 @@ pub fn arm_safety() {
     let now = cntpct();
     unsafe {
         let kind = read_volatile((HANDOVER_STAMP + 8) as *const u64);
-        if kind == b'J' as u64 || kind == b'R' as u64 || kind == b'X' as u64 {
+        if kind == b'J' as u64 || kind == b'R' as u64 || kind == b'X' as u64 || kind == b'S' as u64 {
             let stamp = read_volatile(HANDOVER_STAMP as *const u64);
             HANDOVER_GAP_US.store(now.wrapping_sub(stamp) * 1_000_000 / cntfrq(), core::sync::atomic::Ordering::Relaxed);
             HANDOVER_KIND.store(kind, core::sync::atomic::Ordering::Relaxed);
@@ -306,7 +306,7 @@ pub static PET_GAP_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 pub static PET_GAP_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static PETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Where a hand-over leaves its last pet for the next kernel, which no running code can pet through: the hv's re-arm at the jump ('J'), a reload's hand-off to the copy stub ('R') and the kernel's restart from its kept copy ('X', restart.rs). The counter at G#2C0, the kind at G#2C8; the next kernel's arm_safety turns them into WDT_HANDOVER_US and clears the kind.
+/// Where a hand-over leaves its last pet for the next kernel, which no running code can pet through: the hv's re-arm at the jump ('J'), a reload's hand-off to the copy stub ('R'), the kernel's restart from a kept kernel ('X', restart.rs) and its restart thru the seed ('S', `handover_stamp_seed`: the seed's whole run is inside that one). The counter at G#2C0, the kind at G#2C8; the next kernel's arm_safety turns them into WDT_HANDOVER_US and clears the kind.
 pub const HANDOVER_STAMP: usize = RAMOOPS_RESULT + 0x2C0;
 /// The last hand-over's gap in microseconds and its kind (0 none), from arm_safety.
 pub static HANDOVER_GAP_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -319,6 +319,112 @@ pub fn handover_stamp(kind: u8) {
         write_volatile(HANDOVER_STAMP as *mut u64, cntpct());
         write_volatile((HANDOVER_STAMP + 8) as *mut u64, kind as u64);
         core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) HANDOVER_STAMP as u64);
+    }
+}
+
+/// The watchdogs' count across a restart thru the seed (restart.rs; docs/ONE-VAULT.md decision 9): 2^12 ticks of 1.333 ms, 5.46 s, written once into both counters as the last pet before the copy stub.
+/// The watchdogs stay armed as they run (WTCON is not written): a seed that hangs, or halts, is reset when this count runs out, and the kernel the seed starts puts `WDT_COUNT` back at its `arm_safety`.
+/// WHY not `WDT_COUNT`: nothing feeds the watchdogs from this pet to the next kernel's `arm_safety`, and the seed alone runs for most of that second.
+/// PROOF, the stretch in its parts, each measured on the Pro:
+/// the hand-over to the stub and the stub's copy, under 80 ms (a reload's whole hand-over, which copies a kernel where this copies the seed's 128 KiB);
+/// the seed from its entry to its jump, 0.88 s (docs/SEED.md, 2026-12-10; 0.85 s on 2026-12-11), of which 0.82 s is a kernel of 6.9 MB read and verified;
+/// the flash's rail cut, 1/64 s, which the seed adds on this path alone (it finds the rail on);
+/// the kernel from its entry to `arm_safety`, under 323 ms (the hv's whole jump to that point, which holds more).
+/// 0.08 + 0.88 + 0.016 + 0.323 is 1.30 s, past `WDT_COUNT`'s 1 s. Where the seed reads the active kernel, refuses it and reads the one before, 0.82 s more: 2.12 s.
+/// 5.46 s is 2.5 times that worst case, and 4.2 times the plain one.
+/// What it does not cover: the seed's read grows with the kernel's size, so two kernels of about 18 MB each no longer fit; the count is then raised (the counter holds 2^16 - 1 ticks, 87 s), or the seed feeds the watchdogs itself.
+pub const SEED_WDT_COUNT: u32 = 1 << 12;
+
+/// The last pet before a restart thru the seed: the stamp as every hand-over leaves it (kind 'S'), then the long count in both counters.
+/// The counters are written directly, whatever holds the ordinary pets off: nothing else may pet after this (the workers are off, and this core goes to the stub).
+pub fn handover_stamp_seed() {
+    handover_stamp(b'S');
+    for &wdt in &WATCHDOGS {
+        // SAFETY: the cluster watchdogs' counter registers (WTCNT, +8), which every pet writes.
+        unsafe { write_volatile((wdt + 0x08) as *mut u32, SEED_WDT_COUNT) };
+    }
+}
+
+/// The seed's block in the report page (seed/src/board.rs `REPORT_BLOCK`): sixteen words, A#12 stage times, the SError word, the two crash words, the stage word.
+pub const SEED_REPORT: usize = RAMOOPS_RESULT + 0x800;
+/// The seed's stage word when its last store was the one before its jump to a kernel (seed/src/map.rs `off_and_jump`).
+const SEED_JUMPED: u64 = 0x5EED_0006;
+/// The seed's sixteen words as this kernel found them at its entry, and the counter then.
+static SEED_WORDS: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+static SEED_READ_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Whether this kernel was entered by a reload into RAM (an odd `x0`, service.rs RELOAD's Exec).
+static RAM_RELOADED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The seed's block read once, at entry with the MMU off (`detect_jump`), so the words are DRAM's and no line of the page is in this kernel's cache: the seed stores there uncached at the next restart, and nothing here writes the block.
+fn seed_report_read() {
+    for (k, w) in SEED_WORDS.iter().enumerate() {
+        // SAFETY: sixteen aligned words of the report page, DRAM that every boot path leaves readable.
+        w.store(unsafe { read_volatile((SEED_REPORT + 8 * k) as *const u64) }, core::sync::atomic::Ordering::Relaxed);
+    }
+    SEED_READ_AT.store(cntpct(), core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the seed started a kernel as the last thing it did before this kernel read its block: the stage word is the jump's, whole.
+/// The hv's gate sets a bit in the word as it starts the packed image (ferros_hv gate.rs `SEED_BEFORE`, hvs since 2026-12-11) and the seed's first instruction overwrites the word, so under such an hv a whole word means the seed ran after the gate, or after a restart's jump, and the image the hv keeps for a restart, the one its gate starts, is that seed.
+/// A kernel reloaded into RAM reads the word its session's seed left, which still says what the hv keeps.
+pub fn seed_started() -> bool {
+    SEED_WORDS[15].load(core::sync::atomic::Ordering::Relaxed) == SEED_JUMPED
+}
+
+/// The seed's timeline as this boot found it, one line for the flash log and `diag boot`: the stage word, and where the seed started this kernel every stage's time since its first with the time from its last timed stage to this kernel's read.
+pub fn seed_line() -> alloc::string::String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let word = SEED_WORDS[15].load(Relaxed);
+    if word != SEED_JUMPED {
+        let why = match word {
+            0 => "no seed has written it since the page was last cleared",
+            w if w & (1 << 33) != 0 => "left by a run before this boot's gate, which started this kernel itself",
+            w if w & (1 << 32) != 0 => "a halt the gate has acted on",
+            _ => "not the word the seed leaves at its jump",
+        };
+        return alloc::format!("seed: no seed started this kernel: its stage word reads G#{word:X} ({why})");
+    }
+    let f = cntfrq();
+    let t = |k: usize| SEED_WORDS[k].load(Relaxed) & 0x00FF_FFFF_FFFF_FFFF;
+    let mut s = alloc::format!("seed: the seed started this kernel (stage word G#{word:X}); its stages, in ms from its first (stage G#{:X}, A#{} ms after the counter's start):", SEED_WORDS[0].load(Relaxed) >> 56, t(0) * 1000 / f);
+    // The A#12 time words a boot that starts a kernel fills (seed/src/log.rs `stage`).
+    for k in 1..12 {
+        s.push_str(&alloc::format!(" G#{:X} +A#{}", SEED_WORDS[k].load(Relaxed) >> 56, t(k).wrapping_sub(t(0)) * 1000 / f));
+    }
+    let flash = if (1..12).any(|k| SEED_WORDS[k].load(Relaxed) >> 56 == 0x27) { "the flash found powered and cut first (stage G#27)" } else { "the flash found off (stage G#23)" };
+    let serror = SEED_WORDS[12].load(Relaxed);
+    s.push_str(&alloc::format!("; {flash}; A#{} ms from its last timed stage to this kernel's read of the page", SEED_READ_AT.load(Relaxed).wrapping_sub(t(11)) * 1000 / f));
+    if serror != 0 {
+        s.push_str(&alloc::format!("; the seed's SError word G#{serror:X}"));
+    }
+    s
+}
+
+/// Which way this kernel was entered, in words, for the same line: by the gate's mark as `ready::answered_by_hv` took it, the hand-over stamp `arm_safety` took, the kernel's own record, and the seed's word.
+/// A production hv's gate answers 7 as a restart does (ferros_hv gate.rs `ask`), so 7 counts as a restart only with a restart's stamp beside it.
+pub fn entered() -> &'static str {
+    use core::sync::atomic::Ordering::Relaxed;
+    let gate = crate::ready::GATE_TELEMETRY.load(Relaxed) & 0xFF;
+    let kind = HANDOVER_KIND.load(Relaxed);
+    let seed = seed_started();
+    #[cfg(all(feature = "pixel8", not(shim_handoff)))]
+    if crate::restart::warm().is_some() {
+        return "entered by ferros's own restart from the kernel's kept copy, no bootloader and no seed";
+    }
+    if RAM_RELOADED.load(Relaxed) {
+        return "entered by a reload into RAM from the kernel before: no bootloader, no seed, nothing checked";
+    }
+    match (gate, seed) {
+        (6, true) => "entered by the hv's jump from Android, thru the seed",
+        (6, false) => "entered by the hv's jump from Android",
+        (7, true) if kind == b'S' as u64 => "entered by a restart thru the seed: the kernel before jumped to the hv's kept seed, no bootloader",
+        (7, false) if kind == b'X' as u64 => "entered by a restart from the hv's kept image, a kernel: no bootloader, no seed",
+        (7, true) => "entered thru an hv's gate that answers 7 (a production hv's, or a restart whose stamp was not found) and the seed",
+        (7, false) => "entered thru an hv's gate that answers 7 (a production hv's, or a restart whose stamp was not found), no seed",
+        (0, true) => "entered cold: the bootloader, then the seed, no hv",
+        (0, false) => "entered cold: the bootloader, no hv and no seed",
+        (_, true) => "entered cold: the bootloader, the hv's gate, then the seed",
+        (_, false) => "entered cold: the bootloader, then the hv's gate, which packs a kernel: no seed",
     }
 }
 
@@ -649,6 +755,8 @@ static JUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// Whether this boot is the jump from a running Android: the hv's gate mark with answer 6, read before `ready::answered_by_hv` takes it (the X3's launch comes first). Called once at entry with ABL's x0 (or a RELOAD's tag); `jumped` reads the result.
 /// A RELOAD (an odd x0) finds no gate mark, since the first kernel of the session took it: it is in a jumped session when the hv's counters say this power-on's Android was jumped from (`reload_in_jumped_session`), and then it runs as after a jump (Android's hardware was met this session, so the high bank stays held and sensors stay out) and answers fact 31 = 6 as the first kernel did. Until 2026-11-15 a reloaded kernel took such a session for a cold one and started sensors over Android's AoC.
 pub fn detect_jump(x0: u64) {
+    seed_report_read();
+    RAM_RELOADED.store(x0 & 1 == 1, core::sync::atomic::Ordering::Relaxed);
     let g = crate::board::hv_gate_mark();
     let (mark, tel) = unsafe { (read_volatile(g as *const u64), read_volatile((g + 8) as *const u64)) };
     let hv = mark == 0x4741_5445_464F_5252;

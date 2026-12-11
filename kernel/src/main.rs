@@ -1918,6 +1918,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     }
     // Whether this boot is ferros's own restart from the kernel's kept copy, and what it keeps for the next (restart.rs `said`): the kept log's word for the path this boot took.
     flashlog::line(&restart::said());
+    // Which way this kernel was entered, and the seed's stage word and stage times as its block held them at entry (platform.rs `entered`, `seed_line`): every boot records the seed's timeline.
+    flashlog::line(&alloc::format!("boot: {}; {}", platform::entered(), platform::seed_line()));
     // The charger's fast-charge safety timer off at every boot, as Android's driver does at probe (hsi2c.rs `charger::safety_timer_off`, docs/CHARGING.md; owner, 2026-11-24: "Turn the safety timer off, yes."). One try: a failure is said and the boot goes on.
     flashlog::line(&match hsi2c::charger::safety_timer_off() {
         Ok((b, a, p)) if a & hsi2c::charger::FCHGTIME_MASK == 0 => alloc::format!("charger safety timer off: CHG_CNFG_01 G#{b:02X} -> G#{a:02X} (CHG_CNFG_06 G#{p:02X})"),

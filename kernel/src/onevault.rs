@@ -277,6 +277,19 @@ pub fn status(store: &mut Option<crate::vault_boot::ShimStore>) -> (bool, alloc:
     }
 }
 
+/// Whether a restart asked for now is a jump to the seed onto this vault, in words (service.rs, development builds: `KERNEL Read [1]`, which `ferros-bridge reload` asks before it sends a byte, and `ferros-bridge reboot` to say which way it goes).
+/// Yes only where both hold: the store is in the one vault, so the kernel a `kernel` install writes is the one the seed reads; and restart.rs `seed_refusal` has nothing against the jump.
+/// It changes nothing and is no proof: `status` is the answer a new kernel waits for.
+#[cfg(not(ferros_production))]
+pub fn restart_words(store: &mut Option<crate::vault_boot::ShimStore>) -> (bool, alloc::string::String) {
+    let seed = crate::restart::seed_refusal();
+    let vault = crate::process::VAULT.with(|| held(store).err());
+    match (seed, vault) {
+        (None, None) => (true, alloc::string::String::from("restart: thru the seed: a restart asked for now is a jump to the hv's kept seed, which starts the kernel this device's one vault places")),
+        (seed, vault) => (false, alloc::format!("restart: NOT thru the seed: {}{}{}", seed.unwrap_or(""), if seed.is_some() && vault.is_some() { "; and " } else { "" }, vault.unwrap_or(""))),
+    }
+}
+
 /// A kernel update (service.rs, development builds): `flat` is the image RELOAD's Write staged and held to its hash, `signature` and `signer` the host's.
 /// Every check is ferros_onevault `install`'s, made before the first block is written; the engine is the store's, under the vault's lock, as for the proof.
 /// The answer: whether it was installed, and the words for the host and the flash log, with the time it took under the lock.

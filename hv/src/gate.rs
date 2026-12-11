@@ -359,6 +359,10 @@ fn take_once() -> (bool, bool, bool) {
 const SEED_STAGE_ADDR: usize = 0xFD60_0878;
 /// Set in the stage word by the gate once it has acted on a halt word: the word no longer reads as a halt, so it sends one boot to fastboot and no more, and the code below it stays for whoever reads the page next (`ferros-bridge read G#FD600800 80` from a kernel started after it).
 const SEED_SEEN: u64 = 1 << 32;
+/// Set in the stage word by the gate as it starts the packed image (`start_ferros`): the word is from a run before this gate's pass.
+/// A seed overwrites the whole word with its first instruction, so a kernel that reads a word without this bit knows the seed ran after the gate and started it (ferros_kernel platform.rs `seed_report`); a kernel packed in the seed's place (a rescue gate) reads the bit and takes no seed's timeline for its own.
+/// The stage and the halt code below stay readable, as under `SEEN`.
+const SEED_BEFORE: u64 = 1 << 33;
 
 /// The halt word the seed's last run left, if it left one this gate has not yet acted on; the word is marked seen at once (`take_once`'s rule: a word counts for the boot right after it was left, never later).
 /// The seed's halt codes are G#F0 to G#FF in the word's low byte under G#5EED_00, and the crash vectors' word is G#5EED_DEAD; every stage a boot passes on its way to a kernel is below G#F0.
@@ -654,6 +658,8 @@ pub fn start_ferros(dtb: u64) -> ! {
     let (src, len) = ferros_image().expect("packed ferros image");
     copy(src, FERROS_LINK, (len + 15) & !15);
     unsafe {
+        let p = SEED_STAGE_ADDR as *mut u64;
+        write_volatile(p, read_volatile(p) | SEED_BEFORE);
         write_volatile(GATE_MARK_ADDR as *mut u64, GATE_MARK);
         asm!("dsb sy", "ic iallu", "dsb sy", "isb");
         asm!("br {e}", e = in(reg) FERROS_LINK, in("x0") dtb, options(noreturn));

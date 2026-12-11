@@ -4,6 +4,8 @@
 //! Two keepers. The hv, when it started this boot (ferros_hv hvcore `keep`, on the gate's ferros path and on Android's): its image, its device tree, and the gate's mark answering 7.
 //! The kernel itself on a boot with no hv, which is what ships (`keep`, keep.rs; docs/BOOT.md "The kernel's own kept copy"): the image as the bootloader loaded it, rebuilt from the running text and read-only data and the data's first values (`_entry` copies them aside before the first write), the bootloader's device tree and its bootconfig, at the start of the heap's second region, sealed read-only in the kernel's map until the hand-over.
 //! The kernel's copy is taken only for a restart of the same release with nothing waiting on the bootloader (`refusal`); everything else resets thru the bootloader as before, and so does any boot that kept nothing.
+//! Where the image the hv keeps is the seed (2026-12-11; docs/ONE-VAULT.md decision 9: "a restart is a jump to the seed"), a restart enters the seed, which reads the kernel out of the vault and checks it as on every boot: the same kill, the same stub, the flash's rail left on for the seed to cut (seed/src/cold.rs `bring_up`), and the watchdogs given one long count for the seed's run (`platform::handover_stamp_seed`).
+//! The cable's reboot and a fleet session's restart take that way first (`asked`, `seed_refusal`). Built, not run on a device.
 
 use crate::keep;
 use core::ptr::{read_volatile, write_volatile};
@@ -251,9 +253,14 @@ pub fn said() -> alloc::string::String {
         (0, _) => alloc::string::String::from("nothing kept for a restart with no bootloader: no bootconfig the device tree leads to"),
         (n, _) => alloc::format!("the kernel keeps A#{n} bytes at G#{:X} for a restart with no bootloader (image A#{}, sealed read-only)", base(), KEPT_IMAGE.load(Ordering::Acquire)),
     };
-    match warm() {
-        Some(g) => alloc::format!("restart: this boot is ferros's own restart from the kernel's kept copy, no bootloader: restart A#{g} of this power-on, A#{} us from the kernel before's last watchdog pet to this one's first; {keeps}", crate::platform::HANDOVER_GAP_US.load(Ordering::Relaxed)),
-        None => alloc::format!("restart: {keeps}"),
+    let seed = match no_kept_seed() {
+        None => alloc::string::String::from("the hv keeps the seed, and a restart is a jump to it"),
+        Some(why) => alloc::format!("no kept seed for a restart to jump to: {why}"),
+    };
+    match (warm(), crate::platform::HANDOVER_KIND.load(Ordering::Relaxed)) {
+        (Some(g), _) => alloc::format!("restart: this boot is ferros's own restart from the kernel's kept copy, no bootloader: restart A#{g} of this power-on, A#{} us from the kernel before's last watchdog pet to this one's first; {keeps}; {seed}", crate::platform::HANDOVER_GAP_US.load(Ordering::Relaxed)),
+        (None, k) if k == b'S' as u64 => alloc::format!("restart: this boot is a restart thru the seed: A#{} us from the kernel before's last watchdog pet to this one's first, the seed's whole run inside it, against a count of A#{} ticks of 1333 us; {keeps}; {seed}", crate::platform::HANDOVER_GAP_US.load(Ordering::Relaxed), crate::platform::SEED_WDT_COUNT),
+        (None, _) => alloc::format!("restart: {keeps}; {seed}"),
     }
 }
 
@@ -297,10 +304,43 @@ pub fn refusal() -> Option<&'static str> {
     None
 }
 
-/// A restart of this same release asked by a verified fleet session or over the cable (session.rs, service.rs): from the kernel's own kept copy when `refusal` has nothing against it, else the reset thru the bootloader it always was.
+/// Why there is no kept seed to jump to; None when the hv's record is whole and a seed started this kernel. What a boot can say of itself from its first lines on (`said`): two reads, no lock.
+fn no_kept_seed() -> Option<&'static str> {
+    if kept_hv().is_none() {
+        return Some("the hv kept no image this boot (no hv, an hv built before 2026-12-11, or an image it could not keep)");
+    }
+    if !crate::platform::seed_started() {
+        return Some("no seed started this kernel, so the image the hv keeps is a kernel or is not known to be the seed");
+    }
+    None
+}
+
+/// Why a restart asked for may not jump to the hv's kept seed and goes another way; None when it may.
+/// These are about the seed and the bootloader, not about the kernel's own kept copy, whose conditions are `refusal`'s and stay with that copy: a jump to the seed starts whatever kernel the vault places, checked, so nothing here asks which kernel runs or what it has proven.
+/// Off the kernel lock (it takes it for the update's stage).
+pub fn seed_refusal() -> Option<&'static str> {
+    if let Some(why) = no_kept_seed() {
+        return Some(why);
+    }
+    // The kept seed is the one this boot's slot held when the gate ran: a slot written since holds another, and only the bootloader starts that one.
+    if crate::slot::SWITCHED.load(Ordering::Acquire) || crate::update::in_the_slot() {
+        return Some("a boot slot was written or switched this session: the bootloader starts what the slot holds now");
+    }
+    // The gate's words for recovery and Android are read by the gate, which a jump to the seed does not pass.
+    if crate::service::RECOVERY_ASK.load(Ordering::Acquire) != 0 {
+        return Some("a recovery request waits");
+    }
+    None
+}
+
+/// A restart asked by a verified fleet session or over the cable (session.rs, service.rs): a jump to the hv's kept seed when `seed_refusal` has nothing against it; else from the kernel's own kept copy when `refusal` has nothing against that; else the reset thru the bootloader it always was.
 pub fn asked(who: &str) -> ! {
+    let no_seed = match seed_refusal() {
+        None => restart_from(who, hv().expect("the hv's record was whole a moment ago, and nothing writes it"), stub()),
+        Some(why) => why,
+    };
     if let Some(why) = refusal() {
-        crate::flashlog::line(&alloc::format!("restart: {who}: thru the bootloader ({why})"));
+        crate::flashlog::line(&alloc::format!("restart: {who}: thru the bootloader (no jump to the seed: {no_seed}; the kernel's own kept copy: {why})"));
         crate::platform::reboot();
     }
     restart_from(who, own(), stub())
@@ -308,21 +348,28 @@ pub fn asked(who: &str) -> ! {
 
 /// The kernel's own kept copy as the hand-over takes it.
 fn own() -> From {
-    From { image: base() + keep::PAGE, len: KEPT_IMAGE.load(Ordering::Acquire), tree: base() + KEPT_TREE.load(Ordering::Acquire), hv_bootconfig: None }
+    From { image: base() + keep::PAGE, len: KEPT_IMAGE.load(Ordering::Acquire), tree: base() + KEPT_TREE.load(Ordering::Acquire), hv_bootconfig: None, seed: false }
 }
 
-/// What a restart starts from: the image and its length (a whole number of words), the device tree handed to it, and for the hv's copy the bootconfig's length (it is put where the hv's tree points, and the gate's mark answers 7).
+/// The hv's kept image as the hand-over takes it, when its record is whole: a seed where a seed started this kernel (`platform::seed_started`), else a kernel.
+fn hv() -> Option<From> {
+    let (len, bc) = kept_hv()?;
+    Some(From { image: crate::board::hv_kept_image(), len: (len + 7) & !7, tree: crate::board::hv_kept_dtb(), hv_bootconfig: Some(bc), seed: crate::platform::seed_started() })
+}
+
+/// What a restart starts from: the image and its length (a whole number of words), the device tree handed to it, for the hv's copy the bootconfig's length (it is put where the hv's tree points, and the gate's mark answers 7), and whether the image is the seed.
 struct From {
     image: usize,
     len: usize,
     tree: usize,
     hv_bootconfig: Option<usize>,
+    seed: bool,
 }
 
 /// Power + volume up: kill everything and start ferros again from a kept image, the hv's when it kept one, else the kernel's own when `refusal` has nothing against it; with neither, a reset thru the bootloader. `stub`: where the copy stub runs (the running `Boot`'s, clear of any image).
 pub fn restart(stub: usize) -> ! {
-    let from = match kept_hv() {
-        Some((len, bc)) => From { image: crate::board::hv_kept_image(), len: (len + 7) & !7, tree: crate::board::hv_kept_dtb(), hv_bootconfig: Some(bc) },
+    let from = match hv() {
+        Some(from) => from,
         None => match refusal() {
             None => own(),
             Some(why) => {
@@ -337,8 +384,12 @@ pub fn restart(stub: usize) -> ! {
 
 fn restart_from(who: &str, from: From, stub: usize) -> ! {
     // The kept log's word for which way this restart goes, before the kill: nothing may allocate or write the flash after it.
-    crate::flashlog::line(&alloc::format!("restart: {who}: ferros's own restart, no bootloader, from {}", if from.hv_bootconfig.is_some() { "the hv's kept image" } else { "the kernel's kept copy" }));
-    crate::platform::pstore(b"ferros: restarting, no bootloader\n");
+    crate::flashlog::line(&match (from.seed, from.hv_bootconfig.is_some()) {
+        (true, _) => alloc::format!("restart: {who}: ferros's own restart, no bootloader, by a jump to the hv's kept seed, which reads the kernel from the vault and checks it; the watchdogs given A#{} ticks for it", crate::platform::SEED_WDT_COUNT),
+        (false, true) => alloc::format!("restart: {who}: ferros's own restart, no bootloader, from the hv's kept image, a kernel"),
+        (false, false) => alloc::format!("restart: {who}: ferros's own restart, no bootloader, from the kernel's kept copy"),
+    });
+    crate::platform::pstore(if from.seed { b"ferros: restarting thru the seed, no bootloader\n" as &[u8] } else { b"ferros: restarting, no bootloader\n" });
     crate::platform::crumb(0xE7);
     // The store locked and memory zeroed; the workers go off inside the scrub (and here when the scrub had nothing to do).
     crate::platform::before_reset();
@@ -364,7 +415,12 @@ fn restart_from(who: &str, from: From, stub: usize) -> ! {
         core::ptr::copy_nonoverlapping(s as *const u8, stub as *mut u8, s_len);
     }
     // The last pet before the copy stub, stamped for the next kernel's arm_safety: the copy and its boot run unpetted.
-    crate::platform::handover_stamp(b'X');
+    // Before a seed, the long count: the seed's whole run lies between this pet and the next kernel's first (`platform::SEED_WDT_COUNT` has the arithmetic).
+    if from.seed {
+        crate::platform::handover_stamp_seed();
+    } else {
+        crate::platform::handover_stamp(b'X');
+    }
     crate::cachemap::off_for_handover();
     unsafe {
         // With the MMU off these stores go straight to DRAM.

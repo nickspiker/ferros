@@ -36,7 +36,8 @@ pub const DEVICE_BLOCKS: [usize; 3] = [0x1080_0000, 0x1300_0000, 0x1320_0000];
 pub const PSTORE: usize = 0xFD3F_F000;
 pub const PSTORE_ROOM: u32 = 0x20_0000 - 12;
 
-/// Board value: the seed's own block in the report page (G#FD60_0000, DRAM that survives a warm reset): sixteen words from G#FD60_0800, which nothing else in the tree writes, but for one bit: the hv's gate sets bit A#32 of the stage word once it has acted on a halt word found there (hv/src/gate.rs `seed_halted`).
+/// Board value: the seed's own block in the report page (G#FD60_0000, DRAM that survives a warm reset): sixteen words from G#FD60_0800, which nothing else in the tree writes, but for two bits of the stage word, both the hv's gate's: bit A#32 once it has acted on a halt word found there (hv/src/gate.rs `seed_halted`), and bit A#33 as it starts the packed image (`start_ferros`), which the seed's first instruction overwrites with the whole word, so a word that still has it is from a run before that gate's pass.
+/// The kernel reads the block at its entry and writes nothing there (kernel/src/platform.rs `seed_report_read`).
 /// The page's users, by offset, as the tree stood on 2026-12-10 (grep `FD60_0`, `RAMOOPS_RESULT` and the hv's `REPORT`); a word added to the page is added to this list:
 /// +G#000 to +G#180: the kernel's result block (kernel/src/platform.rs `RAMOOPS_RESULT`, shim.rs, vault_boot.rs, service.rs), with the hv's crumbs in it from +G#40 to +G#E0 (hv/src/main.rs `report`).
 /// +G#100 to +G#180: the kernel's notes and the boot before's (platform.rs `NOTES`), and the hv's per-core words (hv/src/main.rs `REPORT + 0x100`).
@@ -48,7 +49,7 @@ pub const PSTORE_ROOM: u32 = 0x20_0000 - 12;
 /// +G#2C0, +G#2C8: the handover stamp (platform.rs `HANDOVER_STAMP`, written by the hv's jump too).
 /// +G#2D0, +G#2D8: the boot span and the door's mark (kernel/src/checklist.rs `SPAN_AT`, `INSTALLED_AT`).
 /// +G#400 to +G#4C8: each core's last crumb and the boot before's (platform.rs `CORE_CRUMB_LAST`).
-/// +G#800 to +G#880: the seed (this block); the hv's gate reads its last word and marks a halt word seen.
+/// +G#800 to +G#880: the seed (this block); the hv's gate reads its last word, marks a halt word seen and marks the word as from before its pass; the kernel reads all sixteen at its entry.
 /// +G#B00, +G#B80, +G#C00, +G#C80, a word a core each: the workers' progress and arrivals after a jump (platform.rs) and the hv core's trace (hv/src/main.rs `TRACE`).
 /// +G#D00 to +G#E00: the hv core's counters (hv/src/main.rs `STATS`, read by platform.rs).
 /// +G#E00 to +G#F28: the hv's UFS firewall counters (hv/src/main.rs `UFS_STATS`).
