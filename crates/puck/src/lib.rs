@@ -17,6 +17,7 @@
 extern crate alloc;
 
 pub mod draw;
+pub mod fill;
 pub mod fmt;
 pub mod square;
 #[cfg(feature = "sys")]
@@ -586,7 +587,10 @@ pub mod call {
     /// `wants` bit 1 (`MOVING`): the puck's picture is in motion a finger started (a drag, the settle after its lift): each new square goes to the glass at the next panel frame, not the next 10 Hz flip, as it does while the finger is down. Cleared when the motion ends, so the deck goes back to its idle rate.
     pub const WATCH: u8 = 1;
     /// `[SHOW][offset u32][d u16][c i16][s i16]` → `[status]`: the puck's square, `d` pixels a side drawn at turn (c, s), lies `offset` bytes past the porch of its slot (G2t16 pixels, row by row). Answered once the display has taken it: from then on the display reads that square alone until the next SHOW, so the puck draws its next one anywhere else in its slot.
+    /// A SHOW may go on `[kind u8][the fill]` (fill.rs; `fill::WEEK_SPIRAL` and `fill::WEEK_SPIRAL_BYTES` of it): what the display works out at every pixel under the square's ink, each frame it shows, so the square holds the ink alone. A display from before fills answers such a call `REFUSED` (its buffer is shorter than the call), and the puck draws its whole face into the square as before.
     pub const SHOW: u8 = 2;
+    /// A SHOW's bytes before any fill.
+    pub const SHOW_BYTES: usize = 11;
     /// WATCH's `wants`: every shown frame.
     pub const FRAMES: u8 = 1;
     /// WATCH's `wants`: in motion a finger started; each new square shown at the next panel frame.

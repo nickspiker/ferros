@@ -95,11 +95,11 @@ fn compose_kernel() {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\n");
-    // The deck's kernels (step 6, src/gpu_deck.rs): without the pucks' circles `D_WORDS`, `D_CONSTS`, `D_REGS64`; with them (docs/PUCK-LAYERS.md) `DI_WORDS`, `DI_CONSTS`, `DI_REGS64`, each in half the deck's room.
+    // The deck's kernels (step 6, src/gpu_deck.rs): without the pucks' circles `D_WORDS`, `D_CONSTS`, `D_REGS64`; with them (docs/PUCK-LAYERS.md) `DI_WORDS`, `DI_CONSTS`, `DI_REGS64`, each in half the deck's room; with them and their fills (ferros_puck::fill) `DF_WORDS`, `DF_CONSTS`, `DF_REGS64`, in a room of its own.
     println!("cargo:rerun-if-changed=src/gpu_deck.rs");
-    for (name, items) in [("D", false), ("DI", true)] {
-        let d = gpu_deck::record(items);
-        assert!(d.words.len() * 8 <= gpu_layout::K_ROOM / 2, "the deck's kernel {name}'s {} words pass its room", d.words.len());
+    for (name, items, fills, room) in [("D", false, false, gpu_layout::K_ROOM / 2), ("DI", true, false, gpu_layout::K_ROOM / 2), ("DF", true, true, gpu_layout::K_ROOM)] {
+        let d = gpu_deck::record(items, fills);
+        assert!(d.words.len() * 8 <= room, "the deck's kernel {name}'s {} words pass its room", d.words.len());
         let _ = writeln!(s, "/// The deck's kernel {name}: {} words, peak {} registers.", d.words.len(), d.peak);
         let _ = writeln!(s, "pub const {name}_REGS64: bool = {};", d.regs64);
         let _ = write!(s, "pub static {name}_WORDS: &[u64] = &[");

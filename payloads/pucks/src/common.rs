@@ -102,6 +102,13 @@ pub fn show_square(link: Link, paint: impl FnOnce(&mut [u64], usize, (f32, f32))
     }
 }
 
+/// `show_square` for a square that may lie on a fill (ferros_puck::fill): `paint` draws the ink and returns the fill the display works out under it, or None for a whole face. The display's status, for a caller that draws its whole face when a fill is refused (`ferros_puck::rt::show_filled`); None when nothing was drawn.
+#[allow(dead_code)]
+pub fn show_filled(link: Link, paint: impl FnOnce(&mut [u64], usize, (f32, f32)) -> Option<ferros_puck::fill::WeekSpiral>) -> Option<u8> {
+    unsafe { NEXT = None };
+    rt::show_filled(link, &rt::view(), paint)
+}
+
 /// Sleep until the bell moves (the view, a tap, a frame, a worker), the content's own `deadline`, or the last face's next move, whichever is first.
 #[allow(dead_code)]
 pub fn wait(seen: u64, deadline: Option<i64>) -> u64 {

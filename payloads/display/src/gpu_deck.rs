@@ -2,7 +2,7 @@
 //! The CPU still draws the deck's layers (the canvas: the circles, the pucks, the scene; an open circle's front layer, its text; the wallpaper), each in the display's GPU block (gpu_layout.rs `deck_layout`), and the GPU composes them and presents every frame the deck shows: no NEON in the final compose path.
 //! One invocation a pixel of the owed rect, 16 neighbouring pixels a warp, as the step 2 kernel. Each pixel, front to back:
 //! 0. The front layer (the glass's edge, the hole's knockout, the bars), as the step 2 kernel reads it (gpu.rs `front_row`).
-//! 1. The scene: the text layer on its rows (an open circle's text when one is up, on the deck what the map draws in front of it: its drop targets, main.rs `over_frame`) in front of a scrolled page's ring (its rows read at the scroll, 6.14) in front of the pucks' circles (the arrow table, docs/PUCK-LAYERS.md: each puck's square straight from its own memory, the smallest circle first) in front of the canvas, the wallpaper (when there is one) under all, each `under` the accumulator (draw.rs `under`, neon.rs `under2`: each channel the front's plus the back's times what the front leaves, (65535 − α), over 65535, rounded as `under2` rounds, held at 65535 as its saturating add holds it).
+//! 1. The scene: the text layer on its rows (an open circle's text when one is up, on the deck what the map draws in front of it: its drop targets, main.rs `over_frame`) in front of a scrolled page's ring (its rows read at the scroll, 6.14) in front of the pucks' circles (the arrow table, docs/PUCK-LAYERS.md: each puck's square straight from its own memory, the smallest circle first; under a square that came with a fill, the fill worked out at the pixel, `fill`, in place of the plane's colour) in front of the canvas, the wallpaper (when there is one) under all, each `under` the accumulator (draw.rs `under`, neon.rs `under2`: each channel the front's plus the back's times what the front leaves, (65535 − α), over 65535, rounded as `under2` rounds, held at 65535 as its saturating add holds it).
 //! 2. The scene under the front, as the step 2 kernel: `PASS` sends the scene out whole; else each channel the front's plus the scene's by what still shows (Q14), the front's no-dither bit.
 //! 3. The present (gpu_kernel.rs `present`, the room's set alone): the light, the matrix, the roll-off on the pixel's norm, the code, the dither, the pack.
 //!
@@ -58,8 +58,71 @@ fn bilerp(tap: impl Fn(u32, u32) -> (U, U), fu: U, fv: U) -> (U, U) {
     ((s[1] >> 8) << 16 | s[0] >> 8, (s[3] >> 8) << 16 | s[2] >> 8)
 }
 
+/// Fill entry `i` (gpu_layout.rs `fill`, a week spiral: ferros_puck::fill) at (fx, fy) from its square's centre, square pixels: the canvas's opaque pixel there (R | G << 16, B | α << 16). `WeekSpiral::px` on the GPU, step for step (owner, 2026-12-10: "should all be one function with a nice peak … fold and make a thin V that's one pixel wide so every op goes thru the same, then any negatives end up being black", "Then we twirl it").
+/// Every line is a peak 1 − e, e its squared distance over its squared half width, held at 1 (the fold: nothing past the half width); the lines share a colour, so what shows thru them all is the product of their e's. Reads the entry's words and nothing else: a puck's numbers reach no address.
+pub fn fill(i: U, fx: F, fy: F) -> (U, U) {
+    use crate::gpu_layout::{fill as f, FILLS_WORD};
+    let w = |k: u32| ssa::load(slot::ITEMS, (i << 5) + U::splat(FILLS_WORD), 2, 4 * k as i16);
+    let wf = |k: u32| F::from_bits(w(k));
+    let one = F::splat(1.);
+    let zero = U::splat(0);
+    let low = U::splat(0xFFFF);
+    // A line's e from the cosine and sine of the angle off it: (1 − cos) · gain as sin² / (1 + cos), which keeps its bits where the cosine is a rounding from 1 (ferros_puck::fill `off`); nothing on the far half of the turn, where 1 + cos reaches 0.
+    let off = |c: F, s: F, gain: F| F::select(c.gt(F::splat(0.)), (s * s * gain * (one + c).rcp_estimate()).min(one), one);
+    let q = fx * fx + fy * fy;
+    let (hole2, rim2) = (wf(f::HOLE2), wf(f::RIM2));
+    // The two circles, no root: (ρ² − R²)² / 4R² is (ρ − R)² to a part in R.
+    let (dh, dr) = (q - hole2, q - rim2);
+    let eh = (dh * dh * wf(f::KH)).min(one);
+    let er = (dr * dr * wf(f::KR)).min(one);
+    let in_hole: M = q.lt(hole2);
+    let spiral: M = !(in_hole | q.gt(rim2));
+    // The hole's ground and the ring's, their light a quadratic in w; a warp wholly on the spiral makes neither.
+    let (thru, g0, g1) = ssa::when(!spiral, (one, zero, low << 16), || {
+        let t = (q.sqrt() - wf(f::RIM)) * wf(f::PER_RING);
+        let wg = F::select(in_hole, one - q * wf(f::PER_HOLE2), t * t);
+        // WHY the mask: a ground's numbers are the puck's, any bits, and a lane past 16 bits would carry into its neighbour's.
+        let l = |c: u32| (wg.mul_add(wg.mul_add(wf(f::G + 6 + c), wf(f::G + 3 + c)), wf(f::G + c))).to_u32() & low;
+        (F::select(in_hole, eh, er), l(0) | l(1) << 16, l(2) | low << 16)
+    });
+    // The spiral: the seven rays and the twirled line on black, between the hole and the rim.
+    let thru = ssa::when(spiral, thru, || {
+        // The pixel's direction from the centre as the cosine and sine of its angle clockwise from up; ρ is at least the hole's radius here.
+        let per_rho = q.rsq_estimate();
+        let rho = q * per_rho;
+        let (nx, ny) = (-fy * per_rho, fx * per_rho);
+        // The rays: the direction turned back by the rays' turn, to its seventh power; 2 (1 − cos 7θ) is (7θ)² near a ray.
+        let (rc, rs) = (wf(f::RC), wf(f::RS));
+        let (a, b) = (nx * rc + ny * rs, ny * rc - nx * rs);
+        let (a2, b2) = (a * a - b * b, (a + a) * b);
+        let (a3, b3) = (a2 * a - b2 * b, a2 * b + b2 * a);
+        let (a4, b4) = (a2 * a2 - b2 * b2, (a2 + a2) * b2);
+        let ed = off(a3 * a4 - b3 * b4, a3 * b4 + b3 * a4, q * wf(f::KD));
+        // The twirl: the turn at this radius, its nearest whole taken off, a quarter of its angle thru the two polynomials, doubled twice.
+        let v = wf(f::TURN) - rho * wf(f::PER_THICK);
+        let t = v - (v + 0.5).floor();
+        let xq = t * core::f32::consts::FRAC_PI_2;
+        let x2 = xq * xq;
+        let poly = |k: &[f32; 5]| x2.mul_add(x2.mul_add(x2.mul_add(x2.mul_add(F::splat(k[4]), F::splat(k[3])), F::splat(k[2])), F::splat(k[1])), F::splat(k[0]));
+        let (c, s) = (poly(&COS), xq * poly(&SIN));
+        let (c, s) = (c * c - s * s, (c + c) * s);
+        let (c, s) = (c * c - s * s, (c + c) * s);
+        let es = off(c * nx - s * ny, c * ny + s * nx, wf(f::KS));
+        ed * es * eh * er
+    });
+    // The lines' coverage, Q15, held at whole.
+    // WHY the hold: rounding can carry a cosine an ulp past 1 and so an e under 0, and the numbers are a puck's, any bits at all; `scale`'s product is proven only to 2^15.
+    let c = ((one - thru) * (1 << 15) as f32).to_u32();
+    let c = U::select(c.ge(U::splat(1 << 15)), U::splat(1 << 15), c);
+    under(scale((w(f::LINE_LO), w(f::LINE_HI)), c), (g0, g1))
+}
+
+/// A quarter angle's cosine and sine as polynomials in x² (ferros_puck::fill `COS`, `SIN`, the same numbers: build.rs links no puck crate).
+const COS: [f32; 5] = [1., -1. / 2., 1. / 24., -1. / 720., 1. / 40320.];
+const SIN: [f32; 5] = [1., -1. / 6., 1. / 120., -1. / 5040., 1. / 362880.];
+
 /// Item `i` of the arrow table (gpu_layout.rs `ITEMS_AT`) at glass pixel (x, y), `under` the accumulator where its circle covers the pixel (docs/PUCK-LAYERS.md "An item", "The per-pixel test"): in its square's doubled coordinates from the centre q4 = X² + Y², the interior (q4 ≤ (d − 2)²) the square's pixel to the bit, the ring ((d − 2)² < q4 < d²) by fluor's linear ramp or its smoothstep (`curve`), nothing outside. The square's pixel one to one, or while the circle's size or turn differs from the square's, sampled bilinear thru the entry's transform; the plane's colour under it, then every lane by the coverage.
-fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U) -> (U, U) {
+fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U) {
     use crate::gpu_layout::item as e;
     let w = |k: u32| ssa::load(slot::ITEMS, i << 4, 2, 4 * k as i16);
     let zero = U::splat(0);
@@ -96,7 +159,24 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U) -> (U, U) {
             };
             bilerp(tap, fu, fv)
         });
-        let it = under(light(p), (w(e::PLANE_LO), w(e::PLANE_HI)));
+        let lit = light(p);
+        // Under the square's pixel: the plane's colour, or the item's fill at the pixel's place in the square (`fills`: the kernel that works fills out).
+        let plane = (w(e::PLANE_LO), w(e::PLANE_HI));
+        let ground = if !fills {
+            plane
+        } else {
+            ssa::when(w(e::FILL).ne(zero), plane, || {
+                // The place as the square's pixel index, Q16: the glass pixel's own one to one, else thru the entry's transform (as the resampled read above).
+                let (u, v) = ssa::when(rs, (ii << 16, jj << 16), || {
+                    let (u0, v0, cu, su) = (w(e::U0), w(e::V0), w(e::CU), w(e::SU));
+                    (u0 + ii.wrapping_mul(cu) - jj.wrapping_mul(su), v0 + ii.wrapping_mul(su) + jj.wrapping_mul(cu))
+                });
+                let off = F::from_bits(ssa::load(slot::ITEMS, (i << 5) + U::splat(crate::gpu_layout::FILLS_WORD), 2, 4 * crate::gpu_layout::fill::OFF as i16));
+                let q16 = 1. / (1u32 << 16) as f32;
+                fill(i, F::from_i32(u) * q16 + off, F::from_i32(v) * q16 + off)
+            })
+        };
+        let it = under(lit, ground);
         // The ring's coverage, Q15: t = (d² − q4) · ⌊2^32 / (4d − 4)⌋ >> 17 (under 2^32 in the ring: d² − q4 < 4d − 4), or its smoothstep t²(3 − 2t) (t² < 2^30, then under 3 · 2^30); the interior whole. Both made, one chosen by a select.
         let t = (dd - q4).wrapping_mul(w(e::RECIP)) >> 17;
         let s = (t.wrapping_mul(t) >> 15).wrapping_mul(U::splat(3 << 15) - (t << 1)) >> 15;
@@ -106,9 +186,10 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U) -> (U, U) {
     })
 }
 
-/// The kernel, compiled: with the pucks' circles (`items`, the arrow table's walk) or without.
+/// The kernel, compiled: with the pucks' circles (`items`, the arrow table's walk) or without, and with their fills (`fills`, each worked out at the pixel under its square's ink) or without.
+/// Three kernels: the one with fills carries the fill's sum, some sixty float operations, which a deck with no fill on it never needs; a job runs it only when a circle that reaches its rect has a fill (gpu.rs `deck`).
 /// Two kernels, not one: the walk keeps its loop's state and the pixel's place live across it, and the kernel with it peaks at about 54 registers (compose-check), past the 32 that leave the GPU its full count of threads a core, where the kernel without it peaks at 22. A job whose rect no circle reaches runs the one without (gpu.rs `deck`), so the deck's frames with no puck on them run as before.
-pub fn record(items: bool) -> Compiled {
+pub fn record(items: bool, fills: bool) -> Compiled {
     ssa::begin();
     ssa::reserve(slot::RESERVED);
     ssa::uniform_slots(64);
@@ -169,7 +250,7 @@ pub fn record(items: bool) -> Compiled {
                         crate::gpu_layout::ITEMS_MAX,
                         (acc.0, acc.1, zero),
                         |_, (a0, a1, i)| {
-                            let a = item((a0, a1), i, i.lt(n_items), x, y, curve);
+                            let a = item((a0, a1), i, i.lt(n_items), x, y, curve, fills);
                             let i1 = i + U::splat(1);
                             ((a.0, a.1, i1), i1.lt(n_items) & open(a))
                         },

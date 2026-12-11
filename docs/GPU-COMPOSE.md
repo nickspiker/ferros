@@ -530,3 +530,13 @@ The owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know 
 2. The windows' other NEON cases (the crossover, overlap, the first frame before the view names a surface, more than four windows): each needs its GPU path or a rule for what the glass shows meanwhile.
 3. The flights on the GPU (section 4 step 6's gate: a flight frame under 8.33 ms).
 4. The pucks' circles with no CPU drawing: what the glass shows for a circle whose square the view does not name yet (the last square, nothing, or the frame held), and whether a job that fails on a circle stops the deck or drops that circle.
+
+
+### 6.17 A puck's fill worked out by the deck's kernel (2026-12-10; host only, not run on a device)
+
+The owner: "Or we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines." The design is docs/PUCK-LAYERS.md "An item's fill"; the sum is ferros_puck::fill's.
+- **A third deck kernel, DF** (gpu_deck.rs `record(true, true)`, at `DF_AT` with 2^16 bytes of room): DI plus, under a square whose item has a fill, the fill's pixel in place of the plane's colour. 1146 words at a peak of 54 registers; DI is 822 at 54 and D 412 at 22, both word for word what they were (compared with the build before). The fill alone is 233 words at 16 registers.
+- **What a pixel runs** where a circle with a fill covers it: the fill's 233 words, floats but for its last `scale` and `under`, with a reciprocal root on either path, two reciprocals and a floor on the spiral's; no table and no angle. A warp wholly in the hole or on the ring skips the spiral's part, and one wholly on the spiral skips the grounds' (`ssa::when`).
+- **Chosen a job** (gpu.rs `deck`): DF when a circle that reaches the owed rect has a fill, DI when one reaches it with none, D otherwise. When DF did not load the display says so in the kept log and draws a filled circle on the CPU (puck.rs `arrow`, `draw_into`).
+- **Checked** (tools/compose-check `fills`, and `deck` with two filled circles): the fill against `WeekSpiral::px` lane for lane, the most 2 steps of 65535; the frame against the CPU's, the most one panel code.
+- **Not measured**: the GPU's time a frame on the Pro. The deck's kept lines carry it (`DECK_GPU_US`, the flips' line).

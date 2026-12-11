@@ -27,7 +27,7 @@ pub fn is_puck(icon: u8) -> bool {
     (PUCK0..PUCK0 + N as u8).contains(&icon)
 }
 
-/// A square handed over: where in the puck's slot (slot, generation, and the count of its frames' changes then), how far past its porch, its side and the turn it was drawn at (Q14).
+/// A square handed over: where in the puck's slot (slot, generation, and the count of its frames' changes then), how far past its porch, its side and the turn it was drawn at (Q14), and the fill it lies on when it came with one (ferros_puck::fill, a week spiral's wire bytes: the square is the ink alone, and what is under it is worked out at each pixel).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Square {
     slot: u8,
@@ -37,6 +37,7 @@ struct Square {
     d: u16,
     c: i16,
     s: i16,
+    fill: Option<[u8; ferros_puck::fill::WEEK_SPIRAL_BYTES]>,
 }
 
 /// A circle's view: on the glass, large, diameter in pixels, turn (Q14).
@@ -261,7 +262,8 @@ static mut PUCK_STACK: [u8; 1 << 15] = [0; 1 << 15];
 /// The puck receiver: one call at a time from the `puck` endpoint, each behind its caller's identity and square.
 extern "C" fn receive(grants: u64) -> ! {
     let ep = cap(grants, S_PUCK);
-    let mut msg = [0u8; STAMP + 64];
+    // The longest call a puck makes: a SHOW with a fill (`call::SHOW`); a longer one is the kernel's refusal to its caller, never seen here.
+    let mut msg = [0u8; STAMP + call::SHOW_BYTES + 1 + ferros_puck::fill::WEEK_SPIRAL_BYTES];
     let mut tok = [0u8; 32];
     let mut served = false;
     loop {
@@ -318,7 +320,16 @@ extern "C" fn receive(grants: u64) -> ! {
                 }
                 unlock();
             }
-            call::SHOW if m.len() >= 11 => {
+            call::SHOW if m.len() >= call::SHOW_BYTES => {
+                // The fill the square lies on, when the call goes on to one: its kind and its bytes whole, anything else refused (a kind from a later puck crate, a cut call).
+                let fill = match &m[call::SHOW_BYTES..] {
+                    [] => None,
+                    [ferros_puck::fill::WEEK_SPIRAL, f @ ..] if f.len() == ferros_puck::fill::WEEK_SPIRAL_BYTES => Some(f.try_into().unwrap()),
+                    _ => {
+                        ferros_sys::reply(&tok, &[call::REFUSED]);
+                        continue;
+                    }
+                };
                 let sq = Square {
                     slot,
                     generation,
@@ -327,6 +338,7 @@ extern "C" fn receive(grants: u64) -> ! {
                     d: u16::from_le_bytes([m[5], m[6]]),
                     c: i16::from_le_bytes([m[7], m[8]]),
                     s: i16::from_le_bytes([m[9], m[10]]),
+                    fill,
                 };
                 // The square must lie inside what the kernel says the puck holds (the stamp), whole pixels, a side within the slot's two: anything else is never read.
                 let bytes = sq.d as u64 * sq.d as u64 * 8;
@@ -455,7 +467,8 @@ pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, pl
             ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: puck slot A#{} has a square needing A#{} frames, its GPU tables map A#{}: that circle on the CPU\n", said.0, said.1, said.2).as_bytes());
         }
     }
-    let a = named.filter(|sq| mapped(sq)).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
+    // A square on a fill goes to the GPU only while its kernel with fills is loaded (`gpu::fills`); else the CPU draws it, its fill worked out a pixel at a time (`draw_into`).
+    let a = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills())).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
     let was = unsafe { ARROWS[j] };
     unsafe { ARROWS[j] = a };
     if partial && was.is_some() != a.is_some() {
@@ -485,7 +498,7 @@ pub fn is_arrow(j: usize) -> bool {
 
 /// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
 pub fn table(out: &mut [u32]) -> usize {
-    use crate::gpu_layout::{item as e, ITEM_WORDS};
+    use crate::gpu_layout::{item as e, FILLS_WORD, FILL_WORDS, ITEM_WORDS};
     let mut order = [(0u32, 0usize); N];
     let mut n = 0;
     for j in 0..N {
@@ -531,6 +544,12 @@ pub fn table(out: &mut [u32]) -> usize {
         }
         w[e::PLANE_LO as usize] = a.plane as u32;
         w[e::PLANE_HI as usize] = (a.plane >> 32) as u32;
+        // A square on a fill: the fill's words in its entry after the table, its lines' width in glass pixels whatever size the circle is shown at (`arrow` left such a circle to the GPU only while its kernel with fills is loaded).
+        if let Some(f) = sq.fill {
+            w[e::FILL as usize] = ferros_puck::fill::WEEK_SPIRAL as u32;
+            let at = (FILLS_WORD + k as u32 * FILL_WORDS) as usize;
+            out[at..at + FILL_WORDS as usize].copy_from_slice(&crate::gpu_fill::words(&ferros_puck::fill::WeekSpiral::from_bytes(&f), sq.d as u32, a.d as f32 / sq.d as f32));
+        }
         k += 1;
     }
     k
@@ -802,6 +821,11 @@ pub fn draw_into(px: &mut [Px], w: usize, clip: draw::Rect, j: usize, cx: i64, c
     let q16 = |v: f32| (v * 65536.) as i64;
     let (du, dv) = (q16(kc * k), q16(ks * k));
     let (rin, rout) = (rf - 1., rf + 1.);
+    // The fill the square lies on (ferros_puck::fill), worked out here a pixel at a time as the GPU's kernel does it (`WeekSpiral::px`, the same sum): its constants at this circle's scale, glass pixels a square pixel.
+    let fill = sq.fill.map(|f| {
+        let f = ferros_puck::fill::WeekSpiral::from_bytes(&f);
+        (f, f.consts(1. / k))
+    });
     for y in y0..y1 {
         let dy = y as f32 + 0.5 - cyf;
         // The row's reach outside the edge and its span wholly inside it, from the circle: two roots a row, not one a pixel.
@@ -831,6 +855,11 @@ pub fn draw_into(px: &mut [Px], w: usize, clip: draw::Rect, j: usize, cx: i64, c
                 let (iu, iv) = ((u >> 16) as i32, (v >> 16) as i32);
                 let (fu, fv) = ((u >> 8 & 0xFF) as u64, (v >> 8 & 0xFF) as u64);
                 row[q] = bilerp(at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1), fu, fv);
+                // The fill under the ink, at the pixel's place from the square's centre (its index plus a half, less half the side).
+                if let Some((f, c)) = &fill {
+                    let place = |w: i64| w as f32 * (1. / (1 << 16) as f32) + 0.5 - half;
+                    row[q] = ferros_puck::square::under(row[q], f.px(c, place(u), place(v)));
+                }
             }
             u += du;
             v += dv;

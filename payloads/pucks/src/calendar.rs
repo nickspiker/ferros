@@ -3,7 +3,7 @@
 //! - **Face**: a spiral, one turn a week, the day in view outermost at the bottom, the weeks ahead winding inward and the week behind along the rim; seven rays for the days, a month's and a year's thicker; each wedge black and carrying its date in white, the month's name where it begins; the day names curved round the outside; the viewed date in the hole; the grounds and lines in the person's theme (ferros_faces::calendar::paint).
 //! - **View** (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view", then "in/out-week, left/right-day"): the moment under the mark is now until a finger moves it. A tap on the hole: back to now, the span kept. A drag from the hole: up zooms in and down out (the weeks on the face halve or double per hole radius), right and left move the view a month per hole width, both at once. A drag on the dates moves them as the paper under the finger: in and out the days slide a week per band without the face turning (outward later; owner: "Should move the days in and out and then snap to the week"), round the centre the spiral turns a day per wedge (clockwise later). The view follows the finger smoothly; once it lifts, the slide settles to whole weeks and the turn stays where the finger left it (owner: "Week snap is good, day snap is unwanted"; a span to whole weeks; ferros_faces::calendar `snap_slide`, `snap_turns`), the slide then folded into the shift (the same picture), the remaining distance halving at each frame the deck shows (`settle`; the frame timer on shown frames every post-lift motion runs on, so the puck asks for frames and paints only when its picture would differ). The view is kept in the puck's own vault domain once settled and read back at start.
 //! - **Refresh**: when the face has moved half a pixel along the rim, or the day in view turns over, whichever is first (ferros_faces::calendar::deadline); a gesture or a view change at once; a settling view at every shown frame. Nothing while the circle is off the glass.
-//! - **Paint** (owner, 2026-12-10, on 13 frames a second under a finger, one core: "Lol, single core. Yeah, that'll do it. Plus anything else that could get rearranged or optimized"): the face's pixel pass a row at a time, taken by this thread and three workers on the four A715s from the middle row outward, and while the face moves under a finger by four more on the A510s from the top and bottom rows inward (ferros_puck::rt `stripes`; owner, the same evening: "if it's center and focused, why not 8 of 9 threads?", then "Small cores on the outside since they wil likely draw less? (circle and all)"); one line in the flash log at the end of each motion says the squares, their side, the paint's µs and the whole square's, and the rows the A510s took (`Cost`).
+//! - **Paint** (owner, 2026-12-10, on a drag's frames at 23 to 28 ms with eight cores painting every pixel: "Or we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines"): this puck draws the ink alone into its square (the lettering, the marks, a month's and a year's thicker rays; ferros_faces::calendar `ink`) and hands the display the fill's numbers with it (`fill`, ferros_puck::fill): the display's GPU works the spiral's line, the seven rays and the grounds out under the ink at every pixel of every frame it shows. A display from before fills refuses such a square, once: from then on the whole face is painted here (`paint`), its pixel pass a row at a time across the cores as before (ferros_puck::rt `stripes`: this thread and three workers on the A715s from the middle row outward, four more on the A510s from the top and bottom rows inward while a finger moves the face). One line in the flash log at the end of each motion says the squares, their side, the paint's µs and the whole square's, the rows the A510s took, and who made the fill (`Cost`).
 //! - **Events**: none yet; they come from the identity space later.
 
 #![no_std]
@@ -105,7 +105,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut painted: Option<Painted> = None;
     let mut deadline: Option<f64> = None;
     let mut frames_seen = common::rt::view().count;
-    let mut cache = calendar::Cache::new();
+    // Whether the display takes a fill with a square (ferros_puck::fill): not known until one is shown; false once it refused one and then took the whole face.
+    let mut fills: Option<bool> = None;
     let mut refused = false;
     let mut cost = Cost::default();
     loop {
@@ -166,7 +167,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if !moving && cost.n > 0 {
             let us = |ticks: u64| ticks * 1_000_000 / ferros_sys::freq();
             let line = alloc::format!(
-                "calendar: a motion, A#{} squares A#{} pixels a side, painted in A#{} us each (A#{} us the longest), out to the display in A#{} us each, on A#{} stripe workers and this thread, the A510s A#{} of A#{} rows\n",
+                "calendar: a motion, A#{} squares A#{} pixels a side, painted in A#{} us each (A#{} us the longest), out to the display in A#{} us each, on A#{} stripe workers and this thread, the A510s A#{} of A#{} rows; the fill under the ink {}\n",
                 cost.n,
                 cost.d,
                 us(cost.paint / cost.n),
@@ -174,7 +175,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 us(cost.whole / cost.n),
                 common::rt::stripe_workers(),
                 common::rt::stripe_little_rows() - cost.little_at,
-                cost.rows
+                cost.rows,
+                if fills == Some(false) { "painted here (the display takes none)" } else { "the display's" }
             );
             ferros_sys::console_flash(grants, line.as_bytes());
             cost = Cost::default();
@@ -194,11 +196,35 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             if v.shown && (painted != Some(from) || deadline.is_some_and(|t| now >= t)) {
                 if let Some(glyphs) = common::glyphs() {
                     let (t0, mut paint, little_at) = (ferros_sys::now(), 0, common::rt::stripe_little_rows());
-                    common::show_square(link, |px, d, turn| {
-                        let t = ferros_sys::now();
-                        calendar::paint(px, d, turn, &chart, &mut cache, glyphs, common::rt::stripes);
-                        paint = ferros_sys::now() - t;
-                    });
+                    // The ink and the fill's numbers, or the whole face for a display that takes no fill.
+                    let mut show = |whole: bool| {
+                        common::show_filled(link, |px, d, turn| {
+                            let t = ferros_sys::now();
+                            let fill = if whole {
+                                calendar::paint(px, d, turn, &chart, glyphs, common::rt::stripes);
+                                None
+                            } else {
+                                calendar::ink(px, d, turn, &chart, glyphs);
+                                Some(calendar::fill(&chart, d, turn))
+                            };
+                            paint = ferros_sys::now() - t;
+                            fill
+                        })
+                    };
+                    let mut status = show(fills == Some(false));
+                    // A fill refused before any was taken: a display from before fills (its buffer is shorter than the call), or a refusal of the square itself. The whole face is shown instead, and if that one is taken the display takes no fill, said once.
+                    if fills.is_none() && status == Some(call::REFUSED) {
+                        status = show(true);
+                        if status == Some(call::OK) {
+                            fills = Some(false);
+                            ferros_sys::console_flash(grants, b"calendar: the display takes no fill with a square; the whole face is painted here\n");
+                        }
+                    } else if fills.is_none() && status == Some(call::OK) {
+                        fills = Some(true);
+                    }
+                    if status == Some(call::REFUSED) {
+                        ferros_sys::console(grants, b"puck: the display refused a square\n");
+                    }
                     if moving && paint > 0 {
                         if cost.n == 0 {
                             cost.little_at = little_at;

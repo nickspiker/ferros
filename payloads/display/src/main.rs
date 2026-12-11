@@ -76,6 +76,7 @@ mod indicators;
 mod puck;
 /// The compose on the GPU (docs/GPU-COMPOSE.md step 2, behind op 86).
 mod gpu;
+mod gpu_fill;
 mod gpu_layout;
 /// The layered show (docs/GPU-COMPOSE.md 3.1, step 4).
 mod layered;

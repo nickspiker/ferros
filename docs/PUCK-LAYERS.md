@@ -34,6 +34,19 @@ An item (a puck, a kist's circle, a contact) is a circle d pixels across (radius
 
 The interior is where nearly all the pixels are, and it needs no compositing. Order matters only in the ring and the glow.
 
+### An item's fill (2026-12-10; host only, not run on a device)
+
+The owner, on the calendar repainting its whole square on the CPU at each step of a drag: "Or we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines."
+
+Under a square's pixel the kernel puts the plane's colour (`PLANE_LO`, `PLANE_HI`). A square may come with a **fill** instead (ferros_puck::fill; `call::SHOW` goes on `[kind][the fill]`): numbers from which the pixel under the ink is worked out at each glass pixel of each frame, so the puck draws only what it letters and the rest of its face moves at the panel's rate with no square behind it.
+- **One kind so far**, the calendar's week spiral (`WeekSpiral`: seven rays, a spiral's line, two circles, a shaded ground in the hole and on the ring, black between). The sum is in ferros_puck::fill's own text and docs/PUCKS.md "The fill on the GPU".
+- **Where it lives.** Entry i of the fills, `FILL_WORDS` u32 straight after the arrow table's entries (gpu_layout.rs `fill`), written with item i's entry (puck.rs `table`, gpu_fill.rs `words`); the item's `FILL` word says it has one. The words are the sum's constants at the scale the circle is shown at, so a line is as wide on the glass at every zoom.
+- **Where it is worked out.** gpu_deck.rs `fill`, inside `item`, at the pixel's place in the square: the glass pixel's own index one to one, else the resample's transform, the same place the ink is read at. Its pixel is opaque and goes under the square's (`under`, the one kernel), then the item's coverage as before.
+- **A third kernel** (`DF`, gpu_layout.rs `DF_AT`): the deck's kernel with circles and fills. A job runs it only when a circle that reaches its rect has a fill (gpu.rs `deck`); the kernels without (D, and DI with circles) are the words they were.
+- **No address from a puck.** A fill is floats and one colour; the kernel reads its entry and nothing else on its account. The ground's lanes are masked to 16 bits and the lines' coverage is held at whole, so any bits at all give colours inside that puck's own circle and nothing more. The lines' pixel is premultiplied by the display from the puck's colour and opacity.
+- **On the CPU.** `WeekSpiral::px` is the same sum in the same f32. The display uses it when it draws a square into the canvas itself (`draw_into`: a square not yet named or mapped, the kernel with fills not loaded, the circles fallen to the CPU), a puck when the display refuses a fill, and tools/compose-check as the kernel's reference.
+- **Checked on the host**: the kernel's fill in valhall's emulator against `px` at eight faces and patches, each lane within 2 steps of 65535; the deck's frame with two filled circles (one to one, and resampled at a turn and a scale) against the CPU's, every word within a panel code.
+
 ### The buffer: exactly d, at a floored corner, a fixed stride (owner, 2026-12-09: "the square to size sounds good"; "you know I like to floor things")
 
 - **The side is the shown diameter, d**, as today's square. The ring lies inside r, so nothing of the item lies outside its d × d.

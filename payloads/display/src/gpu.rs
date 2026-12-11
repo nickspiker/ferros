@@ -63,6 +63,8 @@ struct Ctx {
     /// The deck's kernel (gpu_deck.rs, step 6), when it loaded; and the one with the pucks' circles (`record(true)`).
     dkernel: Option<u32>,
     dikernel: Option<u32>,
+    /// The deck's kernel with the pucks' circles and their fills (gpu_deck.rs `fill`).
+    dfkernel: Option<u32>,
     block: usize,
     /// The bake's generation whose tables lie in the block (`tables_update`).
     tables: u32,
@@ -340,7 +342,16 @@ fn setup(grants: u64) -> bool {
     if dik.is_none() {
         l.s(b"display: GPU compose: the deck's kernel with the pucks' circles was not loaded (the pucks stay on the CPU)\n");
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
+    // The deck's kernel with the circles and their fills: its words in the room past the other two (`DF_AT`).
+    unsafe { core::slice::from_raw_parts_mut((base + DF_AT) as *mut u64, kernel::DF_WORDS.len()).copy_from_slice(kernel::DF_WORDS) };
+    let dfpre = ferros_sys::gpu::PRELOAD_X | if kernel::DF_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
+    let dfk = q.kernel(DF_AT, kernel::DF_WORDS.len(), dfpre);
+    if dfk.is_none() {
+        // Kept: a circle with a fill is drawn on the CPU from then on (puck.rs `arrow`), a pixel at a time, and a production device keeps no console to say why it is slow.
+        l.s(b"display: GPU compose: the deck's kernel with the pucks' fills was not loaded (a circle with a fill stays on the CPU)\n");
+        l.flush_flash();
+    }
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
     l.dec(1 << (log2 - 20));
     l.s(b" MiB, kernel A#");
@@ -582,6 +593,11 @@ pub fn arrows() -> bool {
     serving() && !ARROWS_FAILED.load(Ordering::Acquire) && unsafe { (*(&raw const CTX)).as_ref().is_some_and(|c| c.dikernel.is_some()) } && crate::puck::bell()
 }
 
+/// Whether the GPU works a circle's fill out (ferros_puck::fill; puck.rs `arrow`): it composes the circles, and its kernel with the fills is loaded.
+pub fn fills() -> bool {
+    arrows() && unsafe { (*(&raw const CTX)).as_ref().is_some_and(|c| c.dfkernel.is_some()) }
+}
+
 /// A job with the pucks' circles failed (a square the GPU's view did not map: a service from before the pucks' view, which takes op 5 and ignores its pucks, or a slot shrunk under a job): the circles stay on the CPU for the display's life, so a fault is not met again at every frame.
 static ARROWS_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -621,17 +637,21 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
     present_update(c);
     // The pucks' circles (docs/PUCK-LAYERS.md): the arrow table written for this job (no job is in flight: each is waited for), and the kernel with the circles only when one reaches the owed rect.
-    // SAFETY: the table lies in the block (gpu_layout.rs `ITEMS_AT`, `ITEMS_MAX` entries of `ITEM_WORDS` u32, under `FRONT_AT`), this thread its one writer.
-    let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * ITEM_WORDS) as usize) };
+    // SAFETY: the table and the fills after it lie in the block (gpu_layout.rs `ITEMS_AT`: `ITEMS_MAX` entries of `ITEM_WORDS` u32, then `ITEMS_MAX` of `FILL_WORDS`, under `FRONT_AT`), this thread their one writer.
+    let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * (ITEM_WORDS + FILL_WORDS)) as usize) };
     let ni = if c.dikernel.is_some() { crate::puck::table(table) } else { 0 };
-    let reach = (0..ni).any(|n| {
+    let reaches = |n: usize| {
         let e = &table[n * ITEM_WORDS as usize..];
         let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
         x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
-    });
-    let dk = match (reach, c.dikernel) {
-        (true, Some(k)) => k,
-        _ => dk,
+    };
+    let reach = (0..ni).any(reaches);
+    // The kernel with the fills only where a circle that reaches the rect has one (`table` names a fill only while that kernel is loaded, `fills`).
+    let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::FILL as usize] != 0);
+    let (dk, consts) = match (reach, filled, c.dikernel, c.dfkernel) {
+        (true, true, _, Some(k)) => (k, kernel::DF_CONSTS),
+        (true, false, Some(k), _) => (k, kernel::DI_CONSTS),
+        _ => (dk, kernel::D_CONSTS),
     };
     let blocks = (r.x1 - r.x0 + 15) as u32 >> 4;
     let rows = (r.y1 - r.y0) as u32;
@@ -661,7 +681,6 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let band = |b: (i32, i32)| b.0 as u64 | (b.1 as u64) << 16;
     u[dslot::TEXTB as usize] = band(text_rows[0]) | band(text_rows[1]) << 32;
     present_words(c, &mut u, dslot::PLIGHT, dslot::PCODE, Some(dslot::SET), None, None);
-    let consts = if reach { kernel::DI_CONSTS } else { kernel::D_CONSTS };
     let nu = dslot::RESERVED as usize + consts.len();
     u[dslot::RESERVED as usize..nu].copy_from_slice(consts);
     let mut jobs = [0u64; crate::PHASES];

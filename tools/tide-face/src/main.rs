@@ -57,7 +57,7 @@ fn main() {
         let t = &ferros_theme::THEMES[theme];
         let chart = ferros_faces::calendar::Chart { now, shift: shift * ferros_sky::DAY, slide: slide * ferros_faces::calendar::WEEK, turns, zone, base, theme: [t.text, t.text2, t.plane, t.ring, t.lit] };
         let t0 = Instant::now();
-        ferros_faces::calendar::paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut ferros_faces::calendar::Cache::new(), &mut glyphs, ferros_puck::one);
+        ferros_faces::calendar::paint(&mut px, d, (rad.cos(), rad.sin()), &chart, &mut glyphs, ferros_puck::one);
         ("calendar".to_string(), t0.elapsed(), t0.elapsed())
     } else {
         let doc = std::fs::read(station).unwrap_or_else(|e| die(format!("{station}: {e}")));

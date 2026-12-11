@@ -2,7 +2,7 @@
 name = "compose-check"
 version = "0.1.0"
 edition = "2021"
-description = "The display's compose kernel (payloads/display/src/gpu_kernel.rs, GPU-COMPOSE.md step 2) run in valhall's emulator against the display's own arithmetic: the front layer under the scene, the windows thru their rings, the present's words, word for word"
+description = "The display's compose kernel (payloads/display/src/gpu_kernel.rs, GPU-COMPOSE.md step 2) run in valhall's emulator against the display's own arithmetic: the front layer under the scene, the windows thru their rings, the present's words, word for word; a puck's fill against its sum on the CPU"
 
 [[bin]]
 name = "compose-check"
@@ -11,5 +11,7 @@ path = "src/main.rs"
 [dependencies]
 valhall = { path = "../../crates/valhall", features = ["ssa", "sim"] }
 libm = "0.2"
+# A fill's sum on the CPU (`WeekSpiral::px`), what the deck kernel's is checked against.
+ferros_puck = { path = "../../crates/puck" }
 
 [workspace]

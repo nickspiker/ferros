@@ -400,6 +400,15 @@ pub fn show(link: Link, v: &View, list: &[u8], theme: &crate::square::Theme, gly
 
 /// `show` for a puck that draws its square itself: `paint(pixels, d, turn)` fills the `d` × `d` square (cleared to nothing first) at the view's turn.
 pub fn show_with(link: Link, v: &View, paint: impl FnOnce(&mut [u64], usize, (f32, f32))) -> Option<u8> {
+    show_filled(link, v, |px, d, turn| {
+        paint(px, d, turn);
+        None
+    })
+}
+
+/// `show_with` for a square that may lie on a fill (fill.rs): `paint` draws the ink and returns the fill the display is to work out under it at every pixel, or None for a square that is the whole face.
+/// `REFUSED` to a square with a fill may be a display from before fills (`call::SHOW`): the caller draws its whole face and shows that.
+pub fn show_filled(link: Link, v: &View, paint: impl FnOnce(&mut [u64], usize, (f32, f32)) -> Option<crate::fill::WeekSpiral>) -> Option<u8> {
     if !v.shown || v.d == 0 {
         return None;
     }
@@ -420,17 +429,23 @@ pub fn show_with(link: Link, v: &View, paint: impl FnOnce(&mut [u64], usize, (f3
     };
     let turn = (v.c as f32 / 16384., v.s as f32 / 16384.);
     px.fill(0);
-    paint(px, d as usize, turn);
+    let fill = paint(px, d as usize, turn);
     // Into the slot thru its handle, past the porch: [off, off + bytes) lies inside the frames the slot holds (`held`, the kernel's answer), which nothing else writes, and clear of the square the display reads (`next_offset`).
     Square::write_words(PORCH + off, px);
-    let mut m = [0u8; 11];
+    let mut m = [0u8; call::SHOW_BYTES + 1 + crate::fill::WEEK_SPIRAL_BYTES];
     m[0] = call::SHOW;
     m[1..5].copy_from_slice(&(off as u32).to_le_bytes());
     m[5..7].copy_from_slice(&(d as u16).to_le_bytes());
     m[7..9].copy_from_slice(&v.c.to_le_bytes());
     m[9..11].copy_from_slice(&v.s.to_le_bytes());
+    let mut len = call::SHOW_BYTES;
+    if let Some(f) = fill {
+        m[len] = crate::fill::WEEK_SPIRAL;
+        m[len + 1..].copy_from_slice(&f.to_bytes());
+        len = m.len();
+    }
     let mut r = [0u8; 1];
-    let n = ferros_sys::call(cap(link.grants, link.slot), &m, &mut r);
+    let n = ferros_sys::call(cap(link.grants, link.slot), &m[..len], &mut r);
     let status = if n == ferros_sys::ERR || n == 0 { call::REFUSED } else { r[0] };
     if status == call::OK {
         h.shown = Some((off, bytes));

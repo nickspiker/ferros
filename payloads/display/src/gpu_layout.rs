@@ -37,6 +37,8 @@ pub const SHARED_ROOM_LOG2: u8 = 23;
 /// The deck's kernels' words (gpu_deck.rs, 2^16 bytes of room): without the pucks' circles from `D_AT`, with them from `DI_AT`, half the room each.
 pub const D_AT: usize = 512 << 10;
 pub const DI_AT: usize = D_AT + (K_ROOM >> 1);
+/// The deck's kernel with the pucks' circles and their fills (gpu_deck.rs `fill`), 2^16 bytes of room past the other two.
+pub const DF_AT: usize = D_AT + K_ROOM;
 /// The block's size, log 2, for the compose's buffers alone (64 MiB, GPU-COMPOSE.md knob 20): the block grows past it to hold the deck's layers (`deck_layout`).
 pub const BLOCK_LOG2: u32 = 26;
 
@@ -155,6 +157,34 @@ pub mod item {
     pub const SU: u32 = 12;
     pub const PLANE_LO: u32 = 13;
     pub const PLANE_HI: u32 = 14;
+    /// What lies under the square's pixel: 0 the plane's colour, else a fill (ferros_puck::fill's kind) worked out at the pixel from fill entry i's words.
+    pub const FILL: u32 = 15;
+}
+
+/// The fills (ferros_puck::fill; owner, 2026-12-10: "we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines"): entry i the numbers item i's fill is worked out from, `FILL_WORDS` u32 each, straight after the arrow table's `ITEMS_MAX` entries; written with it (puck.rs `table`, gpu_fill.rs `words`), read by the deck's kernel with fills (gpu_deck.rs `fill`).
+/// No word of one is an address or an index: a puck's numbers reach nothing but its own circle's colours.
+pub const FILL_WORDS: u32 = 1 << 5;
+/// Entry 0 of the fills, in u32 words from the arrow table's start.
+pub const FILLS_WORD: u32 = ITEMS_MAX * ITEM_WORDS;
+/// A week spiral's words (`ferros_puck::fill::Consts`, f32 bits unless said): the hole's and the rim's radius squared, the two circles' gains, the grounds' two scales and the rim, the twirl's turn and its turns a pixel, the spiral's and the rays' gains, the rays' turn (cos, sin); the lines' pixel as the canvas holds one (R | G << 16, B | α << 16, premultiplied); a pixel's place from the square's centre is its index plus `OFF` (1/2 less half the side); the grounds' light, lowest power first, R, G, B each (`G` to `G + 8`).
+pub mod fill {
+    pub const HOLE2: u32 = 0;
+    pub const RIM2: u32 = 1;
+    pub const KH: u32 = 2;
+    pub const KR: u32 = 3;
+    pub const PER_HOLE2: u32 = 4;
+    pub const RIM: u32 = 5;
+    pub const PER_RING: u32 = 6;
+    pub const TURN: u32 = 7;
+    pub const PER_THICK: u32 = 8;
+    pub const KS: u32 = 9;
+    pub const KD: u32 = 10;
+    pub const RC: u32 = 11;
+    pub const RS: u32 = 12;
+    pub const LINE_LO: u32 = 13;
+    pub const LINE_HI: u32 = 14;
+    pub const OFF: u32 = 15;
+    pub const G: u32 = 16;
 }
 
 /// The layered window's kernel's uniform slots (gpu_layers.rs, step 4).

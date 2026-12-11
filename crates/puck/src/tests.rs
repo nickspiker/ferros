@@ -375,3 +375,28 @@ fn duration_steps() {
         assert!(n > 1 << 4, "{base}: {n} steps");
     }
 }
+
+/// A fill crosses the wire whole, and its two circles and its grounds are where its numbers put them.
+#[test]
+fn a_week_spiral_round_trips_and_draws_its_circles() {
+    use crate::fill::WeekSpiral;
+    let f = WeekSpiral { hole: 84., rim: 283.5, edge: 336., turn: 0.371, per_thick: 4. / 199.5, ray: (0.6, 0.8), width: 1., line: [0x3E00, 0x4A00, 0x6100, 0x3FFF], ground: [[7400., 9100., 12800.], [-1840., -2260., -3170.], [-6., -9., -17.]] };
+    assert_eq!(WeekSpiral::from_bytes(&f.to_bytes()), f);
+    let k = f.consts(1.);
+    let light = |x: f32, y: f32| 0xFFFF - (f.px(&k, x, y) >> 32 & 0xFFFF);
+    let line = f.line_light()[0] as u64;
+    // The hole's centre is its ground at w = 1; a hundredth of a pixel inside the hole's edge and outside the rim the line lies whole on the ground at w = 0, and the same distance the other way on black; every pixel opaque.
+    assert_eq!(light(0., 0.), 7400 - 1840 - 6);
+    let on_ground = line + 7400 * (0xFFFF - f.line[3] as u64) / 0xFFFF;
+    for (x, y, want) in [(83.99f32, 0f32, on_ground), (0., -83.99, on_ground), (283.51, 0., on_ground), (84.01, 0., line), (0., 283.49, line)] {
+        let got = light(x, y);
+        assert!(got.abs_diff(want) <= 4, "at {x},{y}: {got}, the line there is {want}");
+        assert_eq!(f.px(&k, x, y) >> 48, 0xFFFF);
+    }
+    // A pixel past the rim nothing of the line is left at one glass pixel a square pixel; at half a glass pixel a square pixel the line is twice as wide in the square's, and that pixel is half a width off it: three quarters of the way up the peak.
+    let past = |per_glass: f32| 0xFFFF - (f.px(&f.consts(per_glass), 284.51, 0.) >> 32 & 0xFFFF);
+    let (narrow, wide) = (past(1.), past(0.5));
+    assert!(narrow.abs_diff(7400) <= 4, "{narrow}");
+    let rise = (on_ground - 7400) * 3 / 4;
+    assert!((wide - narrow).abs_diff(rise) <= rise / 16, "{wide} over {narrow}, three quarters of the peak is {rise}");
+}

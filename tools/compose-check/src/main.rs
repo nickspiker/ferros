@@ -10,6 +10,8 @@ mod gpu_kernel;
 mod gpu_layers;
 #[path = "../../../payloads/display/src/gpu_deck.rs"]
 mod gpu_deck;
+#[path = "../../../payloads/display/src/gpu_fill.rs"]
+mod gpu_fill;
 #[path = "../../../payloads/compbench/src/noise.rs"]
 #[allow(dead_code)]
 mod noise;
@@ -228,9 +230,91 @@ fn codes_apart(a: u32, b: u32) -> u32 {
     [4u32, 14, 24].iter().map(|&sh| ((a >> sh) & 0xFF).abs_diff((b >> sh) & 0xFF)).max().unwrap()
 }
 
+/// The fill alone (gpu_deck.rs `fill`, a week spiral) in the emulator against its sum on the CPU (`ferros_puck::fill::WeekSpiral::px`), lane for lane of the 16-bit pixel, at the sizes a calendar is shown at: a kernel of the fill and nothing else, an invocation a point of a grid over the square.
+/// The two run the same sum in f32, so they differ by the rounding of the lanes' integer arithmetic (the kernel's `under` and `scale` against ferros_puck's) and by an ulp of the floats where the GPU's reciprocal root stands for a division: a few steps of 65535. True when a lane is further off than `FILL_STEPS`.
+fn fills() -> bool {
+    use ferros_puck::fill::WeekSpiral;
+    use gpu_layout::dslot as ds;
+    use valhall::ssa::{self, F, U};
+    /// The most a lane may differ, steps of 65535: 2^-10 of white.
+    const FILL_STEPS: u64 = 1 << 6;
+    const SIDE_LOG2: u32 = 9;
+    ssa::begin();
+    ssa::reserve(ds::RESERVED);
+    ssa::uniform_slots(64);
+    let g = ssa::gid();
+    let step = F::from_bits(ssa::uniform(ds::GRID, 0));
+    let fx = F::from_u32(g & U::splat((1 << SIDE_LOG2) - 1)) * step + F::from_bits(ssa::uniform(ds::RECT, 0));
+    let fy = F::from_u32(g >> SIDE_LOG2) * step + F::from_bits(ssa::uniform(ds::RECT, 1));
+    let p = gpu_deck::fill(U::splat(0), fx, fy);
+    ssa::store_at(ds::PHASE, g, 3, 0, p.0);
+    ssa::store_at(ds::PHASE, g, 3, 4, p.1);
+    let k = ssa::compile();
+    println!("the fill alone: {} words, peak {} registers", k.words.len(), k.peak);
+    let n = 1usize << (2 * SIDE_LOG2);
+    let (items_at, out_at) = (0usize, 1usize << 16);
+    let mut mem = Memory { base: VA, bytes: vec![0; out_at + 8 * n] };
+    // A face of diameter d as the calendar makes one (ferros_faces::calendar `fill`: the hole a quarter of the radius, the rim inside the names' ring), `turns` weeks on it, in a dark theme's colours.
+    let spiral = |d: f32, turns: f32, turn: f32, ray: f32, width: f32| {
+        let r = d * 0.5;
+        let (hole, rim) = (r * 0.25, r - r * (1. / 16.) - d * (3. / 64.));
+        WeekSpiral { hole, rim, edge: r, turn, per_thick: turns / (rim - hole), ray: (ray.cos(), ray.sin()), width, line: [0x3E00, 0x4A00, 0x6100, 0x3FFF], ground: [[7400., 9100., 12800.], [-1840., -2260., -3170.], [-6., -9., -17.]] }
+    };
+    // (the face, glass pixels a square pixel, the grid's origin from the centre, its step): each whole face at a coarse step, then patches at a pixel and at a quarter pixel where the lines are.
+    let cases: [(WeekSpiral, f32, (f32, f32), f32, &str); 8] = [
+        (spiral(1344., 4., 0.371, 0.6123, 1.), 1., (-671.5, -671.5), 2.625, "1344 pixels, 4 weeks, whole"),
+        (spiral(1344., 4., 0.371, 0.6123, 1.), 1., (-600.5, -100.5), 1., "1344 pixels, 4 weeks, a patch at the rim"),
+        (spiral(1344., 4., 0.371, 0.6123, 1.), 1., (100.25, 120.25), 0.25, "1344 pixels, 4 weeks, a patch at a quarter pixel"),
+        (spiral(1344., 1.3, 0.93, 4.1, 1.), 1., (-671.5, -671.5), 2.625, "1344 pixels, 1.3 weeks, whole"),
+        (spiral(1344., 23.7, 0.11, 2.9, 1.), 1., (-200.5, -520.5), 1., "1344 pixels, 23.7 weeks, a patch"),
+        (spiral(2046., 6., 0.59, 5.5, 1.), 0.657, (-1022.5, -1022.5), 3.996, "2046 pixels shown at 1344, 6 weeks, whole"),
+        (spiral(606., 4., 0.205, 1.7, 1.), 1., (-302.5, -302.5), 1.184, "606 pixels, 4 weeks, whole"),
+        (spiral(96., 4., 0.77, 0.3, 1.5), 2.2, (-47.875, -47.875), 0.1875, "96 pixels shown at 211, a line 1.5 pixels, whole"),
+    ];
+    let mut bad = false;
+    for (f, per_glass, (ox, oy), step, name) in &cases {
+        let words = gpu_fill::words(f, (2. * f.edge) as u32, *per_glass);
+        for (i, w) in words.iter().enumerate() {
+            let at = items_at + 4 * (gpu_layout::FILLS_WORD as usize + i);
+            mem.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut u = [0u64; 64];
+        u[ds::PHASE as usize] = VA + out_at as u64;
+        u[ds::ITEMS as usize] = VA + items_at as u64;
+        u[ds::GRID as usize] = step.to_bits() as u64;
+        u[ds::RECT as usize] = ox.to_bits() as u64 | (oy.to_bits() as u64) << 32;
+        let nu = ds::RESERVED as usize + k.consts.len();
+        u[ds::RESERVED as usize..nu].copy_from_slice(&k.consts);
+        for g in 0..n as u32 {
+            run(&k.words, &u[..nu], [g, 0], &mut mem);
+        }
+        let c = f.consts(*per_glass);
+        let (mut differ, mut over, mut far, mut lit) = (0usize, 0usize, 0u64, 0usize);
+        for g in 0..n {
+            let (x, y) = ((g & ((1 << SIDE_LOG2) - 1)) as f32 * step + ox, (g >> SIDE_LOG2) as f32 * step + oy);
+            let got = u64::from_le_bytes(mem.bytes[out_at + 8 * g..out_at + 8 * g + 8].try_into().unwrap());
+            let want = g2t_light(f.px(&c, x, y));
+            let d = (0..4).map(|l| (got >> (16 * l) & 0xFFFF).abs_diff(want >> (16 * l) & 0xFFFF)).max().unwrap();
+            differ += (d != 0) as usize;
+            far = far.max(d);
+            // A point on a line, between the hole and the rim: the reference's pixel is not black there.
+            lit += (want & 0xFFFF_FFFF_FFFF != 0 && x * x + y * y > c.hole2 && x * x + y * y < c.rim2) as usize;
+            if d > FILL_STEPS {
+                if over < 3 {
+                    println!("the fill, {name}, at {x},{y}: the kernel G#{got:016X}, the reference G#{want:016X}");
+                }
+                over += 1;
+            }
+        }
+        println!("the fill, {name}: {differ} of {n} pixels differ, the most by {far} steps of 65535, {over} by more than {FILL_STEPS}; {lit} on a line of the spiral");
+        bad |= over != 0;
+    }
+    bad
+}
+
 fn main() {
     // The room's set a roll-off, then paper's clip; the absolute windows' a roll-off both times.
-    let mut bad = false;
+    let mut bad = fills();
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
         bad |= check(&Pres::new(paper));
@@ -577,6 +661,8 @@ struct Item {
     side: i64,
     xf: Option<(i32, i32, i32, i32)>,
     plane: u64,
+    /// The fill under its square in place of the plane (ferros_puck::fill), None for the plane.
+    fill: Option<ferros_puck::fill::WeekSpiral>,
 }
 
 impl Item {
@@ -602,7 +688,21 @@ impl Item {
         }
         w[e::PLANE_LO as usize] = self.plane as u32;
         w[e::PLANE_HI as usize] = (self.plane >> 32) as u32;
+        w[e::FILL as usize] = self.fill.is_some() as u32;
         w
+    }
+
+    /// What lies under its square's pixel at glass (x, y), as the canvas holds a pixel: the plane, or its fill at the pixel's place in the square (the index the kernel makes, Q16, plus the square's centre: gpu_deck.rs `item`).
+    fn ground(&self, x: i64, y: i64) -> u64 {
+        let Some(f) = &self.fill else { return self.plane };
+        let (i, j) = (x - self.x0, y - self.y0);
+        let (u, v) = match self.xf {
+            None => (i << 16, j << 16),
+            Some((u0, v0, cu, su)) => (u0 as i64 + i * cu as i64 - j * su as i64, v0 as i64 + i * su as i64 + j * cu as i64),
+        };
+        let off = 0.5 - self.side as f32 * 0.5;
+        let at = |q: i64| q as i32 as f32 * (1. / (1 << 16) as f32) + off;
+        g2t_light(f.px(&f.consts(self.d as f32 / self.side as f32), at(u), at(v)))
     }
 
     /// Its coverage at glass (x, y), Q15 (docs/PUCK-LAYERS.md "The per-pixel test"), None outside its circle.
@@ -653,9 +753,9 @@ fn scale16(p: u64, c: u64) -> u64 {
 /// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, the text layer on its rows (an open circle's text, or the deck's overlay on its two bands) in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
 fn deck(pres: &Pres) -> (usize, u32, usize) {
     use gpu_layout::dslot as ds;
-    // Both kernels: without the circles (D) and with them (DI, gpu.rs `deck` runs it where a circle reaches the job's rect).
-    let kernels = [gpu_deck::record(false), gpu_deck::record(true)];
-    for (name, k) in ["D", "DI"].iter().zip(&kernels) {
+    // The three kernels: without the circles (D), with them (DI, gpu.rs `deck` runs it where a circle reaches the job's rect), and with their fills (DF, where one of those circles has a fill).
+    let kernels = [gpu_deck::record(false, false), gpu_deck::record(true, false), gpu_deck::record(true, true)];
+    for (name, k) in ["D", "DI", "DF"].iter().zip(&kernels) {
         println!("the deck's kernel {name}: {} words, peak {} registers", k.words.len(), k.peak);
     }
     let n = W * H;
@@ -710,7 +810,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let (items_at, pucks_at) = (7usize << 20, (7usize << 20) + (64 << 10));
     let mut squares: Vec<u64> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, s: &mut u64| {
+    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, fill: Option<ferros_puck::fill::WeekSpiral>, s: &mut u64| {
         let square = squares.len();
         for _ in 0..side * side {
             let r = rng(s);
@@ -719,13 +819,13 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
             squares.push(g);
         }
         let plane = (0..3).fold(0xFFFFu64 << 48, |acc, c| acc | (rng(s) & 0xFFFF) << (16 * c));
-        items.push(Item { x0, y0, d, square, side, xf, plane });
+        items.push(Item { x0, y0, d, square, side, xf, plane, fill });
     };
-    add(70, 30, 2, 2, None, &mut s);
-    add(62, 12, 9, 9, None, &mut s);
-    add(-6, 20, 15, 15, None, &mut s);
-    add(60, 8, 14, 14, None, &mut s);
-    add(8, 3, 21, 21, None, &mut s);
+    add(70, 30, 2, 2, None, None, &mut s);
+    add(62, 12, 9, 9, None, None, &mut s);
+    add(-6, 20, 15, 15, None, None, &mut s);
+    add(60, 8, 14, 14, None, None, &mut s);
+    add(8, 3, 21, 21, None, None, &mut s);
     // Shown at 30 from a square of 26 turned about 0.2 radians: square position (u, v) = centre + k R (i + 1/2 − 15, j + 1/2 − 15) − 1/2, Q16.
     {
         let (k, th) = (26. / 30., 0.2f64);
@@ -734,12 +834,31 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         let u0 = dx0 * cu - dy0 * su + 13. - 0.5;
         let v0 = dx0 * su + dy0 * cu + 13. - 0.5;
         let q = |v: f64| (v * 65536.) as i32;
-        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), &mut s);
+        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), None, &mut s);
+    }
+    // The circles with a fill under their squares (ferros_puck::fill), after the plain ones (they are the largest): one to one, and shown at 34 from a square of 30 turned about 0.3 radians. Only the kernel with fills runs them. `plain`: how many circles come before them.
+    let plain = 6;
+    {
+        let spiral = |r: f32, turn: f32, ray: f32| ferros_puck::fill::WeekSpiral { hole: r * 0.25, rim: r * 0.84, edge: r, turn, per_thick: 4. / (r * 0.59), ray: (ray.cos(), ray.sin()), width: 1., line: [0x5A00, 0x6200, 0x7000, 0x3FFF], ground: [[9000., 10000., 12000.], [-2200., -2500., -3000.], [50., 60., 70.]] };
+        add(55, 1, 38, 38, None, Some(spiral(19., 0.371, 0.6123)), &mut s);
+        let (k, th) = (30. / 34., 0.3f64);
+        let (cu, su) = (k * th.cos(), k * th.sin());
+        let (dx0, dy0) = (0.5 - 17., 0.5 - 17.);
+        let u0 = dx0 * cu - dy0 * su + 15. - 0.5;
+        let v0 = dx0 * su + dy0 * cu + 15. - 0.5;
+        let q = |v: f64| (v * 65536.) as i32;
+        add(18, 5, 34, 30, Some((q(u0), q(v0), q(cu), q(su))), Some(spiral(15., 0.842, 2.2)), &mut s);
     }
     for (n, it) in items.iter().enumerate() {
         for (k, w) in it.words().iter().enumerate() {
             let at = items_at + 4 * (n * gpu_layout::ITEM_WORDS as usize + k);
             mem.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if let Some(f) = &it.fill {
+            for (k, w) in gpu_fill::words(f, it.side as u32, it.d as f32 / it.side as f32).iter().enumerate() {
+                let at = items_at + 4 * (gpu_layout::FILLS_WORD as usize + n * gpu_layout::FILL_WORDS as usize + k);
+                mem.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
         }
     }
     put(&mut mem, pucks_at, &squares);
@@ -748,12 +867,13 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     }
     let (x0, y0, x1, y1) = (5usize, 2usize, 93usize, 37usize);
     let (mut wrong, mut far, mut outside) = (0usize, 0u32, 0usize);
-    // Each run without circles by both kernels (DI with an empty table must be D), each with circles by DI.
+    // Each run without circles by all three kernels (DI and DF with an empty table must be D), each with the plain circles by DI and DF (DF with no fill in the table must be DI), each with the filled circles as well by DF.
     // The text layer's rows (`TEXTB`), two bands: every row (an open circle's text), or the deck's overlay's (the top rows and the bottom rows, the rows between reading nothing of the layer, its pixels there never seen), or one band alone, or none.
     let whole = [(0usize, H), (0, 0)];
     let edges = [(0usize, 9), (27, H)];
-    let runs = [(0u64, 0usize, 0b111u32, 0usize, true, whole), (1, 1, 0b111, 0, true, whole), (2, 2, 0b110, 0, true, whole), (3, 3, 0b111, 0, true, whole), (4, 0, 0b111, 0, true, whole), (7, 1, 0b111, 0, true, whole), (0, 0, 0b111, items.len(), true, whole), (2, 1, 0b111, items.len(), false, whole), (7, 2, 0b111, items.len(), true, whole), (3, 3, 0b011, 3, false, whole), (1, 0, 0b111, 0, true, edges), (3, 1, 0b111, items.len(), true, edges), (7, 3, 0b111, items.len(), false, [(0, 0), (11, 23)]), (1, 2, 0b111, items.len(), true, [(0, 0), (0, 0)])];
-    for (layers, phase, cm, nit, smooth, tb, k) in runs.iter().flat_map(|&(l, p, c, n, sm, tb)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || ki == 1).map(move |(_, k)| (l, p, c, n, sm, tb, k))) {
+    let all = items.len();
+    let runs = [(0u64, 0usize, 0b111u32, 0usize, true, whole), (1, 1, 0b111, 0, true, whole), (2, 2, 0b110, 0, true, whole), (3, 3, 0b111, 0, true, whole), (4, 0, 0b111, 0, true, whole), (7, 1, 0b111, 0, true, whole), (0, 0, 0b111, plain, true, whole), (2, 1, 0b111, plain, false, whole), (7, 2, 0b111, plain, true, whole), (3, 3, 0b011, 3, false, whole), (1, 0, 0b111, 0, true, edges), (3, 1, 0b111, plain, true, edges), (7, 3, 0b111, plain, false, [(0, 0), (11, 23)]), (1, 2, 0b111, plain, true, [(0, 0), (0, 0)]), (0, 0, 0b111, all, true, whole), (2, 1, 0b111, all, false, whole), (7, 2, 0b111, all, true, whole), (3, 3, 0b111, all, false, edges)];
+    for (layers, phase, cm, nit, smooth, tb, k) in runs.iter().flat_map(|&(l, p, c, n, sm, tb)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || (ki >= 1 && n <= plain) || ki == 2).map(move |(_, k)| (l, p, c, n, sm, tb, k))) {
         let marker = 0x5A5A_5A5Au32;
         for i in 0..n {
             mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
@@ -814,7 +934,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                         }
                         if let Some(c) = it.coverage(x as i64, y as i64, smooth) {
                             let g = it.sample(&squares[it.square..it.square + (it.side * it.side) as usize], x as i64, y as i64);
-                            p = under16(p, scale16(under16(g2t_light(g), it.plane), c));
+                            p = under16(p, scale16(under16(g2t_light(g), it.ground(x as i64, y as i64)), c));
                         }
                     }
                     if open(p) {
