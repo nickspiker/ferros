@@ -11,9 +11,12 @@ use valhall::ssa::{self, Compiled, F, U};
 /// The page's value v is the distance from the edge, 0 at the span outside and 1 at the span inside, so (v − 1/2) by the scale's second word is the distance in pixels, and the coverage is a pixel's ramp across the edge, eased: t² (3 − 2t) of the ramp held to 0 and 1.
 /// WHY the hold: it is the coverage's own range, nothing a pixel further out and whole a pixel further in; the ease has no slope at either end, so the held ramp joins it with none (C1).
 pub fn coverage(x: U, y: U, col: U) -> F {
+    coverage_at(x, y, col, F::from_bits(ssa::uniform(slot::SCALE, 0)), F::from_bits(ssa::uniform(slot::SCALE, 1)))
+}
+
+/// `coverage` with the scale handed in (`tpp` texels a pixel, `gain` the page's value to pixels of distance), for a kernel whose letters are not all one size (gpu_keys.rs: a key's label at its key's size). It reads the same slots for the columns, the records and the page.
+pub fn coverage_at(x: U, y: U, col: U, tpp: F, gain: F) -> F {
     let first = ssa::load(slot::COLS, col, 1, 0) & U::splat(0xFFFF);
-    let tpp = F::from_bits(ssa::uniform(slot::SCALE, 0));
-    let gain = F::from_bits(ssa::uniform(slot::SCALE, 1));
     let (px, py) = (F::from_u32(x) + 0.5, F::from_u32(y) + 0.5);
     let half = F::splat(0.5);
     let mut v = F::splat(0.);

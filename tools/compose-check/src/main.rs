@@ -12,6 +12,8 @@ mod gpu_layers;
 mod gpu_deck;
 #[path = "../../../payloads/display/src/gpu_letters.rs"]
 mod gpu_letters;
+#[path = "../../../payloads/display/src/gpu_keys.rs"]
+mod gpu_keys;
 #[path = "../../glyph-table/src/table.rs"]
 #[allow(dead_code)]
 mod table;
@@ -323,6 +325,10 @@ fn main() {
     // The lettering kernel: a lane may be one step of 65535 off (the coverage's f32 rounding), no more, and nothing outside the rect.
     let (_, lfar, lout) = letters();
     bad |= lfar > 1 || lout != 0;
+    // The keys' kernel: the same allowance for its pixels; its keys and distances are honeycomb's own.
+    for (alt, shift) in [(false, honeycomb::Shift::Off), (true, honeycomb::Shift::Once)] {
+        bad |= keys(alt, shift);
+    }
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
         bad |= check(&Pres::new(paper));
@@ -876,6 +882,250 @@ fn letters() -> (usize, u64, usize) {
     }
     println!("letters: {wrong} of {} pixels of the run's rect differ (the most by {far} of 65535 in a lane), {inked} with ink, {outside} written outside it", (x1 - x0) * (y1 - y0));
     (wrong, far, outside)
+}
+
+/// The keys' kernel (gpu_keys.rs) in the emulator against the same pixels worked out here in the kernel's own order of arithmetic, and its keys and distances against crates/honeycomb's `nearest`, for a keyboard 320 pixels wide in the Pro's circle scaled to it, with Oxanium's table for the labels. `alt` and `shift` set the keyboard's face: with alt on, the chooser's blank keys and a page's symbols; with shift on, the mark.
+/// True when something is wrong: a lane more than one step of 65535 from the reference, a pixel written outside the rect, a point inside a key (a sixteenth of a pixel or more by honeycomb) given to another key, or a hex's distance more than a sixteenth of a pixel from honeycomb's.
+fn keys(alt: bool, shift: honeycomb::Shift) -> bool {
+    use gpu_layout::{key as kw, kslot as ks, KEY_WORDS};
+    use honeycomb::{Key, Keyboard, Label};
+    use valhall::tex::{self, Format, Plane, Sampler, Texture, Wrap};
+    const KW: usize = 320;
+    let mut kb = Keyboard::new(KW, (160., 370.2, 342.1));
+    kb.alt = alt;
+    kb.shift = shift;
+    let kh = kb.bottom;
+    let font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Oxanium-Regular+glyphs.ttf")).expect("the face");
+    let (glyphs, page, rows) = table::build(swash::FontRef::from_index(&font, 0).expect("a face"));
+    let k = gpu_keys::record();
+    println!("the keys' kernel: {} words, peak {} registers", k.words.len(), k.peak);
+    let q = |v: i64| v as f32 / 256.;
+    // The honeycomb's numbers from its public geometry.
+    let (px, py) = (q(kb.hex_at(1).0 - kb.hex_at(0).0), q(kb.hex_at(10).1 - kb.hex_at(0).1));
+    let (cy0, a) = (q(kb.hex_at(0).1), q(kb.hex_radii().0));
+    let mid = (KW as i64) << 7;
+    let bar1 = q(kb.bar_span(mid).1 - kb.sag(mid));
+    let (ipx, ipy) = (1. / px, 1. / py);
+    // A record a key: record 10 r − ⌊r / 2⌋ + c, the bar's ten cells each its key's.
+    let key_of = |r: usize, c: usize| if r == 4 { Key::Bar(honeycomb::BAR_OF[c]) } else { Key::Hex(10 * r - r / 2 + c) };
+    let grey = |v: u64, al: u64| v | v << 16 | v << 32 | al << 48;
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    let mut recs = vec![[0u32; KEY_WORDS as usize]; 48];
+    // The labels: a guard, then each row's glyphs left to right with a guard after the row; a glyph's record and its pen (the column its slot starts at), by row.
+    let guard = [0f32, 0., 0., 0., 1., 1., 0., 0.];
+    let mut grecs: Vec<[f32; 8]> = vec![guard];
+    let mut slots: Vec<Vec<(f32, usize)>> = vec![Vec::new(); 5];
+    let (mut mark, mut missing) = ([0f32; 3], 0usize);
+    let mut mark_colour = 0u64;
+    for r in 0..5 {
+        for c in 0..10 - (r & 1) {
+            let key = key_of(r, c);
+            // The bar's cells after a key's first repeat its record and add no label.
+            let first_cell = r < 4 || c == 0 || key_of(r, c - 1) != key;
+            let sh = kb.shown(key);
+            // A grey of its own a key, the bar's cells their key's.
+            let face = if first_cell { 9000 + rng(&mut s) % 9000 } else { recs[10 * r - r / 2 + c - 1][kw::FACE as usize] as u64 & 0xFFFF };
+            let lines = [face + 9000, face + 4000, face - 3000, face - 6000];
+            let (left, right) = match key {
+                Key::Hex(h) => (q(kb.hex_at(h).0) - a, q(kb.hex_at(h).0) + a),
+                Key::Bar(b) => (q(kb.bar_sides(b).0), q(kb.bar_sides(b).1)),
+                Key::None => unreachable!(),
+            };
+            let size = sh.size as f32;
+            let scale = size / table::EM as f32;
+            let text: String = match sh.label {
+                Label::Char(ch) => ch.to_string(),
+                Label::Word(t) => t.to_string(),
+                Label::Up(_) => {
+                    if first_cell {
+                        mark = [q(sh.cx), q(sh.cy), size];
+                        mark_colour = grey(52000, 65535);
+                    }
+                    String::new()
+                }
+                Label::None => String::new(),
+            };
+            let found: Vec<&table::Glyph> = text.chars().filter_map(|ch| glyphs.iter().find(|g| g.ch == ch)).collect();
+            missing += (first_cell && found.len() != text.chars().count()) as usize;
+            let lettered = !found.is_empty();
+            if lettered && first_cell {
+                // The word centred on the key's label place, its baseline 0.35 of its size under it.
+                let width: f32 = found.iter().map(|g| g.advance as f32 / 64. * scale).sum();
+                let mut pen = q(sh.cx) - width / 2.;
+                for (i, g) in found.iter().enumerate() {
+                    slots[r].push((if i == 0 { left } else { pen }, grecs.len()));
+                    grecs.push([pen + g.bearing.0 as f32 * scale, q(sh.cy) + 0.35 * size - g.bearing.1 as f32 * scale, g.at.0 as f32, g.at.1 as f32, if g.at.2 == 0 { 1. } else { g.at.2 as f32 }, if g.at.3 == 0 { 1. } else { g.at.3 as f32 }, 0., 0.]);
+                    pen += g.advance as f32 / 64. * scale;
+                }
+            }
+            let rec = &mut recs[10 * r - r / 2 + c];
+            let mut put = |n: i16, v: u64| (rec[n as usize], rec[n as usize + 1]) = (v as u32, (v >> 32) as u32);
+            put(kw::FACE, grey(face, 65535));
+            for (i, l) in lines.iter().enumerate() {
+                put(kw::LINES + 2 * i as i16, grey(*l, 65535));
+            }
+            // A key with no label letters nothing: its label's colour is nothing, whatever its columns name.
+            put(kw::LABEL, if lettered { grey(52000, 65535) } else { 0 });
+            rec[kw::LEFT as usize] = left.to_bits();
+            rec[kw::RIGHT as usize] = right.to_bits();
+            rec[kw::TPP as usize] = (if lettered { 1. / scale } else { 1. }).to_bits();
+            rec[kw::GAIN as usize] = (if lettered { 2. * table::SPAN as f32 * scale } else { 0. }).to_bits();
+        }
+        grecs.push(guard);
+    }
+    grecs.push(guard);
+    // A column's glyph in a row: the last whose slot starts at or left of the column's centre, the row's first before any; a row with none names the last guards. What is stored is the record before it.
+    let slot_of = |r: usize, x: usize| slots[r].iter().rev().find(|(p, _)| *p <= x as f32 + 0.5).or(slots[r].first()).map_or(grecs.len() - 2, |(_, i)| *i) - 1;
+    let colt: Vec<[f32; 2]> = (0..KW).map(|x| ((x as i64) << 8) + 128).map(|fx| [q(kb.sag(fx)), q(kb.surround_top(fx))]).collect();
+    // The emulator's memory: the layer, the tables, the page.
+    let n = KW * kh;
+    let (out_at, cols_at, colt_at, keys_at, grecs_at, table_at, descs_at, plane_at) = (0usize, 8 * n, 8 * n + (1 << 14), 8 * n + (2 << 14), 8 * n + (3 << 14), 8 * n + (5 << 14), 8 * n + (5 << 14) + (1 << 10), 8 * n + (5 << 14) + (1 << 11));
+    let page_at = 8 * n + (6 << 14);
+    let mut mem = Memory { base: VA, bytes: vec![0; page_at + 2 * table::PAGE_W * rows] };
+    let va = |at: usize| VA + at as u64;
+    let put32 = |mem: &mut Memory, at: usize, v: &[u32]| {
+        for (i, x) in v.iter().enumerate() {
+            mem.bytes[at + 4 * i..at + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+    };
+    for (i, t) in page.iter().enumerate() {
+        mem.bytes[page_at + 2 * i..page_at + 2 * i + 2].copy_from_slice(&t.to_le_bytes());
+    }
+    put32(&mut mem, table_at, &tex::entry(va(descs_at), 2 * tex::DESC as u64));
+    put32(&mut mem, descs_at, &Texture { format: Format::R16, width: table::PAGE_W as u32, height: rows as u32, plane: va(plane_at) }.words());
+    put32(&mut mem, descs_at + tex::DESC, &Sampler { nearest: false, wrap: Wrap::Edge, normalized: false }.words());
+    put32(&mut mem, plane_at, &Plane { format: Format::R16, width: table::PAGE_W as u32, height: rows as u32, row_bytes: 2 * table::PAGE_W as u32, texels: va(page_at) }.words());
+    let srt = tex::srt(va(table_at), 1);
+    for r in 0..5 {
+        for x in 0..KW {
+            let at = cols_at + 2 * (r * KW + x);
+            mem.bytes[at..at + 2].copy_from_slice(&(slot_of(r, x) as u16).to_le_bytes());
+        }
+    }
+    put32(&mut mem, colt_at, &colt.iter().flat_map(|c| c.map(f32::to_bits)).collect::<Vec<_>>());
+    put32(&mut mem, keys_at, &recs.concat());
+    put32(&mut mem, grecs_at, &grecs.iter().flat_map(|g| g.map(f32::to_bits)).collect::<Vec<_>>());
+    // The layer before: a mark in every pixel, so one the kernel does not write shows.
+    const UNWRITTEN: u64 = 0x1234_5678_9ABC_DEF0;
+    for i in 0..n {
+        mem.bytes[out_at + 8 * i..out_at + 8 * i + 8].copy_from_slice(&UNWRITTEN.to_le_bytes());
+    }
+    let (x0, y0, x1, y1) = (3usize, kb.top - 3, KW - 2, kh);
+    let blocks = ((x1 - x0) as u32).div_ceil(16);
+    let pair = |a: f32, b: f32| a.to_bits() as u64 | (b.to_bits() as u64) << 32;
+    let mut u = [0u64; 64];
+    u[ks::OUT as usize] = va(out_at);
+    u[ks::RECT as usize] = (x0 as u64 | (y0 as u64) << 16) | (x1 as u64 | (y1 as u64) << 16) << 32;
+    u[ks::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
+    u[ks::SCREEN as usize] = KW as u64;
+    u[ks::COLS as usize] = va(cols_at);
+    u[ks::GLYPHS as usize] = va(grecs_at);
+    u[ks::COLT as usize] = va(colt_at);
+    u[ks::KEYS as usize] = va(keys_at);
+    u[ks::PAGE as usize] = valhall::tex_handle(0, 0, 0, 1);
+    u[ks::PITCH_X as usize] = pair(px, ipx);
+    u[ks::PITCH_Y as usize] = pair(py, ipy);
+    u[ks::TOP as usize] = pair(cy0, a);
+    u[ks::FOOT as usize] = pair(bar1, 0.);
+    u[ks::MARK as usize] = pair(mark[0], mark[1]);
+    u[ks::MARK_SIZE as usize] = pair(mark[2], 0.);
+    u[ks::MARK_COLOUR as usize] = mark_colour;
+    let nu = ks::RESERVED as usize + k.consts.len();
+    u[ks::RESERVED as usize..nu].copy_from_slice(&k.consts);
+    for g in 0..(y1 - y0) as u32 * blocks * 16 {
+        valhall::sim::run_srt(&k.words, &u[..nu], [g, 0], &mut mem, srt);
+    }
+    // COMPOSE_KEYS_RAW=<file>: the layer as the kernel left it, raw (8 bytes a pixel, 320 across), for a look at it on the host.
+    if let Ok(f) = std::env::var("COMPOSE_KEYS_RAW") {
+        std::fs::write(format!("{f}.{}", alt as u8), &mem.bytes[out_at..out_at + 8 * n]).expect("the raw layer");
+    }
+    // The reference, in the kernel's own order of arithmetic.
+    let texel = |x: i64, y: i64| [page[y as usize * table::PAGE_W + x as usize], 0, 0, 65535];
+    let share = |d: f32| {
+        let t = (d + 0.5).max(0.).min(1.);
+        t * t * (3. - t - t)
+    };
+    let q15 = |v: f32| (v * 32768.) as u64;
+    let scale16 = |p: u64, c: u64| (0..4).fold(0u64, |acc, l| acc | ((p >> (16 * l) & 0xFFFF) * c >> 15) << (16 * l));
+    let rec64 = |k: usize, n: i16| recs[k][n as usize] as u64 | (recs[k][n as usize + 1] as u64) << 32;
+    let recf = |k: usize, n: i16| f32::from_bits(recs[k][n as usize]);
+    let (mut wrong, mut far, mut outside, mut keyed_px, mut inked) = (0usize, 0u64, 0usize, 0usize, 0usize);
+    let (mut other_key, mut hex_far, mut bar_far) = (0usize, 0f32, 0f32);
+    for y in 0..kh {
+        for x in 0..KW {
+            let i = y * KW + x;
+            let got = u64::from_le_bytes(mem.bytes[out_at + 8 * i..out_at + 8 * i + 8].try_into().unwrap());
+            if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
+                outside += (got != UNWRITTEN) as usize;
+                continue;
+            }
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let [sag, top] = colt[x];
+            let uy = fy - sag;
+            let rf = ((uy - cy0) * ipy).floor();
+            let half_px = px * 0.5;
+            let near = |r: f32| {
+                let ru = r as usize;
+                let odd = (ru & 1) as f32;
+                let ox = odd * half_px;
+                let c = ((fx - ox) * ipx).floor().max(0.).min(9. - odd);
+                (ru, c as usize, fx - (ox + half_px + c * px), uy - (cy0 + r * py))
+            };
+            let p = near(rf.max(0.).min(4.));
+            let qq = near((rf + 1.).max(0.).min(4.));
+            let (ru, c, dx, dy) = if qq.2 * qq.2 + qq.3 * qq.3 < p.2 * p.2 + p.3 * p.3 { qq } else { p };
+            let kk = 10 * ru - ru / 2 + c;
+            let bar = ru == 4;
+            let (sl, sr) = (fx - recf(kk, kw::LEFT), recf(kk, kw::RIGHT) - fx);
+            let side = sl.min(sr);
+            let cap = a - (dx.abs() * 0.5 + (if bar { -dy } else { dy.abs() }) * 0.866_025_4);
+            let foot = if bar { bar1 - uy } else { 1e9 };
+            let d = side.min(cap).min(foot);
+            let left = sl < sr;
+            let down = if bar { foot < cap } else { dy >= 0. };
+            let line = if side < cap.min(foot) { if left { 1 } else { 2 } } else if down { if left { 2 } else { 3 } } else if dx < 0. { 0 } else { 1 };
+            let lit = under16(scale16(rec64(kk, kw::LINES + 2 * line), q15(1. - share(d - 1.))), rec64(kk, kw::FACE));
+            let keyed = scale16(lit, q15(share(d)));
+            let surround = scale16(0xFFFF << 48, q15(share(fy - top)));
+            let first = slot_of(ru, x);
+            let (tpp, gain) = (recf(kk, kw::TPP), recf(kk, kw::GAIN));
+            let mut v = 0f32;
+            for r in &grecs[first..first + 3] {
+                let sx = ((fx - r[0]) * tpp + r[2]).max(r[2] + 0.5).min(r[2] + r[4] - 0.5);
+                let sy = ((fy - r[1]) * tpp + r[3]).max(r[3] + 0.5).min(r[3] + r[5] - 0.5);
+                let fix = |c: f32| (c as f64 * 256.).round_ties_even() as i64;
+                v = v.max(tex::linear(fix(sx), fix(sy), (table::PAGE_W as i64, rows as i64), Wrap::Edge, texel)[0]);
+            }
+            let t = ((v - 0.5) * gain + 0.5).max(0.).min(1.);
+            let lc = q15(t * t * (3. - t - t));
+            let ink = scale16(rec64(kk, kw::LABEL), lc);
+            let half_h = mark[2] * 0.5;
+            let md = (mark[1] + half_h - fy).min(((fy - (mark[1] - half_h)) * (37. / 64.) - (fx - mark[0]).abs()) * 0.866_025_4);
+            let mk = scale16(mark_colour, q15(share(md)));
+            let want = under16(mk, under16(ink, under16(keyed, surround)));
+            keyed_px += (q15(share(d)) != 0) as usize;
+            inked += (ink != 0 || mk != 0) as usize;
+            if got != want {
+                wrong += 1;
+                far = (0..4).map(|l| (got >> (16 * l) & 0xFFFF).abs_diff(want >> (16 * l) & 0xFFFF)).fold(far, u64::max);
+                if wrong <= 3 {
+                    println!("keys at {x},{y}: the kernel G#{got:016X}, the reference G#{want:016X}");
+                }
+            }
+            // honeycomb's own key and distance for the point.
+            let (hk, hd) = kb.nearest(((x as i64) << 8) + 128, ((y as i64) << 8) + 128);
+            if hk != key_of(ru, c) {
+                other_key += (hd >= 16) as usize;
+            } else if bar {
+                bar_far = bar_far.max((d - q(hd)).abs());
+            } else {
+                hex_far = hex_far.max((d - q(hd)).abs());
+            }
+        }
+    }
+    println!("keys (alt {alt}, shift {shift:?}): {wrong} of {} pixels of the rect differ (the most by {far} of 65535 in a lane), {keyed_px} on a key, {inked} lettered or marked, {outside} written outside it, {missing} labels with a character the face has not", (x1 - x0) * (y1 - y0));
+    println!("keys against honeycomb's nearest: {other_key} points a sixteenth of a pixel or more inside a key given to another; a hex's distance at most {hex_far:.4} px from honeycomb's, a bar key's {bar_far:.4} (its foot is measured down its column here, across the circle there)");
+    far > 1 || outside != 0 || other_key != 0 || hex_far > 1. / 16.
 }
 
 /// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, the text layer on its rows (an open circle's text, or the deck's overlay on its two bands) in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).

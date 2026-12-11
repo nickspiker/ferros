@@ -161,6 +161,46 @@ pub mod tslot {
     pub const PAGE: u8 = 8;
     pub const RESERVED: u8 = 9;
 }
+/// The keys' kernel's uniform slots (gpu_keys.rs; docs/GPU.md "The keys"). `OUT` to `SCREEN`, `COLS`, `GLYPHS` and `PAGE` are the lettering kernel's own numbers, since the labels are lettered by its `coverage_at`.
+#[allow(dead_code)]
+pub mod kslot {
+    pub const OUT: u8 = super::tslot::OUT;
+    pub const RECT: u8 = super::tslot::RECT;
+    pub const GRID: u8 = super::tslot::GRID;
+    pub const SCREEN: u8 = super::tslot::SCREEN;
+    /// The labels' columns: a u16 a screen column for each of the five rows of keys (the four rows of hexes, then the bar), row r's from r times the screen's width, as `tslot::COLS` names a run's.
+    pub const COLS: u8 = super::tslot::COLS;
+    pub const GLYPHS: u8 = super::tslot::GLYPHS;
+    /// Two f32 a screen column: how far the column is moved down onto the circle (honeycomb `sag`), and the keyboard's black surround's top there (`surround_top`), pixels.
+    pub const COLT: u8 = 6;
+    /// The keys' records, `KEY_WORDS` words each (`key::*`), the hexes' rows then the bar's ten cells: record 10 r − ⌊r / 2⌋ + c for column c of row r.
+    pub const KEYS: u8 = 7;
+    pub const PAGE: u8 = super::tslot::PAGE;
+    /// The honeycomb, f32 pixels: [the column pitch][its reciprocal], [the row pitch][its reciprocal], [the top row's centre line][a key's half width], [the bar's foot at the screen's edge][0].
+    pub const PITCH_X: u8 = 9;
+    pub const PITCH_Y: u8 = 10;
+    pub const TOP: u8 = 11;
+    pub const FOOT: u8 = 12;
+    /// The shift key's mark, an upright triangle: [its centre's x][its centre's y], [its height][0] (f32 pixels), and its colour as the canvas holds a pixel (all 0 for none).
+    pub const MARK: u8 = 13;
+    pub const MARK_SIZE: u8 = 14;
+    pub const MARK_COLOUR: u8 = 15;
+    pub const RESERVED: u8 = 16;
+}
+/// A key's record (`kslot::KEYS`): six colours as the canvas holds a pixel, two words each (its face, whole; the bevel's four lines, top-left, the half light, the half shadow, bottom-right; its label's), then four f32: its left and right sides (pixels), and its label's scale as `tslot::SCALE` (texels a pixel, the page's value to pixels of distance).
+#[allow(dead_code)]
+pub mod key {
+    pub const FACE: i16 = 0;
+    pub const LINES: i16 = 2;
+    pub const LABEL: i16 = 10;
+    pub const LEFT: i16 = 12;
+    pub const RIGHT: i16 = 13;
+    pub const TPP: i16 = 14;
+    pub const GAIN: i16 = 15;
+}
+#[allow(dead_code)]
+pub const KEY_WORDS: u32 = 1 << 4;
+
 /// A lettering record's words (`tslot::GLYPHS`): 2^3 f32, the six above and two unused.
 #[allow(dead_code)]
 pub const LETTER_WORDS: u32 = 1 << 3;
