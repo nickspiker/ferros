@@ -487,8 +487,8 @@ pub fn view_op(what: u8) -> [u8; 2] {
 pub static FADE: AtomicBool = AtomicBool::new(false);
 pub static FADE_GEN: AtomicU64 = AtomicU64::new(0);
 static mut FADE_SEEN: u64 = 0;
-/// The step a showing takes off each channel, as a shift of the 10-bit code: 1 << 2 is one code of 8 bits, his "saturating_sub(1)", so white is black after 2^8 showings of its phase; the one knob.
-const FADE_SHIFT: u32 = 2;
+/// The step a showing takes off each channel: 1 of the phase's own 10-bit codes, his "saturating_sub(1)" as he said it (2026-12-11, of a first build that took 4: "I thought I said -1"), so white is black after 1023 showings of its phase.
+const FADE_STEP: u32 = 1;
 /// The showings darkened and their time on the render thread, for the frame line.
 pub static FADES: AtomicU64 = AtomicU64::new(0);
 pub static FADE_US: AtomicU64 = AtomicU64::new(0);
@@ -519,7 +519,7 @@ pub fn fade_on_layer(k: usize) {
     }
     let t0 = now();
     let (w, h) = unsafe { SCREEN_WH };
-    let step = 1u32 << FADE_SHIFT;
+    let step = FADE_STEP;
     for p in phase_slice(k, w as usize * h as usize) {
         let v = *p;
         let r = (v & 0x3FF << 2).saturating_sub(step << 2);
