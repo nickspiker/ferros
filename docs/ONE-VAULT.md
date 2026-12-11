@@ -223,6 +223,17 @@ The choices made, each the smallest that fits, **for the owner to confirm**:
 5. **rawbench's window is gone,** and with it SYS_BLOCK's op bit 2 (the queued commands it alone ran on); std/rawbench's flash jobs have no window to run on, and ferros_hal's `run_queued` has no caller.
 6. **A kernel built with a linker script that keeps no first values of .data** (aarch64.ld, aarch64-shim.ld) cannot take its image's hash and proves nothing.
 
+### Measured on husky, 2026-12-10
+
+The kernel of forge f32bf4eb (image hash 1C308E640815E521, A#6622456 bytes), signed with the throwaway bring-up key into a host-made vault, flashed to the ferros partition, and started three times.
+
+- **By a reload (not the vault's kernel):** the vault opened in 2 ms, the image hashed in 10 ms, and the kernel said its image is not one the vault holds and proved nothing.
+- **By the seed, first boot:** opened in 16 ms, hashed in 35 ms, said "the vault's active kernel, unproven". The three proofs were in 2.8 s after the open, and the mark was written in 5 ms: spine entry 2 became 3, the root entry stayed at 1.
+- **By the seed, second boot:** the seed wrote no mark (root entry still 1), and the kernel said "proven before; nothing to prove".
+
+Not measured: a proof whose commit fails, a vault with a kernel before, and a boot where the proofs never come.
+The log lines are kept with the device's data, outside this repository.
+
 ## The engine's lazy migrating open and extents in the tract, as built (2026-12-10)
 
 Built in manifestus and host-tested there; **ferros does not use either yet** (the vault process still opens the host profile and keeps its clips in the area beside the vault, payloads/vault `CLIPS_AREA`), and neither has run on a device.
