@@ -284,6 +284,16 @@ The choices made, each the smallest that fits, **for the owner to confirm**:
 
 Not built: the hand-over to the vault process; any move of the old values; a kernel update as a vault write; the store's regions and constants deleted (they serve a partition with no one vault). Not tested on the host: the kernel's own code path (kvault.rs's sealing over the new devices, the lock, the boot's order), which compiles for the device and runs only there; the host tests hold the engine, the guard, the seed's reader and the store's value shapes (its envelope document, its names list, values in pieces).
 
+### Measured on husky, 2026-12-10
+
+The kernel of forge d3248fe4, hot-reloaded onto the Pro (so not the vault's kernel, and nothing proved), over the host-made vault that already held a proven kernel.
+
+- **First boot:** the vault opened in 2 ms and the store in it at once, generation 3, empty; the kernel wrote its genesis value.
+- **The development set stored over USB:** 21 programs, each stored and answered with its object's hash; the spine went from entry 3 to entry 88.
+- **Second boot:** the vault opened in 8 ms with 5371 live blocks, the programs started by their plain names from the store, and the gpu, display and attest proofs came in.
+
+Not measured: an identity unlocked into this store (the person's handle was not typed), a boot started by the seed with the store in use, the write that meets the old text log 1 GiB in, and a restart from the boot slots (which still hold a kernel that keeps its store on the old regions).
+
 ## The engine's lazy migrating open and extents in the tract, as built (2026-12-10)
 
 Built in manifestus and host-tested there; **ferros does not use either yet** (the vault process still opens the host profile and keeps its clips in the area beside the vault, payloads/vault `CLIPS_AREA`), and neither has run on a device.
@@ -297,16 +307,6 @@ Built in manifestus and host-tested there; **ferros does not use either yet** (t
   3. **A reserve may reap, commit and grow** the tract to find its run, and says `TractFull` when it cannot.
   4. **Not built:** the one-copy split write, the split field, the per-ring read (section 2); raw NAND for extents (a run is not erased before it is written); a move of a standing extent.
 - **For the kernel's grant** (`extent_give(first, blocks)`): a tract extent's `first` is a tract position, so its device blocks are `tract_base() + first` on each copy.
-
-### Measured on husky, 2026-12-10
-
-The kernel of forge d3248fe4, hot-reloaded onto the Pro (so not the vault's kernel, and nothing proved), over the host-made vault that already held a proven kernel.
-
-- **First boot:** the vault opened in 2 ms and the store in it at once, generation 3, empty; the kernel wrote its genesis value.
-- **The development set stored over USB:** 21 programs, each stored and answered with its object's hash; the spine went from entry 3 to entry 88.
-- **Second boot:** the vault opened in 8 ms with 5371 live blocks, the programs started by their plain names from the store, and the gpu, display and attest proofs came in.
-
-Not measured: an identity unlocked into this store (the person's handle was not typed), a boot started by the seed with the store in use, the write that meets the old text log 1 GiB in, and a restart from the boot slots (which still hold a kernel that keeps its store on the old regions).
 
 ## Open, the owner's
 
