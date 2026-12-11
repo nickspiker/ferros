@@ -833,6 +833,7 @@ dependencies = [
  "ferros_sources",
  "ferros_thing",
  "fgtw",
+ "futures-core",
  "nunc-time",
  "nusb",
  "object",

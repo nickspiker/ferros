@@ -1,6 +1,6 @@
 // FERROS-BRIDGE SOURCE MAP — keep updated when commands change
 //
-// main.rs ── CLI entry point, PT send/recv, command dispatch Commands: status — USB VID/PID probe diag — boot log via DIAG cap read <addr> [len] — MMIO via MEM cap log — stream bulk IN echo/send — PT test transfers reboot [fastboot] — REBOOT cap reload <kernel> — hot-reload via RELOAD cap install <signed> — UFS + stem via INSTALL cap beam <ring> — pull ring blocks via BEAM cap terminal — interactive PT session. See BRIDGE.md for full reference. (ping is in usage() but unwired.)
+// main.rs ── CLI entry point, PT send/recv, command dispatch Commands: status — USB VID/PID probe diag — boot log via DIAG cap read <addr> [len] — MMIO via MEM cap log — stream bulk IN echo/send — PT test transfers reboot [fastboot] — REBOOT cap reload <kernel> [--key]: send, store in the vault, restart thru the seed, status (kernel.rs); ram-reload <kernel> — the straight-into-RAM jump via RELOAD cap (development) — beam <ring> — pull ring blocks via BEAM cap terminal — interactive PT session. See BRIDGE.md for full reference. (ping is in usage() but unwired.)
 //
 //   pt_send(link, data), pt_recv(link) → Vec<u8>: ferros-link's (tools/ferros-link, shared with ferros-send), the DATA blast each way
 //
@@ -20,7 +20,7 @@ mod input;
 /// The flash log: `diag log` rendered, `log-render`, `log-legacy` (LEDGER.md "Reading it").
 // The hold on the device, as the person (docs/STORE.md): `items find | card | get | put | rm | kinds`.
 mod items;
-// A kernel update as a vault write (docs/ONE-VAULT.md "A kernel update is a vault write, as built"): `kernel <elf|.signed>`, `kernel status`.
+// A kernel update as a vault write (docs/ONE-VAULT.md "A kernel update is a vault write, as built"): `kernel <elf|.signed>`, `kernel status`; and `reload`, the update, the restart thru the seed and the status in one ("A restart is a jump to the seed, as built").
 mod kernel;
 mod ledger;
 /// A WiFi credential document, the schema pcie1 reads (shared by path: it uses only vsf and alloc).
@@ -81,9 +81,10 @@ fn usage() {
     eprintln!("  echo         PT echo test — send pattern, verify round-trip");
     eprintln!("  send <hex>   Send hex bytes via PT transfer");
     eprintln!("  log          Stream bulk IN data from device to stdout");
-    eprintln!("  reboot [fastboot]  Reboot device (default: normal, 'fastboot' for bootloader)");
+    eprintln!("  reboot [fastboot]  Restart the device: a jump to the hv's kept seed where there is one, which starts the kernel the vault places (the device says which way it goes); 'fastboot' for the bootloader");
     eprintln!("  update <release.vsf> <boot.img> <programs-dir> | status | drop  The A/B updater (production builds too): the image and the programs the device lacks (found in the directory by BLAKE3) checked here, sent, checked by the device, approved on its attest screen; then `reboot`");
-    eprintln!("  reload <kernel>   Hot-reload kernel binary (ELF path, runs mkimg internally)");
+    eprintln!("  reload <kernel.elf | kernel.signed> [--key <secret .key.vsf>] [--pub <public key>]  Send the kernel, store it in the device's vault, restart thru the seed, wait for the device and ask it which kernel runs (development builds; no --key: the path in FERROS_SEED_KEY). Refused, with nothing changed, where the device has no one vault or no kept seed");
+    eprintln!("  ram-reload <kernel>  The straight-into-RAM jump `reload` was until 2026-12-11 (development builds): the kernel staged and started with no seed, no check and nothing stored (ELF path or a flat .bin)");
     eprintln!("  kernel <kernel.elf> --key <secret .key.vsf> | kernel <kernel.signed> --pub <public key> | kernel status  A kernel update as a vault write (development builds): signed, sent, stored as the vault's active kernel for the seed to start once; status says the kernels the vault places, and is the answer a new kernel waits for before it marks itself proven");
     eprintln!("  ping [count]      Raw USB ping-pong test (no PT, default 256)");
     eprintln!("  terminal     Bidirectional PT session");
@@ -209,12 +210,15 @@ async fn main() {
             let mode = args.get(2).map(|s| s.as_str()).unwrap_or("normal");
             cmd_reboot(mode).await;
         }
-        "reload" => {
+        // reload <kernel> [--key <path>]: send, store in the vault, restart thru the seed, status (kernel.rs `reload`; owner, 2026-12-11).
+        "reload" => kernel::reload(&args[2..]).await,
+        // ram-reload <kernel>: what `reload` was, the staged kernel started straight from RAM; a development kernel answers it, a production one has no such door.
+        "ram-reload" => {
             if args.len() < 3 {
-                eprintln!("Usage: ferros-bridge reload <kernel-binary>");
+                eprintln!("Usage: ferros-bridge ram-reload <kernel-binary>");
                 std::process::exit(1);
             }
-            cmd_reload(&args[2]).await;
+            cmd_ram_reload(&args[2]).await;
         }
         "kernel" => kernel::run(&args[2..]).await,
         "terminal" => cmd_terminal().await,
@@ -1658,7 +1662,9 @@ async fn cmd_log() {
     }
 }
 
-async fn cmd_reload(path: &str) {
+/// `ram-reload`: the kernel staged by RELOAD's Write and started by its Exec, straight from RAM (`reload` until 2026-12-11).
+/// No seed runs and nothing is verified or stored: the device's next start is the vault's kernel again.
+async fn cmd_ram_reload(path: &str) {
     // Convert ELF to flat binary via objcopy, or read raw binary directly
     let bin_data = if path.ends_with(".bin") || path.ends_with(".img") {
         // Raw binary file
@@ -1793,6 +1799,14 @@ async fn cmd_reboot(mode: &str) {
         ferros_cable::Op::Exec,
         &[mode_byte],
     );
+
+    // A plain restart: the device is asked which way it goes and its words are said (a development kernel's KERNEL Read [1]); the restart is sent whatever it says, and an older or production kernel that does not answer the question is restarted as before.
+    if mode_byte == 0 {
+        match kernel::thru_seed(&link, 4).await {
+            Ok((Some(_), words)) => eprintln!("{words}"),
+            Ok((None, _)) | Err(_) => eprintln!("restart: this kernel does not say which way a restart goes (from before 2026-12-11, or a production build); its flash log's `restart:` line at the next start does"),
+        }
+    }
 
     eprintln!("Rebooting device (mode={mode})...");
 

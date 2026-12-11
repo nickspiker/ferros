@@ -24,8 +24,9 @@ See [PIPE.md](PIPE.md) and the Photon Transport stack docs for the layering rati
 | `diag` | `adb logcat` | Pull boot diagnostics via the DIAG capability |
 | `log` | `adb logcat -f` | Stream bulk-IN bytes from the device to stdout |
 | `read <addr> [len]` | `fastboot oem` peek / `devmem` | Read MMIO registers via the MEM capability |
-| `reboot [fastboot]` | `adb reboot` / `adb reboot bootloader` | Reboot normal, or into the bootloader |
-| `reload <kernel>` | `fastboot boot` | RAM-boot a new kernel — no storage write |
+| `reboot [fastboot]` | `adb reboot` / `adb reboot bootloader` | Restart (a jump to the hv's kept seed where there is one), or into the bootloader |
+| `reload <kernel> [--key <path>]` | `fastboot flash` + `fastboot reboot` | Send a kernel, store it in the vault, restart thru the seed, hear it answer (built, not run on a device) |
+| `ram-reload <kernel>` | `fastboot boot` | RAM-boot a new kernel: no storage write, no check (development) |
 | `install <kernel.signed>` | `fastboot flash boot` | Persist a signed kernel to UFS + stem entry |
 | `beam <ring>` | `adb pull` | Pull persistent ring / ledger / vault snapshots |
 | `run <payload.bin>` | *(no analog)* | Hot-load a program blob, CALL it on the device, print its output |
@@ -47,7 +48,8 @@ Every verb that touches device state rides a cap-addressed command — `[cap: 32
 | `diag` | `ferros.dev.diag` | Read |
 | `read` | `ferros.dev.mem` | Read |
 | `reboot` | `ferros.dev.reboot` | Exec |
-| `reload` | `ferros.dev.reload` | Write, then Exec (one-way jump) |
+| `ram-reload` | `ferros.dev.reload` | Write, then Exec (one-way jump) |
+| `reload` | `ferros.dev.kernel`, `ferros.dev.reload`, `ferros.dev.reboot` | KERNEL Read [1]; RELOAD Write; KERNEL Exec; REBOOT Exec; KERNEL Read [2]; KERNEL Read |
 | `run` | `ferros.dev.run` | Write, then Exec (call-and-return) |
 | `beam` | `ferros.dev.beam` | Read |
 | `install` | store path | Write |
@@ -109,11 +111,26 @@ ferros-bridge reboot [normal|fastboot]
 Sends `REBOOT Exec` with a mode byte (`normal`=G#00, `fastboot`/`bootloader`=G#01).
 The device reboots immediately, so no COMPLETE comes back — a USB disconnect mid-send is the expected success signal, reported as "Device is rebooting".
 
+Since 2026-12-11 (built, **not run on a device**) a plain restart is a jump to the hv's kept seed where the hv kept one and the seed started the running kernel; the seed then starts the kernel the vault places (docs/ONE-VAULT.md "A restart is a jump to the seed, as built"). A development kernel is asked first which way it goes (`KERNEL Read [1]`) and its words are printed; the restart is sent whatever it says. `reboot fastboot` is as it was.
+
 ### reload
 ```
-ferros-bridge reload <kernel>
+ferros-bridge reload <kernel.elf | kernel.signed> [--key <secret .key.vsf>] [--pub <public key>]
 ```
-Hot-reloads a kernel into RAM and jumps to it. No storage write, no signature check — dev-loop fast path.
+Send the kernel, store it in the device's vault, restart thru the seed, wait for the device and ask which kernel runs (owner, 2026-12-11). Development builds. Built and host-tested; **not run on a device**.
+
+- The kernel and its key are taken as `kernel` takes them (below); with no `--key` the key is the path in `FERROS_SEED_KEY`.
+- Step 0: `KERNEL Read [1]`. The device answers whether a restart asked for now is a jump to the seed onto its one vault. Where it is not (no one vault, no kept seed, a boot slot written this session, a recovery request waiting), or the kernel does not know the question, `reload` refuses in the device's words, sends nothing and changes nothing, and names `ram-reload` and `kernel`.
+- Steps 1 and 2: `kernel`'s send and store, every check of it.
+- Step 3: `REBOOT Exec`. Step 4: the device's attach, heard from the host's own event, 2^6 s at most.
+- Step 5: `KERNEL Read [2]`, the running kernel's image hash and standing as bytes, held to the kernel sent; then `kernel status`, the host's proof the new kernel waits for.
+- Each step's time is printed. The exit code is 0 only where the seed started the kernel just sent.
+
+### ram-reload
+```
+ferros-bridge ram-reload <kernel>
+```
+What `reload` was until 2026-12-11. Hot-reloads a kernel into RAM and jumps to it. No seed, no storage write, no signature check: the device's next start is the vault's kernel again. Development kernels only.
 
 - Accepts an ELF (runs `llvm-objcopy`/`rust-objcopy -O binary` internally to flatten it) or a raw `.bin`/`.img`.
 - Validates the MZ magic `G#91005A4D` before sending.
@@ -210,8 +227,8 @@ Every command is host→device first (the request), and only then device→host 
 
 ### USB quirks the bridge handles for you
 - **512-byte padding** on send — DWC3 short-packet workaround (see `usb.rs`).
-- **objcopy fallback** — `reload` tries `llvm-objcopy`, then `rust-objcopy`.
-- **Disconnect-as-success** — `reboot`/`reload` treat a recv/transfer error after the trigger as the device doing what it was told.
+- **objcopy fallback** — `ram-reload` tries `llvm-objcopy`, then `rust-objcopy`.
+- **Disconnect-as-success** — `reboot`/`ram-reload` treat a recv/transfer error after the trigger as the device doing what it was told; `reload` goes on to wait for the device's attach.
 
 ## Session clock
 
@@ -236,8 +253,11 @@ aarch64-linux-gnu-objcopy -O binary \
 cargo run -p ferros-bridge -- status      # → VID G#1209 PID G#4665
 cargo run -p ferros-bridge -- diag
 
-# Hot-reload (RAM, no persist) — the inner-loop command
-cargo run -p ferros-bridge -- reload target/aarch64-unknown-none/release/ferros_kernel
+# Send, store in the vault, restart thru the seed, status: the inner-loop command (not run on a device yet)
+cargo run -p ferros-bridge -- reload target/aarch64-unknown-none/release/ferros_kernel --key <secret .key.vsf>
+
+# The straight-into-RAM jump (no persist, no check)
+cargo run -p ferros-bridge -- ram-reload target/aarch64-unknown-none/release/ferros_kernel
 
 # A kernel update as a vault write (not run on a device yet), then restart the device and ask its status
 cargo run -p ferros-bridge -- kernel target/aarch64-unknown-none/release/ferros_kernel --key <secret .key.vsf>

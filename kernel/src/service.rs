@@ -6853,9 +6853,20 @@ pub fn run(mut b: Boot) -> ! {
                 // Exec [signature 64][signer 32]: the flat image RELOAD's Write staged in the slot, which that Write held to its hash, installed into the one vault. Nothing here jumps anywhere: the seed starts the kernel at the next start.
                 // Read: the kernels the vault places; the first answer is the host's proof a development kernel waits for (onevault.rs `host_proved`).
                 // Read [1]: whether a restart asked for now is a jump to the seed onto this vault (onevault.rs `restart_words`), for the host's `reload` to ask before it changes anything; it is no proof.
-                let (status, words) = if cmd.op == ferros_cable::Op::Read && cmd.params.first() == Some(&1) {
+                // Its yes is status 1 and its no 2: a kernel from before this answers any Read with the kernels and 0, which the host then reads as neither.
+                // Read [2]: which kernel runs, typed for a host that compares: [0][its image hash 32][standing 1] (onevault.rs `which_runs`), or [2][words]; it is no proof either.
+                let mut typed: Option<([u8; 32], u8)> = None;
+                let (status, words) = if cmd.op == ferros_cable::Op::Read && cmd.params.first() == Some(&2) {
+                    match crate::onevault::which_runs(&mut store) {
+                        Ok(runs) => {
+                            typed = Some(runs);
+                            (0u8, alloc::string::String::new())
+                        }
+                        Err(why) => (2, alloc::format!("kernel: {why}")),
+                    }
+                } else if cmd.op == ferros_cable::Op::Read && cmd.params.first() == Some(&1) {
                     let (ok, words) = crate::onevault::restart_words(&mut store);
-                    (if ok { 0u8 } else { 2 }, words)
+                    (if ok { 1u8 } else { 2 }, words)
                 } else if cmd.op == ferros_cable::Op::Read {
                     let (ok, words) = crate::onevault::status(&mut store);
                     (if ok { 0u8 } else { 2 }, words)
@@ -6871,6 +6882,10 @@ pub fn run(mut b: Boot) -> ! {
                 };
                 let mut resp = alloc::vec![status];
                 resp.extend_from_slice(words.as_bytes());
+                if let Some((hash, standing)) = typed {
+                    resp.extend_from_slice(&hash);
+                    resp.push(standing);
+                }
                 queue_pt_response(&mut pt_out_data, &resp);
                 }
             } else if cmd.cap == cap_spawn && cmd.op == ferros_cable::Op::Write {

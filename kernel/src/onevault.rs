@@ -290,6 +290,25 @@ pub fn restart_words(store: &mut Option<crate::vault_boot::ShimStore>) -> (bool,
     }
 }
 
+/// Which kernel runs, typed for a host that has to compare (service.rs, development builds: `KERNEL Read [2]`, the last step of `ferros-bridge reload`): this kernel's image hash and where it stands among the kernels the vault places.
+/// The standing's byte: 0 the active one and proven, 1 the active one and unproven, 2 the one before, 3 neither, 4 the vault places none.
+/// It changes nothing and is no proof.
+#[cfg(not(ferros_production))]
+pub fn which_runs(store: &mut Option<crate::vault_boot::ShimStore>) -> Result<([u8; 32], u8), &'static str> {
+    let hash = running_hash().ok_or("this kernel's own image hash was not taken this boot")?;
+    let kernels = crate::process::VAULT.with(|| held(store).map(|vault| vault.kernels().cloned().unwrap_or_default()))?;
+    Ok((
+        hash,
+        match ferros_onevault::standing(&kernels, &hash) {
+            Standing::Active { proven: true } => 0,
+            Standing::Active { proven: false } => 1,
+            Standing::Before => 2,
+            Standing::Neither => 3,
+            Standing::NoKernel => 4,
+        },
+    ))
+}
+
 /// A kernel update (service.rs, development builds): `flat` is the image RELOAD's Write staged and held to its hash, `signature` and `signer` the host's.
 /// Every check is ferros_onevault `install`'s, made before the first block is written; the engine is the store's, under the vault's lock, as for the proof.
 /// The answer: whether it was installed, and the words for the host and the flash log, with the time it took under the lock.

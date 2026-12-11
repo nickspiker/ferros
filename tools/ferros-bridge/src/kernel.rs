@@ -4,8 +4,9 @@
 //! - `kernel <kernel.signed> --pub <public key>` (or `--key`): a package `ferros-mkimg sign-kernel` made, its own signature sent with the public key it is checked under.
 //! - `kernel status`: the kernels the device's vault places, and where its running kernel stands. On a development build the first answer is also the proof the running kernel waits for before it is marked proven.
 //!
+//! - `reload <kernel.elf | kernel.signed> [--key <secret .key.vsf>] [--pub <public key>]`: the three above and the restart between them, in one (docs/ONE-VAULT.md "A restart is a jump to the seed, as built"): ask the device whether a restart is a jump to the seed onto its one vault, send, store, restart, wait for the device, ask which kernel runs, `kernel status`; each step's time said.
+//!
 //! The image goes by RELOAD's Write, which stages it and holds it to its hash; the Exec that follows carries [signature 64][signer 32] and jumps nowhere: the seed starts the kernel at the next start.
-//! The restart thru the seed is the next step and is not here: send, store, then restart the device.
 //! The key is read at the path given, by ferros_kist::secret (the one reader), used for the one signature and wiped; it is never printed and never copied.
 
 use crate::{build_cmd, pt_recv, pt_send, usb};
@@ -84,10 +85,10 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 /// What is sent: the flat image, its signature, and the public key the device checks it under.
-fn prepared(args: &[String]) -> (Vec<u8>, [u8; 64], [u8; 32]) {
+/// `key`: the secret key's path, where one was given.
+fn prepared(args: &[String], key: Option<&str>) -> (Vec<u8>, [u8; 64], [u8; 32]) {
     let path = &args[0];
     let file = std::fs::read(path).unwrap_or_else(|e| fail(format!("{path}: {e}")));
-    let key = flag(args, "--key");
     let (flat, carried) = match package(&file) {
         Some(p) => {
             let (image, signature) = p.unwrap_or_else(|e| fail(format!("{path}: {e}")));
@@ -135,34 +136,93 @@ async fn answer(link: &usb::UsbLink, seconds: u64) -> (u8, String) {
     }
 }
 
-pub async fn run(args: &[String]) {
-    if args.is_empty() {
-        fail("Usage: ferros-bridge kernel <kernel.elf> --key <secret .key.vsf> | kernel <kernel.signed> --pub <public key> | kernel status".into());
+/// `kernel status`: the kernels the device's vault places and where its running kernel stands; whether it answered done.
+async fn status(link: &usb::UsbLink) -> bool {
+    if let Err(e) = pt_send(link, &build_cmd(caps::KERNEL, ferros_cable::Op::Read, &[])).await {
+        fail(format!("status not sent: {e}"));
     }
-    if args[0] == "status" {
-        let link = usb::UsbLink::open().await.unwrap_or_else(|e| fail(e));
-        if let Err(e) = pt_send(&link, &build_cmd(caps::KERNEL, ferros_cable::Op::Read, &[])).await {
-            fail(format!("status not sent: {e}"));
+    let (status, words) = answer(link, 15).await;
+    println!("{words}");
+    status == 0
+}
+
+/// Whether a restart asked of the device now is a jump to the seed onto its one vault (`KERNEL Read [1]`, ferros_kernel onevault.rs `restart_words`), and the device's words.
+/// Some(true) yes, Some(false) no; None where the answer is neither: a kernel from before the question (it answers any Read with the kernels), or a production build (`closed`).
+/// The device changes nothing for it, and it is no proof.
+pub async fn thru_seed(link: &usb::UsbLink, seconds: u64) -> Result<(Option<bool>, String), String> {
+    pt_send(link, &build_cmd(caps::KERNEL, ferros_cable::Op::Read, &[1])).await.map_err(|e| format!("the question was not sent: {e}"))?;
+    match tokio::time::timeout(std::time::Duration::from_secs(seconds), pt_recv(link)).await {
+        Ok(Ok(resp)) if !resp.is_empty() => Ok((thru_seed_of(resp[0]), String::from_utf8_lossy(&resp[1..]).into_owned())),
+        Ok(Ok(_)) => Err("the device answered nothing".into()),
+        Ok(Err(e)) => Err(format!("no answer: {e}")),
+        Err(_) => Err(format!("no answer in A#{seconds} s")),
+    }
+}
+
+/// The status byte of `KERNEL Read [1]`: 1 yes, 2 no, anything else not an answer to the question.
+fn thru_seed_of(status: u8) -> Option<bool> {
+    match status {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// What `KERNEL Read [2]` says ([0][the running kernel's image hash 32][standing 1], or [2][words]) against the kernel that was sent: Ok where the seed started it.
+fn verdict(sent: &[u8; 32], resp: &[u8]) -> Result<&'static str, String> {
+    // WHY: the answer is the device's. PROOF: one of another length indexed as below would panic or be read as a hash it is not.
+    if resp.len() != 34 || resp[0] != 0 {
+        // WHY: an empty answer has no status byte to skip.
+        let words = if resp.is_empty() { String::new() } else { String::from_utf8_lossy(&resp[1..]).into_owned() };
+        return Err(format!("the device did not say which kernel runs: {words}"));
+    }
+    let (runs, standing) = (&resp[1..33], resp[33]);
+    match (runs == sent, standing) {
+        (true, 0) => Ok("the seed started the kernel just sent, and it is marked proven"),
+        (true, 1) => Ok("the seed started the kernel just sent; it is unproven until its boot's own proofs are in, and `kernel status` says when"),
+        (true, _) => Err("the kernel just sent runs, and the vault does not place it as its active kernel: something other than the seed started it, or the vault changed under it".into()),
+        (false, 2) => Err(format!("the device runs the kernel before ({}): the seed passed the kernel just sent over (it had been tried once already, or it failed the seed's check); `diag boot` and the flash log have the seed's line", hex(&runs[..8]))),
+        (false, _) => Err(format!("the device runs another kernel ({}), not one the seed started from this vault's active entry: the restart did not go thru the seed", hex(&runs[..8]))),
+    }
+}
+
+/// The device after its restart: the link, once the host has seen it attach again.
+/// `watch` was begun before the restart was asked, so the attach is not missed; it is the host's own event, nothing is asked of the bus in a loop.
+async fn returned(mut watch: nusb::hotplug::HotplugWatch, seconds: u64) -> Result<usb::UsbLink, String> {
+    use futures_core::Stream;
+    let attached = async {
+        loop {
+            let event = std::future::poll_fn(|cx| std::pin::Pin::new(&mut watch).poll_next(cx)).await;
+            let Some(nusb::hotplug::HotplugEvent::Connected(device)) = event else { continue };
+            if (device.vendor_id(), device.product_id()) != (0x1209, 0x4665) {
+                continue;
+            }
+            // WHY more than one try: the host's event comes before udev has set the node's owner, and an open in between is refused. A real deadline: 2^5 tries 2^6 ms apart, 2 s, then the next attach is waited for.
+            for _ in 0..1 << 5 {
+                if let Ok(link) = usb::UsbLink::open().await {
+                    return link;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1 << 6)).await;
+            }
         }
-        let (status, words) = answer(&link, 15).await;
-        println!("{words}");
-        std::process::exit(if status == 0 { 0 } else { 1 });
-    }
-    let (flat, signature, signer) = prepared(args);
-    // The staging slot takes a kernel by its ARM64 image header, as `reload` checks before it sends.
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), attached).await.map_err(|_| format!("the device did not attach again in A#{seconds} s"))
+}
+
+/// The image sent and staged (RELOAD's Write), then stored (KERNEL's Exec): the device's words, and whether it answered done.
+async fn send_and_store(link: &usb::UsbLink, flat: &[u8], signature: &[u8; 64], signer: &[u8; 32]) -> bool {
+    // The staging slot takes a kernel by its ARM64 image header, as `ram-reload` checks before it sends.
     if flat.len() < 0x1000 || flat[..4] != [0x4D, 0x5A, 0x00, 0x91] {
         fail("the flat image does not begin with the ARM64 image header the device's staging slot asks for".into());
     }
-    let link = usb::UsbLink::open().await.unwrap_or_else(|e| fail(e));
-
     // Send: RELOAD's Write stages the image and holds it to its hash; the answer is the bytes staged.
     let sent = std::time::Instant::now();
-    match pt_send(&link, &build_cmd(caps::RELOAD, ferros_cable::Op::Write, &flat)).await {
+    match pt_send(link, &build_cmd(caps::RELOAD, ferros_cable::Op::Write, flat)).await {
         Ok(complete) if complete.success => {}
         Ok(_) => fail("the device refused the image".into()),
         Err(e) => fail(format!("the image was not sent: {e}")),
     }
-    let staged = match tokio::time::timeout(std::time::Duration::from_secs(15), pt_recv(&link)).await {
+    let staged = match tokio::time::timeout(std::time::Duration::from_secs(15), pt_recv(link)).await {
         Ok(Ok(resp)) if resp.len() >= 4 => u32::from_le_bytes(resp[..4].try_into().unwrap()) as usize,
         Ok(Ok(_)) => fail("the device's answer to the image is not a staged size".into()),
         Ok(Err(e)) => fail(format!("no staged size: {e}")),
@@ -175,19 +235,98 @@ pub async fn run(args: &[String]) {
 
     // Store: the Exec carries the signature and the signer; the device checks, then writes its vault.
     let mut params = Vec::with_capacity(96);
-    params.extend_from_slice(&signature);
-    params.extend_from_slice(&signer);
+    params.extend_from_slice(signature);
+    params.extend_from_slice(signer);
     let asked = std::time::Instant::now();
-    if let Err(e) = pt_send(&link, &build_cmd(caps::KERNEL, ferros_cable::Op::Exec, &params)).await {
+    if let Err(e) = pt_send(link, &build_cmd(caps::KERNEL, ferros_cable::Op::Exec, &params)).await {
         fail(format!("the install was not sent: {e}"));
     }
-    let (status, words) = answer(&link, 30).await;
+    let (status, words) = answer(link, 30).await;
     println!("{words}");
-    eprintln!("answered in A#{} ms", asked.elapsed().as_millis());
-    if status != 0 {
+    eprintln!("stored: answered in A#{} ms", asked.elapsed().as_millis());
+    status == 0
+}
+
+pub async fn run(args: &[String]) {
+    if args.is_empty() {
+        fail("Usage: ferros-bridge kernel <kernel.elf> --key <secret .key.vsf> | kernel <kernel.signed> --pub <public key> | kernel status".into());
+    }
+    if args[0] == "status" {
+        let link = usb::UsbLink::open().await.unwrap_or_else(|e| fail(e));
+        std::process::exit(if status(&link).await { 0 } else { 1 });
+    }
+    let (flat, signature, signer) = prepared(args, flag(args, "--key"));
+    let link = usb::UsbLink::open().await.unwrap_or_else(|e| fail(e));
+    if !send_and_store(&link, &flat, &signature, &signer).await {
         std::process::exit(1);
     }
-    println!("Restart the device to start it: the seed starts it once, and `ferros-bridge kernel status` to the new kernel is the answer it waits for before it marks itself proven.");
+    println!("Restart the device to start it (`ferros-bridge reboot`; `ferros-bridge reload` does all of this in one): the seed starts it once, and `ferros-bridge kernel status` to the new kernel is the answer it waits for before it marks itself proven.");
+}
+
+/// How long `reload` waits for the device to attach again after the restart: 2^6 s.
+/// The restart thru the seed is about 1.3 s to the kernel's first watchdog feed and some seconds more to its USB; a watchdog reset and a cold boot thru the bootloader, where the jump failed, is inside it too.
+const RETURN_SECONDS: u64 = 1 << 6;
+
+/// `reload <kernel.elf | kernel.signed> [--key <secret .key.vsf>] [--pub <public key>]`: send the kernel, store it in the device's vault, restart thru the seed, and hear the new kernel answer (owner, 2026-12-11).
+/// The key is `--key`'s path, else the path in FERROS_SEED_KEY (the key tools/husky-hv.sh signs the seed with, which is the key whose kernels that seed starts).
+/// Nothing is sent before the device has said a restart is a jump to the seed onto its one vault: a device that says no is left as it was.
+pub async fn reload(args: &[String]) {
+    if args.is_empty() {
+        fail("Usage: ferros-bridge reload <kernel.elf | kernel.signed> [--key <secret .key.vsf>] [--pub <public key>]  (no --key: the path in FERROS_SEED_KEY)".into());
+    }
+    let from_env = std::env::var("FERROS_SEED_KEY").ok();
+    // A package with its public key given needs no secret key, so the environment's is not read for one.
+    let key = flag(args, "--key").or(if flag(args, "--pub").is_some() { None } else { from_env.as_deref() });
+    let (flat, signature, signer) = prepared(args, key);
+    let hash = *blake3::hash(&flat).as_bytes();
+    let started = std::time::Instant::now();
+    let link = usb::UsbLink::open().await.unwrap_or_else(|e| fail(e));
+
+    // 0: the question. Nothing has been sent or written before it.
+    let step = std::time::Instant::now();
+    let older = "Nothing was sent and nothing on the device was changed. The older commands: `ferros-bridge ram-reload <kernel>` starts a kernel straight from RAM, verified by nothing and stored nowhere (development); `ferros-bridge kernel <kernel> --key <key>` stores it in the vault for the next start, where the device has a one vault.";
+    match thru_seed(&link, 15).await.unwrap_or_else(|e| fail(format!("reload: {e}\n{older}"))) {
+        (Some(true), words) => eprintln!("0 asked in A#{} ms: {words}", step.elapsed().as_millis()),
+        (Some(false), words) => fail(format!("reload refused: {words}\n{older}")),
+        (None, words) => fail(format!("reload refused: this kernel does not answer whether a restart goes thru the seed (a kernel from before 2026-12-11, or a production build). It said: {words}\n{older}")),
+    }
+
+    // 1 and 2: send and store.
+    let step = std::time::Instant::now();
+    if !send_and_store(&link, &flat, &signature, &signer).await {
+        fail("reload: the kernel was not stored; the device was not restarted and runs the kernel it ran".into());
+    }
+    eprintln!("1, 2 sent and stored in A#{} ms", step.elapsed().as_millis());
+
+    // 3: the restart. The watch is begun first, so the attach that follows is not missed.
+    let watch = nusb::watch_devices().unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the device not restarted: the host gives no attach events ({e}); `ferros-bridge reboot`, then `ferros-bridge kernel status`")));
+    let step = std::time::Instant::now();
+    // The device restarts as it takes the command, so the transfer's own end is often never heard.
+    let _ = pt_send(&link, &build_cmd(caps::REBOOT, ferros_cable::Op::Exec, &[0])).await;
+    drop(link);
+    eprintln!("3 restart asked");
+
+    // 4: the device again.
+    let link = returned(watch, RETURN_SECONDS).await.unwrap_or_else(|e| fail(format!("reload: the kernel is stored and the restart was asked, and {e}. A panel in fastboot means the seed halted and the hv's gate sent that boot there (docs/SEED.md, the halt words): the vault still holds the kernel before, and the next kernel's `diag boot` has the seed's stage word.")));
+    eprintln!("4 the device attached again A#{} ms after the restart was asked", step.elapsed().as_millis());
+
+    // 5: which kernel runs, typed, then the status, which is also the host's proof the new kernel waits for.
+    let step = std::time::Instant::now();
+    if let Err(e) = pt_send(&link, &build_cmd(caps::KERNEL, ferros_cable::Op::Read, &[2])).await {
+        fail(format!("reload: the question was not sent: {e}"));
+    }
+    let runs = match tokio::time::timeout(std::time::Duration::from_secs(15), pt_recv(&link)).await {
+        Ok(Ok(resp)) => verdict(&hash, &resp),
+        Ok(Err(e)) => Err(format!("no answer to which kernel runs: {e}")),
+        Err(_) => Err("no answer to which kernel runs in A#15 s".into()),
+    };
+    let answered = status(&link).await;
+    eprintln!("5 asked in A#{} ms; the whole reload A#{} ms", step.elapsed().as_millis(), started.elapsed().as_millis());
+    match runs {
+        Ok(words) if answered => println!("reload: {words}"),
+        Ok(words) => fail(format!("reload: {words}; and `kernel status` was refused (above)")),
+        Err(e) => fail(format!("reload: NOT the kernel just sent: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +390,32 @@ mod tests {
         assert!(!signed(ferros_seedcore::SEED_LABEL, &signer, &hash, &signature));
         use ed25519_dalek::Verifier;
         assert!(ed25519_dalek::VerifyingKey::from_bytes(&signer).unwrap().verify(&hash, &ed25519_dalek::Signature::from_bytes(&signature)).is_err());
+    }
+
+    /// `reload`'s last step: only the sent kernel as the vault's active one is a yes, and each other answer says what runs.
+    #[test]
+    fn the_running_kernel_is_held_to_the_one_sent() {
+        let sent = [0x11u8; 32];
+        let answer = |hash: [u8; 32], standing: u8| [&[0u8][..], &hash, &[standing]].concat();
+        assert!(verdict(&sent, &answer(sent, 0)).unwrap().contains("proven"));
+        assert!(verdict(&sent, &answer(sent, 1)).unwrap().contains("unproven"));
+        assert!(verdict(&sent, &answer(sent, 3)).is_err());
+        let before = verdict(&sent, &answer([0x22; 32], 2)).unwrap_err();
+        assert!(before.contains("2222222222222222") && before.contains("passed"));
+        assert!(verdict(&sent, &answer([0x22; 32], 0)).unwrap_err().contains("did not go thru the seed"));
+        // A refusal in words, an answer of another length and no answer at all are none of them a yes.
+        assert!(verdict(&sent, b"\x02kernel: no hash").unwrap_err().contains("kernel: no hash"));
+        assert!(verdict(&sent, &answer(sent, 0)[..33]).is_err());
+        assert!(verdict(&sent, &[]).is_err());
+    }
+
+    /// The restart question's status: 1 yes, 2 no; a kernel from before it (0 with the kernels) and a production build's `closed` are neither.
+    #[test]
+    fn the_restart_question_has_its_own_yes() {
+        assert_eq!(thru_seed_of(1), Some(true));
+        assert_eq!(thru_seed_of(2), Some(false));
+        assert_eq!(thru_seed_of(0), None);
+        assert_eq!(thru_seed_of(b'c'), None);
     }
 
     /// A built kernel's flat image here is the one `ferros-mkimg flat` writes for the same ELF.

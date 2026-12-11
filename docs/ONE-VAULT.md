@@ -66,7 +66,7 @@ What follows the specs already: manifestus is the engine (VAULT.md "Engine Migra
     Built 2026-12-11, not run on a device (SEED.md "Packed in the hv's gate"): tools/husky-hv.sh packs the signed seed, the gate starts it unchanged, a seed's halt sends the next boot to fastboot, and tools/husky-cold.sh writes both slots in its one order after asking that the vault holds an active, proven kernel.
   - A seed update writes one slot, verifies it, then the other (decision 9). A kernel update is a vault write.
   - A restart is a jump to the seed (decision 9).
-    Not built. What is in place for it: the seed cuts the flash's power first where it finds it on (SEED.md "The flash found powered"), and an hv built with `FERROS_HV_CORE=1` keeps the seed as the image a restart enters. What is missing: the kernel's watchdog window is 1 s and the seed takes 0.88 s, so the hand-over must give the watchdogs the long window or the seed must feed them (SEED.md "Packed in the hv's gate").
+    Built 2026-12-11, not run on a device ("A restart is a jump to the seed, as built", below): the hv keeps the seed on every build, the kernel's restart jumps to it with the watchdogs given 2^12 ticks first, and `ferros-bridge reload` is send, store, restart thru the seed.
 
 ### RING.md "DISCARD Strategy" and "Wear Distribution"
 
@@ -343,6 +343,109 @@ The choices made, each the smallest that fits, **for the owner to confirm**:
 3. **`.signed` packages carry no public key**, so the bridge asks for one (`--pub`) or for the secret key's path.
 4. **The host's proof is per boot and held in RAM**: a kernel that was not asked before it restarts is passed over by the seed at its second start.
 
+## A restart is a jump to the seed, as built (2026-12-11)
+
+Decision 9's other half, on husky under the hv's gate: **built and host-checked, run on no device.** The owner, 2026-12-11: a restart is a jump to the seed, which verifies the kernel from the vault every time; `reload` becomes send the kernel, store it in the vault, restart thru the seed; the straight-into-RAM jump stays under another name for development.
+
+### Every way a running kernel restarts
+
+| The way | Before | Now |
+|---|---|---|
+| Power + volume up (restart.rs `restart`) | the hv's kept image where the hv kept one (only `FERROS_HV_CORE` builds, and then a kernel), else the kernel's own kept copy, else the bootloader | the same order; the hv keeps on every build and what it keeps is the seed |
+| The cable's `reboot` and a fleet session's restart (restart.rs `asked`) | the kernel's own kept copy under its conditions, else the bootloader; never the hv's kept image | the hv's kept seed first (`seed_refusal`), then the kernel's own kept copy under its own conditions, then the bootloader |
+| `reload` (RELOAD's Exec) | the staged kernel started straight from RAM | unchanged in the kernel; the bridge calls it `ram-reload`, and `reload` is the cable's restart after a `kernel` install |
+| `reboot fastboot`, recovery, the choice of Android, the restart into a written boot slot, a failed proof | the bootloader | the bootloader, unchanged |
+| A panic, a fault, the watchdog, the killswitch | a reset, or the power cut | unchanged |
+| A process's restart | no kernel restart | unchanged |
+
+### What tells the kernel the kept image is a seed
+
+- **The hv keeps the packed image on every build** (hv/src/main.rs, the gate's ferros path). It was `FERROS_HV_CORE` builds alone. That flag is the hv's own core (an A510 taken from Android, the keys routed to it, the chords under Android, the jump from Android), which is still off by default and untouched; on the gate's path to ferros its one effect was this keep, three copies into the hv's own reservation and one record.
+- **The record's magic is "FERROSK1"** (it was "FERROSKP"): an hv that writes it writes or zeroes the record at every boot to ferros, so a record an older `FERROS_HV_CORE` build left in DRAM is not taken for this boot's. A kernel under an hv from before finds no record and restarts as it did with no hv.
+- **The seed's stage word** (the report page, G#FD60_0878) is read by the kernel at its entry with the MMU off, all sixteen words of the block (platform.rs `seed_report_read`); the kernel writes nothing there. The kept image is a seed only where the word reads G#5EED_0006 whole, the value the seed writes last before it jumps to a kernel (`seed_started`).
+- **The gate sets bit A#33 of that word as it starts the packed image** (hv/src/gate.rs `start_ferros`), which a seed's first write clears. A word a seed left in DRAM on an earlier boot, under a gate that then started a kernel directly, reads with the bit and is not taken.
+- A kernel started by `ram-reload` from a kernel the seed started still reads G#5EED_0006, rightly: the hv's kept image is still that seed.
+
+### The hand-over
+
+restart.rs `restart_from`, the path the chord's restart thru the hv's kept image has always taken, with one change for a seed.
+
+- **The watchdog.** The kernel's window is 750 ticks of 1.333 ms, 1 s (platform.rs `WDT_COUNT`); the seed runs about 0.88 s and feeds nothing. Before the stub the kernel writes 2^12 ticks, 5.46 s, to both cluster watchdogs' counters once (`handover_stamp_seed`, `SEED_WDT_COUNT`); WTCON is not touched, so the watchdog stays armed and a seed or a kernel that hangs is reset by it.
+  - The sum, from the last feed to the new kernel's first: 0.08 s of hand-over after the feed (caches off, the copies, the stub), 0.88 s of seed (0.82 of it the kernel's read and check), 0.016 s of the kernel's own cut of the flash's rail, 0.32 s to its first feed: **1.30 s**.
+  - A fall back to the kernel before reads a second kernel: 2.12 s.
+  - 5.46 s is 2.5 times the worst and 4.2 times the plain case. The counter holds 2^16 ticks, 87 s, so a bigger kernel has room; the seed's read grows with the kernel's size and this count must be looked at again when it does.
+  - The hv's jump from Android arms the same count (hv/src/main.rs `JUMP_WDT_COUNT`, 750 before), as its kept image is the seed too.
+- **What the seed is entered with**, checked against what it assumes (SEED.md "Entry"), nothing else changed:
+  - EL2, HCR_EL2 as the bootloader left it (E2H clear), the MMU and the data cache off, the kernel's window cleaned first (cachemap.rs `off_for_handover`). The seed builds its own map only from exactly this state.
+  - Interrupts: the kernel masks IRQs before the stub and the seed's first instructions mask all four.
+  - x0: the hv's kept device tree (the bootloader's, its initrd range pointed at G#8004_0000), with the bootconfig copied back there, below the load address, where the seed writes nothing.
+  - The image: the hv's kept copy of the packed seed, 131,072 signed bytes, copied by the stub to G#8008_0000; the seed then copies itself to G#8408_0000 as from a bootloader.
+  - The report block: the seed's alone, never written by the kernel, so the seed's words are its own.
+  - The S2MPU: the kernel denies hsi1, hsi2 and misc before the stub; the seed writes its own fence for hsi2 over that, as it does over the hv's deny-all at a cold boot.
+  - The flash's rail is left on, so the seed takes its "found powered" path and cuts it for 1/64 s before the link (stage G#27 in its timeline in place of G#23).
+  - Nothing acknowledged is unflushed: every vault commit and every flash log block flushes the device's cache before it returns, and the restart runs on the service loop, between calls. No sync was added.
+  - The gate's mark is rewritten with answer 7, and the hand-over stamp says kind `S`, so the new kernel takes the path a jump takes (the flash brought up whole again, the display's whole modeset) and says "restart thru the seed" (platform.rs `entered`).
+- **Not adopted: the seed's link.** A cold boot thru the seed hands the kernel a live link, which it adopts. A restart thru the seed is a jump by the gate's mark, and the kernel cuts the rail and brings the link up again: about 65 ms (1/64 s of cut, 4 ms of settle, the link's bring-up), to be measured. Left as it is in this slice.
+
+### What the kernel says
+
+- At every boot, one line in the flash log: "boot: <which way this kernel was entered>; seed: <stage word, each stage's milliseconds from the seed's first, the flash found powered or off, the time from its last stage to this kernel's read>", or why no seed started this kernel. The same two lines end `diag boot`.
+- "restart: <who>: thru the seed: a jump to the hv's kept seed ..." before the hand-over, and at the next boot "restart: this boot is a restart thru the seed: A#n us from the hand-over's stamp ..." against the count.
+- Where a restart goes thru the bootloader the line says why there was no jump to the seed and why not the kernel's own kept copy.
+
+### The bridge
+
+- `ferros-bridge reload <kernel.elf | kernel.signed> [--key <secret .key.vsf>] [--pub <public key>]` (no `--key`: the path in `FERROS_SEED_KEY`). In order, each step's time printed:
+  0. `KERNEL Read [1]`: the device says whether a restart asked for now is a jump to the seed onto its one vault (status 1 yes, 2 no with the reason). A no, a kernel from before the question, or a production build: refused in words, nothing sent, nothing changed, the older commands named.
+  1. The image sent and staged (RELOAD's Write).
+  2. Stored (KERNEL's Exec, the `kernel` verb's path and every check of it).
+  3. The restart asked (REBOOT's Exec).
+  4. The device attached again (the host's attach event, begun before step 3; 2^6 s at most).
+  5. `KERNEL Read [2]`: the running kernel's image hash and standing, typed, held to the kernel sent; then `kernel status`, which is also the host's proof the new kernel waits for.
+- `ferros-bridge ram-reload <kernel>`: what `reload` was. Development kernels only; a production kernel has no such door.
+- `ferros-bridge reboot`: the device is asked which way it goes and its words are printed, then the restart is sent whatever it says. `reboot fastboot`, `diag android` and `diag "android here"` are as they were.
+
+### Host-checked
+
+- ferros-bridge's tests (22 passing): the typed answer held to the kernel sent (the sent kernel as the active one is the only yes; the kernel before, another kernel, a refusal in words, a short answer and none are each a no in their own words), and the restart question's own status.
+- Built: the kernel (release) for development and `FERROS_PRODUCTION`, the hv plain and with `FERROS_HV_CORE=1 FERROS_HV_UFS=1`, the seed, the bridge.
+- **No jump to the seed from a running kernel has been made.** The watchdog's sum is from the seed's measured stages and the kernel's measured boot, not from a measured restart.
+
+### To be run on a device, in order
+
+A development Pro whose slots hold the seed's gate (built by tools/husky-hv.sh after 2026-12-11, so the hv keeps the seed and the gate sets its bit) and whose vault holds an active, proven kernel built after this.
+
+0. `ferros-bridge diag boot`: the last two lines. Expect "entered cold: the bootloader, the hv's gate, then the seed" and the seed's timeline ending in G#5EED_0006. Stop if the stage word is anything else: the kernel will not jump to the seed, and says why.
+1. `ferros-bridge kernel status`: "active kernel ... proven", "this kernel (...) is the active one, proven".
+2. `ferros-bridge reboot`: it prints "restart: thru the seed: ...". The device comes back with no bootloader screen. `ferros-bridge diag boot` then says "entered by a restart thru the seed: ..." and a new timeline with G#27 in it (the flash found powered); `diag log` has "restart: this boot is a restart thru the seed: A#n us ... against a count of A#4096 ticks". **Stop if the device came back thru the bootloader** (the bootloader's screen, about 40 s): the watchdog ended the jump; the stage word and the pstore line say where.
+3. The same by power + volume up.
+4. `ferros-bridge reload <new kernel> --key <key>`: steps 0 to 5 with their times; expect "the seed started the kernel just sent; it is unproven ..." and, from `kernel status`, "this answer was the proof it waited for" or "... when the boot's own proofs are in".
+5. `ferros-bridge kernel status` again: "proven".
+6. **The fall back.** `ferros-bridge kernel <another kernel> --key <key>` (stored, not restarted), then power + volume up twice without asking `kernel status` in between. The first restart starts the new kernel (the seed's line "marked tried"); it is not asked, so it stays unproven. The second: the seed's line "a boot before this one tried kernel", and `kernel status` says "this kernel (...) is the one before". This is the path that reads two kernels inside the 5.46 s.
+7. `ferros-bridge ram-reload <kernel>`, then `ferros-bridge reboot`: the restart is still thru the seed and starts the vault's kernel, not the one from RAM.
+8. `ferros-bridge reboot fastboot`: fastboot, as before.
+
+Stop and keep the device as it is where: a restart ends in fastboot with no word asked (the seed halted: G#5EED_00F1, F2, F3 or FF in the stage word, and the gate sent that boot there once); the bootloader's screen appears after a plain restart; `kernel status` names a kernel that was neither sent nor the one before.
+
+### What can go wrong, and what holds it
+
+- **The seed or the new kernel hangs after the jump:** the watchdog, armed throughout, resets in at most 5.46 s; the bootloader starts the slot's gate and seed from the flash. Nothing was written by the restart.
+- **The seed finds no kernel it may start** (both tried, or neither signed): it halts with F3, the watchdog resets, the gate sends that one boot to fastboot, and the boot after starts the seed again. The vault is not written by any of this but for the try-once mark.
+- **The seed's copy lies inside the kernel's old framebuffer** (G#8408_0000, in G#8400_0000 to G#8600_0000). The kernel stops every process and denies the bus masters before the stub; a write that still landed there would corrupt the running seed. The seed's self-check covers the copy before it trusts it (F1), and its vectors say G#5EED_DEAD on a fault; both end in the watchdog's reset.
+- **A kernel bigger than today's** lengthens the seed's read: the count is 5.46 s against 2.12 s worst today.
+- **The install is cut by power:** the engine's own guarantee, host-tested: the old kernel or the new, whole.
+- **A vault that cannot be read after a restart:** the restart itself writes nothing to the flash; the seed writes only the root entry's mark. The rail is cut and the link brought up whole by the seed, as at a cold boot with the rail found on.
+
+### The choices made, for the owner to confirm
+
+0. **2^12 ticks, by one write before the stub**, in place of the seed feeding the watchdogs. The seed is unchanged. A seed that feeds would bound each stage on its own.
+1. **The hv's jump from Android arms 2^12 ticks too**, where the owner's 2026-11-05 tuning had brought it to 750.
+2. **The cable's and the fleet's restart still go thru the bootloader** where a boot slot was written or switched this session or a recovery request waits, as the kernel's own kept copy does. The chord's restart checks neither, as before.
+3. **"FERROSK1":** an hv built before today keeps nothing a kernel built after today takes. akita's hv must be rebuilt with its kernel, or its chord restart goes thru the bootloader.
+4. **A production hv's gate answers 7**, the kernel's own answer for a restart. A kernel started cold by such a gate takes the jumped path; the hand-over stamp tells the two apart in the words only. Not changed here.
+5. **No sync before the jump:** nothing acknowledged is unflushed, and a shutdown step in the restart is what the killswitch rule refuses.
+6. **CLAUDE.md's build lines** still give `ferros-bridge -- reload <kernel>` with no key; with `FERROS_SEED_KEY` set it is the new reload, without it the bridge asks for a key.
+
 ## The engine's lazy migrating open and extents in the tract, as built (2026-12-10)
 
 Built in manifestus and host-tested there; **ferros does not use either yet** (the vault process still opens the host profile and keeps its clips in the area beside the vault, payloads/vault `CLIPS_AREA`), and neither has run on a device.
@@ -377,6 +480,7 @@ What the decisions above do not settle and the specs do not say. Nothing below i
 13. **A kernel rollback floor** kept in the spine, which the seed would refuse to go below (FLASHER.md "(c)" lists it as needed; not among the decisions).
 14. **Who writes the first genesis** (the install tool or door, or a kernel a development gate carries), since the seed can start only a kernel that is already in a vault.
 15. **Where a restart finds the seed to jump to** (a copy kept in RAM from the boot, or read again from the boot slot), and what becomes of the kernel's own kept copy (BOOT.md, d482c79a).
+    Under an hv it is the hv's kept copy ("A restart is a jump to the seed, as built"). On a bare production boot, where the slot's image is the seed alone and there is no hv, nothing keeps the seed yet: the kernel's own kept copy would have to become a kept seed. Open.
 16. **Whether the kernel adopts the UFS link the seed brought up** or brings it up again.
 17. **The seed's heap as built** (64 KiB, for the vsf crate's parsers) against "no allocator": the seed reads root and spine entries, which are VSF documents.
 18. **A device with a second medium (an SD card):** its layout under the two-halves design is not specified; no such target exists.

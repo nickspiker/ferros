@@ -23,7 +23,7 @@
 #   tools/husky-cold.sh --boot <img> sign the image if it is not signed yet and start it from RAM (`fastboot boot`): nothing is written to the device. For a first trial of a seed's gate, and for a rescue gate.
 #   tools/husky-cold.sh --android    leave ferros for Android once, by the gate's own door (`bridge diag android`), no slot switch
 #   tools/husky-cold.sh --read       last ferros report, from Android's dmesg
-# Iterate without reflashing: `ferros-bridge reload target/aarch64-unknown-none/release/ferros_kernel.bin` (objcopy'd flat image).
+# Iterate without reflashing: `ferros-bridge reload target/aarch64-unknown-none/release/ferros_kernel --key <ferros key>` (sent, stored in the vault, restarted thru the seed; built, not run on a device), or `ferros-bridge ram-reload <the same ELF or its flat .bin>` for the straight-into-RAM jump that stores nothing.
 set -euo pipefail
 # Only husky: every fastboot and adb call goes to it, and fastboot refuses a phone that is not (tools/lib/devices.sh).
 . /mnt/Harbor/Code/ferros/tools/lib/devices.sh
