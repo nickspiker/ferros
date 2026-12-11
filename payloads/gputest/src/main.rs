@@ -1437,7 +1437,9 @@ const D_LINEAR: u32 = 4;
 const D_NEAREST: u32 = 5;
 const D_REPEAT: u32 = 6;
 const D_CORNERS: u32 = 7;
-const D_COUNT: usize = 8;
+/// A puck's square as a texture: the table's last descriptor.
+const D_SQUARE: u32 = 15;
+const D_COUNT: usize = 16;
 const D_PAST: u32 = 500;
 /// The gradient's side, and the four-channel texture's.
 const GRADIENT: u32 = 1 << 6;
@@ -1658,28 +1660,34 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     // It differed from those three ways at once: its descriptor was index 7 where theirs are 0 to 2, its plane's rows were 16 bytes where theirs are 64 or 128, and its plane 32 bytes in all where theirs are 64 or more.
     // So one place of it thru each: descriptor 7 or 3, rows of 16 or of 64 bytes, and descriptor 7 over the four-channel texture's own plane, which says whether index 7 reads at all.
     // The place is 32/256 right of and 64/256 below texel (0, 0)'s centre: the model's weights there are 168, 24, 56 and 8 of 256.
-    let at_corners64 = at_corners + (4 << 10);
-    for t in 0..4usize {
-        for c in 0..4 {
-            w16(at_corners64 + 64 * (t >> 1) + 8 * (t & 1) + 2 * c, if c == t { 65535 } else { 0 });
+    // The same four texels with other distances from a row to the next. On the Pro (2026-12-11, run 3) rows of 16 bytes, the texture's own two texels and nothing more, read 0 in every channel thru either descriptor, and rows of 64 read the model's weights thru both: so it is the row's length, and the lengths here tell a least length from a multiple (32 is neither 64 nor a multiple of it, 80 is past 64 and no multiple, 128 is a multiple).
+    let corner_rows = [16usize, 64, 32, 80, 128];
+    let corner_plane = |rows: usize| match rows {
+        16 => 3,
+        64 => 5,
+        32 => 7,
+        80 => 8,
+        _ => 9,
+    };
+    for (n, &rows) in corner_rows.iter().enumerate().skip(1) {
+        let at = at_corners + ((3 + n) << 10);
+        for t in 0..4usize {
+            for c in 0..4 {
+                w16(at + rows * (t >> 1) + 8 * (t & 1) + 2 * c, if c == t { 65535 } else { 0 });
+            }
         }
+        words(plane_at(corner_plane(rows)), &Plane { format: Format::Rgba16, width: 2, height: 2, row_bytes: rows as u32, texels: va(at) }.words());
     }
-    let wide = Plane { format: Format::Rgba16, width: 2, height: 2, row_bytes: 64, texels: va(at_corners64) };
-    words(plane_at(5), &wide.words());
-    let corners = |rows64: bool| Texture { plane: va(plane_at(if rows64 { 5 } else { 3 })), ..texture(3) };
+    let corners = |rows: usize| Texture { plane: va(plane_at(corner_plane(rows))), ..texture(3) };
     let probe_at = (2048 + 16 * 32, 2048 + 16 * 64);
     let want = [168u32, 24, 56, 8];
     let mut chosen = None;
-    for (name, desc, t) in [
-        ("descriptor A#7, rows of A#16 bytes", D_CORNERS, corners(false)),
-        ("descriptor A#7, rows of A#64 bytes", D_CORNERS, corners(true)),
-        ("descriptor A#3, rows of A#16 bytes", D_BROKEN, corners(false)),
-        ("descriptor A#3, rows of A#64 bytes", D_BROKEN, corners(true)),
-    ] {
+    for (desc, rows) in [(D_CORNERS, 16usize), (D_CORNERS, 64), (D_BROKEN, 16), (D_BROKEN, 64), (D_CORNERS, 32), (D_CORNERS, 80), (D_CORNERS, 128)] {
+        let t = corners(rows);
         words(desc_at(desc), &t.words());
         let d = job(&mut q, k4, 4, 1, (0, 0), probe_at, 1., tex_handle(0, desc, 0, D_LINEAR), Some(srt));
         let got: [u32; 4] = core::array::from_fn(|c| (out(0, c, 4) * 256. + 0.5) as u32);
-        say!(grants, "gputest sampler: the corners thru {name}: status A#{}; weights A#{} A#{} A#{} A#{} of A#256 (the model's A#168 A#24 A#56 A#8), the first one's bits G#{:08X}\n", d.status, got[0], got[1], got[2], got[3], out(0, 0, 4).to_bits());
+        say!(grants, "gputest sampler: the corners thru descriptor A#{desc}, rows of A#{rows} bytes: status A#{}; weights A#{} A#{} A#{} A#{} of A#256 (the model's A#168 A#24 A#56 A#8), the first one's bits G#{:08X}\n", d.status, got[0], got[1], got[2], got[3], out(0, 0, 4).to_bits());
         if got == want && chosen.is_none() {
             chosen = Some((desc, t));
         }
@@ -1689,6 +1697,36 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     let m = tex::linear(tex::fixed(probe_at.0, false), tex::fixed(probe_at.1, false), (FOUR as i64, FOUR as i64), Wrap::Edge, four);
     let differ = (0..4).filter(|&c| out(0, c, 4).to_bits() != m[c].to_bits()).count();
     say!(grants, "gputest sampler: descriptor A#7 over the four-channel texture's plane: status A#{}; A#{differ} of A#4 channels differ from the model, the first one's bits G#{:08X} (the model's G#{:08X})\n", d.status, out(0, 0, 4).to_bits(), m[0].to_bits());
+
+    // A puck's square as a texture (owner, 2026-12-11, of a circle shown from a square of another size or turn: "can we point it at the existing buffer for transforms so we don't have to do the transform ourselves", "the puck was late"): four channels of 16 bits, a side that is no power of two, rows of exactly its side's texels (208 bytes), its descriptor the table's last (15).
+    // Read as the deck's kernel would read a late square: at a scale that is no whole number (26 texels over 30 places) from 1.3 texels before its first texel's centre to past its last, so the places cross all four edges; every channel against the model, with the GPU's time.
+    const SQUARE: i64 = 26;
+    let at_square = S_TEXELS + (56 << 10);
+    let square = |x: i64, y: i64| -> [u16; 4] { core::array::from_fn(|c| (((x * 2473 + y * 5741 + c as i64 * 977 + 331) * 40503) >> 3) as u16) };
+    for y in 0..SQUARE {
+        for x in 0..SQUARE {
+            for (c, v) in square(x, y).iter().enumerate() {
+                w16(at_square + 8 * (y * SQUARE + x) as usize + 2 * c, *v);
+            }
+        }
+    }
+    let sq = Plane { format: Format::Rgba16, width: SQUARE as u32, height: SQUARE as u32, row_bytes: 8 * SQUARE as u32, texels: va(at_square) };
+    words(plane_at(6), &sq.words());
+    words(desc_at(D_SQUARE), &Texture { format: sq.format, width: sq.width, height: sq.height, plane: va(plane_at(6)) }.words());
+    let (sq_step, sq_start) = (3550i64, 2048 - 5325i64);
+    let d = job(&mut q, k4, 5, 32, (sq_step, sq_step), (sq_start, sq_start), 1., tex_handle(0, D_SQUARE, 0, D_LINEAR), Some(srt));
+    let (mut differ, mut most) = (0u32, 0u32);
+    for g in 0..1usize << 10 {
+        let (x, y) = ((g & 31) as i64, (g >> 5) as i64);
+        let m = tex::linear(tex::fixed(x * sq_step + sq_start, false), tex::fixed(y * sq_step + sq_start, false), (SQUARE, SQUARE), Wrap::Edge, square);
+        for c in 0..4 {
+            let v = out(g, c, 4);
+            differ += (v.to_bits() != m[c].to_bits()) as u32;
+            most = most.max(apart(v, m[c]));
+        }
+    }
+    say!(grants, "gputest sampler: a puck's square (A#26 texels a side, rows of A#208 bytes, descriptor A#15) at A#1024 places across its edges: status A#{}, GPU A#{} us; A#{differ} of A#4096 values differ from the model, the most by A#{most} of 2^24\n", d.status, d.gpu_ticks().map_or(0, us));
+    ok &= d.status == S_DONE && differ == 0;
 
     if let Some((desc, t)) = chosen {
         words(desc_at(desc), &t.words());
