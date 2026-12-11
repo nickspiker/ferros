@@ -1978,6 +1978,8 @@ fn layer_fb(fb: usize) -> usize {
     unsafe {
         if TEMPORAL {
             // The hit map's development view: its phase painted whole as it comes round (hit.rs `on_layer`), before the layer reads it.
+            // The fade view (op 101): the phase darkened a step first, so the hit map's own paint, when this is its phase, is not darkened.
+            hit::fade_on_layer(CUR_PHASE);
             hit::on_layer(CUR_PHASE);
             PHASE_BASE[CUR_PHASE]
         } else {
@@ -4370,10 +4372,10 @@ static mut RING_HOLDS: [u64; RING] = [0; RING];
 /// How many ops were refused as not the caller's, for the console (a line at the 1st, 2nd, 4th, 8th...: an app that keeps asking does not flood it, and no clock is needed).
 static NOT_YOURS_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// The ops that name a surface or act on another's window, or carry such ops (a batch, a flight), the system's own (78 and 79, the icon cache; 80, the windows as they stood; 87, the loading pies; 95 to 98, a page's picture; 99 and 100, the deck's keyboard and its events) and the system's alone on a release build (58 the hit view, 84 the screenshot, 85 the offer): their caller's holdings are asked of the kernel as they arrive.
+/// The ops that name a surface or act on another's window, or carry such ops (a batch, a flight), the system's own (78 and 79, the icon cache; 80, the windows as they stood; 87, the loading pies; 95 to 98, a page's picture; 99 and 100, the deck's keyboard and its events; 101, the fade view) and the system's alone on a release build (58 the hit view, 84 the screenshot, 85 the offer): their caller's holdings are asked of the kernel as they arrive.
 /// An op left off this list runs with holdings 0, so a system-only op left off is refused to everyone (2026-11-20: 78 and 79 were, and no kist icon ever reached the glass).
 fn names_surface(op: u8) -> bool {
-    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90 | 95 | 96 | 97 | 98 | 99 | 100)
+    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90 | 95 | 96 | 97 | 98 | 99 | 100 | 101)
 }
 
 /// What the process behind the call holds (kernel SYS_CALLER: bit `CALLER_SURFACE0` + k surface slot k, `CALLER_SETTINGS`, `CALLER_KIST`), asked with its reply token before the reply; 0 when the kernel says nothing (a kernel from before the call: every op that names a surface is then refused, never trusted to the client's word).
@@ -9777,6 +9779,14 @@ extern "C" fn receive(grants: u64) -> ! {
             }
             continue;
         }
+        if op == 101 && n >= 2 {
+            if DEV || system(h) {
+                ferros_sys::reply(&tok, &hit::fade_op(m[1]));
+            } else {
+                ferros_sys::reply(&tok, &[NOT_YOURS, 0]);
+            }
+            continue;
+        }
         // 72 `frames [what u8: 0 off, 1 on, 2 toggle, 3 ask]` → [0][on u8]: the frame counter in the console's USB circle (`frames_op`).
         // Answered here, at once, on every build: it shows only how fast frames come, nobody's pixels.
         if op == 72 && n >= 2 {
@@ -12844,6 +12854,8 @@ fn server(grants: u64) -> ! {
         heap_water(&mut tlog);
         // The hit map's development view switched (op 58): its phase owes the whole screen.
         hit::view_step(width, height);
+        // The fade view switched (op 101): going off, every phase owes the whole screen.
+        hit::fade_step(width, height);
         // Windows whose process ended (the kernel cleared or renewed its surface's generation, `live_gen`; `reaper` wakes this pass when it does): gone, and what was behind them shows; the last one gone, the map has the glass again. Then the corners' clock, once a minute while windows are up, into every phase over its corner.
         unsafe {
             let mut gone = false;
@@ -13309,6 +13321,15 @@ fn server(grants: u64) -> ! {
                     tlog.dec(paints);
                     tlog.s(b" times, ");
                     tlog.dec(hit::PAINT_US.swap(0, Ordering::Relaxed) / paints);
+                    tlog.s(b" us each");
+                }
+                // The fade view: the showings darkened, and their time on the render thread.
+                let fades = hit::FADES.swap(0, Ordering::Relaxed);
+                if fades > 0 {
+                    tlog.s(b"; fade view darkened ");
+                    tlog.dec(fades);
+                    tlog.s(b" showings, ");
+                    tlog.dec(hit::FADE_US.swap(0, Ordering::Relaxed) / fades);
                     tlog.s(b" us each");
                 }
                 // The compose on the GPU (gpu.rs, op 86): its jobs, the GPU's own and the queue's round each, and the frames it left to NEON while on.

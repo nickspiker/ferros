@@ -483,6 +483,72 @@ pub fn view_op(what: u8) -> [u8; 2] {
     [0, now as u8]
 }
 
+/// Whether each showing of a phase darkens it first (op 101; owner, 2026-12-11: "a debug option next to the hitmap view toggle to do a .saturating_sub(1) for every time we show that phase so I see redraws come up bright and anything not redrawn slowly clips off to black over several hundred frames. That way I can see what's being drawn and what's being left behind"), and each change of it counted, so the render thread owes every phase the whole screen when it goes off.
+pub static FADE: AtomicBool = AtomicBool::new(false);
+pub static FADE_GEN: AtomicU64 = AtomicU64::new(0);
+static mut FADE_SEEN: u64 = 0;
+/// The step a showing takes off each channel, as a shift of the 10-bit code: 1 << 2 is one code of 8 bits, his "saturating_sub(1)", so white is black after 2^8 showings of its phase; the one knob.
+const FADE_SHIFT: u32 = 2;
+/// The showings darkened and their time on the render thread, for the frame line.
+pub static FADES: AtomicU64 = AtomicU64::new(0);
+pub static FADE_US: AtomicU64 = AtomicU64::new(0);
+
+/// Op 101 `fade view [what u8: 0 off, 1 on, 2 toggle, 3 ask]` → [0][on u8]: the receive thread's, answered at once, as op 58's; its caller is checked there the same way.
+pub fn fade_op(what: u8) -> [u8; 2] {
+    let was = FADE.load(Ordering::Acquire);
+    let now = match what {
+        0 => false,
+        1 => true,
+        2 => !was,
+        _ => was,
+    };
+    if now != was {
+        FADE.store(now, Ordering::Release);
+        FADE_GEN.fetch_add(1, Ordering::AcqRel);
+        ferros_sys::wake(&RING_TAIL, 1);
+    }
+    [0, now as u8]
+}
+
+/// The layer is about to show phase `k` (`layer_fb`): with the fade on, every channel of every pixel of it goes down a step, held at zero, before the layer reads it; what a publish has just written shows a step under its own value, and what no publish writes goes to black. Off, one load and nothing else.
+/// WHY the saturating subtract: it is the view itself, in the owner's words above ("clips off to black"); a wrapping one would turn a dark pixel bright.
+/// Each channel is taken out of its word alone, so its subtract cannot borrow from the channel beside it; the two alpha bits are put back as they were.
+pub fn fade_on_layer(k: usize) {
+    if !FADE.load(Ordering::Relaxed) {
+        return;
+    }
+    let t0 = now();
+    let (w, h) = unsafe { SCREEN_WH };
+    let step = 1u32 << FADE_SHIFT;
+    for p in phase_slice(k, w as usize * h as usize) {
+        let v = *p;
+        let r = (v & 0x3FF << 2).saturating_sub(step << 2);
+        let g = (v & 0x3FF << 12).saturating_sub(step << 12);
+        let b = (v & 0x3FF << 22).saturating_sub(step << 22);
+        *p = b | g | r | v & 3;
+    }
+    FADE_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+    FADES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// At a pass's top: the fade switched since the last pass. Going off, every phase owes the whole screen (the image back where it had gone dark) and every block's compose-once bit is forgotten; going on, nothing is owed.
+pub fn fade_step(width: usize, height: usize) {
+    let g = FADE_GEN.load(Ordering::Acquire);
+    unsafe {
+        if g != FADE_SEEN {
+            FADE_SEEN = g;
+            let on = FADE.load(Ordering::Acquire);
+            if !on {
+                PHASE_DIRTY = [draw::Rect::full(width, height); PHASES];
+                clean_reset_all();
+            }
+            let mut l = Log { grants: PANIC_GRANTS, buf: [0; 256], n: 0 };
+            l.s(if on { b"display: fade view on, each showing of a phase darkens it a step\n" } else { b"display: fade view off\n" });
+            l.flush();
+        }
+    }
+}
+
 /// At a pass's top: the view switched since the last pass, so its phase owes the whole screen (on: a publish into it writes every row of the map afresh before the view first comes round, `on_layer` painting it; off: the image back), and every block's compose-once bit is forgotten (the phase's blocks held the map, not the background).
 pub fn view_step(width: usize, height: usize) {
     let g = VIEW_GEN.load(Ordering::Acquire);
