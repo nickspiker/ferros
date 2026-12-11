@@ -120,19 +120,20 @@ Hot-reloads a kernel into RAM and jumps to it. No storage write, no signature ch
 - Step 1: `RELOAD Write` blasts the binary; device replies with the staged byte count.
 - Step 2: `RELOAD Exec` triggers the jump. The new kernel boots; the link drops, which is success.
 
-### install
+### kernel
 ```
-ferros-bridge install <kernel.signed>
+ferros-bridge kernel <kernel.elf> --key <secret .key.vsf>
+ferros-bridge kernel <kernel.signed> --pub <public key>
+ferros-bridge kernel status
 ```
-Persists a **signed** kernel to UFS and writes a signed stem (boot) entry. This is the durable counterpart to `reload`.
-(As built. Decided 2026-12-10, not built: there is no stem. An install is a vault write: the new kernel is an extent in the tract, named by the next spine entry and tried once, with the kernel before kept; RING.md "Two Kernels".)
+A kernel update as a vault write (docs/ONE-VAULT.md "A kernel update is a vault write, as built"): the durable counterpart to `reload`, on development builds. Built and host-tested; **not run on a device**. It replaced `install`, which sent a command no kernel answered.
 
-The `.signed` file carries a A#108-byte trailer: `[size:4 LE][hash:32][sig:64]["FERROSIG"]`.
-The bridge verifies the FERROSIG magic and the local BLAKE3 before sending anything.
-
-- Step 1: stage the kernel via `RELOAD Write` (reuses the proven staging path); device returns staged size.
-- Step 2: `INSTALL Exec` with params `[size:4 LE][hash:32][sig:64]` (A#100 bytes). The kernel re-verifies the signature on-device, writes to UFS, and updates the stem entry.
-- Returns `OK` on success or `ERR:...`. The on-device verify is the authority — local verify only catches a corrupt file early.
+- An ELF is flattened as `ferros-mkimg sign-kernel` flattens it and signed here with the key at the path given (Ed25519 over the kernel's labelled message, the bytes the seed checks). The key is read by path, used once and wiped; it is never printed and never copied.
+- A `.signed` package (`ferros-mkimg sign-kernel`: the flat image, then `[size:4 LE][hash:32][sig:64]["FERROSIG"]`) is sent with its own signature and the public key given by `--pub` (32 bytes), or by `--key`, which must then make the same signature.
+- The seed's own check is run here before a byte is sent.
+- Step 0: `RELOAD Write` stages the flat image; the device holds it to its hash and answers the bytes staged.
+- Step 1: `KERNEL Exec` with params `[signature 64][signer 32]`. The device checks the signature and the signer and the room, then stores the kernel in its one vault and makes it the active one, unproven. It answers `[status][words]`: 0 installed, 2 refused with nothing written. Nothing jumps: the seed starts the kernel at the next start.
+- `kernel status` is `KERNEL Read`: the kernels the vault places and where the running kernel stands. On a development build the first answer is also the host's proof a new kernel waits for before it is marked proven.
 
 ### beam
 ```
@@ -238,8 +239,9 @@ cargo run -p ferros-bridge -- diag
 # Hot-reload (RAM, no persist) — the inner-loop command
 cargo run -p ferros-bridge -- reload target/aarch64-unknown-none/release/ferros_kernel
 
-# Persist a signed kernel
-cargo run -p ferros-bridge -- install ferros_kernel.signed
+# A kernel update as a vault write (not run on a device yet), then restart the device and ask its status
+cargo run -p ferros-bridge -- kernel target/aarch64-unknown-none/release/ferros_kernel --key <secret .key.vsf>
+cargo run -p ferros-bridge -- kernel status
 ```
 
 ## Over the fleet (designed 2026-11-17, not built)

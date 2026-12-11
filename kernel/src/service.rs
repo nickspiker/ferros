@@ -3415,6 +3415,7 @@ pub fn run(mut b: Boot) -> ! {
     let cap_diag = ferros_cable::command::dev_cap(ferros_cable::command::caps::DIAG);
     let cap_reload = ferros_cable::command::dev_cap(ferros_cable::command::caps::RELOAD);
     let cap_reboot = ferros_cable::command::dev_cap(ferros_cable::command::caps::REBOOT);
+    let cap_kernel = ferros_cable::command::dev_cap(ferros_cable::command::caps::KERNEL);
     let cap_run = ferros_cable::command::dev_cap(ferros_cable::command::caps::RUN);
     let cap_spawn = ferros_cable::command::dev_cap(ferros_cable::command::caps::SPAWN);
     let cap_seal = ferros_cable::command::dev_cap(ferros_cable::command::caps::SEAL);
@@ -6842,6 +6843,30 @@ pub fn run(mut b: Boot) -> ! {
                         );
                     }
                 }
+                }
+            } else if cmd.cap == cap_kernel && (cmd.op == ferros_cable::Op::Exec || cmd.op == ferros_cable::Op::Read) {
+                // A development door: compiled out of a production build (its `open` check refuses it there anyway).
+                #[cfg(all(not(ferros_production), not(shim_handoff)))]
+                {
+                // A kernel update as a vault write (docs/ONE-VAULT.md decision 9; onevault.rs `install`, `status`). Answers [status][words]: 0 done, 2 refused, 3 a request not as below.
+                // Exec [signature 64][signer 32]: the flat image RELOAD's Write staged in the slot, which that Write held to its hash, installed into the one vault. Nothing here jumps anywhere: the seed starts the kernel at the next start.
+                // Read: the kernels the vault places; the first answer is the host's proof a development kernel waits for (onevault.rs `host_proved`).
+                let (status, words) = if cmd.op == ferros_cable::Op::Read {
+                    let (ok, words) = crate::onevault::status(&mut store);
+                    (if ok { 0u8 } else { 2 }, words)
+                } else if cmd.params.len() != 96 {
+                    (3, alloc::string::String::from("kernel: Exec takes [signature 64][signer 32]"))
+                } else if !(reload_ok && reload_size > 0) {
+                    (2, alloc::string::String::from("kernel: no image is staged: send it first (RELOAD's Write), then this"))
+                } else {
+                    // SAFETY: RELOAD's Write copied `reload_size` bytes to the slot and read them back against the source's hash; nothing has written the slot since (a later Write of either kind clears `reload_ok`).
+                    let flat = unsafe { core::slice::from_raw_parts(b.stage as *const u8, reload_size) };
+                    let (ok, words) = crate::onevault::install(&mut store, flat, cmd.params[..64].try_into().unwrap(), cmd.params[64..].try_into().unwrap());
+                    (if ok { 0 } else { 2 }, words)
+                };
+                let mut resp = alloc::vec![status];
+                resp.extend_from_slice(words.as_bytes());
+                queue_pt_response(&mut pt_out_data, &resp);
                 }
             } else if cmd.cap == cap_spawn && cmd.op == ferros_cable::Op::Write {
                 // A development door: compiled out of a production build (its `open` check refuses it there anyway).

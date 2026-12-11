@@ -20,6 +20,8 @@ mod input;
 /// The flash log: `diag log` rendered, `log-render`, `log-legacy` (LEDGER.md "Reading it").
 // The hold on the device, as the person (docs/STORE.md): `items find | card | get | put | rm | kinds`.
 mod items;
+// A kernel update as a vault write (docs/ONE-VAULT.md "A kernel update is a vault write, as built"): `kernel <elf|.signed>`, `kernel status`.
+mod kernel;
 mod ledger;
 /// A WiFi credential document, the schema pcie1 reads (shared by path: it uses only vsf and alloc).
 #[path = "../../../crates/detail/src/network.rs"]
@@ -82,7 +84,7 @@ fn usage() {
     eprintln!("  reboot [fastboot]  Reboot device (default: normal, 'fastboot' for bootloader)");
     eprintln!("  update <release.vsf> <boot.img> <programs-dir> | status | drop  The A/B updater (production builds too): the image and the programs the device lacks (found in the directory by BLAKE3) checked here, sent, checked by the device, approved on its attest screen; then `reboot`");
     eprintln!("  reload <kernel>   Hot-reload kernel binary (ELF path, runs mkimg internally)");
-    eprintln!("  install <kernel.signed>  Install signed kernel to UFS + stem entry");
+    eprintln!("  kernel <kernel.elf> --key <secret .key.vsf> | kernel <kernel.signed> --pub <public key> | kernel status  A kernel update as a vault write (development builds): signed, sent, stored as the vault's active kernel for the seed to start once; status says the kernels the vault places, and is the answer a new kernel waits for before it marks itself proven");
     eprintln!("  ping [count]      Raw USB ping-pong test (no PT, default 256)");
     eprintln!("  terminal     Bidirectional PT session");
     eprintln!("  gate <ferros|android|hold>  Answer the Ready? gate from the host (dev builds have USB up at the gate)");
@@ -214,13 +216,7 @@ async fn main() {
             }
             cmd_reload(&args[2]).await;
         }
-        "install" => {
-            if args.len() < 3 {
-                eprintln!("Usage: ferros-bridge install <kernel.signed>");
-                std::process::exit(1);
-            }
-            cmd_install(&args[2]).await;
-        }
+        "kernel" => kernel::run(&args[2..]).await,
         "terminal" => cmd_terminal().await,
         "gate" => {
             let v = match args.get(2).map(|s| s.as_str()) {
@@ -1770,149 +1766,6 @@ async fn cmd_reload(path: &str) {
             } else {
                 eprintln!("Exec failed: {e}");
             }
-        }
-    }
-}
-
-async fn cmd_install(path: &str) {
-    // Read .signed file and parse trailer: [binary][size:4 LE][hash:32][sig:64]["FERROSIG"]
-    let data = std::fs::read(path).unwrap_or_else(|e| {
-        eprintln!("Failed to read {path}: {e}");
-        std::process::exit(1);
-    });
-
-    const TRAILER: usize = 108; // 4 + 32 + 64 + 8
-    if data.len() < TRAILER + 0x1000 {
-        eprintln!("File too small for signed kernel: {} bytes", data.len());
-        std::process::exit(1);
-    }
-
-    // Verify FERROSIG magic at end
-    let magic_start = data.len() - 8;
-    if &data[magic_start..] != b"FERROSIG" {
-        eprintln!("Missing FERROSIG trailer magic");
-        std::process::exit(1);
-    }
-
-    // Extract fields
-    let meta_start = data.len() - TRAILER;
-    let kernel_size = u32::from_le_bytes([
-        data[meta_start], data[meta_start + 1],
-        data[meta_start + 2], data[meta_start + 3],
-    ]);
-    let kernel_data = &data[..kernel_size as usize];
-
-    let mut kernel_hash = [0u8; 32];
-    kernel_hash.copy_from_slice(&data[meta_start + 4..meta_start + 36]);
-
-    let mut kernel_sig = [0u8; 64];
-    kernel_sig.copy_from_slice(&data[meta_start + 36..meta_start + 100]);
-
-    // Verify hash locally
-    let computed = blake3::hash(kernel_data);
-    if computed.as_bytes() != &kernel_hash {
-        eprintln!("Local BLAKE3 mismatch — .signed file corrupt");
-        std::process::exit(1);
-    }
-
-    eprintln!("Kernel: {} bytes, BLAKE3 {}...verified",
-        kernel_size, &computed.to_hex()[..16]);
-
-    let link = match usb::UsbLink::open().await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-
-    // Step 1: Stage kernel binary via RELOAD Write (reuses proven staging path)
-    let cmd = build_cmd(
-        ferros_cable::command::caps::RELOAD,
-        ferros_cable::Op::Write,
-        kernel_data,
-    );
-    eprintln!("Staging kernel ({} bytes) via RELOAD Write...", kernel_data.len());
-    match pt_send(&link, &cmd).await {
-        Ok(complete) => {
-            if !complete.success {
-                eprintln!("Device rejected kernel write");
-                std::process::exit(1);
-            }
-            eprintln!("Write accepted, receiving staged size...");
-        }
-        Err(e) => {
-            eprintln!("Transfer failed: {e}");
-            std::process::exit(1);
-        }
-    }
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        pt_recv(&link),
-    ).await {
-        Ok(Ok(resp)) => {
-            if resp.len() >= 4 {
-                let staged = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
-                eprintln!("Device staged {} bytes", staged);
-            }
-        }
-        Ok(Err(e)) => {
-            eprintln!("Response receive failed: {e}");
-            std::process::exit(1);
-        }
-        Err(_) => {
-            eprintln!("Timed out waiting for staged-size");
-            std::process::exit(1);
-        }
-    }
-
-    // Step 2: Send INSTALL Exec with params [size:4 LE][hash:32][sig:64] = 100 bytes
-    let mut params = [0u8; 100];
-    params[0..4].copy_from_slice(&kernel_size.to_le_bytes());
-    params[4..36].copy_from_slice(&kernel_hash);
-    params[36..100].copy_from_slice(&kernel_sig);
-
-    let cmd = build_cmd(
-        ferros_cable::command::caps::INSTALL,
-        ferros_cable::Op::Exec,
-        &params,
-    );
-    eprintln!("Executing install (write to UFS + stem entry)...");
-    match pt_send(&link, &cmd).await {
-        Ok(complete) => {
-            if !complete.success {
-                eprintln!("Device rejected install exec");
-                std::process::exit(1);
-            }
-            eprintln!("Exec accepted, receiving result...");
-        }
-        Err(e) => {
-            eprintln!("Exec failed: {e}");
-            std::process::exit(1);
-        }
-    }
-
-    // Read response — "OK" or "ERR:..."
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        pt_recv(&link),
-    ).await {
-        Ok(Ok(resp)) => {
-            let msg = String::from_utf8_lossy(&resp);
-            if msg.starts_with("OK") {
-                println!("Install complete — kernel persisted to UFS + signed stem entry");
-            } else {
-                eprintln!("Install failed: {msg}");
-                std::process::exit(1);
-            }
-        }
-        Ok(Err(e)) => {
-            eprintln!("Response receive failed: {e}");
-            std::process::exit(1);
-        }
-        Err(_) => {
-            eprintln!("Timed out waiting for install result (30s)");
-            std::process::exit(1);
         }
     }
 }

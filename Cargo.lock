@@ -828,6 +828,7 @@ dependencies = [
  "ferros_kept",
  "ferros_kist",
  "ferros_ledger",
+ "ferros_seedcore",
  "ferros_session",
  "ferros_sources",
  "ferros_thing",

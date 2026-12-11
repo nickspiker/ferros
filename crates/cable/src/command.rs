@@ -106,8 +106,10 @@ pub mod caps {
     pub const BEAM: &[u8] = b"ferros.dev.beam";
     /// Display — write renders the params (text, '\n'-separated) on the panel through the adopted DECON pipeline; the response is a register report.
     pub const DISPLAY: &[u8] = b"ferros.dev.display";
-    /// Install — write sends signed kernel binary, exec persists to UFS + stem entry. Exec params: [size:4 LE][hash:32][sig:64] = 100 bytes
-    pub const INSTALL: &[u8] = b"ferros.dev.install";
+    /// A kernel update as a vault write (docs/ONE-VAULT.md decision 9, "A kernel update is a vault write, as built"; ferros_onevault `install`). The flat image is staged first by `RELOAD`'s Write, which holds it to its hash. Every answer [status][words]: 0 done, 2 refused, 3 a request not as below.
+    /// - Exec [signature 64][signer 32]: the staged image installed into the one vault as its active kernel, unproven, where the signature is the signer's over the labelled message for the image's BLAKE3 and the signer is the signer of a proven kernel the vault places. Refused whole, nothing written, otherwise.
+    /// - Read: the kernels the vault places and where the running kernel stands among them. On a development build the first answer is also the host's proof the running kernel waits for before it is marked proven.
+    pub const KERNEL: &[u8] = b"ferros.dev.kernel";
     /// Offer a kist to stow (docs/KISTS.md "Stowing", docs/USB.md "Offering a kist"; owner, 2026-11-11: "Just seems to me that we should just make a proper checked path and start using it"). Not a development door: a production build answers it too, and only while a person is present (attested, so the vault's identity half is open). Its hash is `dev_cap`'s (blake3 of the name; the name says it is no `ferros.dev.*`). The device's stower checks it exactly as a kist from the directory, then the person says Stow or Cancel on the glass; nothing is in their list before Stow. Ops (ferros_kist::offer for the states and reasons):
     /// - Write [capsule 32][offset u64 LE][more u8][bytes]: a part of the capsule (at most `ferros_kist::offer::PART`), in order from offset 0, kept in the device's `capsules.` under its blake3 → [0] kept, or [a nonzero status][words].
     /// - Exec [capsule 32][length u64 LE]: offer it, every part in → [0] offered, or [a nonzero status][words] (nobody present, another offer waiting on the person, not carried in whole, no stower).

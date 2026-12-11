@@ -1,6 +1,6 @@
 # One vault: the implementation plan
 
-Status: decided, 2026-12-10. Built since: the seed, which starts a kernel out of a host-made one vault on the Pro (SEED.md "As built"); the kernel's first hold of that vault ("The kernel opens the one vault, as built" below: it opens it, says what it holds and marks its own image proven; run on the Pro, "Measured on husky"); and the kernel's own store inside it ("The kernel's store in the one vault, as built": built and host-tested, not yet run on a device). Everything else on the device still lives in the older regions of section 0. The plan is from 2026-11-23; the owner answered its decisions on 2026-12-10 ("the priority is the seed. Open questions for me so we can get that built. Everything rests on that.") and asked for the specs to be rewritten to match ("do the rewrite to match"). RING.md, SEED.md, VAULT_ROOT.md, VAULT.md and BOOT.md's storage parts now say the decided design; this document maps them to what is built, lists the steps that close the gap, and keeps what is still open. It invents no design: what the decisions do not settle and the specs do not say is in "Open, the owner's" at the end.
+Status: decided, 2026-12-10. Built since: the seed, which starts a kernel out of a host-made one vault on the Pro (SEED.md "As built"); the kernel's first hold of that vault ("The kernel opens the one vault, as built" below: it opens it, says what it holds and marks its own image proven; run on the Pro, "Measured on husky"); and the kernel's own store inside it ("The kernel's store in the one vault, as built": built and host-tested, not yet run on a device); and, 2026-12-11, a kernel update as a vault write ("A kernel update is a vault write, as built": built and host-tested, not run on a device). Everything else on the device still lives in the older regions of section 0. The plan is from 2026-11-23; the owner answered its decisions on 2026-12-10 ("the priority is the seed. Open questions for me so we can get that built. Everything rests on that.") and asked for the specs to be rewritten to match ("do the rewrite to match"). RING.md, SEED.md, VAULT_ROOT.md, VAULT.md and BOOT.md's storage parts now say the decided design; this document maps them to what is built, lists the steps that close the gap, and keeps what is still open. It invents no design: what the decisions do not settle and the specs do not say is in "Open, the owner's" at the end.
 
 The owner, 2026-11-23: "There's ONE fixed size element, the seed. the rest is all field. ALL OF IT", and "It better run the seed. that was the whole fucking point. then EVERYTHING ELSE goes in the vault. Nothing special, that way it all rotates and levels properly. We do have a special write on one image only without verification for RAW video we need fast but that's it." The rule and its history: "Claude memories/storage_seed_only_fixed.md".
 
@@ -284,7 +284,7 @@ The choices made, each the smallest that fits, **for the owner to confirm**:
 7. **`vault fresh yes` is refused on a one vault** (development builds only), where it could have zeroed everything but the store.
 8. **The Linux handoff build** (if it is mended) keeps the store on its regions and looks for no one vault.
 
-Not built: the hand-over to the vault process; any move of the old values; a kernel update as a vault write; the store's regions and constants deleted (they serve a partition with no one vault). Not tested on the host: the kernel's own code path (kvault.rs's sealing over the new devices, the lock, the boot's order), which compiles for the device and runs only there; the host tests hold the engine, the guard, the seed's reader and the store's value shapes (its envelope document, its names list, values in pieces).
+Not built: the hand-over to the vault process; any move of the old values; a kernel update as a vault write (built on the host since: "A kernel update is a vault write, as built"); the store's regions and constants deleted (they serve a partition with no one vault). Not tested on the host: the kernel's own code path (kvault.rs's sealing over the new devices, the lock, the boot's order), which compiles for the device and runs only there; the host tests hold the engine, the guard, the seed's reader and the store's value shapes (its envelope document, its names list, values in pieces).
 
 ### Measured on husky, 2026-12-10
 
@@ -295,6 +295,53 @@ The kernel of forge d3248fe4, hot-reloaded onto the Pro (so not the vault's kern
 - **Second boot:** the vault opened in 8 ms with 5371 live blocks, the programs started by their plain names from the store, and the gpu, display and attest proofs came in.
 
 Not measured: an identity unlocked into this store (the person's handle was not typed), a boot started by the seed with the store in use, the write that meets the old text log 1 GiB in, and a restart from the boot slots (which still hold a kernel that keeps its store on the old regions).
+
+## A kernel update is a vault write, as built (2026-12-11)
+
+Decisions 0, 7 and 9: the kernel lives in the vault, two are kept, a new one is tried once, and a kernel update is a vault write. **Built and host-tested, not run on a device.** No engine change: the engine's `store_kernel`, `activate_kernel` and `prove_kernel` are as they were, and the seed reads what they write.
+
+- **Where:** crates/onevault (`install`, `signer_known`, `room`, `reach`, `kernels_words`), kernel/src/onevault.rs (`install`, `status`, `host_proved`), kernel/src/service.rs (the `KERNEL` command), kernel/src/proving.rs (the host's proof), crates/cable (`caps::KERNEL`), tools/ferros-bridge src/kernel.rs (`kernel`).
+- **The install, in order, nothing written before every check has passed** (ferros_onevault `install`):
+  0. The image has bytes.
+  1. Its BLAKE3 is taken.
+  2. The signature is checked as the seed checks it: `ferros_seedcore::signed` under the kernel's label, the one check there is.
+  3. The signer rule (below).
+  4. Room (below).
+  5. The engine stores the kernel (`store_kernel`, one commit): a value no spine entry places yet.
+  6. The engine activates it (`activate_kernel`): one spine entry makes it the active kernel, unproven. A proven active kernel becomes the one before, and the one before that is removed by a second commit. An unproven active kernel is removed, and the proven one before it stays. A try-once mark naming the new kernel is dropped by one root entry first.
+- **The signer rule** (the owner, 2026-12-11, confirmed as briefed): a kernel is taken only from the signer of a proven kernel the newest spine entry places. It is checked, not recorded: the public key sent with the kernel must verify that proven kernel's stored signature over its hash. No key is built into the kernel and the seed is unchanged. One function, `signer_known`. What follows from it: a vault whose only kernel has not proven itself takes no install until it has.
+- **Room:** the one vault still shares the partition with the older layout's live regions, and the guard's refusal in the middle of the engine's work is what an install must never meet. `reach` bounds how far past the plow an install can go (the kernel's furrows four times over for the store and a rewrite at each of three commits, the index paths, every held run, the residences a spine move reserves), and `room` holds that stretch, the root ring and every held run clear of every live region on both halves, and holds the tract to its first quarter, where the engine's reap is shown not to run (the proof is `room`'s comment). Where no live region shares a block with the vault at all, nothing is asked and a full tract is the engine's own refusal. The bound is generous: a kernel of 6700001 bytes moved the plow 1709 blocks on the host against a bound of 9453, so an install is refused within about 37 MB of the old text log, where the kernel alone would need 7 MB.
+- **Over the cable, development builds** (`caps::KERNEL`): the flat image is staged by RELOAD's Write, which holds it to its hash; `Exec [signature 64][signer 32]` installs it thru the store's one vault under the vault's lock, as the proof is made; `Read` answers the kernels in one line (`kernels_words`) and where the running kernel stands. Refused in words where the kernel has no store or the store is on the older regions. Nothing jumps: the seed starts the kernel at the next start. The restart thru the seed (decision 9) is not built; a later Exec after this one is all it adds here.
+- **The host's proof, development builds** (the owner, 2026-12-11): a development kernel is marked proven in the vault only once the boot's three proofs are in and it has answered a host over the cable, so a kernel that starts and cannot take another never becomes the one to fall back to. Chosen: the first `KERNEL Read` (`ferros-bridge kernel status`) that reaches the store's vault. Why that and not a command of its own: it comes thru the door a kernel update comes thru (the cable, the service loop, the vault's lock, the store's engine), it writes nothing itself, and it is what a person asks a new kernel anyway. Production builds wait for the three proofs alone, as before, and the boot slot's own proving is unchanged.
+- **The bridge:** `ferros-bridge kernel <kernel.elf> --key <secret .key.vsf>` flattens the ELF as `ferros-mkimg sign-kernel` does (held on the host to mkimg's own flat image of a built kernel, byte for byte), signs the labelled message, runs the seed's check, sends and installs; `kernel <kernel.signed> --pub <public key>` sends a package's own signature; `kernel status`. The key is read at the path given, used once, wiped, never printed. The dead `install` verb and `caps::INSTALL`, which no kernel answered, are deleted.
+
+### Host-tested (crates/onevault tests/install.rs)
+
+Over vaults of the Pro's shape made by tools/onevault-image's library and flashed, the seed's own reader (`ferros_seedcore::boot`, the pinned key) saying each start:
+- an installed kernel is started once and marked tried; a second start with no proof made starts the one before; a proof made keeps the new one;
+- the power cut after every block of an install (90 cut points each, onto a proven active kernel with one before and onto an unproven one): the seed starts the old kernel or the new, whole, never neither, never the old again once the new has landed, and the install then runs to its end;
+- a wrong signature (a flipped bit, another kernel's, one over the bare hash, zeros, a key that is no key) and a kernel of no bytes write no block;
+- an unknown signer writes no block; a vault whose only kernel is unproven takes none, its own signer's included, until it is proven;
+- an install onto an unproven active kernel keeps the proven one before and removes the unproven one;
+- the same kernel installed twice writes nothing; again after a failed trial, one root entry drops the mark and the seed tries it once more; the kernel before installed swaps the two back;
+- the room refusal writes no block and leaves every read whole on the same engine. Beside it, with no check, the engine's own store of a kernel that does not fit meets the guard in the middle: where the region is on half 1 the engine **drops that half and goes on with one copy**, saying only the guard's line.
+
+### Not run on a device, and to be measured there
+
+- The time to send the image (6.7 MB over the cable) and the time of the install under the vault's lock, which the kernel's line and the bridge both print. On the host an install of that size writes 3422 blocks to the two halves in two spine entries, each read back.
+- The watchdog (1 s, kernel/src/platform.rs `WDT_COUNT`) is fed by the flash's own commands, every 2^6 of them (at most 2^11 blocks between feeds). Before the first command of the store lie the image's BLAKE3 twice and each furrow's seal, about three passes over the image (one pass measured 35 ms on the Pro at boot), and two signature checks; no timer was added. `diag wdt`'s longest gap after an install is the number.
+- The kernel heap: the engine stages every furrow of the kernel (the image's size again) before its commit writes them.
+- The spine and root generations before and after, the seed's lines at the next start (the new kernel started and marked, its hash), the kernel's own line that its image is the vault's active one, and the proof's line after `kernel status`.
+- A restart with no `kernel status` asked: the seed must start the kernel before.
+- Other cores' calls into the store wait on the vault's lock for the whole install.
+
+The choices made, each the smallest that fits, **for the owner to confirm**:
+
+0. **The check of room is a bound worked out here from the engine's source, not an answer the engine gives.** It restates the engine's own numbers (the reap's quarter, the put reserve, the index's levels, the fence depth). An engine call that says how far a write can reach would replace it.
+1. **An install of the active kernel again** is taken, writes nothing, and drops a try-once mark that names it: that is how a kernel that was tried and passed over is tried once more. **An install of the kernel before** swaps the two back by the engine's rule; its stored signature stays the one it was activated with.
+2. **A vault left on one half** (degraded) still takes an install, on the half it has.
+3. **`.signed` packages carry no public key**, so the bridge asks for one (`--pub`) or for the secret key's path.
+4. **The host's proof is per boot and held in RAM**: a kernel that was not asked before it restarts is passed over by the seed at its second start.
 
 ## The engine's lazy migrating open and extents in the tract, as built (2026-12-10)
 
