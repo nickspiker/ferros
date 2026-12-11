@@ -7,7 +7,7 @@
 //! - **Black days.** The wedges are black and the dates on them white (owner, 2026-12-10, on the sun and the moon the face had borrowed from the tide puck: "I also never said it. I said calendar. Don't we have a tide puck?"). Until then each wedge was the sky at its moment where the person was, yellow with the sun up and blue with the moon, which needed their place; the face asks for none now.
 //! - **The spiral's line** between the turns, the same line as a ray, and the hole's edge and the rim the same again.
 //! - **The mark** is the vertical line at the bottom, from the outermost band's inner edge to the rim, white with black edges as the tide's now bar; the face turns under it. With the view moved off now, now itself shows as the same mark in the theme's lit colour where its band falls on the face.
-//! - **The hole** holds the day of the month in view large, in the person's base, and its month above it as the clock corner writes it: its dozenal digit (from Zil) in base twelve, its three letters otherwise, in the theme's text colour.
+//! - **The hole** holds the day of the month in view large, in the person's base, and its month above it as the clock corner writes it: its dozenal digit (from Zil) in base twelve, its three letters otherwise, in the theme's text colour, and its year under it in the person's base (owner, 2026-12-11: "We need the year in the calendar"), as large as the month where its run fits the hole there and smaller where it does not (a dozenal digit is an em wide).
 //! - **The names round the outside** (owner, 2026-12-08: "We should be able to curve each letter and wrap day names around the outside so we leave a smidgle of margin, then throw some dates and month names around"): a ring outside the spiral's rim, a margin of 2^-5 of the radius inside the circle's edge and the same inside it against the spiral, holds the seven day names, each curved round its wedge's angle letter by letter, every letter turned to the tangent where it stands (`arc`). Full names where the widest fits its wedge's arc with an em to spare, else the three-letter ones, the same cut for all seven.
 //! - **The dates** on the wedges: each wedge of the weeks ahead and of the week behind carries its day of the month, curved along the middle of its turn's band, in the person's base; the wedge where a month begins carries the month's name after the date ("1 December", or "1 Dec" where the full name does not fit its arc, or the date alone on the tightest inner turn). White on the black wedges.
 //! - **One orientation, as a bezel's**: every letter is on its arc, turned to the tangent with its top toward the centre, reading counterclockwise (owner, 2026-12-08: "Uniformity looks def better"; "flip both"), so the lettering is upright at the bottom (the day in view and the days beside it) and upside down at the top, a half week out, and the face turns under the mark with nothing ever flipping; the names' ring turns with the wedges it names. A flip at the horizontal would snap twice a week per name, and a continuous roll between the two orientations has to pass thru a radial stack of letters no ring this thin can hold.
@@ -58,6 +58,10 @@ pub const HOLE_Q14: i64 = (1 << 14) >> HOLE_LOG2;
 const SWIPE_SPANS_LOG2: i32 = 0;
 /// A wedge: a seventh of a turn.
 const WEDGE: f32 = core::f32::consts::TAU / 7.;
+/// Where the hole's three lines stand from its middle, in hole radii: the day 2^-3 below, the month 2^-1 + 2^-3 above (the two as far apart as they were before the year came, moved up 2^-3 together), the year 2^-1 + 2^-2 below.
+const DAY_OFF: f32 = 0.125;
+const MONTH_OFF: f32 = 0.5 + 0.125;
+const YEAR_OFF: f32 = 0.5 + 0.25;
 /// The margin round the names' ring, each side: 2^-5 of the radius.
 const MARGIN_LOG2: i32 = 5;
 /// The ground's shading: a quarter darker at the far edge.
@@ -356,7 +360,7 @@ pub fn ink(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: &m
     let sp = Spiral::new(c.now + c.shift, c.zone, d, c.turns, c.slide);
     let viewed = day_of(sp.at, c.zone);
     // The hole names the day a lift would settle on: the slide's nearest whole week on from the moment in view (`snap_slide`), so a drag in or out shows where it will land.
-    let (_, month, day) = civil(viewed + 7 * libm::round(c.slide / WEEK) as i64);
+    let (year, month, day) = civil(viewed + 7 * libm::round(c.slide / WEEK) as i64);
     let (text, line, lit) = (opaque(codes(c.theme[theme::TEXT as usize])), opaque(codes(c.theme[theme::RING as usize])), opaque(codes(c.theme[theme::LIT as usize])));
 
     // Face point to the square's pixels.
@@ -366,12 +370,23 @@ pub fn ink(px: &mut [u64], d: usize, (tc, ts): (f32, f32), c: &Chart, glyphs: &m
     let dd = d as i64;
 
     // The hole's numbers, the theme's text colour: the day at 2^-1 of the hole's diameter, the month at half that above it, as the clock corner writes it (owner, 2026-11-10, and 2026-12-08: "Used the short name for Arabic for the month, not a decimal count"): its dozenal digit, months counted from Zil, in base twelve, else its three letters.
+    // The year under the day at the month's size, in the person's base (owner, 2026-12-11: "We need the year in the calendar"): the year of the day the hole names, so it changes as the view crosses a year.
     let em = sp.hole;
     let mut b = [0u8; fmt::OUT];
     let day_s = fmt::number((day as i64) << 16, 0, 0, c.base, &mut b);
     let mut b2 = [0u8; 4];
     let month_s: &str = if c.base == 12 { char::from_u32(0x10 + month - 1).unwrap().encode_utf8(&mut b2) } else { MONTHS[month as usize - 1].1 };
-    for (s, size, cy) in [(day_s, em, r + em * 0.25), (month_s, em * 0.5, r - em * 0.5)] {
+    let mut b3 = [0u8; fmt::OUT];
+    let year_s = fmt::number(year << 16, 0, 0, c.base, &mut b3);
+    // The year's size: the month's, or the largest that keeps its run's lower corners 2^-4 of the hole's radius inside the hole's edge, whichever is smaller.
+    // WHY the lesser of two sizes: a layout's fit and no guard. A run's width goes with the base (a dozenal digit is an em wide, so a year's four at the month's size span the hole's whole diameter, on a line where its chord is 1.3 radii), and no one size fits every base.
+    // In hole radii, the corners at (W s / 2, YEAR_OFF + 0.36 s), W the run's width at one em and 0.36 em half a capital's height (the baseline's place below): on the circle of radius q where (W² / 4 + 0.36²) s² + 2 · 0.36 · YEAR_OFF · s + YEAR_OFF² − q² = 0. YEAR_OFF is less than q, so one root is positive, and that is the size.
+    let year_w = glyphs.width(year_s, 1.);
+    let q = 1. - 1. / (1 << 4) as f32;
+    let (qa, qb, qc) = (year_w * year_w * 0.25 + 0.36 * 0.36, 0.36 * YEAR_OFF, YEAR_OFF * YEAR_OFF - q * q);
+    let fit = (sqrtf(qb * qb - qa * qc) - qb) / qa;
+    let year_size = em * if fit < 0.5 { fit } else { 0.5 };
+    for (s, size, cy) in [(day_s, em, r + em * DAY_OFF), (month_s, em * 0.5, r - em * MONTH_OFF), (year_s, year_size, r + em * YEAR_OFF)] {
         let tw = glyphs.width(s, size);
         // The baseline's start in the words' own frame, (−width/2, +0.36 em) from their centre, turned onto the square (ferros_puck::square::words).
         let (fx, fy) = (-tw * 0.5, size * 0.36);
