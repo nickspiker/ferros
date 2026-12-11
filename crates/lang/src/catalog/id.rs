@@ -738,9 +738,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::DidNotAnswer(name) => write!(o, "{name} tidak menjawab. Coba lagi."),
         Say::RefusedPassphrase(name) => write!(o, "{name} menolak frasa sandinya."),
         Say::RefusedJoin(name) => write!(o, "{name} menolak perangkat ini."),
-        Say::TypeOnKeyboard(name) => write!(o, "Ketik frasa sandi untuk {name} di papan ketik."),
         Say::JoinedNet(name) => write!(o, "Bergabung ke {name}."),
-        Say::Forgotten(name) => write!(o, "{name} dilupakan."),
         Say::OpenIn(name) => write!(o, "buka di {name}"),
         Say::PassphraseLength { min, max } => {
             o.write_str("Frasa sandi terdiri dari ")?;

@@ -1177,10 +1177,7 @@ pub enum Say<'a> {
     /// An open network that refused the join (no passphrase to blame).
     RefusedJoin(&'a str),
     // ---- the WiFi page's picker ----
-    /// The keyboard asked for this network's passphrase.
-    TypeOnKeyboard(&'a str),
     JoinedNet(&'a str),
-    Forgotten(&'a str),
     /// A passphrase's length, in characters.
     PassphraseLength { min: u64, max: u64 },
     // ---- Kūaha ----

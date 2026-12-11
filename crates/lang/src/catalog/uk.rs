@@ -749,9 +749,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::DidNotAnswer(name) => write!(o, "Мережа {name} не відповіла. Спробуй ще раз."),
         Say::RefusedPassphrase(name) => write!(o, "Мережа {name} не прийняла пароль."),
         Say::RefusedJoin(name) => write!(o, "Мережа {name} не прийняла цей пристрій."),
-        Say::TypeOnKeyboard(name) => write!(o, "Введи пароль для мережі {name} на клавіатурі."),
         Say::JoinedNet(name) => write!(o, "Підключено до мережі {name}."),
-        Say::Forgotten(name) => write!(o, "Мережу {name} забуто."),
         Say::OpenIn(name) => write!(o, "відкрити в {name}"),
         Say::PassphraseLength { min, max } => {
             // After "до" the genitive: singular for 1, 21, 31 ... (not 11), plural otherwise.

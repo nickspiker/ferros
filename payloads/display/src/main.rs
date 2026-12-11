@@ -2137,6 +2137,22 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
         return true;
     }
+    // The keyboard docked under the deck (`DOCK`): the rows from its top down are the input windows', published as windows' rows are, and only the rows above it are the deck's.
+    // Front to back: the input windows own their rows whole, so the deck is not composed under them; where an input window is see-through there, nothing shows (black), since the deck's composed pixels exist only in the phases.
+    let d = dock(height);
+    let r = if d < height {
+        let low = r.intersect(draw::Rect { x0: 0, y0: d as i32, x1: width as i32, y1: height as i32 });
+        if !low.is_empty() {
+            publish_app_mask(low, tabs, mask, width, height, hit::Write::Rows);
+        }
+        let up = r.intersect(draw::Rect { x0: 0, y0: 0, x1: width as i32, y1: d as i32 });
+        if up.is_empty() {
+            return true;
+        }
+        up
+    } else {
+        r
+    };
     let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
     // The text layer: an open circle's text on every row, or on the deck what was drawn in front of it (`over_frame`), in the ring's layer on the rows it reaches.
     let over = over_up();
@@ -2489,6 +2505,8 @@ fn publish_next(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, r: d
     if unsafe { (*(&raw const APP)).is_some() } {
         return;
     }
+    // The keyboard docked under the deck: the frame's rows from the keyboard's top down reach no phase either, those rows being the input windows' (`DOCK`); a frame that changed nothing above it owes nothing.
+    let r = r.intersect(draw::Rect { x0: 0, y0: 0, x1: width as i32, y1: dock(height) as i32 });
     unsafe {
         for k in 0..PHASES {
             PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r);
@@ -4103,6 +4121,16 @@ fn flight_end(width: usize, height: usize, log: &mut Log) {
 
 /// Whether any window is up (WINDOWS.md): the whole screen while one is, `None` while the map has it. The widgets and the map's frames check it.
 static mut APP: Option<draw::Rect> = None;
+/// The keyboard docked under the deck (WINDOWS.md "The deck's text fields"): the first row of the input windows while the deck is the one that wants the keyboard, else the screen's height (nothing docked).
+/// A third state beside the deck's glass and the windows': `APP` stays None, the rows above this one are the deck's and published as the deck's are, the rows from it down are the input windows' and published as windows' rows are (`publish10x4` splits there; hit.rs `stripe` likewise).
+/// Written by the render thread alone (`keys_follow`); the publish workers read it as they read `APP`.
+static mut DOCK: usize = usize::MAX;
+
+/// The first row the docked keyboard holds, or the screen's height when none is docked (`DOCK`).
+fn dock(height: usize) -> usize {
+    let d = unsafe { DOCK };
+    if d < height { d } else { height }
+}
 /// The surfaces' base (the `surfaces` region, the kernel's surfaces' window since 2026-11-12): surface k is the `SURFACE_BYTES` from `SURFS + k * SURFACE_BYTES`, a full screen of 64-bit pixels laid out at the screen's width, its frames wherever the kernel took them from its pool (a slot nobody holds maps a blank frame, so reading one never faults).
 static mut SURFS: usize = 1;
 /// The surface slots (ferros_sys `SURFACE_SLOTS`: sixteen, given out on demand; four fixed ones until 2026-11-12): a window each at most.
@@ -4151,10 +4179,11 @@ fn live_gen(k: usize) -> u8 {
 }
 
 /// `WINS` as `WIN_GENS`, after every change to it: the windows on the glass (one behind is not in front, so op 5 does not count it and the map has the glass).
+/// The app's and the system's levels only: an input window (the keyboard) is up only for whoever wants it, an app in front, which is counted itself, or the deck, where the glass above it stays the map's and op 5 must not say an app is in front (WINDOWS.md "The deck's text fields").
 fn wins_mirror() {
     let mut v = 0u64;
     for k in 0..SURFACES {
-        if let Some(w) = unsafe { WINS[k] }.filter(|w| !w.back) {
+        if let Some(w) = unsafe { WINS[k] }.filter(|w| !w.back && w.level != ferros_sys::window::INPUT) {
             v |= (w.generation as u64) << (4 * k);
         }
     }
@@ -4283,10 +4312,10 @@ static mut RING_HOLDS: [u64; RING] = [0; RING];
 /// How many ops were refused as not the caller's, for the console (a line at the 1st, 2nd, 4th, 8th...: an app that keeps asking does not flood it, and no clock is needed).
 static NOT_YOURS_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// The ops that name a surface or act on another's window, or carry such ops (a batch, a flight), the system's own (78 and 79, the icon cache; 80, the windows as they stood; 87, the loading pies; 95 to 98, a page's picture) and the system's alone on a release build (58 the hit view, 84 the screenshot, 85 the offer): their caller's holdings are asked of the kernel as they arrive.
+/// The ops that name a surface or act on another's window, or carry such ops (a batch, a flight), the system's own (78 and 79, the icon cache; 80, the windows as they stood; 87, the loading pies; 95 to 98, a page's picture; 99 and 100, the deck's keyboard and its events) and the system's alone on a release build (58 the hit view, 84 the screenshot, 85 the offer): their caller's holdings are asked of the kernel as they arrive.
 /// An op left off this list runs with holdings 0, so a system-only op left off is refused to everyone (2026-11-20: 78 and 79 were, and no kist icon ever reached the glass).
 fn names_surface(op: u8) -> bool {
-    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90 | 95 | 96 | 97 | 98)
+    matches!(op, 15 | 22 | 23 | 26 | 27 | 29 | 43 | 45 | 54 | 56 | 58 | 59 | 60 | 61 | 62 | 66 | 67 | 68 | 69 | 70 | 71 | 73 | 74 | 76 | 78 | 79 | 80 | 84 | 85 | 87 | 88 | 89 | 90 | 95 | 96 | 97 | 98 | 99 | 100)
 }
 
 /// What the process behind the call holds (kernel SYS_CALLER: bit `CALLER_SURFACE0` + k surface slot k, `CALLER_SETTINGS`, `CALLER_KIST`), asked with its reply token before the reply; 0 when the kernel says nothing (a kernel from before the call: every op that names a surface is then refused, never trusted to the client's word).
@@ -5943,7 +5972,8 @@ fn windows_changed(width: usize, height: usize) {
         PHASE_DIRTY = [full; PHASES];
         clean_reset_all();
         // None on the glass (all gone, or all behind): the map's again. One brought to the front: the glass is the windows'.
-        if (*(&raw const WINS)).iter().flatten().all(|w| w.back) {
+        // An input window alone on the glass is the keyboard docked under the deck (`keys_follow` keeps one up only for an app in front or for the deck): the glass stays the map's above it (`DOCK`).
+        if (*(&raw const WINS)).iter().flatten().all(|w| w.back || w.level == ferros_sys::window::INPUT) {
             APP = None;
             PREV_DMG = full;
         } else {
@@ -5952,14 +5982,27 @@ fn windows_changed(width: usize, height: usize) {
     }
 }
 
-/// The keyboard follows the windows (WINDOWS.md "The keyboard"), after any change to them and to who wants it: the window that wants it must still be the app in front under the same owner, or nobody does; the input level shows only while one does (its windows kept behind otherwise, so the keyboard never stands over the map or another app); and the window that wants it is told the rows the keyboard covers from the screen's bottom as they change (`EV_INSET`), the one that wanted it before told they are none. True when an input window went behind or came back: the caller rebuilds the layout (`windows_changed`, or the show's own).
+/// The keyboard follows the windows (WINDOWS.md "The keyboard"), after any change to them and to who wants it: the window that wants it must still be the app in front under the same owner, the deck must still have the glass (no window of the app's or the system's level on it), or nobody does; the input level shows only while someone does (its windows kept behind otherwise, so the keyboard never stands over the map or an app that did not ask); and whoever wants it is told the rows the keyboard covers from the screen's bottom as they change (`EV_INSET`), the one that wanted it before told they are none.
+/// `DOCK` follows: the input windows' top while the deck is the wanter, nothing docked otherwise. True when an input window went behind or came back, or the dock moved: the caller rebuilds the layout (`windows_changed`, or the show's own).
 fn keys_follow(width: usize, height: usize) -> bool {
     use ferros_sys::window::{EV_INSET, INPUT};
+    use keyboard::Who;
     let wins = unsafe { &mut *(&raw mut WINS) };
-    if let Some((k, g)) = keyboard::want() {
-        if front_app() != Some(k) || wins[k].is_none_or(|w| w.generation != g) || live_gen(k) != g {
-            keyboard::set(None);
+    match keyboard::want() {
+        Some(Who::Window(k, g)) => {
+            if front_app() != Some(k) || wins[k].is_none_or(|w| w.generation != g) || live_gen(k) != g {
+                keyboard::set(None);
+            }
         }
+        // The deck's only while the glass is the deck's: an app or a system window coming onto it takes the keyboard from the deck, as an app in front takes it from the one before.
+        Some(Who::Deck) => {
+            if wins.iter().flatten().any(|w| !w.back && w.level != INPUT) {
+                keyboard::set(None);
+                // What was typed for the deck does not outlive its want (events.rs `deck_forget`).
+                events::deck_forget();
+            }
+        }
+        None => {}
     }
     let want = keyboard::want();
     let mut changed = false;
@@ -5971,19 +6014,35 @@ fn keys_follow(width: usize, height: usize) -> bool {
     }
     // The rows from the input windows' highest top to the screen's bottom.
     let top = wins.iter().flatten().filter(|w| w.level == INPUT && !w.back).map(|w| w.rect.clip(width, height)).filter(|r| !r.is_empty()).map(|r| r.y0 as usize).min().unwrap_or(height);
-    let now = want.map(|(k, g)| (k, g, (height - top) as u16));
-    let was = keyboard::told(now);
-    let inset = |k: usize, g: u8, rows: u16| events::post_with(k, g, (EV_INSET as u16) << 8, &rows.to_le_bytes());
-    // The window told before, when it is no longer the one: its keyboard gone. Only while its owner lives: an event under a generation the surface no longer has would start the next owner's events over (events.rs `own`).
-    if let Some((k, g, rows)) = was {
-        if rows != 0 && now.is_none_or(|(k2, g2, _)| (k2, g2) != (k, g)) && live_gen(k) == g {
-            inset(k, g, 0);
+    // The dock: those rows are the input windows' on the glass while the deck is the wanter.
+    let docked = if want == Some(Who::Deck) && top < height { top } else { usize::MAX };
+    unsafe {
+        if DOCK != docked {
+            DOCK = docked;
+            changed = true;
         }
     }
-    if let Some((k, g, rows)) = now {
-        let before = was.filter(|w| (w.0, w.1) == (k, g)).map_or(0, |w| w.2);
+    let now = want.map(|who| (who, (height - top) as u16));
+    let was = keyboard::told(now);
+    // Only to a window whose owner lives: an event under a generation the surface no longer has would start the next owner's events over (events.rs `own`). The deck's queue has no owner to outlive.
+    let inset = |who: Who, rows: u16| match who {
+        Who::Window(k, g) => {
+            if live_gen(k) == g {
+                events::post_with(k, g, (EV_INSET as u16) << 8, &rows.to_le_bytes());
+            }
+        }
+        Who::Deck => events::deck_post((EV_INSET as u16) << 8, &rows.to_le_bytes()),
+    };
+    // The one told before, when it is no longer the one: its keyboard gone.
+    if let Some((who, rows)) = was {
+        if rows != 0 && now.is_none_or(|(who2, _)| who2 != who) {
+            inset(who, 0);
+        }
+    }
+    if let Some((who, rows)) = now {
+        let before = was.filter(|w| w.0 == who).map_or(0, |w| w.1);
         if rows != before {
-            inset(k, g, rows);
+            inset(who, rows);
         }
     }
     changed
@@ -9282,7 +9341,7 @@ extern "C" fn facts_bell(_: u64) -> ! {
 
 /// Ops whose reply carries the render thread's result (a DSI read, whether a frame moved, full screen's new state, the glass's columns, an icon's slot): the receive thread waits for them. An op left out is answered 0 at once and its reply dropped (2026-11-08: op 43's state and op 53's columns never reached the map and the keyboard; 2026-11-20: ops 78 and 79, so no icon slot ever came back).
 fn op_is_sync(op: u8) -> bool {
-    matches!(op, 4 | 6 | 7 | 8 | 9 | 10 | 11 | 21 | 26 | 28 | 29 | 30 | 31 | 43 | 45 | 53 | 59 | 60 | 61 | 67 | 68 | 70 | 71 | 78 | 79 | 95 | 96)
+    matches!(op, 4 | 6 | 7 | 8 | 9 | 10 | 11 | 21 | 26 | 28 | 29 | 30 | 31 | 43 | 45 | 53 | 59 | 60 | 61 | 67 | 68 | 70 | 71 | 78 | 79 | 95 | 96 | 99)
 }
 
 extern "C" fn receive(grants: u64) -> ! {
@@ -9467,6 +9526,15 @@ extern "C" fn receive(grants: u64) -> ! {
         if op == 69 && n >= 5 {
             if system(h) {
                 keyboard::watch(u32::from_le_bytes(m[1..5].try_into().unwrap()), &tok);
+            } else {
+                ferros_sys::reply(&tok, &[NOT_YOURS]);
+            }
+            continue;
+        }
+        // 100 `deck events [seen u32]`: the deck's events after `seen` (events.rs `deck_watch`; WINDOWS.md "The deck's text fields"), held until there is one, answered as op 62 is: what the system keyboard typed while the deck wants it (`EV_TEXT`, `EV_KEY`) and the keyboard's place (`EV_INSET`). The system's alone: [4] (`NOT_YOURS`) from another caller, so no kist reads what is typed for the deck.
+        if op == 100 && n >= 5 {
+            if system(h) {
+                events::deck_watch(u32::from_le_bytes(m[1..5].try_into().unwrap()), &tok);
             } else {
                 ferros_sys::reply(&tok, &[NOT_YOURS]);
             }
@@ -11661,7 +11729,7 @@ fn server(grants: u64) -> ! {
                                 RINGS[sk] = ring_of(m, width, height);
                                 layered::STACKS[sk] = stack;
                             }
-                            let same = unsafe { WINS[sk] }.is_some_and(|w| w.generation == generation && w.rect == rect && w.level == m[17] && w.mode == mode && w.format == fmt) && unsafe { APP }.is_some();
+                            let same = unsafe { WINS[sk] }.is_some_and(|w| w.generation == generation && w.rect == rect && w.level == m[17] && w.mode == mode && w.format == fmt) && (unsafe { APP }.is_some() || dock(height) < height);
                             let changed = if m.len() >= 27 && same { draw::Rect { x0: v(19), y0: v(21), x1: v(19) + v(23), y1: v(21) + v(25) }.intersect(rect) } else { full };
                             let t22 = now();
                             let t_chrome = now();
@@ -11676,7 +11744,8 @@ fn server(grants: u64) -> ! {
                                     layout_build(width, height);
                                     wins_mirror();
                                     // A new window in front may be full screen, or the one it covers was: the circle and the bars follow, every phase owing the whole screen (`changed` is already all of it).
-                                    if full_follow() {
+                                    // The keyboard coming up docked under the deck likewise: its rows change hands in every phase, and none of their compose-once bits hold.
+                                    if full_follow() || dock(height) < height {
                                         clean_reset_all();
                                     }
                                     // A window shown for the first time (or at a new place) is told its safe area.
@@ -11696,11 +11765,15 @@ fn server(grants: u64) -> ! {
                                     log.s(b"\n");
                                     flight_end(width, height, &mut log);
                                 }
-                                APP = Some(full);
+                                // The glass is the windows' from here, but for the keyboard docked under the deck (`DOCK`, set by `keys_follow` above or at an earlier show): the glass above it stays the map's.
+                                if dock(height) == height {
+                                    APP = Some(full);
+                                }
                                 for k in 0..PHASES {
                                     PHASE_DIRTY[k] = PHASE_DIRTY[k].union(changed);
                                 }
                             }
+                            let docked = dock(height) < height;
                             // Phase k is neither the frame on the glass (CUR_PHASE - 1, whose start the last show waited for) nor the one armed after it (CUR_PHASE): it is published first, while that armed frame comes round, and only then is its start waited for (2026-11-11: the wait came first, up to a panel frame of nothing before a publish of a whole screen, Mahere's map every frame).
                             let k = unsafe { (CUR_PHASE + 1) % PHASES };
                             let t_settle = now();
@@ -11710,13 +11783,22 @@ fn server(grants: u64) -> ! {
                             // Otherwise this window's own ids in the rows composed (owner, 2026-11-28: the ids follow the pixels), on a show whose frame wrote them (`IDS`): its plane changed with its frame, the owners did not. A show without the bit (a finger down, a glide) writes nothing into the map: its plane was not written (docs/HITMAP.md "The plane is the map, written at rest").
                             let dirty = unsafe { PHASE_DIRTY[k] };
                             let hits = if unsafe { HITS_STALE } { hit::Write::Rows } else if ids { hit::Write::Ids(sk) } else { hit::Write::Nothing };
-                            publish_app(dirty, &tabs, k, width, height, hits);
+                            // Docked under the deck: what the phase owes may hold the deck's rows too, so it goes as a deck publish, which hands the keyboard's rows to the windows' path (`publish10x4`), the hit map's rows whole with them. False when the GPU did not take the deck's part: the phase then keeps what it owes and is not the one shown.
+                            let took = if docked {
+                                // SAFETY: the canvas, the display's own, only read here (`pixels` in this arm is the window's surface slot).
+                                publish10x4(unsafe { core::slice::from_raw_parts(back as *const Px, width * height) }, width, height, &tabs, 1 << k, dirty)
+                            } else {
+                                publish_app(dirty, &tabs, k, width, height, hits);
+                                true
+                            };
                             unsafe {
                                 READ_END[sk] = now();
-                                if hits == hit::Write::Rows && dirty.clip(width, height) == full {
+                                if !docked && hits == hit::Write::Rows && dirty.clip(width, height) == full {
                                     HITS_STALE = false;
                                 }
-                                PHASE_DIRTY[k] = draw::Rect::EMPTY;
+                                if took {
+                                    PHASE_DIRTY[k] = draw::Rect::EMPTY;
+                                }
                             }
                             let t_wait = now();
                             pipe.settle(&mut armed, true);
@@ -11734,10 +11816,14 @@ fn server(grants: u64) -> ! {
                             }
                             show_parts(&mut log, t_pub, t_wait);
                             unsafe {
-                                CUR_PHASE = k;
-                                PHASE_HOLDS = true;
-                                // When the windows are gone, the map's next frame starts from a clear screen.
-                                PREV_DMG = full;
+                                if took {
+                                    CUR_PHASE = k;
+                                    PHASE_HOLDS = true;
+                                }
+                                // When the windows are gone, the map's next frame starts from a clear screen. Not under a docked keyboard: the map's frames go on above it, each from its own damage.
+                                if !docked {
+                                    PREV_DMG = full;
+                                }
                             }
                             ferros_sys::dma_barrier();
                             pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
@@ -11933,7 +12019,7 @@ fn server(grants: u64) -> ! {
                     // Escape while that window has the keyboard up puts the keyboard away and goes no further (WINDOWS.md "The keyboard"): back's first tap is the keyboard's, the next the app's, as on Android.
                     match front_app() {
                         Some(sk) if !manages(unsafe { HOLDS }, sk) => out[0] = not_yours(61, sk),
-                        Some(sk) if m[1] == ferros_sys::window::KEY_ESCAPE && keyboard::want().is_some_and(|(k, _)| k == sk) => {
+                        Some(sk) if m[1] == ferros_sys::window::KEY_ESCAPE && keyboard::window(sk) => {
                             keyboard::set(None);
                             if keys_follow(width, height) {
                                 windows_changed(width, height);
@@ -11973,11 +12059,15 @@ fn server(grants: u64) -> ! {
                             let g = unsafe { WINS[sk] }.map_or(0, |w| w.generation);
                             if m[9] != 0 {
                                 if front_app() == Some(sk) && g != 0 && live_gen(sk) == g {
-                                    keyboard::set(Some((sk, g)));
+                                    // An app in front takes the keyboard from the deck as from another app; what was typed for the deck goes with its want.
+                                    if keyboard::deck() {
+                                        events::deck_forget();
+                                    }
+                                    keyboard::set(Some(keyboard::Who::Window(sk, g)));
                                 } else {
                                     out[0] = 3;
                                 }
-                            } else if keyboard::want().is_some_and(|(k, _)| k == sk) {
+                            } else if keyboard::window(sk) {
                                 keyboard::set(None);
                             }
                             if keys_follow(width, height) {
@@ -11988,13 +12078,24 @@ fn server(grants: u64) -> ! {
                     }
                 }
                 Some(70) if m.len() >= 2 => {
-                    // Typed (WINDOWS.md "The keyboard"): [usage u8][utf8…] from the system keyboard: usage 0 and the text (at most `PIECE` bytes, `EV_TEXT`), or a key's USB HID usage alone (`EV_KEY`: enter, backspace), to the window that wants the keyboard while it is the app in front, never another. → [0][surface][generation], [3] with no such window, [1] for text past `PIECE`, [4] (`NOT_YOURS`) from a caller that is not the system's.
+                    // Typed (WINDOWS.md "The keyboard"): [usage u8][utf8…] from the system keyboard: usage 0 and the text (at most `PIECE` bytes, `EV_TEXT`), or a key's USB HID usage alone (`EV_KEY`: enter, backspace), to the window that wants the keyboard while it is the app in front, or to the deck while it is the one that wants it (its own queue, events.rs `deck_post`), never another. → [0][surface][generation] ([0][G#FF][0] for the deck), [3] with no such wanter, [1] for text past `PIECE`, [4] (`NOT_YOURS`) from a caller that is not the system's.
                     // WHY the length check: the message is another process's word, and a payload past PIECE would break the events' ring's proof (every payload the ring of events holds is still whole in the bytes' ring), which `post_with` asserts: refused here, never a panic in the display.
                     let piece = m.len() - 2 <= ferros_sys::window::PIECE;
                     match keyboard::want() {
                         _ if !system(unsafe { HOLDS }) => out[0] = NOT_YOURS,
                         _ if !piece => out[0] = 1,
-                        Some((sk, g)) if front_app() == Some(sk) && live_gen(sk) == g => {
+                        // The deck's: `keys_follow` keeps its want only while no app's or system's window is on the glass, so the strokes reach the map only while its page is what shows above the keyboard.
+                        Some(keyboard::Who::Deck) => {
+                            if m[1] == 0 {
+                                events::deck_post((ferros_sys::window::EV_TEXT as u16) << 8, &m[2..]);
+                            } else {
+                                events::deck_post((ferros_sys::window::EV_KEY as u16) << 8 | m[1] as u16, &[]);
+                            }
+                            out[1] = 0xFF;
+                            out[2] = 0;
+                            len = 3;
+                        }
+                        Some(keyboard::Who::Window(sk, g)) if front_app() == Some(sk) && live_gen(sk) == g => {
                             if m[1] == 0 {
                                 events::post_with(sk, g, (ferros_sys::window::EV_TEXT as u16) << 8, &m[2..]);
                             } else {
@@ -12010,12 +12111,35 @@ fn server(grants: u64) -> ! {
                 Some(71) => {
                     // The keyboard put away by the system keyboard itself (its own key for it; WINDOWS.md "The keyboard"): no window wants it until one asks again, and the one that did is told it is gone (`keys_follow`). → [0], [4] (`NOT_YOURS`) from a caller that is not the system's.
                     if system(unsafe { HOLDS }) {
+                        if keyboard::deck() {
+                            events::deck_forget();
+                        }
                         keyboard::set(None);
                         if keys_follow(width, height) {
                             windows_changed(width, height);
                         }
                     } else {
                         out[0] = NOT_YOURS;
+                    }
+                }
+                Some(99) if m.len() >= 2 => {
+                    // Deck text wanted (WINDOWS.md "The deck's text fields"): [on u8] from the map, a text field of one of its pages gaining or losing focus: on, the keyboard is the deck's while no app's or system's window is on the glass, the system keyboard rung (keyboard.rs) and its strokes posted to the deck's own queue (op 70, read with op 100); off, no longer, when it was, and what was typed for it zeroed in that queue. → [0], [3] for an on while a window of the app's or the system's level is on the glass (the keyboard is then that window's to ask for), [4] (`NOT_YOURS`) from a caller that is not the system's: a kist cannot pass for the deck.
+                    if !system(unsafe { HOLDS }) {
+                        out[0] = NOT_YOURS;
+                    } else {
+                        if m[1] != 0 {
+                            if unsafe { (*(&raw const WINS)).iter().flatten().any(|w| !w.back && w.level != ferros_sys::window::INPUT) } {
+                                out[0] = 3;
+                            } else {
+                                keyboard::set(Some(keyboard::Who::Deck));
+                            }
+                        } else if keyboard::deck() {
+                            keyboard::set(None);
+                            events::deck_forget();
+                        }
+                        if keys_follow(width, height) {
+                            windows_changed(width, height);
+                        }
                     }
                 }
                 Some(17) if m.len() >= 12 => {

@@ -410,8 +410,10 @@ pub fn refresh(width: usize, height: usize, r: draw::Rect) {
 /// One stripe of a refresh (`pub_take`, kind 2).
 pub fn stripe(width: usize, height: usize, s: draw::Rect) {
     let app = unsafe { (*(&raw const APP)).is_some() };
+    // The keyboard docked under the deck (main.rs `DOCK`): the rows from its top down are the input windows', the rows above it the deck's.
+    let d = dock(height);
     for y in s.y0 as usize..s.y1 as usize {
-        row(y, s.x0 as usize, s.x1 as usize, width, height, app);
+        row(y, s.x0 as usize, s.x1 as usize, width, height, app || y >= d);
     }
 }
 

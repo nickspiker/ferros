@@ -717,10 +717,8 @@ struct Client {
     select_waiting: Option<[u8; 32]>,
     /// The member that selected this device, once its select checked out: the green screen until the join completes.
     selected_by: Option<[u8; 32]>,
-    /// Words wanted from the person (op 15, the Fleet page): 0 none, 1 a newcomer's pairing words (the last resort when a tap and BLE fail; a departure takes no words since 2026-11-10), 2 a person's handle and 3 the name given them (the People page), 4 a WiFi network's passphrase (the WiFi page's picker, `entry_net` its name). The person's own handle is never asked for here since 2026-11-24 (5 to 7 were attest at boot, the Android disclaimer and the removal): what needs it is approved on the attest screen itself (docs/AUTH.md "Approve on the attest screen"). The keyboard's host (the attest screen, ahau) asks for it (op 16), sends what is typed (ops 11, 14), and closes when the words match or the person cancels (op 15 [0]).
+    /// Words wanted from the person (op 15, the Fleet page): 0 none, 1 a newcomer's pairing words (the last resort when a tap and BLE fail; a departure takes no words since 2026-11-10), 2 a person's handle and 3 the name given them (the People page). The person's own handle is never asked for here since 2026-11-24 (5 to 7 were attest at boot, the Android disclaimer and the removal): what needs it is approved on the attest screen itself (docs/AUTH.md "Approve on the attest screen"). The keyboard's host (the attest screen, ahau) asks for it (op 16), sends what is typed (ops 11, 14), and closes when the words match or the person cancels (op 15 [0]).
     entry: u8,
-    /// With `entry` 4 (the WiFi page's picker, payloads/map, 2026-11-18): the network whose passphrase is wanted, its SSID's octets. The keyboard's host types the passphrase and hands it to the WiFi driver itself (pcie1 JOIN): the passphrase never passes thru here, nor thru the map.
-    entry_net: Vec<u8>,
     /// The person's identity space (space.rs, docs/IDENTITY-SPACE.md): their kists, answers and deck, kept here and synced with their fleet.
     space: space::SpaceSync,
     /// The doorbell (op 21; owner, 2026-11-10: "No polling! ... It should be push or doorbell"): callers waiting for a change (their reply tokens), the change count they are answered with, and what they watch (`watch_state`) when it was last counted.
@@ -2670,16 +2668,6 @@ impl Client {
                             self.entry = 2;
                             alloc::vec![0]
                         }
-                        // 4: a WiFi network's passphrase, for the network named after it ([15, 4, name length, name]; the WiFi page's picker). Only the name is kept here, never what is typed for it.
-                        // WHY the lengths: another process's message; an SSID is 1 to 32 octets.
-                        15 if got >= 3 && req[1] == 4 && (1..=32).contains(&req[2]) && 3 + req[2] as usize <= got => {
-                            self.entry = 4;
-                            self.entry_net = req[3..3 + req[2] as usize].to_vec();
-                            // Said (2026-12-10, a tap on Connect and no passphrase screen): when the ask arrived here, beside the map's and the keyboard's own lines of how long their calls waited.
-                            self.log.put(b"fgtw: words wanted: a WiFi passphrase");
-                            self.log.line();
-                            alloc::vec![0]
-                        }
                         15 if n >= 2 && req[1] == 0 && self.entry == 3 => {
                             self.entry = 0;
                             self.person_no_name();
@@ -2693,15 +2681,8 @@ impl Client {
                             }
                             alloc::vec![0]
                         }
-                        // The words wanted; a WiFi passphrase's with the network's name after it ([4, name length, name]).
-                        16 => match self.entry_wanted() {
-                            4 => {
-                                let mut r = alloc::vec![4, self.entry_net.len() as u8];
-                                r.extend_from_slice(&self.entry_net);
-                                r
-                            }
-                            k => alloc::vec![k],
-                        },
+                        // The words wanted.
+                        16 => alloc::vec![self.entry_wanted()],
                         _ => alloc::vec![ERR as u8],
                     };
                     svc(ferros_sys::nr::REPLY, tok.as_ptr() as u64 - self.udp.base, r.as_ptr() as u64 - self.udp.base, r.len() as u64, 0, 0);
@@ -3194,7 +3175,7 @@ extern "C" fn work(_: u64) -> ! {
     // What peers' transfers may hold here (photon_core `bound_inbound`): a SPEC asks up to 4 MiB and its buffer is made whole at once, a sender has 26 letters, and this heap is 8 MiB. The largest frame this service takes is a fleet chain (A#225840 bytes at 30 ops on the Pro, 2026-11-22, about 7.5 KB an op), so 2 MiB for one leaves room for about 270 ops, and half the heap for all in flight together.
     pt.bound_inbound(IN_MOST, IN_BUDGET);
     let given = unsafe { GIVEN };
-    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, entry_net: Vec::new(), space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me) };
+    let mut c = Client { log, udp, keys, me, identity_seed: None, hp: None, bound: false, fleet_key: None, fleet_rev: 0, unhandled_said: Vec::new(), lock_epoch: 0, members: Vec::new(), chain_seen: 0, pt, sponsors: Vec::new(), request_t: 0, request_frame: Vec::new(), join_confirmed: false, request: None, request_posted: 0, registry_asked: false, registry_due_us: 0, radios_on: false, radios_last: None, radios_missed: false, radios_at: 0, dep: depart::Departing::new(), removing: None, sec: None, sec_check: false, net_up: false, offline_looks: 0, last_beacon_us: 0, last_ping_us: 0, last_words_us: 0, persist: false, chain_held: Vec::new(), verdict: V_NONE, last_lookup_us: 0, seed_heard_us: 0, join_checked_us: 0, seed_ip: None, given, given_asked_t: 0, held: core::cell::RefCell::new(fgtw::held::HeldChains::new()), held_fan: core::cell::RefCell::new(fgtw::held::HeldFanouts::new()), add: add::Sponsoring::new(), listening: (false, false), depart_shown: false, listen_pass: 0, listen_said: (255, 255), offered: Vec::new(), select_waiting: None, selected_by: None, entry: 0, space: space::SpaceSync::new(), watchers: Vec::new(), watch_gen: 0, watch_seen: Vec::new(), fgtw_asked_us: 0, facets: facets::Facets::new(), capsules: capsule::Capsules::default(), sessions: session::Sessions::new(me) };
     c.run()
 }
 

@@ -740,9 +740,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::DidNotAnswer(name) => write!(o, "{name} yanıt vermedi. Tekrar dene."),
         Say::RefusedPassphrase(name) => write!(o, "{name} parolayı reddetti."),
         Say::RefusedJoin(name) => write!(o, "{name} bu cihazı reddetti."),
-        Say::TypeOnKeyboard(name) => write!(o, "{name} ağının parolasını klavyede yaz."),
         Say::JoinedNet(name) => write!(o, "{name} ağına katılındı."),
-        Say::Forgotten(name) => write!(o, "{name} unutuldu."),
         Say::OpenIn(name) => write!(o, "{name} ile aç"),
         Say::PassphraseLength { min, max } => {
             o.write_str("Parola ")?;

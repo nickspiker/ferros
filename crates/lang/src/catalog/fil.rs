@@ -738,9 +738,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::DidNotAnswer(name) => write!(o, "Hindi sumagot ang {name}. Subukan ulit."),
         Say::RefusedPassphrase(name) => write!(o, "Tinanggihan ng {name} ang passphrase."),
         Say::RefusedJoin(name) => write!(o, "Tinanggihan ng {name} ang device na ito."),
-        Say::TypeOnKeyboard(name) => write!(o, "I-type ang passphrase para sa {name} sa keyboard."),
         Say::JoinedNet(name) => write!(o, "Sumali sa {name}."),
-        Say::Forgotten(name) => write!(o, "Kinalimutan ang {name}."),
         Say::OpenIn(name) => write!(o, "buksan sa {name}"),
         Say::PassphraseLength { min, max } => {
             o.write_str("Ang passphrase ay ")?;

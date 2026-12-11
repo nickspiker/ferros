@@ -738,9 +738,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::DidNotAnswer(name) => write!(o, "{name} n’a pas répondu. Réessaie."),
         Say::RefusedPassphrase(name) => write!(o, "{name} a refusé la phrase secrète."),
         Say::RefusedJoin(name) => write!(o, "{name} a refusé cet appareil."),
-        Say::TypeOnKeyboard(name) => write!(o, "Tape la phrase secrète pour {name} sur le clavier."),
         Say::JoinedNet(name) => write!(o, "Connecté à {name}."),
-        Say::Forgotten(name) => write!(o, "{name} oublié."),
         Say::OpenIn(name) => write!(o, "ouvrir dans {name}"),
         Say::PassphraseLength { min, max } => {
             o.write_str("Une phrase secrète compte de ")?;

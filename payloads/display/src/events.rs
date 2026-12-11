@@ -3,6 +3,7 @@
 //! - **What.** Per surface, the window on it: whether it is behind, and a ring of its last `EVENTS` events (ferros_sys::window `EV_BEHIND`, `EV_FRONT`, `EV_KEY` with a USB HID usage, `EV_TEXT` and `EV_INSET` with a payload), counted.
 //! - **How an app hears them.** Op 62 `[base u64][seen u32]`, the app's own surface and the count it last saw, held by the receive thread until the count moves past it (a doorbell, never a poll: owner, 2026-11-10, "No polling!"), then `[0][count u32][state u8: bit 0 behind][k u8][k events u16][payloads]`, the events after `seen`, oldest first, then the payload of each of them whose kind carries one (`PAYLOAD_KINDS` and up: typed text, the keyboard's place), in the events' order, each as long as its event's low byte says. A watch is answered at once when the count already moved; a second watch from the same surface answers the first as things stand and is held in its place.
 //! - **Who posts.** The render thread, as it puts a window behind (op 60), brings one to the front (op 59), hands the front one a key (op 61) or what the keyboard typed (op 70), or the keyboard moves (WINDOWS.md "The keyboard"), and at the power key's screen off and on for the app window in front (WINDOWS.md "The screen off"); it answers a held watch there and then.
+//! - **The deck's.** One more queue of the same form, with no surface and no generation, for the deck (the map) while a field of its own has the system keyboard (WINDOWS.md "The deck's text fields"): what the keyboard typed (op 70 while the deck is the wanter) and the keyboard's place, read by the system alone with op 100 `[seen u32]`, held and answered as op 62 is. Its payload bytes are zeroed when the deck lets the keyboard go or loses it (`deck_forget`).
 //! - **A new owner.** Each surface's events belong to the generation its process was given it under (the kernel's preference byte 8 + k): a watch or an event under another starts that surface's from nothing, and a watch held for the last owner is dropped unanswered (its process has ended).
 //!
 //! Both threads touch the same table, under one spin lock held for a few loads and stores and, at most, one reply.
@@ -117,6 +118,12 @@ pub fn post_with(k: usize, generation: u8, ev: u16, payload: &[u8]) {
         ferros_sys::window::EV_FRONT => q.behind = false,
         _ => {}
     }
+    push(q, ev, payload);
+    unlock();
+}
+
+/// An event and its payload onto a queue, a held watch answered. Under the lock.
+fn push(q: &mut Queue, ev: u16, payload: &[u8]) {
     let i = q.n as usize % EVENTS;
     q.ring[i] = ev;
     q.at[i] = q.nb;
@@ -127,6 +134,46 @@ pub fn post_with(k: usize, generation: u8, ev: u16, payload: &[u8]) {
     q.n = q.n.wrapping_add(1);
     if let Some((tok, seen)) = q.held.take() {
         answer(q, seen, &tok);
+    }
+}
+
+/// The deck's events (WINDOWS.md "The deck's text fields"): what the system keyboard typed while the deck is the one that wants it (`EV_TEXT`, `EV_KEY`) and the keyboard's place (`EV_INSET`), one more queue beside the surfaces', under the same lock.
+/// The deck is the map, which has no surface and no generation: the queue is never started over, and its count goes on for the display's life.
+static mut DECK: Queue = EMPTY;
+
+/// An event for the deck (the render thread: op 70 while the deck is the wanter, `keys_follow` for the keyboard's place), with its payload when its kind carries one. A payload past `PIECE` bytes is the caller's bug.
+pub fn deck_post(ev: u16, payload: &[u8]) {
+    assert!(payload.len() <= PIECE);
+    let ev = if (ev >> 8) as u8 >= PAYLOAD_KINDS { ev & 0xFF00 | payload.len() as u16 } else { ev };
+    let _ = lock();
+    push(unsafe { &mut *(&raw mut DECK) }, ev, payload);
+    unlock();
+}
+
+/// Op 100 from the system (the receive thread): the deck's events after `seen`, answered at once when there is one it has not seen, else held. A second watch answers the first as things stand and is held in its place.
+/// A count this display never gave (the map watched an earlier display) is not this queue's: answered at once with the count as it is and no events of it, and the caller goes on from there.
+pub fn deck_watch(seen: u32, tok: &[u8; 32]) {
+    let _ = lock();
+    let q = unsafe { &mut *(&raw mut DECK) };
+    if let Some((old, s)) = q.held.take() {
+        answer(q, s, &old);
+    }
+    if seen != q.n {
+        answer(q, seen, tok);
+    } else {
+        q.held = Some((*tok, seen));
+    }
+    unlock();
+}
+
+/// The deck let the keyboard go, or lost it (the render thread): every payload byte the queue holds is zeroed, so nothing typed for the deck (a passphrase) stays in the display's memory past the field that took it.
+/// The events and their count stay: a watch that had not read them yet reads their lengths with zeroed bytes.
+pub fn deck_forget() {
+    let _ = lock();
+    let q = unsafe { &mut *(&raw mut DECK) };
+    for b in q.bytes.iter_mut() {
+        // SAFETY: a byte of the queue, written under its lock; volatile so the store is not dropped as dead.
+        unsafe { core::ptr::write_volatile(b, 0) };
     }
     unlock();
 }

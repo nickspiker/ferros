@@ -749,9 +749,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::DidNotAnswer(name) => write!(o, "Sieć {name} nie odpowiedziała. Spróbuj ponownie."),
         Say::RefusedPassphrase(name) => write!(o, "Sieć {name} odrzuciła hasło."),
         Say::RefusedJoin(name) => write!(o, "Sieć {name} odrzuciła to urządzenie."),
-        Say::TypeOnKeyboard(name) => write!(o, "Wpisz hasło do sieci {name} na klawiaturze."),
         Say::JoinedNet(name) => write!(o, "Połączono z siecią {name}."),
-        Say::Forgotten(name) => write!(o, "Sieć {name} zapomniana."),
         Say::OpenIn(name) => write!(o, "otwórz w {name}"),
         Say::PassphraseLength { min, max } => {
             // After "od ... do" the noun is genitive: "znaków" for every count above one.

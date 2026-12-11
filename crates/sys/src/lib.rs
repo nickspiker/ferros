@@ -3900,6 +3900,40 @@ pub mod window {
         call(display, &[71], &mut r);
     }
 
+    /// The deck wants the keyboard (`on`) or no longer does (display op 99, the system's alone; WINDOWS.md "The deck's text fields"), as a text field of one of the map's pages gains or loses focus.
+    /// True when the display took it; false while an app's or the system's window is on the glass (the keyboard is then that window's to ask for), from a caller that is not the system's, or from a display without the op.
+    pub fn deck_text_wanted(display: u64, on: bool) -> bool {
+        let mut r = [0u8; 4];
+        call(display, &[99, on as u8], &mut r) >= 1 && r[0] == 0
+    }
+
+    /// The deck's events after `seen` (display op 100, the system's alone), held by the display until there is one: what the system keyboard typed for the deck (`EV_TEXT`, `EV_KEY`) and the keyboard's place (`EV_INSET`).
+    /// `each` is handed every event since `seen`, oldest first: its kind, its low byte, and its payload (empty for a kind below `PAYLOAD_KINDS`). The count now, None from a display without the op or a caller that is not the system's.
+    /// `reply` is the caller's, so a caller that was typed a secret can wipe it. Call it from a thread of its own: the call waits.
+    pub fn deck_events(display: u64, seen: u32, reply: &mut [u8; EVENTS_REPLY], mut each: impl FnMut(u8, u8, &[u8])) -> Option<u32> {
+        let mut m = [0u8; 5];
+        m[0] = 100;
+        m[1..5].copy_from_slice(&seen.to_le_bytes());
+        let n = call(display, &m, reply);
+        if n == super::ERR || n < 7 || reply[0] != 0 {
+            return None;
+        }
+        // WHY the bounds: the count byte, each event's length and the reply's length are the display's (another process's word); a reply longer than the buffer is cut at it, and only whole events and whole payloads that landed in the buffer are read.
+        let n = (n as usize).min(reply.len());
+        let k = (reply[6] as usize).min(EVENTS).min((n - 7) / 2);
+        let mut p = 7 + 2 * k;
+        for i in 0..k {
+            let (low, kind) = (reply[7 + 2 * i], reply[8 + 2 * i]);
+            let len = if kind >= PAYLOAD_KINDS { low as usize } else { 0 };
+            if p + len > n {
+                break;
+            }
+            each(kind, low, &reply[p..p + len]);
+            p += len;
+        }
+        Some(u32::from_le_bytes([reply[1], reply[2], reply[3], reply[4]]))
+    }
+
     /// The window shown on `surface` under `generation` to the front of its level (display op 59), and told so (`EV_FRONT`). True when there was such a window.
     pub fn front(display: u64, surface: u8, generation: u8) -> bool {
         let mut r = [0u8; 4];

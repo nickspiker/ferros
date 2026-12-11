@@ -744,9 +744,7 @@ pub fn say(m: Say, f: tatau::Fmt, o: &mut dyn Write) -> fmt::Result {
         Say::DidNotAnswer(name) => write!(o, "Kāore a {name} i whakautu. Ngana anō."),
         Say::RefusedPassphrase(name) => write!(o, "I whakakāhore a {name} i te kupuhipa."),
         Say::RefusedJoin(name) => write!(o, "I whakakāhore a {name} i tēnei pūrere."),
-        Say::TypeOnKeyboard(name) => write!(o, "Patopatohia te kupuhipa mō {name} ki te papapātuhi."),
         Say::JoinedNet(name) => write!(o, "Kua hono ki {name}."),
-        Say::Forgotten(name) => write!(o, "Kua warewaretia a {name}."),
         Say::OpenIn(name) => write!(o, "huakina ki {name}"),
         Say::PassphraseLength { min, max } => {
             o.write_str("Ko te roa o te kupuhipa, ")?;

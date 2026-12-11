@@ -28,7 +28,7 @@ mod notes;
 mod typed;
 // The battery's charge voltage cap (docs/CHARGING.md): its slider's mapping and its words' numbers.
 mod charge;
-/// The WiFi page's picker (docs/WIFI.md "The picker"): the networks in range and remembered, a pick, the passphrase on the keyboard, the join, a network forgotten.
+/// The WiFi page's picker (docs/WIFI.md "The picker"): the networks in range and remembered, a pick, the passphrase typed into the view's field with the system keyboard docked under the page, the join, a network forgotten.
 mod wifi;
 /// The deck's drop targets while an item is dragged: About, Unstow, Stop; and the one Stop path.
 mod targets;
@@ -5200,9 +5200,12 @@ impl Map {
                 let state = slots.iter().filter_map(|&m| ferros_sys::measure_of(m)).find(|m| m.0 == ferros_sys::measure::STATE).map(|m| m.1);
                 // WiFi with a network picked (wifi.rs; owner, 2026-12-07: "details with only that network and about that SSID"): that network's view is the whole page, in place of the switch, the lists and the link's own numbers, as a thing's card is on the Deck page.
                 if k == 1 && self.wifi_detail() {
+                    // Raised by what keeps its field and buttons above the system keyboard while the field has focus (wifi.rs `lift_aim`); the page's height is the view's own, without the raise.
+                    let lift = self.wifi_lift();
+                    y -= lift;
                     self.wifi_rows(b, &mut y, sh);
                     split(b, &mut y);
-                    self.page_h[p] = y - uu(2, 1) - y0;
+                    self.page_h[p] = y + lift - uu(2, 1) - y0;
                     return;
                 }
                 if k < 5 {
@@ -7149,7 +7152,9 @@ impl Map {
         }
         let flying = self.step_cam();
         let travelling = self.step_travel();
-        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.pan.is_some() || self.knob.is_some() || flying || travelling
+        // The WiFi network's view on its way up above the keyboard, or back down (wifi.rs).
+        let lifting = self.wifi.lift_step();
+        self.page_dx != 0 || self.fling != 0. || self.spring.is_some() || self.pan.is_some() || self.knob.is_some() || flying || travelling || lifting
     }
 
     /// A screenshot (owner, 2026-11-18: "screenshot is the two finger slide"; WINDOWS.md "Screenshot"): the display takes the screen as it is and keeps it as the offer, the clipboard's one held item (display op 84, the system's alone). Acknowledged on the glass at once: both helm buttons lit full while the fingers stay, and faded by the display from the lift (`helm_draw` halves the light each pass), no timer. Said on the console.
@@ -7229,6 +7234,12 @@ impl Map {
                 self.draw();
                 return "map: back: the add flow closed";
             }
+        }
+        // The WiFi page's passphrase field with focus (wifi.rs): Back's first tap leaves the field, the system keyboard going down and what was typed zeroed; the next is the view's.
+        if self.wifi.focused() {
+            self.wifi.back(self.display);
+            self.draw();
+            return "map: back: the WiFi passphrase field left, the keyboard down";
         }
         // The WiFi page's view of one network (wifi.rs): back to its lists, as the view's own Back.
         if self.view == View::Open(0) && !self.picker && PAGES[self.page] == "WiFi" && self.wifi_detail() {
@@ -7538,7 +7549,7 @@ impl Map {
         }
         match ahau_core::back::goes(front, front && ferros_sys::window::key(self.display, ferros_sys::window::KEY_ESCAPE).is_some()) {
             ahau_core::back::Back::App => return "map: back: Escape to the app in front",
-            // No app window took it: a screen of the system is in front (the keyboard's process showing a WiFi passphrase's screen or the words wanted), which reads this same tap as its own Back and goes; or the app ended. The map's page stays as it is either way (until 2026-12-07 it stepped back under the screen, which stayed up), and the loop's own look gives the map the glass once nothing is in front.
+            // No app window took it: a screen of the system is in front (the keyboard's process showing the words wanted), which reads this same tap as its own Back and goes; or the app ended. The map's page stays as it is either way (until 2026-12-07 it stepped back under the screen, which stayed up), and the loop's own look gives the map the glass once nothing is in front.
             ahau_core::back::Back::Screen => return "map: back: what is in front took no Escape (a screen of the system, whose own Back this is, or an app that ended)",
             ahau_core::back::Back::Deck => {}
         }
@@ -7735,6 +7746,11 @@ impl Map {
                     return;
                 }
                 let row = self.rows.iter().find(|r| sx >= r.0 && sx < r.1 && sy >= r.2 && sy < r.3).map(|r| r.4);
+                // A tap that is not on the WiFi view's own rows leaves its passphrase field (wifi.rs `wifi_tap` does the same for the view's other rows): the keyboard goes down, what is typed stays.
+                if self.wifi.focused() && !matches!(row, Some(Choice::Wifi(_))) {
+                    self.wifi_blur();
+                    self.draw();
+                }
                 // Any other tap starts the version count again.
                 if row != Some(Choice::Version) {
                     self.taps = 0;
@@ -8824,6 +8840,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     ferros_sys::thread_spawn(wifi::watch, unsafe { &mut *(&raw mut WIFI_STACK) }, grants);
     static mut WIFI_ASK_STACK: [u8; 1 << 13] = [0; 1 << 13];
     ferros_sys::thread_spawn(wifi::asker, unsafe { &mut *(&raw mut WIFI_ASK_STACK) }, grants);
+    // What the system keyboard types for a field of the map's, and the keyboard's place (`wifi::keys`: the display's deck events, held).
+    static mut WIFI_KEYS_STACK: [u8; 1 << 14] = [0; 1 << 14];
+    ferros_sys::thread_spawn(wifi::keys, unsafe { &mut *(&raw mut WIFI_KEYS_STACK) }, grants);
     // The quick row's slow calls (the torch, the identity service's do not disturb), on a thread of their own (quick.rs `worker`).
     static mut QUICK_STACK: [u8; 1 << 14] = [0; 1 << 14];
     ferros_sys::thread_spawn(quick::worker, unsafe { &mut *(&raw mut QUICK_STACK) }, grants);
@@ -9470,6 +9489,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 _ => 0,
             };
             quick_door = hit == 10;
+            // A finger that lands in the rows the system keyboard covers while it is docked under the page (the WiFi page's field, wifi.rs `covers`) is the keyboard's window's, as one that lands on an app's window is that window's: the map does nothing with it until it lifts. The touch driver gives every reader every touch, and the keyboard's process reads this same one as its key.
+            // Not a landing on the helm or a console zone (`corner`): the bars are in front of every window, the keyboard's too, and the helm's Back there is the map's own (`back_step`: the field left).
+            if corner == 0 && map.wifi.covers(f.2, h) {
+                map.landed_front = true;
+            }
             // The panel's frame count now (op 24: the next frame's start): at rest the loop sleeps between passes and the count it holds is old, and a press, a pull or the spring counted from it would take every frame since as its own.
             if corner != 0 {
                 let mut fr = [0u8; 4];
@@ -9501,7 +9525,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
             // A finger on the open settings' controls: the row it is on, which a button shows held (no corner gesture, no app in front).
             map.knob = None;
-            map.pressed = if corner == 0 && !map.app_front && matches!(map.view, View::Open(_)) { map.row_at(f.1, f.2) } else { None };
+            map.pressed = if corner == 0 && !map.app_front && !map.landed_front && matches!(map.view, View::Open(_)) { map.row_at(f.1, f.2) } else { None };
             if map.pressed.is_some() {
                 map.draw();
             }

@@ -8,7 +8,7 @@
 //!
 //! The handle shows as it is typed: it is a name the person proves, not a password (owner, 2026-10-27: "this is NOT a password"). A wrong one stays on screen to be corrected; the bar's left key clears it. Minting a new identity asks for the handle a second time, shown as typed like the first, the first cleared so a typo is not simply copied (owner, 2026-10-27: "you only do that once"); clear during the second goes back to the first. The buffer is wiped once attest succeeds.
 //!
-//! After attest this process stays, its window gone, as the device's keyboard (WINDOWS.md "The keyboard"): for words the identity service wants typed (the Fleet page), and as the system keyboard for the app in front, which asks the display for it as a text field gains focus. Then the same keys, docked at the screen's bottom at the input level, each stroke typed into that app thru the display (ops 69 to 71), nothing typed kept here.
+//! After attest this process stays, its window gone, as the device's keyboard (WINDOWS.md "The keyboard"): for words the identity service wants typed (the Fleet page), and as the system keyboard for the app in front, or for the deck when a field of its own has focus and no app is in front (the WiFi page's passphrase), which asks the display for it as a text field gains focus. Then the same keys, docked at the screen's bottom at the input level, each stroke typed thru the display to the one that asked (ops 69 to 71), nothing typed kept here.
 //!
 //! The scratch is this process's own .bss (25 MiB): the entry's header (`ferrosRT`, ferros_rt's) tells the kernel how much zeroed memory follows the code, so the arc holds it (payload.ld).
 //!
@@ -806,7 +806,7 @@ enum Mode {
     Wrong,
     /// fgtw.org refused the binding request: this device is in another identity's fleet (fgtw verdict 9). Enter starts over.
     Owned,
-    /// After attest, the keyboard for words the identity service wants typed (the Fleet page, fgtw ops 15 and 16): 1 a newcomer's pairing words, 2 a person's handle, 3 the name the person gives them, 4 a WiFi passphrase. Nothing of the person's own handle is ever typed here: what needs it is approved on the attest screen itself (`approve`).
+    /// After attest, the keyboard for words the identity service wants typed (the Fleet page, fgtw ops 15 and 16): 1 a newcomer's pairing words, 2 a person's handle, 3 the name the person gives them. Nothing of the person's own handle is ever typed here: what needs it is approved on the attest screen itself (`approve`).
     Words(u8),
     /// The removal approved (ahau_core::approve::REMOVE_DEVICE): the roots handed to the identity service, which is waited for until it holds the identity as a member, then asked to remove this device (fgtw op 33) with the seed and proof of the handle typed at the approve.
     Removing,
@@ -820,7 +820,7 @@ enum Mode {
     Written,
     /// After attest, waiting for words to be wanted, the window gone.
     Hosting,
-    /// After attest, the system keyboard for the app in front (WINDOWS.md "The keyboard"): the keys alone, docked at the screen's bottom at the input level, each stroke typed into that app thru the display (op 70), never kept here.
+    /// After attest, the system keyboard for the app in front or the deck's field (WINDOWS.md "The keyboard"): the keys alone, docked at the screen's bottom at the input level, each stroke typed thru the display (op 70) to the one that asked, never kept here.
     Keys,
     /// The network page over the attest screen (ATTEST-UI.md "First use", 2: pulled down from the mark): the networks the WiFi chip sees; the mode under it waits in `under`.
     Networks,
@@ -1151,14 +1151,6 @@ impl Ahau {
         (x0, y1 + hgt / 2, x1, y1 + hgt / 2 + hgt)
     }
 
-    /// Whether Connect is live on a WiFi passphrase's screen: the text typed can be a WPA2 passphrase.
-    /// WHY the range: the text is what a person typed, and WPA2-PSK takes a passphrase of 8 to 63 ASCII characters and nothing else (IEEE 802.11-2020, 12.7.1.2 and Annex J.4.1: the PSK is PBKDF2 of "a sequence of between 8 and 63 ASCII-encoded characters").
-    /// PROOF it is needed: a text outside it is no passphrase of any WPA2 network, so a join with it can only fail after the radio has left the network it was on; the driver refuses it too (`hand_in`), and the button says so before the tap.
-    fn wifi_live(&self) -> bool {
-        let pass = &self.handle[..self.len];
-        self.mode == Mode::Words(4) && (8..=63).contains(&pass.len()) && pass.is_ascii()
-    }
-
     /// Back to the entry: the pending roots stay (the client keeps at them); the same handle resumes, another replaces them. Back from a confirmed join withdraws it (fgtw op 32 [0]): the binding request is dropped and the radios stop.
     fn go_back(&mut self) {
         // An approve waiting at the entry: Back cancels it (owner, 2026-12-08: "just back should cancel"). The kernel drops the request (SYS_UNLOCK op 31) with nothing applied, nothing locked and nothing unlocked.
@@ -1229,8 +1221,6 @@ impl Ahau {
             Mode::Removing | Mode::Updating => None,
             Mode::Mint => Some(t(Msg::Mint)),
             Mode::Wrong | Mode::Owned => Some(t(Msg::StartOver)),
-            // A WiFi passphrase's screen is the network's own page (`wifi_head`): its button is Connect; the way back is the helm's Back (`keyboard`'s loop).
-            Mode::Words(4) => Some(t(Msg::Connect)),
             Mode::Words(_) => Some(t(Msg::Cancel)),
             // The join's confirmation, in the owner's words (2026-11-22): nothing of the join leaves the device before it.
             Mode::Confirm => Some(t(Msg::JoinConfirmYes)),
@@ -1256,10 +1246,8 @@ impl Ahau {
             s[y * self.w..(y + 1) * self.w].fill(self.bg());
         }
         let (x0, y0, x1, y1) = self.button_at();
-        // Connect greyed until it is live (`wifi_live`): the pill as while a join runs, its label quiet, and no press taken (`net_hit`).
-        let greyed = self.mode == Mode::Words(4) && !self.wifi_live();
         if self.button_label().is_some() {
-            pill(s, self.w, x0, y0, x1, y1, if self.pressed.get() == Some(0) { PRESSED } else if self.joining || greyed { 1800 } else { 2600 }, self.k(self.w / 24));
+            pill(s, self.w, x0, y0, x1, y1, if self.pressed.get() == Some(0) { PRESSED } else if self.joining { 1800 } else { 2600 }, self.k(self.w / 24));
         }
         // The labels in front of the pills, the row composed whole before it shows (`compose`): each of its lines centred, the block of them about the pill's middle.
         self.compose(ry0, ry1, || {
@@ -1272,7 +1260,7 @@ impl Ahau {
             for (k, &(a, b)) in lines[..n].iter().enumerate() {
                 let line = &t.as_bytes()[a..b];
                 let x = self.centre_x((x0 + x1) as i64 / 2, px, line);
-                window::text(self.display, self.text_to.get(), x as i16, (first + k * pitch) as i16, px as u16, if greyed { QUIET } else { TEXT }, line);
+                window::text(self.display, self.text_to.get(), x as i16, (first + k * pitch) as i16, px as u16, TEXT, line);
             }
         }
         });
@@ -1946,9 +1934,6 @@ impl Ahau {
                 draw_mark(self.surf(), self.w, cx, cy, r);
                 self.present(cy - r - 2, cy + r + 2);
             }
-            if self.mode == Mode::Words(4) {
-                self.wifi_head();
-            }
             self.status(self.prompt().as_str());
         }
         self.entry();
@@ -1958,19 +1943,6 @@ impl Ahau {
         if matches!(self.mode, Mode::Join) && !self.words_shown.get() {
             self.words();
         }
-    }
-
-    /// A WiFi passphrase's screen is the network's page (the owner, 2026-12-07, of the words' screen it was: "the wifi one is super not intuitive, plus it brings you to the attest screen"): the network's name as its heading where the attest screen has its mark, centred on the mark's centre, at the entry line's size or as much smaller as the name needs to fit thirteen sixteenths of the width.
-    fn wifi_head(&self) {
-        let (_, cy, _) = self.mark_at();
-        let shown = printable(&self.pick.0[..self.pick.1]);
-        let name = &shown.0[..shown.1];
-        let px = self.k(self.w / 16);
-        let (wide, room) = (self.measure(px, name) / 4, (self.w * 13 / 16) as i64);
-        // The size follows the name's width only past the room: a division by a width known to be greater than the room, so never by zero.
-        let px = if wide > room { (px as i64 * room / wide) as usize } else { px };
-        let (y0, y1) = (cy - px * 3 / 2, cy + px);
-        self.compose(y0, y1, || self.centred(cy, px, TEXT, core::str::from_utf8(name).unwrap_or("")));
     }
 
     /// Whether the network page is up.
@@ -2133,10 +2105,6 @@ impl Ahau {
     /// The screen's element under (x, y), as `pressed` names them: the button, `back`, or on the network page a row (rows only while no join runs).
     fn net_hit(&self, x: i64, y: i64) -> Option<u8> {
         let inside = |(x0, y0, x1, y1): (usize, usize, usize, usize)| (x0 as i64..x1 as i64).contains(&x) && (y0 as i64..y1 as i64).contains(&y);
-        // A WiFi passphrase's screen: Connect only while it is live.
-        if self.mode == Mode::Words(4) {
-            return (self.wifi_live() && inside(self.button_at())).then_some(0);
-        }
         if self.button_label().is_some() && inside(self.button_at()) {
             return Some(0);
         }
@@ -2630,8 +2598,6 @@ impl Ahau {
             // The People page's add (docs/FACETS.md "People"): their handle, then the name the person gives them.
             Mode::Words(2) => tx(Msg::TypeTheirHandle),
             Mode::Words(3) => tx(Msg::WhatDoYouCallThem),
-            // A WiFi network's passphrase (the WiFi page's picker): the network is the heading (`wifi_head`), and this line says what a passphrase is, which is what Connect waits for.
-            Mode::Words(4) => sx(ferros_lang::Say::PassphraseLength { min: 8, max: 63 }),
             Mode::Words(_) => fl(Fleet::TypeWords),
             Mode::Hosting | Mode::Keys => Line::new(),
             // The approve's removal: waiting for the identity service to hold the identity, then under way (the power goes when it is done).
@@ -3282,8 +3248,8 @@ impl Ahau {
         // Attest is over: no tag is wanted here any more, and the NFC driver lets the held call go (the settings page's too, if one is held; it asks again).
         TAG_WANT.store(0, core::sync::atomic::Ordering::Release);
         ferros_sys::nfc::tag_let_go(cap(self.grants, S_NFC));
-        console(self.grants, b"ahau: staying as the keyboard for words the identity service asks for (the Fleet page), and as the system keyboard for the app in front\n");
-        // The system keyboard's doorbell (`keyboard_thread`): the display rings it as an app in front wants the keyboard or lets it go.
+        console(self.grants, b"ahau: staying as the keyboard for words the identity service asks for (the Fleet page), and as the system keyboard for the app in front or the deck's field\n");
+        // The system keyboard's doorbell (`keyboard_thread`): the display rings it as an app in front or the deck wants the keyboard or lets it go.
         ferros_sys::thread_spawn(keyboard_thread, unsafe { &mut *(&raw mut KEYS_STACK) }, self.grants);
         let touch = cap(self.grants, S_TOUCH);
         let mut touches = Touches::new(self.w);
@@ -3298,28 +3264,21 @@ impl Ahau {
             if keys & 1 == 1 {
                 self.keys_up();
             } else {
-                let (kind, net) = self.words_asked();
+                let kind = self.words_asked();
                 if kind == 0 {
                     // Asleep until the keyboard is wanted (its doorbell) or the identity service is asked again (four times a second, as before the keyboard).
                     ferros_sys::wait_world(&KEYS_WANT, keys, now() + freq() / 4);
                     continue;
                 }
                 self.mode = Mode::Words(kind);
-                // A WiFi passphrase: the network it is for (its name on the status line), and the keys' rainbow left as it is, as on the network page (a tint from the typed text would show something of a secret).
-                if kind == 4 {
-                    self.pick = net;
-                }
                 self.wipe();
-                if kind != 4 {
-                    self.retint();
-                }
+                self.retint();
                 self.all();
                 self.show();
                 console(
                     self.grants,
                     match kind {
                         1 => b"ahau: words wanted: a new device's\n".as_slice(),
-                        4 => b"ahau: words wanted: a WiFi passphrase (the WiFi page)\n",
                         _ => b"ahau: words wanted: a person's handle (the People page)\n",
                     },
                 );
@@ -3327,12 +3286,12 @@ impl Ahau {
             let mut polls = 0u32;
             // Whether the lone finger down now has been offered to the Cancel button (`net_press`), as the attest screen's loop offers its buttons once a landing.
             let mut press_asked = false;
-            // The helm's Back (owner, 2026-12-07, of the WiFi passphrase's screen: "Back button is already on the device, just make sure it works"): what the display said is under a lone finger's landing (op 41, asked once a landing, only where the glass is not this screen's own), and whether the finger has moved since. Until then nothing read it here: the map sent Escape, which the display hands only to an app window, and this screen stayed up.
+            // The helm's Back (owner, 2026-12-07, of the WiFi passphrase's screen this loop showed until 2026-12-11: "Back button is already on the device, just make sure it works"): what the display said is under a lone finger's landing (op 41, asked once a landing, only where the glass is not this screen's own), and whether the finger has moved since. Until then nothing read it here: the map sent Escape, which the display hands only to an app window, and this screen stayed up.
             let mut helm: Option<(u8, i64, i64, bool)> = None;
             let mut helm_asked = false;
             while matches!(self.mode, Mode::Words(_) | Mode::Keys) {
                 ferros_sys::pet();
-                // The app in front let the keyboard go (its field lost focus, it went behind, back's tap, the keyboard's own key): down.
+                // The app in front, or the deck, let the keyboard go (its field lost focus, it went behind, back's tap, the keyboard's own key): down.
                 if self.mode == Mode::Keys && KEYS_WANT.load(core::sync::atomic::Ordering::Acquire) & 1 == 0 {
                     self.keys_down();
                     break;
@@ -3408,8 +3367,6 @@ impl Ahau {
                         press_asked = false;
                         if let Some(e) = self.pressed.take() {
                             match (self.mode, e) {
-                                // A WiFi passphrase's Connect: the join asked at once (`wifi_enter`); taken, the screen goes, else it stays with the reason.
-                                (Mode::Words(4), 0) => self.wifi_enter(),
                                 (_, 0) => {
                                     console(self.grants, b"ahau: the words cancelled (the Cancel button)\n");
                                     self.end_words(true);
@@ -3477,13 +3434,8 @@ impl Ahau {
                 }
                 // The identity service no longer wants them (matched on its side, the Fleet page closed the flow, the departure gone): the screen goes.
                 polls += 1;
-                // A WiFi passphrase whose network the page changed (another picked): the screen goes, and comes back for the new one.
-                if polls % 64 == 0 && matches!(self.mode, Mode::Words(k) if { let (w, net) = self.words_asked(); w != k || (k == 4 && net != self.pick) }) {
+                if polls % 64 == 0 && matches!(self.mode, Mode::Words(k) if self.words_asked() != k) {
                     self.end_words(false);
-                }
-                // A WiFi passphrase's Connect follows what is typed (greyed or live, `wifi_live`): drawn again with the strokes.
-                if no > 0 && self.mode == Mode::Words(4) && self.pressed.get().is_none() {
-                    self.button();
                 }
                 if matches!(self.mode, Mode::Words(_) | Mode::Keys) && (no > 0 || self.follow_layout()) {
                     self.show();
@@ -3493,14 +3445,10 @@ impl Ahau {
         }
     }
 
-    /// The words the identity service wants typed now (fgtw op 16): 0 none, 1 a newcomer's, 2 a person's handle, 3 the name the person gives them, 4 a WiFi network's passphrase.
-    fn words_wanted(&self) -> u8 {
-        self.words_asked().0
-    }
-
-    /// `words_wanted`, with the network a WiFi passphrase is for (kind 4: the reply [4, name length, name]; the WiFi page's picker, payloads/map).
-    fn words_asked(&self) -> (u8, ([u8; 32], usize)) {
-        let mut o = [0u8; 2 + 32];
+    /// The words the identity service wants typed now (fgtw op 16): 0 none, 1 a newcomer's, 2 a person's handle, 3 the name the person gives them.
+    /// A departure asked of another device takes no words since 2026-11-10 (owner: Approve or Deny), the person's own handle is never asked here since 2026-11-24 (what needs it is approved on the attest screen itself, `approve`), and a WiFi passphrase is typed into the WiFi page's own field since 2026-12-11 (payloads/map wifi.rs).
+    fn words_asked(&self) -> u8 {
+        let mut o = [0u8; 2];
         let t0 = now();
         let n = ferros_sys::call_live(cap(self.grants, S_FGTW_EP), &[16], &mut o);
         let ticks = now() - t0;
@@ -3511,53 +3459,11 @@ impl Ahau {
             let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: the words wanted (op A#16) waited A#{} ms for the identity service\n", ticks * 1000 / freq()));
             console(self.grants, l.as_bytes());
         }
-        let mut name = [0u8; 32];
-        // A newcomer's words (1), a person's handle (2), the name the person gives them (3), a WiFi passphrase (4): a departure asked of another device takes no words since 2026-11-10 (owner: Approve or Deny), and the person's own handle is never asked here since 2026-11-24 (what needs it is approved on the attest screen itself, `approve`).
-        if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 1 || o[0] > 4 {
-            return (0, (name, 0));
+        // WHY the range: another process's reply; a kind this screen has no words for is none wanted.
+        if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 1 || o[0] > 3 {
+            return 0;
         }
-        if o[0] == 4 {
-            // WHY the lengths: the service's reply; an SSID is 1 to 32 octets, and a reply that does not hold its name whole names none.
-            let l = o[1] as usize;
-            if n < 2 || !(1..=32).contains(&l) || 2 + l > n as usize {
-                return (0, (name, 0));
-            }
-            name[..l].copy_from_slice(&o[2..2 + l]);
-            return (4, (name, l));
-        }
-        (o[0], (name, 0))
-    }
-
-    /// Connect, or enter, on a WiFi network's passphrase (kind 4, the WiFi page's picker): the network named and the passphrase typed handed straight to the WiFi driver's JOIN (pcie1 op 5), which keeps it in its vault before the join and puts its list back if the join fails; it passes thru neither the identity service nor the map.
-    /// Taken, the screen goes at once (op 15 [0]) and the WiFi page shows the network's view again, which follows the join from the link's facts (the driver publishes the join under way before it answers); refused, the reason on the status line and the screen stays.
-    /// Until 2026-12-07 (59a421cc) this handed the passphrase to the driver to hold (HOLD, op 14) for a Connect on the map's view: two trips for one join, and gone with this.
-    fn wifi_enter(&mut self) {
-        let (name, n) = self.pick;
-        let pass = &self.handle[..self.len];
-        if !(8..=63).contains(&pass.len()) || !pass.is_ascii() {
-            self.status(sx(ferros_lang::Say::PassphraseLength { min: 8, max: 63 }).as_str());
-            return;
-        }
-        let mut q = [0u8; 2 + 32 + 63];
-        q[0] = 5;
-        q[1] = n as u8;
-        q[2..2 + n].copy_from_slice(&name[..n]);
-        q[2 + n..2 + n + pass.len()].copy_from_slice(pass);
-        let len = 2 + n + pass.len();
-        let mut out = [0u8; 8];
-        let r = ferros_sys::call_live(cap(self.grants, S_WLAN), &q[..len], &mut out);
-        for b in q.iter_mut() {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-        match (r, out[0]) {
-            (r, _) if r == ferros_sys::ERR || r == 0 => self.status(tx(ferros_lang::Msg::WifiNotAnswering).as_str()),
-            (_, 0) => {
-                console(self.grants, b"ahau: a WiFi passphrase handed to the WiFi driver with the join; the text wiped\n");
-                self.end_words(true);
-            }
-            (_, 1) => self.status(sx(ferros_lang::Say::PassphraseLength { min: 8, max: 63 }).as_str()),
-            _ => self.status(tx(ferros_lang::Msg::CouldNotKeepNetwork).as_str()),
-        }
+        o[0]
     }
 
     /// The words as typed to the identity service: a newcomer's, matched at every stroke (fgtw op 11, the live matcher). The answer on the status line; a match ends the words.
@@ -3648,7 +3554,7 @@ impl Ahau {
         }
         console(self.grants, b"ahau: a person's handle handed to the identity service as its seed and proof; the text wiped\n");
         // Taken: the name next, on the same keyboard. Refused, or the identity service gone: the keyboard goes, and the People page says why.
-        if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 1 || o[0] != 0 || self.words_wanted() != 3 {
+        if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 1 || o[0] != 0 || self.words_asked() != 3 {
             self.end_words(false);
             return;
         }
@@ -3670,7 +3576,7 @@ impl Ahau {
         window::done(self.display, self.base);
     }
 
-    /// The system keyboard up for the app in front (WINDOWS.md "The keyboard"): the attest screen's own keys and their drawing (the boards, the back buffer, a key lit at its press), docked at the screen's bottom at the input level. The bar's left key puts it away; the keys untinted, the rainbow staying the attest screen's own; opaque (`present`).
+    /// The system keyboard up for the app in front or the deck's field (WINDOWS.md "The keyboard"): the attest screen's own keys and their drawing (the boards, the back buffer, a key lit at its press), docked at the screen's bottom at the input level. The bar's left key puts it away; the keys untinted, the rainbow staying the attest screen's own; opaque (`present`).
     fn keys_up(&mut self) {
         use ferros_lang::{t, Msg};
         self.mode = Mode::Keys;
@@ -3684,7 +3590,7 @@ impl Ahau {
         self.present(bottom, self.h);
         self.show_board();
         self.show();
-        console(self.grants, b"ahau: the keyboard up for the app in front\n");
+        console(self.grants, b"ahau: the keyboard up for the app in front or the deck's field\n");
     }
 
     /// The system keyboard down: its window gone, the bar's left key the attest screen's clear again for the words.
@@ -3697,7 +3603,7 @@ impl Ahau {
         console(self.grants, b"ahau: the keyboard down\n");
     }
 
-    /// A stroke on the system keyboard: a character typed into the app in front (display op 70, which takes it to the window that asked for the keyboard while it is in front, and nowhere else), enter and delete as their keys, the left key puts the keyboard away (op 71). A shift or a page, or a letter that ended a one-letter shift, brings its board, drawn at the press (`prepare`). Nothing typed is kept here.
+    /// A stroke on the system keyboard: a character typed to the one that asked for the keyboard (display op 70, which takes it to the window that asked while it is in front, or to the deck while its field has it and no window is in front, and nowhere else), enter and delete as their keys, the left key puts the keyboard away (op 71). A shift or a page, or a letter that ended a one-letter shift, brings its board, drawn at the press (`prepare`). Nothing typed is kept here.
     fn keys_tap(&mut self, key: Key) {
         let was = board_key(&self.kb);
         match self.kb.tap(key) {
@@ -3758,8 +3664,6 @@ impl Ahau {
             // A person's handle as a handle is typed; the name the person gives them, a line.
             Mode::Words(2) => MAX_CHARS,
             Mode::Words(3) => 63,
-            // A WiFi passphrase: WPA2's longest.
-            Mode::Words(4) => 63,
             Mode::Words(_) => WORD_CHARS,
             // WPA2's longest passphrase.
             Mode::Pass => 63,
@@ -3809,11 +3713,6 @@ impl Ahau {
                 self.person_enter();
                 return;
             }
-            // A WiFi passphrase: enter hands it to the WiFi driver.
-            Some(Event::Enter) if self.mode == Mode::Words(4) => {
-                self.wifi_enter();
-                return;
-            }
             // Words: enter sends them as typed (they hold no newline).
             Some(Event::Enter) if matches!(self.mode, Mode::Words(_)) => {
                 self.send_words();
@@ -3842,8 +3741,7 @@ impl Ahau {
         }
         // Every stroke: the keys take the new handle's rainbow, laid on from the board in one pass; a letter that ended a one-letter shift brings the lower-case board, drawn at its press. A passphrase leaves the handle's rainbow as it was: the keys would otherwise show a hash of it.
         let t = now();
-        // A WiFi passphrase (kind 4) leaves the rainbow as it was, as the network page's does.
-        if !self.net_open() && self.mode != Mode::Words(4) {
+        if !self.net_open() {
             self.retint();
         } else if self.mode == Mode::Networks {
             // The filter changed: the list follows.
