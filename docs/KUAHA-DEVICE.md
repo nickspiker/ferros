@@ -34,7 +34,7 @@ Everything else on the device is invisible to it.
 - **Memory**: RAM total and free (the frame pool); each process's arc, GPU blocks, puck squares and window surfaces; the kernel's own.
 - **CPU**: each process's share over the last stretch, each core's load and clock.
 - **GPU**: the service's 7 client slots (the GPU's 8 address spaces, the firmware's one) and who holds each; how busy the GPU is.
-- **The device**: release, boot slot, boot count, uptime, battery, temperatures.
+- **The device**: release, boot slot, boot count (since the device was last wiped: LEDGER.md), uptime, battery, temperatures.
 
 ### The RAM view (a view button)
 

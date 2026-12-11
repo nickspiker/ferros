@@ -91,6 +91,7 @@ The 2026-10-20 stopgap (1 GiB in, 2^14 blocks, a fixed-width header and plain `b
 - `ferros-bridge log-legacy <out.vsf>` reads its raw blocks (`diag "log legacy <first> <count>"`; the kernel hands out blocks and parses nothing), keeps each line as a `ledger_legacy` document (`seq`, `prev`, `boot`, `since_boot_ms`, `words`: typed fields, chained like entries, the conversion's time in the header), checks the file it wrote, and with `--erase` zeroes the old blocks on the device (`diag "log legacy erase"`, each block read back).
 - `since_boot_ms` is the old line's counter milliseconds, kept as the number it was: those lines had no Eagle time and none is made up for them.
 - The kernel reads one thing of the old region on its own: the header's boot count, once, while the ring holds no entry, so boot numbers go on (b930, b931, ...). Once the ring has an entry, its `boot` is the count; once the old log is erased there is nothing to read.
+- **What the boot number means** (owner, 2026-12-10): boots since this device was last wiped, and nothing more. It cannot be absolute, since a flash erases wherever it is kept, and no count is kept for the person. A number that has started over is how a person sees their device was wiped. The first boot after a wipe gets a time stamp once the device has a verified nunc time (TIME.md); not built.
 - The converted file is the device's data: keep it with the device's (keys/<device>/), not in a repository.
 
 ### What an entry costs
