@@ -139,6 +139,32 @@ pub mod dslot {
     pub const RESERVED: u8 = INPUTB + 1;
 }
 
+/// The lettering kernel's uniform slots (gpu_letters.rs; docs/GPU.md "The glyph tables").
+#[allow(dead_code)]
+pub mod tslot {
+    /// The layer written: its pixel 0, a canvas pixel each at the screen's width.
+    pub const OUT: u8 = 0;
+    /// [x0 | y0 << 16][x1 | y1 << 16]: the run's rect, and the grid's shape as the deck's kernel's.
+    pub const RECT: u8 = 1;
+    pub const GRID: u8 = 2;
+    /// [the screen's width][0].
+    pub const SCREEN: u8 = 3;
+    /// The run's columns: a u16 a pixel column of the rect, the record before the glyph whose pen slot the column lies in (so that record and the two after it are the glyph's left neighbour, the glyph and its right neighbour).
+    pub const COLS: u8 = 4;
+    /// The run's records, `LETTER_WORDS` f32 each: the glyph's box on the glass (left, top, pixels), its box in the page (left, top, width, height, texels). The first and the last are guards: a box of one texel that reads far outside.
+    pub const GLYPHS: u8 = 5;
+    /// [texels a pixel, f32][the page's value to pixels of distance, f32: twice the span in texels times the pixels a texel].
+    pub const SCALE: u8 = 6;
+    /// The letters' colour as the canvas holds a pixel (R | G << 16, B | α << 16, premultiplied).
+    pub const COLOUR: u8 = 7;
+    /// The page and its sampler (valhall `tex_handle`).
+    pub const PAGE: u8 = 8;
+    pub const RESERVED: u8 = 9;
+}
+/// A lettering record's words (`tslot::GLYPHS`): 2^3 f32, the six above and two unused.
+#[allow(dead_code)]
+pub const LETTER_WORDS: u32 = 1 << 3;
+
 /// The arrow table (docs/PUCK-LAYERS.md "The flip: the arrow"): an entry a puck's circle the deck's kernel composes, `ITEM_WORDS` u32 each, the smallest circle first; written by the render thread before each deck job (no job is in flight then: each is waited for), read by the deck's kernel.
 /// The entry's words (`item::*`), all integers: the circle's square on the glass (its corner, floored, and its side d, the shown diameter), d² and (d − 2)² (the ring's outer and inner bounds on q4), ⌊2^32 / (4d − 4)⌋ (the ring's ramp by a multiply), the puck's square (its pixel 0 as a u64 index from `PUCKS`, its side, the stride), whether it is resampled, the resample's transform (Q16), and the plane's colour under it (the canvas's pixel: R | G << 16, B | α << 16).
 pub const ITEMS_AT: usize = 768 << 10;

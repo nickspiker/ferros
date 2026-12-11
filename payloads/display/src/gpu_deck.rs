@@ -13,7 +13,7 @@ use crate::gpu_layout::dslot as slot;
 use valhall::ssa::{self, Compiled, F, M, U};
 
 /// `front` (R | G << 16, B | α << 16) in front of `back` (the same), `under`: each channel f + b · (65535 − α_f) / 65535, rounded as neon.rs `under2` ((x + (x >> 16) + 2^15) >> 16), held at 65535. WHY the hold: `under2`'s add saturates, and the GPU's words follow NEON's; premultiplied layers sum to at most one whole, so it binds only on a rounding.
-fn under(front: (U, U), back: (U, U)) -> (U, U) {
+pub fn under(front: (U, U), back: (U, U)) -> (U, U) {
     let low = U::splat(0xFFFF);
     let room = low - (front.1 >> 16);
     let one = |f: U, b: U| {
@@ -25,7 +25,7 @@ fn under(front: (U, U), back: (U, U)) -> (U, U) {
 }
 
 /// Every lane of `p` times `c` (Q15, at most 2^15), floored (docs/PUCK-LAYERS.md "The per-pixel test"): a lane under 2^16 times it stays under 2^31.
-fn scale(p: (U, U), c: U) -> (U, U) {
+pub fn scale(p: (U, U), c: U) -> (U, U) {
     let f = U::splat(0xFFFF);
     let one = |x: U| x.wrapping_mul(c) >> 15;
     ((one(p.0 >> 16) << 16) | one(p.0 & f), (one(p.1 >> 16) << 16) | one(p.1 & f))

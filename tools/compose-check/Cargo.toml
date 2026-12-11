@@ -13,5 +13,7 @@ valhall = { path = "../../crates/valhall", features = ["ssa", "sim"] }
 libm = "0.2"
 # A fill's sum on the CPU (`WeekSpiral::px`), what the deck kernel's is checked against.
 ferros_puck = { path = "../../crates/puck" }
+# The lettering kernel's check reads a face's outlines thru the generator's own table (tools/glyph-table/src/table.rs).
+swash = { version = "0.2.9", default-features = false, features = ["scale", "render", "libm"] }
 
 [workspace]

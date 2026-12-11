@@ -10,6 +10,11 @@ mod gpu_kernel;
 mod gpu_layers;
 #[path = "../../../payloads/display/src/gpu_deck.rs"]
 mod gpu_deck;
+#[path = "../../../payloads/display/src/gpu_letters.rs"]
+mod gpu_letters;
+#[path = "../../glyph-table/src/table.rs"]
+#[allow(dead_code)]
+mod table;
 #[path = "../../../payloads/display/src/gpu_fill.rs"]
 mod gpu_fill;
 #[path = "../../../payloads/compbench/src/noise.rs"]
@@ -315,6 +320,9 @@ fn fills() -> bool {
 fn main() {
     // The room's set a roll-off, then paper's clip; the absolute windows' a roll-off both times.
     let mut bad = fills();
+    // The lettering kernel: a lane may be one step of 65535 off (the coverage's f32 rounding), no more, and nothing outside the rect.
+    let (_, lfar, lout) = letters();
+    bad |= lfar > 1 || lout != 0;
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
         bad |= check(&Pres::new(paper));
@@ -748,6 +756,126 @@ fn g2t_light(g: u64) -> u64 {
 /// Every lane times `c` (Q15), floored.
 fn scale16(p: u64, c: u64) -> u64 {
     (0..4).fold(0u64, |a, k| a | ((p >> (16 * k) & 0xFFFF) * c >> 15) << (16 * k))
+}
+
+/// The lettering kernel (gpu_letters.rs) in the emulator against the same run worked out on the CPU: Oxanium's own table (tools/glyph-table) as the page, a line of words at a size that is no whole number of texels a pixel, kerned tighter than the face sets it so neighbours' ink overlaps, lettered in a colour in front of a layer of random pixels.
+/// The reference reads the page as the Pro's sampler does (valhall::tex `linear`) at the places the kernel's f32 arithmetic gives, takes the largest of the three glyphs' values, and makes the coverage and the pixel by the kernel's own steps in f32 and integers.
+/// Returns (pixels of the rect that differ, the most a 16-bit lane is apart, pixels written outside the rect).
+fn letters() -> (usize, u64, usize) {
+    use gpu_layout::tslot as ts;
+    use valhall::tex::{self, Format, Plane, Sampler, Texture, Wrap};
+    let font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/Oxanium-Regular+glyphs.ttf")).expect("the face");
+    let (glyphs, page, rows) = table::build(swash::FontRef::from_index(&font, 0).expect("a face"));
+    let k = gpu_letters::record();
+    println!("the lettering kernel: {} words, peak {} registers", k.words.len(), k.peak);
+    let (w, h) = (W, H);
+    let (out_at, cols_at, recs_at, table_at, descs_at, plane_at, page_at) = (0usize, 1 << 16, (1 << 16) + (1 << 12), 1 << 17, (1 << 17) + (1 << 10), (1 << 17) + (1 << 11), 1 << 18);
+    let mut mem = Memory { base: VA, bytes: vec![0; (1 << 18) + 2 * table::PAGE_W * rows] };
+    let va = |at: usize| VA + at as u64;
+    let put32 = |mem: &mut Memory, at: usize, v: &[u32]| {
+        for (i, x) in v.iter().enumerate() {
+            mem.bytes[at + 4 * i..at + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+    };
+    for (i, t) in page.iter().enumerate() {
+        mem.bytes[page_at + 2 * i..page_at + 2 * i + 2].copy_from_slice(&t.to_le_bytes());
+    }
+    put32(&mut mem, table_at, &tex::entry(va(descs_at), 2 * tex::DESC as u64));
+    put32(&mut mem, descs_at, &Texture { format: Format::R16, width: table::PAGE_W as u32, height: rows as u32, plane: va(plane_at) }.words());
+    put32(&mut mem, descs_at + tex::DESC, &Sampler { nearest: false, wrap: Wrap::Edge, normalized: false }.words());
+    put32(&mut mem, plane_at, &Plane { format: Format::R16, width: table::PAGE_W as u32, height: rows as u32, row_bytes: 2 * table::PAGE_W as u32, texels: va(page_at) }.words());
+    let srt = tex::srt(va(table_at), 1);
+    // The run: 21.3 pixels an em, the pen from 3.4 pixels in, the baseline at row 27.6, every advance 0.8 of the face's.
+    let (px, base) = (21.3f32, 27.6f32);
+    let scale = px / table::EM as f32;
+    let tpp = 1. / scale;
+    let gain = 2. * table::SPAN as f32 * scale;
+    let mut recs: Vec<[f32; 6]> = vec![[0., 0., 0., 0., 1., 1.]];
+    let mut pens = Vec::new();
+    let mut pen = 3.4f32;
+    for c in "AVA fjord".chars() {
+        let g = glyphs.iter().find(|g| g.ch == c).expect("the face has it");
+        pens.push(pen);
+        recs.push([pen + g.bearing.0 as f32 * scale, base - g.bearing.1 as f32 * scale, g.at.0 as f32, g.at.1 as f32, if g.at.2 == 0 { 1. } else { g.at.2 as f32 }, if g.at.3 == 0 { 1. } else { g.at.3 as f32 }]);
+        pen += g.advance as f32 / 64. * scale * 0.8;
+    }
+    recs.push([0., 0., 0., 0., 1., 1.]);
+    let (x0, y0, x1, y1) = (2usize, 3usize, 97usize, 38usize);
+    // A column's glyph: the last whose pen is at or left of the column's centre (the first before any pen); the record before it is its index, since record 0 is the guard.
+    let slot_of = |x: usize| pens.iter().rposition(|&p| p <= x as f32 + 0.5).unwrap_or(0);
+    for x in x0..x1 {
+        mem.bytes[cols_at + 2 * (x - x0)..cols_at + 2 * (x - x0) + 2].copy_from_slice(&(slot_of(x) as u16).to_le_bytes());
+    }
+    for (i, r) in recs.iter().enumerate() {
+        put32(&mut mem, recs_at + 32 * i, &r.map(f32::to_bits));
+    }
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let mut dst = vec![0u64; w * h];
+    for p in dst.iter_mut() {
+        let r = rng(&mut s);
+        let a = match r >> 62 {
+            0 => 0,
+            1 => 0xFFFF,
+            _ => r >> 46 & 0xFFFF,
+        };
+        *p = (0..3).fold(a << 48, |acc, c| acc | (rng(&mut s) % (a + 1)) << (16 * c));
+    }
+    for (i, p) in dst.iter().enumerate() {
+        mem.bytes[out_at + 8 * i..out_at + 8 * i + 8].copy_from_slice(&p.to_le_bytes());
+    }
+    let colour = 0xE000_D000_B000_9000u64;
+    let blocks = ((x1 - x0) as u32).div_ceil(16);
+    let mut u = [0u64; 64];
+    u[ts::OUT as usize] = va(out_at);
+    u[ts::RECT as usize] = (x0 as u64 | (y0 as u64) << 16) | (x1 as u64 | (y1 as u64) << 16) << 32;
+    u[ts::GRID as usize] = blocks as u64 | ((1. / blocks as f32).to_bits() as u64) << 32;
+    u[ts::SCREEN as usize] = w as u64;
+    u[ts::COLS as usize] = va(cols_at);
+    u[ts::GLYPHS as usize] = va(recs_at);
+    u[ts::SCALE as usize] = tpp.to_bits() as u64 | (gain.to_bits() as u64) << 32;
+    u[ts::COLOUR as usize] = colour;
+    u[ts::PAGE as usize] = valhall::tex_handle(0, 0, 0, 1);
+    let nu = ts::RESERVED as usize + k.consts.len();
+    u[ts::RESERVED as usize..nu].copy_from_slice(&k.consts);
+    for g in 0..(y1 - y0) as u32 * blocks * 16 {
+        valhall::sim::run_srt(&k.words, &u[..nu], [g, 0], &mut mem, srt);
+    }
+    let texel = |x: i64, y: i64| [page[y as usize * table::PAGE_W + x as usize], 0, 0, 65535];
+    let (mut wrong, mut far, mut outside, mut inked) = (0usize, 0u64, 0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let got = u64::from_le_bytes(mem.bytes[out_at + 8 * i..out_at + 8 * i + 8].try_into().unwrap());
+            if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
+                outside += (got != dst[i]) as usize;
+                continue;
+            }
+            let first = slot_of(x);
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut v = 0f32;
+            for r in &recs[first..first + 3] {
+                let sx = ((fx - r[0]) * tpp + r[2]).max(r[2] + 0.5).min(r[2] + r[4] - 0.5);
+                let sy = ((fy - r[1]) * tpp + r[3]).max(r[3] + 0.5).min(r[3] + r[5] - 0.5);
+                let fix = |c: f32| (c as f64 * 256.).round_ties_even() as i64;
+                v = v.max(tex::linear(fix(sx), fix(sy), (table::PAGE_W as i64, rows as i64), Wrap::Edge, texel)[0]);
+            }
+            let t = ((v - 0.5) * gain + 0.5).max(0.).min(1.);
+            let c = ((t * t * (3. - t - t)) * 32768.) as u64;
+            inked += (c != 0) as usize;
+            // The kernel's lanes: R | G << 16 in its first word, B | α << 16 in its second, so the pixel's lanes in order.
+            let ink = (0..4).fold(0u64, |a, l| a | ((colour >> (16 * l) & 0xFFFF) * c >> 15) << (16 * l));
+            let want = under16(ink, dst[i]);
+            if got != want {
+                wrong += 1;
+                far = (0..4).map(|l| (got >> (16 * l) & 0xFFFF).abs_diff(want >> (16 * l) & 0xFFFF)).fold(far, u64::max);
+                if wrong <= 3 {
+                    println!("letters at {x},{y}: the kernel G#{got:016X}, the reference G#{want:016X}");
+                }
+            }
+        }
+    }
+    println!("letters: {wrong} of {} pixels of the run's rect differ (the most by {far} of 65535 in a lane), {inked} with ink, {outside} written outside it", (x1 - x0) * (y1 - y0));
+    (wrong, far, outside)
 }
 
 /// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, the text layer on its rows (an open circle's text, or the deck's overlay on its two bands) in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
