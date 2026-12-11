@@ -38,6 +38,8 @@ extern crate alloc;
 pub mod ssa;
 #[cfg(feature = "sim")]
 pub mod sim;
+/// The descriptors a texture instruction reads: the resource table, a texture, its plane, a sampler.
+pub mod tex;
 
 // ---------------------------------------------------------------------------
 // Operands

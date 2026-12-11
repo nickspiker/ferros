@@ -5,12 +5,17 @@
 //! What it is not: the hardware's rounding of the special function unit. FRCP and FRSQ come out correctly rounded here (within an ulp on the device, gputest 10); FLOGD, FADD_LSCALE and FREXPE's `log` form are one self-consistent split x = m · 2^e with m in [0.75, 1.5) whose sequence (`F::log2_hw`) gives log₂ x (within an ulp on the device, gputest 12); FEXP is 2 to the fixed-point power. A picture through these looks as the device's does; its bits may differ from the device's by an ulp here and there, as they may from the CPU's.
 //! The v2f16 forms (FADD, FMA, FMIN, FMAX), an f32 operand widened from an f16 half, FADD.f32 narrowing into a half register, and the destination clamps are emulated from ISA.xml and Mesa's test vectors, each lane rounded to f16 once (an FMA from its exact f64 product and sum); not yet checked against the device, whose f16 denormals and NaNs it does not claim.
 //!
+//! A texture instruction (TEX_SINGLE, TEX_FETCH; 2026-12-10) reads the descriptors the run's resource table names (`run_srt`), each by the code that writes it (tex.rs), and the texels from `Memory` as the device's texture unit reads them thru the job's address space.
+//! Its filter is a model, not the device's: the place in texels rounded to 2^-8 of a texel (to the nearest, ties to even, as the sampler's "round to nearest even" says; Mesa's account of it, panvk_vX_sampler.c:120-124, is the only word on the precision), the four texels round it weighed by those 8 bits, the sum exact and rounded once to f32.
+//! A descriptor this crate does not write, an index outside its table, a fetch outside the texture are panics here; what the device does with each is not measured.
+//!
 //! An invocation runs alone, so a divergent branch is a plain jump: the per-thread result is the warp's, since nothing here reads another lane.
 //! A workgroup (`run_group`, 2026-11-21) runs its invocations one after another up to each BARRIER in turn, with its own workgroup-local storage at `WLS_VA` (what the WLS pointer reads); a word one invocation wrote and another read or wrote between two barriers panics naming both, since on the device that order is the warps', not the kernel's.
 //! A workgroup (`run_group`, 2026-11-21) runs its invocations one after another to each BARRIER in turn, with its own workgroup-local storage at `WLS_VA` (what the WLS pointer reads); a word one invocation wrote and another read or wrote between two barriers is a panic naming both, since on the device that order is the warps' and not the kernel's.
 
 extern crate std;
 
+use crate::tex::{DESC, ENTRY, Format, Plane, Sampler, TABLE_ALIGN, Texture, Wrap};
 use crate::{LUT, f16_to_f32, f32_to_f16};
 
 /// The memory a kernel sees: `bytes` at GPU virtual address `base`.
@@ -53,8 +58,17 @@ pub fn run(words: &[u64], uniforms: &[u64], gid: [u32; 2], mem: &mut Memory) -> 
 
 /// As [`run`], marking in `ran` (one flag an instruction, or empty for none) every instruction the invocation ran: the union over a warp's sixteen invocations is what the warp issues, a branch over a block skipped only where all sixteen skip it.
 pub fn run_marked(words: &[u64], uniforms: &[u64], gid: [u32; 2], mem: &mut Memory, ran: &mut [bool]) -> u64 {
+    run_one(words, uniforms, gid, mem, ran, 0)
+}
+
+/// As [`run`], with the job's resource table (`tex::srt`: its address in `mem` and the count of its entries), which a texture instruction reads its texture and sampler thru.
+pub fn run_srt(words: &[u64], uniforms: &[u64], gid: [u32; 2], mem: &mut Memory, srt: u64) -> u64 {
+    run_one(words, uniforms, gid, mem, &mut [], srt)
+}
+
+fn run_one(words: &[u64], uniforms: &[u64], gid: [u32; 2], mem: &mut Memory, ran: &mut [bool], srt: u64) -> u64 {
     let mut inv = Inv::new(gid, 0);
-    match exec(words, uniforms, &mut inv, mem, None, ran) {
+    match exec(words, uniforms, &mut inv, mem, None, ran, srt) {
         Stop::End => inv.steps,
         // WHY: a barrier waits for the rest of a workgroup, which a lone invocation does not have; `run_group` runs one.
         Stop::Barrier => panic!("valhall::sim: a BARRIER in a kernel run one invocation at a time (run_group runs a workgroup)"),
@@ -142,7 +156,7 @@ pub fn run_group(words: &[u64], uniforms: &[u64], first: u32, y: u32, size: u32,
     loop {
         let (mut ended, mut waiting) = (0u32, 0u32);
         for inv in invs.iter_mut() {
-            match exec(words, uniforms, inv, mem, Some(&mut wls), &mut []) {
+            match exec(words, uniforms, inv, mem, Some(&mut wls), &mut [], 0) {
                 Stop::End => ended += 1,
                 Stop::Barrier => waiting += 1,
             }
@@ -157,7 +171,7 @@ pub fn run_group(words: &[u64], uniforms: &[u64], first: u32, y: u32, size: u32,
 }
 
 /// Runs `inv` from where it stopped to its next BARRIER (past it, so the next run goes on after it) or its end.
-fn exec(words: &[u64], uniforms: &[u64], inv: &mut Inv, mem: &mut Memory, mut wls: Option<&mut Wls>, ran: &mut [bool]) -> Stop {
+fn exec(words: &[u64], uniforms: &[u64], inv: &mut Inv, mem: &mut Memory, mut wls: Option<&mut Wls>, ran: &mut [bool], srt: u64) -> Stop {
     let mut reg = inv.reg;
     let mut pc = inv.pc;
     let mut steps = inv.steps;
@@ -494,6 +508,25 @@ fn exec(words: &[u64], uniforms: &[u64], inv: &mut Inv, mem: &mut Memory, mut wl
                     _ => mem.write32(va, reg[dst]),
                 }
             }
+            // TEX_FETCH (G#125) and TEX_SINGLE (G#128), the form `Builder::tex` writes and no other: 2D, level 0, f32 channels in 32-bit registers, two staging registers (s and t) from 45:40; the image's 64-bit source at 7:0, the first register written at 21:16, the channels at 25:22.
+            0x125 | 0x128 => {
+                // WHY: a run with no resource table has nothing for the instruction to name; on the device the job's SRT register would be 0 and the read a fault.
+                assert!(srt != 0, "valhall::sim: a texture instruction at {pc} in a run with no resource table (run_srt gives one)");
+                let mask = (w >> 22) & 15;
+                assert_eq!(((w >> 8) & 0x1F, (w >> 13) & 7, (w >> 26) & 3, (w >> 28) & 3, (w >> 33) & 7, (w >> 36) & 7, (w >> 46) & 3), (0, 0, 1, 1, 2, mask.count_ones() as u64 - 1, 1), "valhall::sim: a texture instruction that is not 2D at level 0 with f32 channels and two staging registers at {pc} (G#{w:016X})");
+                // The handle is the source's low word; its high word (the pair's second register, the uniform's second word) is the narrow fields a 2D sample at level 0 has none of.
+                assert!((w >> 6) & 3 != 3, "valhall::sim: a texture handle from a constant at {pc}");
+                let (handle, high) = (src(&reg, w), src(&reg, (w & 0xFF) + 1));
+                assert_eq!(high, 0, "valhall::sim: a texture handle with a high word at {pc}");
+                let c = texel(mem, srt, handle, op == 0x128, [reg[dst], reg[dst + 1]], pc);
+                let mut to = ((w >> 16) & 63) as usize;
+                for (ch, v) in c.iter().enumerate() {
+                    if mask >> ch & 1 == 1 {
+                        reg[to] = v.to_bits();
+                        to += 1;
+                    }
+                }
+            }
             _ => panic!("valhall::sim: opcode G#{op:X} at {pc} (G#{w:016X})"),
         }
         if (w >> 59) & 15 == 15 {
@@ -504,6 +537,79 @@ fn exec(words: &[u64], uniforms: &[u64], inv: &mut Inv, mem: &mut Memory, mut wl
         }
         pc = next;
     }
+}
+
+/// What a texture instruction reads: the texture `handle` names in the resource table `srt`, at the place `st` (two f32 thru the sampler the handle names when `sampled`, two integers and no sampler otherwise), as four channels.
+/// The model the module's head describes; every refusal is a panic naming the instruction at `pc`.
+fn texel(mem: &Memory, srt: u64, handle: u32, sampled: bool, st: [u32; 2], pc: usize) -> [f32; 4] {
+    let words = |va: u64| -> [u32; 8] { core::array::from_fn(|i| mem.read32(va + 4 * i as u64)) };
+    // Descriptor `index` of the resource table's entry `table`.
+    let desc = |table: u32, index: u32| -> [u32; 8] {
+        let (at, entries) = (srt & !(TABLE_ALIGN - 1), (srt & (TABLE_ALIGN - 1)) as u32);
+        // WHY the three: the handle is the kernel's constant and the table its client's; an entry past the table's count, one with no descriptors, or an index past its bytes names memory that is no descriptor (on the device, whatever lies there).
+        assert!(table < entries, "valhall::sim: table {table} of a resource table of {entries} at {pc}");
+        let e = at + (ENTRY as u64) * table as u64;
+        let (addr, bytes) = crate::tex::entry_read(core::array::from_fn(|i| mem.read32(e + 4 * i as u64))).unwrap_or_else(|| panic!("valhall::sim: resource table entry {table} holds no descriptors at {pc}"));
+        assert!((index as u64 + 1) * DESC as u64 <= bytes, "valhall::sim: descriptor {index} of a table of G#{bytes:X} bytes at {pc}");
+        words(addr + DESC as u64 * index as u64)
+    };
+    let tx = Texture::read(desc(handle >> 27, handle >> 16 & 0x7FF)).unwrap_or_else(|e| panic!("valhall::sim: {e} at {pc}"));
+    let pl = Plane::read(words(tx.plane)).unwrap_or_else(|e| panic!("valhall::sim: {e} at {pc}"));
+    assert!((pl.format, pl.width, pl.height) == (tx.format, tx.width, tx.height), "valhall::sim: a texture and its plane differ in format or size at {pc}");
+    let (wd, ht) = (tx.width as i64, tx.height as i64);
+    // The texel at (x, y), inside the texture: its channels 0 to 1, the ones the format has none of as the order RGB1 gives them.
+    let at = |x: i64, y: i64| -> [f64; 4] {
+        let va = pl.texels + y as u64 * pl.row_bytes as u64 + x as u64 * tx.format.texel_bytes() as u64;
+        let ch = |i: u64| mem.read16(va + 2 * i) as f64 / 65535.;
+        match tx.format {
+            Format::R16 => [ch(0), 0., 0., 1.],
+            Format::Rgba16 => [ch(0), ch(1), ch(2), ch(3)],
+        }
+    };
+    if !sampled {
+        let (x, y) = (st[0] as i32 as i64, st[1] as i32 as i64);
+        // WHY: a fetch names a texel by its integers; one outside the texture reads nothing defined on the device.
+        assert!(x >= 0 && x < wd && y >= 0 && y < ht, "valhall::sim: a fetch of texel ({x}, {y}) outside a texture of {wd} by {ht} at {pc}");
+        return at(x, y).map(|c| c as f32);
+    }
+    let sm = Sampler::read(desc(handle >> 11 & 31, handle & 0x7FF)).unwrap_or_else(|e| panic!("valhall::sim: {e} at {pc}"));
+    // A coordinate off the texture, by the sampler's wrap: the texture unit's own rule, which is the edge's texel for `Edge` (a clamp that is the hardware's, not a guard).
+    let wrap = |i: i64, n: i64| -> i64 {
+        match sm.wrap {
+            Wrap::Repeat => i.rem_euclid(n),
+            Wrap::Edge => {
+                if i < 0 {
+                    0
+                } else if i >= n {
+                    n - 1
+                } else {
+                    i
+                }
+            }
+            Wrap::Mirror => {
+                let m = i.rem_euclid(2 * n);
+                if m >= n { 2 * n - 1 - m } else { m }
+            }
+        }
+    };
+    // The place in 2^-8 of a texel.
+    let fixed = |c: u32, n: i64| -> i64 {
+        let x = f32::from_bits(c) as f64;
+        // WHY: a coordinate that is no number names no texel; the kernel's arithmetic made it, and the device's answer to it is not known.
+        assert!(x.is_finite(), "valhall::sim: a texture coordinate that is not finite at {pc}");
+        let x = (if sm.normalized { x * n as f64 } else { x }) * 256.;
+        if sm.nearest { x.floor() as i64 } else { x.round_ties_even() as i64 }
+    };
+    let (fx, fy) = (fixed(st[0], wd), fixed(st[1], ht));
+    if sm.nearest {
+        return at(wrap(fx >> 8, wd), wrap(fy >> 8, ht)).map(|c| c as f32);
+    }
+    // Linear: the four texels whose centres lie round the place, half a texel back, weighed by its 8 bits each way.
+    let (fx, fy) = (fx - 128, fy - 128);
+    let (x, y, a, b) = (fx >> 8, fy >> 8, (fx & 255) as f64, (fy & 255) as f64);
+    let (x0, x1, y0, y1) = (wrap(x, wd), wrap(x + 1, wd), wrap(y, ht), wrap(y + 1, ht));
+    let (t00, t10, t01, t11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    core::array::from_fn(|i| (((t00[i] * (256. - a) + t10[i] * a) * (256. - b) + (t01[i] * (256. - a) + t11[i] * a) * b) / 65536.) as f32)
 }
 
 /// A load's or store's address: the pair in 7:0 plus the signed offset in 23:8.
