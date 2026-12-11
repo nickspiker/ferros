@@ -672,7 +672,7 @@ impl Map {
                     }
                 }
             }
-            // The join with the passphrase typed (the button takes this tap only once a character is typed, `wifi_rows`).
+            // The join with the passphrase typed (the button takes this tap only once `PASS_LEAST` characters are typed, `wifi_rows`; the keyboard's enter comes here at any length).
             // WHY the length test: WPA2 takes 8 to 63 characters (`PASS_LEAST`, `PASS_MOST`) and the driver refuses a shorter one; said here with nothing handed over, so what is typed stays in the field to be added to.
             Act::Join => {
                 if let Some(name) = p.pick {
@@ -1050,11 +1050,11 @@ impl Map {
                 } else if !joinable && !open {
                     words(b, y, dim(), say(Say::SecurityUnsupported(name.line().as_str())).as_str());
                 }
-                // The one Connect button: live at once for an open or a remembered network (CONNECT); for a secured network not remembered, greyed and taking no tap until a character is typed in the field, then the join with what is typed (JOIN); greyed, taking no tap, for a security this device cannot join and while a join of it is under way.
+                // The one Connect button: live at once for an open or a remembered network (CONNECT); for a secured network not remembered, greyed and taking no tap until the field holds a passphrase the network could have (`PASS_LEAST` characters, WPA2's own least: owner, 2026-12-11, "and networks allow one character passphrases?"), then the join with what is typed (JOIN); greyed, taking no tap, for a security this device cannot join and while a join of it is under way.
                 // Greyed and live are the button's two looks, as every greyed button of the page's: the change between them is a step at the stroke, as theirs is at their own cause.
                 let act = if open || joinable && k.is_some() {
                     Some(Act::Connect)
-                } else if typed && self.wifi.pass.n > 0 {
+                } else if typed && self.wifi.pass.n >= PASS_LEAST {
                     Some(Act::Join)
                 } else {
                     None
