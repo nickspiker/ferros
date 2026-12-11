@@ -761,7 +761,10 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let n = W * H;
     let (front_at, blue_at, canvas_at, text_at, wall_at, phase_at, ring_at) = (0usize, 1 << 20, 2 << 20, 3 << 20, 4 << 20, 5 << 20, 6 << 20);
     let (plight_at, pcode_at) = (8 << 20, (8 << 20) + (256 << 10));
-    let mut mem = Memory { base: VA, bytes: vec![0; (8 << 20) + (512 << 10)] };
+    // The docked input windows' layer (gpu_layout.rs `dslot::INPUT`) and its rows.
+    let input_at = 9usize << 20;
+    let (iy0, iy1) = (20usize, H);
+    let mut mem = Memory { base: VA, bytes: vec![0; 10 << 20] };
     pres.put(&mut mem, plight_at, pcode_at, (8 << 20) + (384 << 10));
     let mut s = 0xD1B5_4A32_D192_ED03u64;
     // The front as compose-check's step 2 frame makes it.
@@ -793,6 +796,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let text: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
     let wall: Vec<u64> = (0..n).map(|_| pm(&mut s) | 0xFFFF << 48).collect();
     let ring: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
+    let input: Vec<u64> = (0..n).map(|_| pm(&mut s)).collect();
     // The ring's rows and the scroll's place in it.
     let (ry0, ry1, ro) = (8usize, 30usize, 7usize);
     let put = |mem: &mut Memory, at: usize, v: &[u64]| {
@@ -805,6 +809,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     put(&mut mem, text_at, &text);
     put(&mut mem, wall_at, &wall);
     put(&mut mem, ring_at, &ring);
+    put(&mut mem, input_at, &input);
     // The pucks' circles (docs/PUCK-LAYERS.md): squares of premultiplied G2t16 (a few with a darkness past their α, as a careless puck might write), the plane opaque under them, smallest first as the display orders them:
     // one to one, partly off the glass's left edge, resampled at a turn and a scale (its rim's neighbours past the square's side), two overlapping (the smaller in front), one of side 2 (no interior), one even and one odd.
     let (items_at, pucks_at) = (7usize << 20, (7usize << 20) + (64 << 10));
@@ -872,7 +877,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let whole = [(0usize, H), (0, 0)];
     let edges = [(0usize, 9), (27, H)];
     let all = items.len();
-    let runs = [(0u64, 0usize, 0b111u32, 0usize, true, whole), (1, 1, 0b111, 0, true, whole), (2, 2, 0b110, 0, true, whole), (3, 3, 0b111, 0, true, whole), (4, 0, 0b111, 0, true, whole), (7, 1, 0b111, 0, true, whole), (0, 0, 0b111, plain, true, whole), (2, 1, 0b111, plain, false, whole), (7, 2, 0b111, plain, true, whole), (3, 3, 0b011, 3, false, whole), (1, 0, 0b111, 0, true, edges), (3, 1, 0b111, plain, true, edges), (7, 3, 0b111, plain, false, [(0, 0), (11, 23)]), (1, 2, 0b111, plain, true, [(0, 0), (0, 0)]), (0, 0, 0b111, all, true, whole), (2, 1, 0b111, all, false, whole), (7, 2, 0b111, all, true, whole), (3, 3, 0b111, all, false, edges)];
+    let runs = [(0u64, 0usize, 0b111u32, 0usize, true, whole), (1, 1, 0b111, 0, true, whole), (2, 2, 0b110, 0, true, whole), (3, 3, 0b111, 0, true, whole), (4, 0, 0b111, 0, true, whole), (7, 1, 0b111, 0, true, whole), (0, 0, 0b111, plain, true, whole), (2, 1, 0b111, plain, false, whole), (7, 2, 0b111, plain, true, whole), (3, 3, 0b011, 3, false, whole), (1, 0, 0b111, 0, true, edges), (3, 1, 0b111, plain, true, edges), (11, 0, 0b111, 0, true, whole), (15, 1, 0b111, plain, true, whole), (9, 2, 0b111, 3, false, edges), (10, 3, 0b111, all, true, whole), (7, 3, 0b111, plain, false, [(0, 0), (11, 23)]), (1, 2, 0b111, plain, true, [(0, 0), (0, 0)]), (0, 0, 0b111, all, true, whole), (2, 1, 0b111, all, false, whole), (7, 2, 0b111, all, true, whole), (3, 3, 0b111, all, false, edges)];
     for (layers, phase, cm, nit, smooth, tb, k) in runs.iter().flat_map(|&(l, p, c, n, sm, tb)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || (ki >= 1 && n <= plain) || ki == 2).map(move |(_, k)| (l, p, c, n, sm, tb, k))) {
         let marker = 0x5A5A_5A5Au32;
         for i in 0..n {
@@ -900,6 +905,8 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         u[ds::ITEMN as usize] = nit as u64 | (smooth as u64) << 32;
         u[ds::PUCKS as usize] = VA + pucks_at as u64;
         u[ds::TEXTB as usize] = (tb[0].0 as u64 | (tb[0].1 as u64) << 16) | (tb[1].0 as u64 | (tb[1].1 as u64) << 16) << 32;
+        u[ds::INPUT as usize] = VA + input_at as u64;
+        u[ds::INPUTB as usize] = iy0 as u64 | (iy1 as u64) << 16;
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
         let ns = gpu_layout::SET_SLOTS as usize;
@@ -921,8 +928,11 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                 let mut p = 0u64;
                 let open = |p: u64| p >> 48 < 0xFFFF;
                 if front[i] >> 49 != 0 {
-                    if layers & 1 != 0 && tb.iter().any(|&(a, b)| y >= a && y < b) {
-                        p = text[i];
+                    if layers & 8 != 0 && y >= iy0 && y < iy1 {
+                        p = input[i];
+                    }
+                    if layers & 1 != 0 && tb.iter().any(|&(a, b)| y >= a && y < b) && open(p) {
+                        p = under16(p, text[i]);
                     }
                     if layers & 4 != 0 && y >= ry0 && y < ry1 && open(p) {
                         let row = ry0 + (y - ry0 + ro) % (ry1 - ry0);

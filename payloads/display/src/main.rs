@@ -2137,10 +2137,12 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
         return true;
     }
-    // The keyboard docked under the deck (`DOCK`): the rows from its top down are the input windows', published as windows' rows are, and only the rows above it are the deck's.
-    // Front to back: the input windows own their rows whole, so the deck is not composed under them; where an input window is see-through there, nothing shows (black), since the deck's composed pixels exist only in the phases.
+    let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
+    // The keyboard docked under the deck (`DOCK`): on the GPU's path the input windows are the deck job's front layer on the rows from the dock down (`DOCK_BUF`, `dock_bake`), so the page shows wherever they are see-through; the job writes the hit map's rows with its own, the windows' from the dock down (gpu.rs `deck`, hit.rs `stripe`).
+    // A flight's frame and the hit map's development view are NEON's and take no layer: there the rows from the dock down are published as windows' rows are, with nothing behind them, and only the rows above are the deck's.
     let d = dock(height);
-    let r = if d < height {
+    let on_gpu = !flight && !hit::view();
+    let r = if d < height && !on_gpu {
         let low = r.intersect(draw::Rect { x0: 0, y0: d as i32, x1: width as i32, y1: height as i32 });
         if !low.is_empty() {
             publish_app_mask(low, tabs, mask, width, height, hit::Write::Rows);
@@ -2153,14 +2155,14 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     } else {
         r
     };
-    let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
+    let input = unsafe { if d < height && DOCK_BUF != 0 { Some((DOCK_BUF, d as i32, height as i32)) } else { None } };
     // The text layer: an open circle's text on every row, or on the deck what was drawn in front of it (`over_frame`), in the ring's layer on the rows it reaches.
     let over = over_up();
     let (text, text_rows) = if over { (unsafe { RING_BUF }, unsafe { OVER_ROWS }) } else { (text, [(0, height as i32), (0, 0)]) };
     // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
     let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
-    if !flight && !hit::view() {
-        if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }) {
+    if on_gpu {
+        if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }, input) {
             // Not composed: each phase named owes the rect again.
             for k in (0..PHASES).filter(|&k| mask >> k & 1 != 0) {
                 unsafe { PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r) };
@@ -2505,8 +2507,7 @@ fn publish_next(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, r: d
     if unsafe { (*(&raw const APP)).is_some() } {
         return;
     }
-    // The keyboard docked under the deck: the frame's rows from the keyboard's top down reach no phase either, those rows being the input windows' (`DOCK`); a frame that changed nothing above it owes nothing.
-    let r = r.intersect(draw::Rect { x0: 0, y0: 0, x1: width as i32, y1: dock(height) as i32 });
+    // The keyboard docked under the deck: the deck shows wherever the input windows are see-through (`DOCK_BUF`), so a frame's rows from the keyboard's top down are owed as the rows above are.
     unsafe {
         for k in 0..PHASES {
             PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r);
@@ -4138,6 +4139,55 @@ static mut DOCK: usize = usize::MAX;
 fn dock(height: usize) -> usize {
     let d = unsafe { DOCK };
     if d < height { d } else { height }
+}
+/// The docked input windows as a layer of the deck's (WINDOWS.md "The deck's text fields" step 3; owner, 2026-12-11, of the keyboard docked under the WiFi page: "top keyboard honeycomb cutout is missing, shows a big black rectangle behind the keyboard rather than conforming to keys"): a full screen of canvas pixels in the display's GPU block (gpu_layout.rs `deck_layout`'s `input`), written on the rows from `DOCK` down by `dock_bake`, read by the deck's job in front of everything of the deck's there (gpu_deck.rs), so the page shows wherever the keyboard's window is see-through. 0 with no GPU block: then nothing composes the deck at all (gpu.rs `deck`).
+/// The render thread's alone to write, and only between deck jobs (each is waited for).
+static mut DOCK_BUF: usize = 0;
+/// Whether `dock_bake` wrote every row of the dock since this was last cleared: a show whose `keys_follow` already baked them all does not bake them again.
+static mut DOCK_WHOLE: bool = false;
+
+/// The docked input windows' pixels over `r` into their layer (`DOCK_BUF`), front to back from empty: each window's row baked as any window's is (`layer_row`: a working surface's values to codes), then as the canvas holds a pixel, its α from the window's transparency, `under` what is in front of it (draw.rs `under`). Columns of `r` no input window covers are left clear, so the deck shows there.
+/// Called when a docked window shows (op 22, its changed rect) and when the dock or its windows change (`keys_follow`, the whole dock). The pixels are the window's as its owner last showed them: the layer is the display's own copy, so a deck frame composed later (a scroll above, the bars) reads none of a frame the owner is still drawing.
+fn dock_bake(width: usize, height: usize, r: draw::Rect) {
+    let (d, buf) = (dock(height), unsafe { DOCK_BUF });
+    if d == height || buf == 0 {
+        return;
+    }
+    let below = draw::Rect { x0: 0, y0: d as i32, x1: width as i32, y1: height as i32 };
+    let r = r.intersect(below);
+    if r.is_empty() {
+        return;
+    }
+    let (ord, n) = front_order();
+    // SAFETY: the layer is a full screen of pixels in the display's block (`deck_layout`: a layer holds one), this thread its one writer, and no deck job is in flight.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf as *mut u64, width * height) };
+    let row = &mut layer_rows()[0];
+    let mut cuts = [0usize; 2 * SURFACES + 2];
+    for y in r.y0 as usize..r.y1 as usize {
+        let line = &mut out[y * width..(y + 1) * width];
+        line[r.x0 as usize..r.x1 as usize].fill(0);
+        for &(k, w) in ord[..n].iter().filter(|(_, w)| w.level == ferros_sys::window::INPUT) {
+            let c = w.rect.clip(width, height).intersect(draw::Rect { x0: r.x0, y0: y as i32, x1: r.x1, y1: y as i32 + 1 });
+            if c.is_empty() {
+                continue;
+            }
+            // Each run of the row reads the window from one source row (its ring, if it has one: `ring_cuts`).
+            let nc = ring_cuts(&[0], &[(k as u8, 0, 0)], y, c.x0 as usize, c.x1 as usize, &mut cuts);
+            for run in cuts[..nc].windows(2) {
+                layer_row(k, w.format, y, run[0], run[1], width, height, row);
+            }
+            for x in c.x0 as usize..c.x1 as usize {
+                // A window that declares itself opaque has no transparency in its pixels' fourth lane (`OPAQUE`).
+                let t = if w.mode & OPAQUE != 0 { 0 } else { trans(row[x]) };
+                if t < 16384 {
+                    line[x] = draw::under(line[x], row[x] & ((1 << 48) - 1) | (((16384 - t) * 0xFFFF) >> 14) << 48);
+                }
+            }
+        }
+    }
+    if r == below {
+        unsafe { DOCK_WHOLE = true };
+    }
 }
 /// The surfaces' base (the `surfaces` region, the kernel's surfaces' window since 2026-11-12): surface k is the `SURFACE_BYTES` from `SURFS + k * SURFACE_BYTES`, a full screen of 64-bit pixels laid out at the screen's width, its frames wherever the kernel took them from its pool (a slot nobody holds maps a blank frame, so reading one never faults).
 static mut SURFS: usize = 1;
@@ -6029,6 +6079,10 @@ fn keys_follow(width: usize, height: usize) -> bool {
             DOCK = docked;
             changed = true;
         }
+    }
+    // The docked windows' layer follows (`dock_bake`): written whole when the dock moved or an input window came or went.
+    if changed {
+        dock_bake(width, height, draw::Rect::full(width, height));
     }
     let now = want.map(|who| (who, (height - top) as u16));
     let was = keyboard::told(now);
@@ -10116,6 +10170,7 @@ fn server(grants: u64) -> ! {
             WALL_BUF = b + d.wall;
             WALL_BACK = b + d.wall_back;
             WALL_ROOM = d.layer;
+            DOCK_BUF = b + d.input;
         } else if sprites != 0 && sprites != ferros_sys::ERR {
             // The region's lower 32 MiB are the sprites', its upper 32 MiB the wallpaper's (a full screen of baked pixels, 1344 × 2992 × 8 bytes, just fits).
             ARENA = sprites as usize;
@@ -11809,6 +11864,8 @@ fn server(grants: u64) -> ! {
                             let t22 = now();
                             let t_chrome = now();
                             unsafe {
+                                // Whether this show's own `keys_follow` writes the docked windows' layer whole is asked below: a bake from before this show does not count.
+                                DOCK_WHOLE = false;
                                 if !same || m.len() < 27 {
                                     RAISES += 1;
                                     // Its full screen kept across shows (op 43), a new owner's window starting without.
@@ -11849,6 +11906,10 @@ fn server(grants: u64) -> ! {
                                 }
                             }
                             let docked = dock(height) < height;
+                            // A docked input window's show: what it changed goes into the deck's layer of them (`dock_bake`) before the publish below reads it, unless this show's `keys_follow` already wrote the layer whole.
+                            if docked && m[17] == ferros_sys::window::INPUT && !unsafe { core::mem::replace(&mut *(&raw mut DOCK_WHOLE), false) } {
+                                dock_bake(width, height, changed);
+                            }
                             // Phase k is neither the frame on the glass (CUR_PHASE - 1, whose start the last show waited for) nor the one armed after it (CUR_PHASE): it is published first, while that armed frame comes round, and only then is its start waited for (2026-11-11: the wait came first, up to a panel frame of nothing before a publish of a whole screen, Mahere's map every frame).
                             let k = unsafe { (CUR_PHASE + 1) % PHASES };
                             let t_settle = now();
@@ -11858,7 +11919,7 @@ fn server(grants: u64) -> ! {
                             // Otherwise this window's own ids in the rows composed (owner, 2026-11-28: the ids follow the pixels), on a show whose frame wrote them (`IDS`): its plane changed with its frame, the owners did not. A show without the bit (a finger down, a glide) writes nothing into the map: its plane was not written (docs/HITMAP.md "The plane is the map, written at rest").
                             let dirty = unsafe { PHASE_DIRTY[k] };
                             let hits = if unsafe { HITS_STALE } { hit::Write::Rows } else if ids { hit::Write::Ids(sk) } else { hit::Write::Nothing };
-                            // Docked under the deck: what the phase owes may hold the deck's rows too, so it goes as a deck publish, which hands the keyboard's rows to the windows' path (`publish10x4`), the hit map's rows whole with them. False when the GPU did not take the deck's part: the phase then keeps what it owes and is not the one shown.
+                            // Docked under the deck: what the phase owes may hold the deck's rows too, so it goes as a deck publish, whose job reads the keyboard's rows from the layer just baked (`publish10x4`, `dock_bake`) and writes the hit map's rows with its own. False when the GPU did not take the deck's part: the phase then keeps what it owes and is not the one shown.
                             let took = if docked {
                                 // SAFETY: the canvas, the display's own, only read here (`pixels` in this arm is the window's surface slot).
                                 publish10x4(unsafe { core::slice::from_raw_parts(back as *const Px, width * height) }, width, height, &tabs, 1 << k, dirty)

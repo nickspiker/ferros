@@ -643,7 +643,7 @@ pub fn flip_stats() -> (u64, u64, u64, u64) {
     (FLIP_JOBS.swap(0, Ordering::Relaxed), FLIP_GPU_US.swap(0, Ordering::Relaxed), FLIP_PX.swap(0, Ordering::Relaxed), FLIP_CPU_US.swap(0, Ordering::Relaxed))
 }
 
-pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32)) -> bool {
+pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32), input: Option<(usize, i32, i32)>) -> bool {
     if !ON.load(Ordering::Acquire) {
         return deck_held(Held::Off, || alloc::string::String::from(Held::Off.words()));
     }
@@ -659,8 +659,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // Each layer's GPU address: inside the block, or the GPU cannot read it.
     let Some(d) = (unsafe { *(&raw const DECK) }) else { return deck_held(Held::NoBlock, || alloc::string::String::from(Held::NoBlock.words())) };
     let inside = |a: usize| a >= c.block && a + d.layer <= c.block + (1 << d.log2);
-    if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) || ring.is_some_and(|g| !inside(g.0)) {
-        return deck_held(Held::Outside, || alloc::format!("{} at G#{:X} of 2^A#{} bytes (canvas G#{canvas:X}, text G#{text:X}, wallpaper G#{wall:X}, ring G#{:X})", Held::Outside.words(), c.block, d.log2, ring.map_or(0, |g| g.0)));
+    if !inside(canvas) || (text != 0 && !inside(text)) || (wall != 0 && !inside(wall)) || ring.is_some_and(|g| !inside(g.0)) || input.is_some_and(|g| !inside(g.0)) {
+        return deck_held(Held::Outside, || alloc::format!("{} at G#{:X} of 2^A#{} bytes (canvas G#{canvas:X}, text G#{text:X}, wallpaper G#{wall:X}, ring G#{:X}, input G#{:X})", Held::Outside.words(), c.block, d.log2, ring.map_or(0, |g| g.0), input.map_or(0, |g| g.0)));
     }
     let t0 = ferros_sys::now();
     front_update(width, height);
@@ -698,7 +698,12 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     u[dslot::CANVAS_OFF as usize] = canvas_off.0 as u64 | (canvas_off.1 as u64) << 32;
     u[dslot::TEXT as usize] = gva(text);
     u[dslot::WALL as usize] = gva(wall);
-    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (height as u64) << 32;
+    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (input.is_some() as u64) << 3 | (height as u64) << 32;
+    // The input windows docked under the deck (main.rs `DOCK_BUF`): their layer and its rows.
+    if let Some((a, y0, y1)) = input {
+        u[dslot::INPUT as usize] = gva(a);
+        u[dslot::INPUTB as usize] = y0 as u64 | (y1 as u64) << 16;
+    }
     if let Some((a, y0, y1, o)) = ring {
         u[dslot::RING as usize] = gva(a);
         u[dslot::RINGB as usize] = (y0 as u64 | (y1 as u64) << 16) | (o as u64) << 32;

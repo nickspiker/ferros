@@ -42,15 +42,15 @@ pub const DF_AT: usize = D_AT + K_ROOM;
 /// The block's size, log 2, for the compose's buffers alone (64 MiB, GPU-COMPOSE.md knob 20): the block grows past it to hold the deck's layers (`deck_layout`).
 pub const BLOCK_LOG2: u32 = 26;
 
-/// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record, a scrolled page's ring (6.14) and the wallpaper's second buffer (2026-12-11, main.rs `WALL_BACK`: a wallpaper is read into the one not shown and the layer flips to it), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
+/// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record, a scrolled page's ring (6.14), the wallpaper's second buffer (2026-12-11, main.rs `WALL_BACK`: a wallpaper is read into the one not shown and the layer flips to it) and the input windows docked under the deck (2026-12-11, main.rs `DOCK_BUF`: the system keyboard's pixels as the canvas holds a pixel, in front of everything of the deck's on its rows), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
 /// With no region up the ring's layer is the deck's overlay (main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay"): what the map draws in front of the deck (its drop targets), read as the text layer, in front of the pucks' circles.
-pub const DECK_LAYERS: usize = 5;
+pub const DECK_LAYERS: usize = 6;
 
 /// Where the deck's layers lie and how big the block must be, from the screen (no constant: a larger glass or another layer makes the block larger):
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
 /// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
-/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 218 MiB, the block 2^28, 256 MiB, as it was with four (to 186 MiB): the wallpaper's second buffer took room the block already held.
+/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 250 MiB, the block 2^28, 256 MiB, as it was with four (to 186 MiB): the wallpaper's second buffer and the docked input windows' layer took room the block already held. On akita's 1080 by 2400: a layer 22 MiB, the layers to 190 MiB, the block 2^28 as before.
 #[derive(Clone, Copy)]
 pub struct DeckLayout {
     pub canvas: usize,
@@ -58,6 +58,7 @@ pub struct DeckLayout {
     pub wall: usize,
     pub ring: usize,
     pub wall_back: usize,
+    pub input: usize,
     pub layer: usize,
     pub log2: u32,
 }
@@ -67,7 +68,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
     let layer = (width * height * 8 + extra).next_multiple_of(frame);
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
     let end = base + DECK_LAYERS * layer;
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
@@ -114,7 +115,7 @@ pub mod dslot {
     pub const CANVAS: u8 = 6;
     pub const TEXT: u8 = 7;
     pub const WALL: u8 = 8;
-    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is][the screen's height, the canvas ring's rows].
+    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is, bit 3 input windows are docked (`INPUT`)][the screen's height, the canvas ring's rows].
     pub const LAYERS: u8 = 9;
     /// The scrolled page's ring (6.14): its pixel 0, and [its rows y0 | y1 << 16][the scroll's place in it, 0 to y1 − y0].
     pub const RING: u8 = 10;
@@ -132,7 +133,10 @@ pub mod dslot {
     /// The rows the text layer holds anything on, two bands: [y0 | y1 << 16][y0 | y1 << 16], a band with y0 = y1 empty.
     /// An open circle's text names every row in the first; the deck's overlay (main.rs `over_frame`) names the rows its ops reach at the top of the glass and at the bottom, so the rows between read nothing of the layer.
     pub const TEXTB: u8 = PUCKS + 1;
-    pub const RESERVED: u8 = TEXTB + 1;
+    /// The input windows docked under the deck (WINDOWS.md "The deck's text fields" step 3; main.rs `DOCK_BUF`): the layer's pixel 0, a canvas pixel each at the screen's width (R | G << 16, B | α << 16, premultiplied), and [its rows y0 | y1 << 16][0]. In front of the text and everything behind it, under the front layer (the bars and the glass's edge).
+    pub const INPUT: u8 = TEXTB + 1;
+    pub const INPUTB: u8 = INPUT + 1;
+    pub const RESERVED: u8 = INPUTB + 1;
 }
 
 /// The arrow table (docs/PUCK-LAYERS.md "The flip: the arrow"): an entry a puck's circle the deck's kernel composes, `ITEM_WORDS` u32 each, the smallest circle first; written by the render thread before each deck job (no job is in flight then: each is waited for), read by the deck's kernel.
