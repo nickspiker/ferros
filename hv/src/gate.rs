@@ -354,6 +354,37 @@ fn take_once() -> (bool, bool, bool) {
     r
 }
 
+/// The seed's stage word in the report page (seed/src/board.rs `STAGE`, the last word of the seed's block at G#FD60_0800), which a warm reset keeps.
+/// A seed that starts nothing leaves one of its halt words there and waits for the watchdog (seed/src/main.rs `halt`, and its vectors): G#5EED_00F1 SEED INTEGRITY FAILURE, G#5EED_00F2 STORAGE FAILURE, G#5EED_00F3 NO KERNEL TO START, G#5EED_00FF a panic, G#5EED_DEAD a vector taken.
+const SEED_STAGE_ADDR: usize = 0xFD60_0878;
+/// Set in the stage word by the gate once it has acted on a halt word: the word no longer reads as a halt, so it sends one boot to fastboot and no more, and the code below it stays for whoever reads the page next (`ferros-bridge read G#FD600800 80` from a kernel started after it).
+const SEED_SEEN: u64 = 1 << 32;
+
+/// The halt word the seed's last run left, if it left one this gate has not yet acted on; the word is marked seen at once (`take_once`'s rule: a word counts for the boot right after it was left, never later).
+/// The seed's halt codes are G#F0 to G#FF in the word's low byte under G#5EED_00, and the crash vectors' word is G#5EED_DEAD; every stage a boot passes on its way to a kernel is below G#F0.
+fn seed_halted() -> Option<u64> {
+    let p = SEED_STAGE_ADDR as *mut u64;
+    let word = unsafe { read_volatile(p) };
+    if word != 0x5EED_DEAD && word & !0xF != 0x5EED_00F0 {
+        return None;
+    }
+    unsafe {
+        write_volatile(p, word | SEED_SEEN);
+        asm!("dsb sy");
+    }
+    Some(word)
+}
+
+/// Before the gate starts the packed image: if the seed's last run ended in a halt, this boot goes to the bootloader's fastboot instead, where the panel says so and a host can act (owner, 2026-12-11: the boot slots hold only the image that runs the seed, so a seed that starts nothing would otherwise be started again at every reset, the panel on the bootloader's splash and nothing said).
+/// Once: the word is marked seen, so the boot after fastboot starts the seed again.
+fn unless_seed_halted(halted: Option<u64>) {
+    if let Some(word) = halted {
+        let mut h = [0u8; 16];
+        super::pstore::log(&[b"\nferros hv: gate -- the seed's last run halted, stage word ", super::pstore::hex(word, &mut h), b"\n"]);
+        super::chord::to_fastboot(b"ferros hv: gate -- a seed that started nothing is not started again unasked: fastboot\n");
+    }
+}
+
 /// No ferros packed in this image and no word from ferros for Android: there is nothing this boot may start (owner, 2026-11-21: Android starts only when the attested identity chose it, by a reboot ferros triggers). The bootloader's fastboot instead, where the host or the person decides; a capture build (FERROS_HV_ORACLE, development only) goes to Android as before, since a capture is its whole point.
 fn no_ferros() -> Choice {
     if cfg!(hv_oracle) {
@@ -364,22 +395,28 @@ fn no_ferros() -> Choice {
 
 /// Ask. The hv goes on into Android only on ferros's word: ANDROID_ONCE for a normal boot, RECOVERY_ONCE for a recovery boot (owner, 2026-11-21: Android starts only when the attested identity chose it, by a reboot ferros triggers; the words live in a page Android cannot write, main.rs `stage2_protect`). Everything else is ferros, or fastboot when no ferros is packed (`no_ferros`).
 /// A recovery boot without its word goes to ferros (telemetry how = 4); the power + volume up chord's FERROS_ONCE goes to ferros without asking (how = 5).
+/// Where the seed's last run ended in a halt (`seed_halted`), the boot that would start ferros goes to fastboot instead, once; a word for Android or recovery is honoured before that, as on any boot.
 /// A production build shows nothing, asks nothing and honours no word for Android or recovery: ferros (how = 7), or fastboot with no ferros packed. A development build shows the gate: power = ferros, the second untouched = ferros, volume down = Android by way of ferros (how = 3: ferros reads the answer and leaves ANDROID_ONCE before the vault opens, then resets, so this hv still starts Android only on the word), volume up holds.
 /// What the untouched second gives follows the person's "Start into" setting, which lives in the vault this gate cannot read: ferros takes the timer's answer (how = 2) as "no one chose", and after the attest reboots into Android when the person's setting says Android (ferros_kernel service.rs `START_INTO`).
 pub fn ask(dtb: usize) -> Choice {
     let packed = ferros_image().is_some();
     let (android, recovery_once, ferros_once) = take_once();
+    let halted = seed_halted();
     // A production build never starts Android or its recovery, whatever word was left (owner, 2026-11-24: "Default pure ferros, we do not support Android dual boot. Period."): ferros, or fastboot when no ferros is packed.
     if PRODUCTION {
         if !packed {
             return super::chord::to_fastboot(b"\nferros hv: gate -- production, no ferros packed: fastboot\n");
         }
+        unless_seed_halted(halted);
         gate_telemetry(7, 0, 0);
         return Choice::Ferros;
     }
     if recovery(dtb) {
         if recovery_once {
             return Choice::Android;
+        }
+        if packed {
+            unless_seed_halted(halted);
         }
         gate_telemetry(4, 0, 0);
         return if packed { Choice::Ferros } else { no_ferros() };
@@ -402,6 +439,8 @@ pub fn ask(dtb: usize) -> Choice {
     if !packed {
         return no_ferros();
     }
+    // Every path from here starts the packed image.
+    unless_seed_halted(halted);
     if ferros_once {
         gate_telemetry(5, 0, 0);
         return Choice::Ferros;
