@@ -13324,14 +13324,16 @@ fn server(grants: u64) -> ! {
                     tlog.dec(hit::PAINT_US.swap(0, Ordering::Relaxed) / paints);
                     tlog.s(b" us each");
                 }
-                // The fade view: the showings darkened, and their time on the render thread.
+                // The fade view: the showings darkened, and their time on the render thread. A line of its own: the frame line is already past the log's 256 bytes here, and what is written past them is dropped (run on the Pro, boot b88: no word of this reached the console from inside the frame line).
                 let fades = hit::FADES.swap(0, Ordering::Relaxed);
                 if fades > 0 {
-                    tlog.s(b"; fade view darkened ");
-                    tlog.dec(fades);
-                    tlog.s(b" showings, ");
-                    tlog.dec(hit::FADE_US.swap(0, Ordering::Relaxed) / fades);
-                    tlog.s(b" us each");
+                    let mut l = Log { grants, buf: [0; 256], n: 0 };
+                    l.s(b"display: fade view darkened A#");
+                    l.dec(fades);
+                    l.s(b" showings, A#");
+                    l.dec(hit::FADE_US.swap(0, Ordering::Relaxed) / fades);
+                    l.s(b" us each\n");
+                    l.flush();
                 }
                 // The compose on the GPU (gpu.rs, op 86): its jobs, the GPU's own and the queue's round each, and the frames it left to NEON while on.
                 // The deck on the GPU (gpu.rs `deck`, step 6): its frames and their costs, a line of its own.
