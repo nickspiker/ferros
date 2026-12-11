@@ -1860,7 +1860,7 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         checklist::suffix(checklist::Item::Wairua, &[hex[(fp[0] >> 4) as usize], hex[(fp[0] & 15) as usize], hex[(fp[1] >> 4) as usize], hex[(fp[1] & 15) as usize]]);
     }
 
-    // UFS: ABL leaves the flash unpowered (cold_ufs::power_on_device); bring the link up, then open the ira-rooted vault on the ferros partition exactly as the handoff path does.
+    // UFS: the seed's link adopted where the seed started this kernel (cold_ufs.rs `adopt_seed`); else ABL leaves the flash unpowered (cold_ufs::power_on_device); bring the link up, then open the ira-rooted vault on the ferros partition exactly as the handoff path does.
     let t_ufs = platform::cntpct();
     // akita too since its per-unit partitions are backed up (2026-11-06, /mnt/Harbor/tmp/akita-backup-2026-11-06): the link for its flash log and its vault, both in its ferros partition. Write protect stays off there, and its slot is marked only through the hv's gate (below).
     let link_up = cold_ufs::bring_up();
@@ -1893,6 +1893,8 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         // In the ferros partition (1 GiB in, ufs_device::locate), on both boards. Never akita's `klog` again (2026-11-06): that partition is the bootloader's, its first block ABL's own record, which the flash log's header overwrote at every boot; ABL then booted without its persistent record ("unable to get a real pram"), left the display down, and every ferros boot died before its gate, a power cycle not helping. `klog` was put back from the morning's backup.
         let ok = flashlog::init();
         flashlog::line(&alloc::format!("boot {}, flash log init {ok}", if restart::warm().is_some() { "from the kernel's kept copy" } else { "cold" }));
+        // Which way the link came up and how long it took: the seed's link adopted, refused with the registers read, or the cold path (cold_ufs.rs `path_line`).
+        flashlog::line(&cold_ufs::path_line());
         // The UFS inline crypto block as this boot finds it (cold_ufs.rs `crypto_line`: two reads, nothing written).
         flashlog::line(&cold_ufs::crypto_line());
         // The gate's one-shot words as this boot finds them (ferros_hv gate.rs: FERROS_ONCE, RECOVERY_ONCE, ANDROID_ONCE at G#FD60_0FE8, F0, F8), which the hv's gate clears before it starts ferros: anything but zeros here says a clear did not hold (the 8a, 2026-11-21).
@@ -2064,8 +2066,13 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     let init_exit = 0u32;
 
     let own_base = &raw const _start as usize;
+    let ufs_path = cold_ufs::path_words();
     let extras = alloc::vec![
         (b"COLD_UFS_MS=".as_slice(), ufs_ms),
+        (b"UFS_PATH=".as_slice(), ufs_path[0]),
+        (b"UFS_ADOPT_REFUSED=".as_slice(), ufs_path[1]),
+        (b"UFS_ADOPT_US=".as_slice(), ufs_path[2]),
+        (b"UFS_BRING_UP_US=".as_slice(), ufs_path[3]),
         (b"UFS_POWER_ON_WP=".as_slice(), UFS_WP.load(core::sync::atomic::Ordering::Relaxed)),
         (b"UFS_POWER_ON_WP_BEFORE=".as_slice(), UFS_WP_BEFORE.load(core::sync::atomic::Ordering::Relaxed)),
         (b"COLD_VAULT_MS=".as_slice(), vault_ms),

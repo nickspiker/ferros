@@ -21,6 +21,19 @@ So ferros always started with an **unpowered flash device**. Linux re-enables th
 - NOP OCS 0, fDeviceInit done, HS-G4;
 - READ(10) LBA 0 returns the protective MBR signature `G#AA55`. The first read after power-on gets UNIT ATTENTION; the second returns data.
 
+## The link at boot, which path (2026-12-11; built, not run on a device)
+
+kernel/src/cold_ufs.rs `bring_up` takes one of these, and says which in one flash log line, at the end of `diag boot`, and as UFS_PATH in `diag` beside COLD_UFS_MS:
+
+0. **Cold:** the rail found off or no link found up. VCC on, 4 ms, `full_init`, block 0. A boot with no seed from the bootloader.
+1. **The seed's link adopted:** the seed's jump entered this kernel (platform.rs `seed_handed_over`). No cut, no host reset, no link startup. Read: the rail, HCE, HCS, IS, IE, both lists' bases, doorbells and run-stop bits; the power mode and gears by DME_GET (G#11, 4, 4). Then both request lists stopped, rebased to the kernel's memory and started (crates/hal/src/ufs.rs `adopt_lists`), a NOP OUT with a 128 ms deadline, block 0.
+2. **The seed's link refused:** a check of path 1 failed. The line names it with every word read; the rail is cut for 1/64 s, then path 0.
+3. **The link of the kernel before adopted:** a reload into RAM or a restart from the kernel's own kept copy. The transfer list rebased (`init_transfer_list`), block 0. As before.
+4. **A jump with no seed after it** (from Android, or a restart from a kept kernel): the rail cut for 1/64 s, then path 0. As before.
+5. A link found up with no seed and no jump that did not answer: `full_init` over it with no cut. As before.
+
+What the seed leaves against what the kernel needs, the steps, what to read on the device and the seed adopting the kernel's link at a restart (not built, a choice for the owner): docs/ONE-VAULT.md "The kernel adopts the seed's UFS link, as built".
+
 Everything below is the history of how we got here.
 
 ---

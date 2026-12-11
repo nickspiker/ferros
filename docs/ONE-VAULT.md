@@ -384,8 +384,8 @@ restart.rs `restart_from`, the path the chord's restart thru the hv's kept image
   - The S2MPU: the kernel denies hsi1, hsi2 and misc before the stub; the seed writes its own fence for hsi2 over that, as it does over the hv's deny-all at a cold boot.
   - The flash's rail is left on, so the seed takes its "found powered" path and cuts it for 1/64 s before the link (stage G#27 in its timeline in place of G#23).
   - Nothing acknowledged is unflushed: every vault commit and every flash log block flushes the device's cache before it returns, and the restart runs on the service loop, between calls. No sync was added.
-  - The gate's mark is rewritten with answer 7, and the hand-over stamp says kind `S`, so the new kernel takes the path a jump takes (the flash brought up whole again, the display's whole modeset) and says "restart thru the seed" (platform.rs `entered`).
-- **Not adopted: the seed's link.** A cold boot thru the seed hands the kernel a live link, which it adopts. A restart thru the seed is a jump by the gate's mark, and the kernel cuts the rail and brings the link up again: about 65 ms (1/64 s of cut, 4 ms of settle, the link's bring-up), to be measured. Left as it is in this slice.
+  - The gate's mark is rewritten with answer 7, and the hand-over stamp says kind `S`, so the new kernel takes the path a jump takes (the display's whole modeset; the flash too until 2026-12-11, see the next line) and says "restart thru the seed" (platform.rs `entered`).
+- **The seed's link, as this slice left it** (changed since, built and not run on a device: "The kernel adopts the seed's UFS link, as built" below). A cold boot thru the seed handed the kernel a live link, which it adopted by its reload path. A restart thru the seed is a jump by the gate's mark, and the kernel cut the rail and brought the link up again: about 65 ms (1/64 s of cut, 4 ms of settle, the link's bring-up), not measured.
 
 ### What the kernel says
 
@@ -459,7 +459,107 @@ Everything in "A kernel update is a vault write" and "A restart is a jump to the
 - **The door to fastboot from a jumped session** did not open while the slots held the older kernel, and this cost the first try at the slots: a session entered by a jump keeps the wish in the vault and makes a plain reset (service.rs, the REBOOT Exec), and the slots' older kernel, on the older store, never read it, so the device came up in that older ferros. Read in the flash log: "reboot fastboot: a jumped session, the wish kept in the vault for the next boot, then a plain reset" (b102), then "a wish for mode G#FC from b102 dropped (this is b104)". With the seed in the slots the cold boot is the vault's kernel on the same store and takes the wish: run after the slots were written, fastboot 69 s after the command (b107 kept it, b108 "resetting into it from this cold boot"). From a cold session the door is the EL3 stamp and the watchdogs, as before.
 - **Not explained:** the seed's SError word reads G#FFFDFFFFFFFFFFFD on a cold boot (G#FFFFFFFFFFFFFFF1 was read after a restart), not zero. The seed's text lines have not been decoded.
 
-Still open from the lists above: the kernel adopting the seed's UFS link (C3; the owner, 2026-12-11: "adopt the USF, don't see why not"), the flash log as ledger values (stage 5), and the remaining fixed regions.
+Still open from the lists above: the flash log as ledger values (stage 5), and the remaining fixed regions. The kernel adopting the seed's UFS link (C3; the owner, 2026-12-11: "adopt the USF, don't see why not") is built and not run on a device, next.
+
+## The kernel adopts the seed's UFS link, as built (2026-12-11)
+
+**Built, not run on a device.** kernel/src/cold_ufs.rs `bring_up`, `adopt_seed`, `path_line`; kernel/src/platform.rs `seed_handed_over`; crates/hal/src/ufs.rs `list_state`, `own_lists`, `adopt_lists`, `nop_within`. The seed and the hv are not changed.
+
+### What was there before
+
+- The kernel's bring-up already adopted a link it found up, by one rule made for a reload into RAM: not a jump (the gate's answer 6 or 7), the rail on, HCE and the four ready bits of HCS set. Then the transfer list rebased and block 0 read. Nothing else was checked, the task management list's base was left where it pointed, and no line said which path ran.
+- So a cold boot thru a development gate and the seed took that path (by the code; no log line of the 2026-12-11 run says it), with the task management list's base still in the seed's memory.
+- Every entry the gate answers 7 for cut the rail and brought the link up cold a second time: a restart thru the seed, and every boot under a production hv's gate. So did a jump from Android thru the seed (answer 6). In each the seed had already cut the rail itself (its stage G#27) or found it off, and brought the link up from nothing.
+
+### What the seed leaves, against what the kernel needs
+
+The seed's bring-up is seed/src/cold.rs `bring_up`: the same `full_init` (crates/hal/src/ufs.rs) the kernel's cold path runs, then single commands, each waited for.
+
+| | The seed leaves | The kernel needs | The adoption |
+|---|---|---|---|
+| The rail (gpp0-1) | on (cold.rs, the write before its 1/256 s settle) | on | read, held to on |
+| The host controller | enabled, never reset after `full_init` (HCE 1) | enabled | read, held to HCE bit 0 |
+| HCS | device present, both lists ready, UIC ready | the same | read, held to its low four bits |
+| The link | HS-G4, series B, FAST mode both ways, the lanes the link found (`full_init` steps 15 and 16). `full_init` goes on at PWM-G1 when the power mode change fails, and the seed takes that as up (cold.rs: a failure is a failed step with a failed NOP) | the fast mode: an adopted slow link would stay slow all session | PA_PWRMODE, PA_TXGEAR, PA_RXGEAR read by DME_GET, held to G#11, 4, 4; PA_HSSERIES read and said |
+| Hibernate | never: the seed has no idle path, and nothing in it calls `h8_enter_if_idle` | awake, as the kernel's own statics say at entry (`H8_ON` false) | none needed; the NOP proves an awake link |
+| The transfer request list | based in the seed's `.bss.dma.ufs`, running, its doorbell empty (every command is waited for) | based in the kernel's own | both doorbells read, held to empty; stopped, rebased, started |
+| The task management list | based in the seed's memory, running, never rung | based in the kernel's own (never rung there either) | the same stop, rebase, start |
+| Interrupt status and enables | IS as the last command left it; IE G#470 (`full_init`), no line unmasked at the GIC by the seed | the same: the kernel's driver waits on IS itself | IS read, held to no fatal bit (A#11, A#16, A#17, A#18), then cleared whole; IE read and said, not written |
+| The vendor block | as `full_init` wrote it: PRDT entry sizes, the nexus words, FORCE_HCS G#DC0, the forced clock stops clear, the refclk and reset pins muxed | the same values, from the same function | not written |
+| The device | fDeviceInit done; LU 0's power-on UNIT ATTENTION taken by the seed's reads of block 0; the other LUs' still waiting, as after the kernel's own cold path | the same | block 0 read, up to four tries as the cold path |
+| The device's write cache | flushed: the seed's one write (the try-once mark) ends in SYNCHRONIZE CACHE (cold.rs `Writes::flush`) | nothing unflushed it does not know of | none needed |
+| Power-on write protect (fPowerOnWPEn) | not set by the seed; clear after the seed's or the bootloader's power cycle | set, on a boot whose `x0` is a device tree and whose store opened | main.rs sets it after the vault opens, whichever path brought the link up: unchanged |
+| The device's descriptors and geometry | not read | not read at boot either: the partition is found by its GPT name (ufs_device.rs `locate`), and `diag` reads descriptors when asked | none |
+| The DMA made non-coherent (sysreg +G#710) | written | written | written again, the same bits |
+| The HSI2 S2MPU | on, VID 0 admitted to the seed's UFS pages alone | the kernel's UFS pages and its DMA pool | the kernel's own fence written first (s2mpu.rs `fence`), with both doorbells empty |
+| The PRDT stride | not learned (the seed moves a block a command) | learned by the kernel's own probe later (`probe_prdt_stride`) | none |
+
+**The lists move with no host reset.** UFSHCI lets a list's base be written while its run-stop bit is 0, and a list be stopped while its doorbell is empty. The transfer list's move is `init_transfer_list`, which has run on the Pro at every reload into RAM and at every cold boot thru the seed so far. The task management list's move on a live link has not run on a device: `full_init` writes that base once, after a host reset. If this controller does not take it (a run-stop bit or a base reads back other than written), the adoption is refused and says so, and the answer is then a host reset, which is the cold path.
+
+### The steps
+
+`bring_up`, where `seed_handed_over` says the seed's jump entered this very kernel: the stage word G#5EED_0006 whole, not a reload into RAM, not a restart from the kernel's own kept copy. Those two still read the word the session's seed left, and find the link of the kernel before them, which may be in hibernate; they take the older rule as before.
+
+0. The kernel's fence for HSI2, and the non-coherent DMA bits: as on every path.
+1. Read, nothing written: gpp0's DAT, HCE, HCS, IS, IE, both lists' bases, doorbells and run-stop bits. The rail on, HCE set, the four ready bits, both doorbells empty, no fatal bit in IS.
+2. The power mode and both gears by DME_GET, as `diag "ufs link"` reads them on a running link.
+3. Both lists stopped, rebased to the kernel's memory, IS cleared, both started; then read back: the run-stop bits 0 after the stop, the bases as written, the run-stop bits 1, HCS still ready.
+4. The watchdogs fed, then a NOP OUT on the kernel's list with a deadline of 128 ms. It proves the controller fetches the kernel's descriptor thru the kernel's fence and the device answers.
+5. The watchdogs fed, then block 0 of LU 0 read as the protective MBR.
+
+The first check that fails is the refusal. Nothing is adopted in part: the rail is cut for 1/64 s and the cold path runs (`full_init` over a live link with no cut lost a command minutes later, 2026-10-23). A boot started with no seed (the rescue gate, `ram-reload`, the kernel's own kept copy, a gate that packs a kernel) takes the paths it took.
+
+Not changed: the vault's open, the partition's search, the power-on write protect, the slot's mark, the link's hibernate on idle.
+
+### What the kernel says
+
+- One line in the flash log at every boot, right after "flash log init", and the same line as the last of `diag boot`:
+  - "ufs: the seed's link adopted, no reset and no cut, the lists moved to this kernel's memory: A#n us for the fence, the checks, the move, the NOP and block 0's read; as read: ..." with every word read;
+  - "ufs: the seed's link NOT adopted: <the check that failed> ...; the rail cut for 1/64 s and the link brought up cold, A#n us in all; as read: ...";
+  - or which of the paths with no seed ran, and its time.
+- The pstore console, before the flash log is up: "ferros: UFS: the seed started this kernel: adopting its link", then "the seed's link adopted" or "NOT adopted: ...". A reset between the two names the adoption as where the boot stopped.
+- The exit report (`diag`), beside COLD_UFS_MS and COLD_VAULT_MS, in hex as they are: UFS_PATH (0 cold, 1 the seed's link adopted, 2 refused then cold, 3 the link of the kernel before adopted, 4 a jump with no seed, cut then cold, 5 a link found up that did not answer), UFS_ADOPT_REFUSED (0, or the check: 1 the rail, 2 HCE, 3 HCS, 4 a doorbell, 5 a fatal IS bit, 6 the power mode or gears, 7 the lists' move, 8 the NOP, 9 block 0), UFS_ADOPT_US, UFS_BRING_UP_US.
+
+### What it should save, to be measured
+
+- A restart thru the seed, a boot under a production hv's gate, a jump from Android thru the seed: the kernel's own cut (1/64 s), its settle (4 ms) and its `full_init` (the seed's whole flash stage is 47 to 52 ms; the kernel's own is not on record apart from "45 ms" at the jump), about 65 ms, less the adoption's own cost (four DME_GETs, a NOP, one read).
+- A cold boot thru a development gate: nothing, or a little less than nothing. It adopted already; it now also reads the link's mode and sends a NOP.
+- The seed's own cut and bring-up on a restart are not touched by this (below).
+
+### To be run on the Pro, in order
+
+0. Cold from a slot. `ferros-bridge diag boot`: the last line reads "ufs: the seed's link adopted ...". In it: power mode G#11, gears G#4 G#4, the first pair of bases (the seed's, in G#84xx_xxxx) differing from the pair after "the move" (the kernel's), "run bits after the stop G#0 G#0", "run bits G#1 G#1", NOP G#2000, block 0 G#0. `ferros-bridge diag`: UFS_PATH=1, UFS_ADOPT_REFUSED=0, COLD_UFS_MS and UFS_BRING_UP_US against the boots before; UFS_POWER_ON_WP=1.
+1. **Stop if the line says "NOT adopted":** it names the check and holds every word read. Check 7 (the lists' move) is the answer to whether this controller rebases its task management list on a live link.
+2. `ferros-bridge diag "ufs link"`: tx and rx gear A#4, power mode G#11, as before this change.
+3. Leave it idle a minute, then `ferros-bridge diag "ufs h8"`: entries and exits counting, failures 0, lost commands 0. The link's first hibernate after an adoption is here. Again after ten minutes of use: lost commands still 0 (the 2026-10-23 failure showed minutes in).
+4. `ferros-bridge reboot` (a restart thru the seed). `diag boot`: "entered by a restart thru the seed", the seed's timeline with G#27, and "ufs: the seed's link adopted ...". `diag log`: the pet-to-pet line against 530728 us of 2026-12-11. `diag`: UFS_PATH=1, UFS_POWER_ON_WP_BEFORE=0 (the seed's cut cleared the flag), UFS_POWER_ON_WP=1.
+5. `ferros-bridge ram-reload <kernel>`: "ufs: no seed handed this kernel its link: the link of the kernel before adopted" (UFS_PATH=3), as it always did.
+6. `ferros-bridge kernel status` and a stow or a `kernel` install after each of 0 and 4: the vault reads and writes on the adopted link.
+
+If a boot stops in the adoption (a lost read is waited 4 s, past the watchdog's second), the reset goes thru the bootloader, and the pstore console of that boot ends on "adopting its link".
+
+### The other direction, for the owner: the seed adopting the kernel's link at a restart
+
+Today the kernel hands over with the rail on, and the seed cuts it for 1/64 s and brings the link up from nothing (its stage G#27). Not changed here.
+
+- **What it would take.**
+  - In the seed (seed/src/cold.rs, about forty lines on the HAL's `list_state` and `adopt_lists`): the same reads, the same move to the seed's lists, a NOP, block 0. So a new seed, signed, written to both slots.
+  - A word from the kernel that the link is ferros's own, since the rail alone cannot tell a kernel's link from Android's at the hv's jump, and Android's is never adopted (the jump is a killswitch). The hand-over stamp's kind `S` is such a word; the seed reads nothing of the kind today.
+  - In the kernel's hand-over (restart.rs `restart_from`): the link out of hibernate first (the seed's HAL assumes an awake link), every core's UFS work ended with nothing in a doorbell, and the eight queued slots of `run_queued` quiet.
+- **What it would save.** The seed's cut (15.6 ms), its settle (3.9 ms) and its `full_init` (about 40 ms): about 60 ms of a restart measured at 531 ms pet to pet, with the seed's read and check of the kernel, the larger part, unchanged.
+- **What it would cost.**
+  - The cut is what makes a restart a clean start for the flash: the device is power cycled, so nothing a misbehaving kernel left in the controller or the device survives (a stuck command, a vendor word, the inline crypto configuration, a power mode). With adoption the trust anchor runs on a controller state it did not make, and checks only the words it reads.
+  - fPowerOnWPEn would stay set across a restart, where today the seed's cut clears it and the next kernel sets it again. That is tighter, not looser, but it is a change: the bootloader's LUs would stay read-only until a real reset.
+  - A restart is also how a session with a sick link recovers; an adopting seed would need the cut as its refusal path anyway.
+- **The choices:** (a) leave the cut, as built; (b) the seed adopts on the kernel's word, with the cut as its refusal path, in the next seed that is signed for another reason; (c) the same, and the kernel's word carried in the seed's report block. This document's writer would take (a): 60 ms against a new seed in both slots and a weaker clean start.
+
+### Found on the way
+
+- `seed_started` is true for the whole session, so a kernel restarted from the kernel's own kept copy with no hv, or reloaded into RAM, reads the seed's word too. Anything that means "the seed just ran" must ask `seed_handed_over`.
+- The reload rule's fall thru is still there: a link found up with no seed and no jump that does not answer gets `full_init` with no cut, the case measured to lose a command minutes later. It now has its own line (UFS_PATH=5). Not changed, since no path of today's boot reaches it; a cut there is one line.
+- The seed is not changed in source, and its instructions are the same, but two of the HAL's functions change places in its image (the HAL gained functions the seed does not call): a seed built after this is other bytes of the same length, and is signed again as every build is. The seed in the slots is untouched.
+- A lost command in the adoption's block 0 read, or in any path's, is waited 4 s by the HAL, past the watchdog's second: it ends in a reset, not a line. Only the NOP has a deadline of its own here.
+
 
 ## The engine's lazy migrating open and extents in the tract, as built (2026-12-10)
 
@@ -496,7 +596,7 @@ What the decisions above do not settle and the specs do not say. Nothing below i
 14. **Who writes the first genesis** (the install tool or door, or a kernel a development gate carries), since the seed can start only a kernel that is already in a vault.
 15. **Where a restart finds the seed to jump to** (a copy kept in RAM from the boot, or read again from the boot slot), and what becomes of the kernel's own kept copy (BOOT.md, d482c79a).
     Under an hv it is the hv's kept copy ("A restart is a jump to the seed, as built"). On a bare production boot, where the slot's image is the seed alone and there is no hv, nothing keeps the seed yet: the kernel's own kept copy would have to become a kept seed. Open.
-16. **Whether the kernel adopts the UFS link the seed brought up** or brings it up again.
+16. **Whether the kernel adopts the UFS link the seed brought up** or brings it up again. ANSWERED 2026-12-11 (the owner: "adopt the UFS, don't see why not") and built, not run on a device: "The kernel adopts the seed's UFS link, as built". Whether the seed adopts the kernel's link at a restart is open, the choices there.
 17. **The seed's heap as built** (64 KiB, for the vsf crate's parsers) against "no allocator": the seed reads root and spine entries, which are VSF documents.
 18. **A device with a second medium (an SD card):** its layout under the two-halves design is not specified; no such target exists.
 19. **To measure, not to decide:**

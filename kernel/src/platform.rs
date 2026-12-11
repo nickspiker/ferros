@@ -371,6 +371,17 @@ pub fn seed_started() -> bool {
     SEED_WORDS[15].load(core::sync::atomic::Ordering::Relaxed) == SEED_JUMPED
 }
 
+/// Whether the seed's jump is what entered this very kernel, so the hardware it finds is as the seed left it: the UFS link above all (cold_ufs.rs `bring_up` adopts it on this word alone).
+/// Narrower than `seed_started`, whose word stays in DRAM for the whole session: a kernel reloaded into RAM and a kernel restarted from the kernel's own kept copy both still read G#5EED_0006, and what they find is what the kernel before them left (its link may be in hibernate, a state the seed never leaves).
+/// Every other way in that reads the word whole passed the seed last: cold from the bootloader, thru a gate, by a restart's jump to the hv's kept seed, or by the hv's jump from Android.
+pub fn seed_handed_over() -> bool {
+    #[cfg(all(feature = "pixel8", not(shim_handoff)))]
+    if crate::restart::warm().is_some() {
+        return false;
+    }
+    seed_started() && !RAM_RELOADED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The seed's timeline as this boot found it, one line for the flash log and `diag boot`: the stage word, and where the seed started this kernel every stage's time since its first with the time from its last timed stage to this kernel's read.
 pub fn seed_line() -> alloc::string::String {
     use core::sync::atomic::Ordering::Relaxed;

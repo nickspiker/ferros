@@ -28,6 +28,7 @@ mod regs {
     pub const UTRLRSR: usize = 0x60;    // Transfer Request List Run-Stop
     pub const UTMRLBA: usize = 0x70;    // Task Mgmt Request List Base (low)
     pub const UTMRLBAU: usize = 0x74;   // Task Mgmt Request List Base (high)
+    pub const UTMRLDBR: usize = 0x78;   // Task Mgmt Request List Doorbell
     pub const UTMRLRSR: usize = 0x80;   // Task Mgmt Request List Run-Stop
     pub const UICCMD: usize = 0x90;     // UIC Command
     pub const UCMDARG1: usize = 0x94;
@@ -383,8 +384,50 @@ impl UfsController {
         }
     }
 
-    /// Build and send a NOP OUT to verify device responsiveness.
+    /// The controller's standard words a kernel reads before it adopts a link another image left up (kernel/src/cold_ufs.rs `adopt_seed`): reads only, nothing written.
+    /// In order: HCE, HCS, IS, IE, UTRLBA, UTRLBAU, UTRLDBR, UTRLRSR, UTMRLBA, UTMRLBAU, UTMRLDBR, UTMRLRSR.
+    pub fn list_state(&self) -> [u32; 12] {
+        [regs::HCE, regs::HCS, regs::IS, regs::IE, regs::UTRLBA, regs::UTRLBAU, regs::UTRLDBR, regs::UTRLRSR, regs::UTMRLBA, regs::UTMRLBAU, regs::UTMRLDBR, regs::UTMRLRSR].map(|r| self.read_reg(r))
+    }
+
+    /// Where this image's own request lists lie: (the transfer list, the task management list), the values `adopt_lists` and `full_init` write to UTRLBA and UTMRLBA.
+    pub fn own_lists(&self) -> (u64, u64) {
+        unsafe { (&raw const UFS_BUF.utrd as usize as u64, &raw const UTMRL_BUF as usize as u64) }
+    }
+
+    /// Both request lists moved to this image's own memory on a live link, with no host reset: each list stopped (run-stop 0), its base written, pending interrupt status cleared, each list started again.
+    /// UFSHCI lets a base be written only while its list's run-stop bit is 0 (`init_transfer_list` has the measurement: a base written under a running list is ignored), and a list may be stopped only with nothing in its doorbell, which is the caller's to have read first (`list_state`).
+    /// The transfer list's move is `init_transfer_list`'s, run on the device at every reload; the task management list's move on a live link is new here (`full_init` writes that base once, after a host reset) and NOT RUN ON A DEVICE.
+    /// Returns what the controller holds after it, for the caller to hold against `own_lists`: [UTRLRSR read after the stop, UTMRLRSR read after the stop, UTRLBA, UTRLBAU, UTMRLBA, UTMRLBAU, UTRLRSR, UTMRLRSR, HCS], the last seven read after the start.
+    pub fn adopt_lists(&self) -> [u32; 9] {
+        let (utrl, utmrl) = self.own_lists();
+        self.write_reg(regs::UTRLRSR, 0);
+        self.write_reg(regs::UTMRLRSR, 0);
+        let stopped = [self.read_reg(regs::UTRLRSR), self.read_reg(regs::UTMRLRSR)];
+        self.write_reg(regs::UTRLBA, utrl as u32);
+        self.write_reg(regs::UTRLBAU, (utrl >> 32) as u32);
+        self.write_reg(regs::UTMRLBA, utmrl as u32);
+        self.write_reg(regs::UTMRLBAU, (utmrl >> 32) as u32);
+        self.write_reg(regs::IS, 0xFFFF_FFFF);
+        self.write_reg(regs::UTMRLRSR, 1);
+        self.write_reg(regs::UTRLRSR, 1);
+        [stopped[0], stopped[1], self.read_reg(regs::UTRLBA), self.read_reg(regs::UTRLBAU), self.read_reg(regs::UTMRLBA), self.read_reg(regs::UTMRLBAU), self.read_reg(regs::UTRLRSR), self.read_reg(regs::UTMRLRSR), self.read_reg(regs::HCS)]
+    }
+
+    /// One NOP OUT on the link as it stands, waited `ms` at most: (OCS, the response's transaction code); OCS G#F is no completion in that time.
+    /// `live_nop` with the caller's own deadline, for a caller that must give up before the watchdog does (kernel/src/cold_ufs.rs `adopt_seed`).
+    pub fn nop_within(&self, ms: u64) -> (u8, u8) {
+        let (ocs, rsp, _) = self.send_nop_within(ms);
+        (ocs, rsp)
+    }
+
+    /// Build and send a NOP OUT to verify device responsiveness, waited one second at most.
     fn send_nop(&self) -> (u8, u8, [u8; 4]) {
+        self.send_nop_within(1000)
+    }
+
+    /// `send_nop` with the completion's wait named.
+    fn send_nop_within(&self, ms: u64) -> (u8, u8, [u8; 4]) {
         unsafe {
             let buf = &raw mut UFS_BUF;
 
@@ -422,7 +465,7 @@ impl UfsController {
             core::arch::asm!("dsb sy");
 
             // Ring doorbell (slot 0), the link awake first.
-            self.ring_management();
+            self.ring_management_within(ms);
 
             // Read results
             crate::mmio::cache_invalidate(utrd_addr_phys, 32);
@@ -725,10 +768,15 @@ impl UfsController {
 
     /// Ring slot 0 for a device-management UPIU (NOP OUT, QUERY) and wait for it, the link brought out of hibernate first as for every command. The queries rang the doorbell on a hibernated link (clocks stopped) whenever nothing had touched the flash for 16 ms: the command never completed, came back OCS G#F, and stayed in the doorbell (`diag ufsdesc` empty, 2026-11-07).
     fn ring_management(&self) {
+        self.ring_management_within(1000)
+    }
+
+    /// `ring_management` with the completion's wait named.
+    fn ring_management_within(&self, ms: u64) {
         self.h8_wake();
         self.nexus(false); // device-management UPIU: nexus bit clear
         self.write_reg(regs::UTRLDBR, 1);
-        let _ = self.wait_transfer(1000);
+        let _ = self.wait_transfer(ms);
         H8_LAST_USE.store(ticks(), core::sync::atomic::Ordering::Relaxed);
     }
 

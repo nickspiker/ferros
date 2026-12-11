@@ -399,6 +399,20 @@ The bootloader leaves the UFS device's VCC off (gpp0 DAT bit 1 clear), and a boo
 Where the seed finds the rail on, something before it powered the device and its link may be live: a kernel that restarts by a jump to the seed, or an hv's jump. Nothing of that link is adopted. The rail is driven low for 1/64 s, then the same cold power-on runs, and the stage is G#27 in place of G#23, with the line "the device's VCC was found on ... cut for 1/64 s".
 The rule and the time are the kernel's, measured (kernel/src/cold_ufs.rs `bring_up`): `full_init` on a live link with no cut came up, served the first reads and lost a command minutes later, every time (2026-10-23); with VCC off for 1/64 s first it brought the disk up on every jump from Android (2026-11-03, 2026-11-04).
 What it does not do is the kernel's other path, the adoption of a link found up on a reload: the seed never adopts.
+The other way round is built, not run on a device (2026-12-11): the kernel the seed starts adopts the seed's link, with no cut and no reset, after reading that it is as the seed leaves it (kernel/src/cold_ufs.rs `adopt_seed`; ONE-VAULT.md "The kernel adopts the seed's UFS link, as built", which also has what the seed adopting the kernel's link at a restart would take, a choice for the owner).
+
+### What the seed leaves of the flash at its jump
+
+Read from the code (seed/src/cold.rs `bring_up`, crates/hal/src/ufs.rs `full_init`), **not read on a device**; the kernel's adoption reads each word and says what it found.
+
+- The device's VCC on (gpp0-1 an output, high).
+- The host controller enabled and not reset since `full_init`; HCS with the device present, both lists ready, UIC ready.
+- The link in HS-G4, series B, FAST mode both ways, unless `full_init`'s power mode change failed: then PWM-G1, which the seed takes as up. Never in hibernate: the seed has no idle path.
+- Both request lists based in the seed's own `.bss.dma.ufs` and running, nothing in either doorbell: every command the seed sends is waited for, the try-once write and its SYNCHRONIZE CACHE among them.
+- IE G#470 as `full_init` writes it; no interrupt line unmasked. IS as the last command left it.
+- The device: fDeviceInit done, LU 0's power-on UNIT ATTENTION taken, the other LUs' not; fPowerOnWPEn not set; no descriptor read.
+- The HSI2 S2MPU on, VID 0 admitted to the seed's UFS pages alone; the UFS DMA non-coherent.
+- The kernel must not go on with the lists where they are: those pages are outside the kernel's fence and are memory the kernel gives out. It moves both lists to its own, the link kept.
 A boot that passes G#27 passes it in G#23's place, so the stage times stay A#12 words.
 
 ### Packed in the hv's gate
@@ -570,7 +584,7 @@ Built 2026-12-10 (owner: "add the try once mark"). Host-tested against the engin
 - The root ring's geometry for the Pro (board.rs has the engine's smallest; ONE-VAULT.md open item 7).
 - An odd partition length (the Pro's is odd): the last block belongs to neither half. The halving is one function (crates/seedcore `half_blocks`, `half_first`) that the seed and the image tool below both call.
 - Nothing on a device writes a vault this seed reads: the kernel opening the one vault with `open_migrating` and storing a kernel into it are unbuilt (ONE-VAULT.md). The first vault comes from the host, as an image (below).
-- The kernel started by the seed instead of the hv or ABL: it finds the UFS link up and fenced, which its cold path has not met.
+- The kernel started by the seed instead of the hv or ABL: it finds the UFS link up and fenced. Run on the Pro 2026-12-11 by the kernel's older reload rule (the transfer list rebased, nothing checked); the adoption that reads the seed's state, moves both lists and says which path ran is built, not run on a device ("The flash found powered" above).
 
 ### The first vault for the seed to read
 

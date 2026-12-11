@@ -5142,6 +5142,9 @@ pub fn run(mut b: Boot) -> ! {
                     // `diag boot`: reset-to-entry, then each boot step's time since ferros was entered (checklist.rs); then which way this kernel was entered and the seed's own timeline as it was found at entry (platform.rs `entered`, `seed_line`).
                     resp.extend_from_slice(crate::checklist::boot_times().as_bytes());
                     resp.extend_from_slice(alloc::format!("{}\n{}\n", platform::entered(), platform::seed_line()).as_bytes());
+                    // Which way the UFS link came up at this boot and its time (cold_ufs.rs `path_line`), beside COLD_UFS_MS and COLD_VAULT_MS of the exit report.
+                    #[cfg(all(feature = "pixel8", not(shim_handoff)))]
+                    resp.extend_from_slice(alloc::format!("{}\n", crate::cold_ufs::path_line()).as_bytes());
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }
