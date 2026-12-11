@@ -1,4 +1,4 @@
-//! Shape writing on the honeycomb (Claude memories/input_rhe_on_glass.md: "lead with shape writing"): one finger slides through a word's letters without lifting, and the word whose key path the trace is closest to, weighed by how common it is, is the one meant. The letters view only; the attest screen never decodes (a handle is exact bytes, typed by tap).
+//! Shape writing on the honeycomb (Claude memories/input_rhe_on_glass.md: "lead with shape writing"): one finger slides through a word's letters without lifting, and the word whose key path the trace is closest to, weighed by how common it is, is the one meant. The letters only, never a page of symbols; the attest screen never decodes (a handle is exact bytes, typed by tap).
 //!
 //! In the manner of SHARK² (Kristensson and Zhai, 2004): both the trace and each candidate's ideal path (its letters' key centres, repeated letters once) are resampled to `N` points evenly spaced along their length, then compared point by point in two channels, location (where on the keyboard) and shape (centred and scaled to one pitch, so a small or offset trace of the right word still matches). A word must start and end within reach of the trace's ends, which leaves a few hundred of 32768 to compare. The prior is the word's frequency rank, through log2 by leading zeros (Zipf: a word's probability goes as one over its rank).
 use crate::Keyboard;
@@ -100,10 +100,10 @@ fn mean_sq(a: &[(i64, i64); N], b: &[(i64, i64); N]) -> i64 {
 }
 
 impl Keyboard {
-    /// A letter's key centre (Q8) in the letters view, where it is drawn: moved down by its column's sag, as the finger sees it.
+    /// A letter's key centre (Q8) on the letters (alt off), where it is drawn: moved down by its column's sag, as the finger sees it.
     fn letter_at(&self, c: u8) -> Option<(i64, i64)> {
-        for row in 0..crate::VIS {
-            let cells = self.extent_row(row);
+        for row in 1..crate::VIS {
+            let cells = crate::LETTERS[self.layout][crate::VIS - 1 - row];
             if let Some(col) = cells.iter().position(|&k| k == c as char) {
                 let (x, y) = self.centre(row, col);
                 return Some((x, y + self.sag(x)));
@@ -112,10 +112,10 @@ impl Keyboard {
         None
     }
 
-    /// The trace (pixel points as the finger moved) against every word: the best `out.len()` as (rank, cost), lowest cost first; (u32::MAX, _) where fewer matched. Only in the letters view.
+    /// The trace (pixel points as the finger moved) against every word: the best `out.len()` as (rank, cost), lowest cost first; (u32::MAX, _) where fewer matched. Only on the letters (alt off).
     pub fn decode(&self, trace: &[(i64, i64)], lex: Lexicon, out: &mut [(u32, i64)]) {
         out.fill((u32::MAX, i64::MAX));
-        if self.view != 0 || trace.len() < 2 {
+        if self.alt || trace.len() < 2 {
             return;
         }
         let pitch = self.px;
@@ -141,7 +141,7 @@ impl Keyboard {
         let (first, last) = (t[0], t[N - 1]);
         // Reach for a word's first and last letters: a key pitch and a half.
         let reach2 = pitch * pitch * 9 / 4;
-        // Each letter's centre once, a to z (the view is the letters, so all 26 are on show).
+        // Each letter's centre once, a to z (alt is off, so all 26 are on show).
         let at: [(i64, i64); 26] = core::array::from_fn(|i| self.letter_at(b'a' + i as u8).unwrap_or((i64::MIN / 4, i64::MIN / 4)));
         let letter = |c: u8| at[(c - b'a') as usize];
         let mut centres = [(0i64, 0i64); 32];

@@ -69,7 +69,7 @@ The records a submission carries are about 28 bytes each; a twenty-character han
 ### The decode
 
 The kernel must turn the touches into the characters ahau showed, or the proof proves nothing about the handle.
-- **One decoder, linked twice**: honeycomb's `Keyboard` and `Touches` (the geometry, the nearest-centre hit test, shift and page state, the per-finger tracker) plus the entry line's editing (insert at the blinkey, delete before it, the blinkey moved by a tap or a drag on the line) as one no_std crate, used by ahau to type and by the kernel to replay.
+- **One decoder, linked twice**: honeycomb's `Keyboard` and `Touches` (the geometry, the nearest-centre hit test, shift, alt and page state, the per-finger tracker) plus the entry line's editing (insert at the blinkey, delete before it, the blinkey moved by a tap or a drag on the line) as one no_std crate, used by ahau to type and by the kernel to replay.
   ahau's `insert_at` and `delete_before` move into it.
   A decoder in each would drift, and a drift reads as "they don't match" for a handle typed correctly.
 - **The geometry is the kernel's**: the panel's size, `device.layout`, `device.scale`; never ahau's word for them.

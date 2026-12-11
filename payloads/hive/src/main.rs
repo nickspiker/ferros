@@ -2,7 +2,7 @@
 //!
 //! A window (WINDOWS.md): it draws its own surface, shows it at the app level, and takes a finger only where the display says the point is its own (the corners outside the circle are the system's).
 //!
-//! Each finger is tracked on its own, so a second finger landing before the first lifts (fast typing) is two taps, not a gesture. A key is lit while a finger is on it and types when that finger lifts without moving past the slop. Two fingers down together that move are a scroll; a finger that moves alone types nothing yet: that is where shape writing goes.
+//! Each finger is tracked on its own, so a second finger landing before the first lifts (fast typing) is two taps, not a gesture. A key is lit while a finger is on it and types when that finger lifts without moving past the slop. Two fingers down together type nothing at their lifts; a finger that moves alone traces a word.
 //!
 //! Spawned with `ferros-bridge spawn hive.bin --name hive --use display --use touch --dma surface`. Grant slots: 0 console, 1 display (use), 2 touch (use), 3 its surface.
 #![no_std]
@@ -324,7 +324,7 @@ extern "C" fn hive_main(grants: u64, _input: u64, _input_len: u64) -> ! {
             k += 1;
         }
         // The poll's changes first (it holds the keyboard), then drawn.
-        let mut outs = [Touch::Scrolled; 48];
+        let mut outs = [Touch::Traced; 48];
         let mut no = 0;
         touches.poll(&mut hive.kb, &held[..k], &mut |x, y| window::mine(display, base, x as u16, y as u16), &mut |t| {
             outs[no] = t;
@@ -350,7 +350,6 @@ extern "C" fn hive_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                     hive.present(hive.kb.top, hive.h);
                     hive.replay_labels();
                 }
-                Touch::Scrolled => hive.kb.draw(hive.surf(), &mut hive.label()),
                 Touch::Tap(key) => {
                     // A tapped character ends the traced word's chance to be swapped.
                     hive.word = None;
@@ -416,12 +415,11 @@ unsafe impl core::alloc::GlobalAlloc for NoHeap {
 #[global_allocator]
 static ALLOC: NoHeap = NoHeap;
 
-/// The bar's keys and the symbols' page key in the person's language (ferros_lang).
+/// The bar's keys in the person's language (ferros_lang); the alt key's label is its marks, not a word.
 fn words(kb: &mut honeycomb::Keyboard) {
     use ferros_lang::{t, Msg};
     kb.left = t(Msg::KeyMap);
-    kb.bar = [t(Msg::KeyMap), t(Msg::KeyShift), t(Msg::KeySpace), t(Msg::KeyDel), t(Msg::KeyEnter)];
-    kb.page = t(Msg::KeyPage);
+    kb.bar = [t(Msg::KeyMap), t(Msg::KeyShift), honeycomb::BAR_KEYS[honeycomb::B_ALT], t(Msg::KeySpace), t(Msg::KeyDel), t(Msg::KeyEnter)];
 }
 
 /// The keyboard's bar divided over the glass the eye sees (display op 53: the glass's columns on a row), averaged over the bar's top and foot rows (owner, 2026-11-08: "go off center intersect of squircle for divisions"). A display without the op leaves the screen's width.

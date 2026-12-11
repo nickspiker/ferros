@@ -21,7 +21,7 @@ ferros has no time-windowed gestures (owner, 2026-10-22). Photon's double-tap (a
 - **After either start, handles stay.** The selection stands after the fingers lift, and one finger landing near either end drags that end (relative again). So starting a two-finger selection needs two hands, but refining it needs only a thumb.
 - **While fingers cover the ends,** a static echo of the selected span shows above the line: it is under the fingertips otherwise. Not animated.
 - **A tap anywhere else on the text** drops the selection and places the caret. Delete removes the selection; typing replaces it.
-- **Two fingers on the keyboard still scroll its extent.** The split is by where the fingers land (on the text: select; on the keys: scroll), and every screen keeps it the same.
+- **Two fingers on the keys do nothing** since 2026-12-11: the extent they scrolled is gone (alt brings the symbols, honeycomb's `PAGES`), and two fingers down together type nothing at their lifts. The split is still by where the fingers land (on the text: select), and every screen keeps it the same.
 
 On Android, whether Photon keeps double and triple tap or moves to these gestures is the owner's call. With a mouse (desktop) the pointer model stays: drag selects, double-click selects a word; a mouse has no fingertip covering what it selects.
 

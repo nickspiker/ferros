@@ -956,8 +956,6 @@ messages! {
     KeySpace,
     KeyDel,
     KeyEnter,
-    /// The key that turns to the next page of symbols.
-    KeyPage,
     /// The attest screen's left key: clears what is typed.
     KeyClear,
     /// The system keyboard's left key (over an app): puts the keyboard away.

@@ -94,12 +94,12 @@ struct Board {
 const NO_BOARD: Board = Board { base: [0; BOARD_PIXELS], weight: [0; BOARD_PIXELS], index: [0; BOARD_PIXELS], clear: [0; BOARD_PIXELS] };
 /// Two boards kept (owner, 2026-11-01: copy and tint): the one on show and the one a held key will leave, or the other case, so a shift, a letter or a lift is one tint pass and a copy, with no label drawn. A board missing is drawn once into the slot not on show (`Ahau::board`); `Ahau::boards` says which board each slot holds.
 static mut BOARDS: [Board; 2] = [NO_BOARD; 2];
-/// What a board's untinted pixels follow: its layout, its view, upper case or not, the bar's left key's label. The shift key's own look (off, once, lock) is drawn over it at every paint.
+/// What a board's untinted pixels follow: its layout, what its keys show (the letters, or a page of symbols: `Keyboard::face`), upper case or not, the bar's left key's label. The shift key's own look (off, once, lock) is drawn over it at every paint.
 type BoardKey = (usize, usize, bool, &'static str, &'static str);
 
-/// The page key's word stands for all the bar's words: they change together, with the language.
+/// The space key's word stands for all the bar's words: they change together, with the language.
 fn board_key(kb: &Keyboard) -> BoardKey {
-    (kb.layout, kb.view, kb.shift != honeycomb::Shift::Off, kb.left, kb.page)
+    (kb.layout, kb.face(), kb.shift != honeycomb::Shift::Off, kb.left, kb.bar[honeycomb::B_SPACE])
 }
 
 /// The mark thread's work: the grants (for its console line), the radius and the salt, set before it starts; and its stack.
@@ -509,7 +509,7 @@ static mut BUF: [u64; (32 << 20) / 8] = [0; (32 << 20) / 8];
 /// A recorded label: x, baseline, size, value, the text and its length.
 static mut LABELS: [(i64, i64, u16, u16, [u8; 32], usize); 256] = [(0, 0, 0, 0, [0; 32], 0); 256];
 static mut NLABELS: usize = 0;
-/// The system keyboard's surround tops (`Ahau::surround`): the (layout, view) they were worked out for, and four a column, for a panel up to 2¹¹ pixels wide (husky 1344, akita 1080; a wider one panics at the index, a bug to see).
+/// The system keyboard's surround tops (`Ahau::surround`): the (layout, face) they were worked out for (the keys' outline is the same for every one: worked out once), and four a column, for a panel up to 2¹¹ pixels wide (husky 1344, akita 1080; a wider one panics at the index, a bug to see).
 static mut SURROUND: (Option<(usize, usize)>, [[i64; 4]; 1 << 11]) = (None, [[0; 4]; 1 << 11]);
 /// The longest handle the screen takes, in characters.
 const MAX_CHARS: usize = 64;
@@ -965,10 +965,10 @@ impl Ahau {
         }
     }
 
-    /// The surround's tops of every column (`Keyboard::surround_tops`) for the keyboard's layout and view, worked out again only when they change (a board's rows are presented at every stroke; the tops are some 2¹⁷ hex tests).
+    /// The surround's tops of every column (`Keyboard::surround_tops`) for the keyboard's layout and face, worked out again only when they change (a board's rows are presented at every stroke; the tops are some 2¹⁷ hex tests).
     fn surround(&self) -> &'static [[i64; 4]] {
         let s = unsafe { &mut *(&raw mut SURROUND) };
-        let key = (self.kb.layout, self.kb.view);
+        let key = (self.kb.layout, self.kb.face());
         if s.0 != Some(key) {
             for (x, t) in s.1[..self.w].iter_mut().enumerate() {
                 *t = self.kb.surround_tops(x);
@@ -2415,7 +2415,7 @@ impl Ahau {
         (if self.back != 0 { self.back } else { self.base }, self.surf())
     }
 
-    /// The board for `kb` (its keys, labels and case, untinted), as a slot of BOARDS: kept, or drawn now into the slot not on show — every key and label through the display (some 50 ms), its greys read back, each pixel's key and tint weight worked out. The key map is the board on show's when the layout and view are the same (a shift, the left key), else hit-tested afresh (some 37 ms).
+    /// The board for `kb` (its keys, labels and case, untinted), as a slot of BOARDS: kept, or drawn now into the slot not on show — every key and label through the display (some 50 ms), its greys read back, each pixel's key and tint weight worked out. The key map is the board on show's when the layout and face are the same (a shift, the left key), else hit-tested afresh (some 37 ms).
     fn board(&self, kb: &Keyboard) -> usize {
         let key = board_key(kb);
         let mut keys = self.boards.get();
@@ -3381,7 +3381,7 @@ impl Ahau {
                         }
                     }
                 }
-                let mut outs = [Touch::Scrolled; 48];
+                let mut outs = [Touch::Traced; 48];
                 let mut no = 0;
                 let (display, base) = (self.display, self.base);
                 touches.poll(&mut self.kb, &held[..k], &mut |x, y| window::mine(display, base, x as u16, y as u16), &mut |t| {
@@ -3406,7 +3406,6 @@ impl Ahau {
                             pressed = Some(key);
                         }
                         Touch::Unlight(key) => slid = Some(key),
-                        Touch::Scrolled => self.show_board(),
                         Touch::Tap(key) => {
                             slid = None;
                             if pressed == Some(key) {
@@ -3583,6 +3582,8 @@ impl Ahau {
         self.kb.left = t(Msg::KeyHide);
         self.kb.bar[0] = t(Msg::KeyHide);
         self.kb.shift = honeycomb::Shift::Off;
+        // It comes up on the letters, whatever page of symbols it went down on.
+        self.kb.alt = false;
         self.kb.tint = None;
         // Below the bar's foot, if the circle's bottom is above the screen's: nothing of the keyboard's, black.
         let (bottom, w) = (self.kb.bottom, self.w);
@@ -3603,7 +3604,7 @@ impl Ahau {
         console(self.grants, b"ahau: the keyboard down\n");
     }
 
-    /// A stroke on the system keyboard: a character typed to the one that asked for the keyboard (display op 70, which takes it to the window that asked while it is in front, or to the deck while its field has it and no window is in front, and nowhere else), enter and delete as their keys, the left key puts the keyboard away (op 71). A shift or a page, or a letter that ended a one-letter shift, brings its board, drawn at the press (`prepare`). Nothing typed is kept here.
+    /// A stroke on the system keyboard: a character typed to the one that asked for the keyboard (display op 70, which takes it to the window that asked while it is in front, or to the deck while its field has it and no window is in front, and nowhere else), enter and delete as their keys, the left key puts the keyboard away (op 71). A shift, alt or a page of its symbols, or a letter that ended a one-letter shift, brings its board, drawn at the press (`prepare`). Nothing typed is kept here.
     fn keys_tap(&mut self, key: Key) {
         let was = board_key(&self.kb);
         match self.kb.tap(key) {
@@ -3725,7 +3726,7 @@ impl Ahau {
                 self.unconfirm();
                 self.entry();
             }
-            // A shift, a page or a layout: the board, drawn at the press (`prepare`), tinted and copied in.
+            // A shift, alt, a page of its symbols or a layout: the board, drawn at the press (`prepare`), tinted and copied in.
             Some(Event::Redraw) => {
                 self.show_board();
                 return;
@@ -4163,8 +4164,7 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     {
         use ferros_lang::{t, Msg};
         kb.left = t(Msg::KeyClear);
-        kb.bar = [t(Msg::KeyClear), t(Msg::KeyShift), t(Msg::KeySpace), t(Msg::KeyDel), t(Msg::KeyEnter)];
-        kb.page = t(Msg::KeyPage);
+        kb.bar = [t(Msg::KeyClear), t(Msg::KeyShift), honeycomb::BAR_KEYS[honeycomb::B_ALT], t(Msg::KeySpace), t(Msg::KeyDel), t(Msg::KeyEnter)];
     }
     // The device's layout; a value from a newer build than this one falls back to the default.
     let l = ferros_sys::pref(ferros_sys::PREF_LAYOUT) as usize;
@@ -4426,7 +4426,7 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 nk += 1;
             }
         }
-        let mut outs = [Touch::Scrolled; 48];
+        let mut outs = [Touch::Traced; 48];
         let mut no = 0;
         touches.poll(&mut a.kb, &keys[..nk], &mut |x, y| window::mine(display, base, x as u16, y as u16), &mut |t| {
             outs[no] = t;
@@ -4460,9 +4460,6 @@ pub extern "C" fn ahau_main(grants: u64, _input: u64, _input_len: u64) -> ! {
                 }
                 Touch::Unlight(key) => {
                     slid = Some(key);
-                }
-                Touch::Scrolled => {
-                    a.show_board();
                 }
                 // Already typed at its press: the lift lets the key go.
                 Touch::Tap(key) if pressed == Some(key) => {
