@@ -1439,6 +1439,8 @@ const D_REPEAT: u32 = 6;
 const D_CORNERS: u32 = 7;
 /// A puck's square as a texture: the table's last descriptor.
 const D_SQUARE: u32 = 15;
+/// A glyph table's page as a texture.
+const D_PAGE: u32 = 14;
 const D_COUNT: usize = 16;
 const D_PAST: u32 = 500;
 /// The gradient's side, and the four-channel texture's.
@@ -1726,6 +1728,36 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
         }
     }
     say!(grants, "gputest sampler: a puck's square (A#26 texels a side, rows of A#208 bytes, descriptor A#15) at A#1024 places across its edges: status A#{}, GPU A#{} us; A#{differ} of A#4096 values differ from the model, the most by A#{most} of 2^24\n", d.status, d.gpu_ticks().map_or(0, us));
+    // Known since run 4 (2026-12-11): rows of 208 bytes are no multiple of 64 and do not read. Said, and no part of the verdict.
+
+    // A glyph table's page as a texture (GPU.md "The glyph tables"; tools/glyph-table): one channel of 16 bits, 1024 texels across (rows of 2048 bytes) and 660 down, Oxanium's own page's size, far larger than any texture read so far (64 by 64).
+    // Its texels are made here, not a face's: what is asked is whether a plane of that shape reads at every part of it. 2^14 places on a grid that steps by no whole number of texels and runs from before the first texel to past the last each way, against the model.
+    const PAGE: (i64, i64) = (1 << 10, 660);
+    let at_page = 8 << 20;
+    let page = |x: i64, y: i64| ((x * 40503 + y * 30011 + (x * y >> 3) * 977 + 4242) ^ (x >> 5) * 7919) as u16;
+    for y in 0..PAGE.1 {
+        for x in 0..PAGE.0 {
+            w16(at_page + 2 * (y * PAGE.0 + x) as usize, page(x, y));
+        }
+    }
+    let pg = Plane { format: Format::R16, width: PAGE.0 as u32, height: PAGE.1 as u32, row_bytes: 2 * PAGE.0 as u32, texels: va(at_page) };
+    words(plane_at(10), &pg.words());
+    words(desc_at(D_PAGE), &Texture { format: pg.format, width: pg.width, height: pg.height, plane: va(plane_at(10)) }.words());
+    // 128 places each way: 33100 / 4096 texels a step across (8.08), 21500 / 4096 down (5.25), from 2.4 texels before the page.
+    let (pg_step, pg_start) = ((33100i64, 21500i64), (-9830i64, -9830i64));
+    let d = job(&mut q, k1, 7, 1 << 7, pg_step, pg_start, 1., tex_handle(0, D_PAGE, 0, D_LINEAR), Some(srt));
+    let (mut differ, mut most, mut first) = (0u32, 0u32, None);
+    for g in 0..1usize << 14 {
+        let (x, y) = ((g & 127) as i64, (g >> 7) as i64);
+        let m = tex::linear(tex::fixed(x * pg_step.0 + pg_start.0, false), tex::fixed(y * pg_step.1 + pg_start.1, false), PAGE, Wrap::Edge, |x, y| [page(x, y), 0, 0, 65535])[0];
+        let v = out(g, 0, 2);
+        if v.to_bits() != m.to_bits() {
+            differ += 1;
+            most = most.max(apart(v, m));
+            first.get_or_insert(g);
+        }
+    }
+    say!(grants, "gputest sampler: a glyph table's page (A#1024 by A#660 texels of one channel, rows of A#2048 bytes, descriptor A#14) at 2^14 places over all of it: status A#{}, GPU A#{} us; A#{differ} of A#16384 differ from the model, the most by A#{most} of 2^24 (the first at A#{})\n", d.status, d.gpu_ticks().map_or(0, us), first.map_or(-1, |g| g as i64));
     ok &= d.status == S_DONE && differ == 0;
 
     if let Some((desc, t)) = chosen {
