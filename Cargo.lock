@@ -1966,6 +1966,7 @@ dependencies = [
  "ferros_pieces",
  "ferros_seedcore",
  "manifestus",
+ "vsf 0.11.2",
 ]
 
 [[package]]
