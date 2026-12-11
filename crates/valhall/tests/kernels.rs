@@ -236,6 +236,19 @@ fn mesa_vectors_f16_clamp_nop() {
     same(k.finish(), &[0x00A4_C000_0800_0001, 0x00A4_C000_0400_0001, 0x00A5_C000_0C00_0001, 0x00A4_C032_0000_0201, 0x7800_C000_0000_0000]);
 }
 
+/// The texture instructions (2026-12-10; not yet run on the device), against Mesa's one texture vector (assembler-cases.txt), and the sample thru a sampler, which is the same word with its own opcode (G#128 for G#125) and the level's mode `zero`, 0.
+#[test]
+fn mesa_vector_texture() {
+    let mut k = Kernel::<8>::new();
+    // 80 00 c0 17 34 7c 25 01: TEX_FETCH.slot0.f.32.2d @r0:r1:r2:r3, @r60:r61, u0
+    k.tex_fetch_2d(r(0), 0xF, r(60), u(0), Slot::S0);
+    k.tex_single_2d(r(0), 0xF, r(60), u(0), Slot::S0);
+    // One channel into one register, from slot 1: the write mask 1, no further registers.
+    k.tex_single_2d(r(4), 1, r(8), u(3), Slot::S1).end();
+    same(k.finish(), &[0x0125_7C34_17C0_0080, 0x0128_7C34_17C0_0080, 0x7928_4804_5444_0086]);
+    assert_eq!(tex_handle(1, 2, 0, 3), (1 << 27) | (2 << 16) | 3);
+}
+
 /// Workgroups (2026-11-21, the parallel noise's scan): the barrier, the workgroup-local storage pointer and the other special FAU values, and the right shifts with a second operand, against Mesa's assembler test vectors (assembler-cases.txt).
 #[test]
 fn mesa_vectors_workgroup() {

@@ -1494,6 +1494,48 @@ impl<S: Store> Builder<S> {
         i.bits(addr.0 as u64, 0);
         self.push(i)
     }
+
+    // --- Textures ----------------------------------------------------------
+
+    /// `TEX_SINGLE.slotS.f.32.2d.zero @dst.., @coords:coords+1, image` (ISA.xml:3738-3765, "Ordinary texturing instruction using a sampler"; owner, 2026-12-10: "we need the sampler anyways, I just do not want any polygonal floating point triangle raster disaster"): one sample of a 2D texture thru its sampler, at level 0, the channels as f32.
+    /// A compute kernel has no neighbouring fragments to work a level out from, so the level is `zero` (ISA.xml:486-496), and no vertex or fragment stage is anywhere near it: the instruction is a message to the texture unit, as a LOAD is one to the load/store unit.
+    /// `coords` and the register after it hold s and t as f32 (the staging registers read, in Mesa's order: pan_nir_lower_tex.c `valhall_tex_sreg`); the channels `mask` names (bit 0 the first, at least one) land in as many registers from `dst`; `image` holds the handle (`tex_handle`) in its low word and 0 in its high.
+    /// Encoded from Mesa's packer and checked against its one texture vector by `tex_fetch_2d`, which differs in the opcode alone; not yet run on the device, whose jobs name no resource table yet (GPU.md).
+    pub fn tex_single_2d(&mut self, dst: Reg, mask: u8, coords: Reg, image: impl Into<Src64>, slot: Slot) -> Placed<'_> {
+        self.tex(0x128, dst, mask, coords, image, slot)
+    }
+
+    /// `TEX_FETCH.slotS.f.32.2d @dst.., @coords:coords+1, image` (ISA.xml:3711-3736, "Unfiltered textured instruction"): the texel at the integer place (s, t) in `coords` and the register after it, level 0, no sampler read, the channels as f32.
+    /// Mesa's test vector `80 00 c0 17 34 7c 25 01` (assembler-cases.txt) is `TEX_FETCH.slot0.f.32.2d @r0:r1:r2:r3, @r60:r61, u0`.
+    pub fn tex_fetch_2d(&mut self, dst: Reg, mask: u8, coords: Reg, image: impl Into<Src64>, slot: Slot) -> Placed<'_> {
+        self.tex(0x125, dst, mask, coords, image, slot)
+    }
+
+    /// The texture form (va_pack.c `va_pack_instr`, its staging counts and its `BI_OPCODE_TEX_SINGLE` case; the fields' places in valhall.py): the image's 64-bit source at 7:0; no wide indices (8), array (10), texel offset (11) or shadow (12); the level's mode at 15:13, `zero` 0; the first register written at 21:16; the write mask at 25:22; the register type at 27:26, `f` 1 (ISA.xml:558-564); the dimension at 29:28, `2d` 1 (ISA.xml:478-484); the slot at 31:30; the staging registers read at 35:33, two; those written less one at 38:36; the first staging register at 45:40; the register width at 46, 32 bits 1.
+    fn tex(&mut self, opcode: u64, dst: Reg, mask: u8, coords: Reg, image: impl Into<Src64>, slot: Slot) -> Placed<'_> {
+        // WHY: the mask is the kernel writer's constant, four channels at most and one at least; the count of registers written is its bits, and a mask of none would encode a count of minus one.
+        assert!(mask != 0 && mask < 16, "valhall: a texture instruction writes one to four channels");
+        let mut i = Ins::new(opcode);
+        i.src64(image, 0);
+        i.bits(dst.0 as u64, 16);
+        i.bits(mask as u64, 22);
+        i.bits(1, 26);
+        i.bits(1, 28);
+        i.bits(slot as u64, 30);
+        i.bits(2, 33);
+        i.bits(mask.count_ones() as u64 - 1, 36);
+        i.bits(coords.0 as u64, DEST);
+        i.bits(1, 46);
+        self.push(i)
+    }
+}
+
+/// A texture and its sampler as a texture instruction's `image` names them, the low word of the 64-bit source (pan_nir_lower_tex.c `va_pack_tex_handle`): the texture's resource table at 31:27 and its index in it at 26:16, the sampler's table at 15:11 and its index at 10:0. The high word, 0, is the narrow array index, offset and level, none of which a 2D sample at level 0 has.
+/// A table is one of the job's resource table's first twelve entries (valhall.h `va_is_valid_const_table`; 60 to 63 are the hardware's own, not named here).
+pub const fn tex_handle(tex_table: u32, tex_index: u32, samp_table: u32, samp_index: u32) -> u64 {
+    // WHY: the fields' widths, checked where the kernel is built (a constant of the kernel writer's): a wider value would spill into its neighbour and name another texture.
+    assert!(tex_table < 12 && samp_table < 12 && tex_index < 1024 && samp_index < 1024, "valhall: a texture handle names a table under 12 and an index under 1024");
+    ((tex_table << 27) | (tex_index << 16) | (samp_table << 11) | samp_index) as u64
 }
 
 #[cfg(all(test, feature = "ssa"))]
