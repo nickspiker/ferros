@@ -380,6 +380,11 @@ pub struct Picker {
     /// How far the view is raised so its field and buttons stand above the keyboard: where it is going, in pixels, and the spring's start toward it (its offset from there and its speed a frame, and the frames since; main.rs `spring`).
     lift_to: f64,
     lift: (f64, f64, i32),
+    /// The field's blinkey, the attest screen's (ahau `wave_top`, `blink_next`, `blink_rng`; Photon's, fluor `BlinkTimer`): which end of its wave is bright, when it next flips (on the counter), and its xorshift32 state (fluor's seed).
+    /// It flips only while the field has focus (`pass`); with no focus nothing reads these.
+    wave_top: bool,
+    blink_next: u64,
+    blink_rng: u32,
 }
 
 impl Picker {
@@ -407,6 +412,26 @@ impl Picker {
     /// Whether the field has focus.
     pub fn focused(&self) -> bool {
         self.focus
+    }
+    /// The blinkey's next tick, as the attest screen's (ahau `next_blink`, mirrored here: the two programs share no crate that holds it): a geiger on the display's 10 Hz grid (owner, 2026-11-01: "quantize the blinkey to 10hz, or geiger it"), one to three whole tenths of a second away at random (xorshift32, as Photon's fluor `BlinkTimer` draws its 0 to 300 ms), landing on a tenth of a second of the counter.
+    fn next_blink(&mut self) -> u64 {
+        let mut r = self.blink_rng;
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        self.blink_rng = r;
+        let tenth = freq() / 10;
+        (now() / tenth + 1 + (r % 3) as u64) * tenth
+    }
+    /// The blinkey started again: bright at the top, its next tick a fresh interval away (ahau `entry`: a keystroke restarts it, so it stays solid thru typing; the field taking focus does the same).
+    fn blink_fresh(&mut self) {
+        self.wave_top = true;
+        self.blink_next = self.next_blink();
+    }
+    /// When the blinkey next flips, on the counter: None while the field has no focus, when nothing ticks.
+    /// The main loop's rest ends there (main.rs, with the notes' deadline and the clock's second), so the flip is drawn on its tenth of a second.
+    pub fn blink_at(&self) -> Option<u64> {
+        self.focus.then_some(self.blink_next)
     }
     /// The helm's Back while the field has focus: the field left, the keyboard down, what was typed zeroed.
     pub fn back(&mut self, display: u64) {
@@ -448,7 +473,7 @@ impl Picker {
         true
     }
     pub fn new() -> Picker {
-        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])), taken: false, open_asked: false, pass: Pass::new(), focus: false, up: false, inset: 0, strokes_seen: 0, lift_to: 0., lift: (0., 0., 0) }
+        Picker { list: Vec::with_capacity(LIST), next: Vec::with_capacity(LIST), seen: 0, pick: None, armed: None, said: Said::Nothing, shown: false, done_seen: 0, asked: (0, 0, Name::of(&[])), taken: false, open_asked: false, pass: Pass::new(), focus: false, up: false, inset: 0, strokes_seen: 0, lift_to: 0., lift: (0., 0., 0), wave_top: true, blink_next: 0, blink_rng: 0xDEAD_BEEF }
     }
 }
 
@@ -545,6 +570,7 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
                         for &c in &t[..*k] {
                             p.pass.push(c);
                         }
+                        p.blink_fresh();
                         if p.said == Said::Short {
                             p.said = Said::Nothing;
                         }
@@ -554,7 +580,10 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
                         unsafe { core::ptr::write_volatile(b, 0) };
                     }
                 }
-                Stroke::Key(ferros_sys::window::KEY_BACKSPACE) if p.focus => p.pass.pop(),
+                Stroke::Key(ferros_sys::window::KEY_BACKSPACE) if p.focus => {
+                    p.pass.pop();
+                    p.blink_fresh();
+                }
                 // Enter is Connect's tap, once the strokes are all in.
                 Stroke::Key(ferros_sys::window::KEY_ENTER) if p.focus => enter = true,
                 Stroke::Key(_) => {}
@@ -575,6 +604,12 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
         map.wifi_tap(Act::Join);
     }
     let p = &mut map.wifi;
+    // The blinkey's tick, when due (ahau `blink`): the wave flips end and the page is drawn again. Only while the field has focus, and not with the screen off, when nothing is shown: the tick then waits for the screen and comes with it.
+    if p.focus && now() >= p.blink_next && ferros_sys::pref(ferros_sys::PREF_SCREEN_OFF) != 1 {
+        p.wave_top = !p.wave_top;
+        p.blink_next = p.next_blink();
+        dirty = true;
+    }
     if page_shown != p.shown {
         p.shown = page_shown;
         let v = if page_shown { SHOWS.fetch_add(1, Ordering::AcqRel) + 1 } else { 0 };
@@ -640,6 +675,46 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
     dirty
 }
 
+/// The system's blinkey on a page (ahau `blinkey`, which is Photon's, fluor `paint::draw_blinkey`; owner, 2026-11-01: "steal the vertical blinkey"), mirrored: a caret `h` high from `top` at column `x`, its brightness a wave down its height peaking toward the top or the bottom (`wave_top`; each tick flips it), smeared sideways at half the brightness a step, a step a thirty-second of the text's size `px`, over 7 steps either side.
+/// The figures are ahau's own: the wave times 100 of 255 (Photon's CURSOR_BRIGHTNESS at its peak), each pixel's value cut to a whole Q14 working value as ahau's is.
+/// ahau writes its own surface's pixels; a page has only the display's ops, which are opaque, so each pixel here is a rectangle (op 3) of the colour that pixel comes to over `behind`, the flat fill the caret stands on: the caret's white light first, at α = w² in linear light (the codes are gamma 2), and the fill under it thru what the caret leaves.
+/// A pixel that comes to the fill's own code is not sent (the fill is there already), and a column's pixels of one code are one rectangle; the pixels are the same either way.
+fn blinkey(b: &mut Batch, sh: &super::sheet::Sheet, x: i64, top: i64, h: i64, px: i64, wave_top: bool, behind: u32) {
+    let step = px as f32 / (1 << 5) as f32;
+    let reach = (7. * step) as i64;
+    let half = h / 2;
+    // The fill's darkness a channel, in linear light.
+    let dark = [16u32, 8, 0].map(|s| {
+        let v = (behind >> s & 0xFF) as f32 * (1. / 255.);
+        1. - v * v
+    });
+    for dx in -reach..=reach {
+        let fall = libm::exp2f(-(dx.unsigned_abs() as f32) / step);
+        // The run of rows of one colour being gathered in this column: its first row and its colour.
+        let mut run = (top, behind);
+        // One row past the caret's last ends the column's last run: there the colour is the fill's.
+        for y in top..=top + h {
+            let colour = if y == top + h {
+                behind
+            } else {
+                let t = (y - top - half) as f32 / half as f32;
+                let wave = if wave_top { (1. - t * t) * (1. - t) * (1. - t) } else { (1. - t * t) * (1. + t) * (1. + t) } * 100.;
+                // A byte's worth in white's Q14 (times 64), cut to a whole value as ahau's.
+                let w = (wave * (1 << 6) as f32 * fall) as u64 as f32 * (1. / (1 << 14) as f32);
+                // Front to back: the caret's light at α = w², then the fill's darkness thru what is left. The wave peaks at 27/16 of 100 of 255, so α is under a half and what is left is never negative.
+                let left = 1. - w * w;
+                super::look::code(dark.map(|d| 1. - left * d))
+            };
+            if colour != run.1 {
+                if run.1 != behind {
+                    sh.rect(b, x + dx, run.0, x + dx + 1, y, run.1);
+                }
+                run = (y, colour);
+            }
+        }
+    }
+}
+
 impl Map {
     /// A tap on the picker.
     pub(super) fn wifi_tap(&mut self, act: Act) {
@@ -667,6 +742,7 @@ impl Map {
                     if ferros_sys::window::deck_text_wanted(display, true) {
                         p.focus = true;
                         p.up = false;
+                        p.blink_fresh();
                     } else {
                         console(self.grants, b"map: the display did not give the WiFi page's field the keyboard (op 99 refused)\n");
                     }
@@ -896,15 +972,30 @@ impl Map {
             }
             *y += uu(3, 1);
         };
-        // A text field: a well in the card, the page's ground inside the pill's edge, which is the family's accent while the field has focus; its words what is typed, or what it is for in the note colour while it is empty. Tappable across the card.
-        let field = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, empty: bool, focus: bool| {
+        // A text field (owner, 2026-12-11: "make the passphrase box dk grey with light grey 'passphrase' text, then normal bright text whilist typing passphrase"): a well in the card, the theme's plain dark grey (`fill`, the theme's plane) inside the pill's edge, which is the family's accent while the field has focus; its words `t` in `ink`; with focus (`caret`: which end of the blinkey's wave is bright) the blinkey where the words end. Tappable across the card.
+        // Three layers, front to back: the words, the blinkey, the pill with no label of its own. The words are the page's text op and not the pill's label so the blinkey goes under them: the page's ops are opaque, and a blinkey in front would cut the last letter's edge where the attest screen's lets it show thru; under bright letters the two read the same, the caret being white light.
+        let field = |m: &mut Map, b: &mut Batch, y: &mut i64, t: &str, ink: u32, caret: Option<bool>| {
             place(b, *y);
             if !seen(*y) {
                 *y += uu(3, 1);
                 return;
             }
-            let rim = if focus { sh.look.accent } else { sh.look.rim };
-            b.button(cx, *y - uu(1, 2), uu(16, 1), uu(2, 1), uu(5, 4), [sh.look.ground, rim, rim, if empty { sh.look.note } else { white() }], t);
+            let (cy, high, well) = (*y - uu(1, 2), uu(2, 1), fill());
+            // The words' width as the display's typeface sets them (op 28, quarter pixels). None from a display that does not answer it: the words are still drawn, centred by the display itself, and no blinkey, whose place is then not known.
+            let tw = if t.is_empty() { Some(0) } else { ferros_sys::window::width(m.display, small as u16, t.as_bytes()).map(|q| q as i64) };
+            // The baseline a pill gives its label (display op 47: the ink's middle 0.36 em over the baseline, the display's own figure), so these words sit where a button's do.
+            let base = cy + libm::round(small as f64 * 0.36) as i64;
+            if !t.is_empty() {
+                b.text(cx, base, small as u16, ink, 1, t);
+            }
+            if let (Some(wave_top), Some(tw)) = (caret, tw) {
+                // Where the centred words end, and the attest screen's proportions (ahau `entry_line`): from seven eighths of the text's size over the baseline, seventeen sixteenths high.
+                blinkey(b, sh, cx + (tw + 4) / 8, base - small * 7 / 8, small * 17 / 16, small, wave_top, well);
+            }
+            // WHY the max: the pill grows for words wider than it, as the display's own pill grows for its label (op 47), which this pill no longer holds. PROOF: `room` counts characters by the typeface's average advance, so a line of wide letters (W) is wider than the pill and would run past its edge.
+            let wide = tw.map_or(uu(16, 1), |tw| uu(16, 1).max(tw / 4 + high));
+            let rim = if caret.is_some() { sh.look.accent } else { sh.look.rim };
+            b.button(cx, cy, wide, high, small, [well, rim, rim, ink], "");
             sh.tap(m, *y - uu(2, 1), *y + uu(1, 1), Choice::Wifi(Act::Field));
             *y += uu(3, 1);
         };
@@ -1026,13 +1117,19 @@ impl Map {
                 // Secured, joinable here and not remembered: the passphrase is typed into the field.
                 let typed = joinable && k.is_none();
                 if typed {
-                    // What is typed, as typed (the attest screen's network page shows a passphrase the same way); a line longer than the pill shows its end, where the typing is. While empty, the word for what goes there.
+                    // What is typed, as typed (the attest screen's network page shows a passphrase the same way), in the page's bright text; a line longer than the pill shows its end, where the typing is.
+                    // While empty and not in focus, the word for what goes there in the theme's light grey (its secondary text, `grey`); a tap takes the word away at once and puts the blinkey there (owner, 2026-12-11: "show the blinkie when you tap in the passphrase box and make the passphrase text go bye bye"), and focus lost with nothing typed brings it back.
                     // WHY the max: a pill narrower than a character's advance would give no room at all, and the line's end must still show one character.
                     let room = ((uu(14, 1) * 8 / (small * 5)) as usize).max(1);
                     let pass = &self.wifi.pass;
+                    let caret = self.wifi.focus.then_some(self.wifi.wave_top);
                     let mut l = Line::new();
+                    let mut ink = white();
                     if pass.n == 0 {
-                        l.s(tr(Msg::Passphrase));
+                        if caret.is_none() {
+                            l.s(tr(Msg::Passphrase));
+                            ink = grey();
+                        }
                     } else {
                         let from = if pass.n > room { pass.n - room } else { 0 };
                         if from > 0 {
@@ -1041,8 +1138,7 @@ impl Map {
                         // The buffer holds printable ASCII alone (`Pass::push`), so it is text.
                         l.s(core::str::from_utf8(&pass.b[from..pass.n]).unwrap_or(""));
                     }
-                    let (empty, focus) = (pass.n == 0, self.wifi.focus);
-                    field(self, b, y, l.as_str(), empty, focus);
+                    field(self, b, y, l.as_str(), ink, caret);
                     for c in l.b.iter_mut() {
                         // SAFETY: a byte of this line, which held what the field shows.
                         unsafe { core::ptr::write_volatile(c, 0) };

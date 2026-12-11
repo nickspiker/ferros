@@ -10045,6 +10045,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let rest = now() + freq() / 30;
             // A note's deadline ends the rest too, as an alarm would (docs/NOTIFY.md "Deadlines").
             let rest = map.notes_due.map_or(rest, |d| rest.min(d));
+            // The WiFi page's blinkey ends the rest too, while its field has focus and at no other time (wifi.rs `blink_at`): its flip is drawn on the tenth of a second it is due, not up to a rest after.
+            // WHY the min: the same as the two above, the earlier deadline ends the rest. PROOF: without it the flip waits for the rest's end, up to a thirtieth of a second late, off the display's 10 Hz grid it is set on.
+            let rest = map.wifi.blink_at().map_or(rest, |d| rest.min(d));
             sleep_until(tick_at.map_or(rest, |at| rest.min(at)));
         } else {
             let mut fr = [0u8; 4];
