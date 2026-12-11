@@ -1,0 +1,13 @@
+# A host tool, kept out of the ferros workspace as the other tools are: it reads a face's outlines and writes its distance table once a release.
+[package]
+name = "glyph-table"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A face's glyphs as a table of signed distances for the GPU's sampler (docs/GPU.md \"The glyph tables\"): a TTF in, a VSF out, and a check of the table against the outlines' own coverage."
+
+[workspace]
+
+[dependencies]
+swash = { version = "0.2.9", default-features = false, features = ["scale", "render", "libm"] }
+vsf = { path = "../../../vsf" }
