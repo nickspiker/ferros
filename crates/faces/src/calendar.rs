@@ -270,13 +270,6 @@ pub fn snap_slide(weeks: f64) -> f64 {
     libm::round(weeks) * WEEK
 }
 
-/// A view's whole weeks of shift moved into its slide: the same picture (a week of shift is a turn of the face and a band inward, a week of slide the band alone, `a_whole_week_of_slide_is_a_week_of_shift`), with half a week of shift at most left.
-/// For a settle that travels weeks, the hole's tap back to now (owner, 2026-12-10: "Tap to goto today is a bit ... crazy tho?"): as shift, every week it travelled turned the face once, and with the distance halved a frame the first frame from ten weeks out turned it five times; as slide the days run in or out along their rays, and the face turns by what is left, half a turn at most.
-pub fn weeks_as_slide(shift: f64, slide: f64) -> (f64, f64) {
-    let w = libm::round(shift / WEEK) * WEEK;
-    (shift - w, slide + w)
-}
-
 /// The span a zoom settles to: whole weeks, so the hole sits on a spiral line; a span under a week has no geometry (a turn thicker than the rim to the hole), so the nearest whole is at least one.
 pub fn snap_turns(turns: f64) -> f64 {
     let t = libm::round(turns);
@@ -553,18 +546,21 @@ mod tests {
         assert_eq!(snap_turns(0.2), 1.);
     }
 
+    /// The tap back to now from a century away (owner, 2026-12-10: "If it's 100 years out it'll still be pretty dang quick"): the shift halves a shown frame, never past its target, and lands within half a pixel of the Pro's 1344-pixel rim in 26 frames; from a week away in 13.
     #[test]
-    fn a_shifts_weeks_go_into_the_slide_and_the_picture_stays() {
-        for (shift, slide) in [(23.4 * DAY, 0.), (-71. * DAY, 0.3 * WEEK), (3.4 * DAY, 0.), (-3.6 * DAY, -2. * WEEK), (364. * DAY, 0.)] {
-            let (s, l) = weeks_as_slide(shift, slide);
-            assert!(s.abs() <= WEEK / 2. && ((shift + slide) - (s + l)).abs() < 1e-6, "{shift} {slide}: {s} {l}");
-            let (a, b) = (Spiral::new(1.8e9 + shift, -28800, 650, 4., slide), Spiral::new(1.8e9 + s, -28800, 650, 4., l));
-            for (rho, theta) in [(200f32, 0.3f32), (150., 2.9), (260., 5.5), (100., 1.)] {
-                let (ta, pa) = a.at(rho, theta).unwrap();
-                let (tb, pb) = b.at(rho, theta).unwrap();
-                // A year of slide is 52 bands on an f32 radius: the time is within seconds, not one.
-                assert!((ta - tb).abs() < 8. && (pa - pb).abs() < 2e-3, "{shift} {slide} at {rho} {theta}: {ta} {pa} against {tb} {pb}");
+    fn a_settle_from_a_century_lands_in_26_frames() {
+        for (from, frames) in [(100. * 365.25 * DAY, 26), (WEEK, 13)] {
+            let (mut pose, mut n) = ((from, 0., 8.), 0);
+            loop {
+                let (next, landed) = settle(pose, (0., 0., 8.), 1, 1344);
+                assert!(next.0 >= 0. && next.0 < pose.0, "frame {n}: {} to {}", pose.0, next.0);
+                pose = next;
+                n += 1;
+                if landed {
+                    break;
+                }
             }
+            assert_eq!(n, frames, "from {from} s");
         }
     }
 
