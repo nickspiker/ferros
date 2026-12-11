@@ -1160,6 +1160,51 @@ fn display_matrix(c: &camera::Camera) -> [f32; 9] {
     m.map(|v| v / green)
 }
 
+/// The display's white in cd/m², the present stage's (payloads/display main.rs `WHITE_NITS`): what the camera screen's 1.0 is in the absolute mode its window asks for. No call tells a window the white in force yet (the ambient and paper modes and the brightness move it), so the camera screen is true to the scene in the absolute mode only.
+const DISPLAY_WHITE_NITS: f64 = 133.;
+/// The light above the display's white the camera screen's top holds: its working value reaches 4 in gamma 2, 16 times white in light, rolled off toward the panel's peak (payloads/display main.rs, the present stage's table; the owner, 2026-12-08: "max out where absolute does and have the high end rolloff so we don't crush highlights"). A camera opens with its sensor clipping there.
+const DISPLAY_TOP_LOG: i32 = 4;
+/// Luminous efficacy (lm/W at 540 THz: the SI's definition of the candela) times the CIE 1931 photopic curve's integral, 360 to 830 nm (nm): the luminance, cd/m², of an equal-energy spectrum of 1 W·sr⁻¹·m⁻²·nm⁻¹, which is VSF RGB [1, 1, 1] in an Absolute IDT's unit (vsf idt/absolute.md, `si_radiance`). 1931's curve, as cd/m² and the Sekonic's lux are defined by it.
+const E_CANDELAS: f64 = 683. * 106.856_895;
+
+/// The camera's absolute calibration for the screen (lumis_core `CameraSetup::absolute`), from its Absolute IDT (vsf idt/absolute.md): a count's share of white `n` is sensor-plane exposure n × sensitivity at the calibration's gain, scene radiance 4T²H / (π t) on axis (T the f-number: the IDTs say `t_stop_is_f_number`), VSF RGB radiance the matrix's, and luminance `E_CANDELAS` a unit of E, shown over `DISPLAY_WHITE_NITS`. The display matrix (`display_matrix`) is the same matrix and sensitivities over green, so the factor left is green × 4T² × E_CANDELAS / (π × white), per second at the calibration's gain; in lumis_core's units, per ns at ISO 1 on Lumis's scale (`ISO_AT_UNITY` at unity gain).
+/// The calibration's gain is taken as unity: the Pro's IDTs were solved from frames at each camera's least Camera2 ISO (data/pixel-8-pro-calibration: the main at 21, the ultrawide 41, the front 51, the tele 16, each a fraction of a ms in 87 klx of sun), the sensor's base analogue gain; the IDT's `gain_refs` are those ISOs, on Android's scale, which ferros's gain does not share. None for a camera with no f-number in its list (a driver before the optics).
+fn absolute_of(c: &camera::Camera) -> Option<f64> {
+    if c.f_number <= 0. {
+        return None;
+    }
+    let green = (0..3).map(|k| c.idt[3 + k] as f64 * c.sensitivity[k] as f64).sum::<f64>();
+    let t = c.f_number as f64;
+    let per_s_at_unity = green * 4. * t * t * E_CANDELAS / (std::f64::consts::PI * DISPLAY_WHITE_NITS);
+    Some(per_s_at_unity * 1e9 * ISO_AT_UNITY)
+}
+
+/// The shutter (ns) and ISO a camera opens at (the owner, 2026-12-11: "ideally we launch and match actual"; nothing of the scene is measured, so it is the same at every open): its sensor clipping at the light the camera screen's top holds, E white at 2^DISPLAY_TOP_LOG times the display's white, the first of the camera's channels to clip doing so (`display`'s inverse: the shares of white each channel holds for E at the display's white). The shutter takes it at the least gain up to the readout's frame (the camera's rate kept), and the gain the rest.
+fn launch(c: &camera::Camera, absolute: f64, display: &[f32; 9], (min_iso, max_iso): (f64, f64)) -> (f64, f64) {
+    let m = display.map(|v| v as f64);
+    let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    // The inverse's rows summed: each channel's share of white for E at display 1 (row k of the inverse is the cofactors of column k over the determinant).
+    let shares = [
+        ((m[4] * m[8] - m[5] * m[7]) - (m[1] * m[8] - m[2] * m[7]) + (m[1] * m[5] - m[2] * m[4])) / det,
+        (-(m[3] * m[8] - m[5] * m[6]) + (m[0] * m[8] - m[2] * m[6]) - (m[0] * m[5] - m[2] * m[3])) / det,
+        ((m[3] * m[7] - m[4] * m[6]) - (m[0] * m[7] - m[1] * m[6]) + (m[0] * m[4] - m[1] * m[3])) / det,
+    ];
+    let most = shares.iter().fold(0f64, |a, &s| a.max(s));
+    // The exposure, ns times ISO, at which that channel reaches white with E at the screen's top: shown = n × absolute / exposure.
+    let exposure = absolute / ((1u64 << DISPLAY_TOP_LOG) as f64 * most);
+    let frame = if c.frame_ns != 0 { c.frame_ns as f64 } else { c.exposure_max as f64 };
+    let shutter = exposure / min_iso;
+    // WHY the three branches: the camera's own ranges, which the driver refuses past. A shutter past the frame would slow the camera's rate: the frame, and the gain the rest up to its most (darker than that, the sensor clips higher and the screen is still true). One under the camera's least: its least (the scene clips lower in the sensor than the screen's top: more light than the camera can take at its least).
+    if shutter > frame {
+        let iso = exposure / frame;
+        (if iso > max_iso { max_iso } else { iso }, frame)
+    } else if shutter < c.exposure_min as f64 {
+        (min_iso, c.exposure_min as f64)
+    } else {
+        (min_iso, shutter)
+    }
+}
+
 /// One control to the driver: [SET][what][value u64 LE]; the reply's [0] taken, [1] outside the camera's range.
 fn set(what: u8, value: u64) -> bool {
     let mut m = [0u8; 10];
@@ -1317,13 +1362,23 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
     }
     let iso = |gain: u32| gain as f64 * ISO_AT_UNITY / camera::GAIN_UNITY as f64;
     let (min_iso, max_iso) = (iso(cam.gain_min), iso(cam.gain_max));
-    // The first open's seed (Android: the one-shot AE's metered values, or the calibration's extremes): the driver's own exposure and gain, as its first frame says.
+    // The camera's absolute calibration (`absolute_of`): the screen shows the scene at its own luminance, and the camera opens at the exposure that clips its sensor at the screen's top (`launch`), the same at every open; a camera with none opens at the driver's own exposure and gain, as its first frame says, shown relative.
+    let display = display_matrix(&cam);
+    let absolute = absolute_of(&cam);
+    // The first open's seed (Android: the one-shot AE's metered values, or the calibration's extremes).
     let (seed_iso, seed_shutter) = match calibration {
         // A dark map opens at lumis_core's dark seed (16 s, Android's longest) or the camera's longest if shorter: the combined driver offers years (the main's shift modes), and a calibration must not open on one. The shutter control keeps the whole range.
         Some(dark) => (max_iso, if dark { (cam.exposure_max as f64).min(app::DARK_CALIBRATION_SHUTTER_NS) } else { cam.exposure_min as f64 }),
         None if dev_knobs2() & DEV_LONG != 0 => (iso(first.gain), ((1u64 << 10) * 1_000_000_000) as f64),
         None if dev_shutter_us() != 0 => (iso(first.gain), dev_shutter_us() as f64 * 1000.),
-        None => (iso(first.gain), first.exposure_ns as f64),
+        None => match absolute {
+            Some(a) => {
+                let (iso, shutter) = launch(&cam, a, &display, (min_iso, max_iso));
+                println!("lumis: camera {}: absolute, {a:.4e} the screen's units a share of white at 1 ns and ISO 1: opens at {shutter:.0} ns, ISO {iso:.1} (its sensor clipping at {:.0} cd/m2 of E)", cam.name, DISPLAY_WHITE_NITS * (1u64 << DISPLAY_TOP_LOG) as f64);
+                (iso, shutter)
+            }
+            None => (iso(first.gain), first.exposure_ns as f64),
+        },
     };
     let setup = CameraSetup {
         width: first.width,
@@ -1344,7 +1399,8 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         focal_length_mm: cam.focal_mm,
         aperture_fnum: cam.f_number,
         sensor_diag_mm: { let (a, b) = if cam.field_mm.0 > 0. { cam.field_mm } else { cam.sensor_mm }; (a * a + b * b).sqrt() },
-        colour: SensorColour::CameraToDisplay(display_matrix(&cam)),
+        colour: SensorColour::CameraToDisplay(display),
+        absolute,
     };
     lumis_core::set_camera_identity(identity(&cam));
     // The integrator's memory is the UI's too, for the life of the process (the UI reads it every frame), so the integrator is never dropped.
