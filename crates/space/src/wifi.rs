@@ -8,6 +8,7 @@
 //! - **A forget** is the fact's tombstone, the space's own removal: the network goes from every device's list.
 //! - **A rotated fleet key** changes the three keys, so the ids too. No device keeps a replaced key, so nothing is opened and sealed again: every device that has joined a network holds it in its own list and writes its fact again under the current key at its next join. A fact sealed under another fleet key, or one this build cannot read, is never landed and never removed.
 //! - **One typed and not yet joined** is not the person's yet: it is left out until its join keys, so a mistyped passphrase never leaves the device.
+//! - **The device's own networks** (`wifi.net`, joined while nobody was attested) are every person's who attests on it (owner, 2026-12-11: "everyone that attests must have the same experience"): at each join every one of them that has joined and that the person does not hold is copied into the person's list (`take`), and is sealed from there as any network of theirs. Copied, never moved, and nothing records who took one.
 //!
 //! Pure: the identity service (payloads/fgtw) reads and writes the list; this decides.
 
@@ -208,15 +209,64 @@ pub struct Plan {
     pub forgotten: usize,
     /// Facts left alone: sealed under another fleet key, or not a network this build reads.
     pub unread: usize,
+    /// The device's list as it must be written (a network the person forgot let go from it too); None when it stands as it is. Passphrases in it: `wipe` it once written.
+    pub device: Option<Vec<Kept>>,
+    /// Networks of the device's list copied into the person's (new to them, or joined here later than the passphrase they held).
+    pub took: usize,
+    /// A network of the device's list joined later than the person's forget of it and was left there: the caller joins again, and that join takes it.
+    pub again: bool,
+}
+
+/// When the person last had this network with this passphrase and mark, as far as this device knows: the later of when this device joined it from their list and, when the space holds exactly it, the fact's stamp (when a sibling joined it). None: typed here and not joined yet.
+fn held_since(space: &Space, kind: &[u8; 32], keys: &Keys, k: &Kept) -> Option<i64> {
+    let id = fact_id(keys, &k.name);
+    let theirs = seal(keys, &Net::of(k)).and_then(|v| space.get(kind, &id).filter(|e| !e.gone && bytes_of(&e.value) == bytes_of(&v)).map(|e| e.updated));
+    match (k.joined, theirs) {
+        (Some(a), Some(b)) => Some(if b > a { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The device's networks copied into the person's list at an attest (docs/WIFI.md "The device's networks at attest"): how many were copied.
+/// - One that has joined on this device (it carries a time joined) and that the person does not hold is copied whole: its name, its passphrase, when it joined, its mark. The device keeps its own.
+/// - One never joined (a mistyped passphrase, a join under way) is never copied.
+/// - One the person holds with the same passphrase is theirs already and is left as they have it.
+/// - One the person holds with another passphrase: the one that joined later stands (the device's time joined against `held_since`), and when the person's has no time yet (typed, its join under way) nothing is decided at this join.
+/// Nothing marks a network as copied: the next person to attest is given the same.
+fn take(space: &Space, kind: &[u8; 32], keys: &Keys, person: &mut Vec<Kept>, device: &[Kept]) -> usize {
+    let mut took = 0;
+    for d in device {
+        let Some(t) = d.joined else { continue };
+        match person.iter().position(|p| p.name == d.name) {
+            None => {
+                person.push(d.clone());
+                took += 1;
+            }
+            Some(i) => {
+                if person[i].pass != d.pass && held_since(space, kind, keys, &person[i]).is_some_and(|theirs| t > theirs) {
+                    person[i].pass.fill(0);
+                    person[i] = d.clone();
+                    took += 1;
+                }
+            }
+        }
+    }
+    took
 }
 
 /// One join of this device's list of the person's networks (`local`, its `wifi.cred` as read) to the space.
 /// - A network of the list that has joined here is the person's: written into the space when it has none for it or the list's moved since they last agreed, stamped past the fact it replaces.
 /// - One never joined here is the person's only when it agrees with the space or with what the list last agreed to (it came from the space); else it was typed here and waits for its join.
 /// - A live fact the list lacks is written into it (never joined here, the mark as the origin has it); a tombstone takes the network out of the list; a network the list lost since it last agreed is forgotten in the space.
+/// - First the device's own list (`device`, its `wifi.net` as read; empty when it could not be) is copied from (`take`), so a network joined before anyone attested is the person's from this join on. A network the join then lets go (the person forgot it on a sibling) goes from the device's list too when the device has not joined it since that forget; one joined since stays, and the caller's next join takes it (`Plan::again`).
 /// `key` is the person's kind key, `keys` the fleet key's (`Keys::new`), `me` this device's key, `now` the Eagle time.
-pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &[Kept], me: &[u8; 32], now: i64) -> Plan {
+pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &[Kept], device: &[Kept], me: &[u8; 32], now: i64) -> Plan {
     let kind = kinds::WIFI_NETWORK.id(key);
+    let mut mine = local.to_vec();
+    let took = take(space, &kind, keys, &mut mine, device);
+    let local = &mine[..];
+    let mut dev = device.to_vec();
+    let (mut dev_changed, mut again) = (false, false);
     let what = alloc::string::String::from(kinds::WIFI_NETWORK.what);
     // The facts this device cannot read, by their ids: left out of the join altogether.
     let mut out: Vec<Vec<VsfType>> = Vec::new();
@@ -271,6 +321,17 @@ pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &
                     let mut gone = nets.remove(i);
                     gone.pass.fill(0);
                     let_go += 1;
+                    // The device's own entry for a network the person forgot: let go too when the device has not joined it since the forget (else it would join it before the next attest and hand it back), left when it has (typed again at the attest screen after the forget: the next join takes it, later than the tombstone).
+                    let forgot = s.get(&kind, &id).filter(|e| e.gone).map(|e| e.updated);
+                    if let (Some(j), Some(forgot)) = (dev.iter().position(|k| k.name == gone.name), forgot) {
+                        if dev[j].joined.is_some_and(|t| t > forgot) {
+                            again = true;
+                        } else if dev[j].joined.is_some() {
+                            let mut out = dev.remove(j);
+                            out.pass.fill(0);
+                            dev_changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -285,11 +346,41 @@ pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &
             }
         }
     }
-    let changed = landed > 0 || let_go > 0;
+    let changed = landed > 0 || let_go > 0 || took > 0;
     if !changed {
         wipe(&mut nets);
     }
-    Plan { space: s, base: b, nets: changed.then_some(nets), space_changed: sent > 0 || forgotten > 0, landed, let_go, sent, forgotten, unread }
+    if !dev_changed {
+        wipe(&mut dev);
+    }
+    wipe(&mut mine);
+    Plan { space: s, base: b, nets: changed.then_some(nets), space_changed: sent > 0 || forgotten > 0, landed, let_go, sent, forgotten, unread, device: dev_changed.then_some(dev), took, again }
+}
+
+/// A forget of the network joined now, or a Disconnect from it, written into the space before the driver acts on it (docs/WIFI.md "A forget goes out before the link drops"; owner, 2026-12-11: "forget network needs to get broadcasted to the fleet bedfore disconnect"), so it can go to the fleet and fgtw.org over the link that is about to drop. The space with it, or None when there is nothing to send first: the space keeps no live fact of the network (never sealed, or forgotten already), the list does not keep it (a Disconnect needs its passphrase to seal the mark), or the mark is there already.
+/// - A forget is the fact's tombstone; a Disconnect the fact sealed again with the mark "joined only when asked".
+/// - Stamped now, and past the fact it replaces, as a change made here is (`reconcile`).
+/// - The baseline is not touched: the list still holds the network as it was, and the join after the driver has acted finds the list and the space agreeing. A join that runs before the driver acts takes it as a sibling's change, which comes to the same list.
+pub fn ahead(space: &Space, key: &KindKey, keys: &Keys, local: &[Kept], name: &[u8], forget: bool, me: &[u8; 32], now: i64) -> Option<Space> {
+    let id = fact_id(keys, name);
+    let live = space.get(&kinds::WIFI_NETWORK.id(key), &id).filter(|e| !e.gone)?;
+    let value = if forget {
+        Vec::new()
+    } else {
+        let k = local.iter().find(|k| k.name == name)?;
+        let mut marked = Net::of(k);
+        marked.manual = true;
+        let value = seal(keys, &marked)?;
+        if bytes_of(&value) == bytes_of(&live.value) {
+            return None;
+        }
+        value
+    };
+    // A Lamport step, as `reconcile` makes: a sibling whose clock runs ahead wrote the fact this replaces, and a stamp not past it would lose the merge.
+    let stamp = if live.updated >= now { live.updated + 1 } else { now };
+    let mut s = space.clone();
+    s.put(kinds::WIFI_NETWORK.entry(key, id, value, stamp, *me, forget));
+    Some(s)
 }
 
 #[cfg(test)]
@@ -308,6 +399,8 @@ mod tests {
     #[derive(Default)]
     struct Device {
         list: Vec<Kept>,
+        /// The device's own list (`wifi.net`): the same whoever attests.
+        net: Vec<Kept>,
         space: Space,
         base: Baseline,
     }
@@ -318,9 +411,12 @@ mod tests {
             let keys = Keys::new(fk, &HP);
             let kk = kind_key(fk);
             self.space.rekey(&kk);
-            let p = sync(&self.space, &kk, &keys, &self.base, &self.list, me, now);
+            let p = sync(&self.space, &kk, &keys, &self.base, &self.list, &self.net, me, now);
             if let Some(n) = &p.nets {
                 self.list = n.clone();
+            }
+            if let Some(n) = &p.device {
+                self.net = n.clone();
             }
             self.space = p.space.clone();
             self.base = p.base.clone();
@@ -600,6 +696,245 @@ mod tests {
         }
         assert_eq!(pro.space.get(&kinds::WIFI_NETWORK.id(&kk), &id).unwrap().value, odd);
         assert!(pro.has("pangolin").is_some());
+    }
+
+    #[test]
+    fn a_network_joined_before_attest_is_copied_to_the_person_and_one_never_joined_is_not() {
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        // Typed on the attest screen: one joined, one mistyped and never joined, one open and joined.
+        pro.net = vec![kept("pangolin", "a made-up passphrase", Some(50)), kept("mistyped", "a wrong passphrase", None), Kept { manual: true, ..kept("lobby", "", Some(60)) }];
+        let device = pro.net.clone();
+        let p = pro.join(&PRO, &FK, 100);
+        assert!(p.took == 2 && p.sent == 2 && p.space_changed && p.device.is_none() && !p.again);
+        // Copied whole, the time it joined and its mark with it; the device's list is as it was.
+        assert_eq!(pro.list, vec![device[0].clone(), device[2].clone()]);
+        assert_eq!(pro.net, device);
+        assert!(pro.has("mistyped").is_none());
+        // Sealed from there as any network of theirs: it reaches their other device, and nothing of it is readable in the space.
+        let doc = pro.space.to_doc(0).unwrap();
+        assert!(!holds(&doc, b"pangolin") && !holds(&doc, b"a made-up passphrase") && !holds(&doc, b"a wrong passphrase"));
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, 200).landed == 2);
+        assert_eq!(akita.has("pangolin"), Some(&kept("pangolin", "a made-up passphrase", None)));
+        assert!(akita.has("mistyped").is_none());
+        // The next attest, and the one after: nothing more is copied and nothing is written.
+        for now in [300, 400] {
+            let p = pro.join(&PRO, &FK, now);
+            assert!(p.took == 0 && p.nets.is_none() && p.device.is_none() && !p.space_changed);
+        }
+        // The mistyped one typed right and joined before a later attest: copied then.
+        pro.net[1] = kept("mistyped", "the right passphrase", Some(500));
+        let p = pro.join(&PRO, &FK, 600);
+        assert!(p.took == 1 && p.sent == 1);
+        assert_eq!(pro.has("mistyped").unwrap().pass, b"the right passphrase");
+        // With no list of the device's to read, the join is as it was.
+        pro.net.clear();
+        let p = pro.join(&PRO, &FK, 700);
+        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed && pro.list.len() == 3);
+    }
+
+    #[test]
+    fn everyone_who_attests_on_a_device_is_given_its_networks() {
+        // Two people on one device: each their own list, space and fleet key; the device's list is the one both read.
+        let (mut ana, mut ben) = (Device::default(), Device::default());
+        let device = vec![kept("pangolin", "a made-up passphrase", Some(50))];
+        ana.net = device.clone();
+        assert!(ana.join(&PRO, &FK, 100).took == 1);
+        // The second to attest is given the same, whoever attested before: nothing on the device says the first has it.
+        ben.net = ana.net.clone();
+        assert_eq!(ben.net, device);
+        let p = ben.join(&PRO, &FK1, 200);
+        assert!(p.took == 1 && p.sent == 1);
+        assert_eq!(ben.has("pangolin"), ana.has("pangolin"));
+        // The first forgets it while attested (the driver's FORGET lets it go from their list and the device's): a tombstone in their space, and it is not copied back.
+        ana.list.clear();
+        ana.net.clear();
+        let p = ana.join(&PRO, &FK, 300);
+        assert!(p.forgotten == 1 && p.took == 0 && ana.list.is_empty());
+        // The second's list and space are theirs and are not reached: they still hold it, with the device's entry gone.
+        ben.net = ana.net.clone();
+        let p = ben.join(&PRO, &FK1, 400);
+        assert!(p.nets.is_none() && !p.space_changed && p.device.is_none());
+        assert!(ben.has("pangolin").is_some());
+    }
+
+    #[test]
+    fn the_passphrase_that_joined_later_stands() {
+        // The person holds the network, joined here at 100; the device's list has it with another passphrase.
+        let mut pro = Device::default();
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(100))];
+        pro.join(&PRO, &FK, 110);
+        // The device's joined earlier: the person's stands, nothing is written.
+        pro.net = vec![kept("pangolin", "b made-up passphrase", Some(90))];
+        let p = pro.join(&PRO, &FK, 120);
+        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed);
+        assert_eq!(pro.has("pangolin").unwrap().pass, b"a made-up passphrase");
+        // The device's joined later (typed again on the attest screen): it stands, with its time, and goes into the space.
+        pro.net = vec![kept("pangolin", "b made-up passphrase", Some(200))];
+        let p = pro.join(&PRO, &FK, 210);
+        assert!(p.took == 1 && p.sent == 1);
+        assert_eq!(pro.list, vec![kept("pangolin", "b made-up passphrase", Some(200))]);
+        assert_eq!(pro.net, vec![kept("pangolin", "b made-up passphrase", Some(200))]);
+        // The same passphrase on both: nothing moves, whatever the times.
+        pro.net[0].joined = Some(300);
+        let p = pro.join(&PRO, &FK, 310);
+        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed);
+        // A sibling joined it with a third passphrase at 400 and this device never joined that one: the fact's stamp is the person's time.
+        let mut akita = Device::default();
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 320);
+        akita.list = vec![kept("pangolin", "c made-up passphrase", Some(400))];
+        assert!(akita.join(&AKITA, &FK, 410).sent == 1);
+        pro.take(&akita);
+        // The device's (joined at 300, before the sibling's 400) does not write over it.
+        let p = pro.join(&PRO, &FK, 420);
+        assert!(p.landed == 1 && p.took == 0 && !p.space_changed);
+        assert_eq!(pro.has("pangolin").unwrap().pass, b"c made-up passphrase");
+        let p = pro.join(&PRO, &FK, 430);
+        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed);
+        // The device joins with its own after that: later than the sibling's, so it stands and reaches the sibling.
+        pro.net[0].joined = Some(1 << 40);
+        let p = pro.join(&PRO, &FK, (1 << 40) + 1);
+        assert!(p.took == 1 && p.sent == 1);
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, (1 << 40) + 2).landed == 1);
+        assert_eq!(akita.has("pangolin").unwrap().pass, b"b made-up passphrase");
+        // A passphrase the person typed whose join is under way (no time yet, not in the space): nothing is decided at this join.
+        pro.list = vec![kept("pangolin", "d made-up passphrase", None)];
+        pro.net[0].joined = Some(1 << 41);
+        let p = pro.join(&PRO, &FK, (1 << 41) + 1);
+        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed);
+    }
+
+    #[test]
+    fn a_forget_lets_the_devices_entry_go_too() {
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.net = vec![kept("pangolin", "a made-up passphrase", Some(50)), kept("work", "another made-up one", Some(60))];
+        pro.join(&PRO, &FK, 100);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 200);
+        // Forgotten on this device while attested: the driver lets it go from both lists, so it is a tombstone and is never copied back.
+        pro.list.retain(|k| k.name != b"pangolin");
+        pro.net.retain(|k| k.name != b"pangolin");
+        let p = pro.join(&PRO, &FK, 300);
+        assert!(p.forgotten == 1 && p.took == 0 && pro.has("pangolin").is_none());
+        assert!(pro.join(&PRO, &FK, 310).nets.is_none());
+        // Forgotten on a sibling: let go from the person's list here and from the device's, which would else join it before the next attest and hand it back.
+        akita.list.retain(|k| k.name != b"work");
+        assert!(akita.join(&AKITA, &FK, 400).forgotten == 1);
+        pro.take(&akita);
+        let p = pro.join(&PRO, &FK, 500);
+        assert!(p.let_go == 1 && p.took == 0 && !p.again && p.device.is_some());
+        assert!(pro.list.is_empty() && pro.net.is_empty());
+        let p = pro.join(&PRO, &FK, 510);
+        assert!(p.nets.is_none() && p.device.is_none() && !p.space_changed);
+        // A device that never held it for the person and has it in its own list from before the forget: copied and let go in the one join, the device's entry with it.
+        let mut third = Device::default();
+        third.net = vec![kept("work", "another made-up one", Some(70))];
+        third.take(&pro);
+        let p = third.join(&THIRD, &FK, 600);
+        assert!(p.let_go == 1 && !p.space_changed && third.list.is_empty() && third.net.is_empty());
+        // Typed again on the attest screen after the forget (joined later than the tombstone): the device keeps it, and the next join takes it for the person again.
+        pro.list = vec![kept("home", "a third made-up one", Some(700))];
+        pro.net = vec![kept("home", "a third made-up one", Some(700))];
+        pro.join(&PRO, &FK, 710);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 720);
+        akita.list.retain(|k| k.name != b"home");
+        assert!(akita.join(&AKITA, &FK, 800).forgotten == 1);
+        pro.net[0].joined = Some(1 << 40);
+        pro.take(&akita);
+        let p = pro.join(&PRO, &FK, (1 << 40) + 1);
+        assert!(p.let_go == 1 && p.again && p.device.is_none() && pro.list.is_empty() && pro.net.len() == 1);
+        let p = pro.join(&PRO, &FK, (1 << 40) + 2);
+        assert!(p.took == 1 && p.sent == 1 && !p.again);
+        assert!(pro.has("home").is_some());
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, (1 << 40) + 3).landed == 1);
+    }
+
+    #[test]
+    fn a_forget_of_the_network_joined_goes_out_before_the_driver_lets_it_go() {
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(50))];
+        pro.net = pro.list.clone();
+        pro.join(&PRO, &FK, 100);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 200);
+        let (keys, kk) = (Keys::new(&FK, &HP), kind_key(&FK));
+        // The person taps Forget on the network joined: the tombstone is in the space with the list untouched, and the sibling lets the network go while this device is still on it.
+        pro.space = ahead(&pro.space, &kk, &keys, &pro.list, b"pangolin", true, &PRO, 300).unwrap();
+        assert!(pro.has("pangolin").is_some() && pro.net.len() == 1);
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, 310).let_go == 1 && akita.list.is_empty());
+        // A second ask has nothing to send, and neither has one for a network the space never held.
+        assert!(ahead(&pro.space, &kk, &keys, &pro.list, b"pangolin", true, &PRO, 320).is_none());
+        assert!(ahead(&pro.space, &kk, &keys, &pro.list, b"never sealed", true, &PRO, 320).is_none());
+        // The driver then lets it go from both lists, and the join after it finds the space and the list agreeing: nothing more to send, nothing written, now and after.
+        pro.list.clear();
+        pro.net.clear();
+        for now in [330, 340] {
+            let p = pro.join(&PRO, &FK, now);
+            assert!(!p.space_changed && p.nets.is_none() && p.device.is_none() && p.took == 0);
+        }
+        // The same with a join of the space falling between the ask and the driver: the join lets it go from both lists itself, as a sibling's forget.
+        let mut pro = Device::default();
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(50))];
+        pro.net = pro.list.clone();
+        pro.join(&PRO, &FK, 100);
+        pro.space = ahead(&pro.space, &kk, &keys, &pro.list, b"pangolin", true, &PRO, 300).unwrap();
+        let p = pro.join(&PRO, &FK, 310);
+        assert!(p.let_go == 1 && !p.space_changed && !p.again && pro.list.is_empty() && pro.net.is_empty());
+    }
+
+    #[test]
+    fn a_disconnect_from_the_network_joined_goes_out_before_the_driver_leaves_it() {
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(50))];
+        pro.join(&PRO, &FK, 100);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 200);
+        let (keys, kk) = (Keys::new(&FK, &HP), kind_key(&FK));
+        pro.space = ahead(&pro.space, &kk, &keys, &pro.list, b"pangolin", false, &PRO, 300).unwrap();
+        assert!(!pro.list[0].manual);
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, 310).landed == 1 && akita.has("pangolin").unwrap().manual);
+        // The mark is there already: nothing to send first. A network the list does not keep: nothing to seal it with.
+        assert!(ahead(&pro.space, &kk, &keys, &pro.list, b"pangolin", false, &PRO, 320).is_none());
+        assert!(ahead(&pro.space, &kk, &keys, &[], b"pangolin", false, &PRO, 320).is_none());
+        // The driver marks its list and leaves: the join after it agrees with the space.
+        pro.list[0].manual = true;
+        for now in [330, 340] {
+            let p = pro.join(&PRO, &FK, now);
+            assert!(!p.space_changed && p.nets.is_none());
+        }
+        // A sibling whose clock runs ahead wrote the fact: the mark is stamped past it and still wins.
+        let mut pro = Device::default();
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(1 << 50))];
+        pro.join(&PRO, &FK, 100);
+        let s = ahead(&pro.space, &kk, &keys, &pro.list, b"pangolin", false, &PRO, 300).unwrap();
+        assert_eq!(s.get(&kinds::WIFI_NETWORK.id(&kk), &fact_id(&keys, b"pangolin")).unwrap().updated, (1 << 50) + 1);
+    }
+
+    #[test]
+    fn a_forget_made_with_no_link_is_published_at_the_next_join_and_not_lost() {
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(50)), kept("work", "another made-up one", Some(60))];
+        pro.net = vec![kept("pangolin", "a made-up passphrase", Some(50))];
+        pro.join(&PRO, &FK, 100);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 200);
+        // Offline, or the network is not the one joined: the driver lets it go at once from both lists, and nothing is sent. The space and the baseline go thru a restart as the vault keeps them.
+        pro.list.retain(|k| k.name != b"pangolin");
+        pro.net.clear();
+        pro.space = Space::from_doc(&pro.space.to_doc(0).unwrap()).unwrap();
+        pro.base = Baseline::from_doc(&pro.base.to_doc(0).unwrap()).unwrap();
+        // The next join of the space, whenever a link is back: the tombstone is written then, and reaches the sibling.
+        let p = pro.join(&PRO, &FK, 1 << 40);
+        assert!(p.forgotten == 1 && p.space_changed && p.took == 0);
+        akita.take(&pro);
+        let p = akita.join(&AKITA, &FK, (1 << 40) + 1);
+        assert!(p.let_go == 1 && akita.has("pangolin").is_none() && akita.has("work").is_some());
     }
 
     #[test]

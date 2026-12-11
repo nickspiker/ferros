@@ -32,8 +32,9 @@ static SEQ: AtomicU32 = AtomicU32::new(0);
 static COPY: ferros_heap::SpinLock<Vec<u8>> = ferros_heap::SpinLock::new(Vec::new());
 /// The requests for the driver (FORGET, CONNECT, DISCONNECT, and JOIN by its name alone: its passphrase waits in `HAND`), oldest first: each its count, its bytes and their length. ASK is the count of the last one asked; the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered).
 /// A queue, not one slot (until 2026-12-07): two asked before `asker` wakes, and neither may be lost.
+/// A request's last word: whether the identity service is asked first (`ask`: a FORGET of the network joined now, a DISCONNECT), so the change reaches the person's other devices over the link the driver is about to drop.
 static ASK: AtomicU64 = AtomicU64::new(0);
-static ASKS: ferros_heap::SpinLock<Vec<(u64, [u8; 2 + 32], usize)>> = ferros_heap::SpinLock::new(Vec::new());
+static ASKS: ferros_heap::SpinLock<Vec<(u64, [u8; 2 + 32], usize, bool)>> = ferros_heap::SpinLock::new(Vec::new());
 static DONE: AtomicU64 = AtomicU64::new(0);
 
 /// The longest passphrase a field takes, and the shortest the driver joins with: WPA2 personal's own bounds (IEEE 802.11: a passphrase is 8 to 63 printable ASCII characters).
@@ -242,10 +243,20 @@ pub extern "C" fn asker(grants: u64) -> ! {
             let mut q = ASKS.lock();
             if q.is_empty() { None } else { Some(q.remove(0)) }
         };
-        let Some((w, q, n)) = next else {
+        let Some((w, q, n, ahead)) = next else {
             ferros_sys::wait_world(&ASK, v, 0);
             continue;
         };
+        // A forget of the network joined now, or a disconnect from it: the identity service first (its op 47, held until the change has gone to the person's other devices and fgtw.org, or been given up on), then the driver, which drops the link (docs/WIFI.md "A forget goes out before the link drops"; owner, 2026-12-11: "forget network needs to get broadcasted to the fleet bedfore disconnect").
+        // This thread makes both calls in turn, so neither service waits on the other. Whatever the identity service answers, and when it is not serving (the call fails at once), the driver is told: the change then goes out at the next join of the space, as before.
+        if ahead {
+            let mut m = [0u8; 3 + 32];
+            m[0] = 47;
+            m[1] = (q[0] != 11) as u8;
+            m[2..1 + n].copy_from_slice(&q[1..n]);
+            let mut r = [0u8; 4];
+            let _ = ferros_sys::call_live(cap(grants, super::S_FGTW), &m[..1 + n], &mut r);
+        }
         let mut r = [0u8; 4];
         // JOIN (op 5): the passphrase taken from `HAND`, which is zeroed as it is taken, onto this thread's own message after the name, and the message zeroed once the driver has answered.
         let mut m = [0u8; 2 + 32 + PASS_MOST];
@@ -269,15 +280,15 @@ pub extern "C" fn asker(grants: u64) -> ! {
     }
 }
 
-/// A request handed to `asker`: [op, name length, name]. Its count. Only the main loop asks.
-fn ask(op: u8, name: &Name) -> u64 {
+/// A request handed to `asker`: [op, name length, name], and whether the identity service is asked first (`ahead`). Its count. Only the main loop asks.
+fn ask(op: u8, name: &Name, ahead: bool) -> u64 {
     use core::sync::atomic::Ordering;
     let mut q = [0u8; 2 + 32];
     q[0] = op;
     q[1] = name.n as u8;
     q[2..2 + name.n].copy_from_slice(&name.b[..name.n]);
     let w = ASK.load(Ordering::Acquire) + 1;
-    ASKS.lock().push((w, q, 2 + name.n));
+    ASKS.lock().push((w, q, 2 + name.n, ahead));
     ASK.store(w, Ordering::Release);
     ferros_sys::wake(&ASK, w);
     w
@@ -770,7 +781,7 @@ impl Map {
                         }
                         p.pass.wipe();
                         p.blur(display);
-                        let w = ask(5, &name);
+                        let w = ask(5, &name, false);
                         p.asked = (w, 5, name);
                         p.taken = false;
                         p.open_asked = false;
@@ -782,7 +793,7 @@ impl Map {
             // The join asked (the button takes this tap only while the network can be joined, `wifi_rows`); its outcome is followed once the driver has taken it (`taken`).
             Act::Connect => {
                 if let Some(name) = p.pick {
-                    let w = ask(15, &name);
+                    let w = ask(15, &name, false);
                     p.asked = (w, 15, name);
                     p.taken = false;
                     p.open_asked = parse(&p.list).is_some_and(|(_, nets, _, _)| nets.iter().any(|n| n.name == name && n.flags & 3 == 2));
@@ -793,7 +804,7 @@ impl Map {
             // The network joined now left (the button is drawn only on its view): kept, and joined again only when asked.
             Act::Disconnect => {
                 if let Some(name) = p.pick {
-                    let w = ask(17, &name);
+                    let w = ask(17, &name, true);
                     p.asked = (w, 17, name);
                     p.armed = None;
                 }
@@ -802,7 +813,9 @@ impl Map {
             Act::Forget => {
                 if let Some(name) = p.pick {
                     if p.armed == Some(name) {
-                        let w = ask(11, &name);
+                        // The network joined now: its forget goes to the person's other devices first, over this link. Any other is forgotten at once.
+                        let joined = parse(&p.list).is_some_and(|(_, _, _, j)| j == Some(name));
+                        let w = ask(11, &name, joined);
                         p.asked = (w, 11, name);
                         p.armed = None;
                     } else {

@@ -1739,6 +1739,8 @@ impl Client {
         if let Some((k, _)) = self.space.person.as_mut() {
             wipe(k);
         }
+        // A forget held for the map (op 47) is answered before its state goes: the map's requests wait on it.
+        self.space_ahead_end(1);
         self.space = space::SpaceSync::new();
     }
 
@@ -2422,6 +2424,8 @@ impl Client {
                             self.add_sent(&to, &hash, ok);
                             // A `fanout_req` given up on: fgtw.org at once when every one was.
                             self.space_ask_sent(&hash, ok);
+                            // A forget or a disconnect of the network joined now, on its way out before the link drops: the map's held call is answered when its last frame has ended.
+                            self.space_ahead_sent(&hash, ok);
                             // A `capsule_want` given up on: that device out of the ask, NOBODY at once when every one is.
                             let ended = self.capsules.sent(&to, &hash, ok);
                             self.capsule_nobody(ended);
@@ -2589,6 +2593,13 @@ impl Client {
                 if got >= 10 && req[0] == 45 {
                     let r = [self.space_follow(req[1], u64::from_le_bytes(req[2..10].try_into().unwrap()))];
                     svc(ferros_sys::nr::REPLY, tok.as_ptr() as u64 - self.udp.base, r.as_ptr() as u64 - self.udp.base, r.len() as u64, 0, 0);
+                    continue;
+                }
+                // 47 [0 forget, 1 disconnect][name length][name]: the person is about to forget the network joined now, or to disconnect from it (space.rs `space_wifi_ahead`). Held until the change has gone to the fleet and fgtw.org, or been given up on → [0]; → [1] at once when there is nothing to send first. The map tells the driver on either.
+                // WHY the lengths: another process's message, sliced below by the length it carries.
+                if got >= 3 && req[0] == 47 && 3 + req[2] as usize <= got {
+                    let name = req[3..3 + req[2] as usize].to_vec();
+                    self.space_wifi_ahead(tok, req[1] == 0, &name);
                     continue;
                 }
                 // 46 [the kist's thing 32][level][muted]: a kist's sound level or mute set on this device's Sound page while it follows them (space.rs `space_kist_sound`) → [0 done, 1 before the first pull].

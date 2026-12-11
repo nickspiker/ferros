@@ -3178,7 +3178,12 @@ fn serve(d: &mut Drv, m: &mut Msgbuf, sh: u32) -> Left {
             Some(11) => {
                 let name = req_name(&msg, n).map(|s| s.to_vec());
                 out[0] = name.as_ref().map_or(1, |name| forget(d, m, name));
-                let here = out[0] == 0 && name.as_deref() == Some(&m.want[..m.want_len]);
+                // The network joined now with no list keeping it any more: the identity service let it go from both lists between the page's tap and this request (it took the person's forget as their space had it, docs/WIFI.md "A forget goes out before the link drops"). It is forgotten all the same, and left.
+                let joined = name.as_deref() == Some(&m.want[..m.want_len]);
+                if joined && out[0] == 1 {
+                    out[0] = 0;
+                }
+                let here = out[0] == 0 && joined;
                 if here {
                     ferros_sys::status(0, ferros_sys::measure_word(ferros_sys::measure::STATE, 1));
                     ferros_sys::status(1, ferros_sys::MEASURE_NONE);
@@ -3693,7 +3698,7 @@ fn credential(c: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 use ferros_detail::network::Kept;
 
 /// The vault entries the networks remembered are kept in, by whose they are (docs/WIFI.md "Networks remembered"): 0 the person's (`wifi.cred`, identity class, readable only while someone is attested, AUTH.md), 1 the device's (`wifi.net`, networks joined while nobody was).
-/// The person's travels with them (owner, 2026-12-07; built 2026-12-11, docs/WIFI.md "Networks that travel with the identity"): the identity service reads `cred` thru the same scope, seals each network joined here into their space, and writes a sibling's into it, never joined here yet; this driver reads its lists again as it always did and joins such a network as any kept one. The device's stays the device's.
+/// The person's travels with them (owner, 2026-12-07; built 2026-12-11, docs/WIFI.md "Networks that travel with the identity"): the identity service reads `cred` thru the same scope, seals each network joined here into their space, and writes a sibling's into it, never joined here yet; this driver reads its lists again as it always did and joins such a network as any kept one. The device's stays on the device and is every person's who attests on it: the identity service copies each network of `net` that has joined into the list of whoever attests (docs/WIFI.md "The device's networks at attest"), and lets one go from `net` when that person forgot it on another device.
 const LISTS: [&[u8]; 2] = [b"cred", b"net"];
 
 /// A network to join: its name and passphrase (never printed), the list that keeps it (`LISTS`), and for one handed in by a page what that list kept under its name before (Some(None): nothing; None: a network the vault kept already).

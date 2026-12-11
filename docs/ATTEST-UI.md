@@ -69,7 +69,7 @@ pcie1 serves `wlan` from the moment its chip is up, before any join. Beside 1 SE
 - **The passphrase's screen after attest** (2026-12-07 to 2026-12-11) is gone: a WiFi passphrase after attest is typed into a field of the settings page's view of the network, with this process's keys docked under the page as the system keyboard (WIFI.md "The picker", the passphrase's field; WINDOWS.md "The deck's text fields"). The words' kind 4, the screen it brought and its Connect are deleted here and in the identity service. The network page here, before attest, is as it was: it joins on enter with JOIN, and offers no join of an open network, which the driver can make since 2026-12-07 (JOIN with no passphrase, or CONNECT; WIFI.md "Open networks").
 
 **The credential** is a VSF document (ferros_detail `network.rs`: section `network`, `name` and `passphrase` as ASCII text). It replaced the two-line text file; a stored value that is not this document is dropped. Decision 3 as built:
-- **Who keeps it:** the person's `wifi.cred` when someone has attested; before that the device's `wifi.net` (device class, readable from boot). Moving `wifi.net` into the person's on attest is next.
+- **Who keeps it:** the person's `wifi.cred` when someone has attested; before that the device's `wifi.net` (device class, readable from boot). A network of `wifi.net` that has joined is copied into the person's list at every attest (built 2026-12-11, not run on a device; WIFI.md "The device's networks at attest").
 - **A credential that fails:** a credential handed in that does not join is deleted again, so a mistyped passphrase is not kept. A kept one whose network is out of range is looked for again every 64 s.
 - **The MAC:** the person's networks get their per-network MAC from the ira. A network joined before anyone attests gets a random MAC at each join (AUTH.md, rule 2).
 - **Nothing on the air unasked:** with no credential, the radio scans only when the page asks.
@@ -81,7 +81,7 @@ pcie1 serves `wlan` from the moment its chip is up, before any join. Beside 1 SE
 0. **The corners as proposed** (radios top right as dots, battery bottom left as a ring, bottom right empty)? Or the battery as a number in the device's base?
 1. **The low-battery warn colour**: the one thing allowed to shout, or nothing?
 2. **Language now:** (a) wait for the VSF type, or (b) the unsigned field until it exists?
-3. **The credential's home before an identity:** built 2026-11-09 as the device's `wifi.net`, under a random MAC (above); the move into the identity on attest is still to build.
+3. **The credential's home before an identity:** built 2026-11-09 as the device's `wifi.net`, under a random MAC (above); copied into the list of whoever attests since 2026-12-11 (WIFI.md "The device's networks at attest"; built, not run on a device).
 4. **The first-use order** as above (language, network, handle, pairing)?
 5. **Cellular on the attest screen:** a dot only (registers by itself), or a way to choose a network?
 
