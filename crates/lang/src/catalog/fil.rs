@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "nakatago para sa device na ito",
         Msg::SecurityOpen => "bukas",
         Msg::SecurityOther => "WPA3, enterprise o WEP",
-        Msg::NetworksKeptNote => "Nananatili sa device na ito ang mga naaalalang network.",
+        Msg::NetworksKeptNote => "Sumusunod sa iyo sa iba mong device ang mga network na kinonektahan mo.",
         Msg::NoNetworkList => "Wala pang listahan ng mga network mula sa WiFi driver.",
         Msg::NotRemembered => "Hindi naaalala ang network na iyon.",
         Msg::CouldNotForget => "Hindi makalimutan ng device ang network na ito.",

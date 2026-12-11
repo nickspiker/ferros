@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "bu cihaz için saklı",
         Msg::SecurityOpen => "açık",
         Msg::SecurityOther => "WPA3, kurumsal ya da WEP",
-        Msg::NetworksKeptNote => "Hatırlanan ağlar bu cihazda kalır.",
+        Msg::NetworksKeptNote => "Bağlandığın ağlar diğer cihazlarına da gelir.",
         Msg::NoNetworkList => "WiFi sürücüsü henüz ağ listesi vermiyor.",
         Msg::NotRemembered => "Bu ağ hatırlanmıyordu.",
         Msg::CouldNotForget => "Cihaz bu ağı unutamadı.",

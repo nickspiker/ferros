@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "imehifadhiwa kwa kifaa hiki",
         Msg::SecurityOpen => "wazi",
         Msg::SecurityOther => "WPA3, biashara au WEP",
-        Msg::NetworksKeptNote => "Mitandao iliyokumbukwa inabaki kwenye kifaa hiki.",
+        Msg::NetworksKeptNote => "Mitandao uliyojiunga nayo inakufuata kwenye vifaa vyako vingine.",
         Msg::NoNetworkList => "Kiendeshi cha WiFi bado hakitoi orodha ya mitandao.",
         Msg::NotRemembered => "Mtandao huo haukukumbukwa.",
         Msg::CouldNotForget => "Kifaa hakikuweza kusahau mtandao huu.",

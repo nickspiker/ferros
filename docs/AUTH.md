@@ -23,7 +23,7 @@ The vault holds two classes of entry.
 | The deck | `map.place.*` (where each circle sits), `map.view` (the camera), everything else under `map.` |
 | fgtw (the identity service) | `fgtw.*`: the chain and fleet key when kept, its phonebook |
 | The attest screen's own | `ahau.*` |
-| Networks | `wifi.cred` (networks travel with the person; the per-network MAC is worn by the person present, theirs and this device's together: WIFI.md "The MAC") |
+| Networks | `wifi.cred` (networks travel with the person, to their other devices too since 2026-12-11, sealed in their identity space: WIFI.md "Networks that travel with the identity"; the per-network MAC is worn by the person present, theirs and this device's together: WIFI.md "The MAC") |
 | Where the device has been | `gps.last`, the GPS driver's last fix (2026-11-04). No GPS runs while nobody has attested. The replays the chip is aided from (`gps.replay`, `gps.replay.sky`) stay device class: Broadcom's firmware, gpsd's configuration and the orbits. Their position messages are zeroed (the gps driver's scrub, input G#02), so they keep no place. |
 | Next | the person's stowed apps (their capsules), device pairings (car, headphones), every app's data |
 

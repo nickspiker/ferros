@@ -17,6 +17,8 @@ ferros_kist = { path = "../kist" }
 ferros_kept = { path = "../kept" }
 # A kept tag's name on the NFC page (`tag_name`), the same on every device of the person's.
 blake3 = { version = "1", default-features = false }
+# A WiFi network sealed inside its fact (`wifi`): the cipher the person key's fact and the space's own seal use (fgtw's `fanout`).
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 # The map's old forms (EWE runs) built exactly as the old map wrote them, for the tests that an old copy never reads as a removal.

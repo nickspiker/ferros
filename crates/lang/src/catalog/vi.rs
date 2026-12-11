@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "đã lưu cho thiết bị này",
         Msg::SecurityOpen => "mở",
         Msg::SecurityOther => "WPA3, doanh nghiệp hoặc WEP",
-        Msg::NetworksKeptNote => "Các mạng đã nhớ ở lại trên thiết bị này.",
+        Msg::NetworksKeptNote => "Các mạng bạn đã kết nối sẽ theo bạn sang các thiết bị khác của bạn.",
         Msg::NoNetworkList => "Trình điều khiển WiFi chưa đưa danh sách mạng.",
         Msg::NotRemembered => "Mạng đó không được nhớ.",
         Msg::CouldNotForget => "Thiết bị không quên được mạng này.",

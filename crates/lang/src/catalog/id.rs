@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "disimpan untuk perangkat ini",
         Msg::SecurityOpen => "terbuka",
         Msg::SecurityOther => "WPA3, enterprise atau WEP",
-        Msg::NetworksKeptNote => "Jaringan yang diingat tetap di perangkat ini.",
+        Msg::NetworksKeptNote => "Jaringan yang pernah kamu sambungkan mengikutimu ke perangkatmu yang lain.",
         Msg::NoNetworkList => "Driver WiFi belum memberi daftar jaringan.",
         Msg::NotRemembered => "Jaringan itu tidak diingat.",
         Msg::CouldNotForget => "Perangkat tidak bisa melupakan jaringan ini.",

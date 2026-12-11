@@ -2865,6 +2865,8 @@ impl Client {
                 self.log.line();
                 // A departure frame or a fan-out given up on is handed again on the new network, and a space pull waiting asks again.
                 self.space_wake(b"the network is up");
+                // And a join of this device's copy: a WiFi network that just keyed has its time in the person's list now, and is theirs from here (space.rs `space_wifi`).
+                self.space.copy_rang = true;
                 self.depart_event(fgtw::flow::Event::LinkUp);
                 self.add_event(fgtw::flow::Event::LinkUp);
             }

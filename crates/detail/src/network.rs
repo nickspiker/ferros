@@ -3,7 +3,7 @@
 //! The person's is `wifi.cred` (identity class: networks travel with the person, AUTH.md); one joined before anyone attests is the device's, `wifi.net`.
 //! It replaced the two-line text file (SSID, passphrase) on 2026-11-09, and the name moved from `a` to `nw` the same day; neither older form is read: a credential that is not this document is dropped.
 //!
-//! This file is shared by path with the host's bridge (`ferros-bridge wifi-cred`), so it uses only `vsf` and `alloc`.
+//! This file is shared by path with the host's bridge (`ferros-bridge wifi-cred`) and with ferros_space (`wifi`, the identity service's join of the person's list to their space), so it uses only `vsf` and `alloc`.
 
 use alloc::vec::Vec;
 use vsf::schema::{SectionBuilder, SectionSchema, TypeConstraint};

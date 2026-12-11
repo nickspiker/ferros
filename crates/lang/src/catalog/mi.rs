@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "kua puritia mō tēnei pūrere",
         Msg::SecurityOpen => "tuwhera",
         Msg::SecurityOther => "WPA3, pakihi, WEP rānei",
-        Msg::NetworksKeptNote => "Ka noho ngā whatunga kua maumaharatia ki tēnei pūrere.",
+        Msg::NetworksKeptNote => "Ka whai i a koe ngā whatunga kua honoa e koe ki ō pūrere kē atu.",
         Msg::NoNetworkList => "Kāore anō te taraiwa WiFi e tuku rārangi whatunga.",
         Msg::NotRemembered => "Kāore i maumaharatia taua whatunga.",
         Msg::CouldNotForget => "Kāore i taea e te pūrere te wareware i tēnei whatunga.",

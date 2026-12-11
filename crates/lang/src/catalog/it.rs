@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "conservata per questo dispositivo",
         Msg::SecurityOpen => "aperta",
         Msg::SecurityOther => "WPA3, aziendale o WEP",
-        Msg::NetworksKeptNote => "Le reti ricordate restano su questo dispositivo.",
+        Msg::NetworksKeptNote => "Le reti a cui ti connetti ti seguono sugli altri tuoi dispositivi.",
         Msg::NoNetworkList => "Il driver del WiFi non dà ancora un elenco di reti.",
         Msg::NotRemembered => "Quella rete non era ricordata.",
         Msg::CouldNotForget => "Il dispositivo non è riuscito a dimenticare questa rete.",

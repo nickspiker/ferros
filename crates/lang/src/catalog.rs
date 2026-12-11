@@ -945,7 +945,7 @@ messages! {
     /// A network's security, short (WPA2, WPA3, WEP stay).
     SecurityOpen,
     SecurityOther,
-    /// Under the remembered networks: kept on this device only (whether they should travel with the person is the owner's question).
+    /// Under the remembered networks: the ones the person joined travel with them to their other devices (since 2026-12-11, docs/WIFI.md "Networks that travel with the identity"; until then "Remembered networks stay on this device.").
     NetworksKeptNote,
     /// A WiFi driver (or a grant) from before the picker: no list.
     NoNetworkList,

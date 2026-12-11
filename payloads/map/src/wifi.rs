@@ -655,6 +655,8 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
                 (15, 2) => Said::Refused(Msg::CouldNotKeepNetwork),
                 // Forgotten: its view closes to the lists, at their top, which say so themselves: the network is no longer among the remembered ones (until 2026-12-11 a sentence said it too).
                 (11, 0) => {
+                    // The person's list changed: the identity service joins it to their space, so the forget reaches their other devices (docs/WIFI.md "Networks that travel with the identity").
+                    super::ring_copy();
                     if p.pick == Some(name) {
                         p.let_go(display);
                         map.scroll = 0;
@@ -664,7 +666,11 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
                 (11, 1) => Said::Refused(Msg::NotRemembered),
                 (11, 2) => Said::Refused(Msg::CouldNotForget),
                 // Disconnected: the view stays, its state and its Connect say the rest.
-                (17, 0) => Said::Nothing,
+                (17, 0) => {
+                    // The mark "joined only when asked" is the person's too.
+                    super::ring_copy();
+                    Said::Nothing
+                }
                 (17, 1) => Said::Refused(Msg::NotRemembered),
                 (17, 2) => Said::Refused(Msg::CouldNotKeepNetwork),
                 _ => Said::Refused(Msg::WifiNotAnswering),
@@ -834,7 +840,11 @@ impl Map {
         }
         if state == Some(2) {
             match self.wifi_joined() {
-                Some(j) if j == name => self.wifi.said = Said::Joined(name),
+                Some(j) if j == name => {
+                    // Joined: the driver has written its time into the person's list, and the identity service is told, so the network reaches their other devices.
+                    ring_copy();
+                    self.wifi.said = Said::Joined(name)
+                }
                 Some(_) => self.wifi.said = Said::Failed(name, 0),
                 None => {}
             }

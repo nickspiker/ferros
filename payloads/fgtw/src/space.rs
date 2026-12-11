@@ -12,6 +12,9 @@
 //! - **The person's kept tags** (the registry's "kept NFC tag"; docs/AUTH.md "A tag is the person's"; owner, 2026-12-06: "my glasses should likely unlock my phone unless I re-register"): kept from the NFC page of any device (op 42), forgotten there (op 44), listed with whether each opens this device (op 43).
 //! At each join this device's kernel makes its own wrap for every tag in the list it has none for (SYS_UNLOCK op 7, the same `tag_keep` as the page's add) and lets its wrap go for every tag forgotten (op 8 by UID), so a tag kept on one device opens every device of the person's after that device's first attest.
 
+//! - **The person's WiFi networks** (the registry's "WiFi network"; docs/WIFI.md "Networks that travel with the identity"; owner, 2026-12-07: "Obviously that stays with our identiy once connected"): at each join this device's list of them (`wifi.cred`, the WiFi driver's, read and written thru the `wifi.` scope) is joined to the space (`space_wifi`, ferros_space::wifi): one joined here is sealed into its fact, one forgotten here is the fact's tombstone, and a sibling's lands in the list for the driver to join as any kept network.
+//! A passphrase is in this process only for the length of that join, in the list as read and as written, and is overwritten after; in the space it is only ever sealed under a key of the fleet key.
+
 //! - **The person key** (docs/FACETS.md D0, D1; fgtw::person): opened from the space with the fleet key at each join once the first pull is done, minted here when the identity has none (its first device to run this), sealed again under a new fleet key after a shrink, and handed to the kernel (SYS_UNLOCK op 10), which derives each kist's alias from it. Held in RAM only; in the space it is only ever sealed under the fleet key.
 
 use super::*;
@@ -21,6 +24,11 @@ use ferros_space::{KindKey, Scope};
 /// Grant slot 9: the vault scope `map.` (the arrangement and the view); 10: the vault scope `kists.` (the person's list).
 pub const S_MAP: u64 = 9;
 pub const S_KISTS: u64 = 10;
+
+/// Grant slot 12: the vault scope `wifi.` (init's slot 43, the WiFi driver's own; since 2026-12-11), for the one entry `cred`, the person's list of networks. The device's list (`net`) and the chip's files in the same scope are never read here.
+pub const S_WIFI: u64 = 12;
+/// The person's list of networks in the `wifi.` scope (payloads/pcie1 `LISTS`).
+const WIFI_LIST: &[u8] = b"cred";
 
 const SPACE_KEY: &[u8] = b"space";
 const BASE_KEY: &[u8] = b"space_base";
@@ -114,11 +122,13 @@ pub struct SpaceSync {
     tags_owed: Vec<Vec<u8>>,
     /// The kernel refused a wrap: said once a session.
     said_tags: bool,
+    /// What was last said of the person's list of networks when it could not be joined (`space_wifi`): 0 nothing, 1 the vault refused the read, 2 not a list, 3 the vault refused the write, 4 the list could not be made. Said again only when it changes.
+    said_wifi: u8,
 }
 
 impl SpaceSync {
     pub fn new() -> SpaceSync {
-        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, follow_told: [None; ahau_core::follow::COUNT], kist_sound_told: Vec::new(), said_follow: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false }
+        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, follow_told: [None; ahau_core::follow::COUNT], kist_sound_told: Vec::new(), said_follow: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false, said_wifi: 0 }
     }
 }
 
@@ -168,22 +178,26 @@ pub(crate) fn read_whole(c: u64, key: &[u8]) -> Result<Option<Vec<u8>>, ()> {
     }
 }
 
+/// A value written whole thru Store capability `c`, in pieces when it is larger than one transfer. True when the vault took it.
+pub(crate) fn write_whole(c: u64, key: &[u8], value: &[u8]) -> bool {
+    if value.len() <= STORE_PIECE {
+        return ferros_sys::store_set(c, key, value);
+    }
+    let mut ok = true;
+    for (k, piece) in value.chunks(STORE_PIECE).enumerate() {
+        let at = k * STORE_PIECE;
+        ok &= ferros_sys::store_set_at(c, key, at, piece, at + piece.len() < value.len());
+    }
+    ok
+}
+
 impl ferros_space::Store for VaultCopy {
     fn get(&mut self, s: Scope, key: &[u8]) -> Result<Option<Vec<u8>>, ()> {
         read_whole(self.cap(s), key)
     }
 
     fn set(&mut self, s: Scope, key: &[u8], value: &[u8]) -> bool {
-        let c = self.cap(s);
-        if value.len() <= STORE_PIECE {
-            return ferros_sys::store_set(c, key, value);
-        }
-        let mut ok = true;
-        for (k, piece) in value.chunks(STORE_PIECE).enumerate() {
-            let at = k * STORE_PIECE;
-            ok &= ferros_sys::store_set_at(c, key, at, piece, at + piece.len() < value.len());
-        }
-        ok
+        write_whole(self.cap(s), key, value)
     }
 
     fn remove(&mut self, s: Scope, key: &[u8]) -> bool {
@@ -543,6 +557,8 @@ impl Client {
         self.space.asking = None;
         self.space.checked = None;
         self.space.misses = 0;
+        // A join under the new key once the space is settled: the person's networks this device has joined are sealed again under it from its own list (`space_wifi`), no device keeping the key before.
+        self.space.copy_rang = true;
         if self.space.held.is_some() {
             self.space.last_seed_us = 0;
             self.log.put(b"fgtw: space: asking again: the fleet key moved");
@@ -590,6 +606,11 @@ impl Client {
         // Our own rotation: whatever copy was held back as sealed under another key is not ours to wait for.
         self.space.held = None;
         self.space_person();
+        // The person's networks this device has joined, sealed again under the new key from its own list, before the space goes out.
+        if let Some(kk) = self.kind_key() {
+            self.space.space.rekey(&kk);
+        }
+        self.space_wifi();
         // The fleet's devices get it whatever they hold: the digest they were last sent is forgotten.
         self.space.fleet_digest = [0; 32];
         self.space_to_fleet();
@@ -798,7 +819,99 @@ impl Client {
                 }
             }
         }
+        if self.space_wifi() {
+            self.space_to_fleet();
+            self.space_seed(true);
+        }
         self.space_tags();
+    }
+
+    /// The person's list of WiFi networks on this device (`wifi.cred`) joined to the space (docs/WIFI.md "Networks that travel with the identity"; ferros_space::wifi `sync`), at each join. Whether the space changed, for the caller to hand on.
+    /// - The list is read thru the `wifi.` scope. A read the vault refuses (nobody present) or a value that is not a list joins nothing: neither is ever taken for an empty list, which would read as the person forgetting every network.
+    /// - What the join writes into the list is written before the space and the baseline are taken: the list is read again first, and when the driver wrote it meanwhile (a join's time, a network handed in) nothing is written and the join is made again at the next pass.
+    /// - The driver reads its lists again by itself (four times a second while it serves no network, at each page's call while it does), so nothing rings it.
+    /// - No name and no passphrase is ever said; the counts are.
+    fn space_wifi(&mut self) -> bool {
+        let Some((hp, fk)) = self.space_ready() else { return false };
+        let Some(kk) = self.kind_key() else { return false };
+        let c = cap(self.log.grants, S_WIFI);
+        let say = |this: &mut Client, what: u8, line: &[u8]| {
+            if this.space.said_wifi != what {
+                this.space.said_wifi = what;
+                this.log.put(line);
+                this.log.line();
+            }
+        };
+        let Ok(mut doc) = read_whole(c, WIFI_LIST) else {
+            say(self, 1, b"fgtw: space: WiFi: the vault refused this device's list of the person's networks (no grant from an init before 2026-12-11, or nobody present); nothing joined");
+            return false;
+        };
+        let mut local = match &doc {
+            None => Vec::new(),
+            Some(d) => match ferros_space::wifi::network::parse_list(d) {
+                Some((nets, _)) => nets,
+                None => {
+                    say(self, 2, b"fgtw: space: WiFi: this device's list of the person's networks is not a list this build reads; left out of the sync (never read as forgotten)");
+                    return false;
+                }
+            },
+        };
+        let keys = ferros_space::wifi::Keys::new(&fk, &hp);
+        let me = self.me;
+        let mut plan = ferros_space::wifi::sync(&self.space.space, &kk, &keys, &self.space.base, &local, &me, eagle());
+        ferros_space::wifi::wipe(&mut local);
+        drop(keys);
+        let mut wrote = false;
+        if let Some(nets) = plan.nets.as_mut() {
+            // The list as it is now against the one the join was made from: the driver writes it whole too (a join's time, a network handed in), and a list written over would lose that.
+            let mut again = read_whole(c, WIFI_LIST);
+            let same = again.as_ref().is_ok_and(|a| *a == doc);
+            if let Ok(Some(a)) = again.as_mut() {
+                a.fill(0);
+            }
+            let built = if nets.is_empty() { Some(Vec::new()) } else { ferros_space::wifi::network::build_list(nets, eagle()) };
+            ferros_space::wifi::wipe(nets);
+            if let Some(d) = doc.as_mut() {
+                d.fill(0);
+            }
+            if !same {
+                self.space.copy_rang = true;
+                return false;
+            }
+            let Some(mut built) = built else {
+                say(self, 4, b"fgtw: space: WiFi: the list of the person's networks could not be made; nothing written");
+                return false;
+            };
+            // A list that keeps none is no entry, as the driver leaves it.
+            let ok = if built.is_empty() { ferros_sys::store_delete(c, WIFI_LIST).is_some() } else { write_whole(c, WIFI_LIST, &built) };
+            built.fill(0);
+            if !ok {
+                say(self, 3, b"fgtw: space: WiFi: the vault refused this device's list of the person's networks; nothing taken from the space");
+                return false;
+            }
+            wrote = true;
+        } else if let Some(d) = doc.as_mut() {
+            d.fill(0);
+        }
+        self.space.said_wifi = 0;
+        self.space.space = plan.space;
+        self.space.base = plan.base;
+        if wrote || plan.space_changed {
+            self.space_keep();
+            self.log.put(b"fgtw: space: WiFi: A#");
+            self.log.dec(plan.landed as u64);
+            self.log.put(b" network(s) written to this device's list from the person's, A#");
+            self.log.dec(plan.let_go as u64);
+            self.log.put(b" let go; A#");
+            self.log.dec(plan.sent as u64);
+            self.log.put(b" joined or changed here sealed into the space, A#");
+            self.log.dec(plan.forgotten as u64);
+            self.log.put(b" forgotten here; A#");
+            self.log.dec(plan.unread as u64);
+            self.log.put(b" fact(s) this device cannot open left as they are");
+            self.log.line();
+        }
+        plan.space_changed
     }
 
     /// The person's kept tags followed on this device (docs/AUTH.md "A tag is the person's"), at each join: a tag kept here before the first pull written into the list, then this device's wrap made for every tag in the list it was not yet asked for this session and let go for every tag forgotten (`ferros_space::TagFollow`, the kernel's SYS_UNLOCK op 7 and op 8 by UID).

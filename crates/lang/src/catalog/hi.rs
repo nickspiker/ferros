@@ -575,7 +575,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::KeptForDevice => "इस डिवाइस के लिए सहेजा",
         Msg::SecurityOpen => "खुला",
         Msg::SecurityOther => "WPA3, एंटरप्राइज़ या WEP",
-        Msg::NetworksKeptNote => "याद रखे नेटवर्क इसी डिवाइस पर रहते हैं।",
+        Msg::NetworksKeptNote => "जिन नेटवर्क से तुम जुड़ते हो, वे तुम्हारे दूसरे डिवाइस पर भी पहुँचते हैं।",
         Msg::NoNetworkList => "WiFi ड्राइवर अभी नेटवर्क की सूची नहीं देता।",
         Msg::NotRemembered => "वह नेटवर्क याद नहीं रखा गया था।",
         Msg::CouldNotForget => "डिवाइस यह नेटवर्क भूल नहीं सका।",
