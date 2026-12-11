@@ -63,8 +63,10 @@ What follows the specs already: manifestus is the engine (VAULT.md "Engine Migra
 - **Steps:**
   - Production: the boot image is the seed alone, signed with the owner's AVB key (decision 5).
   - Development: the gate carries the hv, Linux's Image and the seed in place of the kernel. On ferros's path the hv jumps to the seed, as it jumps to the kernel today.
+    Built 2026-12-11, not run on a device (SEED.md "Packed in the hv's gate"): tools/husky-hv.sh packs the signed seed, the gate starts it unchanged, a seed's halt sends the next boot to fastboot, and tools/husky-cold.sh writes both slots in its one order after asking that the vault holds an active, proven kernel.
   - A seed update writes one slot, verifies it, then the other (decision 9). A kernel update is a vault write.
   - A restart is a jump to the seed (decision 9).
+    Not built. What is in place for it: the seed cuts the flash's power first where it finds it on (SEED.md "The flash found powered"), and an hv built with `FERROS_HV_CORE=1` keeps the seed as the image a restart enters. What is missing: the kernel's watchdog window is 1 s and the seed takes 0.88 s, so the hand-over must give the watchdogs the long window or the seed must feed them (SEED.md "Packed in the hv's gate").
 
 ### RING.md "DISCARD Strategy" and "Wear Distribution"
 

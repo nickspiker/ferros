@@ -348,6 +348,8 @@ The slot-a boot image is pre-assembled: `[hv][Linux Image][ferros]` (`tools/husk
 - **Since 2026-11-21** (above, "What Android cannot write"): the screen and the keys are a development build's only (a production hv shows nothing and asks nothing), and volume down is Android by way of ferros: the gate starts ferros (telemetry 3), which leaves ANDROID_ONCE before its vault opens, makes slot a active and resets. The hv goes on into Linux only on that word.
 - **Volume up**: hold (cancels the one-second auto-choice). Both volume keys: the kill chord (power off). The watchdogs are fed while the gate waits.
 
+**Since 2026-12-11 (built, not run on a device) the packed image is the seed** (`tools/husky-hv.sh`; SEED.md "Packed in the hv's gate"): the gate copies and enters it exactly as it did a kernel, and the seed reads the kernel from the vault. A kernel is packed only in a rescue image (`--rescue`), started from RAM. Where the seed's last run left a halt word in the report page (G#FD60_0878), the gate marks it seen and goes to fastboot in place of starting the packed image, once (`seed_halted`).
+
 Costs: the 16 MiB splash save and restore run with the hv's MMU off (Device accesses), roughly half a second each way.
 Both slots can carry this image once slot b's Android partitions match slot a's; until then slot b keeps the plain cold ferros image as the escape.
 

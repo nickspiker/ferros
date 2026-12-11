@@ -385,9 +385,11 @@ G#5EED_DEAD   a vector was taken: the syndrome at G#FD60_0868, the address at G#
 
 An SError the seed takes itself is no stage: its syndrome is kept at G#FD60_0860, G#5EED_A000 above it.
 
+A halt word the hv's gate has acted on has bit A#32 set, so it reads G#1_5EED_00F1 to G#1_5EED_00FF or G#1_5EED_DEAD ("Packed in the hv's gate" below): the gate found it at the boot after the halt and went to fastboot.
+
 The time of every stage is kept too: A#12 words from G#FD60_0800, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it. A boot that starts a kernel passes exactly A#12 (1, G#11, 2, G#21 to G#26, 3, 4, 5), so the words are full: stage 6 is the stage word alone, with no time, and another timed stage needs a word found for it first.
 
-The seed's sixteen words are one block, G#FD60_0800 to G#FD60_0880 (seed/src/board.rs `REPORT_BLOCK`: the times, the SError word, the two crash words, the stage word), which nothing else in the tree writes; board.rs lists the whole page's users. Until 2026-12-10 they were at G#FD60_0F58 to G#FD60_0FD8, which the hv writes too: the stage word was the hv's stage trail (hv/src/main.rs `STAGE_TRAIL`), the crash words the hv's own trap words, and the times and the SError word lay in the hv's suspend trail (`SUSP`, sixteen words from G#FD60_0F40). The measurements below were read at the old addresses. The move has not run on a device.
+The seed's sixteen words are one block, G#FD60_0800 to G#FD60_0880 (seed/src/board.rs `REPORT_BLOCK`: the times, the SError word, the two crash words, the stage word), which nothing else in the tree writes, but for the gate's one bit in the stage word; board.rs lists the whole page's users. Until 2026-12-10 they were at G#FD60_0F58 to G#FD60_0FD8, which the hv writes too: the stage word was the hv's stage trail (hv/src/main.rs `STAGE_TRAIL`), the crash words the hv's own trap words, and the times and the SError word lay in the hv's suspend trail (`SUSP`, sixteen words from G#FD60_0F40). The measurements below were read at the old addresses. The move has not run on a device.
 
 ### The flash found powered
 
@@ -398,6 +400,30 @@ Where the seed finds the rail on, something before it powered the device and its
 The rule and the time are the kernel's, measured (kernel/src/cold_ufs.rs `bring_up`): `full_init` on a live link with no cut came up, served the first reads and lost a command minutes later, every time (2026-10-23); with VCC off for 1/64 s first it brought the disk up on every jump from Android (2026-11-03, 2026-11-04).
 What it does not do is the kernel's other path, the adoption of a link found up on a reload: the seed never adopts.
 A boot that passes G#27 passes it in G#23's place, so the stage times stay A#12 words.
+
+### Packed in the hv's gate
+
+Built 2026-12-11 (owner: "Just making sure we got the seed built and that's the only thing that's wrapped in the bootloader key", and "We need to get the full boot legit as specified in the engineering docs"). **Built, not run on a device.** ONE-VAULT.md decisions 2, 5 and 9: on this development device the boot slots hold the hv's gate with the Linux Image Android needs and the seed, the same image in both; the kernel is in the vault.
+
+- **`ferros-mkimg seed <seed.elf> --key <key> --flat -o seed.bin`** writes the signed seed as the gate packs it, in place of a boot image: its bytes from the first to `__bss_start` (131,072 today), the range the signature covers and nothing after it. The image is held to the seed's own self-check on the host before it is written (`seed_self_check`, the same verifier), with or without `--flat`.
+- **`tools/husky-hv.sh` packs the seed by default** (`ferros-mkimg gate --ferros seed.bin`, into target/hv/boot_a_hv.img), signed with the key at `FERROS_SEED_KEY`. `--unsigned-seed` packs a development seed with no key (target/hv/unsigned_seed_hv.img) and `--rescue` packs a kernel as every gate did before (target/hv/rescue_hv.img, a RAM kernel that opens the same vault): neither is ever written to a slot.
+- **The gate needs no change to start it** (hv/src/gate.rs `start_ferros`): it copies the packed bytes to G#8008_0000 and enters them at EL2 with the bootloader's device tree in x0, which is how the bootloader enters a boot image. Before the gate the hv has changed no EL2 register (it copies itself, zeroes its .bss, arms two key pins and writes its own report words), so the seed finds the MMU off and HCR_EL2 as the bootloader left them, the state its map is built for. The seed's stub copies itself from there to G#8408_0000 as it does after the bootloader.
+- **Where things lie:** the blob is loaded from G#8008_0000 and ends at G#8262_1000 with today's Image (the seed packed at G#8260_1000); the seed's own place, G#8408_0000 up to its stack's top at G#840F_6000, is past it and below the ramdisks at G#8600_0000. A kernel read into the room at G#8008_0000 writes over the blob, the hv's first copy and the Linux Image included, as the gate's own copy of a kernel always did: the hv runs from its reservation by then, and Android is only ever started by a reset, which loads the blob again.
+- **The gate's mark** ("GATEFORR" and how it was answered, in the hv's own page) is still set before the jump, and the seed leaves it alone, so the kernel the seed starts reads it as a kernel the gate started did.
+- **The watchdog:** the gate's path to ferros writes neither cluster watchdog (only the development chooser screen feeds them), so the seed runs on the bootloader's own arm, about 60 s (BOOT.md "Tensor G3 ABL facts"; the reset came about 100 s after the seed's start when it halted, above). The seed takes 0.88 s. A cold boot thru the gate into the seed is inside that window with nothing petted.
+- **A restart by a jump to the seed is not inside its window as built.** The kernel's window is 1 s (kernel/src/platform.rs `WDT_COUNT`), petted last before its hand-over stub, and the seed alone takes 0.88 s before the new kernel has started, let alone armed its own. A restart that enters the seed needs the watchdogs given the long window first (as the hv's jump from Android re-arms them, hv/src/main.rs `jump`), or the seed to feed them: not built, the kernel's side. Until then such a restart is ended by the watchdog inside the seed and comes back thru the bootloader, which starts the seed again.
+- **The hv keeps the packed image for a restart only when built with `FERROS_HV_CORE=1`** (hv/src/main.rs `hvcore::keep`), which is not tools/husky-hv.sh's default. With it, what the hv keeps is now the seed (131,072 bytes, far under the 12 MiB it has room for), and both users of the kept image enter the seed: the kernel's restart (kernel/src/restart.rs `kept_hv`) and the hv's jump from Android. Both enter it with the flash powered and the link live, which is what "The flash found powered" above is for.
+
+**A seed that halts sends the next boot to fastboot** (hv/src/gate.rs `seed_halted`, `unless_seed_halted`). A halt leaves its word (G#5EED_00F1, F2, F3, FF, or G#5EED_DEAD) and waits for the watchdog; the reset starts the same slot, and the gate, before it would start the packed image, finds the word, sets bit A#32 in it and goes to the bootloader's fastboot (the path `no_ferros` takes), where the panel says fastboot and a host can act. Once: the boot after that starts the seed again, and a word for Android or recovery is honoured first as on any boot. The halt's code stays readable under the bit. The seed's lines do not survive (the bootloader starts the pstore ring anew), so the word and the stage times are what a halt leaves.
+- A seed that stops without a halt word (a hang at some stage, ended by the watchdog) is started again at the next boot as before: only the halt words are acted on. Whether an unfinished stage should count is the owner's.
+- From the halt to fastboot the panel shows the bootloader's own picture and nothing else, for as long as the bootloader's watchdog takes (about 100 s measured from a halt) and the reset after it.
+
+**`tools/husky-cold.sh`** (script only, not run):
+- refuses `FERROS_ONE_SLOT` and `FERROS_BOTH_AT_ONCE`: every deploy writes the booting slot, boots it, and writes the other only once ferros has come up from it;
+- refuses to write `rescue_*`, `unsigned_*` and `ram_*` images to a slot;
+- asks the running ferros before its first write (`ferros-bridge kernel status`) and goes on only when the answer says "active kernel <hash> of A#<n> bytes, proven" and not "DEGRADED"; no answer, another answer, or a bridge without the verb refuses. A gate kept from before the seed (`boot_*` in the kept images) carries its own kernel and goes back on unasked: it is the way back.
+- `--boot <image>` signs an image as a slot's would be and starts it from RAM with `fastboot boot`, writing nothing: the first trial of a seed's gate, and the only way a rescue gate runs.
+- its freshness check holds the packed seed newer than the seed's build, and the gate newer than the packed seed; a seed's gate is kept as `seed_*`.
 
 ### Measured on husky, 2026-12-10
 
@@ -536,6 +562,7 @@ Built 2026-12-10 (owner: "add the try once mark"). Host-tested against the engin
 
 - The seed's link address G#8408_0000 and the 64 MiB of room below it for a kernel.
 - That ABL starts the seed from a flashed boot slot (started so far by `fastboot boot` alone).
+- The seed started by the hv's gate ("Packed in the hv's gate"), the gate's turn to fastboot on a halt word, and the flash found powered (stage G#27).
 - The stage words' addresses being free.
 - The seed against the bootloader's watchdog, which it does not pet: the reset came about 100 s after the seed's start on every run.
 - The S2MPU fence written by the seed, where the kernel's own is written later by the kernel.
@@ -594,7 +621,7 @@ Half 0's blocks lie in the old ferros_vault file's place and nowhere else. **Hal
 
 ### The order to prove it on the Pro
 
-A development device, unlocked, with the hv gate kept in keys/husky/images to go back to. Each step is a boot image of the seed alone, signed for AVB as tools/husky-cold.sh signs the gate, flashed on the booting slot only: a seed that dies leaves ABL to count down and fall back to the other slot's gate, where the stage word and the pstore lines are read.
+A development device, unlocked, with the hv gate kept in keys/husky/images to go back to. Steps 0 to 6 were written for a boot image of the seed alone; since 2026-12-11 the image is the hv's gate with the seed packed ("Packed in the hv's gate"), first started from RAM (`tools/husky-cold.sh --boot`, nothing written), and only then written by tools/husky-cold.sh, the booting slot first and the other once ferros has come up from it: a seed that dies on the booting slot leaves the other slot's build for ABL to fall back to, where the stage word is read.
 
 0. **The image is entered.** Expect G#5EED_00F3 and the line "no root entry on either half" (the partition holds no such vault yet). Nothing at all, with the stage word unchanged: ABL did not enter the image; pad it. G#5EED_00E0 and no further: the copy or the link address. G#5EED_DEAD: a fault; the two words name it.
 1. **The self-check**, with a seed signed by a development key. G#5EED_00F1 means the signed range and the copied range disagree.

@@ -260,6 +260,7 @@ The owner, 2026-12-10: "the priority is the seed. Open questions for me so we ca
 - **A kernel update is a vault write.** Only a seed update touches the boot slots: one slot written and verified, then the other.
 - **A bad kernel:** the seed appends a try-once mark to the root ring (the kernel's hash, SEED.md "The try-once mark") before it jumps to a kernel that has not proven itself; a kernel that never proves itself is not tried again, and the seed starts the kernel before.
 - **A restart is a jump to the seed**, which verifies the kernel from the vault every time.
+- **Built 2026-12-11, not run on a device: the image for the slots.** tools/husky-hv.sh packs the signed seed in the hv's gate in place of the kernel (`ferros-mkimg seed --flat`), tools/husky-cold.sh writes only that to the slots (the booting slot, then the other once ferros is up from it; no one-slot or both-at-once mode), after asking the running ferros that the vault holds an active, proven kernel, and the gate sends the boot after a seed's halt to fastboot. A kernel packed in the gate is a rescue image, started from RAM only. SEED.md "Packed in the hv's gate" has it, with the watchdog's window on a restart that jumps to the seed, which is not yet inside it.
 - **What is built below is not this yet.** "A/B updates", "The slot proves itself" and "The kernel's own kept copy" describe today's code, where a boot slot holds the kernel: the boot-slot writer is what a seed update needs, the slot's proving is the nearest thing built to a kernel proving itself (what proves a kernel in the vault is open, ONE-VAULT.md), and the restart from the kept copy is not the jump to the seed. They stay as the record of what runs until the seed does.
 A=Android/B=ferros is rejected — it spends the slot mirror on the wrong thing (one corrupt ferros slot would "fall back" to Android, i.e. ferros redundancy zero).
 
@@ -340,7 +341,7 @@ The owner, 2026-12-10, of the production Pro: "on the restart, the vol up and po
 
 The chainload above is not built. What runs instead is mirrored gates:
 - **Slot b** holds cold ferros.
-- **Slot a** holds the hv gate (hv/src/gate.rs) in front of Android's own kernel, with the same ferros packed in. `tools/husky-cold.sh` rebuilds and flashes both slots on every deploy, the booting slot first and the other once ferros has booted from it, never switching slots (since 2026-11-18; `FERROS_ONE_SLOT=1` stops after the booting slot).
+- **Slot a** holds the hv gate (hv/src/gate.rs) in front of Android's own kernel, with the same ferros packed in. `tools/husky-cold.sh` rebuilds and flashes both slots on every deploy, the booting slot first and the other once ferros has booted from it, never switching slots (since 2026-11-18). Since 2026-12-11 the script has no other order (`FERROS_ONE_SLOT` and `FERROS_BOTH_AT_ONCE` are refused), and what it writes is the gate with the seed packed, not a kernel (above, "The slots hold the seed").
 
 How a boot goes:
 - **Every boot lands on "Ready?"**, from either slot. Power, or 1 s untouched on dev builds, gives ferros. Volume down gives Android. Volume up holds.

@@ -18,6 +18,9 @@
 //! # Build signed seed boot.img:
 //! ferros-mkimg seed seed.elf --key keys/ferros.key.vsf -o seed.img
 //!
+//! # The signed seed as the flat image the hv gate packs (`gate --ferros`), in place of a boot image:
+//! ferros-mkimg seed seed.elf --key keys/ferros.key.vsf --flat -o seed.bin
+//!
 //! # Generate a random anchor key image:
 //! ferros-mkimg anchor-key -o anchor.img
 //! ```
@@ -86,6 +89,7 @@ fn usage() {
     eprintln!("  ferros-mkimg keygen -o <dir/>");
     eprintln!("  ferros-mkimg sign-kernel <kernel.elf> --key <secret .key.vsf> -o <kernel.signed>");
     eprintln!("  ferros-mkimg seed <seed.elf> --key <secret .key.vsf> [--pad <MiB>] -o <seed.img>");
+    eprintln!("  ferros-mkimg seed <seed.elf> --key <secret .key.vsf> --flat -o <seed.bin>   (the signed seed as the gate's packed image: gate --ferros <seed.bin>)");
     eprintln!("  ferros-mkimg anchor-key -o <anchor.img>");
     eprintln!("  ferros-mkimg avb-keygen -o <keys dir>                 (RSA-4096 for avb_custom_key, as <dir>/avb.vsf: kgr + kvr)");
     eprintln!("  ferros-mkimg avb-pubkey --key <avb.vsf> -o <avb_custom_key.bin>");
@@ -714,17 +718,52 @@ fn production_refusal(production: bool, key: Option<&[u8; 32]>) -> Option<&'stat
     }
 }
 
-/// Build signed seed boot.img: ELF → patch pubkey+sig → boot.img.
+/// The seed's key and signature put into its flat image: the public key at `pubkey_off`, then the Ed25519 signature at `sig_off` over the labelled BLAKE3 of the first `bss_off` bytes, taken while the signature's 64 bytes are zero.
+/// That range, `_start` to `__bss_start`, is what the seed's stub copies and what its self-check hashes (seed/src/main.rs `self_verify`).
+fn sign_seed(flat: &mut [u8], pubkey_off: usize, sig_off: usize, bss_off: usize, sk: &ed25519_compact::SecretKey) -> blake3::Hash {
+    flat[pubkey_off..pubkey_off + 32].copy_from_slice(sk.public_key().as_ref());
+    flat[sig_off..sig_off + 64].fill(0);
+    let hash = blake3::hash(&flat[..bss_off]);
+    let signature = sign_labelled(sk, ferros_seedcore::SEED_LABEL, hash.as_bytes());
+    flat[sig_off..sig_off + 64].copy_from_slice(&signature);
+    hash
+}
+
+/// The seed's own self-check, run on the host over an image about to be written: `range` is the seed from its first byte to `__bss_start`, hashed with the signature's 64 bytes taken as zero, and the signature held to the key the image itself carries, under the seed's label.
+/// The same steps as seed/src/main.rs `self_verify` with the same verifier (`ferros_seedcore::signed`); an image that fails here would halt at G#5EED_00F1 on the device.
+fn seed_self_check(range: &[u8], pubkey_off: usize, sig_off: usize) -> bool {
+    let key: [u8; 32] = range[pubkey_off..pubkey_off + 32].try_into().unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&range[..sig_off]);
+    hasher.update(&[0u8; 64]);
+    hasher.update(&range[sig_off + 64..]);
+    ferros_seedcore::signed(ferros_seedcore::SEED_LABEL, &key, hasher.finalize().as_bytes(), &range[sig_off..sig_off + 64])
+}
+
+/// Build the signed seed: ELF → patch pubkey+sig → boot.img, or with `--flat` the seed's own bytes as the hv gate packs them.
+/// `--flat` writes the seed from its first byte to `__bss_start`, the range the signature covers and nothing after it: the gate copies those bytes to G#8008_0000 and enters them as the bootloader enters a boot image (hv/src/gate.rs `start_ferros`), and the seed's stub copies exactly that range to its link address and zeroes .bss itself.
 fn cmd_seed(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: ferros-mkimg seed <seed.elf> --key <secret> [--pad <MiB>] -o <output>");
+        eprintln!("Usage: ferros-mkimg seed <seed.elf> --key <secret> [--pad <MiB>] [--flat] -o <output>");
         process::exit(1);
     }
 
     let (args, pad_mib) = extract_pad(args);
+    let flat_out = args.iter().any(|a| a == "--flat");
+    let args: Vec<String> = args.into_iter().filter(|a| a != "--flat").collect();
     let args = &args[..];
+    // `--pad` grows a boot image past the bootloader's smallest; the gate's packed image has no such floor, and padding would put unsigned bytes after the signed range.
+    if flat_out && pad_mib.is_some() {
+        eprintln!("Error: --flat takes no --pad");
+        process::exit(1);
+    }
+    // WHY: the command line is the person's, and `--flat` alone leaves no input once it is taken out. PROOF: `args[0]` below would panic in place of the message.
+    if args.is_empty() {
+        eprintln!("Error: missing input file");
+        process::exit(1);
+    }
     let input = &args[0];
-    let output = find_arg(args, "-o", "-o").unwrap_or("seed.img");
+    let output = find_arg(args, "-o", "-o").unwrap_or(if flat_out { "seed.bin" } else { "seed.img" });
     let key_path = find_arg(args, "--key", "-k");
 
     let elf_data = fs::read(input).unwrap_or_else(|e| {
@@ -788,24 +827,24 @@ fn cmd_seed(args: &[String]) {
 
     if let Some(kp) = key_path {
         let sk = load_secret_key(kp);
-        let pk = sk.public_key();
-
-        // Patch public key
-        flat[pubkey_off..pubkey_off + 32].copy_from_slice(pk.as_ref());
-        eprintln!("  Patched pubkey at G#{:X}", pubkey_off);
-
         // Hash only _start..__bss_start (file-backed data, excludes BSS/stack). Matches seed's self_verify() which hashes the same range. Signature region is still zero (matches self_verify's zeroing logic).
-        let hash = blake3::hash(&flat[..bss_off]);
+        let hash = sign_seed(&mut flat, pubkey_off, sig_off, bss_off, &sk);
+        eprintln!("  Patched pubkey at G#{:X}", pubkey_off);
         eprintln!("  BLAKE3 (..bss): {}", &hash.to_hex()[..16]);
-
-        // Sign
-        let signature = sign_labelled(&sk, ferros_seedcore::SEED_LABEL, hash.as_bytes());
-
-        // Patch signature
-        flat[sig_off..sig_off + 64].copy_from_slice(&signature);
         eprintln!("  Patched signature at G#{:X}", sig_off);
+        // The image held to the seed's own self-check before it goes anywhere: one that fails it would halt on the device at G#5EED_00F1.
+        if !seed_self_check(&flat[..bss_off], pubkey_off, sig_off) {
+            eprintln!("Error: the signed seed does not pass its own self-check; nothing written");
+            process::exit(1);
+        }
     } else {
         eprintln!("  Unsigned dev build (pubkey and sig zeroed)");
+    }
+
+    if flat_out {
+        write_output(output, &flat[..bss_off]);
+        eprintln!("Wrote the seed's flat image -> {} ({} bytes: _start to __bss_start, the self-check's range)", output, bss_off);
+        return;
     }
 
     // Wrap as boot.img
@@ -844,6 +883,67 @@ mod tests {
         assert!(!signed(SEED_LABEL, &pair.pk, &hash, &kernel));
         let signature = ed25519_compact::Signature::from_slice(&kernel).unwrap();
         assert!(pair.pk.verify(hash, &signature).is_err());
+    }
+
+    /// The seed as the gate packs it: a flat image signed by `sign_seed`, cut at `__bss_start` as `seed --flat` writes it, packed by `gate_blob`, found again the way hv/src/gate.rs `ferros_image` finds it, and held to the seed's own self-check under a key made here.
+    /// Then the same with one byte changed in the packed range, with the key of another pair, and with the signature of a kernel: none passes.
+    #[test]
+    fn the_packed_seed_passes_its_own_self_check() {
+        let pair = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([0x5E; 32]));
+        // A stand-in for the seed's flat image: G#2_0000 bytes to `__bss_start` and .bss after it, the key and the signature where a linker might put them (the key on a 32-byte boundary, the signature on a 64-byte one, both inside the range).
+        let (bss_off, pubkey_off, sig_off) = (0x2_0000usize, 0x1_F000usize, 0x1_F040usize);
+        let mut flat = vec![0u8; bss_off + 0x4_4000];
+        for (i, b) in flat[..bss_off].iter_mut().enumerate() {
+            *b = (i * 7 + (i >> 9)) as u8;
+        }
+        flat[pubkey_off..pubkey_off + 32].fill(0);
+        flat[sig_off..sig_off + 64].fill(0);
+        sign_seed(&mut flat, pubkey_off, sig_off, bss_off, &pair.sk);
+        assert_eq!(&flat[pubkey_off..pubkey_off + 32], pair.pk.as_ref());
+        let seed = &flat[..bss_off];
+        assert!(seed_self_check(seed, pubkey_off, sig_off));
+
+        // A stand-in hv and Linux Image with the header words `gate_blob` and the gate read: the Image's image_size G#20_0000 at offset 16, the hv's declared size the pad and that, rounded up to 2 MiB.
+        let image_size = 0x20_0000usize;
+        let mut img = vec![0u8; 0x1000];
+        img[16..24].copy_from_slice(&(image_size as u64).to_le_bytes());
+        let mut hv = vec![0u8; 64];
+        hv[16..24].copy_from_slice(&(((GATE_PAD + image_size + 0x1F_FFFF) & !0x1F_FFFF) as u64).to_le_bytes());
+        let blob = gate_blob(&hv, &img, Some(seed)).unwrap();
+
+        // hv/src/gate.rs `ferros_image`: the blob is loaded at G#8008_0000, so the Image is at G#8020_0000 (the blob's offset `GATE_PAD`), and the header is at the Image's place plus its image_size rounded up to 2 MiB.
+        let packed = |blob: &[u8]| -> Vec<u8> {
+            let size = u64::from_le_bytes(blob[GATE_PAD + 16..GATE_PAD + 24].try_into().unwrap()) as usize;
+            let chunk = GATE_PAD + ((size + 0x1F_FFFF) & !0x1F_FFFF);
+            assert_eq!(&blob[chunk..chunk + 8], b"FERROSGT");
+            let len = u64::from_le_bytes(blob[chunk + 8..chunk + 16].try_into().unwrap()) as usize;
+            blob[chunk + 0x1000..chunk + 0x1000 + len].to_vec()
+        };
+        let got = packed(&blob);
+        assert_eq!(got.len(), bss_off);
+        assert_eq!(got, seed);
+        assert!(seed_self_check(&got, pubkey_off, sig_off));
+
+        // One byte of the packed range changed: the self-check fails.
+        let mut spoiled = got.clone();
+        spoiled[0x1234] ^= 1;
+        assert!(!seed_self_check(&spoiled, pubkey_off, sig_off));
+        // Another pair's key in the image, the signature left: fails.
+        let other = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([0x5F; 32]));
+        let mut rekeyed = got.clone();
+        rekeyed[pubkey_off..pubkey_off + 32].copy_from_slice(other.pk.as_ref());
+        assert!(!seed_self_check(&rekeyed, pubkey_off, sig_off));
+        // The same key's signature over the same hash under the kernel's label: not a seed's signature.
+        let mut zeroed = got.clone();
+        zeroed[sig_off..sig_off + 64].fill(0);
+        let hash = *blake3::hash(&zeroed).as_bytes();
+        let mut relabelled = got.clone();
+        relabelled[sig_off..sig_off + 64].copy_from_slice(&sign_labelled(&pair.sk, ferros_seedcore::KERNEL_LABEL, &hash));
+        assert!(!seed_self_check(&relabelled, pubkey_off, sig_off));
+        // An image too long for the room below ABL's ramdisks is refused, and an hv built for another Image is refused.
+        assert!(gate_blob(&hv, &img, Some(&vec![0u8; GATE_RAMDISKS - GATE_LOAD])).is_err());
+        hv[16..24].copy_from_slice(&0u64.to_le_bytes());
+        assert!(gate_blob(&hv, &img, Some(seed)).is_err());
     }
 
     /// Round-trip the LZ4 legacy frame: compress >8 MiB (forces multiple blocks), re-parse the frame, decompress each block, compare byte-exact.
@@ -1165,17 +1265,47 @@ fn cmd_unpack_kernel(args: &[String]) {
     eprintln!("{out}: {} bytes (kernel {} bytes LZ4 legacy)", img.len(), ks);
 }
 
+/// The hv's room at the front of the gate's blob, where the bootloader loads the blob, and where its ramdisks begin.
+const GATE_PAD: usize = 0x18_0000;
+const GATE_LOAD: usize = 0x8008_0000;
+const GATE_RAMDISKS: usize = 0x8600_0000;
+
+/// The gate's blob before compression: the hv padded to G#18_0000, the Linux Image, and the packed ferros image (the seed's flat image, or a rescue kernel's) behind its 4 KiB header {"FERROSGT", u64 length}, where hv/src/gate.rs `ferros_image` finds it.
+/// The hv is at most `GATE_PAD` bytes and the Image is an ARM64 Image (`cmd_gate` checks both first). An error names the input at fault and why.
+fn gate_blob(hv: &[u8], img: &[u8], ferros: Option<&[u8]>) -> Result<Vec<u8>, (&'static str, String)> {
+    let image_size = u64::from_le_bytes(img[16..24].try_into().unwrap()) as usize;
+    let mut blob = hv.to_vec();
+    // The hv's own ARM64 header (offset G#10) says how much ABL must keep clear: the pad and this Linux Image's image_size, rounded up to 2 MiB. The hv's build sets it per board (ferros_hv build.rs), in all four header fields at once; here it is only checked against the Image packed. Patching this one field once left the PE stub's three disagreeing, and akita's bootloader hung before the hv's first instruction (2026-11-06).
+    let want = ((GATE_PAD + image_size + 0x1F_FFFF) & !0x1F_FFFF) as u64;
+    let have = u64::from_le_bytes(blob[16..24].try_into().unwrap());
+    if have != want {
+        return Err(("hv", format!("its header declares image_size G#{have:X}, this Image needs G#{want:X} (build the hv for this board: FERROS_HV_BOARD)")));
+    }
+    blob.resize(GATE_PAD, 0);
+    blob.extend_from_slice(img);
+    if let Some(fer) = ferros {
+        let at = GATE_PAD + ((image_size + 0x1F_FFFF) & !0x1F_FFFF);
+        if GATE_LOAD + at + 0x1000 + fer.len() >= GATE_RAMDISKS {
+            return Err(("ferros", "the image would reach ABL's ramdisks at G#8600_0000".to_string()));
+        }
+        blob.resize(at, 0);
+        let mut hdr = vec![0u8; 0x1000];
+        hdr[0..8].copy_from_slice(b"FERROSGT");
+        hdr[8..16].copy_from_slice(&(fer.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&hdr);
+        blob.extend_from_slice(fer);
+    }
+    Ok(blob)
+}
+
 /// `gate --hv <hv.bin> --image <Linux Image> [--ferros <ferros.bin>] [--cmdline <s>] -o <boot.img>`: the boot gate's image (tools/husky-hv.sh, HV.md), in Rust. The blob is the hv padded to G#18_0000, then the Linux Image (2 MiB aligned at G#8020_0000 once ABL loads the blob at G#8008_0000), then optionally the cold ferros image past Linux's image_size rounded up to 2 MiB, behind a 4 KiB header {"FERROSGT", u64 length} that gate.rs finds. LZ4 legacy, in a boot image v4 with no ramdisk, os_version 0 and the command line given (what mkbootimg.py wrote).
 fn cmd_gate(args: &[String]) {
-    const PAD: usize = 0x18_0000;
-    const LOAD: usize = 0x8008_0000;
-    const RAMDISKS: usize = 0x8600_0000;
     let hv = fs::read(arg(args, "--hv")).unwrap_or_else(|e| die("hv", e));
     let img = fs::read(arg(args, "--image")).unwrap_or_else(|e| die("image", e));
     let out = arg(args, "-o");
     let cmdline = args.iter().position(|a| a == "--cmdline").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
     let ferros = args.iter().position(|a| a == "--ferros").and_then(|i| args.get(i + 1)).map(|p| fs::read(p).unwrap_or_else(|e| die("ferros", e)));
-    if hv.len() > PAD {
+    if hv.len() > GATE_PAD {
         die("hv", format!("{} bytes, over the G#18_0000 pad", hv.len()));
     }
     // The ARM64 Image header: text_offset 0, image_size, flags with bit 3 (4 KiB pages anywhere), magic "ARM\x64".
@@ -1184,27 +1314,9 @@ fn cmd_gate(args: &[String]) {
         die("image", "not an ARM64 Image with text_offset 0 and flags bit 3");
     }
     let image_size = le64(16);
-    let mut blob = hv.clone();
-    // The hv's own ARM64 header (offset G#10) says how much ABL must keep clear: the pad and this Linux Image's image_size, rounded up to 2 MiB. The hv's build sets it per board (ferros_hv build.rs), in all four header fields at once; here it is only checked against the Image packed. Patching this one field once left the PE stub's three disagreeing, and akita's bootloader hung before the hv's first instruction (2026-11-06).
-    let want = ((PAD + image_size + 0x1F_FFFF) & !0x1F_FFFF) as u64;
-    let have = u64::from_le_bytes(blob[16..24].try_into().unwrap());
-    if have != want {
-        die("hv", format!("its header declares image_size G#{have:X}, this Image needs G#{want:X} (build the hv for this board: FERROS_HV_BOARD)"));
-    }
-    blob.resize(PAD, 0);
-    blob.extend_from_slice(&img);
+    let blob = gate_blob(&hv, &img, ferros.as_deref()).unwrap_or_else(|(what, why)| die(what, why));
     if let Some(fer) = &ferros {
-        let at = PAD + ((image_size + 0x1F_FFFF) & !0x1F_FFFF);
-        if LOAD + at + 0x1000 + fer.len() >= RAMDISKS {
-            die("ferros", "the image would reach ABL's ramdisks at G#8600_0000");
-        }
-        blob.resize(at, 0);
-        let mut hdr = vec![0u8; 0x1000];
-        hdr[0..8].copy_from_slice(b"FERROSGT");
-        hdr[8..16].copy_from_slice(&(fer.len() as u64).to_le_bytes());
-        blob.extend_from_slice(&hdr);
-        blob.extend_from_slice(fer);
-        eprintln!("ferros {} B packed at G#{:X}", fer.len(), LOAD + at);
+        eprintln!("ferros {} B packed at G#{:X}", fer.len(), GATE_LOAD + GATE_PAD + ((image_size + 0x1F_FFFF) & !0x1F_FFFF));
     }
     let kernel = lz4_legacy_compress(&blob);
     // The frame checked by decompressing it before it goes anywhere (2026-11-19: a gate cut short after it was made, its last LZ4 block truncated, and ABL said "failed to uncompress lz4 kernel": the Pro sat in fastboot).
