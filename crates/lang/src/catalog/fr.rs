@@ -442,6 +442,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ScopeGreen => "vert",
         Msg::ScopeClear => "sans filtre",
         Msg::HitMap => "carte des touches",
+        Msg::FadeView => "fondu des zones non redessinées",
         Msg::PanelChannels => "canaux de l’écran",
         Msg::ReleaseLook => "apparence de version finale",
         Msg::UntilReboot => "jusqu’au redémarrage",

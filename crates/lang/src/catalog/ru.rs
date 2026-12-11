@@ -442,6 +442,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ScopeGreen => "зелёный",
         Msg::ScopeClear => "без фильтра",
         Msg::HitMap => "карта касаний",
+        Msg::FadeView => "затухание неперерисованного",
         Msg::PanelChannels => "каналы панели",
         Msg::ReleaseLook => "вид релиза",
         Msg::UntilReboot => "до перезагрузки",

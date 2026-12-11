@@ -442,6 +442,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ScopeGreen => "हरा",
         Msg::ScopeClear => "बिना फ़िल्टर",
         Msg::HitMap => "स्पर्श मानचित्र",
+        Msg::FadeView => "पुनः न खींचे का धुंधलाना",
         Msg::PanelChannels => "पैनल चैनल",
         Msg::ReleaseLook => "रिलीज़ रूप",
         Msg::UntilReboot => "रीबूट तक",

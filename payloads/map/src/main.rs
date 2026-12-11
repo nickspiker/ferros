@@ -1289,6 +1289,8 @@ enum Choice {
     Edges,
     /// The display's hit map in every fourth frame (Developer; display op 58).
     HitMap,
+    /// The display's fade view (Developer; display op 101).
+    FadeView,
     /// The display's frame counter in the console's USB circle (Developer; display op 72).
     FrameCounter,
     /// One of the panel's channels on or off (Developer; display op 63): 0 red, 1 green, 2 blue.
@@ -2058,6 +2060,8 @@ struct Map {
     follow: Vec<ferros_thing::Ht>,
     /// Whether the display shows its hit map in every fourth frame (display op 58): the Developer page's switch alone switches it (since 2026-11-18; the two-finger slide on the helm is the screenshot), and the display's answer is kept here.
     hit_view: bool,
+    /// Whether the display darkens each phase at its showing (display op 101), as the display last answered; the Developer page's switch.
+    fade_view: bool,
     /// The permissions page's "since you last looked", as the kernel's log stood when the page opened (SYS_CLAIM op 6), kept for the visit: opening the page tells the kernel the person looked (op 7), which clears its log, so the page shows what it found. None while the page is not open.
     perm_snap: Option<alloc::vec::Vec<[u8; ferros_sys::claim::LOG_REC]>>,
     /// Whether the display's frame counter is on (display op 72; owner, 2026-11-13: "can we get a fps counter?"): the Developer page's checkbox switches it, and the display's answer is kept here.
@@ -6659,6 +6663,9 @@ impl Map {
                 // The display's hit map in every fourth frame (owner, 2026-11-11: "a debug/devel checkbox for toggling on/off the hitmap on the fourth frame"); since 2026-11-18 its one switch (the two-finger slide is the screenshot), wherever this page is: every development build, and a release build after the twelve taps.
                 let on = self.hit_view;
                 mark(self, b, &mut y, 50, tr(Msg::HitMap), on, Some(Choice::HitMap));
+                // The display's fade view beside it (owner, 2026-12-11: "a debug option next to the hitmap view toggle to do a .saturating_sub(1) for every time we show that phase so I see redraws come up bright and anything not redrawn slowly clips off to black").
+                let on = self.fade_view;
+                mark(self, b, &mut y, 50, tr(Msg::FadeView), on, Some(Choice::FadeView));
                 if DEV {
                     // The panel's channels (owner, 2026-11-11: "a channel picker in debug that enables/disables red/green/blue of the panel output so I can look at channels"): a checkbox each, all on until a reboot unless changed here; an off channel is code 0 on every pixel the panel gets (display op 63).
                     label(b, &mut y, tr(Msg::PanelChannels));
@@ -7174,6 +7181,15 @@ impl Map {
         if call(self.display, &[58, 2], &mut r) >= 2 && r[0] == 0 {
             self.hit_view = r[1] == 1;
             console(self.grants, if self.hit_view { b"map: hit map on (every fourth frame)\n" } else { b"map: hit map off\n" });
+        }
+    }
+
+    /// The display's fade view switched (display op 101, toggle), from the Developer page's switch: the display's answer kept for the switch, and said on the console.
+    fn fade_view_toggle(&mut self) {
+        let mut r = [0u8; 4];
+        if call(self.display, &[101, 2], &mut r) >= 2 && r[0] == 0 {
+            self.fade_view = r[1] == 1;
+            console(self.grants, if self.fade_view { b"map: fade view on (what is not drawn again darkens)\n" } else { b"map: fade view off\n" });
         }
     }
 
@@ -7849,6 +7865,7 @@ impl Map {
                     Some(Choice::Dither) => set(self, ferros_sys::PREF_DITHER, (ferros_sys::pref(ferros_sys::PREF_DITHER) != 1) as u8),
                     Some(Choice::Edges) => set(self, ferros_sys::PREF_EDGES, (ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u8),
                     Some(Choice::HitMap) => self.hit_view_toggle(),
+                    Some(Choice::FadeView) => self.fade_view_toggle(),
                     Some(Choice::FrameCounter) => self.frames_toggle(),
                     Some(Choice::Channel(c)) => self.channel_toggle(c),
                     Some(Choice::ReleaseLook) => self.release_look(),
@@ -8438,6 +8455,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         dev: false,
         follow: Vec::new(),
         hit_view: false,
+        fade_view: false,
         perm_snap: None,
         frames_on: false,
         channels: 7,
@@ -8546,6 +8564,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     {
         let mut r = [0u8; 4];
         map.hit_view = call(map.display, &[58, 3], &mut r) >= 2 && r[0] == 0 && r[1] == 1;
+        // The fade view as it stands (op 101, ask), as the hit map's.
+        map.fade_view = call(map.display, &[101, 3], &mut r) >= 2 && r[0] == 0 && r[1] == 1;
     }
     if DEV {
         let mut r = [0u8; 4];

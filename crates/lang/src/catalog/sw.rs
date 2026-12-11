@@ -442,6 +442,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ScopeGreen => "kijani",
         Msg::ScopeClear => "wazi",
         Msg::HitMap => "ramani ya miguso",
+        Msg::FadeView => "fifisha kisichochorwa upya",
         Msg::PanelChannels => "chaneli za skrini",
         Msg::ReleaseLook => "mwonekano wa toleo",
         Msg::UntilReboot => "hadi kuwasha upya",

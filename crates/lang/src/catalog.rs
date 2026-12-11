@@ -764,6 +764,8 @@ messages! {
     ScopeClear,
     /// The display's hit map shown in every fourth frame (development builds).
     HitMap,
+    /// The Developer page's switch for the display's fade view (display op 101): what is not drawn again darkens at each showing.
+    FadeView,
     /// The heading over the panel's red, green and blue checkboxes (development builds).
     PanelChannels,
     /// The display's release look (no orange) for the rest of this boot (development builds).

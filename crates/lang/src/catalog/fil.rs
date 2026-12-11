@@ -442,6 +442,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ScopeGreen => "berde",
         Msg::ScopeClear => "walang filter",
         Msg::HitMap => "mapa ng pindot",
+        Msg::FadeView => "kupas ng hindi iginuhit muli",
         Msg::PanelChannels => "mga channel ng panel",
         Msg::ReleaseLook => "itsura ng release",
         Msg::UntilReboot => "hanggang mag-reboot",

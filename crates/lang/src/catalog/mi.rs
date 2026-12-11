@@ -442,6 +442,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ScopeGreen => "kākāriki",
         Msg::ScopeClear => "mārama",
         Msg::HitMap => "mahere pāwhiri",
+        Msg::FadeView => "memeha te mea kāore i tā anō",
         Msg::PanelChannels => "ngā hongere papamata",
         Msg::ReleaseLook => "āhua tuku",
         Msg::UntilReboot => "tae noa ki te tīmata anō",

@@ -442,6 +442,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::ScopeGreen => "green",
         Msg::ScopeClear => "clear",
         Msg::HitMap => "hit map",
+        Msg::FadeView => "redraw fade",
         Msg::PanelChannels => "panel channels",
         Msg::ReleaseLook => "release look",
         Msg::UntilReboot => "until a reboot",
