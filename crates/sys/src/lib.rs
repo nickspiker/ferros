@@ -3081,7 +3081,10 @@ pub fn call_long(cap: u64, msg: &[u8], reply: &mut [u8]) -> u64 {
     svc(nr::CALL, cap, off(msg.as_ptr()), msg.len() as u64, off(reply.as_mut_ptr()), reply.len() as u64 | CALL_LONG)
 }
 
-/// `call` that fails with ERR at once when no server is receiving on the endpoint (`CALL_LIVE`), instead of waiting for one: for a caller that must not hang on a driver that is down or still bringing its device up.
+/// `call` that fails with ERR at once when the endpoint has no live server (`CALL_LIVE`), instead of waiting for one: for a caller that must not hang on a driver that is down or still bringing its device up.
+/// Live is the kernel's `has_receiver`: the process that last received on the endpoint, at any time, is still alive; an endpoint nobody has received on yet has none.
+/// A server that is alive and busy (not receiving now, in a long step of its own) is live: the call queues and waits for it exactly as `call` does, however long.
+/// An endpoint whose server the kernel starts on demand waits for it as `call` does.
 pub fn call_live(cap: u64, msg: &[u8], reply: &mut [u8]) -> u64 {
     svc(nr::CALL, cap, off(msg.as_ptr()), msg.len() as u64, off(reply.as_mut_ptr()), reply.len() as u64 | CALL_LIVE)
 }

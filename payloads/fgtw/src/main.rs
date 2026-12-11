@@ -72,6 +72,10 @@ static NET_BELL: AtomicU64 = AtomicU64::new(0);
 static NET_PORTS: AtomicU64 = AtomicU64::new(0);
 /// INFO's flags byte as the watch last said it, with bit 8 set once said; `NO_WATCH` while ip answers no WATCH (an ip from before op 11), and the loop asks every pass as before.
 static NET_FLAGS: AtomicU64 = AtomicU64::new(0);
+/// The counter when fgtw.org's transport last took a request to post (`SeedHttp::post`): a signed request's signature ends there, so the push's signature is timed apart from its exchange (`space_seed`).
+static SEED_POSTED: AtomicU64 = AtomicU64::new(0);
+/// Counter ticks this pass's `space_step` spent signing its push to fgtw.org (`space_seed`), for the pass's line (`Lap`): zeroed before the step, read after it.
+static PUSH_SIGN_TICKS: AtomicU64 = AtomicU64::new(0);
 const NO_WATCH: u64 = u64::MAX;
 /// The watch's id at ip (op 11; op 12 KICK would name it): "fgtw" in ASCII, one watcher in this process.
 const WATCH_ID: [u8; 4] = *b"fgtw";
@@ -257,6 +261,12 @@ impl Lap {
     /// The step `name` ended now.
     fn mark(&mut self, name: &'static [u8]) {
         self.marks[self.n] = (name, now());
+        self.n += 1;
+    }
+
+    /// The step `name` ended `ticks` before now: what follows it to the next mark is a part of the same step timed on its own (the push's signature inside `space_step`), said after it altho it ran within it.
+    fn mark_before(&mut self, name: &'static [u8], ticks: u64) {
+        self.marks[self.n] = (name, now() - ticks);
         self.n += 1;
     }
 
@@ -560,6 +570,7 @@ struct SeedHttp<'a> {
 
 impl fgtw::client::FgtwTransport for SeedHttp<'_> {
     fn post(&self, body: Vec<u8>) -> Result<fgtw::client::FgtwResponse, alloc::string::String> {
+        SEED_POSTED.store(now(), Ordering::Release);
         let ip = match self.ip.get() {
             Some(ip) => ip,
             None => {
@@ -2664,6 +2675,9 @@ impl Client {
                         15 if got >= 3 && req[1] == 4 && (1..=32).contains(&req[2]) && 3 + req[2] as usize <= got => {
                             self.entry = 4;
                             self.entry_net = req[3..3 + req[2] as usize].to_vec();
+                            // Said (2026-12-10, a tap on Connect and no passphrase screen): when the ask arrived here, beside the map's and the keyboard's own lines of how long their calls waited.
+                            self.log.put(b"fgtw: words wanted: a WiFi passphrase");
+                            self.log.line();
                             alloc::vec![0]
                         }
                         15 if n >= 2 && req[1] == 0 && self.entry == 3 => {
@@ -2824,11 +2838,15 @@ impl Client {
             lap.mark(b"sponsor_step");
             busy |= self.facets_now(&mut lap);
             // The person's identity space: the first pull, then this device's copy joined to it and handed on (space.rs).
+            PUSH_SIGN_TICKS.store(0, Ordering::Release);
             self.space_step(t);
             // The fleet's capsule asks whose devices' time is out.
             let ended = self.capsules.step(t);
             self.capsule_nobody(ended);
-            lap.mark(b"space_step");
+            // The push's signature (SLH-DSA beside Ed25519, on this thread) apart from the step's exchanges with fgtw.org: the step's mark set back by the signature's time, the signature's own after it.
+            // The signature ran inside this step, since the last mark, so its time is no longer than the step's and the mark set back is not before the one ahead of it.
+            lap.mark_before(b"space_step", PUSH_SIGN_TICKS.load(Ordering::Acquire));
+            lap.mark(b"the push's signature");
             // The facets (facets.rs): calls on `facets` taken in, one held binding signed, an add's chain looked up.
             busy |= self.facets_now(&mut lap);
             self.person_step();

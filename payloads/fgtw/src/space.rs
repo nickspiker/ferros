@@ -408,10 +408,15 @@ impl Client {
             // Signed with everything this device holds (Falcon and SLH-DSA beside Ed25519), as every other write to fgtw.org is: a fleet whose members declared them refuses a bare Ed25519 egg (`below_floor`), and until 2026-11-10 every push from here was refused so, the departure request with it. On the X3, as the binding request signs: SLH-DSA-128s takes seconds on a worker.
             ferros_sys::pin(ferros_sys::CORES_BIG);
             ferros_sys::sleep_until(now() + ferros_sys::freq() / 1000);
+            let signing = now();
             let r = {
                 let s = self.seed();
                 fgtw::client::push_space_prev(&s, &hp, &self.keys, &sealed, seen.as_ref())
             };
+            // The signature's time for the pass's line (`Lap`, main.rs): from here to the transport taking the signed request (`SEED_POSTED`), or the whole of it when the request never reached the transport (it did not build).
+            let posted = crate::SEED_POSTED.load(core::sync::atomic::Ordering::Acquire);
+            let signed = if posted >= signing { posted - signing } else { now() - signing };
+            crate::PUSH_SIGN_TICKS.fetch_add(signed, core::sync::atomic::Ordering::AcqRel);
             ferros_sys::pin(0);
             match r {
                 Ok(()) => {

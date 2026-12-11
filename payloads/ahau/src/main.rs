@@ -3501,7 +3501,16 @@ impl Ahau {
     /// `words_wanted`, with the network a WiFi passphrase is for (kind 4: the reply [4, name length, name]; the WiFi page's picker, payloads/map).
     fn words_asked(&self) -> (u8, ([u8; 32], usize)) {
         let mut o = [0u8; 2 + 32];
+        let t0 = now();
         let n = ferros_sys::call_live(cap(self.grants, S_FGTW_EP), &[16], &mut o);
+        let ticks = now() - t0;
+        // A call that waited 2^-3 s or more (the identity service takes its calls between its pass's steps, and a step that waits on fgtw.org holds them all): said with its time, so a healthy device stays quiet.
+        // A measurement (2026-12-10, a tap on a WiFi network's Connect and no passphrase screen).
+        if ticks >= freq() >> 3 {
+            let mut l = Line::new();
+            let _ = core::fmt::Write::write_fmt(&mut l, format_args!("ahau: the words wanted (op A#16) waited A#{} ms for the identity service\n", ticks * 1000 / freq()));
+            console(self.grants, l.as_bytes());
+        }
         let mut name = [0u8; 32];
         // A newcomer's words (1), a person's handle (2), the name the person gives them (3), a WiFi passphrase (4): a departure asked of another device takes no words since 2026-11-10 (owner: Approve or Deny), and the person's own handle is never asked here since 2026-11-24 (what needs it is approved on the attest screen itself, `approve`).
         if n == ferros_sys::ERR || n == ferros_sys::NOTHING || n < 1 || o[0] > 4 {

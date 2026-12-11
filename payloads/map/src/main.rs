@@ -680,12 +680,30 @@ extern "C" fn people_thread(grants: u64) -> ! {
             ferros_sys::wait_world(&PEOPLE_ASK, v, 0);
             continue;
         }
+        // The one slot (`PEOPLE_REQ`) holds the newest request only: a count that moved by more than one since this thread last took it means requests were written over before they were sent (this thread was in a call the identity service had not answered).
+        // Said, nothing changed: a measurement (2026-12-10, a tap on a WiFi network's Connect and no passphrase screen).
+        if v - done > 1 {
+            let mut l = Line::new();
+            let _ = write!(l, "map: A#{} people request(s) to the identity service written over before being sent\n", v - done - 1);
+            console(grants, l.as_str().as_bytes());
+        }
         done = v;
         let mut m = [0u8; 128];
         let n = unsafe { PEOPLE_REQ_N };
         m[..n].copy_from_slice(unsafe { &(&*(&raw const PEOPLE_REQ))[..n] });
-        if m[0] != 27 && ferros_sys::call_live(svc, &m[..n], &mut r) == ferros_sys::ERR {
-            console(grants, b"map: the identity service did not take a people request\n");
+        if m[0] != 27 {
+            let t0 = now();
+            let took = ferros_sys::call_live(svc, &m[..n], &mut r);
+            let ticks = now() - t0;
+            if took == ferros_sys::ERR {
+                console(grants, b"map: the identity service did not take a people request\n");
+            }
+            // A call that waited 2^-3 s or more (the identity service takes its calls between its pass's steps, and a step that waits on fgtw.org holds them all): said with its op and its time, so a healthy device stays quiet.
+            if ticks >= freq() >> 3 {
+                let mut l = Line::new();
+                let _ = write!(l, "map: a people request (op A#{}) waited A#{} ms for the identity service\n", m[0], ticks * 1000 / freq());
+                console(grants, l.as_str().as_bytes());
+            }
         }
         if (27..=29).contains(&m[0]) && n >= 65 {
             let mut k = [0u8; 64];
