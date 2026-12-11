@@ -24,6 +24,7 @@ mod kernel {
 /// The switch (op 86): on from the start (owner, 2026-12-04: "GPU compose on by default, yes."); op 86 turns it off or on again.
 static ON: AtomicBool = AtomicBool::new(true);
 /// Where the GPU side stands: `NONE` not started, `READY` serving, `FAILED` (no GPU service, or it refused): the switch then does nothing until the display starts again.
+/// Back to `NONE` from `READY` when the GPU service ended under the display (`service_ended`): the setup runs again against the service that took its place.
 const NONE: u64 = 0;
 const READY: u64 = 2;
 const FAILED: u64 = 3;
@@ -181,6 +182,14 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
     let mut seen = 0;
     loop {
         if ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == NONE {
+            // What the service was told is forgotten with the service (`service_ended`: a new one holds no view, no puck's frames and no word on the phases), so each is told again once the setup is done; at the display's start these are their first values already.
+            // Here and not where the end is seen: this thread is the one writer of what was named, and a view it was naming as the service ended is stored before it comes round to this.
+            VIEW_NAMED.store(0, Ordering::Release);
+            PUCK_NAMED.store(0, Ordering::Release);
+            PHASES_SAID.store(UNSAID, Ordering::Release);
+            for m in &PUCK_MAPPED {
+                m.store(0, Ordering::Release);
+            }
             let ok = setup(grants);
             STATE.store(if ok { READY } else { FAILED }, Ordering::Release);
             // Ready: the deck drawn again, so the frames held until now go out (main.rs `publish10x4`: none is composed before this) and its pucks' circles go to the GPU (puck.rs `arrow`). Failed: `setup` kept its line, and no deck frame is ever composed.
@@ -280,6 +289,24 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
         }
         seen = b;
     }
+}
+
+/// Whether the display's queue ended because the GPU service did: the kernel's mark on the queue's `DONE` (ferros_gpuq `E_SERVICE`), set at the service's end, restarted or dead. If so the GPU side is given up for a new setup, and the caller's frame is not composed.
+/// Why not the queue opened again, as after a job's own failure: the service that takes the old one's place opens the queue when asked and holds nothing else of the display's, no kernel, no view of the windows or the pucks, no word on the phases, so every job after names a kernel it never loaded (the Pro, 2026-12-10, boot b81: a GPU service restarted alone, "A#0 of A#4 jobs submitted", "the queue opened again: yes", and nothing shown from then on while the map went on taking the owner's taps; owner, 2026-12-11, to the setup run again: "yes").
+/// `STATE` goes back to `NONE` and the GPU thread runs `setup` whole against the new service, then draws the deck again. The setup's calls wait for a service that is being started again, on that thread, with no timer; with no service and none being started they are answered ERR at once (docs/GPU.md "No service, no wait"), the setup fails and the glass is told (`untaken`).
+/// One kept line here, for every caller; the deck's own lines count the frames held and say when the GPU takes one again (`deck_held`, `deck_taken`).
+/// The render thread's alone, and the last thing it does with `c`: once `STATE` says `NONE` the GPU thread may write `CTX`, and this thread reads it again only after `READY`.
+fn service_ended(c: &Ctx) -> bool {
+    if c.q.ended() != ferros_sys::gpu::queue::E_SERVICE {
+        return false;
+    }
+    ferros_sys::console_flash(unsafe { GRANTS }, b"display: the GPU service ended under the display (the kernel's mark on its queue): its GPU side is set up again from the start\n");
+    // As at the display's start: no deck frame taken from this service yet, so a setup that fails now is told on the glass as a first one is (`untaken`).
+    // SAFETY: the render thread's alone, as `deck_held`.
+    unsafe { TAKEN = false };
+    STATE.store(NONE, Ordering::Release);
+    ring();
+    true
 }
 
 /// The block grown to 64 MiB, the kernel's words and the thresholds written into it, the queue opened, the kernel loaded. False with no GPU service (empty slots) or a refusal, said on the console.
@@ -541,7 +568,10 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         ROUND_US.fetch_add(e.round_ticks() * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     }
     if !ok {
-        // A job that did not end done ended the queue (or the service is gone): open again for the next frame, this one on NEON.
+        if service_ended(c) {
+            return false;
+        }
+        // A job that did not end done ended the queue: open again for the next frame, this one on NEON.
         let reopened = c.q.reopen();
         let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
         l.s(b"display: a GPU compose job failed; the queue opened again: ");
@@ -619,7 +649,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     }
     let state = STATE.load(Ordering::Acquire);
     if state != READY {
-        // Its setup failed for good (`gpu_thread` runs it once), or is not yet done: the words apart, since only the first is told on the glass (`untaken`).
+        // Its setup failed for good (`gpu_thread` runs it once a service: at the start, and again when the service ended under the display), or is not yet done: the words apart, since only the first is told on the glass (`untaken`).
         let cause = if state == FAILED { Held::Failed } else { Held::Starting };
         return deck_held(cause, || alloc::format!("{} (state A#{state})", cause.words()));
     }
@@ -719,6 +749,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         }
     }
     if !ok {
+        // The service gone is no fault of a square's: the circles stay the GPU's, and the cause is `Starting`, a setup under way.
+        if service_ended(c) {
+            return deck_held(Held::Starting, || alloc::string::String::from("the GPU service ended and the display's GPU side is being set up again"));
+        }
         let reopened = c.q.reopen();
         if reach {
             ARROWS_FAILED.store(true, Ordering::Release);
@@ -759,7 +793,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
 
 /// The deck's frames in a row the GPU did not take (`deck_held`), and when the first of them was (counter ticks). The render thread's alone.
 static mut HELD: (u64, u64) = (0, 0);
-/// Why the last of them was not taken, and whether the GPU ever took a deck frame for this display's life (`deck_taken`). The render thread's alone.
+/// Why the last of them was not taken, and whether the GPU ever took a deck frame from the service it now has (`deck_taken`; false again when that service ended, `service_ended`). The render thread's alone.
 static mut HELD_WHY: Held = Held::Starting;
 static mut TAKEN: bool = false;
 
@@ -793,8 +827,8 @@ impl Held {
     }
 }
 
-/// The cause to tell the person on the glass (main.rs, the notice): the last deck frame asked was not taken, and the GPU has never taken one for this display's life.
-/// None once a deck frame was ever composed: the glass then holds a real deck frame, and a later refusal keeps its line alone.
+/// The cause to tell the person on the glass (main.rs, the notice): the last deck frame asked was not taken, and the GPU has never taken one from the service it now has (for this display's life, or since that service took an ended one's place: `service_ended`).
+/// None once a deck frame was composed by it: the glass then holds a real deck frame, and a later refusal keeps its line alone.
 /// None while the setup is under way (`Held::Starting`): a start whose attest ends before the GPU is ready would show the notice for the frames until it is, on a GPU that is coming up.
 pub fn untaken() -> Option<Held> {
     // SAFETY: the render thread's alone, as `deck_held`.
@@ -996,7 +1030,9 @@ pub fn check(k: usize, width: usize, height: usize) -> Option<(u64, u64, u32, u3
     let j = c.q.submit(&Job { kernel: c.kernel, groups: (height as u32 * blocks, 1), uniforms: &u[..nu] })?;
     let e = c.q.wait(j);
     if e.status != S_DONE {
-        c.q.reopen();
+        if !service_ended(c) {
+            c.q.reopen();
+        }
         return None;
     }
     // SAFETY: the check's words lie in the block (gpu_layout.rs), the phase's in the phases (main.rs `phase_slice`), both W H u32.
@@ -1249,6 +1285,9 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
         ROUND_US.fetch_add(e.round_ticks() * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     }
     if !ok {
+        if service_ended(c) {
+            return false;
+        }
         let reopened = c.q.reopen();
         let mut l = crate::Log { grants: unsafe { GRANTS }, buf: [0; 256], n: 0 };
         l.s(b"display: a layered GPU compose job failed; the queue opened again: ");
