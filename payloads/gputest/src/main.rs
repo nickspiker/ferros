@@ -1653,59 +1653,102 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     say!(grants, "gputest sampler: four channels, linear: status A#{}; A#{differ} of A#{} values differ from the model, the most by A#{most} of 2^24\n", d.status, 4 << 10);
     ok &= d.status == S_DONE && differ == 0;
 
-    // 6: the four texels' weights at every pair of 2^-8 fractions, measured whole.
-    // On the Pro (2026-12-10) the ramp, which has a fraction along x alone, matched the fractions' exact products to the bit, and the gradient, with a fraction on both axes, differed at 11153 of 16384 places by up to 33257 of 2^24, half a 2^-8 step of a texel's range.
-    // One rule gives those numbers on the host and is now the model (`tex::linear`): the far texel's weight the product rounded to 8 bits, a half up, the other three kept to each fraction's sum; this is that rule seen directly, each weight by itself, beside the rules it was told from.
-    // Place (a, b) is a/256 right of and b/256 below texel (0, 0)'s centre; channel x + 2y of the answer is texel (x, y)'s weight.
-    let d = job(&mut q, k4, 8, 1 << 8, (16, 16), (2048, 2048), 1., tex_handle(0, D_CORNERS, 0, D_LINEAR), Some(srt));
-    let weight = |a: usize, b: usize, c: usize| out(b << 8 | a, c, 4);
-    // The fractions' exact products, in 2^-16.
-    let exact = |a: u32, b: u32| [(256 - a) * (256 - b), a * (256 - b), (256 - a) * b, a * b];
-    // Rules for 8-bit weights, each from the exact products: cut, rounded up at a half, rounded to even at a half, and the model's (the far texel's rounded, the others made to keep each fraction's own sum).
-    let rules: [(&str, fn([u32; 4], u32, u32) -> [u32; 4]); 4] = [
-        ("cut", |p, _, _| p.map(|x| x >> 8)),
-        ("half up", |p, _, _| p.map(|x| (x + 128) >> 8)),
-        ("half to even", |p, _, _| p.map(|x| (x >> 8) + ((x & 255) > 128 || ((x & 255) == 128 && (x >> 8) & 1 == 1)) as u32)),
-        ("the model's", |p, a, b| {
-            let w = (p[3] + 128) >> 8;
-            [256 + w - a - b, a - w, b - w, w]
-        }),
-    ];
-    let (mut not8, mut not16, mut sum_off, mut is_exact) = (0u32, 0u32, 0u32, 0u32);
-    let mut fits = [0u32; 4];
-    for b in 0..256usize {
-        for a in 0..256usize {
-            let w: [f32; 4] = core::array::from_fn(|c| weight(a, b, c));
-            // Each weight to its nearest 2^-16, so a conversion's last bit does not hide the rule; how many are not a whole one to begin with is counted beside.
-            let q = w.map(|v| (v * 65536. + 0.5) as u32);
-            not16 += (0..4).any(|c| w[c] * 65536. != q[c] as f32) as u32;
-            not8 += q.iter().any(|v| v & 255 != 0) as u32;
-            sum_off += (q[0] + q[1] + q[2] + q[3] != 1 << 16) as u32;
-            let p = exact(a as u32, b as u32);
-            is_exact += (q == p) as u32;
-            for (k, (_, rule)) in rules.iter().enumerate() {
-                fits[k] += (q == rule(p, a as u32, b as u32).map(|x| x << 8)) as u32;
-            }
+    // 6: the corners' texture, probed before it is measured with.
+    // On the Pro's second run (2026-12-11) every channel of it read 0 at every place, status done, as a malformed descriptor reads, while the gradient, the ramp and the four-channel texture read right in the same run.
+    // It differed from those three ways at once: its descriptor was index 7 where theirs are 0 to 2, its plane's rows were 16 bytes where theirs are 64 or 128, and its plane 32 bytes in all where theirs are 64 or more.
+    // So one place of it thru each: descriptor 7 or 3, rows of 16 or of 64 bytes, and descriptor 7 over the four-channel texture's own plane, which says whether index 7 reads at all.
+    // The place is 32/256 right of and 64/256 below texel (0, 0)'s centre: the model's weights there are 168, 24, 56 and 8 of 256.
+    let at_corners64 = at_corners + (4 << 10);
+    for t in 0..4usize {
+        for c in 0..4 {
+            w16(at_corners64 + 64 * (t >> 1) + 8 * (t & 1) + 2 * c, if c == t { 65535 } else { 0 });
         }
     }
-    say!(grants, "gputest sampler: the four weights at 2^16 pairs of fractions: status A#{}; A#{not8} have a weight that is no whole 2^-8, A#{not16} one that is no whole 2^-16, A#{sum_off} do not sum to 1; A#{is_exact} are the exact products\n", d.status);
-    say!(grants, "gputest sampler: the weights as 8 bits, pairs that fit: {} A#{}, {} A#{}, {} A#{}, {} A#{}\n", rules[0].0, fits[0], rules[1].0, fits[1], rules[2].0, fits[2], rules[3].0, fits[3]);
-    // A few pairs whole, to the nearest 2^-16, for a rule none of those is.
-    for (a, b) in [(1usize, 1usize), (3, 5), (16, 16), (17, 200), (100, 100), (128, 127), (200, 31), (255, 255)] {
-        let w: [u32; 4] = core::array::from_fn(|c| (weight(a, b, c) * 65536. + 0.5) as u32);
-        let p = exact(a as u32, b as u32);
-        say!(grants, "gputest sampler: fractions A#{a} A#{b}: weights A#{} A#{} A#{} A#{} of 2^16 (the products A#{} A#{} A#{} A#{})\n", w[0], w[1], w[2], w[3], p[0], p[1], p[2], p[3]);
+    let wide = Plane { format: Format::Rgba16, width: 2, height: 2, row_bytes: 64, texels: va(at_corners64) };
+    words(plane_at(5), &wide.words());
+    let corners = |rows64: bool| Texture { plane: va(plane_at(if rows64 { 5 } else { 3 })), ..texture(3) };
+    let probe_at = (2048 + 16 * 32, 2048 + 16 * 64);
+    let want = [168u32, 24, 56, 8];
+    let mut chosen = None;
+    for (name, desc, t) in [
+        ("descriptor A#7, rows of A#16 bytes", D_CORNERS, corners(false)),
+        ("descriptor A#7, rows of A#64 bytes", D_CORNERS, corners(true)),
+        ("descriptor A#3, rows of A#16 bytes", D_BROKEN, corners(false)),
+        ("descriptor A#3, rows of A#64 bytes", D_BROKEN, corners(true)),
+    ] {
+        words(desc_at(desc), &t.words());
+        let d = job(&mut q, k4, 4, 1, (0, 0), probe_at, 1., tex_handle(0, desc, 0, D_LINEAR), Some(srt));
+        let got: [u32; 4] = core::array::from_fn(|c| (out(0, c, 4) * 256. + 0.5) as u32);
+        say!(grants, "gputest sampler: the corners thru {name}: status A#{}; weights A#{} A#{} A#{} A#{} of A#256 (the model's A#168 A#24 A#56 A#8), the first one's bits G#{:08X}\n", d.status, got[0], got[1], got[2], got[3], out(0, 0, 4).to_bits());
+        if got == want && chosen.is_none() {
+            chosen = Some((desc, t));
+        }
     }
-    ok &= d.status == S_DONE && fits[3] == 1 << 16;
-    // The same pairs thru normalized coordinates with repeat: the same weights, or how many pairs differ.
-    let mut plain = alloc::vec![0u32; 4 << 16];
-    for (i, v) in plain.iter_mut().enumerate() {
-        *v = r32(OUT + 4 * i);
+    words(desc_at(D_CORNERS), &texture(2).words());
+    let d = job(&mut q, k4, 4, 1, (0, 0), probe_at, 1., tex_handle(0, D_CORNERS, 0, D_LINEAR), Some(srt));
+    let m = tex::linear(tex::fixed(probe_at.0, false), tex::fixed(probe_at.1, false), (FOUR as i64, FOUR as i64), Wrap::Edge, four);
+    let differ = (0..4).filter(|&c| out(0, c, 4).to_bits() != m[c].to_bits()).count();
+    say!(grants, "gputest sampler: descriptor A#7 over the four-channel texture's plane: status A#{}; A#{differ} of A#4 channels differ from the model, the first one's bits G#{:08X} (the model's G#{:08X})\n", d.status, out(0, 0, 4).to_bits(), m[0].to_bits());
+
+    if let Some((desc, t)) = chosen {
+        words(desc_at(desc), &t.words());
+        // 7: the four texels' weights at every pair of 2^-8 fractions, measured whole, thru the first descriptor that read the probe right.
+        // On the Pro (2026-12-10) the ramp, which has a fraction along x alone, matched the fractions' exact products to the bit, and the gradient, with a fraction on both axes, differed at 11153 of 16384 places by up to 33257 of 2^24, half a 2^-8 step of a texel's range.
+        // One rule gives those numbers on the host and is now the model (`tex::linear`): the far texel's weight the product rounded to 8 bits, a half up, the other three kept to each fraction's sum; this is that rule seen directly, each weight by itself, beside the rules it was told from.
+        // Place (a, b) is a/256 right of and b/256 below texel (0, 0)'s centre; channel x + 2y of the answer is texel (x, y)'s weight.
+        let d = job(&mut q, k4, 8, 1 << 8, (16, 16), (2048, 2048), 1., tex_handle(0, desc, 0, D_LINEAR), Some(srt));
+        let weight = |a: usize, b: usize, c: usize| out(b << 8 | a, c, 4);
+        // The fractions' exact products, in 2^-16.
+        let exact = |a: u32, b: u32| [(256 - a) * (256 - b), a * (256 - b), (256 - a) * b, a * b];
+        // Rules for 8-bit weights, each from the exact products: cut, rounded up at a half, rounded to even at a half, and the model's (the far texel's rounded, the others made to keep each fraction's own sum).
+        let rules: [(&str, fn([u32; 4], u32, u32) -> [u32; 4]); 4] = [
+            ("cut", |p, _, _| p.map(|x| x >> 8)),
+            ("half up", |p, _, _| p.map(|x| (x + 128) >> 8)),
+            ("half to even", |p, _, _| p.map(|x| (x >> 8) + ((x & 255) > 128 || ((x & 255) == 128 && (x >> 8) & 1 == 1)) as u32)),
+            ("the model's", |p, a, b| {
+                let w = (p[3] + 128) >> 8;
+                [256 + w - a - b, a - w, b - w, w]
+            }),
+        ];
+        let (mut not8, mut not16, mut sum_off, mut is_exact) = (0u32, 0u32, 0u32, 0u32);
+        let mut fits = [0u32; 4];
+        for b in 0..256usize {
+            for a in 0..256usize {
+                let w: [f32; 4] = core::array::from_fn(|c| weight(a, b, c));
+                // Each weight to its nearest 2^-16, so a conversion's last bit does not hide the rule; how many are not a whole one to begin with is counted beside.
+                let q = w.map(|v| (v * 65536. + 0.5) as u32);
+                not16 += (0..4).any(|c| w[c] * 65536. != q[c] as f32) as u32;
+                not8 += q.iter().any(|v| v & 255 != 0) as u32;
+                sum_off += (q[0] + q[1] + q[2] + q[3] != 1 << 16) as u32;
+                let p = exact(a as u32, b as u32);
+                is_exact += (q == p) as u32;
+                for (k, (_, rule)) in rules.iter().enumerate() {
+                    fits[k] += (q == rule(p, a as u32, b as u32).map(|x| x << 8)) as u32;
+                }
+            }
+        }
+        say!(grants, "gputest sampler: the four weights at 2^16 pairs of fractions: status A#{}, GPU A#{} us; A#{not8} have a weight that is no whole 2^-8, A#{not16} one that is no whole 2^-16, A#{sum_off} do not sum to 1; A#{is_exact} are the exact products\n", d.status, d.gpu_ticks().map_or(0, us));
+        say!(grants, "gputest sampler: the weights as 8 bits, pairs that fit: {} A#{}, {} A#{}, {} A#{}, {} A#{}\n", rules[0].0, fits[0], rules[1].0, fits[1], rules[2].0, fits[2], rules[3].0, fits[3]);
+        // A few pairs whole, to the nearest 2^-16, for a rule none of those is.
+        for (a, b) in [(1usize, 1usize), (3, 5), (16, 16), (17, 200), (100, 100), (128, 127), (200, 31), (255, 255)] {
+            let w: [u32; 4] = core::array::from_fn(|c| (weight(a, b, c) * 65536. + 0.5) as u32);
+            let p = exact(a as u32, b as u32);
+            say!(grants, "gputest sampler: fractions A#{a} A#{b}: weights A#{} A#{} A#{} A#{} of 2^16 (the products A#{} A#{} A#{} A#{})\n", w[0], w[1], w[2], w[3], p[0], p[1], p[2], p[3]);
+        }
+        ok &= d.status == S_DONE && fits[3] == 1 << 16;
+        // The same pairs thru normalized coordinates with repeat: the same weights, or how many pairs differ.
+        let mut plain = alloc::vec![0u32; 4 << 16];
+        for (i, v) in plain.iter_mut().enumerate() {
+            *v = r32(OUT + 4 * i);
+        }
+        let d = job(&mut q, k4, 8, 1 << 8, (16, 16), (2048, 2048), 2., tex_handle(0, desc, 0, D_REPEAT), Some(srt));
+        let differ = (0..1usize << 16).filter(|&g| (0..4).any(|c| r32(OUT + 16 * g + 4 * c) != plain[4 * g + c])).count();
+        say!(grants, "gputest sampler: the same pairs in normalized coordinates with repeat: status A#{}, A#{differ} of A#{} pairs have other weights than in texels\n", d.status, 1 << 16);
+        ok &= d.status == S_DONE && differ == 0;
+    } else {
+        say!(grants, "gputest sampler: the corners' texture read right thru none of the four: the weights are not measured\n");
+        ok = false;
     }
-    let d = job(&mut q, k4, 8, 1 << 8, (16, 16), (2048, 2048), 2., tex_handle(0, D_CORNERS, 0, D_REPEAT), Some(srt));
-    let differ = (0..1usize << 16).filter(|&g| (0..4).any(|c| r32(OUT + 16 * g + 4 * c) != plain[4 * g + c])).count();
-    say!(grants, "gputest sampler: the same pairs in normalized coordinates with repeat: status A#{}, A#{differ} of A#{} pairs have other weights than in texels\n", d.status, 1 << 16);
-    ok &= d.status == S_DONE && differ == 0;
 
     // After a job that may have ended the queue: the queue opened again if it ended, and the empty kernel's status.
     let after = |q: &mut Queue| -> (u64, bool, u64) {

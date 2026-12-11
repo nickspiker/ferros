@@ -120,6 +120,7 @@ pub fn nearest(fx: i64, fy: i64, size: (i64, i64), wrap: Wrap, texel: impl Fn(i6
 /// The weights are the Pro's (Mali-G715, 2026-12-10), not the two fractions' products: the far texel's is the product of the fractions rounded to 8 bits, a half up, and the other three are what keeps each fraction's own sum (the two right texels' weights sum to `a`, the two lower ones' to `b`).
 /// How that was found: gputest's input 17 put a 64 by 64 gradient thru the Pro's sampler at 2^14 places and counted against exact products 11153 places apart, the most by 33257 of 2^24, the first at 388 (15639, 34761 and 1 with repeat in normalized coordinates); of the rules tried on the host this one alone gives those six numbers (tests/tex.rs `the_weights_are_the_pros`; rounding the product to even gives 34762 for the fifth).
 /// With one fraction 0 the weights are the other's 8 bits themselves, which is why a ramp along one axis could not show it.
+/// Run again on the Pro with this rule (2026-12-11, forge 697e94a9), the gradient's 2^14 places were this function's to the bit, with edge in texels and with repeat in normalized coordinates.
 pub fn linear(fx: i64, fy: i64, size: (i64, i64), wrap: Wrap, texel: impl Fn(i64, i64) -> [u16; 4]) -> [f32; 4] {
     let (fx, fy) = (fx - 128, fy - 128);
     let (x, y, a, b) = (fx >> 8, fy >> 8, (fx & 255) as u64, (fy & 255) as u64);
