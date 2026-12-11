@@ -15,7 +15,7 @@
 //! - **Words** are English for now (the display's clock corner writes its three-letter days and months in English in every language, 2026-11-10); the names move into ferros_lang's catalog when it has them.
 //! - **Events** come later (the identity space); this face is the frame they go on.
 //!
-//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and moves the view with its horizontal part, 2^MONTH_LOG2 days per hole width, both at once; a drag on the dates moves them as the paper under the finger: its radial part slides the days in and out a week per band without turning the face (outward later; `Chart::slide`; owner: "now the in/out spins very fast … Should move the days in and out and then snap to the week"), its turn about the centre turns the spiral a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_slide`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth", then "Week snap is good, day snap is unwanted"): the turn stays where the finger left it, the slide settles to whole weeks (then folded into the shift: a whole turn of the spiral is the same picture as a band of slide), the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
+//! The gestures (owner, 2026-12-09: "a tap on the center circle does something, a drag from the center circle does something, a drag left-right-up-down outside moves the time in view"; "Dragging up from center zooms in, dragging down from center zooms out"; then, on the dates, "in/out-week, left/right-day"; `in_hole`, `hole_drag`, `date_drag`, read by the puck): a tap on the hole brings the view back to now with the span kept; a drag from the hole zooms with its vertical part (up in, down out: the weeks on the face halve or double per hole radius) and slides the days in or out with its horizontal part, the weeks on the face per hole width, the face not turning (owner, 2026-12-10: "swipe left/right amount of time movement should be smooth and be scaled based on the number of spirals"), both at once; a drag on the dates moves them as the paper under the finger: its radial part slides the days in and out a week per band without turning the face (outward later; `Chart::slide`; owner: "now the in/out spins very fast … Should move the days in and out and then snap to the week"), its turn about the centre turns the spiral a day per wedge (clockwise later). The view follows the finger smoothly and settles once it lifts (`snap_slide`, `snap_turns`, `settle`; owner: "it snaps to the week/bottom or whatever but during the drag ideally it's smooth", then "Week snap is good, day snap is unwanted"): the turn stays where the finger left it, the slide settles to whole weeks (then folded into the shift: a whole turn of the spiral is the same picture as a band of slide), the span to whole weeks, the remaining distance halving at each shown frame. The names' ring is the dates' for a drag; taps on the wedges are kept for picking a day once events exist.
 //!
 //! Two layers (owner, 2026-12-10, on a drag's frames at 23 to 28 ms with eight cores painting every pixel: "Or we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines"). The **ink** (`ink`) is what this crate draws into the square: the lettering, the marks, a month's and a year's thicker rays. The **fill** (`fill`, ferros_puck::fill `WeekSpiral`) is everything under it, as numbers: the seven rays, the spiral's line, the two circles and the grounds, which the display's GPU works out at every pixel of every frame it shows, so a view that moves costs this side the ink alone (1.3 to 1.6 ms for a 1344-pixel face on the host, where the whole face was 37). `paint` is both on the CPU, for a display that takes no fill and for the host's pictures.
 //!
@@ -54,8 +54,8 @@ pub const TURNS_FIRST: f32 = (1 << 2) as f32;
 const HOLE_LOG2: i32 = 2;
 /// The hole's radius in Q14 of the circle's radius, the frame taps and drag points come in.
 pub const HOLE_Q14: i64 = (1 << 14) >> HOLE_LOG2;
-/// What a hole's width of horizontal drag from the hole moves the view: 2^5 days, about a month.
-const MONTH_LOG2: i32 = 5;
+/// What a hole's width of horizontal drag from the hole slides the days, in spans (the weeks on the face): 2^0, the whole face once.
+const SWIPE_SPANS_LOG2: i32 = 0;
 /// A wedge: a seventh of a turn.
 const WEDGE: f32 = core::f32::consts::TAU / 7.;
 /// The margin round the names' ring, each side: 2^-5 of the radius.
@@ -132,8 +132,8 @@ fn arc(glyphs: &mut Glyphs, s: &str, size: f32, rho: f32, theta: f32, r: f32, (t
     }
 }
 
-/// The lines' opacities: a day's ray at 2^-2, a month's at 2^-1, a year's at 1; the spiral's line and the two circles a day's.
-const DAY_ALPHA_LOG2: i32 = 2;
+/// The lines' opacities: a day's ray at 2^-1 (owner, 2026-12-10, on the fill's lines at 2^-2 on the Pro: "1 stop brighter on the line", "spiral line and week lines"), a month's at 2^-1 and twice as wide, a year's at 1; the spiral's line and the two circles a day's.
+const DAY_ALPHA_LOG2: i32 = 1;
 const MONTH_ALPHA_LOG2: i32 = 1;
 /// The half width of the lines the fill draws (the seven rays, the spiral's line, the hole's edge and the rim), glass pixels: 2^0, a peak whole on the line and nothing a pixel from it (owner, 2026-12-10: "this is strictly the aligned spiral that's 1px").
 const LINE_HALF_LOG2: i32 = 0;
@@ -244,10 +244,11 @@ pub fn in_hole(x: i16, y: i16) -> bool {
     (x as i64).pow(2) + (y as i64).pow(2) < HOLE_Q14 * HOLE_Q14
 }
 
-/// A drag step from the hole, (dx, dy) in Q14 of the radius with y down: the days it moves the view (the paper dragged right carries the past under the mark, so right is earlier, 2^MONTH_LOG2 days per hole width) and the factor on the weeks shown (down zooms out: double per hole radius; up halves).
-pub fn hole_drag(dx: i16, dy: i16) -> (f64, f32) {
-    let days = -(dx as f64) / (2 * HOLE_Q14) as f64 * (1 << MONTH_LOG2) as f64;
-    (days, exp2f(dy as f32 / HOLE_Q14 as f32))
+/// A drag step from the hole, (dx, dy) in Q14 of the radius with y down, at `turns` weeks on the face: the weeks it slides the days in or out (`Chart::slide`; the paper dragged right carries the past under the mark, so right is earlier) and the factor on the weeks shown (down zooms out: double per hole radius; up halves).
+/// The slide is the weeks on the face per hole width (owner, 2026-12-10: "swipe left/right amount of time movement should be smooth and be scaled based on the number of spirals"): a pixel of the finger moves the bands the same distance at every span, a little over a pixel (the rim less the hole, over the hole's width), where the 2^5 days a hole width it moved before, as shift, turned the Pro's 1344-pixel face 5° a pixel of the finger at every span.
+pub fn hole_drag(dx: i16, dy: i16, turns: f64) -> (f64, f32) {
+    let weeks = -(dx as f64) / (2 * HOLE_Q14) as f64 * turns * (1 << SWIPE_SPANS_LOG2) as f64;
+    (weeks, exp2f(dy as f32 / HOLE_Q14 as f32))
 }
 
 /// A turn's band, radially, in Q14 of the radius, at `turns` weeks on the face: the rim (the radius less the names' ring and its margins, the same share at every size) less the hole, over the turns.
@@ -267,6 +268,13 @@ pub fn date_drag(from: (i16, i16), to: (i16, i16), turns: f64) -> (f64, f64) {
 /// Where a drag's in and out settles (owner, 2026-12-09: "Should move the days in and out and then snap to the week"): the nearest whole week of slide, the same picture as that many weeks of shift, into which the caller folds it once landed.
 pub fn snap_slide(weeks: f64) -> f64 {
     libm::round(weeks) * WEEK
+}
+
+/// A view's whole weeks of shift moved into its slide: the same picture (a week of shift is a turn of the face and a band inward, a week of slide the band alone, `a_whole_week_of_slide_is_a_week_of_shift`), with half a week of shift at most left.
+/// For a settle that travels weeks, the hole's tap back to now (owner, 2026-12-10: "Tap to goto today is a bit ... crazy tho?"): as shift, every week it travelled turned the face once, and with the distance halved a frame the first frame from ten weeks out turned it five times; as slide the days run in or out along their rays, and the face turns by what is left, half a turn at most.
+pub fn weeks_as_slide(shift: f64, slide: f64) -> (f64, f64) {
+    let w = libm::round(shift / WEEK) * WEEK;
+    (shift - w, slide + w)
 }
 
 /// The span a zoom settles to: whole weeks, so the hole sits on a spiral line; a span under a week has no geometry (a turn thicker than the rim to the hole), so the nearest whole is at least one.
@@ -543,6 +551,21 @@ mod tests {
         assert_eq!(snap_slide(-0.7), -WEEK);
         assert_eq!(snap_turns(3.4), 3.);
         assert_eq!(snap_turns(0.2), 1.);
+    }
+
+    #[test]
+    fn a_shifts_weeks_go_into_the_slide_and_the_picture_stays() {
+        for (shift, slide) in [(23.4 * DAY, 0.), (-71. * DAY, 0.3 * WEEK), (3.4 * DAY, 0.), (-3.6 * DAY, -2. * WEEK), (364. * DAY, 0.)] {
+            let (s, l) = weeks_as_slide(shift, slide);
+            assert!(s.abs() <= WEEK / 2. && ((shift + slide) - (s + l)).abs() < 1e-6, "{shift} {slide}: {s} {l}");
+            let (a, b) = (Spiral::new(1.8e9 + shift, -28800, 650, 4., slide), Spiral::new(1.8e9 + s, -28800, 650, 4., l));
+            for (rho, theta) in [(200f32, 0.3f32), (150., 2.9), (260., 5.5), (100., 1.)] {
+                let (ta, pa) = a.at(rho, theta).unwrap();
+                let (tb, pb) = b.at(rho, theta).unwrap();
+                // A year of slide is 52 bands on an f32 radius: the time is within seconds, not one.
+                assert!((ta - tb).abs() < 8. && (pa - pb).abs() < 2e-3, "{shift} {slide} at {rho} {theta}: {ta} {pa} against {tb} {pb}");
+            }
+        }
     }
 
     #[test]
