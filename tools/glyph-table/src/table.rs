@@ -188,3 +188,22 @@ pub fn sample(page: &[u16], rows: usize, u: f32, v: f32) -> f32 {
     sum as f32 / 256.
 }
 
+
+/// The page as it ships (owner, 2026-12-11: "if we ship and do the diff from previous px for our maps, the ROM should compress that itself well, then we just put the uncompressed cropped glyphs on disk during install"): each texel less the one before it in reading order, the first less 0.
+/// WHY the wrapping subtract: the difference is taken modulo 2^16 so that `whole`'s wrapping sum gives every texel back exactly; a distance field steps a little from texel to texel, so most differences are small numbers either side of 0.
+pub fn differences(page: &[u16]) -> Vec<u16> {
+    let mut before = 0u16;
+    page.iter().map(|&t| t.wrapping_sub(core::mem::replace(&mut before, t))).collect()
+}
+
+/// The page back from its differences: the running sum modulo 2^16, what an install does once before the page goes to disk.
+pub fn whole(differences: &[u16]) -> Vec<u16> {
+    let mut t = 0u16;
+    differences
+        .iter()
+        .map(|&d| {
+            t = t.wrapping_add(d);
+            t
+        })
+        .collect()
+}

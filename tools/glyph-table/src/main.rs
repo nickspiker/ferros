@@ -6,12 +6,12 @@
 //! - **The page**: the boxes on shelves across `PAGE_W` texels, as many rows as they need. A row is `PAGE_W` texels of 2 bytes, a multiple of 64 bytes, which the Pro's texture unit needs of a plane (docs/GPU.md "The sampler", run 4).
 //! - **The file** is one VSF: the table's numbers, the page as a tensor of u16, a section a glyph.
 //!
-//! `glyph-table <face.ttf> <name> --out <table.vsf>` writes it. `--check <px>` renders a line from the table at that size, read as the Pro's sampler reads (its 8-bit weights), beside the outlines' own coverage, says how far apart they are, and with `--picture <file>` leaves both as raw 8-bit rows to look at.
+//! `glyph-table <face.ttf> <name> --out <table.vsf>` writes it as it ships, the page as each texel's difference from the one before (owner: "if we ship and do the diff from previous px for our maps, the ROM should compress that itself well"); `--raw` writes the page itself, as it lies on a device after an install. `--check <px>` renders a line from the table at that size, read as the Pro's sampler reads (its 8-bit weights), beside the outlines' own coverage, says how far apart they are, and with `--picture <file>` leaves both as raw 8-bit rows to look at.
 
 mod table;
 use swash::scale::ScaleContext;
 use swash::FontRef;
-use table::{build, chords, distance, sample, EM, PAGE_W, SPAN};
+use table::{build, chords, differences, distance, sample, whole, EM, PAGE_W, SPAN};
 use vsf::types::Tensor;
 use vsf::vsf_builder::VsfBuilder;
 use vsf::{VsfSection, VsfType};
@@ -23,11 +23,12 @@ fn die(m: impl std::fmt::Display) -> ! {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let (mut pos, mut out, mut check, mut picture, mut words) = (Vec::new(), None, None, None, String::from("Hamburgefonstiv 0123456789 @#&"));
+    let (mut pos, mut out, mut raw, mut check, mut picture, mut words) = (Vec::new(), None, false, None, None, String::from("Hamburgefonstiv 0123456789 @#&"));
     let mut i = 0;
     while i < a.len() {
         let v = || a.get(i + 1).cloned().unwrap_or_else(|| die(format!("{} wants a value", a[i])));
         match a[i].as_str() {
+            "--raw" => raw = true,
             "--out" => (out, i) = (Some(v()), i + 1),
             "--check" => (check, i) = (Some(v().parse::<f32>().unwrap_or_else(|e| die(e))), i + 1),
             "--picture" => (picture, i) = (Some(v()), i + 1),
@@ -36,7 +37,7 @@ fn main() {
         }
         i += 1;
     }
-    let [ttf, name] = pos.as_slice() else { die("usage: glyph-table <face.ttf> <name> [--out <table.vsf>] [--check <px> [--words <text>] [--picture <file>]]") };
+    let [ttf, name] = pos.as_slice() else { die("usage: glyph-table <face.ttf> <name> [--out <table.vsf> [--raw]] [--check <px> [--words <text>] [--picture <file>]]") };
     let bytes = std::fs::read(ttf).unwrap_or_else(|e| die(format!("{ttf}: {e}")));
     let font = FontRef::from_index(&bytes, 0).unwrap_or_else(|| die("not a face"));
     let (glyphs, page, rows) = build(font);
@@ -50,7 +51,16 @@ fn main() {
         t.add_field("em", VsfType::u(EM, false));
         t.add_field("span", VsfType::u(SPAN, false));
         t.add_field_multi("line", vec![VsfType::i((m.ascent * 64.).round() as isize), VsfType::i((m.descent * 64.).round() as isize)]);
-        t.add_field("page", VsfType::t_u4(Tensor { shape: vec![rows, PAGE_W], data: page.clone() }));
+        // The page as it ships is its differences (`page_differences`); `--raw` writes the page itself (`page`), as it lies on a device after an install. The field's name says which.
+        if raw {
+            t.add_field("page", VsfType::t_u4(Tensor { shape: vec![rows, PAGE_W], data: page.clone() }));
+        } else {
+            let d = differences(&page);
+            if whole(&d) != page {
+                die("the differences do not sum back to the page");
+            }
+            t.add_field("page_differences", VsfType::t_u4(Tensor { shape: vec![rows, PAGE_W], data: d }));
+        }
         let mut b = VsfBuilder::new().provenance_only().add_section_direct(t);
         for g in &glyphs {
             let mut s = VsfSection::new("glyph");
