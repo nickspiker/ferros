@@ -643,6 +643,9 @@ pub fn flip_stats() -> (u64, u64, u64, u64) {
     (FLIP_JOBS.swap(0, Ordering::Relaxed), FLIP_GPU_US.swap(0, Ordering::Relaxed), FLIP_PX.swap(0, Ordering::Relaxed), FLIP_CPU_US.swap(0, Ordering::Relaxed))
 }
 
+/// Whether a deck frame has been composed since the display started (`deck`'s line for the first).
+static DECK_FIRST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32), input: Option<(usize, i32, i32)>, only: Option<(i32, i32, i32)>) -> bool {
     if !ON.load(Ordering::Acquire) {
         return deck_held(Held::Off, || alloc::string::String::from(Held::Off.words()));
@@ -787,6 +790,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             }
             alloc::format!("{} ({why}) over A#{} by A#{} pixels of A#{} phases; the queue opened again: {}{circles}", Held::Job.words(), r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), if reopened { "yes" } else { "no" })
         });
+    }
+    deck_taken();
+    // The first deck frame the GPU composed since the display started, said once: the console's own time beside it is when the deck first had pixels in a phase (measuring the boot, owner 2026-12-11: "We're way over 1s from boot to deck"). The layer shows that phase at its next flip.
+    if !DECK_FIRST.swap(true, Ordering::Relaxed) {
+        ferros_sys::console(unsafe { crate::PANIC_GRANTS }, alloc::format!("display: the deck's first frame composed on the GPU: A#{} by A#{} pixels into A#{} phases, A#{} us from the call\n", r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), ferros_sys::us_since(t0)).as_bytes());
     }
     deck_taken();
     DECK_JOBS.fetch_add(nj as u64, Ordering::Relaxed);

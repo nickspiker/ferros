@@ -501,6 +501,47 @@ pub fn is_arrow(j: usize) -> bool {
     unsafe { ARROWS[j] }.is_some()
 }
 
+/// The last circle said to be left out of a deck job (`left_out`): (puck, why, generation, resizes), so each is said once, not once a job.
+static mut LEFT_OUT_SAID: (usize, u8, u8, u16) = (usize::MAX, 0, 0, 0);
+
+/// Puck j's circle is the GPU's (`ARROWS`), and this deck job's table leaves it out because its newest square may not be read now: said on the console with which of `readable`'s conditions failed, once for each change of it. Measuring (owner, 2026-12-11: "the deck items still dissapear every few frames after a movement stops"): such a job shows nothing of the circle, the canvas holding none of it, until the deck is drawn again.
+fn left_out(j: usize) {
+    let id = unsafe { &*(&raw const BOUND) }[j];
+    let es = lock();
+    let e = es.iter().find(|e| e.id == id && id != [0; 64]).map(|e| (e.cur, e.bytes));
+    unlock();
+    let (why, sq) = match e {
+        None => (0, None),
+        Some((None, _)) => (1, None),
+        Some((Some(sq), bytes)) => (
+            if !live(&sq) {
+                2
+            } else if sq.off as u64 + sq.d as u64 * sq.d as u64 * 8 > bytes {
+                3
+            } else if !crate::gpu::puck_named(sq.slot as usize, sq.generation) {
+                4
+            } else if !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes) {
+                5
+            } else {
+                6
+            },
+            Some(sq),
+        ),
+    };
+    let said = (j, why, sq.map_or(0, |q| q.generation), sq.map_or(0, |q| q.resizes));
+    if unsafe { LEFT_OUT_SAID } == said {
+        return;
+    }
+    unsafe { LEFT_OUT_SAID = said };
+    let words = ["its puck has no entry", "its puck has handed over no square", "its square's slot has a new owner (the generation moved on)", "its square lies past what its slot holds", "its square's slot is not named in the GPU's view under this generation", "its square was handed over since the stamp the GPU's tables were made from", "its square lies past the frames the GPU's tables map"];
+    let mut line = alloc::format!("display: puck A#{j}'s circle left out of a deck job: {}", words[why as usize]);
+    if let Some(q) = sq {
+        let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" (slot A#{}, generation A#{}, resizes A#{}, side A#{}, needs A#{} frames, A#{} mapped)", q.slot, q.generation, q.resizes, q.d, frames(&q), crate::gpu::puck_mapped(q.slot as usize)));
+    }
+    line.push('\n');
+    ferros_sys::console(unsafe { super::PANIC_GRANTS }, line.as_bytes());
+}
+
 /// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
 pub fn table(out: &mut [u32]) -> usize {
     use crate::gpu_layout::{item as e, FILLS_WORD, FILL_WORDS, ITEM_WORDS};
@@ -518,6 +559,7 @@ pub fn table(out: &mut [u32]) -> usize {
     for &(_, j) in &order[..n] {
         let a = unsafe { ARROWS[j] }.unwrap();
         let Some(sq) = readable(j, true) else {
+            left_out(j);
             redraw();
             continue;
         };
