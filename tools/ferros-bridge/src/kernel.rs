@@ -217,7 +217,9 @@ async fn send_and_store(link: &usb::UsbLink, flat: &[u8], signature: &[u8; 64], 
     }
     // Send: RELOAD's Write stages the image and holds it to its hash; the answer is the bytes staged.
     let sent = std::time::Instant::now();
-    match pt_send(link, &build_cmd(caps::RELOAD, ferros_cable::Op::Write, flat)).await {
+    // The image goes without the zeros it ends in (the bss), which the device writes again from the length the Exec carries: the whole image is more than one command carries.
+    let body = &flat[..flat.len() - flat.iter().rev().take_while(|&&b| b == 0).count()];
+    match pt_send(link, &build_cmd(caps::RELOAD, ferros_cable::Op::Write, body)).await {
         Ok(complete) if complete.success => {}
         Ok(_) => fail("the device refused the image".into()),
         Err(e) => fail(format!("the image was not sent: {e}")),
@@ -228,15 +230,16 @@ async fn send_and_store(link: &usb::UsbLink, flat: &[u8], signature: &[u8; 64], 
         Ok(Err(e)) => fail(format!("no staged size: {e}")),
         Err(_) => fail("no staged size in A#15 s".into()),
     };
-    if staged != flat.len() {
-        fail(format!("the device staged A#{staged} of A#{} bytes (0: the image does not fit its slot, or failed its read back)", flat.len()));
+    if staged != body.len() {
+        fail(format!("the device staged A#{staged} of A#{} bytes (0: the image does not fit its slot, or failed its read back)", body.len()));
     }
-    eprintln!("sent and staged in A#{} ms", sent.elapsed().as_millis());
+    eprintln!("sent and staged A#{} of the image's A#{} bytes (the rest zeros) in A#{} ms", body.len(), flat.len(), sent.elapsed().as_millis());
 
     // Store: the Exec carries the signature and the signer; the device checks, then writes its vault.
-    let mut params = Vec::with_capacity(96);
+    let mut params = Vec::with_capacity(104);
     params.extend_from_slice(signature);
     params.extend_from_slice(signer);
+    params.extend_from_slice(&(flat.len() as u64).to_le_bytes());
     let asked = std::time::Instant::now();
     if let Err(e) = pt_send(link, &build_cmd(caps::KERNEL, ferros_cable::Op::Exec, &params)).await {
         fail(format!("the install was not sent: {e}"));

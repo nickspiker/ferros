@@ -6850,7 +6850,7 @@ pub fn run(mut b: Boot) -> ! {
                 #[cfg(all(not(ferros_production), not(shim_handoff)))]
                 {
                 // A kernel update as a vault write (docs/ONE-VAULT.md decision 9; onevault.rs `install`, `status`). Answers [status][words]: 0 done, 2 refused, 3 a request not as below.
-                // Exec [signature 64][signer 32]: the flat image RELOAD's Write staged in the slot, which that Write held to its hash, installed into the one vault. Nothing here jumps anywhere: the seed starts the kernel at the next start.
+                // Exec [signature 64][signer 32][the flat image's length 8]: the image RELOAD's Write staged in the slot, which that Write held to its hash, with the zeros it ends in written after it up to that length, installed into the one vault. Nothing here jumps anywhere: the seed starts the kernel at the next start.
                 // Read: the kernels the vault places; the first answer is the host's proof a development kernel waits for (onevault.rs `host_proved`).
                 // Read [1]: whether a restart asked for now is a jump to the seed onto this vault (onevault.rs `restart_words`), for the host's `reload` to ask before it changes anything; it is no proof.
                 // Its yes is status 1 and its no 2: a kernel from before this answers any Read with the kernels and 0, which the host then reads as neither.
@@ -6870,15 +6870,28 @@ pub fn run(mut b: Boot) -> ! {
                 } else if cmd.op == ferros_cable::Op::Read {
                     let (ok, words) = crate::onevault::status(&mut store);
                     (if ok { 0u8 } else { 2 }, words)
-                } else if cmd.params.len() != 96 {
-                    (3, alloc::string::String::from("kernel: Exec takes [signature 64][signer 32]"))
+                } else if cmd.params.len() != 104 {
+                    (3, alloc::string::String::from("kernel: Exec takes [signature 64][signer 32][the flat image's length 8]"))
                 } else if !(reload_ok && reload_size > 0) {
                     (2, alloc::string::String::from("kernel: no image is staged: send it first (RELOAD's Write), then this"))
+                } else if (u64::from_le_bytes(cmd.params[96..104].try_into().unwrap()) as usize) < reload_size {
+                    // WHY the test: the length is the host's, and one shorter than what was staged names no image (the subtraction below would wrap).
+                    (2, alloc::format!("kernel: the flat image's length A#{} is less than the A#{} bytes staged", u64::from_le_bytes(cmd.params[96..104].try_into().unwrap()), reload_size))
                 } else {
-                    // SAFETY: RELOAD's Write copied `reload_size` bytes to the slot and read them back against the source's hash; nothing has written the slot since (a later Write of either kind clears `reload_ok`).
-                    let flat = unsafe { core::slice::from_raw_parts(b.stage as *const u8, reload_size) };
-                    let (ok, words) = crate::onevault::install(&mut store, flat, cmd.params[..64].try_into().unwrap(), cmd.params[64..].try_into().unwrap());
-                    (if ok { 0 } else { 2 }, words)
+                    // The host sends the image without the zeros it ends in (the bss) and says the whole length: measured 2026-12-11, a flat image of 6753672 bytes, 4263304 of them bss, against the 6 MiB one command carries and a staging slot of 5767168 bytes.
+                    // So the image the seed will load is built here on the heap, the staged bytes then the zeros, and hashed and stored from there.
+                    let total = u64::from_le_bytes(cmd.params[96..104].try_into().unwrap()) as usize;
+                    let mut flat: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    // WHY `try_reserve_exact`: the length is the host's and the heap is what it is; a length the heap cannot hold is refused in words, where a plain reserve would end the kernel.
+                    if flat.try_reserve_exact(total).is_err() {
+                        (2, alloc::format!("kernel: no room on the kernel's heap for a flat image of A#{total} bytes"))
+                    } else {
+                        // SAFETY: RELOAD's Write copied `reload_size` bytes to the slot and read them back against the source's hash; nothing has written the slot since (a later Write of either kind clears `reload_ok`).
+                        flat.extend_from_slice(unsafe { core::slice::from_raw_parts(b.stage as *const u8, reload_size) });
+                        flat.resize(total, 0);
+                        let (ok, words) = crate::onevault::install(&mut store, &flat, cmd.params[..64].try_into().unwrap(), cmd.params[64..96].try_into().unwrap());
+                        (if ok { 0 } else { 2 }, words)
+                    }
                 };
                 let mut resp = alloc::vec![status];
                 resp.extend_from_slice(words.as_bytes());
