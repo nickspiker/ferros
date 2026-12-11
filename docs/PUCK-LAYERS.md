@@ -98,6 +98,18 @@ The reads are the one place a branch could pay:
 - **Written** by the render thread at the top of its pass, where it takes squares today (puck.rs `due`). No job is in flight then, because every deck job is waited for, so no job ever reads half an arrow. **Read** by the deck's kernel.
 - **The answer** to the SHOW comes when the display takes the square, as now: from then on the other buffer is the puck's to write again.
 
+### The sampler: a resampled square read where it lies (2026-12-11)
+
+Owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed so we can throw the deck items around and not worry about the buffer?" Built on the host, not run on a device.
+
+- **The square's rows are padded.** A square `d` a side lies in its slot with its rows `ferros_puck::row(d)` pixels apart: `d` up to the next multiple of 8, a multiple of 64 bytes, which is what the Pro's texture unit needs of a plane (docs/GPU.md, gputest's input 17, run 6: a square 1347 a side with rows of 1352 read to the bit, the padding never read). The puck draws its `d` by `d` face as before and the runtime spreads the rows (`rt::show_filled`; basecalc does the same in its own writer). The pixels past `d` in a row are nothing and nobody reads them.
+- **A new SHOW.** `call::SHOW` is code 3. Code 2 (rows `d` apart) is refused, so a puck built before this shows its name and no sheared square. Every puck is built and stowed again with the display.
+- **A texture an item.** In the display's block after the arrow table (gpu_layout.rs `TEX_TABLE_AT`): a resource table of one entry, one sampler (linear, in texels, held at the edge), and for each item a texture descriptor and a plane whose texels are the square itself in the GPU's view of the pucks' slots. gpu.rs `deck` writes them from the arrow table before each job, so they point at whatever square the table names: the newest the GPU may read, which `puck::due` already holds at the last good one while a grown slot is not yet named.
+- **The kernel** (gpu_deck.rs `item`): one to one is still a load, the pixel to the bit, now at the padded stride. Resampled is one `ssa::sample4` (valhall: one texture instruction for the four channels, the handle a value, item i's texture) at the Q16 place plus half a texel, each channel back to 16 bits rounded. It takes the place of eight loads, eight selects and the weights by hand. DI is 804 words (905 before), DF 1125 (1231), the peak 53 and 54 registers.
+- **What changes on the glass.** A place past the square's side reads the side's own pixel, where the loads read nothing: at a turned or scaled circle's rim the ring now fades the square's own edge colour, not a darker one. The filter's weights are the sampler's 8 bits rounded to nearest, where the loads floored them.
+- **Checked on the host**: tools/compose-check's deck runs, the reference reading each square as valhall's `tex::linear` does, padding filled with noise. 10 and 9 of the owed words are one 8-bit code from the reference (0 and 6 before; not traced further, the bar is one code), none written outside a rect or a flip's circle.
+- **Not known until a device runs it**: a texture instruction inside the items' walk and its conditional block (gputest's were straight line), and a plane whose texels lie in the pucks' window, not the client's own block (run 6's square was in the block).
+
 ### A GPU job still reading the old front
 
 - **Today's order is safe with two buffers.** After the answer, the puck may write the square before the arrow's new target. Its last reader was a job of the previous pass, and the display waits every job before the next pass begins.

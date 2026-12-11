@@ -14,7 +14,7 @@ const SQUARE: u64 = 3;
 const PUCK: u64 = 7;
 /// The calls (ferros_puck `call`).
 const WATCH: u8 = 1;
-const SHOW: u8 = 2;
+const SHOW: u8 = 3;
 const OK: u8 = 0;
 const TAPS: usize = 1 << 3;
 /// The most pixels a side of a square has (ferros_puck `SIDE_MAX`).
@@ -175,7 +175,9 @@ pub fn main() {
         }
         dirty = false;
         drawn_d = d;
-        let bytes = (d * d * 8) as u64;
+        // The square's rows a multiple of 8 pixels apart in the slot (ferros_puck `row`, `call::SHOW`: the GPU's sampler reads the square where it lies, and its rows must be a multiple of 64 bytes).
+        let row = (d + 7) & !7;
+        let bytes = (row * d * 8) as u64;
         let off = next_offset(shown, bytes);
         if off + bytes > held {
             match sys::puck_size(SQUARE, off + bytes) {
@@ -187,7 +189,7 @@ pub fn main() {
             }
         }
         // SAFETY: [base + off, base + off + bytes) lies inside the frames this puck's slot holds (`held`, the kernel's answer), which nothing else writes; the display reads only the square it was last handed, which `next_offset` keeps clear of.
-        let px = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u64, d * d) };
+        let px = unsafe { std::slice::from_raw_parts_mut((base + off) as *mut u64, row * d) };
         px.fill(0);
         let calc = &pad.calc;
         // The expression and the value with their digits in ferros's glyphs (digit runs only: a function's name keeps its letters), each unit's label in the face's characters.
@@ -203,7 +205,15 @@ pub fn main() {
             Shown::Error(why) => (why.clone(), true, false),
         };
         let screen = Screen { expr: &expr, value: &value, error, dim, base: radix, radians: calc.state.radians, following: !calc.base_overridden, copied };
-        paint(px, d, &dial, layer, &screen, &mut glyphs);
+        paint(&mut px[..d * d], d, &dial, layer, &screen, &mut glyphs);
+        // The rows out to their places, the last first (ferros_puck::rt `show_filled`'s steps): row y goes from y · d to y · row, never before where it was, and the pixels past d are set to nothing.
+        if row != d {
+            for y in (1..d).rev() {
+                px.copy_within(y * d..(y + 1) * d, y * row);
+                px[y * row + d..(y + 1) * row].fill(0);
+            }
+            px[d..row].fill(0);
+        }
         // Upright: the display turns it with the circle, and the taps come back in the same frame.
         let mut m = [0u8; 11];
         m[0] = SHOW;

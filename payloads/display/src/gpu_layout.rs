@@ -211,6 +211,16 @@ pub const LETTER_WORDS: u32 = 1 << 3;
 /// The arrow table (docs/PUCK-LAYERS.md "The flip: the arrow"): an entry a puck's circle the deck's kernel composes, `ITEM_WORDS` u32 each, the smallest circle first; written by the render thread before each deck job (no job is in flight then: each is waited for), read by the deck's kernel.
 /// The entry's words (`item::*`), all integers: the circle's square on the glass (its corner, floored, and its side d, the shown diameter), d² and (d − 2)² (the ring's outer and inner bounds on q4), ⌊2^32 / (4d − 4)⌋ (the ring's ramp by a multiply), the puck's square (its pixel 0 as a u64 index from `PUCKS`, its side, the stride), whether it is resampled, the resample's transform (Q16), and the plane's colour under it (the canvas's pixel: R | G << 16, B | α << 16).
 pub const ITEMS_AT: usize = 768 << 10;
+/// The deck's textures (valhall::tex), which its kernel with the circles samples a resampled square thru: the job's resource table (one entry, 64-aligned), the descriptors it names (the sampler, then a texture an item: `TEX_FIRST` + i is item i's), and each texture's plane, which points at the puck's square where it lies in the GPU's view of the pucks' slots. Past the arrow table and its fills (3072 bytes), under `FRONT_AT`. Written by gpu.rs `deck` with the arrow table, before each job.
+pub const TEX_TABLE_AT: usize = ITEMS_AT + (4 << 10);
+pub const TEX_DESCS_AT: usize = TEX_TABLE_AT + 64;
+pub const TEX_PLANES_AT: usize = TEX_TABLE_AT + (1 << 10);
+/// The descriptors: the sampler at 0, item i's texture at `TEX_FIRST` + i.
+#[allow(dead_code)]
+pub const TEX_SAMPLER: u32 = 0;
+pub const TEX_FIRST: u32 = 1;
+/// Item 0's handle (valhall `tex_handle`: the table 0, the texture's index at bit 16, the sampler's at bit 0): item i's is this plus i << 16, the index's field holding `TEX_FIRST` + `ITEMS_MAX` with room (10 bits).
+pub const TEX_HANDLE: u32 = TEX_FIRST << 16;
 pub const ITEM_WORDS: u32 = 16;
 /// The most entries: the deck's pucks (puck.rs `N`), the walk's bound recorded into the kernel (valhall's `iterate` takes it at record time).
 pub const ITEMS_MAX: u32 = 1 << 4;

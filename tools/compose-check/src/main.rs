@@ -738,17 +738,19 @@ impl Item {
         Some(if smooth { s } else { t })
     }
 
-    /// Its square's pixel under glass (x, y) (G2t16): one to one, or bilinear thru the transform with each neighbour outside the square nothing (puck.rs `draw_into`'s sampling).
+    /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart: one to one, or thru the transform as the GPU's sampler reads it (valhall::tex `linear`, held at the square's side), at the place the kernel's own f32 steps give and each channel back to 16 bits as the kernel rounds it.
     fn sample(&self, sq: &[u64], x: i64, y: i64) -> u64 {
         let (i, j) = (x - self.x0, y - self.y0);
-        let Some((u0, v0, cu, su)) = self.xf else { return sq[(j * self.side + i) as usize] };
-        let u = u0 as i64 + i * cu as i64 - j * su as i64;
-        let v = v0 as i64 + i * su as i64 + j * cu as i64;
-        let (iu, iv, fu, fv) = (u >> 16, v >> 16, (u >> 8 & 255) as u64, (v >> 8 & 255) as u64);
-        let at = |a: i64, b: i64| if a >= 0 && b >= 0 && a < self.side && b < self.side { sq[(b * self.side + a) as usize] } else { 0 };
-        let p = [at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1)];
-        let w = [(256 - fu) * (256 - fv) >> 8, fu * (256 - fv) >> 8, (256 - fu) * fv >> 8, fu * fv >> 8];
-        (0..4).fold(0u64, |a, c| a | ((0..4).map(|n| (p[n] >> (16 * c) & 0xFFFF) * w[n]).sum::<u64>() >> 8) << (16 * c))
+        let row = ferros_puck::row(self.side as u64) as i64;
+        let Some((u0, v0, cu, su)) = self.xf else { return sq[(j * row + i) as usize] };
+        let u = (u0 as i64 + i * cu as i64 - j * su as i64) as i32;
+        let v = (v0 as i64 + i * su as i64 + j * cu as i64) as i32;
+        let place = |q: i32| ((q as f32 * (1. / 65536.) + 0.5) as f64 * 256.).round_ties_even() as i64;
+        let c = valhall::tex::linear(place(u), place(v), (self.side, self.side), valhall::tex::Wrap::Edge, |a, b| {
+            let g = sq[(b * row + a) as usize];
+            [g as u16, (g >> 16) as u16, (g >> 32) as u16, (g >> 48) as u16]
+        });
+        (0..4).fold(0u64, |a, k| a | (c[k].mul_add(65535., 0.5) as u32 as u64) << (16 * k))
     }
 }
 
@@ -1194,8 +1196,10 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let mut squares: Vec<u64> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, fill: Option<ferros_puck::fill::WeekSpiral>, s: &mut u64| {
+        // Each square starts at a multiple of 64 bytes, as a puck's does in its slot, its rows `ferros_puck::row` apart, the pixels past its side random too: nothing reads them.
+        squares.resize(squares.len().div_ceil(8) * 8, 0);
         let square = squares.len();
-        for _ in 0..side * side {
+        for _ in 0..ferros_puck::row(side as u64) as i64 * side {
             let r = rng(s);
             let a = if r >> 62 == 0 { 0xFFFF } else { r >> 46 & 0xFFFF };
             let g = (0..3).fold(a << 48, |acc, c| acc | (if rng(s) % 61 == 0 { rng(s) & 0xFFFF } else { rng(s) % (a + 1) }) << (16 * c));
@@ -1245,6 +1249,25 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         }
     }
     put(&mut mem, pucks_at, &squares);
+    // The textures the kernel samples a resampled square thru, as gpu.rs `deck` writes them: the table's one entry, the sampler, a texture and a plane an item.
+    let srt = {
+        use valhall::tex;
+        let off = |at: usize| items_at + at - gpu_layout::ITEMS_AT;
+        let mut put32 = |at: usize, w: &[u32]| {
+            for (k, w) in w.iter().enumerate() {
+                mem.bytes[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        };
+        put32(off(gpu_layout::TEX_TABLE_AT), &tex::entry(VA + off(gpu_layout::TEX_DESCS_AT) as u64, (tex::DESC * (gpu_layout::TEX_FIRST + gpu_layout::ITEMS_MAX) as usize) as u64));
+        put32(off(gpu_layout::TEX_DESCS_AT), &tex::Sampler { nearest: false, wrap: tex::Wrap::Edge, normalized: false }.words());
+        for (n, it) in items.iter().enumerate() {
+            let side = it.side as u32;
+            let plane = off(gpu_layout::TEX_PLANES_AT) + tex::DESC * n;
+            put32(plane, &tex::Plane { format: tex::Format::Rgba16, width: side, height: side, row_bytes: ferros_puck::row(side as u64) as u32 * 8, texels: VA + (pucks_at + 8 * it.square) as u64 }.words());
+            put32(off(gpu_layout::TEX_DESCS_AT) + tex::DESC * (gpu_layout::TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: side, height: side, plane: VA + plane as u64 }.words());
+        }
+        tex::srt(VA + off(gpu_layout::TEX_TABLE_AT) as u64, 1)
+    };
     for y in 0..16 {
         mem.bytes[blue_at + 16 * y..blue_at + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
     }
@@ -1298,7 +1321,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         let nu = ds::RESERVED as usize + k.consts.len();
         u[ds::RESERVED as usize..nu].copy_from_slice(&k.consts);
         for g in 0..(y1 - y0) as u32 * blocks * 16 {
-            run(&k.words, &u[..nu], [g, 0], &mut mem);
+            valhall::sim::run_srt(&k.words, &u[..nu], [g, 0], &mut mem, srt);
         }
         for y in 0..H {
             for x in 0..W {
@@ -1334,7 +1357,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                             break;
                         }
                         if let Some(c) = it.coverage(x as i64, y as i64, smooth) {
-                            let g = it.sample(&squares[it.square..it.square + (it.side * it.side) as usize], x as i64, y as i64);
+                            let g = it.sample(&squares[it.square..], x as i64, y as i64);
                             p = under16(p, scale16(under16(g2t_light(g), it.ground(x as i64, y as i64)), c));
                         }
                     }

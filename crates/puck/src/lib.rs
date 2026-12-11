@@ -588,7 +588,8 @@ pub mod call {
     pub const WATCH: u8 = 1;
     /// `[SHOW][offset u32][d u16][c i16][s i16]` → `[status]`: the puck's square, `d` pixels a side drawn at turn (c, s), lies `offset` bytes past the porch of its slot (G2t16 pixels, row by row). Answered once the display has taken it: from then on the display reads that square alone until the next SHOW, so the puck draws its next one anywhere else in its slot.
     /// A SHOW may go on `[kind u8][the fill]` (fill.rs; `fill::WEEK_SPIRAL` and `fill::WEEK_SPIRAL_BYTES` of it): what the display works out at every pixel under the square's ink, each frame it shows, so the square holds the ink alone. A display from before fills answers such a call `REFUSED` (its buffer is shorter than the call), and the puck draws its whole face into the square as before.
-    pub const SHOW: u8 = 2;
+    /// The square's rows are `row(d)` pixels apart (2026-12-11), the pixels past `d` in a row read by nobody; until then they were `d` apart under code 2, which a display now refuses, so a puck built before shows its name and no sheared square.
+    pub const SHOW: u8 = 3;
     /// A SHOW's bytes before any fill.
     pub const SHOW_BYTES: usize = 11;
     /// WATCH's `wants`: every shown frame.
@@ -613,5 +614,17 @@ pub mod call {
     pub const NOT_ON_DECK: u8 = 2;
 }
 
+/// The pixels from one row of a square `d` a side to the next, in its slot: `d` up to the next multiple of 8, so a row is a multiple of 64 bytes.
+/// WHY: the GPU's texture unit reads the square where it lies (the deck's kernel samples a circle's interior thru it), and on the Pro's Mali-G715 a plane's rows read right only at a multiple of 64 bytes (gputest's input 17, docs/GPU.md: a square 1347 a side read to the bit with rows of 1352, 2026-12-11).
+pub const fn row(d: u64) -> u64 {
+    (d + 7) & !7
+}
+
+/// The bytes a square `d` a side takes in its slot: `d` rows of `row(d)` pixels, 8 bytes a pixel.
+pub const fn square_bytes(d: u64) -> u64 {
+    row(d) * d * 8
+}
+
 /// The most pixels a side of a square has: two of them must fit the slot's 64 MiB at 8 bytes a pixel past its 64-byte porch (ferros_sys PUCK_BYTES), so a circle shown larger than this is drawn from its square scaled.
+/// At the most, 2047 rows of 2048 pixels (`row`): two are 67076096 bytes, 32704 under the slot past its porch.
 pub const SIDE_MAX: u16 = (1 << 11) - 1;

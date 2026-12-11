@@ -40,24 +40,6 @@ fn light(p: (U, U)) -> (U, U) {
     (sub(p.1 & f) | sub(p.0 >> 16) << 16, sub(p.0 & f) | a << 16)
 }
 
-/// Bilinear between the four G2t16 pixels `tap` gives at (0, 0), (1, 0), (0, 1), (1, 1), `fu`, `fv` in 256ths, each lane its own sum (puck.rs `bilerp`, the CPU's): each read and added in turn, so four lane sums are live rather than four pixels.
-fn bilerp(tap: impl Fn(u32, u32) -> (U, U), fu: U, fv: U) -> (U, U) {
-    let c = U::splat(256);
-    let f = U::splat(0xFFFF);
-    let mut s = [U::splat(0); 4];
-    for (a, b) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-        let wu = if a == 0 { c - fu } else { fu };
-        let wv = if b == 0 { c - fv } else { fv };
-        let w = wu.wrapping_mul(wv) >> 8;
-        let q = tap(a, b);
-        s[0] = s[0] + (q.0 & f).wrapping_mul(w);
-        s[1] = s[1] + (q.0 >> 16).wrapping_mul(w);
-        s[2] = s[2] + (q.1 & f).wrapping_mul(w);
-        s[3] = s[3] + (q.1 >> 16).wrapping_mul(w);
-    }
-    ((s[1] >> 8) << 16 | s[0] >> 8, (s[3] >> 8) << 16 | s[2] >> 8)
-}
-
 /// Fill entry `i` (gpu_layout.rs `fill`, a week spiral: ferros_puck::fill) at (fx, fy) from its square's centre, square pixels: the canvas's opaque pixel there (R | G << 16, B | α << 16). `WeekSpiral::px` on the GPU, step for step (owner, 2026-12-10: "should all be one function with a nice peak … fold and make a thin V that's one pixel wide so every op goes thru the same, then any negatives end up being black", "Then we twirl it").
 /// Every line is a peak 1 − e, e its squared distance over its squared half width, held at 1 (the fold: nothing past the half width); the lines share a colour, so what shows thru them all is the product of their e's. Reads the entry's words and nothing else: a puck's numbers reach no address.
 pub fn fill(i: U, fx: F, fy: F) -> (U, U) {
@@ -139,25 +121,20 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
         let rs: M = w(e::RESAMPLE).ne(zero);
         let px = |n: U| (ssa::load(slot::PUCKS, n, 3, 0), ssa::load(slot::PUCKS, n, 3, 4));
         // One to one: glass pixel (i, j) is the square's (i, j).
-        let p = ssa::when(!rs, (zero, zero), || px(base + jj.wrapping_mul(side) + ii));
-        // Resampled: (u, v) = origin + i · (cu, su) + j · (−su, cu), Q16; the four neighbours read where they lie in the square, else nothing (as the CPU's `draw_into`).
+        // The square's rows are `side` up to a multiple of 8 pixels apart (ferros_puck `row`: build.rs links no puck crate, so the sum is here).
+        let row = (side + U::splat(7)) & U::splat(!7);
+        let p = ssa::when(!rs, (zero, zero), || px(base + jj.wrapping_mul(row) + ii));
+        // Resampled: (u, v) = origin + i · (cu, su) + j · (−su, cu), Q16, the square's pixel index; read thru the GPU's sampler from the square where it lies (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed so we can throw the deck items around and not worry about the buffer?").
+        // The item's own texture (gpu_layout.rs `TEX_FIRST` + i, its plane the square: gpu.rs `deck` writes both before the job) and the one sampler: linear, in texels, a place past the square's side reading the side's own pixel, so no read leaves the square whatever the transform (the four loads this took the place of each needed a compare against the side).
+        // A texel's centre is at its index and a half. The filter is valhall's `tex::linear`, the Pro's own (docs/GPU.md); a channel comes back as its 16 bits over 65535, and goes back to 16 bits rounded.
         let p = ssa::when(rs, p, || {
             let (u0, v0, cu, su) = (w(e::U0), w(e::V0), w(e::CU), w(e::SU));
             let u = u0 + ii.wrapping_mul(cu) - jj.wrapping_mul(su);
             let v = v0 + ii.wrapping_mul(su) + jj.wrapping_mul(cu);
-            // The floor of a two's complement Q16 with no arithmetic shift: biased by 16 pixels, shifted, the bias taken off (exact from 16 pixels before the square's side on; anything further out lands past the side and reads nothing).
-            let bias = U::splat(16 << 16);
-            let iu = ((u + bias) >> 16) - U::splat(16);
-            let iv = ((v + bias) >> 16) - U::splat(16);
-            let (fu, fv) = ((u >> 8) & U::splat(255), (v >> 8) & U::splat(255));
-            // WHY the bound: a pixel at the rim, or any while the square is stale, lands up to a pixel past the square's side (anywhere past it while turned); past it lies the slot's other square or a page the GPU's view does not map, whose read would end the job.
-            let tap = |da: u32, db: u32| {
-                let (a, b) = (iu + U::splat(da), iv + U::splat(db));
-                let ok = a.lt(side) & b.lt(side);
-                let q = px(U::select(ok, base + b.wrapping_mul(side) + a, base));
-                (U::select(ok, q.0, zero), U::select(ok, q.1, zero))
-            };
-            bilerp(tap, fu, fv)
+            let q16 = 1. / (1u32 << 16) as f32;
+            let c = ssa::sample4(U::splat(crate::gpu_layout::TEX_HANDLE) + (i << 16), F::from_i32(u) * q16 + 0.5, F::from_i32(v) * q16 + 0.5);
+            let q = |f: F| (f * 65535. + 0.5).to_u32();
+            (q(c[0]) | q(c[1]) << 16, q(c[2]) | q(c[3]) << 16)
         });
         let lit = light(p);
         // Under the square's pixel: the plane's colour, or the item's fill at the pixel's place in the square (`fills`: the kernel that works fills out).

@@ -341,7 +341,7 @@ extern "C" fn receive(grants: u64) -> ! {
                     fill,
                 };
                 // The square must lie inside what the kernel says the puck holds (the stamp), whole pixels, a side within the slot's two: anything else is never read.
-                let bytes = sq.d as u64 * sq.d as u64 * 8;
+                let bytes = ferros_puck::square_bytes(sq.d as u64);
                 if slot as usize >= ferros_sys::PUCK_SLOTS || sq.off % 8 != 0 || sq.d == 0 || sq.d > ferros_puck::SIDE_MAX || sq.off as u64 + bytes > held {
                     ferros_sys::reply(&tok, &[call::REFUSED]);
                     continue;
@@ -428,14 +428,14 @@ pub fn redraw() {
 fn readable(j: usize, named: bool) -> Option<Square> {
     let id = unsafe { &*(&raw const BOUND) }[j];
     let es = lock();
-    let got = es.iter().find(|e| e.id == id && id != [0; 64]).and_then(|e| e.cur.filter(|sq| live(sq) && sq.off as u64 + sq.d as u64 * sq.d as u64 * 8 <= e.bytes));
+    let got = es.iter().find(|e| e.id == id && id != [0; 64]).and_then(|e| e.cur.filter(|sq| live(sq) && sq.off as u64 + ferros_puck::square_bytes(sq.d as u64) <= e.bytes));
     unlock();
     got.filter(|sq| !named || (crate::gpu::puck_named(sq.slot as usize, sq.generation) && mapped(sq)))
 }
 
 /// The frames of its slot a square lies in, from the slot's start (its porch, then its offset and its pixels).
 fn frames(sq: &Square) -> u64 {
-    (64 + sq.off as u64 + sq.d as u64 * sq.d as u64 * 8).div_ceil(ferros_sys::gpu::FRAME)
+    (64 + sq.off as u64 + ferros_puck::square_bytes(sq.d as u64)).div_ceil(ferros_sys::gpu::FRAME)
 }
 
 /// Whether the GPU's tables map a square (docs/PUCK-LAYERS.md "A square's frames"): made from a stamp that carried its slot's frames as they were when it was handed over (gpu.rs `puck_stamped`), and, checked as well, inside the frames the service said they map.
@@ -516,7 +516,7 @@ fn left_out(j: usize) {
         Some((Some(sq), bytes)) => (
             if !live(&sq) {
                 2
-            } else if sq.off as u64 + sq.d as u64 * sq.d as u64 * 8 > bytes {
+            } else if sq.off as u64 + ferros_puck::square_bytes(sq.d as u64) > bytes {
                 3
             } else if !crate::gpu::puck_named(sq.slot as usize, sq.generation) {
                 4
@@ -835,9 +835,9 @@ pub fn draw_into(px: &mut [Px], w: usize, clip: draw::Rect, j: usize, cx: i64, c
         sq
     };
     let Some(sq) = sq.filter(live) else { return false };
-    let d = sq.d as usize;
+    let (d, stride) = (sq.d as usize, ferros_puck::row(sq.d as u64) as usize);
     // SAFETY: the pucks' window maps every block of a held slot (a frame of its puck's, or the blank frame), and the square was checked against the bytes the kernel says the puck holds when it was handed over; a puck that ended or shrank since leaves the blank frame there, never a fault.
-    let src = unsafe { core::slice::from_raw_parts((ferros_sys::PUCKS_WINDOW as usize + sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) as *const u64, d * d) };
+    let src = unsafe { core::slice::from_raw_parts((ferros_sys::PUCKS_WINDOW as usize + sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) as *const u64, stride * d) };
     let (rf, cxf, cyf) = (r as f32 / 256., cx as f32 / 256., cy as f32 / 256.);
     // The turn from the face to the square: the face's turn undone, the square's applied.
     let (fc, fs) = (fc as f32 / 16384., fs as f32 / 16384.);
@@ -862,7 +862,7 @@ pub fn draw_into(px: &mut [Px], w: usize, clip: draw::Rect, j: usize, cx: i64, c
     let (row, baked, cov): (&mut [u64; ROW_MAX], &mut [u64; ROW_MAX], &mut [f32; ROW_MAX]) = unsafe { (&mut (*(&raw mut ROW))[t], &mut (*(&raw mut BAKED))[t], &mut (*(&raw mut COV))[t]) };
     let (row, baked, cov) = (&mut row[..n], &mut baked[..n], &mut cov[..n]);
     // WHY the bounds: a pixel at the circle's rim, turned and scaled into the square, lands up to a pixel past its side (and anywhere past it while the circle is turned or sized since the square was drawn); past the side is nothing.
-    let at = |x: i32, y: i32| -> u64 { if x >= 0 && y >= 0 && (x as usize) < d && (y as usize) < d { src[y as usize * d + x as usize] } else { 0 } };
+    let at = |x: i32, y: i32| -> u64 { if x >= 0 && y >= 0 && (x as usize) < d && (y as usize) < d { src[y as usize * stride + x as usize] } else { 0 } };
     let bake = crate::bake::now();
     // The square's coordinates step along a row by fixed amounts (the turn and the scale are the row's), Q16: one multiply-add a pixel, as `draw::icon` samples (2026-11-18, the 8a: the float sampler with a square root a pixel took 30 ms for the clock's 606-pixel circle at every box).
     let q16 = |v: f32| (v * 65536.) as i64;

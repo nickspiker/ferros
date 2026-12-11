@@ -415,7 +415,7 @@ pub fn show_filled(link: Link, v: &View, paint: impl FnOnce(&mut [u64], usize, (
     let h = unsafe { &mut *(&raw mut HELD) };
     // WHY the bound: the side is the display's word; past `SIDE_MAX` two squares would not fit the slot.
     let d = v.d.min(crate::SIDE_MAX) as u64;
-    let bytes = d * d * 8;
+    let (row, bytes) = (crate::row(d) as usize, crate::square_bytes(d));
     let off = next_offset(h.shown, bytes);
     if off + bytes > h.held {
         match ferros_sys::puck_size(cap(link.grants, link.square), off + bytes) {
@@ -429,7 +429,16 @@ pub fn show_filled(link: Link, v: &View, paint: impl FnOnce(&mut [u64], usize, (
     };
     let turn = (v.c as f32 / 16384., v.s as f32 / 16384.);
     px.fill(0);
-    let fill = paint(px, d as usize, turn);
+    let n = d as usize;
+    let fill = paint(&mut px[..n * n], n, turn);
+    // The rows out to their places in the slot's layout (`crate::row`), the last first: row y goes from y · d to y · row, never before where it was, so no row lands on one not yet moved; what it leaves behind and the pixels past d are set to nothing.
+    if row != n {
+        for y in (1..n).rev() {
+            px.copy_within(y * n..(y + 1) * n, y * row);
+            px[y * row + n..(y + 1) * row].fill(0);
+        }
+        px[n..row].fill(0);
+    }
     // Into the slot thru its handle, past the porch: [off, off + bytes) lies inside the frames the slot holds (`held`, the kernel's answer), which nothing else writes, and clear of the square the display reads (`next_offset`).
     Square::write_words(PORCH + off, px);
     let mut m = [0u8; call::SHOW_BYTES + 1 + crate::fill::WEEK_SPIRAL_BYTES];

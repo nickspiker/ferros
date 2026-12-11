@@ -679,6 +679,24 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
     };
     let reach = (0..ni).any(reaches);
+    // Each item's texture and its plane, pointed at the square the table names (docs/PUCK-LAYERS.md "The sampler"): the kernel samples a resampled square thru them. The square is one `puck::table` said the GPU may read (`readable`: live, inside the slot's bytes, named in the GPU's view, its frames mapped), the same square the one to one loads read; the sampler holds every read at the square's side, so a plane of the square's own width and height reaches no byte past it.
+    // SAFETY: the table's one entry, the descriptors and the planes lie in the block (gpu_layout.rs `TEX_TABLE_AT`: 16 bytes, then `1 + ITEMS_MAX` descriptors and `ITEMS_MAX` planes of 32 bytes, under `FRONT_AT`), this thread their one writer, no job in flight.
+    let srt = if ni > 0 {
+        use valhall::tex;
+        let put = |at: usize, w: &[u32]| unsafe { core::slice::from_raw_parts_mut((c.block + at) as *mut u32, w.len()) }.copy_from_slice(w);
+        put(TEX_TABLE_AT, &tex::entry(va + TEX_DESCS_AT as u64, (tex::DESC * (TEX_FIRST + ITEMS_MAX) as usize) as u64));
+        put(TEX_DESCS_AT, &tex::Sampler { nearest: false, wrap: tex::Wrap::Edge, normalized: false }.words());
+        for n in 0..ni {
+            let e = &table[n * ITEM_WORDS as usize..];
+            let side = e[item::SIDE as usize];
+            let plane = va + (TEX_PLANES_AT + tex::DESC * n) as u64;
+            put(TEX_PLANES_AT + tex::DESC * n, &tex::Plane { format: tex::Format::Rgba16, width: side, height: side, row_bytes: ferros_puck::row(side as u64) as u32 * 8, texels: ferros_sys::gpu::PUCKS_VA + e[item::SQUARE as usize] as u64 * 8 }.words());
+            put(TEX_DESCS_AT + tex::DESC * (TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: side, height: side, plane }.words());
+        }
+        Some(tex::srt(va + TEX_TABLE_AT as u64, 1))
+    } else {
+        None
+    };
     // The kernel with the fills only where a circle that reaches the rect has one (`table` names a fill only while that kernel is loaded, `fills`).
     let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::FILL as usize] != 0);
     let (dk, consts) = match (reach, filled, c.dikernel, c.dfkernel) {
@@ -734,7 +752,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         }
         u[dslot::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (k << 24) as u64;
         u[dslot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
-        match c.q.submit(&Job { kernel: dk, groups: (rows * blocks, 1), uniforms: &u[..nu] }) {
+        // The resource table only with the kernels that sample (`reach`): the one without the circles has no texture instruction.
+        match c.q.submit_tabled(&Job { kernel: dk, groups: (rows * blocks, 1), uniforms: &u[..nu] }, if reach { srt } else { None }) {
             Some(j) => {
                 jobs[nj] = j;
                 nj += 1;
@@ -784,7 +803,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
                     let e = &table[n * ITEM_WORDS as usize..];
                     let at = e[item::SQUARE as usize] as u64 * 8;
                     let (slot, within, side) = (at / ferros_sys::PUCK_BYTES as u64, at % ferros_sys::PUCK_BYTES as u64, e[item::SIDE as usize] as u64);
-                    let needs = (within + side * side * 8).div_ceil(ferros_sys::gpu::FRAME);
+                    let needs = (within + ferros_puck::square_bytes(side)).div_ceil(ferros_sys::gpu::FRAME);
                     let _ = core::fmt::Write::write_fmt(&mut circles, format_args!(" slot A#{slot} at G#{within:X} side A#{side} in A#{needs} frames, A#{} mapped;", puck_mapped(slot as usize)));
                 }
             }
