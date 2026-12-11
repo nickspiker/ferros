@@ -7580,6 +7580,12 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
     let t0 = now();
     let (g, req) = (bake::generation(), LOAD_REQ.load(Ordering::Acquire));
     let mut l = Log { grants, buf: [0; 256], n: 0 };
+    // Where a replacement's time goes, for its line (owner, 2026-12-11, of the 535 ms the Pro took to put the person's wallpaper in after attest: "if we have a key the moment the user presses attest, xchacha ain't that slow, is it?"): the vault's calls, the rows made from their samples and baked, and the rows put in under the lock, in timer ticks.
+    let (calls0, call_t0) = (VAULT_CALLS.load(Ordering::Relaxed), VAULT_CALL_TICKS.load(Ordering::Relaxed));
+    if replace {
+        VAULT_CALL_MAX.store(0, Ordering::Relaxed);
+    }
+    let (mut t_made, mut t_put) = (0u64, 0u64);
     // The plane where the load found it (`WALL_PLANE`), so a start costs no opening: one started after every step of a drag, and superseded by the next, reads at most one plane's band. A value of another length (its document written again since) is opened again.
     let (len0, mut first) = unsafe { WALL_PLANE };
     let Some(len) = ferros_sys::store_get(c, key, &mut []) else { return false };
@@ -7618,6 +7624,7 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
                 // The bake this row is made with: its generation first, then the bake (`bake::set` publishes the bake before the generation moves, so a generation read is never newer than the bake read after it).
                 let gy = bake::generation();
                 let b = bake::now();
+                let t = now();
                 for (x, px) in row.iter_mut().enumerate() {
                     let s = |p: usize| {
                         let i = 2 * p * band * width + o + 2 * x;
@@ -7626,6 +7633,7 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
                     *px = 0xFFFF << 48 | s(0) | s(1) << 16 | s(2) << 32;
                 }
                 b.codes_in_place(row);
+                let t_baked = now();
                 wall_lock();
                 // The bake checked under the lock, which the render thread holds from its `bake::set` to the end of its re-bake: a row made with a bake that was replaced meanwhile never goes in.
                 let same = bake::generation() == if replace { gy } else { g };
@@ -7633,6 +7641,8 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
                     buf[yy * width..(yy + 1) * width].copy_from_slice(row);
                 }
                 wall_unlock();
+                t_made += t_baked - t;
+                t_put += now() - t_baked;
                 if same {
                     break;
                 }
@@ -7651,6 +7661,16 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
         l.s(key);
         l.s(b" put in place of the one shown, row by row, in ");
         l.dec(ferros_sys::us_since(t0) / 1000);
+        l.s(b" ms: ");
+        l.dec(VAULT_CALLS.load(Ordering::Relaxed) - calls0);
+        l.s(b" vault calls, ");
+        l.dec((VAULT_CALL_TICKS.load(Ordering::Relaxed) - call_t0) * 1000 / freq());
+        l.s(b" ms in them (the longest ");
+        l.dec(VAULT_CALL_MAX.load(Ordering::Relaxed) * 1_000_000 / freq());
+        l.s(b" us); the rows made and baked ");
+        l.dec(t_made * 1000 / freq());
+        l.s(b" ms, put in under the lock ");
+        l.dec(t_put * 1000 / freq());
         l.s(b" ms\n");
         l.flush();
         return true;
