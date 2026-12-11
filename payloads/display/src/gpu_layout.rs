@@ -136,7 +136,10 @@ pub mod dslot {
     /// The input windows docked under the deck (WINDOWS.md "The deck's text fields" step 3; main.rs `DOCK_BUF`): the layer's pixel 0, a canvas pixel each at the screen's width (R | G << 16, B | α << 16, premultiplied), and [its rows y0 | y1 << 16][0]. In front of the text and everything behind it, under the front layer (the bars and the glass's edge).
     pub const INPUT: u8 = TEXTB + 1;
     pub const INPUTB: u8 = INPUT + 1;
-    pub const RESERVED: u8 = INPUTB + 1;
+    /// A puck's flip (docs/PUCK-LAYERS.md "A flip"; owner, 2026-12-11, of the fade view showing the square round a puck redrawn: "I thought we were doing a pick and sample straight thru the internal section only"): [the circle's square's corner x][y] (as the arrow table holds them) and [its side d][0]. With d not 0 the job writes only the pixels inside that circle (q4 < d², the interior and the ring), and nothing of the square's corners or the rect's margin; with d = 0 it writes its whole rect. Read by the kernels with the circles alone.
+    pub const ONLY: u8 = INPUTB + 1;
+    pub const ONLY_D: u8 = ONLY + 1;
+    pub const RESERVED: u8 = ONLY_D + 1;
 }
 
 /// The lettering kernel's uniform slots (gpu_letters.rs; docs/GPU.md "The glyph tables").

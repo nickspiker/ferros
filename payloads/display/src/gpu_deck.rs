@@ -223,7 +223,18 @@ pub fn record(items: bool, fills: bool) -> Compiled {
     let text_here: M = text_on & (rows_of(ssa::uniform(slot::TEXTB, 0)) | rows_of(ssa::uniform(slot::TEXTB, 1)));
     // The docked input windows' rows (`INPUTB`), as the text layer's: a warp on a row outside them reads nothing of that layer. The compares guard no memory (every row of the layer lies in the block); they keep rows the layer was never written on out of the frame.
     let input_here: M = (layers & U::splat(8)).ne(zero) & rows_of(ssa::uniform(slot::INPUTB, 0));
-    ssa::when(x.lt(x1), (), || {
+    // A puck's flip writes its circle alone (`dslot::ONLY`): the pixel in the circle's square's doubled coordinates from its centre, as `item` tests it, inside d². A warp wholly outside the circle does nothing.
+    // WHY the test: outside the circle a flip changes nothing (the glow, the page and the wallpaper are as the phase holds them), so those pixels are left as they are, not composed again to the same words.
+    let here = if items {
+        let od = ssa::uniform(slot::ONLY_D, 0);
+        let one = U::splat(1);
+        let xx = ((x - ssa::uniform(slot::ONLY, 0)) << 1) + one - od;
+        let yy = ((y - ssa::uniform(slot::ONLY, 1)) << 1) + one - od;
+        x.lt(x1) & (od.eq(zero) | (xx.wrapping_mul(xx) + yy.wrapping_mul(yy)).lt(od.wrapping_mul(od)))
+    } else {
+        x.lt(x1)
+    };
+    ssa::when(here, (), || {
         // 0. The front.
         let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
         // 1. The scene, front to back from an empty accumulator (AGENT.md "Compositing": opaque stops the walk): the docked input windows, the text, the scrolled page's ring on its rows, the pucks' circles, the canvas, the wallpaper, each read only where what is in front of it still lets something thru (a warp whose pixels are all opaque reads nothing behind), and nothing of it where the front layer covers the pixel whole.

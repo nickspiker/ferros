@@ -2134,7 +2134,7 @@ static mut DECK_BLOCK: usize = 0;
 /// The canvas through the present stage into the phases `mask` names, over `r`: on the GPU (`gpu::deck`, GPU-COMPOSE.md step 6), and nowhere else (owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know the hardware...").
 /// Whether the phases now hold the frame there. False when the GPU did not take it (not ready yet at the display's start, its setup failed, a failed job; gpu.rs `deck_held` keeps a line): nothing is written, the phases keep what they held, and each owes `r` again (`PHASE_DIRTY`), so no flip goes to one and the next publish of it asks the GPU again.
 /// NEON's still, having no GPU path yet: a flight's frames (sampled from its two images, `flight_publish_row`) and the hit map's development view, in stripes taken by the workers and this thread when tall, else here.
-fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask: u32, r: draw::Rect) -> bool {
+fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask: u32, r: draw::Rect, only: Option<(i32, i32, i32)>) -> bool {
     let r = r.clip(width, height);
     if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
         return true;
@@ -2164,7 +2164,7 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
     let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
     if on_gpu {
-        if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }, input) {
+        if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }, input, only) {
             // Not composed: each phase named owes the rect again.
             for k in (0..PHASES).filter(|&k| mask >> k & 1 != 0) {
                 unsafe { PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r) };
@@ -2515,7 +2515,7 @@ fn publish_next(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, r: d
             PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r);
         }
         let k = (CUR_PHASE + 1) % PHASES;
-        if publish10x4(back, width, height, tabs, 1 << k, PHASE_DIRTY[k]) {
+        if publish10x4(back, width, height, tabs, 1 << k, PHASE_DIRTY[k], None) {
             PHASE_DIRTY[k] = draw::Rect::EMPTY;
             CUR_PHASE = k;
             PHASE_HOLDS = true;
@@ -11413,7 +11413,7 @@ fn server(grants: u64) -> ! {
                         unsafe {
                             let t_pub = now();
                             let c = draw::CLIP.clip(width, height);
-                            publish10x4(pixels, width, height, &tabs, 1 << k, c);
+                            publish10x4(pixels, width, height, &tabs, 1 << k, c, None);
                             BOX_LAST = [PHASE_US[0], SCENE_US[2], ferros_sys::us_since(t_pub), CLEAR_US, ((c.x1 - c.x0).max(0) * (c.y1 - c.y0).max(0)) as u64];
                             for q in 0..4 {
                                 BOX_PARTS[q] += SCENE_PART[q];
@@ -11932,7 +11932,7 @@ fn server(grants: u64) -> ! {
                             // Docked under the deck: what the phase owes may hold the deck's rows too, so it goes as a deck publish, whose job reads the keyboard's rows from the layer just baked (`publish10x4`, `dock_bake`) and writes the hit map's rows with its own. False when the GPU did not take the deck's part: the phase then keeps what it owes and is not the one shown.
                             let took = if docked {
                                 // SAFETY: the canvas, the display's own, only read here (`pixels` in this arm is the window's surface slot).
-                                publish10x4(unsafe { core::slice::from_raw_parts(back as *const Px, width * height) }, width, height, &tabs, 1 << k, dirty)
+                                publish10x4(unsafe { core::slice::from_raw_parts(back as *const Px, width * height) }, width, height, &tabs, 1 << k, dirty, None)
                             } else {
                                 publish_app(dirty, &tabs, k, width, height, hits);
                                 true
@@ -12743,17 +12743,18 @@ fn server(grants: u64) -> ! {
                 for &(j, clip) in boxes[..nb].iter().filter(|(_, c)| !c.is_empty()) {
                     puck::count(4);
                     let t_one = now();
-                    if puck::is_arrow(j) {
+                    if let Some((sx, sy, sd)) = puck::arrow_square(j) {
                         // SAFETY: as below: the canvas, the display's own, only read.
                         let canvas = unsafe { core::slice::from_raw_parts(back as *const Px, width * height) };
-                        publish10x4(canvas, width, height, &tabs, 1 << k, clip);
+                        // The circle alone: the job over its square (no margin: the ring lies inside it), writing only inside the circle.
+                        publish10x4(canvas, width, height, &tabs, 1 << k, draw::Rect { x0: sx, y0: sy, x1: sx + sd, y1: sy + sd }, Some((sx, sy, sd)));
                         continue;
                     }
                     // The canvas holds this square whole already (an earlier phase drew it, or the last whole frame did): the box published into this phase from it, nothing drawn again (2026-11-20: each phase sampled the same square again, 16 ms a box).
                     if puck::canvas_holds(j) {
                         // SAFETY: `back` is the canvas, a full screen of the display's own, which only this thread writes; the publish only reads it.
                         let canvas = unsafe { core::slice::from_raw_parts(back as *const Px, width * height) };
-                        publish10x4(canvas, width, height, &tabs, 1 << k, clip);
+                        publish10x4(canvas, width, height, &tabs, 1 << k, clip, None);
                         unsafe {
                             BOX_PUB[0] += 1;
                             BOX_PUB[1] += ferros_sys::us_since(t_one);
@@ -12927,7 +12928,7 @@ fn server(grants: u64) -> ! {
                 } else {
                     // The deck: the canvas by its address (`pixels` is held by the request handler's closure here).
                     let canvas = core::slice::from_raw_parts(back as *const Px, width * height);
-                    publish10x4(canvas, width, height, &tabs, (1 << PHASES) - 1, r);
+                    publish10x4(canvas, width, height, &tabs, (1 << PHASES) - 1, r, None);
                 }
             }
             // The bars changed: on the glass at the next frame, not the next 10 Hz flip (owner, 2026-11-11: "the fps is stupidly bad, especially the console second row slide up/down"; the Pro showed the slide at 10 frames a second, the phases holding each step until a flip sent one). The panel is in command mode: a frame reaches the glass only when one is armed. Every phase holds the change (published into all four above), so the phase on the layer is armed again as it is, as a camera op's frame is, waiting only for the last armed one to have started. A slide's next step comes from the map once this frame has started (its count of shown frames, op 24), so the slide runs at the rate frames are shown.
@@ -13623,7 +13624,7 @@ fn server(grants: u64) -> ! {
                             publish_app(full, &tabs, kk, width, height, hit::Write::Rows);
                             true
                         }
-                        None => publish10x4(pixels, width, height, &tabs, 1 << kk, full),
+                        None => publish10x4(pixels, width, height, &tabs, 1 << kk, full, None),
                     };
                     if took {
                         unsafe { PHASE_DIRTY[kk] = draw::Rect::EMPTY };
@@ -13680,7 +13681,7 @@ fn server(grants: u64) -> ! {
                         publish_app(unsafe { PHASE_DIRTY[k] }, &tabs, k, width, height, hit::Write::Rows);
                         true
                     }
-                    None => publish10x4(pixels, width, height, &tabs, 1 << k, unsafe { PHASE_DIRTY[k] }),
+                    None => publish10x4(pixels, width, height, &tabs, 1 << k, unsafe { PHASE_DIRTY[k] }, None),
                 };
                 if took {
                     unsafe { PHASE_DIRTY[k] = draw::Rect::EMPTY };

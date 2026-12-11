@@ -476,6 +476,11 @@ pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, pl
     }
 }
 
+/// Puck j's circle's square on the glass when the GPU composes it: its corner and its side, pixels, as the arrow table holds them (a flip's job writes that circle alone, gpu_layout.rs `dslot::ONLY`).
+pub fn arrow_square(j: usize) -> Option<(i32, i32, i32)> {
+    unsafe { ARROWS[j] }.map(|a| (a.x0 as i32, a.y0 as i32, a.d as i32))
+}
+
 /// Where puck j's circle lies when the GPU composes it: centre and radius, Q8 pixels (the square's, so its glow meets its ring).
 pub fn arrow_circle(j: usize) -> Option<(i64, i64, i64)> {
     unsafe { ARROWS[j] }.map(|a| (((a.x0 as i64) << 8) + ((a.d as i64) << 7), ((a.y0 as i64) << 8) + ((a.d as i64) << 7), (a.d as i64) << 7))

@@ -1249,7 +1249,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         mem.bytes[blue_at + 16 * y..blue_at + 16 * y + 16].copy_from_slice(&BLUE_T[y]);
     }
     let (x0, y0, x1, y1) = (5usize, 2usize, 93usize, 37usize);
-    let (mut wrong, mut far, mut outside) = (0usize, 0u32, 0usize);
+    let (mut wrong, mut far, mut outside, mut flip_px) = (0usize, 0u32, 0usize, 0usize);
     // Each run without circles by all three kernels (DI and DF with an empty table must be D), each with the plain circles by DI and DF (DF with no fill in the table must be DI), each with the filled circles as well by DF.
     // The text layer's rows (`TEXTB`), two bands: every row (an open circle's text), or the deck's overlay's (the top rows and the bottom rows, the rows between reading nothing of the layer, its pixels there never seen), or one band alone, or none.
     let whole = [(0usize, H), (0, 0)];
@@ -1257,6 +1257,8 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let all = items.len();
     let runs = [(0u64, 0usize, 0b111u32, 0usize, true, whole), (1, 1, 0b111, 0, true, whole), (2, 2, 0b110, 0, true, whole), (3, 3, 0b111, 0, true, whole), (4, 0, 0b111, 0, true, whole), (7, 1, 0b111, 0, true, whole), (0, 0, 0b111, plain, true, whole), (2, 1, 0b111, plain, false, whole), (7, 2, 0b111, plain, true, whole), (3, 3, 0b011, 3, false, whole), (1, 0, 0b111, 0, true, edges), (3, 1, 0b111, plain, true, edges), (11, 0, 0b111, 0, true, whole), (15, 1, 0b111, plain, true, whole), (9, 2, 0b111, 3, false, edges), (10, 3, 0b111, all, true, whole), (7, 3, 0b111, plain, false, [(0, 0), (11, 23)]), (1, 2, 0b111, plain, true, [(0, 0), (0, 0)]), (0, 0, 0b111, all, true, whole), (2, 1, 0b111, all, false, whole), (7, 2, 0b111, all, true, whole), (3, 3, 0b111, all, false, edges)];
     for (layers, phase, cm, nit, smooth, tb, k) in runs.iter().flat_map(|&(l, p, c, n, sm, tb)| kernels.iter().enumerate().filter(move |&(ki, _)| n == 0 || (ki >= 1 && n <= plain) || ki == 2).map(move |(_, k)| (l, p, c, n, sm, tb, k))) {
+        // With circles, once whole and once as a flip of the largest in the table (`dslot::ONLY`): that circle alone written.
+        for only in if nit > 0 { vec![None, Some(nit - 1)] } else { vec![None] } {
         let marker = 0x5A5A_5A5Au32;
         for i in 0..n {
             mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].copy_from_slice(&marker.to_le_bytes());
@@ -1285,6 +1287,10 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         u[ds::TEXTB as usize] = (tb[0].0 as u64 | (tb[0].1 as u64) << 16) | (tb[1].0 as u64 | (tb[1].1 as u64) << 16) << 32;
         u[ds::INPUT as usize] = VA + input_at as u64;
         u[ds::INPUTB as usize] = iy0 as u64 | (iy1 as u64) << 16;
+        if let Some(it) = only.map(|n| &items[n]) {
+            u[ds::ONLY as usize] = it.x0 as u32 as u64 | (it.y0 as u32 as u64) << 32;
+            u[ds::ONLY_D as usize] = it.d as u64;
+        }
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
         let ns = gpu_layout::SET_SLOTS as usize;
@@ -1298,7 +1304,14 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
             for x in 0..W {
                 let i = y * W + x;
                 let got = u32::from_le_bytes(mem.bytes[phase_at + 4 * i..phase_at + 4 * i + 4].try_into().unwrap());
-                if !(x >= x0 && x < x1 && y >= y0 && y < y1) {
+                let in_only = only.map_or(true, |n| {
+                    let it = &items[n];
+                    let (ii, jj) = (x as i64 - it.x0, y as i64 - it.y0);
+                    let (xx, yy) = (2 * ii + 1 - it.d, 2 * jj + 1 - it.d);
+                    ii >= 0 && ii < it.d && jj >= 0 && jj < it.d && xx * xx + yy * yy < it.d * it.d
+                });
+                flip_px += (only.is_some() && in_only && x >= x0 && x < x1 && y >= y0 && y < y1) as usize;
+                if !(x >= x0 && x < x1 && y >= y0 && y < y1) || !in_only {
                     outside += (got != marker) as usize;
                     continue;
                 }
@@ -1347,7 +1360,8 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                 }
             }
         }
+        }
     }
-    println!("deck: {wrong} words of the owed rects differ (the most by {far} 8-bit codes), {outside} written outside them");
+    println!("deck: {wrong} words of the owed rects differ (the most by {far} 8-bit codes), {outside} written outside them or outside a flip's circle ({flip_px} pixels inside the flips' circles checked)");
     (wrong, far, outside)
 }

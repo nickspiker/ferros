@@ -643,7 +643,7 @@ pub fn flip_stats() -> (u64, u64, u64, u64) {
     (FLIP_JOBS.swap(0, Ordering::Relaxed), FLIP_GPU_US.swap(0, Ordering::Relaxed), FLIP_PX.swap(0, Ordering::Relaxed), FLIP_CPU_US.swap(0, Ordering::Relaxed))
 }
 
-pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32), input: Option<(usize, i32, i32)>) -> bool {
+pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize, text: usize, text_rows: [(i32, i32); 2], wall: usize, ring: Option<(usize, i32, i32, i32)>, canvas_off: (i32, i32), input: Option<(usize, i32, i32)>, only: Option<(i32, i32, i32)>) -> bool {
     if !ON.load(Ordering::Acquire) {
         return deck_held(Held::Off, || alloc::string::String::from(Held::Off.words()));
     }
@@ -707,6 +707,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     if let Some((a, y0, y1, o)) = ring {
         u[dslot::RING as usize] = gva(a);
         u[dslot::RINGB as usize] = (y0 as u64 | (y1 as u64) << 16) | (o as u64) << 32;
+    }
+    // A puck's flip: its circle alone is written (`dslot::ONLY`), the corner as the arrow table holds it (two's complement words, a corner off the glass negative).
+    if let Some((x, y, d)) = only {
+        u[dslot::ONLY as usize] = x as u32 as u64 | (y as u32 as u64) << 32;
+        u[dslot::ONLY_D as usize] = d as u64;
     }
     u[dslot::ITEMS as usize] = va + ITEMS_AT as u64;
     // The edge's curve (preference 8, `circle_edges`): the smoothstep unless the person chose fluor's linear ramp (1).
