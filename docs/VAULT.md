@@ -68,7 +68,7 @@ RAW clips:          extents in the tract
 
 ### The system's programs by content address (the kernel's vault, 2026-12-07)
 
-Decided 2026-12-10: the kernel's own vault is folded into the one vault before the first genesis, its names becoming domains there (ONE-VAULT.md). What follows is what is built today, in kvault's two fixed regions.
+Decided 2026-12-10: the kernel's own vault is folded into the one vault before the first genesis, its names becoming domains there (ONE-VAULT.md). Built the same day for a partition that holds a one vault, host-tested and not run on a device (ONE-VAULT.md "The kernel's store in the one vault, as built"): the store is then in the one vault, its names and shapes as described here. What follows is what is built today, in kvault's two fixed regions.
 
 The capsules the boot and init start (init, display, map, gpu, pcie1, ...) are kept in the kernel's own vault (kvault.rs), device class, in two shapes (docs/FLASHER.md "The programs ride with the kernel"; ferros_kist system.rs, kernel system.rs):
 - **Plain names** (`init`, `display`, ...): as the install door stores them and the development loop's `store put` does. Every device was installed so, and a boot with no set for its slot starts these.

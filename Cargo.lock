@@ -1963,6 +1963,7 @@ dependencies = [
  "blake3",
  "ed25519-compact",
  "ferros-onevault-image",
+ "ferros_pieces",
  "ferros_seedcore",
  "manifestus",
 ]

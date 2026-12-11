@@ -5912,6 +5912,13 @@ pub fn run(mut b: Boot) -> ! {
                     // Then a plain reset at once, inside the lock: nothing may write to a zeroed region before the next boot opens it afresh (a commit there would leave a region manifestus neither opens nor genesises).
                     // No reply: the host sees the device go and come back; the next boot's flash log says "kvault: genesis value absent, writing it".
                     // What it destroys is everything stored on this device, the person's data and every capsule; the next boot has no init, so it brings up only the USB process the kernel carries (start_home), for the bridge to store the shell again.
+                    // Not where the kernel's store is in the one vault (docs/ONE-VAULT.md "The kernel's store in the one vault, as built"): this kernel never makes a one vault, so it cannot start that store over, and zeroing the rest alone would leave the store's values (the bound mark, the seals, the capsules) beside an emptied ledger and vault process. A fresh one vault is made on the host and flashed (tools/onevault-image).
+                    #[cfg(not(ferros_production))]
+                    if vault(|| store.as_ref().is_some_and(|s| s.in_one_vault())) {
+                        resp.extend_from_slice(b"vault fresh: REFUSED, nothing zeroed: the kernel's store is in the one vault, which this kernel never makes. Flash a fresh one vault from the host (tools/onevault-image); `vault fresh process yes` starts the vault process alone over.\n");
+                        queue_pt_response(&mut pt_out_data, &resp);
+                        continue;
+                    }
                     #[cfg(not(ferros_production))]
                     {
                         crate::process::push_console(b"vault fresh: zeroing the ledger, the kernel vault and the vault process's region, then a reset\n");

@@ -50,7 +50,8 @@ impl VaultProbe {
 pub type ShimStore = crate::kvault::KVault;
 
 /// The real boot pattern on the adopted link: open the ferros vault keyed by the ira, else genesis + seal it. Crumbs bracket each first-on-hardware step so a stall pins it. Returns the open store too (None if open and genesis both failed).
-pub fn vault_probe(link_up: bool) -> (VaultProbe, Option<ShimStore>) {
+/// `one` is what the boot found of the one vault (onevault.rs `boot`): open, the store lives in it and holds it from here; none, the store is on its older regions; found and not opened, there is no store this boot.
+pub fn vault_probe(link_up: bool, one: crate::onevault::Found) -> (VaultProbe, Option<ShimStore>) {
     use ferros_vault::anchor::AnchorKey;
 
     let mut ira = crate::ira::derive_ira(); // every stable per-device source, each read twice and checked (derive_ira v2)
@@ -89,6 +90,7 @@ pub fn vault_probe(link_up: bool) -> (VaultProbe, Option<ShimStore>) {
     crate::platform::pstore(b"ferros: tune, ASV, HPM and DVFS read\n");
     crate::checklist::step(crate::checklist::Step::Ira);
     // No valid ira, no vault (PIPE: refuse to operate). The probe reports why.
+    // The one vault's open, if the boot made one, is let go with `one` here: nothing holds it, and the kernel's proof opens it for itself (onevault.rs `prove`).
     let Ok(ira) = ira.as_mut() else {
         return (p, None);
     };
@@ -104,7 +106,13 @@ pub fn vault_probe(link_up: bool) -> (VaultProbe, Option<ShimStore>) {
     crate::platform::pstore(b"ferros: opening the vault\n");
     crate::platform::mark_trail(0x16);
     crumb(0xE0); // before KVault::open (manifestus open ladder: bootstrap the spine, or genesis a blank pair of regions)
-    let opened = crate::kvault::KVault::open(ira);
+    let opened = match one {
+        // The store in the one vault: the engine is open already (its time is in onevault.rs's line), and only the store's keys are made here.
+        crate::onevault::Found::Open(vault) => Ok(crate::kvault::KVault::open_in(ira, vault)),
+        // A one vault the engine refused: the store is never opened on the older regions beside it (two stores, each believing itself the only one).
+        crate::onevault::Found::Shut => Err(crate::kvault::KvError::OneVaultShut),
+        crate::onevault::Found::None => crate::kvault::KVault::open(ira),
+    };
     crate::checklist::step(crate::checklist::Step::Vault);
     match opened {
         Ok(mut store) => {

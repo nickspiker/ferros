@@ -1,10 +1,11 @@
-//! The one vault on the device (docs/ONE-VAULT.md): the kernel opens the vault the seed starts it from, says what it holds, and marks its own image proven there once this boot has given its proofs.
+//! The one vault on the device (docs/ONE-VAULT.md): the kernel opens the vault the seed starts it from, says what it holds, keeps its own store in it, and marks its own image proven there once this boot has given its proofs.
 //!
-//! First stage, 2026-12-10. Nothing else lives on the one vault yet: the flash log, the kernel's own vault (kvault.rs), the vault process's window and the clips window stay where they are, and a one-vault write that would land in one of them is refused (ferros_onevault `HalfDev`, the table `OLD_LAYOUT`).
+//! First stage, 2026-12-10: the open, the lines and the proof. Second, the same day: the kernel's own store (kvault.rs) lives in the one vault when the partition holds one. The flash log, the vault process's window and the clips window stay where they are, and a one-vault write that would land in a region of the older layout that is still written is refused (ferros_onevault `HalfDev`, the table `OLD_LAYOUT`).
 //! This file is the part that needs the device: the flash as the engine's blocks, the running image's pieces, and the log. Everything decided from them is ferros_onevault's, host-tested there (crates/onevault tests/hold.rs).
 //!
-//! - **At boot** (`boot`, main.rs after the flash log is up and the clock is read): the partition is read as the seed reads it; with no one vault there, one line and nothing else. With one, the engine opens it, one line says the root entry, the spine entry and the kernels, and one more says where this kernel stands among them. The vault is then let go: nothing is kept open between the boot and the proof.
-//! - **The proof** (`prove`, proving.rs `step`): when the running image is the vault's active kernel, unproven, the vault is opened again and the engine's `prove_kernel` commits it. Once a boot.
+//! - **At boot** (`boot`, main.rs after the flash log is up and the clock is read): the partition is read as the seed reads it; with no one vault there, one line and nothing else, and the store opens on its older regions. With one, the engine opens it, one line says the root entry, the spine entry and the kernels, and one more says where this kernel stands among them.
+//! - **One open a boot, one holder.** The open vault goes to the kernel's store (vault_boot.rs, kvault.rs `open_in`), which holds it until the power goes: the boot's lines, the store and the proof are the same engine, so there is never a second one on the vault. Only where no store takes it (no ira this boot) is it let go, and the proof then opens it for itself as the first stage did.
+//! - **The proof** (`prove`, proving.rs `step`): when the running image is the vault's active kernel, unproven, the engine's `prove_kernel` commits it, thru the store's vault under the vault's lock. Once a boot.
 //! - **A vault is never made here.** The engine's open is given an exponent it refuses before it writes a block wherever it would make one (ferros_onevault `open`).
 
 use alloc::boxed::Box;
@@ -33,7 +34,7 @@ fn feed() {
 
 /// The ferros partition on LU 0, by blocks from its first: the flash the one vault's two halves lie on.
 #[derive(Clone)]
-struct Ufs {
+pub struct Ufs {
     /// The partition's first block on the unit (ufs_device.rs `part`).
     first: u64,
 }
@@ -116,31 +117,43 @@ fn ms_since(t0: u64) -> u64 {
     (crate::platform::cntpct() - t0) / (crate::platform::cntfrq() / 1000)
 }
 
-/// At boot, once the partition is found, the flash log is up and the clock is read: what the partition holds of the one vault, and where this kernel stands in it.
-pub fn boot() {
+/// What the boot found of the one vault on the partition.
+pub enum Found {
+    /// None: the kernel's store opens on its older regions, as before.
+    None,
+    /// One the seed's reader finds and the engine did not open: the store is in it, so there is no store this boot.
+    Shut,
+    /// One, open: the store takes it and holds it for the whole boot.
+    Open(crate::kvault::Held),
+}
+
+/// At boot, once the partition is found, the flash log is up and the clock is read: what the partition holds of the one vault, where this kernel stands in it, and the open vault for the store to hold.
+pub fn boot() -> Found {
+    use crate::kvault::Dev;
+    use ferros_onevault::{Half, HalfDev};
     let Some((flash, blocks)) = partition() else {
         crate::flashlog::line("one vault: not looked for, no ferros partition");
-        return;
+        return Found::None;
     };
     let t0 = crate::platform::cntpct();
     if let Err(why) = ferros_onevault::holds(&flash, blocks) {
         crate::flashlog::line(&alloc::format!("one vault: none on the ferros partition (A#{blocks} blocks, halves of A#{}): {}; read in A#{} ms, nothing written, the older regions as before", ferros_onevault::half_blocks(blocks), ferros_onevault::none_words(why), ms_since(t0)));
-        return;
+        return Found::None;
     }
-    let mut vault = match ferros_onevault::open(&flash, blocks, crate::settings::eagle_now(), Box::new(LogSink)) {
+    let (zero, one) = (Dev::Half(HalfDev::of(flash.clone(), blocks, Half::Zero)), Dev::Half(HalfDev::of(flash.clone(), blocks, Half::One)));
+    let mut vault = match ferros_onevault::open_over(zero, one, crate::settings::eagle_now(), Box::new(LogSink)) {
         Ok(v) => v,
         Err(e) => {
-            crate::flashlog::line(&alloc::format!("one vault: the seed's reader finds one on the ferros partition, but the engine did NOT open it ({e}); left as it is, the older regions as before"));
-            return;
+            crate::flashlog::line(&alloc::format!("one vault: the seed's reader finds one on the ferros partition, but the engine did NOT open it ({e}); left as it is. The kernel's store is in that vault and nowhere else, so this boot has NO store"));
+            return Found::Shut;
         }
     };
     crate::flashlog::line(&alloc::format!("one vault: open in A#{} ms on halves of A#{} blocks: {}", ms_since(t0), ferros_onevault::half_blocks(blocks), ferros_onevault::describe(&mut vault)));
     let kernels = vault.kernels().cloned().unwrap_or_default();
-    drop(vault);
     let t1 = crate::platform::cntpct();
     let Some((hash, size)) = running() else {
         crate::flashlog::line("one vault: this build keeps no first values of its data, so it cannot take its own image's hash: it proves nothing in the vault");
-        return;
+        return Found::Open(vault);
     };
     for (word, bytes) in RUNNING.iter().zip(hash.chunks_exact(8)) {
         word.store(u64::from_le_bytes(bytes.try_into().unwrap()), Ordering::Release);
@@ -156,6 +169,7 @@ pub fn boot() {
         Standing::Neither => alloc::format!("one vault: {me}: NOT a kernel the vault holds (a development gate's, or a reload); this boot proves nothing in the vault"),
         Standing::NoKernel => alloc::format!("one vault: {me}: the vault places no kernel; this boot proves nothing in the vault"),
     });
+    Found::Open(vault)
 }
 
 /// Whether this boot's kernel still owes the vault its proof: a proof that comes in wakes the service loop for it (proving.rs `report`).
@@ -164,7 +178,8 @@ pub fn owes() -> bool {
 }
 
 /// Every proof of this boot is in (proving.rs `step`, off the kernel lock): the vault's active kernel, which is this one, is marked proven. One try a boot: a proof that does not take is said, and the next boot proves itself again.
-pub fn prove() {
+/// The commit is made by the engine that holds the vault: the store's (`store`, under the vault's lock, as every use of the store is). Where no store holds it (no ira this boot: vault_boot.rs let the boot's open go), nothing else is on the vault and it is opened here for the one commit.
+pub fn prove(store: &mut Option<crate::vault_boot::ShimStore>) {
     if STATE.compare_exchange(OWES, DONE, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
@@ -172,13 +187,22 @@ pub fn prove() {
     for (word, bytes) in RUNNING.iter().zip(hash.chunks_exact_mut(8)) {
         bytes.copy_from_slice(&word.load(Ordering::Acquire).to_le_bytes());
     }
-    let Some((flash, blocks)) = partition() else { return };
     let t0 = crate::platform::cntpct();
     let now = crate::settings::eagle_now();
-    let done = ferros_onevault::open(&flash, blocks, now, Box::new(LogSink)).and_then(|mut vault| {
-        let stood = ferros_onevault::prove(&mut vault, &hash, now)?;
-        Ok((stood, ferros_onevault::describe(&mut vault)))
-    });
+    let done = match store.as_mut().filter(|s| s.in_one_vault()) {
+        Some(s) => crate::process::VAULT.with(|| {
+            let vault = s.one_vault().expect("the store is in the one vault");
+            let stood = ferros_onevault::prove(vault, &hash, now)?;
+            Ok((stood, ferros_onevault::describe(vault)))
+        }),
+        None => {
+            let Some((flash, blocks)) = partition() else { return };
+            ferros_onevault::open(&flash, blocks, now, Box::new(LogSink)).and_then(|mut vault| {
+                let stood = ferros_onevault::prove(&mut vault, &hash, now)?;
+                Ok((stood, ferros_onevault::describe(&mut vault)))
+            })
+        }
+    };
     crate::flashlog::line(&match done {
         Ok((Standing::Active { proven: false }, now_holds)) => alloc::format!("one vault: every proof is in; the active kernel {} marked proven in A#{} ms: {now_holds}", ferros_onevault::prefix(&hash), ms_since(t0)),
         Ok((stood, now_holds)) => alloc::format!("one vault: every proof is in, but nothing was marked: this kernel ({}) no longer stands as the unproven active one ({stood:?}): {now_holds}", ferros_onevault::prefix(&hash)),

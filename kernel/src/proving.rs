@@ -124,7 +124,7 @@ pub fn ended(who: &[u8], kist: bool, value: u64) {
 pub fn step(store: &mut Option<crate::vault_boot::ShimStore>) {
     // The one vault's active kernel proves itself by the same proofs, whether or not the boot slot is proving itself: a boot the seed started runs from a slot marked long ago (onevault.rs `prove`, once a boot, and only when the running image is that kernel).
     if PROOFS.load(Ordering::Acquire) & rules::ALL == rules::ALL {
-        crate::onevault::prove();
+        crate::onevault::prove(store);
     }
     if !proving() {
         return;

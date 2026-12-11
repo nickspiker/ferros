@@ -20,3 +20,5 @@ blake3 = { version = "1", default-features = false, features = ["pure"] }
 # The tests' vaults are made by the tool that makes the device's (its library), flashed images and all.
 ferros-onevault-image = { path = "../../tools/onevault-image" }
 ed25519-compact = "2"
+# The store's value shapes in the tests (tests/store.rs): its envelope and list documents, and a large value in pieces, as kernel/src/kvault.rs keeps them.
+ferros_pieces = { path = "../pieces" }

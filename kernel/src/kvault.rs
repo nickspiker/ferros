@@ -2,7 +2,9 @@
 //!
 //! Replaces ferros_vault's single-file Phase-1 store in the kernel (2026-10-20), whose 64 KiB payload and key-derived anchor slots let a large object overwrite the anchors and roll the vault back across a reboot (pinned with the flash log).
 //!
-//! Layout (ferros partition, LU 0, 4 KiB blocks): mirror A at +2 GiB, mirror B at +2 GiB + 256 MiB, 65536 blocks each. The flash log lives at +1 GiB; the old ferros_vault file at the partition start is left untouched.
+//! Since 2026-12-10 the store lives in the one vault when the partition holds one (docs/ONE-VAULT.md "The kernel's store in the one vault, as built"): the vault the boot opened over the partition's two halves (onevault.rs) is handed to `open_in` and held here for the whole boot, and the two regions below are neither read nor written. Sealing, keys, names and classes are the same either way; only where the blocks lie differs (`Dev`).
+//! With no one vault on the partition the store is on its two regions as before.
+//! The regions' layout (ferros partition, LU 0, 4 KiB blocks): mirror A at +2 GiB, mirror B at +2 GiB + 256 MiB, 65536 blocks each. The flash log lives at +1 GiB; the old ferros_vault file at the partition start is left untouched.
 //! Names: a logical name maps to the 32-byte manifestus address BLAKE3-keyed(addr key, name); values are XChaCha20-Poly1305 sealed (24-byte nonce in front, tag behind) under a payload key, and the envelope stored as a VSF document (`ferros_pieces::kv`, section `vault_seal`). Both keys derive from the ira through ferros_vault's AnchorKey, as before. manifestus is non-enumerable by design, so the kernel keeps its own list of names (sealed, under a reserved name) for `store ls`.
 //! The vault's own values (the name lists, the address lists, the identity's secret, kept seed and bound mark, the genesis value) are each a VSF document too (`ferros_pieces::kv`; docs/VSF-AUDIT.md P11 to P13, 2026-11-17).
 
@@ -303,6 +305,81 @@ impl BlockDev for Region {
     }
 }
 
+/// Where one copy of the store's blocks lies: a region of the older layout, or a half of the partition (the one vault's copy, ferros_onevault `HalfDev`, which holds its writes out of the older layout's live regions).
+/// One type for both, so the store above is one code path whichever holds it.
+pub enum Dev {
+    Region(Region),
+    Half(ferros_onevault::HalfDev<crate::onevault::Ufs>),
+}
+
+/// A half's blocks are reached under the same lock as a region's (`vault_held`) and counted for `selftest` as a region's are; the watchdogs are fed by the flash below (onevault.rs `Ufs`).
+impl BlockDev for Dev {
+    fn block_count(&self) -> u64 {
+        match self {
+            Dev::Region(r) => r.block_count(),
+            Dev::Half(h) => h.block_count(),
+        }
+    }
+    fn max_blocks(&self) -> u64 {
+        match self {
+            Dev::Region(r) => r.max_blocks(),
+            Dev::Half(h) => h.max_blocks(),
+        }
+    }
+    fn read(&mut self, lba: u64, buf: &mut Block) -> manifestus::Result<()> {
+        match self {
+            Dev::Region(r) => r.read(lba, buf),
+            Dev::Half(h) => {
+                vault_held();
+                READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                h.read(lba, buf)
+            }
+        }
+    }
+    fn write(&mut self, lba: u64, buf: &Block) -> manifestus::Result<()> {
+        match self {
+            Dev::Region(r) => r.write(lba, buf),
+            Dev::Half(h) => {
+                vault_held();
+                WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                h.write(lba, buf)
+            }
+        }
+    }
+    fn read_run(&mut self, lba: u64, out: &mut [Block]) -> manifestus::Result<()> {
+        match self {
+            Dev::Region(r) => r.read_run(lba, out),
+            Dev::Half(h) => {
+                vault_held();
+                READS.fetch_add(out.len() as u64, core::sync::atomic::Ordering::Relaxed);
+                h.read_run(lba, out)
+            }
+        }
+    }
+    fn write_run(&mut self, lba: u64, blocks: &[&Block]) -> manifestus::Result<()> {
+        match self {
+            Dev::Region(r) => r.write_run(lba, blocks),
+            Dev::Half(h) => {
+                vault_held();
+                WRITES.fetch_add(blocks.len() as u64, core::sync::atomic::Ordering::Relaxed);
+                h.write_run(lba, blocks)
+            }
+        }
+    }
+    fn flush(&mut self) -> manifestus::Result<()> {
+        match self {
+            Dev::Region(r) => r.flush(),
+            Dev::Half(h) => {
+                vault_held();
+                h.flush()
+            }
+        }
+    }
+}
+
+/// The engine over the store's devices: the one vault as the boot opens it and the store holds it (onevault.rs `boot`, `open_in`), or the store's own on its two regions.
+pub type Held = Vault<Dev, Dev>;
+
 /// manifestus's storage events (verify retries, relocations, reap windows, averted laps, a degraded mirror) go into the flash log.
 struct LogSink;
 impl manifestus::EventSink for LogSink {
@@ -332,6 +409,8 @@ pub enum KvError {
     Belongs,
     /// No ferros partition found in the GPT, or one too small for the two mirrors.
     NoPartition,
+    /// The partition holds a one vault (the seed's reader finds it) and the engine did not open it: the store is in that vault and nowhere else, so there is no store this boot (vault_boot.rs).
+    OneVaultShut,
     /// A value kept in pieces whose manifest or pieces are not what they should be (`ferros_pieces::Error::Corrupt`).
     Pieces(&'static str),
     /// One of the vault's own values is not its document (`ferros_pieces::kv`): which. Never read as absent, so nothing is written over it.
@@ -388,7 +467,7 @@ impl ferros_pieces::Store for Pieces<'_> {
 }
 
 pub struct KVault {
-    vault: Vault<Region, Region>,
+    vault: Held,
     addr_key: [u8; 32],
     cipher: XChaCha20Poly1305,
     nonce: crate::wairua::TrngNonce,
@@ -398,20 +477,43 @@ pub struct KVault {
     /// Whether an identity's fleet has bound this device, once read (`bound`), kept in step by `bind` and `release`, the only writers of the mark: init asks 64 times a second while it waits for a person, and each read of the mark from the flash held the kernel lock about 300 us (2026-11-16, `diag lock`).
     /// As `id`: written holding both locks, read holding either (`bound_known`, init's poll under the kernel lock alone).
     bound: Option<bool>,
-    /// Mirror A's first LBA, as `open` found it (`mirrors`).
-    mirror_a: u64,
+    /// Mirror A's first LBA, as `open` found it (`mirrors`); None when the store is in the one vault (`open_in`).
+    mirror_a: Option<u64>,
 }
 
 impl KVault {
-    /// Open the kernel vault (manifestus genesises it on a blank pair of regions and refuses to format over sealed blocks it cannot bootstrap).
+    /// Open the kernel vault on its two regions, for a partition that holds no one vault (manifestus genesises it on a blank pair of regions and refuses to format over sealed blocks it cannot bootstrap).
     pub fn open(ira: &[u8; 32]) -> Result<Self, KvError> {
+        let (a, b) = mirrors()?;
+        let mirror = Mirror::new(Dev::Region(Region { base: a, blocks: REGION_BLOCKS }), Dev::Region(Region { base: b, blocks: REGION_BLOCKS })).with_events(alloc::boxed::Box::new(LogSink));
+        let vault = Vault::open(mirror, RING_LOG2, now(), DeletePolicy::UnlinkOnly)?;
+        Ok(Self::over(ira, vault, Some(a)))
+    }
+
+    /// The store in the one vault the boot opened (onevault.rs `boot`): held from here for the whole boot, the only engine on it.
+    /// Nothing is made and nothing is moved in: a one vault that has never held the store holds an empty one (docs/ONE-VAULT.md decision 10, no migration), and vault_boot.rs writes its genesis value as on a blank pair of regions.
+    /// The names are kept apart from the vault's other contents by their keys, as VAULT-OUT.md's domains are: a device-class name's address is BLAKE3 keyed by a key from the ira, an identity-class name's by the person's, and the engine's own keys (a kernel's, an extent's tombstone) are BLAKE3 derivations under contexts of its own.
+    pub fn open_in(ira: &[u8; 32], vault: Held) -> Self {
+        Self::over(ira, vault, None)
+    }
+
+    /// The store's keys from the ira, over an open engine.
+    fn over(ira: &[u8; 32], vault: Held, mirror_a: Option<u64>) -> Self {
         let base = ferros_vault::anchor::AnchorKey::from_ira(ira);
         let addr_key = ferros_vault::anchor::AnchorKey::derive(ADDR_CONTEXT, &base.0);
         let payload_key = ferros_vault::anchor::AnchorKey::derive(PAYLOAD_CONTEXT, &base.0);
-        let (a, b) = mirrors()?;
-        let mirror = Mirror::new(Region { base: a, blocks: REGION_BLOCKS }, Region { base: b, blocks: REGION_BLOCKS }).with_events(alloc::boxed::Box::new(LogSink));
-        let vault = Vault::open(mirror, RING_LOG2, now(), DeletePolicy::UnlinkOnly)?;
-        Ok(KVault { vault, addr_key, cipher: XChaCha20Poly1305::new(Key::from_slice(&payload_key)), nonce: crate::wairua::TrngNonce::new(), id: None, bound: None, mirror_a: a })
+        KVault { vault, addr_key, cipher: XChaCha20Poly1305::new(Key::from_slice(&payload_key)), nonce: crate::wairua::TrngNonce::new(), id: None, bound: None, mirror_a }
+    }
+
+    /// Whether the store is in the one vault (and so holds it open).
+    pub fn in_one_vault(&self) -> bool {
+        self.mirror_a.is_none()
+    }
+
+    /// The one vault the store holds, for the kernel's proof and its lines (onevault.rs): None when the store is on its regions.
+    /// The caller holds the vault's lock (process.rs `VAULT`), as for any call here.
+    pub fn one_vault(&mut self) -> Option<&mut Held> {
+        if self.in_one_vault() { Some(&mut self.vault) } else { None }
     }
 
     /// The identity's held keys, while one is unlocked.
@@ -1481,13 +1583,25 @@ impl KVault {
         let after = self.vault.engine_stats();
         let (r1, w1) = (READS.load(Relaxed), WRITES.load(Relaxed));
         out.push_str(&alloc::format!("put: {:?}; plow {} -> {}, block reads {} writes {}\n", put.map(|_| ()), before.plow, after.plow, r1 - r0, w1 - w0));
-        let mut region = Region { base: self.mirror_a, blocks: REGION_BLOCKS };
+        let mut region = self.mirror_a.map(|base| Region { base, blocks: REGION_BLOCKS });
         let (mut sealed, mut unsealed) = (0u32, 0u32);
         let mut first_bad = None;
         let tract_base = 1u64 << RING_LOG2;
+        // In the one vault the plow steps over the runs held for the spine's residences, which hold no appended block: they are not counted.
+        let held: Vec<(u64, u64)> = if self.in_one_vault() { self.vault.held_runs().to_vec() } else { Vec::new() };
         for pos in before.plow..after.plow {
-            let mut b = [0u8; 4096];
-            if region.read(tract_base + pos % before.tract_blocks.max(1), &mut b).is_ok() && manifestus::sealed_hp(&b).is_some() {
+            let mut b = [[0u8; 4096]];
+            let at = pos % before.tract_blocks.max(1);
+            if held.iter().any(|&(first, blocks)| at >= first && at - first < blocks) {
+                continue;
+            }
+            let read = match region.as_mut() {
+                Some(region) => region.read(tract_base + at, &mut b[0]).is_ok(),
+                // The one vault: the tract position thru the engine's mirror (half 0 while it is healthy).
+                None => self.vault.read_tract_run(at, &mut b).is_ok(),
+            };
+            let b = b[0];
+            if read && manifestus::sealed_hp(&b).is_some() {
                 sealed += 1;
             } else {
                 unsealed += 1;
@@ -1519,7 +1633,7 @@ impl KVault {
     /// A one-line state summary for the flash log and DIAG.
     pub fn describe(&mut self) -> String {
         let st = self.vault.engine_stats();
-        alloc::format!("manifestus gen {:?} {:?}", self.vault.generation(), st)
+        alloc::format!("{}manifestus gen {:?} {:?}", if self.in_one_vault() { "in the one vault, " } else { "" }, self.vault.generation(), st)
     }
 }
 

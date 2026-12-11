@@ -331,7 +331,7 @@ pub fn adopt_ufs() -> bool {
 pub fn entry_vault(x0: u64) -> ! {
     let link_up = adopt_ufs();
     arm_safety();
-    let (p, _store) = vault_probe(link_up);
+    let (p, _store) = vault_probe(link_up, crate::onevault::Found::None);
     report_vault(&p, 0);
     let _ = (x0, SCRATCH, MAGIC, STAGE_M0, STAGE_M1, CRUMB_ENTRY, CRUMB_RUST);
     psci_reset()
@@ -345,7 +345,7 @@ pub fn entry_usb(x0: u64) -> ! {
     let prev = crate::platform::read_report();
     arm_safety();
     crate::platform::mark(0x32);
-    let (probe, store) = vault_probe(link_up);
+    let (probe, store) = vault_probe(link_up, crate::onevault::Found::None);
     crate::platform::mark(0x33);
     crate::service::run(crate::service::Boot {
         kind: crate::service::BootKind::Handoff,

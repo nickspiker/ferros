@@ -3,7 +3,7 @@
 //! - `HalfDev`: one half of the ferros partition as the engine's device, over whatever moves the partition's blocks (`Flash`: the kernel's UFS, a test's image).
 //! - `OLD_LAYOUT`: the older layout's regions, the one table of them (tools/onevault-image holds it to the kernel's sources and checks an image against it); a one-vault write into one that is still live is refused here.
 //! - `holds`: whether the partition holds a one vault, by the seed's own reader, before the engine is given the partition: the engine's open makes a vault where it finds none, and this stage makes none.
-//! - `open`: the engine's open of a vault that is there.
+//! - `open_over`, `open`: the engine's open of a vault that is there, over the devices the caller gives (the kernel's store gives its own, and holds the vault for the whole boot) or over the two halves.
 //! - `image_hash`, `standing`, `prove`: whether the running kernel is the vault's active one, and its proof.
 
 #![no_std]
@@ -214,15 +214,20 @@ pub fn holds<F: Flash>(flash: &F, partition_blocks: u64) -> Result<(u64, u64), H
     Ok((root.generation, spine.generation))
 }
 
-/// The one vault as the kernel holds it.
+/// The one vault over the two halves as plain devices: what the tests hold, and what the kernel opens for a proof when no store holds the vault.
 pub type OneVault<F> = Vault<HalfDev<F>, HalfDev<F>>;
 
-/// The engine's open of a one vault that is there (`holds` said so): the two halves as its mirror, the board's root ring, the engine's storage events to `events`.
+/// The engine's open of a one vault that is there (`holds` said so), over the two devices its halves are (`zero` the first copy, `one` the second): the board's root ring, the engine's storage events to `events`.
+/// The kernel's store gives the halves inside its own device type (kernel/src/kvault.rs `Dev`), so the vault the boot opens is the one the store then holds.
 /// The spine's exponent and the residency are given as 0, which the engine refuses before it writes a block wherever its open would make a new vault (a partition with no root entry, a genesis cut short): an existing vault's are in its root entry and these two are never read.
 /// So this opens or refuses and never creates. The open may still write inside the vault's own blocks: a root ring copy brought level with the other, a spine move finished.
+pub fn open_over<A: BlockDev, B: BlockDev>(zero: A, one: B, now: i64, events: Box<dyn EventSink>) -> manifestus::Result<Vault<A, B>> {
+    Vault::open_migrating(Mirror::new(zero, one).with_events(events), geometry()?, 0, 0, now, DeletePolicy::UnlinkOnly)
+}
+
+/// `open_over` the two halves of the partition `flash` moves.
 pub fn open<F: Flash>(flash: &F, partition_blocks: u64, now: i64, events: Box<dyn EventSink>) -> manifestus::Result<OneVault<F>> {
-    let mirror = Mirror::new(HalfDev::of(flash.clone(), partition_blocks, Half::Zero), HalfDev::of(flash.clone(), partition_blocks, Half::One)).with_events(events);
-    Vault::open_migrating(mirror, geometry()?, 0, 0, now, DeletePolicy::UnlinkOnly)
+    open_over(HalfDev::of(flash.clone(), partition_blocks, Half::Zero), HalfDev::of(flash.clone(), partition_blocks, Half::One), now, events)
 }
 
 /// The first eight bytes of a hash as the seed's lines print them.
@@ -231,7 +236,7 @@ pub fn prefix(hash: &[u8; 32]) -> String {
 }
 
 /// What the open vault holds, in one line: the root entry's and the spine entry's generations, and the kernels.
-pub fn describe<F: Flash>(vault: &mut OneVault<F>) -> String {
+pub fn describe<A: BlockDev, B: BlockDev>(vault: &mut Vault<A, B>) -> String {
     let root = vault.root();
     let kernels = vault.kernels().cloned().unwrap_or_default();
     let tried = root.and_then(|r| r.tried);
@@ -305,7 +310,7 @@ pub fn standing(kernels: &Kernels, running: &[u8; 32]) -> Standing {
 
 /// Mark the active kernel proven (the engine's `prove_kernel`, one commit), only where the running kernel is the active one and is not proven yet.
 /// Returns where the running kernel stood before the call: anything but `Active { proven: false }` wrote nothing.
-pub fn prove<F: Flash>(vault: &mut OneVault<F>, running: &[u8; 32], now: i64) -> manifestus::Result<Standing> {
+pub fn prove<A: BlockDev, B: BlockDev>(vault: &mut Vault<A, B>, running: &[u8; 32], now: i64) -> manifestus::Result<Standing> {
     let stood = standing(&vault.kernels().cloned().unwrap_or_default(), running);
     if stood == (Standing::Active { proven: false }) {
         vault.prove_kernel(now)?;
