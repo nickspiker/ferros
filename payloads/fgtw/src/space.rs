@@ -78,6 +78,11 @@ pub struct SpaceSync {
     /// Do not disturb as last written to the kernel (preference 40): None not yet, Some(None) the person has never switched it.
     dnd_told: Option<Option<bool>>,
     said_dnd: bool,
+    /// The settings that follow the person (ahau_core::follow `ALL`), each as last written to the kernel (SYS_FOLLOW op 0): None not yet, Some(None) the person has none.
+    follow_told: [Option<Option<u64>>; ahau_core::follow::COUNT],
+    /// The kists' sound as last written to the kernel (SYS_FOLLOW op 3): thing, level, muted. As many as the person has set.
+    kist_sound_told: Vec<([u8; 32], u8, bool)>,
+    said_follow: bool,
     /// The person key (docs/FACETS.md D0), opened from the space or minted here, with its mint stamp: in RAM only, as the roots, wiped with the identity (`forget_identity`). Never handed to any kist; the kernel gets it (SYS_UNLOCK op 10) and derives the aliases.
     pub person: Option<([u8; 32], i64)>,
     /// The id of the person key last handed to the kernel; None not yet (or since the kernel locked).
@@ -113,7 +118,7 @@ pub struct SpaceSync {
 
 impl SpaceSync {
     pub fn new() -> SpaceSync {
-        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false }
+        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, follow_told: [None; ahau_core::follow::COUNT], kist_sound_told: Vec::new(), said_follow: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false }
     }
 }
 
@@ -729,6 +734,7 @@ impl Client {
         self.space_lang_to_kernel();
         self.space_base_to_kernel();
         self.space_dnd_to_kernel();
+        self.space_follow_to_kernel();
         // The facts as they stood, to say which kinds a change made here touched.
         let before: Vec<([u8; 32], Vec<vsf::VsfType>, i64, bool)> = self.space.space.entries().iter().map(|e| (e.kind, e.id.clone(), e.updated, e.gone)).collect();
         match ferros_space::sync(&mut self.space.space, &kk, &mut self.space.base, &mut copy, &me, eagle()) {
@@ -1442,6 +1448,97 @@ impl Client {
             self.space_seed_soon();
         }
         self.space_dnd_to_kernel();
+        0
+    }
+
+    /// The settings that follow the person (docs/SETTINGS.md "What follows the person"; ahau_core::follow) written to the kernel, each when it differs from what was last written this run (settings flow identity to device only: the kernel never hands one back). The kernel keeps each in the device settings and puts it into effect when it differs from the one it last kept and the device follows (kernel follow.rs), so a fresh device takes every one at its first join.
+    /// A guard is written like the rest; the kernel only ever turns one on by it.
+    fn space_follow_to_kernel(&mut self) {
+        let Some(kk) = self.kind_key() else { return };
+        for (i, a) in ahau_core::follow::ALL.iter().enumerate() {
+            // The fact by the setting's name: ferros_space's table and ahau_core's share names, no order.
+            let Some(fact) = ferros_space::settings::by_name(a.name) else { continue };
+            let v = fact.get(&self.space.space, &kk);
+            if self.space.follow_told[i] == Some(v) {
+                continue;
+            }
+            if ferros_sys::follow::set_identity(i as u8, v) {
+                self.log.put(b"fgtw: space: the person's ");
+                self.log.put(a.name.as_bytes());
+                self.log.put(b" to this device: ");
+                match v {
+                    None => self.log.put(b"none chosen"),
+                    Some(v) => {
+                        self.log.put(b"A#");
+                        self.log.dec(v);
+                    }
+                }
+                self.log.line();
+                self.space.follow_told[i] = Some(v);
+            } else if !self.space.said_follow {
+                // Said once: an older kernel without SYS_FOLLOW, a value this kernel's range refuses, or the vault refused it; tried again at the next join.
+                self.space.said_follow = true;
+                self.log.put(b"fgtw: space: the kernel did not take the person's ");
+                self.log.put(a.name.as_bytes());
+                self.log.line();
+            }
+        }
+        for (thing, down, muted) in ferros_space::settings::kist_sounds(&self.space.space, &kk) {
+            if self.space.kist_sound_told.iter().any(|t| *t == (thing, down, muted)) {
+                continue;
+            }
+            if ferros_sys::follow::set_kist_identity(&ferros_sys::Node { thing, down, muted }) {
+                self.log.put(b"fgtw: space: the person's level for a kist's sound to this device: A#");
+                self.log.dec(down as u64);
+                self.log.put(if muted { b", muted".as_slice() } else { b", not muted" });
+                self.log.line();
+                self.space.kist_sound_told.retain(|t| t.0 != thing);
+                self.space.kist_sound_told.push((thing, down, muted));
+            } else if !self.space.said_follow {
+                self.space.said_follow = true;
+                self.log.put(b"fgtw: space: the kernel did not take the person's level for a kist's sound");
+                self.log.line();
+            }
+        }
+    }
+
+    /// Op 45 [the setting's number][its value u64 LE]: the person chose a setting that follows them on this device (a settings page, the device following them): into the space, out to the fleet and fgtw.org, and to the kernel. → [0 done, 1 not yet: before the first pull, as op 18; 2 no such setting, or a value outside its range].
+    /// The page has already set the value on this device, so a choice made before the first pull, or offline, stands here and is not the identity's.
+    pub fn space_follow(&mut self, setting: u8, value: u64) -> u8 {
+        // WHY the checks: the number and the value are the map's, and the value goes into the person's space for every device of theirs.
+        let Some(a) = ahau_core::follow::ALL.get(setting as usize).filter(|_| ahau_core::follow::ok(setting, value)) else { return 2 };
+        let Some(fact) = ferros_space::settings::by_name(a.name) else { return 2 };
+        if self.space_ready().is_none() || !self.space.settled {
+            return 1;
+        }
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if fact.set(&mut self.space.space, &kk, &me, value, eagle()) {
+            self.log.put(b"fgtw: space: the person's ");
+            self.log.put(a.name.as_bytes());
+            self.log.put(b" chosen here, to the fleet");
+            self.log.line();
+            self.space_keep();
+            self.space_to_fleet();
+            self.space_seed_soon();
+        }
+        self.space_follow_to_kernel();
+        0
+    }
+
+    /// Op 46 [the kist's thing 32][level][muted]: the person set a kist's sound level or mute on this device (the Sound page, the device following them): into the space, out to the fleet and fgtw.org, and to the kernel. → [0 done, 1 not yet: before the first pull].
+    pub fn space_kist_sound(&mut self, thing: &[u8; 32], down: u8, muted: bool) -> u8 {
+        if self.space_ready().is_none() || !self.space.settled {
+            return 1;
+        }
+        let (me, Some(kk)) = (self.me, self.kind_key()) else { return 1 };
+        if ferros_space::settings::set_kist_sound(&mut self.space.space, &kk, &me, thing, down, muted, eagle()) {
+            self.log.put(b"fgtw: space: the person's level for a kist's sound set here, to the fleet");
+            self.log.line();
+            self.space_keep();
+            self.space_to_fleet();
+            self.space_seed_soon();
+        }
+        self.space_follow_to_kernel();
         0
     }
 

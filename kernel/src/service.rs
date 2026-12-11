@@ -5666,6 +5666,11 @@ pub fn run(mut b: Boot) -> ! {
                             crate::rtc::set_tz(z);
                             true
                         }
+                        // A setting that follows the person (follow.rs): `pref <name>_follow 0` and `1`, this device's own or the identity's, by the field's name (`layout_follow`, `sound_mode_follow`, ..., `kist_sound_follow`).
+                        (n, Some(v @ (0 | 1))) if n == ahau_core::follow::KIST_SOUND_FOLLOW || ahau_core::follow::ALL.iter().any(|a| a.follow == n) => {
+                            let i = ahau_core::follow::ALL.iter().position(|a| a.follow == n).unwrap_or(ahau_core::follow::KIST_SOUND as usize);
+                            crate::process::with_lock(|| crate::follow::set_own(i, v == 0, || true))
+                        }
                         (n, Some(v)) => match crate::settings::FIELDS.iter().find(|f| f.0 == n) {
                             Some(&(_, index)) if (0..=255).contains(&v) && crate::process::pref_ok(index, v as u8) => {
                                 crate::process::set_pref(index, v as u8);

@@ -151,6 +151,11 @@ fn schema() -> SectionSchema {
     for name in [ZONE_AUTO, ZONE_FOLLOW, ZONE_IDENTITY_AUTO, ZONE_FOUND_BY] {
         s = s.field(name, TypeConstraint::AnyUnsigned);
     }
+    // The settings that follow the person (follow.rs): the identity's value as last written and the follow switch, a field each a setting, and the kists' sound's two.
+    for a in ahau_core::follow::ALL {
+        s = s.field(a.identity, TypeConstraint::AnyUnsigned).field(a.follow, TypeConstraint::AnyUnsigned);
+    }
+    s = s.field(ahau_core::follow::KIST_SOUND_IDENTITY, TypeConstraint::OneOf(alloc::vec![TypeConstraint::Thing, TypeConstraint::AnyUnsigned])).field(ahau_core::follow::KIST_SOUND_FOLLOW, TypeConstraint::AnyUnsigned);
     s.field(LANGUAGE, TypeConstraint::Language).field(LANGUAGE_IDENTITY, TypeConstraint::Language).field(LANGUAGE_FOLLOW, TypeConstraint::AnyUnsigned).field(BASE, TypeConstraint::AnyUnsigned).field(BASE_FOLLOW, TypeConstraint::AnyUnsigned).field(BASE_IDENTITY, TypeConstraint::AnyUnsigned)
 }
 
@@ -214,6 +219,21 @@ pub fn document(change: Option<(usize, u8)>) -> Option<Vec<u8>> {
     for n in unsafe { (*(&raw const SOUND_NODES)).iter() } {
         b = b.append_multi(KIST_SOUND, alloc::vec![VsfType::ht(n.thing.to_vec()), VsfType::u(n.down as usize, false), VsfType::u(n.muted as usize, false)]).ok()?;
     }
+    // What follows the person: the identity's value where its service has written one, and the switch where the device keeps its own (absent, it follows).
+    for (i, a) in ahau_core::follow::ALL.iter().enumerate() {
+        if let Some(v) = crate::follow::identity(i) {
+            b = b.set(a.identity, VsfType::u(v as usize, false)).ok()?;
+        }
+        if crate::follow::own(i) {
+            b = b.set(a.follow, unsigned(0)).ok()?;
+        }
+    }
+    for n in crate::follow::kist_nodes() {
+        b = b.append_multi(ahau_core::follow::KIST_SOUND_IDENTITY, alloc::vec![VsfType::ht(n.thing.to_vec()), VsfType::u(n.down as usize, false), VsfType::u(n.muted as usize, false)]).ok()?;
+    }
+    if crate::follow::kist_own() {
+        b = b.set(ahau_core::follow::KIST_SOUND_FOLLOW, unsigned(0)).ok()?;
+    }
     for h in unsafe { (*(&raw const HOSTS)).iter() } {
         b = b.append_multi(CLI_HOST, ferros_kist::host::kept_values(h)?).ok()?;
     }
@@ -262,16 +282,24 @@ pub fn apply(doc: &[u8], held: bool) -> Option<usize> {
         }
     }
     // The sound's nodes, each a thing and its level under its class and its mute; one that is not three such values, or names a thing twice, is no node (the document can be stored from the bridge).
-    let mut read: Vec<SoundNode> = Vec::new();
-    for f in section.get_fields(KIST_SOUND) {
-        if let [VsfType::ht(t), d, m] = &f.values[..] {
-            // WHY the checks: the values are the document's; a thing is 32 bytes and a level a byte, and anything else is no node.
-            let (Ok(thing), Some(down), Some(muted)) = (<[u8; 32]>::try_from(&t[..]), d.as_u64().filter(|&v| v <= u8::MAX as u64), m.as_u64()) else { continue };
-            if !read.iter().any(|n| n.thing == thing) {
-                read.push(SoundNode { thing, down: down as u8, muted: muted != 0 });
+    let nodes = |field: &str| {
+        let mut read: Vec<SoundNode> = Vec::new();
+        for f in section.get_fields(field) {
+            if let [VsfType::ht(t), d, m] = &f.values[..] {
+                // WHY the checks: the values are the document's; a thing is 32 bytes and a level a byte, and anything else is no node.
+                let (Ok(thing), Some(down), Some(muted)) = (<[u8; 32]>::try_from(&t[..]), d.as_u64().filter(|&v| v <= u8::MAX as u64), m.as_u64()) else { continue };
+                if !read.iter().any(|n| n.thing == thing) {
+                    read.push(SoundNode { thing, down: down as u8, muted: muted != 0 });
+                }
             }
         }
-    }
+        read
+    };
+    let read = nodes(KIST_SOUND);
+    // What follows the person (follow.rs): the identity's values as last written and the switches, each absent one at its default (none yet, following). Nothing is put into effect by them here: the values in effect are the document's own fields, read above.
+    let followed: Vec<(Option<u64>, bool)> = ahau_core::follow::ALL.iter().map(|a| (first(a.identity).and_then(|v| v.as_u64()), first(a.follow).and_then(|v| v.as_u64()) == Some(0))).collect();
+    let kist_identity = nodes(ahau_core::follow::KIST_SOUND_IDENTITY);
+    let kist_own = first(ahau_core::follow::KIST_SOUND_FOLLOW).and_then(|v| v.as_u64()) == Some(0);
     // The admitted computers, each a key, a name and a time (ferros_kist::host `kept_read`); one that is not three such values, whose key is not 32 bytes, whose name is not one, or that names a key twice, is no computer.
     // WHY the checks: this reads the device's own document, and one stored from a development build's bridge or thru the install door of a device not yet installed; the kernel clears the list when a device is newly bound, so a list put there before a person came admits nothing for them.
     let mut hosts: Vec<ferros_kist::host::Host> = Vec::new();
@@ -284,6 +312,10 @@ pub fn apply(doc: &[u8], held: bool) -> Option<usize> {
     let swap = move || unsafe {
         *(&raw mut SOUND_NODES) = read;
         *(&raw mut HOSTS) = hosts;
+        for (i, (identity, own)) in followed.into_iter().enumerate() {
+            crate::follow::load(i, identity, own);
+        }
+        crate::follow::load_kists(kist_identity, kist_own);
     };
     if held {
         swap();

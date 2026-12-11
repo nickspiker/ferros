@@ -2406,6 +2406,13 @@ const SYS_SESSION: u64 = 52;
 const SYS_PROVED: u64 = 53;
 /// census(op, …) (2026-12-09, docs/DEVICE-PAGE.md; census.rs has the ops): the Device page's typed answers, for the deck's program alone (the process named `map`, never a kist, holding Settings): op 0 the census document (who holds each 2 MiB frame of DRAM, the processes, the device) into x1/x2 → its length; op 1 the RAM image, x2 pixels into x1, each the mean colour of 2^x4 bytes of DRAM from byte x3 → the bytes read. ERR for any other caller.
 const SYS_CENSUS: u64 = 54;
+/// follow(op, …) (2026-12-11, follow.rs, docs/SETTINGS.md "What follows the person"): the device settings that follow the person, each by its number (ahau_core::follow `ALL`; `KIST_SOUND` the kists' sound in ops 1 and 2).
+/// Op 0, the identity service (by its name, fgtw, never a kist, as SYS_BASE op 2): the identity's value for setting x1, x2 the value, x3 1 (0: the identity has none) → 0, or ERR for a value outside the setting's range or a document the vault refused.
+/// Op 1, Settings at x1: whether this device keeps its own for setting x2, x3 1 its own, 0 it follows the identity's → 0 or ERR.
+/// Op 2, no capability (as SYS_BASE op 3: it says nothing a preference's byte does not): setting x1's state, bit 0 the device keeps its own, bit 1 the identity has a value, bits 8 to 39 that value → the word, or ERR for no such setting.
+/// Op 3, the identity service: the identity's level and mute for one kist, x1 a node in the caller's arc (`NODE` bytes: [thing 32][down u8][muted u8]) → 0 or ERR.
+/// Nothing here hands a value of this device's to the identity service: settings flow identity to device only.
+const SYS_FOLLOW: u64 = 55;
 
 /// Whether `p` is the process that owes proof `what` (ferros_kist::proving `WHO`): the system process of that name, never a kist, holding what only that service is given: the GPU service its blocks' window (`arena`), the display its endpoint's receive right, the attest screen the Unlock capability.
 fn proved_by(p: &Process, what: u64) -> bool {
@@ -3076,6 +3083,13 @@ pub fn with_lock_held_or<R>(f: impl FnOnce() -> R) -> R {
     } else {
         with_lock(f)
     }
+}
+
+/// A value knob set from inside the kernel with the lock held (follow.rs, the identity's value for a sound knob): the word, the link's generation, and the drivers asleep on a word woken to read it, as SYS_CONTROL does. Not kept here: the caller keeps the document.
+pub fn knob_set_held(link: usize, slot: usize, word: u64) {
+    CONTROL[link][slot].store(word, core::sync::atomic::Ordering::Relaxed);
+    CONTROL_GEN[link].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    wake_word_waiters();
 }
 
 /// `set_pref` for a caller already holding the kernel lock (a syscall, or `with_lock`).
@@ -8592,6 +8606,38 @@ fn el0_trap(f: &mut Frame) -> u64 {
         SYS_CENSUS => {
             // It lets the kernel lock go between its holds (census.rs): no reference into the tables taken above is used after it. Its vault ops are a call on the vault process, the caller parked for the reply as for a forwarded store call.
             census::syscall(f, cur)
+        }
+        SYS_FOLLOW => {
+            let settings = |at: u64| {
+                let token = p.read(at, 32);
+                matches!(p.lookup(&token).map(|i| (p.cspace[i].object, p.cspace[i].rights)), Some((Object::Settings, r)) if r & RIGHT_SEND != 0)
+            };
+            let fgtw = !p.kist && p.name.as_slice() == b"fgtw";
+            let keep = || keep_settings();
+            // WHY the bounds: the setting's number is the caller's, an index into the table (ops 1 and 2 also take `KIST_SOUND`, one past it, the kists' sound).
+            let one = |n: u64| n < ahau_core::follow::COUNT as u64;
+            let any = |n: u64| n <= ahau_core::follow::KIST_SOUND as u64;
+            f.x[0] = match f.x[0] {
+                0 if fgtw && one(f.x[1]) => {
+                    if crate::follow::set_identity(f.x[1] as usize, (f.x[3] == 1).then_some(f.x[2]), keep) { 0 } else { ERR }
+                }
+                1 if settings(f.x[1]) && any(f.x[2]) => {
+                    if crate::follow::set_own(f.x[2] as usize, f.x[3] == 1, keep) { 0 } else { ERR }
+                }
+                2 if any(f.x[1]) => crate::follow::word(f.x[1] as usize),
+                3 if fgtw => {
+                    let b = p.read(f.x[1], NODE);
+                    // WHY the check: the bytes are the caller's arc's; a read that came short is no node.
+                    match <[u8; 32]>::try_from(&b[..b.len().min(32)]) {
+                        Ok(thing) if b.len() == NODE => {
+                            if crate::follow::set_kist_identity(crate::settings::SoundNode { thing, down: b[32], muted: b[33] != 0 }, keep) { 0 } else { ERR }
+                        }
+                        _ => ERR,
+                    }
+                }
+                _ => ERR,
+            };
+            0
         }
         SYS_SOUND => {
             let settings = |at: u64| {

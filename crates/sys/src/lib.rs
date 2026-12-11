@@ -117,6 +117,7 @@ pub mod nr {
     pub const SESSION: u64 = 52;
     pub const PROVED: u64 = 53;
     pub const CENSUS: u64 = 54;
+    pub const FOLLOW: u64 = 55;
 }
 
 /// A boot slot proving itself before the kernel marks it successful (kernel proving.rs, SYS_PROVED; ferros_kist::proving has the rules; docs/BOOT.md "The slot proves itself"): each proof is one event, said once by the system process whose job it is, and taken from no other.
@@ -1388,6 +1389,50 @@ pub mod base {
     /// The identity's base written to this device (the identity service only, payloads/fgtw): None, it has none.
     pub fn set_identity(code: Option<u8>) -> bool {
         svc(nr::BASE, 2, code.unwrap_or(0) as u64, 0, 0, 0) == 0
+    }
+}
+
+/// The device settings that follow the person (kernel follow.rs, SYS_FOLLOW; docs/SETTINGS.md "What follows the person"; owner, 2026-12-11), each by its number in ahau_core::follow `ALL` (`KIST_SOUND` there for the kists' sound in `state` and `set_follow`).
+/// A setting's value is where it always was (its preference, its knob, its guard). Here: the identity's value as its service last wrote it, and whether the device follows it.
+/// Nothing here reads a device's value for the identity service: settings flow identity to device only.
+pub mod follow {
+    use super::{nr, off, svc, Node, ERR, NODE};
+
+    /// One setting's state as the kernel holds it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct State {
+        /// Whether this device follows the identity's (the default).
+        pub follows: bool,
+        /// The identity's value as its service last wrote it; None for none yet. For the kists' sound, Some(0) once any kist's has been written.
+        pub identity: Option<u64>,
+    }
+
+    /// The kernel's state for `setting` (SYS_FOLLOW op 2); None from a kernel from before 2026-12-11, where nothing follows.
+    pub fn state(setting: u8) -> Option<State> {
+        let w = svc(nr::FOLLOW, 2, setting as u64, 0, 0, 0);
+        if w == ERR {
+            return None;
+        }
+        Some(State { follows: w & 1 == 0, identity: (w & 2 != 0).then_some(w >> 8) })
+    }
+
+    /// Whether this device follows the identity's `setting`, given the Settings capability. Told to follow again, the kernel puts the identity's value into effect at once.
+    pub fn set_follow(cap: u64, setting: u8, on: bool) -> bool {
+        svc(nr::FOLLOW, 1, cap, setting as u64, !on as u64, 0) == 0
+    }
+
+    /// The identity's value for `setting` written to this device (the identity service only, payloads/fgtw): None, it has none.
+    pub fn set_identity(setting: u8, value: Option<u64>) -> bool {
+        svc(nr::FOLLOW, 0, setting as u64, value.unwrap_or(0), value.is_some() as u64, 0) == 0
+    }
+
+    /// The identity's level and mute for one kist written to this device (the identity service only).
+    pub fn set_kist_identity(node: &Node) -> bool {
+        let mut b = [0u8; NODE];
+        b[..32].copy_from_slice(&node.thing);
+        b[32] = node.down;
+        b[33] = node.muted as u8;
+        svc(nr::FOLLOW, 3, off(b.as_ptr()), 0, 0, 0) == 0
     }
 }
 

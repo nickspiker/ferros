@@ -1283,6 +1283,8 @@ enum Choice {
     Base(u8),
     /// The units page: "follow my identity" for the number base turned over (kernel base.rs, as the language's).
     BaseFollow,
+    /// A page's "follow my identity" row for the settings of its group that follow the person (`follow_group`; kernel follow.rs).
+    FollowIdentity,
     Labels,
     Dither,
     /// The circles' edges, smooth or linear (PREF_EDGES).
@@ -1777,8 +1779,16 @@ extern "C" fn fgtw_poller(grants: u64) -> ! {
 /// A choice on a settings page that the person's identity rules (the zone, the language, the number base: fgtw ops 22, 23 and 35), counted: `choice_thread` sends it, so the main loop never waits on fgtw.
 /// WHY: the call waits as long as fgtw's pass, and fgtw's pass can hold HTTP exchanges with fgtw.org (16 s each at most) and an SLH-DSA signature; the owner's production Pro, 2026-12-06, "switching my unit of choice freezes the UI": the page made the call from the main loop, and nothing on the deck moved until fgtw answered.
 static CHOICE_ASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// The choice's request as `choice_ask` left it: the newest wins, as the page shows only the newest.
-static CHOICE_REQ: ferros_heap::SpinLock<Vec<u8>> = ferros_heap::SpinLock::new(Vec::new());
+/// The choices' requests as `choice_ask` left them, the oldest first: as many as wait. A newer choice of the same thing takes the older one's place (the newest wins, as the page shows only the newest); choices of different things all go (until 2026-12-11 one request was held, and a second setting chosen while fgtw answered the first was dropped).
+static CHOICE_REQ: ferros_heap::SpinLock<Vec<Vec<u8>>> = ferros_heap::SpinLock::new(Vec::new());
+/// How many of a request's first bytes say which thing it chooses: the op alone, a followed setting's op and number (op 45), a kist's sound's op and thing (op 46).
+fn choice_names(m: &[u8]) -> usize {
+    match m.first() {
+        Some(45) => 2,
+        Some(46) => 33,
+        _ => 1,
+    }
+}
 /// The answer to the newest choice sent: its count above bit 16, its op in bits 8-15, the outcome below (0 taken, 1 fgtw did not answer, 2 before its first pull, 3 refused); 0 none yet. The main loop takes it into the page's note (`choice_note`).
 static CHOICE_DONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1787,11 +1797,76 @@ fn choice_ask(m: &[u8]) {
     use core::sync::atomic::Ordering;
     {
         let mut r = CHOICE_REQ.lock();
-        r.clear();
-        r.extend_from_slice(m);
+        // WHY the length checks: a request shorter than its naming bytes names nothing and only ever matches itself.
+        let k = choice_names(m);
+        match r.iter_mut().find(|q| q.len() >= k && m.len() >= k && q[..k] == m[..k]) {
+            Some(q) => {
+                q.clear();
+                q.extend_from_slice(m);
+            }
+            None => r.push(m.to_vec()),
+        }
     }
     let w = CHOICE_ASK.fetch_add(1, Ordering::AcqRel) + 1;
     ferros_sys::wake(&CHOICE_ASK, w);
+}
+
+/// A setting that follows the person (ahau_core::follow) was chosen on this device, and set here already: while the device follows the identity's, the choice goes to the identity service too (payloads/fgtw op 45: into the person's space, then to every device of theirs that follows it). A device that keeps its own tells nobody.
+/// Only ever from a person's choice on a settings page, the quick row or a pinch: nothing reads the device's settings into the identity.
+fn follow_tell(setting: u8, value: u64) {
+    if ferros_sys::follow::state(setting).is_some_and(|s| s.follows) {
+        let mut m = [0u8; 10];
+        m[0] = 45;
+        m[1] = setting;
+        m[2..].copy_from_slice(&value.to_le_bytes());
+        choice_ask(&m);
+    }
+}
+
+/// `follow_tell` for a preference just set, when it is one that follows the person.
+fn follow_tell_pref(pref: u64, value: u8) {
+    if let Some(s) = ahau_core::follow::of_pref(pref) {
+        follow_tell(s, value as u64);
+    }
+}
+
+/// `follow_tell` for a kist's sound level and mute (payloads/fgtw op 46).
+fn follow_tell_kist(n: &ferros_sys::Node) {
+    if ferros_sys::follow::state(ahau_core::follow::KIST_SOUND).is_some_and(|s| s.follows) {
+        let mut m = [0u8; 35];
+        m[0] = 46;
+        m[1..33].copy_from_slice(&n.thing);
+        m[33] = n.down;
+        m[34] = n.muted as u8;
+        choice_ask(&m);
+    }
+}
+
+/// The guards the person asked to turn off by an approve (a bit each): when the kernel's word shows one off, the approve was given and the identity service is told (`follow_tell`). A guard turned off any other way is never told.
+static GUARD_OFF_ASKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The settings one page's "follow my identity" row turns over together (ahau_core::follow's numbers), by the page.
+fn follow_group(page: &str) -> &'static [u8] {
+    use ahau_core::follow::*;
+    match page {
+        "appearance" => &[WHITE, THEME, SCALE, DITHER, SCOPE],
+        "helm" => &[HELM],
+        "keyboard" => &[LAYOUT],
+        "power" => &[PROX_WAKE],
+        "sound" => &[SOUND_MODE, SOUND_DOWN, SOUND_DOWN + 1, SOUND_DOWN + 2, SOUND_DOWN + 3, SOUND_SILENT, SOUND_SLEEP, KIST_SOUND],
+        "torch" => &[TORCH_LEVEL, TORCH_STROBE, TORCH_DUTY, TORCH_TIMEOUT],
+        _ => &[],
+    }
+}
+
+/// Whether every setting of a page's group follows the identity; None on a kernel from before 2026-12-11, or a page with no group.
+fn follow_group_on(page: &str) -> Option<bool> {
+    let g = follow_group(page);
+    let mut all = !g.is_empty();
+    for &s in g {
+        all &= ferros_sys::follow::state(s)?.follows;
+    }
+    (!g.is_empty()).then_some(all)
 }
 
 /// The page's note for an answer `choice_thread` published (`CHOICE_DONE`).
@@ -1813,12 +1888,18 @@ extern "C" fn choice_thread(grants: u64) -> ! {
     let mut done = 0u64;
     loop {
         let v = CHOICE_ASK.load(Ordering::Acquire);
-        if v == done {
-            ferros_sys::wait_world(&CHOICE_ASK, v, 0);
+        // The oldest request waiting; none, asleep on the count until one is left.
+        let m = {
+            let mut r = CHOICE_REQ.lock();
+            if r.is_empty() { None } else { Some(r.remove(0)) }
+        };
+        let Some(m) = m else {
+            if v == done {
+                ferros_sys::wait_world(&CHOICE_ASK, v, 0);
+            }
+            done = v;
             continue;
-        }
-        done = v;
-        let m = CHOICE_REQ.lock().clone();
+        };
         let Some(&op) = m.first() else { continue };
         let mut r = [0u8; 8];
         let t0 = now();
@@ -1833,7 +1914,10 @@ extern "C" fn choice_thread(grants: u64) -> ! {
         let mut l = Line::new();
         let _ = write!(l, "map: settings choice, fgtw op A#{op}: outcome A#{outcome} in A#{ms} ms\n");
         console(grants, l.as_str().as_bytes());
-        CHOICE_DONE.store(v << 16 | (op as u64) << 8 | outcome, Ordering::Release);
+        // A followed setting's answer (ops 45 and 46) has no note: the page has set it on this device already, and it stands here whatever fgtw said (the console line above is its record).
+        if op != 45 && op != 46 {
+            CHOICE_DONE.store(v << 16 | (op as u64) << 8 | outcome, Ordering::Release);
+        }
     }
 }
 
@@ -4652,6 +4736,14 @@ impl Map {
         };
         match PAGES[p] {
             "appearance" => {
+                // Whose choices these are (docs/SETTINGS.md "What follows the person"): the identity's, the same on all the person's devices that follow it, or this device's own. A kernel from before 2026-12-11 has no such choice and shows none.
+                if let Some(on) = follow_group_on("appearance") {
+                    mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), on, Some(Choice::FollowIdentity));
+                    if on {
+                        notes(b, &mut y, tr(Msg::SetHereAllFollow));
+                    }
+                    split(b, &mut y);
+                }
                 // The themes as swatches, a card of their own: each its ground with its ring around it, the one in use with its mark colour at the centre, its name beneath.
                 let now_t = ferros_sys::theme::index();
                 sh.row(b, y - uu(1, 1));
@@ -4745,6 +4837,14 @@ impl Map {
             }
             // What Deck and Back do (owner, 2026-11-18: "a settings addition to choose what back and home do"; WINDOWS.md "The helm"): a choice per gesture, each a pair, the default first (PREF_HELM, 0 every default).
             "helm" => {
+                // Whose choices these are (docs/SETTINGS.md "What follows the person"): the identity's, the same on all the person's devices that follow it, or this device's own. A kernel from before 2026-12-11 has no such choice and shows none.
+                if let Some(on) = follow_group_on("helm") {
+                    mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), on, Some(Choice::FollowIdentity));
+                    if on {
+                        notes(b, &mut y, tr(Msg::SetHereAllFollow));
+                    }
+                    split(b, &mut y);
+                }
                 let helm = ferros_sys::pref(ferros_sys::PREF_HELM);
                 use ferros_sys::helm::*;
                 let rows: [(Msg, u8, [Msg; 2]); 5] = [
@@ -4762,6 +4862,14 @@ impl Map {
                 }
             }
             "keyboard" => {
+                // Whose choices these are (docs/SETTINGS.md "What follows the person"): the identity's, the same on all the person's devices that follow it, or this device's own. A kernel from before 2026-12-11 has no such choice and shows none.
+                if let Some(on) = follow_group_on("keyboard") {
+                    mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), on, Some(Choice::FollowIdentity));
+                    if on {
+                        notes(b, &mut y, tr(Msg::SetHereAllFollow));
+                    }
+                    split(b, &mut y);
+                }
                 label(b, &mut y, tr(Msg::Layout));
                 let now_l = ferros_sys::pref(ferros_sys::PREF_LAYOUT);
                 radios(self, b, &mut y, &["Dvorak", "QWERTY"], now_l as usize, &|i| Choice::Layout(i as u8));
@@ -5165,6 +5273,14 @@ impl Map {
                 }
             }
             "power" => {
+                // Whose choices these are (docs/SETTINGS.md "What follows the person"): the identity's, the same on all the person's devices that follow it, or this device's own. A kernel from before 2026-12-11 has no such choice and shows none.
+                if let Some(on) = follow_group_on("power") {
+                    mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), on, Some(Choice::FollowIdentity));
+                    if on {
+                        notes(b, &mut y, tr(Msg::SetHereAllFollow));
+                    }
+                    split(b, &mut y);
+                }
                 let on = ferros_sys::pref(ferros_sys::PREF_PROX_WAKE) == 1;
                 mark(self, b, &mut y, 50, tr(Msg::ProximityWake), on, Some(Choice::ProxWake));
                 notes(b, &mut y, tr(Msg::ProximityWakeNote));
@@ -5678,6 +5794,14 @@ impl Map {
                 };
                 row(self, b, &mut y, small, grey(), say(Say::UnderFullScale(devtest::level_under(vol))).as_str(), None);
                 // The level tree (2026-11-29, docs/AUDIO.md "The level tree"; sound.rs): each class a card, its level under the volume (a slider, live under the finger, kept at the lift), where it plays, and whether it plays in silent and in do not disturb (the rule per class); then the alert that follows the music; then every kist that has played, its dial and its mute.
+                // Whose choices the levels under the volume, the rules and the kists' dials are (docs/SETTINGS.md "What follows the person"): the identity's, the same on all the person's devices that follow it, or this device's own. The volume above is this device's, the moment's level. A kernel from before 2026-12-11 has no such choice and shows none.
+                if let Some(on) = follow_group_on("sound") {
+                    split(b, &mut y);
+                    mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), on, Some(Choice::FollowIdentity));
+                    if on {
+                        notes(b, &mut y, tr(Msg::SetHereAllFollow));
+                    }
+                }
                 let k = sound::knobs();
                 label(b, &mut y, tr(Msg::SoundLevels));
                 for (class, name) in [(ferros_sys::audio::MEDIA, Msg::ClassMedia), (ferros_sys::audio::ALERT, Msg::ClassAlert), (ferros_sys::audio::ALARM, Msg::ClassAlarm), (ferros_sys::audio::VOICE, Msg::ClassVoice)] {
@@ -5853,6 +5977,14 @@ impl Map {
                 }
             }
             "torch" => {
+                // Whose choices these are (docs/SETTINGS.md "What follows the person"): the identity's, the same on all the person's devices that follow it, or this device's own. A kernel from before 2026-12-11 has no such choice and shows none.
+                if let Some(on) = follow_group_on("torch") {
+                    mark(self, b, &mut y, 50, tr(Msg::FollowMyIdentity), on, Some(Choice::FollowIdentity));
+                    if on {
+                        notes(b, &mut y, tr(Msg::SetHereAllFollow));
+                    }
+                    split(b, &mut y);
+                }
                 // The torch (docs/TORCH.md "Settings"; owner, 2026-11-11: "like flashlight we may want to control the brightness and strobe frequency and duty cycle and timeout"), its quick circle's page (QUICK.md "Quick pages"): on and off as the circle's tap, then each of its typed settings (typed.rs), its name with its value in words, its slider under it, the value under a finger as it moves. Set with the torch dark, they wait for its next light.
                 let lit = quick::torch_now().is_some_and(|l| l > 0);
                 mark(self, b, &mut y, 50, tr(Msg::On), lit, Some(Choice::TorchOn));
@@ -7006,15 +7138,19 @@ impl Map {
             Choice::Typed(i) => {
                 let p = typed::ALL[i as usize].pref;
                 ferros_sys::set_pref(settings, p, ferros_sys::pref(p));
+                follow_tell_pref(p, ferros_sys::pref(p));
             }
             // The sound's sliders (2026-11-29): what the drag left in effect, kept.
             Choice::ClassLevel(c) => {
-                ferros_sys::control(settings, ferros_sys::control::SOUND, ferros_sys::control::SOUND_DOWN + c as u64, sound::knobs().down[c as usize] as u64);
+                let d = sound::knobs().down[c as usize] as u64;
+                ferros_sys::control(settings, ferros_sys::control::SOUND, ferros_sys::control::SOUND_DOWN + c as u64, d);
+                follow_tell(ahau_core::follow::SOUND_DOWN + c, d);
             }
             Choice::KistLevel(i) => {
                 // WHY `get`: as `slider_rest`'s.
                 if let Some(n) = self.sound_nodes.get(i as usize) {
                     ferros_sys::sound::set(settings, n);
+                    follow_tell_kist(n);
                 }
             }
             _ => {}
@@ -7787,11 +7923,25 @@ impl Map {
                 }
                 // The clock's (or the language's) word on a choice that did not take stays until the next tap.
                 self.zone_note = None;
+                // A preference set and kept, and, when it is one that follows the person and this device follows them, told to the identity service (`follow_tell`).
                 let set = |m: &Map, pref: u64, v: u8| {
-                    ferros_sys::set_pref(cap(m.grants, S_SETTINGS), pref, v);
+                    if ferros_sys::set_pref(cap(m.grants, S_SETTINGS), pref, v) == 0 {
+                        follow_tell_pref(pref, v);
+                    }
                 };
                 match row {
                     Some(Choice::Base(code)) => self.base_choose(code),
+                    // A page's "follow my identity" row: every setting of the page's group turned over together (kernel follow.rs: told to follow again, each takes the identity's value at once).
+                    Some(Choice::FollowIdentity) => {
+                        let page = PAGES[self.page];
+                        if let Some(on) = follow_group_on(page) {
+                            for &s in follow_group(page) {
+                                if !ferros_sys::follow::set_follow(cap(self.grants, S_SETTINGS), s, !on) {
+                                    self.zone_note = Some(Msg::KernelDidNotTake);
+                                }
+                            }
+                        }
+                    }
                     Some(Choice::BaseFollow) => {
                         if let Some(st) = ferros_sys::base::state() {
                             if !ferros_sys::base::set_follow(cap(self.grants, S_SETTINGS), !st.follows) {
@@ -7823,8 +7973,11 @@ impl Map {
                     Some(Choice::SoundRule(slot, class)) => {
                         let k = sound::knobs();
                         let mask = if slot as u64 == ferros_sys::control::SOUND_SILENT { k.silent } else { k.sleep };
-                        if !ferros_sys::control(cap(self.grants, S_SETTINGS), ferros_sys::control::SOUND, slot as u64, (mask ^ ferros_sys::audio::class_bit(class)) as u64) {
+                        let new = (mask ^ ferros_sys::audio::class_bit(class)) as u64;
+                        if !ferros_sys::control(cap(self.grants, S_SETTINGS), ferros_sys::control::SOUND, slot as u64, new) {
                             console(self.grants, b"map: the kernel did not take the sound's rule\n");
+                        } else if let Some(s) = ahau_core::follow::of_knob(ferros_sys::control::SOUND, slot as u64) {
+                            follow_tell(s, new);
                         }
                     }
                     Some(Choice::SoundFollow) => {
@@ -7839,6 +7992,7 @@ impl Map {
                         if let Some(n) = self.sound_nodes.get_mut(i as usize) {
                             n.muted = !n.muted;
                             ferros_sys::sound::set(cap(self.grants, S_SETTINGS), n);
+                            follow_tell_kist(n);
                             sound::push();
                         }
                     }
@@ -7912,10 +8066,15 @@ impl Map {
                     }
                     // A "require attest" guard: on in one tap (tightening is always safe), off by an approve.
                     Some(Choice::Guard(g)) => {
+                        // The person's guards follow them (ahau_core::follow `GUARD`): on is told to the identity service at once, off once the approve has turned it off here (the main loop, `GUARD_OFF_ASKED`).
                         if self.guard_on(g) {
                             self.approve_ask(ahau_core::approve::GUARD_OFF, g as u64);
+                            GUARD_OFF_ASKED.fetch_or(1 << g, core::sync::atomic::Ordering::AcqRel);
                         } else if ferros_sys::approve::guard_on(cap(self.grants, S_SETTINGS), g).is_none() {
                             console(self.grants, b"map: the kernel did not take the guard\n");
+                        } else {
+                            GUARD_OFF_ASKED.fetch_and(!(1 << g), core::sync::atomic::Ordering::AcqRel);
+                            follow_tell(ahau_core::follow::GUARD + g, 1);
                         }
                     }
                     // The Android page (docs/BOOT.md "Android only by the identity's choice"). What it starts into: the kernel takes Android only while a person is present on a device that allows it.
@@ -8977,6 +9136,18 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 ferros_sys::approve::Taken::No => map.dev_asked = false,
             }
         }
+        // A guard the person asked to turn off (`GUARD_OFF_ASKED`): once the kernel's word shows it off, the approve was given, and the identity service is told so a fresh device of theirs does not turn it on. Read at a wake while one is asked, never on a timer.
+        let asked = GUARD_OFF_ASKED.load(core::sync::atomic::Ordering::Acquire);
+        if asked != 0 {
+            if let Some(on) = ferros_sys::approve::guards(cap(map.grants, S_SETTINGS)) {
+                for g in [ahau_core::approve::guard::CHARGE_CAP, ahau_core::approve::guard::START_INTO, ahau_core::approve::guard::DEVELOPER] {
+                    if asked >> g & 1 == 1 && !ahau_core::approve::guard::on(on, g) {
+                        GUARD_OFF_ASKED.fetch_and(!(1 << g), core::sync::atomic::Ordering::AcqRel);
+                        follow_tell(ahau_core::follow::GUARD + g, 0);
+                    }
+                }
+            }
+        }
         // The pages with a "require attest" guard follow the guards and the charge cap while they show (an approve applies them while the attest screen has the glass): read at a wake, never on a timer.
         if matches!(map.view, View::Open(_)) && matches!(PAGES[map.page], "battery" | "Android" | "about") && !map.settling {
             let g = (ferros_sys::approve::guards(cap(map.grants, S_SETTINGS)).unwrap_or(0), charge::now_mv());
@@ -9793,6 +9964,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             map.pinch = None;
             if let Some(s) = map.scale_live.take() {
                 ferros_sys::set_pref(cap(grants, S_SETTINGS), ferros_sys::PREF_SCALE, libm::roundf(s) as i8 as u8);
+                follow_tell_pref(ferros_sys::PREF_SCALE, libm::roundf(s) as i8 as u8);
                 let mut l = Line::new();
                 let _ = write!(l, "map: scale kept: {} 64ths of an octave\n", libm::roundf(s) as i8);
                 console(grants, l.as_str().as_bytes());

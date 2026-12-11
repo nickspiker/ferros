@@ -20,6 +20,8 @@
 //! | kist people | developer `ke`, option `hp` | all `u` (1) or chosen (0); all while unset | none: the kist's card |
 //! | chosen person | developer, option, the person's handle proof `hP` | `u` 1 while picked, a tombstone once unpicked | none: the kist's card's chooser |
 //! | person key (fgtw::person) | the person key's id `hb` | when it was minted `e`, the fleet key's fingerprint `hb`, the key sealed under the fleet key `v'X'` | none: the identity service's own (payloads/fgtw), opened at attest and handed to the kernel (docs/FACETS.md D0) |
+//! | the settings that follow the person ([`settings`]: keyboard layout, display white, theme, app scale, display dither, light scope, sound mode, helm buttons, proximity wake, the torch's four, the two sound rules; sound class level by its class `u`; require attest guard by its guard `u`) | the fleet's scope `ke`, or the class or the guard `u` | the value `u` (the app scale and the torch's duty `i`) | none: the identity service writes each to the kernel (SYS_FOLLOW op 0) on each device, which puts it into effect when it differs from the one last kept and the device follows (docs/SETTINGS.md "What follows the person") |
+//! | kist sound | the kist's thing `ht` | its level under its class `u`, muted `u` | none: the identity service writes it to the kernel (SYS_FOLLOW op 3), the kist's node of the sound's level tree |
 //! | kept NFC tag | the tag's UID `vb` (4, 7 or 10 bytes) | when it was kept `e`; a tombstone once forgotten | none: the kernel's own wrap on each device (SYS_UNLOCK op 7), made by the identity service for every tag in the list (docs/AUTH.md "A tag is the person's") |
 //!
 //! Every kind is fgtw's registry's (`fgtw::space::kinds`): its id in the space the BLAKE3 keyed hash of its words under the person's kind key, derived one way from the fleet key (owner, 2026-12-01: no numbered kinds), so every reader and writer here takes the kind key ([`KindKey`]) the identity service derives where it holds the fleet key.
@@ -42,6 +44,9 @@ use vsf::VsfType;
 
 pub use fgtw::space;
 pub use fgtw::space::kinds::{self, kind_key, KindKey};
+
+/// The device settings that follow the person, as facts (docs/SETTINGS.md "What follows the person").
+pub mod settings;
 
 /// A write stamped past the fact's last write (`now`, or one past the entry it replaces), so the person's latest choice wins the merge whatever the clocks say (a Lamport step: see fgtw::space::reconcile).
 fn stamp(space: &Space, key: &KindKey, kind: &Kind, id: &[VsfType], now: i64) -> i64 {

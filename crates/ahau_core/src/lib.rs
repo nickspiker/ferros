@@ -6,6 +6,7 @@
 extern crate alloc;
 
 pub mod approve;
+pub mod follow;
 pub mod back;
 pub mod retype;
 pub mod update;

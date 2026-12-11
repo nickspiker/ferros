@@ -7,11 +7,46 @@ What a person sets on a ferros device, where it is kept, and which way it is all
 A setting lives in one of two places:
 
 - **The device** — the device's vault, in its settings document (below). It is what this device does for whoever holds it.
-- **The identity** — the person's preference, carried with their identity across their fleet (Photon's fleet-wide `display.base` is one).
+- **The identity** — the person's preference, kept in their identity space (IDENTITY-SPACE.md) and carried to every device of their fleet: the number base, the language, the zone, do not disturb, and since 2026-12-11 the settings of "What follows the person" below.
 
 The two meet in one direction only. **When an identity attests on a device, the identity's preference is written to the device.** Nothing ever goes the other way: a device setting is never read and written into an identity's preference, whatever its value. A device can be set by anyone holding it; an identity's preferences are that person's own, and a device that someone else configured must not be able to change them.
 
 A device setting sticks until it is set again — by the person holding the device, or by the next identity that attests.
+
+## What follows the person (built 2026-12-11, not run on a device)
+
+The owner, 2026-12-11, on finding his settings stuck to one device: "holy miss. how did that shipwreck happen?", and of the keyboard: "I dvorak ... That shit shows up on my new device? you think I'ma be thrilled?".
+What is a person's choice belongs to the identity and follows them; a fresh device that attests comes up as theirs.
+
+| Setting | Its fact's kind (fgtw space/kinds.rs) | Value | On the device |
+|---|---|---|---|
+| The guards: charge cap, start into, developer mode | "require attest guard", by the guard's number 0 to 2 | on `u` | `guards`' bit; tightened only (AUTH.md "Require attest") |
+| Keyboard layout | "keyboard layout" | `u` 0 Dvorak, 1 QWERTY | `layout` |
+| The display's white | "display white" | `u` 0 absolute, 1 ambient, 2 paper | `white` |
+| Theme | "theme" | `u` its place in the themes | `theme` |
+| App scale | "app scale" | `i` 64ths of an octave, -64 to 64 | `scale` |
+| Dither | "display dither" | `u` 0 or 1 | `dither` |
+| Light scope | "light scope" | `u` 0 to 6 | `scope` |
+| Sound mode | "sound mode" | `u` 0 sound, 1 vibrate, 2 silent | `sound` |
+| Each class's level | "sound class level", by the class 0 to 3 | `u` sixteenths of an octave | `sound_down_media`, `_alert`, `_voice`, `_alarm` |
+| The silent rule, the sleep rule | "sound classes that play in silent", "sound classes that play in do not disturb" | `u` a bit a class | `sound_silent`, `sound_sleep` |
+| Each kist's level and mute | "kist sound", by the kist's thing `ht` | `u` level, `u` muted | a `kist_sound` field |
+| The helm's buttons | "helm buttons" | `u` a bit a choice | `helm` |
+| Proximity wake | "proximity wake" | `u` 0 or 1 | `prox_wake` |
+| The torch's level, strobe, duty, timeout | "torch level", "torch strobe", "torch duty" (`i`), "torch timeout" | as the device's | `torch_level`, `torch_strobe`, `torch_duty`, `torch_timeout` |
+
+- **Where the choice is written.** The settings page (payloads/map) sets the value on the device as it always did, and then, while the device follows the identity for that setting, hands the choice to the identity service (payloads/fgtw op 45 [the setting's number][the value], op 46 for a kist's sound), which writes it into the person's space as a fact stamped past its last write, and out to the fleet and fgtw.org. The quick row's sound mode and torch level and a pinch on a settings page go the same way.
+- **How it reaches a device.** At every join of the space (at attest, and whenever a sibling's change arrives) the identity service writes each fact's value to the kernel (SYS_FOLLOW op 0; op 3 a kist's sound), which only the process named fgtw may call. The kernel keeps it in the device's document as `<name>_identity` (`kist_sound_identity` for the kists).
+- **The rule** (ahau_core::follow `arrives`, host-tested; kernel follow.rs): the identity's value is put into effect when it differs from the one last kept on this device, and the device follows. A fresh device has kept none, so it takes every one at its first join. A choice made on the device stands until the identity's value next changes.
+- **Follow or not.** Each setting has its own switch in the document, `<name>_follow` (absent or 1, the device follows; `kist_sound_follow` for the kists' sound), set by SYS_FOLLOW op 1 with the Settings capability. A device told not to follow keeps its own and tells the identity nothing; told to follow again, it takes the identity's value at once. On the pages one row, "follow my identity", turns a page's settings over together: Appearance (white, theme, scale, dither, scope), Helm, Keyboard, Power (proximity wake), Sound (the mode, the levels under the volume, the rules, the kists' dials), Torch. The guards have no row yet (their words are not written in the sixteen languages): `ferros-bridge diag "pref guard_charge_cap_follow 0"` and the like on the bench, as `diag "pref <name>_follow 0|1"` for every one.
+- **Nothing flows up on its own.** No call hands the identity service a value of the device's document. A choice reaches the space only from a settings page, the quick row or a pinch on a settings page, at the moment the person makes it on a device that follows. A value set any other way (the volume keys moving the alarm's level, a pinch inside a kist or on the attest screen, `diag pref`, a stored document) is this device's alone.
+- **Which pattern.** The four before these differ: the base, the language and the zone keep the device's own choice apart and let the identity's rule while the device follows; do not disturb is the identity's alone, kept as the device's value. These take do not disturb's storage (the value in the device's own field is the one in effect) with the three's follow switch, and the rule above in place of "the identity's rules while following". The reason is their writers: the base has one, its settings page, which asks the identity service instead of the kernel while the device follows. The app scale is pinched inside any kist and on the attest screen, the alarm's level moves under the volume keys, a slider is live under a finger, and a person with no network must still be able to change the theme. Under the base's rule each of those would change nothing on a following device.
+- **Before attest.** A device that has attested before shows the person's settings from boot (they are its document's own values). A fresh device shows every default (Dvorak, grey, absolute, sound, no guard) until its first attest's first pull.
+- **A choice made before the first pull, or with no network**, is set on the device and not written into the space (the identity service answers "not yet", as it does for the base); it is this device's until the person chooses again.
+- **Stay on the device**, by design: unlock at boot, allow unlocking, the radios on or off and the WiFi and network knobs, what the device starts into, developer mode itself (the guards on both follow; the settings do not), the volume and the brightness (the moment's levels: the brightness is the slider's stop for the room at hand, moved from the quick row, set aside by paper), where media and a call's voice play (this device's sinks), the charge cap (this device's battery), compass calibration, the made wallpaper, the computers admitted to stow, device remote control.
+- **Not carried, and not asked for:** names under circles (no circle shows a name since 2026-12-11), the circles' edges (a comparison switch), whether an alert follows the music's loudness (`sound_follow`; a preference of the same page, for the owner to say).
+- **Not built:** the attest-screen drawer's items (the drawer does not open on the attest screen, and no setting holds its items; when it is built its items are one more kind). A stream already playing keeps the kist level it started with when the identity's arrives (the audio service reads a kist's node at a stream's start).
+- **Room** (founding rule 3): 22 facts of about 150 bytes and one more a kist that has a level set, against the space's 1 MiB slot at fgtw.org, which is a fixed ceiling already listed (RESTORE-AUDIT.md) and is not moved by these. The kernel holds one word a setting in a table the size of the list of settings (the list is the build's, not the person's data) and the kists' sound in a list.
 
 ## How the device keeps them
 
@@ -28,6 +63,8 @@ One spec VSF document in the vault under the key `device` (ferros_kernel `settin
 | `prox_wake` | unsigned | 0 off, 1 on | 0 |
 | `scope` | unsigned | 0 off, 1-6 the light scope's channel | 0 |
 | `layout` | unsigned | 0 Dvorak, 1 QWERTY with Q on the bottom row (honeycomb) | 0 |
+| `<name>_identity`, `<name>_follow` | unsigned | For each setting that follows the person ("What follows the person" above; ahau_core::follow `ALL`: `layout`, `white`, `theme`, `scale`, `dither`, `scope`, `sound_mode`, `helm`, `prox_wake`, `torch_level`, `torch_strobe`, `torch_duty`, `torch_timeout`, `sound_down_media`, `sound_down_alert`, `sound_down_voice`, `sound_down_alarm`, `sound_silent`, `sound_sleep`, `guard_charge_cap`, `guard_start_into`, `guard_developer`): the identity's value as its service last wrote it, never read back into the identity, and whether the device follows it (0 it keeps its own). `sound_mode` is the stem for the field `sound`, since `sound_follow` is the alerts' knob | none yet; 1 |
+| `kist_sound_identity`, `kist_sound_follow` | repeated: `ht`, unsigned, unsigned; unsigned | the identity's level and mute for each kist as its service last wrote them, and whether the device follows them | none; 1 |
 | `unlock_at_boot` | unsigned | 0 off (the handle is typed each boot, nothing of the identity on disk), 1 on (the seed is stored so the device unlocks without typing). On and off only by an approve on the attest screen (AUTH.md "Approve on the attest screen", owner 2026-11-24): the kernel writes it as the approve settles; SET_PREF refuses it | 0 |
 | `guards` | unsigned | The "require attest" guards (owner, 2026-11-24; AUTH.md "Require attest"; ahau_core::approve::guard), a bit each: 0 the charge cap, 1 what the device starts into, 2 developer mode. While a guard is on its setting changes only by an approve on the attest screen. On in one tap (SYS_UNLOCK op 19), off by an approve; a bit no build knows is dropped as the document is read | 0 (none) |
 | `start_into` | unsigned | What this device starts into (owner, 2026-11-21; BOOT.md "Android only by the identity's choice"): 0 ferros, 1 Android, the attested identity's standing choice. Applied after the attest of a boot nobody answered (a production boot, a development gate's untouched second): ferros attests, then reboots into Android. Set by SYS_UNLOCK op 13 (requests 4 ferros, always; 5 Android, only while a person is present on a device that allows Android; both refused while its guard is on, an approve then) and `diag "start into ferros|android"`. The kernel's own setting (settings.rs `START_ANDROID`), not in the preferences block: it was preference 8 for a day, which the kernel still writes as a surface generation | 0 |
@@ -101,7 +138,7 @@ Do not disturb is the person's, not the device's (owner, 2026-11-11: "a fleet/id
 
 ## The sound mode (`device.sound`)
 
-Sound, vibrate or silent, preference 39, a device setting set from the quick row thru the Settings capability and kept as every device setting is. Nothing plays a sound or a buzz by it yet (the audio and haptics drivers come first: AUDIO.md).
+Sound, vibrate or silent, preference 39, set from the quick row thru the Settings capability and kept as every device setting is; since 2026-12-11 it follows the person ("What follows the person" above). Nothing plays a sound or a buzz by it yet (the audio and haptics drivers come first: AUDIO.md).
 
 ## The number base (`device.base`)
 

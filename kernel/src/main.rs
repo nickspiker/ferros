@@ -75,6 +75,8 @@ mod zone;
 mod lang;
 // The number base and whose choice it is (base.rs, SETTINGS.md).
 mod base;
+// The device settings that follow the person (follow.rs, SETTINGS.md "What follows the person").
+mod follow;
 mod aoc;
 mod gps;
 mod nfc;

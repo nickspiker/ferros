@@ -260,6 +260,7 @@ impl Quick {
             // Dragged to off, the level its page lights it at stays what it was.
             if self.torch_arc.is_some() && self.torch_sent > 0 {
                 ferros_sys::set_pref(settings, ferros_sys::PREF_TORCH_LEVEL, self.torch_sent);
+                follow_tell_pref(ferros_sys::PREF_TORCH_LEVEL, self.torch_sent);
             }
         }
         let held = self.held.take();
@@ -294,6 +295,7 @@ impl Quick {
                 // Sound, vibrate, silent, round again.
                 let next = (ferros_sys::pref(ferros_sys::PREF_SOUND) + 1) % 3;
                 ferros_sys::set_pref(settings, ferros_sys::PREF_SOUND, next);
+                follow_tell_pref(ferros_sys::PREF_SOUND, next);
                 let _ = write!(l, "map: quick: sound mode {next}\n");
             }
             // A level's tap opens its page (owner, 2026-11-12: "tap on torch brings up the torch config screen", and of brightness "tap brings you to the more granular screen settings page"): Appearance, the torch its own, whose on lights it at what was set last (preference 42, and the strobe, lit share and timeout it reads for itself; the tap did that until 2026-11-12). A torch that does not answer: nothing (the circle is drawn dimmed, and its page would set nothing).
