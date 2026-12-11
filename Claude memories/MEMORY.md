@@ -4,12 +4,13 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Public except keys and handles](public_except_keys_and_handles.md) - keys + handles never in any repo (memory IS the repo)
 - [Secrets: canonical keys dir](secrets_canonical_keys_dir.md) - every secret in /mnt/Harbor/Code/keys only; never GitHub
 - [Feedback: AVB key freedom](feedback_avb_key_freedom.md) - use keys/avb.vsf freely while it stays VSF in Code/keys
+- [Feedback: ferros key needs the owner's word](feedback_ferros_key_needs_owner_word.md) - never sign with keys/ferros.key.vsf (developer or warrant) without his word in this session; native kists use the dev key
 - [Feedback: no attribution](feedback_no_attribution.md) - "Built with Claude <version>" (e.g. Opus 5.5); never Co-Authored-By or authorship claims
 - [Feedback: commit every good point](feedback_commit_every_good_point.md) - commit + push each verified step; own hunks only
 - [Feedback: reload the Pro freely](feedback_pro_reload_freely.md) - reloads/restarts/stores need no ask; unplugged = hands off
 - [Feedback: no driver restart under a holder](feedback_no_driver_restart_under_a_holder.md) - a restart kills the holder's stream (Lumis died, 2026-12-04); check the log's camera on/off + arcs first; a store alone is safe
 - [Pro and 8a unlock at boot](pro_unlocks_at_boot.md) - since 2026-11-17 no handle after reloads/flashes on either; Pro overnight flashes OK
-- [The Pro is production since 2026-12-05](pro_is_production_2026_12_06.md) - locked signed release Zil on USB 5-4; no dev diag/stow; `ferros send` + the owner's tap; one USB user; ask the ferros release session first
+- [The Pro WAS production 2026-12-05 to 2026-12-10](pro_is_production_2026_12_06.md) - unlocked and wiped on the owner's word 2026-12-10; a development device again (Android + hv) for the seed and radio work
 - [Feedback: Harbor tmp is scratch](feedback_harbor_tmp_is_scratch.md) - owner clears it at will; agents build in scratchpads; device data in keys/<device>/
 - [Feedback: deploy sites freely](feedback_deploy_sites_ok.md) - fgtw.org, passless.org, ferros.org deploys need no go; keys/handles rules hold
 - [Feedback: don't SSH](feedback_no_ssh.md) + [no Google connectors](feedback_no_google_connectors.md) - never SSH into another machine unless told; ignore Google auth notices
@@ -21,6 +22,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: a fixed size needs a proof](feedback_fixed_size_needs_proof.md) - no-ceilings = no fixed size without a proof it never binds (u16 hit ids, u16 TCP handle)
 - [Feedback: console single reader](feedback_console_single_reader.md) - the diag console drains; one reader at a time; a stow relaunches a kist behind the deck
 - [Feedback: measure before fixing](feedback_measure_before_fixing.md) - surface diagnostics first; never fix from a theory
+- [Feedback: build what was asked](feedback_build_what_was_asked.md) - no borrowed features (the calendar's tide sky); propose extras, never ship them
 - [Feedback: single egg rule](feedback_single_egg_rule.md) - critical inputs (entropy) from several independent sources
 - [Feedback: NO TIMERS](feedback_no_animations.md) - no waits/delays (dev Ready? 1 s only); post-lift motion = shown-frame physics
 - [Feedback: no polling](feedback_no_polling.md) - push or doorbell; a timer only for a proven real deadline
@@ -30,6 +32,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: no needless writes](feedback_no_needless_writes.md) - destroy = destroy keys (renew device secret), never delete/overwrite sealed data; "sand on a beach"
 - [Feedback: stop is immediate](feedback_stop_is_immediate.md) - stopping an app or puck is OP_STOP at once; no close message, no grace, no shutdown
 - [Feedback: hot paths branchless, bit tricks](feedback_hot_paths_branchless_bits.md) - one branchless path; owner picks
+- [Feedback: panel never black](feedback_panel_never_black.md) - 2026-12-06: if ferros owns the panel it shows something; the kernel writes the door's progress during an install
 - [Feedback: cache the page buffer](feedback_cache_page_buffer.md) - 2026-12-05: a page drawn once, moved by the GPU; live parts in their own layers
 - [Feedback: GPU final compose](feedback_gpu_final_compose.md) - 2026-12-05: ALL of the final compose on the GPU; CPU layers fine, CPU never in the final path
 - [Feedback: darkness space](feedback_darkness_space.md) - alpha + premultiplied darkness, front to back `under` only
@@ -41,7 +44,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: no em dashes](feedback_no_em_dashes.md) + [short spellings](feedback_short_spellings.md) - never em dashes in wire text or VSF `a`; thru, altho, thruout
 - [Feedback: no manual line wraps](feedback_no_line_wraps.md) + [count from zero](feedback_count_from_zero.md) - one sentence per line in comments (gate enforces); every numbered thing starts at 0
 - [Feedback: number format](feedback_number_format.md) + [dozenal versioning](feedback_versioning.md) - G# hex, A# decimal, never 0x; versions Zil(0) Zila(1) Zilor(2) Ter(3)
-- [Feedback: device, not phone](feedback_device_not_phone.md) - say "device"; ferros places no calls
+- [Feedback: device, not phone](feedback_device_not_phone.md) - say "device"; ferros places no calls; the installer too (2026-12-05)
 - [Feedback: Photon is the full app](feedback_photon_is_the_full_app.md) - one Photon everywhere (std/photon); no stripped copy
 - [Feedback: Photon cfg keeps Android](feedback_photon_cfg_keep_android.md) - twin cfgs go ABOVE the original's attributes
 - [Feedback: vsf concurrent edits](feedback_vsf_concurrent_edits.md) - a vsf build break = wait or message; never touch, never pin
@@ -51,12 +54,14 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: GPU mark not bit-exact](feedback_gpu_mark_not_bit_exact.md) - "looks the same" is the bar; don't invent invariants
 - [Feedback: the jump is a killswitch](feedback_jump_is_killswitch.md) - never adopt what Android started; crowbar it
 - [Feedback: killswitch needs IRQs unmasked](feedback_killswitch_irq_mask.md) - every return into the kernel unmasks; DAIF G#340
+- [Feedback: the bridge is fleet, not USB](feedback_bridge_is_fleet_not_usb.md) - 2026-12-07: logs, stows, things, updates are a fleet session between attested devices; USB/LAN/WAN are only connection priorities
 - [Feedback: FGTW is devices first](feedback_fgtw_devices_first.md) - device to device first; fgtw.org is bootstrap only
 - [Feedback: reservation proof is memblock](feedback_reservation_proof_is_memblock.md) - a DT reserved node proves nothing
 - [Feedback: oracle capture integrity](feedback_oracle_capture_integrity.md) - pstore captures lose bytes; check before replaying
 - [Feedback: USB port wedge](feedback_usb_port_wedge.md) - -71 storm = host port gave up (usb-kick.sh); silent = TCPC switch G#93
 - [Feedback: boot read path](feedback_boot_read_path.md) - happy-path boot is UFS reads only; the SD mirror only on hash failure
 - [Feedback: nested cargo alias](feedback_nested_cargo_alias.md) - a farm under the ferros tree joins both configs' `el0` aliases; spell the build out, inject by `input --save` + spawn
+- [Release from a clean export](release_from_clean_export.md) - with agents' edits in the tree: git archive + sibling symlinks, copy data/oracle, set both commit variables, upload only what ran on a device
 
 ## Vocabulary
 - [ferros vocabulary](ferros_vocabulary.md) - photon, beam, kist, stow, puck, the deck (Deck/Back), the hold, pandok, GPS
@@ -66,7 +71,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Display frame costs](display_frame_costs.md) - 2026-12-03: full scene ~40 ms, a puck box 2 to 5 ms, a region call 11 to 28 ms, a pan a shift; the deck idles at 9 to 10 fps with pucks
 - [Pucks draw squares](pucks_draw_squares.md) - on the 8a; deck = settings, kists, pucks only (display widgets deleted); basecalc dial
 - [Deck loading pie](deck_loading_pie.md) - loading kists/pucks: blue download, green verify, red final, pie sweeps multiplied by the icon
-- [Deck: Back is undo](deck_back_is_undo.md) - 2026-12-04: Back reverses the last gesture (move, turn, zoom, pack), Again redoes; one step
+- [Deck: Back is undo](deck_back_is_undo.md) - 2026-12-04: Back walks back thru every edge (finger down, up, end of a motion), Again forward; no depth limit since 2026-12-10
 - [Deck packs into the screen](deck_pack_into_screen.md) - jammed pack touching all sides by compression + pressure; halve the distance each frame; after the GPU queue fix
 
 ## Owner decisions and design
@@ -78,6 +83,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Owner decisions 2026-11-23](owner_decisions_2026_11_23.md) - founding rules; storage to his specs; NO-CEILINGS all yes; the Pro's data disposable
 - [Owner directions 2026-10-27](owner_directions_2026_10_27.md) - windows, arcs, drivers out, attest at boot, HashMap rule
 - [No baked apps](no_baked_apps.md) - one built-in circle (settings); no identity = no way past attest
+- [Kūaha: finder kist, device view to the system](kuaha_is_the_system_kist.md) - 2026-12-09 evening: no permanent warrants; Settings and the RAM/disk view live in the system release; Kūaha keeps the finder as an ordinary masked kist with one right
 - [ferros attest is OS-level](ferros_attest_os_level.md) - payloads/ahau at boot; ira unlocks drivers, identity the rest
 - [Attest to approve settings](attest_to_approve_settings.md) - protective settings lock + approve on ahau itself; debatable ones get a "require attest" guard
 - [Identity not on disk by default](identity_not_on_disk_default.md) - handle typed each boot, roots in RAM; opt-in unlock at boot
@@ -85,13 +91,17 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Person keys at attest](person_keys_at_attest.md) - random key from the space, opened from the local copy at the bind; kernel-only
 - [Auth flow decisions](auth_flow_decisions.md) - device vs identity vault classes; pairings follow the identity
 - [Identity restores the device](identity_restores_the_device.md) - attest syncs roster, answers, layout; capsules refetched
+- [Owner decision: restore after a reset](owner_decision_restore_after_reset.md) - 2026-12-10: handle typed once after a factory reset (auto attest does not survive it), then the device restores itself; the fleet is asked only "is it locked", never for approval
+- [OWED: device secret wiped by a reset, Titan mix](owed_device_secret_reset_and_titan.md) - a list not to be dropped: the secret moves to userdata (unbuilt since 2026-12-04, no Titan needed); the Titan M2 HMAC mix comes after the eSIM bring-up; a reset must turn unlock at boot off
 - [Settings flow identity to device only](settings_identity_to_device_only.md) - never device to identity; settings are spec VSF
 - [Permissions asked once, ever](permissions_asked_once.md) - per person, per kist, per permission; travels to all devices
 - [People vs devices split](people_not_devices_split.md) - a contact is a person with a fleet of device keys
 - [Device add rules](fleet_add_needs_open.md) - Fleet page passive until "bind new device" + an approve on attest; then NFC, else BLE Add; words only behind "not in range"
-- [Storage: seed runs, all else in the vault](storage_seed_only_fixed.md) - the seed is the only fixed thing and must run; everything in the vault (rotates, levels); RAW video one-copy unverified write only
+- [Storage: seed runs, all else in the vault](storage_seed_only_fixed.md) - PARTLY BUILT 2026-12-10 (the seed started a kernel from a host-made vault on the Pro, by fastboot boot; the kernel and vault process on the one vault are not built; docs/SEED.md "As built"); the seed is the only fixed thing and must run; everything in the vault (rotates, levels); RAW video one-copy unverified write only
 - [Vault: flush per commit](vault_flush_per_commit.md) - every commit flushes the UFS cache before Ok; Ok carries copies (2, or 1 degraded)
 
+- [Owner decisions 2026-12-08, GPU masking first](owner_decisions_2026_12_08_gpu_masking.md) - priority: mask GPU kists (masked std apps, then typed VSF kernels compiled at stow); then Lumis, eSIM
+- [Owner decisions 2026-12-08, faces](owner_decisions_2026_12_08_fonts.md) - attest face in the display capsule, the rest in the vault, one view op, no fallback; shared read-only vault access is a design owed
 - [Present stage on the GPU](present_stage_on_gpu.md) - 2026-12-04: apps render G2t16 only; the GPU present does adaptation, ODT, power law, dither per frame; the app-side bake goes
 - [Ambient display modes](ambient_display_modes.md) - 2026-12-04: absolute, ambient white point, white point + brightness (paper); newest sample per frame; C1 taper to E in the dark and under high IR
 - [Attest screen drawer is a preference](attest_screen_drawer_preference.md) - 2026-12-04: Helm section, switch per item before attest; brightness + torch on, radios off; guarded, travels with the identity
@@ -116,3 +126,18 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Devices and hardware](index_devices.md) - husky + akita boot/flash/UFS, handoff oracle, pKVM, backups, bridge, dev box network, FP5
 - [PIPE, the owner's FPGA TRNG](index_pipe.md) - comms, line code, handshake, PT stack, states, ring health
 - [Pending Pro work 2026-11-29](pending_pro_work_2026_11_29.md) - stows (pad, Toddler draw, pie timer, Photon v160), the launch flight tap, the kiststart kit; delete once done
+- [The bench is the Pro only](bench_is_the_pro_only.md) - the 8a is Jeff's; since 2026-12-10 the Pro is the development device again (unlocked), so there is no production device
+- [Owner decisions 2026-12-09, CLI and release](owner_decisions_2026_12_09_cli_and_release.md) - CLI = a settings switch on the device, then any attested machine of yours, all but fleet add/remove; board values ship (ranger + cameras); hang case = the person restarts; vsf refuses stray bytes and commas
+- [Layers are arrows](layers_are_arrows.md) - 2026-12-09: each layer owns two buffers and flips; the display holds a pointer, the GPU composes from pointers; no CPU box replay; circles not boxes
+- [Owner decision: slots carved on demand](owner_decision_slots_carved_on_demand.md) - 2026-12-09: the three unproven sixteens (pucks, surfaces, GPU blocks) go; memory as asked, named by hash; after the layer work
+- [Roadmap 2026-12-09](roadmap_2026_12_09.md) - layer fix, then the eSIM (Wateo/Hologram, the biggest), then apps off warrants (masking), then APKs; atlas sync and Photon identity not priorities
+- [Owner decision: stow without the tap](owner_decision_stow_without_tap.md) - 2026-12-09 night: warrants at will that night only; build a default-off, attest-approved setting admitting his dev box's key so its stows need no tap, properly signed over PT
+- [Owner decision: clips AES-256-XTS inline](owner_decision_clips_aes_xts.md) - 2026-12-10: RAW clips encrypted by the UFS controller, a key per clip, one copy; approved exception to the cipher list; unbuilt, needs a dev device; later that day he wants it for the vault too and the one-copy write for any big fast writer (settled: media and big fast data only, sensitive data stays sealed, because XTS cannot detect rollback)
+- [Owner decision: GPU blocks as asked](owner_decision_gpu_blocks_as_asked.md) - 2026-12-10: one block may take most of free RAM, no CPU fallback, stowed apps rebuilt (that last one soft)
+- [Feedback: deck has zero CPU fallbacks](feedback_deck_zero_cpu_fallbacks.md) - 2026-12-10: no NEON path behind the deck's GPU compose; attest may stay CPU-drawn; GPU not up after attest = words on the glass, never black
+- [Owner decisions 2026-12-10, the seed](owner_decisions_2026_12_10_seed.md) - the seed is THE priority; ONE-VAULT decisions 0 to 7 answered (kernel runs in the spine entry, residences from the tract, boot slots are the copies, ring 2^8, budget dropped, one try-once write); the Pro may be wiped
+- [Owner decision: boot number counts since the wipe](owner_decision_boot_number_since_wipe.md) - 2026-12-10: one local count, shown as wipe evidence; no absolute or per-owner counter; first-boot time stamp once nunc time is verified
+- [Owner decisions 2026-12-11, lettering](owner_decisions_2026_12_11_lettering.md) - signed-distance glyph tables made by us and shipped as previous-pixel differences, raw on disk; 64 texels an em; keys and letters on the GPU in one step; kerned overlap = max
+- [Owner decisions 2026-12-11, the seed boot](owner_decisions_2026_12_11_seed_boot.md) - boot to spec before all else, no stopgap slot writes; dev seed key free, ferros key his word; signer rule; reload thru the seed; dev USB proof; one-slot and both-at-once dropped; bring-up key retired
+- [Feedback: pin the device serial](feedback_pin_the_device_serial.md) - 2026-12-11: every hand-typed adb/fastboot call names its device (devices.sh `device_pin husky`); a bare call hit the 3a XL
+- [Owner's bar: 120 smooth](owner_bar_120_smooth.md) - 2026-12-11: 120 frames a second with margin across the board; "we only have circles to deal with"

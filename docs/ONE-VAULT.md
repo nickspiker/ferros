@@ -1,6 +1,6 @@
 # One vault: the implementation plan
 
-Status: decided, 2026-12-10. Built since: the seed, which starts a kernel out of a host-made one vault on the Pro (SEED.md "As built"); the kernel's first hold of that vault ("The kernel opens the one vault, as built" below: it opens it, says what it holds and marks its own image proven; run on the Pro, "Measured on husky"); and the kernel's own store inside it ("The kernel's store in the one vault, as built": built and host-tested, not yet run on a device); and, 2026-12-11, a kernel update as a vault write ("A kernel update is a vault write, as built": built and host-tested, not run on a device). Everything else on the device still lives in the older regions of section 0. The plan is from 2026-11-23; the owner answered its decisions on 2026-12-10 ("the priority is the seed. Open questions for me so we can get that built. Everything rests on that.") and asked for the specs to be rewritten to match ("do the rewrite to match"). RING.md, SEED.md, VAULT_ROOT.md, VAULT.md and BOOT.md's storage parts now say the decided design; this document maps them to what is built, lists the steps that close the gap, and keeps what is still open. It invents no design: what the decisions do not settle and the specs do not say is in "Open, the owner's" at the end.
+Status: decided, 2026-12-10. Built since: the seed, which starts a kernel out of a host-made one vault on the Pro (SEED.md "As built"); the kernel's first hold of that vault ("The kernel opens the one vault, as built" below: it opens it, says what it holds and marks its own image proven; run on the Pro, "Measured on husky"); and the kernel's own store inside it ("The kernel's store in the one vault, as built": built and host-tested, not yet run on a device); and, 2026-12-11, a kernel update as a vault write ("A kernel update is a vault write, as built": built and host-tested, then run on the Pro with the restart thru the seed and both slots written, "Run on husky, 2026-12-11"). Everything else on the device still lives in the older regions of section 0. The plan is from 2026-11-23; the owner answered its decisions on 2026-12-10 ("the priority is the seed. Open questions for me so we can get that built. Everything rests on that.") and asked for the specs to be rewritten to match ("do the rewrite to match"). RING.md, SEED.md, VAULT_ROOT.md, VAULT.md and BOOT.md's storage parts now say the decided design; this document maps them to what is built, lists the steps that close the gap, and keeps what is still open. It invents no design: what the decisions do not settle and the specs do not say is in "Open, the owner's" at the end.
 
 The owner, 2026-11-23: "There's ONE fixed size element, the seed. the rest is all field. ALL OF IT", and "It better run the seed. that was the whole fucking point. then EVERYTHING ELSE goes in the vault. Nothing special, that way it all rotates and levels properly. We do have a special write on one image only without verification for RAW video we need fast but that's it." The rule and its history: "Claude memories/storage_seed_only_fixed.md".
 
@@ -63,10 +63,10 @@ What follows the specs already: manifestus is the engine (VAULT.md "Engine Migra
 - **Steps:**
   - Production: the boot image is the seed alone, signed with the owner's AVB key (decision 5).
   - Development: the gate carries the hv, Linux's Image and the seed in place of the kernel. On ferros's path the hv jumps to the seed, as it jumps to the kernel today.
-    Built 2026-12-11, not run on a device (SEED.md "Packed in the hv's gate"): tools/husky-hv.sh packs the signed seed, the gate starts it unchanged, a seed's halt sends the next boot to fastboot, and tools/husky-cold.sh writes both slots in its one order after asking that the vault holds an active, proven kernel.
+    Built 2026-12-11, run on the Pro the same day, both slots written ("Run on husky, 2026-12-11"; SEED.md "Packed in the hv's gate"): tools/husky-hv.sh packs the signed seed, the gate starts it unchanged, a seed's halt sends the next boot to fastboot, and tools/husky-cold.sh writes both slots in its one order after asking that the vault holds an active, proven kernel.
   - A seed update writes one slot, verifies it, then the other (decision 9). A kernel update is a vault write.
   - A restart is a jump to the seed (decision 9).
-    Built 2026-12-11, not run on a device ("A restart is a jump to the seed, as built", below): the hv keeps the seed on every build, the kernel's restart jumps to it with the watchdogs given 2^12 ticks first, and `ferros-bridge reload` is send, store, restart thru the seed.
+    Built 2026-12-11, run on the Pro the same day ("Run on husky, 2026-12-11"; "A restart is a jump to the seed, as built", below): the hv keeps the seed on every build, the kernel's restart jumps to it with the watchdogs given 2^12 ticks first, and `ferros-bridge reload` is send, store, restart thru the seed.
 
 ### RING.md "DISCARD Strategy" and "Wear Distribution"
 
@@ -298,7 +298,7 @@ Not measured: an identity unlocked into this store (the person's handle was not 
 
 ## A kernel update is a vault write, as built (2026-12-11)
 
-Decisions 0, 7 and 9: the kernel lives in the vault, two are kept, a new one is tried once, and a kernel update is a vault write. **Built and host-tested, not run on a device.** No engine change: the engine's `store_kernel`, `activate_kernel` and `prove_kernel` are as they were, and the seed reads what they write.
+Decisions 0, 7 and 9: the kernel lives in the vault, two are kept, a new one is tried once, and a kernel update is a vault write. **Built and host-tested, then run on the Pro ("Run on husky, 2026-12-11").** No engine change: the engine's `store_kernel`, `activate_kernel` and `prove_kernel` are as they were, and the seed reads what they write.
 
 - **Where:** crates/onevault (`install`, `signer_known`, `room`, `reach`, `kernels_words`), kernel/src/onevault.rs (`install`, `status`, `host_proved`), kernel/src/service.rs (the `KERNEL` command), kernel/src/proving.rs (the host's proof), crates/cable (`caps::KERNEL`), tools/ferros-bridge src/kernel.rs (`kernel`).
 - **The install, in order, nothing written before every check has passed** (ferros_onevault `install`):
@@ -345,7 +345,7 @@ The choices made, each the smallest that fits, **for the owner to confirm**:
 
 ## A restart is a jump to the seed, as built (2026-12-11)
 
-Decision 9's other half, on husky under the hv's gate: **built and host-checked, run on no device.** The owner, 2026-12-11: a restart is a jump to the seed, which verifies the kernel from the vault every time; `reload` becomes send the kernel, store it in the vault, restart thru the seed; the straight-into-RAM jump stays under another name for development.
+Decision 9's other half, on husky under the hv's gate: **built and host-checked, then run on the Pro ("Run on husky, 2026-12-11").** The owner, 2026-12-11: a restart is a jump to the seed, which verifies the kernel from the vault every time; `reload` becomes send the kernel, store it in the vault, restart thru the seed; the straight-into-RAM jump stays under another name for development.
 
 ### Every way a running kernel restarts
 
@@ -445,6 +445,21 @@ Stop and keep the device as it is where: a restart ends in fastboot with no word
 4. **A production hv's gate answers 7**, the kernel's own answer for a restart. A kernel started cold by such a gate takes the jumped path; the hand-over stamp tells the two apart in the words only. Not changed here.
 5. **No sync before the jump:** nothing acknowledged is unflushed, and a shutdown step in the restart is what the killswitch rule refuses.
 6. **CLAUDE.md's build lines** still give `ferros-bridge -- reload <kernel>` with no key; with `FERROS_SEED_KEY` set it is the new reload, without it the bridge asks for a key.
+
+## Run on husky, 2026-12-11: the boot from the slots is the gate, the seed, the vault's kernel
+
+Everything in "A kernel update is a vault write" and "A restart is a jump to the seed" above has now run on the Pro, and both boot slots hold the hv's gate with the signed seed packed in (kept as keys/husky/images/seed_forge_047c3f92_dirty_5f20649d.img; slot a written and booted first, slot b after). No kernel is in a slot. The seed and the vault's kernel are signed by the bring-up key, which is still to be retired for a development seed key.
+
+- **A kernel update.** `ferros-bridge kernel` could not send the flat image whole (6753672 bytes, 4263304 of them zeros at its end, against 6 MiB a command and a staging slot of 5767168 bytes): the bridge now sends up to the last byte that is not zero (2412901 bytes) and the kernel builds the whole image on its heap (commit 047c3f92). Sent and staged in 169 to 175 ms; installed in 92 to 151 ms under the vault's lock, the plow moving 1723 to 1725 blocks; the kernel's heap peaked at 16226068 of 23068672 bytes.
+- **Cold, the seed started by `fastboot boot` of the gate** (nothing in a slot): 852 to 872 ms from the seed's first stage to its jump, the flash found off, the UFS link up in about 40 ms and the kernel read and verified in 784 to 804 ms.
+- **Cold, from a slot:** 365 ms from the seed's first stage to its jump (link up by +52 ms, the kernel read and verified by +365 ms), the flash found off; the kernel read the seed's page 272 ms after. `diag boot`: "entered cold: the bootloader, the hv's gate, then the seed". Why the read is 313 ms from a slot and about 800 ms after `fastboot boot` is not known.
+- **A restart thru the seed** (`ferros-bridge reboot`): the seed's stages 152 to 238 ms with the flash found powered and cut first (stage G#27); 530728 us from the old kernel's last watchdog pet to the new kernel's first, against the count of 4096 ticks (5.46 s); the device on USB again 2.7 s after the command.
+- **`ferros-bridge reload`** end to end 1656 ms: send and store 227 ms, the device attached again 1364 ms after the restart was asked, then the typed answer and `kernel status`.
+- **The fall back.** A second kernel (DC14BAB6E680A8D2) was installed and left unproven on purpose: the first restart ran it, marked tried; the second restart, with no proof made, started the kernel before (8F3146FA7B767212). The root entry's mark still names DC14BAB6E680A8D2.
+- **The door to fastboot from a jumped session** did not open while the slots held the older kernel, and this cost the first try at the slots: a session entered by a jump keeps the wish in the vault and makes a plain reset (service.rs, the REBOOT Exec), and the slots' older kernel, on the older store, never read it, so the device came up in that older ferros. Read in the flash log: "reboot fastboot: a jumped session, the wish kept in the vault for the next boot, then a plain reset" (b102), then "a wish for mode G#FC from b102 dropped (this is b104)". With the seed in the slots the cold boot is the vault's kernel on the same store and takes the wish: run after the slots were written, fastboot 69 s after the command (b107 kept it, b108 "resetting into it from this cold boot"). From a cold session the door is the EL3 stamp and the watchdogs, as before.
+- **Not explained:** the seed's SError word reads G#FFFDFFFFFFFFFFFD on a cold boot (G#FFFFFFFFFFFFFFF1 was read after a restart), not zero. The seed's text lines have not been decoded.
+
+Still open from the lists above: the kernel adopting the seed's UFS link (C3), the development seed key, the flash log as ledger values (stage 5), and the remaining fixed regions.
 
 ## The engine's lazy migrating open and extents in the tract, as built (2026-12-10)
 
