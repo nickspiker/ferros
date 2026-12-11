@@ -42,21 +42,22 @@ pub const DF_AT: usize = D_AT + K_ROOM;
 /// The block's size, log 2, for the compose's buffers alone (64 MiB, GPU-COMPOSE.md knob 20): the block grows past it to hold the deck's layers (`deck_layout`).
 pub const BLOCK_LOG2: u32 = 26;
 
-/// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record and a scrolled page's ring (6.14), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
+/// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record, a scrolled page's ring (6.14) and the wallpaper's second buffer (2026-12-11, main.rs `WALL_BACK`: a wallpaper is read into the one not shown and the layer flips to it), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
 /// With no region up the ring's layer is the deck's overlay (main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay"): what the map draws in front of the deck (its drop targets), read as the text layer, in front of the pucks' circles.
-pub const DECK_LAYERS: usize = 4;
+pub const DECK_LAYERS: usize = 5;
 
 /// Where the deck's layers lie and how big the block must be, from the screen (no constant: a larger glass or another layer makes the block larger):
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
 /// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
-/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 186 MiB, the block 2^28, 256 MiB.
+/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 218 MiB, the block 2^28, 256 MiB, as it was with four (to 186 MiB): the wallpaper's second buffer took room the block already held.
 #[derive(Clone, Copy)]
 pub struct DeckLayout {
     pub canvas: usize,
     pub text: usize,
     pub wall: usize,
     pub ring: usize,
+    pub wall_back: usize,
     pub layer: usize,
     pub log2: u32,
 }
@@ -66,7 +67,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
     let layer = (width * height * 8 + extra).next_multiple_of(frame);
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
     let end = base + DECK_LAYERS * layer;
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 

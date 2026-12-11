@@ -2540,6 +2540,14 @@ static mut ARENA_NEXT: usize = 1;
 static mut ARENA_WORDS: usize = (6 << 20) / 8;
 /// The wallpaper (owner, 2026-11-07): under everything on the deck, a full screen of working values (premultiplied, opaque) in the upper half of the `display-sprites` region; 0 when there is no region for it. Unlocked with the person: their own (`map.wallpaper` in their space, a VSF visual) if they set one, else the one made from their wallpaper seed (the `wallpaper` crate's Julia set, the same on every device of theirs and theirs alone), which wallgen draws on the GPU and keeps (`map.wallpaper.made`, op 44); before attest there is none. The display draws no picture itself (owner, 2026-11-11: "We should be using GPU path for the brot in all cases and never 'falling back' to the CPU"): until wallgen has made it, or with no GPU to make it on, the buffer holds the plain field (`wall_field`), never black (owner, 2026-12-06: the panel is never black while ferros holds it; the Pro's first production install showed its deck on black).
 static mut WALL_BUF: usize = 0;
+/// The wallpaper's second buffer (owner, 2026-12-11: "do the wallpaper flip"; his rule of 2026-12-09, a layer writes to one buffer and flips, "so we get a clean arrow pointing to its buffer"): a full screen like `WALL_BUF`, in the GPU block (`deck_layout`'s `wall_back`); 0 with no block, where one buffer is all there is.
+/// A load reads the person's wallpaper whole into this one, which nothing shows, and the render loop then swaps the two (`wall_step`): the wallpaper appears in one frame, never row by row under the deck (the Pro, 2026-12-11, boot b87: 535 ms of the new wallpaper's rows going into the buffer on the glass, the deck drawn over it from 70 ms).
+/// The render thread's to swap, between a load's result and the next load's start; the loader reads both only inside a load.
+static mut WALL_BACK: usize = 0;
+/// The bytes a wallpaper's buffer has, its record at their end (`wall_held`): a deck layer's in the GPU block (`deck_layout`'s `layer`), 32 MiB in the `display-sprites` region.
+static mut WALL_ROOM: usize = 32 << 20;
+/// The buffer the loader's last found wallpaper lies whole in (`wall_own`): the one shown when nothing was read or with no second buffer, else the one not shown; the render loop shows it (`wall_step`), and a refresh rewrites it (`wall_loader`).
+static WALL_LOADED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// Whether `WALL_BUF` holds a finished wallpaper or the plain field (publishing puts it under the canvas only then).
 static mut WALL_ON: bool = false;
 /// The plain field is what `WALL_BUF` holds (`wall_field`), filled in the theme of this index: a theme change fills it again, a wallpaper read in replaces it.
@@ -6712,7 +6720,18 @@ fn wall_step(grants: u64, width: usize, height: usize) {
                             (false, true) => b"display: wallpaper: the person's, kept on this device, the document the display already holds: not read again\n",
                         },
                     );
-                    if !(held && WALL_ON) {
+                    // The layer flips to the buffer the load left the wallpaper whole in, when that is not the one shown: every phase owes the whole screen (`wall_ready`), so the next frame has all of it. The buffer left is whole too, but only the one shown keeps a record (`wall_adopt` finds one).
+                    let at = WALL_LOADED.load(Ordering::Acquire);
+                    let flipped = at != WALL_BUF;
+                    if flipped {
+                        // WHY: the loader names only the two buffers; any other address shown would be read by the GPU as a screen of pixels.
+                        assert!(at != 0 && at == WALL_BACK, "the loader left the wallpaper in neither of its buffers");
+                        WALL_BACK = WALL_BUF;
+                        WALL_BUF = at;
+                        held_drop(WALL_BACK);
+                        console(grants, b"display: wallpaper: the layer flipped to the buffer the load filled; shown whole from the next frame\n");
+                    }
+                    if flipped || !(held && WALL_ON) {
                         wall_ready(width, height);
                     }
                     attest_mark(grants, 2, b"wallpaper shown");
@@ -6722,6 +6741,10 @@ fn wall_step(grants: u64, width: usize, height: usize) {
                     WALL_OWN = false;
                     let was = { WALL_FIELD }.is_some();
                     wall_field(width, height);
+                    // The buffer not shown may hold a wallpaper whole from a load whose result was never taken: its record goes too, so nothing of a person whose space has closed is shown again without being read again.
+                    if WALL_BACK != 0 {
+                        held_drop(WALL_BACK);
+                    }
                     let line: &[u8] = b"display: wallpaper: none kept yet; the plain field shown until wallgen has made one on the GPU (op 44)\n";
                     if was { console(grants, line) } else { ferros_sys::console_flash(grants, line) }
                 }
@@ -6730,7 +6753,7 @@ fn wall_step(grants: u64, width: usize, height: usize) {
         }
         if LOAD_WANTED != 0 {
             LOADING = true;
-            // A wallpaper on the glass stays there thru the load (2026-11-21, the Pro: the attest read the one already shown again and the screen was black for its 558 ms): the loader keeps it when the document is the same, and otherwise puts the new one in row by row, each row whole (`wall_own`).
+            // A wallpaper on the glass stays there thru the load (2026-11-21, the Pro: the attest read the one already shown again and the screen was black for its 558 ms): the loader keeps it when the document is the same, and otherwise reads the new one into the buffer not shown, for the flip above (2026-12-11); with one buffer alone it goes in row by row, each row whole (`wall_own`).
             attest_mark(grants, 1, if WALL_ON { b"wallpaper load started; the one shown stays" } else { b"wallpaper load started" });
             let seq = (LOAD_REQ.load(Ordering::Acquire) >> 8) + 1;
             LOAD_REQ.store(seq << 8 | (WALL_ON as u64) * LOAD_SHOWN | LOAD_WANTED, Ordering::Release);
@@ -6749,7 +6772,7 @@ fn wall_field(width: usize, height: usize) {
         let t = ferros_sys::theme::index();
         let px = draw::opaque(ferros_sys::theme::current().field());
         wall_lock();
-        held_drop();
+        held_drop(WALL_BUF);
         // SAFETY: `WALL_BUF` is a screen of pixels (its half of the region, or its place in the GPU block, `deck_layout`), and no load writes it now (between loads).
         core::slice::from_raw_parts_mut(WALL_BUF as *mut u64, width * height).fill(px);
         wall_unlock();
@@ -6888,13 +6911,15 @@ struct WallHeld {
 /// `WallHeld::mark` when the buffer holds the wallpaper it names.
 const WALL_HELD_MARK: u64 = u64::from_le_bytes(*b"wallheld");
 
-fn wall_held() -> *mut WallHeld {
-    unsafe { (WALL_BUF + (32 << 20) - core::mem::size_of::<WallHeld>()) as *mut WallHeld }
+/// The record of the wallpaper buffer at `at` (`WALL_BUF` or `WALL_BACK`): at the end of the buffer's own room.
+/// Until 2026-12-11 it was looked for 32 MiB past the buffer's start whatever the layer's size: right on husky, whose layer is 32 MiB, and on a smaller screen (akita's layer is 22 MiB) inside the layer after it, the ring's pixels.
+fn wall_held(at: usize) -> *mut WallHeld {
+    unsafe { (at + WALL_ROOM - core::mem::size_of::<WallHeld>()) as *mut WallHeld }
 }
 
-/// The buffer's sampled pages (`WallHeld::pages`).
-fn wall_pages(width: usize, height: usize) -> [u8; 32] {
-    let buf = unsafe { core::slice::from_raw_parts(WALL_BUF as *const u64, width * height) };
+/// The sampled pages of the buffer at `at` (`WallHeld::pages`).
+fn wall_pages(at: usize, width: usize, height: usize) -> [u8; 32] {
+    let buf = unsafe { core::slice::from_raw_parts(at as *const u64, width * height) };
     let mut h = blake3::Hasher::new();
     for i in (0..width * height).step_by(1 << 9) {
         h.update(&buf[i].to_le_bytes());
@@ -6902,19 +6927,19 @@ fn wall_pages(width: usize, height: usize) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// The buffer no longer one whole wallpaper (a load about to write it): the mark goes first.
-fn held_drop() {
-    unsafe { core::ptr::write_volatile(&raw mut (*wall_held()).mark, 0) };
+/// The buffer at `at` no longer one whole wallpaper (a load about to write it), or no longer the one shown (a flip): the mark goes first.
+fn held_drop(at: usize) {
+    unsafe { core::ptr::write_volatile(&raw mut (*wall_held(at)).mark, 0) };
     core::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// The buffer holds the document `hp` whole: said in the record, the mark last. A document with no content identity (no 32-byte `hp`, or a zero one) leaves the record dropped, so it is read again each load. Under `WALL_LOCK`: a re-bake on the render thread changes the pixels the pages are sampled from.
-fn held_keep(hp: Option<[u8; 32]>, own: bool, len: u64, width: usize, height: usize) {
+fn held_keep(at: usize, hp: Option<[u8; 32]>, own: bool, len: u64, width: usize, height: usize) {
     let Some(hp) = hp.filter(|h| *h != [0; 32]) else { return };
     wall_lock();
     unsafe {
-        let p = wall_held();
-        core::ptr::write_volatile(p, WallHeld { mark: 0, size: (width as u64) << 32 | height as u64, len, own: own as u64, hp, pages: wall_pages(width, height) });
+        let p = wall_held(at);
+        core::ptr::write_volatile(p, WallHeld { mark: 0, size: (width as u64) << 32 | height as u64, len, own: own as u64, hp, pages: wall_pages(at, width, height) });
         core::sync::atomic::fence(Ordering::SeqCst);
         core::ptr::write_volatile(&raw mut (*p).mark, WALL_HELD_MARK);
     }
@@ -6922,18 +6947,18 @@ fn held_keep(hp: Option<[u8; 32]>, own: bool, len: u64, width: usize, height: us
 }
 
 /// The pixels changed in place, the wallpaper the same (a re-bake, a refresh): its pages sampled again. The caller holds `WALL_LOCK`.
-fn held_pages_again(width: usize, height: usize) {
+fn held_pages_again(at: usize, width: usize, height: usize) {
     unsafe {
-        if core::ptr::read_volatile(&raw const (*wall_held()).mark) == WALL_HELD_MARK {
-            (*wall_held()).pages = wall_pages(width, height);
+        if core::ptr::read_volatile(&raw const (*wall_held(at)).mark) == WALL_HELD_MARK {
+            (*wall_held(at)).pages = wall_pages(at, width, height);
         }
     }
 }
 
-/// Whether the buffer holds document `hp` from value `key` whole, for this screen.
-fn held_is(hp: &[u8; 32], own: bool, len: u64, width: usize, height: usize) -> bool {
+/// Whether the buffer at `at` holds document `hp` from value `key` whole, for this screen.
+fn held_is(at: usize, hp: &[u8; 32], own: bool, len: u64, width: usize, height: usize) -> bool {
     unsafe {
-        let p = &*wall_held();
+        let p = &*wall_held(at);
         core::ptr::read_volatile(&p.mark) == WALL_HELD_MARK && p.size == (width as u64) << 32 | height as u64 && p.len == len && p.own == own as u64 && p.hp == *hp
     }
 }
@@ -6941,24 +6966,38 @@ fn held_is(hp: &[u8; 32], own: bool, len: u64, width: usize, height: usize) -> b
 /// A display started again (`diag "restart display"`, a crash) while its person is unlocked: the wallpaper its last run left whole in the region shown at once, before the first frame, so the restart puts no black between it and itself. Only when the record is whole for this screen, its pages are as recorded (nothing reused the memory since), and the person's space still holds a value of that length under its key (their space open: a locked device shows nobody's wallpaper). The load that follows checks the document's identity (`wall_own`): the same, it is baked again from its source (`wall_refresh`, its bake was the last run's); another, that one goes in row by row. A record that fails its pages is dropped.
 fn wall_adopt(grants: u64, width: usize, height: usize, log: &mut Log) {
     unsafe {
-        let p = &*wall_held();
-        if core::ptr::read_volatile(&p.mark) != WALL_HELD_MARK {
-            return;
-        }
-        if p.size != (width as u64) << 32 | height as u64 || p.pages != wall_pages(width, height) {
-            held_drop();
-            log.s(b"display: the wallpaper's record from a run before does not match its buffer; dropped\n");
+        // Either buffer may be the one the run before showed (it flipped between them); a record whole in the second makes it the one shown. Both whole is a run that ended between a load's end and its flip: the first is taken, and the load that follows reads again if the person's space holds another.
+        for at in [WALL_BUF, WALL_BACK] {
+            if at == 0 {
+                continue;
+            }
+            let p = &*wall_held(at);
+            if core::ptr::read_volatile(&p.mark) != WALL_HELD_MARK {
+                continue;
+            }
+            if WALL_ON {
+                held_drop(at);
+                continue;
+            }
+            if p.size != (width as u64) << 32 | height as u64 || p.pages != wall_pages(at, width, height) {
+                held_drop(at);
+                log.s(b"display: the wallpaper's record from a run before does not match its buffer; dropped\n");
+                log.flush();
+                continue;
+            }
+            let key: &[u8] = if p.own == 1 { b"wallpaper" } else { b"wallpaper.made" };
+            if ferros_sys::store_get(cap(grants, S_MAP_SCOPE), key, &mut []) != Some(p.len as usize) {
+                continue;
+            }
+            if at != WALL_BUF {
+                WALL_BACK = WALL_BUF;
+                WALL_BUF = at;
+            }
+            WALL_OWN = p.own == 1;
+            wall_ready(width, height);
+            log.s(b"display: the wallpaper held from the run before shown at once; checked against the person's space and baked again from its source behind it\n");
             log.flush();
-            return;
         }
-        let key: &[u8] = if p.own == 1 { b"wallpaper" } else { b"wallpaper.made" };
-        if ferros_sys::store_get(cap(grants, S_MAP_SCOPE), key, &mut []) != Some(p.len as usize) {
-            return;
-        }
-        WALL_OWN = p.own == 1;
-        wall_ready(width, height);
-        log.s(b"display: the wallpaper held from the run before shown at once; checked against the person's space and baked again from its source behind it\n");
-        log.flush();
     }
 }
 /// The screen's size, for the loader.
@@ -7074,10 +7113,12 @@ extern "C" fn wall_loader(grants: u64) -> ! {
             bell_seen = bell;
             due = false;
             if !shown.is_empty() && WALL_EXACT.load(Ordering::Acquire) != bake::generation() {
-                wall_refresh(grants, width, height, shown, false);
+                // The buffer the last load left it in (`WALL_LOADED`): the one shown once the render loop has taken that load's result.
+                let at = WALL_LOADED.load(Ordering::Acquire);
+                wall_refresh(grants, width, height, shown, false, at);
                 // Its rows changed in place, whether it finished or not.
                 wall_lock();
-                held_pages_again(width, height);
+                held_pages_again(at, width, height);
                 wall_unlock();
                 LOAD_HEAP.reset();
             }
@@ -7094,7 +7135,7 @@ fn loader_bell() {
     ferros_sys::wake(&LOADER_BELL, 1);
 }
 
-/// A load of the kept wallpaper wanted, started by `wall_step` next pass. A wallpaper on the glass stays there thru it (2026-11-21): the load reads nothing when its document is the one held (`WallHeld`), and otherwise puts the new one in row by row (`wall_own`). A read already under way is kept unless `again` (wallgen's op 44: it has just stored what that read may have missed): a display started after the person unlocked reads at once, and the attest's op 42 follows; until 2026-11-09 the second request threw the first read away and read the 24 MB again (shown at +1716 ms where one read takes about 420).
+/// A load of the kept wallpaper wanted, started by `wall_step` next pass. A wallpaper on the glass stays there thru it (2026-11-21): the load reads nothing when its document is the one held (`WallHeld`), and otherwise reads the new one into the buffer not shown, which the layer then flips to (`wall_own`, `wall_step`). A read already under way is kept unless `again` (wallgen's op 44: it has just stored what that read may have missed): a display started after the person unlocked reads at once, and the attest's op 42 follows; until 2026-11-09 the second request threw the first read away and read the 24 MB again (shown at +1716 ms where one read takes about 420).
 fn wall_load(again: bool) {
     unsafe {
         if LOADING && !again && LOAD_REQ.load(Ordering::Acquire) & LOAD_KEPT != 0 {
@@ -7173,7 +7214,8 @@ enum Got {
 }
 
 /// The person's own wallpaper (`map.wallpaper` in their space: a VSF visual, one plane of VSF RGB gamma2tanh codes at 16 bits, planar [3, height, width], as tools/wallpaper and tools/screencap write one), or the one made on this device (`map.wallpaper.made`), into `WALL_BUF`. On the loader's thread (`wall_loader`). vsf's container locates the plane over the vault (`wall_open`), and the document's content identity (`hp`) is compared with the one the buffer holds whole (`WallHeld`): the same, nothing is read (2026-11-21, the Pro: a boot that unlocked the identity loaded the wallpaper at start, and the attest's op 42 read the same 24 MB again with the screen black for its 558 ms).
-/// Otherwise, with a wallpaper on the glass (`shown`), the new one goes in row by row in place (`wall_refresh` replacing), each row whole and baked before it goes in, so every pixel is the old wallpaper's or the new one's and never none. With none on the glass the plane is read from its first byte to its last, a transfer at a time at the transfer's own boundaries in the value (so the vault opens each of its pieces once, sixteen at a time on a kernel from 2026-11-11), and each code put in its pixel's lane as it arrives (the three planes one after another, red setting each pixel opaque), the whole baked in place once the plane is in (`wall_bake_rows`).
+/// Otherwise it is read into the buffer not shown (`WALL_BACK`, 2026-12-11), the plane from its first byte to its last as below, and the render loop flips the layer to it (`wall_step`): what is on the glass stays whole until the frame that shows the new one whole. `WALL_LOADED` says which buffer the wallpaper lies in, read or held.
+/// With one buffer alone (no GPU block) and a wallpaper on the glass (`shown`), the new one goes in row by row in place (`wall_refresh` replacing), each row whole and baked before it goes in, so every pixel is the old wallpaper's or the new one's and never none. Into a buffer nothing shows the plane is read from its first byte to its last, a transfer at a time at the transfer's own boundaries in the value (so the vault opens each of its pieces once, sixteen at a time on a kernel from 2026-11-11), and each code put in its pixel's lane as it arrives (the three planes one after another, red setting each pixel opaque), the whole baked in place once the plane is in (`wall_bake_rows`).
 fn wall_own(grants: u64, width: usize, height: usize, key: &'static [u8], own: bool, shown: bool) -> Got {
     let c = cap(grants, S_MAP_SCOPE);
     let Some(len) = ferros_sys::store_get(c, key, &mut []) else { return Got::None };
@@ -7184,27 +7226,36 @@ fn wall_own(grants: u64, width: usize, height: usize, key: &'static [u8], own: b
     let Some(WallPlane { first, end, head, spans_ok, t_spans, hp }) = wall_open(c, key, len, width, height, &mut l) else { return Got::None };
     unsafe { WALL_PLANE = (len as u64, first) };
     let t_open = ferros_sys::us_since(t0);
-    if hp.is_some_and(|h| held_is(&h, own, len as u64, width, height)) {
-        l.s(b"display: the person's ");
-        l.s(key);
-        l.s(b" is the document the display holds (its hp the same): not read again; opened in ");
-        l.dec(t_open / 1000);
-        l.s(b" ms\n");
-        l.flush();
-        return Got::Held;
+    // The two buffers as they are for this load: the render loop swaps them only between a load's result and the next load's start.
+    let (front, back) = unsafe { (WALL_BUF, WALL_BACK) };
+    // Held whole already: by the one shown, or by the other (a load whose result the render loop did not take, a newer one wanted: the flip is all that is left to do).
+    for at in [front, back] {
+        if at != 0 && hp.is_some_and(|h| held_is(at, &h, own, len as u64, width, height)) {
+            WALL_LOADED.store(at, Ordering::Release);
+            l.s(b"display: the person's ");
+            l.s(key);
+            l.s(if at == front { b" is the document the display holds (its hp the same): not read again; opened in " } else { b" is the document the buffer not shown holds (its hp the same): not read again, the layer flips to it; opened in " });
+            l.dec(t_open / 1000);
+            l.s(b" ms\n");
+            l.flush();
+            return Got::Held;
+        }
     }
-    held_drop();
-    if shown {
-        let ok = wall_refresh(grants, width, height, key, true);
+    // Where it is read to: the buffer nothing shows when there are two, else the one buffer.
+    let into = if back != 0 { back } else { front };
+    held_drop(into);
+    if back == 0 && shown {
+        let ok = wall_refresh(grants, width, height, key, true, into);
         if ok {
-            held_keep(hp, own, len as u64, width, height);
+            held_keep(into, hp, own, len as u64, width, height);
+            WALL_LOADED.store(into, Ordering::Release);
         }
         return if ok { Got::Read } else { Got::None };
     }
     let n = width * height;
     let ptrs = unsafe { [(*(&raw mut STRETCH_BUFS))[0].as_mut_ptr(), (*(&raw mut STRETCH_BUFS))[1].as_mut_ptr()] };
     // Each code into its pixel's lane as it comes (the planes one after another, red setting the pixel opaque), and the whole baked in place once the plane is in (`wall_bake_rows`).
-    let buf = unsafe { core::slice::from_raw_parts_mut(WALL_BUF as *mut u64, n) };
+    let buf = unsafe { core::slice::from_raw_parts_mut(into as *mut u64, n) };
     // Stretches of a MiB at their own boundaries in the value (sixteen of the vault's pieces, opened as one batch; on an older kernel `vault_read` moves one in its own smaller calls, still at piece boundaries), two buffers: the reader thread fills one (`read_post`) while this thread converts the other.
     // The two stretches are statics, not the loader's arena (2026-11-11, the Pro: "memory allocation of 524288 bytes failed" at start, the 2 MiB arena already holding ~1.87 MiB of the document's reading): one load at a time uses them (`LOADING`).
     // To the next stretch boundary of the value, or the plane's end.
@@ -7265,7 +7316,7 @@ fn wall_own(grants: u64, width: usize, height: usize, key: &'static [u8], own: b
     // Baked whole, here on the loader's thread, before the render loop shows it (`wall_ready`).
     let t_bake = now();
     let g = bake::generation();
-    wall_bake_rows(width, height, 0, height);
+    wall_bake_rows(into, width, height, 0, height);
     // Exact with the bake in use, unless a brightness change came while it baked (the render thread does not bake a wallpaper still loading): then a refresh reads it again (`wall_refresh`).
     WALL_EXACT.store(if bake::generation() == g { g } else { 0 }, Ordering::Release);
     t_conv += now() - t_bake;
@@ -7298,7 +7349,8 @@ fn wall_own(grants: u64, width: usize, height: usize, key: &'static [u8], own: b
     l.dec(VAULT_CALL_MAX.load(Ordering::Relaxed) * 1_000_000 / freq());
     l.s(b" us\n");
     l.flush();
-    held_keep(hp, own, len as u64, width, height);
+    held_keep(into, hp, own, len as u64, width, height);
+    WALL_LOADED.store(into, Ordering::Release);
     Got::Read
 }
 
@@ -7527,10 +7579,10 @@ fn wall_sample(buf: &mut [u64], n: usize, s: usize, code: u16) {
     buf[p] = if plane == 0 { 0xFFFF << 48 | code as u64 } else { buf[p] | (code as u64) << (16 * plane) };
 }
 
-/// Rows `y0..y1` of the wallpaper, each pixel's three g2t codes in its lanes as the loader put them, baked in place (bake.rs `codes_in_place`), on the loader's thread as a load finishes.
+/// Rows `y0..y1` of the wallpaper in the buffer at `at`, each pixel's three g2t codes in its lanes as the loader put them, baked in place (bake.rs `codes_in_place`), on the loader's thread as a load finishes.
 /// The wallpaper keeps no copy of its codes (a copy in the display's heap, 15 MiB on akita and 23 on husky, was tried first and dropped: the arc pool is tight, and on the 8a that day wallgen was refused for room with or without it): a brightness change bakes it again from what it holds at once (`wall_rebake_rows`), then from its source in the vault once the brightness settles (`wall_refresh`).
-fn wall_bake_rows(width: usize, height: usize, y0: usize, y1: usize) {
-    let buf = unsafe { core::slice::from_raw_parts_mut(WALL_BUF as *mut u64, width * height) };
+fn wall_bake_rows(at: usize, width: usize, height: usize, y0: usize, y1: usize) {
+    let buf = unsafe { core::slice::from_raw_parts_mut(at as *mut u64, width * height) };
     let b = bake::now();
     for y in y0..y1 {
         b.codes_in_place(&mut buf[y * width..(y + 1) * width]);
@@ -7575,7 +7627,7 @@ static mut WALL_ROW: [u64; 1 << 11] = [0; 1 << 11];
 /// Why: a brightness change re-bakes the wallpaper from its own codes (`wall_rebake_rows`) at once, so it changes with everything else, but that is a round trip thru a bake that lost what it lost (a dim bake keeps far fewer steps of a smooth gradient than the source has), and each change starts from the last one's result. Measured on the 8a before this: brightness 0 to 128 and back moved 97 % of a smooth stretch of the wallpaper, 46 g2t codes darker on average, and halved its distinct values. The source is wallgen's (or the person's own), kept in the vault in VSF RGB; no copy of it is held (the arc pool has no 15 to 23 MiB to spare).
 /// How: band by band of rows (as many as three planes' rows fill the loader's two stretch buffers: 323 on akita, 260 on husky), each band's three plane stretches read, each row made from its samples and baked in `WALL_ROW` (`Bake::codes_in_place`), then copied in under `WALL_LOCK` if the bake in use is still the one it was made with. Any brightness change meanwhile, or a load wanted, ends it: the rows done stay (the re-bake carries them), and the next settling starts it again. A whole pass marks the wallpaper exact (`WALL_EXACT`) and has every phase published again (`WALL_FRESH`). Whether it finished.
 /// `replace`: another wallpaper put in place of the one on the glass (`wall_own`, a load with one shown, 2026-11-21), the same way, so every row on the glass stays one wallpaper's or the other's, whole and baked, and none goes black; a brightness change then bakes the row again with the new bake and goes on (the render thread re-bakes the rows already in from their codes, as it does any shown wallpaper's), and only a failed read ends it. The result's `wall_ready` publishes it whole.
-fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], replace: bool) -> bool {
+fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], replace: bool, into: usize) -> bool {
     let c = cap(grants, S_MAP_SCOPE);
     let t0 = now();
     let (g, req) = (bake::generation(), LOAD_REQ.load(Ordering::Acquire));
@@ -7598,7 +7650,8 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
     // The two stretch buffers as one area (they are one static, back to back): a band's three planes, each `band` rows of 16-bit samples.
     let area = unsafe { core::slice::from_raw_parts_mut((&raw mut STRETCH_BUFS) as *mut u8, 2 * STRETCH) };
     let band = 2 * STRETCH / (6 * width);
-    let buf = unsafe { core::slice::from_raw_parts_mut(WALL_BUF as *mut u64, n) };
+    // The buffer whose rows are rewritten (`into`): the one the last load left the wallpaper in, or, replacing, the one buffer there is.
+    let buf = unsafe { core::slice::from_raw_parts_mut(into as *mut u64, n) };
     let row = unsafe { &mut (&mut *(&raw mut WALL_ROW))[..width] };
     // Superseded: a brightness change since it began (the next settling starts it again with that bake), or a load wanted (it reads the plane whole). A replacement is never superseded: it runs inside a load, and stopping it would leave two wallpapers on the glass.
     let gone = || !replace && (bake::generation() != g || LOAD_REQ.load(Ordering::Acquire) != req);
@@ -10061,6 +10114,8 @@ fn server(grants: u64) -> ! {
             ARENA = sprites as usize;
             ARENA_WORDS = d.layer / 8;
             WALL_BUF = b + d.wall;
+            WALL_BACK = b + d.wall_back;
+            WALL_ROOM = d.layer;
         } else if sprites != 0 && sprites != ferros_sys::ERR {
             // The region's lower 32 MiB are the sprites', its upper 32 MiB the wallpaper's (a full screen of baked pixels, 1344 × 2992 × 8 bytes, just fits).
             ARENA = sprites as usize;
