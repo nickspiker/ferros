@@ -19,5 +19,7 @@ ferros_gpuq = { path = "../../crates/gpuq" }
 
 [build-dependencies]
 # The queue test's band coder (input 14): ferros_clip's kernel compiled on the host, as ferros_clip ships it.
-valhall = { path = "../../crates/valhall", features = ["ssa"] }
+# The lettering test (input 18): the display's kernel recorded and run in the emulator on the host for the pixels the device must give, over a table made from the face as tools/glyph-table makes it.
+valhall = { path = "../../crates/valhall", features = ["ssa", "sim"] }
+swash = { version = "0.2.9", default-features = false, features = ["scale", "render", "libm"] }
 ferros_rawcodec = { path = "../../crates/rawcodec" }

@@ -1050,6 +1050,10 @@ extern "C" fn gputest_main(grants: u64, input: u64, input_len: u64) -> ! {
         say!(grants, "gputest: no layer arena\n");
         exit(1);
     }
+    // Input 18: the display's lettering kernel over a face's table against the emulator's pixels (GPU.md "The glyph tables").
+    if input_len > 0 && unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + input) as *const u8) } == 18 {
+        letters_test(grants, arena);
+    }
     // Input 17: the sampler (GPU.md "The sampler"): texture instructions against the CPU's model, and what a bad pointer or descriptor does.
     if input_len > 0 && unsafe { core::ptr::read_volatile((ferros_sys::arc_base() + input) as *const u8) } == 17 {
         sampler_test(grants, arena);
@@ -1893,6 +1897,96 @@ fn sampler_test(grants: u64, arena: usize) -> ! {
     ok &= kist && d.status == S_REFUSED && plain == S_DONE;
     q.close();
     say!(grants, "gputest sampler: {}\n", if ok { "all as expected" } else { "NOT as expected" });
+    exit(if ok { 0 } else { 1 });
+}
+
+mod letters {
+    include!(concat!(env!("OUT_DIR"), "/letters.rs"));
+}
+
+/// The lettering kernel on the device (input 18; GPU.md "The glyph tables"): the display's own kernel (payloads/display/src/gpu_letters.rs, recorded by build.rs) letters each of build.rs's cases from Oxanium's table of signed distances into a layer of random pixels, and every pixel of the layer is held against the one valhall's emulator gave on the host for the same words (tools/compose-check holds the emulator to the CPU's arithmetic).
+/// A pixel that differs is counted, with the most a lane is off, so "the same to the bit" and "the same to the eye" can be told apart; only a job that does not end done, or a pixel written outside its rect, fails the test.
+fn letters_test(grants: u64, arena: usize) -> ! {
+    use ferros_sys::gpu::queue::*;
+    use ferros_sys::gpu::{PRELOAD_REGS64, PRELOAD_X};
+    use letters::*;
+    use valhall::tex::{self, Format, Plane, Sampler, Texture, Wrap};
+    let w64 = |at: usize, v: u64| unsafe { core::ptr::write_volatile((arena + at) as *mut u64, v) };
+    let r64 = |at: usize| unsafe { core::ptr::read_volatile((arena + at) as *const u64) };
+    let words = |at: usize, w: &[u32]| {
+        for (i, &v) in w.iter().enumerate() {
+            unsafe { core::ptr::write_volatile((arena + at + 4 * i) as *mut u32, v) };
+        }
+    };
+    let va = |at: usize| ARENA_VA + at as u64;
+    // The block: the layer at `OUT`, the kernel at `K_AT`, the tables at `S_TABLE`, the columns and the records in `S_TEXELS`, the page from 8 MiB.
+    let (cols_at, recs_at, page_at) = (S_TEXELS, S_TEXELS + (64 << 10), 8usize << 20);
+    let mut q = match Queue::open(cap(grants, S_GPU), cap(grants, S_ARENA), Q_AT, 2) {
+        Ok(q) => q,
+        Err(e) => {
+            say!(grants, "gputest letters: the queue's open refused (G#{e:X})\n");
+            exit(1);
+        }
+    };
+    for (j, &w) in WORDS.iter().enumerate() {
+        w64(K_AT + 8 * j, w);
+    }
+    let Some(kernel) = q.kernel(K_AT, WORDS.len(), PRELOAD_X | if REGS64 { PRELOAD_REGS64 } else { 0 }) else {
+        say!(grants, "gputest letters: the kernel was not loaded\n");
+        exit(1);
+    };
+    // SAFETY: the page's bytes go to the block's own bytes from 8 MiB, 1.3 MiB of its 32.
+    unsafe { core::ptr::copy_nonoverlapping(PAGE.as_ptr(), (arena + page_at) as *mut u8, PAGE.len()) };
+    words(S_PLANES, &Plane { format: Format::R16, width: PAGE_W, height: PAGE_ROWS, row_bytes: 2 * PAGE_W, texels: va(page_at) }.words());
+    words(S_DESCS, &Texture { format: Format::R16, width: PAGE_W, height: PAGE_ROWS, plane: va(S_PLANES) }.words());
+    words(S_DESCS + tex::DESC, &Sampler { nearest: false, wrap: Wrap::Edge, normalized: false }.words());
+    words(S_TABLE, &tex::entry(va(S_DESCS), 2 * tex::DESC as u64));
+    let srt = tex::srt(va(S_TABLE), 1);
+    say!(grants, "gputest letters: the kernel A#{} words, the page A#{PAGE_W} by A#{PAGE_ROWS} texels, the layer A#{W} by A#{H}\n", WORDS.len());
+    let mut ok = true;
+    for case in CASES {
+        for (j, &p) in DST.iter().enumerate() {
+            w64(OUT + 8 * j, p);
+        }
+        for (j, &c) in case.cols.iter().enumerate() {
+            unsafe { core::ptr::write_volatile((arena + cols_at + 2 * j) as *mut u16, c) };
+        }
+        words(recs_at, case.recs);
+        // The uniforms in the kernel's slots (gpu_layout.rs `tslot`): the layer, the rect, the grid, the layer's width, the columns, the records, the scale, the colour, the page; then the kernel's own constants.
+        let mut u = alloc::vec![va(OUT), case.rect, case.grid, W as u64, va(cols_at), va(recs_at), case.scale, COLOUR, tex_handle(0, 0, 0, 1)];
+        u.extend_from_slice(CONSTS);
+        let Some(n) = q.submit_tabled(&Job { kernel, groups: (case.groups, 1), uniforms: &u }, Some(srt)) else {
+            say!(grants, "gputest letters: the queue took no job\n");
+            exit(1);
+        };
+        let d = q.wait(n);
+        let (x0, y0, x1, y1) = ((case.rect & 0xFFFF) as usize, (case.rect >> 16 & 0xFFFF) as usize, (case.rect >> 32 & 0xFFFF) as usize, (case.rect >> 48) as usize);
+        let (mut differ, mut most, mut outside, mut inked, mut first) = (0u32, 0u64, 0u32, 0u32, None);
+        for j in 0..W * H {
+            let (x, y) = (j % W, j / W);
+            let (got, want) = (r64(OUT + 8 * j), case.want[j]);
+            inked += (want != DST[j]) as u32;
+            if got == want {
+                continue;
+            }
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                differ += 1;
+                first.get_or_insert((x, y, got, want));
+                for l in 0..4 {
+                    most = most.max((got >> (16 * l) & 0xFFFF).abs_diff(want >> (16 * l) & 0xFFFF));
+                }
+            } else {
+                outside += 1;
+            }
+        }
+        say!(grants, "gputest letters: {}: status A#{}, GPU A#{} us; A#{differ} of A#{} pixels of the rect differ from the emulator's (the most by A#{most} of 65535 in a lane), A#{inked} lettered, A#{outside} written outside the rect\n", case.name, d.status, d.gpu_ticks().map_or(0, us), (x1 - x0) * (y1 - y0));
+        if let Some((x, y, got, want)) = first {
+            say!(grants, "gputest letters: the first at A#{x}, A#{y}: the GPU G#{got:016X}, the emulator G#{want:016X}\n");
+        }
+        ok &= d.status == S_DONE && outside == 0;
+    }
+    q.close();
+    say!(grants, "gputest letters: {}\n", if ok { "every job done, nothing outside a rect" } else { "NOT as expected" });
     exit(if ok { 0 } else { 1 });
 }
 
