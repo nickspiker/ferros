@@ -3,10 +3,11 @@
 //! The first ferros code that runs: it verifies itself, brings the flash up cold, finds the newest kernel in the vault, verifies it and jumps. Nothing else.
 //!
 //! No allocator (this binary names no global allocator and links nothing that needs one), no keys beyond the pinned public key, no interrupts, and one write to the flash: the try-once mark (step 3).
+//! The kill chord is read where the seed waits (kill.rs), since no interrupt can bring it.
 //!
 //! ## Sequence
 //!
-//! 0. The stub: copy the seed from where it was loaded (the kernel's own address) to where it is linked, zero .bss, take the stack.
+//! 0. The stub: copy the seed from where it was loaded (the kernel's own address) to where it is linked, the SIMD registers untrapped at EL2, zero .bss, take the stack.
 //! 1. Self-check: BLAKE3 of the seed's own bytes with the signature zeroed, Ed25519 under the built-in key.
 //! 2. The flash, cold (cold.rs): S2MPU fence, device power, link startup, block 0, the ferros partition from LU 0's GPT.
 //! 3. The reader (ferros_seedcore): root ring, spine, the kernel to start, its furrows into the load address, its size, hash and signature; then, for an unproven kernel not tried before, the try-once mark: a root entry appended on both halves (the seed's one write).
@@ -21,6 +22,7 @@
 
 mod board;
 mod cold;
+mod kill;
 mod log;
 mod map;
 
@@ -165,6 +167,7 @@ core::arch::global_asm!(
     "_entry:",
     "    msr     daifset, #0xF",
     "    mov     x19, x0",                  // the device tree, from the bootloader
+    "    mrs     x6, cntpct_el0",           // the counter at the first instruction, for the entry words (x6 and x7 are touched by nothing else in the stub; x21 to x28 are never used in this tree's hand-written code outside the key registers)
     // Stage G#5EED_00E0 in the report page: the first instruction ran.
     "    movz    x9, #{stage_lo}",
     "    movk    x9, #{stage_hi}, lsl #16",
@@ -198,9 +201,18 @@ core::arch::global_asm!(
     "    mrs     x20, CurrentEL",
     "    lsr     x20, x20, #2",
     "    adr     x2, .Lseed_vectors",
+    "    mov     x7, xzr",
     "    cmp     x20, #2",
     "    b.ne    3f",
     "    msr     vbar_el2, x2",
+    // The SIMD registers untrapped at EL2: the seed's Rust uses them from its first function on (its build target has them), and a core that enters with CPTR_EL2.TFP set would trap at the first such instruction.
+    // Each way in left it clear so far by its own doing (the bootloader; a kernel's restart, which puts the bootloader's value back); the hv's own core, which the jump from Android enters on, had the value EL3 left at its CPU_ON, written by nothing.
+    // TFP is bit A#10 only in the layout without VHE (HCR_EL2.E2H, bit A#34, clear), so under VHE nothing is written. The value found goes to the entry words (x7); the kernel finds the register as the seed leaves it.
+    "    mrs     x7, cptr_el2",
+    "    mrs     x3, hcr_el2",
+    "    tbnz    x3, #34, 4f",
+    "    bic     x3, x7, #0x400",
+    "    msr     cptr_el2, x3",
     "    b       4f",
     "3:  msr     vbar_el1, x2",
     "4:  isb",
@@ -215,12 +227,14 @@ core::arch::global_asm!(
     "    mov     sp, x1",
     "    mov     x0, x19",
     "    mov     x1, x20",
+    "    mov     x2, x7",
+    "    mov     x3, x6",
     "    bl      seed_main",
     "7:  wfe",
     "    b       7b",
     ".ltorg",
 
-    // Exception vectors: every one ends in the crash stage, G#5EED_DEAD in the report page with the syndrome and the faulting address beside it in the two words below, then a halt.
+    // Exception vectors: every one ends in the crash stage, G#5EED_DEAD in the report page with the syndrome and the faulting address beside it in the two words below, then a halt that reads the kill chord until the watchdog ends it.
     ".balign 0x800",
     ".Lseed_vectors:",
     "    b .Lseed_crash",
@@ -277,6 +291,10 @@ core::arch::global_asm!(
     "    movk    x9, #{stage_hi}, lsl #16",
     "    movz    x10, #0xDEAD",
     "    movk    x10, #0x5EED, lsl #16",
+    // A fault taken inside the loop below finds the crash stage already written: the first fault's syndrome and address are kept.
+    "    ldr     x11, [x9]",
+    "    cmp     x11, x10",
+    "    b.eq    13f",
     "    str     x10, [x9]",
     "    mrs     x11, CurrentEL",
     "    cmp     x11, #8",
@@ -288,13 +306,35 @@ core::arch::global_asm!(
     "    mrs     x13, elr_el1",
     "9:  stp     x12, x13, [x9, #-16]",
     "    dsb     sy",
-    "10: wfe",
+    // The halt: the kill chord read until the watchdog resets (kill.rs has the rule and its one condition, kept here in x11: both pins read pressed only count once they have been read otherwise).
+    // w12 becomes 1 where either pin reads released.
+    "13: movz    x9, #{gpa4_lo}",
+    "    movk    x9, #{gpa4_hi}, lsl #16",
+    "    mov     x11, xzr",
+    "10: ldr     w12, [x9]",
+    "    ldr     w13, [x9, #{gpa6_off}]",
+    "    lsr     w12, w12, #{down_pin}",
+    "    lsr     w13, w13, #{up_pin}",
+    "    orr     w12, w12, w13",
+    "    and     w12, w12, #1",
+    "    orr     x11, x11, x12",
+    "    cbnz    w12, 10b",
+    "    cbz     x11, 10b",
+    // PSCI SYSTEM_OFF (G#8400_0008).
+    "    movz    x0, #0x0008",
+    "    movk    x0, #0x8400, lsl #16",
+    "    smc     #0",
     "    b       10b",
     // The report words' addresses, in the two halves a `movz` and a `movk` take (board.rs proves they have no more).
     stage_lo = const board::STAGE & 0xFFFF,
     stage_hi = const board::STAGE >> 16,
     serror_lo = const board::SERROR & 0xFFFF,
     serror_hi = const board::SERROR >> 16,
+    gpa4_lo = const board::GPA4_DAT & 0xFFFF,
+    gpa4_hi = const board::GPA4_DAT >> 16,
+    gpa6_off = const board::GPA6_DAT - board::GPA4_DAT,
+    down_pin = const board::VOL_DOWN_PIN,
+    up_pin = const board::VOL_UP_PIN,
 );
 
 // ---------------------------------------------------------------------------
@@ -323,7 +363,7 @@ fn counter_hz() -> u64 {
 /// Taken as the kernel takes it: unmasked for one instruction, the vector keeps the syndrome in the report page (`board::SERROR`) and returns.
 /// At EL2 the bootloader's HCR_EL2 routes a physical SError to EL1 (AMO clear), and one routed below the running level is never taken, unmasked or not: measured the same day, the first build of this unmasked and nothing came.
 /// So AMO is set for that one instruction and put back.
-fn take_serror(el: u64) -> Option<u32> {
+pub(crate) fn take_serror(el: u64) -> Option<u32> {
     let isr: u64;
     unsafe { core::arch::asm!("dsb sy", "isb", "mrs {i}, isr_el1", i = out(reg) isr) };
     if isr & (1 << 8) == 0 {
@@ -403,8 +443,12 @@ fn fail_words(fail: Fail) -> (&'static str, u64) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
+extern "C" fn seed_main(dtb: usize, el: u64, cptr: u64, entered: u64) -> ! {
     let t0 = counter();
+    // What the seed was entered with, before anything below changes it; then the kill chord, read from here on wherever the seed waits.
+    log::entry(el, cptr, entered);
+    kill::start(el);
+    kill::check();
     stage(1);
     // The seed's own map, with the MMU and both caches on from here to the jump (map.rs).
     // Where it does not fit (EL1, where no path enters today; EL2 under VHE or with the MMU already on, which no bootloader of ours leaves) nothing is changed: the MMU stays off, data is uncached, and the read of a kernel is as slow as it was measured on 2026-12-10.
@@ -471,6 +515,8 @@ extern "C" fn seed_main(dtb: usize, el: u64) -> ! {
         }
     };
     stage(4);
+    log::word(11, ferros_hal::ufs::UFS_LOST.load(core::sync::atomic::Ordering::Relaxed) as u64);
+    kill::check();
     let ms = (counter() - t0) * 1000 / counter_hz();
     line(&[&"ferros seed: starting ", &name(start.which), &" ", &Bytes(&start.hash[..8]), &", ", &Hex(start.size), &" bytes, spine entry ", &Hex(start.spine_generation), &", root entry ", &Hex(start.root_generation), &", after ms ", &Hex(ms)]);
 
@@ -555,11 +601,14 @@ fn self_verify(public: &[u8; 32]) -> Own {
 // ---------------------------------------------------------------------------
 
 /// The end of a boot that starts nothing: the reason as a line, the stage, and a wait the watchdog ends with a warm reset (which leaves both for the next boot to read).
+/// The wait reads the kill chord (kill.rs): a `wfe` here had nothing to wake it, and the keys did nothing until the reset.
 fn halt(code: u8, pieces: &[&dyn log::Piece]) -> ! {
     line(pieces);
+    log::word(11, ferros_hal::ufs::UFS_LOST.load(core::sync::atomic::Ordering::Relaxed) as u64);
     stage(code);
     loop {
-        unsafe { core::arch::asm!("wfe") };
+        kill::check();
+        core::hint::spin_loop();
     }
 }
 

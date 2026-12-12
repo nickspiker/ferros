@@ -2391,6 +2391,7 @@ mod fdt {
 //
 // The chords under Android, taken by interrupt rather than by polling on traps (owner, 2026-11-01). The group-0 route is closed (IGROUPR is RAZ/WI from the non-secure side), so the hv owns a core instead: A510 core 3, started by the hv with PSCI CPU_ON at Linux's first CPU_ON (its distributor is set up by then) and refused to Linux. It sleeps in WFI at EL2 with the three keys' SPIs routed to it (GICD_IROUTER is non-secure-writable). On each key edge it reads all three keys: volume up + volume down = SYSTEM_OFF, power + volume up = reset to ferros (the gate's FERROS_ONCE); anything else clears the pin's EINT pend bit and raises the key's proxy SPI, which the DTB patch made Linux's parent for that pin, so Android sees every key as before.
 // Counters (u64 words from G#FD60_0D00, ramoops page, kept through a warm reset): 0 magic, 1 CPU_ONs the hv issued for its core, 2 the last result, 3 times the core entered, 4 interrupts taken, 5 forwarded to Linux, 6 empty wakes, 7 Linux CPU_ONs refused, 8 stops for system suspend, 9 the last AFFINITY_INFO at stop (1 = off), 10 power + volume up, 11 volume up + volume down, 12 the last INTID, 13 the redistributor frame (G#FF none), 14 unknown INTIDs, 15 DTB cells retargeted, 16-22 and 23-31 the jump (`jump`).
+// The jump's own words (seven u64 from G#FD60_0CC8, the same page; `JUMP_WORDS`): the counter at the chord and at each step, and what the hv core and the watchdogs held.
 mod hvcore {
     use core::arch::asm;
     use core::ptr::{read_volatile, write_volatile};
@@ -2587,6 +2588,14 @@ mod hvcore {
         true
     }
     const WATCHDOGS: [usize; 2] = [0x1006_0000, 0x1007_0000];
+    /// The count the jump arms the cluster watchdogs with, twice (`arm_watchdogs`): ticks of 1.333 ms (prescaler G#FF, divider 128).
+    /// The re-arm's count (owner, 2026-11-05: measure the jump, then lower it) was 750, the kernel's own 1 s window (platform.rs WDT_COUNT), while the kept image was a kernel: the jump's stretch from the re-arm to ferros's arm_safety measured 323 ms on the first chord after the stamp went in (DIAG WDT_HANDOVER_US); until then the re-arm was G#FFFF, ~87 s.
+    /// Since 2026-12-11 the kept image is the seed, which runs about 0.9 s before the kernel it starts has run an instruction and feeds nothing, so 1 s would end every jump inside the seed. 2^12 ticks, 5.46 s, is the kernel's own count for its restart thru the seed, with the arithmetic there (ferros_kernel platform.rs SEED_WDT_COUNT).
+    /// The first arm (2026-12-12) covers the freeze, at most 1 s by its own deadline, and the TRNG calls, about 0.4 s for the pool: under 1.5 s of the 5.46.
+    const JUMP_WDT_COUNT: u32 = 1 << 12;
+    /// The jump's own words in the ramoops page, after the hand-off trace's last core word (`TRACE` + G#80 + 9 words): seven u64 from G#FD60_0CC8, written by `jump` alone and kept thru a warm reset.
+    /// 0 the counter (CNTPCT) when the jump began; 1 the counter at the last step written to counter 19; 2 the hv core's SCTLR_EL2 at the chord; 3 its CPTR_EL2 as EL3 left it, before the jump set it; 4 cluster 0's watchdog as Android ran it, read after the freeze (WTCON low, WTCNT high); 5 the same read back right before the branch into the seed (WTCON G#FF39 and a count below G#1000 say the arm took and runs); 6 the kill chord's pins at the branch (gpa4 DAT low, gpa6 DAT high).
+    const JUMP_WORDS: usize = TRACE + 0xC8;
     /// Every core but this one (MPIDR Aff1 0-8 without 3).
     const OTHERS: u32 = 0x1F7;
     static mut IMAGE_LEN: usize = 0;
@@ -2595,6 +2604,41 @@ mod hvcore {
     fn copy64(src: usize, dst: usize, len: usize) {
         for k in 0..len.div_ceil(8) {
             unsafe { write_volatile((dst + k * 8) as *mut u64, read_volatile((src + k * 8) as *const u64)) };
+        }
+    }
+
+    fn jump_word(i: usize, v: u64) {
+        unsafe { write_volatile((JUMP_WORDS + i * 8) as *mut u64, v) };
+    }
+
+    /// One step of the jump done: its number in counter 19 and the counter beside it (`JUMP_WORDS` word 1), so a jump that stops says where and when.
+    fn step(n: u64) {
+        set(19, n);
+        jump_word(1, now().0);
+    }
+
+    /// The cluster watchdogs armed with the jump's count (ferros's own arm_safety setting: prescaler G#FF, divider 128, reset on expiry).
+    fn arm_watchdogs() {
+        for &w in &WATCHDOGS {
+            wr(w, 0);
+            wr(w + 0x04, JUMP_WDT_COUNT);
+            wr(w + 0x08, JUMP_WDT_COUNT);
+            wr(w, 0xFF00 | (3 << 3) | (1 << 5) | 1);
+        }
+    }
+
+    /// Cluster 0's watchdog as it stands: WTCON in the low half, WTCNT in the high.
+    fn watchdog_word() -> u64 {
+        rd(WATCHDOGS[0]) as u64 | (rd(WATCHDOGS[0] + 0x08) as u64) << 32
+    }
+
+    /// The kill chord inside the jump (owner: the kill switch works everywhere; "the jump is a killswitch").
+    /// Once the hv core is in `jump` it takes no interrupt again, so nothing read the keys from the chord until ferros armed its own killswitch: volume up + volume down did nothing while a jump hung (the owner, 2026-12-12).
+    /// Read here in every loop the jump waits in, and between its firmware calls; a call that never returns is past this and is the watchdog's.
+    fn kill_check() {
+        if pressed(GPA4_DAT, 1) && pressed(GPA6_DAT, 2) {
+            stat(11, 1);
+            super::chord::power_off();
         }
     }
 
@@ -2728,7 +2772,9 @@ mod hvcore {
                 let (d, bit) = (half + k * 0x1000, 1u64 << (h * 7 + k));
                 // WHY bounded: a DMA engine that never goes idle (a fetch the interconnect never answers) must not hang the jump, which would end in the APM watchdog with Android already stopped; 1/64 s is two frames at 120 Hz.
                 let t0 = now().0;
-                while rd(d) & IDMA_OP_STATUS != 0 && now().0.wrapping_sub(t0) < f >> 6 {}
+                while rd(d) & IDMA_OP_STATUS != 0 && now().0.wrapping_sub(t0) < f >> 6 {
+                    kill_check();
+                }
                 if rd(d) & IDMA_OP_STATUS != 0 {
                     busy |= bit;
                     continue;
@@ -2812,9 +2858,17 @@ mod hvcore {
         unsafe { asm!("dsb sy") };
     }
 
-    /// Power + volume up: Android stops where it is and ferros starts on this core (the hv core), as the gate would start it. Counters: 16 jumps, 17 the cores PSCI reported off (bit per core), 18 ms until then, 19 the last step done (1 watchdogs stopped, 2 trigger masked, 3 GIC quiet, 4 caches cleaned, 5 ferros copied, 6 branching into ferros on this core), 20 the cores found already off (not parked) at the last check core 0's CPU_ON result, 21 the kept image's length, 22 the kept bootconfig's, 23 + core each core caught by the freeze. A freeze that does not stop every core, or a CPU_ON that fails, falls back to the reset.
+    /// Power + volume up: Android stops where it is and ferros starts on this core (the hv core), as the gate would start it. Counters: 16 jumps, 17 the cores PSCI reported off (bit per core), 18 ms until then, 19 the last step done (G#A0 stage 2 frozen and the watchdogs armed, G#A1 every core parked or off, G#A2 Android's TRNG session closed, G#A3 the TRNG pool drawn, 1 the watchdogs re-armed, G#11 the S2MPUs denied, 2 trigger masked and the layers taken, 3 GIC quiet, 4 caches cleaned, 5 the kept image copied, 6 branching into it on this core; each with its time in `JUMP_WORDS`), 20 the cores found already off (not parked) at the last check core 0's CPU_ON result, 21 the kept image's length, 22 the kept bootconfig's, 23 + core each core caught by the freeze. A freeze that does not stop every core, or a CPU_ON that fails, falls back to the reset.
     fn jump() -> ! {
         stat(16, 1);
+        for i in 0..7 {
+            jump_word(i, 0);
+        }
+        jump_word(0, now().0);
+        let (sctlr, cptr): (u64, u64);
+        unsafe { asm!("mrs {s}, sctlr_el2", "mrs {c}, cptr_el2", s = out(reg) sctlr, c = out(reg) cptr) };
+        jump_word(2, sctlr);
+        jump_word(3, cptr);
         let len = unsafe { read_volatile(&raw const IMAGE_LEN) };
         if len == 0 {
             to_ferros();
@@ -2833,6 +2887,13 @@ mod hvcore {
             asm!("dsb sy");
             super::stage2_freeze();
         }
+        // The watchdogs armed here, as Android stops (2026-12-12), and again once the firmware calls below are done.
+        // Until now the first arm came after those calls, and up to it the watchdogs ran as Android's daemon left them, fed here with G#FFFF under Android's prescaler (HV.md "The watchdog under Android": `WTCON 11573d`, prescaler G#57 and divider 128 on the watchdog's 24.576 MHz): 30 s.
+        // So a jump that stopped in the freeze or in a firmware call (each has hung on a device: the TRNG calls, HV.md) sat 30 s on Android's last frame before the reset, and the bootloader's dump after it; the 5.46 s count did not exist yet.
+        // Armed after the freeze and not before, so no keepalive of Android's daemon can land on the new setting.
+        jump_word(4, watchdog_word());
+        arm_watchdogs();
+        step(0xA0);
         let (t0, f) = now();
         let off = loop {
             // SGI 0 to every core but this one (IRM): idle cores wake, fault on their first fetch, and park.
@@ -2852,9 +2913,8 @@ mod hvcore {
                 }
             }
             set(20, was_off as u64);
-            for &w in &WATCHDOGS {
-                wr(w + 0x08, 0xFFFF);
-            }
+            // No feed here: the loop ends within a second by its own deadline, inside the count armed above.
+            kill_check();
             let (t, _) = now();
             if off == OTHERS || t.wrapping_sub(t0) > f {
                 break off;
@@ -2867,14 +2927,17 @@ mod hvcore {
             super::pstore::log(&[b"\nferros hv: jump -- not every core went off, resetting instead\n"]);
             to_ferros();
         }
+        step(0xA1);
         // Android's TRNG reads are a session through EL3 (exyswd-rng.c: SMC_CMD_RANDOM G#8200_1012 with HWRNG_INIT, HWRNG_GET_DATA, HWRNG_EXIT), and Android reads random numbers all the time: a freeze inside one leaves the firmware believing Linux holds the TRNG, and ferros's first TRNG call (the key registers' self-test, or KOHI) then never returned (the twenty-sixth jump, after "ira combined"; likely the earlier KOHI-worker hangs too). Closed here as the driver closes it, up to eight tries; with no session open the firmware just says no.
         let mut trng = u64::MAX;
         for _ in 0..8 {
+            kill_check();
             trng = smc(0x8200_1012, 1, 0, 0);
             if trng == 0 {
                 break;
             }
         }
+        step(0xA2);
         let mut h = [0u8; 16];
         super::pstore::log(&[b"\nferros hv: jump -- TRNG session closed: ", super::pstore::hex(trng, &mut h), b"\n"]);
         // Measurement for the post-jump TRNG hang (2026-11-03: two jumps in a row froze at ferros's first TRNG_RND64, with or without a suspend before, and the close above answered all ones): each Android core's last trapped SMC, a session opened and closed again here (what the firmware answers to INIT and EXIT), then the hv's own TRNG_RND64 with a line before and after, so a hang here says the firmware is wedged before ferros starts and a return says the hang is ferros's.
@@ -2892,6 +2955,7 @@ mod hvcore {
         let mut drawn = 0usize;
         let mut status = 0u64;
         while drawn + 3 <= TRNG_POOL_WORDS {
+            kill_check();
             let (st, x1, x2, x3): (u64, u64, u64, u64);
             unsafe {
                 asm!("smc #0", inout("x0") 0xC400_0053u64 => st, inout("x1") 192u64 => x1, inout("x2") 0u64 => x2, inout("x3") 0u64 => x3,
@@ -2913,17 +2977,11 @@ mod hvcore {
         }
         let (mut hd, mut hs) = ([0u8; 16], [0u8; 16]);
         super::pstore::log(&[b"ferros hv: jump -- TRNG pool: ", super::pstore::hex(drawn as u64, &mut hd), b" words, last status ", super::pstore::hex(status, &mut hs), b"\n"]);
-        // The re-arm's count (owner, 2026-11-05: measure the jump, then lower it): ticks of 1.333 ms (prescaler G#FF, divider 128). It was 750, the kernel's own 1 s window (platform.rs WDT_COUNT), while the kept image was a kernel: the jump's stretch from this re-arm to ferros's arm_safety measured 323 ms on the first chord after the stamp went in (DIAG WDT_HANDOVER_US); until then the re-arm was G#FFFF, ~87 s.
-        // Since 2026-12-11 the kept image is the seed, which runs about 0.9 s before the kernel it starts has run an instruction and feeds nothing, so 1 s would end every jump inside the seed. 2^12 ticks, 5.46 s, is the kernel's own count for its restart thru the seed, with the arithmetic there (ferros_kernel platform.rs SEED_WDT_COUNT). The jump into the seed has not run on a device.
-        const JUMP_WDT_COUNT: u32 = 1 << 12;
-        // The cluster watchdogs re-armed (ferros's own arm_safety setting: prescaler G#FF, divider 128, the count above): Android's daemon ran them with its own timeout, and between the freeze and ferros's `arm_safety` (the cache clean, the copy, ferros's first steps with the MMU off) that timeout ran out on some jumps: the APC watchdog before ferros had rotated its notes (the eleventh and fourteenth jumps, 2026-11-01). Stopping them instead left a failed jump hung for good, killswitch and all (the sixteenth jump). ferros re-arms them the same way.
-        for &w in &WATCHDOGS {
-            wr(w, 0);
-            wr(w + 0x04, JUMP_WDT_COUNT);
-            wr(w + 0x08, JUMP_WDT_COUNT);
-            wr(w, 0xFF00 | (3 << 3) | (1 << 5) | 1);
-        }
-        set(19, 1);
+        step(0xA3);
+        // The cluster watchdogs re-armed (`arm_watchdogs`, `JUMP_WDT_COUNT`): Android's daemon ran them with its own timeout, and between the freeze and ferros's `arm_safety` (the cache clean, the copy, ferros's first steps with the MMU off) that timeout ran out on some jumps: the APC watchdog before ferros had rotated its notes (the eleventh and fourteenth jumps, 2026-11-01). Stopping them instead left a failed jump hung for good, killswitch and all (the sixteenth jump). ferros re-arms them the same way.
+        // The jump into the seed has not run to its end on a device (2026-12-12: the first try froze about 45 s and reset).
+        arm_watchdogs();
+        step(1);
         // That re-arm is the last pet before ferros's own arm_safety: stamped for it in the ramoops page (kernel platform.rs HANDOVER_STAMP, G#FD60_02C0: the counter, then the kind 'J'), so the jump's unpetted stretch is measured (WDT_HANDOVER_US, the watchdog window's size, 2026-11-05).
         unsafe {
             write_volatile(0xFD60_02C0 as *mut u64, crate::ticks());
@@ -2935,7 +2993,7 @@ mod hvcore {
             let r = s2mpu_deny_all(s);
             super::pstore::log(&[if r { b"ferros hv: jump -- an S2MPU denied all\n" as &[u8] } else { b"ferros hv: jump -- an S2MPU did not take deny-all\n" }]);
         }
-        set(19, 0x11);
+        step(0x11);
         // The EL3 poison rule (ferros_kernel display.rs): a CPU access to DECON with the DPU's power domains down returns 0 and leaves the next EL3 SMC_CMD_PRIV_REG call hanging forever. Android powers the DPU down between frames whenever the screen is still (DECON hibernation), so a jump at such a moment poisoned EL3 here and ferros's first firmware call after it never returned (2026-11-03: the jumps that froze at a TRNG call or lost a core at its first firmware call). The domains read through EL3 first (DPUB, DPUF0, DPUF1: CONFIGURATION, the on request, and STATUS at +4, both bit 0; the request alone reads on while a domain is still powering up), read plainly (the PMU is readable non-secure; EL3's PRIV_REG read of a STATUS register does not return it); DECON and the display SysMMUs are touched only when all three are on.
         let dpu_on = [0x1546_1D00usize, 0x1546_1D80, 0x1546_1E00].iter().all(|&a| rd(a) & 1 == 1 && rd(a + 4) & 1 == 1);
         super::pstore::log(&[if dpu_on { b"ferros hv: jump -- DPU powered\n" as &[u8] } else { b"ferros hv: jump -- DPU powered DOWN (Android's hibernation): DECON left alone\n" }]);
@@ -2945,17 +3003,20 @@ mod hvcore {
             wr(DECON0_TRIG_CON, (t & !1) | (1 << 4));
         }
         let (t1, _) = now();
-        while now().0.wrapping_sub(t1) < f >> 4 {}
+        while now().0.wrapping_sub(t1) < f >> 4 {
+            kill_check();
+        }
         if dpu_on {
             crowbar_layers(f);
         }
-        set(19, 2);
+        step(2);
         gic_quiet();
-        set(19, 3);
+        step(3);
         flush_all();
-        set(19, 4);
+        step(4);
+        kill_check();
         copy64(JUMP_IMAGE, FERROS_LINK, len);
-        set(19, 5);
+        step(5);
         let bc = read_count(22) as usize;
         for k in 0..bc {
             unsafe { write_volatile((LOW_BOOTCONFIG + k) as *mut u8, read_volatile((JUMP_BOOTCONFIG + k) as *const u8)) };
@@ -2973,10 +3034,17 @@ mod hvcore {
             asm!("dsb sy");
         }
         // ferros starts on this core, the hv's own: no PSCI CPU_ON. Starting core 0 again after Android had it hung in the secure firmware on some jumps (step 6 reached, the call never returned, the APM watchdog: the seventeenth jump), as if core 0 had gone off mid-way through an idle transition with the power-management firmware. This core is running at EL2 with its caches clean; its interface is quieted and EL2 put back as a fresh core finds it (HCR_EL2 RW only), then it branches to ferros's entry with the kept device tree in x0. ferros has no tie to core 0: its kernel moves to the X3.
-        set(19, 6);
+        // The kept image is the seed since 2026-12-11, and the seed's Rust uses the SIMD registers from its first function on (its build target has them: over a thousand such instructions in the seed of 2026-12-12).
+        // CPTR_EL2 on this core was whatever EL3 left at its CPU_ON or its last wake from c2: the hv writes it on every core it hands to Linux (`configure_el2`) and never wrote it here, since the hv's own code is built without floating point. With TFP set there the seed's first SIMD instruction traps at EL2 and the seed stops at its crash stage.
+        // Set as on the other cores (the E2H = 0 layout, which the HCR write before it selects), and what was found is in `JUMP_WORDS` word 3. The seed clears TFP itself too (seed/src/main.rs, the stub).
+        kill_check();
+        jump_word(5, watchdog_word());
+        jump_word(6, rd(GPA4_DAT) as u64 | (rd(GPA6_DAT) as u64) << 32);
+        step(6);
         unsafe {
             asm!("msr s3_0_c12_c12_7, xzr", "isb"); // ICC_IGRPEN1_EL1 off: ferros sets its own
             asm!("msr hcr_el2, {h}", "isb", h = in(reg) 1u64 << 31);
+            asm!("msr cptr_el2, {v}", "isb", v = in(reg) 0x32FFu64);
             asm!("br {e}", e = in(reg) super::_ferros_go as *const () as u64, in("x0") JUMP_DTB as u64, options(noreturn));
         }
     }

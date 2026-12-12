@@ -38,6 +38,7 @@ fn tick_hz() -> u64 {
 fn settle(shift: u32) {
     let (t0, span) = (ticks(), tick_hz() >> shift);
     while ticks().wrapping_sub(t0) < span {
+        crate::kill::check();
         core::hint::spin_loop();
     }
 }
@@ -174,6 +175,8 @@ impl Blocks for Disk {
     }
 
     fn read(&mut self, half: Half, block: u64, into: &mut Block) -> Result<(), Unread> {
+        // The kill chord, once a block: the read of a kernel is most of the seed's time, about 0.2 ms a block.
+        crate::kill::check();
         if self.ufs.read_block_lun(0, self.lba(half, block)) != 0 || self.ufs.last_response_status() != 0 {
             return Err(Unread);
         }
@@ -186,6 +189,7 @@ impl Blocks for Disk {
 /// NOT RUN ON A DEVICE.
 impl Writes for Disk {
     fn write(&mut self, half: Half, block: u64, from: &Block) -> Result<(), Unwritten> {
+        crate::kill::check();
         self.ufs.data_buffer_mut().copy_from_slice(from);
         if self.ufs.write_block_lun(0, self.lba(half, block)) != 0 || self.ufs.last_response_status() != 0 {
             return Err(Unwritten);
@@ -224,6 +228,7 @@ fn partition(ufs: &UfsController) -> Result<(u64, u64), Cold> {
     let mut i = 0usize;
     while i < count {
         let block = entries_at + (i / per_block) as u64;
+        crate::kill::check();
         // WHY and PROOF: as for the entries' place above, for each block of entries after it.
         if block > u32::MAX as u64 || ufs.read_block_lun(0, block as u32) != 0 || ufs.last_response_status() != 0 {
             return Err(Cold::NoTable);
@@ -261,6 +266,7 @@ pub fn bring_up() -> Result<Disk, Cold> {
 
     // The device's VCC: gpp0-1 an output, driven high, then 1/256 s for the rail (the kernel waits 4 ms).
     let (con, dat) = (rd(board::GPP0), rd(board::GPP0 + 4));
+    crate::log::word(8, con as u64 | (dat as u64) << 32);
     // The rail found on: something before the seed powered the device (a kernel that restarts by a jump to the seed, or an hv's jump), and its link may be live with a command of its own in it.
     // Nothing of it is adopted: the rail is cut first, so the device forgets the link and whatever it was doing, and the cold path below starts it from nothing.
     // The rule and the time are the kernel's (kernel/src/cold_ufs.rs `bring_up`, the jump's path): `full_init` on a live link with no cut came up, served the first reads, "then lost a command minutes later, every time" (2026-10-23), and with VCC off for 1/64 s first it brought the disk up on every jump (2026-11-03, 2026-11-04).
@@ -285,6 +291,9 @@ pub fn bring_up() -> Result<Disk, Cold> {
     let ufs = UfsController::new(board::UFS);
     let report = ufs.full_init();
     crate::log::stage(0x24);
+    crate::log::word(9, report.steps as u64 | (report.fail_step as u64) << 32);
+    crate::log::word(10, report.nop_ocs as u64 | (report.linkstartup_tries as u64) << 32);
+    crate::kill::check();
     line(&[&"ferros seed: UFS: full_init steps ", &Hex(report.steps as u64), &" failed step ", &Hex(report.fail_step as u64), &" NOP ", &Hex(report.nop_ocs as u64), &" link startup tries ", &Hex(report.linkstartup_tries as u64)]);
     if report.fail_step != 0 && report.nop_ocs != 0 {
         return Err(Cold::Link(report.fail_step, report.nop_ocs));
@@ -292,6 +301,7 @@ pub fn bring_up() -> Result<Disk, Cold> {
     // The first reads take the power-on UNIT ATTENTION; block 0 is the protective MBR.
     let mut answers = false;
     for _ in 0..4 {
+        crate::kill::check();
         if ufs.read_block_lun(0, 0) == 0 {
             let d = ufs.data_buffer();
             if d[0x1FE] == 0x55 && d[0x1FF] == 0xAA {

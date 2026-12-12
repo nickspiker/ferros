@@ -72,6 +72,46 @@ pub fn line(pieces: &[&dyn Piece]) {
     }
 }
 
+/// One of the seed's entry words (`board::ENTRY`), in DRAM as it is made, map or no map, as the stage word is.
+pub fn word(i: usize, v: u64) {
+    // The index is a constant at every call, each below `board::ENTRY_WORDS`.
+    let at = board::ENTRY + 8 * i;
+    unsafe {
+        write_volatile(at as *mut u64, v);
+        core::arch::asm!("dc civac, {a}", "dsb sy", a = in(reg) at as u64);
+    }
+}
+
+/// What the seed was entered with, before it changes any of it (main.rs calls this first): the entry words 0 to 7, the rest cleared for this run.
+/// Why: the seed is entered three ways (the bootloader's gate, a kernel's restart, the hv's jump from a running Android), each on a core and in a state another program left, and a run that stops says nothing else about that state.
+/// `cptr` and `entered` are the stub's: CPTR_EL2 before it cleared TFP, and the counter at the first instruction.
+pub fn entry(el: u64, cptr: u64, entered: u64) {
+    for i in 0..board::ENTRY_WORDS {
+        word(i, 0);
+    }
+    word(0, entered);
+    let (mpidr, daif, pan): (u64, u64, u64);
+    // PAN by its encoding (S3_0_C4_C2_3): the assembler takes the name only with the feature named, and every core of this board has it.
+    unsafe { core::arch::asm!("mrs {m}, mpidr_el1", "mrs {d}, daif", "mrs {p}, s3_0_c4_c2_3", m = out(reg) mpidr, d = out(reg) daif, p = out(reg) pan) };
+    word(1, mpidr);
+    word(5, daif | pan | el << 2);
+    if el != 2 {
+        return;
+    }
+    let (sctlr, hcr): (u64, u64);
+    unsafe { core::arch::asm!("mrs {s}, sctlr_el2", "mrs {h}, hcr_el2", s = out(reg) sctlr, h = out(reg) hcr) };
+    word(2, sctlr);
+    word(3, hcr);
+    word(4, cptr);
+    // The watchdogs' registers are read only with the MMU found off, where every address is reachable: under a map the seed did not make, theirs may not be in it.
+    if sctlr & 1 == 0 {
+        for (k, &w) in board::WATCHDOGS.iter().enumerate() {
+            let (con, count) = unsafe { (read_volatile(w as *const u32), read_volatile((w + 8) as *const u32)) };
+            word(6 + k, con as u64 | (count as u64) << 32);
+        }
+    }
+}
+
 /// How many stages this boot has passed, which is where the next one's time goes.
 static mut PASSED: usize = 0;
 

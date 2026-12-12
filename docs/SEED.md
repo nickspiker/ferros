@@ -323,7 +323,8 @@ That run was with the MMU off. The seed's own map, the try-once mark's write and
 seed/src/main.rs       the entry stub, the self-check, the order of the boot, the jump
 seed/src/cold.rs       the flash, cold: the S2MPU fence, the DMA register, VCC, the link, the GPT
 seed/src/map.rs        the seed's own identity map, the caches on, and all of it put back at the jump
-seed/src/log.rs        lines into the pstore ring, the stage word
+seed/src/log.rs        lines into the pstore ring, the stage word, the entry words
+seed/src/kill.rs       the kill chord, read where the seed waits
 seed/src/board.rs      every board value, one file
 crates/seedcore        the reader: root ring, spine, kernels, furrows (no allocator, host-tested)
 crates/hal ufs.rs      the UFS driver the kernel's cold path uses, linked without its allocator features
@@ -343,12 +344,12 @@ Every block is read from half 0, and from half 1 only where half 0's copy does n
 ### Size
 
 ```
-ELF                          283,320 bytes
-.text                         69,184 bytes
-.rodata                       12,544 bytes (4,096 of them the erased page the mark compares against)
+ELF                          284,024 bytes
+.text                         69,852 bytes
+.rodata                       12,864 bytes (4,096 of them the erased page the mark compares against)
 copied by the stub           131,072 bytes (to the start of .bss)
-flat image, .bss included    409,664 bytes
-.bss                         278,592 bytes: the fence table 128 KiB, the UFS buffers 38 KiB, the map's eight tables 32 KiB (in the room the fence table's alignment left), two scratch blocks
+flat image, .bss included    409,680 bytes
+.bss                         278,608 bytes: the fence table 128 KiB, the UFS buffers 38 KiB, the map's eight tables 32 KiB (in the room the fence table's alignment left), two scratch blocks
 boot image (LZ4, unsigned)    61,440 bytes
 stack                             64 KiB, above one guard page the map leaves unmapped
 ```
@@ -390,6 +391,36 @@ A halt word the hv's gate has acted on has bit A#32 set, so it reads G#1_5EED_00
 The time of every stage is kept too: A#12 words from G#FD60_0800, in the order passed, the stage number in the top byte and the counter (CNTPCT, 24.576 MHz on husky) below it. A boot that starts a kernel passes exactly A#12 (1, G#11, 2, G#21 to G#26, 3, 4, 5), so the words are full: stage 6 is the stage word alone, with no time, and another timed stage needs a word found for it first.
 
 The seed's sixteen words are one block, G#FD60_0800 to G#FD60_0880 (seed/src/board.rs `REPORT_BLOCK`: the times, the SError word, the two crash words, the stage word), which nothing else in the tree writes, but for the gate's one bit in the stage word; board.rs lists the whole page's users. Until 2026-12-10 they were at G#FD60_0F58 to G#FD60_0FD8, which the hv writes too: the stage word was the hv's stage trail (hv/src/main.rs `STAGE_TRAIL`), the crash words the hv's own trap words, and the times and the SError word lay in the hv's suspend trail (`SUSP`, sixteen words from G#FD60_0F40). The measurements below were read at the old addresses. The move has not run on a device.
+
+### The kill chord and the entry words
+
+Built 2026-12-12, **built, not run on a device**, after the first jump from Android into the seed stopped with the screen held about 45 s and the kill chord dead (HV.md "The jump into the seed" has what the hv's part of that was and the reads to make).
+
+- **The SIMD registers.** The seed's Rust uses them from its first function on (the build target has them; about 1,580 such instructions). The stub now clears CPTR_EL2.TFP at EL2 in the regime without VHE before Rust runs, and keeps the value it found. Until now the seed took it on trust from whoever entered it: the bootloader and a kernel's restart leave it clear, and the hv's own core, which the jump from Android enters on, had a value nothing in ferros wrote.
+- **The kill chord** (seed/src/kill.rs). Volume up + volume down is PSCI SYSTEM_OFF while the seed runs. The seed takes no interrupts, so the two pins (gpa4 pin 1, gpa6 pin 2, the always-on bank, read only) are read where it waits: once a block read or written, in the rail's settle waits, between the steps of the flash's bring-up, in every halt, and in the crash vector's loop. A halt was a `wfe` that nothing woke; it is now that read until the watchdog resets.
+  - One condition: both pins reading pressed count only once they have been read in another state since the seed started. The bootloader hands the pins over reading pressed until something makes them pulled-up inputs (the hv's first build fired on it, 2026-10-17), and a seed started with them so would cut the power at every boot. A key held from before does not block the chord: power + volume up is still down as the jump enters the seed, and the chord counts when volume down joins.
+  - The pins are not set up by the seed. Every way into it today has made them readable: the hv's gate arms them, a kernel and Android run them as interrupt pins. A seed started by the bootloader with no hv before it would read them pressed and never count the chord: the pins' setup is owed with that path.
+  - Not covered: a wait inside the UFS driver (a command never answered is given up after 4 s) and a register access that never returns. The watchdog ends those. Covering them takes the keys as interrupts, as the kernel's killswitch has them (the two lines routed to this core, the interface up, a vector that reads the pins), which is the GIC brought up from whatever state another system left: not built, the owner's to ask for.
+  - An SError left waiting is taken before the firmware call, as before any other (`take_serror`).
+- **What bounds a seed that hangs.** The seed arms and feeds no watchdog. After the hv's jump and after a kernel's restart the cluster watchdogs run a count of 2^12 ticks, 5.46 s, armed by the one that entered it; after the bootloader the bootloader's own, about 100 s ("Measured on husky"). The entry words below say what the seed found them at.
+- **The entry words,** sixteen u64 from G#FD60_0880, after the stage word, in the same page (board.rs `ENTRY`; log.rs `entry`, `word`), each written anew by every run:
+
+```
+0    the counter (CNTPCT) at the seed's first instruction
+1    MPIDR_EL1: the core it runs on (G#..0300 is the hv's core, after a jump from Android)
+2    SCTLR_EL2 as found            3    HCR_EL2 as found
+4    CPTR_EL2 as found, before TFP (bit A#10) was cleared
+5    DAIF as the stub left it, PAN (bit A#22) and the level (bits 3:2) as found
+6    cluster 0's watchdog as found: WTCON low, WTCNT high      7    cluster 1's
+8    gpp0 as found: CON low, DAT high (DAT bit 1 is the flash's rail)
+9    full_init: its steps low, its failed step high
+10   full_init: its NOP status low, its link startup tries high
+11   commands the driver gave up waiting for, written at a halt and before the jump to a kernel
+12 to 15   not used
+```
+
+  `ferros-bridge read FD600800 100` reads the stage times, the stage word and these in one go. Nothing in the tree reads them: the kernel still takes the first sixteen words alone.
+- **The seed's size:** the bytes the stub copies and the signature covers are 131,072 as before; the text grew by 476 bytes to 69,852, the read-only data by 128 to 12,864, .bss by 16.
 
 ### The flash found powered
 
@@ -578,6 +609,7 @@ Built 2026-12-10 (owner: "add the try once mark"). Host-tested against the engin
 - The seed's link address G#8408_0000 and the 64 MiB of room below it for a kernel.
 - That ABL starts the seed from a flashed boot slot (started so far by `fastboot boot` alone).
 - The seed started by the hv's gate ("Packed in the hv's gate"), the gate's turn to fastboot on a halt word, and the flash found powered (stage G#27).
+- The seed entered by the hv's jump from a running Android: the first try stopped (2026-12-12), where is not known. The kill chord's reads, the CPTR_EL2 write in the stub, the entry words and the always-on pin bank in the seed's map ("The kill chord and the entry words").
 - The stage words' addresses being free.
 - The seed against the bootloader's watchdog, which it does not pet: the reset came about 100 s after the seed's start on every run.
 - The S2MPU fence written by the seed, where the kernel's own is written later by the kernel.

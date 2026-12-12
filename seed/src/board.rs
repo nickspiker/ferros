@@ -30,7 +30,17 @@ pub const GPP0: usize = 0x1084_0000;
 /// G#1080_0000: gpp0 (`GPP0`).
 /// G#1300_0000: the HSI2 clock unit (G#1300_2110 and G#1300_30C4, read by `full_init`), the HSI2 system register (`SYSREG_UFS_DMA`), gph5 (G#1306_0000, the device's reset pad, set by `full_init`), the HSI2 S2MPU (`S2MPU_HSI2`, with its tables' registers up to G#131F_5000).
 /// G#1320_0000: the UFS host controller (`UFS`), its vendor registers (G#1320_1100), its M-PHY (G#1320_4000) and UniPro (G#1328_0000), as crates/hal/src/ufs_cal.rs `base` names them.
-pub const DEVICE_BLOCKS: [usize; 3] = [0x1080_0000, 0x1300_0000, 0x1320_0000];
+/// G#1540_0000: the always-on pin bank (`GPA4_DAT`, `GPA6_DAT`), read for the kill chord (kill.rs) and by the crash vector's loop; nothing else in the block is touched.
+pub const DEVICE_BLOCKS: [usize; 4] = [0x1080_0000, 0x1300_0000, 0x1320_0000, 0x1540_0000];
+
+/// Board value: the kill chord's two pins on the always-on bank (zuma pinctrl@154d0000; kernel/src/killswitch.rs, hv/src/main.rs `chord`): volume down is gpa4 pin 1, volume up gpa6 pin 2, each read in its bank's DAT word, 0 when pressed.
+pub const GPA4_DAT: usize = 0x154D_0084;
+pub const GPA6_DAT: usize = 0x154D_00A4;
+pub const VOL_DOWN_PIN: u32 = 1;
+pub const VOL_UP_PIN: u32 = 2;
+
+/// Board value: the two cluster watchdogs (the Exynos s3c2410 block: WTCON +0, WTCNT +8), read once as found (log.rs `entry`) and never written by the seed.
+pub const WATCHDOGS: [usize; 2] = [0x1006_0000, 0x1007_0000];
 
 /// Board value: Android's pstore console ring (ramoops, 2 MiB at G#FD3F_F000): the log the kernel and the hv write and that survives a warm reset (kernel/src/platform.rs `pstore`).
 pub const PSTORE: usize = 0xFD3F_F000;
@@ -50,6 +60,8 @@ pub const PSTORE_ROOM: u32 = 0x20_0000 - 12;
 /// +G#2D0, +G#2D8: the boot span and the door's mark (kernel/src/checklist.rs `SPAN_AT`, `INSTALLED_AT`).
 /// +G#400 to +G#4C8: each core's last crumb and the boot before's (platform.rs `CORE_CRUMB_LAST`).
 /// +G#800 to +G#880: the seed (this block); the hv's gate reads its last word, marks a halt word seen and marks the word as from before its pass; the kernel reads all sixteen at its entry.
+/// +G#880 to +G#900: the seed's entry words (`ENTRY`), written by the seed alone and read by nothing in the tree: a host reads them (`ferros-bridge read FD600800 100` takes both blocks).
+/// +G#CC8 to +G#D00: the hv's jump words (hv/src/main.rs `JUMP_WORDS`).
 /// +G#B00, +G#B80, +G#C00, +G#C80, a word a core each: the workers' progress and arrivals after a jump (platform.rs) and the hv core's trace (hv/src/main.rs `TRACE`).
 /// +G#D00 to +G#E00: the hv core's counters (hv/src/main.rs `STATS`, read by platform.rs).
 /// +G#E00 to +G#F28: the hv's UFS firewall counters (hv/src/main.rs `UFS_STATS`).
@@ -76,5 +88,16 @@ pub const CRASH: usize = REPORT_BLOCK + 0x68;
 /// The hand-written stores (main.rs's stub and vectors, map.rs `off_and_jump`) build these addresses from their two 16-bit halves, taken from these constants.
 pub const STAGE: usize = REPORT_BLOCK + 0x78;
 
+/// Board value: what the seed found as it was entered and what the flash's bring-up answered, sixteen words after the block above (log.rs `entry`, `word`), every one written anew by each run of the seed:
+/// 0 the counter (CNTPCT) at the seed's first instruction; 1 MPIDR_EL1, the core it runs on; 2 SCTLR_EL2, 3 HCR_EL2 and 4 CPTR_EL2 as found (0 where the seed was not entered at EL2; CPTR before the stub cleared TFP); 5 DAIF as the stub left it, PAN (bit A#22) and the level (bits 3:2) as found;
+/// 6 and 7 the two cluster watchdogs as found, WTCON in the low half and WTCNT in the high (read only where the MMU was found off);
+/// 8 gpp0 as found, CON low and DAT high (DAT bit 1: the flash's rail); 9 `full_init`'s steps low and its failed step high; 10 its NOP status low and its link startup tries high; 11 the commands the driver gave up waiting for, written at a halt and before the jump to a kernel; 12 to 15 not used.
+pub const ENTRY: usize = REPORT_BLOCK + 0x80;
+pub const ENTRY_WORDS: usize = 16;
+
 // The stage word's address is built by a `movz` and one `movk`, and the crash words are stored at -16 from it: both hold only for an address below 2^32 with the crash words right under the stage word.
 const _: () = assert!(STAGE >> 32 == 0 && SERROR >> 32 == 0 && CRASH + 16 == STAGE && TIMES + 8 * TIMES_WORDS == SERROR);
+// The entry words follow the stage word in the same page, which is the one page of its block the seed's map makes reachable (map.rs `REPORT`).
+const _: () = assert!(ENTRY == STAGE + 8 && (ENTRY + 8 * ENTRY_WORDS - 1) >> 12 == STAGE >> 12);
+// The crash vector's loop builds `GPA4_DAT` from two 16-bit halves and reads `GPA6_DAT` at an offset from it.
+const _: () = assert!(GPA4_DAT >> 32 == 0 && GPA6_DAT > GPA4_DAT && GPA6_DAT - GPA4_DAT < 0x1000);
