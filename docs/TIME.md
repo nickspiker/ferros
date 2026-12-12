@@ -103,6 +103,29 @@ Owner, 2026-12-12: "a couple outliers way in the past would never skew our clock
 - **A stamp in the future is the harm.** It wins every merge until real time passes it, and each device that then changes that fact stamps one past it, so one wrong clock carries the others' stamps forward with it. Stage 3's refusal is for this alone.
 - **The refusal needs a ceiling.** It rests only on readings that prove a ceiling (the nonce exchanges). A floor-only reading is used to catch a clock that has fallen behind, which matters here because a replay that sets this device's clock back would make honest stamps look future: a device whose floor reading stands later than its own clock refuses nothing until it has agreed again.
 
+### Two counts: a floor's weight and a ceiling's (specified 2026-12-12, not built)
+
+Owner, 2026-12-12: "we need to check all the sources for signatures and have a two count. one for floor and one for ceil. Cost is not the same."
+
+- **Every source is checked for a signature first.** A reading says whether it was signed and by what, and whether this device verified it. An unsigned reading, or a signed one this device could not verify, carries the least weight on both sides and never moves either bound alone.
+- **Each source has two weights**, because making a source say a time later than the truth and making it say one earlier cost different things. The floor's weight is what it costs to make the source claim too late a time (so its "no earlier than" is wrong); the ceiling's weight is what it costs to make it claim too early a time or to hold its answer back (so its "no later than" is wrong). This table replaces the single column in "Weights" above; powers of two, close and not exact, for the owner to correct:
+
+| Source | Signed | Floor's weight | Ceiling's weight | Why they differ |
+|---|---|---|---|---|
+| GNSS time, plain | no | 2^0 | 2^0 | a cheap radio says anything, either way |
+| Galileo with its signed message | yes, delayed keys | 2^3 | 2^0 | cannot be made early without keys not yet released; a recording played late is cheap |
+| carrier time | no | 2^1 | 2^1 | a false base station says anything |
+| a signed stamp received unasked | yes | 2^1 | none | it proves its signer saw that time; held back as long as anyone likes |
+| one person, asked with a nonce | yes | 2^1 | 2^1 | that person's keys either way; holding the answer back only widens its own bound |
+| a server's stamp, asked with a nonce | yes | 2^1 | 2^1 | one operator |
+| nunc | yes | 2^3 | 2^3 | separate operators together |
+| the person's own fleet, asked with a nonce | yes | 2^3 | 2^3 | a device of theirs taken |
+| the RTC | no | 2^0 | 2^0 | whatever was last written |
+
+- **Two sums.** The floor is the latest time that more than half the floor's weight says now is no earlier than; the ceiling the earliest that more than half the ceiling's weight says now is no later than; each with at least two independent shares in it. Now is between them, and the bound is their distance. Where they cross (the floor later than the ceiling) the sources disagree: nothing steers and the log says which stood where.
+- **What each sum is for.** The ceiling's sum is what stage 3's refusal of a future stamp rests on. The floor's sum is what catches a clock set back. Steering needs both.
+- **The limits in "Weights" hold on each side by itself:** no one upstream more than half of a side, no one person more than a quarter of a side, and the record kept a source a side.
+
 ### Stages
 
 0. **Log only.** Every check asks, makes the readings and writes them to the flash log beside the RTC's: each person's offset and bound in microseconds, the family's interval or the reason there is none, the hops. Nothing steers on them and nothing is refused. The exchanges between a person's own devices also log the disagreement of their two clocks at every exchange they already make.
