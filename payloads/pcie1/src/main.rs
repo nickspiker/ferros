@@ -1275,7 +1275,7 @@ fn run(d: &mut Drv, stage: u8, files: &mut [u8]) {
     let cons_before = d.tcm_rd(cons + 16);
     let t0 = d.now();
     let rx_off = d.tcm_rd(sh + 36);
-    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), kept_gen: 0, gone: false, fresh_link: false, served: false, irq: false, want_open: false };
+    let mut m = Msgbuf { dma, h2d_w, d2h_r, w: 0, seq: 254, rd: 0, dseq: 254, trans: 0, silent: 0, verbose: stage < 11, t0, rx_off, scan_done: false, seen: [[0; 6]; 96], nseen: 0, want: [0; 32], want_len: 0, target: None, band: 0, linked: false, keyed: false, join_failed: false, rxp_w: 0, rxp_seq: 254, rx_rd: 0, rx_dseq: 254, rx_frames: 0, flow_status: None, tx_w: 0, tx_rd: 0, tx_dseq: 254, tx_done: 0, tx_status: 0, sfh: false, tx_ooo: 0, tx_bad: 0, tx_busy: 0, tx_seq: [0; TX_BUFS as usize], tx_at: [0; TX_BUFS as usize], vo: false, vo_w: 0, vo_dirty: false, be_dirty: false, vo_n: 0, chip_n: 0, chip_t: 0, chip_most: 0, out_most: 0, mac: [0; 6], xid: 0, offer: None, acked: false, nak: false, lease: [[0; 4]; 3], lease_s: 0, serving: false, rxq: [(0, 0, 0); RX_BUFS as usize], rxq_t: [0; RX_BUFS as usize], rxq_head: 0, rxq_len: 0, nets: [Net::EMPTY; 32], nnets: 0, scan_gen: 0, scan_ver: 1, quiet: false, outcome: 0, rx_up: false, retry_s: 1 << 6, kept: Vec::new(), kept_gen: 0, gone: false, fresh_link: false, served: false, irq: false, want_open: false, once: false };
     // Control submit ring: 8 ioctl response buffers and 8 event buffers first (the firmware DMAs ioctl results into a posted response buffer, named by its request id in the completion).
     for b in 0..8u32 {
         m.post(d, 0x0B, 1 + b, [8192, 0, dma + IOCTL_RESP + 0x2000 * b, 0, 0, 0, 0, 0]);
@@ -1463,6 +1463,8 @@ struct Msgbuf {
     irq: bool,
     /// The network to join (`want`) is an open one, joined with no passphrase (2026-12-07): the scan then keeps only BSSes with no security as the target (`consider_open`), never one with an RSN IE, and a network kept with a passphrase is never joined open, whatever answers under its name.
     want_open: bool,
+    /// The network joined now is a temporary join (`once`): no list keeps it, so a DISCONNECT leaves it with nothing to mark.
+    once: bool,
 }
 
 /// A network as the page shows it: its name, the strongest signal seen (dBm), and flags: bit 0 joinable here (WPA2-PSK outside 6 GHz), bit 1 open, bit 2 other security (WEP, WPA, SAE only, enterprise), bits 3, 5 and 6 seen on 5, 2.4 and 6 GHz.
@@ -3126,6 +3128,10 @@ fn serve(d: &mut Drv, m: &mut Msgbuf, sh: u32) -> Left {
                 let name = req_name(&msg, n).map(|s| s.to_vec());
                 let here = name.as_deref() == Some(&m.want[..m.want_len]);
                 out[0] = if here { disconnect_mark(d, m, &m.want[..m.want_len].to_vec()) } else { 1 };
+                // A temporary join (`once`) is in no list, so there is nothing to mark: it is left all the same, and with that it is gone.
+                if here && m.once && out[0] == 1 {
+                    out[0] = 0;
+                }
                 let left = here && out[0] == 0;
                 if left {
                     ferros_sys::status(0, ferros_sys::measure_word(ferros_sys::measure::STATE, 1));
@@ -3144,9 +3150,20 @@ fn serve(d: &mut Drv, m: &mut Msgbuf, sh: u32) -> Left {
                 let (name, pass) = (&msg[2..2 + msg[1] as usize], &msg[2 + msg[1] as usize..n]);
                 match hand_in(d, m, name, pass) {
                     Ok(t) => {
-                        let reply = [0, t.list as u8];
+                        let reply = [0, t.list.map_or(0, |l| l as u8)];
                         return switch(d, m, t, &reply, &tok, &mut ring, &mut page, scanning);
                     }
+                    Err(e) => {
+                        out[0] = e;
+                        1
+                    }
+                }
+            }
+            // JOIN ONCE while joined (2026-12-11, the view's "connect temporary"): this network left for that one, which no list keeps (`once`).
+            Some(18) if n >= 2 && 2 + msg[1] as usize <= n => {
+                let (name, pass) = (&msg[2..2 + msg[1] as usize], &msg[2 + msg[1] as usize..n]);
+                match once(name, pass) {
+                    Ok(t) => return switch(d, m, t, &[0], &tok, &mut ring, &mut page, scanning),
                     Err(e) => {
                         out[0] = e;
                         1
@@ -3217,7 +3234,7 @@ fn switch(d: &mut Drv, m: &Msgbuf, t: Try, reply: &[u8], tok: &[u8; 32], ring: &
     ferros_sys::status(0, ferros_sys::measure_word(ferros_sys::measure::STATE, 1));
     ferros_sys::status(1, ferros_sys::measure_word(ferros_sys::measure::JOIN, 0));
     svc(3, tok.as_ptr() as u64 - d.base, reply.as_ptr() as u64 - d.base, reply.len() as u64, 0, 0);
-    d.put(if t.before.is_some() { b"a network handed in by a page while serving\n".as_slice() } else { b"a remembered network a page picked while serving\n" });
+    d.put(if t.list.is_none() { b"a network to join for this association only, handed in by a page while serving\n".as_slice() } else if t.before.is_some() { b"a network handed in by a page while serving\n" } else { b"a remembered network a page picked while serving\n" });
     part(d, m, ring, page, scanning);
     Left::Switch(t)
 }
@@ -3701,13 +3718,21 @@ use ferros_detail::network::Kept;
 /// The person's travels with them (owner, 2026-12-07; built 2026-12-11, docs/WIFI.md "Networks that travel with the identity"): the identity service reads `cred` thru the same scope, seals each network joined here into their space, and writes a sibling's into it, never joined here yet; this driver reads its lists again as it always did and joins such a network as any kept one. The device's stays on the device and is every person's who attests on it: the identity service copies each network of `net` that has joined into the list of whoever attests (docs/WIFI.md "The device's networks at attest"), and lets one go from `net` when that person forgot it on another device.
 const LISTS: [&[u8]; 2] = [b"cred", b"net"];
 
-/// A network to join: its name and passphrase (never printed), the list that keeps it (`LISTS`), and for one handed in by a page what that list kept under its name before (Some(None): nothing; None: a network the vault kept already).
+/// A network to join: its name and passphrase (never printed), the list that keeps it (`LISTS`; None: no list does, a temporary join, `once`), and for one handed in by a page what that list kept under its name before (Some(None): nothing; None: a network the vault kept already, or a temporary one).
 /// A handed-in network that does not join puts that back (`undo`): a mistyped passphrase is not kept, and the one it replaced is not lost.
 struct Try {
     name: Vec<u8>,
     pass: Vec<u8>,
-    list: usize,
+    list: Option<usize>,
     before: Option<Option<Kept>>,
+}
+
+/// The passphrase overwritten when the network to join is let go (joined, failed, or replaced by another): a temporary join's is held nowhere else on the device (`once`), and a kept one's stays only in its list.
+impl Drop for Try {
+    fn drop(&mut self) {
+        self.pass.fill(0);
+        core::hint::black_box(&self.pass);
+    }
 }
 
 
@@ -3801,7 +3826,17 @@ fn kept_all(d: &mut Drv, m: &mut Msgbuf) -> Vec<(Kept, usize)> {
 
 /// A remembered network as one to join.
 fn kept_try(k: &Kept, list: usize) -> Try {
-    Try { name: k.name.clone(), pass: k.pass.clone(), list, before: None }
+    Try { name: k.name.clone(), pass: k.pass.clone(), list: Some(list), before: None }
+}
+
+/// JOIN ONCE (op 18, `[18, name length, name, passphrase]`; docs/WIFI.md "Connect temporary"; owner, 2026-12-11: "connect and remember or connect temporary, then I'd suspect we don't write shit to settings on the temporary go"): the network to join for this association only.
+/// Nothing is written: not the person's list, not the device's, and so nothing the identity service could seal into their space. The name and the passphrase are held in this process's memory alone (the `Try`, overwritten when it is let go, and the firmware's own copy of the key for the association), and are gone at a disconnect, when another network is joined, when the link is lost (the driver ends, and the one init starts again knows nothing of it), and at a reboot.
+/// Err with the reply's byte: 1 the name or passphrase is not usable (as `hand_in`'s).
+fn once(name: &[u8], pass: &[u8]) -> Result<Try, u8> {
+    if !ferros_detail::network::keepable(name, pass) || !pass.is_ascii() {
+        return Err(1);
+    }
+    Ok(Try { name: name.to_vec(), pass: pass.to_vec(), list: None, before: None })
 }
 
 /// Whether the driver joins this remembered network by itself (at boot, at the retry, when the one joined last is out of range, after another is forgotten or left): only one kept with a passphrase and not marked `manual`.
@@ -3868,7 +3903,7 @@ fn hand_in(d: &mut Drv, m: &mut Msgbuf, name: &[u8], pass: &[u8]) -> Result<Try,
         let before = ferros_detail::network::keep(&mut nets, name, pass);
         if list_write(d, k, &nets) {
             let _ = kept_all(d, m);
-            return Ok(Try { name: name.to_vec(), pass: pass.to_vec(), list: k, before: Some(before) });
+            return Ok(Try { name: name.to_vec(), pass: pass.to_vec(), list: Some(k), before: Some(before) });
         }
     }
     Err(2)
@@ -3891,13 +3926,13 @@ fn connect_ask(d: &mut Drv, m: &mut Msgbuf, name: &[u8]) -> Result<Try, u8> {
 
 /// A handed-in network that did not join: its list put back as it was before (the passphrase kept before back, or the name gone again).
 fn undo(d: &mut Drv, m: &mut Msgbuf, t: &Try) {
-    let Some(before) = &t.before else { return };
-    let Ok(mut nets) = list_read(d, t.list) else { return };
+    let (Some(before), Some(list)) = (&t.before, t.list) else { return };
+    let Ok(mut nets) = list_read(d, list) else { return };
     nets.retain(|k| k.name != t.name);
     if let Some(b) = before {
         nets.push(b.clone());
     }
-    let ok = list_write(d, t.list, &nets);
+    let ok = list_write(d, list, &nets);
     d.put(match (before.is_some(), ok) {
         (true, true) => b"the passphrase handed in did not join: the one kept before is back\n".as_slice(),
         (false, true) => b"the network handed in did not join: not kept\n",
@@ -3908,13 +3943,19 @@ fn undo(d: &mut Drv, m: &mut Msgbuf, t: &Try) {
 }
 
 /// A network joined: when, kept in its list, so the next start tries the one joined last first (`connect`), and a network that has joined once is never let go for a failed join.
+/// A temporary join (`once`) is in no list and writes nothing: only `m.once` says the network served is one.
 fn joined_now(d: &mut Drv, m: &mut Msgbuf, t: &Try) {
-    if let Ok(mut nets) = list_read(d, t.list) {
+    m.once = t.list.is_none();
+    let Some(list) = t.list else {
+        d.put(b"joined for this association only: nothing kept\n");
+        return;
+    };
+    if let Ok(mut nets) = list_read(d, list) {
         if let Some(k) = nets.iter_mut().find(|k| k.name == t.name) {
             k.joined = Some(eagle());
             // A network marked joined-only-when-asked was joined at the person's tap (the driver never picks one, `joins_itself`): the mark is cleared, and it is joined by itself again.
             k.manual = false;
-            if !list_write(d, t.list, &nets) {
+            if !list_write(d, list, &nets) {
                 d.put(b"joined, but the vault refused the time it joined\n");
             }
         }
@@ -4141,6 +4182,7 @@ fn req_name(msg: &[u8], n: usize) -> Option<&[u8]> {
 /// - 5 JOIN ([5, name length, name, passphrase]: kept in the vault, then joined, `hand_in`); 13 JOIN KEPT ([13, name length, name]: a remembered network joined now); 11 FORGET ([11, name length, name] → [`forget`'s byte]);
 /// - 16 KEPT ([16, offset u32 LE]: the remembered networks, `kept_reply`) and 17 DISCONNECT (answered [1] here: no network is joined);
 /// - 15 CONNECT ([15, name length, name]: the join of a network as remembered, or of an open one, `connect_ask`), the network's view's (payloads/map wifi.rs);
+/// - 18 JOIN ONCE ([18, name length, name, passphrase or none for an open network]: joined for this association only, kept in no list, `once`), the view's "connect temporary";
 /// - 8 the IP stack's exchange, answered [2, 0, 0]: no frames, and bit 1, no network (it lets the last network's addresses go).
 /// The radio sends nothing unasked: no scan runs unless a page watches, a remembered network's retry is due, or a list read newly holds a network (the person's becomes readable as they attest). Returns the network to join.
 /// `failed`: the remembered networks that failed since the last join, tried again only by the retry's scan (`m.retry_s`, doubling at each that finds one of them).
@@ -4257,7 +4299,7 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
                 match hand_in(d, m, name, pass) {
                     Ok(t) => {
                         out[0] = 0;
-                        out[1] = t.list as u8;
+                        out[1] = t.list.map_or(0, |l| l as u8);
                         next = Some(t);
                         2
                     }
@@ -4266,6 +4308,17 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
                         1
                     }
                 }
+            }
+            Some(18) if n >= 2 && 2 + msg[1] as usize <= n => {
+                let (name, pass) = (&msg[2..2 + msg[1] as usize], &msg[2 + msg[1] as usize..n]);
+                out[0] = match once(name, pass) {
+                    Ok(t) => {
+                        next = Some(t);
+                        0
+                    }
+                    Err(e) => e,
+                };
+                1
             }
             Some(15) => {
                 out[0] = match req_name(&msg, n).map(|s| s.to_vec()).ok_or(1).and_then(|name| connect_ask(d, m, &name)) {
@@ -4334,7 +4387,7 @@ fn serve_unjoined(d: &mut Drv, m: &mut Msgbuf, failed: &[Vec<u8>]) -> Try {
         }
         svc(3, tok.as_ptr() as u64 - d.base, out.as_ptr() as u64 - d.base, len as u64, 0, 0);
         if let Some(t) = next {
-            d.put(if t.before.is_some() { b"a network handed in by the page: joining\n".as_slice() } else { b"a remembered network the page picked: joining\n" });
+            d.put(if t.list.is_none() { b"a network to join for this association only, handed in by the page: joining\n".as_slice() } else if t.before.is_some() { b"a network handed in by the page: joining\n" } else { b"a remembered network the page picked: joining\n" });
             d.flush();
             page.answer(d, m, scanning, true);
             ring_rung(d, &mut ring_held);

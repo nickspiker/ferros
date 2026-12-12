@@ -303,6 +303,12 @@ impl Pt {
         !self.out.is_empty() || !self.small.is_empty() || !self.inn.is_empty()
     }
 
+    /// Whether the timers have sent every outbound frame of this hash still in flight again at least once (a SPEC or a chunk for a transfer, the datagram for a small frame): none of them was answered within the transport's own first wait. True with none in flight.
+    /// For a caller that goes to another path when no peer answers the first send (the identity service: fgtw.org, when no fleet device acknowledges), without a timer of its own.
+    pub fn resent(&self, hash: &[u8; 32]) -> bool {
+        self.out.iter().filter(|t| t.hash == *hash).all(|t| t.spec_tries > 0 || t.rounds > 0) && self.small.iter().filter(|s| s.hash == *hash).all(|s| s.tries > 0)
+    }
+
     /// The next stream letter for `to`: each destination gets its own a..z rotation, as the app does per peer.
     fn allocate_sid(&mut self, to: Addr) -> u8 {
         match self.next_sid.iter_mut().find(|(a, _)| *a == to) {
@@ -565,6 +571,28 @@ mod tests {
         let mut ip = [0u8; 16];
         ip[..4].copy_from_slice(&[192, 168, 1, n]);
         Addr { fam: 4, ip, port: 4383 }
+    }
+
+    #[test]
+    fn resent_says_when_no_first_send_was_answered() {
+        let mut p = Pt::new(SigningKey::from_bytes(&[1u8; 32]));
+        let (big, small) = (vec![7u8; 3000], vec![9u8; 300]);
+        let (hb, hs) = (*blake3::hash(&big).as_bytes(), *blake3::hash(&small).as_bytes());
+        // Nothing in flight: nothing is waited for.
+        assert!(p.resent(&hb));
+        let t0 = 1_000u64;
+        p.send(addr(2), big.clone(), t0, 0);
+        p.send(addr(3), big, t0, 0);
+        p.send(addr(2), small, t0, 0);
+        assert!(!p.resent(&hb) && !p.resent(&hs));
+        // Before the SPEC's first wait (100 ms) nothing is sent again.
+        assert!(p.tick(t0 + 50_000, 0).is_empty());
+        assert!(!p.resent(&hb));
+        // Past it both transfers' SPECs go again; the small frame's first wait is a second.
+        assert_eq!(p.tick(t0 + 100_000, 0).len(), 2);
+        assert!(p.resent(&hb) && !p.resent(&hs));
+        assert_eq!(p.tick(t0 + 1_000_000, 0).len(), 3);
+        assert!(p.resent(&hs));
     }
 
     /// Two ends joined by a channel that drops every `lossy`-th datagram; the clock advances a millisecond per step and ticks fire. Returns the frames each end delivered.

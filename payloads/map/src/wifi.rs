@@ -6,6 +6,8 @@
 //! The passphrase is typed into a field of the view itself (owner, 2026-12-10 and 2026-12-11, after the separate passphrase screen failed on the device twice: "there is no keyboard, there's also not password textbox and connect should not be able to be clickable if the network is secure"; "Connect appears AND is valid for every network, even ones with passwords but we already talked about this."). The view of a secured network that is not remembered carries the field; a tap on it gives it focus and asks the display for the system keyboard (display op 99, WINDOWS.md "The deck's text fields"), which docks under the page and types into the field thru the display (`keys`, op 100). The map draws no keyboard of its own.
 //! Who sees the keys (owner, 2026-12-11): whoever has focus gets them, and the system release (the kernel, the display, the keyboard's process, the map) is what is trusted. So the passphrase passes thru the map, the system's own shell, on its way to the driver's JOIN (pcie1 op 5); the rule of 2026-12-07, "the passphrase never passes thru the map", is retired by him for the map.
 //! It is held in the field's buffer alone (`Pass`), shown as typed (as the attest screen's network page shows one), never written to the console or any log, and zeroed once handed to the driver, at the helm's Back, when the page is left and when the view lets go (`let_go`).
+//! Two ways to join a network that is not remembered (owner, 2026-12-11: "connect and remember or connect temporary, then I'd suspect we don't write shit to settings on the temporary go"; docs/WIFI.md "Connect temporary"): in Connect's place the view of such a network has two buttons, "connect and remember" (the join as it always was: kept, and the person's on every device once it has joined) and under it "connect temporary" (the driver's JOIN ONCE, op 18: joined for this association only, written to no list and so never to the person's space). Both are live and greyed together. A remembered network has the one Connect.
+//! While a forget is on its way (the second tap on Forget until the driver has answered; for the network joined now the identity service first hands it to the person's other devices, wifi.rs `asker`) the view says "Forgetting network" and its Forget takes no tap.
 //! The view's one Connect button (owner, 2026-12-07: "a greyed out connect button, unless it's unsecured or you typed the phrasey thing"): live at once for an open or a remembered network (the driver's CONNECT, op 15); for a secured network not remembered, greyed and taking no tap until at least one character is typed, then the join with what is typed (JOIN); greyed, taking no tap, for a network out of range or of a security this device cannot join.
 
 use super::*;
@@ -30,7 +32,7 @@ static SHOWS: AtomicU64 = AtomicU64::new(0);
 /// On the heap at the length the lists have (until 2026-12-07 one 4 KiB array, NETS's own reply, where the remembered networks were as many as fitted after those in range).
 static SEQ: AtomicU32 = AtomicU32::new(0);
 static COPY: ferros_heap::SpinLock<Vec<u8>> = ferros_heap::SpinLock::new(Vec::new());
-/// The requests for the driver (FORGET, CONNECT, DISCONNECT, and JOIN by its name alone: its passphrase waits in `HAND`), oldest first: each its count, its bytes and their length. ASK is the count of the last one asked; the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered).
+/// The requests for the driver (FORGET, CONNECT, DISCONNECT, and JOIN and JOIN ONCE by the name alone: the passphrase waits in `HAND`), oldest first: each its count, its bytes and their length. ASK is the count of the last one asked; the driver's reply byte comes back in DONE as the count << 8 | the byte (255: no driver answered).
 /// A queue, not one slot (until 2026-12-07): two asked before `asker` wakes, and neither may be lost.
 /// A request's last word: whether the identity service is asked first (`ask`: a FORGET of the network joined now, a DISCONNECT), so the change reaches the person's other devices over the link the driver is about to drop.
 static ASK: AtomicU64 = AtomicU64::new(0);
@@ -78,7 +80,7 @@ impl Pass {
     }
 }
 
-/// The passphrase on its way from the field to the driver: put here at Connect's tap (the field's own buffer zeroed at once), taken by `asker` for its JOIN and zeroed as it is taken. Empty at every other time.
+/// The passphrase on its way from the field to the driver: put here at Connect's tap (the field's own buffer zeroed at once), taken by `asker` for its JOIN or JOIN ONCE and zeroed as it is taken. Empty at every other time.
 static HAND: ferros_heap::SpinLock<Pass> = ferros_heap::SpinLock::new(Pass::new());
 
 /// What the display's deck events carry for a field of the map's (display op 100): text the system keyboard typed, a key of it (enter, delete), the rows the keyboard covers from the screen's bottom.
@@ -258,11 +260,11 @@ pub extern "C" fn asker(grants: u64) -> ! {
             let _ = ferros_sys::call_live(cap(grants, super::S_FGTW), &m[..1 + n], &mut r);
         }
         let mut r = [0u8; 4];
-        // JOIN (op 5): the passphrase taken from `HAND`, which is zeroed as it is taken, onto this thread's own message after the name, and the message zeroed once the driver has answered.
+        // JOIN (op 5) and JOIN ONCE (op 18): the passphrase taken from `HAND`, which is zeroed as it is taken, onto this thread's own message after the name, and the message zeroed once the driver has answered. A JOIN ONCE of an open network finds `HAND` empty and carries none.
         let mut m = [0u8; 2 + 32 + PASS_MOST];
         m[..n].copy_from_slice(&q[..n]);
         let mut len = n;
-        if q[0] == 5 {
+        if q[0] == 5 || q[0] == 18 {
             let mut hand = HAND.lock();
             m[n..n + hand.n].copy_from_slice(&hand.b[..hand.n]);
             len += hand.n;
@@ -339,6 +341,8 @@ pub enum Act {
     Connect,
     /// The join of a secured network not remembered, with the passphrase typed in the field (JOIN).
     Join,
+    /// The join for this once of a network not remembered, kept nowhere (JOIN ONCE): with the passphrase typed in the field, or with none for an open network.
+    Once,
     /// The network joined now left and kept, joined again only when asked (DISCONNECT).
     Disconnect,
     /// Forgotten (two taps).
@@ -351,6 +355,8 @@ enum Said {
     Nothing,
     /// A join under way.
     Joining(Name),
+    /// A forget under way: asked, the driver's answer not here yet (for the network joined now it goes to the person's other devices first).
+    Forgetting(Name),
     Joined(Name),
     /// A join that did not take: the driver's outcome (1 out of reach, 2 refused, 3 timed out; 0 another network was joined instead), and 5 for an open network that refused (2 names the passphrase).
     Failed(Name, i64),
@@ -654,12 +660,12 @@ pub fn pass(map: &mut Map, page_shown: bool) -> bool {
         if d >> 8 == count {
             let r = d & 0xFF;
             p.said = match (op, r) {
-                (15 | 5, 0) => {
+                (15 | 5 | 18, 0) => {
                     p.taken = true;
                     Said::Joining(name)
                 }
-                // JOIN's own refusals: a passphrase the driver cannot use (its length; nothing was kept), or the vault took neither list.
-                (5, 1) => Said::Short,
+                // JOIN's own refusals: a passphrase the driver cannot use (its length; nothing was kept), or the vault took neither list. JOIN ONCE has the first alone: it keeps nothing.
+                (5 | 18, 1) => Said::Short,
                 (5, 2) => Said::Refused(Msg::CouldNotKeepNetwork),
                 // Nothing to join it with: forgotten, or no longer seen open, since the view was drawn.
                 (15, 1) => Said::Refused(Msg::NotRemembered),
@@ -737,8 +743,8 @@ impl Map {
     pub(super) fn wifi_tap(&mut self, act: Act) {
         let display = self.display;
         let p = &mut self.wifi;
-        // A tap anywhere but on the field or its Connect leaves the field: the keyboard goes down, what is typed stays.
-        if !matches!(act, Act::Field | Act::Join) {
+        // A tap anywhere but on the field or its Connect buttons leaves the field: the keyboard goes down, what is typed stays.
+        if !matches!(act, Act::Field | Act::Join | Act::Once) {
             p.blur(display);
         }
         match act {
@@ -790,6 +796,33 @@ impl Map {
                     }
                 }
             }
+            // The join for this once (the button takes this tap under Connect's own conditions, `wifi_rows`): JOIN ONCE with what is typed, or with nothing for an open network. The driver keeps it in no list, so the identity service never sees it.
+            // WHY the length test: as Join's, for a secured network; an open one has no passphrase and none is handed over.
+            Act::Once => {
+                if let Some(name) = p.pick {
+                    let open = parse(&p.list).is_some_and(|(_, nets, _, _)| nets.iter().any(|n| n.name == name && n.flags & 3 == 2));
+                    if !open && p.pass.n < PASS_LEAST {
+                        p.said = Said::Short;
+                    } else {
+                        {
+                            let mut hand = HAND.lock();
+                            hand.wipe();
+                            if !open {
+                                hand.b[..p.pass.n].copy_from_slice(&p.pass.b[..p.pass.n]);
+                                hand.n = p.pass.n;
+                            }
+                        }
+                        p.pass.wipe();
+                        p.blur(display);
+                        let w = ask(18, &name, false);
+                        p.asked = (w, 18, name);
+                        p.taken = false;
+                        p.open_asked = open;
+                        p.said = Said::Joining(name);
+                        p.armed = None;
+                    }
+                }
+            }
             // The join asked (the button takes this tap only while the network can be joined, `wifi_rows`); its outcome is followed once the driver has taken it (`taken`).
             Act::Connect => {
                 if let Some(name) = p.pick {
@@ -818,6 +851,8 @@ impl Map {
                         let w = ask(11, &name, joined);
                         p.asked = (w, 11, name);
                         p.armed = None;
+                        // Said until the driver has answered (`pass`): for the network joined now that is once a fleet device or fgtw.org holds the forget.
+                        p.said = Said::Forgetting(name);
                     } else {
                         p.armed = Some(name);
                     }
@@ -1040,6 +1075,11 @@ impl Map {
             Said::Nothing => None,
             Said::Joining(n) => Some(say(Say::JoiningNet(n.line().as_str()))),
             Said::Joined(n) => Some(say(Say::JoinedNet(n.line().as_str()))),
+            Said::Forgetting(_) => {
+                let mut l = Line::new();
+                l.s(tr(Msg::ForgettingNetwork));
+                Some(l)
+            }
             Said::Failed(n, 1) => Some(say(Say::OutOfReach(n.line().as_str()))),
             Said::Failed(n, 2) => Some(say(Say::RefusedPassphrase(n.line().as_str()))),
             Said::Failed(n, 5) => Some(say(Say::RefusedJoin(n.line().as_str()))),
@@ -1178,7 +1218,14 @@ impl Map {
                 } else {
                     None
                 };
-                button(self, b, y, tr(Msg::Connect), false, act.filter(|_| self.wifi.said != Said::Joining(name)));
+                let act = act.filter(|_| self.wifi.said != Said::Joining(name));
+                if k.is_some() || !(typed || open) {
+                    button(self, b, y, tr(Msg::Connect), false, act);
+                } else {
+                    // Not remembered: the two ways to join it, live and greyed together (owner, 2026-12-11: "connect and remember or connect temporary").
+                    button(self, b, y, tr(Msg::ConnectRemember), false, act);
+                    button(self, b, y, tr(Msg::ConnectOnce), false, act.map(|_| Act::Once));
+                }
             } else if !now {
                 // Not in range: nothing to connect to, the button greyed.
                 button(self, b, y, tr(Msg::Connect), false, None);
@@ -1189,7 +1236,9 @@ impl Map {
             // A remembered one can be forgotten (two taps), in range or not, and so can the one joined now, whatever the lists say of it.
             if k.is_some() || now {
                 let armed = armed == Some(name);
-                button(self, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, Some(Act::Forget));
+                // Greyed while its forget is on its way.
+                let going = self.wifi.said == Said::Forgetting(name);
+                button(self, b, y, tr(if armed { Msg::TapAgainForget } else { Msg::Forget }), armed, (!going).then_some(Act::Forget));
             }
             // The view raised above the keyboard while the field has focus: by as much as its last button's row would stand under the keyboard's top were the view not raised, and by nothing once the focus or the keyboard is gone. Aimed here, on the page drawn live, and moved by the page's spring a shown frame at a time (`lift_step`), so the view never steps.
             // WHY the max: a view whose buttons already stand above the keyboard is not raised (a negative raise would push it down under its own heading's place); the aim is where the view rests, not a value on its way.

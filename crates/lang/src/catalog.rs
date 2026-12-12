@@ -936,6 +936,11 @@ messages! {
     /// A remembered network's button, and its first tap (two taps forget it).
     Forget,
     TapAgainForget,
+    /// The two ways to join a network that is not remembered (2026-12-11; owner: "connect and remember or connect temporary"), the view's two buttons in Connect's place: joined and kept, travelling with the person once it has joined; or joined for this once and kept nowhere.
+    ConnectRemember,
+    ConnectOnce,
+    /// What the view says from the second tap on Forget until the driver has let the network go: for the network joined now the forget goes to the person's other devices first.
+    ForgettingNetwork,
     /// A network's facts: how many access points answered under its name, its security, when this device last joined it.
     AccessPoints,
     Security,

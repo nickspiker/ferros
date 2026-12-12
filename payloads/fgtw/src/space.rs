@@ -15,7 +15,8 @@
 //! - **The person's WiFi networks** (the registry's "WiFi network"; docs/WIFI.md "Networks that travel with the identity"; owner, 2026-12-07: "Obviously that stays with our identiy once connected"): at each join this device's list of them (`wifi.cred`, the WiFi driver's, read and written thru the `wifi.` scope) is joined to the space (`space_wifi`, ferros_space::wifi): one joined here is sealed into its fact, one forgotten here is the fact's tombstone, and a sibling's lands in the list for the driver to join as any kept network.
 //! A passphrase is in this process only for the length of that join, in the list as read and as written, and is overwritten after; in the space it is only ever sealed under a key of the fleet key.
 //! The device's own list (`wifi.net`, networks joined while nobody was attested) is read at the same join: every network of it that has joined and that the person does not hold is copied into theirs, whoever attested before (docs/WIFI.md "The device's networks at attest").
-//! A forget of the network joined now, or a disconnect from it, is asked of this service first (op 47, `space_wifi_ahead`): it goes to the fleet and fgtw.org while the link is up, and the map tells the driver when that push has ended.
+//! A forget of the network joined now, or a disconnect from it, is asked of this service first (op 47, `space_wifi_ahead`): it goes to the fleet while the link is up, to fgtw.org when no fleet device acknowledges, and the map tells the driver as soon as one of them holds it.
+//! Every join and every forget carries its Eagle time and the later one stands (ferros_space::wifi `sync`); the device's own entry takes the person's newer passphrase at the same join.
 
 //! - **The person key** (docs/FACETS.md D0, D1; fgtw::person): opened from the space with the fleet key at each join once the first pull is done, minted here when the identity has none (its first device to run this), sealed again under a new fleet key after a shrink, and handed to the kernel (SYS_UNLOCK op 10), which derives each kist's alias from it. Held in RAM only; in the space it is only ever sealed under the fleet key.
 
@@ -128,23 +129,23 @@ pub struct SpaceSync {
     said_tags: bool,
     /// What was last said of the person's list of networks when it could not be joined (`space_wifi`): 0 nothing, 1 the vault refused the read, 2 not a list, 3 the vault refused the write, 4 the list could not be made. Said again only when it changes.
     said_wifi: u8,
-    /// A forget of the network joined now, or a disconnect from it, on its way to the fleet and fgtw.org before the map tells the driver (`space_wifi_ahead`): the map's call held until the push has ended.
+    /// How many of the person's WiFi facts were last said to be stamped later than this device's clock (`space_wifi`).
+    said_wifi_future: usize,
+    /// A forget of the network joined now, or a disconnect from it, on its way to the fleet and fgtw.org before the map tells the driver (`space_wifi_ahead`): the map's call held until a fleet device or fgtw.org holds the change.
     ahead: Option<Ahead>,
 }
 
-/// A change to the network joined now going out ahead of the link's drop (`SpaceSync::ahead`): the map's held call, the frames sent to the fleet devices heard (their BLAKE3, one per device), how many of them have ended (acknowledged or given up on) and how many of those were given up on, whether the push was made yet, and when the map asked.
+/// A change to the network joined now going out ahead of the link's drop (`SpaceSync::ahead`): the map's held call, the frame sent to the fleet devices heard (its BLAKE3, the same for each device), what has been tried and how it ended (ferros_space::wifi `Hold`, which says when the link may drop), and when the map asked.
 pub struct Ahead {
     tok: [u8; 32],
-    sent: Vec<[u8; 32]>,
-    ended: usize,
-    failed: usize,
-    pushed: bool,
+    frame: Option<[u8; 32]>,
+    hold: ferros_space::wifi::Hold,
     asked_us: u64,
 }
 
 impl SpaceSync {
     pub fn new() -> SpaceSync {
-        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, follow_told: [None; ahau_core::follow::COUNT], kist_sound_told: Vec::new(), said_follow: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false, said_wifi: 0, ahead: None }
+        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, follow_told: [None; ahau_core::follow::COUNT], kist_sound_told: Vec::new(), said_follow: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false, said_wifi: 0, said_wifi_future: 0, ahead: None }
     }
 }
 
@@ -941,13 +942,13 @@ impl Client {
                 }
             }
         }
-        // The device's own list after the person's: one the vault refuses leaves the network there, where the next join finds it again (joined before the forget, it is let go then).
+        // The device's own list after the person's: one the vault refuses leaves it as it was, where the next join finds it again (a network joined before the forget is let go then, a newer passphrase given then).
         let mut device_let_go = false;
         if let Some(nets) = plan.device.as_mut() {
             if write(nets, WIFI_DEVICE) == Some(true) {
                 device_let_go = true;
             } else {
-                self.log.put(b"fgtw: space: WiFi: the vault refused the device's own list of networks; a network the person forgot stays in it until the next join");
+                self.log.put(b"fgtw: space: WiFi: the vault refused the device's own list of networks; it stays as it was until the next join");
                 self.log.line();
             }
         }
@@ -958,17 +959,27 @@ impl Client {
         if plan.again {
             self.space.copy_rang = true;
         }
+        // Stamps later than this device's clock, said when their count changes: they are taken as written (docs/WIFI.md "Clocks").
+        if plan.future != self.space.said_wifi_future {
+            self.space.said_wifi_future = plan.future;
+            self.log.put(b"fgtw: space: WiFi: A#");
+            self.log.dec(plan.future as u64);
+            self.log.put(b" fact(s) of the person's networks stamped later than this device's clock (a sibling's clock ahead, or this one behind): taken as written; a join or a forget made before that time loses to them");
+            self.log.line();
+        }
         if wrote || device_let_go || plan.space_changed {
             self.space_keep();
             self.log.put(b"fgtw: space: WiFi: A#");
             self.log.dec(plan.took as u64);
-            self.log.put(b" of the device's own network(s) copied into the person's list; A#");
+            self.log.put(b" of the device's own network(s) copied into the person's list, A#");
+            self.log.dec(plan.gave as u64);
+            self.log.put(b" of them given the person's newer passphrase; A#");
             self.log.dec(plan.landed as u64);
             self.log.put(b" network(s) written to this device's list from the person's, A#");
             self.log.dec(plan.let_go as u64);
             self.log.put(b" let go");
-            if device_let_go {
-                self.log.put(b" (from the device's own list too)");
+            if device_let_go && plan.let_go > 0 {
+                self.log.put(b" (from the device's own list too, when it had not joined since)");
             }
             self.log.put(b"; A#");
             self.log.dec(plan.sent as u64);
@@ -983,7 +994,7 @@ impl Client {
     }
 
     /// Op 47 (the map, before it tells the driver): the person is about to forget the network joined now (`forget`), or to disconnect from it, and the change goes into the space and out to the fleet and fgtw.org first, over the link that is about to drop (docs/WIFI.md "A forget goes out before the link drops"; owner, 2026-12-11: "forget network needs to get broadcasted to the fleet bedfore disconnect").
-    /// The call is held and answered when the push has ended (`space_ahead_step`, `space_ahead_sent`): [0]. Answered [1] at once when there is nothing to send first: no space in hand yet, no clock, the list not readable, or the space holds no live fact of the network. The map tells the driver on either answer, so neither this service nor the driver ever waits on the other.
+    /// The call is held and answered when the change is held somewhere else, the first fleet device's acknowledgement or else fgtw.org's, or when everything was tried (`space_ahead_step`, `space_ahead_sent`): [0]. Answered [1] at once when there is nothing to send first: no space in hand yet, no clock, the list not readable, or the space holds no live fact of the network. The map tells the driver on either answer, so neither this service nor the driver ever waits on the other.
     /// The lists are not written here: the driver lets the network go or marks it when the map tells it, as before.
     pub(crate) fn space_wifi_ahead(&mut self, tok: [u8; 32], forget: bool, name: &[u8]) {
         // One held at a time: the requests' thread of the map makes one call at a time, so an older one still held has no caller left.
@@ -1008,64 +1019,94 @@ impl Client {
         self.space_keep();
         self.log.put(if forget { b"fgtw: space: WiFi: a forget of the network joined, to the fleet and fgtw.org before the link drops".as_slice() } else { b"fgtw: space: WiFi: a disconnect from the network joined, to the fleet and fgtw.org before the link drops" });
         self.log.line();
-        self.space.ahead = Some(Ahead { tok, sent: Vec::new(), ended: 0, failed: 0, pushed: false, asked_us: now_us() });
+        self.space.ahead = Some(Ahead { tok, frame: None, hold: ferros_space::wifi::Hold::default(), asked_us: now_us() });
     }
 
-    /// The push of a change held for the map (`space_wifi_ahead`), at the pass after its call: to every fleet device heard, each frame followed to its delivery, then to fgtw.org (pulled, merged, put back, inside this pass). The call is answered once every frame has ended; with no fleet device heard, at once.
+    /// The push of a change held for the map (`space_wifi_ahead`), from the pass after its call (docs/WIFI.md "A forget goes out before the link drops"; owner, 2026-12-11: "as long as my fleet has it or the bootstrap last case then that should work. Shouldn't take more than a few seconds").
+    /// - First to every fleet device heard, each frame followed to its delivery (`space_ahead_sent`): the first acknowledgement answers the call, and the other frames go on by themselves.
+    /// - fgtw.org (pulled, merged, put back, inside the pass) only when no fleet device holds it yet: none was heard, or the transport has sent every frame still out again, its first send unanswered (`Pt::resent`: a tenth of a second for a transfer, a second for a single datagram, the transport's own waits; no timer here). fgtw.org taking it answers the call.
+    /// - With neither, the call is answered when every frame has ended and fgtw.org was asked: the transport's give-up is the longest wait.
     fn space_ahead_step(&mut self) {
-        if !self.space.ahead.as_ref().is_some_and(|a| !a.pushed) {
-            return;
-        }
-        let mut sent: Vec<[u8; 32]> = Vec::new();
-        if let (Some((hp, _)), Some(sealed)) = (self.space_ready(), self.space_sealed()) {
-            if let Ok(frame) = fgtw::protocol::space_push(&hp, &sealed, self.keys.keypair(), eagle()) {
-                let hash = *blake3::hash(&frame).as_bytes();
-                self.space.fleet_digest = self.space.space.digest();
-                let t = now_us();
-                // The fleet devices heard, as `push_to_fleet` picks them.
-                let to: Vec<Addr> = self.sponsors.iter().filter(|s| t - s.heard_us < 120_000_000).map(|s| s.addr).collect();
-                for a in to {
-                    let out = self.pt.send(a, frame.clone(), now_us(), eagle());
-                    self.send_all(out);
-                    sent.push(hash);
+        let Some(a) = self.space.ahead.as_ref() else { return };
+        if a.hold.unpushed() {
+            let mut frames = 0;
+            let mut hash = None;
+            if let (Some((hp, _)), Some(sealed)) = (self.space_ready(), self.space_sealed()) {
+                if let Ok(frame) = fgtw::protocol::space_push(&hp, &sealed, self.keys.keypair(), eagle()) {
+                    hash = Some(*blake3::hash(&frame).as_bytes());
+                    self.space.fleet_digest = self.space.space.digest();
+                    let t = now_us();
+                    // The fleet devices heard, as `push_to_fleet` picks them.
+                    let to: Vec<Addr> = self.sponsors.iter().filter(|s| t - s.heard_us < 120_000_000).map(|s| s.addr).collect();
+                    for a in to {
+                        let out = self.pt.send(a, frame.clone(), now_us(), eagle());
+                        self.send_all(out);
+                        frames += 1;
+                    }
                 }
             }
+            if let Some(a) = self.space.ahead.as_mut() {
+                a.frame = hash;
+                a.hold.pushed(frames);
+            }
         }
-        if let Some(a) = self.space.ahead.as_mut() {
-            a.pushed = true;
-            a.sent = sent;
+        let Some(a) = self.space.ahead.as_ref() else { return };
+        let resent = a.frame.is_some_and(|h| self.pt.resent(&h));
+        if a.hold.org_due(resent) {
+            self.space_seed(true);
+            let took = self.space.seed_digest == self.space.space.digest();
+            if let Some(a) = self.space.ahead.as_mut() {
+                a.hold.org(took);
+            }
+        } else if a.hold.org_took().is_none() && self.space.seed_digest == self.space.space.digest() {
+            // fgtw.org took the space at a pass of its own meanwhile (a change owed, the pull every 64 s): it holds the change.
+            if let Some(a) = self.space.ahead.as_mut() {
+                a.hold.org(true);
+            }
         }
-        self.space_seed(true);
         self.space_ahead_end(0);
     }
 
-    /// A frame's delivery (Photon Transport's `Sent`, acknowledged or given up on): counted for the change held for the map, which is answered when the last one has ended.
+    /// A frame's delivery (Photon Transport's `Sent`, acknowledged or given up on): counted for the change held for the map, which is answered at the first acknowledgement.
     pub(crate) fn space_ahead_sent(&mut self, hash: &[u8; 32], ok: bool) {
         let Some(a) = self.space.ahead.as_mut() else { return };
-        if !a.sent.contains(hash) {
+        if a.frame != Some(*hash) {
             return;
         }
-        a.ended += 1;
-        a.failed += !ok as usize;
+        a.hold.sent(ok);
         self.space_ahead_end(0);
     }
 
-    /// The call held for the map answered with `r` and let go: when its push has been made and every frame of it has ended (`r` 0), or whatever its state when `r` is 1 (another call takes its place, the identity is locked): the map then tells the driver.
+    /// The call held for the map answered with `r` and let go: when the change is held somewhere else or everything was tried (`Hold::over`, `r` 0), or whatever its state when `r` is 1 (another call takes its place, the identity is locked): the map then tells the driver.
+    /// Fleet devices whose frame is still out or was given up on are handed the space again at a later pass (the digest they were last sent is forgotten), and fgtw.org's copy follows at its own pass, as any change does.
     pub(crate) fn space_ahead_end(&mut self, r: u8) {
         let Some(a) = self.space.ahead.as_ref() else { return };
-        if r == 0 && !(a.pushed && a.ended >= a.sent.len()) {
+        if r == 0 && !a.hold.over() {
             return;
         }
         let Some(a) = self.space.ahead.take() else { return };
+        let (frames, ended, failed) = a.hold.frames();
+        if a.hold.fleet_owed() {
+            self.space.fleet_digest = [0; 32];
+        }
         self.log.put(b"fgtw: space: WiFi: the change ahead of the link's drop ended in A#");
         self.log.dec((now_us() - a.asked_us) / 1000);
         self.log.put(b" ms: A#");
-        self.log.dec(a.sent.len() as u64);
+        self.log.dec(frames as u64);
         self.log.put(b" fleet device(s) sent to, A#");
-        self.log.dec(a.failed as u64);
-        self.log.put(b" given up on; fgtw.org as its own lines say");
+        self.log.dec((ended - failed) as u64);
+        self.log.put(b" acknowledged, A#");
+        self.log.dec(failed as u64);
+        self.log.put(b" given up on, A#");
+        self.log.dec((frames - ended) as u64);
+        self.log.put(b" still out; fgtw.org ");
+        self.log.put(match a.hold.org_took() {
+            None => b"not asked (a fleet device holds it)".as_slice(),
+            Some(true) => b"holds it",
+            Some(false) => b"did not take it (its own lines say why)",
+        });
         if r != 0 {
-            self.log.put(b"; let go before every frame ended");
+            self.log.put(b"; let go before it was held anywhere");
         }
         self.log.line();
         self.reply(&a.tok, &[r]);
@@ -1308,7 +1349,7 @@ impl Client {
             } else {
                 Some(self.space.last_seed_us + self.retry_us())
             }
-        } else if self.space.copy_rang || self.space.seed_owed || self.space.ahead.as_ref().is_some_and(|a| !a.pushed) {
+        } else if self.space.copy_rang || self.space.seed_owed || self.space.ahead.as_ref().is_some_and(|a| a.hold.unpushed()) {
             // A join due (the copy rang, or a copy merged in), or a person's change owed to fgtw.org: at once; else fgtw.org's pull (`SEED_US`).
             Some(0)
         } else {

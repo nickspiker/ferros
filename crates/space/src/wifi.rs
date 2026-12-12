@@ -5,10 +5,13 @@
 //! - **The fact's id** is the name's BLAKE3 keyed hash under a second key of the fleet key, so two devices that join the same network write the same fact, and the id says nothing without the fleet key.
 //! - **The nonce is derived**, never drawn: BLAKE3 keyed with a third key of the fleet key over the id and the plaintext. The same network with the same passphrase therefore seals to the same bytes on every device, which is what lets the space's merge and its baseline (fgtw::space `reconcile`) see "unchanged" as unchanged; two different plaintexts under one id get two nonces. The person key's seal draws its nonce: it is written once, where this is compared at every join.
 //! - **The plaintext** is the network's typed values flattened as the space flattens a fact's values (`fgtw::space::bytes_of`): the name `nw`, the passphrase `a` when there is one, `u0` true when it is joined only when asked. Told apart by their type markers when read back, never their places.
-//! - **A forget** is the fact's tombstone, the space's own removal: the network goes from every device's list.
+//! - **A forget** is the fact's tombstone, the space's own removal: the network goes from every device's list that has not joined it since.
+//! - **The later join or forget stands** (owner, 2026-12-11: "Timestamp of join newer? JOIN!"): every fact's stamp is the Eagle time its network was joined (or disconnected from), every tombstone's the time it was forgotten, and both the space's merge and the join of a device's list to it (`sync`) compare those. A network forgotten on one device and joined later on another stays; a forget later than the last join takes it from every list.
+//! - **Clocks**: the stamps are each device's own Eagle time, so a device whose clock is wrong writes wrong stamps. One that runs ahead wins merges it should lose until the others' time passes its stamp; one that runs behind loses merges it should win. A change the person makes on a device to the very fact that device last agreed to is stamped past that fact (`sync`), so it stands whatever the clocks; nothing else is corrected, and stamps later than this device's clock are counted for the log (`Plan::future`), never refused or pulled back.
+//! - **A temporary join** (the driver's JOIN ONCE) is in neither list, so nothing here ever sees it: it is in no fact, on this device or any other.
 //! - **A rotated fleet key** changes the three keys, so the ids too. No device keeps a replaced key, so nothing is opened and sealed again: every device that has joined a network holds it in its own list and writes its fact again under the current key at its next join. A fact sealed under another fleet key, or one this build cannot read, is never landed and never removed.
 //! - **One typed and not yet joined** is not the person's yet: it is left out until its join keys, so a mistyped passphrase never leaves the device.
-//! - **The device's own networks** (`wifi.net`, joined while nobody was attested) are every person's who attests on it (owner, 2026-12-11: "everyone that attests must have the same experience"): at each join every one of them that has joined and that the person does not hold is copied into the person's list (`take`), and is sealed from there as any network of theirs. Copied, never moved, and nothing records who took one.
+//! - **The device's own networks** (`wifi.net`, joined while nobody was attested) are every person's who attests on it (owner, 2026-12-11: "everyone that attests must have the same experience"): at each join every one of them that has joined and that the person does not hold is copied into the person's list (`take`), and is sealed from there as any network of theirs. Copied, never moved, and nothing records who took one. The other way only a passphrase goes: a device's entry takes the person's when theirs is the later (`give`), so the device joins before attest after a router's passphrase changed.
 //!
 //! Pure: the identity service (payloads/fgtw) reads and writes the list; this decides.
 
@@ -215,6 +218,10 @@ pub struct Plan {
     pub took: usize,
     /// A network of the device's list joined later than the person's forget of it and was left there: the caller joins again, and that join takes it.
     pub again: bool,
+    /// Entries of the device's list that took the person's newer passphrase (`give`).
+    pub gave: usize,
+    /// Facts and tombstones of the person's networks stamped later than this device's clock (`now`): taken as written, counted so the caller can say so. A sibling's clock runs ahead, or this one's behind.
+    pub future: usize,
 }
 
 /// When the person last had this network with this passphrase and mark, as far as this device knows: the later of when this device joined it from their list and, when the space holds exactly it, the fact's stamp (when a sibling joined it). None: typed here and not joined yet.
@@ -254,17 +261,40 @@ fn take(space: &Space, kind: &[u8; 32], keys: &Keys, person: &mut Vec<Kept>, dev
     took
 }
 
+/// The device's entries that take the person's newer passphrase (docs/WIFI.md "The device's copy takes the newer passphrase"; owner, 2026-12-11): how many did.
+/// - A network both lists keep with two passphrases, the person's held later (`held_since`) than the device last joined with its own: the device's entry takes the person's passphrase, so the device joins it before anyone attests after the router's passphrase changed.
+/// - The device's entry keeps its own time joined and its own mark: neither is the person's.
+/// - Never for a passphrase the person typed whose join has not keyed (no time yet), and never for a device's entry that has not joined (its join is under way): nothing is decided at this join.
+fn give(space: &Space, kind: &[u8; 32], keys: &Keys, person: &[Kept], device: &mut [Kept]) -> usize {
+    let mut gave = 0;
+    for d in device.iter_mut() {
+        let Some(t) = d.joined else { continue };
+        let Some(p) = person.iter().find(|p| p.name == d.name) else { continue };
+        if p.pass != d.pass && held_since(space, kind, keys, p).is_some_and(|theirs| theirs > t) {
+            d.pass.fill(0);
+            d.pass = p.pass.clone();
+            gave += 1;
+        }
+    }
+    gave
+}
+
 /// One join of this device's list of the person's networks (`local`, its `wifi.cred` as read) to the space.
-/// - A network of the list that has joined here is the person's: written into the space when it has none for it or the list's moved since they last agreed, stamped past the fact it replaces.
-/// - One never joined here is the person's only when it agrees with the space or with what the list last agreed to (it came from the space); else it was typed here and waits for its join.
-/// - A live fact the list lacks is written into it (never joined here, the mark as the origin has it); a tombstone takes the network out of the list; a network the list lost since it last agreed is forgotten in the space.
-/// - First the device's own list (`device`, its `wifi.net` as read; empty when it could not be) is copied from (`take`), so a network joined before anyone attested is the person's from this join on. A network the join then lets go (the person forgot it on a sibling) goes from the device's list too when the device has not joined it since that forget; one joined since stays, and the caller's next join takes it (`Plan::again`).
+/// Every join and every forget has its Eagle time, and the later one stands (owner, 2026-12-11: "Timestamp of join newer? JOIN!"): a fact's stamp is when its network was joined (this device's time joined, from its list), a tombstone's when it was forgotten, a mark's when the person disconnected.
+/// - A network of the list that the space has no entry for is written into it when it has joined here, stamped when it joined; one never joined here that the list last agreed to (it came from the space, and a copy of the space lost it) is put back, stamped now; one typed here and not joined waits for its join.
+/// - One the space holds as the list does: nothing moves, whatever the times.
+/// - One the space holds otherwise (another passphrase, or the mark), by who moved since they last agreed (`Baseline::agrees`):
+///   - only the list (the person typed a passphrase that joined, disconnected, or connected again, on this device): the list's goes into the space, stamped when it joined (a disconnect: now) and past the fact it replaces;
+///   - only the space (a sibling's change): the space's is written into the list, unless this device joined the network later than that change, when the list's stands and goes into the space stamped when it joined;
+///   - both, or a list never joined to the space before (a fresh device, a network copied from the device's own list): the later stands, the list's time joined (a disconnect: now) against the fact's stamp.
+/// - One the space holds a tombstone for: it stays, and is written into the space again stamped when it joined, when this device joined it later than the forget; else it goes from the list. So a join with the same passphrase after a forget made elsewhere stands (until 2026-12-11 it was let go: values were compared where both had agreed, never times).
+/// - A live fact the list lacks is written into it (never joined here, the mark as the origin has it), or is forgotten in the space when the list lost it since it last agreed (`reconcile`, which is handed a list that already agrees for every network it holds, and so records what was agreed and decides nothing else).
+/// - First the device's own list (`device`, its `wifi.net` as read; empty when it could not be) is copied from (`take`), so a network joined before anyone attested is the person's from this join on. A network the join then lets go (the person forgot it on a sibling) goes from the device's list too when the device has not joined it since that forget; one joined since stays, and the caller's next join takes it (`Plan::again`). Last, a device's entry takes the person's newer passphrase (`give`).
 /// `key` is the person's kind key, `keys` the fleet key's (`Keys::new`), `me` this device's key, `now` the Eagle time.
 pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &[Kept], device: &[Kept], me: &[u8; 32], now: i64) -> Plan {
     let kind = kinds::WIFI_NETWORK.id(key);
-    let mut mine = local.to_vec();
-    let took = take(space, &kind, keys, &mut mine, device);
-    let local = &mine[..];
+    let mut nets = local.to_vec();
+    let took = take(space, &kind, keys, &mut nets, device);
     let mut dev = device.to_vec();
     let (mut dev_changed, mut again) = (false, false);
     let what = alloc::string::String::from(kinds::WIFI_NETWORK.what);
@@ -276,37 +306,113 @@ pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &
         }
     }
     let unread = out.len();
+    let future = space.entries().iter().filter(|e| e.kind == kind && e.updated > now).count();
+    let (mut s, mut b) = (space.clone(), base.clone());
+    let (mut landed, mut let_go) = (0, 0);
+    // The networks let go from the list, by name and id, for the device's own entries below.
+    let mut gone: Vec<(Vec<u8>, Vec<VsfType>)> = Vec::new();
     let mut facts: Vec<Fact> = Vec::new();
-    for (i, k) in local.iter().enumerate() {
+    let mut i = 0;
+    while i < nets.len() {
+        let k = &nets[i];
         // WHY: a list never keeps a name twice (`network::keep`); one that did would make two facts of one id, so only the first is read.
-        if local[..i].iter().any(|b| b.name == k.name) {
+        if nets[..i].iter().any(|b| b.name == k.name) {
+            i += 1;
             continue;
         }
         let id = fact_id(keys, &k.name);
-        let Some(value) = seal(keys, &Net::of(k)) else { continue };
+        let Some(value) = seal(keys, &Net::of(k)) else {
+            i += 1;
+            continue;
+        };
         if out.contains(&id) {
+            i += 1;
             continue;
         }
-        let in_space = space.get(&kind, &id).is_some_and(|e| !e.gone && bytes_of(&e.value) == bytes_of(&value));
-        if k.joined.is_some() || in_space || base.agrees(&kind, &id, &value) {
-            // Its own stamp is when this device last joined it: a network joined again after its forget is later than the tombstone and stands, and one the list still held from before the forget goes.
-            facts.push(Fact { kind, what: what.clone(), id, value, stamp: k.joined });
-        } else {
-            // Typed here and not joined yet: neither sent nor written over until its join keys or fails.
-            out.push(id);
+        // Whether the list holds this network as it did when it last agreed with the space: it has not moved here since.
+        let list_same = base.agrees(&kind, &id, &value);
+        // What stands for this network: the list's, written into the space at this stamp; the space's, written into the list; nothing of either yet (typed, its join not keyed); or the network let go.
+        enum Stands {
+            Agreed,
+            List(i64),
+            Space(Net),
+            Waits,
+            Forgotten,
         }
+        let stands = match s.get(&kind, &id) {
+            None => match k.joined {
+                Some(t) => Stands::List(t),
+                None if list_same => Stands::List(now),
+                None => Stands::Waits,
+            },
+            Some(e) if !e.gone && bytes_of(&e.value) == bytes_of(&value) => Stands::Agreed,
+            Some(e) if !e.gone => {
+                // Whether the space holds this network as the list did when they last agreed: no sibling has moved it since.
+                let space_same = base.agrees(&kind, &id, &e.value);
+                // When the list's came to be as it is: a network marked "joined only when asked" was disconnected from after it joined, at a time the list does not keep, so no later than now; any other, when it joined.
+                let moved_at = |t: i64| if k.manual { now } else { t };
+                let list = match k.joined {
+                    None => None,
+                    // A change made here to the very fact this device last agreed to: stamped past it.
+                    // WHY the step: the person made this change with that fact in front of them, so it is the later of the two whatever the clocks say; a sibling whose clock runs ahead wrote the fact, and a stamp not past it would lose the merge (`Entry::wins_over` takes the later stamp) and undo the change at the next join. PROOF: `a_change_made_here_wins_over_a_fact_stamped_ahead` joins at 200 over a fact stamped 2^50, and the passphrase reaches the sibling only because its stamp is 2^50 + 1. A Lamport step, as `reconcile` and `ahead` make; with honest clocks the stamp is the event's own time and the step never runs.
+                    Some(t) if space_same => Some(if moved_at(t) > e.updated { moved_at(t) } else { e.updated + 1 }),
+                    // A sibling's change, the list as it was: this device's join stands only when it is later than that change (a mark is no join).
+                    Some(t) if list_same => (!k.manual && t > e.updated).then_some(t),
+                    // Both moved, or never joined to the space before: the later stands.
+                    Some(t) => (moved_at(t) > e.updated).then_some(moved_at(t)),
+                };
+                match (list, open(keys, &e.id, &e.value)) {
+                    (Some(stamp), _) => Stands::List(stamp),
+                    (None, _) if k.joined.is_none() && !list_same => Stands::Waits,
+                    (None, Read::Net(n)) => Stands::Space(n),
+                    // Every live fact left in the join opened above.
+                    (None, _) => Stands::Waits,
+                }
+            }
+            // A tombstone: the forget against this device's last join of the network.
+            Some(e) => match k.joined {
+                Some(t) if t > e.updated => Stands::List(t),
+                None if !list_same => Stands::Waits,
+                _ => Stands::Forgotten,
+            },
+        };
+        match stands {
+            Stands::Agreed => facts.push(Fact { kind, what: what.clone(), id, value, stamp: None }),
+            Stands::List(stamp) => {
+                s.put(kinds::WIFI_NETWORK.entry(key, id.clone(), value.clone(), stamp, *me, false));
+                facts.push(Fact { kind, what: what.clone(), id, value, stamp: None });
+            }
+            Stands::Space(n) => {
+                // The passphrase and the mark as the space has them; when this device last joined it stays its own.
+                let k = &mut nets[i];
+                k.pass.fill(0);
+                k.pass = n.pass.clone();
+                k.manual = n.manual;
+                landed += 1;
+                if let Some(value) = seal(keys, &n) {
+                    facts.push(Fact { kind, what: what.clone(), id, value, stamp: None });
+                }
+            }
+            // Typed here and not joined yet: neither sent nor written over until its join keys or fails.
+            Stands::Waits => out.push(id),
+            Stands::Forgotten => {
+                let mut k = nets.remove(i);
+                k.pass.fill(0);
+                gone.push((k.name.clone(), id));
+                let_go += 1;
+                continue;
+            }
+        }
+        i += 1;
     }
-    let (mut s, mut b) = (space.clone(), base.clone());
+    // Every network of the list now agrees with the space or is left out: what is left for `reconcile` is the facts the list lacks (written into it, or forgotten here) and the record of what was agreed.
     let writes = reconcile(&mut s, &mut b, &facts, |k, id| *k == kind && !out.iter().any(|o| o[..] == *id), *me, now);
-    let mut nets = local.to_vec();
-    let (mut landed, mut let_go) = (0, 0);
     for w in writes {
         match w {
             Write::Set { id, value, .. } => {
                 // Every fact left in the join opened above; one that does not here is left as it is.
                 let Read::Net(n) = open(keys, &id, &value) else { continue };
                 match nets.iter_mut().find(|k| k.name == n.name) {
-                    // Here already: the passphrase and the mark as the space has them; when this device last joined it stays its own.
                     Some(k) => {
                         k.pass.fill(0);
                         k.pass = n.pass.clone();
@@ -318,24 +424,29 @@ pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &
             }
             Write::Remove { id, .. } => {
                 if let Some(i) = nets.iter().position(|k| fact_id(keys, &k.name) == id) {
-                    let mut gone = nets.remove(i);
-                    gone.pass.fill(0);
+                    let mut k = nets.remove(i);
+                    k.pass.fill(0);
+                    gone.push((k.name.clone(), id));
                     let_go += 1;
-                    // The device's own entry for a network the person forgot: let go too when the device has not joined it since the forget (else it would join it before the next attest and hand it back), left when it has (typed again at the attest screen after the forget: the next join takes it, later than the tombstone).
-                    let forgot = s.get(&kind, &id).filter(|e| e.gone).map(|e| e.updated);
-                    if let (Some(j), Some(forgot)) = (dev.iter().position(|k| k.name == gone.name), forgot) {
-                        if dev[j].joined.is_some_and(|t| t > forgot) {
-                            again = true;
-                        } else if dev[j].joined.is_some() {
-                            let mut out = dev.remove(j);
-                            out.pass.fill(0);
-                            dev_changed = true;
-                        }
-                    }
                 }
             }
         }
     }
+    // The device's own entry for a network the person forgot: let go too when the device has not joined it since the forget (else it would join it before the next attest and hand it back), left when it has (typed again at the attest screen after the forget: the next join takes it, later than the tombstone).
+    for (name, id) in &gone {
+        let forgot = s.get(&kind, id).filter(|e| e.gone).map(|e| e.updated);
+        if let (Some(j), Some(forgot)) = (dev.iter().position(|k| k.name == *name), forgot) {
+            if dev[j].joined.is_some_and(|t| t > forgot) {
+                again = true;
+            } else if dev[j].joined.is_some() {
+                let mut k = dev.remove(j);
+                k.pass.fill(0);
+                dev_changed = true;
+            }
+        }
+    }
+    let gave = give(&s, &kind, keys, &nets, &mut dev);
+    dev_changed |= gave > 0;
     let (mut sent, mut forgotten) = (0, 0);
     for e in s.entries().iter().filter(|e| e.kind == kind) {
         if space.get(&kind, &e.id) != Some(e) {
@@ -353,8 +464,7 @@ pub fn sync(space: &Space, key: &KindKey, keys: &Keys, base: &Baseline, local: &
     if !dev_changed {
         wipe(&mut dev);
     }
-    wipe(&mut mine);
-    Plan { space: s, base: b, nets: changed.then_some(nets), space_changed: sent > 0 || forgotten > 0, landed, let_go, sent, forgotten, unread, device: dev_changed.then_some(dev), took, again }
+    Plan { space: s, base: b, nets: changed.then_some(nets), space_changed: sent > 0 || forgotten > 0, landed, let_go, sent, forgotten, unread, device: dev_changed.then_some(dev), took, again, gave, future }
 }
 
 /// A forget of the network joined now, or a Disconnect from it, written into the space before the driver acts on it (docs/WIFI.md "A forget goes out before the link drops"; owner, 2026-12-11: "forget network needs to get broadcasted to the fleet bedfore disconnect"), so it can go to the fleet and fgtw.org over the link that is about to drop. The space with it, or None when there is nothing to send first: the space keeps no live fact of the network (never sealed, or forgotten already), the list does not keep it (a Disconnect needs its passphrase to seal the mark), or the mark is there already.
@@ -381,6 +491,75 @@ pub fn ahead(space: &Space, key: &KindKey, keys: &Keys, local: &[Kept], name: &[
     let mut s = space.clone();
     s.put(kinds::WIFI_NETWORK.entry(key, id, value, stamp, *me, forget));
     Some(s)
+}
+
+/// A forget of the network joined now, or a Disconnect from it, on its way out while the link is held for it (docs/WIFI.md "A forget goes out before the link drops"; owner, 2026-12-11: "as long as my fleet has it or the bootstrap last case then that should work"): what has been tried and how it ended. The identity service (payloads/fgtw `space_ahead_step`) does the sending and tells this; this decides when the link may drop.
+/// - The link may drop (`over`) as soon as the change is held somewhere else: one fleet device acknowledged its frame, or fgtw.org took the space.
+/// - fgtw.org is asked (`org_due`) when no fleet device was heard, or when none acknowledged the first send of its frame (the transport sent every frame still out again, or gave every one up).
+/// - With nobody holding it, the hold ends when everything has been tried: every frame ended and fgtw.org asked.
+#[derive(Default)]
+pub struct Hold {
+    /// The frames were handed to the transport, one a fleet device heard.
+    pushed: bool,
+    frames: usize,
+    /// Frames that ended, acknowledged or given up on.
+    ended: usize,
+    /// Frames the transport gave up on.
+    failed: usize,
+    /// A fleet device acknowledged its frame.
+    acked: bool,
+    /// fgtw.org: None not asked yet, Some(whether it took the space).
+    org: Option<bool>,
+}
+
+impl Hold {
+    /// The frames were handed to the transport: `frames` of them, one a fleet device heard.
+    pub fn pushed(&mut self, frames: usize) {
+        self.pushed = true;
+        self.frames = frames;
+    }
+
+    /// One of the frames ended: acknowledged (`ok`), or given up on by the transport.
+    pub fn sent(&mut self, ok: bool) {
+        self.ended += 1;
+        self.acked |= ok;
+        self.failed += !ok as usize;
+    }
+
+    /// fgtw.org was asked: whether it took the space.
+    pub fn org(&mut self, took: bool) {
+        self.org = Some(took);
+    }
+
+    /// Whether the frames are still to be handed to the transport.
+    pub fn unpushed(&self) -> bool {
+        !self.pushed
+    }
+
+    /// Whether fgtw.org is to be asked now. `resent`: the transport has sent every frame still out again at least once, its first send unanswered for the transport's own first wait.
+    pub fn org_due(&self, resent: bool) -> bool {
+        self.pushed && !self.acked && self.org.is_none() && (self.ended >= self.frames || resent)
+    }
+
+    /// Whether the link may drop.
+    pub fn over(&self) -> bool {
+        self.acked || self.org == Some(true) || (self.pushed && self.ended >= self.frames && self.org.is_some())
+    }
+
+    /// Whether a fleet device is still owed the change when the hold is over: its frame still out, or given up on. The caller hands the space to the fleet devices heard again at a later pass.
+    pub fn fleet_owed(&self) -> bool {
+        self.ended < self.frames || self.failed > 0
+    }
+
+    /// How many frames went out, how many of those ended, and how many of those were given up on.
+    pub fn frames(&self) -> (usize, usize, usize) {
+        (self.frames, self.ended, self.failed)
+    }
+
+    /// What fgtw.org said: None not asked, Some(whether it took the space).
+    pub fn org_took(&self) -> Option<bool> {
+        self.org
+    }
 }
 
 #[cfg(test)]
@@ -764,11 +943,12 @@ mod tests {
         let mut pro = Device::default();
         pro.list = vec![kept("pangolin", "a made-up passphrase", Some(100))];
         pro.join(&PRO, &FK, 110);
-        // The device's joined earlier: the person's stands, nothing is written.
+        // The device's joined earlier: the person's stands, nothing of theirs is written, and the device's entry takes their passphrase (`give`).
         pro.net = vec![kept("pangolin", "b made-up passphrase", Some(90))];
         let p = pro.join(&PRO, &FK, 120);
-        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed);
+        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed && p.gave == 1);
         assert_eq!(pro.has("pangolin").unwrap().pass, b"a made-up passphrase");
+        assert_eq!(pro.net, vec![kept("pangolin", "a made-up passphrase", Some(90))]);
         // The device's joined later (typed again on the attest screen): it stands, with its time, and goes into the space.
         pro.net = vec![kept("pangolin", "b made-up passphrase", Some(200))];
         let p = pro.join(&PRO, &FK, 210);
@@ -786,14 +966,15 @@ mod tests {
         akita.list = vec![kept("pangolin", "c made-up passphrase", Some(400))];
         assert!(akita.join(&AKITA, &FK, 410).sent == 1);
         pro.take(&akita);
-        // The device's (joined at 300, before the sibling's 400) does not write over it.
+        // The device's (joined at 300, before the sibling's 400) does not write over it, and takes it.
         let p = pro.join(&PRO, &FK, 420);
-        assert!(p.landed == 1 && p.took == 0 && !p.space_changed);
+        assert!(p.landed == 1 && p.took == 0 && !p.space_changed && p.gave == 1);
         assert_eq!(pro.has("pangolin").unwrap().pass, b"c made-up passphrase");
+        assert_eq!(pro.net, vec![kept("pangolin", "c made-up passphrase", Some(300))]);
         let p = pro.join(&PRO, &FK, 430);
-        assert!(p.took == 0 && p.nets.is_none() && !p.space_changed);
-        // The device joins with its own after that: later than the sibling's, so it stands and reaches the sibling.
-        pro.net[0].joined = Some(1 << 40);
+        assert!(p.took == 0 && p.gave == 0 && p.nets.is_none() && p.device.is_none() && !p.space_changed);
+        // The second passphrase typed again on the attest screen and joined after that: later than the sibling's, so it stands and reaches the sibling.
+        pro.net = vec![kept("pangolin", "b made-up passphrase", Some(1 << 40))];
         let p = pro.join(&PRO, &FK, (1 << 40) + 1);
         assert!(p.took == 1 && p.sent == 1);
         akita.take(&pro);
@@ -935,6 +1116,274 @@ mod tests {
         akita.take(&pro);
         let p = akita.join(&AKITA, &FK, (1 << 40) + 1);
         assert!(p.let_go == 1 && akita.has("pangolin").is_none() && akita.has("work").is_some());
+    }
+
+    #[test]
+    fn the_devices_copy_takes_the_newer_passphrase() {
+        // The network was joined before anyone attested, and the person took it: both lists hold it with one passphrase.
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.net = vec![Kept { manual: true, ..kept("pangolin", "a made-up passphrase", Some(50)) }];
+        assert!(pro.join(&PRO, &FK, 100).took == 1);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 110);
+        // The router's passphrase changed and the person typed the new one on their other device, where it joined at 500.
+        akita.list = vec![kept("pangolin", "b made-up passphrase", Some(500))];
+        assert!(akita.join(&AKITA, &FK, 510).sent == 1);
+        pro.take(&akita);
+        // This device's join: the person's list takes it from the space, and the device's own entry takes it from theirs, keeping its own time joined and its own mark, so the device joins before the next attest.
+        let p = pro.join(&PRO, &FK, 600);
+        assert!(p.landed == 1 && p.gave == 1 && p.took == 0 && !p.space_changed);
+        assert_eq!(pro.net, vec![Kept { manual: true, ..kept("pangolin", "b made-up passphrase", Some(50)) }]);
+        // And again: nothing moves, and nothing is copied back.
+        let p = pro.join(&PRO, &FK, 610);
+        assert!(p.gave == 0 && p.took == 0 && p.nets.is_none() && p.device.is_none() && !p.space_changed);
+        // A passphrase the person typed here that has not joined (no time) never reaches the device's entry.
+        pro.list = vec![kept("pangolin", "c mistyped passphrase", None)];
+        let p = pro.join(&PRO, &FK, 620);
+        assert!(p.gave == 0 && p.device.is_none() && !p.space_changed);
+        // It joined: the person's is the later, and the device's entry takes it.
+        pro.list = vec![kept("pangolin", "c made-up passphrase", Some(700))];
+        let p = pro.join(&PRO, &FK, 710);
+        assert!(p.gave == 1 && p.sent == 1);
+        assert_eq!(pro.net[0].pass, b"c made-up passphrase");
+        // A device's entry whose join is under way (no time) is left as it is, and one the device joined later than the person's is the one that stands (`take`), never written over.
+        pro.net = vec![kept("pangolin", "d made-up passphrase", None)];
+        let p = pro.join(&PRO, &FK, 720);
+        assert!(p.gave == 0 && p.took == 0 && p.device.is_none());
+        pro.net[0].joined = Some(800);
+        let p = pro.join(&PRO, &FK, 810);
+        assert!(p.took == 1 && p.gave == 0 && p.device.is_none());
+        assert_eq!(pro.has("pangolin").unwrap().pass, b"d made-up passphrase");
+        // A network only the person keeps is never written into the device's list.
+        pro.list.push(kept("work", "another made-up one", Some(900)));
+        let p = pro.join(&PRO, &FK, 910);
+        assert!(p.device.is_none() && pro.net.len() == 1);
+    }
+
+    #[test]
+    fn a_forget_then_a_later_join_stays() {
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(100))];
+        pro.join(&PRO, &FK, 110);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 120);
+        // Forgotten on the first device at 300; the second, which has not heard, joins it by itself at 400 with the passphrase both agreed to.
+        pro.list.clear();
+        assert!(pro.join(&PRO, &FK, 300).forgotten == 1);
+        akita.list[0].joined = Some(400);
+        assert!(!akita.join(&AKITA, &FK, 410).space_changed, "a join of a network the space holds alike is not published");
+        // The forget arrives: the join is the later, so the network stays and its fact is live again, stamped when it joined.
+        akita.take(&pro);
+        let p = akita.join(&AKITA, &FK, 420);
+        assert!(p.let_go == 0 && p.sent == 1 && p.nets.is_none());
+        assert_eq!(akita.has("pangolin"), Some(&kept("pangolin", "a made-up passphrase", Some(400))));
+        let (keys, kk) = (Keys::new(&FK, &HP), kind_key(&FK));
+        let e = akita.space.get(&kinds::WIFI_NETWORK.id(&kk), &fact_id(&keys, b"pangolin")).unwrap();
+        assert!(!e.gone && e.updated == 400);
+        // And is the first device's again.
+        pro.take(&akita);
+        assert!(pro.join(&PRO, &FK, 430).landed == 1);
+        assert!(pro.has("pangolin").is_some());
+        for (d, me) in [(&mut pro, &PRO), (&mut akita, &AKITA)] {
+            let p = d.join(me, &FK, 440);
+            assert!(p.nets.is_none() && !p.space_changed);
+        }
+    }
+
+    #[test]
+    fn a_join_then_a_later_forget_goes() {
+        let (mut pro, mut akita, mut third) = (Device::default(), Device::default(), Device::default());
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(100))];
+        pro.join(&PRO, &FK, 110);
+        for d in [&mut akita, &mut third] {
+            d.take(&pro);
+            d.join(&AKITA, &FK, 120);
+        }
+        // The second joins it at 200 and the third at 250; the first forgets it at 300, later than both.
+        akita.list[0].joined = Some(200);
+        third.list[0].joined = Some(250);
+        pro.list.clear();
+        assert!(pro.join(&PRO, &FK, 300).forgotten == 1);
+        for (d, me) in [(&mut akita, &AKITA), (&mut third, &THIRD)] {
+            d.take(&pro);
+            let p = d.join(me, &FK, 310);
+            assert!(p.let_go == 1 && !p.space_changed && d.list.is_empty());
+        }
+        // The tombstone carries the forget's time.
+        let (keys, kk) = (Keys::new(&FK, &HP), kind_key(&FK));
+        let e = pro.space.get(&kinds::WIFI_NETWORK.id(&kk), &fact_id(&keys, b"pangolin")).unwrap();
+        assert!(e.gone && e.updated == 300);
+        // A device that never joined its copy to the space, with the network in its list from before the forget: let go there too.
+        let mut fresh = Device::default();
+        fresh.list = vec![kept("pangolin", "a made-up passphrase", Some(150))];
+        fresh.take(&pro);
+        let p = fresh.join(&THIRD, &FK, 320);
+        assert!(p.let_go == 1 && !p.space_changed && fresh.list.is_empty());
+    }
+
+    #[test]
+    fn the_same_passphrase_joined_again_after_a_forget_stays() {
+        // The edge of before 2026-12-11: both devices had agreed on the network, one forgot it, and the other typed the same passphrase again and joined after that, before it heard of the forget. Its list held the value it had agreed to, so the forget was taken and the join lost.
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(100))];
+        pro.join(&PRO, &FK, 110);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 120);
+        akita.list.clear();
+        assert!(akita.join(&AKITA, &FK, 300).forgotten == 1);
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(400))];
+        pro.take(&akita);
+        let p = pro.join(&PRO, &FK, 410);
+        assert!(p.let_go == 0 && p.sent == 1);
+        assert!(pro.has("pangolin").is_some());
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, 420).landed == 1);
+        // The same on the device that forgot it: typed again there with the same passphrase and joined.
+        akita.list.clear();
+        assert!(akita.join(&AKITA, &FK, 500).forgotten == 1);
+        akita.list = vec![kept("pangolin", "a made-up passphrase", Some(600))];
+        assert!(akita.join(&AKITA, &FK, 610).sent == 1);
+        pro.take(&akita);
+        let p = pro.join(&PRO, &FK, 620);
+        assert!(p.nets.is_none() && pro.has("pangolin").is_some(), "the first device held it all along, joined before the forget, and the later join keeps it there");
+    }
+
+    #[test]
+    fn two_passphrases_joined_apart_the_later_join_stands() {
+        // Neither device has heard the other: each typed its own passphrase for the network and joined.
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.list = vec![kept("pangolin", "a made-up passphrase", Some(100))];
+        pro.join(&PRO, &FK, 110);
+        akita.list = vec![kept("pangolin", "b made-up passphrase", Some(200))];
+        akita.join(&AKITA, &FK, 210);
+        // Whichever copy arrives first, both end with the one that joined later.
+        pro.take(&akita);
+        let p = pro.join(&PRO, &FK, 300);
+        assert!(p.landed == 1 && !p.space_changed);
+        akita.take(&pro);
+        let p = akita.join(&AKITA, &FK, 310);
+        assert!(p.nets.is_none() && !p.space_changed);
+        assert_eq!(pro.has("pangolin").unwrap().pass, b"b made-up passphrase");
+        assert_eq!(akita.has("pangolin").unwrap().pass, b"b made-up passphrase");
+        // A sibling disconnects at 400; a device that joined the network by itself at 500, before it heard, keeps it joined by itself, and the mark goes from the sibling too.
+        akita.list[0].manual = true;
+        assert!(akita.join(&AKITA, &FK, 400).sent == 1);
+        pro.list[0].joined = Some(500);
+        pro.take(&akita);
+        let p = pro.join(&PRO, &FK, 510);
+        assert!(p.sent == 1 && p.nets.is_none() && !pro.list[0].manual);
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, 520).landed == 1 && !akita.list[0].manual);
+        // A disconnect later than every join stays on both.
+        akita.list[0].manual = true;
+        assert!(akita.join(&AKITA, &FK, 600).sent == 1);
+        pro.take(&akita);
+        assert!(pro.join(&PRO, &FK, 610).landed == 1 && pro.list[0].manual);
+    }
+
+    #[test]
+    fn a_change_made_here_wins_over_a_fact_stamped_ahead() {
+        // A sibling whose clock runs far ahead joined the network: its fact is stamped in this device's future, and is counted.
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        akita.list = vec![kept("pangolin", "a made-up passphrase", Some(1 << 50))];
+        akita.join(&AKITA, &FK, (1 << 50) + 1);
+        pro.take(&akita);
+        let p = pro.join(&PRO, &FK, 100);
+        assert!(p.landed == 1 && p.future == 1);
+        // The person changes its passphrase on this device and joins at 200, with that fact in front of them: stamped past it, it stands on both.
+        pro.list = vec![kept("pangolin", "b made-up passphrase", Some(200))];
+        let p = pro.join(&PRO, &FK, 210);
+        assert!(p.sent == 1 && p.nets.is_none());
+        let (keys, kk) = (Keys::new(&FK, &HP), kind_key(&FK));
+        assert_eq!(pro.space.get(&kinds::WIFI_NETWORK.id(&kk), &fact_id(&keys, b"pangolin")).unwrap().updated, (1 << 50) + 1);
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, (1 << 50) + 5).landed == 1);
+        assert_eq!(akita.has("pangolin").unwrap().pass, b"b made-up passphrase");
+        // A forget here is stamped past it too, and stands.
+        pro.list.clear();
+        assert!(pro.join(&PRO, &FK, 300).forgotten == 1);
+        akita.take(&pro);
+        assert!(akita.join(&AKITA, &FK, (1 << 50) + 6).let_go == 1);
+        // What a stamp from the future costs, as built: the network joined again here at 400 is earlier than that tombstone by the stamps, and is let go at the next join of the space.
+        pro.list = vec![kept("pangolin", "b made-up passphrase", Some(400))];
+        let p = pro.join(&PRO, &FK, 410);
+        assert!(p.let_go == 1 && p.future == 1 && pro.list.is_empty());
+    }
+
+    #[test]
+    fn a_temporary_join_leaves_the_lists_and_the_space_untouched() {
+        // The device as it stands: one network of the person's, one of the device's own, both in the space; a sibling in step.
+        let (mut pro, mut akita) = (Device::default(), Device::default());
+        pro.list = vec![kept("home", "a made-up passphrase", Some(50))];
+        pro.net = vec![kept("lobby", "", Some(60))];
+        pro.join(&PRO, &FK, 100);
+        akita.take(&pro);
+        akita.join(&AKITA, &FK, 110);
+        let doc = |nets: &[Kept]| network::build_list(nets, 0).unwrap();
+        let before = (doc(&pro.list), doc(&pro.net), pro.space.to_doc(0).unwrap(), akita.space.to_doc(0).unwrap(), doc(&akita.list));
+        // A temporary join (the driver's JOIN ONCE): the network and its passphrase are in the driver's memory alone, which this models as a value no list is given. The driver writes neither list at the hand-in, at the join, at the disconnect.
+        let ram = kept("pangolin", "a made-up passphrase", Some(200));
+        // The identity service is rung as at any join, and joins the lists to the space: before the association, during it and after it, here and on the sibling.
+        for now in [210, 220, 230] {
+            let p = pro.join(&PRO, &FK, now);
+            assert!(p.nets.is_none() && p.device.is_none() && !p.space_changed && p.took == 0 && p.gave == 0 && p.sent == 0);
+            akita.take(&pro);
+            let p = akita.join(&AKITA, &FK, now + 1);
+            assert!(p.nets.is_none() && !p.space_changed && p.landed == 0);
+        }
+        // All three stores on this device, and the sibling's two, are byte for byte what they were, and none of them holds the network's name.
+        let after = (doc(&pro.list), doc(&pro.net), pro.space.to_doc(0).unwrap(), akita.space.to_doc(0).unwrap(), doc(&akita.list));
+        assert!(before == after);
+        for d in [&after.0, &after.1, &after.2, &after.3, &after.4] {
+            assert!(!holds(d, &ram.name));
+        }
+        let (keys, kk) = (Keys::new(&FK, &HP), kind_key(&FK));
+        assert!(pro.space.get(&kinds::WIFI_NETWORK.id(&kk), &fact_id(&keys, &ram.name)).is_none());
+        // The same network joined to remember, for contrast: it is in the person's list with its time, and the next join seals it.
+        pro.list.push(ram.clone());
+        assert!(pro.join(&PRO, &FK, 300).sent == 1);
+    }
+
+    #[test]
+    fn the_link_drops_on_the_first_acknowledgement() {
+        // Three fleet devices heard: the first acknowledgement ends the hold, with the other two frames still out and fgtw.org never asked.
+        let mut h = Hold::default();
+        assert!(!h.over() && !h.org_due(false));
+        h.pushed(3);
+        assert!(!h.over() && !h.org_due(false), "frames out, none sent again yet: fgtw.org is not asked");
+        h.sent(true);
+        assert!(h.over() && h.fleet_owed() && !h.org_due(true));
+        // No fleet device acknowledges its first send: fgtw.org is asked, and its taking the space ends the hold.
+        let mut h = Hold::default();
+        h.pushed(2);
+        assert!(h.org_due(true));
+        h.org(true);
+        assert!(h.over() && h.fleet_owed() && !h.org_due(true));
+        // fgtw.org did not take it: the hold goes on for the fleet's frames, and an acknowledgement after that ends it.
+        let mut h = Hold::default();
+        h.pushed(2);
+        h.org(false);
+        assert!(!h.over() && !h.org_due(true));
+        h.sent(false);
+        assert!(!h.over());
+        h.sent(true);
+        assert!(h.over() && h.fleet_owed() && h.frames() == (2, 2, 1));
+        // Nobody holds it: every frame given up on and fgtw.org not reached. The hold ends then, the transport's give-up the longest wait.
+        let mut h = Hold::default();
+        h.pushed(2);
+        h.sent(false);
+        h.sent(false);
+        assert!(!h.over() && h.org_due(false), "every frame given up on before any was sent again: fgtw.org is asked");
+        h.org(false);
+        assert!(h.over() && h.fleet_owed() && h.org_took() == Some(false));
+        // No fleet device heard: fgtw.org at once, and its answer either way ends the hold.
+        for took in [true, false] {
+            let mut h = Hold::default();
+            h.pushed(0);
+            assert!(h.org_due(false) && !h.over());
+            h.org(took);
+            assert!(h.over() && !h.fleet_owed() && h.org_took() == Some(took));
+        }
     }
 
     #[test]
