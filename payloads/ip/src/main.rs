@@ -70,8 +70,17 @@ const S_WLAN: u64 = 1;
 const S_UDP: u64 = 2;
 const S_ENTROPY: u64 = 3;
 const S_RMNET: u64 = 4;
-/// The hop limit of everything this stack originates, IPv4 TTL and IPv6 hop limit alike, on WiFi and cellular: 63, not the usual 64 (owner, 2026-10-19; for all, 2026-10-31), as the husky Android kernel is built (IPDEFTTL, IPV6_DEFAULT_HOPLIMIT). One place, so a revert is one line. Not for what a protocol fixes: neighbour discovery's 255 (RFC 4861) and the 1 of IGMP and MLD reports.
-const HOP: u8 = 63;
+/// The hop limit of what this stack originates, IPv4 TTL and IPv6 hop limit alike, by the link it leaves on (owner, 2026-12-12: "ferros goes to 64 for WAN traffic and 65TTL for LAN traffic").
+/// On the cellular call the device is on the WAN itself: 64, the usual value.
+/// On WiFi it is one router behind the WAN: 65, so the packet is 64 where it leaves the router.
+/// The 63 everywhere of 2026-10-19 and 2026-10-31 is ended, with the Android kernel's 63 (owner: "that experiment is now officially fucked").
+/// Not for what a protocol fixes: neighbour discovery's 255 (RFC 4861) and the 1 of IGMP and MLD reports.
+const HOP_WAN: u8 = 64;
+const HOP_LAN: u8 = 65;
+/// The hop limit for a packet leaving on the cellular call (`cell`) or on WiFi.
+fn hop(cell: bool) -> u8 {
+    if cell { HOP_WAN } else { HOP_LAN }
+}
 
 /// Datagrams held for the apps: a Photon Transport blast is up to 256 chunks at once (photon_core::pt), and a fleet frame is 30-50 of them; 64 slots in `.data` (an arc's stack is 64 KiB, the queue 96 KB) — the oldest gives way when full, PT re-sends what was lost.
 const QN: usize = 64;
@@ -1319,7 +1328,7 @@ impl Ip {
     // ---- IPv4 ----
 
     fn ipv4_send(&mut self, dst_mac: [u8; 6], src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) {
-        self.ipv4_send_ttl(dst_mac, src, dst, proto, payload, HOP);
+        self.ipv4_send_ttl(dst_mac, src, dst, proto, payload, HOP_LAN);
     }
 
     fn ipv4_send_ttl(&mut self, dst_mac: [u8; 6], src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8], ttl: u8) {
@@ -1459,11 +1468,11 @@ impl Ip {
         None
     }
 
-    /// IPv4 out on the link `pick4` chose: up the cellular call (TTL `HOP`; a packet over the call's MTU is dropped, the senders keep under it) or onto WiFi through the next hop. False while WiFi resolves the next hop (the caller retries).
+    /// IPv4 out on the link `pick4` chose: up the cellular call (TTL `HOP_WAN`; a packet over the call's MTU is dropped, the senders keep under it) or onto WiFi through the next hop. False while WiFi resolves the next hop (the caller retries).
     fn out4(&mut self, cell: bool, src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> bool {
         if cell {
             let mut p = [0u8; 1500];
-            let n = ip4(&mut p, src, dst, proto, payload, HOP, self.tos);
+            let n = ip4(&mut p, src, dst, proto, payload, HOP_WAN, self.tos);
             if n != 0 && n <= self.cell.mtu as usize {
                 self.cell_send(&p[..n]);
             }
@@ -2008,7 +2017,7 @@ impl Ip {
                 r[3] = 0;
                 let c = Self::sum6(&dst, &src, 58, &r[..n]);
                 r[2..4].copy_from_slice(&c.to_be_bytes());
-                self.out6(true, dst, src, 58, &r[..n], HOP);
+                self.out6(true, dst, src, 58, &r[..n], HOP_WAN);
             } else if nh == 6 && body.len() >= 20 {
                 self.tcp_in(6, src, dst, body);
             } else if nh == 17 && body.len() >= 8 {
@@ -2030,7 +2039,7 @@ impl Ip {
                 let n = body.len().min(r.len());
                 r[..n].copy_from_slice(&body[..n]);
                 r[0] = 129;
-                self.icmp6_send_hop(src_mac, dst, src, &mut r[..n], HOP);
+                self.icmp6_send_hop(src_mac, dst, src, &mut r[..n], HOP_LAN);
                 self.nd_learn(src, src_mac);
                 self.path.echoes6 += 1;
                 if PING_LINES {
@@ -2471,7 +2480,7 @@ impl Ip {
             let c = Self::sum6(&src, &addr, 17, &u[..n]);
             let c = if c == 0 { 0xFFFF } else { c };
             u[6..8].copy_from_slice(&c.to_be_bytes());
-            if self.out6(cell, src, addr, 17, &u[..n], HOP) { 0 } else { 1 }
+            if self.out6(cell, src, addr, 17, &u[..n], hop(cell)) { 0 } else { 1 }
         } else {
             3
         }
@@ -2848,7 +2857,7 @@ impl Ip {
         } else {
             let ck = Self::sum6(&src, &addr, 6, &seg[..n]);
             seg[16..18].copy_from_slice(&ck.to_be_bytes());
-            self.out6(cell, src, addr, 6, &seg[..n], HOP)
+            self.out6(cell, src, addr, 6, &seg[..n], hop(cell))
         }
     }
 

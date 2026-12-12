@@ -461,7 +461,7 @@ Routing:
 - Traffic leaves on WiFi when WiFi has an address of its family, otherwise on cellular.
 - Link-scope and multicast traffic stays on WiFi.
 - A TCP connection keeps the link and source it opened on.
-- IPv4 over cellular goes out with TTL 63.
+- What leaves on the cellular call goes out with TTL and hop limit 64, what leaves on WiFi with 65 (owner, 2026-12-12; 63 on both from 2026-10-19 until then).
 - `udp` request 9 (LINK) forces cellular-only or WiFi-only for tests.
 - INFO reports the effective addresses and DNS, with the call's IPv6 DNS server and a cellular flag appended.
 
