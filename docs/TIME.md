@@ -51,6 +51,48 @@ Owner, 2026-12-08: "My view on the tracking is if we're ahead a second now and w
 - **Today only the RTC is wired** (local clock, bound one second, its grain), so nothing steers: every check measures and writes one line to the flash log, each source's offset in microseconds with its bound, the verdict, the rate against nominal in parts in 2^40 and the seconds to the next check, all A# numbers. The hourly read that overwrote the clock is gone.
 - **Tested on the host** (ferros_tz, 24 tests with the calendar's): the read against exact 128-bit arithmetic over eight counter rates from 1 MHz to 1 GHz, never ahead, and a 500 kHz counter refused; a set and a rate change exact at the move; a second ahead and a second behind landing at the next check; a missed check back to the estimate; the estimate converging under a constant 20 parts in a million; monotonic thruout; one family alone moving nothing however far off; two agreeing steering to their overlap; two disagreeing steering nothing.
 
+## Peers as witnesses: the mesh (specified 2026-12-12, not built)
+
+Owner, 2026-12-11 and 2026-12-12: "Once we build a couple timepieces and get a few more peers online, our relpies from all our peers, assuming each machine tries to sync from a trusted high accuracy source shoud converge on a number and anything ahead of that plus our latency on the nose should be dropped"; "It'll eventually become a self synchronous mesh"; "Ping everyone in the phonebook, then do some maths. After that, I'd say log for the initial stage, then test. if that's good? Then we do the dropsiez."
+
+This adds two families to "Checks and steering" above and changes nothing in it: a reading is still a family, a source, the time it claims and its bound, and the clock is still steered only where families agree (`anchor::agree`).
+
+### The exchange
+
+- **Asked of:** the person's own devices (the family `fleet`) and the people in their phonebook (a new family, `peers`), over the exchanges those devices already have (Photon Transport between attested devices). It is asked at the check's own deadline, an hour plus up to an hour, and nowhere else; no new timer.
+- **The question** carries a fresh nonce and the asker's send time on its own counter.
+- **The answer**, signed by the answering device's key over the nonce and its fields: its Eagle time at the reply, its own bound on that time, the families its last agreement stood on, how long ago that agreement was, and how many hops from a reading that is not `fleet` or `peers` (0: it holds one itself).
+- **The reading made of it:** the claimed time moved to the middle of the round trip, with a bound of half the round trip plus the answerer's own bound plus the answerer's drift since its last agreement (its measured rate's uncertainty times that age). Latency is in the bound; it is never an allowance added on top of a stamp.
+- **An answer with no nonce match, a bad signature or a round trip that the counter says ran backward** is not a reading.
+
+### The sum
+
+- **One reading a person, not a device.** A person's devices are first brought to one interval (the overlap of those that overlap, the tightest where they do not); a person with many devices counts once.
+- **The family's interval** is the one the most people's intervals share (Marzullo's intersection), and it is a reading of the `peers` family only where more than half of those who answered share it and at least three people answered. Fewer says so in the log and gives no reading.
+- **No loops.** An answer whose hops count is not less than the asker's own, or whose last agreement stood only on `fleet` or `peers`, is logged and not counted toward a reading: a mesh with no outside reading anywhere agrees with itself and proves nothing.
+- **`fleet` and `peers` are two families for the agreement rule only where their answers do not rest on one another** (the hops rule above decides). With the RTC's one-second bound as the third, a device with no GNSS, no carrier and no server still has two families to agree.
+- **A reading that holds an outside source outweighs a count.** Where a device's own space, carrier or network reading stands apart from the `peers` interval, the families disagree and nothing steers, as today; the log says which stood apart. It is never outvoted by people.
+
+### Stages
+
+0. **Log only.** Every check asks, makes the readings and writes them to the flash log beside the RTC's: each person's offset and bound in microseconds, the family's interval or the reason there is none, the hops. Nothing steers on them and nothing is refused. The exchanges between a person's own devices also log the disagreement of their two clocks at every exchange they already make.
+1. **Test.** From the logs of at least three devices over days: whether the intervals overlap, how wide they are on a LAN, on WiFi to WAN and on cellular, how fast they widen out of touch, and whether any device stood apart and why. The owner looks at the numbers and says go.
+2. **Steer.** `fleet` and `peers` count in `anchor::agree`.
+3. **Refuse** ("the dropsiez"). A stamp later than the receiver's now plus the receiver's own bound is refused, and the answer says by how much, so the sender learns its clock is the one ahead and sends again once it has agreed with its own witnesses. Only a device whose last agreement stood on two families may refuse; one on the RTC alone refuses nothing. What is refused: a fact of the identity space, a message's claimed send time (kept as the sender's claim, ordered by receipt), a kist's signed stamp. The bound grows with the time since the last agreement, so a device long out of touch refuses less, never more.
+
+### What must hold before stage 3
+
+- The bound is the measured one of the last agreement plus drift, never a constant.
+- A device that is refused by everyone it asks says so on the glass in words, with its offset, and offers the deliberate set ("Open, for the owner": what a set does).
+- A refusal is never silent toward one of the person's own devices: the change stays queued at the sender.
+
+### Open, for the owner
+
+- **Who is asked.** Everyone in the phonebook tells every contact, each hour or two, that this device is up and from which address. The choices: everyone; a draw of 2^3 people a check; only people this device already exchanged with since the last check (no new traffic at all). This document assumes the last, with a draw to fill up to 2^3.
+- **A fresh device whose RTC is far off** (more than the part in 2^10 that is slewed): whether the first agreement after attest may set the clock, once, without the person.
+- **Whether mesh time is ever enough for a sensitive operation**, or those wait for nunc as decided.
+- **The least number of people** for a `peers` reading: three here, the fewest that can outvote one.
+
 ## Open, for the owner
 
 - **Which witnesses, in which order:** GPS time ("GPS is cool and all, and there are eggs there so it's a thing we can use."), a fleet device, fgtw.org, the modem's network time, a server's stamp. The direction given is several independent witnesses; the RTC stays the boot anchor and a coarse check only. None but the RTC is wired, and no network time client is built.
