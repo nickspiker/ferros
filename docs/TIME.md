@@ -93,6 +93,16 @@ Owner, 2026-12-12: "So does it become a trust weight then?"; "I think it all com
 - **Kept hard, whatever the weights:** an unauthenticated source never moves the clock alone; no one upstream holds more than half; the slew stays a part in 2^10, so a second of lie takes 2^10 seconds of holding it.
 - **Steering with weights** replaces the count of families in `anchor::agree`: the clock steers to the interval that more than half the weight shares, where at least two independent shares are in it.
 
+### Floors, ceilings, and why only the future is refused (specified 2026-12-12, not built)
+
+Owner, 2026-12-12: "a couple outliers way in the past would never skew our clock since we'd only count pings from peers that are online"; "The future one I think is the actual problem".
+
+- **A reading says which side of now it can prove.** An authenticated broadcast (Galileo's signed navigation message, whose keys are released only after the message; any signed stamp) can be replayed late and never made early, so it proves a floor: now is no earlier. A question with this device's nonce and a signed answer (nunc, the exchange above) proves both sides, to the round trip. An unauthenticated source (plain GNSS time, the RTC) proves neither.
+- **The clock counts only live answers.** A reading comes from an exchange this device began, with its nonce, at its own check. Nothing stored, relayed or received unasked is a reading, so an old packet cannot move the clock however old its stamp.
+- **A stamp in the past is never refused for its age.** A forget made offline, a message queued without a link and a fact relayed by a sibling all carry true old stamps. An old stamp gains nothing: it loses every later-wins merge, and a message is ordered by its receipt with the sender's time kept as their claim. A replay of a live exchange is refused by its nonce, not by a time.
+- **A stamp in the future is the harm.** It wins every merge until real time passes it, and each device that then changes that fact stamps one past it, so one wrong clock carries the others' stamps forward with it. Stage 3's refusal is for this alone.
+- **The refusal needs a ceiling.** It rests only on readings that prove a ceiling (the nonce exchanges). A floor-only reading is used to catch a clock that has fallen behind, which matters here because a replay that sets this device's clock back would make honest stamps look future: a device whose floor reading stands later than its own clock refuses nothing until it has agreed again.
+
 ### Stages
 
 0. **Log only.** Every check asks, makes the readings and writes them to the flash log beside the RTC's: each person's offset and bound in microseconds, the family's interval or the reason there is none, the hops. Nothing steers on them and nothing is refused. The exchanges between a person's own devices also log the disagreement of their two clocks at every exchange they already make.
