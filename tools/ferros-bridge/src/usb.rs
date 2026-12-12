@@ -25,7 +25,7 @@ pub async fn read_dbg(link: &UsbLink) -> Result<[u32; 16], String> {
     Ok(out)
 }
 
-/// Answer the "Ready?" gate from the host (VENDOR_REQ_GATE G#5C, no data): 1 = ferros, 2 = Android, 3 = hold. Dev builds have USB up at the gate for this.
+/// Answer the "Ready?" gate from the host (VENDOR_REQ_GATE G#5C, no data): 1 = ferros, 3 = hold; 2 was Android until 2026-12-12, and no gate starts Android now. Only a kernel from before 2026-11-01 has USB up at its gate to hear this.
 pub async fn gate(link: &UsbLink, value: u16) -> Result<(), String> {
     use nusb::transfer::{ControlOut, ControlType, Recipient};
     let completion = link.interface().control_out(ControlOut {

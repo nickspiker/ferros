@@ -423,7 +423,7 @@ Whether ferros reads out as Android did, compared from the inits ferros replays 
 ### The tele's capture (needs the owner; not run)
 
 What is missing is a session where Android streams the tele: its CSI link and lanes, its CPU setup writes and its PDMA job, and its stream-on.
-The owner: the Pro on USB, Android under the hv (the gate's volume down), adb with root, a bright scene (daylight thru a window; the Pixel Camera app picks the tele for 5x only with enough light), the phone on a stand not touched while the taps run, and three boots of Android under an oracle hv.
+The owner: the Pro on USB, Android under the hv (then the gate's volume down; since 2026-12-12 `diag android` or the settings' Android page), adb with root, a bright scene (daylight thru a window; the Pixel Camera app picks the tele for 5x only with enough light), the phone on a stand not touched while the taps run, and three boots of Android under an oracle hv.
 One bus per capture (feedback_oracle_capture_integrity), each armed 60 s after the reset, the console quieted to level 4 (husky-hv-camall.sh does), the zone kept by the crash it ends with:
 ```
 # 0. the ISP front end (the 42 pages a camera open uses): the tele's link, lanes and CPU setup
@@ -529,7 +529,7 @@ Per open it says: the OPEN and the view's shape; CAPS (the data formats, with "R
 ### The 1:1 captures (need the owner; not run)
 
 What the 1:1 guess lacks is Android's own maximum-resolution mode: the sensor's writes when Lumis opens a camera in SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION (Lumis's second entry per camera, "50 MP" on the main), and the front end's program for that frame.
-One camera, one bus a capture (feedback_oracle_capture_integrity), as the tele's recipe above: the Pro on USB, Android under the hv (the gate's volume down), adb with root, Lumis installed on Android, the phone still on a stand.
+One camera, one bus a capture (feedback_oracle_capture_integrity), as the tele's recipe above: the Pro on USB, Android under the hv (then the gate's volume down; since 2026-12-12 `diag android` or the settings' Android page), adb with root, Lumis installed on Android, the phone still on a stand.
 Save what slot a runs first and flash it back after (the tele's recipe says how).
 The sensor's bus, the essential one (the main's hsi2c_1 below; the ultrawide's G#108A_0000, the tele's G#108B_0000 with their own quiet lists, the same nine offsets):
 ```

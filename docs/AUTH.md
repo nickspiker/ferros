@@ -229,7 +229,7 @@ The kernel refuses the plain way to each: `SYS_SET_PREF` refuses attest at boot 
 - Then everything is as before: NFC with the two together, the touch on a name and the green button, the words only behind "Not in range?". It closes as before: Close or Done, Back, or the page left; opening it again is another approve.
 
 **Not routed, for the owner to decide:**
-- **Approving another device's departure** (the Fleet page's Approve and Deny), **start Android now** (two taps; Android already allowed by an approve), **Android's recovery request** (allow once: a wipe of Android's data), **keeping and forgetting tags**.
+- **Approving another device's departure** (the Fleet page's Approve and Deny), **start Android now** (two taps; Android already allowed by an approve; the gate then goes straight into Android with no attest on the way, BOOT.md "The two ways into Android"), **Android's recovery request** (allow once: a wipe of Android's data), **keeping and forgetting tags**.
 - **Identity export or reveal:** none exists in the interface. The kernel's export (op 5, the departure's "save first") has no caller yet; when the Fleet page's save first is built it should be an approve.
 
 **While the approve's screen is up** (audited 2026-11-24, after the owner asked: "Is that an overlay? Just want to make sure a notification from photon or a pulldown and a radio setting tap... you see where I'm going there."; it is an overlay in full since 2026-12-08, with the person present under it). At boot nothing but the drivers and the attest screen runs; an approve leaves the deck, the kists and the identity service running under its screen, so:

@@ -76,7 +76,7 @@ Nothing is copied from another model or taken from a vendor's figures once it ca
 
 ## Side keys (calibration)
 
-Where each side key sits, in panel rows, top and bottom edge inclusive (`board::keys`). The gate draws its marks from them: the power triangle centred on the power key and as tall as it, the volume-down chevron with its tip on the rocker's bottom edge and a quarter of the rocker tall (ready.rs `marks`). Anything else that points at a key (a hint, a press echo) takes them from there too.
+Where each side key sits, in panel rows, top and bottom edge inclusive (`board::keys`). The gate draws its mark from them: the power triangle centred on the power key and as tall as it (ready.rs `marks`); until 2026-12-12 also a volume-down chevron with its tip on the rocker's bottom edge, which went with that key's Android answer. Anything else that points at a key (a hint, a press echo) takes them from there too.
 
 Measured with `ferros-bridge display ruler`: every row shows its own number in binary across the width (most significant bit left, white a 1), and the person reads the row level with each key's edge off the glass. The same screen then draws the stored edges as 1 px hairlines (power green, rocker red) to check them. akita, by the owner, 2026-11-06: power 629..=797 (001001110101..=001100011101), rocker 932..=1271 (001110100100..=010011110111); checked with the hairlines. husky, by the owner, 2026-11-06: power 933..=1124 (001110100101..=010001100100), rocker 1279..=1660 (010011111111..=011001111100); its marks placed by eye had sat at 1050 and 1700, the chevron 40 rows below the rocker. On husky the hv draws the gate (ferros_hv gate.rs), with the same spans and the same derivation.
 
@@ -93,7 +93,7 @@ The phone itself, 2026-11-05: bootloader akita-17.0-15199481, baseband g5300o-26
 (The state of 2026-11-06 morning; since 2026-11-08 akita boots the shell from its vault, below, "The shell on akita".)
 
 Storage-off until 2026-11-06, when its per-unit partitions were backed up (below); since then the UFS link comes up for the flash log in `klog`, and the rest stays off:
-- the UFS link, the flash log in `klog` and (since 2026-11-06) the vault in its ferros partition, but no write protect and no slot mark; the gate's Android choice (volume down) makes slot b active and resets into its Android (since 2026-11-06, devinfo checked to have husky's layout), and fastboot is the way back;
+- the UFS link, the flash log in `klog` and (since 2026-11-06) the vault in its ferros partition, but no write protect and no slot mark; the gate's Android choice (volume down, removed 2026-12-12: BOOT.md "The two ways into Android") made slot b active and reset into its Android (since 2026-11-06, devinfo checked to have husky's layout), and fastboot was the way back;
 - no ira (its sources include a devinfo read);
 - no init: every driver process assumes husky's panel, touch and rails. The kernel starts the usb process itself, from a native capsule it carries (`target/akita-usb.capsule.vsf`, made by `tools/akita-boot.sh`).
 
@@ -132,7 +132,7 @@ The vault is on it since the same day. The kernel finds the partition by its GPT
 
 ## akita's slots (2026-11-15)
 
-Slot b: the hv's gate image (tools/akita-hv.sh), ferros through the gate, Android under the hv on volume down or `diag "android here"`.
+Slot b: the hv's gate image (tools/akita-hv.sh), ferros through the gate, Android under the hv on `diag "android here"` (and on volume down until 2026-12-12).
 Before the camera captures of 2026-11-15 it was saved with `dd` from Android (twice, the file and the block device agreeing): `/mnt/Harbor/tmp/akitacams/back/boot_b.img`, sha256 fc572ff398048391e301e96cd7f8cfd6bde2740981cc8983e391f209ad96072c; it matched no image on the host, so an agent flashed slot b after 2026-11-13's build.
 Slot a: no longer the bare ferros this page described.
 On 2026-11-15 it held an unidentified Android-sized boot image (kernel field G#FDDD26, not Google's boot_b and not `ferros_cold_part.img`), and fastboot said `slot-unbootable:a: yes`, `slot-successful:a: no`.

@@ -1008,10 +1008,10 @@ pub fn abl_reset_lines() -> alloc::string::String {
     out
 }
 
-/// A plain reset through EL3 (PSCI SYSTEM_RESET). Measured on husky: the bootloader reads it as "Reboot mode: 0x0", a normal boot of the active slot — which is what the gate's Android choice wants after `slot::set_active(0)`.
-/// Run before every reset this kernel orders (AUTH.md): the vault drops the unlocked identity's key, its bytes overwritten, so a warm reset hands nothing to whatever boots next — Android at the gate's other answer, or a crash's next boot. Registered by the service once the vault is open.
+/// A plain reset through EL3 (PSCI SYSTEM_RESET). Measured on husky: the bootloader reads it as "Reboot mode: 0x0", a normal boot of the active slot, which is what a launch of Android wants after `slot::set_active(0)`.
+/// Run before every reset this kernel orders (AUTH.md): the vault drops the unlocked identity's key, its bytes overwritten, so a warm reset hands nothing to whatever boots next: Android after a launch, or a crash's next boot. Registered by the service once the vault is open.
 pub static mut BEFORE_RESET: Option<fn()> = None;
-/// ferros's memory zeroed on the way out (HV.md, dual boot; owner, 2026-11-02): a warm reset keeps DRAM, so whatever boots next (Android from the gate) would find ferros's working set where it was. The roots are in registers and die with the reset; everything else that ever held a decrypted thing is in these regions: the kernel heap (both regions: the vault's working set, capsules in flight), the arc pools (every process's memory), the driver DMA pools, and the display's regions (frames, sprites, the canvas); the apps' surfaces are frames of the pool since 2026-11-12, zeroed with every other frame held. The image's own data and the stack this runs on stay: the stack is in use, and the image holds no secret.
+/// ferros's memory zeroed on the way out (HV.md, dual boot; owner, 2026-11-02): a warm reset keeps DRAM, so whatever boots next (Android after a launch) would find ferros's working set where it was. The roots are in registers and die with the reset; everything else that ever held a decrypted thing is in these regions: the kernel heap (both regions: the vault's working set, capsules in flight), the arc pools (every process's memory), the driver DMA pools, and the display's regions (frames, sprites, the canvas); the apps' surfaces are frames of the pool since 2026-11-12, zeroed with every other frame held. The image's own data and the stack this runs on stay: the stack is in use, and the image holds no secret.
 /// The workers are stopped first so no process writes behind the scrub. Each line is zeroed with `dc zva` and cleaned to DRAM at once, so the zeros are in memory before the reset discards the caches: about three quarters of a gigabyte, tens of milliseconds. Only with the cache map on (the zeroing instruction needs Normal memory) and the heap up: an early reset has nothing to scrub. The bytes and the microseconds go to the crumb page at G#FD60_0250 and G#FD60_0258.
 #[cfg(not(shim_handoff))]
 pub fn scrub_memory() {
@@ -1083,7 +1083,7 @@ pub fn before_reset() {
     scrub_memory();
 }
 
-/// ANDROID_ONCE (ferros_hv gate.rs, "ANDROID1" at G#FD60_0FF8 in the ramoops page): the hv's gate at the next boot goes on into Android, once. The only way into Android (owner, 2026-11-21): left by the service loop on the attested identity's choice (service.rs `ANDROID_REQ`), and by a development gate's volume down (main.rs). Cleaned to DRAM, since the gate reads it with the caches off; Android cannot write that page (the hv maps it read-only), so it cannot leave the word for itself.
+/// ANDROID_ONCE (ferros_hv gate.rs, "ANDROID1" at G#FD60_0FF8 in the ramoops page): the hv's gate at the next boot goes on into Android, once, with no attest screen and nothing asked. Left by two callers and no other, each only with a person already attested (owner, 2026-12-12; docs/BOOT.md "The two ways into Android"): the service loop's launch for "start Android now" on the settings' Android page (service.rs `ANDROID_REQ`), and `diag android` over the cable (service.rs). Cleaned to DRAM, since the gate reads it with the caches off; Android cannot write that page (the hv maps it read-only), so it cannot leave the word for itself.
 /// Not in a production build, so nothing there can leave the word (owner, 2026-11-24: pure ferros, no Android beside it); a production hv honours no word either (ferros_hv gate.rs `ask`).
 #[cfg(not(ferros_production))]
 pub fn android_once() {

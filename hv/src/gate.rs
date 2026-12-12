@@ -1,8 +1,8 @@
 //! The boot gate in the hv (BOOT.md "Dual Boot"): ABL has prepared Android completely (kernel, ramdisks, bootconfig, DTB, and the secure world's boot state, which only the bootloader can set), and before Linux runs the hv asks.
 //!
-//! Who starts Android (owner, 2026-11-21): only ferros, by a reboot it triggers once the attested identity chose Android, that once ("start Android now" on the settings' Android page, or `diag android`; the standing "Start into" setting went on 2026-12-12, owner: "ferros should always be default"). The hv goes on into Linux only on ferros's one-shot word (ANDROID_ONCE, or RECOVERY_ONCE for a recovery boot), in a page Android cannot write (main.rs `stage2_protect`); every other boot is ferros, or fastboot when no ferros is packed (`ask`).
-//! Screen (FERROS_GATE_CHOOSER=1 development builds only, since 2026-12-03; no build shows it otherwise): ABL's splash surface, saved first, then black with a green triangle at the power key and a Google-coloured chevron at volume down (the same picture as ferros's own gate, ready.rs). No words: nothing here can know the person's language (owner, 2026-10-27: "wordless").
-//! Keys (development builds): power = ferros; volume down = Android, by way of ferros (it leaves ANDROID_ONCE and resets); volume up = hold (cancels the one-second auto-choice); both volume keys = the kill chord.
+//! Who starts Android: only ferros, by a reboot it triggers on a development build with a person already attested, that once. Two ways leave the word and no other (owner, 2026-12-12; docs/BOOT.md "The two ways into Android"): "start Android now" on the settings' Android page, and `diag android` over the cable. The hv goes on into Linux only on ferros's one-shot word (ANDROID_ONCE, or RECOVERY_ONCE for a recovery boot), in a page Android cannot write (main.rs `stage2_protect`), and then at once, with nothing shown and nothing asked; every other boot is ferros, or fastboot when no ferros is packed (`ask`).
+//! Screen (FERROS_GATE_CHOOSER=1 development builds only, since 2026-12-03; no build shows it otherwise): ABL's splash surface, saved first, then black with a green triangle at the power key (the same picture as ferros's own gate, ready.rs). No words: nothing here can know the person's language (owner, 2026-10-27: "wordless").
+//! Keys (FERROS_GATE_CHOOSER builds): power = ferros; volume up = hold (cancels the one-second auto-choice); both volume keys = the kill chord. Volume down alone answers nothing: until 2026-12-12 it was Android by way of ferros, which the owner ended.
 //! Android: the screen is left as ABL left it (the word is answered with nothing shown), and the hv carries on to Linux as before. ferros: the cold ferros image packed at the end of the boot blob is copied to its link address and entered at EL2 with ABL's DTB, the way ABL would; a marker in the hv's report page tells it the gate has been answered so it doesn't ask again.
 
 use core::arch::asm;
@@ -39,7 +39,7 @@ const FERROS_MAGIC: &[u8; 8] = b"FERROSGT";
 /// In the hv's report page: "gate answered, ferros" for ferros's ready.rs; ferros clears it.
 pub const GATE_MARK_ADDR: usize = crate::HV_BASE as usize + 0x3FF_FF10;
 pub const GATE_MARK: u64 = 0x4741_5445_464F_5252; // "GATEFORR"
-/// In the ramoops result block, the end of its first page (the hv report page at G#A_FFFF_0000 does not survive a PSCI reset; this block does, measured 2026-10-21): ferros leaves this word before resetting when the attested identity chose Android (kernel service.rs `ANDROID_REQ`: "start Android now", `diag android` with a person present; or a development gate's volume down), so the next gate answers "Android" by itself, once, with the screen untouched. It is the only way into Android (`ask`).
+/// In the ramoops result block, the end of its first page (the hv report page at G#A_FFFF_0000 does not survive a PSCI reset; this block does, measured 2026-10-21): ferros leaves this word before resetting when the person present chose Android (kernel service.rs: `ANDROID_REQ` for "start Android now", and `diag android` over the cable), so the next gate answers "Android" by itself, once, with the screen untouched. It is the only way into Android (`ask`).
 pub const ANDROID_ONCE_ADDR: usize = 0xFD60_0FF8;
 pub const ANDROID_ONCE: u64 = 0x414E_4452_4F49_4431; // "ANDROID1"
 /// The word before it: ferros asked for a recovery boot (`diag recovery`; later its attest-gated setting). Without it a recovery boot (Android's sideload and rescue, the way round the reflash lock) goes to ferros instead (owner, 2026-11-01: no reflash without the handle). Taken once, as ANDROID_ONCE is.
@@ -220,18 +220,16 @@ fn px(p: &Panel, x: usize, y: usize, c: u32) {
 
 /// The side keys in panel rows, top and bottom inclusive, measured by the owner with the kernel's `display ruler` (2026-11-06; ferros_kernel board::keys holds the same, docs/BOARDS.md "Side keys"): husky's, or akita's on its build.
 const POWER_KEY: (usize, usize) = if cfg!(hv_akita) { (629, 797) } else { (933, 1124) };
-const ROCKER: (usize, usize) = if cfg!(hv_akita) { (932, 1271) } else { (1279, 1660) };
 
-/// The marks as ferros's ready.rs `marks` makes them: (centre row, half height, length) of the power triangle, centred on the power key and as tall as it, and of the volume-down chevron, its tip on the rocker's bottom edge and a quarter of the rocker tall.
-fn marks() -> ((usize, usize, usize), (usize, usize, usize)) {
+/// The mark as ferros's ready.rs `marks` makes it: (centre row, half height, length) of the power triangle, centred on the power key and as tall as it.
+fn marks() -> (usize, usize, usize) {
     let ph = (POWER_KEY.1 - POWER_KEY.0) / 2;
-    let vh = (ROCKER.1 - ROCKER.0) / 8;
-    (((POWER_KEY.0 + POWER_KEY.1) / 2, ph, ph * 14 / 9), (ROCKER.1, vh, vh * 5 / 3))
+    ((POWER_KEY.0 + POWER_KEY.1) / 2, ph, ph * 14 / 9)
 }
 
 /// The same picture as ferros's ready.rs.
 fn draw(p: &Panel) {
-    let ((py, ph, pl), (vy, vh, vl)) = marks();
+    let (py, ph, pl) = marks();
     let (tip, half, len) = (p.width - 28, ph, pl);
     for dx in 0..len {
         let reach = half * dx / len;
@@ -240,22 +238,12 @@ fn draw(p: &Panel) {
             px(p, tip - dx, py + dy, 0x0000_FF00);
         }
     }
-    const GOOGLE: [u32; 4] = [0x004285F4, 0x00EA4335, 0x00FBBC05, 0x0034A853];
-    let (tip, half, len) = (p.width - 28, vh, vl);
-    for dx in 0..len {
-        let reach = half * dx / len;
-        let c = GOOGLE[(dx * 4 / len).min(3)];
-        for dy in 0..=reach {
-            px(p, tip - dx, vy - dy, c);
-            px(p, tip - dx, vy + dy, c);
-        }
-    }
     unsafe { asm!("dsb sy") };
 }
 
-/// The gate's two marks off: the rectangles ferros's ready.rs `erase` clears. Holding volume up at the gate takes them off before the press (owner, 2026-11-05: a clean screen to film the whole boot).
+/// The gate's mark off: the rectangle ferros's ready.rs `erase` clears. Holding volume up at the gate takes them off before the press (owner, 2026-11-05: a clean screen to film the whole boot).
 fn erase_marks(p: &Panel) {
-    let ((py, ph, pl), (vy, vh, vl)) = marks();
+    let (py, ph, pl) = marks();
     let rect = |xa: usize, ya: usize, xb: usize, yb: usize| {
         for y in ya..yb {
             for x in xa..xb {
@@ -265,7 +253,6 @@ fn erase_marks(p: &Panel) {
     };
     let tip = p.width - 28;
     rect(tip - pl, py - ph - 1, tip + 1, py + ph + 2);
-    rect(tip - vl, vy - vh - 1, tip + 1, vy + vh + 2);
     unsafe { asm!("dsb sy") };
 }
 
@@ -400,7 +387,7 @@ fn no_ferros() -> Choice {
 /// Ask. The hv goes on into Android only on ferros's word: ANDROID_ONCE for a normal boot, RECOVERY_ONCE for a recovery boot (owner, 2026-11-21: Android starts only when the attested identity chose it, by a reboot ferros triggers; the words live in a page Android cannot write, main.rs `stage2_protect`). Everything else is ferros, or fastboot when no ferros is packed (`no_ferros`).
 /// A recovery boot without its word goes to ferros (telemetry how = 4); the power + volume up chord's FERROS_ONCE goes to ferros without asking (how = 5).
 /// Where the seed's last run ended in a halt (`seed_halted`), the boot that would start ferros goes to fastboot instead, once; a word for Android or recovery is honoured before that, as on any boot.
-/// A production build shows nothing, asks nothing and honours no word for Android or recovery: ferros (how = 7), or fastboot with no ferros packed. A development build shows the gate: power = ferros, the second untouched = ferros, volume down = Android by way of ferros (how = 3: ferros reads the answer and leaves ANDROID_ONCE before the vault opens, then resets, so this hv still starts Android only on the word), volume up holds.
+/// A production build shows nothing, asks nothing and honours no word for Android or recovery: ferros (how = 7), or fastboot with no ferros packed. A FERROS_GATE_CHOOSER build shows the gate: power = ferros, the second untouched = ferros, volume up holds. No key here starts Android: volume down's answer (how = 3, Android by way of ferros) went on 2026-12-12 with the owner's rule ("The two ways into Android", docs/BOOT.md).
 /// What the untouched second gives is ferros and nothing after it: the timer's answer (how = 2) says only "no one chose", and ferros stays. Until 2026-12-12 ferros followed the person's "Start into" setting after the attest of such a boot; the owner removed that setting ("ferros should always be default").
 pub fn ask(dtb: usize) -> Choice {
     let packed = ferros_image().is_some();
@@ -467,7 +454,7 @@ pub fn ask(dtb: usize) -> Choice {
     let mut held = false;
     // Keys must be up once before a press counts (a key held from before the gate, e.g. power from switching on, is not an answer).
     let mut armed = false;
-    // Telemetry for ferros's DIAG (GATE_ANSWER, GATE_MS; ready.rs reads them beside the mark): how the gate was answered (1 power, 2 the dev timer, 3 volume down) and when, in ms from the screen, plus how long the power pin read pressed before it was first seen up (the owner, 2026-10-23: a press right after Ready? seems to take three quarters of a second unless volume up is held first).
+    // Telemetry for ferros's DIAG (GATE_ANSWER, GATE_MS; ready.rs reads them beside the mark): how the gate was answered (1 power, 2 the dev timer) and when, in ms from the screen, plus how long the power pin read pressed before it was first seen up (the owner, 2026-10-23: a press right after Ready? seems to take three quarters of a second unless volume up is held first).
     let mut pressed_at_start_ms = 0u64;
     let mut first_up: Option<u64> = None;
     loop {
@@ -486,10 +473,6 @@ pub fn ask(dtb: usize) -> Choice {
             }
         } else if pw {
             gate_telemetry(1, now().wrapping_sub(t0) * 1000 / f, pressed_at_start_ms);
-            break;
-        // Volume down: Android, by way of ferros (above). Development builds only: a production build never gets here.
-        } else if dn {
-            gate_telemetry(3, now().wrapping_sub(t0) * 1000 / f, pressed_at_start_ms);
             break;
         }
         // Volume up holds (the dev timer cancelled) and takes the marks off, once: the screen goes black and waits for power.
@@ -645,7 +628,7 @@ fn name_is_n(a: usize, want: &[u8]) -> bool {
     true
 }
 
-/// The gate's answer for ferros's DIAG, beside the mark: how (1 power, 2 the dev timer, 3 volume down: Android by way of ferros, 4 a recovery boot without its word, 5 the chord's FERROS_ONCE, 7 a production build, which asks nothing), when (ms from the screen), and how long the power pin read pressed from the start (ms; 0 = it was up at once).
+/// The gate's answer for ferros's DIAG, beside the mark: how (1 power, 2 the dev timer, 4 a recovery boot without its word, 5 the chord's FERROS_ONCE, 7 a production build, which asks nothing), when (ms from the screen), and how long the power pin read pressed from the start (ms; 0 = it was up at once).
 fn gate_telemetry(how: u64, ms: u64, pressed_ms: u64) {
     unsafe {
         write_volatile((GATE_MARK_ADDR + 8) as *mut u64, how | ms << 8 | pressed_ms << 32);

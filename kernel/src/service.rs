@@ -909,7 +909,7 @@ fn disclaimer_document() -> Option<alloc::vec::Vec<u8>> {
     vsf::VsfBuilder::new().creation_time_oscillations(now).provenance_only().add_unboxed("android_disclaimer", section).build().ok()
 }
 
-/// A launch the `android` switch accepted, for the service loop's next pass.
+/// A launch of Android the person present asked for on the settings' Android page (`store_unlock` op 13, SYS_UNLOCK op 13 request 0), for the service loop's next pass.
 static ANDROID_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Android's recovery request in misc (ferros_hal::bcb `ASK_*`, 0 none; docs/BOOT.md "Recovery requests from Android"; owner, 2026-11-22: "boot into ferros and then have the user attest, then grant the one time boot wipe"): read at boot (`recovery_ask_read`) and left in misc untouched until the person answers it on the Android page (SYS_UNLOCK op 13, requests 6 to 8). A launch of Android waits for that answer (`ANDROID_REQ`), so no request is cleared on the way past it.
 pub static RECOVERY_ASK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -1039,17 +1039,6 @@ pub(crate) fn remove_preview_text() -> Option<alloc::string::String> {
         if p.secret { "there, deleted (a new one at the next attest, so nothing missed opens again)" } else { "none yet" },
         if p.person_key { "held, wiped" } else { "not held" },
     ))
-}
-
-/// The `android` switch (process.rs POWERS): accepted only on a device that allows Android and while a person is present (the vault's identity class unlocked: the kernel's own state, set by an attest through SYS_UNLOCK, never a process's word). Nothing in the base OS holds it (owner, 2026-11-04: nothing is built in but system settings): it is for an Android launcher a person stows, and this check is the lock whoever holds it. The service loop then does the gate's Android path: ANDROID_ONCE, slot a, the reset with its scrub (`diag android`'s sequence).
-pub fn android_request(on: bool) -> bool {
-    let present = unsafe { (*(&raw mut SPAWN_STORE)).as_mut() }.and_then(|s| s.as_mut()).is_some_and(|s| s.unlocked());
-    let ok = on && present && ANDROID_ALLOWED.load(core::sync::atomic::Ordering::Relaxed) == 2;
-    crate::flashlog::line(if ok { "android: launch accepted (attested, allowed)" } else if !present { "android: launch refused: no one has attested" } else { "android: launch refused: this device does not allow Android" });
-    if ok {
-        ANDROID_REQ.store(true, core::sync::atomic::Ordering::Release);
-    }
-    ok
 }
 
 /// The settings document (SETTINGS.md: the preferences, the radio knobs, the zone, the language) into the device vault, holding the vault's lock and not the kernel lock: `doc` and its generation `at` from process.rs `settings_snapshot`, taken under the kernel lock where the change was made.
@@ -1580,7 +1569,6 @@ fn home_grants() -> alloc::vec::Vec<crate::process::Grant<'static>> {
         Kists, Serve(b"launch"), Use(b"launch"), Store(b"kists"),
         // 108 use `kists`, the stower's endpoint (payloads/kists, which the kernel starts with its own list, `kists_grants`): the map's Kists page stows, updates and unstows through it. The last slot the page holds (0 the console, 1 to 108).
         Use(b"kists"),
-        // The `android` switch (android_request) is in no one's list: the base OS has no Android launcher (owner, 2026-11-04: nothing built in but system settings). It goes to a launcher a person stows, once stowing exists.
     ]
 }
 
@@ -2174,7 +2162,7 @@ fn facts() -> [u64; crate::process::FACT_COUNT] {
         v[86] = zone as u64;
     }
     v[11] = crate::thermal::throttled() as u64;
-    // How this boot began: the hv gate's answer (ready.rs GATE_TELEMETRY low byte: 1 power, 2 timer, 3 volume down, 4 recovery refused, 5 the chord's reset, 6 the jump from a running Android), 0 when not through the hv. A driver whose hardware Android may have left running reads it (the modem, after a jump).
+    // How this boot began: the hv gate's answer (ready.rs GATE_TELEMETRY low byte: 1 power, 2 timer, 3 no gate's answer since 2026-12-12 (a chooser's volume down until then), 4 recovery refused, 5 the chord's reset, 6 the jump from a running Android), 0 when not through the hv. A driver whose hardware Android may have left running reads it (the modem, after a jump).
     v[31] = crate::ready::GATE_TELEMETRY.load(Relaxed) & 0xFF;
     // 30: whether the DPU's power domains are on (2) or down (1: Android's DECON hibernation at a jump, or ferros's own `dpu off`; never touch DECON or DSIM then, the EL3 poison rule in display.rs, until the `dpu` switch has powered it). Read through EL3, which is safe.
     v[30] = 1 + crate::display::dpu_on() as u64;
@@ -3860,7 +3848,8 @@ pub fn run(mut b: Boot) -> ! {
             1 => crate::flashlog::line("recovery: yes refused: a production build has no way into Android's recovery"),
             _ => recovery_no(),
         }
-        // A launch of Android the attested identity chose, this once ("start Android now" on the Settings page, the `android` switch): the gate's Android path, as `diag android` takes it. The person is checked again here; the reset scrubs ferros's memory on its way (platform::before_reset).
+        // A launch of Android the person present asked for, this once ("start Android now" on the settings' Android page): ANDROID_ONCE for the hv's gate, slot a active, the reset, and the gate goes straight into Android with no attest screen and no second approve on the way. The person is checked again here; the reset scrubs ferros's memory on its way (platform::before_reset).
+        // One of the two ways into Android, both a development build's and both only with a person already attested; the other is `diag android` over the cable, in the dispatch below (docs/BOOT.md "The two ways into Android"; owner, 2026-12-12). The `android` power switch, a third door for a launcher nobody built, went the same day.
         // No setting starts Android (owner, 2026-12-12: "ferros should always be default"): every boot ends in ferros, and the launch is not in a production build (owner, 2026-11-24: pure ferros, no Android beside it).
         // Android's own recovery request first (a factory reset, RescueParty, an update left in misc; owner, 2026-11-22): the launch waits until the person has answered it on the Android page, and is never the answer itself, so a wipe they asked for in Android is never cleared on the way past. Their no clears it and the launch goes on; their yes resets into recovery instead.
         #[cfg(not(any(shim_handoff, ferros_production)))]
@@ -4722,7 +4711,7 @@ pub fn run(mut b: Boot) -> ! {
                 // The handoff build has no `slot`: marking an A/B slot is a cold-boot job, and a ferros chainloaded out of a running Android must not rewrite devinfo under it.
                 #[cfg(not(shim_handoff))]
                 if cmd.params == b"android" || cmd.params == b"android here" {
-                    // Only with a person present (owner, 2026-11-21: Android starts only when the attested identity chose it). These devices unlock at boot, so the development door still works for whoever holds them; refused before anything is answered or written.
+                    // The cable's way into Android, one of the two (docs/BOOT.md "The two ways into Android"; owner, 2026-12-12: "With the cable is fine too, you need a way to get into Android if needed."): in a development build only (this whole block is not in a production build), and only with a person already attested, refused before anything is answered or written. ANDROID_ONCE and the reset follow, and the hv's gate goes straight into Android: no attest screen and no approve on the way.
                     if !crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) {
                         queue_pt_response(&mut pt_out_data, b"android: refused: no one has attested\n");
                         continue;
@@ -4733,7 +4722,7 @@ pub fn run(mut b: Boot) -> ! {
                         proc_act = true;
                         continue;
                     }
-                    // The gate's Android path from the host, for bisecting it: slot a active in devinfo, then the plain PSCI reset. The bootloader boots the active slot. `android here` leaves the slot as it is, so the gate of the slot that booted answers, as volume down there does (how Android from slot b is tested, 2026-10-28).
+                    // The gate's Android path from the host, for bisecting it: slot a active in devinfo, then the plain PSCI reset. The bootloader boots the active slot. `android here` leaves the slot as it is, so the gate of the slot that booted answers (how Android from slot b is tested, 2026-10-28).
                     // Android's own recovery request in misc is the person's to answer first, as the service loop's launch waits for it (owner, 2026-11-22): never cleared on the way past. A request there: no reset, the reply says how to answer.
                     let m = match crate::slot::misc_request() {
                         Ok((ferros_hal::bcb::ASK_NONE, _)) => crate::slot::ALREADY,

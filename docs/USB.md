@@ -81,7 +81,7 @@ The USB device controller (DWC3 on HSI0) and Photon Transport, the bridge's link
      - `diag "kill usb"`: the bridge is back within seconds;
      - 80 s with `pcie1` waiting for its credential: no second one started;
      - `diag "kill pcie1"`: back within 4 s.
-   - Recovery without the bridge: the killswitch boots slot b again; volume down at the gate gives Android once.
+   - Recovery without the bridge: the killswitch boots slot b again. (Volume down at the gate gave Android once until 2026-12-12; Android now starts only from the settings' Android page or by `diag android`, BOOT.md "The two ways into Android".)
    - Then the commands move out one at a time, the store first since it is already a clean bytes-to-bytes function.
 
 ## Offering a kist (2026-11-11)

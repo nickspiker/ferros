@@ -1764,19 +1764,15 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
     platform::pstore(alloc::format!("\nferros: boot, hv answered {hv_answered}, gate telemetry G#{:X}\n", ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed)).as_bytes());
     let real_boot = dtb_addr != 0 && dtb_addr & 1 == 0;
     // No USB at the gate: the kernel has none of its own since 2026-11-01 (USB.md); the USB process comes with init, after the press. Dev builds answer the gate themselves after a second.
-    // The hv's gate answers volume down (how 3, development builds) with ferros, which leaves ANDROID_ONCE and resets below: the hv starts Android only on that word (ferros_hv gate.rs `ask`).
-    let hv_how = ready::GATE_TELEMETRY.load(core::sync::atomic::Ordering::Relaxed) & 0xFF;
+    // No answer at a gate starts Android (owner, 2026-12-12; docs/BOOT.md "The two ways into Android"): this kernel's gate and the hv's both end in ferros, whatever key was down.
     // ferros's own restart from the kernel's kept copy is no boot to ask about either: the person asked for ferros again.
-    let (pressed_at, gate_choice) = if restart::warm().is_some() {
-        (platform::cntpct(), ready::Choice::Ferros)
-    } else if hv_answered {
-        (platform::cntpct(), if cfg!(not(ferros_production)) && hv_how == 3 { ready::Choice::Android } else { ready::Choice::Ferros })
+    let pressed_at = if restart::warm().is_some() || hv_answered {
+        platform::cntpct()
     } else if real_boot {
         ready::wait()
     } else {
-        (0, ready::Choice::Ferros)
+        0
     };
-    let _ = pressed_at;
     board::probe(3);
     checklist::PRESS.store(pressed_at, core::sync::atomic::Ordering::Relaxed);
 
@@ -1874,17 +1870,6 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         checklist::mark(checklist::Item::Disk);
         // The ferros partition by its GPT name: where the flash log and the vault live (ufs_device::locate; on husky only if it is where it always was).
         platform::pstore(if ufs_device::locate() { b"ferros: the ferros partition found\n" as &[u8] } else { b"ferros: NO ferros partition\n" });
-    }
-    // The gate chose Android (development builds only: volume down at this gate or at the hv's; a production build has no gate): the moment the disk answers (set-active needs devinfo and the boot LU attribute, nothing of the vault), ANDROID_ONCE left for the hv's gate, slot a active, then a plain reset. Android lives on slot a on both boards (akita's since 2026-11-18, BOARDS.md), whose hv gate takes the word and goes to Android, once. The way back is a reboot: no word, so the gate gives ferros (owner, 2026-11-21: Android starts only by ferros's hand).
-    // Cleaned to DRAM, since the gate reads it with the caches off.
-    #[cfg(not(ferros_production))]
-    if gate_choice == ready::Choice::Android && link_up {
-        if slot::set_active(0) == slot::MARKED {
-            platform::android_once();
-            platform::crumb(0xC7);
-            platform::reboot();
-        }
-        checklist::suffix(checklist::Item::Slot, b"android: set-active failed");
     }
     platform::crumb(0xC2);
     let t_vault = platform::cntpct();

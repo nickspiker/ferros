@@ -2,24 +2,19 @@
 //!
 //! Before the press only what it takes to ask runs — the killswitch, the cache map, the panel, the buttons. The USB controller is held stopped, so nothing listens on any interface; the disk and the identity are untouched. Gathering entropy is neither, so KOHI runs during the wait and the human hides its cost.
 //!
-//! The screen: black, a green triangle on the right edge pointing at the power button, and the Google-coloured chevron at volume down. No words: the gate is drawn before the vault opens, so it cannot know the person's language; a symbol reads in every one (owner, 2026-10-27: "wordless"). It was "Ready?" until then; the gate keeps the name. The press — not the release — is the power key's falling-edge interrupt (killswitch.rs `arm_power_key`, `.Lirq_power`).
+//! The screen: black and a green triangle on the right edge pointing at the power button. No words: the gate is drawn before the vault opens, so it cannot know the person's language; a symbol reads in every one (owner, 2026-10-27: "wordless"). It was "Ready?" until then; the gate keeps the name. The press — not the release — is the power key's falling-edge interrupt (killswitch.rs `arm_power_key`, `.Lirq_power`).
 //!
 //! A production build (FERROS_PRODUCTION) has no gate screen at all (owner, 2026-11-24: "no 1s boot gate or green arrow, just straight to ferros"): it boots straight to ferros, and has no way into Android (owner, 2026-11-24: pure ferros; docs/BOOT.md). The gate below is a development build's.
 //!
+//! The gate has one answer, ferros. Until 2026-12-12 volume down here chose Android (a chevron in Google's colours marked the key); the owner ended it: Android starts only from the settings' Android page or by `diag android` over the cable, each with a person already attested (docs/BOOT.md "The two ways into Android").
+//!
 //! Dev builds proceed as if pressed after one second, so unattended loops keep working and every line after the gate is the same code, unless a volume key goes down during that second, which cancels the timer: the gate then waits for the power key. There is no remote press: USB does not exist before the press.
 
-/// The gate's two marks from the board's measured keys (board::keys): (centre row, half height, length) of the power triangle, as tall as the power key, centred on the power key and as tall as it, and of the volume-down chevron, its tip on the rocker's bottom edge (owner, 2026-11-06: "the arrow tip touches the bottom of the vol rocker") and a quarter of the rocker tall. The proportions are those of husky's marks first placed by eye (a 90-high half and 140 long; 48 and 80).
-fn marks() -> ((usize, usize, usize), (usize, usize, usize)) {
+/// The gate's mark from the board's measured keys (board::keys): (centre row, half height, length) of the power triangle, centred on the power key and as tall as it. The proportions are those of husky's mark first placed by eye (a 90-high half and 140 long).
+fn marks() -> (usize, usize, usize) {
     let k = crate::board::keys();
     let ph = (k.power.1 - k.power.0) / 2;
-    let vh = (k.rocker.1 - k.rocker.0) / 8;
-    (((k.power.0 + k.power.1) / 2, ph, ph * 14 / 9), (k.rocker.1, vh, vh * 5 / 3))
-}
-/// The gate's answer (development builds; a production build has no gate): power = ferros; volume down = Android (ANDROID_ONCE left for the hv's gate, slot a made active, then a reset, before the vault opens: main.rs); volume up only holds (the dev auto-press is cancelled). The auto-press's ferros is ferros and stays: no setting starts Android (the "Start into" setting it followed after the attest went on 2026-12-12).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Choice {
-    Ferros,
-    Android,
+    ((k.power.0 + k.power.1) / 2, ph, ph * 14 / 9)
 }
 const WHITE: u32 = 0x00FF_FFFF;
 const GREEN: u32 = 0x0000_FF00;
@@ -31,7 +26,7 @@ fn px(p: &crate::display::Panel, x: usize, y: usize, c: u32) {
     }
 }
 
-/// Black over exactly what `draw` put on the screen (the triangle and the chevron), so the boot ring starts from black without rewriting all four million pixels: the full clear cost ~370 ms of the press-to-ready time on the uncached surface (2026-10-22).
+/// Black over exactly what `draw` put on the screen (the triangle), so the boot ring starts from black without rewriting all four million pixels: the full clear cost ~370 ms of the press-to-ready time on the uncached surface (2026-10-22).
 pub fn erase(p: &crate::display::Panel) {
     let rect = |xa: usize, ya: usize, xb: usize, yb: usize| {
         for y in ya..yb.min(p.rows) {
@@ -41,32 +36,20 @@ pub fn erase(p: &crate::display::Panel) {
         }
     };
     let tip = p.width - 28;
-    let ((py, ph, pl), (vy, vh, vl)) = marks();
+    let (py, ph, pl) = marks();
     rect(tip - pl, py - ph - 1, tip + 1, py + ph + 2);
-    rect(tip - vl, vy - vh - 1, tip + 1, vy + vh + 2);
 }
 
 fn draw(p: &crate::display::Panel) {
     let _ = WHITE;
     // Triangle pointing right, tip near the right edge at the power button's height.
-    let ((py, ph, pl), (vy, vh, vl)) = marks();
+    let (py, ph, pl) = marks();
     let (tip, half, len) = (p.width - 28, ph, pl);
     for dx in 0..len {
         let reach = half * dx / len;
         for dy in 0..=reach {
             px(p, tip - dx, py - dy, GREEN);
             px(p, tip - dx, py + dy, GREEN);
-        }
-    }
-    // The Android choice at the volume-down key: a smaller chevron in Google's four colours, blue at the tip, so the key that leaves ferros is unmistakable.
-    const GOOGLE: [u32; 4] = [0x004285F4, 0x00EA4335, 0x00FBBC05, 0x0034A853];
-    let (tip, half, len) = (p.width - 28, vh, vl);
-    for dx in 0..len {
-        let reach = half * dx / len;
-        let c = GOOGLE[(dx * 4 / len).min(3)];
-        for dy in 0..=reach {
-            px(p, tip - dx, vy - dy, c);
-            px(p, tip - dx, vy + dy, c);
         }
     }
 }
@@ -91,8 +74,8 @@ pub fn show() -> (u32, u32) {
     (text, tri)
 }
 
-/// Show the screen and wait for the press. Returns the generic-timer count at the press and what was chosen. The keys answer it; a dev build answers itself after a second unless a volume key holds it. (Until 2026-11-01 a dev build brought USB up here so the host could answer too; the kernel has no USB of its own now.)
-pub fn wait() -> (u64, Choice) {
+/// Show the screen and wait for the press. Returns the generic-timer count at the press. The power key answers it; a dev build answers itself after a second unless a volume key holds it. (Until 2026-11-01 a dev build brought USB up here so the host could answer too; the kernel has no USB of its own now.)
+pub fn wait() -> u64 {
     // Nothing answers on USB before the press: stop the controller ABL may have left running, so the host sees nothing until the USB process starts it.
     unsafe { core::ptr::write_volatile(DWC3_DCTL as *mut u32, core::ptr::read_volatile(DWC3_DCTL as *const u32) & !(1 << 31)) };
     let freq = crate::platform::cntfrq();
@@ -104,7 +87,7 @@ pub fn wait() -> (u64, Choice) {
         let _ = crate::wairua::draw();
         crate::checklist::at("gate: none (production)");
         GATE_HOW.store(4, core::sync::atomic::Ordering::Relaxed);
-        return (crate::platform::cntpct(), Choice::Ferros);
+        return crate::platform::cntpct();
     }
     if let Some(panel) = &panel {
         crate::checklist::at("gate: panel adopted");
@@ -131,17 +114,10 @@ pub fn wait() -> (u64, Choice) {
     let mut held = false;
     let mut wiped = false;
     let mut how = 3u64;
-    let mut choice = Choice::Ferros;
     loop {
         crate::platform::pet_watchdogs();
         if unsafe { core::ptr::read_volatile(&raw const crate::__power_pressed) } != 0 {
             how = 0;
-            break;
-        }
-        // Volume down alone chooses Android (both keys together is the killswitch and never reaches here); volume up holds.
-        if crate::killswitch::vol_down_held() && !crate::killswitch::vol_up_held() {
-            choice = Choice::Android;
-            how = 1;
             break;
         }
         // Volume up takes the marks off, once (owner, 2026-11-05: a clean screen to film the whole boot); the hv's gate does the same.
@@ -166,10 +142,10 @@ pub fn wait() -> (u64, Choice) {
     }
     GATE_HOW.store(how | (held_at_arm as u64) << 8 | (crate::killswitch::power_held() as u64) << 9, core::sync::atomic::Ordering::Relaxed);
     unsafe { core::arch::asm!("msr cnthp_ctl_el2, xzr", "isb") };
-    (crate::platform::cntpct(), choice)
+    crate::platform::cntpct()
 }
 
-/// How this kernel's own gate ended, for `diag boot` (checklist.rs): bits 0-7 what answered it (0 the power key's press interrupt, 1 volume down, 2 the dev timer, 4 no gate: a production build), bit 8 the power key already down when the gate armed, bit 9 the power key down when it answered. Measuring the owner's report of 2026-11-06 on akita, a gate gone in a third of a second where a boot nobody touched waited the full second.
+/// How this kernel's own gate ended, for `diag boot` (checklist.rs): bits 0-7 what answered it (0 the power key's press interrupt, 2 the dev timer, 4 no gate: a production build; 1 was volume down's Android until 2026-12-12), bit 8 the power key already down when the gate armed, bit 9 the power key down when it answered. Measuring the owner's report of 2026-11-06 on akita, a gate gone in a third of a second where a boot nobody touched waited the full second.
 pub static GATE_HOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The gate's present report (display::Panel::present), and DECON's frame count as the gate answered, for `diag boot`.
 pub static mut GATE_PRESENT: Option<alloc::vec::Vec<u8>> = None;
@@ -178,7 +154,7 @@ pub static GATE_END_FRAMES: core::sync::atomic::AtomicU32 = core::sync::atomic::
 /// The hv's boot gate (hv/src/gate.rs) leaves this word in its report page when it hands the machine to ferros: the human has already answered "ferros", so the gate is not shown twice. Read once and cleared, so a later boot that did not come through the hv never sees a stale answer.
 const HV_GATE_MARK: u64 = 0x4741_5445_464F_5252; // "GATEFORR"
 
-/// The hv gate's telemetry (gate.rs gate_telemetry): how it was answered (1 power, 2 the dev timer, 3 volume down: Android by way of ferros, 4 a recovery boot without its word, 5 the chord's FERROS_ONCE, 6 the jump, 7 a production build: no gate) in bits 0-7, ms from the screen in bits 8-31, ms the power pin read pressed from the start in bits 32-63. Kept for DIAG (GATE_ANSWER, GATE_MS, GATE_POWER_HELD_MS).
+/// The hv gate's telemetry (gate.rs gate_telemetry): how it was answered (1 power, 2 the dev timer, 3 no answer since 2026-12-12 (a chooser's volume down until then), 4 a recovery boot without its word, 5 the chord's FERROS_ONCE, 6 the jump, 7 a production build: no gate) in bits 0-7, ms from the screen in bits 8-31, ms the power pin read pressed from the start in bits 32-63. Kept for DIAG (GATE_ANSWER, GATE_MS, GATE_POWER_HELD_MS).
 pub static GATE_TELEMETRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn answered_by_hv() -> bool {

@@ -88,7 +88,7 @@ fn usage() {
     eprintln!("  kernel <kernel.elf> --key <secret .key.vsf> | kernel <kernel.signed> --pub <public key> | kernel status  A kernel update as a vault write (development builds): signed, sent, stored as the vault's active kernel for the seed to start once; status says the kernels the vault places, and is the answer a new kernel waits for before it marks itself proven");
     eprintln!("  ping [count]      Raw USB ping-pong test (no PT, default 256)");
     eprintln!("  terminal     Bidirectional PT session");
-    eprintln!("  gate <ferros|android|hold>  Answer the Ready? gate from the host (dev builds have USB up at the gate)");
+    eprintln!("  gate <ferros|hold>  Answer the Ready? gate from the host (a kernel from before 2026-11-01, which had USB up at its gate; no gate starts Android: `diag android` does, with a person attested)");
     eprintln!("  dbg          Read PT dispatch debug counters via EP0 (works even if bulk path is wedged)");
     eprintln!("  dbg2         Read raw DWC3 event ring + TRB snapshots via EP0");
     eprintln!("  run <payload.bin> [hex]  Hot-load a payload blob, call it, print its output");
@@ -225,10 +225,10 @@ async fn main() {
         "gate" => {
             let v = match args.get(2).map(|s| s.as_str()) {
                 Some("ferros") => 1,
-                Some("android") => 2,
                 Some("hold") => 3,
                 _ => {
-                    eprintln!("Usage: ferros-bridge gate <ferros|android|hold>");
+                    eprintln!("Usage: ferros-bridge gate <ferros|hold>");
+                    eprintln!("No gate starts Android (owner, 2026-12-12): from the device's settings, or `ferros-bridge diag android` with a person attested.");
                     std::process::exit(1);
                 }
             };
@@ -850,7 +850,7 @@ async fn cmd_gate(value: u16) {
         }
     };
     match usb::gate(&link, value).await {
-        Ok(()) => println!("gate answered: {}", ["", "ferros", "android", "hold"][value as usize]),
+        Ok(()) => println!("gate answered: {}", ["", "ferros", "", "hold"][value as usize]),
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);

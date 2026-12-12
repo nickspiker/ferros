@@ -241,7 +241,7 @@ Typical fast charge on a 3 A PPS adapter, from Google's time-to-full table: 64% 
 
 The Pro: it has the PCA9468 and the husky cell, which the 8a does not.
 Its memory note says it is the owner's wife's device (`pixel8_dedicated_dev_device.md`) and the 8a "could be anyone's" (`akita_pixel8a.md`); the owner should say which device and whose consent this takes before anything boots Android.
-Android starts only by ferros's hand (BOOT.md "Android only by the identity's choice"): on a development build, volume down at the gate's Ready? screen (hands on the device), or `bridge diag android` once an identity is unlocked on the Pro.
+Android starts only by ferros's hand (BOOT.md "Android only by the identity's choice"): on a development build with a person already attested, "start Android now" on the settings' Android page or `bridge diag android` (the two ways since 2026-12-12; the gate's volume down is gone).
 Any reboot of Android lands in ferros again.
 Before the first capture, check by hand that slot a's Android still boots to a home screen with USB debugging on (it was last used that way on 2026-10-25, unrooted); if it lands on "Cannot load Android system", stop after the first failure and never choose factory reset (`android_boot_experiments_rescue_party.md`).
 

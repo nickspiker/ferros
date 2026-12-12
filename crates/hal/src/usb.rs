@@ -260,7 +260,7 @@ const USB_REQ_SET_ADDRESS: u8 = 5;
 const USB_REQ_GET_DESCRIPTOR: u8 = 6;
 const USB_REQ_SET_CONFIGURATION: u8 = 9;
 
-/// Vendor gate request (bmRequestType G#40, host-to-device, no data): wValue 1 = ferros, 2 = Android, 3 = hold — the host's power, volume-down and volume-up at the "Ready?" gate (dev builds bring USB up before the gate for this; `ferros-bridge gate <ferros|android|hold>`).
+/// Vendor gate request (bmRequestType G#40, host-to-device, no data): wValue 1 = ferros, 3 = hold: the host's power and volume-up at the "Ready?" gate (`ferros-bridge gate <ferros|hold>`). 2 was Android until 2026-12-12; nothing reads the request since the kernel's own USB went on 2026-11-01, and no gate starts Android.
 pub const VENDOR_REQ_GATE: u8 = 0x5C;
 static GATE_REQUEST: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 /// The gate request the host sent, once (0 = none).
