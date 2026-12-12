@@ -344,10 +344,6 @@ messages! {
     UpdateNote,
 
     // ---- the Android page (owner, 2026-11-21: Android starts only when the attested identity chose it; docs/BOOT.md "Android only by the identity's choice"); "ferros" and "Android" are names and stay ----
-    /// The heading over the choice of what this device starts into: ferros or Android.
-    StartInto,
-    /// Two lines: what choosing Android there does.
-    StartIntoNote,
     /// The button that restarts into Android now (its first tap; the second is `TapAgainStartAndroid`).
     StartAndroidNow,
     TapAgainStartAndroid,
@@ -842,11 +838,8 @@ messages! {
     ApproveAndroidOn,
     ApproveRemoveDevice,
     ApproveGuardOffChargeCap,
-    ApproveGuardOffStartInto,
     ApproveGuardOffDeveloper,
     /// One line.
-    ApproveStartIntoFerros,
-    ApproveStartIntoAndroid,
     ApproveDeveloper,
     /// A guardable setting's checkbox beside it (owner, 2026-11-24: "a toggle that requires attest"): on, changing the setting is an approve.
     RequireAttest,

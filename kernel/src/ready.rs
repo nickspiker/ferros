@@ -15,7 +15,7 @@ fn marks() -> ((usize, usize, usize), (usize, usize, usize)) {
     let vh = (k.rocker.1 - k.rocker.0) / 8;
     (((k.power.0 + k.power.1) / 2, ph, ph * 14 / 9), (k.rocker.1, vh, vh * 5 / 3))
 }
-/// The gate's answer (development builds; a production build has no gate): power = ferros; volume down = Android (ANDROID_ONCE left for the hv's gate, slot a made active, then a reset, before the vault opens: main.rs); volume up only holds (the dev auto-press is cancelled). The auto-press's ferros follows the person's "Start into" setting after the attest (service.rs `START_INTO`).
+/// The gate's answer (development builds; a production build has no gate): power = ferros; volume down = Android (ANDROID_ONCE left for the hv's gate, slot a made active, then a reset, before the vault opens: main.rs); volume up only holds (the dev auto-press is cancelled). The auto-press's ferros is ferros and stays: no setting starts Android (the "Start into" setting it followed after the attest went on 2026-12-12).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     Ferros,

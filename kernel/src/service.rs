@@ -911,8 +911,6 @@ fn disclaimer_document() -> Option<alloc::vec::Vec<u8>> {
 
 /// A launch the `android` switch accepted, for the service loop's next pass.
 static ANDROID_REQ: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// The person's standing choice is still to be applied this boot (owner, 2026-11-21: "Start into: ferros / Android", settings.rs `START_ANDROID`): set by main.rs only for a boot nobody answered (a production boot, or a development gate's untouched second; not a press of power, the chord's FERROS_ONCE, a refused recovery boot, the jump or a reload), taken by the service loop at the first attest: with the setting at Android on a device that allows it, the launch (`ANDROID_REQ`).
-pub static START_INTO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Android's recovery request in misc (ferros_hal::bcb `ASK_*`, 0 none; docs/BOOT.md "Recovery requests from Android"; owner, 2026-11-22: "boot into ferros and then have the user attest, then grant the one time boot wipe"): read at boot (`recovery_ask_read`) and left in misc untouched until the person answers it on the Android page (SYS_UNLOCK op 13, requests 6 to 8). A launch of Android waits for that answer (`ANDROID_REQ`), so no request is cleared on the way past it.
 pub static RECOVERY_ASK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 /// The person's answer, for the service loop: 1 yes (RECOVERY_ONCE and a reset into recovery, the arguments still in misc, so recovery does what Android asked without the person choosing it again), 2 no (the command and arguments cleared, nothing else in misc). Set only by op 13 with a person present.
@@ -1271,7 +1269,7 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
             }
             Ok(if allowed { 1 } else { 2 })
         }
-        // 15: Android off on this device (the setting goes back to ferros in process.rs). The person's acceptance stays theirs. 1 done.
+        // 15: Android off on this device. The person's acceptance stays theirs. 1 done.
         (15, _) => {
             if !st.unlocked() {
                 return Err(());
@@ -3862,21 +3860,8 @@ pub fn run(mut b: Boot) -> ! {
             1 => crate::flashlog::line("recovery: yes refused: a production build has no way into Android's recovery"),
             _ => recovery_no(),
         }
-        // The person's standing choice, once, at the first attest of a boot nobody answered (`START_INTO`): Android when they chose it and this device allows it.
-        // Neither this nor the launch below is in a production build (owner, 2026-11-24: pure ferros, no Android beside it).
-        #[cfg(not(any(shim_handoff, ferros_production)))]
-        if START_INTO.load(core::sync::atomic::Ordering::Relaxed) && crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) {
-            START_INTO.store(false, core::sync::atomic::Ordering::Relaxed);
-            let android = crate::settings::START_ANDROID.load(core::sync::atomic::Ordering::Relaxed);
-            let allowed = ANDROID_ALLOWED.load(core::sync::atomic::Ordering::Relaxed) == 2;
-            if android && allowed {
-                crate::flashlog::line("start into: Android, the person's choice, after the attest");
-                ANDROID_REQ.store(true, core::sync::atomic::Ordering::Release);
-            } else if android {
-                crate::flashlog::line("start into: Android chosen, but this device does not allow Android: ferros");
-            }
-        }
-        // A launch of Android the attested identity chose (the "Start into" setting, "start Android now" on the Settings page, the `android` switch): the gate's Android path, as `diag android` takes it. The person is checked again here; the reset scrubs ferros's memory on its way (platform::before_reset).
+        // A launch of Android the attested identity chose, this once ("start Android now" on the Settings page, the `android` switch): the gate's Android path, as `diag android` takes it. The person is checked again here; the reset scrubs ferros's memory on its way (platform::before_reset).
+        // No setting starts Android (owner, 2026-12-12: "ferros should always be default"): every boot ends in ferros, and the launch is not in a production build (owner, 2026-11-24: pure ferros, no Android beside it).
         // Android's own recovery request first (a factory reset, RescueParty, an update left in misc; owner, 2026-11-22): the launch waits until the person has answered it on the Android page, and is never the answer itself, so a wipe they asked for in Android is never cleared on the way past. Their no clears it and the launch goes on; their yes resets into recovery instead.
         #[cfg(not(any(shim_handoff, ferros_production)))]
         if ANDROID_REQ.load(core::sync::atomic::Ordering::Acquire) {
@@ -4771,19 +4756,6 @@ pub fn run(mut b: Boot) -> ! {
                         platform::crumb(0xC7);
                         platform::reboot();
                     }
-                    continue;
-                }
-                // `diag "start into ferros"` / `"start into android"`: what this device starts into (settings.rs `START_ANDROID`), as the Settings page's op 13 sets it, kept in the device document. Android only while a person is present on a device that allows Android; ferros always.
-                if cmd.params == b"start into ferros" || cmd.params == b"start into android" {
-                    let on = cmd.params == b"start into android";
-                    let ok = !on || (crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) && ANDROID_ALLOWED.load(core::sync::atomic::Ordering::Relaxed) == 2);
-                    let kept = ok && {
-                        crate::settings::START_ANDROID.store(on, core::sync::atomic::Ordering::Relaxed);
-                        keep_settings_now()
-                    };
-                    let say = alloc::format!("start into: {}\n", match (ok, kept) { (false, _) => "refused (Android needs a person present on a device that allows it)", (true, true) => if on { "Android, kept" } else { "ferros, kept" }, (true, false) => "set, but the document was NOT kept" });
-                    crate::flashlog::line(say.trim_end());
-                    queue_pt_response(&mut pt_out_data, say.as_bytes());
                     continue;
                 }
                 // `diag recovery clear`: Android's recovery request in misc answered "no" (owner, 2026-11-02 and 2026-11-21): the bootloader message's command and arguments zeroed, nothing else in misc (slot.rs `misc_clear_recovery`). Only with a person present, as the launch that does the same.

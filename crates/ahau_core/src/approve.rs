@@ -27,8 +27,7 @@ pub const REMOVE_DEVICE: u8 = 4;
 pub const GUARD_OFF: u8 = 5;
 /// The battery's charge cap, under its guard: the number is the cap in mV.
 pub const CHARGE_CAP: u8 = 6;
-/// What this device starts into, under its guard: the number is 0 for ferros, 1 for Android.
-pub const START_INTO: u8 = 7;
+// Kind 7 was what this device starts into until 2026-12-12, when the owner removed that setting ("ferros should always be default"): no kind now, refused as any unknown one.
 /// Developer mode on, under its guard: approved here, carried out by the settings pages, which take the approval from the kernel.
 pub const DEVELOPER: u8 = 8;
 /// Bind a new device to the identity (owner, 2026-11-24: "the fleet page does nothing unique until you press 'bind new device' or similar, then it does the scan/tap enable, all that"): approved here, the add flow opened by the identity service once it holds the roots again, which takes the approval from the kernel as it opens it (one approve, one opening).
@@ -96,12 +95,11 @@ pub const fn device_is(arg: u64, key: &[u8; 32]) -> bool {
 pub mod guard {
     /// The battery's charge cap (`super::CHARGE_CAP`).
     pub const CHARGE_CAP: u8 = 0;
-    /// What this device starts into (`super::START_INTO`).
-    pub const START_INTO: u8 = 1;
+    // Guard 1 was what this device starts into until 2026-12-12, when the owner removed that setting: no guard now (`known` refuses it), and the other two keep their numbers, which the person's space names their facts by.
     /// Developer mode (`super::DEVELOPER`).
     pub const DEVELOPER: u8 = 2;
     /// Every guard there is, as bits.
-    pub const ALL: u64 = 1 << CHARGE_CAP | 1 << START_INTO | 1 << DEVELOPER;
+    pub const ALL: u64 = 1 << CHARGE_CAP | 1 << DEVELOPER;
 
     /// Whether `g` names a guard.
     pub const fn known(g: u64) -> bool {
@@ -126,7 +124,7 @@ pub const ARG_MAX: u64 = u64::MAX >> 8;
 
 impl Request {
     /// A request, when the kind is one and its number is one that kind takes; None otherwise.
-    /// The kernel checks again what only it can know (a cap the battery takes, Android allowed here).
+    /// The kernel checks again what only it can know (a cap the battery takes, the image an update names).
     pub const fn new(kind: u8, arg: u64) -> Option<Request> {
         let ok = match kind {
             ATTEST_AT_BOOT_ON | ATTEST_AT_BOOT_OFF | ANDROID_ON | REMOVE_DEVICE | DEVELOPER | FLEET_ADD | SHRED | REMOTE_CONTROL_ON | REMOTE_CONTROL_OFF | HOST_OFF => arg == 0,
@@ -134,7 +132,7 @@ impl Request {
             GUARD_OFF => guard::known(arg),
             // A cap in mV: the battery's own range is the kernel's check (process.rs `charge_cv_ok`); here only that it is a number a word carries.
             CHARGE_CAP => arg != 0 && arg <= ARG_MAX,
-            START_INTO | ALLOW_UNLOCK => arg <= 1,
+            ALLOW_UNLOCK => arg <= 1,
             _ => false,
         };
         if ok { Some(Request { kind, arg }) } else { None }
@@ -168,7 +166,6 @@ impl Request {
     pub const fn guard(self) -> Option<u8> {
         match self.kind {
             CHARGE_CAP => Some(guard::CHARGE_CAP),
-            START_INTO => Some(guard::START_INTO),
             DEVELOPER => Some(guard::DEVELOPER),
             _ => None,
         }
@@ -265,7 +262,7 @@ mod tests {
     }
 
     /// Every kind there is, with a number it takes.
-    const EVERY: [Request; 19] = [
+    const EVERY: [Request; 18] = [
         Request { kind: HOST_ADMIT, arg: host_arg(&[G; 32]) },
         Request { kind: HOST_OFF, arg: 0 },
         Request { kind: ATTEST_AT_BOOT_ON, arg: 0 },
@@ -274,7 +271,6 @@ mod tests {
         Request { kind: REMOVE_DEVICE, arg: 0 },
         Request { kind: GUARD_OFF, arg: guard::DEVELOPER as u64 },
         Request { kind: CHARGE_CAP, arg: 4300 },
-        Request { kind: START_INTO, arg: 1 },
         Request { kind: DEVELOPER, arg: 0 },
         Request { kind: FLEET_ADD, arg: 0 },
         Request { kind: SHRED, arg: 0 },
@@ -457,11 +453,8 @@ mod tests {
             Request { kind: ANDROID_ON, arg: 0 },
             Request { kind: REMOVE_DEVICE, arg: 0 },
             Request { kind: GUARD_OFF, arg: guard::CHARGE_CAP as u64 },
-            Request { kind: GUARD_OFF, arg: guard::START_INTO as u64 },
             Request { kind: GUARD_OFF, arg: guard::DEVELOPER as u64 },
             Request { kind: CHARGE_CAP, arg: 4300 },
-            Request { kind: START_INTO, arg: 0 },
-            Request { kind: START_INTO, arg: 1 },
             Request { kind: DEVELOPER, arg: 0 },
             Request { kind: FLEET_ADD, arg: 0 },
             Request { kind: SHRED, arg: 0 },
@@ -486,7 +479,8 @@ mod tests {
     #[test]
     fn refused() {
         assert_eq!(Request::from_word(0), None);
-        for kind in [NONE, 19, 255] {
+        // 7 was what the device starts into until 2026-12-12.
+        for kind in [NONE, 7, 19, 255] {
             assert_eq!(Request::new(kind, 0), None, "{kind}");
         }
         assert_eq!(Request::new(ATTEST_AT_BOOT_ON, 1), None);
@@ -502,7 +496,8 @@ mod tests {
         assert_eq!(Request::new(GUARD_OFF, 3), None);
         assert_eq!(Request::new(GUARD_OFF, 64), None);
         assert_eq!(Request::new(GUARD_OFF, u64::MAX), None);
-        assert_eq!(Request::new(START_INTO, 2), None);
+        // Guard 1 was the start-into guard until 2026-12-12: no guard now.
+        assert_eq!(Request::new(GUARD_OFF, 1), None);
         assert_eq!(Request::new(ALLOW_UNLOCK, 2), None);
         assert_eq!(Request::new(UPDATE, ARG_MAX + 1), None);
         assert_eq!(Request::new(CHARGE_CAP, 0), None);
@@ -512,7 +507,7 @@ mod tests {
     /// The guarded changes name their guards, the protective ones none, and every guard is one `ALL` holds.
     #[test]
     fn guards() {
-        for (kind, arg, g) in [(CHARGE_CAP, 4200, Some(guard::CHARGE_CAP)), (START_INTO, 1, Some(guard::START_INTO)), (DEVELOPER, 0, Some(guard::DEVELOPER)), (ATTEST_AT_BOOT_ON, 0, None), (ANDROID_ON, 0, None), (REMOVE_DEVICE, 0, None), (GUARD_OFF, 0, None), (REMOTE_CONTROL_ON, 0, None), (REMOTE_CONTROL_OFF, 0, None)] {
+        for (kind, arg, g) in [(CHARGE_CAP, 4200, Some(guard::CHARGE_CAP)), (DEVELOPER, 0, Some(guard::DEVELOPER)), (ATTEST_AT_BOOT_ON, 0, None), (ANDROID_ON, 0, None), (REMOVE_DEVICE, 0, None), (GUARD_OFF, 0, None), (REMOTE_CONTROL_ON, 0, None), (REMOTE_CONTROL_OFF, 0, None)] {
             let r = Request::new(kind, arg).unwrap();
             assert_eq!(r.guard(), g, "{kind}");
             if let Some(g) = g {
@@ -522,6 +517,8 @@ mod tests {
         assert!(guard::on(guard::ALL, guard::DEVELOPER));
         assert!(!guard::on(0, guard::CHARGE_CAP));
         assert!(!guard::known(63));
+        assert!(!guard::known(1), "the start-into guard went with its setting, and its number is no guard");
+        assert_eq!(guard::ALL, 1 | 1 << 2);
     }
 
     /// Only the removal, developer mode and the add flow's opening are a process's to carry out.
@@ -537,8 +534,7 @@ mod tests {
             assert!(Request::new(kind, 0).unwrap().kernel());
         }
         assert!(Request::new(CHARGE_CAP, 4200).unwrap().kernel());
-        assert!(Request::new(START_INTO, 1).unwrap().kernel());
-        assert!(Request::new(GUARD_OFF, 1).unwrap().kernel());
+        assert!(Request::new(GUARD_OFF, 2).unwrap().kernel());
         assert!(Request::new(ALLOW_UNLOCK, 1).unwrap().kernel());
         assert!(Request::new(UPDATE, 1).unwrap().kernel());
         // Admitting a computer and forgetting them all: the kernel's own, never held for a process, and under no guard.

@@ -330,7 +330,7 @@ The owner, 2026-12-08:
 It is this device's own. Nothing of the identity's carries it, so it does not arrive with a restore or from another device.
 
 **Where it is kept: the kernel, not a preference byte.** Both preference blocks are full (kernel process.rs, `PREF_WHITE` took the last free byte on 2026-12-04), so there is no preference index for it.
-It is kept as what the device starts into and the "require attest" guards are: a value in the kernel (settings.rs `REMOTE_CONTROL`) written into the device document, read and turned off thru one op of the existing unlock syscall (`SYS_UNLOCK` op 32; AUTH.md has the row), and never in a process's own memory.
+It is kept as the "require attest" guards are: a value in the kernel (settings.rs `REMOTE_CONTROL`) written into the device document, read and turned off thru one op of the existing unlock syscall (`SYS_UNLOCK` op 32; AUTH.md has the row), and never in a process's own memory.
 `SYS_SET_PREF` cannot reach it at all, having no index for it.
 
 **On: only by an approve.** The Fleet page's "device remote control" checkbox (payloads/map), under the deck's, asks the kernel for the approve (`SYS_UNLOCK` op 16, `ahau_core::approve::REMOTE_CONTROL_ON`, kind A#15, no number).

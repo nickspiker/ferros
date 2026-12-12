@@ -32,7 +32,7 @@ const fn of(name: &'static str, kind: &'static Kind, which: u8) -> Setting {
 }
 
 /// Every setting that follows the person, by the name ahau_core::follow gives it.
-pub const ALL: [Setting; 23] = [
+pub const ALL: [Setting; 22] = [
     one("layout", &kinds::KEYBOARD_LAYOUT),
     one("white", &kinds::DISPLAY_WHITE),
     one("theme", &kinds::THEME),
@@ -53,7 +53,7 @@ pub const ALL: [Setting; 23] = [
     one("sound_silent", &kinds::SOUND_IN_SILENT),
     one("sound_sleep", &kinds::SOUND_IN_DO_NOT_DISTURB),
     of("guard_charge_cap", &kinds::REQUIRE_ATTEST, 0),
-    of("guard_start_into", &kinds::REQUIRE_ATTEST, 1),
+    // Guard 1 was the start-into guard until 2026-12-12, when its setting went: a fact by that number left in a person's space is no setting here, and nothing reads it.
     of("guard_developer", &kinds::REQUIRE_ATTEST, 2),
     one("sound_alert_music", &kinds::SOUND_ALERTS_FOLLOW_MEDIA),
 ];
@@ -231,6 +231,13 @@ mod tests {
         assert!(alarm.set(&mut a, &k, &PRO, 24, 10));
         assert_eq!(by_name("sound_down_media").unwrap().get(&a, &k), None);
         assert_eq!(alarm.get(&hand_over(&a), &k), Some(24));
+        // A fact for guard 1 (the start-into guard until 2026-12-12) left in a person's space: no setting reads it, and the other guards read as before.
+        a.put(kinds::REQUIRE_ATTEST.entry(&k, vec![VsfType::u(1, false)], vec![VsfType::u(1, false)], 5, OTHER, false));
+        assert_eq!(by_name("guard_start_into"), None);
+        assert!(ALL.iter().all(|s| s.kind.what != kinds::REQUIRE_ATTEST.what || s.which != Some(1)));
+        let b = hand_over(&a);
+        assert_eq!(cap.get(&b, &k), None);
+        assert_eq!(dev.get(&b, &k), Some(1));
     }
 
     #[test]

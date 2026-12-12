@@ -1,6 +1,6 @@
 //! The boot gate in the hv (BOOT.md "Dual Boot"): ABL has prepared Android completely (kernel, ramdisks, bootconfig, DTB, and the secure world's boot state, which only the bootloader can set), and before Linux runs the hv asks.
 //!
-//! Who starts Android (owner, 2026-11-21): only ferros, by a reboot it triggers once the attested identity chose Android (the "Start into" setting or "start Android now"). The hv goes on into Linux only on ferros's one-shot word (ANDROID_ONCE, or RECOVERY_ONCE for a recovery boot), in a page Android cannot write (main.rs `stage2_protect`); every other boot is ferros, or fastboot when no ferros is packed (`ask`).
+//! Who starts Android (owner, 2026-11-21): only ferros, by a reboot it triggers once the attested identity chose Android, that once ("start Android now" on the settings' Android page, or `diag android`; the standing "Start into" setting went on 2026-12-12, owner: "ferros should always be default"). The hv goes on into Linux only on ferros's one-shot word (ANDROID_ONCE, or RECOVERY_ONCE for a recovery boot), in a page Android cannot write (main.rs `stage2_protect`); every other boot is ferros, or fastboot when no ferros is packed (`ask`).
 //! Screen (FERROS_GATE_CHOOSER=1 development builds only, since 2026-12-03; no build shows it otherwise): ABL's splash surface, saved first, then black with a green triangle at the power key and a Google-coloured chevron at volume down (the same picture as ferros's own gate, ready.rs). No words: nothing here can know the person's language (owner, 2026-10-27: "wordless").
 //! Keys (development builds): power = ferros; volume down = Android, by way of ferros (it leaves ANDROID_ONCE and resets); volume up = hold (cancels the one-second auto-choice); both volume keys = the kill chord.
 //! Android: the screen is left as ABL left it (the word is answered with nothing shown), and the hv carries on to Linux as before. ferros: the cold ferros image packed at the end of the boot blob is copied to its link address and entered at EL2 with ABL's DTB, the way ABL would; a marker in the hv's report page tells it the gate has been answered so it doesn't ask again.
@@ -39,7 +39,7 @@ const FERROS_MAGIC: &[u8; 8] = b"FERROSGT";
 /// In the hv's report page: "gate answered, ferros" for ferros's ready.rs; ferros clears it.
 pub const GATE_MARK_ADDR: usize = crate::HV_BASE as usize + 0x3FF_FF10;
 pub const GATE_MARK: u64 = 0x4741_5445_464F_5252; // "GATEFORR"
-/// In the ramoops result block, the end of its first page (the hv report page at G#A_FFFF_0000 does not survive a PSCI reset; this block does, measured 2026-10-21): ferros leaves this word before resetting when the attested identity chose Android (kernel service.rs `ANDROID_REQ`: the "Start into" setting, "start Android now", `diag android` with a person present; or a development gate's volume down), so the next gate answers "Android" by itself, once, with the screen untouched. It is the only way into Android (`ask`).
+/// In the ramoops result block, the end of its first page (the hv report page at G#A_FFFF_0000 does not survive a PSCI reset; this block does, measured 2026-10-21): ferros leaves this word before resetting when the attested identity chose Android (kernel service.rs `ANDROID_REQ`: "start Android now", `diag android` with a person present; or a development gate's volume down), so the next gate answers "Android" by itself, once, with the screen untouched. It is the only way into Android (`ask`).
 pub const ANDROID_ONCE_ADDR: usize = 0xFD60_0FF8;
 pub const ANDROID_ONCE: u64 = 0x414E_4452_4F49_4431; // "ANDROID1"
 /// The word before it: ferros asked for a recovery boot (`diag recovery`; later its attest-gated setting). Without it a recovery boot (Android's sideload and rescue, the way round the reflash lock) goes to ferros instead (owner, 2026-11-01: no reflash without the handle). Taken once, as ANDROID_ONCE is.
@@ -401,7 +401,7 @@ fn no_ferros() -> Choice {
 /// A recovery boot without its word goes to ferros (telemetry how = 4); the power + volume up chord's FERROS_ONCE goes to ferros without asking (how = 5).
 /// Where the seed's last run ended in a halt (`seed_halted`), the boot that would start ferros goes to fastboot instead, once; a word for Android or recovery is honoured before that, as on any boot.
 /// A production build shows nothing, asks nothing and honours no word for Android or recovery: ferros (how = 7), or fastboot with no ferros packed. A development build shows the gate: power = ferros, the second untouched = ferros, volume down = Android by way of ferros (how = 3: ferros reads the answer and leaves ANDROID_ONCE before the vault opens, then resets, so this hv still starts Android only on the word), volume up holds.
-/// What the untouched second gives follows the person's "Start into" setting, which lives in the vault this gate cannot read: ferros takes the timer's answer (how = 2) as "no one chose", and after the attest reboots into Android when the person's setting says Android (ferros_kernel service.rs `START_INTO`).
+/// What the untouched second gives is ferros and nothing after it: the timer's answer (how = 2) says only "no one chose", and ferros stays. Until 2026-12-12 ferros followed the person's "Start into" setting after the attest of such a boot; the owner removed that setting ("ferros should always be default").
 pub fn ask(dtb: usize) -> Choice {
     let packed = ferros_image().is_some();
     let (android, recovery_once, ferros_once) = take_once();
@@ -449,7 +449,7 @@ pub fn ask(dtb: usize) -> Choice {
         gate_telemetry(5, 0, 0);
         return Choice::Ferros;
     }
-    // No chooser (owner, 2026-12-03: "since we have the boot into Android working in the settings, nix the whole 1s boot chooser screen"): a development build goes straight to ferros as a production one does, Android only by the words above; its answer is the timer's (how = 2), "no one chose", so the person's "Start into" still applies after the attest. FERROS_GATE_CHOOSER=1 builds keep the screen and the keys below, for the panel hand-over tests.
+    // No chooser (owner, 2026-12-03: "since we have the boot into Android working in the settings, nix the whole 1s boot chooser screen"): a development build goes straight to ferros as a production one does, Android only by the words above; its answer is the timer's (how = 2), "no one chose", and ferros stays (the "Start into" setting that answer once deferred to went on 2026-12-12). FERROS_GATE_CHOOSER=1 builds keep the screen and the keys below, for the panel hand-over tests.
     if option_env!("FERROS_GATE_CHOOSER").is_none() {
         gate_telemetry(2, 0, 0);
         return Choice::Ferros;

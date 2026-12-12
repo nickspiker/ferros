@@ -6114,7 +6114,7 @@ pub fn remote_control_off(why: &str) -> bool {
     keep_settings()
 }
 
-/// Ask for `req` to be approved on the attest screen (SYS_UNLOCK op 16's work; the install door's update ask, install.rs Exec [10]): taken only while a person is present on a bound device and no request waits, with what only the kernel knows checked (a cap the battery takes, Android allowed here for starting into it, the update's image the one checked and waiting). The attest screen is started again over everything, which shows what is asked. Under the kernel lock. Ok, or why not in words.
+/// Ask for `req` to be approved on the attest screen (SYS_UNLOCK op 16's work; the install door's update ask, install.rs Exec [10]): taken only while a person is present on a bound device and no request waits, with what only the kernel knows checked (a cap the battery takes, the update's image the one checked and waiting). The attest screen is started again over everything, which shows what is asked. Under the kernel lock. Ok, or why not in words.
 /// Nothing is locked (owner, 2026-12-08: "So back button needs to actually go back, not drop the user at the attest screen if they decide not to approve a change."): the person stays present, their keys held, every process under the screen running on. Until then this locked at once (`unlock` op 2), and Back left the person on the plain attest screen.
 /// An approval a process had not yet taken is dropped, as the lock here dropped it until then: one approve, one act.
 pub fn approve_ask(req: ahau_core::approve::Request) -> Result<(), &'static str> {
@@ -6123,7 +6123,6 @@ pub fn approve_ask(req: ahau_core::approve::Request) -> Result<(), &'static str>
     let Some(unlock) = (unsafe { UNLOCK }) else { return Err("no vault") };
     let fits = match req.kind {
         approve::CHARGE_CAP => charge_cv_ok(req.arg),
-        approve::START_INTO => req.arg == 0 || crate::service::ANDROID_ALLOWED.load(Acquire) == 2,
         // An update's approve names the image checked and waiting (update.rs), never one to come.
         approve::UPDATE => crate::update::ready_arg() == Some(req.arg),
         // Admitting a computer is asked for a key whose possession the kernel checked and holds pending (`host_admit_ask`), never for a number a process chose.
@@ -6152,7 +6151,7 @@ pub fn approve_ask(req: ahau_core::approve::Request) -> Result<(), &'static str>
 /// The approve's attest settled (SYS_UNLOCK op 1, or op 6 by a tag, with a request waiting): `r` the try's answer, `present` whether a person was present before it (then it was a compare, which locks and unlocks nothing; else the attest's own unlock). The person's, the request is taken and applied, exactly it and once; not theirs (a handle or a tag that is not the person's, no vault), it waits as it was and nothing is applied, whoever was present still present on the approve's screen (owner, 2026-12-08: "if they type it wrong or tap it shouldn't cancel ... infinite tries and no timers"). Under the kernel lock.
 /// What is applied is ahau_core::approve `settle`'s word, which the host tests.
 /// Nothing is counted and nothing timed here or on the way here: every try is the unlock's own work and no more. Only a good attest (here) and the attest screen's Back (op 31) end a request, and a power cut.
-/// Applied by the kernel itself (ahau_core::approve `kernel`): attest at boot (the try kept or did not keep the seed, service.rs ops 24 and 23, or 20 and 21 for an unlock; the setting written here), Android on (service.rs op 22), a guard off, the charge cap, what the device starts into. The rest is held for the process that carries it out (`APPROVED`).
+/// Applied by the kernel itself (ahau_core::approve `kernel`): attest at boot (the try kept or did not keep the seed, service.rs ops 24 and 23, or 20 and 21 for an unlock; the setting written here), Android on (service.rs op 22), a guard off, the charge cap. The rest is held for the process that carries it out (`APPROVED`).
 fn approve_settle(r: Result<u64, ()>, present: bool, unlock: fn(u8, Option<&[u8; 32]>) -> Result<u64, ()>) {
     use ahau_core::approve::{self, Request};
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -6191,10 +6190,6 @@ fn approve_settle(r: Result<u64, ()>, present: bool, unlock: fn(u8, Option<&[u8;
             CONTROL[CONTROL_BATTERY][CONTROL_CHARGE_CV].store(req.arg, Relaxed);
             CONTROL_GEN[CONTROL_BATTERY].fetch_add(1, Relaxed);
             wake_word_waiters();
-            keep_settings()
-        }
-        approve::START_INTO if req.arg == 0 || crate::service::ANDROID_ALLOWED.load(Relaxed) == 2 => {
-            crate::settings::START_ANDROID.store(req.arg == 1, Relaxed);
             keep_settings()
         }
         // "Allow unlocking" (frp.rs): written by the service loop on its next pass, outside the kernel lock (a read of the whole partition and two block writes); its flash log line says how it went, and op 23 reads it after.
@@ -7845,32 +7840,11 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 0
             }
         },
-        // Android on this device (owner, 2026-11-21; docs/BOOT.md "Android only by the identity's choice"), op 13 for a Settings holder (the Settings page), x2 the request: 0 start Android now, 1 Android off on this device (and the setting back to ferros), 2 refused since 2026-11-24 (Android on is an approve on the attest screen, op 16 ANDROID_ON), 3 the state (bit 0 this device allows Android, bit 1 the person present accepted the disclaimer, bit 2 it starts into Android), 4 start into ferros, 5 start into Android (only while a person is present on a device that allows Android; 4 and 5 answered 0 while the start-into guard is on, an approve then), 6 Android's recovery request waiting on the person, 7 yes to it, 8 no to it (docs/BOOT.md "Recovery requests from Android"). 0 to 2 only while a person is present; the vault's half of 0 to 3 is service.rs `store_unlock` (its ops 13, 15, 16, 17); 4 and 5 are the kernel's own setting (settings.rs `START_ANDROID`), kept in the device document. → 1 done, 0 refused, ERR without the right or a vault.
+        // Android on this device (owner, 2026-11-21; docs/BOOT.md "Android only by the identity's choice"), op 13 for a Settings holder (the Settings page), x2 the request: 0 start Android now, this once, 1 Android off on this device, 2 refused since 2026-11-24 (Android on is an approve on the attest screen, op 16 ANDROID_ON), 3 the state (bit 0 this device allows Android, bit 1 the person present accepted the disclaimer), 4 and 5 no request since 2026-12-12 (they set what the device starts into, a setting the owner removed: "ferros should always be default"), 6 Android's recovery request waiting on the person, 7 yes to it, 8 no to it (docs/BOOT.md "Recovery requests from Android"). 0 to 2 only while a person is present; the vault's half of 0 to 3 is service.rs `store_unlock` (its ops 13, 15, 16, 17). → 1 done, 0 refused, ERR without the right or a vault.
         SYS_UNLOCK if f.x[1] == 13 => {
             let token = p.read(f.x[0], 32);
             let held = matches!(p.lookup(&token).map(|i| (p.cspace[i].object, p.cspace[i].rights)), Some((Object::Settings, r)) if r & RIGHT_SEND != 0);
-            let android = || crate::settings::START_ANDROID.load(core::sync::atomic::Ordering::Relaxed);
-            let start_into = |on: bool| {
-                if android() != on {
-                    crate::settings::START_ANDROID.store(on, core::sync::atomic::Ordering::Relaxed);
-                    keep_settings();
-                }
-            };
-            // What it starts into, under its "require attest" guard: changed only by an approve on the attest screen (SYS_UNLOCK op 16, START_INTO).
-            let held_into = held && !guarded(ahau_core::approve::guard::START_INTO);
             f.x[0] = match (held, unsafe { UNLOCK }) {
-                (true, Some(_)) if (f.x[2] == 4 || f.x[2] == 5) && !held_into => 0,
-                (true, Some(_)) if f.x[2] == 4 => {
-                    start_into(false);
-                    1
-                }
-                (true, Some(_)) if f.x[2] == 5 => {
-                    let ok = crate::kvault::PERSON.load(core::sync::atomic::Ordering::Acquire) && crate::service::ANDROID_ALLOWED.load(core::sync::atomic::Ordering::Relaxed) == 2;
-                    if ok {
-                        start_into(true);
-                    }
-                    ok as u64
-                }
                 // 6: Android's recovery request waiting on the person (service.rs `RECOVERY_ASK`, ferros_hal::bcb `ASK_*`), 0 while nobody is present: the question the Android page shows.
                 (true, Some(_)) if f.x[2] == 6 => {
                     let ask = crate::service::RECOVERY_ASK.load(core::sync::atomic::Ordering::Acquire);
@@ -7890,15 +7864,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                 // Android on is an approve on the attest screen (owner, 2026-11-24; SYS_UNLOCK op 16, ANDROID_ON), never this page's plain request: 2 is refused.
                 (true, Some(_)) if f.x[2] == 2 => 0,
                 // WHY the bound: x2 is the caller's; only the four requests below exist.
-                (true, Some(unlock)) if f.x[2] < 4 => match unlock([13, 15, 16, 17][f.x[2] as usize], None) {
-                    // Android off: what this device starts into goes back to ferros with it.
-                    Ok(1) if f.x[2] == 1 => {
-                        start_into(false);
-                        1
-                    }
-                    Ok(s) if f.x[2] == 3 => s | (android() as u64) << 2,
-                    r => r.unwrap_or(ERR),
-                },
+                (true, Some(unlock)) if f.x[2] < 4 => unlock([13, 15, 16, 17][f.x[2] as usize], None).unwrap_or(ERR),
                 _ => ERR,
             };
             0

@@ -1886,9 +1886,6 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         }
         checklist::suffix(checklist::Item::Slot, b"android: set-active failed");
     }
-    // The person's standing choice (owner, 2026-11-21: "Start into: ferros / Android") applies only to a boot nobody answered: a production boot (no gate) or a development gate's untouched second. A press of power at the gate, the chord's FERROS_ONCE, a recovery boot refused, the jump and a reload all mean ferros, now. Taken at the first attest (service.rs `START_INTO`).
-    let unattended = real_boot && !platform::jumped() && if hv_answered { matches!(hv_how, 2 | 7) } else { matches!(ready::GATE_HOW.load(core::sync::atomic::Ordering::Relaxed) & 0xFF, 2 | 4) };
-    service::START_INTO.store(unattended, core::sync::atomic::Ordering::Relaxed);
     platform::crumb(0xC2);
     let t_vault = platform::cntpct();
     if link_up {

@@ -42,17 +42,13 @@ const BASE_FOLLOW: &str = "base_follow";
 const BASE_IDENTITY: &str = "base_identity";
 /// The time zone: seconds east of UTC.
 const TZ: &str = "tz";
-/// What this device starts into (owner, 2026-11-21: "Start into: ferros / Android"; docs/BOOT.md "Android only by the identity's choice"): 0 ferros (the default), 1 Android, the attested identity's standing choice. Kept here and in the kernel alone, never in the preferences block: until the same day it was preference 8, which the kernel then still wrote as slot 0's surface generation for a display from before 2026-11-12, so a window's generation became "Android" in the document and the 8a started into Android unasked (measured: b297-b299). The kernel stopped writing those bytes on 2026-12-09, and byte 8 is now the circles' edges (process.rs `PREF_EDGES`), kept by its own name.
-const START_INTO: &str = "start_into";
-/// The setting in effect (`START_INTO`): set from the document at boot, by SYS_UNLOCK op 13 (the Settings page; Android only while a person is present on a device that allows it) and by `diag "start into ..."`; read by the service loop after the attest of a boot nobody answered (service.rs `START_INTO`).
-pub static START_ANDROID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The "require attest" guards (owner, 2026-11-24: "for any debatable settings you could add a toggle that requires attest"; ahau_core::approve::guard; docs/AUTH.md "Require attest"): a bit each, kept as `guards`, absent none.
 /// While a guard is on its setting changes only by an approve on the attest screen (process.rs SYS_UNLOCK op 16); on is a plain write (op 19), off an approve.
 const GUARDS_FIELD: &str = "guards";
 /// The guards in effect: set from the document at boot, by SYS_UNLOCK op 19 (on) and by an approved GUARD_OFF (off).
 pub static GUARDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Device remote control (docs/FLEET-SESSION.md "Device remote control, the switch"; the owner, 2026-12-08: "If I'm attested, it should be able to control my entire fleet, hence why it's off by default for a new device."; which side it gates: "Gate both."; turned on "behind approve."; and the owner as relayed by the Photon session, 2026-12-08: "attest gated both ways", and of the name, "I'd put both under the same setting... terminal access and bridge-device access are becoming the same blob"): whether this device answers a fleet session from the person's other attested devices. Kept as `remote_control`, 1 on, absent off.
-/// Kept here and in the kernel alone, as `START_INTO` and the guards are, never in the preferences block: both blocks are full (process.rs `PREF_WHITE` took the last byte on 2026-12-04), so it has no preference index, and SYS_SET_PREF cannot reach it at all.
+/// Kept here and in the kernel alone, as the guards are, never in the preferences block: both blocks are full (process.rs `PREF_WHITE` took the last byte on 2026-12-04), so it has no preference index, and SYS_SET_PREF cannot reach it at all.
 const REMOTE_CONTROL_FIELD: &str = "remote_control";
 /// The switch in effect: set from the document at boot and by an approved REMOTE_CONTROL_ON (process.rs `approve_settle`); cleared by an approved REMOTE_CONTROL_OFF, and by the kernel itself when the device is newly bound to an identity or its device-only secret is renewed (process.rs `remote_control_off`), so a new person's device starts with it off.
 /// Nothing of the identity's writes it: it is this device's own, in the device document alone.
@@ -144,7 +140,7 @@ fn schema() -> SectionSchema {
     s = s.field(KIST_SOUND, TypeConstraint::OneOf(alloc::vec![TypeConstraint::Thing, TypeConstraint::AnyUnsigned]));
     // An admitted computer's key, its name and when it was admitted, in one field a computer.
     s = s.field(CLI_HOST, ferros_kist::host::kept_constraint());
-    s = s.field(TZ, TypeConstraint::AnySigned).field(START_INTO, TypeConstraint::AnyUnsigned).field(GUARDS_FIELD, TypeConstraint::AnyUnsigned).field(REMOTE_CONTROL_FIELD, TypeConstraint::AnyUnsigned);
+    s = s.field(TZ, TypeConstraint::AnySigned).field(GUARDS_FIELD, TypeConstraint::AnyUnsigned).field(REMOTE_CONTROL_FIELD, TypeConstraint::AnyUnsigned);
     for name in [ZONE, ZONE_IDENTITY, ZONE_FOUND] {
         s = s.field(name, TypeConstraint::AsciiText);
     }
@@ -180,7 +176,6 @@ pub fn document(change: Option<(usize, u8)>) -> Option<Vec<u8>> {
         };
         b = b.set(name, VsfType::u(v as usize, false)).ok()?;
     }
-    b = b.set(START_INTO, VsfType::u(START_ANDROID.load(core::sync::atomic::Ordering::Relaxed) as usize, false)).ok()?;
     b = b.set(GUARDS_FIELD, VsfType::u(GUARDS.load(core::sync::atomic::Ordering::Relaxed) as usize, false)).ok()?;
     b = b.set(REMOTE_CONTROL_FIELD, VsfType::u(REMOTE_CONTROL.load(core::sync::atomic::Ordering::Relaxed) as usize, false)).ok()?;
     let tz = crate::rtc::TZ.load(core::sync::atomic::Ordering::Relaxed);
@@ -256,11 +251,6 @@ pub fn apply(doc: &[u8], held: bool) -> Option<usize> {
             }
             n += 1;
         }
-    }
-    // What the device starts into: Android only for exactly 1.
-    if let Some(v) = first(START_INTO).and_then(|v| v.as_u64()) {
-        START_ANDROID.store(v == 1, core::sync::atomic::Ordering::Relaxed);
-        n += 1;
     }
     // The guards: only bits that name one (the document can be stored from the bridge, and a bit no build knows guards nothing).
     if let Some(v) = first(GUARDS_FIELD).and_then(|v| v.as_u64()) {

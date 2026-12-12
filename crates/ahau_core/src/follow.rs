@@ -55,12 +55,13 @@ pub const TORCH_TIMEOUT: u8 = 12;
 pub const SOUND_DOWN: u8 = 13;
 pub const SOUND_SILENT: u8 = 17;
 pub const SOUND_SLEEP: u8 = 18;
-/// The three guards, the charge cap's first: `GUARD` + the guard ([`crate::approve::guard`]).
+/// The two guards, the charge cap's first, then developer mode's; a guard's own place is [`of_guard`], since the guards' numbers ([`crate::approve::guard`]) have a gap where the start-into guard was until 2026-12-12.
 pub const GUARD: u8 = 19;
-/// Whether an alert's level follows the music's loudness (docs/AUDIO.md "The alert follows the music"; owner, 2026-12-11: "Alerts follow music, sure"), after the guards so no number before it moved.
-pub const SOUND_ALERT_MUSIC: u8 = 22;
+/// Whether an alert's level follows the music's loudness (docs/AUDIO.md "The alert follows the music"; owner, 2026-12-11: "Alerts follow music, sure"), after the guards.
+/// It was 22 until 2026-12-12, when the start-into guard's row went: the kernel, the identity service and the settings pages pass these numbers between them, so the three go on a device together.
+pub const SOUND_ALERT_MUSIC: u8 = 21;
 /// How many there are.
-pub const COUNT: usize = 23;
+pub const COUNT: usize = 22;
 /// Not one of [`ALL`]: every kist's sound level and mute, as many as there are kists, which have one follow switch between them (the kernel's `kist_sound_follow`) and this number in the calls that read and set a switch.
 pub const KIST_SOUND: u8 = COUNT as u8;
 
@@ -87,7 +88,6 @@ pub const ALL: [Setting; COUNT] = [
     s("sound_silent", "sound_silent_identity", "sound_silent_follow", Store::Knob(SOUND_LINK, 5), false),
     s("sound_sleep", "sound_sleep_identity", "sound_sleep_follow", Store::Knob(SOUND_LINK, 6), false),
     s("guard_charge_cap", "guard_charge_cap_identity", "guard_charge_cap_follow", Store::Guard(crate::approve::guard::CHARGE_CAP), false),
-    s("guard_start_into", "guard_start_into_identity", "guard_start_into_follow", Store::Guard(crate::approve::guard::START_INTO), false),
     s("guard_developer", "guard_developer_identity", "guard_developer_follow", Store::Guard(crate::approve::guard::DEVELOPER), false),
     // The device document's own field for it is `sound_follow`, which reads as a follow switch here, so its two fields take another stem (as the mode's).
     s("sound_alert_music", "sound_alert_music_identity", "sound_alert_music_follow", Store::Knob(SOUND_LINK, 9), false),
@@ -100,6 +100,11 @@ pub const KIST_SOUND_FOLLOW: &str = "kist_sound_follow";
 /// The setting kept in preference `index`, if one follows the person.
 pub fn of_pref(index: u64) -> Option<u8> {
     ALL.iter().position(|a| matches!(a.store, Store::Pref(i) if i as u64 == index)).map(|i| i as u8)
+}
+
+/// The setting that is guard `g`, if one follows the person.
+pub fn of_guard(g: u8) -> Option<u8> {
+    ALL.iter().position(|a| matches!(a.store, Store::Guard(x) if x == g)).map(|i| i as u8)
 }
 
 /// The setting kept in knob `slot` of `link`, if one follows the person.
@@ -132,8 +137,8 @@ pub fn ok(setting: u8, value: u64) -> bool {
         13..=16 => value <= 0xFF,
         // Four classes, a bit each.
         SOUND_SILENT | SOUND_SLEEP => value < 1 << 4,
-        // GUARD's three: on or off.
-        19..=21 => value < 2,
+        // GUARD's two: on or off.
+        19..=20 => value < 2,
         // On or off.
         SOUND_ALERT_MUSIC => value < 2,
         _ => false,
@@ -170,9 +175,14 @@ mod tests {
         }
         assert_eq!(ALL[SOUND_SILENT as usize].name, "sound_silent");
         assert_eq!(ALL[SOUND_SLEEP as usize].name, "sound_sleep");
-        for g in [crate::approve::guard::CHARGE_CAP, crate::approve::guard::START_INTO, crate::approve::guard::DEVELOPER] {
-            assert_eq!(ALL[(GUARD + g) as usize].store, Store::Guard(g));
+        for g in [crate::approve::guard::CHARGE_CAP, crate::approve::guard::DEVELOPER] {
+            assert_eq!(ALL[of_guard(g).unwrap() as usize].store, Store::Guard(g));
         }
+        assert_eq!(of_guard(crate::approve::guard::CHARGE_CAP), Some(GUARD));
+        assert_eq!(of_guard(crate::approve::guard::DEVELOPER), Some(GUARD + 1));
+        // The start-into guard went with its setting (2026-12-12): its number is no setting.
+        assert_eq!(of_guard(1), None);
+        assert!(ALL.iter().all(|a| !a.name.contains("start_into")));
         assert_eq!(ALL[SOUND_ALERT_MUSIC as usize].store, Store::Knob(SOUND_LINK, 9));
         assert_eq!(SOUND_ALERT_MUSIC as usize + 1, COUNT);
     }
@@ -210,7 +220,7 @@ mod tests {
 
     #[test]
     fn a_guard_is_only_ever_turned_on_by_the_identity() {
-        for g in 0..3 {
+        for g in 0..2 {
             assert_eq!(arrives(GUARD + g, None, Some(1), false), Some(1), "a fresh device comes up guarded");
             assert_eq!(arrives(GUARD + g, Some(1), Some(0), false), None, "off is an approve on the device itself");
             assert_eq!(arrives(GUARD + g, None, Some(0), false), None);
@@ -238,7 +248,7 @@ mod tests {
         assert!(ok(HELM, 31) && !ok(HELM, 32));
         assert!(ok(SOUND_DOWN + 3, 255) && !ok(SOUND_DOWN + 3, 256));
         assert!(ok(SOUND_SLEEP, 15) && !ok(SOUND_SLEEP, 16));
-        assert!(ok(GUARD + 2, 1) && !ok(GUARD + 2, 2));
+        assert!(ok(GUARD + 1, 1) && !ok(GUARD + 1, 2));
         assert!(ok(SOUND_ALERT_MUSIC, 0) && ok(SOUND_ALERT_MUSIC, 1) && !ok(SOUND_ALERT_MUSIC, 2));
         assert!(!ok(KIST_SOUND, 0) && !ok(200, 0));
     }

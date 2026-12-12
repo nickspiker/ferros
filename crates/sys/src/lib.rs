@@ -4107,17 +4107,14 @@ pub fn give_person_key(cap: u64, key: &[u8; 32]) -> bool {
 /// Android on this device (SYS_UNLOCK op 13, the Settings right; docs/BOOT.md "Android only by the identity's choice"): what the Settings page asks of the kernel. Each but `State` only while a person is present.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Android {
-    /// Start Android now: ferros leaves the gate its word and resets (the device must allow Android).
+    /// Start Android now, this once: ferros leaves the gate its word and resets (the device must allow Android). The only request that starts Android: every boot after it ends in ferros.
     StartNow = 0,
-    /// Android off on this device; what it starts into goes back to ferros.
+    /// Android off on this device.
     /// (2 was Android on again until 2026-11-24: Android on is an approve on the attest screen now, `approve::ask` with ahau_core::approve::ANDROID_ON, and the kernel refuses 2.)
     Off = 1,
-    /// The state: bit 0 this device allows Android, bit 1 the person present accepted the disclaimer, bit 2 it starts into Android.
+    /// The state: bit 0 this device allows Android, bit 1 the person present accepted the disclaimer.
+    /// (4 and 5 set what the device starts into until 2026-12-12, when the owner removed that setting: "ferros should always be default". The kernel answers them as any unknown request.)
     State = 3,
-    /// What this device starts into (the person's standing choice, applied after the attest of a boot nobody answered): ferros, always taken.
-    StartIntoFerros = 4,
-    /// Android: only while a person is present on a device that allows Android.
-    StartIntoAndroid = 5,
     /// Android's recovery request waiting on the person (docs/BOOT.md "Recovery requests from Android"): one of the `RECOVERY_*` classes, `RECOVERY_NONE` while there is none or nobody is present.
     RecoveryAsk = 6,
     /// Yes to it, once: the device restarts into Android's recovery with what Android asked (only `RECOVERY_WIPE` and `RECOVERY_RESCUE`, the person's alone to allow).

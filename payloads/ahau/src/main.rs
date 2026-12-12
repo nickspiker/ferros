@@ -2535,15 +2535,12 @@ impl Ahau {
             (ap::ANDROID_ON, _) => tx(Msg::ApproveAndroidOn),
             (ap::REMOVE_DEVICE, _) => tx(Msg::ApproveRemoveDevice),
             (ap::GUARD_OFF, ap::guard::CHARGE_CAP) => tx(Msg::ApproveGuardOffChargeCap),
-            (ap::GUARD_OFF, ap::guard::START_INTO) => tx(Msg::ApproveGuardOffStartInto),
             (ap::GUARD_OFF, _) => tx(Msg::ApproveGuardOffDeveloper),
             (ap::CHARGE_CAP, _) => {
                 let mut mv = signed(r.arg as i64);
                 let _ = core::fmt::Write::write_str(&mut mv, " mV");
                 sx(ferros_lang::Say::ApproveChargeCap(mv.as_str()))
             }
-            (ap::START_INTO, 1) => tx(Msg::ApproveStartIntoAndroid),
-            (ap::START_INTO, _) => tx(Msg::ApproveStartIntoFerros),
             (ap::FLEET_ADD, _) => tx(Msg::ApproveFleetAdd),
             // The Security page's (fgtw::security; owner, 2026-11-24): the device a revoke names is said by kind alone, never by text the requester could choose.
             (ap::SHRED, _) => tx(Msg::ApproveShred),
