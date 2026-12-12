@@ -85,7 +85,7 @@ The owner: "I'd just use the exact same format and process as the Photon avatars
 
 0. **A grant is the permission.** A kist can do only what it is handed at spawn: no permission-check calls, no ambient authority.
 1. **Wants are declared in the signed capsule**, each a named right with one line of the developer's reason. Nothing undeclared can be asked for: the kernel reads the declaration from the capsule it launches and refuses any asked right not declared in that slot. The implicit set ("The implicit set" below) needs no declaration.
-2. **Asked once, ever, per person, per kist, per permission**, for every right but the implicit set, which is never asked. The kist is its gate identity (developer key and option), not its name; the answers are the person's (identity class), so every device of theirs knows them.
+2. **Asked once, ever, per person, per kist, per permission**, for every right but the implicit set, which is never asked. The kist is its gate identity (developer key and option), not its name; the answers are the person's (identity class), so every device of theirs knows them. (Since 2026-12-11 that holds for a yes; a no may be asked again and the person can stop that, a kist at a time: "Asking again" below.)
 3. **Default off** for every want. An update that adds a want asks that want (off until answered); the other answers stand.
 4. **The person's defaults**: a default per right (the Permissions page) sets where the first-launch question's switch starts. Out of the box every one is off.
 5. **No lying**: a right said no to is an empty slot, never a fake, and a kist runs without it (Mahere without GPS; Lumis without the camera has no cameras to pick).
@@ -95,6 +95,71 @@ The owner: "I'd just use the exact same format and process as the Photon avatars
 9. **Kist circles** on the map, round, one per kist; a tap asks init to launch it (init holds every grant; the map holds none of the kist's), the first launch showing the question first.
 
 Later, not now: a system picker that hands a kist just the file the person chose (no permission needed: the choice is the grant); the console showing live use of a right.
+
+## Asking again (owner, 2026-12-11)
+
+Owner, 2026-12-11: "I also wanted to make a point on the requesting permissions repeatedly, no limit. Do put an option in to disable permission requests tho so they can manually go in and tell it to stop if they want." and "Yes, the permissions is meant for kists, pucks, anything that needs to ask me for something."
+
+**The rule** (ferros_kist `ask`, the one place it is written; whatever asks the person for a right of a kist or a puck goes thru it):
+- **A yes is unchanged**: asked once, ever, kept in the person's space, never asked again on any device of theirs.
+- **A no is no longer final.** When the person's own action in that kist or puck next needs a right they refused, the question may be put again. No count is kept and nothing waits between two asks.
+- **Never without the person's gesture.** A question is put only against the one-shot ticket of a fresh gesture in that kist (decided 2026-11-10), so never at its launch, never from behind, never on a timer.
+- **The person can stop the asking**, a kist or a puck at a time: the switch "may ask me again" on its card, under its permissions, on while they never chose. Off, a refused right stays refused and nothing is shown, exactly as before 2026-12-11, until they change the right on the card or the Permissions page. It stops the asking again only: a want never answered is still asked its first question.
+- **The switch is the person's**, a fact of their space as an answer is (the kind "kist may ask again", by the kist's developer and option, stamped when they chose), so it holds on every device of theirs.
+- **A right changed in settings is not an ask**: the card's and the Permissions page's switches stay as they are, the person's own way to turn a no into a yes at any time, whatever the switch says.
+
+**Built 2026-12-11, host tested, not run on a device:**
+- **The rule**: `ferros_kist::ask::ask(kist, right, ticket)` answers `Held` (granted: nothing asked), `Put { again }` (the question is put and the ticket spent; `again` when it was refused before), `Silent` (refused and the asking stopped), `NoGesture` (a question would be put, but no ticket is held) or `Never` (not a right this kist is asked for: undeclared, implicit, a puck's circle). `ferros_kist::ask::Ticket` is the gesture's one-shot ticket: `hand` at a fresh gesture (two gestures with no question between are one ticket still), spent by the one question it lets thru.
+- **The switch in the person's list**: `Kist::again`, the field `ask_again` of a `kist` section (an unsigned 1 or 0, then when the person chose, Eagle time, the shape of a want's answer), written only once they chose, so every list from before reads as "it may"; `Kist::asks_again` reads it. An update keeps it; an unstow keeps it with the answers (`Kept::again`, the same field of the `kept` section) and a stow again finds it; forgetting the answers on the unstow sheet forgets it. A build from before carries the field untouched.
+- **It travels** (ferros_space `sync`: `snapshot`, `managed`, `apply`, `set_again`): a fact of the kind "kist may ask again" (the fgtw crate's registry), id the kist's developer and option, value 1 or 0, its stamp when the person chose. A kist never chosen for holds no fact. It is mirrored as the kist's answers are: the kist's own in the list, kept with an unstowed kist's answers, removed everywhere when they are forgotten.
+- **The switch on the card** (payloads/map, "The deck and the card" below): a checkbox under the kist's or the puck's permissions, shown where it has a right to ask for, `Msg::MayAskAgain` in the sixteen languages (this session's words, not read by a speaker of each). A tap writes the list with the time and rings the identity service, as an answer does; nothing is relaunched, since it changes no right the kist holds.
+- **The host's view**: `ferros kist list` says "may ask again: yes (never chosen)", "yes" or "no" under each kist's rights.
+- **Tests**: ferros_kist `ask` (a yes is never asked again; a no then a new gesture asks again, 2^8 times over; the switch off keeps it silent and spends no gesture; one question a gesture and none without; only a declared, asked right; the switch kept with the kist thru an update, an unstow, a stow again and a forget); ferros_space (`the_ask_again_switch_travels`: off on one device is off on the other and on a reset one, that kist's alone, on again from a device whose clock is behind still wins; `the_ask_again_switch_is_kept_or_forgotten_with_the_answers`).
+
+**Not built: the path that asks at the person's action.** Nothing on a device puts a question from inside a running kist or puck today, first or again. The gesture ticket was decided 2026-11-10 and never built (NOTIFY.md "System questions": "A kist's own ask at first need ... is not built"), so no code hands a ticket and no call lets a kist ask. Until it is, a refused right is still turned on only by the person on the card or the Permissions page, whichever way the switch stands; the switch is kept, shown and carried to every device now, and takes effect the day the path exists. What that path needs, proposed, none of it built (the kernel's call and the display's hand-over are a design for the owner first):
+0. **The ticket handed.** The input path's one point where a finger down is bound to a kist is the display's op 27 (WINDOWS.md: every client asks it on a finger down, and the hit map answers "yours" to one window). There the display tells the kernel, which keeps the ticket, one bit a process (`Ticket::hand`). A puck's is handed where the map sends its tap or its drag's start to the display (ops 74 and 90, PUCKS.md "Touch").
+1. **The ask.** One kernel call a kist makes, naming a right. The kernel refuses a right the capsule does not declare (rule 1) and a caller with no ticket, takes the ticket, and rings the map's kists bell (`SYS_NOT_STARTED`'s) with the kist and the right. The kist hears only "asked" or "not asked", never why, so it cannot tell a silent no from a missing gesture.
+2. **The question.** The map takes the record, reads the person's list and runs `ask`. `Put`: a system question (NOTIFY.md: the Deck button red, one tap to it, no popup), answered on the kist's own circle with the screen the first start uses, that one want its one switch. The answer is written with its time as any answer. A yes relaunches the kist with the right (a grant is handed at spawn, rule 7's path); a no changes nothing it holds. `Silent`, `Held`, `Never`: nothing is shown.
+
+**Whether one gesture can chain questions.** Today no gesture can produce any, so the limit cannot be tested on a device. In the rule as built: a ticket is a single bit, a gesture sets it, and a question put clears it, so a kist that asks for every right it was refused at one touch puts one question and the rest answer `NoGesture` (the test `one_question_a_gesture_and_none_without`). An ask that puts nothing (granted, silent, never) leaves the ticket, so a kist cannot burn the person's gesture on a right that needs no question. Gestures never add up: 2^8 touches with no question between leave one ticket. There is no counter and no timer anywhere in it.
+
+**Abuse, and what bounds it.**
+- **A kist that asks at every touch.** It may: that is "no limit". Each question costs the person's own touch in that kist first, is one question, never takes the screen (a system question lights the Deck button and waits) and is ended for good by a yes or by the switch. A kist the person does not touch cannot ask at all.
+- **Asking at launch or from behind**: no ticket, so `NoGesture`. A ticket handed while the kist was in front and never spent is still one question, and the question is the Deck button's glow, not a takeover.
+- **Wearing the person down to a yes.** The asking is the kist's to do badly; the answer to it is the switch, one tap on the card. The question's screen is the system's, with the developer's signed reason and nothing the kist draws, so a kist cannot dress its ask up.
+- **A stale ticket**: a touch long ago still holds a ticket if nothing spent it. The path, when built, should drop a kist's ticket when its window goes behind (the kernel reads the front word, WINDOWS.md "Who is in front, with nothing asked"), so a ticket is always a gesture of this stay in front. Not built with the rest.
+- **The switch itself** is the person's alone: only the card writes it, no kist holds a grant on `kists.`, and it travels only inside their sealed space.
+
+**Every asker, and whether it goes thru the rule** (searched 2026-12-11: payloads, crates, std, the kernel):
+
+| what asks | where | goes thru `ask` |
+|---|---|---|
+| a kist's first start: its wants never answered, each a switch, then Start | the map, the circle's tap (`Choice::AskGo`) | a first ask only, by `Kist::unanswered`; it never shows a refused right, so a launch never asks again; unchanged |
+| a puck's first tap: the same screen | the map, the same code | the same |
+| an update that adds a want | the map, at the next start (init answers ASK) | the same: only the new, unanswered want |
+| the stower's offer (USB, the pandok, a signed offer): Stow or Cancel, the rights listed | the map's Deck page, payloads/kists | asks for no right: it lists what the first start will ask. "What a kist needs to run at all, asked when it is stowed" is not built |
+| a masked std app (Photon, Mahere, Lumis, Kūaha, basecalc, Aemulus) | none of its own | it is launched as any kist and can put no question; it finds an empty slot and runs without (Lumis: "no driver") |
+| a right turned over on the card, the Permissions page or the GPS page | the map (`Choice::Answer`) | not an ask: the person's own change, always open to them |
+| a kist or a puck asking at the person's action, first or again | nothing | the path above, not built |
+| the pick sheets and the keep sheet (FACETS.md, STORE.md: "under the input path's ticket") | nothing, not built | they wait on the same ticket; a pick is a grant by choosing and is no right asked, so the switch does not silence it |
+
+Fleet questions (a device joining or leaving), Android's recovery request and the unstow sheet are system questions about no right of a kist and are outside this.
+
+**On a device, when it is run** (the map, the stower and the identity service stored together, "Stored together" below):
+0. Deck, a kist's card (one with an asked right, Mahere): under its permissions the checkbox "may ask me again" is on.
+1. Tap it off. The console says `map: Mahere may not ask again for a refused right`, and at the identity service's next join its line names the kind written, "kist may ask again".
+2. `ferros kist list` says `may ask again: no` under Mahere and `yes (never chosen)` under every other kist.
+3. On another device of the same person, after its next join: the same card shows the checkbox off, with no tap there.
+4. Tap it on again on the second device: `map: Mahere may ask again for a refused right`, and the first device follows.
+5. Unstow Mahere keeping "your answers", stow it again: the checkbox is as it was left. Unstow it with "your answers" unticked, stow it again: the checkbox is on.
+
+**Stored together**: the map, the stower (payloads/kists) and the identity service (payloads/fgtw), all three of this build. Each writes the person's list whole. A stower from before carries `ask_again` untouched on an unstow or a restow, but its update to a new capsule rebuilds the entry from the declaration and drops it, which the space would then take for the person's removal. Init and the kernel read the list's wants only and need nothing.
+
+**For the owner:**
+- **The path itself** (0 to 2 above): whether the display's op 27 is where the ticket is handed, and whether a yes given while the kist runs relaunches it (as a changed answer does today) or the kernel hands the right into the empty slot of the running kist.
+- **A switch for a whole right or the whole device.** Each is small beside this one: a per-right switch is a row under "new kists start on" on the Permissions page, one more kind by the right, one more bit set beside `defaults`, and one more line in `ask`; a whole-device (whole-person) switch is one fact in the fleet's scope, one row at the top of the Permissions page, one line in `ask`. Neither is built.
+- **The first start's words** still say "asks for, once; change it later in settings" (`Msg::AsksForOnce`), true of that screen, less so of the model; left as they are.
+- **The question that is a repeat** looks the same as a first one: the first-start screen marks nothing, so `Put { again }` is carried and not shown.
 
 ## The implicit set (owner, 2026-11-12)
 
@@ -113,7 +178,7 @@ Every right a kist can hold, in three groups: implicit (never asked), asked, and
 The person's side of identity (alias, be you, people, places) is FACETS.md; this is the whole list, those included.
 **Decided** marks the owner's words; everything else is **Proposed** and waits for the owner, the decisions gathered at the end (P0 to P5).
 
-**What stays as decided:** a grant is the permission (rule 0); wants declared in the signed capsule with a reason (1); asked once, ever, per person, per kist, per right, kept in the person's space (2; owner, 2026-11-07: "1 means 1"); default off (3); no lying, a right said no to is an empty slot (5); revoke is kill and relaunch (7).
+**What stays as decided:** a grant is the permission (rule 0); wants declared in the signed capsule with a reason (1); asked once, ever, per person, per kist, per right, kept in the person's space (2; owner, 2026-11-07: "1 means 1"; since 2026-12-11 a yes only, a no may be asked again: "Asking again"); default off (3); no lying, a right said no to is an empty slot (5); revoke is kill and relaunch (7).
 **Decided 2026-11-10:** asked at first need, not at first launch (rule 6's note above); a kist can put a question only while holding the one-shot ticket the input path hands it with a fresh gesture.
 
 ### Implicit: every kist, never asked
@@ -277,7 +342,7 @@ So the settings circle's Kists page is the **Deck** (owner, 2026-11-12, of names
 - **identity**: its developer key and its option, each shortened to its first four bytes (what its answers and its domain are kept by, unchanged by an update);
 - **state**: running, stopped (the kernel's reason under it: not enough memory, not on this device, its checks, unreadable, it crashed, closed from outside; the map now keeps each record's reason, `ended`), or not running;
 - **keeps**: "in its own domain" (its vault domain); its size shows on the unstow sheet ("The unstow sheet" below); the hold (STORE.md) is later;
-- **permissions**: each asked want a switch (the implicit set has none, "The implicit set" above) with the developer's reason under it, "not asked yet" while unanswered, "using now" while it holds a claim (GPS only, today). The answers are the person's, asked once, ever, for all their devices; a switch turned off takes the right back (the list written, the kist killed and started again without it: `Choice::Answer`, unchanged);
+- **permissions**: each asked want a switch (the implicit set has none, "The implicit set" above) with the developer's reason under it, "not asked yet" while unanswered, "using now" while it holds a claim (GPS only, today). The answers are the person's, asked once, ever, for all their devices; a switch turned off takes the right back (the list written, the kist killed and started again without it: `Choice::Answer`, unchanged). Under them, where the thing has a right to ask for, "may ask me again" (2026-12-11, "Asking again" above; `Choice::AskAgain`): on, a right the person refused may be asked for again at their next action that needs it; off, it stays refused with nothing asked; the person's, for all their devices, and nothing is relaunched when it turns;
 - its actions: **stop**, while it runs; **update**, when the pandok lists a newer version of the same identity (the pandok's own rule: `Version`'s order, any listed version for one stowed before versions), its bar while it runs; **unstow**, two taps: the first opens its unstow sheet in the card's place, the sheet's Unstow is the second ("The unstow sheet" below); not while a job of its own is under way.
 
 **A puck's card**: its name and kind, **shows** (what its circle shows: the clock, the time), its permissions as above (the clock asks for none), and **remove from the deck** in two taps. A puck is never a process, so it has no state and no stop.

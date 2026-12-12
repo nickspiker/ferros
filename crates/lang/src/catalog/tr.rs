@@ -321,6 +321,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::InUseNow => "Şu an kullanımda",
         Msg::SinceYouLooked => "Son baktığından beri",
         Msg::AsksForOnce => "bir kez istiyor; sonra ayarlardan değiştirebilirsin",
+        Msg::MayAskAgain => "bana tekrar sorabilir",
         Msg::Start => "başlat",
         Msg::Answer => "yanıtla",
         Msg::Decline => "reddet",

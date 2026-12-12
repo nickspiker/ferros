@@ -145,7 +145,7 @@ Its notes show again as soon as the last question is answered.
   | a device asking to join | the add flow's phase 3 (selected, Yes waiting) | the Fleet page | Yes or No |
   | Android's recovery request (BOOT.md "Recovery requests from Android") | the kernel holds it from the boot's read of misc (SYS_UNLOCK op 13 request 6) | the Android page | Allow once (a wipe or a rescue) or No |
 
-  A kist's own ask at first need (KISTS.md: "a kist can put a question only while holding the one-shot ticket") is not built; it joins the list when it is.
+  A kist's own ask at first need (KISTS.md: "a kist can put a question only while holding the one-shot ticket") is not built; it joins the list when it is, and with it the ask again after a no (KISTS.md "Asking again", 2026-12-11: the rule and the person's switch are built, the path that asks is not).
 - **The note:** a new question is posted (SYS_NOTIFY op 0, Settings, source `ferros_kist::note::SYSTEM`, all zeros: no capsule hashes to it), kind personal, its `key` naming it (the question's kind, then what it is about), its words a line in ASCII ("a kist offered over USB: Stow or Cancel"), never what it names.
   An answered or ended one is cleared (op 5, seen: the person answered it); a set unchanged calls nothing (`questions_sync`).
   The map clears every system question as it starts and posts again whatever still waits, so a question never outlives the map that asked it.

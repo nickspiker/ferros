@@ -14,6 +14,7 @@ Each entry's kind is a keyed hash, never a number (owner, 2026-12-01: "Needs fix
 |---|---|---|---|
 | kist | developer key, option | capsule (blake3), name, wants in slot order with their reasons | a `kist` section of `kists.list` |
 | kist answer | developer, option, right | granted or not; stamped when it was given | a want's answer in `kists.list`, or (an unstowed kist's) its `kept` section: a kept answer is a fact like any other since 2026-11-12, so one the person forgot on the unstow sheet goes from the space and every device (KISTS.md "The unstow sheet") |
+| kist may ask again | developer, option | on or off, stamped when the person chose; on while unset: whether the kist may ask again for a right they refused (KISTS.md "Asking again"; built 2026-12-11, not run on a device) | the kist's `ask_again` in `kists.list`, or (an unstowed kist's) the same field of its `kept` section; kept and forgotten with its answers |
 | right default | right | on or off for new kists | `kists.list`'s `defaults` |
 | deck place | scope, circle (settings, or a kist by developer and option) | x, y, radius, turn | `map.place.<label>` |
 | deck view | scope | x, y, turn | `map.view` |

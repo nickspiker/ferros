@@ -321,6 +321,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::InUseNow => "Em uso agora",
         Msg::SinceYouLooked => "Desde a última vez que você olhou",
         Msg::AsksForOnce => "pede, uma única vez; mude depois em ajustes",
+        Msg::MayAskAgain => "pode me perguntar de novo",
         Msg::Start => "começar",
         Msg::Answer => "atender",
         Msg::Decline => "recusar",

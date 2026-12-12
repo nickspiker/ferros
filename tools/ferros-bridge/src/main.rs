@@ -1426,6 +1426,10 @@ async fn cmd_kist_answer(args: &[String]) {
         for w in &k.wants {
             println!("  {}: {}", ferros_kist::RIGHTS[w.right as usize], match w.answer { _ if !w.asked() => "always", None => "unanswered", Some((true, _)) => "granted", Some((false, _)) => "not granted" });
         }
+        // Whether it may ask again for a refused right (docs/KISTS.md "Asking again"): the person's switch, on while they never chose.
+        if k.wants.iter().any(|w| w.asked()) {
+            println!("  may ask again: {}", match k.again { None => "yes (never chosen)", Some((true, _)) => "yes", Some((false, _)) => "no" });
+        }
     }
     println!("defaults: {}", ferros_kist::RIGHTS.iter().enumerate().filter(|(c, _)| list.defaults >> c & 1 == 1).map(|(_, r)| *r).collect::<Vec<_>>().join(", "));
 }

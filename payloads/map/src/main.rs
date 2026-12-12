@@ -1419,6 +1419,8 @@ enum Choice {
     Pick(u8),
     /// A kist's want on its card or the Permissions page: (the kist in the person's list, the want), its answer turned over.
     Answer(u8, u8),
+    /// A kist's or a puck's card: its "may ask me again" switch turned over (the kist by its place in the person's list; docs/KISTS.md "Asking again").
+    AskAgain(u8),
     /// The Deck page: a thing's unstow (its place in the person's list: a kist's opens its unstow sheet, a puck's "remove from the deck" is two taps), and the pandok's stow or update (its row in the directory).
     Unstow(u8),
     /// A row's Unstow on the Deck page (the deck's Unstow target's path, never at once): its card with its unstow asked (targets.rs `unstow_ask`).
@@ -2833,6 +2835,24 @@ impl Map {
             }
             None => false,
         };
+        if !ok {
+            console(self.grants, b"map: the vault did not take the person's kists\n");
+        } else {
+            ring_copy();
+        }
+        ok
+    }
+
+    /// A kist's "may ask me again" as the person just chose it, into their list (docs/KISTS.md "Asking again"): the list read whole from the vault, that kist's alone set, and written, so nothing else the map holds of the list is written with it. True when the vault took it; the identity service is rung to carry it to the person's space.
+    fn save_again(&self, developer: &[u8; 32], option: &[u8; 32], again: (bool, i64)) -> bool {
+        let c = cap(self.grants, S_KIST_LIST);
+        let ok = ferros_kist::store::read(c).is_some_and(|mut whole| match whole.kists.iter_mut().find(|w| w.developer == *developer && w.option == *option) {
+            Some(w) => {
+                w.again = Some(again);
+                ferros_kist::store::write(c, &whole, ferros_detail::eagle_now())
+            }
+            None => false,
+        });
         if !ok {
             console(self.grants, b"map: the vault did not take the person's kists\n");
         } else {
@@ -6534,6 +6554,10 @@ impl Map {
                             }
                         }
                     }
+                    // Whether it may ask again for a right the person refused (owner, 2026-12-11: "requesting permissions repeatedly, no limit. Do put an option in to disable permission requests"; ferros_kist `ask`): on while they never chose; off, a refused right stays refused with nothing asked. The person's, for all their devices, as the answers above. Only where there is a right to ask for.
+                    if k.wants.iter().any(|w| w.asked()) {
+                        mark(self, b, &mut y, 50, tr(Msg::MayAskAgain), k.asks_again(), Some(Choice::AskAgain(ki as u8)));
+                    }
                     split(b, &mut y);
                     // Its actions, a card of their own. A restore or an unstow of it under way, or one that failed, first; while one is under way, no unstow.
                     let job = inst.job_for(&k.capsule).filter(|j| j.stage != stower::DONE);
@@ -8315,6 +8339,25 @@ impl Map {
                             w.answer = Some((on, ferros_detail::eagle_now()));
                             if self.save_kists() {
                                 self.relaunch(ki);
+                            }
+                        }
+                    }
+                    // A kist's or a puck's "may ask me again" turned over on its card: kept in the person's list with when they chose, so their space carries it to every device of theirs (ferros_space). Nothing is relaunched: it changes no right the kist holds, only whether a refused one may be asked for again.
+                    // The list read again first and the kist found again by its identity, as an answer's (`Choice::Answer`).
+                    Some(Choice::AskAgain(ki)) => {
+                        let who = self.kists.kists.get(ki as usize).map(|k| (k.developer, k.option));
+                        self.refresh_circles();
+                        if let Some(ki) = who.and_then(|(d, o)| self.kists.kists.iter().position(|k| k.developer == d && k.option == o)) {
+                            let on = !self.kists.kists[ki].asks_again();
+                            let again = (on, ferros_detail::eagle_now());
+                            let (developer, option, name) = (self.kists.kists[ki].developer, self.kists.kists[ki].option, self.kists.kists[ki].name.clone());
+                            if self.save_again(&developer, &option, again) {
+                                self.kists.kists[ki].again = Some(again);
+                                let mut l = Line::new();
+                                l.s("map: ");
+                                l.s(&name);
+                                l.s(if on { " may ask again for a refused right\n" } else { " may not ask again for a refused right\n" });
+                                console(self.grants, l.as_str().as_bytes());
                             }
                         }
                     }

@@ -321,6 +321,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::InUseNow => "Inatumika sasa",
         Msg::SinceYouLooked => "Tangu ulipoangalia mara ya mwisho",
         Msg::AsksForOnce => "inaomba, mara moja; ibadilishe baadaye katika mipangilio",
+        Msg::MayAskAgain => "inaweza kuniuliza tena",
         Msg::Start => "anza",
         Msg::Answer => "jibu",
         Msg::Decline => "kataa",

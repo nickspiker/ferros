@@ -2,7 +2,7 @@
 //!
 //! - **A right** is one thing a kist can be handed at spawn: a grant (owner, 2026-11-08: "a grant is the permission"). The vocabulary is fixed here, a right named and numbered by its place in `RIGHTS`; the kernel hands each one out as its own object (process.rs `kist_object`).
 //! - **The declaration** is in the signed capsule: a section `kist` (`name`, the app's own name, text) and a section `wants`, one field per right the kist asks for, named by the right, its value one line of the developer's reason (text, a human's words). The fields' order is the order of its wants in its grant slots ([`slots`]), and a right the person said no to is an empty slot, never a fake. Since 2026-11-12 a kist declares only the rights it is asked for: the implicit set ([`IMPLICIT`]: display, touch, surface, ira, domain, entropy, audio) is handed to every kist in fixed slots without a question, and a capsule that still declares them gets them where it declares them. Nothing undeclared can be granted: the kernel checks every launch against the capsule it runs. Since 2026-11-10 the `kist` section also carries the kist's `version` ([`Version`]: a `z` per part, as many parts as its developer uses), so the version is signed with everything else.
-//! - **The list** is the person's (`kists.list`, identity class, so it follows them to every device of their fleet): one VSF document, a section `defaults` (a field per right, 1 on or 0 off: what the first-launch question starts each switch at; out of the box every one is off) and a section `kist` per stowed kist: `capsule` (hb, the blake3 of the signed capsule, its vault address), `developer` (ke) and `option` (hp; in the capsule it is the `kist` section's `option`, hR), together the kist's identity as the gate sees it, `name` (text), and a field per want named by its right: the reason (ASCII text, `a`: vsf encodes UTF-8 text, `x`, only with std, and the map and init are no_std), and once the person answered, the answer (unsigned, 1 granted or 0 not) and when (Eagle time). A want never answered has no answer and is asked at the next launch, once (owner, 2026-11-08: "asked once, ever, per person, per kist, per permission"). Since 2026-11-10 a kist may carry `source` (`nu`, the URL its capsule was fetched from, for a restore) and `installed` (Eagle time, when it was stowed: the stored field keeps its name from before the word was stow, so a list written then keeps its times) and `version` (a `z` per part, the stowed capsule's as its declaration gives it), and a section `kept` per unstowed kist holds its answers (`developer`, `option`, a field per right: the answer and when) for the day it is stowed again; readers from before skip them all. Since 2026-11-10 (trust on first stow) a section `pin` per developer holds the commitment of the key bundle their first kist carried (`Pin`, `Kists::trust`); readers from before skip it.
+//! - **The list** is the person's (`kists.list`, identity class, so it follows them to every device of their fleet): one VSF document, a section `defaults` (a field per right, 1 on or 0 off: what the first-launch question starts each switch at; out of the box every one is off) and a section `kist` per stowed kist: `capsule` (hb, the blake3 of the signed capsule, its vault address), `developer` (ke) and `option` (hp; in the capsule it is the `kist` section's `option`, hR), together the kist's identity as the gate sees it, `name` (text), and a field per want named by its right: the reason (ASCII text, `a`: vsf encodes UTF-8 text, `x`, only with std, and the map and init are no_std), and once the person answered, the answer (unsigned, 1 granted or 0 not) and when (Eagle time). A want never answered has no answer and is asked at the next launch, once (owner, 2026-11-08: "asked once, ever, per person, per kist, per permission"). Since 2026-11-10 a kist may carry `source` (`nu`, the URL its capsule was fetched from, for a restore) and `installed` (Eagle time, when it was stowed: the stored field keeps its name from before the word was stow, so a list written then keeps its times) and `version` (a `z` per part, the stowed capsule's as its declaration gives it), and a section `kept` per unstowed kist holds its answers (`developer`, `option`, a field per right: the answer and when) for the day it is stowed again; readers from before skip them all. Since 2026-12-11 a `kist` and a `kept` section may carry `ask_again` (unsigned 1 or 0 and when, Eagle time: whether the kist may ask again for a right the person refused, `ask`; absent while they never chose, which reads as "it may"); a reader from before carries it untouched. Since 2026-11-10 (trust on first stow) a section `pin` per developer holds the commitment of the key bundle their first kist carried (`Pin`, `Kists::trust`); readers from before skip it.
 //! - **Fetching** a capsule (the stower, payloads/kists) is `fetch`: a plain HTTP GET's response decoded as it arrives, and the capsule hashed and its header read as it streams into the vault, never held whole.
 #![no_std]
 
@@ -12,6 +12,8 @@ pub use vsf;
 /// The number bases a version is shown in (`write_version`).
 pub use tatau;
 
+/// Asking the person for a right, and asking again after a no: the one rule and the gesture's one-shot ticket (docs/KISTS.md "Asking again").
+pub mod ask;
 pub mod fetch;
 /// A note a kist has waiting on the person (docs/NOTIFY.md): its VSF, read and written the one way.
 pub mod note;
@@ -623,6 +625,8 @@ pub struct Kist {
     pub version: Option<Version>,
     /// The stowed capsule's channel as its signed declaration gives it (`channel`, an unsigned; [`channel`], since 2026-11-28): [`channel::RELEASE`] for a kist stowed before channels or from a capsule without one. Written only for a development build. Set by the stower from the capsule on this device at a stow and a restore, never carried by the person's space: it is the capsule's, which every device reads for itself. What the hop back ([`update_of`]) knows a development build by.
     pub channel: u8,
+    /// Whether it may ask again for a right the person refused, and when they chose (the stored field `ask_again`, an unsigned and an Eagle time as a want's answer is; owner, 2026-12-11; [`ask`]). None while they never chose: it may. The person's, kept in their space (ferros_space), so it holds on every device of theirs.
+    pub again: Option<(bool, i64)>,
     /// The entry's fields this build does not read ([`Unread`]), each placed by how many of its wants came before it: a want of a right named after this build keeps its place in the slot order, its reason and the person's answer untouched.
     pub unread: Vec<Unread>,
 }
@@ -646,7 +650,23 @@ pub struct UnreadSection {
 }
 
 /// The fields of a `kist` entry this build reads besides its wants (each a right of [`RIGHTS`]): any other name is a field of a later build, carried as [`Unread`].
-const KIST_FIELDS: [&str; 8] = ["capsule", "developer", "option", "name", "source", "installed", VERSION, CHANNEL];
+const KIST_FIELDS: [&str; 9] = ["capsule", "developer", "option", "name", "source", "installed", VERSION, CHANNEL, ASK_AGAIN];
+
+/// The field of a `kist` and of a `kept` section that says whether the kist may ask again for a refused right ([`Kist::again`]): 1 or 0, then when the person chose.
+const ASK_AGAIN: &str = "ask_again";
+
+/// The person's choice a field holds, as a want's answer and `ask_again` write it: the unsigned (1 or 0) and the Eagle time, each by its type marker. None when it holds no unsigned.
+fn chosen(f: &vsf::VsfField) -> Option<(bool, i64)> {
+    let (mut on, mut when) = (None, 0i64);
+    for v in &f.values {
+        if let VsfType::e(_) = v {
+            when = v.as_eagle().unwrap_or(0);
+        } else if let Some(n) = v.as_u64() {
+            on = Some(n == 1);
+        }
+    }
+    on.map(|o| (o, when))
+}
 
 /// The fields of a section as this build writes them (`known`, in order), with the ones it did not read put back where they were: each after as many of `known` as came before it when read, and the rest at the end.
 fn interleave(s: &mut VsfSection, known: Vec<vsf::VsfField>, unread: &[Unread]) {
@@ -676,8 +696,17 @@ pub struct Kept {
     pub option: [u8; 32],
     /// Each answer: (right, granted, when).
     pub answers: Vec<(u8, bool, i64)>,
+    /// Whether it may ask again for a refused right, as the person chose ([`Kist::again`]): kept with the answers, so a stow again finds it.
+    pub again: Option<(bool, i64)>,
     /// The answers of rights this build cannot name ([`Unread`], placed by how many answers came before each), kept for the build that can.
     pub unread: Vec<Unread>,
+}
+
+impl Kept {
+    /// Whether nothing of the person's is kept here any more: the section goes from the list.
+    pub fn empty(&self) -> bool {
+        self.answers.is_empty() && self.again.is_none() && self.unread.is_empty()
+    }
 }
 
 /// A developer the person trusted on first stow (owner, 2026-11-10): the commitment of the key bundle (`fgtw::pq::KeyBundle::commit`, every scheme) that developer's first kist carried, kept in their list (a section `pin`: `developer` ke, `bundle` hp, `name` a when the kist named its developer, `pinned` e), so it follows them to every device of theirs. Every later kist or update from that developer key must carry a bundle with the same commitment. An unstow keeps it, as it keeps answers.
@@ -961,7 +990,8 @@ impl Kists {
                         Some(f) => f.values.first().and_then(|v| v.as_u64()).and_then(|c| u8::try_from(c).ok()).ok_or("a kist's channel that is not a channel number")?,
                         None => channel::RELEASE,
                     };
-                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, channel, unread });
+                    let again = s.get_field(ASK_AGAIN).and_then(chosen);
+                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, channel, again, unread });
                 }
                 "kept" => {
                     let (Some(developer), Some(option)) = (s.bytes32("developer"), s.bytes32("option")) else {
@@ -971,7 +1001,7 @@ impl Kists {
                     let mut unread = Vec::new();
                     for f in &s.fields {
                         let Some(right) = code(&f.name) else {
-                            if f.name != "developer" && f.name != "option" {
+                            if f.name != "developer" && f.name != "option" && f.name != ASK_AGAIN {
                                 unread.push(Unread { after: answers.len(), name: f.name.clone(), values: f.values.clone() });
                             }
                             continue;
@@ -988,7 +1018,8 @@ impl Kists {
                             answers.push((right, a, when));
                         }
                     }
-                    out.kept.push(Kept { developer, option, answers, unread });
+                    let again = s.get_field(ASK_AGAIN).and_then(chosen);
+                    out.kept.push(Kept { developer, option, answers, again, unread });
                 }
                 "pin" => {
                     // Each by its type marker: the developer's key `ke`, the bundle's commitment `hp`. WHY `try_from`: the lengths are the document's; it refuses any but 32 bytes rather than reading past them.
@@ -1050,6 +1081,10 @@ impl Kists {
             if k.channel != channel::RELEASE {
                 s.add_field(CHANNEL, VsfType::u(k.channel as usize, false));
             }
+            // Written only once the person chose: a list from before reads as "it may", and says so by holding nothing.
+            if let Some((on, when)) = k.again {
+                s.add_field_multi(ASK_AGAIN, alloc::vec![VsfType::u(on as usize, false), VsfType::e(EtType::e6(when))]);
+            }
             let wants = k
                 .wants
                 .iter()
@@ -1069,6 +1104,9 @@ impl Kists {
             let mut s = VsfSection::new("kept");
             s.add_field("developer", VsfType::ke(k.developer.to_vec()));
             s.add_field("option", VsfType::hp(k.option.to_vec()));
+            if let Some((on, when)) = k.again {
+                s.add_field_multi(ASK_AGAIN, alloc::vec![VsfType::u(on as usize, false), VsfType::e(EtType::e6(when))]);
+            }
             let answers = k.answers.iter().map(|(right, granted, when)| vsf::VsfField::with_values(RIGHTS[*right as usize], alloc::vec![VsfType::u(*granted as usize, false), VsfType::e(EtType::e6(*when))])).collect();
             interleave(&mut s, answers, &k.unread);
             b = b.add_section_direct(s);
@@ -1138,12 +1176,15 @@ impl Kists {
                 Want { right: *right, reason: reason.clone(), answer }
             })
             .collect();
+        // Whether it may ask again is the kist's, not a capsule's: an update keeps it, and a stow again takes back the one kept at the unstow.
+        let again = old.map_or_else(|| kept.and_then(|i| self.kept[i].again), |i| self.kists[i].again);
         // Back in the list, the kept answers are its own again; the answers of rights this build cannot name stay kept for the build that can (this one's stow never wants them: `declaration` refuses a right it does not know).
         if let Some(i) = kept {
             if self.kept[i].unread.is_empty() {
                 self.kept.swap_remove(i);
             } else {
                 self.kept[i].answers.clear();
+                self.kept[i].again = None;
             }
         }
         let (source, stowed) = old.map_or((None, 0), |i| (self.kists[i].source.clone(), self.kists[i].stowed));
@@ -1155,7 +1196,7 @@ impl Kists {
         let unread = same.map(|i| self.kists[i].unread.clone()).unwrap_or_default();
         // The channel, as the version: the new capsule's, which the stower sets from its declaration (`channel_of`).
         let channel = same.map_or(channel::RELEASE, |i| self.kists[i].channel);
-        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, channel, unread };
+        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, channel, again, unread };
         match old {
             Some(i) => {
                 self.kists[i] = k;
@@ -1177,10 +1218,14 @@ impl Kists {
         let at = match self.kept.iter().position(|e| e.developer == *developer && e.option == *option) {
             Some(j) => j,
             None => {
-                self.kept.push(Kept { developer: *developer, option: *option, answers: Vec::new(), unread: Vec::new() });
+                self.kept.push(Kept { developer: *developer, option: *option, answers: Vec::new(), again: None, unread: Vec::new() });
                 self.kept.len() - 1
             }
         };
+        // Whether it may ask again is kept with the answers, where the person chose.
+        if k.again.is_some() {
+            self.kept[at].again = k.again;
+        }
         // This version's answers win; an answer kept from before stays for a right this version no longer wanted.
         for w in &k.wants {
             let Some((granted, when)) = w.answer else { continue };
@@ -1199,7 +1244,7 @@ impl Kists {
                 None => kept.push(Unread { after, name: f.name.clone(), values }),
             }
         }
-        if self.kept[at].answers.is_empty() && self.kept[at].unread.is_empty() {
+        if self.kept[at].empty() {
             self.kept.swap_remove(at);
         }
         Some(k)
@@ -1322,6 +1367,11 @@ impl Kist {
     /// Whether its capsule declares `PUCK`: a puck, a live circle on the deck never opened (docs/PUCKS.md).
     pub fn is_puck(&self) -> bool {
         self.wants.iter().any(|w| w.right == PUCK)
+    }
+
+    /// Whether it may ask again for a right the person refused ([`ask`]): yes while they never chose, else as they chose on its card.
+    pub fn asks_again(&self) -> bool {
+        self.again.is_none_or(|a| a.0)
     }
 
     /// Whether any asked want is still unanswered (the first-launch question is due). An implicit want needs no answer.
@@ -1502,8 +1552,8 @@ mod tests {
     /// Removing a device names every kist's own domain once: the stowed ones with their names, the kept ones (unstowed, answers kept) after them, a kist both stowed and kept once.
     #[test]
     fn domain_owners_names_each_kist_once() {
-        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, channel: channel::RELEASE, unread: Vec::new() };
-        let kept = |d: u8, o: u8| Kept { developer: [d; 32], option: [o; 32], answers: alloc::vec![(0, true, 1)], unread: Vec::new() };
+        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, channel: channel::RELEASE, again: None, unread: Vec::new() };
+        let kept = |d: u8, o: u8| Kept { developer: [d; 32], option: [o; 32], answers: alloc::vec![(0, true, 1)], again: None, unread: Vec::new() };
         let list = Kists { kists: alloc::vec![k(1, 1, "Photon"), k(2, 1, "Lumis")], kept: alloc::vec![kept(2, 1), kept(3, 4)], ..Kists::default() };
         let owners = list.domain_owners();
         assert_eq!(owners.len(), 3);
@@ -1729,7 +1779,7 @@ mod tests {
         assert!(k.kists.is_empty());
         assert!(k.remove(&[2; 32], &[3; 32]).is_none());
         // Only the answered want is kept, and the kept answers round trip.
-        assert_eq!(k.kept, alloc::vec![Kept { developer: [2; 32], option: [3; 32], answers: alloc::vec![(0, true, 5)], unread: Vec::new() }]);
+        assert_eq!(k.kept, alloc::vec![Kept { developer: [2; 32], option: [3; 32], answers: alloc::vec![(0, true, 5)], again: None, unread: Vec::new() }]);
         let back = Kists::parse(&k.build(11).unwrap()).unwrap();
         assert_eq!(back, k);
         // Stowed again (a newer capsule): the kept answer is back, the unanswered want still unanswered, nothing kept any more.
@@ -1887,7 +1937,7 @@ mod tests {
     fn the_update_follows_the_channel_asked() {
         use channel::{DEVELOPMENT as D, RELEASE as R};
         let (rel, dev) = ([1u8; 32], [2u8; 32]);
-        let kist = |capsule: [u8; 32], version: &str, channel: u8| Kist { capsule, developer: [9; 32], option: [8; 32], name: String::from("Photon"), wants: Vec::new(), source: None, stowed: 0, version: Some(v(version)), channel, unread: Vec::new() };
+        let kist = |capsule: [u8; 32], version: &str, channel: u8| Kist { capsule, developer: [9; 32], option: [8; 32], name: String::from("Photon"), wants: Vec::new(), source: None, stowed: 0, version: Some(v(version)), channel, again: None, unread: Vec::new() };
         let (v1, v2, v3) = (v("0.159.0"), v("0.160.0"), v("0.161.0"));
         // The directory: the release at 0.160.0 (index 0), a development build at 0.161.0 (index 1).
         let listed = [(0, &v2, R, &rel), (1, &v3, D, &dev)];

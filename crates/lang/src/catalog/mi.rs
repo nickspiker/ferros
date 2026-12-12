@@ -321,6 +321,7 @@ pub fn text(m: Msg) -> &'static str {
         Msg::InUseNow => "E whakamahia ana ināianei",
         Msg::SinceYouLooked => "Mai i tō tirohanga whakamutunga",
         Msg::AsksForOnce => "ka tono, kotahi te wā; hurihia ā muri ake i ngā tautuhinga",
+        Msg::MayAskAgain => "ka āhei te pātai anō ki ahau",
         Msg::Start => "tīmata",
         Msg::Answer => "whakautu",
         Msg::Decline => "whakakāhore",

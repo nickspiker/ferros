@@ -6,6 +6,7 @@
 //! |---|---|---|---|
 //! | kist | developer `ke`, option `hp` | capsule `hb`, name `a`, then per want (slot order) right `u`, reason `a` | a `kist` section of `kists.list` |
 //! | kist answer | developer, option, right `u` | granted `u` (1 or 0); the entry's stamp is when | a want's answer in `kists.list`, or an unstowed kist's kept answer (its `kept` section) |
+//! | kist may ask again | developer, option | on `u` (1 or 0); the entry's stamp is when; on while unset | the kist's `ask_again` in `kists.list`, or an unstowed kist's kept one (docs/KISTS.md "Asking again") |
 //! | right default | right `u` | on `u` | `kists.list`'s `defaults` |
 //! | deck place | scope `ke`, then `d` "settings" or developer, option | x, y `i` (world ×256), radius `i`, turn cos, sin `i` (Q14) | the map's deck document (`map.deck`, ferros_kept::deck: the map its one writer), read; the fleet's places written to `map.deck.synced` for the map to take. The id stays (developer, option) so a fleet device on an older build still syncs; moving it to the circle's `ht` is a later step (coordinator, 2026-11-20) |
 //! | deck view | scope `ke` | x, y, cos, sin `i` | `map.view`, a `view` document |
@@ -736,6 +737,7 @@ fn ints_of<const N: usize>(v: &[VsfType]) -> Option<[i64; N]> {
 enum Is {
     Kist,
     Answer,
+    Again,
     Default,
     Pin,
     Place,
@@ -747,6 +749,7 @@ enum Is {
 struct Ids {
     kist: [u8; 32],
     answer: [u8; 32],
+    again: [u8; 32],
     default: [u8; 32],
     pin: [u8; 32],
     place: [u8; 32],
@@ -755,12 +758,12 @@ struct Ids {
 
 impl Ids {
     fn new(key: &KindKey) -> Ids {
-        Ids { kist: kinds::KIST.id(key), answer: kinds::KIST_ANSWER.id(key), default: kinds::RIGHT_DEFAULT.id(key), pin: kinds::DEVELOPER_PIN.id(key), place: kinds::DECK_PLACE.id(key), view: kinds::DECK_VIEW.id(key) }
+        Ids { kist: kinds::KIST.id(key), answer: kinds::KIST_ANSWER.id(key), again: kinds::KIST_MAY_ASK_AGAIN.id(key), default: kinds::RIGHT_DEFAULT.id(key), pin: kinds::DEVELOPER_PIN.id(key), place: kinds::DECK_PLACE.id(key), view: kinds::DECK_VIEW.id(key) }
     }
 
     /// Which mirrored kind `kind` is.
     fn of(&self, kind: &[u8; 32]) -> Is {
-        [(self.kist, Is::Kist), (self.answer, Is::Answer), (self.default, Is::Default), (self.pin, Is::Pin), (self.place, Is::Place), (self.view, Is::View)].into_iter().find(|(k, _)| k == kind).map_or(Is::Other, |(_, is)| is)
+        [(self.kist, Is::Kist), (self.answer, Is::Answer), (self.again, Is::Again), (self.default, Is::Default), (self.pin, Is::Pin), (self.place, Is::Place), (self.view, Is::View)].into_iter().find(|(k, _)| k == kind).map_or(Is::Other, |(_, is)| is)
     }
 
     /// A fact of the device's copy, of the mirrored kind `is` (never `Other`).
@@ -768,6 +771,7 @@ impl Ids {
         let (kind, k) = match is {
             Is::Kist => (self.kist, &kinds::KIST),
             Is::Answer => (self.answer, &kinds::KIST_ANSWER),
+            Is::Again => (self.again, &kinds::KIST_MAY_ASK_AGAIN),
             Is::Default => (self.default, &kinds::RIGHT_DEFAULT),
             Is::Pin => (self.pin, &kinds::DEVELOPER_PIN),
             Is::Place => (self.place, &kinds::DECK_PLACE),
@@ -784,6 +788,7 @@ impl Is {
         match self {
             Is::Kist => kinds::KIST.what,
             Is::Answer => kinds::KIST_ANSWER.what,
+            Is::Again => kinds::KIST_MAY_ASK_AGAIN.what,
             Is::Default => kinds::RIGHT_DEFAULT.what,
             Is::Pin => kinds::DEVELOPER_PIN.what,
             Is::Place => kinds::DECK_PLACE.what,
@@ -988,11 +993,18 @@ fn snapshot(list: &Kists, space: &Space, ids: &Ids, store: &mut impl Store, scop
                 facts.push(ids.fact(Is::Answer, answer_id(&k.developer, &k.option, w.right), vec![VsfType::u(granted as usize, false)], Some(when)));
             }
         }
+        // Whether it may ask again, once the person chose (a kist they never chose for holds no fact: it may), stamped with when they did.
+        if let Some((on, when)) = k.again {
+            facts.push(ids.fact(Is::Again, kist_id(&k.developer, &k.option), vec![VsfType::u(on as usize, false)], Some(when)));
+        }
     }
     // The answers kept for an unstowed kist are the person's still: facts like any answer, so one forgotten on an unstow sheet is a removal the fleet follows.
     for k in list.kept.iter().filter(|k| list.by_identity(&k.developer, &k.option).is_none()) {
         for (right, granted, when) in &k.answers {
             facts.push(ids.fact(Is::Answer, answer_id(&k.developer, &k.option, *right), vec![VsfType::u(*granted as usize, false)], Some(*when)));
+        }
+        if let Some((on, when)) = k.again {
+            facts.push(ids.fact(Is::Again, kist_id(&k.developer, &k.option), vec![VsfType::u(on as usize, false)], Some(when)));
         }
     }
     for p in &list.pins {
@@ -1049,6 +1061,11 @@ fn managed(list: &Kists, live: &[([u8; 32], [u8; 32])], scope: &[u8; 32], out: &
             },
             _ => false,
         },
+        // Whether a kist may ask again goes as its answers do: the kist's in the list, else kept with an unstowed kist's answers, or of a kist stowed nowhere (forgotten with the answers on an unstow sheet).
+        Is::Again => match (id.first().and_then(k32), id.get(1).and_then(k32)) {
+            (Some(d), Some(o)) => list.by_identity(&d, &o).is_some() || list.kept.iter().any(|x| x.developer == d && x.option == o) || !live.contains(&(d, o)),
+            _ => false,
+        },
         Is::Place => place_of(id).is_some_and(|(s, c)| s == *scope && circle_of(list, &c).is_some()),
         Is::View => id.first().and_then(k32) == Some(*scope),
         Is::Other => false,
@@ -1097,6 +1114,18 @@ fn apply(is: Is, w: Write, list: &mut Kists, list_changed: &mut bool, store: &mu
         }
         (Is::Answer, Write::Remove { id, .. }) => {
             set_answer(list, &id, None);
+            *list_changed = true;
+            true
+        }
+        (Is::Again, Write::Set { id, value, updated, .. }) => {
+            let on = value.first().and_then(|v| v.as_u64()) == Some(1);
+            set_again(list, &id, Some((on, updated)));
+            *list_changed = true;
+            true
+        }
+        // Removed (forgotten with the kist's answers): it may ask again, as before the person chose.
+        (Is::Again, Write::Remove { id, .. }) => {
+            set_again(list, &id, None);
             *list_changed = true;
             true
         }
@@ -1172,7 +1201,7 @@ fn set_answer(list: &mut Kists, id: &[VsfType], answer: Option<(bool, i64)>) {
     let at = match list.kept.iter().position(|k| k.developer == d && k.option == o) {
         Some(i) => i,
         None if answer.is_some() => {
-            list.kept.push(ferros_kist::Kept { developer: d, option: o, answers: Vec::new(), unread: Vec::new() });
+            list.kept.push(ferros_kist::Kept { developer: d, option: o, answers: Vec::new(), again: None, unread: Vec::new() });
             list.kept.len() - 1
         }
         None => return,
@@ -1182,7 +1211,28 @@ fn set_answer(list: &mut Kists, id: &[VsfType], answer: Option<(bool, i64)>) {
     if let Some((granted, when)) = answer {
         kept.push((r, granted, when));
     }
-    if kept.is_empty() && list.kept[at].unread.is_empty() {
+    if list.kept[at].empty() {
+        list.kept.swap_remove(at);
+    }
+}
+
+/// Whether a kist may ask again, from the space into the device's copy: the kist's own in the list, else kept with the answers of an unstowed one (made when it comes; gone when nothing is kept).
+fn set_again(list: &mut Kists, id: &[VsfType], again: Option<(bool, i64)>) {
+    let (Some(d), Some(o)) = (id.first().and_then(k32), id.get(1).and_then(k32)) else { return };
+    if let Some(k) = list.kists.iter_mut().find(|k| k.developer == d && k.option == o) {
+        k.again = again;
+        return;
+    }
+    let at = match list.kept.iter().position(|k| k.developer == d && k.option == o) {
+        Some(i) => i,
+        None if again.is_some() => {
+            list.kept.push(ferros_kist::Kept { developer: d, option: o, answers: Vec::new(), again: None, unread: Vec::new() });
+            list.kept.len() - 1
+        }
+        None => return,
+    };
+    list.kept[at].again = again;
+    if list.kept[at].empty() {
         list.kept.swap_remove(at);
     }
 }
@@ -1671,6 +1721,113 @@ mod tests {
         assert!(lb.kists[p].unanswered());
         // Settled.
         assert_eq!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2500).unwrap().wrote, 0);
+    }
+
+    /// Whether a kist may ask again travels with the person (owner, 2026-12-11; docs/KISTS.md "Asking again"): never chosen, no fact and "it may" everywhere; switched off on the Pro, off on the other device and on a reset one, Mahere alone; switched on again on the other device, on at the Pro; each choice the later one, whichever device made it.
+    #[test]
+    fn the_ask_again_switch_travels() {
+        let again_fact = |s: &Space, k: &([u8; 32], [u8; 32])| s.get(&kinds::KIST_MAY_ASK_AGAIN.id(&kk()), &kist_id(&k.0, &k.1)).filter(|e| !e.gone).and_then(|e| e.value.first().and_then(|v| v.as_u64()));
+        let asks = |v: &mut Vault, k: &([u8; 32], [u8; 32])| read_list(v).unwrap().by_identity(&k.0, &k.1).unwrap().asks_again();
+        let choose = |v: &mut Vault, k: &([u8; 32], [u8; 32]), on: bool, when: i64| {
+            let mut l = read_list(v).unwrap();
+            l.kists.iter_mut().find(|x| x.developer == k.0 && x.option == k.1).unwrap().again = Some((on, when));
+            v.set(Scope::Kists, ferros_kist::LIST, &l.build(when).unwrap());
+        };
+        let mut a = arranged_pro();
+        let (mut sa, mut ba) = (Space::new(), Baseline::default());
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
+        // Never chosen: no fact at all, and it may.
+        assert_eq!(again_fact(&sa, &MAHERE), None);
+        assert!(asks(&mut a, &MAHERE));
+        let mut b = Vault::default();
+        let (mut sb, mut bb) = (hand_over(&sa), Baseline::default());
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
+        assert!(asks(&mut b, &MAHERE));
+        // The person stops Mahere's asking on the Pro.
+        choose(&mut a, &MAHERE, false, 2200);
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2201).unwrap().space_changed);
+        assert_eq!(again_fact(&sa, &MAHERE), Some(0));
+        assert_eq!(again_fact(&sa, &PHOTON), None, "a switch per kist");
+        // It reaches their other device, Mahere's alone, with nothing of Mahere's answers moved.
+        sb.merge(hand_over(&sa));
+        let o = sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2300).unwrap();
+        assert_eq!(o.kinds, vec![kinds::KIST_MAY_ASK_AGAIN.what]);
+        assert!(!asks(&mut b, &MAHERE));
+        assert!(asks(&mut b, &PHOTON));
+        assert_eq!(read_list(&mut b).unwrap().by_identity(&MAHERE.0, &MAHERE.1).unwrap().wants, read_list(&mut a).unwrap().by_identity(&MAHERE.0, &MAHERE.1).unwrap().wants);
+        // And a device reset and attested again.
+        let mut fresh = Vault::default();
+        let (mut sf, mut bf) = (hand_over(&sa), Baseline::default());
+        sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2400).unwrap();
+        assert!(!asks(&mut fresh, &MAHERE));
+        assert_eq!(read_list(&mut fresh).unwrap().by_identity(&MAHERE.0, &MAHERE.1).unwrap().again, read_list(&mut a).unwrap().by_identity(&MAHERE.0, &MAHERE.1).unwrap().again, "with when they chose");
+        // Switched on again on the other device, its clock behind the Pro's: the later choice still wins, at the Pro too.
+        choose(&mut b, &MAHERE, true, 2150);
+        assert!(sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2500).unwrap().space_changed);
+        sa.merge(hand_over(&sb));
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2600).unwrap();
+        assert!(asks(&mut a, &MAHERE));
+        assert_eq!(again_fact(&sa, &MAHERE), Some(1));
+        // Settled on both.
+        assert_eq!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2601).unwrap(), Outcome::default());
+        sb.merge(hand_over(&sa));
+        assert_eq!(sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2602).unwrap(), Outcome::default());
+    }
+
+    /// The switch goes as the kist's answers do at an unstow: kept with them and found by a stow again on any device; forgotten with them (the sheet's "your answers" unticked), gone from the space and from every device, and a stow again starts with the asking on and can be switched off anew.
+    #[test]
+    fn the_ask_again_switch_is_kept_or_forgotten_with_the_answers() {
+        let fact = |s: &Space| s.get(&kinds::KIST_MAY_ASK_AGAIN.id(&kk()), &kist_id(&PHOTON.0, &PHOTON.1)).map(|e| e.gone);
+        let photon = decl("Photon", &[(0, "to draw"), (7, "to reach your friends")]);
+        let mut a = arranged_pro();
+        let mut la = read_list(&mut a).unwrap();
+        la.kists[1].again = Some((false, 1500));
+        a.set(Scope::Kists, ferros_kist::LIST, &la.build(1500).unwrap());
+        let (mut sa, mut ba) = (Space::new(), Baseline::default());
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
+        let mut b = Vault::default();
+        let (mut sb, mut bb) = (hand_over(&sa), Baseline::default());
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2100).unwrap();
+        // Unstowed on the Pro, the answers kept: the switch is kept with them here, stays in the space, and is kept on the other device.
+        let mut la = read_list(&mut a).unwrap();
+        la.remove(&PHOTON.0, &PHOTON.1);
+        a.set(Scope::Kists, ferros_kist::LIST, &la.build(2200).unwrap());
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2201).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2202).unwrap();
+        assert_eq!(fact(&sa), Some(false));
+        assert_eq!(read_list(&mut a).unwrap().kept[0].again, Some((false, 1500)));
+        sb.merge(hand_over(&sa));
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2300).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2301).unwrap();
+        let mut lb = read_list(&mut b).unwrap();
+        assert!(lb.by_identity(&PHOTON.0, &PHOTON.1).is_none());
+        // Stowed again there: still silent.
+        let p = lb.stow([0xA2; 32], PHOTON.0, PHOTON.1, &photon);
+        assert!(!lb.kists[p].asks_again());
+        // Forgotten on the Pro with the answers: gone from the space and from the other device's kept.
+        let mut la = read_list(&mut a).unwrap();
+        assert!(la.forget(&PHOTON.0, &PHOTON.1));
+        a.set(Scope::Kists, ferros_kist::LIST, &la.build(2400).unwrap());
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2401).unwrap();
+        assert_eq!(fact(&sa), Some(true), "a removal in the space");
+        sb.merge(hand_over(&sa));
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2500).unwrap();
+        assert!(read_list(&mut b).unwrap().kept.is_empty());
+        // Stowed again on the Pro: the asking is on; switched off anew, that choice is later than the removal and stands everywhere.
+        let mut la = read_list(&mut a).unwrap();
+        let p = la.stow([0xA2; 32], PHOTON.0, PHOTON.1, &photon);
+        la.kists[p].stowed = 2600;
+        assert!(la.kists[p].asks_again());
+        la.kists[p].again = Some((false, 2601));
+        a.set(Scope::Kists, ferros_kist::LIST, &la.build(2601).unwrap());
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2602).unwrap();
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2603).unwrap();
+        assert_eq!(fact(&sa), Some(false));
+        assert!(!read_list(&mut a).unwrap().by_identity(&PHOTON.0, &PHOTON.1).unwrap().asks_again());
+        sb.merge(hand_over(&sa));
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2700).unwrap();
+        sync(&mut sb, &kk(), &mut bb, &mut b, &OTHER, 2701).unwrap();
+        assert!(!read_list(&mut b).unwrap().by_identity(&PHOTON.0, &PHOTON.1).unwrap().asks_again());
     }
 
     /// An unstow that keeps the answers (the sheet's default): a device that never had the kist learns its kept answers from the space, so a stow there asks nothing either.

@@ -538,6 +538,8 @@ messages! {
     SinceYouLooked,
     /// The first-launch question's line over the wants.
     AsksForOnce,
+    /// A kist's or a puck's card, under its permissions: the switch that lets it ask again for a right the person refused (owner, 2026-12-11: "Do put an option in to disable permission requests"; docs/KISTS.md "Asking again").
+    MayAskAgain,
     /// The first-launch question's button.
     Start,
     /// A live note's page (docs/NOTIFY.md "The live takeover"): take it (open the kist where the note points), or say no (the note goes; its kist tells the caller).

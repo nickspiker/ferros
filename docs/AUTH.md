@@ -25,6 +25,7 @@ The vault holds two classes of entry.
 | The attest screen's own | `ahau.*` |
 | Networks | `wifi.cred` (networks travel with the person, to their other devices too since 2026-12-11, sealed in their identity space: WIFI.md "Networks that travel with the identity"; the per-network MAC is worn by the person present, theirs and this device's together: WIFI.md "The MAC") |
 | Where the device has been | `gps.last`, the GPS driver's last fix (2026-11-04). No GPS runs while nobody has attested. The replays the chip is aided from (`gps.replay`, `gps.replay.sky`) stay device class: Broadcom's firmware, gpsd's configuration and the orbits. Their position messages are zeroed (the gps driver's scrub, input G#02), so they keep no place. |
+| The person's kists and their answers | `kists.list`: the kists they stowed, each right's answer, the defaults, the developers they pinned, and since 2026-12-11 each kist's "may ask me again" (`ask_again`: whether it may ask again for a right they refused, on while they never chose; KISTS.md "Asking again", built, not run on a device). All of it travels in their identity space, so a device they attest on asks nothing they answered yes to and keeps silent what they silenced. |
 | Next | the person's stowed apps (their capsules), device pairings (car, headphones), every app's data |
 
 The rule is in `kvault.rs` `IDENTITY`: a name under one of those prefixes is identity class, and everything else is device class.
@@ -309,7 +310,7 @@ The owner: "for any debatable settings you could add a toggle that requires atte
 | What the device starts into | 1 | the Android page's choice | the kernel (op 13 refuses requests 4 and 5) |
 | Developer mode | 2 | About's version line, on a release build while it is off | the map (Developer is the map's own entry); the approve is the kernel's, the map takes it (op 20) |
 
-**Proposed guardable, for the owner to choose:** the permissions answers (a kist's rights), the deck layout and its arrangement, the radios' switches (note: the attest screen switches them too, while locked), proximity wake, the time zone and the language, the WiFi networks kept, kists stowed and unstowed, do not disturb, the helm.
+**Proposed guardable, for the owner to choose:** the permissions answers (a kist's rights, and with them each kist's "may ask me again" switch, which only its card writes: KISTS.md "Asking again"), the deck layout and its arrangement, the radios' switches (note: the attest screen switches them too, while locked), proximity wake, the time zone and the language, the WiFi networks kept, kists stowed and unstowed, do not disturb, the helm.
 
 ## Attest with a tag (owner, 2026-11-05 and 2026-11-11)
 

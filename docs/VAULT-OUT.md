@@ -56,6 +56,7 @@ The option is ORACLE.md's: `hp` (stable across versions) by default, chosen by t
 - A permission is the person's answer to a kist's request (a named grant in the common area, or any other right a kist asks for). It is asked once per person, per kist, per permission.
 - The answer is stored in the person's own space (identity class), so it travels with them: every device of their fleet already knows it, a new device included, and none asks again.
 - Restowing the kist, stowing it on another device, an update, a reset of the device: none of these asks again. Only the person changing it in settings changes it.
+- Since 2026-12-11 (owner: "requesting permissions repeatedly, no limit. Do put an option in to disable permission requests") that is the rule for a yes. A no may be asked again at the person's next action in that kist that needs the right, and a switch on the kist's card, the person's and kept in their space like an answer, stops that asking for the kist (KISTS.md "Asking again": the rule and the switch built, the path that asks not).
 - The answer is keyed by the kist's identity as the gate sees it (its developer key and option, ORACLE.md), so a different developer's app of the same name is a different kist and is asked on its own.
 
 ## Build order
