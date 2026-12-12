@@ -416,7 +416,10 @@ pub mod develop {
     /// The rows developed: the first, and how many (the whole frame after a whole pass, else the image's rows: outside the image the kernel writes black).
     pub const Y0: usize = 36;
     pub const H: usize = 37;
-    pub const PLAN_END: usize = 38;
+    /// The display's tone (lumis_core FitPlan `tone`; the display's op 102): its white over its peak and its roll-off's gain k (f32 bits), k 0 none. With it each light is sent as g = atanh(√(r light)) / k, which the display shows at the light itself; without, its square root.
+    pub const TONE_R: usize = 38;
+    pub const TONE_K: usize = 39;
+    pub const PLAN_END: usize = 40;
 }
 
 /// The Average fit view straight into the surface, opaque (the owner, 2026-12-03: the 16-bit plane written then read again by the compose was bytes the GPU had no bandwidth for), an invocation two pixels side by side (ids 0 to the frame's pairs - 1, row by row; past them the last pair again): what lumis_core's `avg_band` does with the `Dark16` sink, in f32 (`quad`: a region of four clusters of four samples each, else one sample a cluster). Outside the image, black.
@@ -446,6 +449,8 @@ pub fn develop_kernel(quad: bool) -> Compiled {
     let x0 = U::select(rotated, xq_col, xq_row) << 1;
     let (off_x, off_y, inv_scale) = (F::from_u32(word(OFF_X)), F::from_u32(word(OFF_Y)), fword(SCALE).rcp());
     let (ew, eh) = (F::from_u32(word(EW)), F::from_u32(word(EH)));
+    // The display's tone, k 0 none (r 0 with it, so s below is 0 and inv_k's infinity is selected away).
+    let (tone_r, inv_k, toned) = (fword(TONE_R), fword(TONE_K).rcp(), word(TONE_K).ne(U::splat(0)));
     let (ax, axs, ay, ays, mask) = (word(AX), word(AXS), word(AY), word(AYS), word(MASK));
     let (src_w, src_h_mask, head, slit) = (word(SRC_W), word(SRC_H_MASK), word(HEAD), word(SLIT).ne(U::splat(0)));
     let (black, clip, cv) = (word(BLACK), word(CLIP), word(CV).ne(U::splat(0)));
@@ -486,11 +491,18 @@ pub fn develop_kernel(quad: bool) -> Compiled {
         let gr = F::from_u32(gsum);
         let b = F::from_u32(pick(3).shr_by(rb_shift));
         for c in 0..3 {
-            // The light (white at 1) thru the folded magic, then its 16-bit g2t darkness: 65535 (1 - tanh(sqrt(light))) = 65535 x 2 / (2^(2 sqrt(light) log2 e) + 1); black (and below) 65535.
+            // The light (white at 1) thru the folded magic, then its 16-bit g2t darkness: 65535 (1 - tanh(g)) = 65535 x 2 / (2^(2 g log2 e) + 1), g its square root; black (and below) 65535.
             let light = fword(QM + 3 * c) * r + fword(QM + 3 * c + 1) * gr + fword(QM + 3 * c + 2) * b;
             let lit = light.gt(f(0.));
-            let e = (F::select(lit, light, f(0.)).sqrt() * f(2. * core::f32::consts::LOG2_E)).exp2_hw() + f(1.);
+            let l = F::select(lit, light, f(0.));
+            let plain = l.sqrt() * f(2. * core::f32::consts::LOG2_E);
+            // With the display's tone, g = atanh(s) / k, s = √(r light): 2 g log2 e = (log2(1 + s) - log2(1 - s)) / k.
+            let s = (l * tone_r).sqrt();
+            let toned_x = ((f(1.) + s).log2_hw() - (f(1.) - s).log2_hw()) * inv_k;
+            let e = F::select(toned, toned_x, plain).exp2_hw() + f(1.);
             let d = f(2. * 65535.) * e.rcp();
+            // WHY the select on s: atanh's domain ends at 1, a light at or past the display's peak (its white at or over the peak: the display pins its roll-off and k carries it); no working value shows more than the peak, so it takes the brightest, darkness 0. PROOF: past 1, log2 of a negative is NaN. Without the tone s is 0.
+            let d = F::select(s.lt(f(1.)), d, f(0.));
             dark[i][c] = F::select(inside & lit, d, f(65535.)).to_u32();
         }
     }

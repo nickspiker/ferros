@@ -1160,14 +1160,54 @@ fn display_matrix(c: &camera::Camera) -> [f32; 9] {
     m.map(|v| v / green)
 }
 
-/// The display's white in cd/m², the present stage's (payloads/display main.rs `WHITE_NITS`): what the camera screen's 1.0 is in the absolute mode its window asks for. No call tells a window the white in force yet (the ambient and paper modes and the brightness move it), so the camera screen is true to the scene in the absolute mode only.
+/// The display's white in cd/m² when it says none (a display before op 102, or before its first answer): the present stage's old policy (payloads/display main.rs `WHITE_NITS`), true to the scene only near that slider setting.
 const DISPLAY_WHITE_NITS: f64 = 133.;
-/// The light above the display's white the camera screen's top holds: its working value reaches 4 in gamma 2, 16 times white in light, rolled off toward the panel's peak (payloads/display main.rs, the present stage's table; the owner, 2026-12-08: "max out where absolute does and have the high end rolloff so we don't crush highlights"). A camera opens with its sensor clipping there.
+/// With no white from the display, the light above it the camera screen's top holds: its working value reaches 4 in gamma 2, 16 times white in light. A camera opens with its sensor clipping there.
 const DISPLAY_TOP_LOG: i32 = 4;
+
+/// What the display shows an absolute window with now (its op 102, `display_watch`): the white a working value of 1 lands on and the E peak the panel is set to, both cd/m², the roll-off's gain `k` (a working value g is shown at peak × tanh²(k g)), and the display's count of them. The slider, the white preference and the room's light move them.
+#[derive(Clone, Copy)]
+struct DisplaySet {
+    count: u32,
+    white: f64,
+    peak: f64,
+    k: f32,
+}
+
+/// The display's newest set (`display_watch`), None before its first answer or from a display without op 102.
+static DISPLAY_SET: Mutex<Option<DisplaySet>> = Mutex::new(None);
+
+/// The open camera's absolute calibration in cd/m² of E (`absolute_of`, f64 bits, 0 none): the UI thread puts it in the screen's white each time the display's white moves (`Lumis::tone`).
+static OPEN_ABSOLUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Holds the display's op 102 (`absolute watch`) for Lumis's life: each answer is the set the display presents an absolute window with from then on, kept in `DISPLAY_SET` (the owner, 2026-12-11, of the display saying its white and peak: "Probably A"). The display holds one watch at a time, this thread's. A display without the op ends the thread at its first answer, and the screen keeps `DISPLAY_WHITE_NITS`.
+fn display_watch() {
+    let mut seen = 0u32;
+    loop {
+        let mut m = [0u8; 5];
+        m[0] = 102;
+        m[1..5].copy_from_slice(&seen.to_le_bytes());
+        let mut r = [0u8; 17];
+        let n = sys::call_live(DISPLAY, &m, &mut r);
+        // WHY the length check: the reply is another process's (external input), and a display before op 102 answers it as an unknown op, shorter or refused; the words below would be read from bytes it never wrote.
+        if n == sys::ERR || n < 17 || r[0] != 0 {
+            println!("lumis: the display says no white for an absolute window (op 102: {n} bytes, {}): the camera screen takes {DISPLAY_WHITE_NITS} cd/m2", r[0]);
+            return;
+        }
+        let word = |at: usize| f32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+        let s = DisplaySet { count: u32::from_le_bytes(r[1..5].try_into().unwrap()), white: word(5) as f64, peak: word(9) as f64, k: word(13) };
+        if seen == 0 {
+            println!("lumis: the display's absolute white {:.2} cd/m2, peak {:.1} cd/m2, gain {:.4} (count {})", s.white, s.peak, s.k, s.count);
+        }
+        seen = s.count;
+        *DISPLAY_SET.lock().unwrap() = Some(s);
+    }
+}
+
 /// Luminous efficacy (lm/W at 540 THz: the SI's definition of the candela) times the CIE 1931 photopic curve's integral, 360 to 830 nm (nm): the luminance, cd/m², of an equal-energy spectrum of 1 W·sr⁻¹·m⁻²·nm⁻¹, which is VSF RGB [1, 1, 1] in an Absolute IDT's unit (vsf idt/absolute.md, `si_radiance`). 1931's curve, as cd/m² and the Sekonic's lux are defined by it.
 const E_CANDELAS: f64 = 683. * 106.856_895;
 
-/// The camera's absolute calibration for the screen (lumis_core `CameraSetup::absolute`), from its Absolute IDT (vsf idt/absolute.md): a count's share of white `n` is sensor-plane exposure n × sensitivity at the calibration's gain, scene radiance 4T²H / (π t) on axis (T the f-number: the IDTs say `t_stop_is_f_number`), VSF RGB radiance the matrix's, and luminance `E_CANDELAS` a unit of E, shown over `DISPLAY_WHITE_NITS`. The display matrix (`display_matrix`) is the same matrix and sensitivities over green, so the factor left is green × 4T² × E_CANDELAS / (π × white), per second at the calibration's gain; in lumis_core's units, per ns at ISO 1 on Lumis's scale (`ISO_AT_UNITY` at unity gain).
+/// The camera's absolute calibration for the screen (lumis_core `CameraSetup::absolute`), from its Absolute IDT (vsf idt/absolute.md): a count's share of white `n` is sensor-plane exposure n × sensitivity at the calibration's gain, scene radiance 4T²H / (π t) on axis (T the f-number: the IDTs say `t_stop_is_f_number`), VSF RGB radiance the matrix's, and luminance `E_CANDELAS` a unit of E. The display matrix (`display_matrix`) is the same matrix and sensitivities over green, so the factor left is green × 4T² × E_CANDELAS / π cd/m² of E, per second at the calibration's gain; here per ns at ISO 1 on Lumis's scale (`ISO_AT_UNITY` at unity gain). lumis_core takes it over the display's white in force (`DisplaySet`, else `DISPLAY_WHITE_NITS`): the screen's units.
 /// The calibration's gain is taken as unity: the Pro's IDTs were solved from frames at each camera's least Camera2 ISO (data/pixel-8-pro-calibration: the main at 21, the ultrawide 41, the front 51, the tele 16, each a fraction of a ms in 87 klx of sun), the sensor's base analogue gain; the IDT's `gain_refs` are those ISOs, on Android's scale, which ferros's gain does not share. None for a camera with no f-number in its list (a driver before the optics).
 fn absolute_of(c: &camera::Camera) -> Option<f64> {
     if c.f_number <= 0. {
@@ -1175,12 +1215,12 @@ fn absolute_of(c: &camera::Camera) -> Option<f64> {
     }
     let green = (0..3).map(|k| c.idt[3 + k] as f64 * c.sensitivity[k] as f64).sum::<f64>();
     let t = c.f_number as f64;
-    let per_s_at_unity = green * 4. * t * t * E_CANDELAS / (std::f64::consts::PI * DISPLAY_WHITE_NITS);
+    let per_s_at_unity = green * 4. * t * t * E_CANDELAS / std::f64::consts::PI;
     Some(per_s_at_unity * 1e9 * ISO_AT_UNITY)
 }
 
-/// The shutter (ns) and ISO a camera opens at (the owner, 2026-12-11: "ideally we launch and match actual"; nothing of the scene is measured, so it is the same at every open): its sensor clipping at the light the camera screen's top holds, E white at 2^DISPLAY_TOP_LOG times the display's white, the first of the camera's channels to clip doing so (`display`'s inverse: the shares of white each channel holds for E at the display's white). The shutter takes it at the least gain up to the readout's frame (the camera's rate kept), and the gain the rest.
-fn launch(c: &camera::Camera, absolute: f64, display: &[f32; 9], (min_iso, max_iso): (f64, f64)) -> (f64, f64) {
+/// The shutter (ns) and ISO a camera opens at (the owner, 2026-12-11: "ideally we launch and match actual"; nothing of the scene is measured, so it is the same at every open): its sensor clipping at the light the camera screen's top holds, E white at `top` times the display's white (the display's peak, which a working value shows only at infinity, so the clip is shown at the brightest the panel gives), the first of the camera's channels to clip doing so (`display`'s inverse: the shares of white each channel holds for E at the display's white). The shutter takes it at the least gain up to the readout's frame (the camera's rate kept), and the gain the rest.
+fn launch(c: &camera::Camera, absolute: f64, top: f64, display: &[f32; 9], (min_iso, max_iso): (f64, f64)) -> (f64, f64) {
     let m = display.map(|v| v as f64);
     let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
     // The inverse's rows summed: each channel's share of white for E at display 1 (row k of the inverse is the cofactors of column k over the determinant).
@@ -1191,7 +1231,7 @@ fn launch(c: &camera::Camera, absolute: f64, display: &[f32; 9], (min_iso, max_i
     ];
     let most = shares.iter().fold(0f64, |a, &s| a.max(s));
     // The exposure, ns times ISO, at which that channel reaches white with E at the screen's top: shown = n × absolute / exposure.
-    let exposure = absolute / ((1u64 << DISPLAY_TOP_LOG) as f64 * most);
+    let exposure = absolute / (top * most);
     let frame = if c.frame_ns != 0 { c.frame_ns as f64 } else { c.exposure_max as f64 };
     let shutter = exposure / min_iso;
     // WHY the three branches: the camera's own ranges, which the driver refuses past. A shutter past the frame would slow the camera's rate: the frame, and the gain the rest up to its most (darker than that, the sensor clips higher and the screen is still true). One under the camera's least: its least (the scene clips lower in the sensor than the screen's top: more light than the camera can take at its least).
@@ -1364,7 +1404,14 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
     let (min_iso, max_iso) = (iso(cam.gain_min), iso(cam.gain_max));
     // The camera's absolute calibration (`absolute_of`): the screen shows the scene at its own luminance, and the camera opens at the exposure that clips its sensor at the screen's top (`launch`), the same at every open; a camera with none opens at the driver's own exposure and gain, as its first frame says, shown relative.
     let display = display_matrix(&cam);
-    let absolute = absolute_of(&cam);
+    // In the screen's units: over the display's white in force, and the screen's top its peak (`DisplaySet`); with no word from the display, `DISPLAY_WHITE_NITS` and 16 times it. The UI thread follows the display's white from here (`Lumis::tone`).
+    let absolute_cd = absolute_of(&cam);
+    OPEN_ABSOLUTE.store(absolute_cd.map_or(0, f64::to_bits), Ordering::Release);
+    let (white, top) = match *DISPLAY_SET.lock().unwrap() {
+        Some(s) => (s.white, s.peak / s.white),
+        None => (DISPLAY_WHITE_NITS, (1u64 << DISPLAY_TOP_LOG) as f64),
+    };
+    let absolute = absolute_cd.map(|a| a / white);
     // The first open's seed (Android: the one-shot AE's metered values, or the calibration's extremes).
     let (seed_iso, seed_shutter) = match calibration {
         // A dark map opens at lumis_core's dark seed (16 s, Android's longest) or the camera's longest if shorter: the combined driver offers years (the main's shift modes), and a calibration must not open on one. The shutter control keeps the whole range.
@@ -1373,8 +1420,8 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         None if dev_shutter_us() != 0 => (iso(first.gain), dev_shutter_us() as f64 * 1000.),
         None => match absolute {
             Some(a) => {
-                let (iso, shutter) = launch(&cam, a, &display, (min_iso, max_iso));
-                println!("lumis: camera {}: absolute, {a:.4e} the screen's units a share of white at 1 ns and ISO 1: opens at {shutter:.0} ns, ISO {iso:.1} (its sensor clipping at {:.0} cd/m2 of E)", cam.name, DISPLAY_WHITE_NITS * (1u64 << DISPLAY_TOP_LOG) as f64);
+                let (iso, shutter) = launch(&cam, a, top, &display, (min_iso, max_iso));
+                println!("lumis: camera {}: absolute, {a:.4e} the screen's units a share of white at 1 ns and ISO 1 (white {white:.2} cd/m2): opens at {shutter:.0} ns, ISO {iso:.1} (its sensor clipping at {:.0} cd/m2 of E)", cam.name, white * top);
                 (iso, shutter)
             }
             None => (iso(first.gain), first.exposure_ns as f64),
@@ -2574,6 +2621,8 @@ enum Screen {
 
 struct Lumis {
     width: usize,
+    /// The display set (`DisplaySet::count`) last written into the open camera screen's header (`Lumis::tone`), None for a screen not yet written.
+    tone_written: Option<u32>,
     height: usize,
     cameras: Vec<camera::Camera>,
     vault: Option<Arc<kete::FlatStorage>>,
@@ -2675,13 +2724,29 @@ impl Planes {
 }
 
 impl Lumis {
+    /// The display's newest set (`display_watch`) into the open camera screen, once a set and once a screen: its tone (lumis_core `DISPLAY_TONE_IDX`, white over peak and the gain), so every tone under the peak is shown true, and the camera's absolute calibration over the white in force (`ABSOLUTE_IDX`), so the scene stays at its own luminance as the slider, the white preference and the room move the display's white; drawn whole after.
+    fn tone(&mut self) {
+        let Screen::Camera(ui) = &mut self.screen else { return };
+        let Some(s) = *DISPLAY_SET.lock().unwrap() else { return };
+        if self.tone_written == Some(s.count) {
+            return;
+        }
+        self.tone_written = Some(s.count);
+        let cd = f64::from_bits(OPEN_ABSOLUTE.load(Ordering::Acquire));
+        if cd > 0. {
+            ui.header[lumis_core::shared_memory::ABSOLUTE_IDX] = (cd / s.white).to_bits();
+        }
+        ui.header[lumis_core::shared_memory::DISPLAY_TONE_IDX] = ((s.white / s.peak) as f32).to_bits() as u64 | (s.k.to_bits() as u64) << 32;
+        self.changed = true;
+    }
+
     fn new(cameras: Vec<camera::Camera>, vault: Option<Arc<kete::FlatStorage>>) -> Self {
         let mut lut = [0u32; 256];
         for (v, d) in lut.iter_mut().enumerate() {
             let light = (v as f32 / 255.) * (v as f32 / 255.);
             *d = G2t16::ONE - vsf::colour::convert::delinearize_gamma2tanh_bits_f32(light, 16);
         }
-        Lumis { width: 0, height: 0, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), camera_index: 0, dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None, develop_last: None, tile_rects: None }
+        Lumis { width: 0, height: 0, tone_written: None, cameras, vault, screen: Screen::Menu, menu: None, menu_dirty: true, camera_name: String::new(), camera_index: 0, dev_opened: false, surface: None, opened: Arc::new(Mutex::new(None)), finger: None, down_sampled: false, pending_up: false, changed: false, parts: Vec::new(), video_label: (String::new(), None, false, 0, false), video_drawn: std::time::Instant::now(), ui_pass: std::time::Instant::now(), frame_seen: 0, knobs: dev_input().0, lut, probe: Probe::new(), gpu_asked: false, menu_fresh: true, own: None, own_changed: None, relayout: false, relaids: 0, relaid_us: 0, mount_seen: 0, hits: paint::HitMap::default(), layers: None, develop: None, develop_last: None, tile_rects: None }
     }
 
     /// The screen's controls claimed into the hit map over `rects` (the frame's damage, where the host cleared the map), front to back as lumis_core lists them (`ui::hits::hit_rects`, `MainMenu::hit_rects`): the first claim at a pixel wins, as the first test in the touch path does. Ids are each rect's index in the list plus one (0 is nobody's).
@@ -2950,6 +3015,7 @@ impl FluorApp<G2t16> for Lumis {
                 Some(Opened::Memory { ptr, bytes }) => {
                     let ui = app::ui_new(SharedMemory::view(ptr as *mut u64, bytes), self.width as u32, self.height as u32);
                     self.finger = None;
+                    self.tone_written = None;
                     self.screen = Screen::Camera(ui);
                     // Its first draw is whole whatever its counters say (draw_screen finds the menu's corner pixel and draws everything).
                     self.changed = true;
@@ -2973,6 +3039,7 @@ impl FluorApp<G2t16> for Lumis {
                 g.new_menu();
             }
         }
+        self.tone();
         // Behind: nothing drawn. A camera that failed to open while behind left only the menu, which ends Lumis as going behind on it does; a camera open is the camera thread's to end or keep.
         if BEHIND.load(Ordering::Acquire) {
             if matches!(self.screen, Screen::Menu) {
@@ -3382,6 +3449,8 @@ fn main() {
     }
     let cameras = list();
     ranger_open();
+    // The display's white and peak for the camera screen, followed for Lumis's life (`display_watch`).
+    std::thread::Builder::new().name("lumis-display-white".into()).spawn(display_watch).expect("the display white thread");
     // The menu drawn as ink (lumis_core `ui::draw::set_ink`): the CPU draws its words and lines, the GPU (or, without one, the CPU) the splash and the slots under them.
     lumis_core::ui::draw::set_ink(true);
     // The camera's integrator keeps its shared memory in the GPU block when the GPU is open (lumis_core `platform::set_shared_place`, `gpu::shared_place`), where the GPU stacks each frame.

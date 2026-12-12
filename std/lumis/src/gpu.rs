@@ -306,6 +306,8 @@ impl Gpu {
             words[develop::PICKS + 2 * k] = dx;
             words[develop::PICKS + 2 * k + 1] = dy;
         }
+        words[develop::TONE_R] = plan.tone.0.to_bits();
+        words[develop::TONE_K] = plan.tone.1.to_bits();
         words
     }
 
