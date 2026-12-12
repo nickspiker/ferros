@@ -73,6 +73,26 @@ This adds two families to "Checks and steering" above and changes nothing in it:
 - **`fleet` and `peers` are two families for the agreement rule only where their answers do not rest on one another** (the hops rule above decides). With the RTC's one-second bound as the third, a device with no GNSS, no carrier and no server still has two families to agree.
 - **No family is privileged, and one standing apart is outvoted only by two that agree** (owner, 2026-12-12: "if nunc-time and 42 peers say it's tuesday and my GPS says it's not..."). GNSS time is an unauthenticated radio signal and can be spoofed, jammed or wrong after a cold start; a count of people alone can rest on one upstream. So: where two or more families that do not rest on one another agree (nunc and `peers`, say, the peers' answers not themselves resting on that nunc reading or on GNSS) and one family stands apart, the clock steers to the agreement, the family apart is logged with its offset and marked faulted until it agrees again, and the person is told in words where it is the device's own receiver (its positions are then suspect too, GPS.md). One family against one, or `peers` alone against any outside reading, steers nothing, as today. This settles "Whether a reading may be outvoted" below for this case.
 
+### Weights (specified 2026-12-12, not built)
+
+Owner, 2026-12-12: "So does it become a trust weight then?"; "I think it all comes down to human control. That's essentially what money is so if we can estimate in fiat how much it would 'cost' to realistically adjust a source"; and of the numbers: "this might be a hardcoded weight exemption. I don't think it's massively important as long as we get it close."
+
+- **What a weight is:** an estimate of what it would cost, in money and in people who must agree, to make that source say a wrong time to this device. The clock's safety is then the cheapest set of sources holding more than half the weight.
+- **Hardcoded, by his lean, as an exception to the rule against guessed constants:** one table in ferros_tz, each weight a power of two, each with its reason beside it, close and not exact. Real figures replace an entry when someone brings them. Proposed, for him to correct:
+  - GNSS time, 2^0: a radio that costs a few hundred dollars, in range of the device; unauthenticated.
+  - carrier time, 2^1: a false base station in range, or one insider.
+  - one person in the phonebook, 2^1: one person's device or keys; a false person costs a pairing in the flesh each.
+  - a server's stamp, 2^1: one operator.
+  - nunc, 2^3: authenticated servers of separate operators, together.
+  - the person's own fleet, 2^3: a device of theirs taken, after which the clock is the least of it.
+  - the RTC, 2^0: it is whatever was last written.
+- **One share a set of humans.** Sources that rest on one upstream, or that one person or one organisation controls, share one weight; this is the independence rule above, said as cost.
+- **Devices buy accuracy, not votes.** A person's devices tighten that person's interval; the person's weight does not grow with their count, and no one person holds more than a quarter of the weight counted at a check.
+- **Within a weight, precision.** Among readings of equal weight the tighter bound counts for more (the inverse square of the bound), which is where ten devices help.
+- **The record is the check on the table.** From stage 0 the log keeps, a source a check, how far its reading lay from the agreed interval. A source that keeps standing apart loses its weight until it has agreed again for as long as it stood apart; the table's entry for its family is then looked at by a person.
+- **Kept hard, whatever the weights:** an unauthenticated source never moves the clock alone; no one upstream holds more than half; the slew stays a part in 2^10, so a second of lie takes 2^10 seconds of holding it.
+- **Steering with weights** replaces the count of families in `anchor::agree`: the clock steers to the interval that more than half the weight shares, where at least two independent shares are in it.
+
 ### Stages
 
 0. **Log only.** Every check asks, makes the readings and writes them to the flash log beside the RTC's: each person's offset and bound in microseconds, the family's interval or the reason there is none, the hops. Nothing steers on them and nothing is refused. The exchanges between a person's own devices also log the disagreement of their two clocks at every exchange they already make.
