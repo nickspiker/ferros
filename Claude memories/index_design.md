@@ -30,7 +30,7 @@ metadata:
 - [ferros wake policy](ferros_wake_policy_prox_gate.md) - lights only on power press + prox far + no touch; nothing turns it off
 - [Colourspace pinned: VSF gamma2tanh](colourspace_pinned_vsf_gamma2tanh.md) - panel roll-off is THE profile, also for Mahere
 - [Android behind attestation](android_behind_attestation.md) - off by default, opt in after attest + disclaimer; no launcher
-- [Android starts by identity](android_start_by_identity.md) - Android keeps Google's plate and papers; starts only by a ferros reboot the attested identity chose; start-into setting
+- [Android starts by identity](android_start_by_identity.md) - Android keeps Google's plate and papers; starts only by a ferros reboot the attested identity chose; one time only, the standing start-into setting removed 2026-12-12; back from Android by the hv chord
 - [hv chords](hv_chords_decided.md) - power+vol up jumps to ferros, vol up+down kills; hv core 3 takes the key SPIs
 - [UFS firewall decided](ufs_firewall_decided.md) - hv refuses Android boot-chain writes + UFS reset; built 2026-11-01
 - [Firmware validate on demand](firmware_validate_on_demand.md) - no per-boot chain hashing; informational, never a green badge
@@ -41,7 +41,7 @@ metadata:
 - [Radio addresses belong to the identity](radio_addresses_belong_to_identity.md) - WiFi MAC + BT address worn by the identity
 - [Radios at attest, GPS locked](radios_at_attest_gps_locked.md) - radios up at attest (fenced, signed-only); GPS after attest
 - [MVNO is data-only](mvno_data_only.md) - no POTS/numbers/SMS/MMS/911; EMS via Photon; CALEA = comply
-- [TTL 63 everywhere](cellular_ttl_63.md) - TTL/hop limit 63 for all ferros traffic (`HOP` in payloads/ip)
+- [TTL 64 WAN, 65 LAN](cellular_ttl_63.md) - 2026-12-12: ferros 64 on the cellular call, 65 on WiFi; Android stock 64; the 63 experiment ended; check what an image carries before replacing it
 - [APK support is required to ship](apk_support_required.md) - compiled on device at stow, sealed; never translated at runtime
 - [toka pipeline + trust model A](toka_pipeline_trust_model_a.md) - device compiles everything; toka = WASM fork
 - [GPU role: compose reversed](gpu_role_layers.md) - since 2026-11-21 the GPU composites full frames + damage above the measured crossover; NEON small damage

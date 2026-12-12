@@ -1,23 +1,17 @@
 ---
 name: cellular-ttl-63
-description: "TTL and IPv6 hop limit 63 for everything ferros originates, both families, WiFi and cellular (owner 2026-10-19, widened to all 2026-10-31); one constant HOP in payloads/ip; the husky Android kernel is built with the same 63"
+description: "ENDED 2026-12-12: ferros sends TTL/hop limit 64 on the cellular call (WAN) and 65 on WiFi (LAN); Android is stock 64; the 63 everywhere of October is over"
 metadata:
   type: project
 ---
 
-Everything the ferros IP stack originates goes out with IPv4 TTL and IPv6 hop limit **63**, not the usual 64. This covers both families on both links (WiFi and cellular). The owner set it for cellular IPv4 on 2026-10-19 ("we may set it back at some point but not today"), then widened it to all traffic on 2026-10-31.
+**Owner, 2026-12-12:** "since that experiment is now officially fucked. Android needs to go back to 64, ferros goes to 64 for WAN traffic and 65TTL for LAN traffic."
 
-The value lives in one constant: `HOP` in payloads/ip/src/main.rs. Exceptions are what a protocol fixes:
-- neighbour discovery: 255 (RFC 4861);
-- IGMP and MLD reports: 1.
+- ferros: `HOP_WAN` = 64 for what leaves on the cellular call, `HOP_LAN` = 65 for what leaves on WiFi, both families (payloads/ip/src/main.rs; the modem's own echo is 64). My reading of WAN and LAN is by the link the packet leaves on, not by destination; told to the owner, not yet confirmed by him.
+- Protocol-fixed values stay: neighbour discovery 255, IGMP and MLD reports 1.
+- Android: stock 64. The gate packs Google's stock kernel for the Android base (`target/hv/Image`, cp1a.260505.005 = 6.1.145).
+- History: 63 on everything from 2026-10-19 / 2026-10-31, also compiled into a patched Android kernel. It ended because the session that reinstalled the factory image on 2026-12-10 packed Google's stock kernel without checking, so Android ran at 64 for two days and the test was spoiled ("That's bad... Why would you do that?").
 
-The husky Android kernel is built with the same 63 in /mnt/Harbor/husky-kernel/aosp:
-- `IPDEFTTL` in include/uapi/linux/ip.h;
-- `IPV6_DEFAULT_HOPLIMIT` in include/net/ipv6.h;
-- ndisc.c ignores a router advertisement's hop-limit override.
+**The kernel tree** (/mnt/Harbor/husky-kernel/aosp) is at tag android14-6.1-2025-09_r22 (the cp1a base) with only the handoff patches (ferros_handoff.c, ufshcd), TTL patches off; the earlier state is saved in /mnt/Harbor/husky-kernel/ferros-patches-2026-12-12/. A handoff build for register captures (tools/husky-hotload.sh) is kept as keys/husky/images/linux-Image-6.1.145-ttl64-handoff-2026-12-12, never booted.
 
-That's compiled in, so it survives wipes.
-
-**Why:** owner's call; the reason was not given and does not need to be asked.
-
-**How to apply:** new sending paths use `HOP`, never a literal. To revert, change that one line, and the kernel defines for Android.
+**How to apply:** before replacing any image a gate packs, check what the one being replaced carried (patches, constants) and say so first. New sending paths use `hop(cell)`, never a literal.

@@ -23,6 +23,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: console single reader](feedback_console_single_reader.md) - the diag console drains; one reader at a time; a stow relaunches a kist behind the deck
 - [Feedback: measure before fixing](feedback_measure_before_fixing.md) - surface diagnostics first; never fix from a theory
 - [Feedback: build what was asked](feedback_build_what_was_asked.md) - no borrowed features (the calendar's tide sky); propose extras, never ship them
+- [Android: one way in](android_start_by_identity.md) - 2026-12-12: only "start Android now" in ferros settings or `diag android` on the cable, dev build, already attested, one-time flag, no attest on the way; attest only attests; no way out of ferros ships without a cable-free way back tried on the device
 - [Feedback: single egg rule](feedback_single_egg_rule.md) - critical inputs (entropy) from several independent sources
 - [Feedback: NO TIMERS](feedback_no_animations.md) - no waits/delays (dev Ready? 1 s only); post-lift motion = shown-frame physics
 - [Feedback: no polling](feedback_no_polling.md) - push or doorbell; a timer only for a proven real deadline
@@ -53,6 +54,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Feedback: perl pipe delimiter](feedback_perl_pipe_delimiter.md) - never perl s|..| on text with pipes; Edit tool or s{..}{..}
 - [Feedback: GPU mark not bit-exact](feedback_gpu_mark_not_bit_exact.md) - "looks the same" is the bar; don't invent invariants
 - [Feedback: the jump is a killswitch](feedback_jump_is_killswitch.md) - never adopt what Android started; crowbar it
+- [Restart chord is production](restart_chord_is_production.md) - 2026-12-12: power + volume up under ferros (thru the seed) ships; the Android jump is dev only and low priority to clean
 - [Feedback: killswitch needs IRQs unmasked](feedback_killswitch_irq_mask.md) - every return into the kernel unmasks; DAIF G#340
 - [Feedback: the bridge is fleet, not USB](feedback_bridge_is_fleet_not_usb.md) - 2026-12-07: logs, stows, things, updates are a fleet session between attested devices; USB/LAN/WAN are only connection priorities
 - [Feedback: FGTW is devices first](feedback_fgtw_devices_first.md) - device to device first; fgtw.org is bootstrap only
@@ -94,7 +96,7 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Owner decision: restore after a reset](owner_decision_restore_after_reset.md) - 2026-12-10: handle typed once after a factory reset (auto attest does not survive it), then the device restores itself; the fleet is asked only "is it locked", never for approval
 - [OWED: device secret wiped by a reset, Titan mix](owed_device_secret_reset_and_titan.md) - a list not to be dropped: the secret moves to userdata (unbuilt since 2026-12-04, no Titan needed); the Titan M2 HMAC mix comes after the eSIM bring-up; a reset must turn unlock at boot off
 - [Settings flow identity to device only](settings_identity_to_device_only.md) - never device to identity; settings are spec VSF
-- [Permissions asked once, ever](permissions_asked_once.md) - per person, per kist, per permission; travels to all devices
+- [Permissions: a yes once, a no may be asked again](permissions_asked_once.md) - a grant is asked once ever and travels; since 2026-12-11 a refusal may be asked again at each use, no cap, with a setting to stop it (kists, pucks, anything that asks)
 - [People vs devices split](people_not_devices_split.md) - a contact is a person with a fleet of device keys
 - [Device add rules](fleet_add_needs_open.md) - Fleet page passive until "bind new device" + an approve on attest; then NFC, else BLE Add; words only behind "not in range"
 - [Storage: seed runs, all else in the vault](storage_seed_only_fixed.md) - PARTLY BUILT 2026-12-10 (the seed started a kernel from a host-made vault on the Pro, by fastboot boot; the kernel and vault process on the one vault are not built; docs/SEED.md "As built"); the seed is the only fixed thing and must run; everything in the vault (rotates, levels); RAW video one-copy unverified write only
@@ -141,3 +143,5 @@ the memory for the ferros project is in the ferros project folder. ferros/CLAUDE
 - [Owner decisions 2026-12-11, the seed boot](owner_decisions_2026_12_11_seed_boot.md) - boot to spec before all else, no stopgap slot writes; dev seed key free, ferros key his word; signer rule; reload thru the seed; dev USB proof; one-slot and both-at-once dropped; bring-up key retired
 - [Feedback: pin the device serial](feedback_pin_the_device_serial.md) - 2026-12-11: every hand-typed adb/fastboot call names its device (devices.sh `device_pin husky`); a bare call hit the 3a XL
 - [Owner's bar: 120 smooth](owner_bar_120_smooth.md) - 2026-12-11: 120 frames a second with margin across the board; "we only have circles to deal with"
+- [Owner decisions 2026-12-11, puck icons](owner_decisions_2026_12_11_puck_icons.md) - every puck its own icon until its first square is ready, never a stale snapshot; no names in deck circles, names on dropped; slate grey for a circle with no icon
+- [Feedback: personal settings are the identity's](feedback_personal_settings_are_identity.md) - 2026-12-11: a person's choice follows them by default (layout, appearance, sound, guards, WiFi); device-only needs a hardware or risk reason; never "the owner's call"

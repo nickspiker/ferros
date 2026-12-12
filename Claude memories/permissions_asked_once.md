@@ -1,6 +1,6 @@
 ---
 name: permissions-asked-once
-description: "a kist's permission is asked once per person, per kist, per permission, ever; stored in the person's identity space, it travels to all their devices; never re-asked until they change it (\"1 means 1\")"
+description: "a granted permission is asked once per person, per kist, per right, ever, and travels; since 2026-12-11 a refused one may be asked again at each use, no cap, with a setting to stop the asking"
 metadata:
   node_type: memory
   type: feedback
@@ -33,3 +33,5 @@ Owner, 2026-11-07: "if lumis asks access to store images in the shared images lo
 - Settings: per kist, per right (who has GPS), and the defaults.
 
 Related: [[ferros_vocabulary]], [[settings-identity-to-device-only]].
+
+**Changed 2026-12-11 (owner, said in the Photon session and confirmed here: "Yes, the permissions is meant for kists, pucks, anything that needs to ask me for something."):** a refusal is no longer final. His words as Photon relayed them: "I also wanted to make a point on the requesting permissions repeatedly, no limit. Do put an option in to disable permission requests tho so they can manually go in and tell it to stop if they want." So: a yes is still asked once, ever, and travels; a no may be asked again whenever the person's own action needs that right (still only with the gesture ticket, never in the background), with no cap; and the person can turn the asking off in settings. The switch's scope (per kist, per right, or device-wide) he has not said; my choice, to be confirmed: per kist, kept in the identity so it travels.
