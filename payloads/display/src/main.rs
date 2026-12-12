@@ -39,6 +39,7 @@
 //! - 24 `frame wait`: returns once the panel's next frame has started, or after a hundred-and-twentieth of a second when no frame is in flight (a command-mode panel starts a frame only when one is armed); the reply is the frame-start count, u32. A client that draws once per return is locked to the panel's refresh: it reads its input right after a frame starts and its update is ready for the next one (the map, while a finger is down).
 //! - 73 `puck bind [count u8][count x (developer 32, option 32, icon u8)]`: the deck's pucks in order, the j-th drawn for scene icon G#90 + j from the list its kist sends on the `puck` endpoint (slot 9; puck.rs, docs/PUCKS.md), each with its own icon as a scene icon (a slot of the icon cache as a kist's circle names one, 0 none: what its circle shows until its first square is ready, 2026-12-11); the system's alone. A scene circle with icon G#90 + j is that puck's circle; op 25 with that icon is its focus, its fuller face, still at the 10 Hz flips.
 //! - 92 `white` → [0][v f32]: the white in force in 32nds of a stop below the brightest (ambient.rs `WHITE_V`); the map reads it leaving paper.
+//! - 102 `absolute watch [seen u32]` → `[0][count u32][white f32][peak f32][k f32]`: what an absolute window (`window::ABSOLUTE`) is presented with, as a doorbell held until it changed past `seen` (absolute.rs): a working value g is shown at peak · tanh²(k g) cd/m² of E, white the light of g = 1.
 //! - 94 `screen` (2026-12-08, docs/FLEET-SESSION.md "The screen"): the finished frame for a fleet session, the identity service's alone: [94][0] takes one fresh → [0][number u32][width u16][height u16]; [94][1][number u32][byte u64] → its bytes from there on.
 //! - 95 to 98, a picture on a page (2026-12-10, docs/DEVICE-PAGE.md "The picture op"; ferros_kept::picture), the system's alone: texels of 3 bytes (red, green, blue, the codes a page op's colour carries), row by row, named by their BLAKE3, held one picture at a time and drawn one texel a panel pixel.
 //!   - 95 `picture have [name 32]` → [1] held whole, [0] not.
@@ -56,6 +57,7 @@
 
 extern crate alloc;
 
+mod absolute;
 mod bake;
 /// The screenshot's degauss (owner, 2026-11-22): its factors and its end.
 mod degauss;
@@ -1825,6 +1827,11 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
     };
     // The absolute windows (ferros_sys `window::ABSOLUTE`; owner, 2026-12-04, the camera): E at the set stop thru the ODT alone, on the panel setting the room's white chose. The paper white sets the slider aside (`ambient::target`), so in a dim room the panel's peak (never under an eighth of HBM) can be under a bright set stop's white: the roll-off then holds their white at the peak (`odt::roll_off`), its headroom gone until the room's white rises.
     let abs = (wm != ferros_sys::WHITE_ABSOLUTE).then(|| (odt::roll_off(brightness(b).0, peak_e), odt::odt()));
+    // What an absolute window is presented with, for whoever watches (op 102, absolute.rs): its own set's white and gain, or the room's while the white is absolute and such a window takes the room's set.
+    {
+        let w = if abs.is_some() { brightness(b).0 } else { white };
+        absolute::set(w, peak_e, odt::roll_off(w, peak_e));
+    }
     let o = odt::odt();
     let ad = want.adapt();
     // The ODT after the adaptation: panel rows by VSF columns, o · adapt.
@@ -9622,6 +9629,12 @@ extern "C" fn receive(grants: u64) -> ! {
             } else {
                 ferros_sys::reply(&tok, &[NOT_YOURS]);
             }
+            continue;
+        }
+        // 102 `absolute watch [seen u32]`: what an absolute window is presented with as a doorbell (absolute.rs), held until it changed past `seen` → [0][count u32][white f32][peak f32][k f32].
+        // Anyone's, as op 92 is.
+        if op == 102 && n >= 5 {
+            absolute::watch(u32::from_le_bytes(m[1..5].try_into().unwrap()), &tok);
             continue;
         }
         // 75 `front watch [seen u32]`: op 5's byte 12 as a doorbell (front.rs), held until whether an app window is in front changed past `seen` → [0][count u32][front u8].
