@@ -126,6 +126,37 @@ Owner, 2026-12-12: "we need to check all the sources for signatures and have a t
 - **What each sum is for.** The ceiling's sum is what stage 3's refusal of a future stamp rests on. The floor's sum is what catches a clock set back. Steering needs both.
 - **The limits in "Weights" hold on each side by itself:** no one upstream more than half of a side, no one person more than a quarter of a side, and the record kept a source a side.
 
+### The costs, reasoned (specified 2026-12-12, not built; supersedes the two tables above)
+
+Owner, 2026-12-12: "you gotta get way closer and more organic and proper logical about the weights/dollar figures."
+
+**A weight is a price in dollars, not a rank.** If weights are prices, the sum of the weights that agree is what an attacker must spend to make that agreement lie, and the device can say the price of its own clock. A rank (1, 2, 8) cannot: three cheap sources of rank 2 would outvote one dear source of rank 8 for a few hundred dollars. So each entry below is an estimate of dollars, written as a power of two because none is known to better than a factor of two, and the sums are sums of dollars.
+
+**The price of a source is its cheapest route**, the least of:
+0. an outsider buying or building the means (capital);
+1. the one human who controls the source deciding to lie, or being paid to (a source one person or one company runs is never worth more than that person's price, whatever it costs an outsider);
+2. where the means must be near the device, being near it for as long as the lie must be held. The slew is a part in 2^10, so a lie of s seconds needs 2^10 x s seconds of holding it: a second costs 17 minutes in radio range, a minute costs 17 hours.
+
+A price is for making the source lie to this one device. A tool already owned is cheaper the second time, which the table does not credit: an attacker who has it is assumed to have it.
+
+| Source | Signed | To make it say a LATER time (breaks its floor) | To make it say an EARLIER time or hold it back (breaks its ceiling) | Reasoning and where the figure is from |
+|---|---|---|---|---|
+| GNSS time, one plain constellation | no | 2^8 | 2^8 | A software radio and free software generate GPS L1 with any time: about $300 of hardware (Black Hat Europe 2015), $225 to $320 in later write-ups (rtl-sdr.com; GPSPatron 2021). In radio range, so the slew's holding time applies. |
+| GNSS time, every plain constellation the receiver hears held to each other | no | 2^12 | 2^12 | All of them must be made to agree on the false time at once: wider radios or a commercial record-and-replay unit, about $5,000 to $6,000 (LabSat's listed starting prices); full simulators run past $100,000. This device's estimate; no published price for the attack itself was found. |
+| Galileo with its signed message (OSNMA, operational since 2025-07-24) | yes, keys released after the message | 2^27 | 2^10 | Later: the message for a time whose key is not yet released cannot be made without Galileo's own signing keys; that is the ground segment of a state programme, priced here as out of reach of anyone but a state (a placeholder, not a quote). Earlier: record and play late, the replay unit above or two cheap radios, in range. Whether the Pro's receiver gives the bits to verify it is not yet known. |
+| carrier time | no, as this device receives it | 2^10 | 2^10 | A false base station in range: $1,500 home-built in 2010 (DEF CON), less since. Whether the modem takes network time from an unauthenticated cell on today's networks is not checked here; if it does not, the route is one person inside the carrier, and the entry rises. |
+| one server's stamp, asked with a nonce over TLS | yes | 2^15 | 2^15 | A false certificate for its name and a place on the path, or the operator's own word (route 1: one company). Holding the answer back only widens the round trip and so the reading's own bound; it cannot move the ceiling. This device's estimate. |
+| nunc: n operators that share no owner, each asked with a nonce | yes | n x 2^15 | n x 2^15 | Each operator is its own price and they add, because all must lie alike. |
+| one person in the phonebook, asked with a nonce | yes | 2^10 | 2^10 | Route 1 rules: the person can say any time for nothing, so one person is worth one person's price, put at $1,000 as what it takes to get one particular acquaintance to run something. Taking their device without them costs far more (below) and is not the cheapest route. A person who does not exist costs a pairing in the flesh. People add, each their own price, only where they share no household, employer or device vendor's fault. |
+| the person's own fleet, another device asked with a nonce | yes | 2^16 | 2^16 | No route 1: it is the person's own. An outsider must take the device: brokers have offered up to $5 million to $9 million for a zero-click chain for a current handset (Crowdfense's public lists) and up to $20 million (Operation Zero, 2023) to own the means; per target, sold as a service, a commonly cited 2016 figure for NSO's product is about $65,000 a device plus a set-up fee (recalled, not re-read). 2^16 is the per-target figure. Devices of one person do not add: one fault takes them all. |
+| the RTC | no | no price | no price | Whoever can write it already runs code on this device, and then the clock is not what they came for. It is not a witness against an attacker at all: it is the device's own memory of the time, with a bound that grows with drift, and it counts for its bound only. |
+
+**The sums.** The floor is the latest time such that the sources saying now is no earlier are worth more, in dollars, than the sources saying otherwise; the ceiling likewise. Each needs at least two sources that share no upstream and no controlling human, and no one source counts for more than the rest of its side together (else the dear one is the single egg).
+
+**What the device can then say:** "this clock would cost about 2^n dollars to move", the lesser of the two sums, written in the log at every check. A refusal (stage 3) and any use of mesh time for something sensitive can then be held to a price the owner names for that use, where a fixed rule cannot.
+
+**What the figures are not:** quotes. The radio prices are published; the certificate, person and state figures are this document's reasoning and are marked so. They are to be corrected by anyone who knows better, a line at a time, and the record of each source against the agreement (stage 0) shows where one was wrong.
+
 ### Stages
 
 0. **Log only.** Every check asks, makes the readings and writes them to the flash log beside the RTC's: each person's offset and bound in microseconds, the family's interval or the reason there is none, the hops. Nothing steers on them and nothing is refused. The exchanges between a person's own devices also log the disagreement of their two clocks at every exchange they already make.
