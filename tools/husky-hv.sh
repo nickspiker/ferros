@@ -35,6 +35,13 @@ if [ -z "$IMAGE" ]; then
   [ -f $W/Image ] || $MKIMG unpack-kernel --boot $BACKUP -o $W/Image
   IMAGE=$W/Image
 fi
+# The Linux Image must be ferros's own build of the Android kernel (/mnt/Harbor/husky-kernel: TTL and hop limit 63, the handoff), never Google's stock one.
+# On 2026-12-10 a factory image's stock kernel was copied to target/hv/Image and Android sent at TTL 64 for two days before the owner asked.
+# The mark looked for is the handoff's own name in the Image, which the stock kernel does not carry and which is built from the same tree as the 63.
+# FERROS_STOCK_LINUX=1 packs a stock kernel on purpose (a comparison capture).
+if [ "${FERROS_STOCK_LINUX:-0}" != 1 ] && ! grep -aq ferros_handoff "$IMAGE"; then
+  echo "$IMAGE is not ferros's build of the Android kernel (no ferros_handoff in it): a stock kernel sends at TTL 64. Build /mnt/Harbor/husky-kernel at the Android base's kernel tag with the patches, or set FERROS_STOCK_LINUX=1 to pack a stock kernel on purpose" >&2; exit 1
+fi
 cargo build -q -p ferros_hv --target aarch64-unknown-none-softfloat --release
 aarch64-linux-gnu-objcopy -O binary target/aarch64-unknown-none-softfloat/release/ferros_hv $W/hv.bin
 HV=$(stat -c %s $W/hv.bin); PAD=$((0x180000))
