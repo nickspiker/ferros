@@ -11,6 +11,7 @@
 //!   - `--extend`, with `--srgb`: the picture's sRGB numbers converted with their highlights extended, the owner's steps of 2026-11-24 (decurve, L = tan(x · π/2), the matrix, g2t), on the host; asked for by name, an icon at a time (owner, 2026-12-13: "for ones that have highlights do the extension but that's explicit and on a case by case basis"). It is what a device did to every assigned icon's texels until then, so Photon's, Mahere's and Lumis's are made again with it and keep their look;
 //!   - `--g2-as-g2t`, with `--srgb`: the picture converted to VSF RGB gamma 2, and those codes assigned `g2t` (owner, 2026-12-13, of Photon's icon: "Photon assigns sRGB to the generated image, then converts to g2, then assigns g2t to extend highlights, then sets the center four pixels to MAX"): a code c that was (c/256)² of white is read as atanh(c/256)², so diffuse white's code 256 is the top and everything under it rises with it; a channel above diffuse white after the matrix (sRGB white's green and blue, 1.03 and 1.09) is at the top code by the encoder's cast;
 //!   - `--peak`, with any mapping: the centre four pixels at the top code in all three channels, the brightest light the format holds (his word above);
+//!   - `--peak-cross`, the same four pixels where the picture's brightest column meets its brightest row (Photon's cross of light crosses below the picture's centre; owner, 2026-12-13: "Move the dot");
 //!   - no device converts a colour space: every icon made here is VSF RGB and names no primaries (owner, 2026-12-13: "ZERO sRGB code in ferros");
 //!   - `--place`: the codes are VSF RGB gamma 2, (c/256)² of white, so the source's white is diffuse white and nothing is above it; the icon holds the g2t of that light;
 //!   - `--assign-inside x,y,...`: assigned inside a polygon of the source's pixels and placed outside it, the two mixed across a feathered edge (Kūaha's lintel, owner 2026-11-20: the cosmos in the doorway assigned, the frame, wall and floor placed, by a mask).
@@ -255,8 +256,15 @@ fn from_srgb_extended(c: [u8; 3], extend: impl Fn(f64) -> f64) -> [u8; 3] {
     apply_matrix_3x3_f32(&vsf::colour::legacy::constants::SRGB2VSF_RGB, &l).map(delinearize_gamma2tanh_u8_f32)
 }
 
+/// Where `--peak` and `--peak-cross` put the four pixels at the top code (`make_icon`).
+#[derive(Clone, Copy)]
+enum Peak {
+    Centre,
+    Cross,
+}
+
 /// One icon from its source: Photon's prepared picture with the codes read as the mapping says (module docs), the g2t of its light, Photon's AV1 encoder, vsf's flat image section tagged `g2t`.
-fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset: u16, gamma2: bool, peak: bool) -> Vec<u8> {
+fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset: u16, gamma2: bool, peak: Option<Peak>) -> Vec<u8> {
     // Photon's values are √L (the gamma 2 of the light), so the g2t of the light, tanh(√L), is tanh of the value; a gamma 2 icon (`--gamma2`) holds the value itself.
     let g2t = |codes: AvatarCodes| -> Vec<f32> { prepare(path, codes, inset).into_iter().map(|v| if gamma2 { v } else { v.tanh() }).collect() };
     let mut px = match mapping {
@@ -280,10 +288,25 @@ fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset
             (0..a.len()).map(|i| mask[i / 3] * a[i] + (1. - mask[i / 3]) * p[i]).collect()
         }
     };
-    // `--peak`: the centre four pixels at the top code. The picture is SIZE square, three values a pixel, so the four about its centre are rows and columns SIZE/2 − 1 and SIZE/2.
-    if peak {
-        let (n, h) = (SIZE as usize, SIZE as usize / 2);
-        for (y, x) in [(h - 1, h - 1), (h - 1, h), (h, h - 1), (h, h)] {
+    // The peak: four pixels, a 2 by 2 block, at the top code in all three channels. The picture is SIZE square, three values a pixel.
+    if let Some(peak) = peak {
+        let n = SIZE as usize;
+        let sum = |x: usize, y: usize| px[(y * n + x) * 3..(y * n + x) * 3 + 3].iter().sum::<f32>();
+        let (x0, y0) = match peak {
+            // `--peak`: the four about the picture's centre, rows and columns SIZE/2 − 1 and SIZE/2.
+            Peak::Centre => (n / 2 - 1, n / 2 - 1),
+            // `--peak-cross` (owner, 2026-12-13, of Photon's: "the center of the cross is below center, whoops ... Move the dot"): where the picture's brightest column meets its brightest row, the two arms of a cross of light, and of the 2 by 2 blocks that hold that pixel the brightest.
+            Peak::Cross => {
+                let best = |of: &dyn Fn(usize) -> f32| (0..n).max_by(|&a, &b| of(a).total_cmp(&of(b))).unwrap();
+                let col = best(&|x| (0..n).map(|y| sum(x, y)).sum());
+                let row = best(&|y| (0..n).map(|x| sum(x, y)).sum());
+                // WHY the ranges: the brightest column or row may be the picture's first or last, and a block of two needs both of its columns and rows inside the picture; the candidates are the blocks that start one before the pixel and at it, kept where they fit.
+                let starts = |c: usize| [c.wrapping_sub(1), c].into_iter().filter(move |&a| a < n - 1);
+                starts(row).flat_map(|y| starts(col).map(move |x| (x, y))).max_by(|&(ax, ay), &(bx, by)| (sum(ax, ay) + sum(ax + 1, ay) + sum(ax, ay + 1) + sum(ax + 1, ay + 1)).total_cmp(&(sum(bx, by) + sum(bx + 1, by) + sum(bx, by + 1) + sum(bx + 1, by + 1)))).unwrap()
+            }
+        };
+        eprintln!("the peak: columns A#{x0} and A#{}, rows A#{y0} and A#{} of A#{n} (the centre's are A#{} and A#{})", x0 + 1, y0 + 1, n / 2 - 1, n / 2);
+        for (y, x) in [(y0, x0), (y0, x0 + 1), (y0 + 1, x0), (y0 + 1, x0 + 1)] {
             px[(y * n + x) * 3..(y * n + x) * 3 + 3].fill(1.);
         }
     }
@@ -377,7 +400,7 @@ fn icon_cmd(args: &[String]) {
     let mut gamma2 = false;
     let mut extend = false;
     let mut as_g2t = false;
-    let mut peak = false;
+    let mut peak: Option<Peak> = None;
     let mut rest: Vec<&String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -387,7 +410,8 @@ fn icon_cmd(args: &[String]) {
             "--gamma2" => gamma2 = true,
             "--extend" => extend = true,
             "--g2-as-g2t" => as_g2t = true,
-            "--peak" => peak = true,
+            "--peak" => peak = Some(Peak::Centre),
+            "--peak-cross" => peak = Some(Peak::Cross),
             // `--inset N`: the art's square cut by N 1024ths of its side at each edge (Lumis's, 2026-11-24, the owner: "crop 3% off the edges, the border is showing": 31).
             "--inset" => inset = it.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
             "--primaries" => primaries = Some(Primaries::parse(it.next().unwrap_or_else(|| usage())).unwrap_or_else(|e| fail(format!("--primaries: {e}")))),
@@ -414,7 +438,7 @@ fn icon_cmd(args: &[String]) {
     if gamma2 && !matches!(mapping, Mapping::Place | Mapping::Convert) {
         fail("--gamma2 goes with --place or --srgb: an assigned or extended icon holds light above diffuse white, which gamma 2 cannot".to_string());
     }
-    if peak && gamma2 {
+    if peak.is_some() && gamma2 {
         fail("--peak is light above diffuse white, which gamma 2 cannot hold: without --gamma2".to_string());
     }
     let doc = make_icon(Path::new(src), &mapping, primaries, inset, gamma2, peak);
@@ -571,7 +595,7 @@ fn bundle_cmd(args: &[String]) {
         let doc = match bytes.starts_with("RÅ<".as_bytes()).then(|| read_vsf_source(&bytes)) {
             Some(Ok(VsfSource::Icon(_, Encoding::Gamma2Tanh))) => bytes,
             Some(Ok(VsfSource::Icon(..))) => fail(format!("{}: an icon not tagged g2t (the form before 2026-11-20): make it again with app-icons icon", path.display())),
-            _ => make_icon(&path, &Mapping::ConvertExtended, None, 0, false, false),
+            _ => make_icon(&path, &Mapping::ConvertExtended, None, 0, false, None),
         };
         fs::write(out.join(format!("{}.vsf", name.to_ascii_lowercase())), &doc).unwrap_or_else(|e| fail(format!("{name}: {e}")));
         let codes = decode_icon(&doc, name);
@@ -598,7 +622,7 @@ fn bundle_cmd(args: &[String]) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  app-icons icon <source> <out.vsf> [--srgb [--extend | --g2-as-g2t] | --place | --assign-inside x,y,x,y,...] [--gamma2] [--peak] [--primaries vsf] [--inset N]\n  app-icons tag <icon.vsf> <out.vsf> --primaries vsf\n  app-icons compare <out.vsf> <icon.vsf>...\n  app-icons looks <out.vsf> <name>=<path>[:keep|:gamma2]...\n  app-icons bundle <out dir>");
+    eprintln!("usage:\n  app-icons icon <source> <out.vsf> [--srgb [--extend | --g2-as-g2t] | --place | --assign-inside x,y,x,y,...] [--gamma2] [--peak | --peak-cross] [--primaries vsf] [--inset N]\n  app-icons tag <icon.vsf> <out.vsf> --primaries vsf\n  app-icons compare <out.vsf> <icon.vsf>...\n  app-icons looks <out.vsf> <name>=<path>[:keep|:gamma2]...\n  app-icons bundle <out dir>");
     process::exit(2);
 }
 
