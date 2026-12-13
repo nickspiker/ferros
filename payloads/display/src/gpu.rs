@@ -599,8 +599,8 @@ static BLOCK_LOG2_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomi
 static mut DECK: Option<DeckLayout> = None;
 
 /// The display's GPU block grown at the display's start to hold the compose's buffers and the deck's layers (`deck_layout` for this screen, `extra` the wallpaper's record), before the canvas is placed (main.rs): the block's base and the layers' places. None with no block (no GPU service at the display's start, after a jump) or the pool too full: then the deck's layers live in the display's own regions, where no job reaches them, and the deck is not drawn for the display's life (`deck_held`; GPU-COMPOSE.md step 6).
-pub fn block_early(grants: u64, width: usize, height: usize, extra: usize, icons: usize) -> Option<(usize, DeckLayout)> {
-    let d = deck_layout(width, height, extra, icons);
+pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Option<(usize, DeckLayout)> {
+    let d = deck_layout(width, height, extra);
     let bcap = ferros_sys::cap(grants, S_BLOCK);
     let base = ferros_sys::dma(bcap);
     if base == ferros_sys::ERR || base == 0 || ferros_sys::gpu_block_ask(bcap, d.log2).is_none() {
