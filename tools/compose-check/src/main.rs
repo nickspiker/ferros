@@ -336,18 +336,17 @@ fn tile_lists() -> bool {
         for k in 0..n {
             let d = 2 + (rng(&mut s) % if k % 7 == 0 { 700 } else { 120 }) as i32;
             let (x0, y0) = ((rng(&mut s) % (w as u64 + 200)) as i32 - 100 - d / 2, (rng(&mut s) % (h as u64 + 200)) as i32 - 100 - d / 2);
-            let it = &mut items[k * ITEM_WORDS as usize..];
-            it[e::X0 as usize] = x0 as u32;
-            it[e::Y0 as usize] = y0 as u32;
-            it[e::D as usize] = d as u32;
+            // The circle anywhere in a pixel and its radius up to a pixel more (Q8 pixels), placed by the display's own function.
+            let (cx, cy, r) = ((((2 * x0 + d) as i64) << 7) + (rng(&mut s) % 256) as i64, (((2 * y0 + d) as i64) << 7) + (rng(&mut s) % 256) as i64, ((d as i64) << 7) + (rng(&mut s) % 256) as i64);
+            gpu_layout::item_place(&mut items[k * ITEM_WORDS as usize..], cx, cy, r, r, r, r, 1., 0.);
             // Its glow, reaching 1/frac of the radius: about the same circle.
             let frac = (1 + rng(&mut s) % 12) as f32;
             let q_max = (d * d) as f32 * (2. * frac + 1.) / (frac * frac);
             let out: f32 = ((d * d) as f32 + q_max).sqrt() * 0.5 + 1.;
             let (cx2, cy2) = (2 * x0 + d, 2 * y0 + d);
             let gl = &mut glows[k];
-            gl[g::CX2 as usize] = cx2 as u32;
-            gl[g::CY2 as usize] = cy2 as u32;
+            gl[g::CX2 as usize] = (cx2 as f32).to_bits();
+            gl[g::CY2 as usize] = (cy2 as f32).to_bits();
             gl[g::RAD as usize] = (d as f32).to_bits();
             gl[g::REACH as usize] = q_max.to_bits();
             gl[g::X0 as usize] = (cx2 as f32 * 0.5 - out).floor() as i32 as u32;
@@ -372,14 +371,15 @@ fn tile_lists() -> bool {
                 named += ni + ng;
                 for k in 0..n {
                     let it = &items[k * ITEM_WORDS as usize..];
-                    let (x0, y0, d) = (it[e::X0 as usize] as i32 as i64, it[e::Y0 as usize] as i32 as i64, it[e::D as usize] as i64);
-                    let (xx, yy) = (2 * (x as i64 - x0) + 1 - d, 2 * (y as i64 - y0) + 1 - d);
-                    if xx * xx + yy * yy < d * d {
+                    // The kernel's own test (gpu_deck.rs `item`): in the box, and the pixel's centre nearer the circle's than its radius, half pixels in f32.
+                    let (ii, jj, d) = (x - it[e::X0 as usize] as i32, y - it[e::Y0 as usize] as i32, it[e::D as usize] as i32);
+                    let (fx, fy) = ((2 * ii + 1) as f32 - f32::from_bits(it[e::CX2 as usize]), (2 * jj + 1) as f32 - f32::from_bits(it[e::CY2 as usize]));
+                    if ii >= 0 && jj >= 0 && ii < d && jj < d && fx.mul_add(fx, fy * fy).sqrt() < f32::from_bits(it[e::RAD as usize]) {
                         hits += 1;
                         missing += !li.contains(&(k as u16)) as usize;
                     }
                     let gl = &glows[k];
-                    let (xf, yf) = ((2 * x + 1 - gl[g::CX2 as usize] as i32) as f32, (2 * y + 1 - gl[g::CY2 as usize] as i32) as f32);
+                    let (xf, yf) = ((2 * x + 1) as f32 - f32::from_bits(gl[g::CX2 as usize]), (2 * y + 1) as f32 - f32::from_bits(gl[g::CY2 as usize]));
                     let (dist, rad) = (xf.mul_add(xf, yf * yf).sqrt(), f32::from_bits(gl[g::RAD as usize]));
                     let q4 = (dist - rad) * (dist + rad);
                     if q4 > 0. && q4 < f32::from_bits(gl[g::REACH as usize]) {
@@ -743,14 +743,15 @@ fn under16(f: u64, b: u64) -> u64 {
     })
 }
 
-/// A puck's circle as the arrow table holds it (gpu_layout.rs `item`), for the reference: corner, side d, the square's pixel 0 (u64 index) and side, the resample's transform (None one to one), the plane's pixel.
+/// A circle as the arrow table holds it (gpu_layout.rs `item`), for the reference: the circle on the glass (corner x0, y0 and diameter d in whole pixels, moved and grown by `sub`, Q8 pixels, to place it finer), its square's pixel 0 (u64 index) and side (the square's circle at its centre, its radius half the side), the turn from the glass's face to the square's (None: none), the plane's pixel.
 struct Item {
     x0: i64,
     y0: i64,
     d: i64,
+    sub: (i64, i64, i64),
     square: usize,
     side: i64,
-    xf: Option<(i32, i32, i32, i32)>,
+    turn: Option<f64>,
     plane: u64,
     /// The fill under its square in place of the plane (ferros_puck::fill), None for the plane.
     fill: Option<ferros_puck::fill::WeekSpiral>,
@@ -759,74 +760,85 @@ struct Item {
 }
 
 impl Item {
-    /// Its table entry.
+    /// The circle: centre and radius, Q8 pixels.
+    fn circle(&self) -> (i64, i64, i64) {
+        (((2 * self.x0 + self.d) << 7) + self.sub.0, ((2 * self.y0 + self.d) << 7) + self.sub.1, (self.d << 7) + self.sub.2)
+    }
+
+    /// The whole pixels that hold it (gpu_layout.rs `item_box`).
+    fn boxed(&self) -> (i64, i64, i64) {
+        let (cx, cy, r) = self.circle();
+        let (x, y, d) = gpu_layout::item_box(cx, cy, r);
+        (x as i64, y as i64, d as i64)
+    }
+
+    /// The circle's diameter over its square's side: a fill's lines keep their width on the glass by it.
+    fn shown(&self) -> f32 {
+        self.circle().2 as f32 / (self.side << 7) as f32
+    }
+
+    /// Its table entry, its place by the display's own function (gpu_layout.rs `item_place`).
     fn words(&self) -> [u32; gpu_layout::ITEM_WORDS as usize] {
         use gpu_layout::item as e;
         let mut w = [0u32; gpu_layout::ITEM_WORDS as usize];
-        let d = self.d as u64;
-        w[e::X0 as usize] = self.x0 as u32;
-        w[e::Y0 as usize] = self.y0 as u32;
-        w[e::D as usize] = d as u32;
-        w[e::DD as usize] = (d * d) as u32;
-        w[e::INNER as usize] = ((d - 2) * (d - 2)) as u32;
-        w[e::RECIP as usize] = ((1u64 << 32) / (4 * d - 4)) as u32;
+        let (cx, cy, r) = self.circle();
+        let half = self.side << 7;
+        let (kc, ks) = self.turn.map_or((1., 0.), |t| (t.cos() as f32, t.sin() as f32));
+        gpu_layout::item_place(&mut w, cx, cy, r, half, half, half, kc, ks);
         w[e::SQUARE as usize] = self.own.unwrap_or(self.square as u32);
         w[e::RESAMPLE as usize] = if self.own.is_some() { e::OWN } else { 0 };
         w[e::SIDE as usize] = self.side as u32;
-        // Always thru the transform: one shown at its square's own side and turn has the transform of no change (origin 0, a texel a pixel), as the display writes it.
-        {
-            let (u0, v0, cu, su) = self.xf.unwrap_or((0, 0, 1 << 16, 0));
-            w[e::U0 as usize] = u0 as u32;
-            w[e::V0 as usize] = v0 as u32;
-            w[e::CU as usize] = cu as u32;
-            w[e::SU as usize] = su as u32;
-        }
         w[e::PLANE_LO as usize] = self.plane as u32;
         w[e::PLANE_HI as usize] = (self.plane >> 32) as u32;
         w[e::FILL as usize] = self.fill.is_some() as u32;
         w
     }
 
-    /// What lies under its square's pixel at glass (x, y), as the canvas holds a pixel: the plane, or its fill at the pixel's place in the square (the index the kernel makes, Q16, plus the square's centre: gpu_deck.rs `item`).
-    fn ground(&self, x: i64, y: i64) -> u64 {
-        let Some(f) = &self.fill else { return self.plane };
-        let (i, j) = (x - self.x0, y - self.y0);
-        let (u0, v0, cu, su) = self.xf.unwrap_or((0, 0, 1 << 16, 0));
-        let (u, v) = (u0 as i64 + i * cu as i64 - j * su as i64, v0 as i64 + i * su as i64 + j * cu as i64);
-        let off = 0.5 - self.side as f32 * 0.5;
-        let at = |q: i64| q as i32 as f32 * (1. / (1 << 16) as f32) + off;
-        g2t_light(f.px(&f.consts(self.d as f32 / self.side as f32), at(u), at(v)))
+    /// Glass (x, y)'s place in the square, texels (a texel's centre at its index and a half), by the kernel's own f32 steps from the entry's words (gpu_deck.rs `item`).
+    fn place(&self, x: i64, y: i64) -> (f32, f32) {
+        use gpu_layout::item as e;
+        let w = self.words();
+        let f = |k: u32| f32::from_bits(w[k as usize]);
+        let (bx, by, _) = self.boxed();
+        let (fi, fj) = ((x - bx) as f32, (y - by) as f32);
+        (fi.mul_add(f(e::CU), f(e::U0)) - fj * f(e::SU), fi.mul_add(f(e::SU), f(e::V0)) + fj * f(e::CU))
     }
 
-    /// Its coverage at glass (x, y), Q15 (docs/PUCK-LAYERS.md "The per-pixel test"), None outside its circle.
+    /// What lies under its square's pixel at glass (x, y), as the canvas holds a pixel: the plane, or its fill at the pixel's place in the square (the place less the texel's half, plus the square's centre: gpu_deck.rs `item`).
+    fn ground(&self, x: i64, y: i64) -> u64 {
+        let Some(f) = &self.fill else { return self.plane };
+        let (u, v) = self.place(x, y);
+        let off = (0.5 - self.side as f32 * 0.5) - 0.5;
+        g2t_light(f.px(&f.consts(self.shown()), u + off, v + off))
+    }
+
+    /// Its coverage at glass (x, y), Q15, None outside its circle: the kernel's own f32 steps (the pixel's centre from the circle's in half pixels, its distance against the radius, a pixel's worth inside the edge whole).
     fn coverage(&self, x: i64, y: i64, smooth: bool) -> Option<u64> {
-        let (i, j, d) = (x - self.x0, y - self.y0, self.d);
+        use gpu_layout::item as e;
+        let w = self.words();
+        let f = |k: u32| f32::from_bits(w[k as usize]);
+        let (bx, by, d) = self.boxed();
+        let (i, j) = (x - bx, y - by);
         if i < 0 || j < 0 || i >= d || j >= d {
             return None;
         }
-        let (xx, yy) = (2 * i + 1 - d, 2 * j + 1 - d);
-        let q4 = xx * xx + yy * yy;
-        if q4 >= d * d {
+        let (fx, fy) = ((2 * i + 1) as f32 - f(e::CX2), (2 * j + 1) as f32 - f(e::CY2));
+        let dist = fx.mul_add(fx, fy * fy).sqrt();
+        if !(dist < f(e::RAD)) {
             return None;
         }
-        if q4 <= (d - 2) * (d - 2) {
-            return Some(1 << 15);
-        }
-        let t = ((d * d - q4) as u64 * ((1u64 << 32) / (4 * d as u64 - 4))) >> 17;
+        let t = (((f(e::RAD) - dist) * 0.5).min(1.) * 32768.) as u64;
         let s = ((t * t) >> 15) * (3 * (1 << 15) - 2 * t) >> 15;
         Some(if smooth { s } else { t })
     }
 
-    /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart: one to one, or thru the transform as the GPU's sampler reads it (valhall::tex `linear`, held at the square's side), at the place the kernel's own f32 steps give and each channel back to 16 bits as the kernel rounds it.
+    /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart, thru the transform as the GPU's sampler reads it (valhall::tex `linear` or `nearest`, held at the square's side), at the place the kernel's own f32 steps give and each channel back to 16 bits as the kernel rounds it.
     fn sample(&self, sq: &[u64], x: i64, y: i64, nearest: bool) -> u64 {
-        let (i, j) = (x - self.x0, y - self.y0);
         let row = ferros_puck::row(self.side as u64) as i64;
-        let Some((u0, v0, cu, su)) = self.xf else { return sq[(j * row + i) as usize] };
-        let u = (u0 as i64 + i * cu as i64 - j * su as i64) as i32;
-        let v = (v0 as i64 + i * su as i64 + j * cu as i64) as i32;
+        let (u, v) = self.place(x, y);
         // The place in 2^-8 of a texel as the emulator's sampler takes it (valhall sim.rs): to the nearest for the linear filter, down for the nearest one.
-        let place = |q: i32| {
-            let p = (q as f32 * (1. / 65536.) + 0.5) as f64 * 256.;
+        let place = |q: f32| {
+            let p = q as f64 * 256.;
             if nearest { p.floor() as i64 } else { p.round_ties_even() as i64 }
         };
         let filter = if nearest { valhall::tex::nearest } else { valhall::tex::linear };
@@ -1279,7 +1291,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
     let (items_at, pucks_at) = (7usize << 20, (7usize << 20) + (256 << 10));
     let mut squares: Vec<u64> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, fill: Option<ferros_puck::fill::WeekSpiral>, own: bool, s: &mut u64| {
+    let mut add = |x0: i64, y0: i64, d: i64, sub: (i64, i64, i64), side: i64, turn: Option<f64>, fill: Option<ferros_puck::fill::WeekSpiral>, own: bool, s: &mut u64| {
         // Each square starts at a multiple of 64 bytes, as a puck's does in its slot, its rows `ferros_puck::row` apart, the pixels past its side random too: nothing reads them.
         squares.resize(squares.len().div_ceil(8) * 8, 0);
         let square = squares.len();
@@ -1293,46 +1305,26 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
         let plane = (0..3).fold(0xFFFFu64 << 48, |acc, c| acc | (rng(s) & 0xFFFF) << (16 * c));
         // One of the display's own: no plane under it (its art is whole where its circle shows; here part clear, so what lies behind is checked thru it), its pixel 0 named from the arrow table's base.
         let own = own.then(|| ((pucks_at - items_at) / 8 + square) as u32);
-        items.push(Item { x0, y0, d, square, side, xf, plane: if own.is_some() { 0 } else { plane }, fill, own });
+        items.push(Item { x0, y0, d, sub, square, side, turn, plane: if own.is_some() { 0 } else { plane }, fill, own });
     };
-    add(70, 30, 2, 2, None, None, false, &mut s);
-    add(62, 12, 9, 9, None, None, false, &mut s);
-    add(-6, 20, 15, 15, None, None, false, &mut s);
-    add(60, 8, 14, 14, None, None, false, &mut s);
-    add(8, 3, 21, 21, None, None, false, &mut s);
-    // Shown at 30 from a square of 26 turned about 0.2 radians: square position (u, v) = centre + k R (i + 1/2 − 15, j + 1/2 − 15) − 1/2, Q16.
-    {
-        let (k, th) = (26. / 30., 0.2f64);
-        let (cu, su) = (k * th.cos(), k * th.sin());
-        let (dx0, dy0) = (0.5 - 15., 0.5 - 15.);
-        let u0 = dx0 * cu - dy0 * su + 13. - 0.5;
-        let v0 = dx0 * su + dy0 * cu + 13. - 0.5;
-        let q = |v: f64| (v * 65536.) as i32;
-        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), None, false, &mut s);
-    }
-    // Two of the display's own buffers (gpu_layout.rs `item::OWN`; sized.rs): one to one at 24, and shown at 28 from a buffer of 22 turned about 0.4 radians.
-    add(12, 10, 24, 24, None, None, true, &mut s);
-    {
-        let (k, th) = (22. / 28., 0.4f64);
-        let (cu, su) = (k * th.cos(), k * th.sin());
-        let (dx0, dy0) = (0.5 - 14., 0.5 - 14.);
-        let u0 = dx0 * cu - dy0 * su + 11. - 0.5;
-        let v0 = dx0 * su + dy0 * cu + 11. - 0.5;
-        let q = |v: f64| (v * 65536.) as i32;
-        add(40, 6, 28, 22, Some((q(u0), q(v0), q(cu), q(su))), None, true, &mut s);
-    }
-    // The circles with a fill under their squares (ferros_puck::fill), after the plain ones (they are the largest): one to one, and shown at 34 from a square of 30 turned about 0.3 radians. Only the kernel with fills runs them. `plain`: how many circles come before them.
+    let whole = (0, 0, 0);
+    add(70, 30, 2, whole, 2, None, None, false, &mut s);
+    add(62, 12, 9, whole, 9, None, None, false, &mut s);
+    add(-6, 20, 15, whole, 15, None, None, false, &mut s);
+    // A puck's circle placed finer than a pixel and a little larger than its square was drawn for: its centre 200 and 13 256ths of a pixel off, its radius 70 over.
+    add(60, 8, 14, (200, 13, 70), 14, None, None, false, &mut s);
+    add(8, 3, 21, whole, 21, None, None, false, &mut s);
+    // Shown at 30 from a square of 26 turned about 0.2 radians.
+    add(32, 4, 30, whole, 26, Some(0.2), None, false, &mut s);
+    // Two of the display's own buffers (gpu_layout.rs `item::OWN`; sized.rs): at its own size at 24, and shown at 28 and a part of a pixel off from a buffer of 22 turned about 0.4 radians.
+    add(12, 10, 24, whole, 24, None, None, true, &mut s);
+    add(40, 6, 28, (37, 91, -55), 22, Some(0.4), None, true, &mut s);
+    // The circles with a fill under their squares (ferros_puck::fill), after the plain ones (they are the largest): at its square's own size, and shown at about 34 and a part of a pixel off from a square of 30 turned about 0.3 radians. Only the kernel with fills runs them. `plain`: how many circles come before them.
     let plain = 8;
     {
         let spiral = |r: f32, turn: f32, ray: f32| ferros_puck::fill::WeekSpiral { hole: r * 0.25, rim: r * 0.84, edge: r, turn, per_thick: 4. / (r * 0.59), ray: (ray.cos(), ray.sin()), width: 1., line: [0x5A00, 0x6200, 0x7000, 0x3FFF], ground: [[9000., 10000., 12000.], [-2200., -2500., -3000.], [50., 60., 70.]] };
-        add(55, 1, 38, 38, None, Some(spiral(19., 0.371, 0.6123)), false, &mut s);
-        let (k, th) = (30. / 34., 0.3f64);
-        let (cu, su) = (k * th.cos(), k * th.sin());
-        let (dx0, dy0) = (0.5 - 17., 0.5 - 17.);
-        let u0 = dx0 * cu - dy0 * su + 15. - 0.5;
-        let v0 = dx0 * su + dy0 * cu + 15. - 0.5;
-        let q = |v: f64| (v * 65536.) as i32;
-        add(18, 5, 34, 30, Some((q(u0), q(v0), q(cu), q(su))), Some(spiral(15., 0.842, 2.2)), false, &mut s);
+        add(55, 1, 38, whole, 38, None, Some(spiral(19., 0.371, 0.6123)), false, &mut s);
+        add(18, 5, 34, (101, 222, 40), 30, Some(0.3), Some(spiral(15., 0.842, 2.2)), false, &mut s);
     }
     for (n, it) in items.iter().enumerate() {
         for (k, w) in it.words().iter().enumerate() {
@@ -1340,7 +1332,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
             mem.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
         }
         if let Some(f) = &it.fill {
-            for (k, w) in gpu_fill::words(f, it.side as u32, it.d as f32 / it.side as f32).iter().enumerate() {
+            for (k, w) in gpu_fill::words(f, it.side as u32, it.shown()).iter().enumerate() {
                 let at = items_at + 4 * (gpu_layout::FILLS_WORD as usize + n * gpu_layout::FILL_WORDS as usize + k);
                 mem.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
             }
@@ -1357,8 +1349,8 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
             // glow_log's q_max = r² (2 frac + 1) / frac², four octaves above q0, in pixels squared; times 4 in half pixels.
             let q_max4 = (d * d * (2 * frac + 1)) as f32 / (frac * frac) as f32;
             let mut w = [0u32; gpu_layout::GLOW_WORDS as usize];
-            w[e::CX2 as usize] = cx2 as u32;
-            w[e::CY2 as usize] = cy2 as u32;
+            w[e::CX2 as usize] = (cx2 as f32).to_bits();
+            w[e::CY2 as usize] = (cy2 as f32).to_bits();
             w[e::RAD as usize] = (d as f32).to_bits();
             w[e::REACH as usize] = q_max4.to_bits();
             w[e::L0 as usize] = (q_max4 / 16.).log2().to_bits();
@@ -1472,8 +1464,10 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
             tile_most = tile_most.max(tiles.chunks(2).map(|t| (t[1] & 0xFFFF) + (t[1] >> 16)).max().unwrap());
         }
         if let Some(it) = only.map(|n| &items[n]) {
-            u[ds::ONLY as usize] = it.x0 as u32 as u64 | (it.y0 as u32 as u64) << 32;
-            u[ds::ONLY_D as usize] = it.d as u64;
+            // As puck.rs `arrow_square`: the circle's box a pixel wider all round, so the circle in it holds the circle the table places.
+            let (bx, by, bd) = it.boxed();
+            u[ds::ONLY as usize] = (bx - 1) as u32 as u64 | ((by - 1) as u32 as u64) << 32;
+            u[ds::ONLY_D as usize] = (bd + 2) as u64;
         }
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
@@ -1491,9 +1485,10 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                 let got64 = u64::from_le_bytes(mem.bytes[phase_at + 8 * i..phase_at + 8 * i + 8].try_into().unwrap());
                 let in_only = only.map_or(true, |n| {
                     let it = &items[n];
-                    let (ii, jj) = (x as i64 - it.x0, y as i64 - it.y0);
-                    let (xx, yy) = (2 * ii + 1 - it.d, 2 * jj + 1 - it.d);
-                    ii >= 0 && ii < it.d && jj >= 0 && jj < it.d && xx * xx + yy * yy < it.d * it.d
+                    let (bx, by, bd) = it.boxed();
+                    let (ii, jj, od) = (x as i64 - (bx - 1), y as i64 - (by - 1), bd + 2);
+                    let (xx, yy) = (2 * ii + 1 - od, 2 * jj + 1 - od);
+                    ii >= 0 && ii < od && jj >= 0 && jj < od && xx * xx + yy * yy < od * od
                 });
                 flip_px += (only.is_some() && in_only && x >= x0 && x < x1 && y >= y0 && y < y1) as usize;
                 if !(x >= x0 && x < x1 && y >= y0 && y < y1) || !in_only {
@@ -1530,7 +1525,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
                         if !open(p) {
                             break;
                         }
-                        let (xx, yy) = (2 * x as i64 + 1 - w[e::CX2 as usize] as i32 as i64, 2 * y as i64 + 1 - w[e::CY2 as usize] as i32 as i64);
+                        let (xx, yy) = (2 * x as i64 + 1 - f32::from_bits(w[e::CX2 as usize]) as i64, 2 * y as i64 + 1 - f32::from_bits(w[e::CY2 as usize]) as i64);
                         // The kernel's own f32 steps; the test of the edge itself in whole numbers beside it (`edge_off`): the two must agree on every pixel.
                         let f = |k: u32| f32::from_bits(w[k as usize]);
                         let (xf, yf) = (xx as f32, yy as f32);

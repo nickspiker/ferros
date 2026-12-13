@@ -5,29 +5,30 @@
 //! The render thread's alone: a scene places each circle (`place`), `gpu::deck` reads the entries before each job (`entries`), and every deck job is waited for, so no job reads a buffer being drawn.
 
 use crate::draw::{self, Px};
-use crate::gpu_layout::{glow as gl, item as e, GLOW_WORDS, ITEMS_AT, ITEMS_MAX, ITEM_WORDS};
+use crate::gpu_layout::{glow as gl, item as e, item_box, item_place, GLOW_WORDS, ITEMS_AT, ITEMS_MAX, ITEM_WORDS};
 
 /// A scene's circles (main.rs `SCENE`: a circle's index is a byte).
 const CIRCLES: usize = 1 << 8;
 
-/// Circle i's buffer: its place in the arena (words) and the words it holds there, the side and the turn (Q14) it was drawn at, the circle's side it was drawn for (`d` unless the arena had no room for that side), what it shows (`key`), and whether it is drawn.
+/// Circle i's buffer: its place in the arena (words) and the words it holds there, its side, the circle as it lies in it (centre and radius, Q8 texels) and the turn (Q14) it was drawn at, the circle it was drawn for (`want`: where in its square's corner pixel the centre lay, and the radius, Q8 pixels; the buffer's own unless the arena had no room for that side), what it shows (`key`), and whether it is drawn.
 #[derive(Clone, Copy)]
 struct Buf {
     off: usize,
     cap: usize,
     d: u32,
-    want: u32,
+    at: (i64, i64, i64),
+    want: (i64, i64, i64),
     c: i16,
     s: i16,
     key: [i64; 3],
     valid: bool,
 }
-const NONE: Buf = Buf { off: 0, cap: 0, d: 0, want: 0, c: 0, s: 0, key: [0; 3], valid: false };
+const NONE: Buf = Buf { off: 0, cap: 0, d: 0, at: (0, 0, 0), want: (0, 0, 0), c: 0, s: 0, key: [0; 3], valid: false };
 static mut BUFS: [Buf; CIRCLES] = [NONE; CIRCLES];
 /// The circles the last scene left to the GPU: each one's side and its entry of the arrow table (`entries`), and by circle its square on the glass (corner and side), None where the scene draws it into the canvas or it is not on the glass.
 static mut ENTRIES: [(u32, [u32; ITEM_WORDS as usize]); ITEMS_MAX as usize] = [(0, [0; ITEM_WORDS as usize]); ITEMS_MAX as usize];
 static mut ENTRIES_N: usize = 0;
-static mut SQUARE: [Option<(i32, i32, u32)>; CIRCLES] = [None; CIRCLES];
+static mut SQUARE: [Option<(i64, i64, i64)>; CIRCLES] = [None; CIRCLES];
 /// Measuring: the buffers drawn in the scene under way and the time they took, said at its end (`scene_end`).
 static mut DRAWN: (u32, u64, u32) = (0, 0, 0);
 /// The arena started over at this scene's start (main.rs `arena_turn`): a scene that still finds no room does not ask for it to start over again, which would draw every buffer anew each scene and change nothing.
@@ -95,8 +96,8 @@ pub fn glow(width: usize, height: usize, cx: i64, cy: i64, r: i64, colour: u32, 
     let octaves = (1u32 << oct_log2) as f32;
     let solid = draw::opaque(colour);
     let mut w = [0u32; GLOW_WORDS as usize];
-    w[gl::CX2 as usize] = (cx >> 7) as u32;
-    w[gl::CY2 as usize] = (cy >> 7) as u32;
+    w[gl::CX2 as usize] = (cx as f32 * (1. / (1 << 7) as f32)).to_bits();
+    w[gl::CY2 as usize] = (cy as f32 * (1. / (1 << 7) as f32)).to_bits();
     w[gl::RAD as usize] = rad.to_bits();
     w[gl::REACH as usize] = q_max.to_bits();
     w[gl::L0 as usize] = (libm::log2f(q_max) - octaves).to_bits();
@@ -123,19 +124,20 @@ pub fn glows() -> &'static [[u32; GLOW_WORDS as usize]] {
 /// `on`: the GPU composes the deck's circles now and the arena is the sprites' (no region up). `moving`: the map says this frame is one of a motion, so a buffer at another side or turn is sampled as it is and none is drawn for the size.
 /// With no room in the arena for the side: a circle that has a buffer of what it shows goes on being sampled from it; one that has none is drawn at half the side, and half again, until it fits, and sampled up from that. At rest the arena is then marked full and starts over at the next scene (main.rs `arena_turn`), which is asked for (`scene_end`).
 /// False: the scene draws the circle into the canvas as before (the GPU's circles off, or an arena with no room for it at any side).
-pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], draw: impl FnOnce(&mut [Px], usize, usize)) -> bool {
+pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], draw: impl FnOnce(&mut [Px], usize, usize, i64, i64, i64)) -> bool {
     let block = unsafe { super::DECK_BLOCK };
     let arena = unsafe { super::ARENA };
     // The arena lies in the block past the arrow table (gpu_layout.rs `deck_layout`'s text layer) whenever the GPU composes the deck; with no block there is no deck job to read a buffer.
     if !on || block == 0 || arena < block + ITEMS_AT {
         return false;
     }
-    // The square on the glass, as a puck's (puck.rs `arrow`): the side the shown diameter floored, the corner the centre less half the side, floored.
-    let d = ((2 * sr) >> 8) as u32;
-    let (x0, y0) = (((sx - ((d as i64) << 7)) >> 8) as i32, ((sy - ((d as i64) << 7)) >> 8) as i32);
+    // The whole pixels that hold the circle (gpu_layout.rs `item_box`), and the circle in them: where its centre lies from the corner, and its radius, to a 256th of a pixel (owner, 2026-12-13: "do implement the subpixel").
+    let (x0, y0, d) = item_box(sx, sy, sr);
+    let want = (sx - ((x0 as i64) << 8), sy - ((y0 as i64) << 8), sr);
     let b = unsafe { &mut *(&raw mut BUFS[i]) };
     let fresh = !b.valid || b.key != key;
-    let resized = b.want != d || b.c as i64 != tc || b.s as i64 != ts;
+    // At rest a buffer is drawn for the circle as it lies now, part of a pixel and all, so the sampler reads texels' centres and the circle is sharp; while it moves the buffer it has is sampled where the circle is.
+    let resized = b.want != want || b.c as i64 != tc || b.s as i64 != ts;
     if fresh || (resized && !moving) {
         // Its own room when that holds the side, else new room past what is taken, at a multiple of 64 bytes as a puck's square lies.
         let next = unsafe { super::ARENA_NEXT }.next_multiple_of(8);
@@ -171,9 +173,11 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
             // Drawn whole, in its own coordinates: the screen's clip does not apply (as a sprite's, main.rs `sprite`).
             let clip = unsafe { draw::CLIP };
             unsafe { draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX } };
-            draw(px, stride, side as usize);
+            // The circle in the buffer: as it lies in its square on the glass, or scaled with a side cut for want of room.
+            let at = (want.0 * side as i64 / d as i64, want.1 * side as i64 / d as i64, want.2 * side as i64 / d as i64);
+            draw(px, stride, side as usize, at.0, at.1, at.2);
             unsafe { draw::CLIP = clip };
-            *b = Buf { off: b.off, cap: b.cap, d: side, want: d, c: tc as i16, s: ts as i16, key, valid: true };
+            *b = Buf { off: b.off, cap: b.cap, d: side, at, want, c: tc as i16, s: ts as i16, key, valid: true };
             unsafe {
                 DRAWN.0 += 1;
                 DRAWN.1 += ferros_sys::us_since(t0);
@@ -184,38 +188,20 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
         }
     }
     let mut w = [0u32; ITEM_WORDS as usize];
-    let dd = d as u64;
-    w[e::X0 as usize] = x0 as u32;
-    w[e::Y0 as usize] = y0 as u32;
-    w[e::D as usize] = d;
-    w[e::DD as usize] = (dd * dd) as u32;
-    w[e::INNER as usize] = ((dd - 2) * (dd - 2)) as u32;
-    // d is at least 2: the scene places no circle under a pixel of radius (main.rs, `sr < 256`), so 4d − 4 is never 0.
-    w[e::RECIP as usize] = ((1u64 << 32) / (4 * dd - 4)) as u32;
-    // Its pixel 0 as a u64 index from the arrow table's start, where the kernel's load and gpu.rs's plane reckon it from.
+    // Always sampled (owner, 2026-12-13: "Force all thru the sampler always"), from where the circle lies in its buffer to where it lies on the glass, thru the turn between the two (`item_place`). The same turn is exactly none, whatever the turn's Q14 words round to (c² + s² is not 1 to the bit).
+    let (fc, fs) = (tc as f32 / 16384., ts as f32 / 16384.);
+    let (sc, ss) = (b.c as f32 / 16384., b.s as f32 / 16384.);
+    let (kc, ks) = if b.c as i64 == tc && b.s as i64 == ts { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
+    item_place(&mut w, sx, sy, sr, b.at.0, b.at.1, b.at.2, kc, ks);
+    // Its pixel 0 as a u64 index from the arrow table's start, where gpu.rs's plane reckons it from.
     w[e::SQUARE as usize] = ((arena + b.off * 8 - (block + ITEMS_AT)) / 8) as u32;
     w[e::SIDE as usize] = b.d;
     w[e::RESAMPLE as usize] = e::OWN;
-    // Always sampled (owner, 2026-12-13: "Force all thru the sampler always"), thru the turn between the buffer's and the circle's and the scale, Q16 steps, as a puck's square is (puck.rs `table`). At the buffer's own side and turn that is no turn and a scale of 1: the origin 0, a step of one texel a pixel.
-    {
-        let same = b.d == d && b.c as i64 == tc && b.s as i64 == ts;
-        let (fc, fs) = (tc as f32 / 16384., ts as f32 / 16384.);
-        let (sc, ss) = (b.c as f32 / 16384., b.s as f32 / 16384.);
-        // The same side and turn is exactly no change, whatever the turn's Q14 words round to (c² + s² is not 1 to the bit).
-        let (kc, ks) = if same { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
-        let k = b.d as f32 / d as f32;
-        let (half, d0) = (b.d as f32 * 0.5, 0.5 - d as f32 * 0.5);
-        let q16 = |v: f32| (v * 65536.) as i32 as u32;
-        w[e::U0 as usize] = q16((d0 * kc - d0 * ks) * k + half - 0.5);
-        w[e::V0 as usize] = q16((d0 * ks + d0 * kc) * k + half - 0.5);
-        w[e::CU as usize] = q16(kc * k);
-        w[e::SU as usize] = q16(ks * k);
-    }
     unsafe {
         // A scene holds at most `CIRCLES` circles and each is placed once, so the list has room for every one (`ITEMS_MAX` is that count).
         ENTRIES[ENTRIES_N] = (d, w);
         ENTRIES_N += 1;
-        SQUARE[i] = Some((x0, y0, d));
+        SQUARE[i] = Some((sx, sy, sr));
     }
     true
 }
@@ -232,7 +218,7 @@ pub fn is_arrow(i: usize) -> bool {
 
 /// Where circle i lies when the GPU composes it: centre and radius, Q8 pixels (its square's, so its glow meets the ring the GPU makes, as puck.rs `arrow_circle`).
 pub fn circle(i: usize) -> Option<(i64, i64, i64)> {
-    unsafe { SQUARE[i] }.map(|(x0, y0, d)| (((x0 as i64) << 8) + ((d as i64) << 7), ((y0 as i64) << 8) + ((d as i64) << 7), (d as i64) << 7))
+    unsafe { SQUARE[i] }
 }
 
 /// The circles the last scene left to the GPU, each its side and its entry, for the arrow table (puck.rs `table`).

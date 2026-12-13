@@ -85,12 +85,12 @@ pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[
     let (tx0, ty0, tx1, ty1) = (rect.0 >> log2, rect.1 >> log2, (rect.2 - 1) >> log2, (rect.3 - 1) >> log2);
     // The tiles of the rect a box (corner and side) reaches, each with how far its nearest and its farthest points lie from (cx, cy), squared, in half pixels: `f(tile, near, far)`.
     // WHY the max and min: the box's tiles within the rect's, the meet of two ranges of tiles; a box off the rect meets none (an empty range).
-    let over = |x0: i32, y0: i32, side: i32, cx: i64, cy: i64, f: &mut dyn FnMut(usize, i64, i64)| {
+    let over = |x0: i32, y0: i32, side: i32, cx: f64, cy: f64, f: &mut dyn FnMut(usize, f64, f64)| {
         let (a0, b0, a1, b1) = ((x0 >> log2).max(tx0), (y0 >> log2).max(ty0), ((x0 + side - 1) >> log2).min(tx1), ((y0 + side - 1) >> log2).min(ty1));
         // A tile's span on an axis in half pixels, lo to hi, against the centre c: the gap to its nearest point (0 with c inside) and to its farthest end.
-        let span = |t: i32, c: i64| {
-            let (lo, hi) = ((t as i64) << (log2 + 1), ((t as i64) + 1) << (log2 + 1));
-            (if c < lo { lo - c } else if c > hi { c - hi } else { 0 }, if c - lo > hi - c { c - lo } else { hi - c })
+        let span = |t: i32, c: f64| {
+            let (lo, hi) = (((t as i64) << (log2 + 1)) as f64, (((t as i64) + 1) << (log2 + 1)) as f64);
+            (if c < lo { lo - c } else if c > hi { c - hi } else { 0. }, if c - lo > hi - c { c - lo } else { hi - c })
         };
         for ty in b0..=b1 {
             let (ny, fy) = span(ty, cy);
@@ -104,9 +104,9 @@ pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[
     let each = |f: &mut dyn FnMut(usize, bool, u16)| {
         for (n, e) in items.chunks_exact(ITEM_WORDS as usize).enumerate() {
             let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
-            let dd = d as i64 * d as i64;
-            over(x0, y0, d, 2 * x0 as i64 + d as i64, 2 * y0 as i64 + d as i64, &mut |t, near, _| {
-                if near < dd {
+            let rad = f32::from_bits(e[item::RAD as usize]) as f64;
+            over(x0, y0, d, 2. * x0 as f64 + f32::from_bits(e[item::CX2 as usize]) as f64, 2. * y0 as f64 + f32::from_bits(e[item::CY2 as usize]) as f64, &mut |t, near, _| {
+                if near < rad * rad {
                     f(t, false, n as u16);
                 }
             });
@@ -114,8 +114,8 @@ pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[
         for (n, g) in glows.iter().enumerate() {
             let rad = f32::from_bits(g[glow::RAD as usize]) as f64;
             let (in2, out2) = (rad * rad, rad * rad + f32::from_bits(g[glow::REACH as usize]) as f64);
-            over(g[glow::X0 as usize] as i32, g[glow::Y0 as usize] as i32, g[glow::SIDE as usize] as i32, g[glow::CX2 as usize] as i32 as i64, g[glow::CY2 as usize] as i32 as i64, &mut |t, near, far| {
-                if (near as f64) < out2 && far as f64 > in2 {
+            over(g[glow::X0 as usize] as i32, g[glow::Y0 as usize] as i32, g[glow::SIDE as usize] as i32, f32::from_bits(g[glow::CX2 as usize]) as f64, f32::from_bits(g[glow::CY2 as usize]) as f64, &mut |t, near, far| {
+                if near < out2 && far > in2 {
                     f(t, true, n as u16);
                 }
             });
@@ -324,16 +324,17 @@ pub mod item {
     pub const X0: u32 = 0;
     pub const Y0: u32 = 1;
     pub const D: u32 = 2;
-    pub const DD: u32 = 3;
-    pub const INNER: u32 = 4;
-    pub const RECIP: u32 = 5;
+    /// The circle itself, placed to a 256th of a pixel (owner, 2026-12-13: "do implement the subpixel"), f32 bits, in half pixels: its centre from the square's corner, and its radius. `X0`, `Y0`, `D` are the whole pixels that hold it (`item_box`).
+    pub const CX2: u32 = 3;
+    pub const CY2: u32 = 4;
+    pub const RAD: u32 = 5;
     pub const SQUARE: u32 = 6;
     pub const SIDE: u32 = 7;
     /// Where the circle's inside is read from, a bit: `OWN` a buffer of the display's own in its block (else a puck's square in the pucks' slots). Every inside is read thru the sampler and the entry's transform, always (owner, 2026-12-13: "Force all thru the sampler always"): a square shown at its own side and turn has the transform of no change.
     pub const RESAMPLE: u32 = 8;
     /// The display's own buffer at the circle's size (sized.rs; owner, 2026-12-13: "a second buffer that tracks the size of the deck item ... This second buffer is what the live deck circle interior points to"): canvas pixels (R | G << 16, B | α << 16, premultiplied), so no darkness is turned to light; `SQUARE` is its pixel 0 as a u64 index from the arrow table's start (`dslot::ITEMS`), its rows as a puck's square's.
     pub const OWN: u32 = 2;
-    /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at square position (u, v), Q16, two's complement.
+    /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at buffer place (u, v) in texels, a texel's centre at its index and a half; f32 bits (`item_place`).
     pub const U0: u32 = 9;
     pub const V0: u32 = 10;
     pub const CU: u32 = 11;
@@ -342,6 +343,32 @@ pub mod item {
     pub const PLANE_HI: u32 = 14;
     /// What lies under the square's pixel: 0 the plane's colour, else a fill (ferros_puck::fill's kind) worked out at the pixel from fill entry i's words.
     pub const FILL: u32 = 15;
+}
+
+/// The whole pixels that hold a circle centred (cx, cy) with radius r (Q8 pixels): the corner, floored, and a side that holds the circle wherever in a pixel its edge begins.
+pub fn item_box(cx: i64, cy: i64, r: i64) -> (i32, i32, u32) {
+    (((cx - r) >> 8) as i32, ((cy - r) >> 8) as i32, (((2 * r + 255) >> 8) + 1) as u32)
+}
+
+/// An entry's place words (`X0`, `Y0`, `D`, `CX2`, `CY2`, `RAD`, `U0`, `V0`, `CU`, `SU`) for a circle centred (cx, cy) with radius r on the glass (Q8 pixels), read from a buffer in which the same circle is centred (bcx, bcy) with radius br (Q8 texels), turned (kc, ks) (the cosine and sine of the turn from the glass's face to the buffer's).
+/// A glass point p from the circle's centre lies in the buffer at (bcx, bcy) + (br / r) · turn(p). With the buffer drawn for this very circle (br = r, no turn, the same part of a pixel) that is glass pixel (i, j) at texel (i, j)'s centre to the bit: sums of 256ths under 2^15, exact in f32.
+pub fn item_place(w: &mut [u32], cx: i64, cy: i64, r: i64, bcx: i64, bcy: i64, br: i64, kc: f32, ks: f32) {
+    let (x0, y0, d) = item_box(cx, cy, r);
+    let q8 = 1. / (1 << 8) as f32;
+    let (fx, fy) = ((cx - ((x0 as i64) << 8)) as f32 * q8, (cy - ((y0 as i64) << 8)) as f32 * q8);
+    let k = br as f32 / r as f32;
+    // Pixel (0, 0)'s centre from the circle's.
+    let (ox, oy) = (0.5 - fx, 0.5 - fy);
+    w[item::X0 as usize] = x0 as u32;
+    w[item::Y0 as usize] = y0 as u32;
+    w[item::D as usize] = d;
+    w[item::CX2 as usize] = (2. * fx).to_bits();
+    w[item::CY2 as usize] = (2. * fy).to_bits();
+    w[item::RAD as usize] = (r as f32 * (2. * q8)).to_bits();
+    w[item::U0 as usize] = (bcx as f32 * q8 + k * (kc * ox - ks * oy)).to_bits();
+    w[item::V0 as usize] = (bcy as f32 * q8 + k * (ks * ox + kc * oy)).to_bits();
+    w[item::CU as usize] = (k * kc).to_bits();
+    w[item::SU as usize] = (k * ks).to_bits();
 }
 
 /// The fills (ferros_puck::fill; owner, 2026-12-10: "we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines"): entry i the numbers item i's fill is worked out from, `FILL_WORDS` u32 each, straight after the arrow table's `ITEMS_MAX` entries; written with it (puck.rs `table`, gpu_fill.rs `words`), read by the deck's kernel with fills (gpu_deck.rs `fill`).
@@ -354,7 +381,7 @@ pub const FILLS_WORD: u32 = ITEMS_MAX * ITEM_WORDS;
 pub const GLOW_WORDS: u32 = 1 << 4;
 /// Entry 0 of the glows, in u32 words from the arrow table's start.
 pub const GLOWS_WORD: u32 = ITEMS_MAX * (ITEM_WORDS + FILL_WORDS);
-/// A glow's words, lengths in half pixels (a centre is a whole or a half pixel, and a pixel's own centre an odd count of halves): the circle's centre (two's complement), its radius, q at the reach (q4: (D − radius)(D + radius) for a pixel D from the centre, four times q in pixels squared), log 2 of q4 at q0 and 1 over the octaves from q0 to the reach (all f32 bits), the peak as Q15 and the multiply as Q16 (f32 bits, each times the profile), the colour as the canvas holds a pixel, opaque; then for the job's choice of kernel alone (gpu.rs `deck`), the glow's box on the glass: corner and side.
+/// A glow's words, lengths in half pixels (a pixel's own centre an odd count of halves): the circle's centre on the glass and its radius (f32 bits, placed as its circle is, to a 256th of a pixel), q at the reach (q4: (D − radius)(D + radius) for a pixel D from the centre, four times q in pixels squared), log 2 of q4 at q0 and 1 over the octaves from q0 to the reach (all f32 bits), the peak as Q15 and the multiply as Q16 (f32 bits, each times the profile), the colour as the canvas holds a pixel, opaque; then for the job's choice of kernel alone (gpu.rs `deck`), the glow's box on the glass: corner and side.
 pub mod glow {
     pub const CX2: u32 = 0;
     pub const CY2: u32 = 1;

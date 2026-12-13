@@ -10963,7 +10963,8 @@ fn server(grants: u64) -> ! {
                     let theme_now = ferros_sys::theme::index() as u8;
                     // The canvas a ring the GPU reads at an offset (`CANVAS_OFF`, GPU-COMPOSE.md 6.15): a pan moves the offset and draws only its strips, pucks and all (their boxes between frames go thru the ring too); else a pan shifts the canvas's pixels and is taken only with no puck on the plane (a puck's square changes under the shift).
                     let ring_pan = unsafe { DECK_BLOCK != 0 } && gpu::serving();
-                    let plain = clip_k.is_none() && pre == 0 && unsafe { CLEAR_PENDING && { CUR_DMG }.is_empty() && (*(&raw const REGION_REQ)).is_none() && !REGION_ON && (*(&raw const FLIGHT_FRAME)).is_none() } && m.get(13).copied().unwrap_or(0) & 1 == 1 && (ring_pan || unsafe { (&*(&raw const SCENE))[..SCENE_N].iter().all(|c| !puck::is_puck(c.icon)) });
+                    // Not while the GPU composes the circles (sized.rs): a shifted frame moves every circle by whole pixels, the canvas's, and the circles are placed finer than that now and none of them is in the canvas; such a frame is drawn whole, its scene some hundreds of microseconds.
+                    let plain = !sized::glows_on() && clip_k.is_none() && pre == 0 && unsafe { CLEAR_PENDING && { CUR_DMG }.is_empty() && (*(&raw const REGION_REQ)).is_none() && !REGION_ON && (*(&raw const FLIGHT_FRAME)).is_none() } && m.get(13).copied().unwrap_or(0) & 1 == 1 && (ring_pan || unsafe { (&*(&raw const SCENE))[..SCENE_N].iter().all(|c| !puck::is_puck(c.icon)) });
                     let moving = m.get(13).copied().unwrap_or(0) & 2 != 0;
                     // Measuring (2026-12-05): why a moving frame is not a pan, said with the moving frames' line.
                     if moving && clip_k.is_none() && pre == 0 {
@@ -11174,6 +11175,8 @@ fn server(grants: u64) -> ! {
                         }
                         // The glows are the GPU's with the circles (sized.rs `glow`; owner, 2026-12-13: "glows need worked out on a GPU kernel"): each circle's told here, in the scene's order, and the loop below draws none.
                         let glows_gpu = pre != 2 && sized::glows_on();
+                        // A circle's centre on the glass: where the camera puts it, to a 256th of a pixel, while the GPU composes the circles (every one sampled; owner, 2026-12-13: "do implement the subpixel"); else on a whole pixel's centre, so a cached sprite and a fresh drawing line up.
+                        let place = |v: i64| if glows_gpu { v } else { v & !255 | 128 };
                         let th_glow = ferros_sys::theme::current();
                         let discs = hit::discs();
                         let mut n = 0;
@@ -11181,8 +11184,8 @@ fn server(grants: u64) -> ! {
                         for i in 0..scene_n {
                             let cir = unsafe { SCENE[i] };
                             let (dx, dy) = (((cir.x as i64) << 8) - cx, ((cir.y as i64) << 8) - cy);
-                            let sx = ((((rc * dx - rs * dy) >> 14) * z / 65536 + wq) & !255 | 128) + ox;
-                            let sy = ((((rs * dx + rc * dy) >> 14) * z / 65536 + hq) & !255 | 128) + oy;
+                            let sx = place(((rc * dx - rs * dy) >> 14) * z / 65536 + wq) + ox;
+                            let sy = place(((rs * dx + rc * dy) >> 14) * z / 65536 + hq) + oy;
                             let sr = cir.r as i64 * z >> 8;
                             // Drawn only as the loop draws it: at least a pixel across and on the screen.
                             if sr < 256 || sx + sr < 0 || sx - sr > (width as i64) << 8 || sy + sr < 0 || sy - sr > (height as i64) << 8 {
@@ -11215,22 +11218,22 @@ fn server(grants: u64) -> ! {
                                 let mp = icon_mips(art);
                                 let loading = cir.pie != ferros_glow::pie::Shares::DONE;
                                 let key = [ferros_sys::theme::index() as i64, lit as i64 | (cir.pie.key() as i64) << 1, cir.icon as i64 | (art as i64) << 8];
-                                sized::place(i, arrows_on && !unsafe { REGION_ON }, moving, sx, sy, sr, tc, ts, key, |px, w, d| {
-                                    let c = (d as i64) << 7;
-                                    let r = c + 512;
+                                sized::place(i, arrows_on && !unsafe { REGION_ON }, moving, sx, sy, sr, tc, ts, key, |px, w, d, cx, cy, cr| {
+                                    // The circle where it lies in its square, its art two pixels past its edge.
+                                    let r = cr + 512;
                                     match mp {
                                         _ if loading => {
-                                            draw::pie(px, w, d, c, c, r, tc, ts, mp, cir.pie);
+                                            draw::pie(px, w, d, cx, cy, r, tc, ts, mp, cir.pie);
                                         }
                                         _ if cir.icon == ICON_FERROS => {
-                                            draw::logo(px, w, d, c, c, r, tc, ts, true);
-                                            draw::disc(px, w, d, c, c, r, 0);
+                                            draw::logo(px, w, d, cx, cy, r, tc, ts, true);
+                                            draw::disc(px, w, d, cx, cy, r, 0);
                                         }
                                         Some(mp) => {
-                                            draw::icon(px, w, d, c, c, r, tc, ts, mp);
+                                            draw::icon(px, w, d, cx, cy, r, tc, ts, mp);
                                         }
                                         None => {
-                                            draw::disc(px, w, d, c, c, r, fill);
+                                            draw::disc(px, w, d, cx, cy, r, fill);
                                         }
                                     }
                                 });
@@ -11257,6 +11260,9 @@ fn server(grants: u64) -> ! {
                         if shift.is_some() {
                             unsafe { draw::CLIP = strips[si] };
                         }
+                        // A circle's centre on the glass, as the scene's first loop places it (`place` there).
+                        let free = pre != 2 && sized::glows_on();
+                        let place = |v: i64| if free { v } else { v & !255 | 128 };
                         // The glows, collected as the circles go and drawn after all of them, so they land behind every circle (front to back: what is drawn later goes under). Each: centre, radius (Q8), colour, peak.
                         let mut glows = [Item::Disc(0, 0, 0, 0, false); 256];
                         let mut nglow = 0usize;
@@ -11270,9 +11276,8 @@ fn server(grants: u64) -> ! {
                             let cir = unsafe { SCENE[i] };
                             // World to screen, Q8 pixels: offset, turn, zoom, centre.
                             let (dx, dy) = (((cir.x as i64) << 8) - cx, ((cir.y as i64) << 8) - cy);
-                            // Centres on whole pixels, so a cached sprite and a fresh drawing always line up.
-                            let sx = ((((rc * dx - rs * dy) >> 14) * z / 65536 + wq) & !255 | 128) + ox;
-                            let sy = ((((rs * dx + rc * dy) >> 14) * z / 65536 + hq) & !255 | 128) + oy;
+                            let sx = place(((rc * dx - rs * dy) >> 14) * z / 65536 + wq) + ox;
+                            let sy = place(((rs * dx + rc * dy) >> 14) * z / 65536 + hq) + oy;
                             let sr = cir.r as i64 * z >> 8;
                             // Its glow (`circle_glow`): its state's (op 57), else the theme's by its ring.
                             let state = circle_glow(&cir, &th);

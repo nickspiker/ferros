@@ -411,6 +411,8 @@ struct Arrow {
     x0: i32,
     y0: i32,
     d: u32,
+    /// The circle itself: centre and radius, Q8 pixels, as the camera places it (to a 256th of a pixel; owner, 2026-12-13: "do implement the subpixel"). `x0`, `y0`, `d` are the whole pixels that hold it (gpu_layout.rs `item_box`).
+    at: (i64, i64, i64),
     fc: i16,
     fs: i16,
     plane: u64,
@@ -464,8 +466,8 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, f
     if let Some(sq) = sq {
         unsafe { WANT |= (sq.generation as u64) << (4 * sq.slot as usize) };
     }
-    let d = ((2 * sr) >> 8) as u32;
-    // The square's corner on the glass, floored (owner, 2026-12-09: "you know I like to floor things"): the circle's centre less half its side, so the circle's centre is the square's by construction.
+    // The whole pixels that hold the circle on the glass (gpu_layout.rs `item_box`: the corner floored; owner, 2026-12-09: "you know I like to floor things").
+    let (x0, y0, d) = crate::gpu_layout::item_box(sx, sy, sr);
     let named = sq.filter(|sq| crate::gpu::puck_named(sq.slot as usize, sq.generation));
     // A square handed over since the stamp the GPU's tables were made from: its icon this scene, op 5 sent again (`due` holds the next one until it is carried).
     if let Some(sq) = named.filter(|sq| !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes)) {
@@ -480,7 +482,7 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, f
         }
     }
     // A square on a fill goes to the GPU only while its kernel with fills is loaded (`gpu::fills`); else its circle shows its icon (gpu.rs keeps a line when that kernel does not load).
-    let a = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills())).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
+    let a = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills())).map(|_| Arrow { x0, y0, d, at: (sx, sy, sr), fc: fc as i16, fs: fs as i16, plane });
     let was = unsafe { ARROWS[j] };
     unsafe { ARROWS[j] = a };
     // Measuring (owner, 2026-12-12: "Good, other than the blank glitching when the motion stops."): who has the circle and for which of the conditions above, said each time the answer changes, never once a frame. Kept in the flash log since 2026-12-13: the console is one queue that other readers drain, and the ferros session's captures lost lines (a circle handed to the GPU with no line for why it was not before). Said too when a circle stays on its icon for a new cause, so one that never reaches the GPU names what holds it.
@@ -519,12 +521,13 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, f
 
 /// Puck j's circle's square on the glass when the GPU composes it: its corner and its side, pixels, as the arrow table holds them (a flip's job writes that circle alone, gpu_layout.rs `dslot::ONLY`).
 pub fn arrow_square(j: usize) -> Option<(i32, i32, i32)> {
-    unsafe { ARROWS[j] }.map(|a| (a.x0 as i32, a.y0 as i32, a.d as i32))
+    // A pixel wider each way: the flip's job writes inside the circle inscribed in the square it is given (gpu_deck.rs `record`), and the circle itself lies anywhere within a pixel of that one's centre.
+    unsafe { ARROWS[j] }.map(|a| (a.x0 as i32 - 1, a.y0 as i32 - 1, a.d as i32 + 2))
 }
 
 /// Where puck j's circle lies when the GPU composes it: centre and radius, Q8 pixels (the square's, so its glow meets its ring).
 pub fn arrow_circle(j: usize) -> Option<(i64, i64, i64)> {
-    unsafe { ARROWS[j] }.map(|a| (((a.x0 as i64) << 8) + ((a.d as i64) << 7), ((a.y0 as i64) << 8) + ((a.d as i64) << 7), (a.d as i64) << 7))
+    unsafe { ARROWS[j] }.map(|a| a.at)
 }
 
 /// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone, the hit map's view, which NEON presents), the deck is drawn again with each on its icon; `why` says which, in the kept line.
@@ -618,29 +621,15 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
         };
         let w = &mut out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize];
         w.fill(0);
-        let d = a.d as u64;
-        w[e::X0 as usize] = a.x0 as u32;
-        w[e::Y0 as usize] = a.y0 as u32;
-        w[e::D as usize] = a.d;
-        w[e::DD as usize] = (d * d) as u32;
-        w[e::INNER as usize] = ((d - 2) * (d - 2)) as u32;
-        // d is at least 2: the scene draws no circle under a pixel of radius (main.rs, `sr < 256`), so 4d − 4 is never 0.
-        w[e::RECIP as usize] = ((1u64 << 32) / (4 * d - 4)) as u32;
         w[e::SQUARE as usize] = ((sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) / 8) as u32;
         w[e::SIDE as usize] = sq.d as u32;
-        // Always sampled (owner, 2026-12-13: "Force all thru the sampler always"), thru the turn between the square's and the circle's and the scale, in Q16 steps. A square drawn at this size and turn has exactly no change: the origin 0, a step of one texel a pixel.
+        // Always sampled (owner, 2026-12-13: "Force all thru the sampler always"), from the square (its circle at its centre, its radius half its side) to where the circle lies on the glass, thru the turn between the two (gpu_layout.rs `item_place`). The same turn is exactly none.
         {
-            let same = sq.d as u32 == a.d && sq.c == a.fc && sq.s == a.fs;
             let (fc, fs) = (a.fc as f32 / 16384., a.fs as f32 / 16384.);
             let (sc, ss) = (sq.c as f32 / 16384., sq.s as f32 / 16384.);
-            let (kc, ks) = if same { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
-            let k = sq.d as f32 / a.d as f32;
-            let (half, d0) = (sq.d as f32 * 0.5, 0.5 - a.d as f32 * 0.5);
-            let q16 = |v: f32| (v * 65536.) as i32 as u32;
-            w[e::U0 as usize] = q16((d0 * kc - d0 * ks) * k + half - 0.5);
-            w[e::V0 as usize] = q16((d0 * ks + d0 * kc) * k + half - 0.5);
-            w[e::CU as usize] = q16(kc * k);
-            w[e::SU as usize] = q16(ks * k);
+            let (kc, ks) = if sq.c == a.fc && sq.s == a.fs { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
+            let half = (sq.d as i64) << 7;
+            crate::gpu_layout::item_place(w, a.at.0, a.at.1, a.at.2, half, half, half, kc, ks);
         }
         w[e::PLANE_LO as usize] = a.plane as u32;
         w[e::PLANE_HI as usize] = (a.plane >> 32) as u32;
@@ -648,7 +637,7 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
         if let Some(f) = sq.fill {
             w[e::FILL as usize] = ferros_puck::fill::WEEK_SPIRAL as u32;
             let at = (FILLS_WORD + k as u32 * FILL_WORDS) as usize;
-            out[at..at + FILL_WORDS as usize].copy_from_slice(&crate::gpu_fill::words(&ferros_puck::fill::WeekSpiral::from_bytes(&f), sq.d as u32, a.d as f32 / sq.d as f32));
+            out[at..at + FILL_WORDS as usize].copy_from_slice(&crate::gpu_fill::words(&ferros_puck::fill::WeekSpiral::from_bytes(&f), sq.d as u32, a.at.2 as f32 / ((sq.d as i64) << 7) as f32));
         }
         k += 1;
     }
