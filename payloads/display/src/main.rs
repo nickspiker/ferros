@@ -1328,16 +1328,12 @@ static mut PHASE_US: [u64; 4] = [1; 4];
 static mut SCENE_US: [u64; 3] = [1; 3];
 /// Measuring the pucks' redraws between frames (a clipped replay, `CLIP_PHASE`): the last one's scene (the circles reaching the clip and the list drawn), the list's part across the cores, the publish, the clear and the clip's pixels, in µs; summed by the pass that runs them and told every 64 (2026-11-20, the Pro: passes of 31 to 38 ms with no calls, several puck boxes at about 7 ms each).
 static mut BOX_LAST: [u64; 5] = [0; 5];
-/// The sums since the last line: the redraws, their whole µs, then `BOX_LAST`'s five.
-static mut BOX_SUM: [u64; 7] = [0; 7];
 /// A puck drag's boxes (count, µs), redrawn or published, from the finger's down: for the one kept line at its lift (`DRAG_MEASURE`).
 static mut DRAG_BOX: [u64; 2] = [0; 2];
 /// The circles' flips on the GPU (docs/PUCK-LAYERS.md "What is measured"): flips, their deck jobs, the GPU's µs, pixels and the render thread's own µs, summed; over a puck drag (its kept line at the lift) and since the ten-second line.
 static mut DRAG_FLIP: [u64; 5] = [0; 5];
 static mut FLIP_SUM: [u64; 5] = [0; 5];
-/// The boxes only published from the canvas (it held the square already, `puck::canvas_holds`) since the last line, and their µs; the passes that had boxes, the µs their boxes took in all, and the most one pass took.
-static mut BOX_PUB: [u64; 2] = [0; 2];
-/// The scene loop's µs in the last camera op by what each circle was: 0 a puck by bands (`Item::Puck`), 1 a puck into its sprite, 2 a puck's name, 3 anything else; and their sums over the redraws since the last line.
+/// The scene loop's µs in the last camera op by what each circle was: 0 and 1 unused since 2026-12-13 (a puck's square by bands and into its sprite, when the CPU drew them), 2 a puck's name, 3 anything else; and their sums over the redraws since the last line.
 static mut SCENE_PART: [u64; 4] = [0; 4];
 static mut BOX_PARTS: [u64; 4] = [0; 4];
 static mut BOX_PASS: [u64; 3] = [0; 3];
@@ -2522,8 +2518,6 @@ static mut WALL_ON: bool = false;
 /// The plain field is what `WALL_BUF` holds (`wall_field`), filled in the theme of this index: a theme change fills it again, a wallpaper read in replaces it.
 static mut WALL_FIELD: Option<usize> = None;
 const SPRITE_MAX: usize = 1100;
-/// The fifth word of a puck's own sprite key (the scene loop): past anything the plain path puts there (`lit` and the loading pie's 48 bits, under 2^49), so the two never name one sprite.
-const PUCK_SPRITE: i64 = 1 << 62;
 
 /// The arena ran out during a scene (`sprite_room`): it starts over at the next scene's start (`arena_turn`), never in the middle of one.
 static mut ARENA_FULL: bool = false;
@@ -3582,8 +3576,6 @@ enum Item {
     Icon(i64, i64, i64, i64, i64, usize, bool),
     /// A glow: centre, radius, colour, peak, its reach divisor (`GLOW_FRACTION`, a for-you glow's smaller) and its multiply (Q16, 0 none; `state_glow`).
     Glow(i64, i64, i64, u32, u32, i64, u32),
-    /// A puck's square sampled into its circle (`puck::draw_into`): the puck, centre, radius (Q8), the face's turn (Q14). On the list so its rows are drawn by bands across the threads (2026-11-20, the Pro: 14 ms a box on the render thread alone).
-    Puck(usize, i64, i64, i64, i64, i64),
     /// A loading circle (`draw::pie`): centre, radius (Q8), turn (Q14), its icon's chain (0 for none: the grey), its shares (`Shares::key`).
     Pie(i64, i64, i64, i64, i64, usize, u64),
 }
@@ -3599,8 +3591,6 @@ impl Item {
         match *self {
             Item::Blit(_, _, d, _, oy) => (oy, oy + d as i64),
             Item::Logo(_, y, r, _, _, _) | Item::Disc(_, y, r, _, _) | Item::Icon(_, y, r, _, _, _, _) | Item::Pie(_, y, r, _, _, _, _) => ((y - r) >> 8, ((y + r) >> 8) + 3),
-            // Its edge a row further up than a disc's (`puck::draw_into` starts a row above the circle).
-            Item::Puck(_, _, y, r, _, _) => (((y - r) >> 8) - 1, ((y + r) >> 8) + 3),
             Item::Glow(_, y, r, _, _, frac, _) => {
                 let reach = r + r / frac + 256;
                 ((y - reach) >> 8, ((y + reach) >> 8) + 3)
@@ -3632,11 +3622,6 @@ impl Item {
                 } else {
                     draw::glow(px, width, height, x, y, r, colour, peak, GLOW_SCALE_Q8, GLOW_FLOOR);
                 }
-            }
-            Item::Puck(j, x, y, r, c, s) => {
-                // Inside this thread's band of the frame's clip (`draw::bounds`), as every item draws.
-                let (x0, y0, x1, y1) = draw::bounds(width, height);
-                puck::draw_into(px, width, draw::Rect { x0: x0 as i32, y0: y0 as i32, x1: x1 as i32, y1: y1 as i32 }, j, x, y, r, c, s);
             }
         }
     }
@@ -11129,8 +11114,6 @@ fn server(grants: u64) -> ! {
                     // Not for the image a flight between two scenes lands on: nothing on the glass stands where it draws until the flight lands, so the pucks keep their sizes and the hits keep the canvas's circles until the landing frame tells them.
                     let landing_image = pre == 2 && unsafe { (*(&raw const FLIGHT)).is_some_and(|f| f.land.is_some()) };
                     if clip_k.is_none() && !landing_image {
-                        // A whole frame: the canvas holds again only what this frame draws of each puck (`canvas_drew` below).
-                        puck::canvas_forget();
                         puck::scene_start();
                         let discs = hit::discs();
                         let mut n = 0;
@@ -11226,43 +11209,7 @@ fn server(grants: u64) -> ! {
                                 unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
                                 continue;
                             }
-                            // Only once its square is ready: until then its circle is drawn below as a kist's is, from the puck's own icon (`puck::icon`), or the slate where it has none.
-                            if puck::is_puck(cir.icon) && !loading && puck::has_square((cir.icon - puck::PUCK0) as usize) {
-                                let j = (cir.icon - puck::PUCK0) as usize;
-                                let (cc, cs) = (cir.c as i64, cir.s as i64);
-                                // The face's turn, as `puck::seen` gave it to the puck: the camera's and the circle's own.
-                                let (tc, ts) = ((rc * cc - rs * cs) >> 14, (rs * cc + rc * cs) >> 14);
-                                let plane = th.plane & 0x00FF_FFFF;
-                                // The fifth word marks a puck's own sprite (its square, or its name on the plane): the plain path below keys the same circle while it loads with `lit` and the pie's 48 bits there, which for a restore that brought nothing are all 0, and with the first theme and no square every other word was equal too, so the loading circle blitted the puck's sprite, its name at the face's turn, under the upright name it had just drawn (the owner, 2026-12-07: "one is rotated, one is screen aligned").
-                                let key = [sr, puck::key(j) ^ stroke << 56, tc, ts, PUCK_SPRITE, cir.icon as i64];
-                                let d = (2 * ((sr >> 8) + 3)) as usize;
-                                let still = unsafe { LAST_KEY[i] == key };
-                                unsafe { LAST_KEY[i] = key };
-                                // A sprite only where it pays: one current for this drawing is blitted; a new one is made only in a whole frame, where the moves that follow reuse it. A redraw of a box draws the square by bands across the threads instead: made there, a sprite samples the whole square on this thread alone (2026-11-20, the Pro: 10 to 12 ms of each box went into sprites, 2.5 ms by bands).
-                                if d <= SPRITE_MAX && still && !unsafe { REGION_ON } && (clip_k.is_none() || sprite_current(i, key, d)) && sprite_room(i, d) {
-                                    part = 1;
-                                    let (spr, ext) = sprite(i, key, d, |px, d| {
-                                        let c = ((d as i64 / 2) << 8) | 128;
-                                        // A square gone since the test above (its puck ended) leaves the plane alone, for this one drawing.
-                                        let _ = puck::draw_into(px, d, draw::Rect::full(d, d), j, c, c, ri, tc, ts);
-                                        draw::disc(px, d, d, c, c, ri, plane);
-                                    });
-                                    scene_push(Item::Blit(spr.as_ptr() as usize, ext.as_ptr() as usize, d, (sx >> 8) - d as i64 / 2, (sy >> 8) - d as i64 / 2), pixels, width, height);
-                                } else {
-                                    // Its square by bands across the threads, with the rest of the list (`Item::Puck`), the plane under it.
-                                    part = 0;
-                                    scene_push(Item::Puck(j, sx, sy, ri, tc, ts), pixels, width, height);
-                                    scene_push(Item::Disc(sx, sy, ri, plane, moving), pixels, width, height);
-                                }
-                                let whole = puck::box_of(sx, sy, sr, width, height);
-                                // What the canvas now holds of this puck: its newest square whole when the clip covered its whole box (a whole frame, whose clip is everything, or a redraw of its own box), else a part (a pan's strip, another box; `canvas_drew`). Not for the flight's plane image, which is drawn into a surface of its own.
-                                if pre != 2 {
-                                    let c = unsafe { draw::CLIP };
-                                    puck::canvas_drew(j, c.x0 <= whole.x0 && c.y0 <= whole.y0 && c.x1 >= whole.x1 && c.y1 >= whole.y1);
-                                }
-                                unsafe { CUR_DMG = CUR_DMG.union(whole) };
-                                continue;
-                            }
+                            // A puck's circle the GPU does not compose (its square not readable there yet, a fill with no kernel for it, the GPU's circles off, a flight's image): its own icon below, as a kist's, or the slate where it has none, until the GPU reads its square (owner, 2026-12-13: "A circle the GPU cannot read yet shows its icon until it works."). No square is drawn on the CPU: until that day `puck::draw_into` sampled it into the canvas here, a second way to draw the same circle.
                             // Front to back: the name, the icon, the fill, the ring's larger disc beneath them all.
                             // Zoom is semantic: a name appears only once the circle is big enough to read it (36 px of radius).
                             let t_i = now();
@@ -12633,7 +12580,7 @@ fn server(grants: u64) -> ! {
         // The pucks (puck.rs): an app in front hides every puck's circle and the deck coming back shows them (`covered`); a binding, a puck gone or, without the flips, a new square (`due`): the deck's last frame drawn again, the pucks' sprites keyed afresh. Only when the deck is what shows; under an app the next frame of the deck draws them.
         let app_up = unsafe { (*(&raw const APP)).is_some() };
         puck::covered(app_up || screen_off);
-        // Circles left to the GPU when it no longer composes them: the deck drawn again with them on the CPU (puck.rs `check`).
+        // Circles left to the GPU when it no longer composes them: the deck drawn again with them on their icons (puck.rs `check`).
         puck::check(gpu::arrows() && !hit::view(), if hit::view() { "the hit map's view, which NEON presents" } else { "the GPU no longer composes the deck (op 86 off, the service not ready, or a failed job with circles)" });
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;
@@ -12715,93 +12662,15 @@ fn server(grants: u64) -> ! {
                     gpu::FLIP.store(true, Ordering::Relaxed);
                     let _ = gpu::flip_stats();
                 }
-                for &(j, clip) in boxes[..nb].iter().filter(|(_, c)| !c.is_empty()) {
+                // Only the circles the GPU composes: a circle it does not shows its icon, which a new square does not change (2026-12-13; until then its box was drawn again on the CPU from the last frame, or published from the canvas).
+                for &(j, _) in boxes[..nb].iter().filter(|(j, c)| !c.is_empty() && puck::is_arrow(*j)) {
                     puck::count(4);
-                    let t_one = now();
                     if let Some((sx, sy, sd)) = puck::arrow_square(j) {
                         // SAFETY: as below: the canvas, the display's own, only read.
                         let canvas = unsafe { core::slice::from_raw_parts(back as *const Px, width * height) };
                         // The circle alone: the job over its square (no margin: the ring lies inside it), writing only inside the circle.
                         publish10x4(canvas, width, height, &tabs, 1 << k, draw::Rect { x0: sx, y0: sy, x1: sx + sd, y1: sy + sd }, Some((sx, sy, sd)));
                         continue;
-                    }
-                    // The canvas holds this square whole already (an earlier phase drew it, or the last whole frame did): the box published into this phase from it, nothing drawn again (2026-11-20: each phase sampled the same square again, 16 ms a box).
-                    if puck::canvas_holds(j) {
-                        // SAFETY: `back` is the canvas, a full screen of the display's own, which only this thread writes; the publish only reads it.
-                        let canvas = unsafe { core::slice::from_raw_parts(back as *const Px, width * height) };
-                        publish10x4(canvas, width, height, &tabs, 1 << k, clip, None);
-                        unsafe {
-                            BOX_PUB[0] += 1;
-                            BOX_PUB[1] += ferros_sys::us_since(t_one);
-                            DRAG_BOX[0] += 1;
-                            DRAG_BOX[1] += ferros_sys::us_since(t_one);
-                        }
-                    } else {
-                        unsafe {
-                            draw::CLIP = clip;
-                            CLIP_PHASE = Some(k);
-                            BOX_LAST = [0; 5];
-                        }
-                        replay(&mut handle);
-                        unsafe {
-                            CLIP_PHASE = None;
-                            OVER_PICK = 0;
-                            draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX };
-                            BOX_SUM[0] += 1;
-                            BOX_SUM[1] += ferros_sys::us_since(t_one);
-                            DRAG_BOX[0] += 1;
-                            DRAG_BOX[1] += ferros_sys::us_since(t_one);
-                            for q in 0..5 {
-                                BOX_SUM[2 + q] += BOX_LAST[q];
-                            }
-                        }
-                    }
-                    unsafe {
-                        // Every 64 boxes, either way: the redraws' parts, the publishes from the canvas, and what the passes with boxes spent on them.
-                        if BOX_SUM[0] + BOX_PUB[0] == 64 {
-                            tlog.s(b"display: puck boxes, 64: A#");
-                            tlog.dec(BOX_SUM[0]);
-                            tlog.s(b" redrawn");
-                            // WHY the test: an average over no redraws has no value to say (and would divide by zero).
-                            if BOX_SUM[0] > 0 {
-                                tlog.s(b", us each: whole ");
-                                for (q, name) in [&b"; scene "[..], b" (of it across the cores ", b"); publish ", b"; clear ", b"; pixels each "].iter().enumerate() {
-                                    tlog.dec(BOX_SUM[1 + q] / BOX_SUM[0]);
-                                    tlog.s(name);
-                                }
-                                tlog.dec(BOX_SUM[6] / BOX_SUM[0]);
-                                tlog.s(b"; the circles' loop by kind, us each: pucks by bands ");
-                                for (q, name) in [&b", pucks into sprites "[..], b", pucks' names ", b", the rest "].iter().enumerate() {
-                                    tlog.dec(BOX_PARTS[q] / BOX_SUM[0]);
-                                    tlog.s(name);
-                                }
-                                tlog.dec(BOX_PARTS[3] / BOX_SUM[0]);
-                            }
-                            tlog.s(b"; A#");
-                            tlog.dec(BOX_PUB[0]);
-                            tlog.s(b" published from the canvas");
-                            // WHY the test: as above, no publishes, no average.
-                            if BOX_PUB[0] > 0 {
-                                tlog.s(b", us each ");
-                                tlog.dec(BOX_PUB[1] / BOX_PUB[0]);
-                            }
-                            tlog.s(b"; A#");
-                            tlog.dec(BOX_PASS[0]);
-                            tlog.s(b" passes with boxes");
-                            // WHY the test: a line can come before any pass with boxes has ended (the 64th box is in this pass).
-                            if BOX_PASS[0] > 0 {
-                                tlog.s(b", their boxes us a pass ");
-                                tlog.dec(BOX_PASS[1] / BOX_PASS[0]);
-                                tlog.s(b", the most ");
-                                tlog.dec(BOX_PASS[2]);
-                            }
-                            tlog.s(b"\n");
-                            tlog.flush();
-                            BOX_SUM = [0; 7];
-                            BOX_PUB = [0; 2];
-                            BOX_PARTS = [0; 4];
-                            BOX_PASS = [0; 3];
-                        }
                     }
                 }
                 if arrow_flip {

@@ -413,7 +413,7 @@ struct Arrow {
     plane: u64,
 }
 
-/// Each bound puck's circle as the last whole scene left it to the GPU (`arrow`), None where the CPU draws it (no GPU, its square not named yet, loading) or it is not on the glass. Set and read by the render thread alone.
+/// Each bound puck's circle as the last whole scene left it to the GPU (`arrow`), None where it shows its icon (no GPU, its square not named yet, loading) or it is not on the glass. Set and read by the render thread alone.
 static mut ARROWS: [Option<Arrow>; N] = [None; N];
 /// The squares the scene being drawn gives the GPU: a nibble a puck slot, its generation (`gpu::pucks_want` at the scene's end).
 static mut WANT: u64 = 0;
@@ -451,7 +451,7 @@ fn mapped(sq: &Square) -> bool {
 /// The last square said not to lie in its frames though its stamp was taken (`arrow`): (slot, frames needed, frames mapped), so a line is kept once each time it happens, not once a scene.
 static mut UNMAPPED_SAID: (u8, u64, u8) = (0xFF, 0, 0);
 
-/// Puck j's circle in this whole scene (after `seen`): composed by the GPU (`on`: the GPU serves the deck's circles, `gpu::arrows`, and the circle is not loading) when its square is readable and named, else drawn on the CPU; a readable square not yet named is asked for (`WANT`), and the deck is drawn again once it is. `partial`: this frame redraws only strips of the canvas (a pan's), so a circle that changes hands is drawn again whole at the next pass (the strips would leave the other's pixels, or none, where it is not redrawn).
+/// Puck j's circle in this whole scene (after `seen`): composed by the GPU (`on`: the GPU serves the deck's circles, `gpu::arrows`, and the circle is not loading) when its square is readable and named, else it shows its icon, drawn by the scene as a kist's (no square is drawn on the CPU since 2026-12-13, owner: "A circle the GPU cannot read yet shows its icon until it works."); a readable square not yet named is asked for (`WANT`), and the deck is drawn again once it is. `partial`: this frame redraws only strips of the canvas (a pan's), so a circle that changes hands is drawn again whole at the next pass (the strips would leave the other's pixels, or none, where it is not redrawn).
 pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, plane: u64, partial: bool) {
     let sq = if on && bell() { readable(j, false) } else { None };
     if let Some(sq) = sq {
@@ -460,19 +460,19 @@ pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, pl
     let d = ((2 * sr) >> 8) as u32;
     // The square's corner on the glass, floored (owner, 2026-12-09: "you know I like to floor things"): the circle's centre less half its side, so the circle's centre is the square's by construction.
     let named = sq.filter(|sq| crate::gpu::puck_named(sq.slot as usize, sq.generation));
-    // A square handed over since the stamp the GPU's tables were made from: on the CPU this scene, op 5 sent again (`due` holds the next one until it is carried).
+    // A square handed over since the stamp the GPU's tables were made from: its icon this scene, op 5 sent again (`due` holds the next one until it is carried).
     if let Some(sq) = named.filter(|sq| !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes)) {
         crate::gpu::puck_wait(sq.slot as usize, sq.resizes);
     }
-    // Stamped and still outside the frames the service maps: never meant to be (the stamp carries every frame the slot holds), so said in the kept log, the circle on the CPU (the owner, 2026-12-09: "Loud, should def tell if theres' a GPU issue").
+    // Stamped and still outside the frames the service maps: never meant to be (the stamp carries every frame the slot holds), so said in the kept log, the circle on its icon (the owner, 2026-12-09: "Loud, should def tell if theres' a GPU issue").
     if let Some(sq) = named.filter(|sq| crate::gpu::puck_stamped(sq.slot as usize, sq.resizes) && !mapped(sq)) {
         let said = (sq.slot, frames(&sq), crate::gpu::puck_mapped(sq.slot as usize));
         if unsafe { UNMAPPED_SAID } != said {
             unsafe { UNMAPPED_SAID = said };
-            ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: puck slot A#{} has a square needing A#{} frames, its GPU tables map A#{}: that circle on the CPU\n", said.0, said.1, said.2).as_bytes());
+            ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: puck slot A#{} has a square needing A#{} frames, its GPU tables map A#{}: that circle shows its icon\n", said.0, said.1, said.2).as_bytes());
         }
     }
-    // A square on a fill goes to the GPU only while its kernel with fills is loaded (`gpu::fills`); else the CPU draws it, its fill worked out a pixel at a time (`draw_into`).
+    // A square on a fill goes to the GPU only while its kernel with fills is loaded (`gpu::fills`); else its circle shows its icon (gpu.rs keeps a line when that kernel does not load).
     let a = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills())).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
     let was = unsafe { ARROWS[j] };
     unsafe { ARROWS[j] = a };
@@ -495,7 +495,7 @@ pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, pl
         } else {
             "its square lies on a fill and the kernel with fills is not loaded"
         };
-        let mut line = alloc::format!("display: puck A#{j}'s circle goes to the {} in a {} frame: {why}", if a.is_some() { "GPU" } else { "CPU" }, if partial { "shifted" } else { "whole" });
+        let mut line = alloc::format!("display: puck A#{j}'s circle {} in a {} frame: {why}", if a.is_some() { "goes to the GPU" } else { "shows its icon" }, if partial { "shifted" } else { "whole" });
         if let Some(q) = sq {
             let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" (slot A#{}, generation A#{}, resizes A#{}, side A#{}, shown at A#{d})", q.slot, q.generation, q.resizes, q.d));
         }
@@ -517,13 +517,13 @@ pub fn arrow_circle(j: usize) -> Option<(i64, i64, i64)> {
     unsafe { ARROWS[j] }.map(|a| (((a.x0 as i64) << 8) + ((a.d as i64) << 7), ((a.y0 as i64) << 8) + ((a.d as i64) << 7), (a.d as i64) << 7))
 }
 
-/// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone, the hit map's view, which NEON presents), the deck is drawn again so the CPU draws them; `why` says which, in the kept line.
+/// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone, the hit map's view, which NEON presents), the deck is drawn again with each on its icon; `why` says which, in the kept line.
 pub fn check(on: bool, why: &str) {
     if !on && unsafe { (*(&raw const ARROWS)).iter().any(|a| a.is_some()) } {
         unsafe { ARROWS = [None; N] };
         redraw();
         // Kept in the flash log, once a fall: a production device keeps no console, and without it slow frames would have no cause to read.
-        ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: the pucks' circles fall to the CPU: {why}\n").as_bytes());
+        ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, alloc::format!("display: the pucks' circles fall to their icons: {why}\n").as_bytes());
     }
 }
 
@@ -606,7 +606,7 @@ pub fn table(out: &mut [u32]) -> usize {
         w[e::RECIP as usize] = ((1u64 << 32) / (4 * d - 4)) as u32;
         w[e::SQUARE as usize] = ((sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) / 8) as u32;
         w[e::SIDE as usize] = sq.d as u32;
-        // One to one when the square was drawn at this size and turn; else sampled thru the turn between the two and the scale, as `draw_into` (its Q16 steps), until the puck's next square lands.
+        // One to one when the square was drawn at this size and turn; else sampled thru the turn between the two and the scale, in Q16 steps, until the puck's next square lands.
         if sq.d as u32 != a.d || sq.c != a.fc || sq.s != a.fs {
             let (fc, fs) = (a.fc as f32 / 16384., a.fs as f32 / 16384.);
             let (sc, ss) = (sq.c as f32 / 16384., sq.s as f32 / 16384.);
@@ -771,6 +771,10 @@ pub fn due(whole: bool) -> bool {
             }
         }
         if let Some((sq, tok)) = e.pending.take() {
+            // A circle the GPU does not compose shows its icon, and only a whole scene hands it over (`arrow`: asked for, named, stamped). So a square that is its puck's first, or lies in another slot, generation or count of frames than the last, has the deck drawn again; one more of the same kind does not, so a circle the GPU cannot take (a fill with no kernel for it, the GPU's circles off) costs no redraw a square.
+            let fresh = e.cur.is_none_or(|c| (c.slot, c.generation, c.resizes) != (sq.slot, sq.generation, sq.resizes));
+            let composed = bound.iter().position(|b| *b == e.id && e.id != [0; 64]).is_some_and(is_arrow);
+            any |= fresh && !composed;
             // The puck's answer to a size its circle was shown at: from the scene that first stretched its square to this one taken (a hold for its stamp included, above).
             if e.stretched_at != 0 {
                 let us = ferros_sys::us_since(e.stretched_at);
@@ -796,187 +800,9 @@ pub fn due(whole: bool) -> bool {
     any
 }
 
-/// Puck j's sprite key: the square it was drawn from (each taken square counts).
-pub fn key(j: usize) -> i64 {
-    let id = unsafe { &*(&raw const BOUND) }[j];
-    let es = lock();
-    let k = es.iter().find(|e| e.id == id && id != [0; 64]).map_or(0, |e| e.seq as i64 + 1);
-    unlock();
-    k
-}
-
-/// `draw_into`'s rows: a circle's box is at most the panel's width plus its edge, inside the clip; the widest panel ferros drives is under 2^11.
-const ROW_MAX: usize = 1 << 11;
-/// The threads that draw the scene's list (the publish workers and the render thread, `draw::thread_slot`): each its own rows, since a puck's square is drawn by bands across them (`Item::Puck`, 2026-11-20).
-const THREADS: usize = super::PUB_WORKERS + 1;
-static mut ROW: [[u64; ROW_MAX]; THREADS] = [[0; ROW_MAX]; THREADS];
-static mut BAKED: [[u64; ROW_MAX]; THREADS] = [[0; ROW_MAX]; THREADS];
-static mut COV: [[f32; ROW_MAX]; THREADS] = [[0.; ROW_MAX]; THREADS];
-
-/// The square of each puck the canvas holds whole (its `seq`), at the geometry of the last scene; None: not known (never drawn whole since the last whole frame, or drawn in part from a newer square).
-/// A phase that lacks a puck's newest square while the canvas holds it is only published from the canvas, never drawn again (2026-11-20, the Pro: a new square was sampled once for each of the four phases, 16 ms a box).
-/// Only the render thread touches it, between draws.
-static mut CANVAS: [Option<u32>; N] = [None; N];
-
-/// Puck j's newest square's `seq`, while it has one that lives.
-fn seq_of(j: usize) -> Option<u32> {
-    let id = unsafe { &*(&raw const BOUND) }[j];
-    let es = lock();
-    let s = es.iter().find(|e| e.id == id && id != [0; 64]).and_then(|e| e.cur.filter(live).map(|_| e.seq));
-    unlock();
-    s
-}
-
-/// Whether puck j has a square to draw (else its circle shows its name on the plane).
 /// Puck j's own icon as a scene icon (the bind's), 0 for none. The render thread's read; the bind writes it under the table's lock on the receive thread, one byte.
 pub fn icon(j: usize) -> u8 {
     unsafe { (*(&raw const BOUND_ICON))[j] }
-}
-
-pub fn has_square(j: usize) -> bool {
-    seq_of(j).is_some()
-}
-
-/// A whole frame is drawn into the canvas: what it held of each puck is forgotten, and the frame's own draws say it again (`canvas_drew`).
-pub fn canvas_forget() {
-    unsafe { CANVAS = [None; N] };
-}
-
-/// Puck j was drawn into the canvas from its newest square: its whole box (`whole`), or a part of it (a clip that cut it), which leaves the canvas mixed unless it held that square already.
-pub fn canvas_drew(j: usize, whole: bool) {
-    let s = seq_of(j);
-    unsafe {
-        if whole {
-            CANVAS[j] = s;
-        } else if CANVAS[j] != s {
-            CANVAS[j] = None;
-        }
-    }
-}
-
-/// Whether the canvas holds puck j's newest square whole: a phase that lacks it needs only the box published.
-pub fn canvas_holds(j: usize) -> bool {
-    let s = seq_of(j);
-    s.is_some() && unsafe { CANVAS[j] } == s
-}
-
-/// Draw puck j's square into `px` (w × h, inside `clip`): the circle at (cx, cy) radius r (Q8 pixels), its face turned (fc, fs) Q14, each pixel sampled from the square (bilinear, the turn between the square's and the face's undone, its size to the circle's), trimmed by the circle's edge and baked, under what is there. False when the puck has handed no square yet (the caller shows its plane).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_into(px: &mut [Px], w: usize, clip: draw::Rect, j: usize, cx: i64, cy: i64, r: i64, fc: i64, fs: i64) -> bool {
-    let id = unsafe { &*(&raw const BOUND) }[j];
-    let sq = {
-        let es = lock();
-        let sq = es.iter().find(|e| e.id == id && id != [0; 64]).and_then(|e| e.cur);
-        unlock();
-        sq
-    };
-    let Some(sq) = sq.filter(live) else { return false };
-    let (d, stride) = (sq.d as usize, ferros_puck::row(sq.d as u64) as usize);
-    // SAFETY: the pucks' window maps every block of a held slot (a frame of its puck's, or the blank frame), and the square was checked against the bytes the kernel says the puck holds when it was handed over; a puck that ended or shrank since leaves the blank frame there, never a fault.
-    let src = unsafe { core::slice::from_raw_parts((ferros_sys::PUCKS_WINDOW as usize + sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) as *const u64, stride * d) };
-    let (rf, cxf, cyf) = (r as f32 / 256., cx as f32 / 256., cy as f32 / 256.);
-    // The turn from the face to the square: the face's turn undone, the square's applied.
-    let (fc, fs) = (fc as f32 / 16384., fs as f32 / 16384.);
-    let (sc, ss) = (sq.c as f32 / 16384., sq.s as f32 / 16384.);
-    let (kc, ks) = (sc * fc + ss * fs, ss * fc - sc * fs);
-    // Square pixels per screen pixel.
-    let k = d as f32 / (2. * rf);
-    let half = d as f32 * 0.5;
-    // The circle's box, a pixel wider for its edge, inside the clip (the screen, or the sprite, or the region being redrawn): pixels outside it are not this draw's.
-    let x0 = (((cx - r) >> 8) as i32 - 1).max(clip.x0);
-    let x1 = (((cx + r) >> 8) as i32 + 2).min(clip.x1);
-    let y0 = (((cy - r) >> 8) as i32 - 1).max(clip.y0);
-    let y1 = (((cy + r) >> 8) as i32 + 2).min(clip.y1);
-    if x0 >= x1 || y0 >= y1 {
-        return true;
-    }
-    let n = (x1 - x0) as usize;
-    // The rows in fixed buffers, nothing on the heap: this process's heap is a bump that only the text draws reset, so a deck with no words on it (no labels) never gave back three rows a puck redraw, and the display ran out of memory 16 minutes into the 8a's first pucks (2026-11-18, "memory allocation of 5272 bytes failed").
-    // Each drawing thread its own (`THREADS`): the scene's list draws a puck by bands across the publish workers and the render thread.
-    let t = draw::thread_slot();
-    // SAFETY: row set t is this thread's alone (`draw::thread_slot` is unique to each drawing thread), so nothing else holds these.
-    let (row, baked, cov): (&mut [u64; ROW_MAX], &mut [u64; ROW_MAX], &mut [f32; ROW_MAX]) = unsafe { (&mut (*(&raw mut ROW))[t], &mut (*(&raw mut BAKED))[t], &mut (*(&raw mut COV))[t]) };
-    let (row, baked, cov) = (&mut row[..n], &mut baked[..n], &mut cov[..n]);
-    // WHY the bounds: a pixel at the circle's rim, turned and scaled into the square, lands up to a pixel past its side (and anywhere past it while the circle is turned or sized since the square was drawn); past the side is nothing.
-    let at = |x: i32, y: i32| -> u64 { if x >= 0 && y >= 0 && (x as usize) < d && (y as usize) < d { src[y as usize * stride + x as usize] } else { 0 } };
-    let bake = crate::bake::now();
-    // The square's coordinates step along a row by fixed amounts (the turn and the scale are the row's), Q16: one multiply-add a pixel, as `draw::icon` samples (2026-11-18, the 8a: the float sampler with a square root a pixel took 30 ms for the clock's 606-pixel circle at every box).
-    let q16 = |v: f32| (v * 65536.) as i64;
-    let (du, dv) = (q16(kc * k), q16(ks * k));
-    let (rin, rout) = (rf - 1., rf + 1.);
-    // The fill the square lies on (ferros_puck::fill), worked out here a pixel at a time as the GPU's kernel does it (`WeekSpiral::px`, the same sum): its constants at this circle's scale, glass pixels a square pixel.
-    let fill = sq.fill.map(|f| {
-        let f = ferros_puck::fill::WeekSpiral::from_bytes(&f);
-        (f, f.consts(1. / k))
-    });
-    for y in y0..y1 {
-        let dy = y as f32 + 0.5 - cyf;
-        // The row's reach outside the edge and its span wholly inside it, from the circle: two roots a row, not one a pixel.
-        let reach2 = rout * rout - dy * dy;
-        if reach2 <= 0. {
-            continue;
-        }
-        let reach = libm::sqrtf(reach2);
-        let inner2 = rin * rin - dy * dy;
-        let inner = if inner2 > 0. { libm::sqrtf(inner2) } else { -1. };
-        let xa = (libm::floorf(cxf - reach) as i32).max(x0);
-        let xb = (libm::ceilf(cxf + reach) as i32).min(x1);
-        if xa >= xb {
-            continue;
-        }
-        let (qa, qb) = ((xa - x0) as usize, (xb - x0) as usize);
-        let dx0 = xa as f32 + 0.5 - cxf;
-        let mut u = q16((dx0 * kc - dy * ks) * k + half - 0.5);
-        let mut v = q16((dx0 * ks + dy * kc) * k + half - 0.5);
-        for q in qa..qb {
-            let dx = (x0 + q as i32) as f32 + 0.5 - cxf;
-            // Wholly inside: coverage 1, no root; near the edge, the C¹ edge of the distance.
-            cov[q] = if dx.abs() < inner { 1. } else { ferros_puck::draw::edge(libm::sqrtf(dx * dx + dy * dy) - rf) };
-            if cov[q] <= 0. {
-                row[q] = 0;
-            } else {
-                let (iu, iv) = ((u >> 16) as i32, (v >> 16) as i32);
-                let (fu, fv) = ((u >> 8 & 0xFF) as u64, (v >> 8 & 0xFF) as u64);
-                row[q] = bilerp(at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1), fu, fv);
-                // The fill under the ink, at the pixel's place from the square's centre (its index plus a half, less half the side).
-                if let Some((f, c)) = &fill {
-                    let place = |w: i64| w as f32 * (1. / (1 << 16) as f32) + 0.5 - half;
-                    row[q] = ferros_puck::square::under(row[q], f.px(c, place(u), place(v)));
-                }
-            }
-            u += du;
-            v += dv;
-        }
-        bake.g2t_row(&row[qa..qb], &mut baked[qa..qb]);
-        let base = y as usize * w;
-        for q in qa..qb {
-            let a = row[q] >> 48;
-            if a == 0 || cov[q] <= 0. {
-                continue;
-            }
-            // Baked light with the square's own α (the light of a premultiplied code is premultiplied, as the canvas holds it: the windows' decode, main.rs `layer_row`), then every lane trimmed by the circle's edge where it is partly covered.
-            let p = a << 48 | (baked[q] & 0xFFFF_FFFF_FFFF);
-            let t = if cov[q] >= 1. {
-                p
-            } else {
-                let e = (cov[q] * 65535.) as u64;
-                (0..4).fold(0u64, |v, k| v | ((p >> (16 * k) & 0xFFFF) * e + 0x7FFF) / 0xFFFF << (16 * k))
-            };
-            let i = base + x0 as usize + q;
-            px[i] = draw::under(px[i], t);
-        }
-    }
-    true
-}
-
-/// Bilinear between four G2t16 pixels, two lanes per multiply (α and G, then R and B, each pair riding one word's two 32-bit halves); `fu`, `fv` in 256ths (as draw.rs `bilerp` for the canvas).
-#[inline(always)]
-fn bilerp(p00: u64, p10: u64, p01: u64, p11: u64, fu: u64, fv: u64) -> u64 {
-    let (w00, w10, w01, w11) = ((256 - fu) * (256 - fv) >> 8, fu * (256 - fv) >> 8, (256 - fu) * fv >> 8, fu * fv >> 8);
-    const M: u64 = 0x0000_FFFF_0000_FFFF;
-    let rb = (p00 & M) * w00 + (p10 & M) * w10 + (p01 & M) * w01 + (p11 & M) * w11;
-    let ga = (p00 >> 16 & M) * w00 + (p10 >> 16 & M) * w10 + (p01 >> 16 & M) * w01 + (p11 >> 16 & M) * w11;
-    (rb >> 8 & M) | (ga >> 8 & M) << 16
 }
 
 /// Whether the deck is covered (an app in front, the screen off) as last said: while it is, no puck's circle is on the glass.

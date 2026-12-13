@@ -248,14 +248,14 @@ extern "C" fn gpu_thread(grants: u64) -> ! {
                         }
                     } else if pwant != 0 && !ARROWS_FAILED.swap(true, Ordering::AcqRel) {
                         // A service from before: no word of which frames it maps, so no square is known to be readable.
-                        ferros_sys::console_flash(grants, b"display: the GPU service does not say which puck frames it maps (a service from before): the pucks' circles stay on the CPU for the display's life\n");
+                        ferros_sys::console_flash(grants, b"display: the GPU service does not say which puck frames it maps (a service from before): the pucks' circles show their icons for the display's life\n");
                     }
                     VIEW_NAMED.store(want, Ordering::Release);
                     // A puck's square newly named: the deck drawn again, so its circle goes to the GPU (puck.rs `arrow`).
                     if PUCK_NAMED.swap(pwant, Ordering::AcqRel) != pwant {
                         crate::puck::redraw();
                     }
-                    // A square held for its stamp (puck.rs `due`) is taken at the next pass, and a circle left to the CPU for want of one (`arrow`) goes to the GPU at the next scene.
+                    // A square held for its stamp (puck.rs `due`) is taken at the next pass, and a circle left on its icon for want of one (`arrow`) goes to the GPU at the next scene.
                     if short {
                         crate::puck::redraw();
                     }
@@ -367,15 +367,15 @@ fn setup(grants: u64) -> bool {
     let dipre = ferros_sys::gpu::PRELOAD_X | if kernel::DI_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
     let dik = q.kernel(DI_AT, kernel::DI_WORDS.len(), dipre);
     if dik.is_none() {
-        l.s(b"display: GPU compose: the deck's kernel with the pucks' circles was not loaded (the pucks stay on the CPU)\n");
+        l.s(b"display: GPU compose: the deck's kernel with the pucks' circles was not loaded (the pucks' circles show their icons)\n");
     }
     // The deck's kernel with the circles and their fills: its words in the room past the other two (`DF_AT`).
     unsafe { core::slice::from_raw_parts_mut((base + DF_AT) as *mut u64, kernel::DF_WORDS.len()).copy_from_slice(kernel::DF_WORDS) };
     let dfpre = ferros_sys::gpu::PRELOAD_X | if kernel::DF_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
     let dfk = q.kernel(DF_AT, kernel::DF_WORDS.len(), dfpre);
     if dfk.is_none() {
-        // Kept: a circle with a fill is drawn on the CPU from then on (puck.rs `arrow`), a pixel at a time, and a production device keeps no console to say why it is slow.
-        l.s(b"display: GPU compose: the deck's kernel with the pucks' fills was not loaded (a circle with a fill stays on the CPU)\n");
+        // Kept: a circle with a fill shows its icon from then on (puck.rs `arrow`), and a production device keeps no console to say why.
+        l.s(b"display: GPU compose: the deck's kernel with the pucks' fills was not loaded (a circle with a fill shows its icon)\n");
         l.flush_flash();
     }
     unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
@@ -797,7 +797,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             };
             let mut circles = alloc::string::String::new();
             if reach {
-                circles.push_str("; it composed the pucks' circles: the CPU draws them into the canvas for the display's life; its squares:");
+                circles.push_str("; it composed the pucks' circles: they show their icons for the display's life; its squares:");
                 // Each square the job could read (ordinal 15, 2026-12-09: a fault past a slot's first frame, which no line placed): its slot, where in it, its side, the frames it lies in and the frames the tables map.
                 for n in 0..ni {
                     let e = &table[n * ITEM_WORDS as usize..];
