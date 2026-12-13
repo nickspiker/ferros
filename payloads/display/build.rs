@@ -9,6 +9,8 @@ mod gpu_layers;
 mod gpu_deck;
 #[path = "src/gpu_fade.rs"]
 mod gpu_fade;
+#[path = "src/gpu_view.rs"]
+mod gpu_view;
 /// The background noise's parallel form (the Photon session's generator, as compbench copies it; fluor's own constants stay private until the Photon session makes them public, GPU-COMPOSE.md 3.4).
 #[path = "../compbench/src/noise.rs"]
 #[allow(dead_code)]
@@ -114,10 +116,10 @@ fn compose_kernel() {
         }
         s.push_str("];\n");
     }
-    // The fade view's kernel (src/gpu_fade.rs): `FADE_WORDS`, `FADE_CONSTS`, `FADE_REGS64`, in the second half of the compose kernel's room.
+    // The fade view's kernel (src/gpu_fade.rs): `FADE_WORDS`, `FADE_CONSTS`, `FADE_REGS64`, in the third quarter of the compose kernel's room.
     println!("cargo:rerun-if-changed=src/gpu_fade.rs");
     let f = gpu_fade::record();
-    assert!(f.words.len() * 8 <= gpu_layout::K_ROOM / 2, "the fade kernel's {} words pass its room", f.words.len());
+    assert!(f.words.len() * 8 <= gpu_layout::K_ROOM / 4, "the fade kernel's {} words pass its room", f.words.len());
     let _ = writeln!(s, "/// The fade view's kernel: {} words, peak {} registers.", f.words.len(), f.peak);
     let _ = writeln!(s, "pub const FADE_REGS64: bool = {};", f.regs64);
     s.push_str("pub static FADE_WORDS: &[u64] = &[");
@@ -126,6 +128,21 @@ fn compose_kernel() {
     }
     s.push_str("];\npub static FADE_CONSTS: &[u64] = &[");
     for x in &f.consts {
+        let _ = write!(s, "{x},");
+    }
+    s.push_str("];\n");
+    // The hit map's view's kernel (src/gpu_view.rs): `VIEW_WORDS`, `VIEW_CONSTS`, `VIEW_REGS64`, in the last quarter of the compose kernel's room.
+    println!("cargo:rerun-if-changed=src/gpu_view.rs");
+    let v = gpu_view::record();
+    assert!(v.words.len() * 8 <= gpu_layout::K_ROOM / 4, "the view kernel's {} words pass its room", v.words.len());
+    let _ = writeln!(s, "/// The hit map's view's kernel: {} words, peak {} registers.", v.words.len(), v.peak);
+    let _ = writeln!(s, "pub const VIEW_REGS64: bool = {};", v.regs64);
+    s.push_str("pub static VIEW_WORDS: &[u64] = &[");
+    for x in &v.words {
+        let _ = write!(s, "{x},");
+    }
+    s.push_str("];\npub static VIEW_CONSTS: &[u64] = &[");
+    for x in &v.consts {
         let _ = write!(s, "{x},");
     }
     s.push_str("];\n");

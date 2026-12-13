@@ -2067,9 +2067,6 @@ fn pub_take(job: u64) {
         } else if unsafe { PUB_KIND } == 2 {
             // The hit map written again (`hit::refresh`): this stripe's rows of it.
             hit::stripe(w, h, stripe);
-        } else if unsafe { PUB_KIND } == 3 {
-            // The hit map's development view painted into its phase (`hit::on_layer`): this stripe's rows.
-            hit::paint_stripe(w, stripe);
         } else if unsafe { PUB_KIND } == 4 {
             // An app's publish (`publish_app_mask`): this stripe's rows into the phases.
             publish_app_rows(stripe, unsafe { &*(&raw const PUB_TABS) }, mask, w, h, unsafe { PUB_APP_HITS });
@@ -2116,7 +2113,9 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     // The keyboard docked under the deck (`DOCK`): on the GPU's path the input windows are the deck job's front layer on the rows from the dock down (`DOCK_BUF`, `dock_bake`), so the page shows wherever they are see-through; the job writes the hit map's rows with its own, the windows' from the dock down (gpu.rs `deck`, hit.rs `stripe`).
     // A flight's frame and the hit map's development view are NEON's and take no layer: there the rows from the dock down are published as windows' rows are, with nothing behind them, and only the rows above are the deck's.
     let d = dock(height);
-    let on_gpu = !flight && !hit::view();
+    // The hit map's development view (hit.rs): its phase is painted whole from the map as it comes round (`hit::on_layer`, a GPU job), so the deck's job writes the other phases alone; the frame is the GPU's all the same (until 2026-12-13 the view sent every frame to NEON).
+    let on_gpu = !flight;
+    let mask = if hit::view() && unsafe { CAPTURE } == 0 { mask & !(1 << hit::PHASE) } else { mask };
     let r = if d < height && !on_gpu {
         let low = r.intersect(draw::Rect { x0: 0, y0: d as i32, x1: width as i32, y1: height as i32 });
         if !low.is_empty() {
@@ -3192,10 +3191,10 @@ static mut RING_OURS: bool = false;
 /// The rows the overlay holds anything on, for the deck's kernel (`gpu_layout::dslot::TEXTB`): the ops in the glass's top half, and those in its bottom half.
 static mut OVER_ROWS: [(i32, i32); 2] = [(0, 0); 2];
 
-/// Whether a frame's ops in front of the deck go into the overlay's layer: the GPU composes the pucks' circles (else the canvas holds every circle and the ops in it are in front of them all), the frames go out thru the phases (`TEMPORAL`: the other publishes read the canvas alone), the ring's layer is there and idle (no region up or asked), no flight's image is being made, and the hit map's view is off (NEON presents it).
+/// Whether a frame's ops in front of the deck go into the overlay's layer: the GPU composes the pucks' circles (else the canvas holds every circle and the ops in it are in front of them all), the frames go out thru the phases (`TEMPORAL`: the other publishes read the canvas alone), the ring's layer is there and idle (no region up or asked), and no flight's image is being made.
 fn over_wanted() -> bool {
     let idle = unsafe { TEMPORAL && RING_BUF != 0 && !REGION_ON && { REGION_REQ }.is_none() && FLIGHT_PRE == 0 };
-    idle && gpu::arrows() && !hit::view()
+    idle && gpu::arrows()
 }
 
 /// Whether the overlay holds anything a publish must read.
@@ -3691,15 +3690,14 @@ fn scene_split(px: &mut [Px], width: usize, height: usize) {
     }
 }
 
-/// A job of `kind` (`PUB_KIND`: 1 the scene's list, 2 the hit map, 3 the hit map's development view) over `r`, by stripes of rows taken by the publish workers and this thread, as `publish10x4` splits a publish; returns when every stripe is done. With no workers up, this thread does it all.
+/// A job of `kind` (`PUB_KIND`: 1 the scene's list, 2 the hit map) over `r`, by stripes of rows taken by the publish workers and this thread, as `publish10x4` splits a publish; returns when every stripe is done. With no workers up, this thread does it all.
 fn stripes(kind: u8, base: usize, width: usize, height: usize, r: draw::Rect) {
     unsafe {
         let workers = PUB_UP.load(Ordering::Acquire) as usize;
         if workers == 0 {
             match kind {
                 1 => scene_stripe(core::slice::from_raw_parts_mut(base as *mut Px, width * height), width, height, r),
-                2 => hit::stripe(width, height, r),
-                _ => hit::paint_stripe(width, r),
+                _ => hit::stripe(width, height, r),
             }
             return;
         }
@@ -10291,7 +10289,7 @@ fn server(grants: u64) -> ! {
         BAR_SPAN_BACK = alloc::vec![(0u16, 0u16); top + bot].leak().as_mut_ptr() as usize;
         heap_at[2] = ALLOC.used();
         // The hit map (hit.rs): the glass's, a u32 a pixel (owner and local id zipped), and the bars' ids, front and back.
-        let (glass_b, bars_b) = hit::alloc(width, height);
+        let (glass_b, bars_b) = hit::alloc(width, height, gblock.map(|(b, d)| b + d.hit));
         hit_bytes = (glass_b, bars_b);
         heap_at[3] = ALLOC.used();
         // The console worker's heap (1 MiB: a draw's tables and the glyphs it rasterises, reset after each draw) is in the spare the kernel maps after .bss (`heap_init`); its stack (its allocations are told by it), and its own glyph engine.
@@ -10604,7 +10602,7 @@ fn server(grants: u64) -> ! {
                 let page = unsafe { (*(&raw const FLIGHT)).filter(|f| f.land.is_none()).map(|f| f.page) };
                 let key = unsafe { (*(&raw const CLEAN_KEY)).filter(|_| REGION_ON) };
                 match (page, key) {
-                    (Some(page), Some(key)) if flight_free() && key.1 == page && gpu::arrows() && !hit::view() => {
+                    (Some(page), Some(key)) if flight_free() && key.1 == page && gpu::arrows() => {
                         unsafe {
                             if (*(&raw const FLY)).is_none() {
                                 FLY = Some(Fly { page, q: key.0 });
@@ -11267,8 +11265,8 @@ fn server(grants: u64) -> ! {
                     if clip_k.is_none() && !landing_image && pre != 1 {
                         puck::scene_start();
                         // Not for a flight's image (`pre` 2), which is drawn whole on the CPU at another camera: the deck's circles stay as its last scene left them.
-                        // The pucks' circles the GPU composes this frame (docs/PUCK-LAYERS.md): while it serves the deck, not for the hit map's view (NEON presents it) nor a flight's image (a surface of the CPU's own).
-                        let arrows_on = pre != 2 && gpu::arrows() && !hit::view();
+                        // The pucks' circles the GPU composes this frame (docs/PUCK-LAYERS.md): while it serves the deck, not for a flight's image (a surface of the CPU's own).
+                        let arrows_on = pre != 2 && gpu::arrows();
                         // A page open at rest shows no circle of the deck; a flight's frame (`FLY`) shows them all, from their buffers.
                         let page_rest = unsafe { REGION_ON } && fly_alpha.is_none();
                         if pre != 2 {
@@ -11795,7 +11793,7 @@ fn server(grants: u64) -> ! {
                     let theme = ferros_sys::theme::index() as u8;
                     let scene = unsafe { SCENE_GEN };
                     unsafe { FLIGHT_PRE = 0 };
-                    let ok = m[1] != 2 && flight_free() && front_layer(width, height).is_some() && gpu::arrows() && !hit::view();
+                    let ok = m[1] != 2 && flight_free() && front_layer(width, height).is_some() && gpu::arrows();
                     if ok {
                         unsafe {
                             let page_up = REGION_ON && CLEAN_KEY.is_some_and(|c| c.1 == page);
@@ -12790,8 +12788,8 @@ fn server(grants: u64) -> ! {
         let app_up = unsafe { (*(&raw const APP)).is_some() };
         puck::covered(app_up || screen_off);
         // Circles left to the GPU when it no longer composes them: the deck drawn again with them on their icons (puck.rs `check`).
-        sized::check(gpu::arrows() && !hit::view());
-        puck::check(gpu::arrows() && !hit::view(), if hit::view() { "the hit map's view, which NEON presents" } else { "the GPU no longer composes the deck (op 86 off, the service not ready, or a failed job with circles)" });
+        sized::check(gpu::arrows());
+        puck::check(gpu::arrows(), "the GPU no longer composes the deck (op 86 off, the service not ready, or a failed job with circles)");
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;
         let puck_due = puck::due(!flips);

@@ -66,6 +66,8 @@ struct Ctx {
     dikernel: Option<u32>,
     /// The deck's kernel with the pucks' circles and their fills (gpu_deck.rs `fill`).
     dfkernel: Option<u32>,
+    /// The hit map's view's kernel (gpu_view.rs), when it loaded.
+    vkernel: Option<u32>,
     /// The fade view's kernel (gpu_fade.rs), when it loaded.
     fkernel: Option<u32>,
     block: usize,
@@ -404,7 +406,14 @@ fn setup(grants: u64) -> bool {
     if fk.is_none() {
         l.s(b"display: GPU compose: the fade view's kernel was not loaded (the fade view darkens nothing)\n");
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, fkernel: fk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
+    // The hit map's view's kernel: its words in the last quarter of the compose kernel's room (`VIEW_AT`).
+    unsafe { core::slice::from_raw_parts_mut((base + crate::gpu_layout::VIEW_AT) as *mut u64, kernel::VIEW_WORDS.len()).copy_from_slice(kernel::VIEW_WORDS) };
+    let vpre = ferros_sys::gpu::PRELOAD_X | if kernel::VIEW_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
+    let vk = q.kernel(crate::gpu_layout::VIEW_AT, kernel::VIEW_WORDS.len(), vpre);
+    if vk.is_none() {
+        l.s(b"display: GPU compose: the hit map's view's kernel was not loaded (the view's phase is not painted)\n");
+    }
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, fkernel: fk, vkernel: vk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
     l.dec(1 << (log2 - 20));
     l.s(b" MiB, kernel A#");
@@ -430,6 +439,40 @@ pub fn fade(k: usize, width: usize, height: usize) -> Option<u64> {
     u[fs::RESERVED as usize..nu].copy_from_slice(kernel::FADE_CONSTS);
     // Sixteen invocations a group: the groups that hold every word, the last one's spare invocations doing nothing (the kernel's compare).
     let j = c.q.submit_tabled(&Job { kernel: fk, groups: ((n as u32 + 15) >> 4, 1), uniforms: &u[..nu] }, None)?;
+    let e = c.q.wait(j);
+    if e.status != S_DONE {
+        // As a deck job's that did not end well: the queue opened again, so the next job is not behind this one.
+        if !service_ended(c) {
+            c.q.reopen();
+        }
+        return None;
+    }
+    Some(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq())
+}
+
+/// The hit map's development view painted (hit.rs `on_layer`; gpu_view.rs): every word of phase `k` the colour of the hit map's word there in the palette `seed`, masked to the channels `mask` (main.rs `word_mask`), by one job over the phase, waited for. The render thread's, with no other job in flight. Its GPU time in microseconds; None where the GPU side is not up, the map is not in the block, the kernel did not load or the job did not end well (the phase is then as it was, and there is no CPU paint behind it).
+pub fn view(k: usize, map: usize, seed: u32, mask: u32, width: usize, height: usize) -> Option<u64> {
+    if STATE.load(Ordering::Acquire) != READY {
+        return None;
+    }
+    let c = unsafe { (*(&raw mut CTX)).as_mut() }?;
+    let vk = c.vkernel?;
+    let d = unsafe { *(&raw const DECK) }?;
+    let n = width * height;
+    // WHY the test: the GPU reads the map at its address in the display's block, and a map anywhere else (the heap's, with no block at the start) has none.
+    if map < c.block || map + n * 4 > c.block + (1 << d.log2) {
+        return None;
+    }
+    use crate::gpu_layout::view as vs;
+    let mut u = [0u64; 64];
+    u[vs::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (k << 24) as u64;
+    u[vs::COUNT as usize] = n as u64;
+    u[vs::MAP as usize] = ferros_sys::gpu::ARENA_VA + (map - c.block) as u64;
+    u[vs::SEED as usize] = seed.rotate_left(16) as u64 | (mask as u64) << 32;
+    let nu = vs::RESERVED as usize + kernel::VIEW_CONSTS.len();
+    u[vs::RESERVED as usize..nu].copy_from_slice(kernel::VIEW_CONSTS);
+    // Sixteen invocations a group: the groups that hold every word, the last one's spare invocations doing nothing (the kernel's compare).
+    let j = c.q.submit_tabled(&Job { kernel: vk, groups: ((n as u32 + 15) >> 4, 1), uniforms: &u[..nu] }, None)?;
     let e = c.q.wait(j);
     if e.status != S_DONE {
         // As a deck job's that did not end well: the queue opened again, so the next job is not behind this one.
@@ -536,7 +579,19 @@ fn eligible(width: usize, height: usize) -> Option<([Wn; WINDOWS], usize)> {
 
 /// Rect `r` (clipped to the screen) of the phases `mask` names composed on the GPU, one job a phase, waited for; the hit map's share of its rows with it on the CPU, as `hits` says (hit.rs `Write`). False when step 2 does not compose this frame (`eligible`, the switch, the view, a failed job): the caller publishes it on NEON as before.
 pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit::Write) -> bool {
-    if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || unsafe { crate::CAPTURE } != 0 || hit::view() {
+    // The hit map's development view (hit.rs): its phase is painted whole from the map as it comes round (`hit::on_layer`), never here; the phases written are the others, as NEON's publish leaves it out (main.rs `publish_app_rows`).
+    let mask = if hit::view() { mask & !(1 << hit::PHASE) } else { mask };
+    // A publish into the view's phase alone: no job, the hit map's rows as any frame's.
+    if mask & 15 == 0 && ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY && unsafe { crate::CAPTURE } == 0 {
+        let r = r.clip(width, height);
+        if hits != hit::Write::Nothing {
+            for y in r.y0 as usize..r.y1 as usize {
+                hits.put(y, r.x0 as usize, r.x1 as usize, width, height);
+            }
+        }
+        return true;
+    }
+    if !ON.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != READY || unsafe { crate::CAPTURE } != 0 {
         return false;
     }
     // A layered window (step 4): the layered kernel when it is the only window up, else NEON's.

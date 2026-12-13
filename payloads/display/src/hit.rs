@@ -59,10 +59,14 @@ pub static TICKS: AtomicU64 = AtomicU64::new(0);
 pub static ROWS: AtomicU64 = AtomicU64::new(0);
 
 /// The map and the bars' ids, made at start (before the heap's mark). Returns their bytes. The bars' ids stay a u16 a pixel, owners alone (the system's), widened into the map as they are claimed (`claim_ids`).
-pub fn alloc(width: usize, height: usize) -> (usize, usize) {
+/// `block`: the map's place in the display's GPU block (gpu_layout.rs `deck_layout`'s `hit`, a screen of u32, zero as the pool gives it), where the GPU reads it for the development view (gpu_view.rs); None with no block, and the map is then the heap's.
+pub fn alloc(width: usize, height: usize, block: Option<usize>) -> (usize, usize) {
     let bars = unsafe { BAR_TOP + CHROME_BOT } * width;
     unsafe {
-        MAP = alloc::vec![0u32; width * height].leak().as_mut_ptr() as usize;
+        MAP = match block {
+            Some(at) => at,
+            None => alloc::vec![0u32; width * height].leak().as_mut_ptr() as usize,
+        };
         BARS = alloc::vec![NOBODY; bars].leak().as_mut_ptr() as usize;
         BARS_BACK = alloc::vec![NOBODY; bars].leak().as_mut_ptr() as usize;
     }
@@ -427,39 +431,18 @@ pub fn on_layer(k: usize) {
         return;
     }
     let t0 = now();
-    SEED.fetch_add(1, Ordering::Relaxed);
+    let seed = SEED.fetch_add(1, Ordering::Relaxed) + 1;
     let (w, h) = unsafe { SCREEN_WH };
-    stripes(3, 0, w as usize, h as usize, draw::Rect::full(w as usize, h as usize));
-    PAINT_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
-    PAINTS.fetch_add(1, Ordering::Relaxed);
+    // A GPU job over the phase (gpu.rs `view`, gpu_view.rs), waited for (owner, 2026-12-13, of the CPU's paths behind the compose: "All the things"); until then every row was coloured on the publish workers and copied into the phase. With the GPU side not up the phase stays as it is: no CPU paint is behind it.
+    if crate::gpu::view(PHASE, unsafe { MAP }, seed, word_mask(), w as usize, h as usize).is_some() {
+        PAINT_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+        PAINTS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The view's frames painted since the last stats line, and their µs.
 pub static PAINTS: AtomicU64 = AtomicU64::new(0);
 pub static PAINT_US: AtomicU64 = AtomicU64::new(0);
-
-/// One stripe of the view's frame (`pub_take`, kind 3): each row from the map, a colour worked out once a run of one word, then one wide copy into the phase (non-cacheable: written, never read).
-/// The whole word is coloured, so each app's widgets (its own ids in the low half, docs/HITMAP.md) show in colours of their own beside the system's places.
-pub fn paint_stripe(width: usize, s: draw::Rect) {
-    let seed = SEED.load(Ordering::Relaxed);
-    let dst = phase_slice(PHASE, width * unsafe { SCREEN_WH.1 } as usize);
-    // The glass's widest row (husky's 1344) fits; the publish's own rows are the same size.
-    let mut row = [0u32; 1344];
-    for y in s.y0 as usize..s.y1 as usize {
-        let ids = unsafe { core::slice::from_raw_parts((MAP as *const u32).add(y * width), width) };
-        let k0 = ids[0];
-        let (mut last, mut c) = (k0, colour(k0, seed));
-        for x in 0..width {
-            let k = ids[x];
-            if k != last {
-                last = k;
-                c = colour(k, seed);
-            }
-            row[x] = c;
-        }
-        dst[y * width..(y + 1) * width].copy_from_slice(&row[..width]);
-    }
-}
 
 /// Whether the view is on: the Developer page's switch (owner, 2026-11-18: the hit map moves to a switch there), on every build since, the page being the gate (always there in a development build, after the twelve taps in a release build).
 pub fn view() -> bool {
@@ -562,18 +545,6 @@ pub fn bars_changed(b: usize, width: usize) -> Option<(usize, usize)> {
     let x0 = (0..width).find(|&x| f[x] != k[x])?;
     let x1 = (0..width).rev().find(|&x| f[x] != k[x]).map_or(x0, |x| x) + 1;
     Some((x0, x1))
-}
-
-/// A word's colour in a palette: a hash of the word and the seed, one channel full so no owner reads as black, the others anywhere (10-bit codes, straight to the panel: a development view, not light).
-fn colour(id: u32, seed: u32) -> u32 {
-    let mut h = (id ^ seed.rotate_left(16)).wrapping_mul(0x9E37_79B9);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x85EB_CA6B);
-    h ^= h >> 13;
-    let mut c = [h & 1023, h >> 10 & 1023, h >> 20 & 1023];
-    c[[0, 1, 2, 1][(h >> 30) as usize]] = 1023;
-    // Every code halved (owner, 2026-11-11: "the colours should be roughly 18% grey in value ... it's just too bright across the board"): the full channel lands at 511, about 22% of white's light on this panel's ~2.2 power law, near the 18% grey he asked for; one shift is the knob.
-    pack10(c[0] >> 1, c[1] >> 1, c[2] >> 1)
 }
 
 // ---------------------------------------------------------------------------

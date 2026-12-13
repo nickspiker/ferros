@@ -546,7 +546,7 @@ pub fn arrow_circle(j: usize) -> Option<(i64, i64, i64)> {
     unsafe { ARROWS[j] }.map(|a| a.at)
 }
 
-/// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone, the hit map's view, which NEON presents), the deck is drawn again with each on its icon; `why` says which, in the kept line.
+/// The pass's top: while any circle is left to the GPU and the GPU does not compose them now (`on` false: op 86 off, the service gone), the deck is drawn again with each on its icon; `why` says which, in the kept line.
 pub fn check(on: bool, why: &str) {
     if !on && unsafe { (*(&raw const ARROWS)).iter().any(|a| a.is_some()) } {
         unsafe { ARROWS = [None; N] };

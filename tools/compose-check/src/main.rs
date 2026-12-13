@@ -12,6 +12,8 @@ mod gpu_layers;
 mod gpu_deck;
 #[path = "../../../payloads/display/src/gpu_fade.rs"]
 mod gpu_fade;
+#[path = "../../../payloads/display/src/gpu_view.rs"]
+mod gpu_view;
 #[path = "../../../payloads/display/src/gpu_letters.rs"]
 mod gpu_letters;
 #[path = "../../../payloads/display/src/gpu_keys.rs"]
@@ -432,6 +434,51 @@ fn fade() -> bool {
     off != 0 || past != 0
 }
 
+/// The hit map's view's kernel (gpu_view.rs) against the loop it took the place of (hit.rs `paint_stripe` and `colour` until 2026-12-13, the same steps here): a map of 1000 words, not a multiple of 16, random words and the ends, under three seeds and two channel masks; every word of the phase as the loop colours it, the map as it was, and nothing written past the phase. True if any differs.
+fn view() -> bool {
+    use gpu_layout::view as vs;
+    let k = gpu_view::record();
+    println!("the hit map's view's kernel: {} words, peak {} registers", k.words.len(), k.peak);
+    let n = 1000usize;
+    let mut s = 0xC2B2_AE3D_27D4_EB4Fu64;
+    let map: Vec<u32> = (0..n).map(|i| match i { 0 => 0, 1 => u32::MAX, 2 => 1 << 16, 3 => 1, _ => rng(&mut s) as u32 }).collect();
+    // The loop's colour: a hash of the word and the seed, one channel full, every code halved, the panel's word, the channels that are on.
+    let colour = |id: u32, seed: u32, mask: u32| {
+        let mut h = (id ^ seed.rotate_left(16)).wrapping_mul(0x9E37_79B9);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x85EB_CA6B);
+        h ^= h >> 13;
+        let mut c = [h & 1023, h >> 10 & 1023, h >> 20 & 1023];
+        c[[0, 1, 2, 1][(h >> 30) as usize]] = 1023;
+        ((c[2] >> 1) << 22 | (c[1] >> 1) << 12 | (c[0] >> 1) << 2 | 3) & mask
+    };
+    let marker = 0xA5A5_5A5Au32;
+    let (mut off, mut past, mut moved) = (0usize, 0usize, 0usize);
+    for (seed, mask) in [(1u32, u32::MAX), (0x1234_5678, u32::MAX), (0xFFFF_FFFF, 3 | 0x3FF << 12)] {
+        // The phase, the marker past it, then the map.
+        let mut mem = valhall::sim::Memory { base: VA, bytes: vec![0; 4 * (2 * n + 64)] };
+        for (i, w) in core::iter::repeat(&marker).take(n + 64).chain(map.iter()).enumerate() {
+            mem.bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut u = [0u64; 64];
+        u[vs::PHASE as usize] = VA;
+        u[vs::COUNT as usize] = n as u64;
+        u[vs::MAP as usize] = VA + 4 * (n as u64 + 64);
+        u[vs::SEED as usize] = seed.rotate_left(16) as u64 | (mask as u64) << 32;
+        let nu = vs::RESERVED as usize + k.consts.len();
+        u[vs::RESERVED as usize..nu].copy_from_slice(&k.consts);
+        for g in 0..((n as u32 + 15) >> 4) * 16 {
+            valhall::sim::run(&k.words, &u[..nu], [g, 0], &mut mem);
+        }
+        let got = |i: usize| u32::from_le_bytes(mem.bytes[4 * i..4 * i + 4].try_into().unwrap());
+        off += (0..n).filter(|&i| got(i) != colour(map[i], seed, mask)).count();
+        past += (n..n + 64).filter(|&i| got(i) != marker).count();
+        moved += (0..n).filter(|&i| got(n + 64 + i) != map[i]).count();
+    }
+    println!("the hit map's view: {off} of {} words differ from the loop's over three palettes, {past} written past the phase, {moved} of the map changed", 3 * n);
+    off != 0 || past != 0 || moved != 0
+}
+
 /// The entry's whole numbers at every size (gpu_layout.rs `item_place`, `item_fits`): for circles from a pixel's radius to the largest that fits, anywhere in a pixel, the radius under 2^15 units, the farthest pixel of the box under 2^32 in its squared distance, the ring's product under 2^32, and the units no coarser than they need be. True if any fails.
 fn item_bounds() -> bool {
     use gpu_layout::item as e;
@@ -471,6 +518,7 @@ fn main() {
     bad |= tile_lists();
     bad |= item_bounds();
     bad |= fade();
+    bad |= view();
     // The lettering kernel: a lane may be one step of 65535 off (the coverage's f32 rounding), no more, and nothing outside the rect.
     let (_, lfar, lout) = letters();
     bad |= lfar > 1 || lout != 0;

@@ -10,7 +10,7 @@ pub const Q_DEPTH_LOG2: u32 = 2;
 pub const K_AT: usize = 64 << 10;
 #[allow(dead_code)]
 pub const K_ROOM: usize = 1 << 16;
-/// The fade view's kernel's words (gpu_fade.rs), in the second half of the compose kernel's room (build.rs holds each to its half).
+/// The fade view's kernel's words (gpu_fade.rs), in the third quarter of the compose kernel's room (build.rs holds the compose kernel to its half and this one to its quarter).
 pub const FADE_AT: usize = K_AT + (K_ROOM >> 1);
 
 /// The fade view's kernel's uniform slots (gpu_fade.rs), and its step.
@@ -22,6 +22,21 @@ pub mod fade {
     pub const RESERVED: u8 = 2;
     /// The step a showing takes off each channel: 1 of the phase's own 10-bit codes, his "saturating_sub(1)" as he said it (2026-12-11, of a first build that took 4: "I thought I said -1"), so white is black after 1023 showings of its phase.
     pub const STEP: u32 = 1;
+}
+/// The hit map's view's kernel's words (gpu_view.rs), in the last quarter of the compose kernel's room (build.rs holds the fade's and this one to a quarter each).
+pub const VIEW_AT: usize = FADE_AT + (K_ROOM >> 2);
+
+/// The hit map's view's kernel's uniform slots (gpu_view.rs).
+pub mod view {
+    /// The view's phase's word 0.
+    pub const PHASE: u8 = 0;
+    /// [the phase's words: the glass's pixels].
+    pub const COUNT: u8 = 1;
+    /// The hit map's word 0 (hit.rs `MAP`).
+    pub const MAP: u8 = 2;
+    /// [the palette's seed, turned 16 bits][the channels' mask].
+    pub const SEED: u8 = 3;
+    pub const RESERVED: u8 = 4;
 }
 /// The present's blue-noise thresholds (neon.rs `BLUE`), a byte each, 16 × 16.
 pub const BLUE_AT: usize = 128 << 10;
@@ -78,6 +93,8 @@ pub struct DeckLayout {
     pub layer: usize,
     /// The tile lists (`tiles_bytes`), after the layers.
     pub tiles: usize,
+    /// The hit map (hit.rs `MAP`: a u32 a pixel, 16 MiB on husky), after the tile lists, where the GPU reads it for the development view (gpu_view.rs).
+    pub hit: usize,
     pub log2: u32,
 }
 
@@ -173,8 +190,9 @@ pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
     let layer = (width * height * 8 + extra).next_multiple_of(frame);
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
     let tiles = base + DECK_LAYERS * layer;
-    let end = tiles + tiles_bytes(width, height).next_multiple_of(frame);
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, layer, tiles, log2: usize::BITS - (end - 1).leading_zeros() }
+    let hit = tiles + tiles_bytes(width, height).next_multiple_of(frame);
+    let end = hit + (width * height * 4).next_multiple_of(frame);
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, layer, tiles, hit, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
