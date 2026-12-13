@@ -32,17 +32,25 @@ struct Heard {
 /// The watch: held on the display until the circle's view moves or a tap comes, its answer handed to the main loop.
 fn watcher(heard: Arc<(Mutex<Heard>, Condvar)>) {
     let mut seen = 0u32;
+    let (mut failed, mut answered) = (false, false);
     loop {
         let mut m = [0u8; 6];
         m[0] = WATCH;
         m[1..5].copy_from_slice(&seen.to_le_bytes());
         let mut r = [0u8; 14 + 4 * TAPS];
         let n = sys::call(PUCK, &m, &mut r);
+        // A display that ended holding the watch fails it; the next call waits for the display that comes after (ferros_puck::rt `watcher`, whose rule this is): once one has answered, every failure is a display ending and is called again; never answered, a second failure in a row is no display behind the grant.
+        if n == sys::ERR && (answered || !failed) {
+            failed = true;
+            continue;
+        }
+        failed = false;
         // No display that knows this puck: nothing will ever be shown; asking again would only spin.
         if n == sys::ERR || n < 14 || r[0] != 0 {
             println!("basecalc: the display does not answer the puck's watch");
             return;
         }
+        answered = true;
         seen = u32::from_le_bytes(r[1..5].try_into().unwrap());
         let (lock, bell) = &*heard;
         let mut h = lock.lock().unwrap();

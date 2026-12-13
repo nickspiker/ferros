@@ -126,6 +126,8 @@ extern "C" fn watcher(_: u64) -> ! {
     let link = unsafe { WATCH_LINK };
     let mut seen = 0u32;
     let mut failed = false;
+    // Whether any display has answered this watch: the grant is then known to be a display's.
+    let mut answered = false;
     loop {
         let mut m = [0u8; 6];
         m[0] = call::WATCH;
@@ -133,8 +135,10 @@ extern "C" fn watcher(_: u64) -> ! {
         m[5] = WANTS.load(Ordering::Acquire) as u8;
         let mut r = [0u8; call::WATCH_REPLY];
         let n = ferros_sys::call(cap(link.grants, link.slot), &m, &mut r);
-        // A display that ended holding the watch fails it once (the kernel answers ERR for a server gone); the next call waits for the display that comes after it, which answers at once (its count starts again), and the deck binds this puck to its circle there again (docs/PUCKS.md "When the display starts again"). Two failures in a row are no display behind the grant: asking again would only spin.
-        if n == ferros_sys::ERR && !failed {
+        // A display that ended holding the watch fails it (the kernel answers ERR for a server gone); the next call waits for the display that comes after it (a call on an endpoint with no server queues until one receives), and the deck binds this puck to its circle there again (docs/PUCKS.md "When the display starts again").
+        // Once a display has answered, the grant is a display's, and every ERR after is one display ending with the watch held: called again each time, however many in a row. Until 2026-12-13 two in a row stopped the watch for the process's life, taken as no display behind the grant; but a display holds the watch unanswered while the circle stays off the glass, so two restarts with the deck slid off the screen were two in a row, and every puck on the owner's Pro slept for good (2026-12-12, five restarts; `diag threads` showed each watch thread asleep with no deadline; owner: "the pucks don't actually load").
+        // Never answered at all, two failures in a row are no display behind the grant, where each call fails at once and asking again would only spin.
+        if n == ferros_sys::ERR && (answered || !failed) {
             failed = true;
             continue;
         }
@@ -146,6 +150,7 @@ extern "C" fn watcher(_: u64) -> ! {
                 ferros_sys::sleep_until(u64::MAX);
             }
         }
+        answered = true;
         seen = u32::from_le_bytes(r[1..5].try_into().unwrap());
         let d = u16::from_le_bytes([r[7], r[8]]);
         TURN.store(u16::from_le_bytes([r[9], r[10]]) as u64 | (u16::from_le_bytes([r[11], r[12]]) as u64) << 16, Ordering::Release);
