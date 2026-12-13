@@ -321,6 +321,17 @@ Fresh writes are always lone when possible — best read performance.
 During plow rotation, lone objects may be promoted to direct
 (de-inlined) to allow batch commits without HAMT churn.
 
+### Pack (several lone values in one block, the reap's)
+
+Built in manifestus 2026-12-13, host-tested; not yet run on a device.
+When the reap passes lone values that are leaves of one index node, and the vault's embedder has turned packing on, it writes them into shared blocks, as many whole entries as fit, blank after the last.
+Each key's slot then names the shared block, so a read is the same walk and one block.
+A writer gets neighbours by naming its entries in order (`ordered_key`): the ledger's lines, one a commit, become about eight to a block when the plow comes round.
+HAMT.md "Leaf Node: Pack" has the format and the rule that keeps the index a tree.
+
+Measured on the host (tests/pack.rs, lines of 300 to 500 bytes): 300 lines lie in a third of their blocks or fewer after one reap; a ledger keeping its newest 256 lines on a fixed device of 2^11 blocks ran 3000 lines without filling and ended at about 240 live blocks, where hashed keys end at about 740.
+A power cut at every write of a packing reap, and of puts and deletes over packed lines, loses no committed line and leaves each touched line whole.
+
 ### Extent (run list in leaf, any size)
 
 Object is stored as furrows (extent data blocks) in the tract. Because

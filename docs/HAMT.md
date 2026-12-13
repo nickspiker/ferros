@@ -296,6 +296,37 @@ Forge a node:       BLAKE3 preimage resistance 2^-256
 
 ---
 
+### Leaf Node: Pack (several small values in one block)
+
+Built in the engine (manifestus) 2026-12-13, host-tested; not yet run on a device.
+Owner, 2026-12-13, of a ledger whose every line is a commit: "incorporate a compaction upon rotation so when the plow comes thru those get combined. Should be able to leave blank space after the VSF so it's a straight slice."
+
+```
+RÅ<hp(seal)>
+  d("manifestus.pack")
+  depth        ← the pack's own depth: one below the node that names it
+  key, v       ← one pair an entry, in key order
+  key, v
+  ...
+  (blank to the end of the block)
+```
+
+A pack holds lone values that are leaves of ONE index node: every entry's key shares the path down to that node, and each has a slot of its own there.
+The node names the pack from each of those slots (the same hash and position in several slots), and nothing else names it, so the index stays a tree: a block still has one parent.
+Every walk holds each pointer at a pack to that rule (the pack lies at the pointer's depth, on the pointer's path, and holds a key of the pointer's slot), and a pack is the one block a walk may arrive at more than once.
+
+- **Lookup** is unchanged from outside: walk to the key's slot, read the block, take the entry under the key.
+- **A put over a packed key** writes the new value as a lone block and swaps the slot; the old entry stays in the pack, named by nothing.
+- **A delete** clears the slot.
+- **The pack is live** while any slot of its node names it; the put or delete that takes the last one records it dead.
+- **Another key that routes into a packed slot** (a hashed key that shares the path) makes the slot's entry a lone value again, under a new node that parts the two.
+- **Packs are written only by the reap**, and only when the vault's embedder turns packing on (`Vault::set_packing`, off at every open): a vault nobody asked to pack holds none and stays readable by engines from before 2026-12-13, which refuse a pack ("unknown tract schema").
+- **ZeroIsErase** zeroes a pack only with its last key; until then a deleted entry's bytes stand in the block (the one place a delete under that policy leaves bytes; no ferros vault uses the policy).
+
+**Ordered keys.** Hashed keys are leaves of one node only by chance.
+A writer whose values should pack (the ledger) names entry n of its sequence with `manifestus::ordered_key(family, n)`: one chunk of the family's hash, one chunk that says how many base-32 digits n has less one, the digits from the highest, then the family's remaining chunks.
+Entries with the same count of digits share every chunk but the last digit's, so 32 in a row are leaves of one node, and the path is as deep as n is long: two nodes for the first 32 entries, one more each time the count grows 32-fold.
+
 ## Reap Interaction
 
 HAMT nodes live in the tract. The reap treats them like any other
@@ -309,6 +340,12 @@ Reap window holds a live internal node:
 
 Reap window holds a live leaf:
   Lone: re-append, repoint the parent (key)
+  Lone or pack, with packing on: the window's small values that are
+          leaves of one node are written in key order into shared
+          blocks, as many whole entries as fit a block; each key's
+          slot is swapped to its block. A value with no neighbour
+          that fits moves as the lone block it was. A pack's entries
+          that no slot names are left behind with it.
   Extent: moved furrows are batched per owner — one leaf rebuild
           with the patched run list, one repoint
   Legacy direct: whole value rewritten into extent form (bounded
