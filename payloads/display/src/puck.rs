@@ -468,7 +468,7 @@ static mut UNMAPPED_SAID: (u8, u64, u8) = (0xFF, 0, 0);
 static mut WHY_SAID: [u8; N] = [0xFF; N];
 
 /// Puck j's circle in this whole scene (after `seen`): composed by the GPU (`gpu_on`: the GPU serves the deck's circles, `gpu::arrows`; and the circle is not `loading`) when its square is readable and named, else it shows its icon, drawn by the scene as a kist's (no square is drawn on the CPU since 2026-12-13, owner: "A circle the GPU cannot read yet shows its icon until it works."); a readable square not yet named is asked for (`WANT`), and the deck is drawn again once it is. `partial`: this frame redraws only strips of the canvas (a pan's), so a circle that changes hands is drawn again whole at the next pass (the strips would leave the other's pixels, or none, where it is not redrawn).
-pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, plane: u64, partial: bool) {
+pub fn arrow(j: usize, gpu_on: bool, loading: bool, width: usize, height: usize, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, plane: u64, partial: bool) {
     let on = gpu_on && !loading;
     let sq = if on && bell() { readable(j, false) } else { None };
     if let Some(sq) = sq {
@@ -490,8 +490,8 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, f
         }
     }
     // A square on a fill goes to the GPU only while its kernel with fills is loaded (`gpu::fills`); else its circle shows its icon (gpu.rs keeps a line when that kernel does not load).
-    // Nor a circle too large for the kernel's test (gpu_layout.rs `item_fits`: a radius of 16384 pixels or more).
-    let got = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills()) && crate::gpu_layout::item_fits(sr));
+    // Nor a circle too large for the kernel's test (gpu_layout.rs `item_room`).
+    let got = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills()) && crate::gpu_layout::item_fits(width as i64, height as i64, sx, sy, sr));
     let a = got.map(|_| Arrow { x0, y0, d, at: (sx, sy, sr), fc: fc as i16, fs: fs as i16, plane });
     if unsafe { SERIAL_OF[j] } != a.zip(got) {
         unsafe {
@@ -603,7 +603,7 @@ fn left_out(j: usize) {
 }
 
 /// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
-pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])], front: Option<[u32; crate::gpu_layout::ITEM_WORDS as usize]>, whole: u32) -> usize {
+pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])], front: Option<[u32; crate::gpu_layout::ITEM_WORDS as usize]>, whole: u32, width: usize, height: usize) -> usize {
     use crate::gpu_layout::{item as e, FILLS_WORD, FILL_WORDS, ITEMS_MAX, ITEM_WORDS};
     // Every circle the GPU composes, the pucks' (j under `N`) and the display's own (`own`, sized.rs: `N` + its place in the list), by its side.
     let mut order = [(0u32, 0usize); ITEMS_MAX as usize];
@@ -653,7 +653,7 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
             let (sc, ss) = (sq.c as f32 / 16384., sq.s as f32 / 16384.);
             let (kc, ks) = if sq.c == a.fc && sq.s == a.fs { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
             let half = (sq.d as i64) << 7;
-            crate::gpu_layout::item_place(w, a.at.0, a.at.1, a.at.2, half, half, half, kc, ks);
+            crate::gpu_layout::item_place(w, width as i64, height as i64, a.at.0, a.at.1, a.at.2, half, half, half, kc, ks);
         }
         crate::gpu_layout::item_whole(w, whole);
         w[e::PLANE_LO as usize] = a.plane as u32;

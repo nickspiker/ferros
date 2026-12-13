@@ -109,10 +109,11 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
     let w = |k: u32| ssa::load(slot::ITEMS, i << 4, 2, 4 * k as i16);
     let zero = U::splat(0);
     let one = U::splat(1);
-    let (x0, y0, d) = (w(e::X0), w(e::Y0), w(e::D));
+    let at = w(e::AT);
+    let (x0, y0, d) = (at & U::splat(0xFFFF), at >> 16, w(e::D));
     // The pixel in the circle's square: below its corner wraps past d, so one unsigned compare a side.
     let (ii, jj) = (x - x0, y - y0);
-    // The pixel's centre from the circle's, in the circle's units (2^-s of a pixel; the kind word holds s − 1): whole numbers, no float and no root (owner, 2026-12-13: "I'd perfer not to do anything float"; docs/PUCK-LAYERS.md "The per-pixel test"). Two's complement; the squares' sum is under 2^32 for every pixel of the box (gpu_layout.rs `item_fits`).
+    // The pixel's centre from the circle's, in the circle's units (2^-s of a pixel; the kind word holds s − 1): whole numbers, no float and no root (owner, 2026-12-13: "I'd perfer not to do anything float"; docs/PUCK-LAYERS.md "The per-pixel test"). Two's complement, every step modulo 2^32: e = R² − q is inside the circle where e − 1 is under the entry's `TOP`, which gpu_layout.rs `item_room` proves for every pixel of the glass the square holds, at radii where q itself is far past 2^32.
     let kind = w(e::RESAMPLE);
     let half = kind >> e::HALF_AT & U::splat(e::HALF_MASK);
     let xx = ((ii << 1) + one).shl_by(half) - w(e::CX);
@@ -120,7 +121,8 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
     let q = xx.wrapping_mul(xx) + yy.wrapping_mul(yy);
     let r = w(e::R);
     let rr = r.wrapping_mul(r);
-    let hit = live & ii.lt(d) & jj.lt(d) & q.lt(rr);
+    let ee = rr - q;
+    let hit = live & ii.lt(d) & jj.lt(d) & (ee - one).lt(w(e::TOP));
     ssa::when(hit, acc, || {
         // The display's own buffer at the circle's size (gpu_layout.rs `item::OWN`): the canvas's pixel as it is.
         let own: M = (kind & U::splat(e::OWN)).ne(zero);
@@ -152,13 +154,13 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
             })
         };
         let it = under(lit, ground);
-        // The ring's coverage, Q15 (docs/PUCK-LAYERS.md "The per-pixel test", in the circle's units): linear in the squared distance across the one-pixel ring, t = (R² − q) · ⌊2^32 / (W (2R − W))⌋ >> 17 (the product under 2^32 in the ring, where R² − q is under the divisor), or its smoothstep t²(3 − 2t) (t² < 2^30, then under 3 · 2^30); the interior, q no more than (R − W)², whole. Both made, one chosen by a select. W is a pixel, 2^s.
+        // The ring's coverage, Q15 (docs/PUCK-LAYERS.md "The per-pixel test", in the circle's units): linear in the squared distance across the one-pixel ring, t = (R² − q) · ⌊2^32 / (W (2R − W))⌋ >> 17 (the product under 2^32 in the ring, where R² − q is under the divisor), or its smoothstep t²(3 − 2t) (t² < 2^30, then under 3 · 2^30); the interior, e at least R² − (R − W)², whole. Both made, one chosen by a select. W is a pixel, 2^s.
         let wide = U::splat(2).shl_by(half);
-        let t = (rr - q).wrapping_mul(w(e::RECIP)) >> 17;
+        let t = ee.wrapping_mul(w(e::RECIP)) >> 17;
         let s = (t.wrapping_mul(t) >> 15).wrapping_mul(U::splat(3 << 15) - (t << 1)) >> 15;
         let ring = U::select(curve.ne(zero), s, t);
         let inner = r - wide;
-        let cov = U::select(inner.wrapping_mul(inner).ge(q), U::splat(1 << 15), ring);
+        let cov = U::select(ee.ge(rr - inner.wrapping_mul(inner)), U::splat(1 << 15), ring);
         // How much of the circle shows (`item::WHOLE_AT`, Q15: whole but in a flight to or from an open page): the coverage by it, both at most 2^15, so the product is under 2^31.
         under(acc, scale(it, cov.wrapping_mul(kind >> e::WHOLE_AT) >> 15))
     })

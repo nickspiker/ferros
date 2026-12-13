@@ -135,7 +135,7 @@ pub fn glows() -> &'static [[u32; GLOW_WORDS as usize]] {
 /// `on`: the GPU composes the deck's circles now and no page stands open at rest. `moving`: the map says this frame is one of a motion, so a buffer at another side or turn is sampled as it is and none is drawn for the size.
 /// With no room in the arena for the side: a circle that has a buffer of what it shows goes on being sampled from it; one that has none is drawn at half the side, and half again, until it fits, and sampled up from that. At rest the arena is then marked full and starts over at the next scene (main.rs `arena_turn`), which is asked for (`scene_end`).
 /// False: the scene draws the circle into the canvas as before (the GPU's circles off, or an arena with no room for it at any side).
-pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], draw: impl FnOnce(&mut [Px], usize, usize, i64, i64, i64)) -> bool {
+pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], draw: impl FnOnce(&mut [Px], usize, usize, i64, i64, i64)) -> bool {
     let block = unsafe { super::DECK_BLOCK };
     let arena = unsafe { super::ARENA };
     // The arena lies in the block past the arrow table (gpu_layout.rs `deck_layout`'s `text`, the circles' alone since the open page's text has a layer of its own) whenever the GPU composes the deck; with no block there is no deck job to read a buffer.
@@ -143,8 +143,8 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
         return false;
     }
     // The whole pixels that hold the circle (gpu_layout.rs `item_box`), and the circle in them: where its centre lies from the corner, and its radius, to a 256th of a pixel (owner, 2026-12-13: "do implement the subpixel").
-    // A circle too large for the kernel's test (gpu_layout.rs `item_fits`: a radius of 16384 pixels or more) is not the GPU's: the scene draws it into the canvas.
-    if !crate::gpu_layout::item_fits(sr) {
+    // A circle too large for the kernel's test (gpu_layout.rs `item_room`: its edge crosses the glass at a radius past some 160000 pixels on this one) is not the GPU's: the scene draws it into the canvas.
+    if !crate::gpu_layout::item_fits(width as i64, height as i64, sx, sy, sr) {
         return false;
     }
     let (x0, y0, d) = item_box(sx, sy, sr);
@@ -209,7 +209,7 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
     let (fc, fs) = (tc as f32 / 16384., ts as f32 / 16384.);
     let (sc, ss) = (b.c as f32 / 16384., b.s as f32 / 16384.);
     let (kc, ks) = if b.c as i64 == tc && b.s as i64 == ts { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
-    item_place(&mut w, sx, sy, sr, b.at.0, b.at.1, b.at.2, kc, ks);
+    item_place(&mut w, width as i64, height as i64, sx, sy, sr, b.at.0, b.at.1, b.at.2, kc, ks);
     // Its pixel 0 as a u64 index from the arrow table's start, where gpu.rs's plane reckons it from.
     w[e::SQUARE as usize] = ((arena + b.off * 8 - (block + ITEMS_AT)) / 8) as u32;
     w[e::SIDE as usize] = b.d;

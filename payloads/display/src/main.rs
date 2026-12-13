@@ -3766,14 +3766,14 @@ fn fly_entry(f: &Fly, now: &[u8; 18], alpha: u16, width: usize, height: usize) -
     let sr = gr * z / zi;
     let q8 = |v: f64| libm::round(v * 256.) as i64;
     let (sx, sy, sr) = (q8(sx), q8(sy), q8(sr));
-    if sr < 256 || !gpu_layout::item_fits(sr) {
+    if sr < 256 || !gpu_layout::item_fits(width as i64, height as i64, sx, sy, sr) {
         return None;
     }
     let q28 = (1u64 << 28) as f64;
     // The turn from this glass's face to the page's, as a circle's buffer's is told (sized.rs `place`); the same turn is exactly none.
     let (kc, ks) = if (ci, si) == (c, s) { (1., 0.) } else { (((ci * c + si * s) / q28) as f32, ((si * c - ci * s) / q28) as f32) };
     let mut w = [0u32; gpu_layout::ITEM_WORDS as usize];
-    gpu_layout::item_place(&mut w, sx, sy, sr, q8(gx), q8(gy), q8(gr), kc, ks);
+    gpu_layout::item_place(&mut w, width as i64, height as i64, sx, sy, sr, q8(gx), q8(gy), q8(gr), kc, ks);
     let (block, page) = unsafe { (DECK_BLOCK, PAGE_BUF) };
     // The layer's pixel 0 as a u64 index from the arrow table's start, as a circle's own buffer is named (sized.rs `place`): the layer lies past the table in the block (`deck_layout`).
     w[e::SQUARE as usize] = ((page - (block + gpu_layout::ITEMS_AT)) / 8) as u32;
@@ -11316,7 +11316,7 @@ fn server(grants: u64) -> ! {
                                 puck::seen((cir.icon - puck::PUCK0) as usize, i, sx, sy, sr, fc, fs, width);
                                 if pre != 2 {
                                     let loading = cir.pie != ferros_glow::pie::Shares::DONE;
-                                    puck::arrow((cir.icon - puck::PUCK0) as usize, arrows_on, loading, sx, sy, sr, fc, fs, plane, shift.is_some());
+                                    puck::arrow((cir.icon - puck::PUCK0) as usize, arrows_on, loading, width, height, sx, sy, sr, fc, fs, plane, shift.is_some());
                                 }
                             }
                             // Every circle that is not a puck's square on the GPU: left to the GPU from a buffer at its own size (sized.rs; owner, 2026-12-13), drawn here when one is owed, by what the circle shows: its pie while it loads, the ferros mark on black, its icon (a puck's own until its square is ready), or the slate. Drawn two pixels past the circle's edge, so the edge the GPU makes lands on whole art.
@@ -11330,7 +11330,7 @@ fn server(grants: u64) -> ! {
                                 let mp = icon_mips(art);
                                 let loading = cir.pie != ferros_glow::pie::Shares::DONE;
                                 let key = [ferros_sys::theme::index() as i64, lit as i64 | (cir.pie.key() as i64) << 1, cir.icon as i64 | (art as i64) << 8];
-                                sized::place(i, arrows_on && !page_rest, moving, sx, sy, sr, tc, ts, key, |px, w, d, cx, cy, cr| {
+                                sized::place(i, arrows_on && !page_rest, moving, width, height, sx, sy, sr, tc, ts, key, |px, w, d, cx, cy, cr| {
                                     // The circle where it lies in its square, its art two pixels past its edge.
                                     let r = cr + 512;
                                     match mp {

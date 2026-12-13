@@ -791,10 +791,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * (ITEM_WORDS + FILL_WORDS)) as usize) };
     // In a flight to or from an open page (sized.rs `front`): the page's circle in front of every other, and every other circle and glow by what the flight's fade leaves of the deck.
     let (front, whole) = crate::sized::flight();
-    let ni = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole) } else { 0 };
+    let ni = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole, width, height) } else { 0 };
     let reaches = |n: usize| {
         let e = &table[n * ITEM_WORDS as usize..];
-        let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
+        let ((x0, y0), d) = (crate::gpu_layout::item_corner(e), e[item::D as usize] as i32);
         x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
     };
     // The glows (sized.rs `glows`), after the fills: the last scene's, each with its box on the glass.
