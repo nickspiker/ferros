@@ -7756,7 +7756,7 @@ impl Map {
         self.draw();
     }
 
-    /// A still tap on the helm (WINDOWS.md "The helm"; owner, 2026-11-11). Deck (8): the app in front behind, the map as it was left; with the map on the glass, an open circle closes. Back (9): Escape to the app in front ("back should signal escape to the app and go up one page"; at its main page it does nothing more, never leaving the kist); with the map on the glass, a level back (`back_step`). Never a tap on what lies under the corner.
+    /// A still tap on the helm (WINDOWS.md "The helm"; owner, 2026-11-11). Deck (8): the app in front behind, the map as it was left; with the map on the glass, an open circle closes, and on the deck itself every circle is fitted to the screen. Back (9): Escape to the app in front ("back should signal escape to the app and go up one page"; at its main page it does nothing more, never leaving the kist); with the map on the glass, a level back (`back_step`). Never a tap on what lies under the corner.
     fn helm_tap(&mut self, corner: u8) -> &'static str {
         if corner == 8 {
             // A system question waiting (its ring red): straight to it (docs/NOTIFY.md "System questions"), unless it is what the glass shows already.
@@ -7787,6 +7787,14 @@ impl Map {
                 self.fly(to);
                 self.draw();
                 return "map: deck: back to the view before the puck was centred";
+            }
+            // On the deck already, nothing open and nothing centred: every circle fitted to the screen (owner, 2026-12-13: "pressing on the deck button should fit all to screen, not pack if already on deck."): the camera alone flies out to the fit at its own turn (`deck_fit`), no circle moved. A gesture (undo.rs): the view before it is what Back's tap goes back to.
+            if self.view == View::Map {
+                self.undo.gesture = true;
+                let to = self.deck_fit();
+                self.fly(to);
+                self.draw();
+                return "map: deck: on the deck already, every circle fitted to the screen";
             }
             return "map: deck: the map already";
         }
