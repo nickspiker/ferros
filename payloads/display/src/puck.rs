@@ -806,6 +806,16 @@ pub fn due(whole: bool) -> bool {
         }
     }
     unlock();
+    // A circle the last scene left on its icon for want of a readable square (`arrow`'s cause 4), whose puck has one now: the deck drawn again, so that scene asks the GPU for it. Measured on the Pro (2026-12-13, target/farm/kept-pucks-2.txt, the display at af491db9): after a display restart basecalc's circle said "its puck has no readable square" in the first whole frame and nothing more for thirty seconds while its square lay ready, until a move drew a scene; the Clock's went over 120 ms later, a square of its own coming each second. A square can become readable with no square taken after it (taken before the first frame, or said live by the kernel after it), and until 2026-12-13 the CPU's box at each flip showed it meanwhile.
+    // Asked each pass while it holds, not once: a pass with no frame to draw again (none sent yet, an app in front) loses the ask, and the scene that follows moves the cause on, which ends it.
+    if bell() {
+        let seen = unsafe { SEEN };
+        for j in 0..N {
+            if unsafe { WHY_SAID[j] } == 4 && seen[j].shown && readable(j, false).is_some() {
+                any = true;
+            }
+        }
+    }
     any
 }
 
