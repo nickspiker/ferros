@@ -706,6 +706,9 @@ pub fn flip_stats() -> (u64, u64, u64, u64) {
     (FLIP_JOBS.swap(0, Ordering::Relaxed), FLIP_GPU_US.swap(0, Ordering::Relaxed), FLIP_PX.swap(0, Ordering::Relaxed), FLIP_CPU_US.swap(0, Ordering::Relaxed))
 }
 
+/// The deck's jobs read no canvas (main.rs `FLY`: a flight to or from an open page, whose canvas holds the page's ground for the page at rest and nothing of the deck).
+pub static CANVAS_OUT: AtomicBool = AtomicBool::new(false);
+
 /// Whether a deck frame has been composed since the display started (`deck`'s line for the first).
 static DECK_FIRST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -735,7 +738,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // The pucks' circles (docs/PUCK-LAYERS.md): the arrow table written for this job (no job is in flight: each is waited for), and the kernel with the circles only when one reaches the owed rect.
     // SAFETY: the table and the fills after it lie in the block (gpu_layout.rs `ITEMS_AT`: `ITEMS_MAX` entries of `ITEM_WORDS` u32, then `ITEMS_MAX` of `FILL_WORDS`, under `FRONT_AT`), this thread their one writer.
     let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * (ITEM_WORDS + FILL_WORDS)) as usize) };
-    let ni = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries()) } else { 0 };
+    // In a flight to or from an open page (sized.rs `front`): the page's circle in front of every other, and every other circle and glow by what the flight's fade leaves of the deck.
+    let (front, whole) = crate::sized::flight();
+    let ni = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole) } else { 0 };
     let reaches = |n: usize| {
         let e = &table[n * ITEM_WORDS as usize..];
         let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
@@ -745,7 +750,16 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // SAFETY: the glow table lies in the block after the fills (gpu_layout.rs `GLOWS_WORD`: `ITEMS_MAX` entries of `GLOW_WORDS` u32, under `TEX_TABLE_AT` by its assert), this thread its one writer, no job in flight.
     let glows = if c.dikernel.is_some() { crate::sized::glows() } else { &[] };
     let ng = glows.len();
-    unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT + GLOWS_WORD as usize * 4) as *mut [u32; GLOW_WORDS as usize], ng) }.copy_from_slice(glows);
+    let glow_table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT + GLOWS_WORD as usize * 4) as *mut [u32; GLOW_WORDS as usize], ng) };
+    glow_table.copy_from_slice(glows);
+    if whole != 1 << 15 {
+        // A glow's light and its multiply are each its profile times a peak (gpu_deck.rs `glow`): the peaks by what shows of the deck.
+        let k = whole as f32 * (1. / (1 << 15) as f32);
+        for g in glow_table.iter_mut() {
+            g[glow::PEAK as usize] = (f32::from_bits(g[glow::PEAK as usize]) * k).to_bits();
+            g[glow::DARK as usize] = (f32::from_bits(g[glow::DARK as usize]) * k).to_bits();
+        }
+    }
     let lit = glows.iter().any(|g| {
         let (x0, y0, d) = (g[glow::X0 as usize] as i32, g[glow::Y0 as usize] as i32, g[glow::SIDE as usize] as i32);
         x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
@@ -778,12 +792,14 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         put(TEX_DESCS_AT, &tex::Sampler { nearest: nearest(), wrap: tex::Wrap::Edge, normalized: false }.words());
         for n in 0..ni {
             let e = &table[n * ITEM_WORDS as usize..];
-            let side = e[item::SIDE as usize];
+            // A square of `SIDE`, its rows as a puck's square's; or the open page's text layer (`item::PAGE`), a glass wide and high, its rows a glass's width apart.
+            let page = e[item::RESAMPLE as usize] & item::PAGE != 0;
+            let (tw, th, row) = if page { (e[item::SIDE as usize] & 0xFFFF, e[item::SIDE as usize] >> 16, (e[item::SIDE as usize] & 0xFFFF) * 8) } else { (e[item::SIDE as usize], e[item::SIDE as usize], ferros_puck::row(e[item::SIDE as usize] as u64) as u32 * 8) };
             let plane = va + (TEX_PLANES_AT + tex::DESC * n) as u64;
             // A puck's square lies in the pucks' slots; one of the display's own buffers (sized.rs, `item::OWN`) in this block, its place reckoned from the arrow table's start as the kernel's load reckons it.
             let base = if e[item::RESAMPLE as usize] & item::OWN != 0 { va + ITEMS_AT as u64 } else { ferros_sys::gpu::PUCKS_VA };
-            put(TEX_PLANES_AT + tex::DESC * n, &tex::Plane { format: tex::Format::Rgba16, width: side, height: side, row_bytes: ferros_puck::row(side as u64) as u32 * 8, texels: base + e[item::SQUARE as usize] as u64 * 8 }.words());
-            put(TEX_DESCS_AT + tex::DESC * (TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: side, height: side, plane }.words());
+            put(TEX_PLANES_AT + tex::DESC * n, &tex::Plane { format: tex::Format::Rgba16, width: tw, height: th, row_bytes: row, texels: base + e[item::SQUARE as usize] as u64 * 8 }.words());
+            put(TEX_DESCS_AT + tex::DESC * (TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: tw, height: th, plane }.words());
         }
         Some(tex::srt(va + TEX_TABLE_AT as u64, 1))
     } else {
@@ -815,6 +831,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let scene_only = mask & SCENE_ONLY != 0;
     let skip = SKIP.load(Ordering::Acquire) as u64;
     let wall = if skip & 1 != 0 { 0 } else { wall };
+    // In a flight to or from an open page the canvas is not the deck's (it holds the page's ground as the page at rest shows it, main.rs `FLY`): no pixel of it is read (bit 5, the measuring bit that reads no canvas).
+    let skip = skip | (CANVAS_OUT.load(Ordering::Acquire) as u64) << 1;
     u[dslot::LAYERS as usize] = (skip >> 1 & 31) << 5 | (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (input.is_some() as u64) << 3 | (scene_only as u64) << 4 | (height as u64) << 32;
     // The input windows docked under the deck (main.rs `DOCK_BUF`): their layer and its rows.
     if let Some((a, y0, y1)) = input {

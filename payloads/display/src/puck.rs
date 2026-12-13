@@ -603,7 +603,7 @@ fn left_out(j: usize) {
 }
 
 /// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
-pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])]) -> usize {
+pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])], front: Option<[u32; crate::gpu_layout::ITEM_WORDS as usize]>, whole: u32) -> usize {
     use crate::gpu_layout::{item as e, FILLS_WORD, FILL_WORDS, ITEMS_MAX, ITEM_WORDS};
     // Every circle the GPU composes, the pucks' (j under `N`) and the display's own (`own`, sized.rs: `N` + its place in the list), by its side.
     let mut order = [(0u32, 0usize); ITEMS_MAX as usize];
@@ -622,10 +622,18 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
     // The smaller in front (owner, 2026-12-09: "Interesting, smaller one in front, cool."); a sort of at most `ITEMS_MAX`.
     order[..n].sort_unstable();
     let mut k = 0;
+    // A flight's page (sized.rs `front`): in front of every circle whatever its side, as the page at rest is in front of the deck. WHY the min: with it the table holds one entry more than a scene's circles, and the table's room is `ITEMS_MAX` entries; PROOF: a scene of all 256 circles would write a 257th entry over the first fill's words. The last of such a scene (the largest, the farthest behind) is left out for the flight's frames.
+    if let Some(f) = front {
+        out[..ITEM_WORDS as usize].copy_from_slice(&f);
+        k = 1;
+        n = n.min(ITEMS_MAX as usize - 1);
+    }
     for &(_, j) in &order[..n] {
         // One of the display's own: its entry as sized.rs made it.
         if j >= N {
-            out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize].copy_from_slice(&own[j - N].1);
+            let w = &mut out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize];
+            w.copy_from_slice(&own[j - N].1);
+            crate::gpu_layout::item_whole(w, whole);
             k += 1;
             continue;
         }
@@ -647,6 +655,7 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
             let half = (sq.d as i64) << 7;
             crate::gpu_layout::item_place(w, a.at.0, a.at.1, a.at.2, half, half, half, kc, ks);
         }
+        crate::gpu_layout::item_whole(w, whole);
         w[e::PLANE_LO as usize] = a.plane as u32;
         w[e::PLANE_HI as usize] = (a.plane >> 32) as u32;
         // A square on a fill: the fill's words in its entry after the table, its lines' width in glass pixels whatever size the circle is shown at (`arrow` left such a circle to the GPU only while its kernel with fills is loaded).

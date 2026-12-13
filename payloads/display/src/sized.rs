@@ -43,6 +43,23 @@ static mut GLOWS_N: usize = 0;
 /// The GPU composes the glows (the last scene's `on`): the canvas holds none.
 static mut GLOWS_ON: bool = false;
 
+/// A flight to or from an open page (main.rs `FLY`; owner, 2026-12-13, of the CPU's paths behind the compose: "All the things"): the page's circle, an entry of the arrow table in front of every other (its buffer the page's text layer, its plane the page's ground), and how much of the deck shows behind it, Q15. None and whole for every other scene.
+static mut FRONT: Option<[u32; ITEM_WORDS as usize]> = None;
+static mut WHOLE: u32 = 1 << 15;
+
+/// This scene is a flight's frame: the page's circle `entry` in front (None when this frame shows none of it: under a pixel across), and `whole` (Q15) of every other circle and glow showing. Said after `scene_start`, which takes both back.
+pub fn front(entry: Option<[u32; ITEM_WORDS as usize]>, whole: u32) {
+    unsafe {
+        FRONT = entry;
+        WHOLE = whole;
+    }
+}
+
+/// The last scene's flight (`front`): the page's circle, and how much of the deck shows (2^15, whole, with no flight).
+pub fn flight() -> (Option<[u32; ITEM_WORDS as usize]>, u32) {
+    unsafe { (FRONT, WHOLE) }
+}
+
 /// The arena started over because it was full (main.rs `arena_turn`).
 pub fn turned() {
     forget();
@@ -54,18 +71,7 @@ pub fn forget() {
     unsafe { BUFS = [NONE; CIRCLES] };
 }
 
-/// The arena becomes something else's whole (a region up: it is the open circle's text layer, cleared): no circle is left to the GPU either.
-pub fn gone() {
-    forget();
-    unsafe {
-        SQUARE = [None; CIRCLES];
-        ENTRIES_N = 0;
-        GLOWS_N = 0;
-        GLOWS_ON = false;
-    }
-}
-
-/// A scene's start: no circle is left to the GPU until `place` says so, and no glow until `glow` does. `on`: the GPU composes the deck's circles now and no region is up, so the glows are its too.
+/// A scene's start: no circle is left to the GPU until `place` says so, no glow until `glow` does, and no flight until `front` does. `on`: the GPU composes the deck's circles now and no page stands open at rest, so the glows are its too.
 pub fn scene_start(on: bool) {
     unsafe {
         SQUARE = [None; CIRCLES];
@@ -73,6 +79,8 @@ pub fn scene_start(on: bool) {
         GLOWS_N = 0;
         GLOWS_ON = on && super::DECK_BLOCK != 0;
         DRAWN = (0, 0, 0);
+        FRONT = None;
+        WHOLE = 1 << 15;
     }
 }
 
@@ -124,13 +132,13 @@ pub fn glows() -> &'static [[u32; GLOW_WORDS as usize]] {
 }
 
 /// Circle i in this scene, centre (sx, sy) and radius sr (Q8 pixels), its face turned (tc, ts) (Q14), showing `key`: left to the GPU (true) from its buffer, which `draw` draws when one is owed (into `stride` × d canvas pixels, clear, rows `stride` apart, the circle's centre at the square's and its radius half the side).
-/// `on`: the GPU composes the deck's circles now and the arena is the sprites' (no region up). `moving`: the map says this frame is one of a motion, so a buffer at another side or turn is sampled as it is and none is drawn for the size.
+/// `on`: the GPU composes the deck's circles now and no page stands open at rest. `moving`: the map says this frame is one of a motion, so a buffer at another side or turn is sampled as it is and none is drawn for the size.
 /// With no room in the arena for the side: a circle that has a buffer of what it shows goes on being sampled from it; one that has none is drawn at half the side, and half again, until it fits, and sampled up from that. At rest the arena is then marked full and starts over at the next scene (main.rs `arena_turn`), which is asked for (`scene_end`).
 /// False: the scene draws the circle into the canvas as before (the GPU's circles off, or an arena with no room for it at any side).
 pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], draw: impl FnOnce(&mut [Px], usize, usize, i64, i64, i64)) -> bool {
     let block = unsafe { super::DECK_BLOCK };
     let arena = unsafe { super::ARENA };
-    // The arena lies in the block past the arrow table (gpu_layout.rs `deck_layout`'s text layer) whenever the GPU composes the deck; with no block there is no deck job to read a buffer.
+    // The arena lies in the block past the arrow table (gpu_layout.rs `deck_layout`'s `text`, the circles' alone since the open page's text has a layer of its own) whenever the GPU composes the deck; with no block there is no deck job to read a buffer.
     if !on || block == 0 || arena < block + ITEMS_AT {
         return false;
     }
@@ -217,11 +225,6 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
         }
     }
     true
-}
-
-/// Whether the last scene left any circle or its glows to the GPU: the canvas is then not the deck's whole picture.
-pub fn any() -> bool {
-    unsafe { ENTRIES_N != 0 || GLOWS_ON }
 }
 
 /// Whether the GPU composes circle i from its buffer (the canvas holds nothing of it).

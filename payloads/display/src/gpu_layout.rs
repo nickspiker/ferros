@@ -57,14 +57,14 @@ pub const BLOCK_LOG2: u32 = 26;
 
 /// The deck's layers in the block (GPU-COMPOSE.md step 6, 2026-12-05): the canvas, an open circle's front layer (the sprite arena when no region is up), the wallpaper with its record, a scrolled page's ring (6.14), the wallpaper's second buffer (2026-12-11, main.rs `WALL_BACK`: a wallpaper is read into the one not shown and the layer flips to it) and the input windows docked under the deck (2026-12-11, main.rs `DOCK_BUF`: the system keyboard's pixels as the canvas holds a pixel, in front of everything of the deck's on its rows), in that order (`DECK_LAYERS` of them), where the GPU reads what the CPU draws.
 /// With no region up the ring's layer is the deck's overlay (main.rs `over_frame`, docs/PUCK-LAYERS.md "The deck's overlay"): what the map draws in front of the deck (its drop targets), read as the text layer, in front of the pucks' circles.
-pub const DECK_LAYERS: usize = 6;
+pub const DECK_LAYERS: usize = 7;
 
 /// Where the deck's layers lie and how big the block must be, from the screen (no constant: a larger glass or another layer makes the block larger):
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
 /// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
 /// - the tile lists (`tiles_bytes`) follow the last layer, in whole frames: 4 MiB on husky (3948 tiles of 32 pixels, the smallest), to 254 MiB, the block still 2^28.
-/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 250 MiB, the block 2^28, 256 MiB, as it was with four (to 186 MiB): the wallpaper's second buffer and the docked input windows' layer took room the block already held. On akita's 1080 by 2400: a layer 22 MiB, the layers to 190 MiB, the block 2^28 as before.
+/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 282 MiB, the block 2^29, 512 MiB: the seventh layer (the open page's text, `page`, 2026-12-13) is the first the 2^28 block had no room for (six ended at 250 MiB), and a block grows by its log 2. On akita's 1080 by 2400: a layer 22 MiB, the layers to 212 MiB, the block 2^28 as before.
 #[derive(Clone, Copy)]
 pub struct DeckLayout {
     pub canvas: usize,
@@ -73,6 +73,8 @@ pub struct DeckLayout {
     pub ring: usize,
     pub wall_back: usize,
     pub input: usize,
+    /// The open page's text (main.rs `PAGE_BUF`; owner, 2026-12-13, of the circles going back to their icons round a page: "Can we make sure that goes to the current puck buffer?"): a layer of its own, so the circles' buffers keep the arena (`text`) while a page is up and a flight samples both.
+    pub page: usize,
     pub layer: usize,
     /// The tile lists (`tiles_bytes`), after the layers.
     pub tiles: usize,
@@ -118,7 +120,7 @@ pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[
         for (n, e) in items.chunks_exact(ITEM_WORDS as usize).enumerate() {
             let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
             // The circle in half pixels, as the tiles' reckoning is: its units are 2^-s of a pixel, s − 1 the entry's shift.
-            let half = 1. / (1u32 << (e[item::RESAMPLE as usize] >> item::HALF_AT)) as f64;
+            let half = 1. / (1u32 << (e[item::RESAMPLE as usize] >> item::HALF_AT & item::HALF_MASK)) as f64;
             let rad = e[item::R as usize] as f64 * half;
             over(x0, y0, d, 2. * x0 as f64 + e[item::CX as usize] as f64 * half, 2. * y0 as f64 + e[item::CY as usize] as f64 * half, &mut |t, near, _| {
                 if near < rad * rad {
@@ -172,7 +174,7 @@ pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
     let tiles = base + DECK_LAYERS * layer;
     let end = tiles + tiles_bytes(width, height).next_multiple_of(frame);
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, layer, tiles, log2: usize::BITS - (end - 1).leading_zeros() }
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, page: base + 6 * layer, layer, tiles, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
@@ -345,13 +347,19 @@ pub mod item {
     pub const R: u32 = 5;
     pub const SQUARE: u32 = 6;
     pub const SIDE: u32 = 7;
-    /// The entry's kind: bit 1 `OWN` (the inside read from a buffer of the display's own in its block, else from a puck's square in the pucks' slots), bit 2 `FILLED` (a fill under the square's pixel), and from bit 8 (`HALF_AT`) s − 1, the shift that puts a doubled pixel coordinate into the circle's units. Every inside is read thru the sampler and the entry's transform, always (owner, 2026-12-13: "Force all thru the sampler always"): a square shown at its own side and turn has the transform of no change.
+    /// The entry's kind: bit 1 `OWN` (the inside read from a buffer of the display's own in its block, else from a puck's square in the pucks' slots), bit 2 `FILLED` (a fill under the square's pixel), bit 3 `PAGE` (the buffer is the open page's text layer), from bit 8 (`HALF_AT`) s − 1, the shift that puts a doubled pixel coordinate into the circle's units, and from bit 16 (`WHOLE_AT`) how much of the circle shows. Every inside is read thru the sampler and the entry's transform, always (owner, 2026-12-13: "Force all thru the sampler always"): a square shown at its own side and turn has the transform of no change.
     pub const RESAMPLE: u32 = 8;
     /// The display's own buffer at the circle's size (sized.rs; owner, 2026-12-13: "a second buffer that tracks the size of the deck item ... This second buffer is what the live deck circle interior points to"): canvas pixels (R | G << 16, B | α << 16, premultiplied), so no darkness is turned to light; `SQUARE` is its pixel 0 as a u64 index from the arrow table's start (`dslot::ITEMS`), its rows as a puck's square's.
     pub const OWN: u32 = 2;
     /// What lies under the square's pixel is a fill (ferros_puck::fill's week spiral), worked out at the pixel from fill entry i's words; else the plane's colour.
     pub const FILLED: u32 = 4;
     pub const HALF_AT: u32 = 8;
+    /// s − 1 is 0 to 7; its field is the byte from `HALF_AT`.
+    pub const HALF_MASK: u32 = 0xFF;
+    /// The buffer is not a square: the open page's text layer, a glass wide and high, its rows a glass's width apart, and `SIDE` holds its width in the low 16 bits and its height above them (a glass's sides are under 2^16: main.rs refuses one past 4096).
+    pub const PAGE: u32 = 8;
+    /// From bit 16, how much of the circle shows, Q15 (2^15 whole): its coverage at every pixel is scaled by it. Whole for every circle but in a flight to or from an open page, where the page's circle holds the flight's fade and the deck's circles what the fade leaves (`item_whole`).
+    pub const WHOLE_AT: u32 = 16;
     /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at buffer pixel index (u, v), Q16, two's complement (`item_place`).
     pub const U0: u32 = 9;
     pub const V0: u32 = 10;
@@ -391,7 +399,7 @@ pub fn item_place(w: &mut [u32], cx: i64, cy: i64, r: i64, bcx: i64, bcy: i64, b
     w[item::CX as usize] = (fxq >> (8 - s)) as u32;
     w[item::CY as usize] = (fyq >> (8 - s)) as u32;
     w[item::R as usize] = rs as u32;
-    w[item::RESAMPLE as usize] = (s as u32 - 1) << item::HALF_AT;
+    w[item::RESAMPLE as usize] = (s as u32 - 1) << item::HALF_AT | (1 << 15) << item::WHOLE_AT;
     // The divisor is at least W² (4 or more): r is at least a pixel, so R is at least W and 2R − W at least W.
     w[item::RECIP as usize] = ((1u64 << 32) / (wide * (2 * rs - wide))) as u32;
     let q8 = 1. / (1 << 8) as f32;
@@ -403,6 +411,11 @@ pub fn item_place(w: &mut [u32], cx: i64, cy: i64, r: i64, bcx: i64, bcy: i64, b
     w[item::V0 as usize] = q16(bcy as f32 * q8 - 0.5 + k * (ks * ox + kc * oy));
     w[item::CU as usize] = q16(k * kc);
     w[item::SU as usize] = q16(k * ks);
+}
+
+/// How much of an entry's circle shows (`item::WHOLE_AT`), Q15: `whole` in place of what the entry held. The caller's `whole` is at most 2^15 (a fade's 16 bits brought to Q15), which the field's 16 bits hold.
+pub fn item_whole(w: &mut [u32], whole: u32) {
+    w[item::RESAMPLE as usize] = w[item::RESAMPLE as usize] & ((1 << item::WHOLE_AT) - 1) | whole << item::WHOLE_AT;
 }
 
 /// The fills (ferros_puck::fill; owner, 2026-12-10: "we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines"): entry i the numbers item i's fill is worked out from, `FILL_WORDS` u32 each, straight after the arrow table's `ITEMS_MAX` entries; written with it (puck.rs `table`, gpu_fill.rs `words`), read by the deck's kernel with fills (gpu_deck.rs `fill`).

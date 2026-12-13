@@ -114,7 +114,7 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
     let (ii, jj) = (x - x0, y - y0);
     // The pixel's centre from the circle's, in the circle's units (2^-s of a pixel; the kind word holds s − 1): whole numbers, no float and no root (owner, 2026-12-13: "I'd perfer not to do anything float"; docs/PUCK-LAYERS.md "The per-pixel test"). Two's complement; the squares' sum is under 2^32 for every pixel of the box (gpu_layout.rs `item_fits`).
     let kind = w(e::RESAMPLE);
-    let half = kind >> e::HALF_AT;
+    let half = kind >> e::HALF_AT & U::splat(e::HALF_MASK);
     let xx = ((ii << 1) + one).shl_by(half) - w(e::CX);
     let yy = ((jj << 1) + one).shl_by(half) - w(e::CY);
     let q = xx.wrapping_mul(xx) + yy.wrapping_mul(yy);
@@ -159,7 +159,8 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
         let ring = U::select(curve.ne(zero), s, t);
         let inner = r - wide;
         let cov = U::select(inner.wrapping_mul(inner).ge(q), U::splat(1 << 15), ring);
-        under(acc, scale(it, cov))
+        // How much of the circle shows (`item::WHOLE_AT`, Q15: whole but in a flight to or from an open page): the coverage by it, both at most 2^15, so the product is under 2^31.
+        under(acc, scale(it, cov.wrapping_mul(kind >> e::WHOLE_AT) >> 15))
     })
 }
 

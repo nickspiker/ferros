@@ -2110,7 +2110,9 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
         return true;
     }
-    let (text, wall, flight) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
+    // A flight to or from the open page (`FLY`): the page is then a circle of the arrow table (sized.rs `front`), not the text layer one to one, and its ring is not read.
+    let page_rest = unsafe { REGION_ON && (*(&raw const FLY)).is_none() };
+    let (text, wall, flight) = unsafe { (if page_rest { PAGE_BUF } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
     // The keyboard docked under the deck (`DOCK`): on the GPU's path the input windows are the deck job's front layer on the rows from the dock down (`DOCK_BUF`, `dock_bake`), so the page shows wherever they are see-through; the job writes the hit map's rows with its own, the windows' from the dock down (gpu.rs `deck`, hit.rs `stripe`).
     // A flight's frame and the hit map's development view are NEON's and take no layer: there the rows from the dock down are published as windows' rows are, with nothing behind them, and only the rows above are the deck's.
     let d = dock(height);
@@ -2133,7 +2135,7 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     let over = over_up();
     let (text, text_rows) = if over { (unsafe { RING_BUF }, unsafe { OVER_ROWS }) } else { (text, [(0, height as i32), (0, 0)]) };
     // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
-    let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
+    let ring = unsafe { if page_rest { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
     if on_gpu {
         if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }, input, only) {
             // Not composed: each phase named owes the rect again.
@@ -2283,7 +2285,7 @@ fn publish_band(back: &[Px], width: usize, height: usize, _tabs: &neon::Odt, mas
     // An open circle's front layer (its text, COMPOSITOR.md), 0 while no region is up: in front of the canvas, which then holds the clean window. A block's skip then asks the front alone, and its clean bit means "this phase holds the clean window here".
     // A flight frame (COMPOSITOR.md "The flight, prerendered"): sampled from the flight's two images at half resolution (`flight_publish_row`); the canvas and the front layer are read only as the page image.
     let flight = unsafe { *(&raw const FLIGHT_FRAME) };
-    let text_layer = unsafe { if REGION_ON && flight.is_none() { ARENA } else { 0 } };
+    let text_layer = unsafe { if REGION_ON && flight.is_none() && (*(&raw const FLY)).is_none() { PAGE_BUF } else { 0 } };
     // Which phases hold only the background at each 16-pixel block (`CLEAN`): rows are this call's own, so no other publisher touches their bytes.
     let clean_w = unsafe { CLEAN_W };
     let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
@@ -2509,6 +2511,8 @@ static mut SPRITES: [Sprite; 256] = [NO_SPRITE; 256];
 /// Each circle's key in the last frame: a circle whose key just changed (a pinch, a twist) is drawn directly — drawing it into its sprite and blitting would cost more than drawing it — and only cached once it holds still for a frame.
 static mut LAST_KEY: [[i64; 6]; 256] = [[0; 6]; 256];
 static mut ARENA: usize = 1;
+/// The open page's text layer (gpu_layout.rs `deck_layout`'s `page`), a full screen of pixels in the GPU block, 0 with no block. Its own since 2026-12-13 (owner, of the circles going back to their icons round a page: "dumps buffers and goes to the icons ... Can we make sure that goes to the current puck buffer?"): until then the arena was the text layer while a page was up, so every circle's buffer was dropped when one opened and drawn again when it closed.
+static mut PAGE_BUF: usize = 0;
 static mut ARENA_NEXT: usize = 1;
 /// The arena's size in words: the `display-sprites` region's 32 MiB when granted (a screen packed with circles needs ~20 MB of square sprites; 6 MiB thrashed at 200, 2026-10-24), else 6 MiB of the heap (the 16 MiB below the back buffer, where the 256-px icon mips, 4.4 MB, and the glyph cache, 2 MiB, left no room for 10, 2026-10-23).
 static mut ARENA_WORDS: usize = (6 << 20) / 8;
@@ -2702,10 +2706,10 @@ static mut FRONT_NEW: FrontOps = FrontOps::EMPTY;
 static mut FRONT_MATCHED: Room = NO_ROOM;
 static mut FRONT_DMG: Room = NO_ROOM;
 
-/// The front layer: the sprite arena as a full screen, or None when the arena is too small for one (no `display-sprites` region: the old path draws the page into the canvas).
+/// The front layer: the open page's text layer (`PAGE_BUF`) as a full screen, or None with no GPU block (the page then goes into the canvas, of a deck no frame of which goes out).
 fn front_layer(width: usize, height: usize) -> Option<&'static mut [Px]> {
-    // WHY the test: without the `display-sprites` region the arena is 6 MiB of the heap, less than a screen, and a screen's slice over it would run past the allocation.
-    unsafe { if ARENA_WORDS >= width * height { Some(core::slice::from_raw_parts_mut(ARENA as *mut Px, width * height)) } else { None } }
+    // SAFETY: `PAGE_BUF`, when not 0, is a layer of the display's block, which holds a full screen (`deck_layout`), the render thread's alone, and no deck job is in flight while it draws (each is waited for).
+    unsafe { if PAGE_BUF != 0 { Some(core::slice::from_raw_parts_mut(PAGE_BUF as *mut Px, width * height)) } else { None } }
 }
 
 /// A page's drawing op (2 text, 3 rect, 16 disc, 19 turned text, 20 band, 47 button, 48 slider, 49 radio, 50 checkbox): the rectangle it may touch (a band op its band, drawing nothing), and, given pixels, the op drawn into them under what is there, inside `draw::CLIP`. None for an op that is not one of these or is malformed.
@@ -3734,6 +3738,60 @@ struct FlightImages {
     land: Option<[u8; 18]>,
 }
 static mut FLIGHT: Option<FlightImages> = None;
+/// A flight to or from the open page, flown on the GPU (owner, 2026-12-13, of the CPU's paths behind the compose: "All the things"): Some from its first frame (op 46) until a frame that is not one ends it (`flight_end`). Each of its frames is a deck frame at the camera the map sends, every circle composed from its own buffer as on the deck, with the page as one more circle of the arrow table in front of them (sized.rs `front`): its buffer the page's text layer as the page at rest holds it, its plane the page's ground, its place the page's circle as this camera shows it, its coverage the flight's fade; the deck's circles and glows show by what the fade leaves. Until then a flight was sampled on the CPU, at half resolution, from two pictures made before it, the deck's with every puck as its icon.
+/// The page's camera op and its region op's bytes (`[cx i16][cy i16][r u16][ground u32]`), as the page landed.
+/// While it is Some the canvas is not the deck's: it holds the page's ground as the page at rest shows it, kept for the landing, and no deck job reads it (gpu.rs `CANVAS_OUT`); a flight's frame draws nothing into it.
+#[derive(Clone, Copy)]
+struct Fly {
+    page: [u8; 18],
+    q: [u8; 10],
+}
+static mut FLY: Option<Fly> = None;
+
+/// The page's circle for a flight's frame at camera `now` (op 14's bytes): its entry of the arrow table, and its place on the glass (centre and radius, Q8 pixels), or None when it has none this frame (under a pixel across, or past what an entry holds, gpu_layout.rs `item_fits`).
+/// The page's text layer was drawn under the page's camera `f.page`, its ground a disc centred (gx, gy) with radius gr on that glass. World to glass is the turn, the zoom, then the glass's centre, so a point of that glass lies on this one at C + (z / zi) · R(θ − θi) · (P − C) + R(θ) · (cam_i − cam) · z / 2^38 (as `flight_map`, the other way round). The entry reads the layer at the page's own place under its own turn (gpu_layout.rs `item_place`).
+/// A point of the disc lies on the page's glass wherever the disc does (the circle an app lives in is inside the glass), so no read leaves the layer; where a disc reaches past the glass the sampler gives the layer's edge pixel.
+fn fly_entry(f: &Fly, now: &[u8; 18], alpha: u16, width: usize, height: usize) -> Option<([u32; gpu_layout::ITEM_WORDS as usize], (i64, i64, i64))> {
+    use gpu_layout::item as e;
+    let (x, y, z, c, s) = cam_of(now);
+    let (xi, yi, zi, ci, si) = cam_of(&f.page);
+    let i16q = |i: usize| i16::from_le_bytes([f.q[i], f.q[i + 1]]) as f64;
+    let (gx, gy, gr) = (i16q(0) + 0.5, i16q(2) + 0.5, u16::from_le_bytes([f.q[4], f.q[5]]) as f64);
+    let (hw, hh) = (width as f64 * 0.5, height as f64 * 0.5);
+    let q14 = (1u64 << 14) as f64;
+    let q38 = (1u64 << 38) as f64;
+    // The disc's centre back to the world (×256) thru the page's camera, then onto this glass thru this one.
+    let (px, py) = ((gx - hw) * 65536. / zi, (gy - hh) * 65536. / zi);
+    let (wx, wy) = ((ci * px + si * py) / q14 * 256. + xi, (ci * py - si * px) / q14 * 256. + yi);
+    let (dx, dy) = (wx - x, wy - y);
+    let (sx, sy) = ((c * dx - s * dy) * z / q38 + hw, (s * dx + c * dy) * z / q38 + hh);
+    let sr = gr * z / zi;
+    let q8 = |v: f64| libm::round(v * 256.) as i64;
+    let (sx, sy, sr) = (q8(sx), q8(sy), q8(sr));
+    if sr < 256 || !gpu_layout::item_fits(sr) {
+        return None;
+    }
+    let q28 = (1u64 << 28) as f64;
+    // The turn from this glass's face to the page's, as a circle's buffer's is told (sized.rs `place`); the same turn is exactly none.
+    let (kc, ks) = if (ci, si) == (c, s) { (1., 0.) } else { (((ci * c + si * s) / q28) as f32, ((si * c - ci * s) / q28) as f32) };
+    let mut w = [0u32; gpu_layout::ITEM_WORDS as usize];
+    gpu_layout::item_place(&mut w, sx, sy, sr, q8(gx), q8(gy), q8(gr), kc, ks);
+    let (block, page) = unsafe { (DECK_BLOCK, PAGE_BUF) };
+    // The layer's pixel 0 as a u64 index from the arrow table's start, as a circle's own buffer is named (sized.rs `place`): the layer lies past the table in the block (`deck_layout`).
+    w[e::SQUARE as usize] = ((page - (block + gpu_layout::ITEMS_AT)) / 8) as u32;
+    w[e::SIDE as usize] = width as u32 | (height as u32) << 16;
+    w[e::RESAMPLE as usize] |= e::OWN | e::PAGE;
+    let ground = draw::opaque(u32::from_le_bytes([f.q[6], f.q[7], f.q[8], f.q[9]]) & 0x00FF_FFFF);
+    w[e::PLANE_LO as usize] = ground as u32;
+    w[e::PLANE_HI as usize] = (ground >> 32) as u32;
+    gpu_layout::item_whole(&mut w, fly_whole(alpha));
+    Some((w, (sx, sy, sr)))
+}
+
+/// A fade's 16 bits (65535 whole) as an entry's Q15 (2^15 whole), to the nearest.
+fn fly_whole(alpha: u16) -> u32 {
+    ((alpha as u32) * (1 << 15) + 32767) / 65535
+}
 /// The plane image's buffer (and the capture's, op 30, which leaves the flight none): a full screen of 64-bit pixels of the display's own heap, allocated at start (2026-11-12; until then a free app surface, which made a flight wait for one, and with surfaces given out on demand a free one has no memory behind it).
 static mut PLANE: usize = 1;
 /// What the camera op inside an op 45 does: 0 nothing (not inside one), 1 the page image (the region path, no publish), 2 the plane image (the scene into the flight's surface), 3 nothing to make (both images current).
@@ -3847,7 +3905,7 @@ unsafe fn flight_half(f: &FlightFrame, ps: &FlightSpan, ls: &FlightSpan, _canvas
         let mut pg = [0u64; 8];
         let mut cw = [0u64; 8];
         let mut pl = [0u64; 8];
-        let text = ARENA as *const u64;
+        let text = PAGE_BUF as *const u64;
         let rows = FLIGHT_TEXT as *const u32;
         let plane = f.plane_px as *const u64;
         let (gx, gy, gr2, gc) = f.ground;
@@ -4063,11 +4121,12 @@ fn flight_free() -> bool {
 /// The deck's scene for a capture (op 30), composed by the GPU as it composes the glass's frames (gpu.rs `SCENE_ONLY`: the docked input windows, the text or the overlay, a page's ring, the circles from their buffers, the canvas, the wallpaper), into `out`, a full screen of canvas pixels. The layers named as `publish10x4` names them for a frame. A band of rows a job, as many as the job's buffer holds, each copied out before the next. False when the GPU does not take a band: `out` is then not the scene, and the caller makes it from the canvas.
 fn scene_capture(back: &[Px], width: usize, height: usize, out: &mut [u64]) -> bool {
     let Some(buf) = gpu::scene_buf() else { return false };
-    let (text, wall) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }) };
+    let page_rest = unsafe { REGION_ON && (*(&raw const FLY)).is_none() };
+    let (text, wall) = unsafe { (if page_rest { PAGE_BUF } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }) };
     let d = dock(height);
     let input = unsafe { if d < height && DOCK_BUF != 0 { Some((DOCK_BUF, d as i32, height as i32)) } else { None } };
     let (text, text_rows) = if over_up() { (unsafe { RING_BUF }, unsafe { OVER_ROWS }) } else { (text, [(0, height as i32), (0, 0)]) };
-    let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
+    let ring = unsafe { if page_rest { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
     // Rows a job: what the job's buffer holds at eight bytes a pixel (at least one for any glass under two million pixels wide).
     let band = gpu::SCENE_ROOM / (width * 8);
     let mut y0 = 0;
@@ -4112,6 +4171,8 @@ fn flight_end(width: usize, height: usize, log: &mut Log) {
         FLIGHT_US = [0; 4];
         FLIGHT = None;
         FLIGHT_FRAME = None;
+        FLY = None;
+        gpu::CANVAS_OUT.store(false, Ordering::Release);
         PHASE_DIRTY = [draw::Rect::full(width, height); PHASES];
         clean_reset();
     }
@@ -10187,6 +10248,7 @@ fn server(grants: u64) -> ! {
             WALL_BACK = b + d.wall_back;
             WALL_ROOM = d.layer;
             DOCK_BUF = b + d.input;
+            PAGE_BUF = b + d.page;
         } else if sprites != 0 && sprites != ferros_sys::ERR {
             // The region's lower 32 MiB are the sprites', its upper 32 MiB the wallpaper's (a full screen of baked pixels, 1344 × 2992 × 8 bytes, just fits).
             ARENA = sprites as usize;
@@ -10535,6 +10597,34 @@ fn server(grants: u64) -> ! {
             let mut len = 1usize;
             out[0] = 0;
             unsafe { CUR_OP = m.first().copied().unwrap_or(0) };
+            // 46 `flight frame [camera op, 18 bytes][α u16]`: one frame of a flight to or from the open page (op 45 took it), the camera now and the page's opacity (65535 whole). It is a deck frame at that camera with the page's circle in front of the deck's (`FLY`): the camera op below draws it, told the fade, keeping what the canvas holds (flag bit 0) and as one of a motion (bit 1), so the circles' buffers are sampled as they are. Status 3 with no flight to fly (none taken, an app in front, the page no longer up as the flight took it): the map draws the frame whole.
+            let mut fly_cam = [0u8; 18];
+            let mut fly_alpha = None;
+            let m = if m.first() == Some(&46) && m.len() >= 21 && m.get(21) != Some(&2) {
+                let page = unsafe { (*(&raw const FLIGHT)).filter(|f| f.land.is_none()).map(|f| f.page) };
+                let key = unsafe { (*(&raw const CLEAN_KEY)).filter(|_| REGION_ON) };
+                match (page, key) {
+                    (Some(page), Some(key)) if flight_free() && key.1 == page && gpu::arrows() && !hit::view() => {
+                        unsafe {
+                            if (*(&raw const FLY)).is_none() {
+                                FLY = Some(Fly { page, q: key.0 });
+                                gpu::CANVAS_OUT.store(true, Ordering::Release);
+                            }
+                        }
+                        fly_cam.copy_from_slice(&m[1..19]);
+                        fly_cam[13] = 3;
+                        fly_alpha = Some(u16::from_le_bytes([m[19], m[20]]));
+                        last_interaction = now();
+                        &fly_cam[..]
+                    }
+                    _ => {
+                        out[0] = 3;
+                        return len;
+                    }
+                }
+            } else {
+                m
+            };
             // A surface that is not the caller's (`HOLDS`, the request's): refused, whether the op came alone or inside a batch or a flight.
             if let Some(k) = not_theirs(m, unsafe { HOLDS }) {
                 out[0] = not_yours(m[0], k);
@@ -10950,7 +11040,7 @@ fn server(grants: u64) -> ! {
                     }
                     // Any other frame while a flight was up ends it: every phase owes the whole screen.
                     let mut flight_ended = false;
-                    if pre == 0 && clip_k.is_none() && unsafe { (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() } {
+                    if pre == 0 && clip_k.is_none() && fly_alpha.is_none() && unsafe { (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() } {
                         flight_end(width, height, &mut log);
                         flight_ended = true;
                     }
@@ -11112,13 +11202,7 @@ fn server(grants: u64) -> ! {
                         (Some(q), Some(front)) => unsafe {
                             if !REGION_ON {
                                 REGION_ON = true;
-                                // The arena is the front layer from now: every sprite is dropped (the scene draws none while a region is up) and the layer starts empty.
-                                for k in 0..256 {
-                                    SPRITES[k].valid = false;
-                                    SPRITES[k].cap = 0;
-                                }
-                                ARENA_NEXT = 0;
-                                sized::gone();
+                                // The page's layer starts empty. The arena stays the circles' (the page's text has a layer of its own, `PAGE_BUF`): no sprite and no circle's buffer is dropped for a page.
                                 front.fill(0);
                                 FRONT_OLD.k = 0;
                                 FRONT_OLD.n = 0;
@@ -11161,7 +11245,8 @@ fn server(grants: u64) -> ! {
                             unsafe { CUR_DMG = CUR_DMG.union(r) };
                         }
                         (None, _) => {
-                            if clip_k.is_none() && pre == 0 && unsafe { REGION_ON } {
+                            // Not a flight's frame (`FLY`): the page stays up under it, its text layer and its ground kept for the landing.
+                            if clip_k.is_none() && pre == 0 && fly_alpha.is_none() && unsafe { REGION_ON } {
                                 region_off(width, height);
                                 log.s(b"display: region: ended\n");
                                 log.flush();
@@ -11178,14 +11263,30 @@ fn server(grants: u64) -> ! {
                     // What each puck's circle shows of itself this frame (puck.rs `scene_end`: a held WATCH answered when it changes), gathered in the same pass.
                     // Not for the image a flight between two scenes lands on: nothing on the glass stands where it draws until the flight lands, so the pucks keep their sizes and the hits keep the canvas's circles until the landing frame tells them.
                     let landing_image = pre == 2 && unsafe { (*(&raw const FLIGHT)).is_some_and(|f| f.land.is_some()) };
-                    if clip_k.is_none() && !landing_image {
+                    // Nor for a page made ahead of a flight to it (`pre` 1): nothing of it is on the glass yet, which still shows the deck, so the pucks are not told they are hidden and the circles' entries stay as the deck's last scene left them.
+                    if clip_k.is_none() && !landing_image && pre != 1 {
                         puck::scene_start();
                         // Not for a flight's image (`pre` 2), which is drawn whole on the CPU at another camera: the deck's circles stay as its last scene left them.
                         // The pucks' circles the GPU composes this frame (docs/PUCK-LAYERS.md): while it serves the deck, not for the hit map's view (NEON presents it) nor a flight's image (a surface of the CPU's own).
                         let arrows_on = pre != 2 && gpu::arrows() && !hit::view();
+                        // A page open at rest shows no circle of the deck; a flight's frame (`FLY`) shows them all, from their buffers.
+                        let page_rest = unsafe { REGION_ON } && fly_alpha.is_none();
                         if pre != 2 {
-                            sized::scene_start(arrows_on && !unsafe { REGION_ON });
+                            sized::scene_start(arrows_on && !page_rest);
                         }
+                        // A flight's frame: the page's circle in front of the deck's at the flight's fade, the deck's by what it leaves (sized.rs `front`).
+                        let fly_disc = match (fly_alpha, unsafe { *(&raw const FLY) }) {
+                            (Some(a), Some(f)) => {
+                                let mut cam = [0u8; 18];
+                                // WHY the bound: a camera op is 13 to 18 bytes (its turn optional); a flight's frame is always 18.
+                                let n = m.len().min(18);
+                                cam[..n].copy_from_slice(&m[..n]);
+                                let page = fly_entry(&f, &cam, a, width, height);
+                                sized::front(page.map(|p| p.0), (1 << 15) - fly_whole(a));
+                                page.map(|p| p.1)
+                            }
+                            _ => None,
+                        };
                         // The glows are the GPU's with the circles (sized.rs `glow`; owner, 2026-12-13: "glows need worked out on a GPU kernel"): each circle's told here, in the scene's order, and the loop below draws none.
                         let glows_gpu = pre != 2 && sized::glows_on();
                         // A circle's centre on the glass: where the camera puts it, to a 256th of a pixel, while the GPU composes the circles (every one sampled; owner, 2026-12-13: "do implement the subpixel"); else on a whole pixel's centre, so a cached sprite and a fresh drawing line up.
@@ -11231,7 +11332,7 @@ fn server(grants: u64) -> ! {
                                 let mp = icon_mips(art);
                                 let loading = cir.pie != ferros_glow::pie::Shares::DONE;
                                 let key = [ferros_sys::theme::index() as i64, lit as i64 | (cir.pie.key() as i64) << 1, cir.icon as i64 | (art as i64) << 8];
-                                sized::place(i, arrows_on && !unsafe { REGION_ON }, moving, sx, sy, sr, tc, ts, key, |px, w, d, cx, cy, cr| {
+                                sized::place(i, arrows_on && !page_rest, moving, sx, sy, sr, tc, ts, key, |px, w, d, cx, cy, cr| {
                                     // The circle where it lies in its square, its art two pixels past its edge.
                                     let r = cr + 512;
                                     match mp {
@@ -11265,7 +11366,8 @@ fn server(grants: u64) -> ! {
                             sized::scene_end(moving);
                         }
                         puck::scene_end(pre != 2);
-                        let disc = region.map(|q| { let (gx, gy, gr, _) = ground(&q); (gx, gy, gr) });
+                        // The open circle's ground in front of the deck's circles: the region's, or in a flight the page's circle where this frame shows it.
+                        let disc = region.map(|q| { let (gx, gy, gr, _) = ground(&q); (gx, gy, gr) }).or(fly_disc);
                         hit::scene(n, disc);
                     }
                     // Shifted (a pan from the last frame), once for each strip the shift uncovered, clipped to it; else once, whole.
@@ -11281,6 +11383,8 @@ fn server(grants: u64) -> ! {
                         let mut nglow = 0usize;
                         // A whole scene whose circles and glows the GPU composes owes only the ones that changed (`DECK_SEEN`): each one's reach and stamp here as the loop goes, set against the last scene's after it. `glow_kept[n]`: glow n is told there and its box is not owed by the glows' loop.
                         let track = free && clip_k.is_none() && shift.is_none() && pre == 0;
+                        // A flight's frame draws nothing into the canvas, which holds the page's ground for the landing (`FLY`): every circle is the GPU's, from its buffer, and one with none (no room in the arena at any side) is not shown until the flight lands.
+                        let draw_n = if fly_alpha.is_some() { 0 } else { scene_n };
                         // SAFETY: the render thread's alone, as every static of the scene's.
                         let seen = unsafe { &mut *(&raw mut DECK_NOW) };
                         if track {
@@ -11291,7 +11395,7 @@ fn server(grants: u64) -> ! {
                         let th = ferros_sys::theme::current();
                         // Measuring (2026-11-20): each circle's time in this loop by what it was (`SCENE_PART`), the last one's added as the next starts.
                         let (mut t_part, mut part) = (now(), 3usize);
-                        for i in 0..scene_n {
+                        for i in 0..draw_n {
                             unsafe { SCENE_PART[part] += ferros_sys::us_since(t_part) };
                             (t_part, part) = (now(), 3);
                             let cir = unsafe { SCENE[i] };
@@ -11521,7 +11625,11 @@ fn server(grants: u64) -> ! {
                         return len;
                     }
                     // A region: its clean window current, only what the front changed; just made, every phase owes the whole screen once (the background its blocks were known to hold is gone). The pucks under the region stay as the clean window caught them: nothing redraws them between frames while it is up.
-                    let changed = if skip_scene {
+                    let changed = if fly_alpha.is_some() {
+                        // A flight's frame: the whole glass (the camera moved every circle and the page's), and the canvas's own record of what it holds left as it was, since nothing was drawn into it.
+                        unsafe { (PREV_DMG, CUR_DMG) = saved_dmg };
+                        draw::Rect::full(width, height)
+                    } else if skip_scene {
                         front_dmg
                     } else if remade {
                         log.s(b"display: region: clean window made in ");
@@ -11678,155 +11786,40 @@ fn server(grants: u64) -> ! {
                         len = 2;
                     }
                 }
-                // 45 `flight [way u8: 1 opening, 0 closing][the plane image's camera op, 18 bytes][the page image's camera op, 18 bytes]`, then the ops that make a missing image (COMPOSITOR.md "The flight, prerendered"): this header decides what they make (`FLIGHT_PRE`); the batch runner runs them after it. Status 3: no flight here (an app in front, no front layer, no temporal phases, or the page image not on the screen to close from); the map flies the old way.
-                // Form 2, `flight [2][the camera op it starts at, 18 bytes][the camera op it lands at, 18 bytes]` and nothing after (COMPOSITOR.md "The flight on the plane"): a flight between two scenes. The image it starts from is the canvas as it stands, taken only when it holds a whole plane frame at the start camera (`CANVAS_CAM`); the image it lands on is the scene at the landing camera, drawn by the batch runner into `PLANE` with this header's own landing camera op. Status 3 as above, or the canvas not at the start camera.
+                // 45 `flight [way u8: 1 opening, 0 closing][the plane's camera op, 18 bytes][the page's camera op, 18 bytes]`, then the ops that make the page where it is not up (COMPOSITOR.md "The flight, prerendered"): this header decides whether they run (`FLIGHT_PRE` 1: the page's text into its layer and its ground, by the region's path, nothing published), and the batch runner runs them after it. The flight's frames (op 46) are then deck frames with the page as a circle in front (`FLY`), composed on the GPU. Status 3: no flight here (an app in front, no page layer, the GPU not composing the deck's circles, or the page not on the glass to close from); the map draws each frame whole.
+                // Form 2 (`[2]`, a flight between two views of the deck) is always status 3: it was flown from two pictures sampled on the CPU, and the deck's frames are the GPU's, each circle from its own buffer (owner, 2026-12-13); the map draws those frames whole, which is what they now are.
                 Some(45) if m.len() >= 38 => {
-                    // A flight takes the canvas as the screen (its plane image, its samples): the ring's offset undone first.
-                    canvas_home(pixels, width, height, true);
                     let t45 = now();
-                    let (mut plane, mut page) = ([0u8; 18], [0u8; 18]);
-                    plane.copy_from_slice(&m[2..20]);
+                    let mut page = [0u8; 18];
                     page.copy_from_slice(&m[20..38]);
                     let theme = ferros_sys::theme::index() as u8;
                     let scene = unsafe { SCENE_GEN };
-                    if m[1] == 2 {
-                        let (mut from, to) = (plane, page);
-                        from[13] = 0;
-                        // No flight from images while the GPU composes circles from their own buffers (sized.rs): the canvas holds none of them, so an image taken from it would show a deck with no circle on it, and a flight's frames are sampled and presented on the CPU, which the deck's frames are not to be (owner, 2026-12-13). The map then flies by whole frames, each composed on the GPU with the circles sampled from their buffers.
-                        let ok = flight_free() && ten && !sized::any() && unsafe { TEMPORAL && !REGION_ON && CANVAS_CAM == Some(from) };
-                        unsafe {
-                            FLIGHT_PRE = 0;
-                            if ok {
-                                // A flight still on the screen (the map turned it round without a frame between): it ends here, said and its compose-once bits forgotten, and the new one starts from the canvas, which no flight frame wrote.
-                                if (*(&raw const FLIGHT_FRAME)).is_some() {
-                                    flight_end(width, height, &mut log);
-                                }
-                                let made = matches!(*(&raw const FLIGHT), Some(f) if f.land == Some(to) && f.plane == Some(to) && f.theme == theme && f.scene == scene);
-                                FLIGHT = Some(FlightImages { plane: Some(to), page: from, theme, scene, land: Some(to) });
-                                FLIGHT_PRE = if made { 3 } else { 2 };
-                                FLIGHT_T0 = t45;
-                            } else {
-                                out[0] = 3;
-                            }
-                            FLIGHT_US[3] += ferros_sys::us_since(t45);
-                        }
-                        return len;
-                    }
-                    // The plane image's buffer is the display's own (`PLANE`): the flight waits on no app's surface, only on no app being in front.
-                    let surf = flight_free().then_some(());
-                    // As form 2 above: no flight from images while circles are composed from their own buffers.
-                    let ok = surf.is_some() && front_layer(width, height).is_some() && ten && !sized::any() && unsafe { TEMPORAL };
                     unsafe { FLIGHT_PRE = 0 };
-                    match surf {
-                        Some(()) if ok => unsafe {
-                            let mut f = match *(&raw const FLIGHT) {
-                                Some(f) if f.theme == theme && f.scene == scene => f,
-                                _ => FlightImages { plane: None, page, theme, scene, land: None },
-                            };
-                            f.page = page;
-                            // The open circle's flight: its page image is the region's, whatever a flight between two scenes left (`PLANE` still holds a plane image at the camera `plane` names).
-                            f.land = None;
+                    let ok = m[1] != 2 && flight_free() && front_layer(width, height).is_some() && gpu::arrows() && !hit::view();
+                    if ok {
+                        unsafe {
                             let page_up = REGION_ON && CLEAN_KEY.is_some_and(|c| c.1 == page);
                             if m[1] == 1 {
-                                // Opening: the plane image is the canvas as the plane's last frame left it (not while a region holds the canvas); the page image is made by the ops that follow, unless it is already up.
-                                if f.plane != Some(plane) {
-                                    if REGION_ON {
-                                        out[0] = 3;
-                                    } else {
-                                        plane_image(width, height).copy_from_slice(&pixels[..width * height]);
-                                        f.plane = Some(plane);
-                                    }
-                                }
+                                // Opening: the page is made by the ops that follow, unless it is already up.
                                 FLIGHT_PRE = if page_up { 3 } else { 1 };
-                            } else if !page_up {
-                                // Closing from a page that is not on the screen as asked.
-                                out[0] = 3;
-                            } else if f.plane == Some(plane) {
+                            } else if page_up {
                                 FLIGHT_PRE = 3;
                             } else {
-                                f.plane = Some(plane);
-                                FLIGHT_PRE = 2;
+                                // Closing from a page that is not on the glass as asked.
+                                out[0] = 3;
                             }
                             if out[0] == 0 {
-                                FLIGHT = Some(f);
-                            } else {
-                                FLIGHT_PRE = 0;
+                                // A flight still on the glass (the map turned it round without a frame between) goes on as this one: the same page, its layer and its ground as they are.
+                                FLIGHT = Some(FlightImages { plane: None, page, theme, scene, land: None });
                             }
-                        },
-                        _ => out[0] = 3,
+                        }
+                    } else {
+                        out[0] = 3;
                     }
                     unsafe { FLIGHT_US[3] += ferros_sys::us_since(t45) };
                 }
-                // 46 `flight frame [camera op, 18 bytes][α u16]`: one frame of the flight, the camera now and the page image's opacity (65535 whole). Nothing is drawn: the publish samples the two images (`flight_publish_row`). Without both images it does nothing (status 3).
-                // An optional byte 21 of 2 marks a frame of a flight between two scenes (op 45's form 2): the batch runner makes its landing image again first when the scene or the theme moved since it was made, and draws the frame whole the old way from its camera op when it still has no images (status 3 here).
-                Some(46) if m.len() >= 21 => {
-                    canvas_home(pixels, width, height, true);
-                    client_owned = true;
-                    unsafe { CLIENT_DREW = true };
-                    last_interaction = now();
-                    let t46 = now();
-                    let mut cam = [0u8; 18];
-                    cam.copy_from_slice(&m[1..19]);
-                    let alpha = u16::from_le_bytes([m[19], m[20]]);
-                    // The frame's two images: a flight between two scenes samples the canvas (where it starts, still the plane frame it was taken as) and `PLANE` (the scene it lands on); the open circle's flight the region's page and the plane image.
-                    let frame = match unsafe { *(&raw const FLIGHT) } {
-                        Some(FlightImages { plane: Some(to), page: from, land: Some(_), .. }) if flight_free() && unsafe { !REGION_ON && CANVAS_CAM == Some(from) } => Some(FlightFrame { page: flight_map(&cam, &to, width, height), plane: flight_map(&cam, &from, width, height), alpha, plane_px: pixels.as_ptr() as usize, page_px: unsafe { PLANE }, ground: (0, 0, 0, 0) }),
-                        Some(FlightImages { plane: Some(plane), page, land: None, .. }) if flight_free() && unsafe { REGION_ON && CLEAN_KEY.is_some_and(|c| c.1 == page) } => unsafe {
-                            // The clean window's ground, from its region op (`[cx i16][cy i16][r u16][ground]`), and the text's rows from the front layer's kept ops.
-                            let q = (*(&raw const CLEAN_KEY)).map(|c| c.0).unwrap_or([0; 10]);
-                            let i16q = |i: usize| i16::from_le_bytes([q[i], q[i + 1]]) as i64;
-                            let gr = u16::from_le_bytes([q[4], q[5]]) as i64;
-                            let ground = (i16q(0), i16q(2), gr * gr, draw::opaque(u32::from_le_bytes([q[6], q[7], q[8], q[9]]) & 0x00FF_FFFF));
-                            let text_rows = core::slice::from_raw_parts_mut(FLIGHT_TEXT as *mut u32, height);
-                            text_rows.fill(0);
-                            let old = &*(&raw const FRONT_OLD);
-                            for i in 0..old.k {
-                                let r = old.ops()[i].r.clip(width, height);
-                                if r.is_empty() {
-                                    continue;
-                                }
-                                for y in r.y0 as usize..r.y1 as usize {
-                                    let e = text_rows[y];
-                                    let (lo, hi) = if e == 0 { (r.x0 as u32, r.x1 as u32) } else { ((e & 0xFFFF).min(r.x0 as u32), (e >> 16).max(r.x1 as u32)) };
-                                    text_rows[y] = lo | hi << 16;
-                                }
-                            }
-                            Some(FlightFrame { page: flight_map(&cam, &page, width, height), plane: flight_map(&cam, &plane, width, height), alpha, plane_px: PLANE, page_px: 0, ground })
-                        },
-                        _ => None,
-                    };
-                    match frame {
-                        Some(fr) => {
-                            unsafe {
-                                // The first flight frame: the compose-once bits said what the phases held before it (closing, "this phase holds the clean window here", the region's meaning), not the wallpaper alone the flight's skip asks; trusted, the blocks the shrinking page left kept the ground (the owner's "16x16 squares everywhere" zooming out, 2026-11-08). They start again.
-                                if (*(&raw const FLIGHT_FRAME)).is_none() {
-                                    clean_reset();
-                                }
-                                FLIGHT_SEQ += 1;
-                                FLIGHT_FRAME = Some(fr);
-                                PUB_TICKS = [0; 3];
-                                PUB_BLOCKS = [0; 3];
-                            }
-                            pipe.settle(&mut armed, true);
-                            let t_pub = now();
-                            publish_next(pixels, width, height, &tabs, draw::Rect::full(width, height));
-                            ferros_sys::dma_barrier();
-                            let pub_us = ferros_sys::us_since(t_pub);
-                            pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
-                            armed = Some(pipe.arm(win));
-                            frames += 1;
-                            FRAMES.store(frames, Ordering::Relaxed);
-                            unsafe {
-                                FLIGHT_US[0] += 1;
-                                FLIGHT_US[1] += pub_us;
-                                FLIGHT_US[2] = FLIGHT_US[2].max(ferros_sys::us_since(t46));
-                            }
-                            out[1] = 1;
-                            len = 2;
-                        }
-                        _ => out[0] = 3,
-                    }
-                }
+                // 46 with no flight's frame to draw: a flight's frame is taken at the handler's top and drawn as a camera op (`FLY`); what reaches here is the form between two views of the deck (byte 21 of 2), which no flight is flown in any more.
+                Some(46) if m.len() >= 21 => out[0] = 3,
                 Some(21) => {
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
@@ -12556,7 +12549,7 @@ fn server(grants: u64) -> ! {
                                         }
                                     }
                                     let canvas = if unsafe { REGION_ON } {
-                                        draw::under(unsafe { *(ARENA as *const u64).add(y * width + x) }, under_px)
+                                        draw::under(unsafe { *(PAGE_BUF as *const u64).add(y * width + x) }, under_px)
                                     } else if over_up() {
                                         // The deck's overlay (`over_frame`) in front of the canvas, as the deck's kernel reads it.
                                         draw::under(unsafe { *(RING_BUF as *const u64).add(y * width + x) }, under_px)

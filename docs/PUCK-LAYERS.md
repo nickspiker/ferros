@@ -154,6 +154,15 @@ Owner, 2026-12-13: "We maintain at the VERY LEAST two buffers that has the icon 
 - **The glows** (2026-12-13, owner: "glows need worked out on a GPU kernel"; host only, not run on a device). A glow table after the fills (gpu_layout.rs `GLOWS_WORD`, `glow`: 2^8 entries of 16 words), its count in `ONLY_D`'s second word, written with the arrow table from the last scene's glows (sized.rs `glow`, told once a scene in its order, the ones that reach no pixel of the glass left out). The kernels with circles walk it after the circles' walk (gpu_deck.rs `glow`), each glow `under` the accumulator while it is open: draw.rs `glow_log` at the pixel, the same profile (full from the edge to q0, down by the same step every octave of q, none at the reach), the colour at α = peak times it, then the state's multiply as black at α = dark times it. q comes as (D − r)(D + r) in f32 with D the pixel's distance from the centre, so the edge holds to D's last bit at any radius; the log is the special function unit's. The scene draws no glow into the canvas while the GPU composes them, and their boxes are owed as before. A job runs the kernel with circles where a circle or a glow reaches its rect. tools/compose-check: four glows (one with a multiply and a centre on a half pixel, one about a circle off the glass, one with a multiply and no light) under the circles in every run with circles, 16780 reference pixels inside a glow, every word within the tool's allowance, the f32 edge the whole numbers' edge at every pixel. DI 1058 words, DF 1377, peak 54 registers.
 - **Checked**: tools/compose-check runs two such circles among the cases (one to one at 24; shown at 28 from a buffer of 22 turned 0.4 radians), part clear so what lies behind is checked thru them: every word within the tool's allowance (0 and 1 words off by one 8-bit code in the two presents), none written outside. DI 822 words, DF 1141, both peak 54 registers.
 
+### The open page as a circle of the table (2026-12-13; host only, not run on a device)
+
+A flight to or from an open page is deck frames with the page as one more entry of the arrow table, in front of every circle whatever its side (docs/COMPOSITOR.md "The flight on the GPU"). Two things in an entry are new for it:
+
+- `item::PAGE` (bit 3 of the kind word): the buffer is not a square but the page's text layer, a glass wide and high, its rows a glass's width apart; `SIDE` holds the width in its low 16 bits and the height above.
+- `item::WHOLE_AT` (from bit 16 of the kind word): how much of the circle shows, Q15. The kernel scales the coverage by it at every pixel (one multiply and a shift more a hit). Whole for every entry outside a flight. DI 1083 words, DF 1366, peak 54 registers as before.
+
+The circles' buffers keep the arena while a page is up (the page's text has a layer of its own), so none is drawn again when a page closes.
+
 ## The deck's overlay: the drop targets in front of every circle (2026-12-10)
 
 The owner, 2026-12-10: "The about, kill and unstow options are not in front of all the deck items..."

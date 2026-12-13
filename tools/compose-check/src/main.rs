@@ -375,7 +375,7 @@ fn tile_lists() -> bool {
                     let it = &items[k * ITEM_WORDS as usize..];
                     // The kernel's own test (gpu_deck.rs `item`): in the box, and the pixel's centre nearer the circle's than its radius, whole numbers in the circle's units.
                     let (ii, jj, d) = (x - it[e::X0 as usize] as i32, y - it[e::Y0 as usize] as i32, it[e::D as usize] as i32);
-                    let half = it[e::RESAMPLE as usize] >> e::HALF_AT;
+                    let half = it[e::RESAMPLE as usize] >> e::HALF_AT & e::HALF_MASK;
                     let (xx, yy) = ((((2 * ii + 1) as i64) << half) - it[e::CX as usize] as i64, (((2 * jj + 1) as i64) << half) - it[e::CY as usize] as i64);
                     if ii >= 0 && jj >= 0 && ii < d && jj < d && xx * xx + yy * yy < (it[e::R as usize] as i64) * (it[e::R as usize] as i64) {
                         hits += 1;
@@ -449,7 +449,7 @@ fn item_bounds() -> bool {
         let mut w = [0u32; gpu_layout::ITEM_WORDS as usize];
         gpu_layout::item_place(&mut w, cx, cy, r, r, r, r, 1., 0.);
         let g = |k: u32| w[k as usize] as u64;
-        let half = g(e::RESAMPLE) >> e::HALF_AT;
+        let half = g(e::RESAMPLE) >> e::HALF_AT & e::HALF_MASK as u64;
         let (rs, wide, d) = (g(e::R), 2u64 << half, g(e::D));
         // The farthest a pixel's centre of the box lies from the circle's on each axis.
         let far = |c: u64| c.max(((2 * d - 1) << half) - c);
@@ -830,6 +830,8 @@ struct Item {
     fill: Option<ferros_puck::fill::WeekSpiral>,
     /// The display's own buffer (gpu_layout.rs `item::OWN`): canvas pixels, read from the arrow table's base, `own` its pixel 0 as an index from there.
     own: Option<u32>,
+    /// How much of the circle shows (gpu_layout.rs `item::WHOLE_AT`), Q15: whole, or a flight's fade.
+    whole: u32,
 }
 
 impl Item {
@@ -863,6 +865,7 @@ impl Item {
         w[e::SIDE as usize] = self.side as u32;
         w[e::PLANE_LO as usize] = self.plane as u32;
         w[e::PLANE_HI as usize] = (self.plane >> 32) as u32;
+        gpu_layout::item_whole(&mut w, self.whole);
         w
     }
 
@@ -897,21 +900,23 @@ impl Item {
         if i < 0 || j < 0 || i >= d || j >= d {
             return None;
         }
-        let half = g(e::RESAMPLE) >> e::HALF_AT;
+        let half = g(e::RESAMPLE) >> e::HALF_AT & e::HALF_MASK as i64;
         let (xx, yy) = (((2 * i + 1) << half) - g(e::CX), ((2 * j + 1) << half) - g(e::CY));
         let (q, r, wide) = (xx * xx + yy * yy, g(e::R), 2i64 << half);
         assert!(q < 1 << 32, "a pixel's squared distance fits 32 bits");
         if q >= r * r {
             return None;
         }
+        // How much of the circle shows (`item::WHOLE_AT`): the coverage by it, as the kernel's last step.
+        let whole = (w[e::RESAMPLE as usize] >> e::WHOLE_AT) as u64;
         if q <= (r - wide) * (r - wide) {
-            return Some(1 << 15);
+            return Some(whole);
         }
         assert_eq!(g(e::RECIP), (1i64 << 32) / (wide * (2 * r - wide)));
         let t = ((r * r - q) * g(e::RECIP)) as u64 >> 17;
         assert!(t <= 1 << 15);
         let s = ((t * t) >> 15) * (3 * (1 << 15) - 2 * t) >> 15;
-        Some(if smooth { s } else { t })
+        Some((if smooth { s } else { t }) * whole >> 15)
     }
 
     /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart, thru the transform as the GPU's sampler reads it (valhall::tex `linear` or `nearest`, held at the square's side), at the place the kernel's own steps give (the index in whole numbers, a float only for the sampler) and each channel back to 16 bits as the kernel rounds it.
@@ -1387,7 +1392,9 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
         let plane = (0..3).fold(0xFFFFu64 << 48, |acc, c| acc | (rng(s) & 0xFFFF) << (16 * c));
         // One of the display's own: no plane under it (its art is whole where its circle shows; here part clear, so what lies behind is checked thru it), its pixel 0 named from the arrow table's base.
         let own = own.then(|| ((pucks_at - items_at) / 8 + square) as u32);
-        items.push(Item { x0, y0, d, sub, square, side, turn, plane: if own.is_some() { 0 } else { plane }, fill, own });
+        // One in three shows in part, as a circle does in a flight to or from an open page: any Q15 from none to whole.
+        let whole = if rng(s) % 3 == 0 { (rng(s) % ((1 << 15) + 1)) as u32 } else { 1 << 15 };
+        items.push(Item { x0, y0, d, sub, square, side, turn, plane: if own.is_some() { 0 } else { plane }, fill, own, whole });
     };
     let whole = (0, 0, 0);
     add(70, 30, 2, whole, 2, None, None, false, &mut s);
