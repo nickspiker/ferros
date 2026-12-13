@@ -845,12 +845,12 @@ pub const ICON: &str = "icon";
 ///
 /// In the capsule it is the section `icon`, after the code (so the first 64 KiB the stower keeps and the kernel reads the code's header from are untouched), signed with the rest, so a kist's look is its developer's and nothing on the way can swap it. Its fields are vsf's flat image section's, `pixels` (`v'a'`) and `encoding` (`a`, absent for gamma 2), so the icon document tools/app-icons makes ([`icon_document`]) and the capsule carry the same fields. Read from the capsule by its table of contents, as the declaration is ([`icon_of`]); the person's list does not carry it.
 ///
-/// Since 2026-11-24 the section may say what its codes are, `primaries` (`a`, vsf::visual `Primaries`' word): `vsf` for codes that are VSF RGB, kept as they are (Kūaha's, Aemulus's), `srgb` or none for the source's sRGB numbers, which the device converts (owner: "Convert FROM sRGB primaries TO VSF RGB, then assign g2t"; ferros_kept::icon `Source`). Other primaries are refused.
+/// Since 2026-11-24 the section may say what its codes are, `primaries` (`a`, vsf::visual `Primaries`' word): `srgb` for the source's sRGB numbers, which the device converts; `vsf`, or since 2026-12-13 none (owner: untagged is VSF RGB gamma 2, "anything else NEEDS a tag"), for codes that are VSF RGB, kept as they are (Kūaha's, Aemulus's). Until then none meant sRGB (owner: "Convert FROM sRGB primaries TO VSF RGB, then assign g2t"; ferros_kept::icon `Source`). Other primaries are refused.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Icon {
     pub av1: Vec<u8>,
     pub encoding: vsf::visual::Encoding,
-    /// What its codes are, as the section names them (`vsf` or `srgb`); None when it names none.
+    /// What its codes are, as the section names them (`vsf` or `srgb`); None when it names none, which is VSF RGB.
     pub primaries: Option<vsf::visual::Primaries>,
 }
 

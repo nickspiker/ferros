@@ -93,12 +93,14 @@ pub fn set(icons: &mut Vec<(Ht, Hp)>, thing: Ht, icon: Option<Hp>) -> bool {
     }
 }
 
-/// What an icon's codes are, as its capsule's icon section names them (owner, 2026-11-24: "Let's assume they are all source sRGB instead of VSF rgb but keep the g2t curve", then the method: "Convert FROM sRGB primaries TO VSF RGB, then assign g2t", VSF RGB being gamma 2 ([`from_srgb`]'s steps); Kūaha's kept: "I like that one the way it is").
+/// What an icon's codes are, as its capsule's icon section names them.
+/// **Untagged is VSF RGB** (owner, 2026-12-13: "the OS needs to be able to handle the most common colour type there is. VSF RGB g2", "and do so with the tag missing"; "VSF RGB g2 is untagged ... anything else NEEDS a tag so if an icon comes across and it's untagged? it ain't g2t!"): an icon that names no primaries is VSF RGB, kept as it is, as vsf's own image sections have it, and one that names no encoding is gamma 2, taken to `g2t` where its texels are made ([`texels`]). Until then no primaries meant the source's sRGB numbers, which made a plain VSF RGB gamma 2 icon the one thing a device could not show right.
+/// sRGB numbers are converted only when the section says `srgb` (owner, 2026-11-24: "Let's assume they are all source sRGB instead of VSF rgb but keep the g2t curve", then the method: "Convert FROM sRGB primaries TO VSF RGB, then assign g2t", VSF RGB being gamma 2 ([`from_srgb`]'s steps); Kūaha's kept: "I like that one the way it is").
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
-    /// The section names no primaries, or `primaries: srgb`: the codes are the source picture's own sRGB numbers (tools/app-icons' assigned icons of 2026-11-20 are, tagged `g2t` though nothing was converted), converted as the owner said ([`from_srgb`]).
+    /// `primaries: srgb`: the codes are the source picture's own sRGB numbers (tools/app-icons' assigned icons are, and say so since 2026-12-13), converted as the owner said ([`from_srgb`]).
     Srgb,
-    /// `primaries: vsf`: VSF RGB codes, kept as they are (Kūaha's, authored in VSF RGB; Aemulus's, made in VSF RGB gamma 2 from its picture by its own tool, those codes its icon's as they stand: the same steps an sRGB icon takes here).
+    /// No primaries named, or `primaries: vsf`: VSF RGB codes, kept as they are (Kūaha's, authored in VSF RGB; Aemulus's, made in VSF RGB gamma 2 from its picture by its own tool, those codes its icon's as they stand: the same steps an sRGB icon takes here).
     Vsf,
 }
 
@@ -111,11 +113,11 @@ impl Source {
         }
     }
 
-    /// From the `primaries` field: none or `srgb` is the source's sRGB numbers, `vsf` VSF RGB; any other primaries are none an icon carries, refused.
+    /// From the `primaries` field: none or `vsf` is VSF RGB, `srgb` the source's sRGB numbers; any other primaries are none an icon carries, refused.
     pub fn from_primaries(p: Option<&str>) -> Option<Source> {
         match p {
-            None | Some("srgb") => Some(Source::Srgb),
-            Some("vsf") => Some(Source::Vsf),
+            None | Some("vsf") => Some(Source::Vsf),
+            Some("srgb") => Some(Source::Srgb),
             Some(_) => None,
         }
     }
@@ -181,7 +183,7 @@ pub fn decoded(icon: &Hp, rgba: &[u8], source: Source, eagle: i64) -> Option<Vec
 }
 
 /// A decoded icon read back as the display takes it (its RGBA, [`TEXELS`], as `g2t` codes: [`to_g2t`] by what its codes are), only when it is the icon asked for: a value under one `hp` that says it is another is none.
-/// A document that names no primaries (every icon decoded before 2026-11-24) is the source's sRGB numbers, so every icon already in a vault follows the conversion with nothing decoded again.
+/// A document that names no primaries is VSF RGB, as an icon that names none is ([`Source`]); the stower has written every decoded icon's primaries since 2026-11-24, and one decoded before that is decoded again at its kist's next stow.
 pub fn read_decoded(doc: &[u8], want: &Hp) -> Option<Vec<u8>> {
     let s = SectionBuilder::parse_document(decoded_schema(), doc, None).ok()?;
     let first = |name: &str| s.get_fields(name).first().and_then(|f| f.values.first()).cloned();
@@ -189,7 +191,7 @@ pub fn read_decoded(doc: &[u8], want: &Hp) -> Option<Vec<u8>> {
         return None;
     }
     let source = match first("primaries") {
-        None => Source::Srgb,
+        None => Source::Vsf,
         Some(VsfType::a(t)) => Source::from_primaries(Some(t.as_str()))?,
         Some(_) => return None,
     };
@@ -419,13 +421,13 @@ mod tests {
         to_g2t(&mut v, Source::Srgb);
         let c = from_srgb([200, 100, 50]);
         assert_eq!(v, [c[0], c[1], c[2], 255], "alpha untouched");
-        assert_eq!(Source::from_primaries(None), Some(Source::Srgb));
+        assert_eq!(Source::from_primaries(None), Some(Source::Vsf), "untagged is VSF RGB");
         assert_eq!(Source::from_primaries(Some("srgb")), Some(Source::Srgb));
         assert_eq!(Source::from_primaries(Some("vsf")), Some(Source::Vsf));
         assert_eq!(Source::from_primaries(Some("rec2020")), None);
     }
 
-    /// A decoded document from before (no `primaries`) reads as sRGB numbers, converted; one that names `vsf` reads as it is.
+    /// A decoded document that names no primaries reads as it is (VSF RGB), as one that names `vsf` does; one that names `srgb` is converted.
     #[test]
     fn decoded_icons_read_by_what_their_codes_are() {
         let rgba: Vec<u8> = (0..TEXELS).map(|i| (i * 7) as u8).collect();
@@ -433,7 +435,7 @@ mod tests {
         let mut want = rgba.clone();
         to_g2t(&mut want, Source::Srgb);
         assert_ne!(want, rgba);
-        assert_eq!(read_decoded(&old, &hp(3)), Some(want.clone()));
+        assert_eq!(read_decoded(&old, &hp(3)), Some(rgba.clone()));
         assert_eq!(read_decoded(&decoded(&hp(3), &rgba, Source::Srgb, 1).unwrap(), &hp(3)), Some(want));
         assert_eq!(read_decoded(&decoded(&hp(3), &rgba, Source::Vsf, 1).unwrap(), &hp(3)), Some(rgba));
     }

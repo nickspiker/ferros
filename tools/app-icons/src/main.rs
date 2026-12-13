@@ -6,7 +6,9 @@
 //! - The square is the source's art ([`AvatarFrame::Art`]): the box of every pixel at least half opaque, made square about its centre, colour onto black by its opacity; for a picture with no alpha (a photo, Kūaha's lintel) that is the centred square, as a picked avatar.
 //! - **What the codes mean**, chosen per icon (owner, 2026-11-20: "Assign it VSF RGB g2t instead of sRGB when you do the icon VSF generation"):
 //!   - assigned (the default): the codes are VSF RGB `g2t`, so a code c holds atanh(c/256)² of diffuse white: codes above 194 are light above white, up to 3.28 stops at 255. Photon's resize runs in that light, and the icon's codes are the g2t of the resized light, so a picture its own size keeps its codes;
-//!   - `--srgb`: the codes are the picture's profile's, or sRGB's without one, and are converted to VSF RGB by Photon's own avatar conversion (the profile, or sRGB's transfer and vsf's `SRGB2VSF_RGB`), nothing extended; the icon holds the g2t of that light and is tagged `primaries: vsf`, so a device keeps its codes (owner, 2026-12-13);
+//!   - `--srgb`: the codes are the picture's profile's, or sRGB's without one, and are converted to VSF RGB by Photon's own avatar conversion (the profile, or sRGB's transfer and vsf's `SRGB2VSF_RGB`), nothing extended; the icon holds the g2t of that light and names no primaries, VSF RGB being untagged, so a device keeps its codes (owner, 2026-12-13);
+//!   - `--gamma2`, with `--place` or `--srgb`: the icon holds the gamma 2 of the light and names no encoding either: VSF RGB gamma 2, the plain kind, with no tag at all (owner, 2026-12-13: "the OS needs to be able to handle the most common colour type there is. VSF RGB g2", "and do so with the tag missing"); a device takes it to g2t when it makes the icon's texels. Light above gamma 2's top code is cut (a converted sRGB white's green and blue, 1.03 and 1.09 of diffuse white);
+//!   - an assigned icon (the default) says `primaries: srgb`: its codes are its source's sRGB numbers, which a device converts;
 //!   - `--place`: the codes are VSF RGB gamma 2, (c/256)² of white, so the source's white is diffuse white and nothing is above it; the icon holds the g2t of that light;
 //!   - `--assign-inside x,y,...`: assigned inside a polygon of the source's pixels and placed outside it, the two mixed across a feathered edge (Kūaha's lintel, owner 2026-11-20: the cosmos in the doorway assigned, the frame, wall and floor placed, by a mask).
 //! - Photon's encoder writes a value v as the truncation of v x 255; VSF's codes are the value x 256, bucket bottom. So every value goes in as (v + 1/512) x 256/255, and the encoder's codes are VSF's, rounded.
@@ -218,9 +220,9 @@ fn prepare(path: &Path, codes: AvatarCodes, inset: u16) -> Vec<f32> {
 }
 
 /// One icon from its source: Photon's prepared picture with the codes read as the mapping says (module docs), the g2t of its light, Photon's AV1 encoder, vsf's flat image section tagged `g2t`.
-fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset: u16) -> Vec<u8> {
-    // Photon's values are √L (the gamma 2 of the light), so the g2t of the light, tanh(√L), is tanh of the value.
-    let g2t = |codes: AvatarCodes| -> Vec<f32> { prepare(path, codes, inset).into_iter().map(f32::tanh).collect() };
+fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset: u16, gamma2: bool) -> Vec<u8> {
+    // Photon's values are √L (the gamma 2 of the light), so the g2t of the light, tanh(√L), is tanh of the value; a gamma 2 icon (`--gamma2`) holds the value itself.
+    let g2t = |codes: AvatarCodes| -> Vec<f32> { prepare(path, codes, inset).into_iter().map(|v| if gamma2 { v } else { v.tanh() }).collect() };
     let mut px = match mapping {
         Mapping::Assign => g2t(AvatarCodes::G2t),
         Mapping::Place => g2t(AvatarCodes::Gamma2),
@@ -237,12 +239,16 @@ fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset
         *v = (*v + 1. / ((1 << 9) as f32)) * (256. / 255.);
     }
     let av1 = encode_avatar_rgb_f32(&px).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
-    icon_doc(av1, primaries).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())))
+    icon_doc(av1, primaries, gamma2).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())))
 }
 
 /// An icon document: vsf's flat image section (`pixels` the AV1, `encoding` `g2t`) and, when the icon says what its codes are, `primaries` (vsf::visual `Primaries`' word; owner, 2026-11-24: Kūaha's and Aemulus's say `vsf`, kept as they are; an icon naming none is taken as the source's sRGB numbers and converted on the device, ferros_kept::icon `Source`).
-fn icon_doc(av1: Vec<u8>, primaries: Option<Primaries>) -> Result<Vec<u8>, String> {
-    let mut fields = vec![("pixels".to_string(), VsfType::v(b'a', av1)), ("encoding".to_string(), VsfType::a(vsf::Ascii::new(Encoding::Gamma2Tanh.as_str()).map_err(|e| format!("encoding: {e}"))?))];
+fn icon_doc(av1: Vec<u8>, primaries: Option<Primaries>, gamma2: bool) -> Result<Vec<u8>, String> {
+    let mut fields = vec![("pixels".to_string(), VsfType::v(b'a', av1))];
+    // Gamma 2 is VSF RGB's untagged encoding (vsf's rule, ferros_kist `icon_from`): only another is named.
+    if !gamma2 {
+        fields.push(("encoding".to_string(), VsfType::a(vsf::Ascii::new(Encoding::Gamma2Tanh.as_str()).map_err(|e| format!("encoding: {e}"))?)));
+    }
     if let Some(p) = primaries {
         fields.push(("primaries".to_string(), VsfType::a(vsf::Ascii::new(p.as_str()).map_err(|e| format!("primaries: {e}"))?)));
     }
@@ -315,12 +321,14 @@ fn icon_cmd(args: &[String]) {
     let mut mapping = Mapping::Assign;
     let mut primaries = None;
     let mut inset: u16 = 0;
+    let mut gamma2 = false;
     let mut rest: Vec<&String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--place" => mapping = Mapping::Place,
             "--srgb" => mapping = Mapping::Convert,
+            "--gamma2" => gamma2 = true,
             // `--inset N`: the art's square cut by N 1024ths of its side at each edge (Lumis's, 2026-11-24, the owner: "crop 3% off the edges, the border is showing": 31).
             "--inset" => inset = it.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
             "--primaries" => primaries = Some(Primaries::parse(it.next().unwrap_or_else(|| usage())).unwrap_or_else(|e| fail(format!("--primaries: {e}")))),
@@ -329,19 +337,24 @@ fn icon_cmd(args: &[String]) {
         }
     }
     let [src, out] = rest[..] else { usage() };
-    // A converted icon's codes are VSF RGB, and it says so (owner, 2026-12-13: "anything else NEEDS a tag ... We gotta tag that shit man"): a device reads an icon that names no primaries as its source's sRGB numbers and converts it again (ferros_kept::icon `Source`), which would be a second conversion of these.
-    if mapping == Mapping::Convert && primaries.is_none() {
-        primaries = Some(Primaries::Vsf);
+    // What an icon's tags say (owner, 2026-12-13: "VSF RGB g2 is untagged ... anything else NEEDS a tag ... We gotta tag that shit man"): VSF RGB names no primaries and gamma 2 no encoding, so a placed or converted icon made with `--gamma2` carries no tag at all, and a device reads it as what it is (ferros_kept::icon `Source`).
+    // An assigned icon's codes are its source picture's own sRGB numbers, which a device converts (the owner's steps of 2026-11-24): it says `srgb`, where until now it said nothing and a device took nothing to mean that.
+    if matches!(mapping, Mapping::Assign) && primaries.is_none() {
+        primaries = Some(Primaries::Srgb);
     }
-    let doc = make_icon(Path::new(src), &mapping, primaries, inset);
+    // WHY refused: an assigned picture holds light above diffuse white, which gamma 2's top code would cut.
+    if gamma2 && !matches!(mapping, Mapping::Place | Mapping::Convert) {
+        fail("--gamma2 goes with --place or --srgb: an assigned icon holds light above diffuse white, which gamma 2 cannot".to_string());
+    }
+    let doc = make_icon(Path::new(src), &mapping, primaries, inset, gamma2);
     fs::write(out, &doc).unwrap_or_else(|e| fail(format!("{out}: {e}")));
     let how = match mapping {
         Mapping::Assign => "codes as g2t",
         Mapping::Place => "codes as gamma 2, white at diffuse white",
-        Mapping::Convert => "its profile's codes, or sRGB's, converted to VSF RGB; tagged primaries vsf",
+        Mapping::Convert => "its profile's codes, or sRGB's, converted to VSF RGB",
         Mapping::AssignInside(_) => "codes as g2t inside the polygon, as gamma 2 outside",
     };
-    println!("app-icons: {src} -> {out} ({} bytes, {SIZE} x {SIZE} AV1, g2t; {how})", doc.len());
+    println!("app-icons: {src} -> {out} ({} bytes, {SIZE} x {SIZE} AV1, {}, primaries {}; {how})", doc.len(), if gamma2 { "gamma 2 (untagged)" } else { "g2t" }, primaries.map_or("VSF RGB (untagged)", |p| p.as_str()));
 }
 
 fn compare_cmd(args: &[String]) {
@@ -381,7 +394,7 @@ fn tag_cmd(args: &[String]) {
         VsfSource::Icon(a, Encoding::Gamma2Tanh) => a,
         _ => fail(format!("{src}: not a g2t icon")),
     };
-    let tagged = icon_doc(av1, Some(p)).unwrap_or_else(|e| fail(format!("{out}: {e}")));
+    let tagged = icon_doc(av1, Some(p), false).unwrap_or_else(|e| fail(format!("{out}: {e}")));
     fs::write(out, &tagged).unwrap_or_else(|e| fail(format!("{out}: {e}")));
     println!("app-icons: {src} -> {out} (primaries {})", p.as_str());
 }
@@ -485,7 +498,7 @@ fn bundle_cmd(args: &[String]) {
         let doc = match bytes.starts_with("RÅ<".as_bytes()).then(|| read_vsf_source(&bytes)) {
             Some(Ok(VsfSource::Icon(_, Encoding::Gamma2Tanh))) => bytes,
             Some(Ok(VsfSource::Icon(..))) => fail(format!("{}: an icon not tagged g2t (the form before 2026-11-20): make it again with app-icons icon", path.display())),
-            _ => make_icon(&path, &Mapping::Assign, None, 0),
+            _ => make_icon(&path, &Mapping::Assign, Some(Primaries::Srgb), 0, false),
         };
         fs::write(out.join(format!("{}.vsf", name.to_ascii_lowercase())), &doc).unwrap_or_else(|e| fail(format!("{name}: {e}")));
         let codes = decode_icon(&doc, name);
@@ -512,7 +525,7 @@ fn bundle_cmd(args: &[String]) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  app-icons icon <source> <out.vsf> [--srgb | --place | --assign-inside x,y,x,y,...] [--primaries vsf] [--inset N]\n  app-icons tag <icon.vsf> <out.vsf> --primaries vsf\n  app-icons compare <out.vsf> <icon.vsf>...\n  app-icons looks <out.vsf> <name>=<path>[:keep|:gamma2]...\n  app-icons bundle <out dir>");
+    eprintln!("usage:\n  app-icons icon <source> <out.vsf> [--srgb | --place | --assign-inside x,y,x,y,...] [--gamma2] [--primaries vsf|srgb] [--inset N]\n  app-icons tag <icon.vsf> <out.vsf> --primaries vsf\n  app-icons compare <out.vsf> <icon.vsf>...\n  app-icons looks <out.vsf> <name>=<path>[:keep|:gamma2]...\n  app-icons bundle <out dir>");
     process::exit(2);
 }
 
