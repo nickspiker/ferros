@@ -25,6 +25,7 @@
 //! - 7 [developer 32][option 32]: what that kist kept for itself, its own vault domain (`ferros_sys::kist_domain_size`) → [0][bytes u64 LE][values u64 LE], or [1] refused (nobody present, no vault process).
 //! - 5 [capsule 32][1 Stow, 0 Cancel]: the person's answer to the offer on the glass → [0 taken, 1 no such offer waiting on them].
 //! - 6 [capsule 32]: the offer as the page shows it (`offer_reply`) → [0][length u64 LE][flags, bit 0 native][developer 32][version parts u8, each u64 LE][name length, name][developer's name length, name][wants n][per want: right, reason length, reason], or [1] when that capsule is no offer waiting on the person.
+//! - 10 [from u32 LE]: the capsules the person's list names that this device lacks (`State::missing`), from the `from`-th → [how many in all u32 LE][n u8][n capsules, 32 bytes each], as many as fit one reply (124). The map shows each one's circle in the not-loaded look until a job brings it (docs/KISTS.md "The loading pie and the not-loaded look"); read again whenever the status's last word (the deck's generation) moves.
 //! - 9: fetch the system update (docs/FLASHER.md "Updating while locked" (a), "The programs ride with the kernel"): the release from get.ferros.org, then each of ferros's programs the kernel asks for and this board's boot image, each by its BLAKE3, handed to the kernel as they come (`fetch_update`), which checks them all; the page reads the kernel's state (ferros_sys::update::state) → [0 queued, 1 refused: only the system's settings ask]. The doorbell rings as they come and when the kernel's check ends.
 //! - 8 [1 on, 0 off]: developer mode as the map has it (its Developer page there: always on a development build, after the twelve taps on a release build) → a VSF document in the reply form (ferros_kist::offer::developer: `error`, `why`, `on` as the stower has it now). Only a caller holding the Settings capability and not a kist is taken (SYS_CALLER); anyone else is answered `error` true and changes nothing.
 //!
@@ -233,6 +234,10 @@ struct State {
     owed: bool,
     /// Downloads that broke in transit, each kept to go on by range from the same URL (`bring`, `Partial`): as many as broke, each gone once its capsule is fetched again from anywhere.
     partials: Vec<Partial>,
+    /// The capsules the person's list names (as this device shows it) that this device lacks, as the last restore pass found them, less each one restored since (op 10): the kists whose circles are not ready, waiting or arriving (docs/KISTS.md "The loading pie and the not-loaded look").
+    missing: Vec<[u8; 32]>,
+    /// Moved on each time `missing` changes or an icon is put in the icon index ahead of its capsule (`icons_ahead`): the status's last word, at which the map reads op 10 and the icon index again. Compared for change only, so it wraps.
+    deck_gen: u32,
 }
 
 /// A capsule's download that broke in transit from a host that answers byte ranges: what `bring` held when it broke, so the next fetch of the same URL asks only the rest (ferros_kist::fetch `resume_from`).
@@ -362,6 +367,8 @@ fn status(s: &State) -> Vec<u8> {
             r.extend_from_slice(&p.to_le_bytes());
         }
     }
+    // Last, the deck's generation (u32 LE; `State::deck_gen`): the map reads the missing capsules (op 10) and the icon index again whenever it moves. A map from before reads its jobs' trailer and stops.
+    r.extend_from_slice(&s.deck_gen.to_le_bytes());
     r
 }
 
@@ -485,7 +492,7 @@ pub extern "C" fn payload_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     unsafe { ferros_sys::relocate() };
     unsafe { ALLOC.init((&raw const __bss_end) as usize, _input as usize, _input_len as usize) };
     GRANTS.store(grants, Ordering::Relaxed);
-    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, restore_more: false, tried: Vec::new(), update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false, owed: false, partials: Vec::new() }) };
+    unsafe { *STATE.0.get() = Some(State { count: 0, watchers: Vec::new(), dir_state: 0, dir_checked: false, dir: None, dir_gen: 0, dir_wanted: false, restore_wanted: true, restore_more: false, tried: Vec::new(), update_wanted: false, jobs: Vec::new(), probe: Probe::Idle, fleet_quiet: false, owed: false, partials: Vec::new(), missing: Vec::new(), deck_gen: 0 }) };
     ferros_sys::thread_spawn(worker, unsafe { &mut *WORKER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(space_watch, unsafe { &mut *WATCHER_STACK.0.get() }, grants);
     ferros_sys::thread_spawn(offer_watch, unsafe { &mut *OFFER_STACK.0.get() }, grants);
@@ -534,6 +541,21 @@ fn serve(grants: u64) -> ! {
             }
             2 if got >= 2 => {
                 let r = with(|s| directory_reply(s, m[1]));
+                reply(&tok, &r);
+            }
+            10 if got >= 5 => {
+                let from = u32::from_le_bytes([m[1], m[2], m[3], m[4]]) as usize;
+                let r = with(|s| {
+                    let mut r = Vec::with_capacity(4000);
+                    r.extend_from_slice(&(s.missing.len() as u32).to_le_bytes());
+                    // As many as one reply holds after its five bytes: (4000 - 5) / 32 = 124, inside the count's byte.
+                    let page: Vec<&[u8; 32]> = s.missing.iter().skip(from).take((4000 - 5) / 32).collect();
+                    r.push(page.len() as u8);
+                    for c in page {
+                        r.extend_from_slice(c);
+                    }
+                    r
+                });
                 reply(&tok, &r);
             }
             3 if got >= 33 => {
@@ -1256,6 +1278,17 @@ fn restore_pass(grants: u64, fresh: bool) {
     name_icons(grants, &have);
     icons_ahead(grants, &list, &have);
     let missing = ferros_space_missing(&list, &have);
+    // What the map shows as not ready (op 10): told when it changed.
+    if with(|s| {
+        let changed = s.missing != missing;
+        if changed {
+            s.missing = missing.clone();
+            s.deck_gen = s.deck_gen.wrapping_add(1);
+        }
+        changed
+    }) {
+        ring();
+    }
     if missing.is_empty() {
         return;
     }
@@ -1404,6 +1437,11 @@ fn restored(grants: u64, i: usize, job: &Job, k: &ferros_kist::Kist, taken: &Tak
         copy_changed(grants);
     }
     index_icon_read(grants, icon.as_ref().map(|(hp, icon)| (&job.capsule, hp, icon)), &k.developer, &k.option);
+    // Here now: out of what the map shows as not ready (the job's own end rings the doorbell).
+    with(|s| {
+        s.missing.retain(|c| *c != job.capsule);
+        s.deck_gen = s.deck_gen.wrapping_add(1);
+    });
     let ms = (now() - began) * 1000 / freq();
     keep(&alloc::format!("kists: restored {} from {from}, checked and kept, in A#{ms} ms", k.name));
     Ok(())
@@ -2021,7 +2059,9 @@ fn icons_ahead(grants: u64, list: &ferros_kist::Kists, have: &[[u8; 32]]) {
             };
         if decoded && index_set(grants, k.thing(), Some(hp)) {
             brought += 1;
-            // The map reads the index again at the doorbell: the circle has its icon now.
+            // The map reads the index again when the deck's generation moves: the circle has its icon now.
+            // WHY wrapping: a generation is compared for change only, and a wrap after 2^32 changes is a change like any other.
+            with(|s| s.deck_gen = s.deck_gen.wrapping_add(1));
             ring();
         }
     }

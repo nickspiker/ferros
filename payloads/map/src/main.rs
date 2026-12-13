@@ -3693,7 +3693,7 @@ impl Map {
     }
 
     /// The circles' states to the display (op 57): every circle's after a fresh scene (`all`), else only those changed since last sent. Whether any was sent.
-    /// Circle `i`'s loading pie (docs/KISTS.md "The loading pie"): the stower's job under way that brings its kist, found by the thing the stower names, else by the capsule (the person's list names it for a restore; the directory's row names its developer and option for a stow or an update), its shares (`stower::pie`); `Shares::DONE` (its own icon) when none is.
+    /// Circle `i`'s loading pie (docs/KISTS.md "The loading pie and the not-loaded look"): the stower's job under way that brings its kist, found by the thing the stower names, else by the capsule (the person's list names it for a restore; the directory's row names its developer and option for a stow or an update), its shares (`stower::pie`); with no such job, every share 0 (the not-loaded look, no pie) for a kist whose capsule is not on this device, and `Shares::DONE` (its own icon) for one that is.
     /// A stow of a kist not yet in the person's list has no circle to show it on: its pie waits for one (KISTS.md, open).
     fn pie_of(&self, i: usize) -> ferros_glow::pie::Shares {
         let Some(k) = self.kist(i) else { return ferros_glow::pie::Shares::DONE };
@@ -3710,7 +3710,39 @@ impl Map {
             None => j.capsule == k.capsule || self.stower.dir.iter().any(|e| e.capsule == j.capsule && ferros_thing::kist(&e.developer, &e.option) == t),
         };
         // The latest job that brings it, alone: one that ended (done) is the circle's own icon, never an older job's pie behind it (a restore that failed, then one that landed).
-        self.stower.jobs.iter().rev().find(|j| brings(j)).and_then(stower::pie).unwrap_or(ferros_glow::pie::Shares::DONE)
+        if let Some(p) = self.stower.jobs.iter().rev().find(|j| brings(j)).and_then(stower::pie) {
+            return p;
+        }
+        // Waiting is not loading (owner, 2026-12-12): a kist the person's list names whose capsule is not on this device (the stower's op 10), with no job bringing it, shows the not-loaded look and no pie, which is every share at 0 (display op 87); a pie appears only once a job moves a share.
+        if self.stower.missing.contains(&k.capsule) {
+            return ferros_glow::pie::Shares::default();
+        }
+        ferros_glow::pie::Shares::DONE
+    }
+
+    /// The stower's icon index read again (its deck generation moved: an icon came ahead of its capsule, docs/KISTS.md "Icons ahead of capsules"): each kist circle's icon as the index has it now, and the scene sent again when any changed, so a circle that was slate shows its icon, in the not-loaded look while its capsule is still to come (`pie_of`).
+    fn refresh_icons(&mut self) {
+        let icons = read_icons(self.grants);
+        if icons == self.icons {
+            return;
+        }
+        self.icons = icons;
+        let mut changed = false;
+        for c in self.deck.circles.iter_mut() {
+            let (CircleId::Kist(t) | CircleId::Puck(t)) = c.id else { continue };
+            let icon = self.icons.iter().find(|(x, _)| *x == t).map(|(_, h)| *h);
+            if c.icon != icon {
+                c.icon = icon;
+                changed = true;
+            }
+        }
+        if changed {
+            self.send_scene();
+            // Drawn now unless an app is in front, as the pies are.
+            if !self.app_front {
+                self.draw();
+            }
+        }
     }
 
     /// Each circle's loading pie to the display (op 87: `[87][count] [index][blue u16][green u16][red u16]…`), only those that moved unless `all`; true when any was sent (a frame then shows it).
@@ -9037,6 +9069,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut fleet_shown = 0u64;
     // The stower's copy last taken, the finished jobs in it (a kist stowed or unstowed: the circles follow), and whether the Deck page showed at the last pass (opening it reads the directory again).
     let (mut stower_seen, mut stower_done, mut kists_shown) = (0u32, 0u64, false);
+    // The stower's deck generation the icon index was last read at (`refresh_icons`).
+    let mut stower_deck = 0u32;
     // The sizer's answer last taken (stower.rs `size_take`).
     let mut size_seen = 0u32;
     // The Device page's worker's count last taken (device.rs `done`).
@@ -9324,7 +9358,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if let Some((seq, s)) = stower::take(stower_seen) {
             stower_seen = seq;
             let done = s.finished();
+            let deck_gen = s.deck_gen;
             map.stower = s;
+            // The stower's deck generation moved: an icon may have come ahead of its capsule, so the index is read again (the missing capsules came with the copy, for the pies below).
+            if deck_gen != stower_deck {
+                stower_deck = deck_gen;
+                map.refresh_icons();
+            }
             // Each loading circle's pie as its stages move (docs/KISTS.md "The loading pie"), drawn with a frame of its own unless an app is in front.
             if map.send_pies(false) && !map.app_front {
                 map.draw();

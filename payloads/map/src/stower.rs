@@ -89,6 +89,10 @@ pub struct Stower {
     pub jobs: Vec<Job>,
     /// The offer waiting on the person, if one is.
     pub offer: Option<Offer>,
+    /// The stower's deck generation (op 0's last word, after the jobs' trailer): the missing capsules and the icon index are read again whenever it moves. 0 from a stower that sends none.
+    pub deck_gen: u32,
+    /// The capsules the person's list names that this device lacks (the stower's op 10): each one's circle is not ready, in the not-loaded look until a job brings it (docs/KISTS.md "The loading pie and the not-loaded look"). Empty from a stower without the op.
+    pub missing: Vec<[u8; 32]>,
 }
 
 impl Stower {
@@ -206,6 +210,7 @@ fn read_status(b: &[u8], into: &mut Stower) -> bool {
     }
     p += 4;
     // Then per job its thing and its stages (docs/KISTS.md "The loading pie": [kind hi 32][thing ht 32][blue u16][green u16][red u16], Q15); a stower from before sends none, and the map works the stages out itself (`pie`).
+    let mut trailers = 0;
     for j in into.jobs.iter_mut() {
         // WHY: the bytes are the stower's; a record cut short ends the trailer, and a share past whole is refused (`Shares::read`).
         if p + 70 > b.len() {
@@ -215,8 +220,41 @@ fn read_status(b: &[u8], into: &mut Stower) -> bool {
         j.thing = (b[p + 32..p + 64].iter().any(|&x| x != 0)).then_some((hi, ht));
         j.shares = ferros_glow::pie::Shares::read(b[p + 64..p + 70].try_into().unwrap());
         p += 70;
+        trailers += 1;
+    }
+    // Last, the deck's generation, after every job's trailer (a stower from before sends none: it stays as it was).
+    // WHY: the bytes are the stower's; the word is read only where it lies, after a trailer for every job, with four bytes there.
+    if trailers == into.jobs.len() && p + 4 <= b.len() {
+        into.deck_gen = u32::from_le_bytes(b[p..p + 4].try_into().unwrap());
     }
     true
+}
+
+/// The capsules the person's list names that this device lacks, op 10 a reply at a time from the first. None when the stower does not answer it (one from before, or gone).
+fn read_missing(svc: u64) -> Option<Vec<[u8; 32]>> {
+    let mut all = Vec::new();
+    let mut out = [0u8; 4096];
+    loop {
+        let mut m = [10u8, 0, 0, 0, 0];
+        m[1..].copy_from_slice(&(all.len() as u32).to_le_bytes());
+        let n = ferros_sys::call_live(svc, &m, &mut out);
+        if n == ERR || n < 5 {
+            return None;
+        }
+        let total = u32::from_le_bytes(out[..4].try_into().unwrap()) as usize;
+        let count = out[4] as usize;
+        // WHY: the bytes are the stower's; a count past what the reply holds is no list.
+        if 5 + count * 32 > (n as usize).min(out.len()) {
+            return None;
+        }
+        for c in out[5..5 + count * 32].chunks_exact(32) {
+            all.push(c.try_into().unwrap());
+        }
+        // WHY the test on the count: a reply that brings none while more are owed (the list shrank between two replies) would be asked for ever.
+        if all.len() >= total || count == 0 {
+            return Some(all);
+        }
+    }
 }
 
 /// The directory's rows, op 2 a reply at a time from the first.
@@ -338,6 +376,8 @@ pub extern "C" fn watch(grants: u64) -> ! {
     let mut snap = Stower::default();
     // The directory generation the rows were last read at.
     let mut rows_gen: Option<u32> = None;
+    // The deck generation the missing capsules were last read at.
+    let mut missing_gen: Option<u32> = None;
     let mut out = [0u8; 4096];
     // Whether developer mode was said to the stower serving now: said at the first answer after it was not serving, since a stower that started (again) holds none.
     let mut told = false;
@@ -369,6 +409,13 @@ pub extern "C" fn watch(grants: u64) -> ! {
             if let Some(rows) = read_directory(svc) {
                 snap.dir = rows;
                 rows_gen = Some(snap.dir_gen);
+            }
+        }
+        // The missing capsules read again when the deck's generation moved (a restore pass found another set, a restore landed), at the first answer, or when the last read of them failed.
+        if missing_gen != Some(snap.deck_gen) {
+            if let Some(missing) = read_missing(svc) {
+                snap.missing = missing;
+                missing_gen = Some(snap.deck_gen);
             }
         }
         // An offer to stow that has reached the person (checked, waiting on their answer): what it is read once, when it comes; gone from the page as soon as it is answered or ended.
