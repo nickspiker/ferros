@@ -6,6 +6,7 @@
 //! - The square is the source's art ([`AvatarFrame::Art`]): the box of every pixel at least half opaque, made square about its centre, colour onto black by its opacity; for a picture with no alpha (a photo, Kūaha's lintel) that is the centred square, as a picked avatar.
 //! - **What the codes mean**, chosen per icon (owner, 2026-11-20: "Assign it VSF RGB g2t instead of sRGB when you do the icon VSF generation"):
 //!   - assigned (the default): the codes are VSF RGB `g2t`, so a code c holds atanh(c/256)² of diffuse white: codes above 194 are light above white, up to 3.28 stops at 255. Photon's resize runs in that light, and the icon's codes are the g2t of the resized light, so a picture its own size keeps its codes;
+//!   - `--srgb`: the codes are the picture's profile's, or sRGB's without one, and are converted to VSF RGB by Photon's own avatar conversion (the profile, or sRGB's transfer and vsf's `SRGB2VSF_RGB`), nothing extended; the icon holds the g2t of that light and is tagged `primaries: vsf`, so a device keeps its codes (owner, 2026-12-13);
 //!   - `--place`: the codes are VSF RGB gamma 2, (c/256)² of white, so the source's white is diffuse white and nothing is above it; the icon holds the g2t of that light;
 //!   - `--assign-inside x,y,...`: assigned inside a polygon of the source's pixels and placed outside it, the two mixed across a feathered edge (Kūaha's lintel, owner 2026-11-20: the cosmos in the doorway assigned, the frame, wall and floor placed, by a mask).
 //! - Photon's encoder writes a value v as the truncation of v x 255; VSF's codes are the value x 256, bucket bottom. So every value goes in as (v + 1/512) x 256/255, and the encoder's codes are VSF's, rounded.
@@ -16,7 +17,7 @@
 //! - Beside it `<name>.vsf` per app (its icon) and `sheet.vsf`, the colours over the greys on black as one VSF visual (8-bit `g2t` plane) Opsin opens.
 //!
 //! Usage:
-//! - `app-icons icon <source> <out.vsf> [--place | --assign-inside x,y,x,y,...] [--inset N]`: one icon (JPEG, PNG, WebP, TIFF; or a 256 x 256 VSF picture of codes such as Opsin's orb, which enters at the stage Photon's resize leaves, its codes read as the icon's are).
+//! - `app-icons icon <source> <out.vsf> [--srgb | --place | --assign-inside x,y,x,y,...] [--inset N]`: one icon (JPEG, PNG, WebP, TIFF; or a 256 x 256 VSF picture of codes such as Opsin's orb, which enters at the stage Photon's resize leaves, its codes read as the icon's are).
 //! - `app-icons compare <out.vsf> <icon.vsf>...`: the icons side by side, each cut to its circle on black, as one VSF visual (8-bit `g2t`) for Opsin.
 //! - `app-icons bundle <out dir>`: every app's icon and the bundle.
 use photon_messenger::ui::avatar::{decode_avatar, encode_avatar_rgb_f32, image_to_avatar_rgb_f32_framed, AvatarCodes, AvatarFrame, AVATAR_SIZE};
@@ -55,6 +56,8 @@ enum Mapping {
     Assign,
     /// VSF RGB gamma 2.
     Place,
+    /// Its profile's, or sRGB's without one: converted to VSF RGB (`--srgb`).
+    Convert,
     /// Assigned inside a polygon of the source's pixels, placed outside it, with a feathered edge between ([`assign_mask`]).
     AssignInside(Vec<(f32, f32)>),
 }
@@ -221,6 +224,8 @@ fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset
     let mut px = match mapping {
         Mapping::Assign => g2t(AvatarCodes::G2t),
         Mapping::Place => g2t(AvatarCodes::Gamma2),
+        // Photon's own conversion, the one a picked avatar takes: the picture's ICC profile, or sRGB's transfer and vsf's `SRGB2VSF_RGB` without one, then its resize in that light. Nothing is extended and nothing clipped: sRGB's white is D65, (0.91, 1.03, 1.09) of diffuse white in VSF RGB, which `g2t` holds and gamma 2's top code would not.
+        Mapping::Convert => g2t(AvatarCodes::Profile),
         Mapping::AssignInside(poly) => {
             // The mask's share of the assigned picture, the rest of the placed one.
             let (a, p, mask) = (g2t(AvatarCodes::G2t), g2t(AvatarCodes::Gamma2), assign_mask(path, poly));
@@ -315,6 +320,7 @@ fn icon_cmd(args: &[String]) {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--place" => mapping = Mapping::Place,
+            "--srgb" => mapping = Mapping::Convert,
             // `--inset N`: the art's square cut by N 1024ths of its side at each edge (Lumis's, 2026-11-24, the owner: "crop 3% off the edges, the border is showing": 31).
             "--inset" => inset = it.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
             "--primaries" => primaries = Some(Primaries::parse(it.next().unwrap_or_else(|| usage())).unwrap_or_else(|e| fail(format!("--primaries: {e}")))),
@@ -323,11 +329,16 @@ fn icon_cmd(args: &[String]) {
         }
     }
     let [src, out] = rest[..] else { usage() };
+    // A converted icon's codes are VSF RGB, and it says so (owner, 2026-12-13: "anything else NEEDS a tag ... We gotta tag that shit man"): a device reads an icon that names no primaries as its source's sRGB numbers and converts it again (ferros_kept::icon `Source`), which would be a second conversion of these.
+    if mapping == Mapping::Convert && primaries.is_none() {
+        primaries = Some(Primaries::Vsf);
+    }
     let doc = make_icon(Path::new(src), &mapping, primaries, inset);
     fs::write(out, &doc).unwrap_or_else(|e| fail(format!("{out}: {e}")));
     let how = match mapping {
         Mapping::Assign => "codes as g2t",
         Mapping::Place => "codes as gamma 2, white at diffuse white",
+        Mapping::Convert => "its profile's codes, or sRGB's, converted to VSF RGB; tagged primaries vsf",
         Mapping::AssignInside(_) => "codes as g2t inside the polygon, as gamma 2 outside",
     };
     println!("app-icons: {src} -> {out} ({} bytes, {SIZE} x {SIZE} AV1, g2t; {how})", doc.len());
@@ -501,7 +512,7 @@ fn bundle_cmd(args: &[String]) {
 }
 
 fn usage() -> ! {
-    eprintln!("usage:\n  app-icons icon <source> <out.vsf> [--place | --assign-inside x,y,x,y,...] [--primaries vsf] [--inset N]\n  app-icons tag <icon.vsf> <out.vsf> --primaries vsf\n  app-icons compare <out.vsf> <icon.vsf>...\n  app-icons looks <out.vsf> <name>=<path>[:keep|:gamma2]...\n  app-icons bundle <out dir>");
+    eprintln!("usage:\n  app-icons icon <source> <out.vsf> [--srgb | --place | --assign-inside x,y,x,y,...] [--primaries vsf] [--inset N]\n  app-icons tag <icon.vsf> <out.vsf> --primaries vsf\n  app-icons compare <out.vsf> <icon.vsf>...\n  app-icons looks <out.vsf> <name>=<path>[:keep|:gamma2]...\n  app-icons bundle <out dir>");
     process::exit(2);
 }
 
