@@ -1092,7 +1092,7 @@ struct Circle {
     /// Its state (op 57, `ferros_glow::Glow` as its byte; 0 none, the theme's glow by `ring` as ever) and the count of things waiting on the person that widens a for-you glow.
     glow: u8,
     count: u16,
-    /// Its loading pie (op 87, ferros_glow::pie): the three stages' shares, `Shares::DONE` while it is not loading (all three whole is the icon itself).
+    /// Its loading pie (op 87, ferros_glow::pie): the three stages' shares, `Shares::DONE` while it is ready (all three whole is the icon itself); all three 0 is the not-loaded look with no pie (ferros_glow::look).
     pie: ferros_glow::pie::Shares,
 }
 const NO_CIRCLE: Circle = Circle { x: 0, y: 0, r: 0, ring: 0, lit: 0, icon: 0, c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
@@ -2771,7 +2771,7 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             Some(draw::Rect { x0: x as i32, y0: y as i32, x1: (x + w.max(1)) as i32, y1: (y + h.max(1)) as i32 })
         }
         // 77 `icon [cx i16][cy i16][r u16][scene index u8]`, optionally `[glow u8][count u16][blue u16][green u16][red u16]`: scene circle i's own picture, upright, in a circle of radius r at (cx, cy) on the page (owner, 2026-11-18: "icons in the settings/deck page ... Just names is bland"): its bundle icon, the ferros mark, a puck's square as it is now (its name's plane until it has one), else the theme's fill.
-        // The longer form (2026-11-24, the Deck page made legible) carries the circle's state as op 57 says it and its loading pie as op 87 says it, so the page's bytes change when they do (the front layer draws again only ops whose bytes changed), and its state glow is drawn round it as on the deck, reaching a quarter of its radius (`PAGE_GLOW`) so it reads at a row's size. Index G#FF in that form is a thing with no circle yet (a kist being stowed from the pandok): its pie on grey, or a plain disc.
+        // The longer form (2026-11-24, the Deck page made legible) carries the circle's state as op 57 says it and its loading pie as op 87 says it, so the page's bytes change when they do (the front layer draws again only ops whose bytes changed), and its state glow is drawn round it as on the deck, reaching a quarter of its radius (`PAGE_GLOW`) so it reads at a row's size. Index G#FF in that form is a thing with no circle yet (a kist being stowed from the pandok): its pie on the slate's not-loaded look, or a plain disc.
         Some(77) if m.len() >= 8 => {
             let (x, y, r, i) = (i16le(1), i16le(3), u16le(5), m[7] as usize);
             let long = m.len() >= 17;
@@ -10100,6 +10100,8 @@ fn server(grants: u64) -> ! {
     unsafe { LUT_FOR = bright };
     // The display's own bake, the identity (bake.rs): working values to g2t codes, set before anything is drawn (the icons below are converted as they are built), and never again.
     bake::set_identity();
+    // The not-loaded look's curves (draw.rs `look`), before any circle is drawn.
+    draw::look_init();
     bake_consts();
     let tabs = bake::now().odt;
     // The present stage (present.rs): the canvas's g2t codes to the panel's codes, the roll-off for this white, the ODT, the power law; set before anything is presented, and again at each change of the brightness, the white preference or the room's light.
@@ -10845,7 +10847,7 @@ fn server(grants: u64) -> ! {
                         c.count = u16::from_le_bytes([m[at + 2], m[at + 3]]);
                     }
                 }
-                // 87 `loading [count u8] then per circle [scene index u8][blue u16][green u16][red u16]`: each circle's loading pie (ferros_glow::pie, docs/KISTS.md "The loading pie"), its stages' shares in Q15 (whole 1 << 15); all three whole ends it (the circle's own icon again).
+                // 87 `loading [count u8] then per circle [scene index u8][blue u16][green u16][red u16]`: each circle's loading pie (ferros_glow::pie, docs/KISTS.md "The loading pie"), its stages' shares in Q15 (whole 1 << 15); all three whole ends it (the circle's own icon again). Where a channel's sweep has not passed, the circle shows its not-loaded look (ferros_glow::look, owner 2026-12-12: the icon with no colour, half and half with a grey two stops under white), so all three 0 is that look with no pie: a kist known but not on this device, nothing arriving. The bytes are as they were; only what lies under the unswept part changed (black until then).
                 // A fresh scene (op 13) starts every circle not loading.
                 // The system's alone (the map), so in `names_surface`: a kist's would paint over another kist's circle.
                 // → [0], or [1] refused: not the system's, a record short, past the scene or a share past whole (queued, so its caller is answered 0 before it runs).
@@ -11266,7 +11268,7 @@ fn server(grants: u64) -> ! {
                                     let c = ((d as i64 / 2) << 8) | 128;
                                     // The fill only where there is no art: under an icon it showed as a dark rim along the edge.
                                     match mp {
-                                        // Loading: its icon (or the grey, for a puck or an icon not held) under its three sweeps.
+                                        // Not ready: its icon (or the slate, for a circle with no art) in its not-loaded look, its three sweeps bringing the colour in.
                                         _ if loading => {
                                             draw::pie(px, d, d, c, c, ri, tc, ts, mp, cir.pie);
                                         }

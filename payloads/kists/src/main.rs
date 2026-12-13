@@ -1154,6 +1154,9 @@ fn stow(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     list.kists[k].stowed = at;
     list.kists[k].version = Some(version);
     list.kists[k].channel = channel;
+    // Its icon's identity, from the capsule now in the vault, named in the list with the rest (icons ahead of capsules): the person's other devices ask for the icon by it before they have the capsule.
+    let icon = capsule_icon(grants, &e.capsule);
+    list.kists[k].icon = icon.as_ref().map(|(hp, _)| *hp);
     if !ferros_kist::store::write(list_cap, &list, at) {
         drop_capsule(grants, &e.capsule);
         return Err(WHY_VAULT);
@@ -1161,7 +1164,7 @@ fn stow(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     red(i, 2);
     copy_changed(grants);
     unhide(grants, &e.developer, &e.option);
-    index_icon(grants, Some(&e.capsule), &e.developer, &e.option);
+    index_icon_read(grants, icon.as_ref().map(|(hp, icon)| (&e.capsule, hp, icon)), &e.developer, &e.option);
     // An update: the version it replaced is named by no kist of the person's any more.
     if let Some(o) = old.filter(|o| *o != e.capsule && list.by_capsule(o).is_none()) {
         drop_capsule(grants, &o);
@@ -1249,6 +1252,9 @@ fn restore_pass(grants: u64, fresh: bool) {
     let Some(list) = ferros_kist::store::read_here(cap(grants, S_KISTS)) else { return };
     icon_pass(grants, &list);
     let Some(have) = capsules_here(grants) else { return };
+    // The icons this device can name for the person's other devices, then the icons it lacks asked of them, before any capsule is queued (icons ahead of capsules, owner 2026-12-12).
+    name_icons(grants, &have);
+    icons_ahead(grants, &list, &have);
     let missing = ferros_space_missing(&list, &have);
     if missing.is_empty() {
         return;
@@ -1360,13 +1366,15 @@ fn restore(grants: u64, i: usize, job: &Job) -> Result<(), u8> {
     Err(why)
 }
 
-/// A restored capsule kept: its developer's bundle pinned when the person's list had no pin for them yet (a list from before pins, or one whose pin has not arrived from the space), its channel set from its own declaration (the space does not carry it: every device reads it from the capsule), its icon indexed, and the line that says where it came from and how long it took.
+/// A restored capsule kept: its developer's bundle pinned when the person's list had no pin for them yet (a list from before pins, or one whose pin has not arrived from the space), its channel set from its own declaration (the space does not carry it: every device reads it from the capsule), its icon indexed and its identity named in the list where it was not, and the line that says where it came from and how long it took.
 #[allow(clippy::too_many_arguments)]
 fn restored(grants: u64, i: usize, job: &Job, k: &ferros_kist::Kist, taken: &Taken, admitted: &ferros_kist::capsule::Admitted, from: &str, began: u64) -> Result<(), u8> {
     stage(i, STAGE_STORING, job.total, job.total);
     let list_cap = cap(grants, S_KISTS);
     // `bring` refused a channel that does not read, so this reads.
     let channel = ferros_kist::channel_of(&taken.first).expect("bring checks the channel reads");
+    let icon = capsule_icon(grants, &job.capsule);
+    let mut named = false;
     if let Some(mut list) = ferros_kist::store::read(list_cap) {
         let at = ferros_detail::eagle_now();
         // Its channel where the list names this capsule (an update on another device came thru the space without it).
@@ -1375,8 +1383,14 @@ fn restored(grants: u64, i: usize, job: &Job, k: &ferros_kist::Kist, taken: &Tak
             e.channel = channel;
             moved = true;
         }
+        // Its icon's identity where the list names this capsule with another or none (an entry a device from before wrote): the capsule's own, now that it is here and checked.
+        let hp = icon.as_ref().map(|(hp, _)| *hp);
+        for e in list.kists.iter_mut().filter(|e| e.capsule == job.capsule && e.icon != hp) {
+            e.icon = hp;
+            named = true;
+        }
         match pin(i, &mut list, &k.developer, admitted, at) {
-            Ok(pinned) if (pinned || moved) && !ferros_kist::store::write(list_cap, &list, at) => return Err(WHY_VAULT),
+            Ok(pinned) if (pinned || moved || named) && !ferros_kist::store::write(list_cap, &list, at) => return Err(WHY_VAULT),
             Ok(_) => {}
             Err(w) => {
                 drop_capsule(grants, &job.capsule);
@@ -1385,7 +1399,11 @@ fn restored(grants: u64, i: usize, job: &Job, k: &ferros_kist::Kist, taken: &Tak
         }
     }
     red(i, 2);
-    index_icon(grants, Some(&job.capsule), &k.developer, &k.option);
+    // The icon's identity is the person's list's now: the identity service told, so their other devices have it.
+    if named {
+        copy_changed(grants);
+    }
+    index_icon_read(grants, icon.as_ref().map(|(hp, icon)| (&job.capsule, hp, icon)), &k.developer, &k.option);
     let ms = (now() - began) * 1000 / freq();
     keep(&alloc::format!("kists: restored {} from {from}, checked and kept, in A#{ms} ms", k.name));
     Ok(())
@@ -1781,13 +1799,16 @@ fn offer_answer(grants: u64, i: usize, job: &Job, stow: bool) -> Result<(u8, u8)
     list.kists[k].stowed = at;
     list.kists[k].version = Some(o.version.clone());
     list.kists[k].channel = o.channel;
+    // Its icon's identity, from the capsule in the vault, named in the list with the rest (as `stow`).
+    let icon = capsule_icon(grants, &job.capsule);
+    list.kists[k].icon = icon.as_ref().map(|(hp, _)| *hp);
     if !ferros_kist::store::write(list_cap, &list, at) {
         return Err(WHY_VAULT);
     }
     red(i, 2);
     copy_changed(grants);
     unhide(grants, &job.developer, &job.option);
-    index_icon(grants, Some(&job.capsule), &job.developer, &job.option);
+    index_icon_read(grants, icon.as_ref().map(|(hp, icon)| (&job.capsule, hp, icon)), &job.developer, &job.option);
     if let Some(old) = old.filter(|c| *c != job.capsule && list.by_capsule(c).is_none()) {
         drop_capsule(grants, &old);
     }
@@ -1872,12 +1893,7 @@ fn drop_capsule(grants: u64, capsule: &[u8; 32]) {
 /// The icon a stowed kist's capsule carries, by its content identity (`hp`: ferros_kist `icon_section_hp`), put in the icon index (`kists.icons`, ferros_kept::icon), device data the map reads each circle's icon from; None for a kist whose capsule carries none, or once it is unstowed here. Only the section is read from the vault: the header's first bytes for where it lies, then its own bytes.
 /// The kists here with no entry in the icon index (stowed before it existed, 2026-11-20, or while a stow's index write failed): each one's icon put in it, from the capsule already here. Run with each restore pass, which follows the identity service's doorbell: the stower's own start is too early, the person's list reading as no kists until their key is held (the Pro, 2026-11-20, b1063: "the icon pass at the start: A#0 kists").
 fn icon_pass(grants: u64, list: &ferros_kist::Kists) {
-    let mut b = alloc::vec![0u8; 1 << 16];
-    let icons = match ferros_sys::store_read_at(cap(grants, S_KISTS), ferros_kept::icon::INDEX, 0, &mut b) {
-        ferros_sys::NOTHING => Vec::new(),
-        n if n != ferros_sys::ERR && (n as usize) <= b.len() => ferros_kept::icon::read_index(&b[..n as usize]).unwrap_or_default(),
-        _ => return,
-    };
+    let Some(icons) = index_read(grants) else { return };
     let todo: Vec<&ferros_kist::Kist> = list.kists.iter().filter(|k| !icons.iter().any(|(t, _)| *t == k.thing())).collect();
     if todo.is_empty() {
         return;
@@ -1889,45 +1905,160 @@ fn icon_pass(grants: u64, list: &ferros_kist::Kists) {
     keep("kists: the icon pass done");
 }
 
+/// The `icon` section of a capsule this device holds, read from the vault: its content identity (`hp`) and the icon. Only the section is read: the header's first bytes for where it lies, then its own bytes. None for a capsule that is not here or carries none.
+fn capsule_icon(grants: u64, c: &[u8; 32]) -> Option<(ferros_thing::Hp, ferros_kist::Icon)> {
+    let caps = cap(grants, S_CAPSULES);
+    let mut head = alloc::vec![0u8; 1 << 16];
+    let n = ferros_sys::store_get_addr_at(caps, c, 0, &mut head)?;
+    let Ok(Some((at, len))) = ferros_kist::icon_span(&head[..n.min(head.len())]) else { return None };
+    // As large as the capsule carries (2026-11-24: the 1 MiB and 64 KiB icon ceilings are gone, founding rule 3): only memory that is not there refuses it, said so, rather than a guessed size.
+    let mut section = Vec::new();
+    if section.try_reserve_exact(len).is_err() {
+        keep(&alloc::format!("kists: icon of capsule G#{:02X}{:02X}{:02X}{:02X}: its section of A#{len} bytes does not fit in memory; not read", c[0], c[1], c[2], c[3]));
+        return None;
+    }
+    section.resize(len, 0);
+    let got = ferros_sys::store_get_addr_at(caps, c, at, &mut section)?;
+    if got < at + len {
+        return None;
+    }
+    ferros_kist::icon_section_read(&section).ok()
+}
+
 /// Decoded once, at stow (`decode_icon`). Each step a kept line (`keep`), so a reset leaves where it got.
 fn index_icon(grants: u64, capsule: Option<&[u8; 32]>, developer: &[u8; 32], option: &[u8; 32]) {
-    let hp = capsule.and_then(|c| {
-        let caps = cap(grants, S_CAPSULES);
-        let mut head = alloc::vec![0u8; 1 << 16];
-        let Some(n) = ferros_sys::store_get_addr_at(caps, c, 0, &mut head) else {
+    let read = capsule.and_then(|c| {
+        let read = capsule_icon(grants, c);
+        if read.is_none() && ferros_sys::store_get_addr_at(cap(grants, S_CAPSULES), c, 0, &mut [0u8; 1]).is_none() {
             keep(&alloc::format!("kists: icon of capsule G#{:02X}{:02X}{:02X}{:02X}: its capsule not readable here", c[0], c[1], c[2], c[3]));
-            return None;
-        };
-        let Ok(Some((at, len))) = ferros_kist::icon_span(&head[..n.min(head.len())]) else { return None };
-        // As large as the capsule carries (2026-11-24: the 1 MiB and 64 KiB icon ceilings are gone, founding rule 3): only memory that is not there refuses it, said so, rather than a guessed size.
-        let mut section = Vec::new();
-        if section.try_reserve_exact(len).is_err() {
-            keep(&alloc::format!("kists: icon of capsule G#{:02X}{:02X}{:02X}{:02X}: its section of A#{len} bytes does not fit in memory; not read", c[0], c[1], c[2], c[3]));
-            return None;
         }
-        section.resize(len, 0);
-        let got = ferros_sys::store_get_addr_at(caps, c, at, &mut section)?;
-        if got < at + len {
-            return None;
-        }
-        let (hp, icon) = ferros_kist::icon_section_read(&section).ok()?;
-        keep(&alloc::format!("kists: icon {} of capsule G#{:02X}{:02X}{:02X}{:02X}: read from its capsule, A#{} bytes of AV1", hp_short(&hp), c[0], c[1], c[2], c[3], icon.av1.len()));
-        // Decoded once, at stow: what the display draws, in `kists.` under the icon's `hp` (one icon in two builds is decoded once). An icon that does not decode has no `hp` in the index, so its circle shows the theme's fill and nothing asks for it.
-        decode_icon(grants, &hp, &icon).then_some(hp)
+        read.map(|r| (*c, r))
     });
-    let list_cap = cap(grants, S_KISTS);
+    index_icon_read(grants, read.as_ref().map(|(c, (hp, icon))| (c, hp, icon)), developer, option);
+}
+
+/// `index_icon` with the capsule's icon already read (`capsule_icon`), so a stow that names the icon in the person's list reads it once.
+fn index_icon_read(grants: u64, read: Option<(&[u8; 32], &ferros_thing::Hp, &ferros_kist::Icon)>, developer: &[u8; 32], option: &[u8; 32]) {
+    let hp = read.and_then(|(c, hp, icon)| {
+        keep(&alloc::format!("kists: icon {} of capsule G#{:02X}{:02X}{:02X}{:02X}: read from its capsule, A#{} bytes of AV1", hp_short(hp), c[0], c[1], c[2], c[3], icon.av1.len()));
+        // Decoded once, at stow: what the display draws, in `kists.` under the icon's `hp` (one icon in two builds is decoded once). An icon that does not decode has no `hp` in the index, so its circle shows the slate and nothing asks for it.
+        decode_icon(grants, hp, icon).then_some(*hp)
+    });
+    index_set(grants, ferros_thing::kist(developer, option), hp);
+}
+
+/// The icon index read (`kists.icons`): empty when none was written; None when the vault refuses or it does not fit the read.
+fn index_read(grants: u64) -> Option<Vec<(ferros_thing::Ht, ferros_thing::Hp)>> {
     let mut b = alloc::vec![0u8; 1 << 16];
-    let mut icons = match ferros_sys::store_read_at(list_cap, ferros_kept::icon::INDEX, 0, &mut b) {
-        ferros_sys::NOTHING => Vec::new(),
-        n if n != ferros_sys::ERR && (n as usize) <= b.len() => ferros_kept::icon::read_index(&b[..n as usize]).unwrap_or_default(),
-        _ => {
-            keep("kists: the icon index not readable");
-            return;
-        }
+    match ferros_sys::store_read_at(cap(grants, S_KISTS), ferros_kept::icon::INDEX, 0, &mut b) {
+        ferros_sys::NOTHING => Some(Vec::new()),
+        n if n != ferros_sys::ERR && (n as usize) <= b.len() => Some(ferros_kept::icon::read_index(&b[..n as usize]).unwrap_or_default()),
+        _ => None,
+    }
+}
+
+/// A thing's icon set in the icon index (or taken out, with None), written when that changes it. True when the index was written.
+fn index_set(grants: u64, thing: ferros_thing::Ht, hp: Option<ferros_thing::Hp>) -> bool {
+    let Some(mut icons) = index_read(grants) else {
+        keep("kists: the icon index not readable");
+        return false;
     };
-    if ferros_kept::icon::set(&mut icons, ferros_thing::kist(developer, option), hp) {
-        let ok = ferros_kept::icon::index(&icons, ferros_detail::eagle_now()).is_some_and(|d| ferros_sys::store_set(list_cap, ferros_kept::icon::INDEX, &d));
-        keep(&alloc::format!("kists: the icon index {}: A#{} icons", if ok { "written" } else { "NOT taken by the vault" }, icons.len()));
+    if !ferros_kept::icon::set(&mut icons, thing, hp) {
+        return false;
+    }
+    let ok = ferros_kept::icon::index(&icons, ferros_detail::eagle_now()).is_some_and(|d| ferros_sys::store_set(cap(grants, S_KISTS), ferros_kept::icon::INDEX, &d));
+    keep(&alloc::format!("kists: the icon index {}: A#{} icons", if ok { "written" } else { "NOT taken by the vault" }, icons.len()));
+    ok
+}
+
+/// The person's list names each kist's icon (ferros_kist `Kist::icon`, icons ahead of capsules, owner 2026-12-12) wherever this device holds the capsule and the entry names none yet: a list from before, or an entry that came from the space written by a device from before. Read from the capsule's signed `icon` section, written in one write of the list, and the identity service told, so the person's other devices learn which icon to ask for before they have the capsule.
+/// A capsule that carries no icon is read again at each pass (its head, one read): nothing marks "none" in the list, where an absent field is a list from before.
+fn name_icons(grants: u64, have: &[[u8; 32]]) {
+    let list_cap = cap(grants, S_KISTS);
+    let Some(mut list) = ferros_kist::store::read(list_cap) else { return };
+    let mut named = 0usize;
+    for k in list.kists.iter_mut().filter(|k| k.icon.is_none() && have.contains(&k.capsule)) {
+        if let Some((hp, _)) = capsule_icon(grants, &k.capsule) {
+            k.icon = Some(hp);
+            named += 1;
+        }
+    }
+    if named == 0 {
+        return;
+    }
+    let ok = ferros_kist::store::write(list_cap, &list, ferros_detail::eagle_now());
+    keep(&alloc::format!("kists: A#{named} kists' icons named in the person's list{}", if ok { "" } else { ": NOT taken by the vault" }));
+    if ok {
+        copy_changed(grants);
+    }
+}
+
+/// Icons ahead of capsules (owner, 2026-12-12; docs/KISTS.md "Icons ahead of capsules"): for each kist the person's list names whose capsule is not on this device and whose icon the list names (`Kist::icon`), the icon alone asked of the person's other devices, before any capsule's restore is queued, so its circle has its picture (in the not-loaded look) while the capsule is still to come.
+/// Over the fleet's capsule source as it stands (fgtw op 38, a piece of a capsule from an offset): the capsule's head, then its `icon` section's own bytes (ferros_kist::ahead). What comes is the AV1 icon as it sits in the capsule on the device that answered; it is taken only if its BLAKE3 is the `hp` the list names, then decoded as any icon is (`decode_icon`) and put in the icon index, the existing one in `kists.`.
+/// An icon already decoded here (another build of the kist had it, or an earlier pass) is indexed with nothing asked.
+/// The fleet answering nobody for one icon ends the asking for this pass, as the capsules' probe has it (`fleet_quiet`): devices only heard, or none, never hold the capsules' restore up one ask time an icon. The next pass (the space moved, a link came up, the page opened) asks again.
+fn icons_ahead(grants: u64, list: &ferros_kist::Kists, have: &[[u8; 32]]) {
+    let Some(icons) = index_read(grants) else { return };
+    let todo: Vec<(&ferros_kist::Kist, ferros_thing::Hp)> = list.kists.iter().filter(|k| !have.contains(&k.capsule)).filter_map(|k| k.icon.map(|hp| (k, hp))).filter(|(k, hp)| !icons.iter().any(|(t, h)| *t == k.thing() && h == hp)).collect();
+    if todo.is_empty() {
+        return;
+    }
+    keep(&alloc::format!("kists: icons ahead: A#{} kists whose capsule is not here have an icon named and not indexed", todo.len()));
+    let mut asking = true;
+    let mut brought = 0usize;
+    for (k, hp) in todo {
+        let here = ferros_sys::store_get_addr(cap(grants, S_KISTS), hp.as_bytes(), &mut [0u8; 1]).is_some();
+        let decoded = here
+            || match asking.then(|| fleet_icon(grants, &k.capsule, hp)) {
+                Some(Ok(icon)) => decode_icon(grants, &hp, &icon),
+                Some(Err(why)) => {
+                    keep(&alloc::format!("kists: icon {} of {} not brought from the fleet: {why}", hp_short(&hp), k.name));
+                    // WHY the test by its words: nobody answering ends the asking for this pass; an icon that was refused says nothing of the next one.
+                    asking = why != NOBODY;
+                    false
+                }
+                None => false,
+            };
+        if decoded && index_set(grants, k.thing(), Some(hp)) {
+            brought += 1;
+            // The map reads the index again at the doorbell: the circle has its icon now.
+            ring();
+        }
+    }
+    keep(&alloc::format!("kists: icons ahead done: A#{brought} indexed"));
+}
+
+/// Why `fleet_icon` brought nothing when no device answered (none heard, each said none or was given up on, or their time ran out).
+const NOBODY: &str = "no device of the fleet answered";
+
+/// One kist's icon from the person's other devices, ahead of its capsule: the capsule's head and then its `icon` section, each an op 38 of the identity service (as `fleet_get` asks a capsule's pieces), checked against the `hp` the list names (ferros_kist::ahead `Ahead`).
+fn fleet_icon(grants: u64, capsule: &[u8; 32], want: ferros_thing::Hp) -> Result<ferros_kist::Icon, &'static str> {
+    use ferros_kist::ahead::{Ahead, Step};
+    let svc = cap(grants, S_FGTW);
+    let mut ask = [0u8; 41];
+    ask[0] = 38;
+    ask[1..33].copy_from_slice(capsule);
+    // On the heap, in the arc: [0][the whole length u64 LE][the bytes].
+    let mut reply = alloc::vec![0u8; 9 + FLEET_PIECE];
+    let mut ahead = Ahead::new(want);
+    let mut at = 0u64;
+    loop {
+        ask[33..41].copy_from_slice(&at.to_le_bytes());
+        let n = ferros_sys::call_live(svc, &ask, &mut reply);
+        if n == ERR {
+            return Err("the identity service is not serving");
+        }
+        if n < 10 || reply[0] != 0 {
+            return Err(NOBODY);
+        }
+        let total = u64::from_le_bytes(reply[1..9].try_into().unwrap());
+        // WHY the min: `n` is what fgtw sent, which may be more than the buffer took; the piece is what landed.
+        let got = (n as usize).min(reply.len());
+        match ahead.piece(at, total, &reply[9..got]) {
+            Step::Ask(next) => at = next,
+            Step::Icon(icon) => return Ok(icon),
+            Step::Refused(why) => return Err(why),
+        }
     }
 }
 

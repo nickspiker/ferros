@@ -1,14 +1,15 @@
 //! A loading circle's pie (owner, 2026-11-24: "Would also be nice to have a pacman/pie fill for kists and pucks whilst they are loading. I think blue channel for download, green for the optimization and verification step and the red channel for any final stuffs, which should be multiplied by the kist icon or in the case of a puck be black/grey.").
 //! Three sweeps from the circle's top, clockwise, one per channel: blue the download, green the optimisation and verification (signature, hashes, the code's check, a compile), red the final steps (seal, store, register).
-//! Each sweep multiplies its own channel of the circle's layer (its icon, or grey where it has none): where a sweep has passed, that channel of the icon shows; where it has not, that channel is dark.
-//! So the icon comes up channel by channel as its stages finish, and once all three are whole the layer is the icon itself.
+//! Each sweep brings in its own channel of the circle's layer (its icon, or the slate where it has none): where a sweep has passed, that channel of the icon shows; where it has not, the circle's not-loaded look does (look.rs: the icon with no colour, half and half with a grey two stops under white; owner, 2026-12-12).
+//! So the icon's colour comes up channel by channel as its stages finish, and once all three are whole the layer is the icon itself: the pie is what restores the colour, with no fade after it.
+//! Until 2026-12-12 an unswept channel was dark (the sweep multiplied the icon's channel from black).
 //!
-//! In darkness space (fluor's pixels: α and premultiplied darkness D, composited front to back with `under`), at a pixel with sweep coverages s_c:
-//! the loading layer is (α, D'_c) with D'_c = α − s_c · (α − D_c);
-//! its light over black is α − D'_c = s_c · (α − D_c), the icon's light in that channel times the sweep;
-//! its α is the icon's, unchanged, so an unswept channel is darkness, never a hole;
+//! In darkness space (fluor's pixels: α and premultiplied darkness D, composited front to back with `under`), at a pixel with sweep coverages s_c, the icon's darkness D_c and the look's D^N:
+//! the loading layer is (α, D'_c) with D'_c = D^N + s_c · (D_c − D^N);
+//! that is the icon cut by its channel's sweep in front and the look `under` it, channel by channel;
+//! its α is the icon's, unchanged, so the layer is never a hole;
 //! then the layer goes `under` what is in front of it like any other.
-//! The display's canvas holds premultiplied light (α − D, baked), where the same multiply is s_c times each channel (`multiply`); `multiply_darkness` is the same thing on α and darkness, and the tests hold the two equal.
+//! The display's canvas holds premultiplied light (α − D), where the same is the look's channel moved toward the icon's by s_c (look.rs `assemble`); `assemble_darkness` is the same thing on α and darkness, and the tests there hold the two equal.
 //!
 //! The sweep's edge and centre are antialiased analytically and C∞ in the share, with no clamp and no kink at 0 or whole (`sweep`).
 //! No I/O, no std.
@@ -107,21 +108,6 @@ pub fn cover(u: f32, v: f32, t: [f32; 3]) -> [f32; 3] {
     t.map(|x| if x == 0. || x == 1. { x } else { sweep(rho, phi, x) })
 }
 
-/// A premultiplied light pixel (the display's canvas: R, G, B in bits 0-15, 16-31, 32-47, α in 48-63) with each colour channel multiplied by its coverage `s` (red, green, blue, each 0 to 1), α unchanged.
-#[inline]
-pub fn multiply(p: u64, s: [f32; 3]) -> u64 {
-    // s is at most 1 (`sweep`'s bound), so a channel stays inside its 16 bits.
-    let m = |sh: u32, k: f32| (((p >> sh & 0xFFFF) as f32 * k + 0.5) as u64) << sh;
-    (p & 0xFFFF << 48) | m(0, s[0]) | m(16, s[1]) | m(32, s[2])
-}
-
-/// The same multiply on α and premultiplied darkness (fluor's pixels, 16 bits each, `D ≤ α`): D' = α − s·(α − D), α unchanged.
-#[inline]
-pub fn multiply_darkness(alpha: u16, d: [u16; 3], s: [f32; 3]) -> [u16; 3] {
-    let a = alpha as f32;
-    [0, 1, 2].map(|c| (a - s[c] * (a - d[c] as f32) + 0.5) as u16)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,23 +198,6 @@ mod tests {
             let a = at(-1e-4, 20., t);
             let b = at(1e-4, 20., t);
             assert!((a - b).abs() < 1e-3, "t {t}: {a} {b}");
-        }
-    }
-
-    #[test]
-    fn light_and_darkness_agree() {
-        // A few premultiplied pixels: light L = α − D per channel.
-        for &(alpha, d) in &[(65535u16, [0u16, 30000, 65535]), (40000, [10000, 20000, 39000]), (12345, [0, 0, 12345])] {
-            for s in [[0., 0., 0.], [1., 1., 1.], [0.5, 0.25, 0.75], [1., 0., 0.3]] {
-                let p = (alpha as u64) << 48 | ((alpha - d[0]) as u64) | ((alpha - d[1]) as u64) << 16 | ((alpha - d[2]) as u64) << 32;
-                let q = multiply(p, s);
-                let dd = multiply_darkness(alpha, d, s);
-                assert_eq!(q >> 48, alpha as u64);
-                for c in 0..3 {
-                    let light = (q >> (16 * c) & 0xFFFF) as i32;
-                    assert!((light - (alpha - dd[c]) as i32).abs() <= 1, "α {alpha} d {d:?} s {s:?} channel {c}");
-                }
-            }
         }
     }
 

@@ -798,14 +798,14 @@ impl Is {
     }
 }
 
-/// A kist's fact value: its capsule, name, and wants in slot order (each right and the developer's reason), then where its capsule was fetched from when the stower fetched it (`nu`, last: a reader from before 2026-11-10 takes no URL for a name or a reason and skips it), then its version, a `z` per part as written (a reader from before takes no `z` for a right, a name or a reason and skips them).
+/// A kist's fact value: its capsule, name, and wants in slot order (each right and the developer's reason), then where its capsule was fetched from when the stower fetched it (`nu`, last: a reader from before 2026-11-10 takes no URL for a name or a reason and skips it), then its version, a `z` per part as written (a reader from before takes no `z` for a right, a name or a reason and skips them), then its icon's content identity when a device holding the capsule has read it (`hp`, since 2026-12-12, icons ahead of capsules: a reader from before takes no `hp` for anything and skips it).
 fn kist_value(k: &Kist) -> Vec<VsfType> {
     let wants: Vec<(u8, String)> = k.wants.iter().map(|w| (w.right, w.reason.clone())).collect();
-    value_of(&k.capsule, &k.name, &wants, k.source.as_ref(), k.version.as_ref())
+    value_of(&k.capsule, &k.name, &wants, k.source.as_ref(), k.version.as_ref(), k.icon.as_ref())
 }
 
 /// A kist fact's value from its parts ([`kist_value`]).
-fn value_of(capsule: &[u8; 32], name: &str, wants: &[(u8, String)], source: Option<&String>, version: Option<&ferros_kist::Version>) -> Vec<VsfType> {
+fn value_of(capsule: &[u8; 32], name: &str, wants: &[(u8, String)], source: Option<&String>, version: Option<&ferros_kist::Version>, icon: Option<&vsf::types::Hp>) -> Vec<VsfType> {
     let mut v = vec![VsfType::hb(capsule.to_vec()), VsfType::a(vsf::Ascii::checked("name", String::from(name)))];
     for (right, reason) in wants {
         v.push(VsfType::u(*right as usize, false));
@@ -817,6 +817,9 @@ fn value_of(capsule: &[u8; 32], name: &str, wants: &[(u8, String)], source: Opti
     if let Some(ver) = version {
         v.extend(ver.values());
     }
+    if let Some(hp) = icon {
+        v.push(hp.to_vsf());
+    }
     v
 }
 
@@ -824,7 +827,7 @@ fn value_of(capsule: &[u8; 32], name: &str, wants: &[(u8, String)], source: Opti
 /// Equal to this device's own value when the device holds everything of the fact it can read.
 fn as_read(v: &[VsfType]) -> Option<Vec<VsfType>> {
     let (capsule, name, wants) = kist_of(v)?;
-    Some(value_of(&capsule, &name, &wants, source_of(v).as_ref(), version_of_fact(v).as_ref()))
+    Some(value_of(&capsule, &name, &wants, source_of(v).as_ref(), version_of_fact(v).as_ref(), icon_of_fact(v).as_ref()))
 }
 
 /// A kist fact's version: its `z` values in order, or None when it carries none.
@@ -837,6 +840,11 @@ fn version_of_fact(v: &[VsfType]) -> Option<ferros_kist::Version> {
         })
         .collect();
     (!parts.is_empty()).then_some(ferros_kist::Version(parts))
+}
+
+/// A kist fact's icon: the content identity (`hp`) of the icon its capsule carries, if it says.
+fn icon_of_fact(v: &[VsfType]) -> Option<vsf::types::Hp> {
+    v.iter().find_map(|x| vsf::types::Hp::from_vsf(x).ok())
 }
 
 /// Where a kist fact's capsule was fetched from, if it says.
@@ -1096,6 +1104,8 @@ fn apply(is: Is, w: Write, list: &mut Kists, list_changed: &mut bool, store: &mu
             let i = list.stow(capsule, d, o, &decl);
             list.kists[i].source = source_of(&value);
             list.kists[i].version = version_of_fact(&value);
+            // Its icon's identity the space's too: the hash this device checks an icon fetched ahead of the capsule against (payloads/kists `icons_ahead`).
+            list.kists[i].icon = icon_of_fact(&value);
             *list_changed = true;
             true
         }
@@ -1850,6 +1860,46 @@ mod tests {
         let p = lf.stow([0xB2; 32], PHOTON.0, PHOTON.1, &decl("Photon", &[(0, "to draw"), (7, "to reach your friends")]));
         assert!(!lf.kists[p].unanswered());
         assert_eq!(sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2500).unwrap().wrote, 0);
+    }
+
+    /// Icons ahead of capsules (owner, 2026-12-12): the icon's content identity a device read from the capsule it holds travels with the kist's fact, so a fresh device knows which icon to ask the fleet for before it has the capsule; a device that only syncs changes nothing of it, and one that has not read it yet takes it from the space.
+    #[test]
+    fn a_kists_icon_identity_reaches_a_fresh_device() {
+        let mut a = arranged_pro();
+        let (mut sa, mut ba) = (Space::new(), Baseline::default());
+        sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2000).unwrap();
+        // A fresh device before any icon is known: its entries name none.
+        let mut early = Vault::default();
+        let (mut se, mut be) = (hand_over(&sa), Baseline::default());
+        sync(&mut se, &kk(), &mut be, &mut early, &FRESH, 2050).unwrap();
+        assert!(read_list(&mut early).unwrap().kists.iter().all(|k| k.icon.is_none()));
+        // The Pro's stower reads Photon's icon from its capsule and writes its identity into the list.
+        let hp = ferros_thing::icon(b"photon's icon section");
+        let mut la = read_list(&mut a).unwrap();
+        let p = la.kists.iter().position(|k| k.developer == PHOTON.0).unwrap();
+        la.kists[p].icon = Some(hp);
+        a.set(Scope::Kists, ferros_kist::LIST, &la.build(2100).unwrap());
+        assert!(sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2101).unwrap().space_changed, "the identity goes out");
+        let fact = sa.get(&kinds::KIST.id(&kk()), &kist_id(&PHOTON.0, &PHOTON.1)).unwrap();
+        assert_eq!(icon_of_fact(&fact.value), Some(hp));
+        // Settled: another pass writes nothing either way.
+        let o = sync(&mut sa, &kk(), &mut ba, &mut a, &PRO, 2102).unwrap();
+        assert!(!o.space_changed && o.wrote == 0);
+        // A device reset since: the list comes back naming the icon, Mahere's (never read) none.
+        let mut fresh = Vault::default();
+        let (mut sf, mut bf) = (hand_over(&sa), Baseline::default());
+        sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2400).unwrap();
+        let lf = read_list(&mut fresh).unwrap();
+        assert_eq!(lf.by_identity(&PHOTON.0, &PHOTON.1).unwrap().icon, Some(hp));
+        assert_eq!(lf.by_identity(&MAHERE.0, &MAHERE.1).unwrap().icon, None);
+        let o = sync(&mut sf, &kk(), &mut bf, &mut fresh, &FRESH, 2401).unwrap();
+        assert!(!o.space_changed && o.wrote == 0, "and it stays");
+        // The device that synced before the icon was known takes it from the space, and sends nothing back over it.
+        let mut se = hand_over(&sa);
+        let o = sync(&mut se, &kk(), &mut be, &mut early, &FRESH, 2500).unwrap();
+        assert!(!o.space_changed);
+        assert_eq!(read_list(&mut early).unwrap().by_identity(&PHOTON.0, &PHOTON.1).unwrap().icon, Some(hp));
+        assert_eq!(icon_of_fact(&se.get(&kinds::KIST.id(&kk()), &kist_id(&PHOTON.0, &PHOTON.1)).unwrap().value), Some(hp));
     }
 
     /// Trust on first stow follows the person: a developer pinned on one device is pinned on the others and on a reset one; an unstow keeps it; a device that pinned another bundle for that developer before it synced takes the space's, the first to reach it.

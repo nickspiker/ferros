@@ -14,6 +14,8 @@ pub use tatau;
 
 /// Asking the person for a right, and asking again after a no: the one rule and the gesture's one-shot ticket (docs/KISTS.md "Asking again").
 pub mod ask;
+/// A kist's icon fetched from the person's fleet ahead of its capsule, checked against the hash the person's list names (docs/KISTS.md "Icons ahead of capsules").
+pub mod ahead;
 pub mod fetch;
 /// A note a kist has waiting on the person (docs/NOTIFY.md): its VSF, read and written the one way.
 pub mod note;
@@ -627,6 +629,8 @@ pub struct Kist {
     pub channel: u8,
     /// Whether it may ask again for a right the person refused, and when they chose (the stored field `ask_again`, an unsigned and an Eagle time as a want's answer is; owner, 2026-12-11; [`ask`]). None while they never chose: it may. The person's, kept in their space (ferros_space), so it holds on every device of theirs.
     pub again: Option<(bool, i64)>,
+    /// The content identity of the icon its capsule carries (the stored field `icon`, an `hp`: [`icon_hp`], the BLAKE3 of the capsule's signed `icon` section; owner, 2026-12-12, icons ahead of capsules). None for a capsule without an icon, and for an entry no device holding the capsule has written since (a list from before). Set by the stower from the capsule it holds, at a stow, an update and a restore, and carried by the person's space (ferros_space), so a device that has the list and not yet the capsule can ask the person's other devices for the icon alone and check what comes against this hash.
+    pub icon: Option<ferros_thing::Hp>,
     /// The entry's fields this build does not read ([`Unread`]), each placed by how many of its wants came before it: a want of a right named after this build keeps its place in the slot order, its reason and the person's answer untouched.
     pub unread: Vec<Unread>,
 }
@@ -650,7 +654,7 @@ pub struct UnreadSection {
 }
 
 /// The fields of a `kist` entry this build reads besides its wants (each a right of [`RIGHTS`]): any other name is a field of a later build, carried as [`Unread`].
-const KIST_FIELDS: [&str; 9] = ["capsule", "developer", "option", "name", "source", "installed", VERSION, CHANNEL, ASK_AGAIN];
+const KIST_FIELDS: [&str; 10] = ["capsule", "developer", "option", "name", "source", "installed", VERSION, CHANNEL, ASK_AGAIN, ICON];
 
 /// The field of a `kist` and of a `kept` section that says whether the kist may ask again for a refused right ([`Kist::again`]): 1 or 0, then when the person chose.
 const ASK_AGAIN: &str = "ask_again";
@@ -991,7 +995,9 @@ impl Kists {
                         None => channel::RELEASE,
                     };
                     let again = s.get_field(ASK_AGAIN).and_then(chosen);
-                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, channel, again, unread });
+                    // By its type marker: the icon's content identity is an `hp`; a field that holds none names no icon.
+                    let icon = s.get_field(ICON).and_then(|f| f.values.first()).and_then(|v| ferros_thing::Hp::from_vsf(v).ok());
+                    out.kists.push(Kist { capsule, developer, option, name, wants, source, stowed, version, channel, again, icon, unread });
                 }
                 "kept" => {
                     let (Some(developer), Some(option)) = (s.bytes32("developer"), s.bytes32("option")) else {
@@ -1084,6 +1090,9 @@ impl Kists {
             // Written only once the person chose: a list from before reads as "it may", and says so by holding nothing.
             if let Some((on, when)) = k.again {
                 s.add_field_multi(ASK_AGAIN, alloc::vec![VsfType::u(on as usize, false), VsfType::e(EtType::e6(when))]);
+            }
+            if let Some(hp) = &k.icon {
+                s.add_field(ICON, hp.to_vsf());
             }
             let wants = k
                 .wants
@@ -1196,7 +1205,9 @@ impl Kists {
         let unread = same.map(|i| self.kists[i].unread.clone()).unwrap_or_default();
         // The channel, as the version: the new capsule's, which the stower sets from its declaration (`channel_of`).
         let channel = same.map_or(channel::RELEASE, |i| self.kists[i].channel);
-        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, channel, again, unread };
+        // The icon's identity, as the version: the new capsule's, which the stower sets from the capsule (`icon_hp`) and the space from its fact; the one before stays only while the capsule is the same.
+        let icon = same.and_then(|i| self.kists[i].icon);
+        let k = Kist { capsule, developer, option, name: d.name.clone(), wants, source, stowed, version, channel, again, icon, unread };
         match old {
             Some(i) => {
                 self.kists[i] = k;
@@ -1552,7 +1563,7 @@ mod tests {
     /// Removing a device names every kist's own domain once: the stowed ones with their names, the kept ones (unstowed, answers kept) after them, a kist both stowed and kept once.
     #[test]
     fn domain_owners_names_each_kist_once() {
-        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, channel: channel::RELEASE, again: None, unread: Vec::new() };
+        let k = |d: u8, o: u8, name: &str| Kist { capsule: [d ^ o; 32], developer: [d; 32], option: [o; 32], name: String::from(name), wants: Vec::new(), source: None, stowed: 0, version: None, channel: channel::RELEASE, again: None, icon: None, unread: Vec::new() };
         let kept = |d: u8, o: u8| Kept { developer: [d; 32], option: [o; 32], answers: alloc::vec![(0, true, 1)], again: None, unread: Vec::new() };
         let list = Kists { kists: alloc::vec![k(1, 1, "Photon"), k(2, 1, "Lumis")], kept: alloc::vec![kept(2, 1), kept(3, 4)], ..Kists::default() };
         let owners = list.domain_owners();
@@ -1596,6 +1607,30 @@ mod tests {
         // Another developer's app of the same name is a kist of its own.
         let o = k2.stow([8; 32], [4; 32], [3; 32], &decl());
         assert_ne!(o, j);
+    }
+
+    /// The icon's content identity rides the entry as an `hp` (icons ahead of capsules, 2026-12-12): it round trips, an entry without one reads as none, the same capsule stowed again keeps it, and a new capsule's is its own (none until the stower reads it from that capsule).
+    #[test]
+    fn the_icons_identity_rides_the_entry() {
+        let mut k = Kists::default();
+        let i = k.stow([1; 32], [2; 32], [3; 32], &decl());
+        assert_eq!(Kists::parse(&k.build(7).unwrap()).unwrap().kists[i].icon, None);
+        let hp = ferros_thing::icon(b"an icon section");
+        k.kists[i].icon = Some(hp);
+        let doc = k.build(8).unwrap();
+        let back = Kists::parse(&doc).unwrap();
+        assert_eq!(back, k);
+        assert_eq!(back.kists[i].icon, Some(hp));
+        // Written by its type marker, under the field's own name.
+        let (h, end) = VsfHeader::decode(&doc).unwrap();
+        let sec = h.sections(&doc, end).unwrap().into_iter().find(|s| s.name == "kist").unwrap();
+        assert!(matches!(sec.get_field(ICON).and_then(|f| f.values.first()), Some(VsfType::hp(b)) if b.as_slice() == hp.as_bytes()));
+        let mut same = back.clone();
+        same.stow([1; 32], [2; 32], [3; 32], &decl());
+        assert_eq!(same.kists[i].icon, Some(hp));
+        let mut new = back.clone();
+        new.stow([9; 32], [2; 32], [3; 32], &decl());
+        assert_eq!(new.kists[i].icon, None);
     }
 
     #[test]
@@ -1937,7 +1972,7 @@ mod tests {
     fn the_update_follows_the_channel_asked() {
         use channel::{DEVELOPMENT as D, RELEASE as R};
         let (rel, dev) = ([1u8; 32], [2u8; 32]);
-        let kist = |capsule: [u8; 32], version: &str, channel: u8| Kist { capsule, developer: [9; 32], option: [8; 32], name: String::from("Photon"), wants: Vec::new(), source: None, stowed: 0, version: Some(v(version)), channel, again: None, unread: Vec::new() };
+        let kist = |capsule: [u8; 32], version: &str, channel: u8| Kist { capsule, developer: [9; 32], option: [8; 32], name: String::from("Photon"), wants: Vec::new(), source: None, stowed: 0, version: Some(v(version)), channel, again: None, icon: None, unread: Vec::new() };
         let (v1, v2, v3) = (v("0.159.0"), v("0.160.0"), v("0.161.0"));
         // The directory: the release at 0.160.0 (index 0), a development build at 0.161.0 (index 1).
         let listed = [(0, &v2, R, &rel), (1, &v3, D, &dev)];

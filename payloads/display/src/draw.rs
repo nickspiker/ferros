@@ -578,18 +578,36 @@ pub fn icon(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64
     layer(px, width, height, cx, cy, r, c, s, Some(m), 0, None)
 }
 
-/// The grey a loading circle shows under its sweeps where it has no icon (a puck, or a kist whose icon the display does not hold yet): the owner's "black/grey" (2026-11-24), black where no sweep has passed and this grey where all three have.
-/// A neutral grey, not the theme's: each sweep shows only its own channel of it, and a tinted theme colour would hide a channel (night's ring has almost no green or blue).
-pub const PIE_GREY: u32 = 0x808080;
+/// The not-loaded look's curves (ferros_glow::look `Tables`), filled once at the display's start (`look_init`), before any thread draws.
+static mut LOOK: Option<ferros_glow::look::Tables<'static>> = None;
 
-/// A loading circle (ferros_glow::pie, docs/KISTS.md "The loading pie"): its icon, or `PIE_GREY` where it has none, inside the disc of radius `r` (Q8) at (cx, cy), turned by (c, s) Q14 as `icon` is, with each colour channel multiplied by its stage's sweep from the circle's own top, clockwise (red the final steps, green the checks, blue the download), under what is there.
-/// The sweeps turn with the icon, so a circle turned on the deck starts its pie at the icon's top.
-/// Returns the rectangle it touched.
-pub fn pie(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64, c: i64, s: i64, m: Option<&Mips>, shares: ferros_glow::pie::Shares) -> Rect {
-    layer(px, width, height, cx, cy, r, c, s, m, opaque(PIE_GREY), Some(shares.turns()))
+/// The look's curves filled, on the heap (two tables of `look::TABLE` f32, 32 KiB together; the first thread's stack is 64 KiB).
+/// Called once at the start, before the workers and the first frame, as the bake is set.
+pub fn look_init() {
+    use ferros_glow::look::{Tables, TABLE};
+    let (light, code) = (alloc::vec![0f32; TABLE].leak(), alloc::vec![0f32; TABLE].leak());
+    // SAFETY: the one write, at the start, before any reader exists.
+    unsafe { LOOK = Some(Tables::fill(light, code)) };
 }
 
-/// `icon`'s and `pie`'s one loop: the icon `m` sampled (or `solid` where there is none), scaled by the disc's coverage, multiplied channel by channel by the sweeps `turns` when it is loading, and put under the pixel.
+/// The look's curves; a circle drawn before `look_init` is a bug at the start, and panics.
+#[inline]
+fn look() -> &'static ferros_glow::look::Tables<'static> {
+    // SAFETY: written once at the start (`look_init`) and only read after.
+    unsafe { (*(&raw const LOOK)).as_ref() }.expect("look_init runs at the display's start")
+}
+
+/// A circle that is not ready (ferros_glow::pie and ::look, docs/KISTS.md "The loading pie", "The not-loaded look"): its icon, or the slate where it has none (`crate::SLATE`, what such a circle is once ready), inside the disc of radius `r` (Q8) at (cx, cy), turned by (c, s) Q14 as `icon` is, under what is there.
+/// Where a stage's sweep has passed (from the circle's own top, clockwise: red the final steps, green the checks, blue the download) that channel is the icon's; where it has not, it is the not-loaded look's, the icon with no colour mixed half and half with a grey two stops under white (owner, 2026-12-12).
+/// With every share 0 the whole circle is the look and there is no pie: a kist known but not on this device, nothing arriving.
+/// The sweeps turn with the icon, so a circle turned on the deck starts its pie at the icon's top.
+/// Until 2026-12-12 an unswept channel was black, and a circle with no icon swept a neutral grey (`PIE_GREY`, G#808080).
+/// Returns the rectangle it touched.
+pub fn pie(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64, c: i64, s: i64, m: Option<&Mips>, shares: ferros_glow::pie::Shares) -> Rect {
+    layer(px, width, height, cx, cy, r, c, s, m, opaque(crate::SLATE), Some(shares.turns()))
+}
+
+/// `icon`'s and `pie`'s one loop: the icon `m` sampled (or `solid` where there is none), each channel the not-loaded look's wherever its sweep of `turns` has not passed when it is not ready, scaled by the disc's coverage, and put under the pixel.
 fn layer(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64, c: i64, s: i64, m: Option<&Mips>, solid: Px, turns: Option<[f32; 3]>) -> Rect {
     if r < 256 {
         return Rect::EMPTY;
@@ -613,6 +631,7 @@ fn layer(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64, c
     let coarse = m.filter(|_| w > 0).map(|m| Level::new(m, l + 1, r, c, s));
     // The turn as floats, for the sweeps' frame: the circle's own (u right, v down), the inverse turn of the screen's offset as the icon's texels take it.
     let (cf, sf) = (c as f32 * (1. / (1 << 14) as f32), s as f32 * (1. / (1 << 14) as f32));
+    let look = look();
     let (bx0, by0, bx1, by1) = bounds(width, height);
     // The edge's coverage, as `disc` computes it: 128 − (d² − r²)·k >> 24, with k = 255 / 2r in Q24.
     let r2 = r * r;
@@ -641,10 +660,14 @@ fn layer(px: &mut [Px], width: usize, height: usize, cx: i64, cy: i64, r: i64, c
                 if let Some(k) = &coarse {
                     t = mix(t, k.at(u1, v1), w);
                 }
-                // Loading: each channel by its sweep's coverage at this pixel's place in the circle's own frame.
+                // Not ready: each channel the look's, moved toward the icon's by its sweep's coverage at this pixel's place in the circle's own frame.
+                // Where all three sweeps have passed the pixel is the icon's as sampled, and the look is not worked out.
                 if let Some(turns) = turns {
                     let (dx, dy) = ((ox + ((n as i64) << 8)) as f32 * (1. / 256.), oy as f32 * (1. / 256.));
-                    t = ferros_glow::pie::multiply(t, ferros_glow::pie::cover(cf * dx + sf * dy, cf * dy - sf * dx, turns));
+                    let swept = ferros_glow::pie::cover(cf * dx + sf * dy, cf * dy - sf * dx, turns);
+                    if swept != [1.; 3] {
+                        t = ferros_glow::look::assemble(t, look.not_loaded(t), swept);
+                    }
                 }
                 // Outside the inner span: the pixel straddles the edge, so the texel is scaled by the disc's coverage (premultiplied: every channel).
                 let x = x0 + n as i64;
