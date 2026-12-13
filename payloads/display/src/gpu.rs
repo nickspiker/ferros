@@ -96,6 +96,8 @@ pub fn start(grants: u64) {
     ferros_sys::thread_spawn(gpu_thread, unsafe { &mut *(&raw mut STACK) }, grants);
 }
 
+/// What a deck job leaves out, a measure (op 86's 16 to 31).
+static SKIP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The side of the deck's tiles now, log 2 (gpu_layout.rs `TILE_LOG2`; op 86 sets it, a measure).
 static TILE_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(TILE_LOG2);
 
@@ -104,6 +106,10 @@ pub fn op(what: u8) -> [u8; 3] {
     // 7, 8, 9: the deck's tiles 32, 64 (the start's) or 128 pixels a side from the next job on (owner, 2026-12-13: "do we try 32x32 and 128x128 and bench it?"); the once-a-second line says the side with the whole frames' numbers (`deck_stats`).
     if (7..=9).contains(&what) {
         TILE_NOW.store(TILE_LOG2_LEAST + (what - 7) as u32, Ordering::Release);
+    }
+    // 16 to 31: what a deck job leaves out, to say what a pixel's time is made of (the Pro, 2026-12-13: a whole glass's job about 7 ms at every tile side): bit 0 the wallpaper's read, bit 1 the canvas's, bit 2 the front's (every pixel as `PASS`: no bars, no glass edge), bit 3 the present (the glass shows nonsense). 16 is all of it again. A measure, until the display starts again.
+    if (16..32).contains(&what) {
+        SKIP.store((what & 15) as u32, Ordering::Release);
     }
     // 5 the phases GPU-cached (the default), 6 coherent (a measure): told to the GPU service by the GPU thread once it is ready.
     if what == 5 || what == 6 {
@@ -766,7 +772,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     u[dslot::WALL as usize] = gva(wall);
     // The scene alone (`SCENE_ONLY` in `mask`): the capture's job.
     let scene_only = mask & SCENE_ONLY != 0;
-    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (input.is_some() as u64) << 3 | (scene_only as u64) << 4 | (height as u64) << 32;
+    let skip = SKIP.load(Ordering::Acquire) as u64;
+    let wall = if skip & 1 != 0 { 0 } else { wall };
+    u[dslot::LAYERS as usize] = (skip >> 1 & 7) << 5 | (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (input.is_some() as u64) << 3 | (scene_only as u64) << 4 | (height as u64) << 32;
     // The input windows docked under the deck (main.rs `DOCK_BUF`): their layer and its rows.
     if let Some((a, y0, y1)) = input {
         u[dslot::INPUT as usize] = gva(a);
@@ -978,13 +986,13 @@ static WHOLE_WALL_US: AtomicU64 = AtomicU64::new(0);
 static WHOLE_LISTS: AtomicU64 = AtomicU64::new(0);
 static WHOLE_LISTS_US: AtomicU64 = AtomicU64::new(0);
 
-/// The whole frames' part of the deck's line, taken and reset: (frames, jobs, mean GPU µs a job, mean wall µs a frame, mean entries a frame's lists hold, mean µs making them, the tiles' side log 2 now).
+/// The whole frames' part of the deck's line, taken and reset: (frames, jobs, mean GPU µs a job, mean wall µs a frame, mean entries a frame's lists hold, mean µs making them, the tiles' side log 2 now | what the jobs leave out << 8).
 pub fn whole_stats() -> (u64, u64, u64, u64, u64, u64, u32) {
     let f = WHOLE_FRAMES.swap(0, Ordering::Relaxed);
     let j = WHOLE_JOBS.swap(0, Ordering::Relaxed);
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
     // WHY the max: as `deck_stats`, a second with no whole frame has no mean.
-    (f, j, take(&WHOLE_GPU_US) / j.max(1), take(&WHOLE_WALL_US) / f.max(1), take(&WHOLE_LISTS) / f.max(1), take(&WHOLE_LISTS_US) / f.max(1), TILE_NOW.load(Ordering::Acquire))
+    (f, j, take(&WHOLE_GPU_US) / j.max(1), take(&WHOLE_WALL_US) / f.max(1), take(&WHOLE_LISTS) / f.max(1), take(&WHOLE_LISTS_US) / f.max(1), TILE_NOW.load(Ordering::Acquire) | SKIP.load(Ordering::Acquire) << 8)
 }
 
 /// The deck's line's part, taken and reset: (frames, jobs, mean GPU µs a job, mean CPU µs a frame, mean wall µs a frame).

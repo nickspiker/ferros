@@ -246,7 +246,8 @@ pub fn record(items: bool, fills: bool) -> Compiled {
     };
     ssa::when(here, (), || {
         // 0. The front.
-        let (flo, fhi) = (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4));
+        // Measuring (gpu_layout.rs `dslot::LAYERS` bits 5 to 7, display op 86; the Pro, 2026-12-13: a whole glass's job about 7 ms whatever the tiles' side, so the cost is a pixel's own): bit 6 reads no front, every pixel as `PASS`.
+        let (flo, fhi) = ssa::when((layers & U::splat(64)).eq(zero), (zero, U::splat(0x7FFF << 17)), || (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4)));
         // 1. The scene, front to back from an empty accumulator (AGENT.md "Compositing": opaque stops the walk): the docked input windows, the text, the scrolled page's ring on its rows, the pucks' circles, the canvas, the wallpaper, each read only where what is in front of it still lets something thru (a warp whose pixels are all opaque reads nothing behind), and nothing of it where the front layer covers the pixel whole.
         // The ring: glass row y reads ring row y0 + (y − y0 + o) mod (y1 − y0), o in [0, y1 − y0), so the sum is under twice the band and one subtraction wraps it.
         let t = fhi >> 17;
@@ -320,7 +321,8 @@ pub fn record(items: bool, fills: bool) -> Compiled {
                 })
             };
             // The canvas a ring at an offset (6.15): screen (x, y) reads canvas ((x + ox) mod W, (y + oy) mod H), each sum under twice its side, so one subtraction wraps it.
-            let acc = ssa::when(open(acc), acc, || {
+            // Measuring: bit 5 reads no canvas.
+            let acc = ssa::when(open(acc) & (layers & U::splat(32)).eq(zero), acc, || {
                 let (cx, cy) = (x + cox, y + coy);
                 let cx = U::select(cx.ge(w), cx - w, cx);
                 let cy = U::select(cy.ge(hgt), cy - hgt, cy);
@@ -343,7 +345,8 @@ pub fn record(items: bool, fills: bool) -> Compiled {
         let flag = U::select(pass, zero, (fhi >> 16) & U::splat(1));
         // 3. The present, the room's set.
         let pr = Present { light: slot::PLIGHT, code: slot::PCODE, set: Words::Uniform(slot::SET), set_abs: None, blue: slot::BLUE, screen: slot::SCREEN };
-        let word = present(&pr, [cr, cg, cb], flag, M::splat(false), x, y);
+        // Measuring: bit 7 stores the red lane with no present (the glass shows nonsense while it is set).
+        let word = ssa::when((layers & U::splat(128)).eq(zero), cr, || present(&pr, [cr, cg, cb], flag, M::splat(false), x, y));
         ssa::store_at(slot::PHASE, at, 2, 0, word);
         });
     });
