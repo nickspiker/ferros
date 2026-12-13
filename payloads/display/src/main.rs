@@ -11137,7 +11137,7 @@ fn server(grants: u64) -> ! {
                                 puck::seen((cir.icon - puck::PUCK0) as usize, i, sx, sy, sr, fc, fs, width);
                                 if pre != 2 {
                                     let loading = cir.pie != ferros_glow::pie::Shares::DONE;
-                                    puck::arrow((cir.icon - puck::PUCK0) as usize, arrows_on && !loading, sx, sy, sr, fc, fs, plane, shift.is_some());
+                                    puck::arrow((cir.icon - puck::PUCK0) as usize, arrows_on, loading, sx, sy, sr, fc, fs, plane, shift.is_some());
                                 }
                             }
                             discs[n] = (i as u16, sx, sy, sr);

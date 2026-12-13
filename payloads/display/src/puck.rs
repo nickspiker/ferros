@@ -451,8 +451,12 @@ fn mapped(sq: &Square) -> bool {
 /// The last square said not to lie in its frames though its stamp was taken (`arrow`): (slot, frames needed, frames mapped), so a line is kept once each time it happens, not once a scene.
 static mut UNMAPPED_SAID: (u8, u64, u8) = (0xFF, 0, 0);
 
-/// Puck j's circle in this whole scene (after `seen`): composed by the GPU (`on`: the GPU serves the deck's circles, `gpu::arrows`, and the circle is not loading) when its square is readable and named, else it shows its icon, drawn by the scene as a kist's (no square is drawn on the CPU since 2026-12-13, owner: "A circle the GPU cannot read yet shows its icon until it works."); a readable square not yet named is asked for (`WANT`), and the deck is drawn again once it is. `partial`: this frame redraws only strips of the canvas (a pan's), so a circle that changes hands is drawn again whole at the next pass (the strips would leave the other's pixels, or none, where it is not redrawn).
-pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, plane: u64, partial: bool) {
+/// What `arrow` last said of each puck's circle (its cause's number; G#FF nothing yet): a line a change.
+static mut WHY_SAID: [u8; N] = [0xFF; N];
+
+/// Puck j's circle in this whole scene (after `seen`): composed by the GPU (`gpu_on`: the GPU serves the deck's circles, `gpu::arrows`; and the circle is not `loading`) when its square is readable and named, else it shows its icon, drawn by the scene as a kist's (no square is drawn on the CPU since 2026-12-13, owner: "A circle the GPU cannot read yet shows its icon until it works."); a readable square not yet named is asked for (`WANT`), and the deck is drawn again once it is. `partial`: this frame redraws only strips of the canvas (a pan's), so a circle that changes hands is drawn again whole at the next pass (the strips would leave the other's pixels, or none, where it is not redrawn).
+pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, plane: u64, partial: bool) {
+    let on = gpu_on && !loading;
     let sq = if on && bell() { readable(j, false) } else { None };
     if let Some(sq) = sq {
         unsafe { WANT |= (sq.generation as u64) << (4 * sq.slot as usize) };
@@ -476,31 +480,34 @@ pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, pl
     let a = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills())).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
     let was = unsafe { ARROWS[j] };
     unsafe { ARROWS[j] = a };
-    // Measuring (owner, 2026-12-12: "Good, other than the blank glitching when the motion stops."): each time a circle changes hands, which way, in what kind of frame and for which of the conditions above, on the console; a line a change, never a line a frame.
-    if was.is_some() != a.is_some() {
-        let why = if a.is_some() {
-            "its square is readable, named, stamped and mapped"
-        } else if !on {
-            "the GPU does not compose the deck's circles now, or the circle is loading"
-        } else if !bell() {
-            "the kernel has not said which squares live"
-        } else if sq.is_none() {
-            "its puck has no readable square"
-        } else if named.is_none() {
-            "its square's slot is not named in the GPU's view under this generation"
-        } else if named.is_some_and(|sq| !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes)) {
-            "its square was handed over since the stamp the GPU's tables were made from"
-        } else if named.is_some_and(|sq| !mapped(&sq)) {
-            "its square lies past the frames the GPU's tables map"
-        } else {
-            "its square lies on a fill and the kernel with fills is not loaded"
-        };
-        let mut line = alloc::format!("display: puck A#{j}'s circle {} in a {} frame: {why}", if a.is_some() { "goes to the GPU" } else { "shows its icon" }, if partial { "shifted" } else { "whole" });
+    // Measuring (owner, 2026-12-12: "Good, other than the blank glitching when the motion stops."): who has the circle and for which of the conditions above, said each time the answer changes, never once a frame. Kept in the flash log since 2026-12-13: the console is one queue that other readers drain, and the ferros session's captures lost lines (a circle handed to the GPU with no line for why it was not before). Said too when a circle stays on its icon for a new cause, so one that never reaches the GPU names what holds it.
+    let why: (u8, &str) = if a.is_some() {
+        (0, "its square is readable, named, stamped and mapped")
+    } else if !gpu_on {
+        (1, "the GPU does not compose the deck's circles now")
+    } else if loading {
+        (2, "the circle is loading (its pie shows)")
+    } else if !bell() {
+        (3, "the kernel has not said which squares live")
+    } else if sq.is_none() {
+        (4, "its puck has no readable square")
+    } else if named.is_none() {
+        (5, "its square's slot is not named in the GPU's view under this generation")
+    } else if named.is_some_and(|sq| !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes)) {
+        (6, "its square was handed over since the stamp the GPU's tables were made from")
+    } else if named.is_some_and(|sq| !mapped(&sq)) {
+        (7, "its square lies past the frames the GPU's tables map")
+    } else {
+        (8, "its square lies on a fill and the kernel with fills is not loaded")
+    };
+    if unsafe { WHY_SAID[j] } != why.0 {
+        unsafe { WHY_SAID[j] = why.0 };
+        let mut line = alloc::format!("display: puck A#{j}'s circle {} in a {} frame: {}", if a.is_some() { "goes to the GPU" } else { "shows its icon" }, if partial { "shifted" } else { "whole" }, why.1);
         if let Some(q) = sq {
             let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" (slot A#{}, generation A#{}, resizes A#{}, side A#{}, shown at A#{d})", q.slot, q.generation, q.resizes, q.d));
         }
         line.push('\n');
-        ferros_sys::console(unsafe { super::PANIC_GRANTS }, line.as_bytes());
+        ferros_sys::console_flash(unsafe { super::PANIC_GRANTS }, line.as_bytes());
     }
     if partial && was.is_some() != a.is_some() {
         redraw();
