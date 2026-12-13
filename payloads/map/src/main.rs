@@ -34,6 +34,7 @@ mod wifi;
 mod targets;
 /// The camera's geometry (the deck's fit and turn, a flight's spiral), pure so tools/deck-fit tests it on the host.
 mod camera;
+mod reach;
 /// The deck packed into the screen (Back's swipe on the deck), pure so tools/deck-fit tests it on the host.
 mod jam;
 /// The screenshot's two-finger slide on the helm, pure so tools/chords tests it on the host.
@@ -3328,19 +3329,22 @@ impl Map {
         })
     }
 
-    /// The zoom's bounds, relative to the circles as they are: out, until together they cover 1/AREA_FRACTION of the screen; in, until the smallest alone fills it. (16.16, like `cam.z`.)
+    /// The zoom's bounds, relative to the circles as they are: out, until together they cover 1/AREA_FRACTION of the screen; in, until the smallest alone fills it, or sooner where the largest would pass the radius the display's GPU holds a circle at (`reach::reach`; owner, 2026-12-13: "Stop the zoom slightly sooner"). (16.16, like `cam.z`.)
     fn zoom_limits(&self) -> (i64, i64) {
         let mut sum_r2 = 0i64;
         let mut r_min = i64::MAX;
+        let mut r_max = 1i64;
         for i in 0..self.deck.n() {
             let r = self.deck.circles[i].r.max(1);
             sum_r2 += r * r;
             r_min = r_min.min(r);
+            r_max = r_max.max(r);
         }
         // Σ π r² z² ≥ w h / F  →  z ≥ √(w h / (F π Σ r²)); 804 ≈ 256 π, scaled for F.
         let den = (sum_r2 * 804 * AREA_FRACTION / 256).max(1);
         let z_out = isqrt((self.w * self.h / den) << 32).max(1);
-        let z_in = (self.w.min(self.h) << 16) / (2 * r_min);
+        // WHY the min with the reach: past it the display may refuse the largest circle its GPU entry (depending on where its edge crosses the glass) and draw it on the CPU, the one such path left for a circle (owner, 2026-12-13: "All the things"). PROOF it binds only at the far end: the largest is at most 256 times the smallest (`RADIUS_RATIO` either side of the median), so at the smallest filling the Pro's width (672 pixels of radius) it reaches 172032 pixels, over the reach of 161879 only where the two are more than 240 times apart; there the zoom stops with the smallest at 94% of the width or more.
+        let z_in = ((self.w.min(self.h) << 16) / (2 * r_min)).min(((reach::reach(self.w as u64, self.h as u64) as i64) << 16) / r_max);
         (z_out.min(z_in), z_in.max(z_out))
     }
 

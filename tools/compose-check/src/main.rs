@@ -4,6 +4,8 @@
 #[path = "../../../payloads/display/src/gpu_layout.rs"]
 #[allow(dead_code)]
 mod gpu_layout;
+#[path = "../../../payloads/map/src/reach.rs"]
+mod reach;
 #[path = "../../../payloads/display/src/gpu_kernel.rs"]
 mod gpu_kernel;
 #[path = "../../../payloads/display/src/gpu_layers.rs"]
@@ -546,6 +548,24 @@ fn item_bounds() -> bool {
             at((rng(&mut s) % gw as u64) as i64, (rng(&mut s) % gh as u64) as i64);
         }
     }
+    // The map's zoom stops under `reach::reach` (payloads/map/src/reach.rs): no circle under it is refused, on this glass and on others, its edge thru a point of the glass or its centre anywhere within two radii.
+    let mut under = 0usize;
+    for (k, (w, h)) in [(1344i64, 2992i64), (1080, 2400), (2992, 1344), (3840, 2160), (400, 400)].into_iter().enumerate() {
+        let top = reach::reach(w as u64, h as u64) as i64;
+        for j in 0..(1usize << 14) {
+            // Radii in the reach's last eighth, where the window is nearest its end, and its very top.
+            let r = if j == 0 { (top << 8) - 1 } else { (top << 8) - 1 - (rng(&mut s) % ((top as u64) << 5)) as i64 };
+            let (ax, ay) = ((rng(&mut s) % (w as u64 * 256)) as i64, (rng(&mut s) % (h as u64 * 256)) as i64);
+            let turn = (rng(&mut s) % 4096) as f64 * core::f64::consts::TAU / 4096.;
+            let off = if j % 4 != 3 { r as f64 + (rng(&mut s) % 1536) as f64 - 768. } else { (rng(&mut s) % (2 * r as u64)) as f64 };
+            under += !gpu_layout::item_fits(w, h, ax + (off * turn.cos()) as i64, ay + (off * turn.sin()) as i64, r) as usize;
+        }
+        if k == 0 {
+            println!("the map's reach on a glass {w} by {h}: {top} pixels of radius");
+        }
+    }
+    println!("the map's reach: {under} circles under it refused, of 81920 on five glasses");
+    bad += under;
     println!("the circles' entries on a glass {gw} by {gh}: {n} circles from 1 to 262143 pixels of radius ({coarse} of 16384 pixels and more, {stand} of them on the stand-in), {px} pixels tried, {bad} wrong; {refused} circles refused, the least of {} pixels", if refused == 0 { 0 } else { least >> 8 });
     bad != 0
 }
