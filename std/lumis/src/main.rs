@@ -1162,8 +1162,6 @@ fn display_matrix(c: &camera::Camera) -> [f32; 9] {
 
 /// The display's white in cd/m² when it says none (a display before op 102, or before its first answer): the present stage's old policy (payloads/display main.rs `WHITE_NITS`), true to the scene only near that slider setting.
 const DISPLAY_WHITE_NITS: f64 = 133.;
-/// With no white from the display, the light above it the camera screen's top holds: its working value reaches 4 in gamma 2, 16 times white in light. A camera opens with its sensor clipping there.
-const DISPLAY_TOP_LOG: i32 = 4;
 
 /// What the display shows an absolute window with now (its op 102, `display_watch`): the white a working value of 1 lands on and the E peak the panel is set to, both cd/m², the roll-off's gain `k` (a working value g is shown at peak × tanh²(k g)), and the display's count of them. The slider, the white preference and the room's light move them.
 #[derive(Clone, Copy)]
@@ -1176,9 +1174,6 @@ struct DisplaySet {
 
 /// The display's newest set (`display_watch`), None before its first answer or from a display without op 102.
 static DISPLAY_SET: Mutex<Option<DisplaySet>> = Mutex::new(None);
-
-/// The open camera's absolute calibration in cd/m² of E (`absolute_of`, f64 bits, 0 none): the UI thread puts it in the screen's white each time the display's white moves (`Lumis::tone`).
-static OPEN_ABSOLUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Holds the display's op 102 (`absolute watch`) for Lumis's life: each answer is the set the display presents an absolute window with from then on, kept in `DISPLAY_SET` (the owner, 2026-12-11, of the display saying its white and peak: "Probably A"). The display holds one watch at a time, this thread's. A display without the op ends the thread at its first answer, and the screen keeps `DISPLAY_WHITE_NITS`.
 fn display_watch() {
@@ -1219,8 +1214,8 @@ fn absolute_of(c: &camera::Camera) -> Option<f64> {
     Some(per_s_at_unity * 1e9 * ISO_AT_UNITY)
 }
 
-/// The shutter (ns) and ISO a camera opens at (the owner, 2026-12-11: "ideally we launch and match actual"; nothing of the scene is measured, so it is the same at every open): its sensor clipping at the light the camera screen's top holds, E white at `top` times the display's white (the display's peak, which a working value shows only at infinity, so the clip is shown at the brightest the panel gives), the first of the camera's channels to clip doing so (`display`'s inverse: the shares of white each channel holds for E at the display's white). The shutter takes it at the least gain up to the readout's frame (the camera's rate kept), and the gain the rest.
-fn launch(c: &camera::Camera, absolute: f64, top: f64, display: &[f32; 9], (min_iso, max_iso): (f64, f64)) -> (f64, f64) {
+/// The shutter (ns) and ISO a camera opens at, so its first image is the scene at its own luminance on the screen (the owner, 2026-12-11: "ideally we launch and match actual"; 2026-12-13: "We should be using absolute and then mapping the cam exposure accordingly respecting the users max brightness so the first image matches brightness, colour is not skewed and ideally our clipping white with the exposure settings lands on 1"; nothing of the scene is measured, so it is the same at every open): its sensor clipping at the display's white, a working value of 1, the first of the camera's channels to clip doing so (`display`'s inverse: the shares of white each channel holds for E at the display's white). The shutter takes it at the least gain up to the readout's frame (the camera's rate kept), and the gain the rest.
+fn launch(c: &camera::Camera, absolute: f64, display: &[f32; 9], (min_iso, max_iso): (f64, f64)) -> (f64, f64) {
     let m = display.map(|v| v as f64);
     let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
     // The inverse's rows summed: each channel's share of white for E at display 1 (row k of the inverse is the cofactors of column k over the determinant).
@@ -1230,8 +1225,8 @@ fn launch(c: &camera::Camera, absolute: f64, top: f64, display: &[f32; 9], (min_
         ((m[3] * m[7] - m[4] * m[6]) - (m[0] * m[7] - m[1] * m[6]) + (m[0] * m[4] - m[1] * m[3])) / det,
     ];
     let most = shares.iter().fold(0f64, |a, &s| a.max(s));
-    // The exposure, ns times ISO, at which that channel reaches white with E at the screen's top: shown = n × absolute / exposure.
-    let exposure = absolute / (top * most);
+    // The exposure, ns times ISO, at which that channel reaches white with E at the display's white: a share of white n is n × absolute / exposure of it.
+    let exposure = absolute / most;
     let frame = if c.frame_ns != 0 { c.frame_ns as f64 } else { c.exposure_max as f64 };
     let shutter = exposure / min_iso;
     // WHY the three branches: the camera's own ranges, which the driver refuses past. A shutter past the frame would slow the camera's rate: the frame, and the gain the rest up to its most (darker than that, the sensor clips higher and the screen is still true). One under the camera's least: its least (the scene clips lower in the sensor than the screen's top: more light than the camera can take at its least).
@@ -1402,16 +1397,11 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
     }
     let iso = |gain: u32| gain as f64 * ISO_AT_UNITY / camera::GAIN_UNITY as f64;
     let (min_iso, max_iso) = (iso(cam.gain_min), iso(cam.gain_max));
-    // The camera's absolute calibration (`absolute_of`): the screen shows the scene at its own luminance, and the camera opens at the exposure that clips its sensor at the screen's top (`launch`), the same at every open; a camera with none opens at the driver's own exposure and gain, as its first frame says, shown relative.
+    // The camera's absolute calibration (`absolute_of`): the camera opens at the exposure that shows the scene at its own luminance, its sensor clipping at the display's white (`launch`), the same at every open; after that the shutter and ISO are the person's, and the screen shows the image as the sensor gives it (its white at the display's white). A camera with none opens at the driver's own exposure and gain, as its first frame says.
     let display = display_matrix(&cam);
-    // In the screen's units: over the display's white in force, and the screen's top its peak (`DisplaySet`); with no word from the display, `DISPLAY_WHITE_NITS` and 16 times it. The UI thread follows the display's white from here (`Lumis::tone`).
-    let absolute_cd = absolute_of(&cam);
-    OPEN_ABSOLUTE.store(absolute_cd.map_or(0, f64::to_bits), Ordering::Release);
-    let (white, top) = match *DISPLAY_SET.lock().unwrap() {
-        Some(s) => (s.white, s.peak / s.white),
-        None => (DISPLAY_WHITE_NITS, (1u64 << DISPLAY_TOP_LOG) as f64),
-    };
-    let absolute = absolute_cd.map(|a| a / white);
+    // In the screen's units: over the display's white in force (`DisplaySet`: the person's brightness), or `DISPLAY_WHITE_NITS` with no word from the display.
+    let white = DISPLAY_SET.lock().unwrap().map_or(DISPLAY_WHITE_NITS, |s| s.white);
+    let absolute = absolute_of(&cam).map(|a| a / white);
     // The first open's seed (Android: the one-shot AE's metered values, or the calibration's extremes).
     let (seed_iso, seed_shutter) = match calibration {
         // A dark map opens at lumis_core's dark seed (16 s, Android's longest) or the camera's longest if shorter: the combined driver offers years (the main's shift modes), and a calibration must not open on one. The shutter control keeps the whole range.
@@ -1420,8 +1410,8 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         None if dev_shutter_us() != 0 => (iso(first.gain), dev_shutter_us() as f64 * 1000.),
         None => match absolute {
             Some(a) => {
-                let (iso, shutter) = launch(&cam, a, top, &display, (min_iso, max_iso));
-                println!("lumis: camera {}: absolute, {a:.4e} the screen's units a share of white at 1 ns and ISO 1 (white {white:.2} cd/m2): opens at {shutter:.0} ns, ISO {iso:.1} (its sensor clipping at {:.0} cd/m2 of E)", cam.name, white * top);
+                let (iso, shutter) = launch(&cam, a, &display, (min_iso, max_iso));
+                println!("lumis: camera {}: absolute, {a:.4e} the screen's units a share of white at 1 ns and ISO 1 (white {white:.2} cd/m2): opens at {shutter:.0} ns, ISO {iso:.1} (its sensor clipping at the display's white)", cam.name);
                 (iso, shutter)
             }
             None => (iso(first.gain), first.exposure_ns as f64),
@@ -1447,7 +1437,6 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         aperture_fnum: cam.f_number,
         sensor_diag_mm: { let (a, b) = if cam.field_mm.0 > 0. { cam.field_mm } else { cam.sensor_mm }; (a * a + b * b).sqrt() },
         colour: SensorColour::CameraToDisplay(display),
-        absolute,
     };
     lumis_core::set_camera_identity(identity(&cam));
     // The integrator's memory is the UI's too, for the life of the process (the UI reads it every frame), so the integrator is never dropped.
@@ -2724,7 +2713,7 @@ impl Planes {
 }
 
 impl Lumis {
-    /// The display's newest set (`display_watch`) into the open camera screen, once a set and once a screen: its tone (lumis_core `DISPLAY_TONE_IDX`, white over peak and the gain), so every tone under the peak is shown true, and the camera's absolute calibration over the white in force (`ABSOLUTE_IDX`), so the scene stays at its own luminance as the slider, the white preference and the room move the display's white; drawn whole after.
+    /// The display's newest set (`display_watch`) into the open camera screen, once a set and once a screen: its tone (lumis_core `DISPLAY_TONE_IDX`, white over peak and the gain), so every tone under the peak is shown true; drawn whole after. The exposure is not followed: a change of the display's white after the open shows the image brighter or dimmer, as it does every other window.
     fn tone(&mut self) {
         let Screen::Camera(ui) = &mut self.screen else { return };
         let Some(s) = *DISPLAY_SET.lock().unwrap() else { return };
@@ -2732,10 +2721,6 @@ impl Lumis {
             return;
         }
         self.tone_written = Some(s.count);
-        let cd = f64::from_bits(OPEN_ABSOLUTE.load(Ordering::Acquire));
-        if cd > 0. {
-            ui.header[lumis_core::shared_memory::ABSOLUTE_IDX] = (cd / s.white).to_bits();
-        }
         ui.header[lumis_core::shared_memory::DISPLAY_TONE_IDX] = ((s.white / s.peak) as f32).to_bits() as u64 | (s.k.to_bits() as u64) << 32;
         self.changed = true;
     }
