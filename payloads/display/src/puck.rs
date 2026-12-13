@@ -476,6 +476,32 @@ pub fn arrow(j: usize, on: bool, sx: i64, sy: i64, sr: i64, fc: i64, fs: i64, pl
     let a = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills())).map(|_| Arrow { x0: ((sx - ((d as i64) << 7)) >> 8) as i32, y0: ((sy - ((d as i64) << 7)) >> 8) as i32, d, fc: fc as i16, fs: fs as i16, plane });
     let was = unsafe { ARROWS[j] };
     unsafe { ARROWS[j] = a };
+    // Measuring (owner, 2026-12-12: "Good, other than the blank glitching when the motion stops."): each time a circle changes hands, which way, in what kind of frame and for which of the conditions above, on the console; a line a change, never a line a frame.
+    if was.is_some() != a.is_some() {
+        let why = if a.is_some() {
+            "its square is readable, named, stamped and mapped"
+        } else if !on {
+            "the GPU does not compose the deck's circles now, or the circle is loading"
+        } else if !bell() {
+            "the kernel has not said which squares live"
+        } else if sq.is_none() {
+            "its puck has no readable square"
+        } else if named.is_none() {
+            "its square's slot is not named in the GPU's view under this generation"
+        } else if named.is_some_and(|sq| !crate::gpu::puck_stamped(sq.slot as usize, sq.resizes)) {
+            "its square was handed over since the stamp the GPU's tables were made from"
+        } else if named.is_some_and(|sq| !mapped(&sq)) {
+            "its square lies past the frames the GPU's tables map"
+        } else {
+            "its square lies on a fill and the kernel with fills is not loaded"
+        };
+        let mut line = alloc::format!("display: puck A#{j}'s circle goes to the {} in a {} frame: {why}", if a.is_some() { "GPU" } else { "CPU" }, if partial { "shifted" } else { "whole" });
+        if let Some(q) = sq {
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" (slot A#{}, generation A#{}, resizes A#{}, side A#{}, shown at A#{d})", q.slot, q.generation, q.resizes, q.d));
+        }
+        line.push('\n');
+        ferros_sys::console(unsafe { super::PANIC_GRANTS }, line.as_bytes());
+    }
     if partial && was.is_some() != a.is_some() {
         redraw();
     }
