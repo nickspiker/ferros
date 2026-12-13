@@ -1932,11 +1932,16 @@ fn drop_capsule(grants: u64, capsule: &[u8; 32]) {
 /// The kists here with no entry in the icon index (stowed before it existed, 2026-11-20, or while a stow's index write failed): each one's icon put in it, from the capsule already here. Run with each restore pass, which follows the identity service's doorbell: the stower's own start is too early, the person's list reading as no kists until their key is held (the Pro, 2026-11-20, b1063: "the icon pass at the start: A#0 kists").
 fn icon_pass(grants: u64, list: &ferros_kist::Kists) {
     let Some(icons) = index_read(grants) else { return };
-    let todo: Vec<&ferros_kist::Kist> = list.kists.iter().filter(|k| !icons.iter().any(|(t, _)| *t == k.thing())).collect();
+    // Also a kist in the index whose decoded icon does not read (`decoded_here`: kept by a stower from before 2026-12-13 with other primaries, which the map reads as no icon): decoded again from the capsule here, with no new stow.
+    // The decoded icons are read for this once in the stower's life, at its first pass with kists in the list (each is A#262_311 bytes of the vault's, and a document written by this stower reads): later passes look at the index alone, as before.
+    static READ_ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let read = !list.kists.is_empty() && !READ_ONCE.swap(true, core::sync::atomic::Ordering::Relaxed);
+    let list_cap = cap(grants, S_KISTS);
+    let todo: Vec<&ferros_kist::Kist> = list.kists.iter().filter(|k| !icons.iter().any(|(t, h)| *t == k.thing() && !(read && decoded_here(list_cap, h) == Some(false)))).collect();
     if todo.is_empty() {
         return;
     }
-    keep(&alloc::format!("kists: the icon pass: A#{} of A#{} kists not in the index", todo.len(), list.kists.len()));
+    keep(&alloc::format!("kists: the icon pass: A#{} of A#{} kists not in the index, or their decoded icon not readable", todo.len(), list.kists.len()));
     for k in todo {
         index_icon(grants, Some(&k.capsule), &k.developer, &k.option);
     }
@@ -2102,17 +2107,40 @@ fn fleet_icon(grants: u64, capsule: &[u8; 32], want: ferros_thing::Hp) -> Result
     }
 }
 
+/// Whether `kists.` holds icon `hp` decoded: None nothing under it, Some(true) a document that reads as that icon's texels (ferros_kept::icon `read_decoded`, what the map hands the display), Some(false) something else (a document from a stower before 2026-12-13 that names other primaries, or a value cut short).
+fn decoded_here(list_cap: u64, hp: &ferros_thing::Hp) -> Option<bool> {
+    let mut probe = [0u8; 1];
+    let total = ferros_sys::store_get_addr_at(list_cap, hp.as_bytes(), 0, &mut probe)?;
+    // WHY: the length is the vault's word for a value under this name; a decoded icon is A#262_311 bytes, so anything past 1 MiB is not one and is not read (as the map's `read_decoded`).
+    if total > 1 << 20 {
+        return Some(false);
+    }
+    let mut doc = alloc::vec![0u8; total];
+    let mut at = 0;
+    while at < total {
+        let end = (at + ferros_sys::STORE_MAX).min(total);
+        if ferros_sys::store_get_addr_at(list_cap, hp.as_bytes(), at, &mut doc[at..end]) != Some(total) {
+            return Some(false);
+        }
+        at = end;
+    }
+    Some(ferros_kept::icon::read_decoded(&doc, hp).is_some())
+}
+
 /// An icon decoded into what the display draws and kept in `kists.` under its `hp` (ferros_kept::icon `decoded`), unless it is there already: its AV1 handed to the icon decoder (std/icondec, `icons`, started on demand by the kernel, holding nothing but its endpoint) in pieces, the texels taken back in pieces. True once the decoded icon is in the vault.
 fn decode_icon(grants: u64, hp: &ferros_thing::Hp, icon: &ferros_kist::Icon) -> bool {
     use ferros_kept::icon::{dec, TEXELS};
     let list_cap = cap(grants, S_KISTS);
     let name = hp_short(hp);
-    let mut probe = [0u8; 1];
-    if let Some(n) = ferros_sys::store_get_addr(list_cap, hp.as_bytes(), &mut probe) {
-        keep(&alloc::format!("kists: icon {name}: decoded already (A#{n} bytes)"));
-        return true;
+    // Decoded already only when what is kept reads as this icon (ferros_kept::icon `read_decoded`, as the map reads it): a document a stower from before 2026-12-13 wrote with other primaries is not read by anything, so the icon is decoded again from its capsule and the new document takes the old one's place.
+    match decoded_here(list_cap, hp) {
+        Some(true) => {
+            keep(&alloc::format!("kists: icon {name}: decoded already"));
+            return true;
+        }
+        Some(false) => keep(&alloc::format!("kists: icon {name}: what is kept under it does not read as a decoded icon; decoded again, to the decoder (icons)")),
+        None => keep(&alloc::format!("kists: icon {name}: not decoded yet; to the decoder (icons)")),
     }
-    keep(&alloc::format!("kists: icon {name}: not decoded yet; to the decoder (icons)"));
     let ep = cap(grants, S_ICONS);
     let encoding = if icon.encoding == ferros_kist::vsf::visual::Encoding::Gamma2 { dec::GAMMA2 } else { dec::G2T };
     let mut m = alloc::vec![0u8; 7 + dec::PIECE];
