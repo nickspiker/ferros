@@ -3425,8 +3425,8 @@ fn main() {
     lumis_core::clips::set_hold(lumis_core::clips::Hold { list: hold::list_clips, remove: hold::remove_clip });
     println!("lumis: the hold (your things) {}", if hold::held() { format!("in slot {}", hold::ITEMS) } else { format!("not given (slot {} empty): stills kept in Lumis's own domain, no RAW clips", hold::ITEMS) });
     let vault = open_vault();
-    // The camera mount over Bluetooth (mount.rs), when Lumis holds the right: its menu row from then.
-    mount::start(vault.clone());
+    // The camera mount over Bluetooth (mount.rs), when Lumis declares the right: its menu row from then, Bluetooth untouched until CONNECT MOUNT is tapped.
+    mount::start();
     if let Some(v) = &vault {
         lumis_core::platform::set_config_store(Box::new(Vault(v.clone())));
         // The keeper (`keep_saves`) keeps saves in it from its own thread.
