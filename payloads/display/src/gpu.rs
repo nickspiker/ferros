@@ -66,6 +66,8 @@ struct Ctx {
     dikernel: Option<u32>,
     /// The deck's kernel with the pucks' circles and their fills (gpu_deck.rs `fill`).
     dfkernel: Option<u32>,
+    /// The fade view's kernel (gpu_fade.rs), when it loaded.
+    fkernel: Option<u32>,
     block: usize,
     /// The bake's generation whose tables lie in the block (`tables_update`).
     tables: u32,
@@ -395,7 +397,14 @@ fn setup(grants: u64) -> bool {
         l.s(b"display: GPU compose: the deck's kernel with the pucks' fills was not loaded (a circle with a fill shows its icon)\n");
         l.flush_flash();
     }
-    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
+    // The fade view's kernel: its words in the second half of the compose kernel's room (`FADE_AT`).
+    unsafe { core::slice::from_raw_parts_mut((base + crate::gpu_layout::FADE_AT) as *mut u64, kernel::FADE_WORDS.len()).copy_from_slice(kernel::FADE_WORDS) };
+    let fpre = ferros_sys::gpu::PRELOAD_X | if kernel::FADE_REGS64 { ferros_sys::gpu::PRELOAD_REGS64 } else { 0 };
+    let fk = q.kernel(crate::gpu_layout::FADE_AT, kernel::FADE_WORDS.len(), fpre);
+    if fk.is_none() {
+        l.s(b"display: GPU compose: the fade view's kernel was not loaded (the fade view darkens nothing)\n");
+    }
+    unsafe { *(&raw mut CTX) = Some(Ctx { q, kernel: k, lkernel: lk, dkernel: dk, dikernel: dik, dfkernel: dfk, fkernel: fk, block: base, tables: u32::MAX, present: u32::MAX, sets: [[0; SET_SLOTS as usize]; 2] }) };
     l.s(b"display: GPU compose ready: block A#");
     l.dec(1 << (log2 - 20));
     l.s(b" MiB, kernel A#");
@@ -403,6 +412,33 @@ fn setup(grants: u64) -> bool {
     l.s(b" words\n");
     l.flush();
     true
+}
+
+/// The fade view's step (hit.rs `fade_on_layer`; gpu_fade.rs): every channel of every word of phase `k` down a step, held at zero, by one job over the phase, waited for. The render thread's, with no other job in flight. Its GPU time in microseconds; None where the GPU side is not up, the kernel did not load or the job did not end well (the phase is then as it was: the view darkens nothing, and there is no CPU step behind it).
+pub fn fade(k: usize, width: usize, height: usize) -> Option<u64> {
+    if STATE.load(Ordering::Acquire) != READY {
+        return None;
+    }
+    let c = unsafe { (*(&raw mut CTX)).as_mut() }?;
+    let fk = c.fkernel?;
+    use crate::gpu_layout::fade as fs;
+    let n = width * height;
+    let mut u = [0u64; 64];
+    u[fs::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (k << 24) as u64;
+    u[fs::COUNT as usize] = n as u64;
+    let nu = fs::RESERVED as usize + kernel::FADE_CONSTS.len();
+    u[fs::RESERVED as usize..nu].copy_from_slice(kernel::FADE_CONSTS);
+    // Sixteen invocations a group: the groups that hold every word, the last one's spare invocations doing nothing (the kernel's compare).
+    let j = c.q.submit_tabled(&Job { kernel: fk, groups: ((n as u32 + 15) >> 4, 1), uniforms: &u[..nu] }, None)?;
+    let e = c.q.wait(j);
+    if e.status != S_DONE {
+        // As a deck job's that did not end well: the queue opened again, so the next job is not behind this one.
+        if !service_ended(c) {
+            c.q.reopen();
+        }
+        return None;
+    }
+    Some(e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq())
 }
 
 /// A window as a job reads it.

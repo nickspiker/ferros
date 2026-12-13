@@ -487,8 +487,6 @@ pub fn view_op(what: u8) -> [u8; 2] {
 pub static FADE: AtomicBool = AtomicBool::new(false);
 pub static FADE_GEN: AtomicU64 = AtomicU64::new(0);
 static mut FADE_SEEN: u64 = 0;
-/// The step a showing takes off each channel: 1 of the phase's own 10-bit codes, his "saturating_sub(1)" as he said it (2026-12-11, of a first build that took 4: "I thought I said -1"), so white is black after 1023 showings of its phase.
-const FADE_STEP: u32 = 1;
 /// The showings darkened and their time on the render thread, for the frame line.
 pub static FADES: AtomicU64 = AtomicU64::new(0);
 pub static FADE_US: AtomicU64 = AtomicU64::new(0);
@@ -511,24 +509,18 @@ pub fn fade_op(what: u8) -> [u8; 2] {
 }
 
 /// The layer is about to show phase `k` (`layer_fb`): with the fade on, every channel of every pixel of it goes down a step, held at zero, before the layer reads it; what a publish has just written shows a step under its own value, and what no publish writes goes to black. Off, one load and nothing else.
-/// WHY the saturating subtract: it is the view itself, in the owner's words above ("clips off to black"); a wrapping one would turn a dark pixel bright.
-/// Each channel is taken out of its word alone, so its subtract cannot borrow from the channel beside it; the two alpha bits are put back as they were.
+/// A GPU job over the phase (gpu.rs `fade`, gpu_fade.rs), waited for (owner, 2026-12-13: "let's move the redraw fade in dev options a GPU step. the CPU takes fucking forever"); until then a loop on this thread over every word. With the GPU side not up the phase stays as it is.
+/// `FADE_US` is the time the render thread waited, the job's whole round.
 pub fn fade_on_layer(k: usize) {
     if !FADE.load(Ordering::Relaxed) {
         return;
     }
     let t0 = now();
     let (w, h) = unsafe { SCREEN_WH };
-    let step = FADE_STEP;
-    for p in phase_slice(k, w as usize * h as usize) {
-        let v = *p;
-        let r = (v & 0x3FF << 2).saturating_sub(step << 2);
-        let g = (v & 0x3FF << 12).saturating_sub(step << 12);
-        let b = (v & 0x3FF << 22).saturating_sub(step << 22);
-        *p = b | g | r | v & 3;
+    if crate::gpu::fade(k, w as usize, h as usize).is_some() {
+        FADE_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+        FADES.fetch_add(1, Ordering::Relaxed);
     }
-    FADE_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
-    FADES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// At a pass's top: the fade switched since the last pass. Going off, every phase owes the whole screen (the image back where it had gone dark) and every block's compose-once bit is forgotten; going on, nothing is owed.

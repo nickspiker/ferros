@@ -10,6 +10,19 @@ pub const Q_DEPTH_LOG2: u32 = 2;
 pub const K_AT: usize = 64 << 10;
 #[allow(dead_code)]
 pub const K_ROOM: usize = 1 << 16;
+/// The fade view's kernel's words (gpu_fade.rs), in the second half of the compose kernel's room (build.rs holds each to its half).
+pub const FADE_AT: usize = K_AT + (K_ROOM >> 1);
+
+/// The fade view's kernel's uniform slots (gpu_fade.rs), and its step.
+pub mod fade {
+    /// The phase's word 0.
+    pub const PHASE: u8 = 0;
+    /// [the phase's words: the glass's pixels].
+    pub const COUNT: u8 = 1;
+    pub const RESERVED: u8 = 2;
+    /// The step a showing takes off each channel: 1 of the phase's own 10-bit codes, his "saturating_sub(1)" as he said it (2026-12-11, of a first build that took 4: "I thought I said -1"), so white is black after 1023 showings of its phase.
+    pub const STEP: u32 = 1;
+}
 /// The present's blue-noise thresholds (neon.rs `BLUE`), a byte each, 16 × 16.
 pub const BLUE_AT: usize = 128 << 10;
 /// The front layer: the glass's edge, the camera hole's knockout and the bars, composed front to back once on the CPU (gpu.rs `front_row`), a u64 a pixel at the screen's width: the channels so far (bits 0-47), the no-dither bit (48), and what of the scene still shows (bits 49-63, Q14, 0 to 2^14), or `PASS` where nothing is in front.

@@ -10,6 +10,8 @@ mod gpu_kernel;
 mod gpu_layers;
 #[path = "../../../payloads/display/src/gpu_deck.rs"]
 mod gpu_deck;
+#[path = "../../../payloads/display/src/gpu_fade.rs"]
+mod gpu_fade;
 #[path = "../../../payloads/display/src/gpu_letters.rs"]
 mod gpu_letters;
 #[path = "../../../payloads/display/src/gpu_keys.rs"]
@@ -395,6 +397,41 @@ fn tile_lists() -> bool {
     missing != 0 || disorder != 0
 }
 
+/// The fade view's kernel (gpu_fade.rs) against the loop it took the place of (hit.rs `fade_on_layer` until 2026-12-13): a phase of 1000 words, not a multiple of 16, random words and the ends (all zero, all ones, each channel at 0 and at 1), three showings; every word as the loop leaves it and nothing written past the phase. True if any differs.
+fn fade() -> bool {
+    use gpu_layout::fade as fs;
+    let k = gpu_fade::record();
+    println!("the fade view's kernel: {} words, peak {} registers", k.words.len(), k.peak);
+    let n = 1000usize;
+    let mut s = 0xD1B5_4A32_D192_ED03u64;
+    let mut want: Vec<u32> = (0..n).map(|i| match i { 0 => 0, 1 => u32::MAX, 2 => 1 << 2 | 1 << 12 | 1 << 22, 3 => 3, _ => rng(&mut s) as u32 }).collect();
+    let marker = 0xA5A5_5A5Au32;
+    let mut mem = valhall::sim::Memory { base: VA, bytes: vec![0; 4 * (n + 64)] };
+    for (i, w) in want.iter().chain(core::iter::repeat(&marker).take(64)).enumerate() {
+        mem.bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let mut u = [0u64; 64];
+    u[fs::PHASE as usize] = VA;
+    u[fs::COUNT as usize] = n as u64;
+    let nu = fs::RESERVED as usize + k.consts.len();
+    u[fs::RESERVED as usize..nu].copy_from_slice(&k.consts);
+    let (mut off, mut past) = (0usize, 0usize);
+    for _ in 0..3 {
+        for g in 0..((n as u32 + 15) >> 4) * 16 {
+            valhall::sim::run(&k.words, &u[..nu], [g, 0], &mut mem);
+        }
+        for v in want.iter_mut() {
+            let step = fs::STEP;
+            *v = (*v & 0x3FF << 22).saturating_sub(step << 22) | (*v & 0x3FF << 12).saturating_sub(step << 12) | (*v & 0x3FF << 2).saturating_sub(step << 2) | *v & 3;
+        }
+        let got = |i: usize| u32::from_le_bytes(mem.bytes[4 * i..4 * i + 4].try_into().unwrap());
+        off += (0..n).filter(|&i| got(i) != want[i]).count();
+        past += (n..n + 64).filter(|&i| got(i) != marker).count();
+    }
+    println!("the fade view: {off} of {n} words differ from the loop's over three showings, {past} written past the phase");
+    off != 0 || past != 0
+}
+
 /// The entry's whole numbers at every size (gpu_layout.rs `item_place`, `item_fits`): for circles from a pixel's radius to the largest that fits, anywhere in a pixel, the radius under 2^15 units, the farthest pixel of the box under 2^32 in its squared distance, the ring's product under 2^32, and the units no coarser than they need be. True if any fails.
 fn item_bounds() -> bool {
     use gpu_layout::item as e;
@@ -433,6 +470,7 @@ fn main() {
     let mut bad = fills();
     bad |= tile_lists();
     bad |= item_bounds();
+    bad |= fade();
     // The lettering kernel: a lane may be one step of 65535 off (the coverage's f32 rounding), no more, and nothing outside the rect.
     let (_, lfar, lout) = letters();
     bad |= lfar > 1 || lout != 0;
