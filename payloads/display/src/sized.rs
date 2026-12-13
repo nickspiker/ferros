@@ -29,6 +29,9 @@ static mut BUFS: [Buf; CIRCLES] = [NONE; CIRCLES];
 static mut ENTRIES: [(u32, [u32; ITEM_WORDS as usize]); ITEMS_MAX as usize] = [(0, [0; ITEM_WORDS as usize]); ITEMS_MAX as usize];
 static mut ENTRIES_N: usize = 0;
 static mut SQUARE: [Option<(i64, i64, i64)>; CIRCLES] = [None; CIRCLES];
+/// By circle, the entry it last had and a count that goes up each time its entry changes or its buffer is drawn again (`serial`): while the count stands the circle's pixels on the glass are the same, and its box is not owed (main.rs, the scene's damage).
+static mut LAST_ENTRY: [[u32; ITEM_WORDS as usize]; CIRCLES] = [[0; ITEM_WORDS as usize]; CIRCLES];
+static mut SERIAL: [u64; CIRCLES] = [0; CIRCLES];
 /// Measuring: the buffers drawn in the scene under way and the time they took, said at its end (`scene_end`).
 static mut DRAWN: (u32, u64, u32) = (0, 0, 0);
 /// The arena started over at this scene's start (main.rs `arena_turn`): a scene that still finds no room does not ask for it to start over again, which would draw every buffer anew each scene and change nothing.
@@ -136,6 +139,7 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
     let want = (sx - ((x0 as i64) << 8), sy - ((y0 as i64) << 8), sr);
     let b = unsafe { &mut *(&raw mut BUFS[i]) };
     let fresh = !b.valid || b.key != key;
+    let mut drawn = false;
     // At rest a buffer is drawn for the circle as it lies now, part of a pixel and all, so the sampler reads texels' centres and the circle is sharp; while it moves the buffer it has is sampled where the circle is.
     let resized = b.want != want || b.c as i64 != tc || b.s as i64 != ts;
     if fresh || (resized && !moving) {
@@ -178,6 +182,7 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
             draw(px, stride, side as usize, at.0, at.1, at.2);
             unsafe { draw::CLIP = clip };
             *b = Buf { off: b.off, cap: b.cap, d: side, at, want, c: tc as i16, s: ts as i16, key, valid: true };
+            drawn = true;
             unsafe {
                 DRAWN.0 += 1;
                 DRAWN.1 += ferros_sys::us_since(t0);
@@ -202,6 +207,10 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
         ENTRIES[ENTRIES_N] = (d, w);
         ENTRIES_N += 1;
         SQUARE[i] = Some((sx, sy, sr));
+        if drawn || LAST_ENTRY[i] != w {
+            LAST_ENTRY[i] = w;
+            SERIAL[i] += 1;
+        }
     }
     true
 }
@@ -214,6 +223,11 @@ pub fn any() -> bool {
 /// Whether the GPU composes circle i from its buffer (the canvas holds nothing of it).
 pub fn is_arrow(i: usize) -> bool {
     unsafe { SQUARE[i] }.is_some()
+}
+
+/// Circle i's count of changes (`SERIAL`): the same as at the last scene, its entry and its buffer's pixels are the same.
+pub fn serial(i: usize) -> u64 {
+    unsafe { SERIAL[i] }
 }
 
 /// Where circle i lies when the GPU composes it: centre and radius, Q8 pixels (its square's, so its glow meets the ring the GPU makes, as puck.rs `arrow_circle`).

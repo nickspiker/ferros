@@ -420,6 +420,14 @@ struct Arrow {
 
 /// Each bound puck's circle as the last whole scene left it to the GPU (`arrow`), None where it shows its icon (no GPU, its square not named yet, loading) or it is not on the glass. Set and read by the render thread alone.
 static mut ARROWS: [Option<Arrow>; N] = [None; N];
+/// By puck, the arrow and the square it was last left to the GPU with, and a count that goes up each time either changes (`serial`): while the count stands the table's entry for it is the same, and its box is not owed by the scene (main.rs, the scene's damage). A flip's new pixels in the same square are its own job's.
+static mut SERIAL_OF: [Option<(Arrow, Square)>; N] = [None; N];
+static mut SERIAL: [u64; N] = [0; N];
+
+/// Puck j's count of changes (`SERIAL`).
+pub fn serial(j: usize) -> u64 {
+    unsafe { SERIAL[j] }
+}
 /// The squares the scene being drawn gives the GPU: a nibble a puck slot, its generation (`gpu::pucks_want` at the scene's end).
 static mut WANT: u64 = 0;
 
@@ -482,7 +490,14 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, f
         }
     }
     // A square on a fill goes to the GPU only while its kernel with fills is loaded (`gpu::fills`); else its circle shows its icon (gpu.rs keeps a line when that kernel does not load).
-    let a = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills())).map(|_| Arrow { x0, y0, d, at: (sx, sy, sr), fc: fc as i16, fs: fs as i16, plane });
+    let got = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills()));
+    let a = got.map(|_| Arrow { x0, y0, d, at: (sx, sy, sr), fc: fc as i16, fs: fs as i16, plane });
+    if unsafe { SERIAL_OF[j] } != a.zip(got) {
+        unsafe {
+            SERIAL_OF[j] = a.zip(got);
+            SERIAL[j] += 1;
+        }
+    }
     let was = unsafe { ARROWS[j] };
     unsafe { ARROWS[j] = a };
     // Measuring (owner, 2026-12-12: "Good, other than the blank glitching when the motion stops."): who has the circle and for which of the conditions above, said each time the answer changes, never once a frame. Kept in the flash log since 2026-12-13: the console is one queue that other readers drain, and the ferros session's captures lost lines (a circle handed to the GPU with no line for why it was not before). Said too when a circle stays on its icon for a new cause, so one that never reaches the GPU names what holds it.

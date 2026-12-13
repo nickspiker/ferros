@@ -9216,6 +9216,17 @@ fn console_draw(width: usize, height: usize, force: bool) -> bool {
 /// The rectangle the last frame drew (cleared before the next one draws), and the one this frame is drawing.
 static mut PREV_DMG: draw::Rect = draw::Rect { x0: 0, y0: 0, x1: 4096, y1: 4096 };
 static mut CUR_DMG: draw::Rect = draw::Rect::EMPTY;
+/// What the GPU composes of a scene's circle (its buffer or its puck's square, and its glow), as the last whole scene left it: the pixels it reaches, and what it was (`DeckStamp`). A circle whose stamp stands shows the same pixels, and the scene owes none of them; one that changed owes where it was and where it is (owner, 2026-12-13: "Your call on the compose only. bench and test always."). `DECK_SEEN_OK`: the list is of the frame on the glass.
+static mut DECK_SEEN: [(draw::Rect, DeckStamp); 256] = [(draw::Rect::EMPTY, DECK_NONE); 256];
+static mut DECK_SEEN_OK: bool = false;
+/// Who composes the circle (0 the canvas or no one, 1 its own buffer, 2 its puck's square) and that one's count of changes (sized.rs `serial`, puck.rs `serial`), and its glow as the scene tells it (centre, radius, colour, peak, reach divisor, multiply).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DeckStamp {
+    kind: u8,
+    serial: u64,
+    glow: Option<(i64, i64, i64, u32, u32, i64, u32)>,
+}
+const DECK_NONE: DeckStamp = DeckStamp { kind: 0, serial: 0, glow: None };
 
 /// A 10-bit pixel as the hardware takes it once DMA, DPP and HDR-common agree (measured with the kernel's `Panel::set_10bit`, gone since 2026-11-22; DISPLAY.md): B[31:22] G[21:12] R[11:2] A[1:0]; the panel's channels that are off (`CHANNELS`, op 63) at code 0.
 #[inline(always)]
@@ -11266,6 +11277,10 @@ fn server(grants: u64) -> ! {
                         // The glows, collected as the circles go and drawn after all of them, so they land behind every circle (front to back: what is drawn later goes under). Each: centre, radius (Q8), colour, peak.
                         let mut glows = [Item::Disc(0, 0, 0, 0, false); 256];
                         let mut nglow = 0usize;
+                        // A whole scene whose circles and glows the GPU composes owes only the ones that changed (`DECK_SEEN`): each one's reach and stamp here as the loop goes, set against the last scene's after it. `glow_kept[n]`: glow n is told there and its box is not owed by the glows' loop.
+                        let track = free && clip_k.is_none() && shift.is_none() && pre == 0;
+                        let mut seen = [(draw::Rect::EMPTY, DECK_NONE); 256];
+                        let mut glow_kept = [false; 256];
                         // The theme (ferros_sys::theme, device preference 5): every colour the scene chooses.
                         let th = ferros_sys::theme::current();
                         // Measuring (2026-11-20): each circle's time in this loop by what it was (`SCENE_PART`), the last one's added as the next starts.
@@ -11296,6 +11311,12 @@ fn server(grants: u64) -> ! {
                             if sr >= 256 && nglow < glows.len() {
                                 if let Some((colour, peak, frac, dark)) = state {
                                     glows[nglow] = Item::Glow(gx, gy, gr, colour, peak, frac, dark);
+                                    if track {
+                                        // Its reach, as the glows' loop below owes it.
+                                        let reach = gr + gr / frac + 256;
+                                        seen[i] = (draw::Rect { x0: ((gx - reach) >> 8) as i32 - 1, y0: ((gy - reach) >> 8) as i32 - 1, x1: ((gx + reach) >> 8) as i32 + 2, y1: ((gy + reach) >> 8) as i32 + 2 }.clip(width, height), DeckStamp { kind: 0, serial: 0, glow: Some((gx, gy, gr, colour, peak, frac, dark)) });
+                                        glow_kept[nglow] = true;
+                                    }
                                     nglow += 1;
                                 }
                             }
@@ -11313,12 +11334,20 @@ fn server(grants: u64) -> ! {
                             // A puck (puck.rs, docs/PUCKS.md): the square its kist drew, trimmed to its circle and placed, turned and scaled from the turn and size it was drawn at to the face's now, the theme's plane under it; cached as an icon is while its key (the square, the size, the turn) stays, drawn straight onto the canvas while the circle moves.
                             // A puck's circle the GPU composes from its square (docs/PUCK-LAYERS.md): nothing of it on the canvas, not its plane either; its box owed.
                             if puck::is_puck(cir.icon) && !loading && pre != 2 && puck::is_arrow((cir.icon - puck::PUCK0) as usize) {
-                                unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
+                                if track {
+                                    seen[i] = (seen[i].0.union(puck::box_of(sx, sy, sr, width, height)), DeckStamp { kind: 2, serial: puck::serial((cir.icon - puck::PUCK0) as usize), glow: seen[i].1.glow });
+                                } else {
+                                    unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
+                                }
                                 continue;
                             }
                             // Any other circle the GPU composes from the buffer at its size (sized.rs): nothing of it on the canvas either; its box owed.
                             if pre != 2 && sized::is_arrow(i) {
-                                unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
+                                if track {
+                                    seen[i] = (seen[i].0.union(puck::box_of(sx, sy, sr, width, height)), DeckStamp { kind: 1, serial: sized::serial(i), glow: seen[i].1.glow });
+                                } else {
+                                    unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
+                                }
                                 continue;
                             }
                             // A puck's circle the GPU does not compose (its square not readable there yet, a fill with no kernel for it, the GPU's circles off, a flight's image): its own icon below, as a kist's, or the slate where it has none, until the GPU reads its square (owner, 2026-12-13: "A circle the GPU cannot read yet shows its icon until it works."). No square is drawn on the CPU: until that day `puck::draw_into` sampled it into the canvas here, a second way to draw the same circle.
@@ -11393,15 +11422,39 @@ fn server(grants: u64) -> ! {
                         let t_g = now();
                         // The glows the GPU composes (sized.rs `glow`) are not drawn into the canvas; their boxes are owed all the same.
                         let glows_gpu = pre != 2 && sized::glows_on();
-                        for &g in &glows[..nglow] {
+                        for (n, &g) in glows[..nglow].iter().enumerate() {
                             if !glows_gpu {
                                 scene_push(g, pixels, width, height);
+                            }
+                            // Told with its circle above: owed below only if it changed.
+                            if glow_kept[n] {
+                                continue;
                             }
                             // Its reach, as `draw::glow_log` gives it back.
                             let Item::Glow(gx, gy, gr, _, _, frac, _) = g else { continue };
                             let reach = gr + gr / frac + 256;
                             let gr_rect = draw::Rect { x0: ((gx - reach) >> 8) as i32 - 1, y0: ((gy - reach) >> 8) as i32 - 1, x1: ((gx + reach) >> 8) as i32 + 2, y1: ((gy + reach) >> 8) as i32 + 2 }.clip(width, height);
                             unsafe { CUR_DMG = CUR_DMG.union(gr_rect) };
+                        }
+                        unsafe {
+                            if track {
+                                // Each circle that is not what it was: where it was and where it is. With no list of the frame on the glass, every one is owed where it is; where each was, the last scene owed whole (`PREV_DMG`).
+                                for i in 0..seen.len() {
+                                    if !DECK_SEEN_OK {
+                                        CUR_DMG = CUR_DMG.union(seen[i].0);
+                                    } else if DECK_SEEN[i] != seen[i] {
+                                        CUR_DMG = CUR_DMG.union(DECK_SEEN[i].0).union(seen[i].0);
+                                    }
+                                }
+                                DECK_SEEN = seen;
+                                DECK_SEEN_OK = true;
+                            } else if !free && clip_k.is_none() && pre == 0 && DECK_SEEN_OK {
+                                // The GPU's circles went off: this scene drew every circle into the canvas and owed each where it is; where the GPU's were is owed too, and the list is of no frame.
+                                for s in &*(&raw const DECK_SEEN) {
+                                    CUR_DMG = CUR_DMG.union(s.0);
+                                }
+                                DECK_SEEN_OK = false;
+                            }
                         }
                         // The list drawn by rows across the cores.
                         scene_split(pixels, width, height);
