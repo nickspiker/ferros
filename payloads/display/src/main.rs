@@ -2795,20 +2795,17 @@ fn page_op(m: &[u8], px: Option<&mut [Px]>, width: usize, height: usize) -> Opti
             // How far the glow reaches past the icon, as `draw::glow_log` draws it.
             let reach = glow.map_or(0, |g| (r << 8) / g.2 + 256) >> 8;
             if let Some(px) = px {
-                let full = draw::Rect::full(width, height);
                 // Loading: its pie, as the deck shows it (op 87).
                 if cir.pie != ferros_glow::pie::Shares::DONE {
                     draw::pie(px, width, height, cx, cy, rr, 1 << 14, 0, icon_mips(if puck::is_puck(cir.icon) { puck::icon((cir.icon - puck::PUCK0) as usize) } else { cir.icon }), cir.pie);
                 } else if puck::is_puck(cir.icon) {
-                    // Its square, or until one is ready its own icon, or the slate where it has none (as the deck draws it).
-                    if !puck::draw_into(px, width, full, (cir.icon - puck::PUCK0) as usize, cx, cy, rr, 1 << 14, 0) {
-                        match icon_mips(puck::icon((cir.icon - puck::PUCK0) as usize)) {
-                            Some(mp) => {
-                                draw::icon(px, width, height, cx, cy, rr, 1 << 14, 0, mp);
-                            }
-                            None => {
-                                draw::disc(px, width, height, cx, cy, rr, SLATE);
-                            }
+                    // A puck's own icon, never its square (owner, 2026-12-12, of the Deck page: "The deck page shows the actual puck previews, which is meh, but more importanly it then draws slow. Let's do just the icons there."), or the slate where it has none.
+                    match icon_mips(puck::icon((cir.icon - puck::PUCK0) as usize)) {
+                        Some(mp) => {
+                            draw::icon(px, width, height, cx, cy, rr, 1 << 14, 0, mp);
+                        }
+                        None => {
+                            draw::disc(px, width, height, cx, cy, rr, SLATE);
                         }
                     }
                 } else if cir.icon == ICON_FERROS {
