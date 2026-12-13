@@ -1192,7 +1192,7 @@ fn icon(icon: u8) -> Option<(&'static [u8], usize)> {
 static mut CLIP_PHASE: Option<usize> = None;
 /// The last frame a client sent — a camera op alone, or a batch holding one (the map's: `begin`, its overlay, the camera with the keep flag) — as it came: the boxes between frames replay it.
 static mut LAST_FRAME: (Room, usize) = (NO_ROOM, 0);
-/// The last plain deck frame (a batch from `begin`, or a camera op alone) as the map sent it, never emptied by the glows or the scene changing (ops 57, 12, 13, 17 empty `LAST_FRAME` until the next frame): what the pucks' squares are drawn again with when `LAST_FRAME` is empty, the camera as the map last showed it, the scene and glows as they are now (the 8a, 2026-11-18: the map sent glows with no frame after them, and the pucks' squares stopped reaching the glass).
+/// The last plain deck frame (a batch from `begin`, or a camera op alone) as the map sent it, never emptied by the glows, the pies or the words (ops 57, 87, 17 empty `LAST_FRAME` until the next frame): what the pucks' squares are drawn again with when `LAST_FRAME` is empty, the camera as the map last showed it, the glows as they are now. A scene change (ops 12, 13) empties it as well, since its camera belongs to the scene that went: the map draws a frame after every scene it sends (the 8a, 2026-11-18: the map sent glows with no frame after them, and the pucks' squares stopped reaching the glass).
 static mut LAST_DECK: (Room, usize) = (NO_ROOM, 0);
 /// A frame kept for replay (`LAST_FRAME`, `LAST_DECK`): its bytes in the room, grown as frames need; refused by the arc, none kept (nothing replays, the next frame from the map draws it).
 fn keep_frame(to: &mut (Room, usize), m: &[u8]) {
@@ -10685,7 +10685,8 @@ fn server(grants: u64) -> ! {
                 }
                 Some(12) => {
                     // The scene changed: the last frame no longer matches it, so the clock is not redrawn from it until the client sends the frame that does (a pinch's renormalise rescaled the scene under the old camera, and the replay drew a clock and scenery at the wrong scale into the clock's square, 2026-10-24).
-                    unsafe { LAST_FRAME.1 = 0 };
+                    // The last deck frame goes too (2026-12-13, the owner: "Still blanks upon motion stop."): its camera is the old scene's. At a release the map rescales the world to zoom one and sends 12, 13, the turns, the glows, the pies and the pucks as calls of their own before the frame that matches (map `renormalise`, `send_scene`), and a pass of this loop between two of them with a puck's square due drew `LAST_DECK` again whole: no circle at all after 12, or the rescaled circles under the old zoom after 13, every puck told hidden or a wrong size and its circle dropped from the GPU's hands with no line (puck.rs `scene_end`). Measured on the Pro (target/farm/blank-stop/console.txt): "replays 2 whole" and "a square shrunk to A#296 and stretched to A#221 256ths" across two pinches, and both live pucks handed to the GPU again after each with no line for their leaving. Until the map's frame nothing is drawn again; a puck's square taken meanwhile shows in that frame.
+                    unsafe { LAST_FRAME.1 = 0; LAST_DECK.1 = 0 };
                     LAST_FRAME_CLEARED.store(12, Ordering::Relaxed);
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
@@ -10696,7 +10697,8 @@ fn server(grants: u64) -> ! {
                 }
                 Some(13) if m.len() >= 2 => {
                     // The scene changed: the last frame no longer matches it, so the clock is not redrawn from it until the client sends the frame that does (a pinch's renormalise rescaled the scene under the old camera, and the replay drew a clock and scenery at the wrong scale into the clock's square, 2026-10-24).
-                    unsafe { LAST_FRAME.1 = 0 };
+                    // And the last deck frame, as op 12.
+                    unsafe { LAST_FRAME.1 = 0; LAST_DECK.1 = 0 };
                     LAST_FRAME_CLEARED.store(13, Ordering::Relaxed);
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };

@@ -2814,6 +2814,10 @@ impl Map {
             return;
         }
         self.place_circles(n, &was);
+        // A frame after the scene, as wherever else one is sent: the display draws nothing again from a frame older than its scene (its ops 12 and 13 empty the last deck frame, 2026-12-13), so without one the circle that came would wait for the next touch and the pucks' squares with it.
+        if !self.app_front {
+            self.draw();
+        }
     }
 
     /// The person's kists and arrangement read again after the identity service wrote them from their fleet (payloads/fgtw space.rs: a reset device getting its deck back, a move made on another of their devices): every circle placed afresh, each kept place winning, the view as kept, then the scene sent again.
