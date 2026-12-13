@@ -75,13 +75,15 @@ struct Entry {
     ndrags: usize,
     /// A watch held: its reply token.
     held: Option<[u8; 32]>,
+    /// Whether this display has answered a watch of its puck yet. The first is answered at once whatever count it carries (2026-12-13): the count is the display's own, begun again with each display, so a puck's count from the display before can equal this one's and its watch be held with nothing to wake it, while this display has no square of it.
+    heard: bool,
     /// The bytes its slot held past the porch at its last call (the kernel's stamp): a square the GPU reads must lie inside them (`table`), since a slot shrunk since its square was handed over no longer maps the rest.
     bytes: u64,
     /// When a scene first showed its circle at a size its newest square was not drawn at (`ferros_sys::now`), 0 while it is not: the time to its next square is the puck's answer to a size (`scale_stats`).
     stretched_at: u64,
 }
 
-const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None, bytes: 0, stretched_at: 0 };
+const FREE: Entry = Entry { id: [0; 64], cur: None, pending: None, seq: 0, view: HIDDEN, view_n: 0, frames: false, finger: false, moving: false, taps: [(0, 0); call::TAPS], ntaps: 0, drags: [(0, 0, 0); call::DRAGS], ndrags: 0, held: None, heard: false, bytes: 0, stretched_at: 0 };
 static mut ENTRIES: [Entry; N] = [FREE; N];
 /// The deck's binding: icon `PUCK0 + j` is the puck with identity `BOUND[j]` (zeros: none).
 static mut BOUND: [[u8; 64]; N] = [[0; 64]; N];
@@ -318,7 +320,8 @@ extern "C" fn receive(grants: u64) -> ! {
                 if let Some(old) = e.held.take() {
                     answer(e, &old);
                 }
-                if seen != e.view_n || e.ntaps > 0 || e.ndrags > 0 {
+                if !e.heard || seen != e.view_n || e.ntaps > 0 || e.ndrags > 0 {
+                    e.heard = true;
                     answer(e, &tok);
                 } else {
                     e.held = Some(tok);

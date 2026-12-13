@@ -27,6 +27,8 @@ struct Heard {
     shown: bool,
     d: u16,
     taps: Vec<(i16, i16)>,
+    /// A display ended with the watch held: the one that comes next has no square of this puck's, so the face is drawn and handed over again whether or not the view changed (2026-12-13, the Pro: after a display restart the dial stayed its icon until a pinch changed its size, since a face is drawn again only on a change).
+    renewed: bool,
 }
 
 /// The watch: held on the display until the circle's view moves or a tap comes, its answer handed to the main loop.
@@ -42,6 +44,11 @@ fn watcher(heard: Arc<(Mutex<Heard>, Condvar)>) {
         // A display that ended holding the watch fails it; the next call waits for the display that comes after (ferros_puck::rt `watcher`, whose rule this is): once one has answered, every failure is a display ending and is called again; never answered, a second failure in a row is no display behind the grant.
         if n == sys::ERR && (answered || !failed) {
             failed = true;
+            if answered {
+                let (lock, bell) = &*heard;
+                lock.lock().unwrap().renewed = true;
+                bell.notify_all();
+            }
             continue;
         }
         failed = false;
@@ -110,8 +117,12 @@ pub fn main() {
         let (count, on, d, taps) = {
             let (lock, bell) = &*heard;
             let mut h = lock.lock().unwrap();
-            while h.count == seen && h.taps.is_empty() {
+            while h.count == seen && h.taps.is_empty() && !h.renewed {
                 h = bell.wait(h).unwrap();
+            }
+            // A new display: the face again, at the size last heard (the hand-over waits for the display that comes; its own view follows by the watch).
+            if std::mem::take(&mut h.renewed) {
+                dirty = true;
             }
             (h.count, h.shown, h.d, std::mem::take(&mut h.taps))
         };
