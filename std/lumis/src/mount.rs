@@ -1,5 +1,5 @@
 //! Lumis's camera mount over Bluetooth (lumis ACCESSORIES.md; BT.md "The client ops"): a session on the `bt` endpoint (the Bluetooth right, slot 9), the accessory protocol on an L2CAP credit-based channel (PSM G#81), and lumis_core's `spin` state between it and the UI: the menu's MOUNT row asks to connect, the rate slider's rate goes to the mount when it changes, the mount's battery comes back.
-//! Nothing is paired and nothing is kept (the owner, 2026-12-13: "we won't actually be pairing. it'll do a one time crypto key exchange for that session and trust whatever connects to it"). Bluetooth is touched only once the person taps CONNECT MOUNT ("Connect only when tapped, otherwise don't even ask the permisison for bluetooth"): until then the mount thread waits on the menu and holds no `bt` session. A tap opens one, listens for the family's mounts, connects to the strongest heard, and makes a fresh key exchange (the hello and the welcome); the row says MOUNT CONNECTED once the mount's first frame verifies. A link or a channel lost, a frame that does not verify, or the person giving up ends it: the `bt` session closed, the mount stopping on its own (its supervision timeout), and the row back to CONNECT MOUNT.
+//! Nothing is paired and nothing is kept on disk (the owner, 2026-12-13: "we won't actually be pairing. it'll do a one time crypto key exchange for that session and trust whatever connects to it"). The first phone to connect after the mount is turned on is its master, the only one it takes until it is turned off and on, and Lumis connects to it again without a tap when the link is lost ("Automatic reconnect to same is fine. Needs a power cycle for mount to recognize a new master"): the master key held in memory for as long as Lumis runs. Bluetooth is touched only once the person taps CONNECT MOUNT ("Connect only when tapped, otherwise don't even ask the permisison for bluetooth"): until then the mount thread waits on the menu and holds no `bt` session. A tap opens one, listens for the family's mounts, connects to the strongest heard, and makes a fresh key exchange (the hello and the welcome); the row says MOUNT CONNECTED once the mount's first frame verifies. A link or a channel lost, a frame that does not verify, or the person giving up ends it: the `bt` session closed, the mount stopping on its own (its supervision timeout), and the row back to CONNECT MOUNT.
 
 use crate::sys;
 use lumis_accessory::doc::MESSAGE_MOST;
@@ -140,22 +140,33 @@ fn family_class(data: &[u8]) -> Option<u8> {
     None
 }
 
+/// The mount Lumis is master of (ACCESSORIES.md "The master"): its address as it is until it is turned off, and the master key; kept in memory for as long as Lumis runs, nothing on disk.
+#[derive(Clone, Copy)]
+struct Bound {
+    address: [u8; 6],
+    address_type: u8,
+    master: [u8; 32],
+}
+
 /// The mount thread, when Lumis's capsule declares the Bluetooth right (its slot exists, given or not): `spin`'s row shows CONNECT MOUNT from then, and nothing touches Bluetooth until it is tapped.
 pub fn start() {
     if sys::grant_count() <= BT {
         return;
     }
     spin::set_mount(Mount::Idle);
-    let _ = std::thread::Builder::new().name("lumis-mount".into()).spawn(|| loop {
-        if spin::wait_ask() == Ask::Connect {
-            let end = connect();
-            spin::set_mount(end);
+    let _ = std::thread::Builder::new().name("lumis-mount".into()).spawn(|| {
+        let mut bound: Option<Bound> = None;
+        loop {
+            if spin::wait_ask() == Ask::Connect {
+                let end = connect(&mut bound);
+                spin::set_mount(end);
+            }
         }
     });
 }
 
-/// One tap's connection, from opening a `bt` session to its end: the row's state after it (CONNECT MOUNT again, or Bluetooth refused).
-fn connect() -> Mount {
+/// One tap's connection, from opening a `bt` session to its end (reconnections to the mount Lumis is master of included): the row's state after it.
+fn connect(bound: &mut Option<Bound>) -> Mount {
     // An empty slot: the person said no to Bluetooth for Lumis (the question at the tap, KISTS.md's gesture ticket, is not built: the answer is changed on Lumis's card).
     if !sys::held(BT) {
         println!("lumis: mount: Bluetooth not given to Lumis");
@@ -175,64 +186,81 @@ fn connect() -> Mount {
         op(session, 15, &[]);
         return Mount::Idle;
     }
-    run(session, rx);
+    let end = run(session, rx, bound);
     // The session closed, all of it with it (its scan, a pending connection, its link and channel); the events thread hears it gone and ends.
     op(session, 15, &[]);
-    Mount::Idle
+    end
 }
 
 /// Where a connection is.
 enum State {
-    /// Listening since `since`: each mount of the class heard, its address and type and its signal as last heard.
-    Looking { since: Instant, heard: Vec<([u8; 6], u8, i8)> },
-    /// A connection asked.
-    Connecting,
+    /// Listening since `since`: each mount of the class heard, its address and type, its signal as last heard, and whether it has a master.
+    Looking { since: Instant, heard: Vec<([u8; 6], u8, i8, bool)> },
+    /// A connection asked to `to` (its address and type); `again` when it is the mount Lumis is master of, its link lost.
+    Connecting { to: ([u8; 6], u8), again: bool },
     /// Connected; the channel asked.
-    Opening { link: u16 },
+    Opening { to: ([u8; 6], u8), link: u16 },
     /// The hello sent; the welcome awaited.
-    Hello { link: u16, channel: u16, hello: session::Hello },
-    /// A session: `verified` once the mount's first frame has.
-    Session { link: u16, channel: u16, chains: Chains, rate: Option<i32>, verified: bool },
+    Hello { to: ([u8; 6], u8), link: u16, channel: u16, hello: session::Hello },
+    /// A session: `verified` once the mount's first frame has; `master` the key it gave, Lumis's once verified.
+    Session { to: ([u8; 6], u8), link: u16, channel: u16, chains: Chains, rate: Option<i32>, verified: bool, master: [u8; 32] },
 }
 
-fn run(session: u64, rx: Receiver<Ev>) {
+/// What an event leaves.
+enum Next {
+    Go(State),
+    /// The connection over, the row then as given.
+    End(Mount),
+}
+
+/// A connection asked (the controller waits for the mount's advertisements): false when refused.
+fn ask_connect(session: u64, (address, address_type): ([u8; 6], u8)) -> bool {
+    let mut m = vec![address_type];
+    m.extend_from_slice(&address);
+    for v in PARAMS {
+        m.extend_from_slice(&v.to_le_bytes());
+    }
+    op(session, 10, &m).map(|r| r[0]) == Some(0)
+}
+
+fn run(session: u64, rx: Receiver<Ev>, bound: &mut Option<Bound>) -> Mount {
     if op(session, 8, &[0]).map(|r| r[0]) != Some(0) {
         println!("lumis: mount: SCAN refused");
-        return;
+        return Mount::Idle;
     }
     let mut state = State::Looking { since: Instant::now(), heard: Vec::new() };
     loop {
         spin::set_mount(match &state {
             State::Looking { .. } => Mount::Looking,
             State::Session { verified: true, .. } => Mount::Connected,
+            State::Connecting { again: true, .. } => Mount::Reconnecting,
             _ => Mount::Connecting,
         });
-        // The person giving up while it looks or connects (nothing is asked of a tap once connected).
+        // The person giving up while it looks, connects or reconnects (nothing is asked of a tap once connected).
         if spin::take_ask() == Some(Ask::Cancel) && !matches!(state, State::Session { verified: true, .. }) {
             println!("lumis: mount: given up");
-            return;
+            return Mount::Idle;
         }
-        // Listened long enough, with a mount heard: the strongest.
+        // Listened long enough, with a mount heard: the one Lumis is master of, else the strongest with no master.
         if let State::Looking { since, heard } = &state {
-            if since.elapsed() >= LISTEN {
-                if let Some(&(address, address_type, rssi)) = heard.iter().max_by_key(|h| h.2) {
-                    op(session, 9, &[]);
-                    println!("lumis: mount: of {} heard, connecting to the strongest ({rssi} dBm)", heard.len());
-                    let mut m = vec![address_type];
-                    m.extend_from_slice(&address);
-                    for v in PARAMS {
-                        m.extend_from_slice(&v.to_le_bytes());
-                    }
-                    if op(session, 10, &m).map(|r| r[0]) != Some(0) {
-                        println!("lumis: mount: CONNECT refused");
-                        return;
-                    }
-                    state = State::Connecting;
+            if since.elapsed() >= LISTEN && !heard.is_empty() {
+                let mine = bound.and_then(|b| heard.iter().find(|h| (h.0, h.1) == (b.address, b.address_type)));
+                let pick = mine.or_else(|| heard.iter().filter(|h| !h.3).max_by_key(|h| h.2));
+                let Some(&(address, address_type, rssi, _)) = pick else {
+                    println!("lumis: mount: {} heard, each with another master", heard.len());
+                    return Mount::InUse;
+                };
+                op(session, 9, &[]);
+                println!("lumis: mount: of {} heard, connecting to {} ({rssi} dBm)", heard.len(), if mine.is_some() { "the one Lumis is master of" } else { "the strongest with no master" });
+                if !ask_connect(session, (address, address_type)) {
+                    println!("lumis: mount: CONNECT refused");
+                    return Mount::Idle;
                 }
+                state = State::Connecting { to: (address, address_type), again: false };
             }
         }
         // The session's rate, when the slider moved it.
-        if let State::Session { link, channel, chains, rate, verified: true } = &mut state {
+        if let State::Session { link, channel, chains, rate, verified: true, .. } = &mut state {
             let now = spin::rate();
             if *rate != Some(now) {
                 let frame = chains.send.mask(&Message::Rate { rate: now as i64, at: None }.encode(eagle_now()));
@@ -244,11 +272,11 @@ fn run(session: u64, rx: Receiver<Ev>) {
         let ev = match rx.recv_timeout(LOOK) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return Mount::Idle,
         };
-        match step(session, state, ev) {
-            Some(s) => state = s,
-            None => return,
+        match step(session, state, ev, bound) {
+            Next::Go(s) => state = s,
+            Next::End(m) => return m,
         }
     }
 }
@@ -268,65 +296,101 @@ fn open_channel(session: u64, link: u16) -> bool {
     op(session, 12, &m).map(|r| r[0]) == Some(0)
 }
 
-/// The next state on an event; None when the connection is over (the caller closes the session, and everything in it).
-fn step(session: u64, state: State, ev: Ev) -> Option<State> {
+/// The connection over: the row back to CONNECT MOUNT.
+fn over(why: &str) -> Next {
+    println!("lumis: mount: {why}");
+    Next::End(Mount::Idle)
+}
+
+/// The mount Lumis is master of, its link lost: connected to again at once, no tap (ACCESSORIES.md "The master"; the owner, 2026-12-13: "Automatic reconnect to same is fine").
+fn again(session: u64, bound: &Option<Bound>, why: &str) -> Next {
+    let Some(b) = bound else { return over(why) };
+    println!("lumis: mount: {why}: connecting to it again");
+    if ask_connect(session, (b.address, b.address_type)) {
+        Next::Go(State::Connecting { to: (b.address, b.address_type), again: true })
+    } else {
+        over("CONNECT refused")
+    }
+}
+
+fn step(session: u64, state: State, ev: Ev, bound: &mut Option<Bound>) -> Next {
     // An SDU, a close or a disconnection of a link or channel that is not the one under way is not this connection's: passed over.
     let (link_now, channel_now) = match &state {
-        State::Opening { link } => (Some(*link), None),
+        State::Opening { link, .. } => (Some(*link), None),
         State::Hello { link, channel, .. } | State::Session { link, channel, .. } => (Some(*link), Some(*channel)),
         _ => (None, None),
     };
     match &ev {
-        Ev::Sdu { link, channel, .. } | Ev::Closed { link, channel } if (Some(*link), Some(*channel)) != (link_now, channel_now) => return Some(state),
-        Ev::Disconnected { link } if Some(*link) != link_now && !matches!(state, State::Connecting) => return Some(state),
+        Ev::Sdu { link, channel, .. } | Ev::Closed { link, channel } if (Some(*link), Some(*channel)) != (link_now, channel_now) => return Next::Go(state),
+        Ev::Disconnected { link } if Some(*link) != link_now && !matches!(state, State::Connecting { .. }) => return Next::Go(state),
         _ => {}
     }
+    // A connection to the mount Lumis is master of (a session that verified, or a reconnection to it): a link lost is connected to again.
+    let to = match &state {
+        State::Connecting { to, .. } | State::Opening { to, .. } | State::Hello { to, .. } | State::Session { to, .. } => Some(*to),
+        State::Looking { .. } => None,
+    };
+    let ours = to.is_some() && to == bound.map(|b| (b.address, b.address_type));
     match (state, ev) {
-        (_, Ev::Gone) => {
-            println!("lumis: mount: the bt session is gone");
-            None
-        }
-        // A mount heard while listening: kept with its signal as last heard.
+        (_, Ev::Gone) => over("the bt session is gone"),
+        // A mount heard while listening: kept with its signal as last heard, and whether it has a master (its class byte's top bit).
         (State::Looking { since, mut heard }, Ev::Adv { address_type, address, rssi, data }) => {
-            if family_class(&data) == Some(SPIN) {
-                match heard.iter_mut().find(|h| h.0 == address && h.1 == address_type) {
-                    Some(h) => h.2 = rssi,
-                    None => heard.push((address, address_type, rssi)),
+            if let Some(class) = family_class(&data).filter(|c| c & 0x7F == SPIN) {
+                let taken = class & 0x80 != 0;
+                match heard.iter_mut().find(|h| (h.0, h.1) == (address, address_type)) {
+                    Some(h) => (h.2, h.3) = (rssi, taken),
+                    None => heard.push((address, address_type, rssi, taken)),
                 }
             }
-            Some(State::Looking { since, heard })
+            Next::Go(State::Looking { since, heard })
         }
-        (s @ State::Looking { .. }, _) => Some(s),
-        (State::Connecting, Ev::Connected { ok: true, link }) => open_channel(session, link).then_some(State::Opening { link }),
-        (State::Connecting, Ev::Connected { ok: false, .. }) => {
-            println!("lumis: mount: the connection did not come up");
-            None
+        (s @ State::Looking { .. }, _) => Next::Go(s),
+        (State::Connecting { to, .. }, Ev::Connected { ok: true, link }) => {
+            if open_channel(session, link) {
+                Next::Go(State::Opening { to, link })
+            } else {
+                over("the channel was not asked")
+            }
         }
+        (State::Connecting { again: true, .. }, Ev::Connected { ok: false, .. }) => again(session, bound, "the connection did not come up"),
+        (State::Connecting { .. }, Ev::Connected { ok: false, .. }) => over("the connection did not come up"),
         // The channel open: a fresh key exchange, the hello first.
-        (State::Opening { link }, Ev::Opened { link: l, channel, ok: true }) if l == link => {
+        (State::Opening { to, link }, Ev::Opened { link: l, channel, ok: true }) if l == link => {
             let hello = session::hello(fresh(), fresh(), eagle_now());
-            send(session, link, channel, &hello.doc).then_some(State::Hello { link, channel, hello })
+            if send(session, link, channel, &hello.doc) {
+                Next::Go(State::Hello { to, link, channel, hello })
+            } else {
+                over("the hello was not sent")
+            }
         }
-        (State::Opening { .. }, Ev::Opened { ok: false, .. }) => {
-            println!("lumis: mount: the channel was refused");
-            None
+        (State::Opening { .. }, Ev::Opened { ok: false, .. }) => over("the channel was refused"),
+        // The welcome: the session's chains (the master key mixed in when the mount has one and it is Lumis's); the first frame (a sync) proves them to the mount.
+        (State::Hello { to, link, channel, hello }, Ev::Sdu { data, .. }) => {
+            let mine = bound.filter(|b| (b.address, b.address_type) == to).map(|b| b.master);
+            match hello.accept(&data, mine.as_ref()) {
+                None => over("the welcome did not read (another version of the protocol?)"),
+                Some(session::Welcome::InUse) => {
+                    println!("lumis: mount: it has another master: turn it off and on");
+                    Next::End(Mount::InUse)
+                }
+                Some(session::Welcome::Session { mut chains, class, master }) => {
+                    println!("lumis: mount: a welcome (class {class}): the session's keys made");
+                    let sync = chains.send.mask(&Message::Sync { sent: eagle_now().unwrap_or(0), counter: None }.encode(eagle_now()));
+                    if send(session, link, channel, &sync) {
+                        Next::Go(State::Session { to, link, channel, chains, rate: None, verified: false, master })
+                    } else {
+                        over("the first frame was not sent")
+                    }
+                }
+            }
         }
-        // The welcome: the session's chains; the first frame (a sync) proves them to the mount.
-        (State::Hello { link, channel, hello }, Ev::Sdu { data, .. }) => {
-            let Some((mut chains, class)) = hello.accept(&data) else {
-                println!("lumis: mount: the welcome did not read (another version of the protocol?)");
-                return None;
-            };
-            println!("lumis: mount: a welcome (class {class}): the session's keys made");
-            let sync = chains.send.mask(&Message::Sync { sent: eagle_now().unwrap_or(0), counter: None }.encode(eagle_now()));
-            send(session, link, channel, &sync).then_some(State::Session { link, channel, chains, rate: None, verified: false })
-        }
-        (State::Session { link, channel, mut chains, rate, verified }, Ev::Sdu { data, .. }) => {
+        (State::Session { to, link, channel, mut chains, rate, verified, master }, Ev::Sdu { data, .. }) => {
             let Some(m) = chains.receive.unmask(&data).and_then(|m| Message::decode(&m)) else {
-                println!("lumis: mount: a frame that did not verify: the session ends");
-                return None;
+                return over("a frame that did not verify: the session ends");
             };
             if !verified {
+                // The mount's first frame: Lumis is its master (the same key again on a reconnection).
+                *bound = Some(Bound { address: to.0, address_type: to.1, master });
                 println!("lumis: mount: connected");
             }
             match m {
@@ -340,13 +404,11 @@ fn step(session: u64, state: State, ev: Ev) -> Option<State> {
                 Message::Refused { words, .. } => println!("lumis: mount: refused: {words}"),
                 _ => {}
             }
-            Some(State::Session { link, channel, chains, rate, verified: true })
+            Next::Go(State::Session { to, link, channel, chains, rate, verified: true, master })
         }
-        // The link or the channel gone.
-        (_, Ev::Disconnected { .. } | Ev::Closed { .. }) => {
-            println!("lumis: mount: the link went");
-            None
-        }
-        (s, _) => Some(s),
+        // The link or the channel gone: the mount Lumis is master of is connected to again; any other connection is over.
+        (_, Ev::Disconnected { .. } | Ev::Closed { .. }) if ours => again(session, bound, "the link went"),
+        (_, Ev::Disconnected { .. } | Ev::Closed { .. }) => over("the link went"),
+        (s, _) => Next::Go(s),
     }
 }
