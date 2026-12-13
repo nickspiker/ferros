@@ -1139,8 +1139,10 @@ fn icon_decode() -> [u16; 256] {
 const ICON_FERROS: u8 = 7;
 /// The scene icon of the cache's first slot; slot k is `ICON_SLOT0 + k` (owner, 2026-11-20: the display keeps the icons it is handed by their `hp`, and carries no kist's icon of its own).
 const ICON_SLOT0: u8 = 0x40;
-/// The cache's slots, one for every circle the deck held (payloads/map `MAX`, 16, until 2026-12-03, when the deck lost its count: a deck with more icons than slots draws the rest in the theme's fill, NO-CEILINGS.md step 7; coordinator, 2026-11-20: no thrashing): each holds one icon at its own size, 256 x 256, as the map handed it over (256 KiB of `g2t` RGBA, to bake again at a brightness change), and its chain (`draw::Mips`: the levels from 256 down to 4, A#91_552 texels of 8 bytes, 716 KiB), made at the start, before the heap's mark, and filled in place. Drawn scaled from them (`draw::icon`), never kept at a circle's size. 16 slots are 15.5 MiB.
-const ICON_SLOTS: usize = 1 << 4;
+/// The cache's slots: one for each scene icon from `ICON_SLOT0` up to G#80, where the map's scene icons end (payloads/map notes.rs takes G#80 and up as none; the pucks' are from G#90), so the count is the scene's byte's, not a size chosen here.
+/// A slot holds one icon at its own size, 256 x 256, as the map handed it over (256 KiB of `g2t` RGBA) and its chain (`draw::Mips`: the levels from 256 down to 4, A#91_552 texels of 8 bytes, 716 KiB), in memory asked of the arc when the slot first takes an icon (`Room`), so a deck pays for the icons it has and no more.
+/// Until 2026-12-12 there were 16, made whole at the start: the Pro's deck then had 19 icons (its kists' and its pucks' own), three pairs of circles were handed one slot each, a circle showed another's icon, and every rest of the deck handed thirteen icons over again, each put throwing away every sprite and the last frame.
+const ICON_SLOTS: usize = 1 << 6;
 /// An icon's side in texels (ferros_kept::icon `SIDE`).
 const ICON_SIDE: usize = ferros_kept::icon::SIDE;
 
@@ -1151,7 +1153,7 @@ struct IconSlot {
 }
 
 /// The cache's slots, made at the start; which icon each holds, by `hp` (ferros_kept::icon `Cache`); and the icon arriving in pieces (op 79). Touched on the render thread only, between frames (ops 78 and 79), as the bundle's chains were filled at a brightness change.
-static mut ICON_SLOT: Option<&'static mut [IconSlot]> = None;
+static mut ICON_SLOT: Option<&'static mut [Option<IconSlot>]> = None;
 static mut ICON_CACHE: Option<ferros_kept::icon::Cache<()>> = None;
 static mut ICON_PIECES: Option<ferros_kept::icon::Pieces> = None;
 
@@ -1173,16 +1175,16 @@ fn icon_slot(icon: u8) -> Option<usize> {
 fn icon_mips(icon: u8) -> Option<&'static draw::Mips> {
     let k = icon_slot(icon)?;
     // SAFETY: as `icon_slot`; the slots live for the process.
-    let slots: &'static [IconSlot] = unsafe { (*(&raw const ICON_SLOT)).as_deref()? };
-    Some(&slots[k].mips)
+    let slots: &'static [Option<IconSlot>] = unsafe { (*(&raw const ICON_SLOT)).as_deref()? };
+    slots[k].as_ref().map(|s| &s.mips)
 }
 
 /// A scene icon's texels (straight `g2t` RGBA) and its side, when it names a slot that holds an icon.
 fn icon(icon: u8) -> Option<(&'static [u8], usize)> {
     let k = icon_slot(icon)?;
     // SAFETY: as `icon_mips`.
-    let slots: &'static [IconSlot] = unsafe { (*(&raw const ICON_SLOT)).as_deref()? };
-    let t: &'static [u8] = &*slots[k].texels;
+    let slots: &'static [Option<IconSlot>] = unsafe { (*(&raw const ICON_SLOT)).as_deref()? };
+    let t: &'static [u8] = &*slots[k].as_ref()?.texels;
     Some((t, ICON_SIDE))
 }
 
@@ -10122,11 +10124,9 @@ fn server(grants: u64) -> ! {
     let mut dev_seen = 0u64;
     let lut_ms = ferros_sys::us_since(t_lut) / 1000;
     // Each app icon's mip chain (draw::Mips), premultiplied, built once and kept.
-    // The icon cache's slots (`IconSlot`), each a chain made from empty texels, kept for the process; filled in place as the map hands icons over (op 79).
+    // The icon cache's slots (`IconSlot`): the list alone, kept for the process, every slot empty; a slot's texels and chain are asked of the arc when the map first hands it an icon (op 79).
     {
-        let decode = icon_decode();
-        let blank = alloc::vec![0u8; ferros_kept::icon::TEXELS];
-        let slots: alloc::vec::Vec<IconSlot> = (0..ICON_SLOTS).map(|_| IconSlot { texels: alloc::vec![0u8; ferros_kept::icon::TEXELS].leak(), mips: draw::Mips::build(&blank, ICON_SIDE, &decode) }).collect();
+        let slots: alloc::vec::Vec<Option<IconSlot>> = (0..ICON_SLOTS).map(|_| None).collect();
         unsafe {
             ICON_SLOT = Some(slots.leak());
             ICON_CACHE = Some(ferros_kept::icon::Cache::new(ICON_SLOTS));
@@ -10750,13 +10750,32 @@ fn server(grants: u64) -> ! {
                         Some(Some(texels)) => {
                             // The slots the scene shows now stay; the new icon takes its own slot, an empty one, or the one used longest ago.
                             let keep: alloc::vec::Vec<usize> = unsafe { (&*(&raw const SCENE))[..SCENE_N].iter().filter_map(|c| icon_slot(c.icon)).collect() };
-                            match unsafe { (*(&raw mut ICON_CACHE)).as_mut() }.and_then(|c| c.put(hp, (), &keep)) {
+                            // SAFETY: as above.
+                            let slots = unsafe { (*(&raw mut ICON_SLOT)).as_mut() }.expect("the icon slots are made at the start");
+                            let k = unsafe { (*(&raw mut ICON_CACHE)).as_mut() }.and_then(|c| c.put(hp, (), &keep));
+                            // The slot's memory, the first time it takes an icon: its texels, then its chain, one run of the arc's, zeroed as the arc gives it and never given back. Refused by the arc (the device out of memory): the icon is dropped, said in the kept log, and its circle drawn in the fill (`icon_mips` finds no chain).
+                            let k = k.filter(|&k| {
+                                if slots[k].is_some() {
+                                    return true;
+                                }
+                                let chain = draw::Mips::texels(ICON_SIDE) * core::mem::size_of::<Px>();
+                                let mut room = NO_ROOM;
+                                if !room.fit(ferros_kept::icon::TEXELS + chain) {
+                                    ferros_sys::console_flash(unsafe { PANIC_GRANTS }, b"display: no memory for another icon's slot (the arc refused it): that circle is drawn in the theme's fill\n");
+                                    return false;
+                                }
+                                // SAFETY: the run is `room.cap` bytes of this process's own, at least the texels and the chain, page aligned (the arc grows by frames), held by this slot alone for the process's life; `TEXELS` is a multiple of 8, so the chain after it is aligned for `Px`.
+                                let held = unsafe { core::slice::from_raw_parts_mut(room.at as *mut u8, ferros_kept::icon::TEXELS) };
+                                let mips = unsafe { draw::Mips::build_at((room.at + ferros_kept::icon::TEXELS) as *mut Px, held, ICON_SIDE, &icon_decode()) };
+                                slots[k] = Some(IconSlot { texels: held, mips });
+                                true
+                            });
+                            match k {
                                 None => out[0] = 2,
                                 Some(k) => {
-                                    // SAFETY: as above; the slot's texels are `TEXELS` long, as `take` returns them.
-                                    let slots = unsafe { (*(&raw mut ICON_SLOT)).as_mut() }.expect("the icon slots are made at the start");
-                                    slots[k].texels.copy_from_slice(&texels);
-                                    slots[k].mips.fill(slots[k].texels, &icon_decode());
+                                    let slot = slots[k].as_mut().expect("made just above when it was empty");
+                                    slot.texels.copy_from_slice(&texels);
+                                    slot.mips.fill(slot.texels, &icon_decode());
                                     // What was drawn from that slot before is another icon's: every sprite made again, the last frame and the plane's images not reused.
                                     unsafe {
                                         for s in 0..256 {

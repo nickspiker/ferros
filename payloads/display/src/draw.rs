@@ -440,6 +440,25 @@ impl Mips {
     /// From the icon's straight-alpha RGBA, at its own size.
     /// `decode`: each code's 16-bit working value (gamma2tanh codes to working values, white at Q14, highlights above it kept), baked here.
     pub fn build(rgba_in: &[u8], size: usize, decode: &[u16; 256]) -> Mips {
+        let rgba = alloc::vec![0u64; Mips::texels(size)].leak().as_mut_ptr();
+        // SAFETY: the run just made holds `texels(size)` texels and lives for the process.
+        unsafe { Mips::build_at(rgba, rgba_in, size, decode) }
+    }
+
+    /// The texels a chain of an icon `size` across holds, borders included.
+    pub fn texels(size: usize) -> usize {
+        let (mut total, mut levels, mut s) = (0, 0, size);
+        while s >= 4 && levels < 8 {
+            total += (s + 2 * PAD) * (s + 2 * PAD);
+            levels += 1;
+            s /= 2;
+        }
+        total
+    }
+
+    /// `build` into memory the caller holds.
+    /// SAFETY: `rgba` is the start of `texels(size)` texels, zeroed (the borders are never written), aligned for `Px`, held for the process and by this chain alone.
+    pub unsafe fn build_at(rgba: *mut Px, rgba_in: &[u8], size: usize, decode: &[u16; 256]) -> Mips {
         let mut total = 0;
         let mut offset = [0usize; 8];
         let mut levels = 0;
@@ -450,7 +469,6 @@ impl Mips {
             levels += 1;
             s /= 2;
         }
-        let rgba = alloc::vec![0u64; total].leak().as_mut_ptr();
         let m = Mips { size, levels, offset, rgba, total };
         m.fill(rgba_in, decode);
         m
