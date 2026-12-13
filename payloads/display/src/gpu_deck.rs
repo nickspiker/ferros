@@ -170,6 +170,32 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
     })
 }
 
+/// Glow `g` of the table (gpu_layout.rs `GLOWS_WORD`, `glow`) at glass pixel (x, y), `under` the accumulator where the pixel lies past its circle's edge and inside its reach: draw.rs `glow_log` at the pixel.
+/// In half pixels from the circle's centre the pixel is D away, and q4 = (D − radius)(D + radius) is four times `glow_log`'s q: in f32 by the difference, not as D² − radius², so the edge is placed to D's last bit (about a 2^24th of D) at any size, where the squares' difference would lose it and a 32-bit square would wrap past a radius of some 2^14 pixels.
+fn glow(acc: (U, U), g: U, live: M, x: U, y: U) -> (U, U) {
+    use crate::gpu_layout::{glow as e, GLOWS_WORD};
+    let w = |k: u32| ssa::load(slot::ITEMS, (g << 4) + U::splat(GLOWS_WORD), 2, 4 * k as i16);
+    let one = U::splat(1);
+    // Two's complement: a pixel left of or above the centre is negative.
+    let xx = F::from_i32((x << 1) + one - w(e::CX2));
+    let yy = F::from_i32((y << 1) + one - w(e::CY2));
+    let d = xx.mul_add(xx, yy * yy).sqrt();
+    let rad = F::from_bits(w(e::RAD));
+    let q4 = (d - rad) * (d + rad);
+    let hit = live & q4.gt(F::splat(0.)) & q4.lt(F::from_bits(w(e::REACH)));
+    ssa::when(hit, acc, || {
+        // The profile: 1 − (log 2 of q − log 2 of q0) over the span, held to 0 to 1.
+        // WHY the hold: it is the profile's own shape (full light from the edge to q0, none past the reach: `glow_log`'s `clamp(0, span)`), not a guard; `hit` already ends it at the reach.
+        let t = ((q4.log2_hw() - F::from_bits(w(e::L0))) * F::from_bits(w(e::PER_SPAN))).max(F::splat(0.)).min(F::splat(1.));
+        let k = F::splat(1.) - t;
+        // The light: the colour at α = peak · k (Q15, each lane floored, as a circle's ring is scaled).
+        let lit = scale((w(e::COLOUR_LO), w(e::COLOUR_HI)), (k * F::from_bits(w(e::PEAK))).to_u32());
+        let acc = under(acc, lit);
+        // The multiply behind it: black at α = dark · k (16 bits; `DARK` is at most 65535, so the product is).
+        under(acc, (U::splat(0), (k * F::from_bits(w(e::DARK))).to_u32() << 16))
+    })
+}
+
 /// The kernel, compiled: with the pucks' circles (`items`, the arrow table's walk) or without, and with their fills (`fills`, each worked out at the pixel under its square's ink) or without.
 /// Three kernels: the one with fills carries the fill's sum, some sixty float operations, which a deck with no fill on it never needs; a job runs it only when a circle that reaches its rect has a fill (gpu.rs `deck`).
 /// Two kernels, not one: the walk keeps its loop's state and the pixel's place live across it, and the kernel with it peaks at about 54 registers (compose-check), past the 32 that leave the GPU its full count of threads a core, where the kernel without it peaks at 22. A job whose rect no circle reaches runs the one without (gpu.rs `deck`), so the deck's frames with no puck on them run as before.
@@ -253,6 +279,25 @@ pub fn record(items: bool, fills: bool) -> Compiled {
                             let a = item((a0, a1), i, i.lt(n_items), x, y, curve, fills);
                             let i1 = i + U::splat(1);
                             ((a.0, a.1, i1), i1.lt(n_items) & open(a))
+                        },
+                        |_, s| s,
+                    );
+                    (a0, a1)
+                })
+            };
+            // The glows, under every circle (`glow`): the table's glows in its order, each `under` what is in front, ended where the accumulator is opaque. Their count is `ONLY_D`'s second word.
+            let acc = if !items {
+                acc
+            } else {
+                let n_glows = ssa::uniform(slot::ONLY_D, 1);
+                ssa::when(n_glows.ne(zero) & open(acc), acc, || {
+                    let (a0, a1, _) = ssa::iterate(
+                        crate::gpu_layout::ITEMS_MAX,
+                        (acc.0, acc.1, zero),
+                        |_, (a0, a1, g)| {
+                            let a = glow((a0, a1), g, g.lt(n_glows), x, y);
+                            let g1 = g + U::splat(1);
+                            ((a.0, a.1, g1), g1.lt(n_glows) & open(a))
                         },
                         |_, s| s,
                     );

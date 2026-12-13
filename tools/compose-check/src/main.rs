@@ -1266,6 +1266,34 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         }
     }
     put(&mut mem, pucks_at, &squares);
+    // The glows (gpu_layout.rs `glow`, gpu_deck.rs `glow`), under every circle, in every run with circles: one about the first circles reaching a quarter radius, one with a multiply and a centre on a half pixel reaching half a radius, one whose circle is off the glass's right edge, and one with no light and a multiply alone.
+    // (centre and radius in half pixels, reach divisor, peak of 1, multiply Q16.) Each as a circle the GPU composes lies: a centre on a whole pixel with an even side, on a half with an odd one, so no pixel's centre is exactly on the edge (odd² + odd² is 2 more than a multiple of 8, never an even side's square; even² + even² is never an odd side's), where the kernel's root, within an ulp, could fall either side.
+    let glows: Vec<[u32; gpu_layout::GLOW_WORDS as usize]> = [(60i32, 36i32, 20u32, 4u32, 0.8f32, 0u32), (131, 41, 27, 2, 0.5, 30000), (2 * W as i32 + 6, 30, 24, 1, 1., 65535), (90, 20, 14, 2, 0., 50000)]
+        .iter()
+        .map(|&(cx2, cy2, d, frac, peak, dark)| {
+            use gpu_layout::glow as e;
+            let colour = pm(&mut s) | 0xFFFF << 48;
+            // glow_log's q_max = r² (2 frac + 1) / frac², four octaves above q0, in pixels squared; times 4 in half pixels.
+            let q_max4 = (d * d * (2 * frac + 1)) as f32 / (frac * frac) as f32;
+            let mut w = [0u32; gpu_layout::GLOW_WORDS as usize];
+            w[e::CX2 as usize] = cx2 as u32;
+            w[e::CY2 as usize] = cy2 as u32;
+            w[e::RAD as usize] = (d as f32).to_bits();
+            w[e::REACH as usize] = q_max4.to_bits();
+            w[e::L0 as usize] = (q_max4 / 16.).log2().to_bits();
+            w[e::PER_SPAN as usize] = 0.25f32.to_bits();
+            w[e::PEAK as usize] = (peak * 32768.).to_bits();
+            w[e::DARK as usize] = (dark as f32).to_bits();
+            w[e::COLOUR_LO as usize] = colour as u32;
+            w[e::COLOUR_HI as usize] = (colour >> 32) as u32;
+            w
+        })
+        .collect();
+    for (g, w) in glows.iter().flatten().enumerate() {
+        let at = items_at + 4 * (gpu_layout::GLOWS_WORD as usize + g);
+        mem.bytes[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let (mut glow_px, mut edge_off) = (0usize, 0usize);
     // The textures the kernel samples a resampled square thru, as gpu.rs `deck` writes them: the table's one entry, the sampler, a texture and a plane an item.
     let srt = {
         use valhall::tex;
@@ -1331,9 +1359,12 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         u[ds::TEXTB as usize] = (tb[0].0 as u64 | (tb[0].1 as u64) << 16) | (tb[1].0 as u64 | (tb[1].1 as u64) << 16) << 32;
         u[ds::INPUT as usize] = VA + input_at as u64;
         u[ds::INPUTB as usize] = iy0 as u64 | (iy1 as u64) << 16;
+        // The glows with the circles (their count is `ONLY_D`'s second word).
+        let ng = if nit > 0 { glows.len() } else { 0 };
+        u[ds::ONLY_D as usize] = (ng as u64) << 32;
         if let Some(it) = only.map(|n| &items[n]) {
             u[ds::ONLY as usize] = it.x0 as u32 as u64 | (it.y0 as u32 as u64) << 32;
-            u[ds::ONLY_D as usize] = it.d as u64;
+            u[ds::ONLY_D as usize] |= it.d as u64;
         }
         u[ds::PLIGHT as usize] = VA + plight_at as u64;
         u[ds::PCODE as usize] = VA + pcode_at as u64;
@@ -1385,6 +1416,28 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                             p = under16(p, scale16(under16(lit, it.ground(x as i64, y as i64)), c));
                         }
                     }
+                    for w in &glows[..ng] {
+                        use gpu_layout::glow as e;
+                        if !open(p) {
+                            break;
+                        }
+                        let (xx, yy) = (2 * x as i64 + 1 - w[e::CX2 as usize] as i32 as i64, 2 * y as i64 + 1 - w[e::CY2 as usize] as i32 as i64);
+                        // The kernel's own f32 steps; the test of the edge itself in whole numbers beside it (`edge_off`): the two must agree on every pixel.
+                        let f = |k: u32| f32::from_bits(w[k as usize]);
+                        let (xf, yf) = (xx as f32, yy as f32);
+                        let dist = xf.mul_add(xf, yf * yf).sqrt();
+                        let q4 = (dist - f(e::RAD)) * (dist + f(e::RAD));
+                        let r2 = f(e::RAD) as i64;
+                        edge_off += ((q4 > 0.) != (xx * xx + yy * yy > r2 * r2)) as usize;
+                        if !(q4 > 0. && q4 < f(e::REACH)) {
+                            continue;
+                        }
+                        glow_px += 1;
+                        let k = 1. - ((q4.log2() - f(e::L0)) * f(e::PER_SPAN)).max(0.).min(1.);
+                        let colour = w[e::COLOUR_LO as usize] as u64 | (w[e::COLOUR_HI as usize] as u64) << 32;
+                        p = under16(p, scale16(colour, (k * f(e::PEAK)) as u64));
+                        p = under16(p, ((k * f(e::DARK)) as u64) << 48);
+                    }
                     if open(p) {
                         p = under16(p, canvas[((y + coy) % H) * W + (x + cox) % W]);
                     }
@@ -1424,6 +1477,8 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         }
         }
     }
+    println!("deck, the glows: {glow_px} pixels of the references inside a glow, {edge_off} where the f32 edge is not the whole numbers' edge");
+    assert!(edge_off == 0, "a glow's edge in f32 is not its circle's");
     println!("deck, the scene alone: {cap_px} pixels checked, a lane at most {cap_lane} of 65535 off");
     println!("deck: {wrong} words of the owed rects differ (the most by {far} 8-bit codes), {outside} written outside them or outside a flip's circle ({flip_px} pixels inside the flips' circles checked)");
     (wrong, far, outside)

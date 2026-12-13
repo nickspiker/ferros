@@ -5,7 +5,7 @@
 //! The render thread's alone: a scene places each circle (`place`), `gpu::deck` reads the entries before each job (`entries`), and every deck job is waited for, so no job reads a buffer being drawn.
 
 use crate::draw::{self, Px};
-use crate::gpu_layout::{item as e, ITEMS_AT, ITEMS_MAX, ITEM_WORDS};
+use crate::gpu_layout::{glow as gl, item as e, GLOW_WORDS, ITEMS_AT, ITEMS_MAX, ITEM_WORDS};
 
 /// A scene's circles (main.rs `SCENE`: a circle's index is a byte).
 const CIRCLES: usize = 1 << 8;
@@ -33,6 +33,12 @@ static mut DRAWN: (u32, u64, u32) = (0, 0, 0);
 /// The arena started over at this scene's start (main.rs `arena_turn`): a scene that still finds no room does not ask for it to start over again, which would draw every buffer anew each scene and change nothing.
 static mut TURNED: bool = false;
 
+/// The glows of the last scene, for the deck's kernel (owner, 2026-12-13: "glows need worked out on a GPU kernel"): each an entry of the glow table (gpu_layout.rs `glow`), in the scene's order (the first in front). A scene has at most `CIRCLES` circles and a circle one glow, so the table's `ITEMS_MAX` hold them.
+static mut GLOWS: [[u32; GLOW_WORDS as usize]; ITEMS_MAX as usize] = [[0; GLOW_WORDS as usize]; ITEMS_MAX as usize];
+static mut GLOWS_N: usize = 0;
+/// The GPU composes the glows (the last scene's `on`): the canvas holds none.
+static mut GLOWS_ON: bool = false;
+
 /// The arena started over because it was full (main.rs `arena_turn`).
 pub fn turned() {
     forget();
@@ -50,16 +56,67 @@ pub fn gone() {
     unsafe {
         SQUARE = [None; CIRCLES];
         ENTRIES_N = 0;
+        GLOWS_N = 0;
+        GLOWS_ON = false;
     }
 }
 
-/// A scene's start: no circle is left to the GPU until `place` says so.
-pub fn scene_start() {
+/// A scene's start: no circle is left to the GPU until `place` says so, and no glow until `glow` does. `on`: the GPU composes the deck's circles now and no region is up, so the glows are its too.
+pub fn scene_start(on: bool) {
     unsafe {
         SQUARE = [None; CIRCLES];
         ENTRIES_N = 0;
+        GLOWS_N = 0;
+        GLOWS_ON = on && super::DECK_BLOCK != 0;
         DRAWN = (0, 0, 0);
     }
+}
+
+/// Whether the GPU composes the glows (the scene draws none into the canvas).
+pub fn glows_on() -> bool {
+    unsafe { GLOWS_ON }
+}
+
+/// A glow of this scene, as `draw::glow_log` takes it (centre and radius Q8 pixels, the colour a theme's G#RRGGBB, the peak of 255, the reach 1/`frac` of the radius, the fade over 2^`oct_log2` octaves, the multiply Q16), into the table the deck's kernel reads (gpu_deck.rs `glow`), in the scene's order. One that reaches no pixel of the glass is left out: the kernel tests every glow at every pixel.
+pub fn glow(width: usize, height: usize, cx: i64, cy: i64, r: i64, colour: u32, peak: u32, frac: i64, oct_log2: u32, dark: u32) {
+    // As `glow_log`: no glow for a circle under half a pixel, nor one with neither light nor multiply.
+    if r < 128 || (peak == 0 && dark == 0) {
+        return;
+    }
+    let reach = r + r / frac + 256;
+    let (x0, y0, x1, y1) = ((cx - reach) >> 8, (cy - reach) >> 8, ((cx + reach) >> 8) + 1, ((cy + reach) >> 8) + 1);
+    if x1 <= 0 || y1 <= 0 || x0 >= width as i64 || y0 >= height as i64 {
+        return;
+    }
+    // In half pixels: the radius, and q at the reach, r² (2 frac + 1) / frac² (the glow ends 1/frac of the radius past the edge), q0 the fade's octaves below it.
+    let rad = r as f32 * (1. / (1 << 7) as f32);
+    let f = frac as f32;
+    let q_max = rad * rad * (2. * f + 1.) / (f * f);
+    let octaves = (1u32 << oct_log2) as f32;
+    let solid = draw::opaque(colour);
+    let mut w = [0u32; GLOW_WORDS as usize];
+    w[gl::CX2 as usize] = (cx >> 7) as u32;
+    w[gl::CY2 as usize] = (cy >> 7) as u32;
+    w[gl::RAD as usize] = rad.to_bits();
+    w[gl::REACH as usize] = q_max.to_bits();
+    w[gl::L0 as usize] = (libm::log2f(q_max) - octaves).to_bits();
+    w[gl::PER_SPAN as usize] = (1. / octaves).to_bits();
+    w[gl::PEAK as usize] = (peak as f32 * ((1 << 15) as f32 / 255.)).to_bits();
+    w[gl::DARK as usize] = (dark as f32).to_bits();
+    w[gl::COLOUR_LO as usize] = solid as u32;
+    w[gl::COLOUR_HI as usize] = (solid >> 32) as u32;
+    w[gl::X0 as usize] = x0 as u32;
+    w[gl::Y0 as usize] = y0 as u32;
+    w[gl::SIDE as usize] = (x1 - x0) as u32;
+    unsafe {
+        GLOWS[GLOWS_N] = w;
+        GLOWS_N += 1;
+    }
+}
+
+/// The last scene's glows, for the glow table (gpu.rs `deck`).
+pub fn glows() -> &'static [[u32; GLOW_WORDS as usize]] {
+    unsafe { &(&*(&raw const GLOWS))[..GLOWS_N] }
 }
 
 /// Circle i in this scene, centre (sx, sy) and radius sr (Q8 pixels), its face turned (tc, ts) (Q14), showing `key`: left to the GPU (true) from its buffer, which `draw` draws when one is owed (into `stride` × d canvas pixels, clear, rows `stride` apart, the circle's centre at the square's and its radius half the side).
@@ -162,9 +219,9 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
     true
 }
 
-/// Whether the last scene left any circle to the GPU.
+/// Whether the last scene left any circle or its glows to the GPU: the canvas is then not the deck's whole picture.
 pub fn any() -> bool {
-    unsafe { ENTRIES_N != 0 }
+    unsafe { ENTRIES_N != 0 || GLOWS_ON }
 }
 
 /// Whether the GPU composes circle i from its buffer (the canvas holds nothing of it).
@@ -195,12 +252,14 @@ pub fn scene_end(moving: bool) {
     }
 }
 
-/// The pass's top, with `puck::check`: while any circle is left to the GPU and the GPU does not compose them now, the deck is drawn again with each in the canvas.
+/// The pass's top, with `puck::check`: while any circle or the glows are left to the GPU and the GPU does not compose them now, the deck is drawn again with each in the canvas.
 pub fn check(on: bool) {
-    if !on && unsafe { ENTRIES_N } != 0 {
+    if !on && unsafe { ENTRIES_N != 0 || GLOWS_ON } {
         unsafe {
             SQUARE = [None; CIRCLES];
             ENTRIES_N = 0;
+            GLOWS_N = 0;
+            GLOWS_ON = false;
         }
         crate::puck::redraw();
     }

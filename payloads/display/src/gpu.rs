@@ -688,10 +688,20 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
         x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
     };
-    let reach = (0..ni).any(reaches);
+    // The glows (sized.rs `glows`), after the fills: the last scene's, each with its box on the glass.
+    // SAFETY: the glow table lies in the block after the fills (gpu_layout.rs `GLOWS_WORD`: `ITEMS_MAX` entries of `GLOW_WORDS` u32, under `TEX_TABLE_AT` by its assert), this thread its one writer, no job in flight.
+    let glows = if c.dikernel.is_some() { crate::sized::glows() } else { &[] };
+    let ng = glows.len();
+    unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT + GLOWS_WORD as usize * 4) as *mut [u32; GLOW_WORDS as usize], ng) }.copy_from_slice(glows);
+    let lit = glows.iter().any(|g| {
+        let (x0, y0, d) = (g[glow::X0 as usize] as i32, g[glow::Y0 as usize] as i32, g[glow::SIDE as usize] as i32);
+        x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
+    });
+    // The kernel with the circles where a circle or a glow reaches the rect.
+    let reach = (0..ni).any(reaches) || lit;
     // Each item's texture and its plane, pointed at the square the table names (docs/PUCK-LAYERS.md "The sampler"): the kernel samples a resampled square thru them. The square is one `puck::table` said the GPU may read (`readable`: live, inside the slot's bytes, named in the GPU's view, its frames mapped), the same square the one to one loads read; the sampler holds every read at the square's side, so a plane of the square's own width and height reaches no byte past it.
     // SAFETY: the table's one entry, the descriptors and the planes lie in the block (gpu_layout.rs `TEX_TABLE_AT`: 16 bytes, then `1 + ITEMS_MAX` descriptors and `ITEMS_MAX` planes of 32 bytes, under `FRONT_AT`), this thread their one writer, no job in flight.
-    let srt = if ni > 0 {
+    let srt = if ni > 0 || ng > 0 {
         use valhall::tex;
         let put = |at: usize, w: &[u32]| unsafe { core::slice::from_raw_parts_mut((c.block + at) as *mut u32, w.len()) }.copy_from_slice(w);
         put(TEX_TABLE_AT, &tex::entry(va + TEX_DESCS_AT as u64, (tex::DESC * (TEX_FIRST + ITEMS_MAX) as usize) as u64));
@@ -748,6 +758,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         u[dslot::ONLY as usize] = x as u32 as u64 | (y as u32 as u64) << 32;
         u[dslot::ONLY_D as usize] = d as u64;
     }
+    // The glows' count, `ONLY_D`'s second word.
+    u[dslot::ONLY_D as usize] |= (ng as u64) << 32;
     u[dslot::ITEMS as usize] = va + ITEMS_AT as u64;
     // The edge's curve (preference 8, `circle_edges`): the smoothstep unless the person chose fluor's linear ramp (1).
     u[dslot::ITEMN as usize] = ni as u64 | ((ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u64) << 32;

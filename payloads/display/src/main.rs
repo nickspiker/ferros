@@ -1098,6 +1098,14 @@ struct Circle {
 }
 const NO_CIRCLE: Circle = Circle { x: 0, y: 0, r: 0, ring: 0, lit: 0, icon: 0, c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
 
+/// A circle's glow, as (colour, peak, reach divisor, multiply Q16): its state's (`state_glow`), else the theme's by its ring (the lit colour for a lit circle), else none.
+fn circle_glow(cir: &Circle, th: &ferros_sys::theme::Theme) -> Option<(u32, u32, i64, u32)> {
+    state_glow(cir, th).or_else(|| {
+        // WHY the min: `ring` is the map's byte (op 12), and the theme has three peaks; a heavier ring than the heaviest is the heaviest.
+        (cir.ring > 0).then(|| (if cir.lit != 0 { th.lit & 0x00FF_FFFF } else { th.ring & 0x00FF_FFFF }, th.glow_peak[(cir.ring as usize).min(2)], GLOW_FRACTION, 0))
+    })
+}
+
 /// A circle's state glow (owner, 2026-11-11, on the device: "we just need to change the colour and add the multiply for the negative channel"; then "black-none, running, 500nm, stopped, 600 and for you 400"): the theme's glow (`draw::glow_log`, its falloff, its reach of 1/`GLOW_FRACTION` of the radius, its peaks) with its colour, peak and multiply from ferros_glow, as (colour, peak, reach divisor, multiply Q16). None for a circle with no state; not running is no light, a ring of darkness (owner, 2026-11-11, on the Pro: "Glow states are perfect except for the black, needs more cowbell").
 /// - Colour: the state's wavelength, its positive channels (linear VSF RGB) at the photopic luminance of the theme's ring colour (the glow every circle had), as 8-bit gamma 2 codes as the theme's colours are.
 /// - Peak: running, stopped and system (the settings circle's 703 nm) the theme's thin peak (`glow_peak[1]`), for you its heavy one (`[2]`).
@@ -11159,13 +11167,16 @@ fn server(grants: u64) -> ! {
                     if clip_k.is_none() && !landing_image {
                         puck::scene_start();
                         // Not for a flight's image (`pre` 2), which is drawn whole on the CPU at another camera: the deck's circles stay as its last scene left them.
-                        if pre != 2 {
-                            sized::scene_start();
-                        }
-                        let discs = hit::discs();
-                        let mut n = 0;
                         // The pucks' circles the GPU composes this frame (docs/PUCK-LAYERS.md): while it serves the deck, not for the hit map's view (NEON presents it) nor a flight's image (a surface of the CPU's own).
                         let arrows_on = pre != 2 && gpu::arrows() && !hit::view();
+                        if pre != 2 {
+                            sized::scene_start(arrows_on && !unsafe { REGION_ON });
+                        }
+                        // The glows are the GPU's with the circles (sized.rs `glow`; owner, 2026-12-13: "glows need worked out on a GPU kernel"): each circle's told here, in the scene's order, and the loop below draws none.
+                        let glows_gpu = pre != 2 && sized::glows_on();
+                        let th_glow = ferros_sys::theme::current();
+                        let discs = hit::discs();
+                        let mut n = 0;
                         let plane = draw::opaque(ferros_sys::theme::current().plane & 0x00FF_FFFF);
                         for i in 0..scene_n {
                             let cir = unsafe { SCENE[i] };
@@ -11175,6 +11186,12 @@ fn server(grants: u64) -> ! {
                             let sr = cir.r as i64 * z >> 8;
                             // Drawn only as the loop draws it: at least a pixel across and on the screen.
                             if sr < 256 || sx + sr < 0 || sx - sr > (width as i64) << 8 || sy + sr < 0 || sy - sr > (height as i64) << 8 {
+                                // A circle just off the screen still lights its edge: its glow about the circle as the camera places it.
+                                if glows_gpu && sr >= 256 {
+                                    if let Some((colour, peak, frac, dark)) = circle_glow(&cir, &th_glow) {
+                                        sized::glow(width, height, sx, sy, sr, colour, peak, frac, GLOW_OCT_LOG2, dark);
+                                    }
+                                }
                                 continue;
                             }
                             if puck::is_puck(cir.icon) {
@@ -11218,6 +11235,13 @@ fn server(grants: u64) -> ! {
                                     }
                                 });
                             }
+                            // Its glow about the square the GPU composes it from (sized.rs `circle`, puck.rs `arrow_circle`), so it meets the ring the GPU makes.
+                            if glows_gpu {
+                                if let Some((colour, peak, frac, dark)) = circle_glow(&cir, &th_glow) {
+                                    let (gx, gy, gr) = if let Some(g) = sized::circle(i) { g } else if puck::is_puck(cir.icon) { puck::arrow_circle((cir.icon - puck::PUCK0) as usize).unwrap_or((sx, sy, sr)) } else { (sx, sy, sr) };
+                                    sized::glow(width, height, gx, gy, gr, colour, peak, frac, GLOW_OCT_LOG2, dark);
+                                }
+                            }
                             discs[n] = (i as u16, sx, sy, sr);
                             n += 1;
                         }
@@ -11250,8 +11274,8 @@ fn server(grants: u64) -> ! {
                             let sx = ((((rc * dx - rs * dy) >> 14) * z / 65536 + wq) & !255 | 128) + ox;
                             let sy = ((((rs * dx + rc * dy) >> 14) * z / 65536 + hq) & !255 | 128) + oy;
                             let sr = cir.r as i64 * z >> 8;
-                            // Its state (op 57): the theme's glow in the state's colour, peak and multiply (`state_glow`).
-                            let state = state_glow(&cir, &th);
+                            // Its glow (`circle_glow`): its state's (op 57), else the theme's by its ring.
+                            let state = circle_glow(&cir, &th);
                             // Between frames, only what reaches the clip (the circle and its glow, 1/12 of the radius out, a for-you glow's farther) is drawn.
                             if clip_k.is_some() || shift.is_some() {
                                 let reach = sr + sr / state.map_or(GLOW_FRACTION, |s| s.2) + 512;
@@ -11267,10 +11291,6 @@ fn server(grants: u64) -> ! {
                             if sr >= 256 && nglow < glows.len() {
                                 if let Some((colour, peak, frac, dark)) = state {
                                     glows[nglow] = Item::Glow(gx, gy, gr, colour, peak, frac, dark);
-                                    nglow += 1;
-                                } else if cir.ring > 0 {
-                                    let colour = if cir.lit != 0 { th.lit & 0x00FF_FFFF } else { th.ring & 0x00FF_FFFF };
-                                    glows[nglow] = Item::Glow(gx, gy, gr, colour, th.glow_peak[(cir.ring as usize).min(2)], GLOW_FRACTION, 0);
                                     nglow += 1;
                                 }
                             }
@@ -11366,8 +11386,12 @@ fn server(grants: u64) -> ! {
                         }
                         unsafe { SCENE_PART[part] += ferros_sys::us_since(t_part) };
                         let t_g = now();
+                        // The glows the GPU composes (sized.rs `glow`) are not drawn into the canvas; their boxes are owed all the same.
+                        let glows_gpu = pre != 2 && sized::glows_on();
                         for &g in &glows[..nglow] {
-                            scene_push(g, pixels, width, height);
+                            if !glows_gpu {
+                                scene_push(g, pixels, width, height);
+                            }
                             // Its reach, as `draw::glow_log` gives it back.
                             let Item::Glow(gx, gy, gr, _, _, frac, _) = g else { continue };
                             let reach = gr + gr / frac + 256;

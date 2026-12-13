@@ -137,6 +137,7 @@ pub mod dslot {
     pub const INPUT: u8 = TEXTB + 1;
     pub const INPUTB: u8 = INPUT + 1;
     /// A puck's flip (docs/PUCK-LAYERS.md "A flip"; owner, 2026-12-11, of the fade view showing the square round a puck redrawn: "I thought we were doing a pick and sample straight thru the internal section only"): [the circle's square's corner x][y] (as the arrow table holds them) and [its side d][0]. With d not 0 the job writes only the pixels inside that circle (q4 < d², the interior and the ring), and nothing of the square's corners or the rect's margin; with d = 0 it writes its whole rect. Read by the kernels with the circles alone.
+    /// `ONLY_D`'s second word is how many glows the table holds (`GLOWS_WORD`), whatever the first is.
     pub const ONLY: u8 = INPUTB + 1;
     pub const ONLY_D: u8 = ONLY + 1;
     pub const RESERVED: u8 = ONLY_D + 1;
@@ -215,7 +216,7 @@ pub const ITEMS_AT: usize = 768 << 10;
 pub const TEX_TABLE_AT: usize = ITEMS_AT + (64 << 10);
 pub const TEX_DESCS_AT: usize = TEX_TABLE_AT + 64;
 pub const TEX_PLANES_AT: usize = TEX_TABLE_AT + (16 << 10);
-const _: () = assert!((ITEMS_MAX * (ITEM_WORDS + FILL_WORDS) * 4) as usize <= TEX_TABLE_AT - ITEMS_AT && TEX_DESCS_AT + 32 * (TEX_FIRST + ITEMS_MAX) as usize <= TEX_PLANES_AT && TEX_PLANES_AT + 32 * ITEMS_MAX as usize <= FRONT_AT, "the arrow table, its fills, the descriptors and the planes each end before the next begins");
+const _: () = assert!(((GLOWS_WORD + ITEMS_MAX * GLOW_WORDS) * 4) as usize <= TEX_TABLE_AT - ITEMS_AT && TEX_DESCS_AT + 32 * (TEX_FIRST + ITEMS_MAX) as usize <= TEX_PLANES_AT && TEX_PLANES_AT + 32 * ITEMS_MAX as usize <= FRONT_AT, "the arrow table, its fills, the glows, the descriptors and the planes each end before the next begins");
 /// The descriptors: the sampler at 0, item i's texture at `TEX_FIRST` + i.
 #[allow(dead_code)]
 pub const TEX_SAMPLER: u32 = 0;
@@ -256,6 +257,28 @@ pub mod item {
 pub const FILL_WORDS: u32 = 1 << 5;
 /// Entry 0 of the fills, in u32 words from the arrow table's start.
 pub const FILLS_WORD: u32 = ITEMS_MAX * ITEM_WORDS;
+/// The glows (owner, 2026-12-13: "glows need worked out on a GPU kernel"): entry g a circle's glow, `GLOW_WORDS` u32 each, straight after the fills, in the scene's order (the first in front); written with the arrow table (sized.rs `glows`), read by the deck's kernels with the circles after every circle (gpu_deck.rs `glow`): a glow lies under every circle.
+/// draw.rs `glow_log` at the pixel: a layer of the glow's colour at α = its peak times a profile that falls by the same step every octave of q, the squared distance past the circle's edge, from 1 at q0 to 0 at the reach, and the state's multiply behind it (black at α = `DARK` times the same profile).
+pub const GLOW_WORDS: u32 = 1 << 4;
+/// Entry 0 of the glows, in u32 words from the arrow table's start.
+pub const GLOWS_WORD: u32 = ITEMS_MAX * (ITEM_WORDS + FILL_WORDS);
+/// A glow's words, lengths in half pixels (a centre is a whole or a half pixel, and a pixel's own centre an odd count of halves): the circle's centre (two's complement), its radius, q at the reach (q4: (D − radius)(D + radius) for a pixel D from the centre, four times q in pixels squared), log 2 of q4 at q0 and 1 over the octaves from q0 to the reach (all f32 bits), the peak as Q15 and the multiply as Q16 (f32 bits, each times the profile), the colour as the canvas holds a pixel, opaque; then for the job's choice of kernel alone (gpu.rs `deck`), the glow's box on the glass: corner and side.
+pub mod glow {
+    pub const CX2: u32 = 0;
+    pub const CY2: u32 = 1;
+    pub const RAD: u32 = 2;
+    pub const REACH: u32 = 3;
+    pub const L0: u32 = 4;
+    pub const PER_SPAN: u32 = 5;
+    pub const PEAK: u32 = 6;
+    pub const DARK: u32 = 7;
+    pub const COLOUR_LO: u32 = 8;
+    pub const COLOUR_HI: u32 = 9;
+    pub const X0: u32 = 10;
+    pub const Y0: u32 = 11;
+    pub const SIDE: u32 = 12;
+}
+
 /// A week spiral's words (`ferros_puck::fill::Consts`, f32 bits unless said): the hole's and the rim's radius squared, the two circles' gains, the grounds' two scales and the rim, the twirl's turn and its turns a pixel, the spiral's and the rays' gains, the rays' turn (cos, sin); the lines' pixel as the canvas holds one (R | G << 16, B | α << 16, premultiplied); a pixel's place from the square's centre is its index plus `OFF` (1/2 less half the side); the grounds' light, lowest power first, R, G, B each (`G` to `G + 8`).
 pub mod fill {
     pub const HOLE2: u32 = 0;
