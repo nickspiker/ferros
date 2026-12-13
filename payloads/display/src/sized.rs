@@ -196,15 +196,16 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
     w[e::SQUARE as usize] = ((arena + b.off * 8 - (block + ITEMS_AT)) / 8) as u32;
     w[e::SIDE as usize] = b.d;
     w[e::RESAMPLE as usize] = e::OWN;
-    // Shown at another side or turn than the buffer's: sampled thru the turn between the two and the scale, Q16 steps, as a puck's square is (puck.rs `table`).
-    if b.d != d || b.c as i64 != tc || b.s as i64 != ts {
+    // Always sampled (owner, 2026-12-13: "Force all thru the sampler always"), thru the turn between the buffer's and the circle's and the scale, Q16 steps, as a puck's square is (puck.rs `table`). At the buffer's own side and turn that is no turn and a scale of 1: the origin 0, a step of one texel a pixel.
+    {
+        let same = b.d == d && b.c as i64 == tc && b.s as i64 == ts;
         let (fc, fs) = (tc as f32 / 16384., ts as f32 / 16384.);
         let (sc, ss) = (b.c as f32 / 16384., b.s as f32 / 16384.);
-        let (kc, ks) = (sc * fc + ss * fs, ss * fc - sc * fs);
+        // The same side and turn is exactly no change, whatever the turn's Q14 words round to (c² + s² is not 1 to the bit).
+        let (kc, ks) = if same { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
         let k = b.d as f32 / d as f32;
         let (half, d0) = (b.d as f32 * 0.5, 0.5 - d as f32 * 0.5);
         let q16 = |v: f32| (v * 65536.) as i32 as u32;
-        w[e::RESAMPLE as usize] |= e::RESAMPLED;
         w[e::U0 as usize] = q16((d0 * kc - d0 * ks) * k + half - 0.5);
         w[e::V0 as usize] = q16((d0 * ks + d0 * kc) * k + half - 0.5);
         w[e::CU as usize] = q16(kc * k);

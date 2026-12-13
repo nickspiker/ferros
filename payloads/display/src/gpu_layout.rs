@@ -204,7 +204,7 @@ pub mod dslot {
     pub const CANVAS: u8 = 6;
     pub const TEXT: u8 = 7;
     pub const WALL: u8 = 8;
-    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is, bit 3 input windows are docked (`INPUT`), bits 5 to 7 a measure (gpu.rs `op`: no canvas read, no front read, no present), bit 4 the scene alone (the capture's job, gpu.rs `SCENE_ONLY`: each pixel's scene as the canvas holds a pixel, two words at `PHASE`, eight bytes a pixel, no front over it and no present)][the screen's height, the canvas ring's rows].
+    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is, bit 3 input windows are docked (`INPUT`), bits 5 to 9 a measure (gpu.rs `op`: no canvas read, no front read, no present, no circles, no glows), bit 4 the scene alone (the capture's job, gpu.rs `SCENE_ONLY`: each pixel's scene as the canvas holds a pixel, two words at `PHASE`, eight bytes a pixel, no front over it and no present)][the screen's height, the canvas ring's rows].
     pub const LAYERS: u8 = 9;
     /// The scrolled page's ring (6.14): its pixel 0, and [its rows y0 | y1 << 16][the scroll's place in it, 0 to y1 − y0].
     pub const RING: u8 = 10;
@@ -329,9 +329,8 @@ pub mod item {
     pub const RECIP: u32 = 5;
     pub const SQUARE: u32 = 6;
     pub const SIDE: u32 = 7;
-    /// How the circle's inside is read, two bits: `RESAMPLED` thru the transform (else one to one), `OWN` from a buffer of the display's own in its block (else a puck's square in the pucks' slots).
+    /// Where the circle's inside is read from, a bit: `OWN` a buffer of the display's own in its block (else a puck's square in the pucks' slots). Every inside is read thru the sampler and the entry's transform, always (owner, 2026-12-13: "Force all thru the sampler always"): a square shown at its own side and turn has the transform of no change.
     pub const RESAMPLE: u32 = 8;
-    pub const RESAMPLED: u32 = 1;
     /// The display's own buffer at the circle's size (sized.rs; owner, 2026-12-13: "a second buffer that tracks the size of the deck item ... This second buffer is what the live deck circle interior points to"): canvas pixels (R | G << 16, B | α << 16, premultiplied), so no darkness is turned to light; `SQUARE` is its pixel 0 as a u64 index from the arrow table's start (`dslot::ITEMS`), its rows as a puck's square's.
     pub const OWN: u32 = 2;
     /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at square position (u, v), Q16, two's complement.

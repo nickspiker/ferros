@@ -117,30 +117,21 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
     let q4 = xx.wrapping_mul(xx) + yy.wrapping_mul(yy);
     let hit = live & ii.lt(d) & jj.lt(d) & q4.lt(dd);
     ssa::when(hit, acc, || {
-        let (base, side) = (w(e::SQUARE), w(e::SIDE));
-        let kind = w(e::RESAMPLE);
-        let rs: M = (kind & U::splat(e::RESAMPLED)).ne(zero);
-        // The display's own buffer at the circle's size (gpu_layout.rs `item::OWN`): read from the block, the canvas's pixel as it is.
-        let own: M = (kind & U::splat(e::OWN)).ne(zero);
-        // One to one: glass pixel (i, j) is the square's (i, j).
-        // The square's rows are `side` up to a multiple of 8 pixels apart (ferros_puck `row`: build.rs links no puck crate, so the sum is here).
-        let row = (side + U::splat(7)) & U::splat(!7);
-        // Each base's load inside its own block: a puck's index from the block's base, or the block's from the pucks', names memory the GPU's tables do not map.
-        let one_to_one = base + jj.wrapping_mul(row) + ii;
-        let p = ssa::when(!rs & !own, (zero, zero), || (ssa::load(slot::PUCKS, one_to_one, 3, 0), ssa::load(slot::PUCKS, one_to_one, 3, 4)));
-        let p = ssa::when(!rs & own, p, || (ssa::load(slot::ITEMS, one_to_one, 3, 0), ssa::load(slot::ITEMS, one_to_one, 3, 4)));
-        // Resampled: (u, v) = origin + i · (cu, su) + j · (−su, cu), Q16, the square's pixel index; read thru the GPU's sampler from the square where it lies (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed so we can throw the deck items around and not worry about the buffer?").
+        // The display's own buffer at the circle's size (gpu_layout.rs `item::OWN`): the canvas's pixel as it is.
+        let own: M = (w(e::RESAMPLE) & U::splat(e::OWN)).ne(zero);
+        // Every circle's inside is read thru the sampler, always, at rest and moving alike (owner, 2026-12-13: "Force all thru the sampler always"): one path. A square shown at its own side and turn has the transform of no change, and each pixel's place is then a texel's centre, which the sampler gives back as it is.
+        // (u, v) = origin + i · (cu, su) + j · (−su, cu), Q16, the square's pixel index; read thru the GPU's sampler from the square where it lies (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed so we can throw the deck items around and not worry about the buffer?").
         // The item's own texture (gpu_layout.rs `TEX_FIRST` + i, its plane the square: gpu.rs `deck` writes both before the job) and the one sampler: linear, in texels, a place past the square's side reading the side's own pixel, so no read leaves the square whatever the transform (the four loads this took the place of each needed a compare against the side).
         // A texel's centre is at its index and a half. The filter is valhall's `tex::linear`, the Pro's own (docs/GPU.md); a channel comes back as its 16 bits over 65535, and goes back to 16 bits rounded.
-        let p = ssa::when(rs, p, || {
-            let (u0, v0, cu, su) = (w(e::U0), w(e::V0), w(e::CU), w(e::SU));
-            let u = u0 + ii.wrapping_mul(cu) - jj.wrapping_mul(su);
-            let v = v0 + ii.wrapping_mul(su) + jj.wrapping_mul(cu);
-            let q16 = 1. / (1u32 << 16) as f32;
+        let (u0, v0, cu, su) = (w(e::U0), w(e::V0), w(e::CU), w(e::SU));
+        let u = u0 + ii.wrapping_mul(cu) - jj.wrapping_mul(su);
+        let v = v0 + ii.wrapping_mul(su) + jj.wrapping_mul(cu);
+        let q16 = 1. / (1u32 << 16) as f32;
+        let p = {
             let c = ssa::sample4(U::splat(crate::gpu_layout::TEX_HANDLE) + (i << 16), F::from_i32(u) * q16 + 0.5, F::from_i32(v) * q16 + 0.5);
             let q = |f: F| (f * 65535. + 0.5).to_u32();
             (q(c[0]) | q(c[1]) << 16, q(c[2]) | q(c[3]) << 16)
-        });
+        };
         // A puck's square is darkness, turned to light; the display's own buffer is the canvas's pixel already (its four channels in the canvas's order, so the sampler's four are too).
         let lit = light(p);
         let lit = (U::select(own, p.0, lit.0), U::select(own, p.1, lit.1));
@@ -150,13 +141,8 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
             plane
         } else {
             ssa::when(w(e::FILL).ne(zero), plane, || {
-                // The place as the square's pixel index, Q16: the glass pixel's own one to one, else thru the entry's transform (as the resampled read above).
-                let (u, v) = ssa::when(rs, (ii << 16, jj << 16), || {
-                    let (u0, v0, cu, su) = (w(e::U0), w(e::V0), w(e::CU), w(e::SU));
-                    (u0 + ii.wrapping_mul(cu) - jj.wrapping_mul(su), v0 + ii.wrapping_mul(su) + jj.wrapping_mul(cu))
-                });
+                // The place as the square's pixel index, Q16, thru the entry's transform (as the read above).
                 let off = F::from_bits(ssa::load(slot::ITEMS, (i << 5) + U::splat(crate::gpu_layout::FILLS_WORD), 2, 4 * crate::gpu_layout::fill::OFF as i16));
-                let q16 = 1. / (1u32 << 16) as f32;
                 fill(i, F::from_i32(u) * q16 + off, F::from_i32(v) * q16 + off)
             })
         };
@@ -246,7 +232,7 @@ pub fn record(items: bool, fills: bool) -> Compiled {
     };
     ssa::when(here, (), || {
         // 0. The front.
-        // Measuring (gpu_layout.rs `dslot::LAYERS` bits 5 to 7, display op 86; the Pro, 2026-12-13: a whole glass's job about 7 ms whatever the tiles' side, so the cost is a pixel's own): bit 6 reads no front, every pixel as `PASS`.
+        // Measuring (gpu_layout.rs `dslot::LAYERS` bits 5 to 9, display op 86; the Pro, 2026-12-13: a whole glass's job about 7 ms whatever the tiles' side, so the cost is a pixel's own): bit 6 reads no front, every pixel as `PASS`.
         let (flo, fhi) = ssa::when((layers & U::splat(64)).eq(zero), (zero, U::splat(0x7FFF << 17)), || (ssa::load(slot::FRONT, at, 3, 0), ssa::load(slot::FRONT, at, 3, 4)));
         // 1. The scene, front to back from an empty accumulator (AGENT.md "Compositing": opaque stops the walk): the docked input windows, the text, the scrolled page's ring on its rows, the pucks' circles, the canvas, the wallpaper, each read only where what is in front of it still lets something thru (a warp whose pixels are all opaque reads nothing behind), and nothing of it where the front layer covers the pixel whole.
         // The ring: glass row y reads ring row y0 + (y − y0 + o) mod (y1 − y0), o in [0, y1 − y0), so the sum is under twice the band and one subtraction wraps it.
@@ -277,7 +263,8 @@ pub fn record(items: bool, fills: bool) -> Compiled {
                 acc
             } else {
                 let curve = ssa::uniform(slot::ITEMN, 1);
-                ssa::when(open(acc), acc, || {
+                // Measuring: bit 8 walks no circle.
+                ssa::when(open(acc) & (layers & U::splat(256)).eq(zero), acc, || {
                     let (first, counts) = tile();
                     let n_items = counts & low;
                     ssa::when(n_items.ne(zero), acc, || {
@@ -300,7 +287,8 @@ pub fn record(items: bool, fills: bool) -> Compiled {
             let acc = if !items {
                 acc
             } else {
-                ssa::when(open(acc), acc, || {
+                // Measuring: bit 9 walks no glow.
+                ssa::when(open(acc) & (layers & U::splat(512)).eq(zero), acc, || {
                     let (first, counts) = tile();
                     let n_glows = counts >> 16;
                     let first = first + (counts & low);

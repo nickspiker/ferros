@@ -407,13 +407,13 @@ fn main() {
     }
     for paper in [false, true] {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
-        bad |= check(&Pres::new(paper));
+        bad |= check(&Pres::new(paper), paper);
     }
     std::process::exit(bad as i32);
 }
 
 /// The step 2 kernel and the layered one against the reference for one present; true when a word is off by more than a code or written outside its rect.
-fn check(pres: &Pres) -> bool {
+fn check(pres: &Pres, nearest: bool) -> bool {
     let k = gpu_kernel::record();
     println!("the compose kernel: {} words, peak {} registers", k.words.len(), k.peak);
     const LIGHT: usize = 1 << 20;
@@ -547,7 +547,8 @@ fn check(pres: &Pres) -> bool {
     }
     println!("{wrong} of {total} words of the owed rects differ (the most by {far} 8-bit codes: f16's rounding order), {outside} written outside them");
     let (_, lfar, lout) = layered(pres);
-    let (_, dfar, dout) = deck(pres);
+    // The circles' sampler linear with the first set, nearest with the second (the display's op 86 chooses).
+    let (_, dfar, dout) = deck(pres, nearest);
     outside + lout + dout != 0 || far > 1 || lfar > 1 || dfar > 1
 }
 
@@ -772,8 +773,9 @@ impl Item {
         w[e::SQUARE as usize] = self.own.unwrap_or(self.square as u32);
         w[e::RESAMPLE as usize] = if self.own.is_some() { e::OWN } else { 0 };
         w[e::SIDE as usize] = self.side as u32;
-        if let Some((u0, v0, cu, su)) = self.xf {
-            w[e::RESAMPLE as usize] |= e::RESAMPLED;
+        // Always thru the transform: one shown at its square's own side and turn has the transform of no change (origin 0, a texel a pixel), as the display writes it.
+        {
+            let (u0, v0, cu, su) = self.xf.unwrap_or((0, 0, 1 << 16, 0));
             w[e::U0 as usize] = u0 as u32;
             w[e::V0 as usize] = v0 as u32;
             w[e::CU as usize] = cu as u32;
@@ -789,10 +791,8 @@ impl Item {
     fn ground(&self, x: i64, y: i64) -> u64 {
         let Some(f) = &self.fill else { return self.plane };
         let (i, j) = (x - self.x0, y - self.y0);
-        let (u, v) = match self.xf {
-            None => (i << 16, j << 16),
-            Some((u0, v0, cu, su)) => (u0 as i64 + i * cu as i64 - j * su as i64, v0 as i64 + i * su as i64 + j * cu as i64),
-        };
+        let (u0, v0, cu, su) = self.xf.unwrap_or((0, 0, 1 << 16, 0));
+        let (u, v) = (u0 as i64 + i * cu as i64 - j * su as i64, v0 as i64 + i * su as i64 + j * cu as i64);
         let off = 0.5 - self.side as f32 * 0.5;
         let at = |q: i64| q as i32 as f32 * (1. / (1 << 16) as f32) + off;
         g2t_light(f.px(&f.consts(self.d as f32 / self.side as f32), at(u), at(v)))
@@ -818,14 +818,19 @@ impl Item {
     }
 
     /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart: one to one, or thru the transform as the GPU's sampler reads it (valhall::tex `linear`, held at the square's side), at the place the kernel's own f32 steps give and each channel back to 16 bits as the kernel rounds it.
-    fn sample(&self, sq: &[u64], x: i64, y: i64) -> u64 {
+    fn sample(&self, sq: &[u64], x: i64, y: i64, nearest: bool) -> u64 {
         let (i, j) = (x - self.x0, y - self.y0);
         let row = ferros_puck::row(self.side as u64) as i64;
         let Some((u0, v0, cu, su)) = self.xf else { return sq[(j * row + i) as usize] };
         let u = (u0 as i64 + i * cu as i64 - j * su as i64) as i32;
         let v = (v0 as i64 + i * su as i64 + j * cu as i64) as i32;
-        let place = |q: i32| ((q as f32 * (1. / 65536.) + 0.5) as f64 * 256.).round_ties_even() as i64;
-        let c = valhall::tex::linear(place(u), place(v), (self.side, self.side), valhall::tex::Wrap::Edge, |a, b| {
+        // The place in 2^-8 of a texel as the emulator's sampler takes it (valhall sim.rs): to the nearest for the linear filter, down for the nearest one.
+        let place = |q: i32| {
+            let p = (q as f32 * (1. / 65536.) + 0.5) as f64 * 256.;
+            if nearest { p.floor() as i64 } else { p.round_ties_even() as i64 }
+        };
+        let filter = if nearest { valhall::tex::nearest } else { valhall::tex::linear };
+        let c = filter(place(u), place(v), (self.side, self.side), valhall::tex::Wrap::Edge, |a, b| {
             let g = sq[(b * row + a) as usize];
             [g as u16, (g >> 16) as u16, (g >> 32) as u16, (g >> 48) as u16]
         });
@@ -1210,7 +1215,7 @@ fn keys(alt: bool, shift: honeycomb::Shift) -> bool {
 }
 
 /// The deck's kernel (gpu_deck.rs, step 6) in the emulator against the same frame worked out on the CPU (main.rs `publish_band`'s order): the front layer, the text layer on its rows (an open circle's text, or the deck's overlay on its two bands) in front of the pucks' circles (docs/PUCK-LAYERS.md, by `Item`'s integer reference), the canvas, the wallpaper under all, the present; with the text, the wallpaper and the circles each on and off, both edges' curves. → (words that differ, the most by in 8-bit codes, words written outside the owed rect).
-fn deck(pres: &Pres) -> (usize, u32, usize) {
+fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
     use gpu_layout::dslot as ds;
     // The three kernels: without the circles (D), with them (DI, gpu.rs `deck` runs it where a circle reaches the job's rect), and with their fills (DF, where one of those circles has a fill).
     let kernels = [gpu_deck::record(false, false), gpu_deck::record(true, false), gpu_deck::record(true, true)];
@@ -1389,7 +1394,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
             }
         };
         put32(off(gpu_layout::TEX_TABLE_AT), &tex::entry(VA + off(gpu_layout::TEX_DESCS_AT) as u64, (tex::DESC * (gpu_layout::TEX_FIRST + gpu_layout::ITEMS_MAX) as usize) as u64));
-        put32(off(gpu_layout::TEX_DESCS_AT), &tex::Sampler { nearest: false, wrap: tex::Wrap::Edge, normalized: false }.words());
+        put32(off(gpu_layout::TEX_DESCS_AT), &tex::Sampler { nearest, wrap: tex::Wrap::Edge, normalized: false }.words());
         for (n, it) in items.iter().enumerate() {
             let side = it.side as u32;
             let plane = off(gpu_layout::TEX_PLANES_AT) + tex::DESC * n;
@@ -1514,7 +1519,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                             break;
                         }
                         if let Some(c) = it.coverage(x as i64, y as i64, smooth) {
-                            let g = it.sample(&squares[it.square..], x as i64, y as i64);
+                            let g = it.sample(&squares[it.square..], x as i64, y as i64, nearest);
                             // The display's own buffer is the canvas's pixel already; a puck's square is darkness, turned to light.
                             let lit = if it.own.is_some() { g } else { g2t_light(g) };
                             p = under16(p, scale16(under16(lit, it.ground(x as i64, y as i64)), c));

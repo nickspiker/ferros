@@ -628,15 +628,15 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
         w[e::RECIP as usize] = ((1u64 << 32) / (4 * d - 4)) as u32;
         w[e::SQUARE as usize] = ((sq.slot as usize * ferros_sys::PUCK_BYTES + 64 + sq.off as usize) / 8) as u32;
         w[e::SIDE as usize] = sq.d as u32;
-        // One to one when the square was drawn at this size and turn; else sampled thru the turn between the two and the scale, in Q16 steps, until the puck's next square lands.
-        if sq.d as u32 != a.d || sq.c != a.fc || sq.s != a.fs {
+        // Always sampled (owner, 2026-12-13: "Force all thru the sampler always"), thru the turn between the square's and the circle's and the scale, in Q16 steps. A square drawn at this size and turn has exactly no change: the origin 0, a step of one texel a pixel.
+        {
+            let same = sq.d as u32 == a.d && sq.c == a.fc && sq.s == a.fs;
             let (fc, fs) = (a.fc as f32 / 16384., a.fs as f32 / 16384.);
             let (sc, ss) = (sq.c as f32 / 16384., sq.s as f32 / 16384.);
-            let (kc, ks) = (sc * fc + ss * fs, ss * fc - sc * fs);
+            let (kc, ks) = if same { (1., 0.) } else { (sc * fc + ss * fs, ss * fc - sc * fs) };
             let k = sq.d as f32 / a.d as f32;
             let (half, d0) = (sq.d as f32 * 0.5, 0.5 - a.d as f32 * 0.5);
             let q16 = |v: f32| (v * 65536.) as i32 as u32;
-            w[e::RESAMPLE as usize] = 1;
             w[e::U0 as usize] = q16((d0 * kc - d0 * ks) * k + half - 0.5);
             w[e::V0 as usize] = q16((d0 * ks + d0 * kc) * k + half - 0.5);
             w[e::CU as usize] = q16(kc * k);

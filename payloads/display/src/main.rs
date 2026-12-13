@@ -9786,7 +9786,7 @@ extern "C" fn receive(grants: u64) -> ! {
             ferros_sys::reply(&tok, &frames_op(m[1]));
             continue;
         }
-        // 86 `gpu compose [what u8: 0 off, 1 on, 2 toggle, 3 ask, 4 check, 5 the phases GPU-cached, 6 the phases coherent, 7 8 9 the deck's tiles 32, 64, 128 pixels a side, 16 to 31 what a deck job leaves out (gpu.rs `op`)]` → [0][on u8][state u8: 0 not started, 2 ready, 3 failed] (docs/GPU-COMPOSE.md step 2, 2026-11-21): the windows' frames composed on the GPU (`gpu::compose`), on at every start since 2026-12-04 (the owner's default; NEON below the crossover and with no GPU service); 4 asks the render thread to compose the next app frame on NEON and again on the GPU, and to say how many words differ (`gpu::check`); 5 and 6 (2026-12-03, docs/GPU.md "GPU-cached buffers") map the phases on the GPU cached (the default) or coherent, the measure between them.
+        // 86 `gpu compose [what u8: 0 off, 1 on, 2 toggle, 3 ask, 4 check, 5 the phases GPU-cached, 6 the phases coherent, 7 8 9 the deck's tiles 32, 64, 128 pixels a side, 10 11 the circles' sampler linear, nearest, 64 to 127 what a deck job leaves out (gpu.rs `op`)]` → [0][on u8][state u8: 0 not started, 2 ready, 3 failed] (docs/GPU-COMPOSE.md step 2, 2026-11-21): the windows' frames composed on the GPU (`gpu::compose`), on at every start since 2026-12-04 (the owner's default; NEON below the crossover and with no GPU service); 4 asks the render thread to compose the next app frame on NEON and again on the GPU, and to say how many words differ (`gpu::check`); 5 and 6 (2026-12-03, docs/GPU.md "GPU-cached buffers") map the phases on the GPU cached (the default) or coherent, the measure between them.
         // Development builds only (status 1 on a release build), as op 63.
         // Answered here, at once.
         if op == 86 && n >= 2 {
@@ -13353,9 +13353,9 @@ fn server(grants: u64) -> ! {
                     // The jobs over the whole glass alone, with the tiles' side and what the lists held (measuring the tiles' side, 2026-12-13).
                     let (wf, wj, wg, ww, wl, wu, side) = gpu::whole_stats();
                     if wf > 0 {
-                        let (side, skip) = (side & 0xFF, side >> 8);
+                        let (side, skip, nearest) = (side & 0xFF, side >> 8 & 0xFF, side >> 16 != 0);
                         let (tw, th) = gpu_layout::tiles(width, height, side);
-                        tlog.s(alloc::format!("display: GPU deck, whole glass: A#{wf} frames A#{wj} jobs: the GPU A#{wg} us a job, A#{ww} us a frame from the call; tiles of A#{} pixels, A#{} of them, their lists A#{wl} entries made in A#{wu} us; left out (wallpaper, canvas, front, present) G#{skip:X}\n", 1 << side, tw * th).as_bytes());
+                        tlog.s(alloc::format!("display: GPU deck, whole glass: A#{wf} frames A#{wj} jobs: the GPU A#{wg} us a job, A#{ww} us a frame from the call; tiles of A#{} pixels, A#{} of them, their lists A#{wl} entries made in A#{wu} us; left out (wallpaper, canvas, front, present, circles, glows) G#{skip:X}; the circles' sampler {}\n", 1 << side, tw * th, if nearest { "nearest" } else { "linear" }).as_bytes());
                         tlog.flush();
                     }
                 }
