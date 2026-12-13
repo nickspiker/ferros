@@ -3897,23 +3897,6 @@ impl Map {
         self.deck_fit_at(self.cam.c, self.cam.s).0
     }
 
-    /// The deck swipe's camera (owner, 2026-11-11: deck's swipe flies out "to fit every circle" and "let's rotate it to find the most zoom we can too so it spins into place"): every circle in view as `deck_fit` fits them, at the turn that lets them be largest (`camera::best_turn`); of turns that fit alike, the nearest to the camera's own, so where nothing is to gain it keeps its turn. Where the zoom limit caps every turn alike (a few small circles), the camera keeps its own turn too: the limit is a soft minimum in the comparison, z / (1 + (z / limit)⁸)^(1/8), so a turn that only gains past it gains nothing.
-    /// It lands on that best fit exactly (owner, 2026-11-15: "The circle rotate to fit isn't perfect. it's close but it's not correct."): from 2026-11-12 the camera turned only x⁴ / (1 + x⁴) of the way, x the gain over an eighth, which left it short of the best fit by 3% of the zoom on average over random layouts and up to 16% (tools/deck-fit).
-    /// Also the gain (the natural logarithm of the zoom gained against the camera's own turn) and the turn taken, in radians, for the console.
-    fn deck_turned(&self) -> (Cam, f64, f64) {
-        let a0 = libm::atan2(self.cam.s as f64, self.cam.c as f64);
-        let turn = |a: f64| (libm::round(libm::cos(a) * ONE as f64) as i64, libm::round(libm::sin(a) * ONE as f64) as i64);
-        // Each turn's fit as the glass shows it: a Q14 turn a hair off unit length scales the circles by its length (the display turns with it as it is), and the fit's zoom by its inverse, a sawtooth of 4 parts in 10⁵ across the turns that the search would chase.
-        let fit = |a: f64| { let (c, s) = turn(a); self.deck_fit_at(c, s).1 * libm::hypot(c as f64, s as f64) / ONE as f64 };
-        let (_, hi_z) = self.zoom_limits();
-        let hi = hi_z as f64;
-        let reach = |z: f64| { let a = z / hi; let a2 = a * a; let a4 = a2 * a2; z / libm::pow(1. + a4 * a4, 1. / ((1 << 3) as f64)) };
-        let (a, z, _) = camera::best_turn(a0, &fit, &reach);
-        let gain = libm::log(reach(z) / reach(fit(a0)));
-        let (c, s) = turn(a);
-        (self.deck_fit_at(c, s).0, gain, a - a0)
-    }
-
     /// `deck_fit` at the turn (c, s), Q14: the camera, and the fit's own zoom before the zoom limits hold it (what the turn is chosen by).
     /// The circles as the display draws them: its scene holds whole world units (`send_scene`), so the fit takes the same, and the outermost circle touches its edge on the glass, not a world unit off it.
     fn deck_fit_at(&self, c: i64, s: i64) -> (Cam, f64) {
@@ -4997,9 +4980,9 @@ impl Map {
                 let rows: [(Msg, u8, [Msg; 2]); 5] = [
                     (Msg::HelmBackTap, BACK_OUT, [Msg::HelmUpTop, Msg::HelmUpOut]),
                     (Msg::HelmBackSwipe, BACK_SWIPE_FORWARD, [Msg::HelmRecent, Msg::HelmForward]),
-                    (Msg::HelmBackSwipeDeck, BACK_SWIPE_DECK_RECENT, [Msg::HelmPack, Msg::HelmRecent]),
+                    (Msg::HelmBackSwipeDeck, BACK_SWIPE_DECK_RECENT, [Msg::HelmForward, Msg::HelmRecent]),
                     (Msg::HelmDeckSwipe, DECK_SWIPE_OUT, [Msg::HelmControls, Msg::HelmToDeck]),
-                    (Msg::HelmDeckSwipeDeck, DECK_SWIPE_DECK_PACK, [Msg::HelmFit, Msg::HelmPack]),
+                    (Msg::HelmDeckSwipeDeck, DECK_SWIPE_DECK_FIT, [Msg::HelmPack, Msg::HelmFit]),
                 ];
                 for (title, bit, choices) in rows {
                     label(b, &mut y, tr(title));
@@ -7732,7 +7715,8 @@ impl Map {
         (n >= 2 && n != ferros_sys::ERR && r[0] == 0).then_some(r[1] == 1)
     }
 
-    /// Deck's swipe on the deck (owner, 2026-11-11: "on the home screen it auto-fits"): the plane flies out to every circle at the turn that fits them largest (`deck_turned`), an open circle closing on the way as a tap outside it does.
+    /// Deck's swipe on the deck where the person chose the fit (PREF_HELM `DECK_SWIPE_DECK_FIT`; owner, 2026-11-11: "on the home screen it auto-fits"): the plane flies out to every circle at the camera's own turn (`deck_fit`), an open circle closing on the way as a tap outside it does.
+    /// Until 2026-12-13 it turned to the turn that fitted them largest (`camera::best_turn`, still tested by tools/deck-fit); the owner that day: "do nix the rotate and fit and replace with the straight fit in view".
     fn deck_fly(&mut self) {
         if matches!(self.view, View::Open(_)) {
             self.back = None;
@@ -7742,21 +7726,7 @@ impl Map {
         self.puck_view = None;
         // A gesture (undo.rs): the view before the fit is what Back's tap goes back to.
         self.undo.gesture = true;
-        let t0 = now();
-        let (to, gain, turned) = self.deck_turned();
-        let us = ferros_sys::us_since(t0);
-        let mut l = Line::new();
-        let _ = write!(l, "map: deck: the best turn gains A#{} per mille of zoom; turned A#{} mrad; landing at x A#{} y A#{} zoom G#{:X} turn A#{} A#{} (searched in A#{} us)\n", libm::round((libm::exp(gain) - 1.) * 1000.) as i64, libm::round(turned * 1000.) as i64, to.x, to.y, to.z, to.c, to.s, us);
-        console(self.grants, l.as_str().as_bytes());
-        // Development builds: the circles fitted (world ×256 x and y, the radius) and the camera they were fitted from, so a swipe can be replayed on the host (tools/deck-fit).
-        if DEV {
-            let mut s = alloc::format!("map: deck: from x A#{} y A#{} zoom G#{:X} turn A#{} A#{}; circles", self.cam.x, self.cam.y, self.cam.z, self.cam.c, self.cam.s);
-            for i in 0..self.deck.n() {
-                let _ = core::fmt::Write::write_fmt(&mut s, format_args!(" A#{},A#{},A#{}", self.deck.circles[i].at.x, self.deck.circles[i].at.y, self.deck.circles[i].r));
-            }
-            s.push('\n');
-            console(self.grants, s.as_bytes());
-        }
+        let to = self.deck_fit();
         self.fly(to);
         self.draw();
     }
@@ -9935,8 +9905,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
                 if !corner_done && inward > reach && inward > across.abs() {
                     corner_done = true;
-                    // The helm's swipes (owner, 2026-11-11, on the Pro: "the swipe in on home whilist in a kist needs to show/hide controls. on the home screen it auto-fits"; "Can't hide controls on home screen"). Deck's: with an app in front, its full screen on or off (`full_switch`; the kist stays in front, where until then this swipe sent it behind first); with none, the plane flies out to every circle at the turn that fits them largest ("so it spins into place"), the controls always shown there. The display's answer decides which, not `app_front`. Back's: a flip to the kist before (this one behind). The quick row's middle circle switches full screen too.
-                    // As the person chose (Settings, Deck and Back: PREF_HELM, owner 2026-11-18), each default as built on 2026-11-11.
+                    // The helm's swipes (owner, 2026-11-11, on the Pro: "the swipe in on home whilist in a kist needs to show/hide controls. on the home screen it auto-fits"; "Can't hide controls on home screen"). Deck's: with an app in front, its full screen on or off (`full_switch`; the kist stays in front, where until then this swipe sent it behind first); with none, the circles are packed into the screen (until 2026-12-13 the plane flew out to every circle at the turn that fitted them largest), the controls always shown there. The display's answer decides which, not `app_front`. Back's: with an app in front a flip to the kist before (this one behind), on the deck the redo of what its tap undid. The quick row's middle circle switches full screen too.
+                    // As the person chose (Settings, Deck and Back: PREF_HELM, owner 2026-11-18), each default as built on 2026-11-11, the two on the deck as the owner set them on 2026-12-13.
                     let helm = ferros_sys::pref(ferros_sys::PREF_HELM);
                     use ferros_sys::helm::*;
                     let said = if corner == 8 && map.app_front && helm & DECK_SWIPE_OUT != 0 && map.send_behind(true) {
@@ -9949,11 +9919,12 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                                 "map: deck: full screen, the controls hidden"
                             }
                             Some(false) => "map: deck: full screen off, the controls shown",
-                            None if helm & DECK_SWIPE_DECK_PACK != 0 => map.pack_deck(),
-                            None => {
+                            None if helm & DECK_SWIPE_DECK_FIT != 0 => {
                                 map.deck_fly();
-                                "map: deck: every circle in view, turned to fit them largest"
+                                "map: deck: every circle in view, at the camera's own turn"
                             }
+                            // The default since 2026-12-13 (owner: "swiping up from deck does the arrange-pack feels right"); until then the fit was, and the pack the choice.
+                            None => map.pack_deck(),
                         }
                     } else if map.app_front && helm & BACK_SWIPE_FORWARD != 0 {
                         // Forward, the redo of the last step back (owner: "like a redo or a forward browser navigation"): the Again key to the app in front.
@@ -9962,7 +9933,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                         // Forward on the plane: Again, the step Back's tap undid done again (undo.rs); with none waiting, Back's swipe on the deck does as chosen below.
                         map.again_step().unwrap_or("map: again: nothing to redo")
                     } else if !map.app_front && map.view == View::Map && helm & BACK_SWIPE_DECK_RECENT == 0 {
-                        map.pack_deck()
+                        // Back's swipe on the deck, the default since 2026-12-13: Again, the redo of what Back's tap undid (owner: "on the deck back undoes the motion and swiping up from back redoes the motion"); until then it packed the circles. With nothing to redo it does nothing (owner: "Redo with nothing waiting, I'd not do anything").
+                        map.again_step().unwrap_or("map: back: swiped on the deck with nothing to redo, nothing done")
                     } else {
                         map.flip()
                     };

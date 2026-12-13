@@ -92,6 +92,8 @@ pub fn fit_at(discs: &[Disc], c: f64, s: f64, room: Room) -> (f64, f64, f64) {
 /// The fit has period a half turn (turning by π mirrors the circles thru the fit's middle, which fits alike) and is continuous and piecewise smooth.
 /// A bounded search, no timer: `TURN_SAMPLES` turns across the half turn centred on `a0` (so of each pair a half turn apart the nearer is taken, and the flight spins the short way), golden-section steps between each sample peak's neighbours for the best zoom; then the camera's own turn if it fits alike, else of the refined peaks that fit alike the one nearest it.
 /// Returns the turn, its zoom, and the best zoom found.
+// Not called by the map since 2026-12-13 (the owner took the turn out of Deck's swipe, "we'll see how it feels"); kept with its host tests (tools/deck-fit) until he has.
+#[allow(dead_code)]
 pub fn best_turn(a0: f64, fit: impl Fn(f64) -> f64, reach: impl Fn(f64) -> f64) -> (f64, f64, f64) {
     let step = PI / TURN_SAMPLES as f64;
     let at = |j: usize| a0 - PI * 0.5 + step * (j as f64 + 0.5);
