@@ -30,8 +30,9 @@ bin=${CARGO_TARGET_DIR:-$here/std/basecalc/target/ferros}/aarch64-unknown-ferros
 version=${BASECALC_VERSION:-$(sed -n -E 's/^version = "([0-9.]+)"$/\1/p' std/basecalc/Cargo.toml | head -n 1)}
 [ -n "$version" ] || { echo "no version: set BASECALC_VERSION or check std/basecalc/Cargo.toml" >&2; exit 1; }
 out=${BASECALC_CAPSULE:-target/basecalc.capsule.vsf}
+# Its own icon (assets/pucks/calculator.vsf, the one icon format), signed with the capsule: what its circle shows until its first square is ready (owner, 2026-12-11).
 B=${FERROS_BRIDGE:-target/debug/ferros-bridge}
-FERROS_DEV_KEY="${FERROS_DEV_KEY:-/mnt/Harbor/Code/keys/developer-nick.key.vsf}" "$B" capsule "$bin" "$out" --kist basecalc --option 7a254f7e25644cabcb79bfc5f54f0d5becd28d582393474f7299b103a3deeac1 --version "$version" "${wants[@]}"
+FERROS_DEV_KEY="${FERROS_DEV_KEY:-/mnt/Harbor/Code/keys/developer-nick.key.vsf}" "$B" capsule "$bin" "$out" --kist basecalc --option 7a254f7e25644cabcb79bfc5f54f0d5becd28d582393474f7299b103a3deeac1 --version "$version" --icon assets/pucks/calculator.vsf "${wants[@]}"
 [ "$stow" = 1 ] || exit 0
 # Not -q: a build, or a wait on another build's lock, says so instead of looking like a silent device.
 cargo run -p ferros-send -- send "$out"

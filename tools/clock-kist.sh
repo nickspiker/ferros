@@ -13,10 +13,12 @@ record=${key%.key.vsf}.pub.vsf
 tools/ferros-masked-build.sh clock
 M=target/masked/clock
 out=target/kists/clock.capsule.vsf
+# Its own icon (assets/pucks/clock.vsf, the one icon format), signed with the capsule: what its circle shows until its first square is ready (owner, 2026-12-11).
 cargo run -q --release --manifest-path tools/kistcat/Cargo.toml -- kist --key "$key" --record "$record" \
     --masked $M/clock.bin --text-len "$(cat $M/clock.textlen)" \
     --name Clock --option e6f06ca18ca2027b99ea0f0a3e5e97916ea81f57b227a8d9c51a5632aac5a35b --version "${VERSION:-1}" \
     --want puck "its circle on the deck" \
+    --icon assets/pucks/clock.vsf \
     --out "$out"
 [ "${1:-}" = --no-stow ] && exit 0
 # Not -q: a build, or a wait on another build's lock, says so instead of looking like a silent device.

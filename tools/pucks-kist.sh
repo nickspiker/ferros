@@ -36,9 +36,13 @@ for p in "${pucks[@]}"; do
     for ((i = 0; i < ${#extra[@]}; i += 2)); do
         wants+=(--want "${extra[i]}" "${extra[i+1]}")
     done
+    # Its own icon in the one icon format (assets/pucks/<name>.vsf, tools/app-icons), signed with the capsule: what its circle shows until its first square is ready (owner, 2026-12-11: "Def have its own icon"). A puck with no picture made yet is signed without one and its circle is slate grey until its square ("slate grey for the blanks"); said, never passed over in silence.
+    icon="$here/assets/pucks/$(echo "$name" | tr '[:upper:]' '[:lower:]').vsf"
+    icon_arg=()
+    if [ -f "$icon" ]; then icon_arg=(--icon "$icon"); else echo "pucks-kist: $name has no icon at $icon: slate grey until its square" >&2; fi
     cargo run -q --release --manifest-path "$here/tools/kistcat/Cargo.toml" -- kist --key "$key" \
         --masked "$masked/$bin/$bin.bin" --text-len "$(cat "$masked/$bin/$bin.textlen")" \
-        --name "$name" --option "$option" --version "$version" "${wants[@]}" \
+        --name "$name" --option "$option" --version "$version" "${wants[@]}" "${icon_arg[@]}" \
         --out "$out/$bin.capsule.vsf"
     echo "pucks-kist: $name -> $out/$bin.capsule.vsf"
 done

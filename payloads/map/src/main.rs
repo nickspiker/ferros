@@ -1372,7 +1372,6 @@ enum Choice {
     BaseFollow,
     /// A page's "follow my identity" row for the settings of its group that follow the person (`follow_group`; kernel follow.rs).
     FollowIdentity,
-    Labels,
     Dither,
     /// The circles' edges, smooth or linear (PREF_EDGES).
     Edges,
@@ -3580,7 +3579,6 @@ impl Map {
     /// The whole scene to the display server: clear, then every circle in one call, then every circle's state (a fresh scene has none: `send_states`).
     fn send_scene(&mut self) {
         self.send_icons();
-        let labels = ferros_sys::pref(ferros_sys::PREF_LABELS) == 1;
         let mut r = [0u8; 4];
         call(self.display, &[12], &mut r);
         // WHY the least: the display's scene names a circle by a byte (`SCENE_MOST`); past it the circles are not sent, and the console says so, a clear refusal rather than a circle drawn under another's byte.
@@ -3601,12 +3599,7 @@ impl Map {
             m[at + 10] = a.ring;
             m[at + 11] = a.lit;
             m[at + 12] = a.icon;
-            // The settings circle's name in the person's language (its `label` stays the English key its place is kept under); a kist's is its own. The op's field holds 16 bytes, cut at a character's edge (`fit`).
-            let label = fit(if i == 0 { tr(Msg::Settings) } else { a.label }, 16).as_bytes();
-            // A puck's name always: the display shows it in the circle until the puck's first square (a puck waiting on its first tap's permissions, or not yet up).
-            let len = if labels || a.icon == 0 || (PUCK0..PUCK0 + PUCKS as u8).contains(&a.icon) { label.len() } else { 0 };
-            m[at + 13] = len as u8;
-            m[at + 14..at + 14 + len].copy_from_slice(&label[..len]);
+            // Bytes 13 to 29 held the circle's name: no circle shows one (owner, 2026-12-11: every kist and puck has its own icon, a circle with none is slate grey, and names on the deck are gone), the display reads none of them, and they stay 0.
         }
         call(self.display, &m, &mut r);
         self.send_crowd();
@@ -3623,17 +3616,20 @@ impl Map {
 
     /// The pucks to the display and up (docs/PUCKS.md): display op 73 binds each puck's kist identity to its scene icon (`puck_icon`: the j-th puck of the list, `PUCK0 + j`), so the square that kist hands over on `puck` is drawn in that circle and nowhere else; then each puck not yet up is launched by init with its granted rights, once a person is present (the map runs only then), never on a tap. A puck whose wants are not answered waits for its circle's tap, which asks them as a kist's does.
     fn send_pucks(&mut self) {
-        let mut m = [0u8; 2 + 64 * PUCKS];
+        // An entry a puck, 65 bytes: its developer, its option, and its own icon as a scene icon (the slot the display holds it in, `send_icons`; 0 while it holds none), which its circle shows until the puck's first square is ready (owner, 2026-12-11: "draws the icon until we get a buffer that's ready to rock from the puck").
+        let mut m = [0u8; 2 + 65 * PUCKS];
         m[0] = 73;
         let mut n = 0;
-        for k in self.kists.kists.iter().filter(|k| k.is_puck()).take(PUCKS) {
-            m[2 + 64 * n..34 + 64 * n].copy_from_slice(&k.developer);
-            m[34 + 64 * n..66 + 64 * n].copy_from_slice(&k.option);
+        for (ki, k) in self.kists.kists.iter().enumerate().filter(|(_, k)| k.is_puck()).take(PUCKS) {
+            m[2 + 65 * n..34 + 65 * n].copy_from_slice(&k.developer);
+            m[34 + 65 * n..66 + 65 * n].copy_from_slice(&k.option);
+            // Kist `ki`'s circle is `ki + 1` (`spec`); a list longer than the deck (a kist just stowed, its circle not yet made) has none yet, and its icon goes with the next scene.
+            m[66 + 65 * n] = self.deck.circles.get(ki + 1).and_then(|c| c.icon).and_then(|h| self.icon_slots.iter().find(|s| s.0 == h)).map_or(0, |s| s.1);
             n += 1;
         }
         m[1] = n as u8;
         let mut r = [0u8; 1];
-        call(self.display, &m[..2 + 64 * n], &mut r);
+        call(self.display, &m[..2 + 65 * n], &mut r);
         // One puck at a time: the next once the last one's outcome has come (`puck_pending`, settled in `kists_rang`); none before the kists' bell is counted (`kists_ready`).
         if self.puck_pending.is_some() || !self.kists_ready {
             return;
@@ -4935,8 +4931,6 @@ impl Map {
                 y -= uu(1, 1);
                 slider(self, b, &mut y, Choice::Scale);
                 split(b, &mut y);
-                let labels = ferros_sys::pref(ferros_sys::PREF_LABELS) == 1;
-                mark(self, b, &mut y, 50, tr(Msg::NamesUnderCircles), labels, Some(Choice::Labels));
                 // The temporal dither, from Developer (owner, 2026-11-12: the brightness page is where "brightness, theme, other look related items" go): checked, the four phases flip at rest; unchecked, spatial alone and the panel rests (DISPLAY-POWER.md: the flips cost nothing measurable with the 10 Hz floor).
                 let spatial = ferros_sys::pref(ferros_sys::PREF_DITHER) == 1;
                 mark(self, b, &mut y, 50, tr(Msg::TemporalDither), !spatial, Some(Choice::Dither));
@@ -8131,10 +8125,6 @@ impl Map {
                             devtest::record(self.tests.mic, self.tests.level);
                         }
                     }
-                    Some(Choice::Labels) => {
-                        set(self, ferros_sys::PREF_LABELS, (ferros_sys::pref(ferros_sys::PREF_LABELS) != 1) as u8);
-                        self.send_scene();
-                    }
                     Some(Choice::Layout(i)) => set(self, ferros_sys::PREF_LAYOUT, i),
                     Some(Choice::White(i)) => {
                         // Leaving paper (owner, 2026-12-04: no step): the brightness slider set to the white the paper mode left, as the display has it (op 92, 32nds of a stop below the brightest), before the mode changes. A white dimmer than the slider reaches lands at its bottom by the cast (an f32 to a u8 holds at 255); a display without op 92 answers short and the slider stays.
@@ -8985,7 +8975,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     say_base(grants, base);
     // The settings choice's answer last taken (`CHOICE_DONE`).
     let mut choice_seen = 0u64;
-    let mut labels = ferros_sys::pref(ferros_sys::PREF_LABELS);
     let mut theme_seen = ferros_sys::pref(ferros_sys::PREF_THEME);
     let mut scale_seen = ferros_sys::pref(ferros_sys::PREF_SCALE);
     let mut white_seen = ferros_sys::pref(ferros_sys::PREF_WHITE);
@@ -9202,12 +9191,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         if b != base {
             base = b;
             say_base(grants, base);
-            map.draw();
-        }
-        let l = ferros_sys::pref(ferros_sys::PREF_LABELS);
-        if l != labels {
-            labels = l;
-            map.send_scene();
             map.draw();
         }
         // A new theme: everything drawn again in it.
