@@ -845,12 +845,12 @@ pub const ICON: &str = "icon";
 ///
 /// In the capsule it is the section `icon`, after the code (so the first 64 KiB the stower keeps and the kernel reads the code's header from are untouched), signed with the rest, so a kist's look is its developer's and nothing on the way can swap it. Its fields are vsf's flat image section's, `pixels` (`v'a'`) and `encoding` (`a`, absent for gamma 2), so the icon document tools/app-icons makes ([`icon_document`]) and the capsule carry the same fields. Read from the capsule by its table of contents, as the declaration is ([`icon_of`]); the person's list does not carry it.
 ///
-/// Since 2026-11-24 the section may say what its codes are, `primaries` (`a`, vsf::visual `Primaries`' word): `srgb` for the source's sRGB numbers, which the device converts; `vsf`, or since 2026-12-13 none (owner: untagged is VSF RGB gamma 2, "anything else NEEDS a tag"), for codes that are VSF RGB, kept as they are (Kūaha's, Aemulus's). Until then none meant sRGB (owner: "Convert FROM sRGB primaries TO VSF RGB, then assign g2t"; ferros_kept::icon `Source`). Other primaries are refused.
+/// An icon is VSF RGB (owner, 2026-12-13: "OS sees anything unlabelled and knows its g2 VSF RGB? and all HDR images are tagged g2t VSF RGB and there's ZERO sRGB code in ferros"): the section names no primaries, or `vsf` (Kūaha's and Aemulus's say it, from 2026-11-24, when silence meant a source's sRGB numbers that a device converted). Any other primaries are refused, `srgb` among them: a picture from another space is converted where its icon is made, on the host (tools/app-icons).
 #[derive(Clone, PartialEq, Debug)]
 pub struct Icon {
     pub av1: Vec<u8>,
     pub encoding: vsf::visual::Encoding,
-    /// What its codes are, as the section names them (`vsf` or `srgb`); None when it names none, which is VSF RGB.
+    /// `vsf` when the section says so; None when it names none, which is VSF RGB too.
     pub primaries: Option<vsf::visual::Primaries>,
 }
 
@@ -871,8 +871,8 @@ fn icon_from(s: &VsfSection) -> Result<Icon, &'static str> {
     let primaries = match s.get_field("primaries").and_then(|f| f.values.first()) {
         None => None,
         Some(VsfType::a(t)) => match vsf::visual::Primaries::parse(t.as_str()) {
-            Ok(p @ (vsf::visual::Primaries::Vsf | vsf::visual::Primaries::Srgb)) => Some(p),
-            _ => return Err("an icon whose primaries are neither VSF RGB's nor its source's sRGB"),
+            Ok(p @ vsf::visual::Primaries::Vsf) => Some(p),
+            _ => return Err("an icon whose primaries are not VSF RGB's: a picture from another space is converted where its icon is made"),
         },
         Some(_) => return Err("an icon's primaries that are not text"),
     };
@@ -2444,6 +2444,10 @@ pub mod capsule {
             wide.add_field("pixels", VsfType::v(b'a', av1.clone()));
             wide.add_field("primaries", VsfType::a(vsf::Ascii::checked("primaries", String::from("rec2020"))));
             assert!(crate::icon_from(&wide).is_err());
+            let mut foreign = VsfSection::new(crate::ICON);
+            foreign.add_field("pixels", VsfType::v(b'a', av1.clone()));
+            foreign.add_field("primaries", VsfType::a(vsf::Ascii::checked("primaries", String::from("srgb"))));
+            assert!(crate::icon_from(&foreign).is_err());
             let mut raw = VsfSection::new(crate::ICON);
             raw.add_field("pixels", VsfType::v(b'e', av1));
             assert!(crate::icon_from(&raw).is_err());

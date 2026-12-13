@@ -123,8 +123,7 @@ fn main() {
         }
     };
     let texels = decode(&icon.av1, icon.encoding == vsf::visual::Encoding::Gamma2).unwrap_or_else(|| fail("not a 256 x 256 AV1 icon"));
-    let source = if icon.primaries == Some(vsf::visual::Primaries::Srgb) { ferros_kept::icon::Source::Srgb } else { ferros_kept::icon::Source::Vsf };
-    let doc = ferros_kept::icon::decoded(&hp, &texels, source, vsf::eagle_time_oscillations()).unwrap_or_else(|| fail("the decoded document did not build"));
+    let doc = ferros_kept::icon::decoded(&hp, &texels, vsf::eagle_time_oscillations()).unwrap_or_else(|| fail("the decoded document did not build"));
     std::fs::write(out, &doc).unwrap_or_else(|e| fail(&e.to_string()));
     println!("icondec: {src}: icon {} decoded, {} bytes -> {out}", hp.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>(), doc.len());
 }

@@ -2148,9 +2148,7 @@ fn decode_icon(grants: u64, hp: &ferros_thing::Hp, icon: &ferros_kist::Icon) -> 
         }
         at += n as usize;
     }
-    // What its codes are, as its section names them: VSF RGB (named, or no primaries named: untagged is VSF RGB) kept, sRGB numbers a section says are `srgb` converted when the map reads it (ferros_kept::icon `Source`).
-    let source = if icon.primaries == Some(ferros_kist::vsf::visual::Primaries::Srgb) { ferros_kept::icon::Source::Srgb } else { ferros_kept::icon::Source::Vsf };
-    let ok = ferros_kept::icon::decoded(hp, &texels, source, ferros_detail::eagle_now()).is_some_and(|d| ferros_sys::store_set_addr(list_cap, hp.as_bytes(), &d));
+    let ok = ferros_kept::icon::decoded(hp, &texels, ferros_detail::eagle_now()).is_some_and(|d| ferros_sys::store_set_addr(list_cap, hp.as_bytes(), &d));
     keep(&alloc::format!("kists: icon {name}: decoded icon {}", if ok { "kept in kists." } else { "NOT taken by the vault" }));
     ok
 }

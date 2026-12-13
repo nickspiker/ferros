@@ -2,7 +2,7 @@
 //!
 //! - **An icon's `hp`** is the BLAKE3 of the `icon` section its capsule carries (ferros_kist `icon_hp`): the same icon in two builds of a kist is one icon.
 //! - **The index** (`kists.icons`, [`INDEX`], device data the stower writes at stow): a section `icon` per kist with an icon, `thing` (`ht`, the kist) and `icon` (`hp`, its icon now). The map reads it to know each circle's icon; the person's list does not carry it (KISTS.md "Icons").
-//! - **A decoded icon** (in `kists.` under its `hp` as a 32-byte address): what the display draws, so the display decodes nothing (COMPOSITOR.md "Baked"): section `decoded`, `icon` (`hp`, the icon it is), `rgba` (`t_u3`, side × side × 4: the icon's codes as decoded, with the circle's coverage in alpha, [`texels`]) and `primaries` (what the codes are, [`Source`]; none in a document from before 2026-11-24, which is sRGB). Side is [`SIDE`], the icon's own size, never the size it is drawn at. Read back ([`read_decoded`]) as straight VSF RGB `g2t` codes: the source's sRGB numbers converted ([`from_srgb`]), VSF RGB as it is.
+//! - **A decoded icon** (in `kists.` under its `hp` as a 32-byte address): what the display draws, so the display decodes nothing (COMPOSITOR.md "Baked"): section `decoded`, `icon` (`hp`, the icon it is), `rgba` (`t_u3`, side × side × 4: the icon's codes as decoded, with the circle's coverage in alpha, [`texels`]). Side is [`SIDE`], the icon's own size, never the size it is drawn at. Its codes are VSF RGB `g2t`, straight, and are read back as they are ([`read_decoded`]): no colour space is converted on a device.
 //! - **The display's cache** ([`Cache`]): a few icons built for drawing, each in a slot found by its `hp`; one missing is asked of the map, which sends its texels in pieces ([`Pieces`]).
 
 use crate::document;
@@ -93,75 +93,9 @@ pub fn set(icons: &mut Vec<(Ht, Hp)>, thing: Ht, icon: Option<Hp>) -> bool {
     }
 }
 
-/// What an icon's codes are, as its capsule's icon section names them.
-/// **Untagged is VSF RGB** (owner, 2026-12-13: "the OS needs to be able to handle the most common colour type there is. VSF RGB g2", "and do so with the tag missing"; "VSF RGB g2 is untagged ... anything else NEEDS a tag so if an icon comes across and it's untagged? it ain't g2t!"): an icon that names no primaries is VSF RGB, kept as it is, as vsf's own image sections have it, and one that names no encoding is gamma 2, taken to `g2t` where its texels are made ([`texels`]). Until then no primaries meant the source's sRGB numbers, which made a plain VSF RGB gamma 2 icon the one thing a device could not show right.
-/// sRGB numbers are converted only when the section says `srgb` (owner, 2026-11-24: "Let's assume they are all source sRGB instead of VSF rgb but keep the g2t curve", then the method: "Convert FROM sRGB primaries TO VSF RGB, then assign g2t", VSF RGB being gamma 2 ([`from_srgb`]'s steps); Kūaha's kept: "I like that one the way it is").
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Source {
-    /// `primaries: srgb`: the codes are the source picture's own sRGB numbers (tools/app-icons' assigned icons are, and say so since 2026-12-13), converted as the owner said ([`from_srgb`]).
-    Srgb,
-    /// No primaries named, or `primaries: vsf`: VSF RGB codes, kept as they are (Kūaha's, authored in VSF RGB; Aemulus's, made in VSF RGB gamma 2 from its picture by its own tool, those codes its icon's as they stand: the same steps an sRGB icon takes here).
-    Vsf,
-}
-
-impl Source {
-    /// The `primaries` field's value as vsf's image sections name it (vsf::visual `Primaries`).
-    pub fn primaries(self) -> &'static str {
-        match self {
-            Source::Srgb => "srgb",
-            Source::Vsf => "vsf",
-        }
-    }
-
-    /// From the `primaries` field: none or `vsf` is VSF RGB, `srgb` the source's sRGB numbers; any other primaries are none an icon carries, refused.
-    pub fn from_primaries(p: Option<&str>) -> Option<Source> {
-        match p {
-            None | Some("vsf") => Some(Source::Vsf),
-            Some("srgb") => Some(Source::Srgb),
-            Some(_) => None,
-        }
-    }
-}
-
-/// The owner's highlight extension (2026-11-24): sRGB's linear light x, 0 to 1, as unbounded light L = tan(x · π/2), so sRGB's white is light without end and g2t's tanh brings it back to the top code; nothing clips, and no white is balanced.
-/// In f64: f32's π/2 rounds up past the true π/2, where tan turns a huge negative, while f64's rounds down, where tan(π/2) is 1.6 × 10^16, positive and finite (tested).
-pub fn extend_tan(x: f64) -> f64 {
-    libm::tan(x * core::f64::consts::FRAC_PI_2)
-}
-
-/// The comparison extension: g2t's exact inverse of x's gamma 2, L = atanh(√x)², so a grey keeps the gamma 2 code it had (tanh(atanh(√x)) = √x) and only highlights and hue differ; sRGB's white is infinite light (atanh(1)).
-pub fn extend_g2t_inverse(x: f64) -> f64 {
-    let a = libm::atanh(libm::sqrt(x));
-    a * a
-}
-
-/// An sRGB code triple as the `g2t` codes the display draws, extended by `extend`, the owner's steps (2026-11-24): "1. Read the pixel, sRGB code. 2. Decurve to sRGB linear x, in 0..1, float. 3. Extend the highlights: L = tan(x · π/2), so x = 1 → ∞ (white), all in float. 4. Convert sRGB primaries to VSF RGB linear with the matrix, in float. 5. Encode g2t properly: code = tanh(sqrt(L))".
-/// Step 4 is vsf's `SRGB2VSF_RGB` (built thru 1931 XYZ, colorimetric): every entry positive and none zero, so a channel of any light, even infinite, times its entry is light of the same sign and no infinity ever meets a zero.
-/// Step 5 is vsf's g2t encode (`delinearize_gamma2tanh_u8_f32`, truncation settled against its decoder): g2t's top code is the bucket of every light from atanh(255/256)², about 9.6 times diffuse white, to infinity, so a white of any of its channels' lights, however large, is code 255 in all three, neutral, and nothing is clipped.
-#[allow(deprecated)]
-pub fn from_srgb_extended(c: [u8; 3], extend: impl Fn(f64) -> f64) -> [u8; 3] {
-    // sRGB is only the space an icon's codes arrive in (the owner's exception for decoding foreign pictures at ingest): decoded once, here, never encoded to.
-    let x = c.map(vsf::colour::legacy::convert::linearize_srgb_u8);
-    let l = x.map(|v| extend(v as f64) as f32);
-    let v = vsf::colour::convert::apply_matrix_3x3_f32(&vsf::colour::legacy::constants::SRGB2VSF_RGB, &l);
-    v.map(vsf::colour::convert::delinearize_gamma2tanh_u8_f32)
-}
-
-/// An sRGB code triple as the codes the display draws, the owner's pipeline ([`from_srgb_extended`] with [`extend_tan`]).
-pub fn from_srgb(c: [u8; 3]) -> [u8; 3] {
-    from_srgb_extended(c, extend_tan)
-}
-
-/// Straight RGBA texels from codes of `source` to the codes the display draws, in place: sRGB numbers converted ([`from_srgb`]), VSF RGB left as it is; alpha untouched.
-pub fn to_g2t(rgba: &mut [u8], source: Source) {
-    if source == Source::Vsf {
-        return;
-    }
-    for p in rgba.chunks_exact_mut(4) {
-        let c = from_srgb([p[0], p[1], p[2]]);
-        p[..3].copy_from_slice(&c);
-    }
-}
+/// **An icon is VSF RGB, and the device converts no colour space** (owner, 2026-12-13: "OS sees anything unlabelled and knows its g2 VSF RGB? and all HDR images are tagged g2t VSF RGB and there's ZERO sRGB code in ferros with exceptions of legacy import for setting avatar and shit like that."; "VSF RGB g2 is untagged ... anything else NEEDS a tag").
+/// An icon that names no encoding is gamma 2, taken to `g2t` where its texels are made ([`texels`]); one that holds light above diffuse white says `g2t`. A picture that arrives in another space (sRGB, from an image generator) is converted where its icon is made, on the host, before the AV1 encode (tools/app-icons `icon --srgb`, its highlight extension asked for by name, an icon at a time).
+/// From 2026-11-24 until this day the source's sRGB numbers went into the encoder as they were and were converted here, after the decode, every time an icon was read (`from_srgb`, a tan extension, `Source`): gone, with no reader left for an icon or a decoded document made that way; they are made again.
 
 fn decoded_schema() -> SectionSchema {
     let rgba = TypeConstraint::Custom {
@@ -172,35 +106,30 @@ fn decoded_schema() -> SectionSchema {
     SectionSchema::new("decoded").field("icon", TypeConstraint::Blake3Provenance).field("rgba", rgba).field("primaries", TypeConstraint::AsciiText)
 }
 
-/// A decoded icon's document: the icon it is, its RGBA ([`TEXELS`]) as decoded, and what its codes are (`primaries`, [`Source`]), stamped at `eagle`. None for texels of another size.
-pub fn decoded(icon: &Hp, rgba: &[u8], source: Source, eagle: i64) -> Option<Vec<u8>> {
+/// A decoded icon's document: the icon it is and its RGBA ([`TEXELS`]) as decoded, VSF RGB `g2t` codes, stamped at `eagle`. None for texels of another size.
+pub fn decoded(icon: &Hp, rgba: &[u8], eagle: i64) -> Option<Vec<u8>> {
     if rgba.len() != TEXELS {
         return None;
     }
-    let primaries = VsfType::a(vsf::Ascii::checked("primaries", alloc::string::String::from(source.primaries())));
-    let b = decoded_schema().build().set("icon", VsfType::from(*icon)).ok()?.set("rgba", VsfType::t_u3(Tensor::new(alloc::vec![SIDE, SIDE, 4], rgba.to_vec()))).ok()?.set("primaries", primaries).ok()?;
+    let b = decoded_schema().build().set("icon", VsfType::from(*icon)).ok()?.set("rgba", VsfType::t_u3(Tensor::new(alloc::vec![SIDE, SIDE, 4], rgba.to_vec()))).ok()?;
     document("decoded", b.encode().ok()?, eagle)
 }
 
-/// A decoded icon read back as the display takes it (its RGBA, [`TEXELS`], as `g2t` codes: [`to_g2t`] by what its codes are), only when it is the icon asked for: a value under one `hp` that says it is another is none.
-/// A document that names no primaries is VSF RGB, as an icon that names none is ([`Source`]); the stower has written every decoded icon's primaries since 2026-11-24, and one decoded before that is decoded again at its kist's next stow.
+/// A decoded icon read back as the display takes it (its RGBA, [`TEXELS`], `g2t` codes), only when it is the icon asked for: a value under one `hp` that says it is another is none.
+/// A document may name its primaries (the stower wrote them from 2026-11-24 to 2026-12-13): `vsf`, or none, is read; one that says anything else (`srgb`: its codes are a source picture's sRGB numbers, which no device converts any more) is none, and its icon is made again on the host.
 pub fn read_decoded(doc: &[u8], want: &Hp) -> Option<Vec<u8>> {
     let s = SectionBuilder::parse_document(decoded_schema(), doc, None).ok()?;
     let first = |name: &str| s.get_fields(name).first().and_then(|f| f.values.first()).cloned();
     if Hp::from_vsf(&first("icon")?).ok()? != *want {
         return None;
     }
-    let source = match first("primaries") {
-        None => Source::Vsf,
-        Some(VsfType::a(t)) => Source::from_primaries(Some(t.as_str()))?,
+    match first("primaries") {
+        None => {}
+        Some(VsfType::a(t)) if t.as_str() == "vsf" => {}
         Some(_) => return None,
-    };
+    }
     match first("rgba") {
-        Some(VsfType::t_u3(rgba)) => {
-            let mut rgba = rgba.data;
-            to_g2t(&mut rgba, source);
-            Some(rgba)
-        }
+        Some(VsfType::t_u3(rgba)) => Some(rgba.data),
         _ => None,
     }
 }
@@ -351,10 +280,10 @@ mod tests {
     #[test]
     fn a_decoded_icon_round_trips_and_is_only_itself() {
         let rgba: Vec<u8> = (0..TEXELS).map(|i| (i * 7) as u8).collect();
-        let doc = decoded(&hp(9), &rgba, Source::Vsf, 1 << 45).unwrap();
+        let doc = decoded(&hp(9), &rgba, 1 << 45).unwrap();
         assert_eq!(read_decoded(&doc, &hp(9)), Some(rgba.clone()));
         assert_eq!(read_decoded(&doc, &hp(8)), None, "a value that says it is another icon");
-        assert_eq!(decoded(&hp(9), &rgba[1..], Source::Vsf, 1), None);
+        assert_eq!(decoded(&hp(9), &rgba[1..], 1), None);
         assert!(doc.len() < TEXELS + (1 << 10), "the icon at its own size: {} bytes", doc.len());
         std::println!("a decoded icon: {} bytes", doc.len());
     }
@@ -388,56 +317,14 @@ mod tests {
         assert_eq!(texels(&planes[1..], false), None);
     }
 
-    /// The owner's pipeline (2026-11-24): white of any channel's light is code 255 in all three, black is 0, f64's tan(π/2) positive and finite, a grey D65's light rising in every channel; the codes asked for printed under both extensions.
+    /// A decoded document that names no primaries, or `vsf`, reads as it is; one that says `srgb` (made between 2026-11-24 and 2026-12-13) is not read at all.
     #[test]
-    fn srgb_highlights_extend_to_the_top_code() {
-        let tan_white = extend_tan(1.);
-        assert!(tan_white.is_finite() && tan_white > 1e15, "f64's tan(π/2): {tan_white}");
-        assert_eq!(from_srgb([255; 3]), [255; 3], "white, neutral at the top code");
-        assert_eq!(from_srgb_extended([255; 3], extend_g2t_inverse), [255; 3]);
-        assert_eq!(from_srgb([0; 3]), [0; 3]);
-        assert_eq!(from_srgb_extended([0; 3], extend_g2t_inverse), [0; 3]);
-        // No white is balanced: an sRGB grey is D65 light, which in VSF RGB is (0.91, 1.03, 1.09) times it, so its codes lean that way below white; each channel rises with the grey and none goes back.
-        let mut last = [0u8; 3];
-        for c in 0..=255u8 {
-            let g = from_srgb([c; 3]);
-            assert!(g[0] <= g[1] && g[1] <= g[2], "a grey is D65's light, red the least, blue the most: {c} -> {g:?}");
-            assert!((0..3).all(|k| g[k] >= last[k]), "codes rise with the grey: {c} -> {g:?} after {last:?}");
-            last = g;
-        }
-        // The codes the coordinator asked for: x (sRGB linear) 0.214, 0.5, 0.9 and 1, by the sRGB code that decurves nearest each, and the three primaries.
-        #[allow(deprecated)]
-        let code_of = |x: f32| (0..=255u8).min_by(|&a, &b| (vsf::colour::legacy::convert::linearize_srgb_u8(a) - x).abs().total_cmp(&(vsf::colour::legacy::convert::linearize_srgb_u8(b) - x).abs())).unwrap();
-        for x in [0.214f32, 0.5, 0.9, 1.] {
-            let c = code_of(x);
-            std::println!("x {x} (sRGB code {c}): tan {:?}, atanh {:?}", from_srgb([c; 3]), from_srgb_extended([c; 3], extend_g2t_inverse));
-        }
-        for (n, c) in [("red", [255, 0, 0]), ("green", [0, 255, 0]), ("blue", [0, 0, 255])] {
-            std::println!("{n}: tan {:?}, atanh {:?}", from_srgb(c), from_srgb_extended(c, extend_g2t_inverse));
-        }
-        let mut v = alloc::vec![200u8, 100, 50, 255];
-        to_g2t(&mut v, Source::Vsf);
-        assert_eq!(v, [200, 100, 50, 255], "VSF RGB is kept");
-        to_g2t(&mut v, Source::Srgb);
-        let c = from_srgb([200, 100, 50]);
-        assert_eq!(v, [c[0], c[1], c[2], 255], "alpha untouched");
-        assert_eq!(Source::from_primaries(None), Some(Source::Vsf), "untagged is VSF RGB");
-        assert_eq!(Source::from_primaries(Some("srgb")), Some(Source::Srgb));
-        assert_eq!(Source::from_primaries(Some("vsf")), Some(Source::Vsf));
-        assert_eq!(Source::from_primaries(Some("rec2020")), None);
-    }
-
-    /// A decoded document that names no primaries reads as it is (VSF RGB), as one that names `vsf` does; one that names `srgb` is converted.
-    #[test]
-    fn decoded_icons_read_by_what_their_codes_are() {
+    fn decoded_icons_are_vsf_rgb_or_not_read() {
         let rgba: Vec<u8> = (0..TEXELS).map(|i| (i * 7) as u8).collect();
-        let old = document("decoded", decoded_schema().build().set("icon", VsfType::from(hp(3))).unwrap().set("rgba", VsfType::t_u3(Tensor::new(alloc::vec![SIDE, SIDE, 4], rgba.clone()))).unwrap().encode().unwrap(), 1).unwrap();
-        let mut want = rgba.clone();
-        to_g2t(&mut want, Source::Srgb);
-        assert_ne!(want, rgba);
-        assert_eq!(read_decoded(&old, &hp(3)), Some(rgba.clone()));
-        assert_eq!(read_decoded(&decoded(&hp(3), &rgba, Source::Srgb, 1).unwrap(), &hp(3)), Some(want));
-        assert_eq!(read_decoded(&decoded(&hp(3), &rgba, Source::Vsf, 1).unwrap(), &hp(3)), Some(rgba));
+        let named = |p: &str| document("decoded", decoded_schema().build().set("icon", VsfType::from(hp(3))).unwrap().set("rgba", VsfType::t_u3(Tensor::new(alloc::vec![SIDE, SIDE, 4], rgba.clone()))).unwrap().set("primaries", VsfType::a(vsf::Ascii::checked("primaries", alloc::string::String::from(p)))).unwrap().encode().unwrap(), 1).unwrap();
+        assert_eq!(read_decoded(&decoded(&hp(3), &rgba, 1).unwrap(), &hp(3)), Some(rgba.clone()));
+        assert_eq!(read_decoded(&named("vsf"), &hp(3)), Some(rgba.clone()));
+        assert_eq!(read_decoded(&named("srgb"), &hp(3)), None);
     }
 
     #[test]
