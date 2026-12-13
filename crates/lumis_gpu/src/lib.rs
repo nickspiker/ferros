@@ -375,6 +375,9 @@ pub fn layers_kernel() -> Compiled {
     ssa::compile()
 }
 
+/// The room each kernel's words have in std/lumis's part of the GPU block, 2^CODE_SLOT_LOG bytes (8 a word): every kernel here fits it (tests/kernels_compile.rs), or Lumis panics at its open (0.2.120 on the Pro, 2026-12-12: the quad develop with the display's tone was 8864 bytes in a slot of 2^13).
+pub const CODE_SLOT_LOG: u32 = 14;
+
 /// The Average fit view developed on the GPU (lumis_core ui::fit::FitPlan) for `develop_kernel`: every screen pixel one CFA region of the source, binned, black-subtracted with the clip indicators, thru the folded magic, into the image plane as 16-bit g2t darkness.
 pub mod develop {
     /// The surface (fluor's G2t16, a u64 a pixel, the screen's width a row: the window's pixel 0), the source plane (u16 samples, `SRC_W` a row), and the plan's words (`PLAN_WORDS` u32: the indexes below).

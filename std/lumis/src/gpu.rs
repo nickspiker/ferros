@@ -12,8 +12,10 @@ pub const UI_LOG: u32 = 26;
 const QUEUE_AT: usize = 0;
 const DEPTH_LOG2: u32 = 1;
 /// The kernels' words (kernel k at CODE_AT + k 2^CODE_SLOT_LOG: the menu's, the frame's, the stack written and added), the code table, the slots' records (2^10 - 2^6 bytes after the table: two drawings of NUM_SLOTS rows and the empty one fit many times over), each pixel row's slot.
-const CODE_AT: usize = 1 << 16;
-const CODE_SLOT_LOG: u32 = 13;
+/// From 2^19, past the tile map and under the coverage: seven slots of 2^14 bytes (lumis_gpu `CODE_SLOT_LOG`). Until 0.2.121 they were 2^13 from 2^16, under the table, and the quad develop with the display's tone (8864 bytes) passed its slot: Lumis 0.2.120 panicked at its open on the Pro (2026-12-12).
+const CODE_AT: usize = 1 << 19;
+const CODE_SLOT_LOG: u32 = lumis_gpu::CODE_SLOT_LOG;
+const _: () = assert!(CODE_AT >= TILES_AT + (1 << 12) && CODE_AT + (7 << CODE_SLOT_LOG) <= COVER_AT);
 /// The camera's integrator's shared memory (lumis_core `platform::set_shared_place`: its header, its image slots, the slitscan ring) from 2^28, the block grown to 2^29 for it: past the recorder's part (from 2^UI_LOG, the main's 137 MB), so a RAW clip and the stack never meet. The GPU stacks each frame into the plane in progress there (`Gpu::stack`).
 pub const INTEGRATOR_AT: usize = 1 << 28;
 const CAMERA_LOG: u32 = 29;
@@ -126,7 +128,7 @@ impl Gpu {
             let at = CODE_AT + (k << CODE_SLOT_LOG);
             // A kernel of a few hundred words (8 bytes each) in its 2^CODE_SLOT_LOG bytes.
             assert!(c.words.len() * 8 <= 1 << CODE_SLOT_LOG, "a kernel's words pass their room");
-            // SAFETY: the words at their place, under LUT_AT.
+            // SAFETY: the words at their place, in their slot under COVER_AT.
             unsafe { core::ptr::copy_nonoverlapping(c.words.as_ptr() as *const u8, base.add(at), c.words.len() * 8) };
             let preload = PRELOAD_X | if c.regs64 { PRELOAD_REGS64 } else { 0 };
             // A kernel recorded with a workgroup wider than a warp is loaded with it (valhall::ssa `workgroup`; the service then counts a job's grid in such workgroups).
