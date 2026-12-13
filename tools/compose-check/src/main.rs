@@ -376,11 +376,11 @@ fn tile_lists() -> bool {
                 for k in 0..n {
                     let it = &items[k * ITEM_WORDS as usize..];
                     // The kernel's own test (gpu_deck.rs `item`): in the box, and the pixel's centre nearer the circle's than its radius, whole numbers in the circle's units.
-                    let ((bx, by), d) = (gpu_layout::item_corner(it), it[e::D as usize] as i32);
+                    let ((bx, by), d) = (gpu_layout::item_corner(it), gpu_layout::item_side(it));
                     let (ii, jj) = (x - bx, y - by);
                     let half = it[e::RESAMPLE as usize] >> e::HALF_AT & e::HALF_MASK;
                     let (xx, yy) = ((((2 * ii + 1) as i64) << half) - it[e::CX as usize] as i32 as i64, (((2 * jj + 1) as i64) << half) - it[e::CY as usize] as i32 as i64);
-                    if ii >= 0 && jj >= 0 && ii < d && jj < d && xx * xx + yy * yy < (it[e::R as usize] as i64) * (it[e::R as usize] as i64) {
+                    if ii >= 0 && jj >= 0 && ii < d && jj < d && xx * xx + yy * yy < (gpu_layout::item_radius(it) as i64).pow(2) {
                         hits += 1;
                         missing += !li.contains(&(k as u16)) as usize;
                     }
@@ -506,8 +506,9 @@ fn item_bounds() -> bool {
         gpu_layout::item_place(&mut w, gw, gh, cx, cy, r, r, r, r, 1., 0.);
         n += 1;
         let half = w[e::RESAMPLE as usize] >> e::HALF_AT & e::HALF_MASK;
-        let ((bx, by), d) = (gpu_layout::item_corner(&w), w[e::D as usize]);
-        let (rs, wide) = (w[e::R as usize], 2u32 << half);
+        let ((bx, by), d) = (gpu_layout::item_corner(&w), gpu_layout::item_side(&w) as u32);
+        let (rs, wide) = (gpu_layout::item_radius(&w) as u32, 2u32 << half);
+        bad += (w[e::RR as usize] != rs.wrapping_mul(rs) || w[e::RING as usize] != wide * (2 * rs - wide)) as usize;
         // The stand-in for a square wholly inside, and the circles past the old ceiling.
         stand += (r >> 8 >= 16384 && rs as i64 != r >> 7) as usize;
         coarse += (r >> 8 >= 16384) as usize;
@@ -522,11 +523,9 @@ fn item_bounds() -> bool {
             let xx = ((ii << 1) + 1).wrapping_shl(half).wrapping_sub(w[e::CX as usize]);
             let yy = ((jj << 1) + 1).wrapping_shl(half).wrapping_sub(w[e::CY as usize]);
             let q = xx.wrapping_mul(xx).wrapping_add(yy.wrapping_mul(yy));
-            let ee = rs.wrapping_mul(rs).wrapping_sub(q);
-            let hit = ii < d && jj < d && ee.wrapping_sub(1) < w[e::TOP as usize];
-            let inner = rs - wide;
-            let ringw = rs.wrapping_mul(rs).wrapping_sub(inner.wrapping_mul(inner));
-            let whole = hit && ee >= ringw;
+            let ee = w[e::RR as usize].wrapping_sub(q);
+            let hit = ii < d && jj < d && ee < w[e::D as usize];
+            let whole = hit && ee >= w[e::RING as usize];
             if hit && !whole {
                 bad += (ee as u64 * w[e::RECIP as usize] as u64 >> 32 != 0) as usize;
             }
@@ -931,7 +930,7 @@ impl Item {
     fn boxed(&self) -> (i64, i64, i64) {
         let w = self.words();
         let (x, y) = gpu_layout::item_corner(&w);
-        (x as i64, y as i64, w[gpu_layout::item::D as usize] as i64)
+        (x as i64, y as i64, gpu_layout::item_side(&w) as i64)
     }
 
     /// The circle's diameter over its square's side: a fill's lines keep their width on the glass by it.
@@ -990,7 +989,7 @@ impl Item {
         }
         let half = g(e::RESAMPLE) >> e::HALF_AT & e::HALF_MASK as i64;
         let (xx, yy) = (((2 * i + 1) << half) - g(e::CX), ((2 * j + 1) << half) - g(e::CY));
-        let (q, r, wide) = (xx * xx + yy * yy, g(e::R), 2i64 << half);
+        let (q, r, wide) = (xx * xx + yy * yy, gpu_layout::item_radius(&w) as i64, 2i64 << half);
         if q >= r * r {
             return None;
         }
@@ -999,8 +998,8 @@ impl Item {
         if q <= (r - wide) * (r - wide) {
             return Some(whole);
         }
-        assert_eq!(g(e::RECIP), (1i64 << 32) / (wide * (2 * r - wide)));
-        let t = ((r * r - q) * g(e::RECIP)) as u64 >> 17;
+        assert_eq!(w[e::RECIP as usize] as i64, (1i64 << 32) / (wide * (2 * r - wide)));
+        let t = ((r * r - q) * w[e::RECIP as usize] as i64) as u64 >> 17;
         assert!(t <= 1 << 15);
         let s = ((t * t) >> 15) * (3 * (1 << 15) - 2 * t) >> 15;
         Some((if smooth { s } else { t }) * whole >> 15)

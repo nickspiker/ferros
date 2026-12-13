@@ -135,10 +135,10 @@ pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[
     // Each circle's tiles, then each glow's, in the tables' order: `f(tile, glow?, its place in its table)`.
     let each = |f: &mut dyn FnMut(usize, bool, u16)| {
         for (n, e) in items.chunks_exact(ITEM_WORDS as usize).enumerate() {
-            let ((x0, y0), d) = (item_corner(e), e[item::D as usize] as i32);
+            let ((x0, y0), d) = (item_corner(e), item_side(e));
             // The circle in half pixels, as the tiles' reckoning is: its units are 2^-s of a pixel, s − 1 the entry's shift.
             let half = 1. / (1u32 << (e[item::RESAMPLE as usize] >> item::HALF_AT & item::HALF_MASK)) as f64;
-            let rad = e[item::R as usize] as f64 * half;
+            let rad = item_radius(e) as f64 * half;
             over(x0, y0, d, 2. * x0 as f64 + e[item::CX as usize] as i32 as f64 * half, 2. * y0 as f64 + e[item::CY as usize] as i32 as f64 * half, &mut |t, near, _| {
                 if near < rad * rad {
                     f(t, false, n as u16);
@@ -358,13 +358,15 @@ pub const ITEMS_MAX: u32 = 1 << 8;
 pub mod item {
     /// The corner of the whole pixels the entry reaches on the glass: x in the low 16 bits, y above (`item_corner`). Never left of or above the glass (`item_room` cuts the circle's box to the glass), and a glass's side is under 2^15 or the circle has no entry.
     pub const AT: u32 = 0;
-    /// The top of the test's window (`item_room`): pixel (i, j) is inside the circle where R² − q − 1, taken modulo 2^32, is under it.
-    pub const TOP: u32 = 1;
+    /// The ring's width in the squared distance, W (2R − W): a pixel is whole where R² − q is at least it. The radius comes back from it exactly (`item_radius`).
+    pub const RING: u32 = 1;
+    /// The side of the entry's square in its low 16 bits (`item_side`), and the whole word the top of the test's window (`item_room`): pixel (i, j) is in the circle where R² − q, taken modulo 2^32, is under it.
     pub const D: u32 = 2;
     /// The circle itself, placed finer than a pixel (owner, 2026-12-13: "do implement the subpixel"), in whole numbers (owner, the same day: "I'd perfer not to do anything float"): its centre from the square's corner and its radius, in 2^-s of a pixel, s the entry's (`HALF_AT`): 8 for a radius under 128 pixels, one less each time the radius doubles, so the radius is under 2^15 units and a pixel's squared distance fits 32 bits. `AT` and `D` are the whole pixels of the glass the entry reaches (`item_room`); the centre may lie outside them, so `CX` and `CY` are two's complement, and past 2^15 units of radius the units stay half pixels (`item_room`).
     pub const CX: u32 = 3;
     pub const CY: u32 = 4;
-    pub const R: u32 = 5;
+    /// R² modulo 2^32, R the radius in the entry's units.
+    pub const RR: u32 = 5;
     pub const SQUARE: u32 = 6;
     pub const SIDE: u32 = 7;
     /// The entry's kind: bit 1 `OWN` (the inside read from a buffer of the display's own in its block, else from a puck's square in the pucks' slots), bit 2 `FILLED` (a fill under the square's pixel), bit 3 `PAGE` (the buffer is the open page's text layer), from bit 8 (`HALF_AT`) s − 1, the shift that puts a doubled pixel coordinate into the circle's units, and from bit 16 (`WHOLE_AT`) how much of the circle shows. Every inside is read thru the sampler and the entry's transform, always (owner, 2026-12-13: "Force all thru the sampler always"): a square shown at its own side and turn has the transform of no change.
@@ -396,7 +398,18 @@ pub fn item_corner(e: &[u32]) -> (i32, i32) {
     ((e[item::AT as usize] & 0xFFFF) as i32, (e[item::AT as usize] >> 16) as i32)
 }
 
-/// A circle's whole numbers for the kernel's test (gpu_deck.rs `item`): the corner and side of the glass's pixels it reaches, s (its units 2^-s of a pixel), its centre from that corner and its radius in those units, and the window's top.
+/// The side of an entry's square (`item::D`'s low 16 bits).
+pub fn item_side(e: &[u32]) -> i32 {
+    (e[item::D as usize] & 0xFFFF) as i32
+}
+
+/// An entry's radius in its own units, from the ring's width W (2R − W), W = 2^s: exact, the width being a whole multiple of W and their quotient and W both even.
+pub fn item_radius(e: &[u32]) -> u64 {
+    let wide = 2u64 << (e[item::RESAMPLE as usize] >> item::HALF_AT & item::HALF_MASK);
+    (e[item::RING as usize] as u64 / wide + wide) / 2
+}
+
+/// A circle's whole numbers for the kernel's test (gpu_deck.rs `item`): the corner and side of the glass's pixels it reaches, s (its units 2^-s of a pixel), its centre from that corner and its radius in those units, and the window's top's high 16 bits (the word's low 16 are the side).
 pub struct Room {
     pub x0: i64,
     pub y0: i64,
@@ -408,8 +421,9 @@ pub struct Room {
     pub top: u32,
 }
 
+
 /// The room a circle centred (cx, cy) with radius r (Q8 pixels, r at least a pixel) has in the kernel's 32-bit test on a glass gw by gh, or None where it has none (the circle is then not the GPU's: sized.rs `place`, puck.rs `arrow`, a refusal and not a wrong pixel).
-/// The test is E = R² − q modulo 2^32, q the squared distance of the pixel's centre from the circle's: inside where E is 1 or more, whole where E is at least the ring's W (2R − W). Only the pixels the kernel visits matter: those of the entry's square that lie on the glass. Over them E runs from `emin` to `emax`, worked out here in 64 bits; while emax less the lesser of emin and 0 is under 2^32, E − 1 modulo 2^32 is under `top` = emax for every pixel inside and at or over it for every pixel outside (an outside pixel's E − 1 lies from emin − 1 to −1, so from 2^32 + emin − 1 up, which is at least emax). Until 2026-12-13 the test was q < R² with q itself under 2^32, which held a radius under 16384 pixels; the owner that day, of the ceiling: "All the things".
+/// The test is E = R² − q modulo 2^32, q the squared distance of the pixel's centre from the circle's: inside where E is 0 or more (a pixel at E = 0 has the ring's coverage 0 and adds nothing), whole where E is at least the ring's W (2R − W). Only the pixels the kernel visits matter: those of the entry's square that lie on the glass. Over them E runs from `emin` to `emax`, worked out here in 64 bits; while a top lies over emax and no higher than 2^32 plus the lesser of emin and 0, E modulo 2^32 is under it for every pixel inside and at or over it for every pixel outside (an outside pixel's E lies from emin to −1, so from 2^32 + emin up). The top is a whole 2^16 over emax with the square's side in its low 16 bits (one word, the kernel's two compares), so the window gives up under 2^17 of its 2^32. Until 2026-12-13 the test was q < R² with q itself under 2^32, which held a radius under 16384 pixels; the owner that day, of the ceiling: "All the things".
 /// The square is the circle's box cut to the glass (so a pixel's index in it is under the glass's side, and the buffer's place worked out from it keeps its 16 bits of fraction), its side the longer of the cut box's two.
 /// A square wholly inside the circle's interior takes the numbers of a stand-in circle that holds every pixel of it whole (centred on the square, radius its two sides' sum and one, in half pixels): the true E there may be far past 2^32.
 /// The units are the finest the radius is under 2^15 in (s 8 under 128 pixels, one less each doubling), as before, then coarser while the window does not hold, to half pixels (a pixel's centre is whole in nothing coarser).
@@ -423,9 +437,10 @@ pub fn item_room(gw: i64, gh: i64, cx: i64, cy: i64, r: i64) -> Option<Room> {
     let (bx, by, bd) = (bx as i64, by as i64, bd as i64);
     // WHY the max and min: the box's pixels that lie on the glass, the meet of two ranges; the kernel visits no other.
     let (x0, y0, x1, y1) = (bx.max(0), by.max(0), (bx + bd).min(gw), (by + bd).min(gh));
+    // An entry no pixel is in (side 0, top 0).
+    let none = Room { x0: 0, y0: 0, d: 0, s: 1, cx: 0, cy: 0, r: 2, top: 0 };
     if x1 <= x0 || y1 <= y0 {
-        // None of it on the glass: an entry no pixel is in (side 0).
-        return Some(Room { x0: 0, y0: 0, d: 0, s: 1, cx: 0, cy: 0, r: 2, top: 0 });
+        return Some(none);
     }
     let d = if x1 - x0 > y1 - y0 { x1 - x0 } else { y1 - y0 };
     // The pixels visited: the square's on the glass.
@@ -458,12 +473,18 @@ pub fn item_room(gw: i64, gh: i64, cx: i64, cy: i64, r: i64) -> Option<Room> {
             // Wholly in the interior: the stand-in, in half pixels. Its radius is at most 2^16 − 1 (each side under 2^15), so its E is under 2^32.
             let (cu, cv, rs) = (nx, ny, nx + ny + 1);
             let (_, emax) = range(1, cu, cv, rs);
-            return Some(Room { x0, y0, d, s: 1, cx: cu, cy: cv, r: rs, top: emax as u32 });
+            // A glass near 2^15 a side: the stand-in's E leaves no whole 2^16 over it.
+            let top = (emax >> 16) + 1;
+            return (top < 1 << 16).then_some(Room { x0, y0, d, s: 1, cx: cu, cy: cv, r: rs, top: top as u32 });
         }
-        // WHY the min: the window starts at the lesser of emin and 0 (above).
-        if emax - emin.min(0) < 1 << 32 {
-            // WHY the max: a square with no pixel inside (emax under 1) has the top 0, under which nothing is.
-            return Some(Room { x0, y0, d, s, cx: cu, cy: cv, r: rs, top: emax.max(0) as u32 });
+        if emax < 0 {
+            // No visited pixel is in the circle.
+            return Some(none);
+        }
+        // The top's word is under (top + 1) << 16, which must not pass 2^32 + the lesser of emin and 0 (WHY the min: above).
+        let top = (emax >> 16) + 1;
+        if (top + 1) << 16 <= (1i128 << 32) + emin.min(0) {
+            return Some(Room { x0, y0, d, s, cx: cu, cy: cv, r: rs, top: top as u32 });
         }
         if s == 1 {
             return None;
@@ -489,11 +510,11 @@ pub fn item_place(w: &mut [u32], gw: i64, gh: i64, cx: i64, cy: i64, r: i64, bcx
     let (fxq, fyq) = (cx - (x0 << 8), cy - (y0 << 8));
     let (rs, wide) = (rs as u64, 1u64 << s);
     w[item::AT as usize] = x0 as u32 | (y0 as u32) << 16;
-    w[item::TOP as usize] = top;
-    w[item::D as usize] = d as u32;
+    w[item::RING as usize] = (wide * (2 * rs - wide)) as u32;
+    w[item::D as usize] = d as u32 | top << 16;
     w[item::CX as usize] = cu as u32;
     w[item::CY as usize] = cv as u32;
-    w[item::R as usize] = rs as u32;
+    w[item::RR as usize] = (rs * rs) as u32;
     w[item::RESAMPLE as usize] = (s - 1) << item::HALF_AT | (1 << 15) << item::WHOLE_AT;
     // The divisor is at least W² (4 or more): r is at least a pixel, so R is at least W and 2R − W at least W.
     w[item::RECIP as usize] = ((1u64 << 32) / (wide * (2 * rs - wide))) as u32;

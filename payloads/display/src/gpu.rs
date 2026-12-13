@@ -794,7 +794,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let ni = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries(), front, whole, width, height) } else { 0 };
     let reaches = |n: usize| {
         let e = &table[n * ITEM_WORDS as usize..];
-        let ((x0, y0), d) = (crate::gpu_layout::item_corner(e), e[item::D as usize] as i32);
+        let ((x0, y0), d) = (crate::gpu_layout::item_corner(e), crate::gpu_layout::item_side(e));
         x0 < r.x1 && y0 < r.y1 && x0 + d > r.x0 && y0 + d > r.y0
     };
     // The glows (sized.rs `glows`), after the fills: the last scene's, each with its box on the glass.
