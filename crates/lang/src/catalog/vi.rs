@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "dither theo thời gian",
         Msg::SmoothCircleEdges => "viền tròn mịn",
+        Msg::BilinearCircleFilter => "bộ lọc song tuyến cho hình tròn",
         Msg::LightScope => "máy soi ánh sáng",
         Msg::ScopeRed => "đỏ",
         Msg::ScopeVisible => "khả kiến",

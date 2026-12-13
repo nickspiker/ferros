@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "часовий дизеринг",
         Msg::SmoothCircleEdges => "плавні краї кіл",
+        Msg::BilinearCircleFilter => "білінійний фільтр кіл",
         Msg::LightScope => "осцилограф світла",
         Msg::ScopeRed => "червоний",
         Msg::ScopeVisible => "видимий",

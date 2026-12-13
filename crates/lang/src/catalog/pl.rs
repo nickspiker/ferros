@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "dithering czasowy",
         Msg::SmoothCircleEdges => "gładkie krawędzie okręgów",
+        Msg::BilinearCircleFilter => "dwuliniowy filtr okręgów",
         Msg::LightScope => "sonda światła",
         Msg::ScopeRed => "czerwony",
         Msg::ScopeVisible => "widzialny",

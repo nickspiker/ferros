@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "temporal dither",
         Msg::SmoothCircleEdges => "makinis na gilid ng bilog",
+        Msg::BilinearCircleFilter => "bilinear na filter ng bilog",
         Msg::LightScope => "light scope",
         Msg::ScopeRed => "pula",
         Msg::ScopeVisible => "nakikita",

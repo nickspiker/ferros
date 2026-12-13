@@ -1375,6 +1375,8 @@ enum Choice {
     Dither,
     /// The circles' edges, smooth or linear (PREF_EDGES).
     Edges,
+    /// The circles' filter, linear or nearest (PREF_FILTER).
+    Filter,
     /// The display's hit map in every fourth frame (Developer; display op 58).
     HitMap,
     /// The display's fade view (Developer; display op 101).
@@ -4941,6 +4943,9 @@ impl Map {
                 // The circles' edges (owner, 2026-12-09: "Needs a toggle. I need to see the two but you're probably right"; docs/PUCK-LAYERS.md): checked, the smoothstep across the one-pixel ring (the default); unchecked, fluor's linear ramp.
                 let linear = ferros_sys::pref(ferros_sys::PREF_EDGES) == 1;
                 mark(self, b, &mut y, 50, tr(Msg::SmoothCircleEdges), !linear, Some(Choice::Edges));
+                // The filter the deck's circles are read thru (owner, 2026-12-13: "in dev options allow for single/nearest vs quad/bilinear"; docs/PUCK-LAYERS.md): checked, linear, four texels a pixel (the default); unchecked, nearest, one.
+                let nearest = ferros_sys::pref(ferros_sys::PREF_FILTER) == 1;
+                mark(self, b, &mut y, 50, tr(Msg::BilinearCircleFilter), !nearest, Some(Choice::Filter));
             }
             "units" => {
                 // Whose choice rules (2026-11-22, as the language: settings flow identity to device only): the identity's, the same on all the person's devices that follow it, or this device's own. A kernel from before SYS_BASE has no such choice and shows none.
@@ -8117,6 +8122,7 @@ impl Map {
                     Some(Choice::Theme(i)) => set(self, ferros_sys::PREF_THEME, i),
                     Some(Choice::Dither) => set(self, ferros_sys::PREF_DITHER, (ferros_sys::pref(ferros_sys::PREF_DITHER) != 1) as u8),
                     Some(Choice::Edges) => set(self, ferros_sys::PREF_EDGES, (ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u8),
+                    Some(Choice::Filter) => set(self, ferros_sys::PREF_FILTER, (ferros_sys::pref(ferros_sys::PREF_FILTER) != 1) as u8),
                     Some(Choice::HitMap) => self.hit_view_toggle(),
                     Some(Choice::FadeView) => self.fade_view_toggle(),
                     Some(Choice::FrameCounter) => self.frames_toggle(),

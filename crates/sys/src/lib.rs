@@ -431,8 +431,10 @@ pub const PREF_DITHER: u64 = 4;
 /// Preference 8: the circles' edges, 0 smooth (the smoothstep across the one-pixel ring, the default) or 1 linear (kernel process.rs `PREF_EDGES`; docs/PUCK-LAYERS.md).
 /// Bytes 8 to 10 were the kernel's surface generations for a display from before 2026-11-12 until 2026-12-09; while it wrote them they were not free (2026-11-21, "Start into" as preference 8 read a window's generation as Android).
 pub const PREF_EDGES: u64 = 8;
-/// Preferences 9 and 10: free since 2026-12-09 (above). Every other byte of both blocks is taken: 0 to 8, 11 to 15, 16 to 31 the wall clock, 32 to 47.
-pub const PREF_FREE: [u64; 2] = [9, 10];
+/// Preference 9: the filter the deck's circles are read thru, 0 linear (four texels a pixel, the default) or 1 nearest (one) (kernel process.rs `PREF_FILTER`; docs/PUCK-LAYERS.md; owner, 2026-12-13: "in dev options allow for single/nearest vs quad/bilinear").
+pub const PREF_FILTER: u64 = 9;
+/// Preference 10: free since 2026-12-09 (above). Every other byte of both blocks is taken: 0 to 9, 11 to 15, 16 to 31 the wall clock, 32 to 47.
+pub const PREF_FREE: [u64; 1] = [10];
 /// Preference 5: the theme, an index into `theme::THEMES` (0 = grey).
 pub const PREF_THEME: u64 = 5;
 /// Preference 7: the light scope, 0 off or 1–6 the VD6282 channel its fast trace follows (register order: 1 red, 2 visible, 3 blue, 4 green, 5 IR, 6 clear; provisional).

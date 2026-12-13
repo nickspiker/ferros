@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "zamansal dither",
         Msg::SmoothCircleEdges => "yumuşak daire kenarları",
+        Msg::BilinearCircleFilter => "çift doğrusal daire filtresi",
         Msg::LightScope => "ışık skopu",
         Msg::ScopeRed => "kırmızı",
         Msg::ScopeVisible => "görünür",

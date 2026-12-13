@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "dither ā-wā",
         Msg::SmoothCircleEdges => "ngā tapa porowhita māeneene",
+        Msg::BilinearCircleFilter => "tātari bilinear o ngā porowhita",
         Msg::LightScope => "tirohanga rama",
         Msg::ScopeRed => "whero",
         Msg::ScopeVisible => "kitea",

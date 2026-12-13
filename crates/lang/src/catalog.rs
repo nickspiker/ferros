@@ -753,6 +753,8 @@ messages! {
     TemporalDither,
     /// The circles' edges, smooth (checked, the default) or linear (ferros_sys PREF_EDGES; owner, 2026-12-09: "Needs a toggle. I need to see the two").
     SmoothCircleEdges,
+    /// The filter the deck's circles are read thru, linear (checked, the default: four texels a pixel) or nearest (one) (ferros_sys PREF_FILTER; owner, 2026-12-13: "in dev options allow for single/nearest vs quad/bilinear").
+    BilinearCircleFilter,
     LightScope,
     /// The light scope's channels (IR stays; "off" is `Off`); red, green and blue name the panel's channels too.
     ScopeRed,

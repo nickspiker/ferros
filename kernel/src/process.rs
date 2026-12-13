@@ -2946,7 +2946,9 @@ pub const PREF_SCOPE: usize = 7;
 /// Preference 8: the circles' edges (docs/PUCK-LAYERS.md "The per-pixel test"; owner, 2026-12-09: "Needs a toggle. I need to see the two"), 0 smooth (the smoothstep across the one-pixel ring, the default) or 1 linear (fluor's ramp in the squared distance); the display passes it to its circle kernel as a uniform. Kept in the device document as `circle_edges`.
 /// Bytes 8 to 10 were slots 0 to 2's surface generations for a display from before 2026-11-12 until 2026-12-09, when the kernel stopped writing them for this preference (the only ferros device ran a display of that day). While the kernel still wrote them they were not free: on 2026-11-21 "Start into" as preference 8 read a window's generation as Android, and the 8a started into Android unasked (settings.rs `START_INTO`). Nothing has written byte 8 since but this preference, and it is never read from a kept table, only from the document by name, so a device comes up smooth whatever byte 8 last held.
 pub const PREF_EDGES: usize = 8;
-/// Preference 12: the keyboard layout on the honeycomb (honeycomb::Layout), 0 Dvorak (the default, owner 2026-10-27) or 1 QWERTY with Q on the bottom row. Byte 8 is the circles' edges (`PREF_EDGES`), 9 and 10 are free (slots 1 and 2's surface generations for a display from before 2026-11-12 until 2026-12-09: see `PREF_EDGES`), 11 the display's white (`PREF_WHITE`), 16-31 the wall clock; the language is in the second block (PREF_LANG).
+/// Preference 9: the filter the deck's circles are read thru (docs/PUCK-LAYERS.md "Always thru the sampler"; owner, 2026-12-13: "in dev options allow for single/nearest vs quad/bilinear"), 0 linear (four texels a pixel, the default) or 1 nearest (one); the display reads it at each deck job. Kept in the device document as `circle_filter`. Free from 2026-12-09 (`PREF_EDGES`, above) until this.
+pub const PREF_FILTER: usize = 9;
+/// Preference 12: the keyboard layout on the honeycomb (honeycomb::Layout), 0 Dvorak (the default, owner 2026-10-27) or 1 QWERTY with Q on the bottom row. Byte 8 is the circles' edges (`PREF_EDGES`), 9 their filter (`PREF_FILTER`), 10 is free (9 and 10 were slots 1 and 2's surface generations for a display from before 2026-11-12 until 2026-12-09: see `PREF_EDGES`), 11 the display's white (`PREF_WHITE`), 16-31 the wall clock; the language is in the second block (PREF_LANG).
 pub const PREF_LAYOUT: usize = 12;
 /// Preference 11: the display's white (ferros_sys PREF_WHITE; SETTINGS.md "The display's white"), 0 absolute (the default), 1 the room's white point, 2 its white point and brightness. Kept in the device document as `white`. Slot 3's old surface generation gave the byte up on 2026-12-04; slots 0 to 2's gave up bytes 8 to 10 on 2026-12-09 (`PREF_EDGES`).
 pub const PREF_WHITE: usize = 11;
@@ -3182,6 +3184,7 @@ fn pref_valid(index: usize, value: u8) -> bool {
         PREF_PROX_WAKE => value <= 1,
         PREF_SCOPE => value <= 6,
         PREF_EDGES => value <= 1,
+        PREF_FILTER => value <= 1,
         PREF_LAYOUT => value < LAYOUTS,
         PREF_WHITE => value < WHITES,
         PREF_UNLOCK_AT_BOOT => value <= 1,

@@ -96,8 +96,10 @@ pub fn start(grants: u64) {
     ferros_sys::thread_spawn(gpu_thread, unsafe { &mut *(&raw mut STACK) }, grants);
 }
 
-/// The circles' sampler nearest, a measure (op 86's 10 and 11).
-static NEAREST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The circles' sampler's filter nearest (one texel a pixel) and not linear (four): preference 9, the mark "Bilinear circle filter" on the Appearance page (`ferros_sys::PREF_FILTER`; owner, 2026-12-13: "in dev options allow for single/nearest vs quad/bilinear"). Read at each job, so the mark takes at the next frame.
+fn nearest() -> bool {
+    ferros_sys::pref(ferros_sys::PREF_FILTER) == 1
+}
 /// What a deck job leaves out, a measure (op 86's 64 to 127).
 static SKIP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The side of the deck's tiles now, log 2 (gpu_layout.rs `TILE_LOG2`; op 86 sets it, a measure).
@@ -108,10 +110,6 @@ pub fn op(what: u8) -> [u8; 3] {
     // 7, 8, 9: the deck's tiles 32, 64 (the start's) or 128 pixels a side from the next job on (owner, 2026-12-13: "do we try 32x32 and 128x128 and bench it?"); the once-a-second line says the side with the whole frames' numbers (`deck_stats`).
     if (7..=9).contains(&what) {
         TILE_NOW.store(TILE_LOG2_LEAST + (what - 7) as u32, Ordering::Release);
-    }
-    // 10, 11: the circles' sampler linear (the start's) or nearest, from the next job on (owner, 2026-12-13: "Force all thru the sampler always but do a test with a 1:1 nearest and a 4:1 bilinear").
-    if what == 10 || what == 11 {
-        NEAREST.store(what == 11, Ordering::Release);
     }
     // 64 to 127: what a deck job leaves out, to say what a pixel's time is made of (the Pro, 2026-12-13: a whole glass's job about 7 ms at every tile side, and 5.5 ms with the first four out): bit 0 the wallpaper's read, bit 1 the canvas's, bit 2 the front's (every pixel as `PASS`: no bars, no glass edge), bit 3 the present (the glass shows nonsense), bit 4 the circles' walk, bit 5 the glows'. 64 is all of it again. A measure, until the display starts again.
     if (64..128).contains(&what) {
@@ -740,8 +738,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         use valhall::tex;
         let put = |at: usize, w: &[u32]| unsafe { core::slice::from_raw_parts_mut((c.block + at) as *mut u32, w.len()) }.copy_from_slice(w);
         put(TEX_TABLE_AT, &tex::entry(va + TEX_DESCS_AT as u64, (tex::DESC * (TEX_FIRST + ITEMS_MAX) as usize) as u64));
-        // The filter: linear (four texels a pixel), or nearest (one) while the measure asks (op 86's 10 and 11; owner, 2026-12-13: "do a test with a 1:1 nearest and a 4:1 bilinear").
-        put(TEX_DESCS_AT, &tex::Sampler { nearest: NEAREST.load(Ordering::Acquire), wrap: tex::Wrap::Edge, normalized: false }.words());
+        // The filter: linear (four texels a pixel), or nearest (one) by preference 9 (`nearest`).
+        put(TEX_DESCS_AT, &tex::Sampler { nearest: nearest(), wrap: tex::Wrap::Edge, normalized: false }.words());
         for n in 0..ni {
             let e = &table[n * ITEM_WORDS as usize..];
             let side = e[item::SIDE as usize];
@@ -999,7 +997,7 @@ pub fn whole_stats() -> (u64, u64, u64, u64, u64, u64, u32) {
     let j = WHOLE_JOBS.swap(0, Ordering::Relaxed);
     let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
     // WHY the max: as `deck_stats`, a second with no whole frame has no mean.
-    (f, j, take(&WHOLE_GPU_US) / j.max(1), take(&WHOLE_WALL_US) / f.max(1), take(&WHOLE_LISTS) / f.max(1), take(&WHOLE_LISTS_US) / f.max(1), TILE_NOW.load(Ordering::Acquire) | SKIP.load(Ordering::Acquire) << 8 | (NEAREST.load(Ordering::Acquire) as u32) << 16)
+    (f, j, take(&WHOLE_GPU_US) / j.max(1), take(&WHOLE_WALL_US) / f.max(1), take(&WHOLE_LISTS) / f.max(1), take(&WHOLE_LISTS_US) / f.max(1), TILE_NOW.load(Ordering::Acquire) | SKIP.load(Ordering::Acquire) << 8 | (nearest() as u32) << 16)
 }
 
 /// The deck's line's part, taken and reset: (frames, jobs, mean GPU µs a job, mean CPU µs a frame, mean wall µs a frame).

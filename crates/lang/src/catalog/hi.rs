@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "टेम्पोरल डिदर",
         Msg::SmoothCircleEdges => "चिकने वृत्त किनारे",
+        Msg::BilinearCircleFilter => "वृत्तों का द्विरेखीय फ़िल्टर",
         Msg::LightScope => "रोशनी स्कोप",
         Msg::ScopeRed => "लाल",
         Msg::ScopeVisible => "दृश्य",

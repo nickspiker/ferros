@@ -46,7 +46,7 @@ What is a person's choice belongs to the identity and follows them; a fresh devi
 - **A choice made before the first pull, or with no network**, is set on the device and not written into the space (the identity service answers "not yet", as it does for the base); it is this device's until the person chooses again.
 - **Stay on the device**, by design: unlock at boot, allow unlocking, the radios on or off and the WiFi and network knobs, developer mode itself (its guard follows; the setting does not), the volume and the brightness (the moment's levels: the brightness is the slider's stop for the room at hand, moved from the quick row, set aside by paper), where media and a call's voice play (this device's sinks), the charge cap (this device's battery), compass calibration, the made wallpaper, the computers admitted to stow, device remote control.
 - **Not a setting, and the person's:** the WiFi networks joined. The radio and network knobs above stay the device's; the list of networks travels as facts of the space the way the kists and the kept tags do, not thru this table (WIFI.md "Networks that travel with the identity"; built 2026-12-11, not run on a device).
-- **Not carried, and not asked for:** names under circles (no circle shows a name since 2026-12-11), the circles' edges (a comparison switch).
+- **Not carried, and not asked for:** names under circles (no circle shows a name since 2026-12-11), the circles' edges and their filter (comparison switches).
 - **Not built:** the attest-screen drawer's items (the drawer does not open on the attest screen, and no setting holds its items; when it is built its items are one more kind). A stream already playing keeps the kist level it started with when the identity's arrives (the audio service reads a kist's node at a stream's start).
 - **Room** (founding rule 3): 23 facts of about 150 bytes and one more a kist that has a level set, against the space's 1 MiB slot at fgtw.org, which is a fixed ceiling already listed (RESTORE-AUDIT.md) and is not moved by these. The kernel holds one word a setting in a table the size of the list of settings (the list is the build's, not the person's data) and the kists' sound in a list.
 
@@ -61,6 +61,7 @@ One spec VSF document in the vault under the key `device` (ferros_kernel `settin
 | `brightness` | unsigned | 32nds of a stop below the brightest white, 0-255 (whole stops 0-8 until 2026-11-08) | 2 |
 | `dither` | unsigned | 0 spatial and temporal, 1 spatial only | 0 |
 | `circle_edges` | unsigned | preference 8: 0 smooth (the smoothstep across the circles' one-pixel ring), 1 linear (fluor's ramp in the squared distance); the mark "Smooth circle edges" on the Appearance page under "Temporal dither" (owner, 2026-12-09; docs/PUCK-LAYERS.md) | 0 |
+| `circle_filter` | unsigned | preference 9: the filter the deck's circles are read thru, 0 linear (four texels a pixel), 1 nearest (one); the mark "Bilinear circle filter" on the Appearance page under "Smooth circle edges" (owner, 2026-12-13; docs/PUCK-LAYERS.md) | 0 |
 | `theme` | unsigned | an index into ferros_sys::theme::THEMES | 0 |
 | `prox_wake` | unsigned | 0 off, 1 on | 0 |
 | `scope` | unsigned | 0 off, 1-6 the light scope's channel | 0 |
@@ -186,7 +187,7 @@ The names are the owner's of 2026-12-05 ("Paper is the better word for the full 
 
 In a dark room, or under a filament, the estimate's weight falls and the white goes back to E at the set stop smoothly. A window that declares its colour absolute (the camera's preview, a picture, a video: WINDOWS.md "Absolute windows") keeps E at the set stop whatever this says.
 
-Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day: both preference blocks were otherwise full. Bytes 8 to 10, the other slots' generations, were retired 2026-12-09 (preference 8, `circle_edges`, and two free).
+Byte 11 was slot 3's surface generation for a display from before 2026-11-12 until the same day: both preference blocks were otherwise full. Bytes 8 to 10, the other slots' generations, were retired 2026-12-09 (preference 8, `circle_edges`; 9, `circle_filter`, since 2026-12-13; and one free).
 
 ## How a process sees and changes them
 

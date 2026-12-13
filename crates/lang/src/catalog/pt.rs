@@ -434,6 +434,7 @@ pub fn text(m: Msg) -> &'static str {
         // ---- Developer ----
         Msg::TemporalDither => "pontilhado temporal",
         Msg::SmoothCircleEdges => "bordas de círculo suaves",
+        Msg::BilinearCircleFilter => "filtro bilinear de círculos",
         Msg::LightScope => "visor de luz",
         Msg::ScopeRed => "vermelho",
         Msg::ScopeVisible => "visível",
