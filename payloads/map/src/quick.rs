@@ -28,7 +28,7 @@ pub const SCREENCAP: usize = 6;
 /// How many circles the row has, and the hit map's id of the first (op 41: 32 + k).
 pub const N: u8 = 7;
 
-/// Whether the brightness controls are inert (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): while the display's white is paper the room sets the white, so this ring takes no pull and the Appearance page's slider no finger, both drawn greyed (the ring by the display, its quick.rs `look`); the kept value is untouched and both answer again the moment the mode changes.
+/// Whether the Appearance page's brightness slider is inert (owner, 2026-12-04: "When set to relative, the brightness slider should def grey out"): while the display's white is paper the room sets the white, so the slider takes no finger and is drawn greyed, as this ring is (by the display, its quick.rs `look`); the kept value is untouched and it answers again the moment the mode changes. The ring is not inert (owner, 2026-12-13: "Dragging down on the brightness circle when in paper mode should switch to ambient and then set the brightness manually"): its drag down leaves paper for ambient (`pull_to`).
 pub fn bright_inert() -> bool {
     ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER
 }
@@ -240,7 +240,7 @@ impl Quick {
     pub fn hold(&mut self, k: usize, disc: Option<(f32, f32, f32)>) {
         self.held = Some(k);
         let Some((_, y, r)) = disc else { return };
-        if !level(k) || k == TORCH && torch_now().is_none() || k == BRIGHTNESS && bright_inert() {
+        if !level(k) || k == TORCH && torch_now().is_none() {
             return;
         }
         self.pull = Some(Pull { k, bottom: y + r, mid: self.mid, started: false, below: false });
@@ -263,6 +263,12 @@ impl Quick {
         let share = level_at(y as f32, p.bottom, p.mid);
         // The share as a byte, rounded: `level_at` is exactly 0 and 1 at its ends, so the byte runs 0 to 255.
         if p.k == BRIGHTNESS {
+            // In paper the room sets the white's level, so a level set by hand needs the mode whose level is the slider's (owner, 2026-12-13: "Dragging down on the brightness circle when in paper mode should switch to ambient and then set the brightness manually").
+            // Changed and kept once, the moment the finger first sets a level; a finger that never goes below the circle's bottom edge changes nothing.
+            if ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER {
+                ferros_sys::set_pref(cap(self.grants, S_SETTINGS), ferros_sys::PREF_WHITE, ferros_sys::WHITE_AMBIENT);
+                follow_tell_pref(ferros_sys::PREF_WHITE, ferros_sys::WHITE_AMBIENT);
+            }
             self.bright_arc = Some(share);
             let v = (255. * (1. - share) + 0.5) as u8;
             if v != ferros_sys::pref(ferros_sys::PREF_BRIGHTNESS) {
