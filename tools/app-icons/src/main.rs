@@ -295,11 +295,13 @@ fn make_icon(path: &Path, mapping: &Mapping, primaries: Option<Primaries>, inset
         let (x0, y0) = match peak {
             // `--peak`: the four about the picture's centre, rows and columns SIZE/2 − 1 and SIZE/2.
             Peak::Centre => (n / 2 - 1, n / 2 - 1),
-            // `--peak-cross` (owner, 2026-12-13, of Photon's: "the center of the cross is below center, whoops ... Move the dot"): where the picture's brightest column meets its brightest row, the two arms of a cross of light, and of the 2 by 2 blocks that hold that pixel the brightest.
+            // `--peak-cross` (owner, 2026-12-13, of Photon's: "the center of the cross is below center, whoops ... Move the dot"): where the two arms of a cross of light meet, and of the 2 by 2 blocks that hold that pixel the brightest.
+            // The arms are first found as the column and the row with the most light along them. An arm may bend (Photon's across one is an arc, 7 rows lower at the picture's sides than where it crosses the upright), so the sum's row lies past the crossing (owner, 2026-12-13, of the dot placed by the sums alone: "still low 1-2 px"): the crossing's row is the brightest pixel along the upright arm's column, and its column the brightest along that row.
             Peak::Cross => {
                 let best = |of: &dyn Fn(usize) -> f32| (0..n).max_by(|&a, &b| of(a).total_cmp(&of(b))).unwrap();
                 let col = best(&|x| (0..n).map(|y| sum(x, y)).sum());
-                let row = best(&|y| (0..n).map(|x| sum(x, y)).sum());
+                let row = best(&|y| sum(col, y));
+                let col = best(&|x| sum(x, row));
                 // WHY the ranges: the brightest column or row may be the picture's first or last, and a block of two needs both of its columns and rows inside the picture; the candidates are the blocks that start one before the pixel and at it, kept where they fit.
                 let starts = |c: usize| [c.wrapping_sub(1), c].into_iter().filter(move |&a| a < n - 1);
                 starts(row).flat_map(|y| starts(col).map(move |x| (x, y))).max_by(|&(ax, ay), &(bx, by)| (sum(ax, ay) + sum(ax + 1, ay) + sum(ax, ay + 1) + sum(ax + 1, ay + 1)).total_cmp(&(sum(bx, by) + sum(bx + 1, by) + sum(bx, by + 1) + sum(bx + 1, by + 1)))).unwrap()
