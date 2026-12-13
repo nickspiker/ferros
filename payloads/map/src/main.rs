@@ -7743,21 +7743,6 @@ impl Map {
     /// A tap: one finger or two, at a panel point. Logged with what it did, so a session can be followed from `diag console`.
     fn tap(&mut self, fingers: usize, sx: i64, sy: i64) {
         let before = self.view;
-        // A status circle first (owner, 2026-11-07): they sit over everything at the top, so a one-finger tap on a radio's switches that radio (preference 15) and goes no further. The display knows where they are (op 41).
-        if fingers == 1 && sx >= 0 && sy >= 0 && sy < self.h / 4 {
-            let mut m = [41u8, 0, 0, 0, 0];
-            m[1..3].copy_from_slice(&(sx as u16).to_le_bytes());
-            m[3..5].copy_from_slice(&(sy as u16).to_le_bytes());
-            let mut r = [0xFFu8; 1];
-            if call(self.display, &m, &mut r) == 1 && r[0] < 5 {
-                let off = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF) ^ (1 << r[0]);
-                ferros_sys::set_pref(cap(self.grants, S_SETTINGS), ferros_sys::PREF_RADIOS_OFF, off);
-                let mut l = Line::new();
-                let _ = write!(l, "map: status circle {} tapped: radios off G#{off:02X}\n", r[0]);
-                console(self.grants, l.as_str().as_bytes());
-                return;
-            }
-        }
         self.tap_inner(fingers, sx, sy);
         let mut l = Line::new();
         let name = |v: View| match v {
@@ -8955,6 +8940,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The quick row (quick.rs): its slide, physics, the rings' drags and the taps; and whether the session's finger landed in its doorway by the camera (a still tap there opens or shuts it).
     let mut qr = quick::Quick::new(display, grants, w, h);
     let mut quick_door = false;
+    // A switch circle's drag down this touch (quick.rs `Flick`; the trial of 2026-12-12): a quick switch's or a console radio's.
+    let mut flick = quick::Flick::default();
     let mut start = [(false, 0i64, 0i64); 16];
     // The circle the fingers hold, decided again whenever the number of moving fingers changes (one finger: the circle it started on; two: the circle both are inside), and for how many fingers it was decided.
     let mut grab: Option<usize> = None;
@@ -9698,7 +9685,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 let at = |i: usize| u16::from_le_bytes([q[i], q[i + 1]]) as f32;
                 (at(1), at(3), at(5))
             });
-            // A console circle's zone (owner, 2026-11-11: "each zone in the console always map to a circle ... closest to circle wins if it's in the dash area"; the display's dash zones: 0-4 the radios, 5 USB, 13 the clock, 14 the battery, as 16 + its id): dragged toward the centre it opens that circle's page (owner: "dragging a console circle to center no longer works", restored), tapped still a radio switches and any other opens its page.
+            // A console circle's zone (owner, 2026-11-11: "each zone in the console always map to a circle ... closest to circle wins if it's in the dash area"; the display's dash zones: 0-4 the radios, 5 USB, 13 the clock, 14 the battery, as 16 + its id): USB, the clock and the battery open their page dragged toward the centre (owner: "dragging a console circle to center no longer works", restored) or tapped still.
+            // A radio's circle, a trial since 2026-12-12 (owner: "what if we changed the behavior of the circles so drag down turned them on/off and tap opened up the pages?"; QUICK.md "The trial"): dragged down and let go outside the slop it switches, tapped still it opens its page; until then its tap switched it and the drag toward the centre opened its page.
             // The quick row (QUICK.md): only the doorway by the camera (10) pulls or taps it open (owner: "the second console row should only show if drug down from the area in the invisible camera circle"); a quick circle (32 + k, its disc after) is held, a ring readied for a drag down; behind the row while it shows (12) shuts it, and the touch goes no further. The top's ground with no zone (11, none on these screens) is the system's and does nothing.
             corner = match hit {
                 8 | 9 => hit,
@@ -9710,6 +9698,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 _ => 0,
             };
             quick_door = hit == 10;
+            flick = quick::Flick::default();
             // A finger that lands in the rows the system keyboard covers while it is docked under the page (the WiFi page's field, wifi.rs `covers`) is the keyboard's window's, as one that lands on an app's window is that window's: the map does nothing with it until it lifts. The touch driver gives every reader every touch, and the keyboard's process reads this same one as its key.
             // Not a landing on the helm or a console zone (`corner`): the bars are in front of every window, the keyboard's too, and the helm's Back there is the map's own (`back_step`: the field left).
             if corner == 0 && map.wifi.covers(f.2, h) {
@@ -9764,12 +9753,17 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.pressed = None;
                 }
             }
-            // The quick row's sessions (QUICK.md): the pull follows the finger from where it landed in the doorway; a ring dragged down is its level; any other drag up or down on a quick circle moves the open row (pushed back up, it shuts).
+            // The quick row's sessions (QUICK.md): the pull follows the finger from where it landed in the doorway; a ring dragged down is its level; a switch dragged down is switched at the lift (the trial of 2026-12-12); any other drag up or down on a quick circle moves the open row (pushed back up, it shuts).
             if held >= 1 && corner != 0 && corner != 8 && corner != 9 {
                 let (fx, fy) = (cur[ids[0]].1, cur[ids[0]].2);
                 let (dx, dy) = (fx - corner_from.0, fy - corner_from.1);
-                if corner & 16 != 0 && corner < 32 && !corner_done {
-                    // A console circle's swipe inward, as the helm's was until 2026-11-12 (below): the finger's travel toward the screen's centre past a twelfth of the harmonic span opens its page, once a touch, whatever is in front (`dash_open`: an app in front goes behind first).
+                if corner & 16 != 0 && corner < 32 && corner & 15 < 5 {
+                    // A radio's circle dragged down (the trial of 2026-12-12): the level circles' own test (`quick::down`), read once the touch is past the slop; where the finger is now decides at the lift (`quick::Flick`).
+                    if moved {
+                        flick.at(dx, dy);
+                    }
+                } else if corner & 16 != 0 && corner < 32 && !corner_done {
+                    // A console circle's swipe inward (USB, the clock, the battery), as the helm's was until 2026-11-12 (below): the finger's travel toward the screen's centre past a twelfth of the harmonic span opens its page, once a touch, whatever is in front (`dash_open`: an app in front goes behind first).
                     let (ux, uy) = ((w / 2 - corner_from.0) as f64, (h / 2 - corner_from.1) as f64);
                     let inward = (dx as f64 * ux + dy as f64 * uy) / libm::sqrt(ux * ux + uy * uy);
                     let span = (2 * w * h) as f64 / (w + h) as f64;
@@ -9779,12 +9773,16 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                         map.draw();
                     }
                 } else if corner & quick::ITEM != 0 && moved {
-                    // A ring dragged down is its level (QUICK.md "Quick pages"; owner, 2026-11-12: "when dragging, once your finger goes below the torch circle it goes from 0% to 100% at the screen midpoint"): nothing while the finger is above the circle's bottom edge, then where the finger is, down to the screen's middle (`quick::level_at`). Once the drag took hold it keeps the finger whichever way it goes. Up from a ring, or up or down from a switch, moves the row as before (pushed back up, it shuts). No drag opens a page (a tap on a ring does).
+                    // A ring dragged down is its level (QUICK.md "Quick pages"; owner, 2026-11-12: "when dragging, once your finger goes below the torch circle it goes from 0% to 100% at the screen midpoint"): nothing while the finger is above the circle's bottom edge, then where the finger is, down to the screen's middle (`quick::level_at`). Once the drag took hold it keeps the finger whichever way it goes.
+                    // A switch dragged down (the trial of 2026-12-12) takes hold by the same test (`quick::down`) and keeps the finger the same way; it is switched at the lift, if the finger is outside the slop then (`quick::Flick`).
+                    // Up from a ring or a switch, or up or down from screencap or permissions, moves the row as before (pushed back up, it shuts). No drag opens a page (a tap does).
                     let k = (corner & 7) as usize;
-                    if qr.pulling() || quick::level(k) && dy > 0 && dy.abs() > dx.abs() {
+                    if qr.pulling() || quick::level(k) && quick::down(dx, dy) {
                         qr.pull_to(fy);
+                    } else if flick.held || quick::switch(k) && quick::down(dx, dy) {
+                        flick.at(dx, dy);
                     } else if dy.abs() > dx.abs() {
-                        qr.let_go(true, frame_count);
+                        qr.let_go(true, quick::Flick::default(), frame_count);
                         corner = quick::PULL;
                         qr.take(fy, frame_count);
                     }
@@ -9885,7 +9883,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
             // A corner's session let go: it acted while moving (above), if it went far enough inward. A still tap is each place's own (below): the helm's deck and back, a console circle's, the quick row's.
             let mut tap_thru = !moved;
-            // The quick row's sessions end here (QUICK.md): a still tap in the doorway opens or shuts the row, any other pull settles by halving; a quick circle acts (or its turn is kept); behind the row the touch already shut it and goes no further. A console circle tapped still: a radio switches (preference 15), any other opens its page; dragged in it already opened its page; dragged elsewhere nothing.
+            // The quick row's sessions end here (QUICK.md): a still tap in the doorway opens or shuts the row, any other pull settles by halving; a quick circle opens its page, is switched by its drag down or keeps its level; behind the row the touch already shut it and goes no further. A console circle tapped still opens its page; a radio's dragged down and let go outside the slop switches (preference 15); another's dragged in already opened its page; dragged elsewhere nothing.
             match corner {
                 quick::PULL => {
                     if !moved && quick_door {
@@ -9897,9 +9895,9 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 }
                 quick::BEHIND => tap_thru = false,
                 c if c & quick::ITEM != 0 => {
-                    // A level circle tapped (brightness, the torch) opens its page, the row shutting as it does.
+                    // A level circle tapped (brightness, the torch) opens its page, the row shutting as it does; a switch tapped the same (the trial of 2026-12-12), and dragged down it is switched here (`let_go`).
                     // The permissions circle's page opens over a kist too, the kist sent behind first as a console circle's page is (`dash_open`): what is using the microphones is worth seeing from anywhere.
-                    if let Some(page) = qr.let_go(moved, frame_count) {
+                    if let Some(page) = qr.let_go(moved, flick, frame_count) {
                         let anywhere = page == "permissions";
                         if anywhere && map.app_front && !map.send_behind(false) {
                             map.app_front = false;
@@ -9916,11 +9914,11 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 c if c & 16 != 0 && c < 32 => {
                     tap_thru = false;
                     let id = c & 15;
-                    if !moved && id < 5 {
+                    if flick.out && id < 5 {
                         let off = ferros_sys::pref(ferros_sys::PREF_RADIOS_OFF) ^ (1 << id);
                         ferros_sys::set_pref(cap(grants, S_SETTINGS), ferros_sys::PREF_RADIOS_OFF, off);
                         let mut l = Line::new();
-                        let _ = write!(l, "map: status circle {id} tapped: radios off G#{off:02X}\n");
+                        let _ = write!(l, "map: status circle {id} dragged down: radios off G#{off:02X}\n");
                         console(grants, l.as_str().as_bytes());
                     } else if !moved {
                         map.dash_open(id);

@@ -2,10 +2,10 @@
 //!
 //! - **The slide** (owner, 2026-11-11, on the Pro, after the first cut's grow-and-fan: "the top console pulldown is stupidly slow and jerky", then "track the finger down from top tho and slide it in so it doesn't need a re-render, just a move and composite, then do the iterate/2 each frame, like we do for the settings page until it snaps in or out of place"). The row's offset `off`, whole pixels: 0 hidden, `slide` open (the display's length, op 56's reply). A finger that lands in the doorway by the camera (op 41: 10) and goes down moves it one to one (owner, 2026-11-11: "the second console row should only show if drug down from the area in the invisible camera circle"); from open a push up brings it back the same way. The display draws the row once and only moves it.
 //! - **The lift.** The row goes open when it was pulled past a third of the way (or, pushed from open, not back past a third), else hidden: each frame the panel showed, what is left to go halves (a right shift), so it lands in a few frames and holds still (`step`). No timer: the steps are the shown frames (owner, 2026-11-08: "we follow shown frames, not composited").
-//! - **Two kinds of circle** (QUICK.md "Quick pages"). A switch acts on a tap (`tap`): radios off and back, sound round its modes, do not disturb, screencap; the permissions circle opens its page on a tap, as a level does. A level (the two rings, brightness and the torch) opens its page on a tap and is set by a drag down (owner, 2026-11-12: "tap on torch brings up the torch config screen, when dragging, once your finger goes below the torch circle it goes from 0% to 100% at the screen midpoint"; and "Same for brightness"). In the doorway a tap opens or shuts the row. Behind the row while it shows (op 41: 12): it shuts.
+//! - **Two kinds of circle** (QUICK.md "Quick pages"). A trial since 2026-12-12 (owner: "what if we changed the behavior of the circles so drag down turned them on/off and tap opened up the pages?", "I say we try it and I'll let you know"; QUICK.md "The trial"): a switch (radios off, sound, do not disturb) is switched by a drag down let go outside the slop (`Flick`, `switch`) and opens its page on a tap, as the permissions circle does; screencap, an action with no state, stays a tap. A level (the two rings, brightness and the torch) opens its page on a tap and is set by a drag down (owner, 2026-11-12: "tap on torch brings up the torch config screen, when dragging, once your finger goes below the torch circle it goes from 0% to 100% at the screen midpoint"; and "Same for brightness"). In the doorway a tap opens or shuts the row. Behind the row while it shows (op 41: 12): it shuts.
 //! - **The drag down from a ring** (`pull_to`): nothing while the finger is still above the circle's bottom edge; once below it, the level is where the finger is, not how far it went: 0 at the circle's bottom edge (the torch off, brightness the dimmest the panel goes) to the whole level at the screen's vertical middle, back down as the finger goes back up, eased into both ends (`level_at`, the ring's own C∞ ease pinned to those two rows). Let go, the level is kept. No page opens from a drag (the span/12 open distance of 2026-11-11 went with this), and no long press anywhere (it would need a timer).
 //! - **Full screen** (owner, 2026-11-11, on the Pro: "helm should be functional but not visible in full screen, whilist console should be gone gone"): the display neither draws the row nor gives it, the doorway or the console any pixel of the hit map, so nothing here starts; turned on by the map (the middle circle, home's swipe), the row shuts at once (`shut`).
-//! - **The console's circles** (main.rs): every pixel of the dash is a circle's zone (the display's, nearest rim). Dragged toward the centre a circle opens its page; tapped still a radio switches and any other circle opens its page. No long press (it went 2026-11-11, with drag-to-centre back). Only the doorway pulls or taps the row open.
+//! - **The console's circles** (main.rs): every pixel of the dash is a circle's zone (the display's, nearest rim). A radio's circle is switched by the same drag down and opens its page on a tap (the trial); USB, the clock and the battery open their page dragged toward the centre or tapped still. No long press (it went 2026-11-11, with drag-to-centre back). Only the doorway pulls or taps the row open.
 
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -33,14 +33,42 @@ pub fn bright_inert() -> bool {
     ferros_sys::pref(ferros_sys::PREF_WHITE) == ferros_sys::WHITE_PAPER
 }
 
-/// Whether quick circle k is a level (the two rings): a tap opens its page, a drag down sets it. Every other circle is a switch: a tap acts, a drag moves the row.
+/// Whether quick circle k is a level (the two rings): a tap opens its page, a drag down sets it.
 pub fn level(k: usize) -> bool {
     k == BRIGHTNESS || k == TORCH
 }
 
-/// A level circle's page, the settings page its tap opens (QUICK.md "Quick pages": a quick circle's page is the settings page that holds what it sets, opened a second way): brightness Appearance, the one page for the look (owner, 2026-11-12: "tap brings you to the more granular screen settings page, which I wanted to combine a few things, brightness, theme, other look related items"); the torch its own (owner, same day: "tap on torch brings up the torch config screen"). The switches have none here: a tap is their action.
+/// Whether quick circle k is a switch (the trial of 2026-12-12): a drag down switches it at the lift, a tap opens its page. Screencap and permissions are neither: a tap acts or opens, a drag moves the row.
+pub fn switch(k: usize) -> bool {
+    k == RADIOS_OFF || k == SOUND || k == DND
+}
+
+/// A drag that is a circle's own and not the row's: down, and more down than across. The one rule for a level's drag and a switch's, on the quick row and the console (main.rs), read once the finger is past the slop.
+pub fn down(dx: i64, dy: i64) -> bool {
+    dy > 0 && dy.abs() > dx.abs()
+}
+
+/// A switch's drag down (the trial of 2026-12-12; the quick row's switches and the console's radios, main.rs): whether it took hold (from then the finger's every move is the switch's, as a level's is), and whether the finger is outside the slop of where it landed now. Let go outside, the switch is switched; brought back inside first, nothing changes. Nothing is switched before the lift.
+#[derive(Clone, Copy, Default)]
+pub struct Flick {
+    pub held: bool,
+    pub out: bool,
+}
+
+impl Flick {
+    /// The finger, (dx, dy) from where it landed, once the touch has moved past the slop.
+    pub fn at(&mut self, dx: i64, dy: i64) {
+        self.held |= down(dx, dy);
+        self.out = self.held && dx * dx + dy * dy > SLOP * SLOP;
+    }
+}
+
+/// A quick circle's page, the settings page its tap opens (QUICK.md "Quick pages": a quick circle's page is the settings page that holds what it sets, opened a second way): brightness Appearance, the one page for the look (owner, 2026-11-12: "tap brings you to the more granular screen settings page, which I wanted to combine a few things, brightness, theme, other look related items"); the torch its own (owner, same day: "tap on torch brings up the torch config screen").
+/// The switches' (the trial of 2026-12-12): radios off Connections, which holds every radio's row; sound the Sound page; do not disturb the Sound page too, which holds its only rows (what plays while it is on), since it has no page or row of its own. Screencap has none: its tap is its action.
 pub fn page(k: usize) -> Option<&'static str> {
     match k {
+        RADIOS_OFF => Some("connections"),
+        SOUND | DND => Some("sound"),
         BRIGHTNESS => Some("appearance"),
         TORCH => Some("torch"),
         PERMISSIONS => Some("permissions"),
@@ -250,8 +278,8 @@ impl Quick {
         }
     }
 
-    /// The finger left a quick circle it held: a ring's drag ends (its level kept in the vault now, once: brightness as preference 3, the torch's as the level its page's on lights it at, preference 42), or a still finger taps (`tap`). Returns the page to open, if the tap opens one.
-    pub fn let_go(&mut self, moved: bool, frame: u32) -> Option<&'static str> {
+    /// The finger left a quick circle it held: a ring's drag ends (its level kept in the vault now, once: brightness as preference 3, the torch's as the level its page's on lights it at, preference 42), a switch's drag down let go outside the slop switches it (`flick`, `switch`), or a still finger taps (`tap`). Returns the page to open, if the tap opens one.
+    pub fn let_go(&mut self, moved: bool, flick: Flick, frame: u32) -> Option<&'static str> {
         let settings = cap(self.grants, S_SETTINGS);
         if self.pull.take().is_some_and(|p| p.below) {
             if self.bright_arc.is_some() {
@@ -267,15 +295,35 @@ impl Quick {
         let pulled = self.bright_arc.take().is_some() | self.torch_arc.take().is_some();
         match (held, moved, pulled) {
             (Some(k), false, false) => self.tap(k, frame),
+            (Some(k), true, false) if flick.out && switch(k) => {
+                self.switch(k);
+                None
+            }
             _ => None,
         }
     }
 
-    /// A tap on quick circle k: a switch acts; a level returns its page to open.
+    /// A tap on quick circle k: its page to open (`page`), or screencap's capture.
+    /// A level's tap opens its page since 2026-11-12, the permissions circle's since 2026-11-26 (over a kist too, main.rs sends it behind), a switch's since the trial of 2026-12-12 (until then its tap switched it).
     fn tap(&mut self, k: usize, frame: u32) -> Option<&'static str> {
+        match k {
+            // A torch that does not answer: nothing (the circle is drawn dimmed, and its page would set nothing).
+            TORCH if torch_now().is_none() => None,
+            SCREENCAP => {
+                // The row shuts first; the display takes the capture once no circle of it is on the screen (op 56's flag), so it is not in the picture.
+                self.capture = true;
+                self.settle_to(0, frame);
+                console(self.grants, b"map: quick: screencap once the row is shut\n");
+                None
+            }
+            _ => page(k),
+        }
+    }
+
+    /// Switch circle k switched by its drag down, at the lift (`Flick`; the trial of 2026-12-12), by the calls its tap made until then, whichever state it is in.
+    fn switch(&mut self, k: usize) {
         let settings = cap(self.grants, S_SETTINGS);
         let mut l = Line::new();
-        let mut opens = None;
         match k {
             RADIOS_OFF => {
                 // Every radio off, the set that was off kept (preference 41); from all off, that set back (all on when it was all of them).
@@ -298,32 +346,16 @@ impl Quick {
                 follow_tell_pref(ferros_sys::PREF_SOUND, next);
                 let _ = write!(l, "map: quick: sound mode {next}\n");
             }
-            // A level's tap opens its page (owner, 2026-11-12: "tap on torch brings up the torch config screen", and of brightness "tap brings you to the more granular screen settings page"): Appearance, the torch its own, whose on lights it at what was set last (preference 42, and the strobe, lit share and timeout it reads for itself; the tap did that until 2026-11-12). A torch that does not answer: nothing (the circle is drawn dimmed, and its page would set nothing).
-            BRIGHTNESS => opens = page(k),
-            TORCH => {
-                if torch_now().is_some() {
-                    opens = page(k);
-                }
-            }
-            // The permissions circle's tap opens the permissions page (owner, 2026-11-26: "a tap on the permissions circle after the pulldown to open the permissions used detail page"), over a kist too (main.rs sends it behind).
-            PERMISSIONS => opens = page(k),
+            // Asked of the identity service, which may refuse it (before its first pull): the circle then does not change.
             DND => {
                 let on = !ferros_sys::dnd::on();
                 dnd_ask(on);
                 let _ = write!(l, "map: quick: do not disturb {}\n", if on { "on" } else { "off" });
             }
-            SCREENCAP => {
-                // The row shuts first; the display takes the capture once no circle of it is on the screen (op 56's flag), so it is not in the picture.
-                self.capture = true;
-                self.settle_to(0, frame);
-                let _ = write!(l, "map: quick: screencap once the row is shut\n");
-            }
-            _ => {}
+            // `switch(k)` names these three alone.
+            _ => return,
         }
-        if !l.as_str().is_empty() {
-            console(self.grants, l.as_str().as_bytes());
-        }
-        opens
+        console(self.grants, l.as_str().as_bytes());
     }
 
     /// Op 56 to the display when anything in it moved: the offset, the torch, the held circle, the rings' shares, and a screencap once the row has landed hidden. The reply says the slide's length, kept for the next drag.

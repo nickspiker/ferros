@@ -4,6 +4,24 @@ Owner, 2026-11-11: "gesture ideas, would be nice to have the torch, brightness a
 
 Built 2026-11-11 (branch `quick-settings`), not yet run on a device.
 
+## The trial: a drag down switches, a tap opens the page (2026-12-12)
+
+A trial, built 2026-12-12 in the map alone and not run on a device; where the sections below say a tap switches a radio, sound or do not disturb, or that a radio's page opens by a drag toward the centre, this section is what is built.
+
+Owner, 2026-12-12: "what if we changed the behavior of the circles so drag down turned them on/off and tap opened up the pages?" Told the torch and brightness circles already set their value by a drag: "Torch... drag sets the value so those have to stay?", then "Well, I say we try it and I'll let you know". Told the display cannot draw a switch part of the way between off and on without a change to it: "That's fine. snap at lift is the intent."
+
+- **The switch circles**: the console's five radios (cellular, WiFi, Bluetooth, NFC, GPS) and the quick row's radios off, sound and do not disturb.
+- **A drag down switches it**, whichever state it is in (on goes off, off goes on; sound steps to its next mode, sound, vibrate, silent, round again). Nothing changes while the finger is down: the switch is made at the lift, by the calls the tap made until now (preference 15's bit; radios off with the set it remembers, preference 41; preference 39; do not disturb asked of the identity service, which may refuse it).
+- **Taken back before the lift**: a finger brought back inside the slop of where it landed (`SLOP`) and lifted there changes nothing.
+- **What makes a drag the circle's own** is the level circles' test, the one rule for both (map quick.rs `down`): once the touch is past the slop, down and more down than across. From then the finger is the switch's whichever way it goes, as a level's is, and where it is at the lift decides (`Flick`).
+- **Only down.** The top row has no room above it. Up from a quick switch moves the row as before (pushed back past a third, it shuts); a drag down on one no longer moves the row. On a radio's circle a drag that never goes down does nothing.
+- **A tap opens its page**, and switches nothing: a radio its own page (as the drag toward the centre opened until now), radios off Connections, sound the Sound page, do not disturb the Sound page too (it has no page or row of its own; the Sound page holds what plays while it is on). A radio's page opens over a kist, the kist sent behind first (`dash_open`); a quick switch's page opens only with the map on the glass, as a level's does (open question 4 below).
+- **The drag toward the centre** is gone from the radios' circles (on the top row it is mostly a drag down). USB, the clock and the battery keep it, and their tap.
+- **Unchanged**: brightness and the torch (a drag down is the level, a tap the page), screencap (an action with no state: a tap), permissions (a tap opens its page), the doorway.
+- **What the circle shows**: a quick switch is lit under the finger as before and takes its new look at the lift; a radio's circle shows nothing until the lift. No position between off and on is drawn (the owner's word above).
+- **No undo**: the deck's undo keeps the circles' places and the camera, never a setting, a level's included, and this trial adds none.
+- **To take it back**: revert the one commit (the map's main.rs and quick.rs, and this section); only the map is stored on a device either way.
+
 ## The doorway
 
 - NFC is down the right side on both boards now (display `corner_layout`), so the top row is clock, battery, GPS on the left and cellular, WiFi, Bluetooth on the right, and the spot by the camera is open on both.
