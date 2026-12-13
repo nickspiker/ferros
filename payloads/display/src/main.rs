@@ -9219,6 +9219,8 @@ static mut CUR_DMG: draw::Rect = draw::Rect::EMPTY;
 /// What the GPU composes of a scene's circle (its buffer or its puck's square, and its glow), as the last whole scene left it: the pixels it reaches, and what it was (`DeckStamp`). A circle whose stamp stands shows the same pixels, and the scene owes none of them; one that changed owes where it was and where it is (owner, 2026-12-13: "Your call on the compose only. bench and test always."). `DECK_SEEN_OK`: the list is of the frame on the glass.
 static mut DECK_SEEN: [(draw::Rect, DeckStamp); 256] = [(draw::Rect::EMPTY, DECK_NONE); 256];
 static mut DECK_SEEN_OK: bool = false;
+/// The scene under way's list, set against `DECK_SEEN` at its end and then copied over it. A static and not the scene's own variable: the list is some 20 KiB, and on the render thread's stack it left too little under it for the lettering (the Pro, 2026-12-13, eff01928: swash's outline scaler's first touch of its frame faulted on the first drag, four starts running).
+static mut DECK_NOW: [(draw::Rect, DeckStamp); 256] = [(draw::Rect::EMPTY, DECK_NONE); 256];
 /// Who composes the circle (0 the canvas or no one, 1 its own buffer, 2 its puck's square) and that one's count of changes (sized.rs `serial`, puck.rs `serial`), and its glow as the scene tells it (centre, radius, colour, peak, reach divisor, multiply).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DeckStamp {
@@ -11279,7 +11281,11 @@ fn server(grants: u64) -> ! {
                         let mut nglow = 0usize;
                         // A whole scene whose circles and glows the GPU composes owes only the ones that changed (`DECK_SEEN`): each one's reach and stamp here as the loop goes, set against the last scene's after it. `glow_kept[n]`: glow n is told there and its box is not owed by the glows' loop.
                         let track = free && clip_k.is_none() && shift.is_none() && pre == 0;
-                        let mut seen = [(draw::Rect::EMPTY, DECK_NONE); 256];
+                        // SAFETY: the render thread's alone, as every static of the scene's.
+                        let seen = unsafe { &mut *(&raw mut DECK_NOW) };
+                        if track {
+                            seen.fill((draw::Rect::EMPTY, DECK_NONE));
+                        }
                         let mut glow_kept = [false; 256];
                         // The theme (ferros_sys::theme, device preference 5): every colour the scene chooses.
                         let th = ferros_sys::theme::current();
@@ -11446,7 +11452,7 @@ fn server(grants: u64) -> ! {
                                         CUR_DMG = CUR_DMG.union(DECK_SEEN[i].0).union(seen[i].0);
                                     }
                                 }
-                                DECK_SEEN = seen;
+                                DECK_SEEN = *seen;
                                 DECK_SEEN_OK = true;
                             } else if !free && clip_k.is_none() && pre == 0 && DECK_SEEN_OK {
                                 // The GPU's circles went off: this scene drew every circle into the canvas and owed each where it is; where the GPU's were is owed too, and the list is of no frame.
