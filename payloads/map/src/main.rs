@@ -49,6 +49,8 @@ mod sheet;
 mod undo;
 // The undo's steps, with no map in them (the host tests them, tools/deck-fit).
 mod steps;
+/// Fingers and the content they move (docs/SHELL.md "Fingers and the content"): the reference taken again at every finger landed or lifted, the speed at a lift in shown frames, the deck's fit over every finger; pure, tools/deck-fit tests it on the host.
+mod gesture;
 // The Device page (owner, 2026-12-09; docs/DEVICE-PAGE.md): the RAM as a picture and who holds it, from the kernel's census.
 mod device;
 
@@ -1195,6 +1197,91 @@ struct Cam {
     c: i64,
     s: i64,
 }
+/// What the open settings were when the fingers' reference was taken (gesture.rs `Hold`): the centroid's travel so far this touch, the strip's offset, the content row under the centroid and the centroid's own row on the glass, and the UI scale (64ths of an octave).
+#[derive(Clone, Copy)]
+struct Grip {
+    drift: (f64, f64),
+    dx: i64,
+    row: f64,
+    y: f64,
+    scale: f32,
+}
+
+/// The open settings as what the fingers move (gesture.rs `Content`; docs/SHELL.md "Fingers and the content").
+/// One finger: the strip or the scroll by its travel, a pixel a pixel, or a slider's knob under it.
+/// Two or more: the same by their centroid's travel, and the UI scale by their spread (owner, 2026-11-05: "makes it so you can easily scale any app any time"), the row under the centroid kept under it as the page grows.
+impl gesture::Content for Map {
+    fn anchor(&mut self, at: &gesture::Pose) {
+        let (_, top, _) = self.bands();
+        self.grip = Grip { drift: self.drift, dx: self.page_dx, row: gesture::row_under(self.vscroll() as f64, top as f64, at.y), y: at.y, scale: self.scale_live.unwrap_or(ferros_sys::ui_scale() as f32) };
+    }
+    fn follow(&mut self, m: &gesture::Move) -> bool {
+        self.drift = (self.grip.drift.0 + m.dx, self.grip.drift.1 + m.dy);
+        // Inside the slop nothing follows, and the reference goes with the fingers: the page starts from where they are when one leaves the slop, with no step of the slop's width (until 2026-12-12 the page was set from the landing, 24 pixels at once as the finger crossed).
+        if !self.dragging {
+            return true;
+        }
+        if self.swipe == 0 {
+            // Locked across or up and down by the centroid's first travel past the slop since the touch began: one finger's own travel from its landing, as before; a pinch whose centroid stays put locks neither.
+            let (dx, dy) = self.drift;
+            if dx * dx + dy * dy > (SLOP * SLOP) as f64 {
+                self.swipe = if dx.abs() >= dy.abs() { 1 } else { 2 };
+                // Across, from a slider: the drag is the slider's (3), not the strip's; up and down still scrolls the page.
+                if self.swipe == 1 && m.n == 1 && matches!(self.row_at(self.land.0, self.land.1), Some(Choice::Scale | Choice::Typed(_) | Choice::TestLevel | Choice::BuzzWave | Choice::ChargeCap | Choice::ClassLevel(_) | Choice::KistLevel(_))) {
+                    self.swipe = 3;
+                }
+                return true;
+            }
+        }
+        if self.swipe == 3 {
+            // The slider held since the lock (a scale change lays the page out again, and its row may move from under where the finger landed): its knob under the one finger; more fingers leave it where it is.
+            if m.n == 1 {
+                if let Some(what) = self.slide.map(|s| s.0).or(self.row_at(self.land.0, self.land.1)) {
+                    self.slide_to(what, libm::round(m.x) as i64);
+                }
+            }
+            return false;
+        }
+        let mut short = false;
+        if m.n >= 2 {
+            // The UI scale follows the spread, 64ths of an octave by log₂ of how far the fingers have opened since the reference, shown live and kept when they lift.
+            let want = self.grip.scale + 64. * libm::log2f(m.ratio as f32);
+            // WHY the bounds: the preference's own range, half to twice (the kernel refuses anything past it; SCALE_REACH).
+            let s = want.clamp(-64., 64.);
+            short |= s != want;
+            self.scale_live = Some(s);
+        }
+        if self.swipe == 1 {
+            self.page_dx = self.grip.dx + libm::round(m.dx) as i64;
+            while self.page_dx > self.w / 2 {
+                self.page = self.wrap(self.page as isize - 1);
+                self.page_dx -= self.w;
+                self.grip.dx -= self.w;
+                self.scroll = 0;
+            }
+            while self.page_dx < -self.w / 2 {
+                self.page = self.wrap(self.page as isize + 1);
+                self.page_dx += self.w;
+                self.grip.dx += self.w;
+                self.scroll = 0;
+            }
+        } else if self.swipe == 2 || m.n >= 2 {
+            // Up and down: the content row that was under the centroid at the reference is under it now, grown by the scale's change since (none with one finger: the scroll is the finger's travel exactly).
+            // A pinch that has locked no way keeps that row where the centroid was.
+            let (_, top, _) = self.bands();
+            let grown = libm::exp2(((self.scale_live.unwrap_or(ferros_sys::ui_scale() as f32) - self.grip.scale) / 64.) as f64);
+            let y = if self.swipe == 2 { m.y } else { self.grip.y };
+            let want = libm::round(gesture::scroll_for(self.grip.row, grown, top as f64, y)) as i64;
+            // WHY the bounds: a page scrolls only as far as it is longer than its band; past either end there is nothing to show.
+            let v = want.clamp(0, self.vscroll_max());
+            // Stopped at an end, the reference is taken again there, so a turn back moves the page at once (until 2026-12-12 the finger first had to come back all the way it had gone past the end).
+            short |= v != want;
+            self.set_vscroll(v);
+        }
+        short
+    }
+}
+
 /// The zoom's one fixed point: on release the world is rescaled so the camera's zoom is exactly this (one world unit = one pixel) and every position and radius absorbs the factor — the integers never walk toward an extreme (owner, 2026-10-23: "rescale upon release so we never accidentally hit infinities"). The limits are all relative (`Map::zoom_limits`, `Map::radius_limits`).
 const Z_ONE: i64 = 1 << 16;
 /// The circles together may not shrink below this fraction of the screen's area (1/256), nor the smallest circle grow past the screen; the largest and smallest circle may not differ by more than this in area (256×: 16× in radius).
@@ -2112,9 +2199,11 @@ struct Map {
     scroll: i64,
     fling: f64,
     fling_res: f64,
-    /// The plane under one finger: the last three frames' movements on the panel, whether this touch panned it, and its fling once the finger lifts: (direction x, direction y, speed in pixels a frame, the sub-pixel left over x, y).
-    pans: [(i64, i64); 3],
+    /// The plane under the fingers: whether this touch moved it, and its fling once the last finger lifts: (direction x, direction y, speed in pixels a frame, the sub-pixel left over x, y), at the speed the plane had under them (`speed`).
     panned: bool,
+    /// How fast the content went under the fingers over the loop's last passes, in pixels a shown frame (gesture.rs `Speed`): the plane's travel on the deck, the fingers' centroid's on the open settings.
+    /// Until 2026-12-12 the largest of the last three passes' movements, taken as pixels a frame: a pass that took several frames to draw flung the content that many times faster than the finger had gone (owner: "Should always track the release, not jump when you raise a finger.").
+    speed: gesture::Speed,
     pan: Option<(f64, f64, f64, f64, f64)>,
     /// Each page's content height as last laid out, for how far it scrolls.
     page_h: [i64; PAGES.len()],
@@ -2122,12 +2211,18 @@ struct Map {
     log: Vec<u8>,
     /// Whether the Log page follows the console's end: opened at it; a scroll that leaves the end stops the following, one back to the end starts it again.
     log_follow: bool,
-    /// The drag on the settings: which way it is locked (0 not yet, 1 across, 2 up and down), where the strip and the scroll stood at the touch, and the last three frames' movements up and down.
+    /// The drag on the settings: which way it is locked (0 not yet, 1 across, 2 up and down, 3 a slider's), decided once the fingers' centroid has gone past the slop since the touch began.
     swipe: u8,
-    drag_base: (i64, i64),
-    dys: [i64; 3],
-    /// Across: the last three frames' movements, and the strip's spring to its page once the finger lifts: (offset at the start, speed at the start in pixels a frame in `page_dx`'s sense, frames gone); None at rest or under a finger.
-    dxs: [i64; 3],
+    /// The fingers on the open settings (gesture.rs; docs/SHELL.md "Fingers and the content"): the reference the page is measured against, taken again whenever a finger lands or lifts, and what the page was when it was taken (`Grip`).
+    hold: gesture::Hold,
+    grip: Grip,
+    /// How far the fingers' centroid has gone since the touch began, a finger's landing or lift adding nothing: what the lock is decided by, and what the speed at the lift is taken from.
+    drift: (f64, f64),
+    /// Whether a finger of this touch has gone past the slop (the loop's `moved`): until then the page follows nothing.
+    dragging: bool,
+    /// Where the touch's first finger landed: the slider a drag across began on.
+    land: (i64, i64),
+    /// Across: the strip's spring to its page once the finger lifts: (offset at the start, speed at the start in pixels a frame in `page_dx`'s sense, frames gone); None at rest or under a finger.
     spring: Option<(f64, f64, i32, f64)>,
     /// Moving after the finger lifted, and the display's frame count the motion last stepped to (None: the first step is one frame).
     settling: bool,
@@ -2186,8 +2281,7 @@ struct Map {
     fleet_bind_asked: bool,
     /// The page's Add tapped: what of the page is on the glass told to fgtw again even when it is what was told last (fgtw may have closed the flow itself: started again, or refused it for want of the fleet key).
     fleet_retell: bool,
-    /// A pinch on the open page: the spread it began at (sixteenths of a pixel) and the scale then; and the scale it is at now, shown live and kept as the preference when the fingers lift (64ths of an octave).
-    pinch: Option<(i64, f32)>,
+    /// A pinch on the open page: the scale it is at now, shown live and kept as the preference when the fingers lift (64ths of an octave); the scale and the spread it is measured from are the reference's (`grip`).
     scale_live: Option<f32>,
     /// The controls under a finger (COMPOSITOR.md "Controls"): the row a finger is down on, which a button shows held until the finger lifts or moves; a slider dragged and the knob's place on it now (0 to 1); and a slider's knob let go off its value's place (a brightness between stops, a scale between 64ths), on a spring to it: (the slider, the offset in pixels and the speed it started at, frames gone).
     pressed: Option<Choice>,
@@ -7178,46 +7272,16 @@ impl Map {
         self.rows.push((x0, x1, top, bottom, what));
     }
 
-    /// A finger dragging on the open settings, at `cur` having been at `prev` last frame and touched down at `start`: locked across or up and down by its first movement past the slop. Across, the strip follows it, the page changing as the strip passes half a screen; up and down, the page scrolls with it, its last three frames' movements kept for the fling.
-    fn drag_settings(&mut self, start: (bool, i64, i64), prev: (bool, i64, i64), cur: (bool, i64, i64)) {
-        let (dx, dy) = (cur.1 - start.1, cur.2 - start.2);
-        if self.swipe == 0 {
-            self.swipe = if dx.abs() >= dy.abs() { 1 } else { 2 };
-            // Across, from a slider: the drag is the slider's (3), not the strip's; up and down still scrolls the page.
-            if self.swipe == 1 && matches!(self.row_at(start.1, start.2), Some(Choice::Scale | Choice::Typed(_) | Choice::TestLevel | Choice::BuzzWave | Choice::ChargeCap | Choice::ClassLevel(_) | Choice::KistLevel(_))) {
-                self.swipe = 3;
-            }
-        }
-        if self.swipe == 3 {
-            // The slider held since the lock (a scale change lays the page out again, and its row may move from under where the finger landed).
-            if let Some(what) = self.slide.map(|s| s.0).or(self.row_at(start.1, start.2)) {
-                self.slide_to(what, cur.1);
-            }
-            return;
-        }
-        if self.swipe == 1 {
-            let moved = if prev.0 { cur.1 - prev.1 } else { 0 };
-            self.dxs = [self.dxs[1], self.dxs[2], moved];
-            self.page_dx = self.drag_base.0 + dx;
-            while self.page_dx > self.w / 2 {
-                self.page = self.wrap(self.page as isize - 1);
-                self.page_dx -= self.w;
-                self.drag_base.0 -= self.w;
-                self.scroll = 0;
-            }
-            while self.page_dx < -self.w / 2 {
-                self.page = self.wrap(self.page as isize + 1);
-                self.page_dx += self.w;
-                self.drag_base.0 += self.w;
-                self.scroll = 0;
-            }
-        } else {
-            // WHY the bounds: a page scrolls only as far as it is longer than its band; past either end there is nothing to show.
-            let v = (self.drag_base.1 - dy).clamp(0, self.vscroll_max());
-            self.set_vscroll(v);
-            let moved = if prev.0 { cur.2 - prev.2 } else { 0 };
-            self.dys = [self.dys[1], self.dys[2], moved];
-        }
+    /// One pass of the fingers on the open settings (docs/SHELL.md "Fingers and the content"; owner, 2026-12-12: "Should always track the release, not jump when you raise a finger."), every pass from the landing on: the fingers of `set` at `cur`, at `prev` the pass before, `moved` once one has gone past the slop, and `span` the shown frames since the pass before.
+    /// The page follows the fingers from a reference taken again whenever one lands or lifts (gesture.rs `Hold::pass`, the page as `Content` below), so a finger landing or lifting moves nothing; the centroid's travel this pass is kept for the speed at the lift.
+    /// Until 2026-12-12 the page was set from one finger's travel since that finger landed, with one finger down only: a second finger lifted left the page measured from where the other had landed, a step of all that finger had moved meanwhile.
+    fn page_fingers(&mut self, prev: &[gesture::Spot; gesture::SLOTS], cur: &[gesture::Spot; gesture::SLOTS], set: u16, moved: bool, span: u32) {
+        self.dragging = moved;
+        let was = self.drift;
+        let mut hold = self.hold;
+        hold.pass(self, prev, cur, set);
+        self.hold = hold;
+        self.speed.push(self.drift.0 - was.0, self.drift.1 - was.1, span);
     }
 
     /// One frame of the strip on its way to its page (`page_dx` to 0; `release_settings` picked the page). The page is a detent and the strip a mass on a critically damped spring to it (`spring`; owner, 2026-11-06: "it's clunky ... just needs some ease"), from the offset and the speed it started with, t in display frames. One curve for every case and smooth in every derivative: it leaves at the finger's speed (from rest, easing in), slides into the page with every derivative going to 0, and momentum heading away coasts out and comes back on the same curve; a flick that would pass the page swings past it once, a little, as a detent does. ω is the halving's rate, ln 2 a frame. Computed from the closed form at each frame count, so a missed frame skips a sample, never the motion. A strip left off its page with no spring (a title tapped, a snap caught and let go) starts one from rest.
@@ -7239,30 +7303,27 @@ impl Map {
         }
     }
 
-    /// The finger lifted from a drag on the settings. Up and down, the fling is the largest of the last three frames' movements, the page going on the way the finger last went (owner, 2026-11-05: "maintain the max of the last three distance of finger movements vertically and always subtract one pixel per frame").
-    /// Across, the same momentum decides the page (owner, 2026-11-06: a quick swipe from 0 to 49 % must roll on to the next page; "strict first principles physics"). Losing a pixel a frame, speed v goes v + (v − 1) + … + 1 = v(v + 1)/2 pixels before it rests; the page is the one nearest that resting point, as many pages on as the fling reaches. `page` moves there now and `page_dx` becomes the strip's offset from it; the spring (`step_strip`) takes it there, starting at the finger's speed.
+    /// The last finger lifted from a drag on the settings. Up and down, the page goes on at the speed it had under the fingers (`speed`: their travel over the loop's last passes, a shown frame; until 2026-12-12 the largest of the last three passes' movements, owner, 2026-11-05, taken as a frame's whatever the pass took), losing a pixel a frame.
+    /// Across, the same momentum decides the page (owner, 2026-11-06: a quick swipe from 0 to 49 % must roll on to the next page; "strict first principles physics"). Losing a pixel a frame, speed v goes v + (v − 1) + … + 1 = v(v + 1)/2 pixels before it rests, v in the frames the motions were tuned in (`frame`; until 2026-12-12 in panel frames, a quarter of the reach on a 120 Hz panel); the page is the one nearest that resting point. `page` moves there now and `page_dx` becomes the strip's offset from it; the spring (`step_strip`) takes it there, starting at the fingers' speed.
     fn release_settings(&mut self) {
+        let (vx, vy) = self.speed.get();
         if self.swipe == 1 {
-            let m = self.dxs.iter().map(|d| d.abs()).max().unwrap_or(0);
-            let last = self.dxs.iter().rev().find(|&&d| d != 0).copied().unwrap_or(0);
-            let vx = last.signum() * m;
-            let rest = self.page_dx + vx.signum() * m * (m + 1) / 2;
+            let m = vx.abs() / frame();
+            let rest = self.page_dx as f64 + libm::copysign(m * (m + 1.) / 2., vx);
             // The page nearest the resting point, k pages back (positive `page_dx` brings the page before in), and never more than one: left, right or this one (owner, 2026-11-08: "clamp it to one page, no doubles, otherwise it starts to get weird"; a hard fling reached several).
-            let k = ((rest + rest.signum() * self.w / 2) / self.w).signum();
+            let k = if rest.abs() >= (self.w / 2) as f64 { libm::copysign(1., rest) as i64 } else { 0 };
             if k != 0 {
                 self.page = self.wrap(self.page as isize - k as isize);
                 self.page_dx -= k * self.w;
                 self.scroll = 0;
             }
             // The spring's rate: the halving's, or, when the strip is already heading for its page faster than that rate would bring it (v0 toward the page above w·|x0|), the rate at which it arrives exactly at the finger's speed: x(t) = (x0 + (v0 + w·x0)·t)·e^(−w·t) crosses the page only where v0 + w·x0 has the opposite sign to x0, so w = −v0/x0 makes the approach a plain decay, never past the page, its speed at release the finger's (owner, 2026-11-08: "it could overshoot when you combine the two and settle").
-            let (x0, v0) = (self.page_dx as f64, vx as f64);
+            let (x0, v0) = (self.page_dx as f64, vx);
             let w = if x0 * v0 < 0. { (SPRING * frame()).max(-v0 / x0) } else { SPRING * frame() };
-            self.spring = if self.page_dx != 0 || vx != 0 { Some((x0, v0, 0, w)) } else { None };
+            self.spring = if self.page_dx != 0 || vx != 0. { Some((x0, v0, 0, w)) } else { None };
         }
         if self.swipe == 2 {
-            let m = self.dys.iter().map(|d| d.abs()).max().unwrap_or(0);
-            let last = self.dys.iter().rev().find(|&&d| d != 0).copied().unwrap_or(0);
-            self.fling = -(last.signum() * m) as f64;
+            self.fling = -vy;
         }
         if self.swipe == 3 {
             self.slide_done();
@@ -8551,12 +8612,6 @@ fn say_base(grants: u64, code: u8) {
     console(grants, out.as_str().as_bytes());
 }
 
-/// The distance between two panel points in sixteenths of a pixel, for the pinch.
-fn dist16(a: (i64, i64), b: (i64, i64)) -> i64 {
-    let (dx, dy) = (a.0 - b.0, a.1 - b.1);
-    isqrt((dx * dx + dy * dy) << 8)
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     // The circles' labels are `&'static str`, absolute addresses fixed at link time; linked position-independent, they are relocations this applies before anything reads them. Without it the first label read faulted at its link-time address, G#D9B (2026-10-21).
@@ -8608,16 +8663,18 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         scroll: 0,
         fling: 0.,
         fling_res: 0.,
-        pans: [(0, 0); 3],
         panned: false,
+        speed: gesture::Speed::new(),
         pan: None,
         page_h: [0; PAGES.len()],
         log: Vec::new(),
         log_follow: true,
         swipe: 0,
-        drag_base: (0, 0),
-        dys: [0; 3],
-        dxs: [0; 3],
+        hold: gesture::Hold::new(),
+        grip: Grip { drift: (0., 0.), dx: 0, row: 0., y: 0., scale: 0. },
+        drift: (0., 0.),
+        dragging: false,
+        land: (0, 0),
         spring: None,
         settling: false,
         frame_seen: None,
@@ -8649,7 +8706,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
         fleet_hold: true,
         fleet_bind_asked: false,
         fleet_retell: false,
-        pinch: None,
         scale_live: None,
         pressed: None,
         slide: None,
@@ -8948,6 +9004,10 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     let mut grab_n = 0usize;
     // A one-finger drag on the centred puck is the puck's own (display op 90; owner, 2026-11-28: "a drag is the puck's own only while it is centred, else it moves the puck as before"): its circle and the last point sent, from the drag's start to its lift.
     let mut puck_drag: Option<(usize, i64, i64)> = None;
+    // The shown frames between the pass before's touch read and this pass's (the frame wait's count either side of that pass), and whether the pass before ended in a frame wait at all: what a pass's finger travel is divided by for the speed at a lift (gesture.rs `Speed`).
+    // One when it is not known (the pass before rested or went another way round the loop).
+    let mut span = 1u32;
+    let mut counted = false;
     let mut last_app_check = 0u64;
     // The bells as the pages were last drawn with them (BELLS), the radios' switches (preference 15) likewise, and the second the clock or About last drew (`tick`).
     let mut bells_seen = [0u64; ferros_sys::BELL_FACTS as usize + 1];
@@ -9101,6 +9161,8 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
     loop {
         // The process watchdog's pet, once a pass (ferros_sys::pet; measuring, `diag pets`).
         ferros_sys::pet();
+        let span_now = core::mem::replace(&mut span, 1);
+        let counted_now = core::mem::replace(&mut counted, false);
         // A preference changed (here or from the bridge): redraw in it.
         let b = ferros_sys::device_base();
         if b != base {
@@ -9658,12 +9720,13 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             puck_drag = None;
             // A finger on the open settings catches the strip and the page where they are: the motion stops under it.
             map.swipe = 0;
-            map.drag_base = (map.page_dx, map.vscroll());
-            map.dys = [0; 3];
-            map.dxs = [0; 3];
+            map.hold = gesture::Hold::new();
+            map.drift = (0., 0.);
+            map.dragging = false;
+            map.land = (cur[ids[0]].1, cur[ids[0]].2);
+            map.speed = gesture::Speed::new();
             map.spring = None;
             map.fling = 0.;
-            map.pans = [(0, 0); 3];
             map.panned = false;
             map.pan = None;
             // A travel with no flight (an undo of circles moved, the camera where it was) is paused the same way and goes on at the lift: until 2026-12-10 only a flight kept the settle, so a finger landing on such a travel, Back's own next tap among them, left the circles standing part of the way and the travel held until some other motion stepped it.
@@ -9976,20 +10039,19 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                 map.settling = true;
                 map.frame_seen = Some(frame_count);
             }
-            // The plane panned by one finger lifted: it goes on the way the finger last went, at the largest of its last three frames' movements, as a page's scroll does (owner, 2026-11-06). A finger that had stopped before lifting leaves no fling.
+            // The plane moved by the fingers and let go: it goes on the way it was going, at the speed it had under them over the loop's last passes, in pixels a shown frame (`speed`), as a page's scroll does (owner, 2026-11-06; 2026-12-12: "Should always track the release, not jump when you raise a finger."). Fingers that had stopped before lifting leave no fling.
+            // Until 2026-12-12 the largest of one finger's last three passes' movements, taken as a frame's: a pass that took several frames flung the plane that many times faster than the finger had gone, and movements kept from before a second finger landed flung it after a pinch that had ended still.
             if map.view == View::Map && map.panned && map.target.is_none() {
-                let len = |p: (i64, i64)| libm::sqrt((p.0 * p.0 + p.1 * p.1) as f64);
-                let m = map.pans.iter().map(|&p| len(p)).fold(0., f64::max);
-                if let Some(&last) = map.pans.iter().rev().find(|p| **p != (0, 0)) {
-                    let l = len(last);
-                    map.pan = Some((last.0 as f64 / l, last.1 as f64 / l, m, 0., 0.));
+                let (vx, vy) = map.speed.get();
+                let m = libm::sqrt(vx * vx + vy * vy);
+                if m != 0. {
+                    map.pan = Some((vx / m, vy / m, m, 0., 0.));
                     map.settling = true;
                     map.frame_seen = Some(frame_count);
                 }
             }
             // A pinch on the open page lifted: its scale is the device's from now (preference 14, kept in the vault by the kernel), once, not every frame of the pinch. The scale slider's drag ends the same way.
             map.pressed = None;
-            map.pinch = None;
             if let Some(s) = map.scale_live.take() {
                 ferros_sys::set_pref(cap(grants, S_SETTINGS), ferros_sys::PREF_SCALE, libm::roundf(s) as i8 as u8);
                 follow_tell_pref(ferros_sys::PREF_SCALE, libm::roundf(s) as i8 as u8);
@@ -10051,49 +10113,53 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             }
             continue;
         }
-        // Drags and pinches, once the fingers have moved past the slop: the contacts present both now and last frame are the ones that moved.
-        // One finger on the open settings: across goes round the pages, up and down scrolls the page (owner, 2026-11-05); two fingers still leave for the plane.
-        if moved && held == 1 && matches!(map.view, View::Open(_)) {
-            let id = ids[0];
-            map.drag_settings(start[id], prev[id], cur[id]);
-            map.draw();
-            synth_draws += 1;
-        } else if moved && held == 2 && matches!(map.view, View::Open(_)) {
-            // Two fingers on the open page: the UI scale follows their spread, 64ths of an octave by log₂ of how far they have opened since they began (owner, 2026-11-05: "makes it so you can easily scale any app any time"), shown live and kept when they lift.
-            let (a, b) = (ids[0], ids[1]);
-            // WHY the floor of 1: two fingers on one spot have no spread, and log₂ of 0 (or a ratio over 0) is infinite.
-            let d = dist16((cur[a].1, cur[a].2), (cur[b].1, cur[b].2)).max(1);
-            let (d0, s0) = *map.pinch.get_or_insert((d, map.scale_live.unwrap_or(ferros_sys::ui_scale() as f32)));
-            // WHY the bounds: the preference's own range, half to twice (the kernel refuses anything past it; SCALE_REACH).
-            map.scale_live = Some((s0 + 64. * libm::log2f(d as f32 / d0 as f32)).clamp(-64., 64.));
-            map.draw();
+        // The fingers on the open settings (docs/SHELL.md "Fingers and the content"): one finger across goes round the pages, up and down scrolls the page (owner, 2026-11-05); two or more do the same by their centroid and set the UI scale by their spread (owner, 2026-11-05: "makes it so you can easily scale any app any time"), shown live and kept when they lift.
+        // Every pass from the landing, so the reference the page is measured from is taken again at each finger landed or lifted and the page never steps (owner, 2026-12-12: "Should always track the release, not jump when you raise a finger."); drawn once a finger has left the slop.
+        // Until 2026-12-12 one finger scrolled, two set the scale, and three or more left the page for the plane.
+        if held >= 1 && matches!(map.view, View::Open(_)) {
+            map.page_fingers(&prev, &cur, fingers, moved, span_now);
+            if moved {
+                map.draw();
+                synth_draws += 1;
+            }
         } else if moved {
-            let mut both = [0usize; 2];
+            // Drags and pinches on the plane, once the fingers have moved past the slop: the contacts present both now and last pass are the ones that moved, every one of them (until 2026-12-12 the first two by slot, a third finger's travel dropped).
+            let mut both = [0usize; gesture::SLOTS];
             let mut nb = 0usize;
             for &id in ids[..held].iter() {
-                if prev[id].0 && nb < 2 {
+                // WHY the count's bound: `both` holds a contact a slot, and a report that named one slot twice would run past it.
+                // PROOF: the touch server's INJECT takes records from the host in development builds, in any order; indexing past the array would panic the map.
+                if prev[id].0 && nb < gesture::SLOTS {
                     both[nb] = id;
                     nb += 1;
                 }
             }
             let before = map.cam;
             let mut scene_moved = false;
+            // The plane's travel on the glass this pass, for its speed at the lift.
+            let mut went = (0i64, 0i64);
             let regrab = nb != grab_n && nb > 0;
             if regrab {
+                // More fingers than before: what they hold is decided again, one finger the circle it started on, several the circle all of them are inside.
+                // Fewer: what the fingers held stays held, the plane or the circle (until 2026-12-12 the one left took whatever circle now stood where it had first landed, however far the plane had gone since).
+                let fewer = nb < grab_n;
                 grab_n = nb;
-                grab = if nb == 1 {
-                    map.grasp(start[both[0]].1, start[both[0]].2)
-                } else {
-                    let (ga, gb) = (map.grasp(prev[both[0]].1, prev[both[0]].2), map.grasp(prev[both[1]].1, prev[both[1]].2));
-                    if ga == gb { ga } else { None }
-                };
-                // A puck's drag ends when the fingers change (a second finger is the deck's two-finger move of the circle, as on every circle); one finger from the centred puck starts one, at the point it landed, so the turn made inside the slop is the puck's too.
+                if !fewer {
+                    grab = if nb == 1 {
+                        map.grasp(start[both[0]].1, start[both[0]].2)
+                    } else {
+                        let first = map.grasp(prev[both[0]].1, prev[both[0]].2);
+                        if both[1..nb].iter().all(|&id| map.grasp(prev[id].1, prev[id].2) == first) { first } else { None }
+                    };
+                }
+                // A puck's drag ends when the fingers change (a second finger is the deck's two-finger move of the circle, as on every circle); one finger from the centred puck starts one, at the point it landed, so the turn made inside the slop is the puck's too, or, left from several, at the point it was last pass.
                 if let Some((i, x, y)) = puck_drag.take() {
                     map.puck_drag(i, x, y, PUCK_DRAG_UP);
                 }
                 if nb == 1 {
                     if let Some(i) = grab.filter(|&i| map.drags_puck(i)) {
-                        let (x, y) = (start[both[0]].1, start[both[0]].2);
+                        let from = if fewer { prev[both[0]] } else { start[both[0]] };
+                        let (x, y) = (from.1, from.2);
                         map.puck_drag(i, x, y, PUCK_DRAG_DOWN);
                         puck_drag = Some((i, x, y));
                     }
@@ -10144,21 +10210,28 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     // The target under the finger lit, by the rule they are drawn with.
                     map.drop_over(cur[id].1, cur[id].2);
                 } else {
-                    // One finger from the air: the plane follows it, its last three frames' movements kept for the fling.
+                    // One finger from the air: the plane follows it, its travel kept for the fling.
                     map.cam.x -= dx;
                     map.cam.y -= dy;
                     map.keep_on_screen();
-                    map.pans = [map.pans[1], map.pans[2], (cur[id].1 - prev[id].1, cur[id].2 - prev[id].2)];
+                    went = (cur[id].1 - prev[id].1, cur[id].2 - prev[id].2);
                     map.panned = true;
                     // The camera taken elsewhere by hand: Deck no longer goes back to a view before a centred puck.
                     map.puck_view = None;
                 }
-            } else if nb == 2 {
-                let (a, b) = (both[0], both[1]);
-                let (pa, pb, ca, cb) = ((prev[a].1, prev[a].2), (prev[b].1, prev[b].2), (cur[a].1, cur[a].2), (cur[b].1, cur[b].2));
-                let (d0, d1) = (dist16(pa, pb), dist16(ca, cb));
-                let (m0x, m0y) = ((pa.0 + pb.0) / 2, (pa.1 + pb.1) / 2);
-                let (m1x, m1y) = ((ca.0 + cb.0) / 2, (ca.1 + cb.1) / 2);
+            } else if nb >= 2 {
+                // Two fingers or more: the best-fit move, zoom and turn of all of them since last pass (gesture.rs `fit`), about their centroid; two are the point between them, the distance between them and the turn of the line thru them, as before.
+                let (mut ps, mut cs) = ([(0i64, 0i64); gesture::SLOTS], [(0i64, 0i64); gesture::SLOTS]);
+                for (k, &id) in both[..nb].iter().enumerate() {
+                    ps[k] = (prev[id].1, prev[id].2);
+                    cs[k] = (cur[id].1, cur[id].2);
+                }
+                let f = gesture::fit(&ps[..nb], &cs[..nb]);
+                let (d0, d1) = (f.d0, f.d1);
+                let ((m0x, m0y), (m1x, m1y)) = (f.from, f.to);
+                // WHY the floor of 1 under the turn's length: it divides, and offsets that cancel in the sums (three fingers turned against each other) leave it 0.
+                // PROOF: without it that pass divides by 0 and the map panics under the person's fingers.
+                let (dot, cross, ab) = (f.dot, f.cross, f.len.max(1));
                 if let Some(i) = grab.filter(|&i| i < map.deck.n()) {
                     // Both fingers in one circle: it follows the point between them and grows or shrinks with their spread.
                     let (dx, dy) = map.cam.delta(m1x - m0x, m1y - m0y);
@@ -10170,9 +10243,6 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                         // Rounded to the nearest unit: truncated, every pass shrank a small circle by up to a unit however the fingers moved (2026-11-29, the owner: the scale "jumps ... mostly for the smaller").
                         map.deck.circles[i].r = ((map.deck.circles[i].r * d1 + (d0 >> 1)) / d0).clamp(lo, hi.max(lo));
                         // And turns with their twist, as the plane does.
-                        let (ax, ay, bx, by) = (pb.0 - pa.0, pb.1 - pa.1, cb.0 - ca.0, cb.1 - ca.1);
-                        let (dot, cross) = (ax * bx + ay * by, ax * by - ay * bx);
-                        let ab = (d0 * d1 >> 8).max(1);
                         let (c, sn) = ((map.deck.circles[i].turn.c * dot - map.deck.circles[i].turn.s * cross) / ab, (map.deck.circles[i].turn.s * dot + map.deck.circles[i].turn.c * cross) / ab);
                         let len = isqrt(c * c + sn * sn).max(1);
                         map.deck.circles[i].turn.c = c * ONE / len;
@@ -10189,11 +10259,7 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     let (wx, wy) = map.cam.world(w, h, m0x, m0y);
                     let (lo, hi) = map.zoom_limits();
                     map.cam.z = (map.cam.z * d1 / d0).clamp(lo, hi);
-                    // The twist between the two finger vectors, as (cos, sin) = (dot, cross) / (|a| |b|), composed onto the camera's own turn and brought back to unit length.
-                    let (ax, ay, bx, by) = (pb.0 - pa.0, pb.1 - pa.1, cb.0 - ca.0, cb.1 - ca.1);
-                    let (dot, cross) = (ax * bx + ay * by, ax * by - ay * bx);
-                    // |a| |b| from the two spreads (sixteenths of a pixel each), so the product comes back near Q14 before the exact renormalising square root.
-                    let ab = (d0 * d1 >> 8).max(1);
+                    // The twist of the fingers about their centroid, as (cos, sin) = (dot, cross) / their length, composed onto the camera's own turn and brought back to unit length.
                     let (c, s) = ((map.cam.c * dot - map.cam.s * cross) / ab, (map.cam.s * dot + map.cam.c * cross) / ab);
                     let len = isqrt(c * c + s * s).max(1);
                     map.cam.c = c * ONE / len;
@@ -10202,10 +10268,14 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
                     map.cam.x = wx - dx;
                     map.cam.y = wy - dy;
                     map.keep_on_screen();
+                    went = (m1x - m0x, m1y - m0y);
+                    map.panned = true;
                     // The camera taken elsewhere by hand, as a pan takes it.
                     map.puck_view = None;
                 }
             }
+            // The plane's travel this pass and the frames it took, for the speed it goes on at when the last finger lifts: nothing in a pass that moved a circle, so a plane left alone since has no speed.
+            map.speed.push(went.0 as f64, went.1 as f64, span_now);
             let t_draw = now();
             if map.cam != before || scene_moved {
                 map.draw();
@@ -10270,9 +10340,14 @@ pub extern "C" fn payload_main(grants: u64, input: u64, input_len: u64) -> ! {
             let rest = map.wifi.blink_at().map_or(rest, |d| rest.min(d));
             sleep_until(tick_at.map_or(rest, |at| rest.min(at)));
         } else {
+            let was = frame_count;
             let mut fr = [0u8; 4];
             call(display, &[24], &mut fr);
             frame_count = u32::from_le_bytes(fr);
+            // WHY the floor of 1: with no frame in flight the wait comes back after a frame's time with the count where it was (display op 24), and a pass's travel over 0 frames would be no speed at all, or a division by 0.
+            // PROOF: a finger moving again after a rest is read in such a pass; its travel took about the frame the wait took.
+            span = if counted_now { frame_count.wrapping_sub(was).max(1) } else { 1 };
+            counted = true;
         }
         // The drop targets growing or shrinking, a shown frame at a time, held or not; drawn when they moved.
         if map.drop_step(frame_count) {

@@ -124,7 +124,7 @@ Its pages are Photon's split (photon docs/settings-panel.md), a ring a swipe goe
 
 A production build (FERROS_PRODUCTION, cfg `ferros_production` from payloads/map build.rs, as the kernel's) has no Android page: the ring is one page shorter and the page's paths are compiled out, since a production kernel no longer acts on what they ask (FLASHER.md "Production images").
 
-The page's title is large at the top, its neighbours' small and dim either side; a swipe across goes round the ring, a tap on a neighbour's title goes there. Under a lifted finger the strip snaps to a page, its offset halving each frame (floored, so it lands), and a fling scrolls a page longer than its band by the largest of the last three frames' movements, losing a pixel a frame; both counted in the panel's frames, not in frames drawn (owner, 2026-11-05).
+The page's title is large at the top, its neighbours' small and dim either side; a swipe across goes round the ring, a tap on a neighbour's title goes there. Under a lifted finger the strip snaps to a page, its offset halving each frame (floored, so it lands), and a fling scrolls a page longer than its band at the speed it had under the fingers, losing a pixel a frame; both counted in the panel's frames, not in frames drawn (owner, 2026-11-05). Until 2026-12-12 the fling's speed was the largest of the last three passes' movements ("Fingers and the content" below).
 
 The page picker (owner, 2026-11-08: "a vertical scrolling settings picker that comes up with just titles when you click on the title so you can easily scroll thru all the pages and pick one, rather than swiping left/right each page"): a tap on the title replaces the page with every page's title, one a row down the page's band, the open one white, scrolled so it stands in the middle; dragged up and down the list scrolls and flings as a page does (a pixel a frame lost, counted in the panel's frames); a tap on a title opens that page and puts the list away, a tap on the title again puts it away unchanged. Swiping across still goes round the ring.
 
@@ -132,6 +132,44 @@ Developer is a page on development builds. On release builds twelve taps in a ro
 While the page is there the device is in developer mode, and a kist offered over USB (`ferros send`) that passes every check is stowed without the Stow tap (KISTS.md "Stowing", auto-stow, 2026-11-17).
 
 On development builds the page also has the display's own views (owner, 2026-11-11: "a channel picker in debug that enables/disables red/green/blue of the panel output so I can look at channels. Prolly same dev spot as the hitmap and I think that's a good spot for the release look, we can have it always be off and show orange, upon tap in UI it goes black and stays until a reboot"): under "hit map", "panel channels" with a checkbox each for red, green and blue (all on; an off channel is code 0 on every pixel the panel gets), then "release look", unchecked with its box and label in the development orange while the orange shows; one tap and the glass takes the release look, the box checked and taking no more taps; "until a reboot" under them, since none of it is stored. COMPOSITOR.md, "The panel's channels and the release look", has how.
+
+### Fingers and the content (proposed 2026-12-12; built, not run on a device)
+
+The owner, 2026-12-12, from the Pro: "we have some touch scale mismatch issues on scrolling. Should always track the release, not jump when you raise a finger. Not sure where that logically leaves us with three fingers but you tell me."
+
+**The rule (proposed, for the owner to confirm).** The content's transform is continuous across every change in the set of fingers down.
+
+0. **While the set of fingers is unchanged, the content follows them.** One finger is a pan by the finger's travel, a pixel a pixel. Two or more are the best-fit similarity over all of them: a pan by their centroid's travel, a zoom by the ratio of their mean distance from the centroid where the view zooms, a turn by their mean twist about it where the view turns. Three or more fingers are not a special case: the same sums over more fingers.
+1. **When a finger lands or lifts, nothing moves.** The reference (the centroid and spread the transform is measured against) is taken again from the fingers now down, at their places now, with the transform kept. The fingers that stayed first carry the content from where they were the pass before to where they are, so no pass of their travel is lost either.
+2. **When the last finger lifts, the motion carries on from where it was tracked to, at the speed the content had**: its travel over the loop's last four passes divided by the shown frames those passes took, so in pixels a shown frame, the unit every motion after a lift is stepped in. No step in position at the lift, and no movement kept from before a finger change that the content did not make.
+3. **A page that only scrolls** follows the centroid along its scroll axis under the same re-anchoring. At an end of the page the reference is taken again there, so a turn back moves the page at once.
+
+**What was wrong** (payloads/map/src/main.rs as of 95e37bfa; found in the code, none of it measured on a device):
+
+- **The speed at a lift was in the wrong unit.** A drag kept each loop pass's movement (`dys`, `dxs`, `pans`) and the lift took the largest of the last three as pixels a frame (`release_settings`; the plane's lift in the main loop), while the fling is stepped once a shown frame (`step`, `coast`). A pass is one frame only when its draw fits in one: a pass that took k frames flung the content k times faster than the finger had gone, k² times as far. The largest of three also starts above the finger's speed whenever the finger was slowing, and doubles when a touch report falls every other pass. This is the jump at the lift, on the pages and on the plane, and the most likely thing the report means: the deck's frames are the long ones (a scene drawn whole), so it is worst there.
+- **A page was measured from one finger's landing** (`drag_settings`: `cur − start` of the one finger down, added to the scroll at the touch's start). With two fingers down the page set the UI scale and scrolled nothing; when one lifted, the page jumped by everything the other had moved since it landed, and locked across or up and down by that stale travel, so a pinch let go one finger at a time threw the page or the strip.
+- **The plane kept movements from before a finger change.** `pans` was written only by a one-finger pan, never cleared by a pinch: a pan, a second finger, a still pinch and a lift flung the plane at the old pan's speed.
+- **The one finger left from several took a new hold from a stale place**: `grasp(start)`, the point it first landed on, though the plane had moved under it since. A circle now standing there was picked up, with its drop targets, in place of the plane the fingers had been moving.
+- **The third finger was dropped** on the plane (the first two slots made the pinch), and on a page three fingers left the page for the plane.
+- **Past an end of a page** the scroll was the clamped travel from the landing: a finger that went on past the end had to come all the way back before the page moved again.
+- **The page stepped by the slop** (24 pixels) as the finger crossed it, being set from the landing.
+- **A quick swipe across** was judged by v(v + 1)/2 with v in panel frames, though the friction is a pixel a tuned frame (60 a second): on the 120 Hz panel a quarter of the reach the rule of 2026-11-06 means.
+
+Not wrong: touch coordinates are panel pixels end to end (payloads/touch's records, the map's `cur`, the display's ops), every op of a scroll band carries the band's scroll (`Batch`, since the fix of 2026-12-08), a one-finger pan of the plane is `Cam::delta` of the finger's own travel (within a 256th of a pixel a pass), and a pinch on the plane keeps the world point under the centroid under it.
+
+**Built** (payloads/map/src/gesture.rs, pure, with host tests in the file run by tools/deck-fit; main.rs `page_fingers`, `impl gesture::Content for Map`, `release_settings`, the main loop):
+
+- **The settings pages and the page picker**: `Hold::pass` every pass from the landing. One finger: the strip or the scroll by its travel exactly, or a slider's knob under it. Two or more: the same by the centroid, and the UI scale by the spread (the pinch of 2026-11-05, now over every finger), the content row under the centroid kept under it as the page grows. The lock (across, or up and down) is decided when the centroid's travel since the touch began passes the slop, so a pinch whose centroid stays put locks neither. Three or more fingers no longer leave the page.
+- **The plane**: the fit is over every finger down in both passes (`gesture::fit`; two fingers give the numbers the old code did). Fewer fingers than before keep what was held, the plane or the circle; more decide again (one circle if every finger is in it, else the plane). A lift after any plane gesture, a pinch too, goes on at the plane's own speed; a pinch that ended still leaves none.
+- **The speed** (`gesture::Speed`): each pass's travel with the shown frames between the two touch reads (the frame wait's count either side), the last four passes summed. This replaces the owner's rule of 2026-11-05 ("maintain the max of the last three distance of finger movements") with the mean, since the max is itself a jump in speed at the lift; if flings now feel short, the friction is the one knob (`coast`), not the speed.
+
+**Not changed, and worth knowing:**
+
+- The map reads the touch server's HELD (op 1) once a pass, so a finger that lifts and another that lands in the same slot between two passes reads as one finger that jumped; the plane follows it. Only CHANGES (op 0) tells them apart. Not seen, and only possible in a pass long enough to hold a lift and a landing.
+- The plane's zoom stops dead at its limits (`zoom_limits`, a clamp) and a pinch's zoom and turn have no carry after the lift; only the pan has.
+- Fingers closer than 8 pixels across move nothing on the plane, as before.
+
+**To try on the glass:** a slow drag of a long settings page, then lift without a flick (it should stop where it is, or glide at the finger's speed, never leap); the same on the deck's plane with pucks showing; two fingers on a page, lift one, keep dragging with the other (no step, the page carries on); pinch a page (the row between the fingers stays between them); three fingers on the plane (pan, zoom, turn as two do); a pan, then a second finger, hold still, lift both (no fling).
 
 ### Approving on the attest screen, and "require attest" (owner, 2026-11-24)
 

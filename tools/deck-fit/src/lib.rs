@@ -1,4 +1,4 @@
-//! The map's camera geometry on the host: payloads/map/src/camera.rs itself, tested; and the steps of the deck's undo, payloads/map/src/steps.rs itself (`steps_tests`).
+//! The map's camera geometry on the host: payloads/map/src/camera.rs itself, tested; and the steps of the deck's undo, payloads/map/src/steps.rs itself (`steps_tests`); and the fingers' reference, speed and fit, payloads/map/src/gesture.rs itself (its own `tests`).
 //! `cargo test --release --manifest-path tools/deck-fit/Cargo.toml -- --nocapture` prints what the fit before 2026-11-15 lost on the same layouts.
 
 #[path = "../../../payloads/map/src/camera.rs"]
@@ -14,6 +14,11 @@ extern crate alloc;
 #[path = "../../../payloads/map/src/steps.rs"]
 #[allow(dead_code)]
 pub mod steps;
+
+// Fingers and the content they move (docs/SHELL.md "Fingers and the content"): payloads/map/src/gesture.rs itself, its tests in the file.
+#[path = "../../../payloads/map/src/gesture.rs"]
+#[allow(dead_code)]
+pub mod gesture;
 
 #[cfg(test)]
 mod tests {
