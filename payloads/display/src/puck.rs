@@ -642,8 +642,10 @@ pub fn scene_end(deck: bool) {
     // A circle not on the glass this scene is composed by nobody; the squares this scene gives the GPU are what its view should name. Not for a flight's image (`deck` false), which the CPU draws whole into a surface of its own.
     if deck {
         for j in 0..N {
-            if !seen[j].shown {
+            if !seen[j].shown && unsafe { ARROWS[j] }.is_some() {
                 unsafe { ARROWS[j] = None };
+                // Measuring, with `arrow`'s line (2026-12-13): until now a circle that left the glass was dropped with no line, so a capture could not tell a circle coming back onto the glass from one handed over again for another cause.
+                ferros_sys::console(unsafe { super::PANIC_GRANTS }, alloc::format!("display: puck A#{j}'s circle is off the glass this scene: the GPU composes it no more until it is back\n").as_bytes());
             }
         }
         crate::gpu::pucks_want(unsafe { WANT });
