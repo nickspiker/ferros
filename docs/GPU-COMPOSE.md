@@ -141,6 +141,8 @@ At 120 the four phases cycle as on the glass, armed, written by job n, written b
 
 ### 1.6 Damage and the crossover, per frame
 
+**The crossover is gone (2026-12-13; host only, not run on a device).** Owner, of the CPU's paths behind the compose: "All the things". Every frame the windows' kernels can take is the GPU's whatever its size (display gpu.rs `compose`, `compose_layered`); nothing chooses by the costs, which the stats line still says. Measured on the Pro the same day, from the display's own costs with a window up: NEON 107 to 131 us and 1 to 2 ns a pixel, the GPU 512 to 631 us and under 1 ns, crossing at 265391 to 415614 pixels, 13 to 29 frames a stats line sent to NEON by it. So a small frame (a caret, a key's flash) costs some 400 us more than it did, inside a frame's 8.3 ms. What NEON still takes of the windows' frames, each a CPU path behind the compose yet: a layered window that is not the only window up, format 0 (working values), blend modes, windows that overlap, more than the kernel's count of windows, a window whose surface the GPU's view does not name yet (one frame), the screen capture, and anything while the GPU is not ready. What follows in this section is how the crossover was.
+
 The render thread keeps, per path and per clock state (the GPU's clock up or down, the X3's point), a small cost model fitted to its own measured frames:
 - GPU: the queue's round (the job's `submitted` to the landing's wake) plus a cost per owed row and side;
 - NEON: a cost per pixel composed plus a cost per row times the walk from the axis to the rect's far column (fluor's `noise_under` is a serial walk from the axis), and nothing for rows whose owed columns are opaque in a front layer's tiles.

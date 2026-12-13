@@ -3,7 +3,7 @@
 //! The display is a GPU client like any other (GPU-COMPOSE.md 1.2): its own block (slot 28, grown to 64 MiB), its own queue there, its kernel recorded on the host (gpu_kernel.rs, build.rs). The kernel stamps its calls on `gpu` with its view (the phases read-write, the windows it names read-only), so its GPU space maps nothing of anyone's it does not compose, and nothing writable but its block and the phases.
 //! Two threads: the render thread composes (`compose`: one job a phase, waited for, so the phases' rules are NEON's: a phase is written only while it is neither on the glass nor armed); the GPU thread (`gpu_thread`) makes the calls (the block, the queue, the kernel, the view), so a call never holds the render thread.
 //! The present stage is the kernel's last step since 2026-12-04 (present.rs, gpu_kernel.rs `present`): the windows and the front in g2t codes, each pixel's light by its white's table, the 3 by 3 (the ODT after the room's adaptation, or the ODT alone for an absolute window), the panel's code, the dither; its tables and matrices copied into the block when the present changes (`present_update`), no compile.
-//! What step 2 leaves to NEON (`eligible`): format 0 (working values), blend modes, windows that overlap (a partly covered pixel over another window is composed in working values, main.rs `partial_run`), more than `WINDOWS` windows, the screencap, the hit map's development view, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
+//! What step 2 leaves to NEON (`eligible`): format 0 (working values), blend modes, windows that overlap (a partly covered pixel over another window is composed in working values, main.rs `partial_run`), more than `WINDOWS` windows, the screencap, a window whose surface the view does not name yet (named for the next frame), and anything while the GPU is not ready. Each of those windows' frames is published as before, so a window never waits on the GPU; the deck's frames are the GPU's alone (step 6, `deck`).
 
 use crate::gpu_layout::*;
 use crate::{bar_line, draw, edge_cols, edge_mask, front_order, hit, live_gen, q16, scale_q16, trans, under_pm, GlassRow, ABSOLUTE, BAKED, CLEAR, G2T16, MODE_MASK, OPAQUE, PIXELS, RINGS, SURFACES};
@@ -622,12 +622,8 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         NEON_FRAMES.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    // The crossover (step 3): the cheaper path by the display's own measured costs.
+    // Every such frame is the GPU's, whatever its size (owner, 2026-12-13, of the CPU's paths behind the compose: "All the things"). Until then the cheaper path by the display's own measured costs took it (step 3's crossover), and a small frame went to NEON: on the Pro the same day NEON 107 to 131 us and 1 to 2 ns a pixel, the GPU 512 to 631 us and under 1 ns, crossing at 265391 to 415614 pixels, so a small frame now costs some 400 us more than it did.
     let px = ((r.x1 - r.x0) * (r.y1 - r.y0)) as u64 * (mask & 15).count_ones() as u64;
-    if !gpu_cheaper(px) {
-        CROSSED.fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
     let t0 = ferros_sys::now();
     front_update(width, height);
     // SAFETY: `READY` was read above (Acquire), and only this thread uses the context after it.
@@ -1343,15 +1339,6 @@ const SMALL: u32 = 14;
 const LARGE: u32 = 18;
 /// How fast the averages forget: 2^-4 of a new frame each.
 const FORGET: f32 = 1. / (1 << 4) as f32;
-/// One frame in 2^5 goes the other way, so the path not taken keeps being measured.
-const EXPLORE: u64 = (1 << 5) - 1;
-static DECISIONS: AtomicU64 = AtomicU64::new(0);
-/// Frames the crossover sent to NEON (since the stats line).
-static CROSSED: AtomicU64 = AtomicU64::new(0);
-
-fn cost_at(c: Cost, px: u64) -> f32 {
-    c.a + c.b * px as f32
-}
 
 /// A frame's wall time on path `p` (0 NEON, 1 the GPU) taken into its cost.
 fn cost_add(p: usize, px: u64, us: u64) {
@@ -1368,19 +1355,6 @@ fn cost_add(p: usize, px: u64, us: u64) {
     }
 }
 
-/// Whether the GPU takes a frame of `px` pixels (summed over its phases): the cheaper path by the costs, the other one frame in 2^5.
-fn gpu_cheaper(px: u64) -> bool {
-    gpu_cheaper_on(1, px)
-}
-
-/// `gpu_cheaper` against GPU path `p` (1 the windows' kernel, 2 the layered one, whose noise costs more a pixel).
-fn gpu_cheaper_on(p: usize, px: u64) -> bool {
-    let c = unsafe { *(&raw const COSTS) };
-    let gpu = cost_at(c[p], px) < cost_at(c[0], px);
-    let n = DECISIONS.fetch_add(1, Ordering::Relaxed);
-    if n & EXPLORE == EXPLORE { !gpu } else { gpu }
-}
-
 /// A NEON publish's wall time while the GPU compose is on (main.rs `publish_app_mask`): into NEON's cost.
 pub fn neon_took(r: draw::Rect, mask: u32, us: u64) {
     if ON.load(Ordering::Acquire) && STATE.load(Ordering::Acquire) == READY {
@@ -1388,12 +1362,10 @@ pub fn neon_took(r: draw::Rect, mask: u32, us: u64) {
     }
 }
 
-/// The costs now, for the stats line: NEON's and the GPU's (a µs, b ns a pixel), the pixels where they cross, the frames the crossover sent to NEON.
-pub fn costs() -> ([(u64, u64); 2], u64, u64) {
+/// The costs now, for the stats line: NEON's (the frames the GPU's compose does not take, `eligible`) and the GPU's (a µs, b ns a pixel). Measured and said; nothing chooses by them.
+pub fn costs() -> [(u64, u64); 2] {
     let c = unsafe { *(&raw const COSTS) };
-    // The cast saturates: a crossing below 0 pixels (the GPU cheaper at every size) says 0.
-    let line = if c[0].b > c[1].b { ((c[1].a - c[0].a) / (c[0].b - c[1].b)) as u64 } else { u64::MAX };
-    ([0, 1].map(|p| (c[p].a as u64, (c[p].b * 1000.) as u64)), line, CROSSED.swap(0, Ordering::Relaxed))
+    [0, 1].map(|p| (c[p].a as u64, (c[p].b * 1000.) as u64))
 }
 
 // ---- the layered window (step 4) ----
@@ -1442,10 +1414,6 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
         return false;
     }
     let px = ((r.x1 - r.x0) * (r.y1 - r.y0)) as u64 * (mask & 15).count_ones() as u64;
-    if !gpu_cheaper_on(2, px) {
-        CROSSED.fetch_add(1, Ordering::Relaxed);
-        return false;
-    }
     let t0 = ferros_sys::now();
     front_update(width, height);
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
