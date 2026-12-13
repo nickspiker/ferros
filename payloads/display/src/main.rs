@@ -3484,6 +3484,12 @@ static mut PAN_US: [u64; 4] = [0; 4];
 static mut PAN_WHY: [u32; 9] = [0; 9];
 /// Measuring frames drawn while something moves: count, the scene µs and the publish µs summed, the worst whole frame.
 static mut MOVE_US: [u64; 4] = [0; 4];
+/// Measuring with it (owner, 2026-12-13: "our deck interactions are creeping down there. I'd guess 50fps at this point."): of those 64 moving frames, the ones drawn whole (count, their scene µs, their publish µs), and when the first of the 64 began (counter ticks), so the line says the rate they ran at.
+static mut MOVE_WHOLE: [u64; 3] = [0; 3];
+static mut MOVE_T0: u64 = 0;
+/// What last moved the scene's generation (`SCENE_GEN`): 1 op 12, 2 op 13, 3 an icon put, 4 states (op 57), 5 pies (op 87), 6 a circle moved (op 17). And the moving frames that were not pans for want of the anchor's theme or scene (why 6), by that cause, 0 the theme.
+static mut GEN_OP: usize = 0;
+static mut GEN_BY: [u32; 7] = [0; 7];
 
 /// The canvas as a ring the GPU reads at an offset (GPU-COMPOSE.md 6.15, 2026-12-05; owner: "CPU layers the GPU composes, drawn only when they change"): screen pixel (x, y) is canvas pixel ((x + ox) mod W, (y + oy) mod H). A pan moves the offset and draws only the strips it uncovers (into `plane_image`, copied into the ring, `ring_put`); no pixel of the canvas moves. (0, 0) whenever anything else draws into the canvas or reads it as the screen (`canvas_home`).
 static mut CANVAS_OFF: (i32, i32) = (0, 0);
@@ -10678,6 +10684,7 @@ fn server(grants: u64) -> ! {
                     unsafe {
                         SCENE_N = 0;
                         SCENE_GEN = SCENE_GEN.wrapping_add(1);
+                        GEN_OP = 1;
                     }
                 }
                 Some(13) if m.len() >= 2 => {
@@ -10687,7 +10694,7 @@ fn server(grants: u64) -> ! {
                     LAST_FRAME_CLEARED.store(13, Ordering::Relaxed);
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
-                    unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1) };
+                    unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1); GEN_OP = 2 };
                     // A sprite holds its circle's name (a kist's, a squareless puck's) and is kept by the circle's place in the scene, which may be another thing's now: every sprite made again, as when an icon's slot changes hands (op 79).
                     unsafe {
                         for s in 0..256 {
@@ -10772,6 +10779,7 @@ fn server(grants: u64) -> ! {
                                         ARENA_NEXT = 0;
                                         LAST_FRAME.1 = 0;
                                         SCENE_GEN = SCENE_GEN.wrapping_add(1);
+                                        GEN_OP = 3;
                                     }
                                     ferros_sys::console_flash(unsafe { PANIC_GRANTS }, alloc::format!("display: icon G#{:02X}{:02X}{:02X}{:02X} built in slot A#{k}", hp.as_bytes()[0], hp.as_bytes()[1], hp.as_bytes()[2], hp.as_bytes()[3]).as_bytes());
                                     out[0] = 1;
@@ -10835,7 +10843,7 @@ fn server(grants: u64) -> ! {
                     LAST_FRAME_CLEARED.store(57, Ordering::Relaxed);
                     client_owned = true;
                     unsafe { CLIENT_DREW = true };
-                    unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1) };
+                    unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1); GEN_OP = 4 };
                     let count = m[1] as usize;
                     for k in 0..count {
                         let at = 2 + k * 4;
@@ -10862,7 +10870,7 @@ fn server(grants: u64) -> ! {
                         LAST_FRAME_CLEARED.store(87, Ordering::Relaxed);
                         client_owned = true;
                         unsafe { CLIENT_DREW = true };
-                        unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1) };
+                        unsafe { SCENE_GEN = SCENE_GEN.wrapping_add(1); GEN_OP = 5 };
                         for k in 0..m[1] as usize {
                             let at = 2 + k * 7;
                             // WHY the tests: the message is the map's; a short one or an index past the scene would read or write past what is there, and a share past whole is outside the sweep's proven range (`Shares::read`).
@@ -10930,7 +10938,12 @@ fn server(grants: u64) -> ! {
                                 }
                             }
                         };
-                        unsafe { PAN_WHY[why] += 1 };
+                        unsafe {
+                            PAN_WHY[why] += 1;
+                            if why == 6 {
+                                GEN_BY[if (*(&raw const PAN)).is_some_and(|p| p.1 != theme_now) { 0 } else { GEN_OP }] += 1;
+                            }
+                        }
                     }
                     let shift = match unsafe { *(&raw const PAN) } {
                         Some((a, at, ag, prev)) if plain && moving && at == theme_now && ag == unsafe { SCENE_GEN } && a[9..13] == cam_key[9..13] && a[14..18] == cam_key[14..18] => {
@@ -11409,7 +11422,15 @@ fn server(grants: u64) -> ! {
                         if moving {
                             unsafe {
                                 let whole = ferros_sys::us_since(t_pan);
+                                if MOVE_US[0] == 0 {
+                                    MOVE_T0 = t_pan;
+                                }
                                 MOVE_US[0] += 1;
+                                if shift.is_none() {
+                                    MOVE_WHOLE[0] += 1;
+                                    MOVE_WHOLE[1] += PHASE_US[0];
+                                    MOVE_WHOLE[2] += PHASE_US[2];
+                                }
                                 MOVE_US[1] += PHASE_US[0];
                                 MOVE_US[2] += PHASE_US[2];
                                 MOVE_US[3] = MOVE_US[3].max(whole);
@@ -11426,6 +11447,26 @@ fn server(grants: u64) -> ! {
                                         log.s(b" ");
                                     }
                                     PAN_WHY = [0; 9];
+                                    log.s(b"; the scene moved by (theme, 12, 13, icon, states, pies, a circle) ");
+                                    for k in 0..7 {
+                                        log.dec(GEN_BY[k] as u64);
+                                        log.s(b" ");
+                                    }
+                                    GEN_BY = [0; 7];
+                                    log.s(b"; drawn whole ");
+                                    log.dec(MOVE_WHOLE[0]);
+                                    // WHY the test: an average over no whole frames has no value to say (and would divide by zero).
+                                    if MOVE_WHOLE[0] > 0 {
+                                        log.s(b", each scene ");
+                                        log.dec(MOVE_WHOLE[1] / MOVE_WHOLE[0]);
+                                        log.s(b" us, publish ");
+                                        log.dec(MOVE_WHOLE[2] / MOVE_WHOLE[0]);
+                                        log.s(b" us");
+                                    }
+                                    log.s(b"; the 64 took ");
+                                    log.dec(ferros_sys::us_since(MOVE_T0) / 1000);
+                                    log.s(b" ms");
+                                    MOVE_WHOLE = [0; 3];
                                     log.s(b"\n");
                                     log.flush();
                                     MOVE_US = [0; 4];
@@ -12215,6 +12256,7 @@ fn server(grants: u64) -> ! {
                         LAST_FRAME.1 = 0;
                         LAST_FRAME_CLEARED.store(17, Ordering::Relaxed);
                         SCENE_GEN = SCENE_GEN.wrapping_add(1);
+                        GEN_OP = 6;
                     }
                     let i = m[1] as usize;
                     if i < unsafe { SCENE_N } {
