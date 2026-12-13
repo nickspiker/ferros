@@ -7,6 +7,7 @@
 //! - `entry`: one entry, built, verified and opened;
 //! - `death`: a process's end or the kernel's as typed fields (message, place, call chain), carried in the entry and in what `diag log` answers;
 //! - `ring`: the flash ring the kernel keeps it in, its head found by the chain, a torn last write skipped;
+//! - `store`: the ledger kept in the vault, an entry a value under its sequence number, with one record of its two ends (not yet what the kernel writes: flashlog.rs still keeps the ring);
 //! - `preboot`: the RAM buffer that holds entries made before the ledger can seal them;
 //! - `view`: the documents `diag log` answers with (an entry opened, a finding, the ring's state) and their render;
 //! - `devlog`: the device's own log for its person (the console and the system entries in one document, the person's words left out), what a production build answers over USB while a person is attested.
@@ -32,6 +33,8 @@ pub mod entry;
 pub mod preboot;
 #[cfg(feature = "ring")]
 pub mod ring;
+#[cfg(feature = "ring")]
+pub mod store;
 #[cfg(feature = "ring")]
 pub mod view;
 

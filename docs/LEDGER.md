@@ -115,6 +115,20 @@ The kernel grew by 89 KB (text 84 KB, data 5 KB) over the build before the ledge
 - The kernel is the ledger's only writer and keeps it itself; the userspace ledger server, its caps and its category registry are not built.
 - The words are text (`x`, or `a` where the lean table lacks an ASCII character). Stage 1 moves the busiest lines to typed fields (below).
 
+### In the vault (2026-12-13, host only)
+
+The ring is a fixed region outside the vault, which the founding rules end: the seed is the only fixed-size thing on storage.
+Owner, 2026-12-13, of the shape below: "Yes, that's the shape I want, and do the crash tests and all the things."
+
+- **An entry is a value.** The same sealed, chained document, any length, under a key that sorts by its sequence number (manifestus `ordered_key`): neighbours share an index node, and the vault's reap packs them into shared blocks (VAULT.md "Pack"). The vault keeps the copies, verifies what it reads and commits whole or not at all, so the ring's torn write, mirror compare and head search have nothing to do here.
+- **The ends record.** One small value, a complete VSF document (`ledger_ends`: `oldest`, `next`, `bytes`), written in the same commit as the entry it counts. The head is read from it at open, one value, and the newest entry is read for the chain. A search of the keys was considered and not built: an entry lost in the middle would turn a search by presence to a head before it, and the next entries would be written over the ones after.
+- **Keeping.** `trim` drops the oldest entries until what is kept is within the bytes asked, the newest always kept; the record moves first, the deletes follow, and an open deletes what a cut between them left. How many bytes is the kernel's to say, from a setting (not decided).
+- **What is wrong is named at its entry:** missing, not an entry, another's number, a chain break, a read the vault refused. An ends record that does not verify refuses the open: nothing is appended over a ledger whose head is not known.
+
+Built: crates/ledger store.rs over a `Values` trait (entry by number, the ends, a put of both in one commit), 7 tests on a RAM vault, a refusal at every write of an append and of a trim among them.
+Not built: the kernel's side (flashlog.rs still keeps the ring), the `Values` over the kernel's vault with packing on, the views over the store's findings, the ring's region and the old text log taken out of the old layout.
+Open: what the kernel does for a log while the vault is not open (before it opens, and where it will not).
+
 ### Deaths (2026-11-18)
 
 A process's end and the kernel's own are the first entries with typed fields beside the words (ferros_ledger `death`, KERNEL.md "A process that dies"):
