@@ -672,7 +672,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // The pucks' circles (docs/PUCK-LAYERS.md): the arrow table written for this job (no job is in flight: each is waited for), and the kernel with the circles only when one reaches the owed rect.
     // SAFETY: the table and the fills after it lie in the block (gpu_layout.rs `ITEMS_AT`: `ITEMS_MAX` entries of `ITEM_WORDS` u32, then `ITEMS_MAX` of `FILL_WORDS`, under `FRONT_AT`), this thread their one writer.
     let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * (ITEM_WORDS + FILL_WORDS)) as usize) };
-    let ni = if c.dikernel.is_some() { crate::puck::table(table) } else { 0 };
+    let ni = if c.dikernel.is_some() { crate::puck::table(table, crate::sized::entries()) } else { 0 };
     let reaches = |n: usize| {
         let e = &table[n * ITEM_WORDS as usize..];
         let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
@@ -690,7 +690,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             let e = &table[n * ITEM_WORDS as usize..];
             let side = e[item::SIDE as usize];
             let plane = va + (TEX_PLANES_AT + tex::DESC * n) as u64;
-            put(TEX_PLANES_AT + tex::DESC * n, &tex::Plane { format: tex::Format::Rgba16, width: side, height: side, row_bytes: ferros_puck::row(side as u64) as u32 * 8, texels: ferros_sys::gpu::PUCKS_VA + e[item::SQUARE as usize] as u64 * 8 }.words());
+            // A puck's square lies in the pucks' slots; one of the display's own buffers (sized.rs, `item::OWN`) in this block, its place reckoned from the arrow table's start as the kernel's load reckons it.
+            let base = if e[item::RESAMPLE as usize] & item::OWN != 0 { va + ITEMS_AT as u64 } else { ferros_sys::gpu::PUCKS_VA };
+            put(TEX_PLANES_AT + tex::DESC * n, &tex::Plane { format: tex::Format::Rgba16, width: side, height: side, row_bytes: ferros_puck::row(side as u64) as u32 * 8, texels: base + e[item::SQUARE as usize] as u64 * 8 }.words());
             put(TEX_DESCS_AT + tex::DESC * (TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: side, height: side, plane }.words());
         }
         Some(tex::srt(va + TEX_TABLE_AT as u64, 1))

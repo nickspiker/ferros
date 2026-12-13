@@ -76,6 +76,7 @@ mod quick;
 mod beads;
 mod indicators;
 mod puck;
+mod sized;
 /// The compose on the GPU (docs/GPU-COMPOSE.md step 2, behind op 86).
 mod gpu;
 mod gpu_fill;
@@ -2544,6 +2545,7 @@ fn arena_turn() {
             }
             ARENA_NEXT = 0;
             ARENA_FULL = false;
+            sized::turned();
         }
     }
 }
@@ -10702,6 +10704,7 @@ fn server(grants: u64) -> ! {
                             SPRITES[s].cap = 0;
                         }
                         ARENA_NEXT = 0;
+                        sized::forget();
                     }
                     let count = m[1] as usize;
                     let mut at = 2usize;
@@ -10777,6 +10780,7 @@ fn server(grants: u64) -> ! {
                                             SPRITES[s].cap = 0;
                                         }
                                         ARENA_NEXT = 0;
+                                        sized::forget();
                                         LAST_FRAME.1 = 0;
                                         SCENE_GEN = SCENE_GEN.wrapping_add(1);
                                         GEN_OP = 3;
@@ -11067,6 +11071,7 @@ fn server(grants: u64) -> ! {
                                     SPRITES[k].cap = 0;
                                 }
                                 ARENA_NEXT = 0;
+                                sized::gone();
                                 front.fill(0);
                                 FRONT_OLD.k = 0;
                                 FRONT_OLD.n = 0;
@@ -11128,6 +11133,10 @@ fn server(grants: u64) -> ! {
                     let landing_image = pre == 2 && unsafe { (*(&raw const FLIGHT)).is_some_and(|f| f.land.is_some()) };
                     if clip_k.is_none() && !landing_image {
                         puck::scene_start();
+                        // Not for a flight's image (`pre` 2), which is drawn whole on the CPU at another camera: the deck's circles stay as its last scene left them.
+                        if pre != 2 {
+                            sized::scene_start();
+                        }
                         let discs = hit::discs();
                         let mut n = 0;
                         // The pucks' circles the GPU composes this frame (docs/PUCK-LAYERS.md): while it serves the deck, not for the hit map's view (NEON presents it) nor a flight's image (a surface of the CPU's own).
@@ -11153,8 +11162,42 @@ fn server(grants: u64) -> ! {
                                     puck::arrow((cir.icon - puck::PUCK0) as usize, arrows_on, loading, sx, sy, sr, fc, fs, plane, shift.is_some());
                                 }
                             }
+                            // Every circle that is not a puck's square on the GPU: left to the GPU from a buffer at its own size (sized.rs; owner, 2026-12-13), drawn here when one is owed, by what the circle shows: its pie while it loads, the ferros mark on black, its icon (a puck's own until its square is ready), or the slate. Drawn two pixels past the circle's edge, so the edge the GPU makes lands on whole art.
+                            if pre != 2 && !(puck::is_puck(cir.icon) && puck::is_arrow((cir.icon - puck::PUCK0) as usize)) {
+                                let (cc, cs) = (cir.c as i64, cir.s as i64);
+                                let (tc, ts) = ((rc * cc - rs * cs) >> 14, (rs * cc + rc * cs) >> 14);
+                                let th = ferros_sys::theme::current();
+                                let lit = cir.lit != 0;
+                                let fill = if lit { th.lit & 0x00FF_FFFF } else { SLATE };
+                                let art = if puck::is_puck(cir.icon) { puck::icon((cir.icon - puck::PUCK0) as usize) } else { cir.icon };
+                                let mp = icon_mips(art);
+                                let loading = cir.pie != ferros_glow::pie::Shares::DONE;
+                                let key = [ferros_sys::theme::index() as i64, lit as i64 | (cir.pie.key() as i64) << 1, cir.icon as i64 | (art as i64) << 8];
+                                sized::place(i, arrows_on && !unsafe { REGION_ON }, moving, sx, sy, sr, tc, ts, key, |px, w, d| {
+                                    let c = (d as i64) << 7;
+                                    let r = c + 512;
+                                    match mp {
+                                        _ if loading => {
+                                            draw::pie(px, w, d, c, c, r, tc, ts, mp, cir.pie);
+                                        }
+                                        _ if cir.icon == ICON_FERROS => {
+                                            draw::logo(px, w, d, c, c, r, tc, ts, true);
+                                            draw::disc(px, w, d, c, c, r, 0);
+                                        }
+                                        Some(mp) => {
+                                            draw::icon(px, w, d, c, c, r, tc, ts, mp);
+                                        }
+                                        None => {
+                                            draw::disc(px, w, d, c, c, r, fill);
+                                        }
+                                    }
+                                });
+                            }
                             discs[n] = (i as u16, sx, sy, sr);
                             n += 1;
+                        }
+                        if pre != 2 {
+                            sized::scene_end(moving);
                         }
                         puck::scene_end(pre != 2);
                         let disc = region.map(|q| { let (gx, gy, gr, _) = ground(&q); (gx, gy, gr) });
@@ -11193,7 +11236,8 @@ fn server(grants: u64) -> ! {
                                 }
                             }
                             // A puck's circle the GPU composes: its glow about the circle's square (puck.rs `arrow_circle`), so it meets the ring the GPU makes, half a pixel off the centre for an even side.
-                            let (gx, gy, gr) = if puck::is_puck(cir.icon) && pre != 2 { puck::arrow_circle((cir.icon - puck::PUCK0) as usize).unwrap_or((sx, sy, sr)) } else { (sx, sy, sr) };
+                            // As is any circle the GPU composes from its own buffer (sized.rs `circle`).
+                            let (gx, gy, gr) = if pre == 2 { (sx, sy, sr) } else if let Some(g) = sized::circle(i) { g } else if puck::is_puck(cir.icon) { puck::arrow_circle((cir.icon - puck::PUCK0) as usize).unwrap_or((sx, sy, sr)) } else { (sx, sy, sr) };
                             // Its glow, before the visibility cut: a circle just off the screen still lights its edge.
                             if sr >= 256 && nglow < glows.len() {
                                 if let Some((colour, peak, frac, dark)) = state {
@@ -11219,6 +11263,11 @@ fn server(grants: u64) -> ! {
                             // A puck (puck.rs, docs/PUCKS.md): the square its kist drew, trimmed to its circle and placed, turned and scaled from the turn and size it was drawn at to the face's now, the theme's plane under it; cached as an icon is while its key (the square, the size, the turn) stays, drawn straight onto the canvas while the circle moves.
                             // A puck's circle the GPU composes from its square (docs/PUCK-LAYERS.md): nothing of it on the canvas, not its plane either; its box owed.
                             if puck::is_puck(cir.icon) && !loading && pre != 2 && puck::is_arrow((cir.icon - puck::PUCK0) as usize) {
+                                unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
+                                continue;
+                            }
+                            // Any other circle the GPU composes from the buffer at its size (sized.rs): nothing of it on the canvas either; its box owed.
+                            if pre != 2 && sized::is_arrow(i) {
                                 unsafe { CUR_DMG = CUR_DMG.union(puck::box_of(sx, sy, sr, width, height)) };
                                 continue;
                             }
@@ -11530,7 +11579,8 @@ fn server(grants: u64) -> ! {
                     if m[1] == 2 {
                         let (mut from, to) = (plane, page);
                         from[13] = 0;
-                        let ok = flight_free() && ten && unsafe { TEMPORAL && !REGION_ON && CANVAS_CAM == Some(from) };
+                        // No flight from images while the GPU composes circles from their own buffers (sized.rs): the canvas holds none of them, so an image taken from it would show a deck with no circle on it, and a flight's frames are sampled and presented on the CPU, which the deck's frames are not to be (owner, 2026-12-13). The map then flies by whole frames, each composed on the GPU with the circles sampled from their buffers.
+                        let ok = flight_free() && ten && !sized::any() && unsafe { TEMPORAL && !REGION_ON && CANVAS_CAM == Some(from) };
                         unsafe {
                             FLIGHT_PRE = 0;
                             if ok {
@@ -11551,7 +11601,8 @@ fn server(grants: u64) -> ! {
                     }
                     // The plane image's buffer is the display's own (`PLANE`): the flight waits on no app's surface, only on no app being in front.
                     let surf = flight_free().then_some(());
-                    let ok = surf.is_some() && front_layer(width, height).is_some() && ten && unsafe { TEMPORAL };
+                    // As form 2 above: no flight from images while circles are composed from their own buffers.
+                    let ok = surf.is_some() && front_layer(width, height).is_some() && ten && !sized::any() && unsafe { TEMPORAL };
                     unsafe { FLIGHT_PRE = 0 };
                     match surf {
                         Some(()) if ok => unsafe {
@@ -12623,6 +12674,7 @@ fn server(grants: u64) -> ! {
         let app_up = unsafe { (*(&raw const APP)).is_some() };
         puck::covered(app_up || screen_off);
         // Circles left to the GPU when it no longer composes them: the deck drawn again with them on their icons (puck.rs `check`).
+        sized::check(gpu::arrows() && !hit::view());
         puck::check(gpu::arrows() && !hit::view(), if hit::view() { "the hit map's view, which NEON presents" } else { "the GPU no longer composes the deck (op 86 off, the service not ready, or a failed job with circles)" });
         // With the temporal flips a new square is drawn into each phase at its flip, the puck's box alone (below, `puck::phase_due`); without them only a whole redraw carries it.
         let flips = unsafe { TEMPORAL } && ferros_sys::pref(ferros_sys::PREF_DITHER) == 0;

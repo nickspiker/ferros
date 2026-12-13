@@ -677,6 +677,8 @@ struct Item {
     plane: u64,
     /// The fill under its square in place of the plane (ferros_puck::fill), None for the plane.
     fill: Option<ferros_puck::fill::WeekSpiral>,
+    /// The display's own buffer (gpu_layout.rs `item::OWN`): canvas pixels, read from the arrow table's base, `own` its pixel 0 as an index from there.
+    own: Option<u32>,
 }
 
 impl Item {
@@ -691,10 +693,11 @@ impl Item {
         w[e::DD as usize] = (d * d) as u32;
         w[e::INNER as usize] = ((d - 2) * (d - 2)) as u32;
         w[e::RECIP as usize] = ((1u64 << 32) / (4 * d - 4)) as u32;
-        w[e::SQUARE as usize] = self.square as u32;
+        w[e::SQUARE as usize] = self.own.unwrap_or(self.square as u32);
+        w[e::RESAMPLE as usize] = if self.own.is_some() { e::OWN } else { 0 };
         w[e::SIDE as usize] = self.side as u32;
         if let Some((u0, v0, cu, su)) = self.xf {
-            w[e::RESAMPLE as usize] = 1;
+            w[e::RESAMPLE as usize] |= e::RESAMPLED;
             w[e::U0 as usize] = u0 as u32;
             w[e::V0 as usize] = v0 as u32;
             w[e::CU as usize] = cu as u32;
@@ -1192,27 +1195,30 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     put(&mut mem, input_at, &input);
     // The pucks' circles (docs/PUCK-LAYERS.md): squares of premultiplied G2t16 (a few with a darkness past their α, as a careless puck might write), the plane opaque under them, smallest first as the display orders them:
     // one to one, partly off the glass's left edge, resampled at a turn and a scale (its rim's neighbours past the square's side), two overlapping (the smaller in front), one of side 2 (no interior), one even and one odd.
-    let (items_at, pucks_at) = (7usize << 20, (7usize << 20) + (64 << 10));
+    let (items_at, pucks_at) = (7usize << 20, (7usize << 20) + (256 << 10));
     let mut squares: Vec<u64> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, fill: Option<ferros_puck::fill::WeekSpiral>, s: &mut u64| {
+    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, fill: Option<ferros_puck::fill::WeekSpiral>, own: bool, s: &mut u64| {
         // Each square starts at a multiple of 64 bytes, as a puck's does in its slot, its rows `ferros_puck::row` apart, the pixels past its side random too: nothing reads them.
         squares.resize(squares.len().div_ceil(8) * 8, 0);
         let square = squares.len();
         for _ in 0..ferros_puck::row(side as u64) as i64 * side {
             let r = rng(s);
             let a = if r >> 62 == 0 { 0xFFFF } else { r >> 46 & 0xFFFF };
-            let g = (0..3).fold(a << 48, |acc, c| acc | (if rng(s) % 61 == 0 { rng(s) & 0xFFFF } else { rng(s) % (a + 1) }) << (16 * c));
+            // One of the display's own is premultiplied as the canvas is: no channel past its α.
+            let g = (0..3).fold(a << 48, |acc, c| acc | (if !own && rng(s) % 61 == 0 { rng(s) & 0xFFFF } else { rng(s) % (a + 1) }) << (16 * c));
             squares.push(g);
         }
         let plane = (0..3).fold(0xFFFFu64 << 48, |acc, c| acc | (rng(s) & 0xFFFF) << (16 * c));
-        items.push(Item { x0, y0, d, square, side, xf, plane, fill });
+        // One of the display's own: no plane under it (its art is whole where its circle shows; here part clear, so what lies behind is checked thru it), its pixel 0 named from the arrow table's base.
+        let own = own.then(|| ((pucks_at - items_at) / 8 + square) as u32);
+        items.push(Item { x0, y0, d, square, side, xf, plane: if own.is_some() { 0 } else { plane }, fill, own });
     };
-    add(70, 30, 2, 2, None, None, &mut s);
-    add(62, 12, 9, 9, None, None, &mut s);
-    add(-6, 20, 15, 15, None, None, &mut s);
-    add(60, 8, 14, 14, None, None, &mut s);
-    add(8, 3, 21, 21, None, None, &mut s);
+    add(70, 30, 2, 2, None, None, false, &mut s);
+    add(62, 12, 9, 9, None, None, false, &mut s);
+    add(-6, 20, 15, 15, None, None, false, &mut s);
+    add(60, 8, 14, 14, None, None, false, &mut s);
+    add(8, 3, 21, 21, None, None, false, &mut s);
     // Shown at 30 from a square of 26 turned about 0.2 radians: square position (u, v) = centre + k R (i + 1/2 − 15, j + 1/2 − 15) − 1/2, Q16.
     {
         let (k, th) = (26. / 30., 0.2f64);
@@ -1221,20 +1227,31 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         let u0 = dx0 * cu - dy0 * su + 13. - 0.5;
         let v0 = dx0 * su + dy0 * cu + 13. - 0.5;
         let q = |v: f64| (v * 65536.) as i32;
-        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), None, &mut s);
+        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), None, false, &mut s);
+    }
+    // Two of the display's own buffers (gpu_layout.rs `item::OWN`; sized.rs): one to one at 24, and shown at 28 from a buffer of 22 turned about 0.4 radians.
+    add(12, 10, 24, 24, None, None, true, &mut s);
+    {
+        let (k, th) = (22. / 28., 0.4f64);
+        let (cu, su) = (k * th.cos(), k * th.sin());
+        let (dx0, dy0) = (0.5 - 14., 0.5 - 14.);
+        let u0 = dx0 * cu - dy0 * su + 11. - 0.5;
+        let v0 = dx0 * su + dy0 * cu + 11. - 0.5;
+        let q = |v: f64| (v * 65536.) as i32;
+        add(40, 6, 28, 22, Some((q(u0), q(v0), q(cu), q(su))), None, true, &mut s);
     }
     // The circles with a fill under their squares (ferros_puck::fill), after the plain ones (they are the largest): one to one, and shown at 34 from a square of 30 turned about 0.3 radians. Only the kernel with fills runs them. `plain`: how many circles come before them.
-    let plain = 6;
+    let plain = 8;
     {
         let spiral = |r: f32, turn: f32, ray: f32| ferros_puck::fill::WeekSpiral { hole: r * 0.25, rim: r * 0.84, edge: r, turn, per_thick: 4. / (r * 0.59), ray: (ray.cos(), ray.sin()), width: 1., line: [0x5A00, 0x6200, 0x7000, 0x3FFF], ground: [[9000., 10000., 12000.], [-2200., -2500., -3000.], [50., 60., 70.]] };
-        add(55, 1, 38, 38, None, Some(spiral(19., 0.371, 0.6123)), &mut s);
+        add(55, 1, 38, 38, None, Some(spiral(19., 0.371, 0.6123)), false, &mut s);
         let (k, th) = (30. / 34., 0.3f64);
         let (cu, su) = (k * th.cos(), k * th.sin());
         let (dx0, dy0) = (0.5 - 17., 0.5 - 17.);
         let u0 = dx0 * cu - dy0 * su + 15. - 0.5;
         let v0 = dx0 * su + dy0 * cu + 15. - 0.5;
         let q = |v: f64| (v * 65536.) as i32;
-        add(18, 5, 34, 30, Some((q(u0), q(v0), q(cu), q(su))), Some(spiral(15., 0.842, 2.2)), &mut s);
+        add(18, 5, 34, 30, Some((q(u0), q(v0), q(cu), q(su))), Some(spiral(15., 0.842, 2.2)), false, &mut s);
     }
     for (n, it) in items.iter().enumerate() {
         for (k, w) in it.words().iter().enumerate() {
@@ -1358,7 +1375,9 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                         }
                         if let Some(c) = it.coverage(x as i64, y as i64, smooth) {
                             let g = it.sample(&squares[it.square..], x as i64, y as i64);
-                            p = under16(p, scale16(under16(g2t_light(g), it.ground(x as i64, y as i64)), c));
+                            // The display's own buffer is the canvas's pixel already; a puck's square is darkness, turned to light.
+                            let lit = if it.own.is_some() { g } else { g2t_light(g) };
+                            p = under16(p, scale16(under16(lit, it.ground(x as i64, y as i64)), c));
                         }
                     }
                     if open(p) {

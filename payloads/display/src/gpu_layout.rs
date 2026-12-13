@@ -208,13 +208,14 @@ pub const KEY_WORDS: u32 = 1 << 4;
 #[allow(dead_code)]
 pub const LETTER_WORDS: u32 = 1 << 3;
 
-/// The arrow table (docs/PUCK-LAYERS.md "The flip: the arrow"): an entry a puck's circle the deck's kernel composes, `ITEM_WORDS` u32 each, the smallest circle first; written by the render thread before each deck job (no job is in flight then: each is waited for), read by the deck's kernel.
+/// The arrow table (docs/PUCK-LAYERS.md "The flip: the arrow"): an entry a circle the deck's kernel composes (a puck's from its square, any other from the buffer the display keeps at its size, sized.rs), `ITEM_WORDS` u32 each, the smallest circle first; written by the render thread before each deck job (no job is in flight then: each is waited for), read by the deck's kernel.
 /// The entry's words (`item::*`), all integers: the circle's square on the glass (its corner, floored, and its side d, the shown diameter), d² and (d − 2)² (the ring's outer and inner bounds on q4), ⌊2^32 / (4d − 4)⌋ (the ring's ramp by a multiply), the puck's square (its pixel 0 as a u64 index from `PUCKS`, its side, the stride), whether it is resampled, the resample's transform (Q16), and the plane's colour under it (the canvas's pixel: R | G << 16, B | α << 16).
 pub const ITEMS_AT: usize = 768 << 10;
-/// The deck's textures (valhall::tex), which its kernel with the circles samples a resampled square thru: the job's resource table (one entry, 64-aligned), the descriptors it names (the sampler, then a texture an item: `TEX_FIRST` + i is item i's), and each texture's plane, which points at the puck's square where it lies in the GPU's view of the pucks' slots. Past the arrow table and its fills (3072 bytes), under `FRONT_AT`. Written by gpu.rs `deck` with the arrow table, before each job.
-pub const TEX_TABLE_AT: usize = ITEMS_AT + (4 << 10);
+/// The deck's textures (valhall::tex), which its kernel with the circles samples a resampled square thru: the job's resource table (one entry, 64-aligned), the descriptors it names (the sampler, then a texture an item: `TEX_FIRST` + i is item i's), and each texture's plane, which points at the puck's square where it lies in the GPU's view of the pucks' slots. Past the arrow table and its fills (48 KiB with `ITEMS_MAX` at 2^8), the descriptors 8224 bytes and the planes 8 KiB, all under `FRONT_AT`. Written by gpu.rs `deck` with the arrow table, before each job.
+pub const TEX_TABLE_AT: usize = ITEMS_AT + (64 << 10);
 pub const TEX_DESCS_AT: usize = TEX_TABLE_AT + 64;
-pub const TEX_PLANES_AT: usize = TEX_TABLE_AT + (1 << 10);
+pub const TEX_PLANES_AT: usize = TEX_TABLE_AT + (16 << 10);
+const _: () = assert!((ITEMS_MAX * (ITEM_WORDS + FILL_WORDS) * 4) as usize <= TEX_TABLE_AT - ITEMS_AT && TEX_DESCS_AT + 32 * (TEX_FIRST + ITEMS_MAX) as usize <= TEX_PLANES_AT && TEX_PLANES_AT + 32 * ITEMS_MAX as usize <= FRONT_AT, "the arrow table, its fills, the descriptors and the planes each end before the next begins");
 /// The descriptors: the sampler at 0, item i's texture at `TEX_FIRST` + i.
 #[allow(dead_code)]
 pub const TEX_SAMPLER: u32 = 0;
@@ -223,8 +224,8 @@ pub const TEX_FIRST: u32 = 1;
 #[allow(dead_code)]
 pub const TEX_HANDLE: u32 = TEX_FIRST << 16;
 pub const ITEM_WORDS: u32 = 16;
-/// The most entries: the deck's pucks (puck.rs `N`), the walk's bound recorded into the kernel (valhall's `iterate` takes it at record time).
-pub const ITEMS_MAX: u32 = 1 << 4;
+/// The most entries: every circle a scene can hold (main.rs `SCENE`: a circle's index is a byte), the walk's bound recorded into the kernel (valhall's `iterate` takes it at record time; the walk ends at the table's own count). 2^4, the pucks alone, until 2026-12-13.
+pub const ITEMS_MAX: u32 = 1 << 8;
 pub mod item {
     pub const X0: u32 = 0;
     pub const Y0: u32 = 1;
@@ -234,7 +235,11 @@ pub mod item {
     pub const RECIP: u32 = 5;
     pub const SQUARE: u32 = 6;
     pub const SIDE: u32 = 7;
+    /// How the circle's inside is read, two bits: `RESAMPLED` thru the transform (else one to one), `OWN` from a buffer of the display's own in its block (else a puck's square in the pucks' slots).
     pub const RESAMPLE: u32 = 8;
+    pub const RESAMPLED: u32 = 1;
+    /// The display's own buffer at the circle's size (sized.rs; owner, 2026-12-13: "a second buffer that tracks the size of the deck item ... This second buffer is what the live deck circle interior points to"): canvas pixels (R | G << 16, B | α << 16, premultiplied), so no darkness is turned to light; `SQUARE` is its pixel 0 as a u64 index from the arrow table's start (`dslot::ITEMS`), its rows as a puck's square's.
+    pub const OWN: u32 = 2;
     /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at square position (u, v), Q16, two's complement.
     pub const U0: u32 = 9;
     pub const V0: u32 = 10;

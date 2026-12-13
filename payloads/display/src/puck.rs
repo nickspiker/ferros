@@ -16,7 +16,7 @@ use ferros_puck::call;
 pub const PUCK0: u8 = 0x90;
 /// How many pucks the deck can hold (and how many squares are kept).
 pub const N: usize = 1 << 4;
-const _: () = assert!(N == crate::gpu_layout::ITEMS_MAX as usize, "the deck kernel's walk is recorded for every puck the deck holds");
+const _: () = assert!(N <= crate::gpu_layout::ITEMS_MAX as usize, "the deck kernel's walk is recorded for every puck the deck holds");
 /// The `puck` endpoint (init's slot 9, the old heap region's: kernel service.rs `home_grants`).
 pub const S_PUCK: u64 = 9;
 /// The kernel's stamp ahead of every call: identity 64, then the square: slot, generation, its frames' change count u16 (process.rs `PuckSlot::resizes`, zeros from a kernel before 2026-12-09), bytes held u32.
@@ -584,9 +584,10 @@ fn left_out(j: usize) {
 }
 
 /// The arrow table for a deck job (gpu_layout.rs `ITEMS_AT`, docs/PUCK-LAYERS.md "The flip: the arrow"): each circle the GPU composes from its puck's newest square, smallest first, its entry's words (gpu_layout.rs `item`). How many. A circle whose square the GPU may not read now (its puck ended, shrank, or handed over a square in a slot not named) is left out and the deck drawn again, so the next scene draws it on the CPU.
-pub fn table(out: &mut [u32]) -> usize {
-    use crate::gpu_layout::{item as e, FILLS_WORD, FILL_WORDS, ITEM_WORDS};
-    let mut order = [(0u32, 0usize); N];
+pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS as usize])]) -> usize {
+    use crate::gpu_layout::{item as e, FILLS_WORD, FILL_WORDS, ITEMS_MAX, ITEM_WORDS};
+    // Every circle the GPU composes, the pucks' (j under `N`) and the display's own (`own`, sized.rs: `N` + its place in the list), by its side.
+    let mut order = [(0u32, 0usize); ITEMS_MAX as usize];
     let mut n = 0;
     for j in 0..N {
         if let Some(a) = unsafe { ARROWS[j] } {
@@ -594,10 +595,21 @@ pub fn table(out: &mut [u32]) -> usize {
             n += 1;
         }
     }
-    // The smaller in front (owner, 2026-12-09: "Interesting, smaller one in front, cool."); a sort of at most `N`.
+    // The table holds a scene's every circle (`ITEMS_MAX`), and `own` is the scene's circles that are not pucks' arrows, so the two together fit.
+    for (o, (d, _)) in own.iter().enumerate() {
+        order[n] = (*d, N + o);
+        n += 1;
+    }
+    // The smaller in front (owner, 2026-12-09: "Interesting, smaller one in front, cool."); a sort of at most `ITEMS_MAX`.
     order[..n].sort_unstable();
     let mut k = 0;
     for &(_, j) in &order[..n] {
+        // One of the display's own: its entry as sized.rs made it.
+        if j >= N {
+            out[k * ITEM_WORDS as usize..(k + 1) * ITEM_WORDS as usize].copy_from_slice(&own[j - N].1);
+            k += 1;
+            continue;
+        }
         let a = unsafe { ARROWS[j] }.unwrap();
         let Some(sq) = readable(j, true) else {
             left_out(j);

@@ -118,12 +118,17 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
     let hit = live & ii.lt(d) & jj.lt(d) & q4.lt(dd);
     ssa::when(hit, acc, || {
         let (base, side) = (w(e::SQUARE), w(e::SIDE));
-        let rs: M = w(e::RESAMPLE).ne(zero);
-        let px = |n: U| (ssa::load(slot::PUCKS, n, 3, 0), ssa::load(slot::PUCKS, n, 3, 4));
+        let kind = w(e::RESAMPLE);
+        let rs: M = (kind & U::splat(e::RESAMPLED)).ne(zero);
+        // The display's own buffer at the circle's size (gpu_layout.rs `item::OWN`): read from the block, the canvas's pixel as it is.
+        let own: M = (kind & U::splat(e::OWN)).ne(zero);
         // One to one: glass pixel (i, j) is the square's (i, j).
         // The square's rows are `side` up to a multiple of 8 pixels apart (ferros_puck `row`: build.rs links no puck crate, so the sum is here).
         let row = (side + U::splat(7)) & U::splat(!7);
-        let p = ssa::when(!rs, (zero, zero), || px(base + jj.wrapping_mul(row) + ii));
+        // Each base's load inside its own block: a puck's index from the block's base, or the block's from the pucks', names memory the GPU's tables do not map.
+        let one_to_one = base + jj.wrapping_mul(row) + ii;
+        let p = ssa::when(!rs & !own, (zero, zero), || (ssa::load(slot::PUCKS, one_to_one, 3, 0), ssa::load(slot::PUCKS, one_to_one, 3, 4)));
+        let p = ssa::when(!rs & own, p, || (ssa::load(slot::ITEMS, one_to_one, 3, 0), ssa::load(slot::ITEMS, one_to_one, 3, 4)));
         // Resampled: (u, v) = origin + i · (cu, su) + j · (−su, cu), Q16, the square's pixel index; read thru the GPU's sampler from the square where it lies (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed so we can throw the deck items around and not worry about the buffer?").
         // The item's own texture (gpu_layout.rs `TEX_FIRST` + i, its plane the square: gpu.rs `deck` writes both before the job) and the one sampler: linear, in texels, a place past the square's side reading the side's own pixel, so no read leaves the square whatever the transform (the four loads this took the place of each needed a compare against the side).
         // A texel's centre is at its index and a half. The filter is valhall's `tex::linear`, the Pro's own (docs/GPU.md); a channel comes back as its 16 bits over 65535, and goes back to 16 bits rounded.
@@ -136,7 +141,9 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
             let q = |f: F| (f * 65535. + 0.5).to_u32();
             (q(c[0]) | q(c[1]) << 16, q(c[2]) | q(c[3]) << 16)
         });
+        // A puck's square is darkness, turned to light; the display's own buffer is the canvas's pixel already (its four channels in the canvas's order, so the sampler's four are too).
         let lit = light(p);
+        let lit = (U::select(own, p.0, lit.0), U::select(own, p.1, lit.1));
         // Under the square's pixel: the plane's colour, or the item's fill at the pixel's place in the square (`fills`: the kernel that works fills out).
         let plane = (w(e::PLANE_LO), w(e::PLANE_HI));
         let ground = if !fills {
