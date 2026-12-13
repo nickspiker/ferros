@@ -675,6 +675,14 @@ pub fn scene_end(deck: bool) {
                 ferros_sys::console(unsafe { super::PANIC_GRANTS }, alloc::format!("display: puck A#{j}'s circle is off the glass this scene: the GPU composes it no more until it is back\n").as_bytes());
             }
         }
+        // Every bound puck's readable square stays named in the GPU's view, on the glass this scene or not (owner, 2026-12-13, of the deck coming back: "dumps buffers and goes to the icons ... Can we make sure that goes to the current puck buffer?"). Until now only the squares a scene composed were named, so a circle off the glass, or every circle while a page was open, was named no more, and on its way back it showed its icon for the frame or two the naming takes (the Pro's console the same day: "its square's slot is not named in the GPU's view under this generation", then "goes to the GPU" 10 to 17 ms later).
+        if bell() {
+            for j in 0..N {
+                if let Some(sq) = readable(j, false) {
+                    unsafe { WANT |= (sq.generation as u64) << (4 * sq.slot as usize) };
+                }
+            }
+        }
         crate::gpu::pucks_want(unsafe { WANT });
     }
     let es = lock();
