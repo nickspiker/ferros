@@ -1917,6 +1917,12 @@ pub extern "C" fn kernel_main(dtb_addr: u64) -> ! {
         Ok(mv) => alloc::format!("charge cap at boot: A#{mv} mV (the default) until the kept setting is read"),
         Err(e) => alloc::format!("charge cap NOT set at boot: hsi2c_11 G#{e:X}; booting on"),
     });
+    // The charger's USB input limit as wide as Type-C gives, at every boot: the chip's reset value of 500 mA is less than the device draws (hsi2c.rs `charger::input_limit_wide`; owner, 2026-12-13: "We need MAX!"). One try: a failure is said and the boot goes on.
+    flashlog::line(&match hsi2c::charger::input_limit_wide() {
+        Ok((was, now)) if now == hsi2c::charger::ILIM_3A => alloc::format!("charger input limit 3 A: CHG_CNFG_09 G#{was:02X} -> G#{now:02X}"),
+        Ok((was, now)) => alloc::format!("charger input limit NOT taken: CHG_CNFG_09 G#{was:02X}, reads G#{now:02X} after the write; booting on"),
+        Err(e) => alloc::format!("charger input limit NOT set: hsi2c_11 G#{e:X}; booting on"),
+    });
     checklist::step(checklist::Step::Log);
     // The wall clock before the vault opens (docs/VSF-AUDIT.md P10, 2026-11-17): every commit and document the vault writes is stamped with Eagle time from it (kvault `now`). A failed read leaves it unknown (0, the Eagle epoch: settings.rs), never made up; the service reads it again at its start and every hour.
     let clock = rtc::sync_early();

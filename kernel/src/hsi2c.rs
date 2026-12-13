@@ -259,6 +259,23 @@ pub mod charger {
         cv()
     }
 
+    /// CHG_CNFG_09: CHGIN_ILIM [6:0], the USB input's current limit, and NO_AUTOIBUS [7], set so the chip does not put its own limit back (Android always sets it; docs/CHARGING.md, bms max77759_charger.c :1482-1535).
+    pub const CHG_CNFG_09: u8 = 0xC2;
+    /// The input limit as wide as Type-C gives at 5 V without a contract, 3 A: code 4 + (3000 - 125) / 25 = 119, with NO_AUTOIBUS.
+    /// The chip's reset value is 500 mA, which the device outdraws with its panel on (the Pro, 2026-12-13: the cell at -212 mA on the cable; owner: "a half an amp is a no-go. We need MAX!").
+    /// What keeps a weak source up is the chip's own input voltage loop (VCHGIN_REG, 4.6 V): it takes less than the limit where the source sags, and says so (AICL_OK clear).
+    pub const ILIM_3A: u8 = 0x80 | 119;
+
+    /// The USB input limit set to 3 A ([`ILIM_3A`]).
+    /// One try: returns the register as found and as read back.
+    pub fn input_limit_wide() -> Result<(u8, u8), u32> {
+        let was = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_09)?;
+        if was != ILIM_3A {
+            super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_09, ILIM_3A)?;
+        }
+        Ok((was, super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_09)?))
+    }
+
     /// The charge voltage the charger holds now, mV: codes past G#32 are not a voltage in the 10 mV range (G#38 and G#39 are 3.8 and 3.9 V), read as such.
     pub fn cv() -> Result<u32, u32> {
         let code = (super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_04)? & CV_MASK) as u32;

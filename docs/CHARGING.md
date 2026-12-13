@@ -136,6 +136,16 @@ Encodings from max77759_charger.c (Google's own conversions; the register map is
 | state | CHG_DETAILS_01 G#B6 [3:0] CHG_DTLS | 0 dead battery (prequal), 1 CC, 2 CV, 3 top-off, 4 done, 6 timer fault, 7 detbat high suspend, 8 off, A off high temp, B off watchdog, C off JEITA, D off temp (:43-55) |
 | input currents | the gauge's side | CHGIN current = raw × 125 µA, WCIN = raw × 156 µA (:1864, :2306) |
 
+### The input limit, 2026-12-13
+
+Owner: "a half an amp is a no-go. We need MAX! That thing can draw a few amps peak and I know the pro can charge at a few amps".
+Measured on the Pro on the dev box's port, the cap at 4.00 V and the cell at 3.79 V, 46%: with CHG_CNFG_09 at its reset value (G#13, 500 mA) the cell ran at an average of -212 mA, the panel on.
+The limit written live by `diag i2c` in steps (900 mA, 1.5 A, 2 A, 3 A, NO_AUTOIBUS set): from the first step CHG_INT_OK went G#DB to G#5F (AICL_OK clear) and stayed there, and the cell's average went to about +265 mA at every step.
+So the chip's input voltage loop holds that port at what it gives, well under 900 mA of real gain past the old limit, and the port stayed up at 3 A asked.
+The kernel now writes 3 A with NO_AUTOIBUS at every boot (hsi2c.rs `charger::input_limit_wide`); built, not yet run from a boot.
+Not built: the limit from the source (BC1.2, Rp, a PD contract), and the device's USB descriptor still declares 0 mA.
+A few amps needs a source that gives them: a wall charger or a port that advertises 3 A.
+
 Interrupts Android unmasks (`max77759_int_mask`, :101): CHG_INT AICL, CHGIN, WCIN, BAT, INLIM, THM2; CHG_INT2 INSEL, STA_TO, STA_DONE.
 It masks CHG_STA_CC, CHG_STA_CV and CHG_I because the CV and input loops chatter at the end of charge.
 These come in on gpa8-0, which a ferros driver can wait on instead of polling.
