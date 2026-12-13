@@ -268,7 +268,8 @@ pub fn record(items: bool, fills: bool) -> Compiled {
             // The pucks' circles (docs/PUCK-LAYERS.md), front to back, by the pixel's tile (gpu_layout.rs `TILE_LOG2`): the tile's list names the circles that reach it, in the arrow table's order (smallest first), each `under` what is in front, the walk ended where the accumulator is opaque (a circle's interior) or at the list's end; none read when the list is empty or the pixel already opaque.
             // The tile's words are read where they are used, each walk its own, so neither is held across the other.
             let tile = || {
-                let t = (y >> crate::gpu_layout::TILE_LOG2).wrapping_mul(ssa::uniform(slot::TILES_W, 0)) + (x >> crate::gpu_layout::TILE_LOG2);
+                let side = ssa::uniform(slot::TILES_W, 1);
+                let t = y.shr_by(side).wrapping_mul(ssa::uniform(slot::TILES_W, 0)) + x.shr_by(side);
                 (ssa::load(slot::TILES, t, 3, 0), ssa::load(slot::TILES, t, 3, 4))
             };
             let acc = if !items {

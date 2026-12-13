@@ -96,8 +96,15 @@ pub fn start(grants: u64) {
     ferros_sys::thread_spawn(gpu_thread, unsafe { &mut *(&raw mut STACK) }, grants);
 }
 
+/// The side of the deck's tiles now, log 2 (gpu_layout.rs `TILE_LOG2`; op 86 sets it, a measure).
+static TILE_NOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(TILE_LOG2);
+
 /// Op 86 `gpu compose [what u8: 0 off, 1 on, 2 toggle, 3 ask]` → [0][on u8][state u8: 0 not started, 2 ready, 3 failed].
 pub fn op(what: u8) -> [u8; 3] {
+    // 7, 8, 9: the deck's tiles 32, 64 (the start's) or 128 pixels a side from the next job on (owner, 2026-12-13: "do we try 32x32 and 128x128 and bench it?"); the once-a-second line says the side with the whole frames' numbers (`deck_stats`).
+    if (7..=9).contains(&what) {
+        TILE_NOW.store(TILE_LOG2_LEAST + (what - 7) as u32, Ordering::Release);
+    }
     // 5 the phases GPU-cached (the default), 6 coherent (a measure): told to the GPU service by the GPU thread once it is ready.
     if what == 5 || what == 6 {
         PHASES_WANT.store((what == 5) as u64, Ordering::Release);
@@ -701,11 +708,19 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let reach = (0..ni).any(reaches) || lit;
     // The tile lists for this job's rect (gpu_layout.rs `tile_lists`): each tile the rect touches names the circles and the glows that reach it, and a pixel tests those alone.
     // SAFETY: the tiles' words and the lists' room lie in the block after the deck's layers (`deck_layout`'s `tiles`: `tiles_bytes` for this glass, the room every tile naming every circle and glow), this thread their one writer, no job in flight.
-    let (tw, th) = tiles(width, height);
+    let tile_log2 = TILE_NOW.load(Ordering::Acquire);
+    let (tw, th) = tiles(width, height, tile_log2);
     let tiles_at = c.block + d.tiles;
+    // Measuring: a job over the whole glass (a moving frame's), its lists' entries and the time making them took.
+    let whole = r.x0 == 0 && r.y0 == 0 && r.x1 == width as i32 && r.y1 == height as i32;
     if reach {
         let (words, lists) = unsafe { (core::slice::from_raw_parts_mut(tiles_at as *mut u32, 2 * tw * th), core::slice::from_raw_parts_mut((tiles_at + 8 * tw * th) as *mut u16, tw * th * 2 * ITEMS_MAX as usize)) };
-        tile_lists(width, (r.x0, r.y0, r.x1, r.y1), &table[..ni * ITEM_WORDS as usize], glows, words, lists);
+        let t_lists = ferros_sys::now();
+        let entries = tile_lists(width, tile_log2, (r.x0, r.y0, r.x1, r.y1), &table[..ni * ITEM_WORDS as usize], glows, words, lists);
+        if whole {
+            WHOLE_LISTS.fetch_add(entries as u64, Ordering::Relaxed);
+            WHOLE_LISTS_US.fetch_add(ferros_sys::us_since(t_lists), Ordering::Relaxed);
+        }
     }
     // Each item's texture and its plane, pointed at the square the table names (docs/PUCK-LAYERS.md "The sampler"): the kernel samples a resampled square thru them. The square is one `puck::table` said the GPU may read (`readable`: live, inside the slot's bytes, named in the GPU's view, its frames mapped), the same square the one to one loads read; the sampler holds every read at the square's side, so a plane of the square's own width and height reaches no byte past it.
     // SAFETY: the table's one entry, the descriptors and the planes lie in the block (gpu_layout.rs `TEX_TABLE_AT`: 16 bytes, then `1 + ITEMS_MAX` descriptors and `ITEMS_MAX` planes of 32 bytes, under `FRONT_AT`), this thread their one writer, no job in flight.
@@ -768,7 +783,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     }
     u[dslot::TILES as usize] = va + d.tiles as u64;
     u[dslot::TILE_LISTS as usize] = va + (d.tiles + 8 * tw * th) as u64;
-    u[dslot::TILES_W as usize] = tw as u64;
+    u[dslot::TILES_W as usize] = tw as u64 | (tile_log2 as u64) << 32;
     u[dslot::ITEMS as usize] = va + ITEMS_AT as u64;
     // The edge's curve (preference 8, `circle_edges`): the smoothstep unless the person chose fluor's linear ramp (1).
     u[dslot::ITEMN as usize] = ni as u64 | ((ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u64) << 32;
@@ -815,6 +830,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         }
         let us = e.gpu_ticks().unwrap_or(0) * 1_000_000 / ferros_sys::freq();
         DECK_GPU_US.fetch_add(us, Ordering::Relaxed);
+        if whole {
+            WHOLE_JOBS.fetch_add(1, Ordering::Relaxed);
+            WHOLE_GPU_US.fetch_add(us, Ordering::Relaxed);
+        }
         if flip {
             FLIP_GPU_US.fetch_add(us, Ordering::Relaxed);
         }
@@ -864,6 +883,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     }
     DECK_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
     DECK_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if whole {
+        WHOLE_FRAMES.fetch_add(1, Ordering::Relaxed);
+        WHOLE_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+    }
     true
 }
 
@@ -946,6 +969,23 @@ static DECK_JOBS: AtomicU64 = AtomicU64::new(0);
 static DECK_GPU_US: AtomicU64 = AtomicU64::new(0);
 static DECK_CPU_US: AtomicU64 = AtomicU64::new(0);
 static DECK_WALL_US: AtomicU64 = AtomicU64::new(0);
+
+/// The same for the jobs over the whole glass alone (a moving frame's; the line above averages them with the flips' small jobs, which is how 2.8 ms a job read beside a publish of 6 to 8): frames, jobs, the GPU's µs, the wall µs, the tile lists' entries and the µs making them.
+static WHOLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+static WHOLE_JOBS: AtomicU64 = AtomicU64::new(0);
+static WHOLE_GPU_US: AtomicU64 = AtomicU64::new(0);
+static WHOLE_WALL_US: AtomicU64 = AtomicU64::new(0);
+static WHOLE_LISTS: AtomicU64 = AtomicU64::new(0);
+static WHOLE_LISTS_US: AtomicU64 = AtomicU64::new(0);
+
+/// The whole frames' part of the deck's line, taken and reset: (frames, jobs, mean GPU µs a job, mean wall µs a frame, mean entries a frame's lists hold, mean µs making them, the tiles' side log 2 now).
+pub fn whole_stats() -> (u64, u64, u64, u64, u64, u64, u32) {
+    let f = WHOLE_FRAMES.swap(0, Ordering::Relaxed);
+    let j = WHOLE_JOBS.swap(0, Ordering::Relaxed);
+    let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+    // WHY the max: as `deck_stats`, a second with no whole frame has no mean.
+    (f, j, take(&WHOLE_GPU_US) / j.max(1), take(&WHOLE_WALL_US) / f.max(1), take(&WHOLE_LISTS) / f.max(1), take(&WHOLE_LISTS_US) / f.max(1), TILE_NOW.load(Ordering::Acquire))
+}
 
 /// The deck's line's part, taken and reset: (frames, jobs, mean GPU µs a job, mean CPU µs a frame, mean wall µs a frame).
 pub fn deck_stats() -> (u64, u64, u64, u64, u64) {

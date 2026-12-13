@@ -319,15 +319,17 @@ fn fills() -> bool {
     bad
 }
 
-/// The tile lists alone (gpu_layout.rs `tile_lists`) on a glass of several tiles each way, whose width and height are no whole number of tiles: random circles and glows, some off an edge, some far larger than a tile, and jobs over the whole glass and over random rects.
+/// The tile lists alone (gpu_layout.rs `tile_lists`) on a glass of several tiles each way at each side a tile may have, whose width and height are no whole number of tiles: random circles and glows, some off an edge, some far larger than a tile, and jobs over the whole glass and over random rects.
 /// Every pixel of the job's rect that a circle or a glow reaches (the kernel's own tests: the circle's q4 under d², the glow's between its circle and its reach) must find it in its tile's list, the circles before the glows and each in its table's order. Also said: how many entries a pixel's tile names for each it reaches (the walk's waste).
 fn tile_lists() -> bool {
     use gpu_layout::{glow as g, item as e, GLOW_WORDS, ITEM_WORDS};
     let (w, h) = (500usize, 333usize);
-    let (tw, th) = gpu_layout::tiles(w, h);
     let mut s = 0x2545_F491_4F6C_DD1Du64;
     let (mut missing, mut disorder, mut named, mut hits) = (0usize, 0usize, 0usize, 0usize);
     for run in 0..24 {
+        // Tiles of 32, 64 and 128 pixels in turn.
+        let log2 = 5 + run as u32 % 3;
+        let (tw, th) = gpu_layout::tiles(w, h, log2);
         let n = 1 + (rng(&mut s) % 40) as usize;
         let mut items = vec![0u32; n * ITEM_WORDS as usize];
         let mut glows = vec![[0u32; GLOW_WORDS as usize]; n];
@@ -360,10 +362,10 @@ fn tile_lists() -> bool {
         };
         let mut tiles = vec![0xDEAD_BEEFu32; 2 * tw * th];
         let mut lists = vec![0xFFFFu16; tw * th * 2 * gpu_layout::ITEMS_MAX as usize];
-        gpu_layout::tile_lists(w, rect, &items, &glows, &mut tiles, &mut lists);
+        gpu_layout::tile_lists(w, log2, rect, &items, &glows, &mut tiles, &mut lists);
         for y in rect.1..rect.3 {
             for x in rect.0..rect.2 {
-                let t = (y as usize >> gpu_layout::TILE_LOG2) * tw + (x as usize >> gpu_layout::TILE_LOG2);
+                let t = (y as usize >> log2) * tw + (x as usize >> log2);
                 let (first, ni, ng) = (tiles[2 * t] as usize, (tiles[2 * t + 1] & 0xFFFF) as usize, (tiles[2 * t + 1] >> 16) as usize);
                 let (li, lg) = (&lists[first..first + ni], &lists[first + ni..first + ni + ng]);
                 disorder += (!li.windows(2).all(|p| p[0] < p[1]) || !lg.windows(2).all(|p| p[0] < p[1])) as usize;
@@ -1445,11 +1447,13 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         // The glows with the circles, and the tile lists for this run's circles and glows over the owed rect, as gpu.rs `deck` makes them before a job.
         let ng = if nit > 0 { glows.len() } else { 0 };
         {
-            let (tw, th) = gpu_layout::tiles(W, H);
+            // Tiles of 32 pixels in the runs with the wallpaper off, 64 in the others, so both sides are run thru the kernel.
+            let log2 = if layers & 2 == 0 { gpu_layout::TILE_LOG2_LEAST } else { gpu_layout::TILE_LOG2 };
+            let (tw, th) = gpu_layout::tiles(W, H, log2);
             let words: Vec<u32> = (0..nit).flat_map(|n| items[n].words()).collect();
             let mut tiles = vec![0u32; 2 * tw * th];
             let mut lists = vec![0u16; tw * th * 2 * gpu_layout::ITEMS_MAX as usize];
-            gpu_layout::tile_lists(W, (x0 as i32, y0 as i32, x1 as i32, y1 as i32), &words, &glows[..ng], &mut tiles, &mut lists);
+            gpu_layout::tile_lists(W, log2, (x0 as i32, y0 as i32, x1 as i32, y1 as i32), &words, &glows[..ng], &mut tiles, &mut lists);
             for (i, w) in tiles.iter().enumerate() {
                 mem.bytes[tiles_at + 4 * i..tiles_at + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
             }
@@ -1459,7 +1463,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
             }
             u[ds::TILES as usize] = VA + tiles_at as u64;
             u[ds::TILE_LISTS as usize] = VA + lists_at as u64;
-            u[ds::TILES_W as usize] = tw as u64;
+            u[ds::TILES_W as usize] = tw as u64 | (log2 as u64) << 32;
             tile_most = tile_most.max(tiles.chunks(2).map(|t| (t[1] & 0xFFFF) + (t[1] >> 16)).max().unwrap());
         }
         if let Some(it) = only.map(|n| &items[n]) {

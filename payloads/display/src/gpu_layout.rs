@@ -50,7 +50,7 @@ pub const DECK_LAYERS: usize = 6;
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
 /// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
-/// - the tile lists (`tiles_bytes`) follow the last layer, in whole frames: 2 MiB on husky (987 tiles), to 252 MiB, the block still 2^28.
+/// - the tile lists (`tiles_bytes`) follow the last layer, in whole frames: 4 MiB on husky (3948 tiles of 32 pixels, the smallest), to 254 MiB, the block still 2^28.
 /// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 250 MiB, the block 2^28, 256 MiB, as it was with four (to 186 MiB): the wallpaper's second buffer and the docked input windows' layer took room the block already held. On akita's 1080 by 2400: a layer 22 MiB, the layers to 190 MiB, the block 2^28 as before.
 #[derive(Clone, Copy)]
 pub struct DeckLayout {
@@ -69,24 +69,27 @@ pub struct DeckLayout {
 /// The tile lists (docs/PUCK-LAYERS.md "How a pixel finds the items over it"; the Pro, 2026-12-13, with every pixel testing every circle and glow: the GPU 7.4 ms a whole frame's job, 48 frames a second): the glass in tiles of 2^`TILE_LOG2` pixels a side, each naming the circles and the glows that reach it, so a pixel tests those alone.
 /// Tile t (rows of tiles from the top, each row left to right) is two u32: where its list starts (entries from the lists' start) and [how many circles | how many glows << 16]. Its list is u16 entries: the circles' places in the arrow table, in the table's order (front first), then the glows' in the glow table, in its order.
 /// The lists follow the tiles' words. Their room is every tile naming every circle and every glow, so no list is ever cut: `ITEMS_MAX` of each a tile.
+/// The side a display starts with, and the smallest it may be set to (the room is sized for that one, `tiles_bytes`): the side is a job's uniform (`dslot::TILES_W`), so the Pro can be measured at 32, 64 and 128 without another build (owner, 2026-12-13: "do we try 32x32 and 128x128 and bench it?"; display op 86, gpu.rs `op`).
 pub const TILE_LOG2: u32 = 6;
-/// The tiles across and down a glass.
-pub const fn tiles(width: usize, height: usize) -> (usize, usize) {
-    ((width + (1 << TILE_LOG2) - 1) >> TILE_LOG2, (height + (1 << TILE_LOG2) - 1) >> TILE_LOG2)
+pub const TILE_LOG2_LEAST: u32 = 5;
+/// The tiles across and down a glass, at tiles of 2^`log2` pixels a side.
+pub const fn tiles(width: usize, height: usize, log2: u32) -> (usize, usize) {
+    ((width + (1 << log2) - 1) >> log2, (height + (1 << log2) - 1) >> log2)
 }
 /// The tile lists for a job over rect (x0, y0, x1, y1) of a glass `width` across (gpu.rs `deck`, before each job; tools/compose-check): the words of every tile the rect touches, and their lists one after another from the lists' start. `items` is the arrow table (`ITEM_WORDS` a circle), `glows` the glow table.
 /// A circle is named in a tile its disc reaches; a glow in a tile its ring of light reaches (the tile's nearest point inside the reach, its farthest outside the circle): a tile wholly inside a circle holds none of that circle's glow. Lengths in half pixels, as the kernel's tests.
 /// Three passes over the entries, no scratch: the counts into the tiles' second words, the starts from their running sum, then the counts again as each entry is put at its tile's start plus what the tile holds so far.
-pub fn tile_lists(width: usize, rect: (i32, i32, i32, i32), items: &[u32], glows: &[[u32; GLOW_WORDS as usize]], tiles: &mut [u32], lists: &mut [u16]) {
-    let tw = (width + (1 << TILE_LOG2) - 1) >> TILE_LOG2;
-    let (tx0, ty0, tx1, ty1) = (rect.0 >> TILE_LOG2, rect.1 >> TILE_LOG2, (rect.2 - 1) >> TILE_LOG2, (rect.3 - 1) >> TILE_LOG2);
+/// Returns how many entries the lists hold in all (a measure: over the rect's tiles, the mean list).
+pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[u32], glows: &[[u32; GLOW_WORDS as usize]], tiles: &mut [u32], lists: &mut [u16]) -> u32 {
+    let tw = (width + (1 << log2) - 1) >> log2;
+    let (tx0, ty0, tx1, ty1) = (rect.0 >> log2, rect.1 >> log2, (rect.2 - 1) >> log2, (rect.3 - 1) >> log2);
     // The tiles of the rect a box (corner and side) reaches, each with how far its nearest and its farthest points lie from (cx, cy), squared, in half pixels: `f(tile, near, far)`.
     // WHY the max and min: the box's tiles within the rect's, the meet of two ranges of tiles; a box off the rect meets none (an empty range).
     let over = |x0: i32, y0: i32, side: i32, cx: i64, cy: i64, f: &mut dyn FnMut(usize, i64, i64)| {
-        let (a0, b0, a1, b1) = ((x0 >> TILE_LOG2).max(tx0), (y0 >> TILE_LOG2).max(ty0), ((x0 + side - 1) >> TILE_LOG2).min(tx1), ((y0 + side - 1) >> TILE_LOG2).min(ty1));
+        let (a0, b0, a1, b1) = ((x0 >> log2).max(tx0), (y0 >> log2).max(ty0), ((x0 + side - 1) >> log2).min(tx1), ((y0 + side - 1) >> log2).min(ty1));
         // A tile's span on an axis in half pixels, lo to hi, against the centre c: the gap to its nearest point (0 with c inside) and to its farthest end.
         let span = |t: i32, c: i64| {
-            let (lo, hi) = ((t as i64) << (TILE_LOG2 + 1), ((t as i64) + 1) << (TILE_LOG2 + 1));
+            let (lo, hi) = ((t as i64) << (log2 + 1), ((t as i64) + 1) << (log2 + 1));
             (if c < lo { lo - c } else if c > hi { c - hi } else { 0 }, if c - lo > hi - c { c - lo } else { hi - c })
         };
         for ty in b0..=b1 {
@@ -139,11 +142,12 @@ pub fn tile_lists(width: usize, rect: (i32, i32, i32, i32), items: &[u32], glows
         lists[(tiles[2 * t] + (w & 0xFFFF) + (w >> 16)) as usize] = n;
         tiles[2 * t + 1] = w + if glow { 1 << 16 } else { 1 };
     });
+    at
 }
 
-/// The tile lists' bytes for a glass: the tiles' words, then the lists' room.
+/// The tile lists' bytes for a glass: the tiles' words, then the lists' room, at the smallest tile (`TILE_LOG2_LEAST`), which has the most.
 pub const fn tiles_bytes(width: usize, height: usize) -> usize {
-    let (tw, th) = tiles(width, height);
+    let (tw, th) = tiles(width, height, TILE_LOG2_LEAST);
     tw * th * (8 + 2 * 2 * ITEMS_MAX as usize)
 }
 
@@ -227,7 +231,7 @@ pub mod dslot {
     /// The tile lists (`TILE_LOG2`): the tiles' words' address, and the lists' (u16 entries).
     pub const TILES: u8 = ONLY_D + 1;
     pub const TILE_LISTS: u8 = TILES + 1;
-    /// [the tiles across the glass][0].
+    /// [the tiles across the glass][a tile's side, log 2].
     pub const TILES_W: u8 = TILE_LISTS + 1;
     pub const RESERVED: u8 = TILES_W + 1;
 }
