@@ -104,8 +104,10 @@ pub fn tile_lists(width: usize, log2: u32, rect: (i32, i32, i32, i32), items: &[
     let each = |f: &mut dyn FnMut(usize, bool, u16)| {
         for (n, e) in items.chunks_exact(ITEM_WORDS as usize).enumerate() {
             let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
-            let rad = f32::from_bits(e[item::RAD as usize]) as f64;
-            over(x0, y0, d, 2. * x0 as f64 + f32::from_bits(e[item::CX2 as usize]) as f64, 2. * y0 as f64 + f32::from_bits(e[item::CY2 as usize]) as f64, &mut |t, near, _| {
+            // The circle in half pixels, as the tiles' reckoning is: its units are 2^-s of a pixel, s − 1 the entry's shift.
+            let half = 1. / (1u32 << (e[item::RESAMPLE as usize] >> item::HALF_AT)) as f64;
+            let rad = e[item::R as usize] as f64 * half;
+            over(x0, y0, d, 2. * x0 as f64 + e[item::CX as usize] as f64 * half, 2. * y0 as f64 + e[item::CY as usize] as f64 * half, &mut |t, near, _| {
                 if near < rad * rad {
                     f(t, false, n as u16);
                 }
@@ -324,25 +326,34 @@ pub mod item {
     pub const X0: u32 = 0;
     pub const Y0: u32 = 1;
     pub const D: u32 = 2;
-    /// The circle itself, placed to a 256th of a pixel (owner, 2026-12-13: "do implement the subpixel"), f32 bits, in half pixels: its centre from the square's corner, and its radius. `X0`, `Y0`, `D` are the whole pixels that hold it (`item_box`).
-    pub const CX2: u32 = 3;
-    pub const CY2: u32 = 4;
-    pub const RAD: u32 = 5;
+    /// The circle itself, placed finer than a pixel (owner, 2026-12-13: "do implement the subpixel"), in whole numbers (owner, the same day: "I'd perfer not to do anything float"): its centre from the square's corner and its radius, in 2^-s of a pixel, s the entry's (`HALF_AT`): 8 for a radius under 128 pixels, one less each time the radius doubles, so the radius is under 2^15 units and a pixel's squared distance fits 32 bits. `X0`, `Y0`, `D` are the whole pixels that hold it (`item_box`).
+    pub const CX: u32 = 3;
+    pub const CY: u32 = 4;
+    pub const R: u32 = 5;
     pub const SQUARE: u32 = 6;
     pub const SIDE: u32 = 7;
-    /// Where the circle's inside is read from, a bit: `OWN` a buffer of the display's own in its block (else a puck's square in the pucks' slots). Every inside is read thru the sampler and the entry's transform, always (owner, 2026-12-13: "Force all thru the sampler always"): a square shown at its own side and turn has the transform of no change.
+    /// The entry's kind: bit 1 `OWN` (the inside read from a buffer of the display's own in its block, else from a puck's square in the pucks' slots), bit 2 `FILLED` (a fill under the square's pixel), and from bit 8 (`HALF_AT`) s − 1, the shift that puts a doubled pixel coordinate into the circle's units. Every inside is read thru the sampler and the entry's transform, always (owner, 2026-12-13: "Force all thru the sampler always"): a square shown at its own side and turn has the transform of no change.
     pub const RESAMPLE: u32 = 8;
     /// The display's own buffer at the circle's size (sized.rs; owner, 2026-12-13: "a second buffer that tracks the size of the deck item ... This second buffer is what the live deck circle interior points to"): canvas pixels (R | G << 16, B | α << 16, premultiplied), so no darkness is turned to light; `SQUARE` is its pixel 0 as a u64 index from the arrow table's start (`dslot::ITEMS`), its rows as a puck's square's.
     pub const OWN: u32 = 2;
-    /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at buffer place (u, v) in texels, a texel's centre at its index and a half; f32 bits (`item_place`).
+    /// What lies under the square's pixel is a fill (ferros_puck::fill's week spiral), worked out at the pixel from fill entry i's words; else the plane's colour.
+    pub const FILLED: u32 = 4;
+    pub const HALF_AT: u32 = 8;
+    /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at buffer pixel index (u, v), Q16, two's complement (`item_place`).
     pub const U0: u32 = 9;
     pub const V0: u32 = 10;
     pub const CU: u32 = 11;
     pub const SU: u32 = 12;
     pub const PLANE_LO: u32 = 13;
     pub const PLANE_HI: u32 = 14;
-    /// What lies under the square's pixel: 0 the plane's colour, else a fill (ferros_puck::fill's kind) worked out at the pixel from fill entry i's words.
-    pub const FILL: u32 = 15;
+    /// The ring's ramp: ⌊2^32 / (W (2R − W))⌋, W = 2^s a pixel in the circle's units, the divisor the squared distance's span across the one-pixel ring (docs/PUCK-LAYERS.md "The per-pixel test").
+    pub const RECIP: u32 = 15;
+}
+
+/// Whether a circle of radius r (Q8 pixels) has an entry: its radius in half pixels (the coarsest units a pixel's centre is whole in) is under 2^15, that is under 16384 pixels.
+/// WHY: the kernel's squared distance is 32 bits, and a pixel of the circle's box is at most R + 2W + 2 units from the centre on each axis (`item_place`), so its square sum is under 2^32 only while R is under 2^15. PROOF it is needed: at R = 2^16 the sum wraps and pixels far inside test as outside. A circle past it is not given to the GPU (sized.rs `place`, puck.rs `arrow`), a refusal and not a wrong pixel; the test before this one stopped at a diameter of 46340 pixels the same way, without saying so.
+pub fn item_fits(r: i64) -> bool {
+    r >> 7 < 1 << 15
 }
 
 /// The whole pixels that hold a circle centred (cx, cy) with radius r (Q8 pixels): the corner, floored, and a side that holds the circle wherever in a pixel its edge begins.
@@ -350,25 +361,35 @@ pub fn item_box(cx: i64, cy: i64, r: i64) -> (i32, i32, u32) {
     (((cx - r) >> 8) as i32, ((cy - r) >> 8) as i32, (((2 * r + 255) >> 8) + 1) as u32)
 }
 
-/// An entry's place words (`X0`, `Y0`, `D`, `CX2`, `CY2`, `RAD`, `U0`, `V0`, `CU`, `SU`) for a circle centred (cx, cy) with radius r on the glass (Q8 pixels), read from a buffer in which the same circle is centred (bcx, bcy) with radius br (Q8 texels), turned (kc, ks) (the cosine and sine of the turn from the glass's face to the buffer's).
-/// A glass point p from the circle's centre lies in the buffer at (bcx, bcy) + (br / r) · turn(p). With the buffer drawn for this very circle (br = r, no turn, the same part of a pixel) that is glass pixel (i, j) at texel (i, j)'s centre to the bit: sums of 256ths under 2^15, exact in f32.
+/// An entry's place words (`X0`, `Y0`, `D`, `CX`, `CY`, `R`, the shift in `RESAMPLE`, `RECIP`, `U0`, `V0`, `CU`, `SU`; `RESAMPLE`'s other bits are cleared) for a circle centred (cx, cy) with radius r on the glass (Q8 pixels, r at least a pixel and `item_fits`), read from a buffer in which the same circle is centred (bcx, bcy) with radius br (Q8 texels), turned (kc, ks) (the cosine and sine of the turn from the glass's face to the buffer's).
+/// A glass point p from the circle's centre lies in the buffer at (bcx, bcy) + (br / r) · turn(p). With the buffer drawn for this very circle (br = r, no turn, the same part of a pixel) that is glass pixel (i, j) at texel (i, j) to the bit: the origin 0 and a step of 2^16.
 pub fn item_place(w: &mut [u32], cx: i64, cy: i64, r: i64, bcx: i64, bcy: i64, br: i64, kc: f32, ks: f32) {
     let (x0, y0, d) = item_box(cx, cy, r);
-    let q8 = 1. / (1 << 8) as f32;
-    let (fx, fy) = ((cx - ((x0 as i64) << 8)) as f32 * q8, (cy - ((y0 as i64) << 8)) as f32 * q8);
-    let k = br as f32 / r as f32;
-    // Pixel (0, 0)'s centre from the circle's.
-    let (ox, oy) = (0.5 - fx, 0.5 - fy);
+    // The finest units the radius stays under 2^15 in; `item_fits` says half pixels do.
+    let mut s = 8;
+    while s > 1 && r >> (8 - s) >= 1 << 15 {
+        s -= 1;
+    }
+    let (fxq, fyq) = (cx - ((x0 as i64) << 8), cy - ((y0 as i64) << 8));
+    let (rs, wide) = ((r >> (8 - s)) as u64, 1u64 << s);
     w[item::X0 as usize] = x0 as u32;
     w[item::Y0 as usize] = y0 as u32;
     w[item::D as usize] = d;
-    w[item::CX2 as usize] = (2. * fx).to_bits();
-    w[item::CY2 as usize] = (2. * fy).to_bits();
-    w[item::RAD as usize] = (r as f32 * (2. * q8)).to_bits();
-    w[item::U0 as usize] = (bcx as f32 * q8 + k * (kc * ox - ks * oy)).to_bits();
-    w[item::V0 as usize] = (bcy as f32 * q8 + k * (ks * ox + kc * oy)).to_bits();
-    w[item::CU as usize] = (k * kc).to_bits();
-    w[item::SU as usize] = (k * ks).to_bits();
+    w[item::CX as usize] = (fxq >> (8 - s)) as u32;
+    w[item::CY as usize] = (fyq >> (8 - s)) as u32;
+    w[item::R as usize] = rs as u32;
+    w[item::RESAMPLE as usize] = (s as u32 - 1) << item::HALF_AT;
+    // The divisor is at least W² (4 or more): r is at least a pixel, so R is at least W and 2R − W at least W.
+    w[item::RECIP as usize] = ((1u64 << 32) / (wide * (2 * rs - wide))) as u32;
+    let q8 = 1. / (1 << 8) as f32;
+    let k = br as f32 / r as f32;
+    // Pixel (0, 0)'s centre from the circle's.
+    let (ox, oy) = (0.5 - fxq as f32 * q8, 0.5 - fyq as f32 * q8);
+    let q16 = |v: f32| (v * (1 << 16) as f32) as i32 as u32;
+    w[item::U0 as usize] = q16(bcx as f32 * q8 - 0.5 + k * (kc * ox - ks * oy));
+    w[item::V0 as usize] = q16(bcy as f32 * q8 - 0.5 + k * (ks * ox + kc * oy));
+    w[item::CU as usize] = q16(k * kc);
+    w[item::SU as usize] = q16(k * ks);
 }
 
 /// The fills (ferros_puck::fill; owner, 2026-12-10: "we compute the spiral entirely on the GPU every frame and the CPU literally does lettering and lines"): entry i the numbers item i's fill is worked out from, `FILL_WORDS` u32 each, straight after the arrow table's `ITEMS_MAX` entries; written with it (puck.rs `table`, gpu_fill.rs `words`), read by the deck's kernel with fills (gpu_deck.rs `fill`).

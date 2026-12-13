@@ -490,7 +490,8 @@ pub fn arrow(j: usize, gpu_on: bool, loading: bool, sx: i64, sy: i64, sr: i64, f
         }
     }
     // A square on a fill goes to the GPU only while its kernel with fills is loaded (`gpu::fills`); else its circle shows its icon (gpu.rs keeps a line when that kernel does not load).
-    let got = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills()));
+    // Nor a circle too large for the kernel's test (gpu_layout.rs `item_fits`: a radius of 16384 pixels or more).
+    let got = named.filter(|sq| mapped(sq) && (sq.fill.is_none() || crate::gpu::fills()) && crate::gpu_layout::item_fits(sr));
     let a = got.map(|_| Arrow { x0, y0, d, at: (sx, sy, sr), fc: fc as i16, fs: fs as i16, plane });
     if unsafe { SERIAL_OF[j] } != a.zip(got) {
         unsafe {
@@ -650,7 +651,7 @@ pub fn table(out: &mut [u32], own: &[(u32, [u32; crate::gpu_layout::ITEM_WORDS a
         w[e::PLANE_HI as usize] = (a.plane >> 32) as u32;
         // A square on a fill: the fill's words in its entry after the table, its lines' width in glass pixels whatever size the circle is shown at (`arrow` left such a circle to the GPU only while its kernel with fills is loaded).
         if let Some(f) = sq.fill {
-            w[e::FILL as usize] = ferros_puck::fill::WEEK_SPIRAL as u32;
+            w[e::RESAMPLE as usize] |= e::FILLED;
             let at = (FILLS_WORD + k as u32 * FILL_WORDS) as usize;
             out[at..at + FILL_WORDS as usize].copy_from_slice(&crate::gpu_fill::words(&ferros_puck::fill::WeekSpiral::from_bytes(&f), sq.d as u32, a.at.2 as f32 / ((sq.d as i64) << 7) as f32));
         }

@@ -107,31 +107,33 @@ const SIN: [f32; 5] = [1., -1. / 6., 1. / 120., -1. / 5040., 1. / 362880.];
 fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U) {
     use crate::gpu_layout::item as e;
     let w = |k: u32| ssa::load(slot::ITEMS, i << 4, 2, 4 * k as i16);
-    let wf = |k: u32| F::from_bits(w(k));
     let zero = U::splat(0);
     let one = U::splat(1);
     let (x0, y0, d) = (w(e::X0), w(e::Y0), w(e::D));
     // The pixel in the circle's square: below its corner wraps past d, so one unsigned compare a side.
     let (ii, jj) = (x - x0, y - y0);
-    // The circle itself, placed to a 256th of a pixel (owner, 2026-12-13: "do implement the subpixel"): the pixel's centre from the circle's in half pixels, and its distance against the radius.
-    let fx = F::from_u32((ii << 1) + one) - wf(e::CX2);
-    let fy = F::from_u32((jj << 1) + one) - wf(e::CY2);
-    let dist = fx.mul_add(fx, fy * fy).sqrt();
-    let rad = wf(e::RAD);
-    let hit = live & ii.lt(d) & jj.lt(d) & dist.lt(rad);
+    // The pixel's centre from the circle's, in the circle's units (2^-s of a pixel; the kind word holds s − 1): whole numbers, no float and no root (owner, 2026-12-13: "I'd perfer not to do anything float"; docs/PUCK-LAYERS.md "The per-pixel test"). Two's complement; the squares' sum is under 2^32 for every pixel of the box (gpu_layout.rs `item_fits`).
+    let kind = w(e::RESAMPLE);
+    let half = kind >> e::HALF_AT;
+    let xx = ((ii << 1) + one).shl_by(half) - w(e::CX);
+    let yy = ((jj << 1) + one).shl_by(half) - w(e::CY);
+    let q = xx.wrapping_mul(xx) + yy.wrapping_mul(yy);
+    let r = w(e::R);
+    let rr = r.wrapping_mul(r);
+    let hit = live & ii.lt(d) & jj.lt(d) & q.lt(rr);
     ssa::when(hit, acc, || {
         // The display's own buffer at the circle's size (gpu_layout.rs `item::OWN`): the canvas's pixel as it is.
-        let own: M = (w(e::RESAMPLE) & U::splat(e::OWN)).ne(zero);
+        let own: M = (kind & U::splat(e::OWN)).ne(zero);
         // Every circle's inside is read thru the sampler, always, at rest and moving alike (owner, 2026-12-13: "Force all thru the sampler always"): one path. A buffer drawn for this very circle has the transform of no change, and each pixel's place is then a texel's centre, which the sampler gives back as it is.
-        // (u, v) = origin + i · (cu, su) + j · (−su, cu), the buffer's place in texels (`item_place`); read thru the GPU's sampler from the square where it lies (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed so we can throw the deck items around and not worry about the buffer?").
+        // (u, v) = origin + i · (cu, su) + j · (−su, cu), Q16, the buffer's pixel index (`item_place`), a texel's centre a half past it; made a float only for the sampler, which takes its place as one; read thru the GPU's sampler from the square where it lies (owner, 2026-12-11: "could we point the item interior at the last known good map that's padded to make our sampler happy and always keep it pointed so we can throw the deck items around and not worry about the buffer?").
         // The item's own texture (gpu_layout.rs `TEX_FIRST` + i, its plane the square: gpu.rs `deck` writes both before the job) and the one sampler: in texels, a place past the square's side reading the side's own pixel, so no read leaves the square whatever the transform.
         // The filter is valhall's `tex::linear`, the Pro's own (docs/GPU.md); a channel comes back as its 16 bits over 65535, and goes back to 16 bits rounded.
-        let (fi, fj) = (F::from_u32(ii), F::from_u32(jj));
-        let (cu, su) = (wf(e::CU), wf(e::SU));
-        let u = fi.mul_add(cu, wf(e::U0)) - fj * su;
-        let v = fi.mul_add(su, wf(e::V0)) + fj * cu;
+        let (u0, v0, cu, su) = (w(e::U0), w(e::V0), w(e::CU), w(e::SU));
+        let u = u0 + ii.wrapping_mul(cu) - jj.wrapping_mul(su);
+        let v = v0 + ii.wrapping_mul(su) + jj.wrapping_mul(cu);
+        let q16 = 1. / (1u32 << 16) as f32;
         let p = {
-            let c = ssa::sample4(U::splat(crate::gpu_layout::TEX_HANDLE) + (i << 16), u, v);
+            let c = ssa::sample4(U::splat(crate::gpu_layout::TEX_HANDLE) + (i << 16), F::from_i32(u) * q16 + 0.5, F::from_i32(v) * q16 + 0.5);
             let q = |f: F| (f * 65535. + 0.5).to_u32();
             (q(c[0]) | q(c[1]) << 16, q(c[2]) | q(c[3]) << 16)
         };
@@ -143,18 +145,21 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
         let ground = if !fills {
             plane
         } else {
-            ssa::when(w(e::FILL).ne(zero), plane, || {
-                // The place as the square's pixel index (the texel's place less its half), thru the entry's transform as the read above.
-                let off = F::from_bits(ssa::load(slot::ITEMS, (i << 5) + U::splat(crate::gpu_layout::FILLS_WORD), 2, 4 * crate::gpu_layout::fill::OFF as i16)) - 0.5;
-                fill(i, u + off, v + off)
+            ssa::when((kind & U::splat(e::FILLED)).ne(zero), plane, || {
+                // The place as the square's pixel index, Q16, thru the entry's transform (as the read above).
+                let off = F::from_bits(ssa::load(slot::ITEMS, (i << 5) + U::splat(crate::gpu_layout::FILLS_WORD), 2, 4 * crate::gpu_layout::fill::OFF as i16));
+                fill(i, F::from_i32(u) * q16 + off, F::from_i32(v) * q16 + off)
             })
         };
         let it = under(lit, ground);
-        // The edge's coverage, Q15: how far inside the edge the pixel's centre lies, a pixel's worth whole (half pixels halved), as fluor's linear ramp or its smoothstep t²(3 − 2t) (`curve`; t² < 2^30, then under 3 · 2^30). Both made, one chosen by a select.
-        // WHY the min: it is the ramp's own end (a pixel inside the edge and farther is whole), not a guard.
-        let t = (((rad - dist) * 0.5).min(F::splat(1.)) * (1 << 15) as f32).to_u32();
+        // The ring's coverage, Q15 (docs/PUCK-LAYERS.md "The per-pixel test", in the circle's units): linear in the squared distance across the one-pixel ring, t = (R² − q) · ⌊2^32 / (W (2R − W))⌋ >> 17 (the product under 2^32 in the ring, where R² − q is under the divisor), or its smoothstep t²(3 − 2t) (t² < 2^30, then under 3 · 2^30); the interior, q no more than (R − W)², whole. Both made, one chosen by a select. W is a pixel, 2^s.
+        let wide = U::splat(2).shl_by(half);
+        let t = (rr - q).wrapping_mul(w(e::RECIP)) >> 17;
         let s = (t.wrapping_mul(t) >> 15).wrapping_mul(U::splat(3 << 15) - (t << 1)) >> 15;
-        under(acc, scale(it, U::select(curve.ne(zero), s, t)))
+        let ring = U::select(curve.ne(zero), s, t);
+        let inner = r - wide;
+        let cov = U::select(inner.wrapping_mul(inner).ge(q), U::splat(1 << 15), ring);
+        under(acc, scale(it, cov))
     })
 }
 

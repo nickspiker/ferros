@@ -135,6 +135,10 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
         return false;
     }
     // The whole pixels that hold the circle (gpu_layout.rs `item_box`), and the circle in them: where its centre lies from the corner, and its radius, to a 256th of a pixel (owner, 2026-12-13: "do implement the subpixel").
+    // A circle too large for the kernel's test (gpu_layout.rs `item_fits`: a radius of 16384 pixels or more) is not the GPU's: the scene draws it into the canvas.
+    if !crate::gpu_layout::item_fits(sr) {
+        return false;
+    }
     let (x0, y0, d) = item_box(sx, sy, sr);
     let want = (sx - ((x0 as i64) << 8), sy - ((y0 as i64) << 8), sr);
     let b = unsafe { &mut *(&raw mut BUFS[i]) };
@@ -201,7 +205,7 @@ pub fn place(i: usize, on: bool, moving: bool, sx: i64, sy: i64, sr: i64, tc: i6
     // Its pixel 0 as a u64 index from the arrow table's start, where gpu.rs's plane reckons it from.
     w[e::SQUARE as usize] = ((arena + b.off * 8 - (block + ITEMS_AT)) / 8) as u32;
     w[e::SIDE as usize] = b.d;
-    w[e::RESAMPLE as usize] = e::OWN;
+    w[e::RESAMPLE as usize] |= e::OWN;
     unsafe {
         // A scene holds at most `CIRCLES` circles and each is placed once, so the list has room for every one (`ITEMS_MAX` is that count).
         ENTRIES[ENTRIES_N] = (d, w);

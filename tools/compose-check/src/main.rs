@@ -371,10 +371,11 @@ fn tile_lists() -> bool {
                 named += ni + ng;
                 for k in 0..n {
                     let it = &items[k * ITEM_WORDS as usize..];
-                    // The kernel's own test (gpu_deck.rs `item`): in the box, and the pixel's centre nearer the circle's than its radius, half pixels in f32.
+                    // The kernel's own test (gpu_deck.rs `item`): in the box, and the pixel's centre nearer the circle's than its radius, whole numbers in the circle's units.
                     let (ii, jj, d) = (x - it[e::X0 as usize] as i32, y - it[e::Y0 as usize] as i32, it[e::D as usize] as i32);
-                    let (fx, fy) = ((2 * ii + 1) as f32 - f32::from_bits(it[e::CX2 as usize]), (2 * jj + 1) as f32 - f32::from_bits(it[e::CY2 as usize]));
-                    if ii >= 0 && jj >= 0 && ii < d && jj < d && fx.mul_add(fx, fy * fy).sqrt() < f32::from_bits(it[e::RAD as usize]) {
+                    let half = it[e::RESAMPLE as usize] >> e::HALF_AT;
+                    let (xx, yy) = ((((2 * ii + 1) as i64) << half) - it[e::CX as usize] as i64, (((2 * jj + 1) as i64) << half) - it[e::CY as usize] as i64);
+                    if ii >= 0 && jj >= 0 && ii < d && jj < d && xx * xx + yy * yy < (it[e::R as usize] as i64) * (it[e::R as usize] as i64) {
                         hits += 1;
                         missing += !li.contains(&(k as u16)) as usize;
                     }
@@ -394,10 +395,44 @@ fn tile_lists() -> bool {
     missing != 0 || disorder != 0
 }
 
+/// The entry's whole numbers at every size (gpu_layout.rs `item_place`, `item_fits`): for circles from a pixel's radius to the largest that fits, anywhere in a pixel, the radius under 2^15 units, the farthest pixel of the box under 2^32 in its squared distance, the ring's product under 2^32, and the units no coarser than they need be. True if any fails.
+fn item_bounds() -> bool {
+    use gpu_layout::item as e;
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let (mut bad, mut n, mut most) = (0usize, 0usize, 0u64);
+    // The ends by name, then random radii at every scale.
+    let ends = [256i64, 257, (1 << 15) - 1, 1 << 15, (1 << 15) + 1, (1 << 22) - 1];
+    for k in 0..(1 << 16) {
+        let r = if k < ends.len() { ends[k] } else { 256 + (rng(&mut s) % ((1u64 << (9 + k % 14)) - 256)) as i64 };
+        if !gpu_layout::item_fits(r) {
+            bad += 1;
+            continue;
+        }
+        let (cx, cy) = ((rng(&mut s) % (1 << 20)) as i64 - (1 << 19), (rng(&mut s) % (1 << 20)) as i64 - (1 << 19));
+        let mut w = [0u32; gpu_layout::ITEM_WORDS as usize];
+        gpu_layout::item_place(&mut w, cx, cy, r, r, r, r, 1., 0.);
+        let g = |k: u32| w[k as usize] as u64;
+        let half = g(e::RESAMPLE) >> e::HALF_AT;
+        let (rs, wide, d) = (g(e::R), 2u64 << half, g(e::D));
+        // The farthest a pixel's centre of the box lies from the circle's on each axis.
+        let far = |c: u64| c.max(((2 * d - 1) << half) - c);
+        let q = far(g(e::CX)).pow(2) + far(g(e::CY)).pow(2);
+        most = most.max(q);
+        let diff = wide * (2 * rs - wide);
+        // No coarser than need be: a step finer would put the radius at 2^15 or over.
+        let fine = half == 7 || 2 * rs + 1 >= 1 << 15;
+        bad += (rs >= 1 << 15 || rs < wide || q >> 32 != 0 || (diff - 1) * g(e::RECIP) >> 32 != 0 || g(e::RECIP) != (1 << 32) / diff || !fine) as usize;
+        n += 1;
+    }
+    println!("the circles' entries: {n} circles from 1 to 16383 pixels of radius, {bad} outside the whole numbers' room; the largest squared distance in a box G#{most:X}");
+    bad != 0
+}
+
 fn main() {
     // The room's set a roll-off, then paper's clip; the absolute windows' a roll-off both times.
     let mut bad = fills();
     bad |= tile_lists();
+    bad |= item_bounds();
     // The lettering kernel: a lane may be one step of 65535 off (the coverage's f32 rounding), no more, and nothing outside the rect.
     let (_, lfar, lout) = letters();
     bad |= lfar > 1 || lout != 0;
@@ -786,59 +821,68 @@ impl Item {
         let (kc, ks) = self.turn.map_or((1., 0.), |t| (t.cos() as f32, t.sin() as f32));
         gpu_layout::item_place(&mut w, cx, cy, r, half, half, half, kc, ks);
         w[e::SQUARE as usize] = self.own.unwrap_or(self.square as u32);
-        w[e::RESAMPLE as usize] = if self.own.is_some() { e::OWN } else { 0 };
+        w[e::RESAMPLE as usize] |= if self.own.is_some() { e::OWN } else { 0 } | if self.fill.is_some() { e::FILLED } else { 0 };
         w[e::SIDE as usize] = self.side as u32;
         w[e::PLANE_LO as usize] = self.plane as u32;
         w[e::PLANE_HI as usize] = (self.plane >> 32) as u32;
-        w[e::FILL as usize] = self.fill.is_some() as u32;
         w
     }
 
-    /// Glass (x, y)'s place in the square, texels (a texel's centre at its index and a half), by the kernel's own f32 steps from the entry's words (gpu_deck.rs `item`).
-    fn place(&self, x: i64, y: i64) -> (f32, f32) {
+    /// Glass (x, y)'s pixel index in the square, Q16, by the kernel's own whole-number steps from the entry's words (gpu_deck.rs `item`).
+    fn index(&self, x: i64, y: i64) -> (i32, i32) {
         use gpu_layout::item as e;
         let w = self.words();
-        let f = |k: u32| f32::from_bits(w[k as usize]);
+        let g = |k: u32| w[k as usize];
         let (bx, by, _) = self.boxed();
-        let (fi, fj) = ((x - bx) as f32, (y - by) as f32);
-        (fi.mul_add(f(e::CU), f(e::U0)) - fj * f(e::SU), fi.mul_add(f(e::SU), f(e::V0)) + fj * f(e::CU))
+        let (i, j) = ((x - bx) as u32, (y - by) as u32);
+        let u = g(e::U0).wrapping_add(i.wrapping_mul(g(e::CU))).wrapping_sub(j.wrapping_mul(g(e::SU)));
+        let v = g(e::V0).wrapping_add(i.wrapping_mul(g(e::SU))).wrapping_add(j.wrapping_mul(g(e::CU)));
+        (u as i32, v as i32)
     }
 
-    /// What lies under its square's pixel at glass (x, y), as the canvas holds a pixel: the plane, or its fill at the pixel's place in the square (the place less the texel's half, plus the square's centre: gpu_deck.rs `item`).
+    /// What lies under its square's pixel at glass (x, y), as the canvas holds a pixel: the plane, or its fill at the pixel's place in the square (the index the kernel makes, Q16, plus the square's centre: gpu_deck.rs `item`).
     fn ground(&self, x: i64, y: i64) -> u64 {
         let Some(f) = &self.fill else { return self.plane };
-        let (u, v) = self.place(x, y);
-        let off = (0.5 - self.side as f32 * 0.5) - 0.5;
-        g2t_light(f.px(&f.consts(self.shown()), u + off, v + off))
+        let (u, v) = self.index(x, y);
+        let off = 0.5 - self.side as f32 * 0.5;
+        let at = |q: i32| q as f32 * (1. / (1 << 16) as f32) + off;
+        g2t_light(f.px(&f.consts(self.shown()), at(u), at(v)))
     }
 
-    /// Its coverage at glass (x, y), Q15, None outside its circle: the kernel's own f32 steps (the pixel's centre from the circle's in half pixels, its distance against the radius, a pixel's worth inside the edge whole).
+    /// Its coverage at glass (x, y), Q15 (docs/PUCK-LAYERS.md "The per-pixel test"), None outside its circle: whole numbers in the circle's units, reckoned here in 64 bits from the entry's words, so a kernel whose 32 bits wrapped would differ.
     fn coverage(&self, x: i64, y: i64, smooth: bool) -> Option<u64> {
         use gpu_layout::item as e;
         let w = self.words();
-        let f = |k: u32| f32::from_bits(w[k as usize]);
+        let g = |k: u32| w[k as usize] as i64;
         let (bx, by, d) = self.boxed();
         let (i, j) = (x - bx, y - by);
         if i < 0 || j < 0 || i >= d || j >= d {
             return None;
         }
-        let (fx, fy) = ((2 * i + 1) as f32 - f(e::CX2), (2 * j + 1) as f32 - f(e::CY2));
-        let dist = fx.mul_add(fx, fy * fy).sqrt();
-        if !(dist < f(e::RAD)) {
+        let half = g(e::RESAMPLE) >> e::HALF_AT;
+        let (xx, yy) = (((2 * i + 1) << half) - g(e::CX), ((2 * j + 1) << half) - g(e::CY));
+        let (q, r, wide) = (xx * xx + yy * yy, g(e::R), 2i64 << half);
+        assert!(q < 1 << 32, "a pixel's squared distance fits 32 bits");
+        if q >= r * r {
             return None;
         }
-        let t = (((f(e::RAD) - dist) * 0.5).min(1.) * 32768.) as u64;
+        if q <= (r - wide) * (r - wide) {
+            return Some(1 << 15);
+        }
+        assert_eq!(g(e::RECIP), (1i64 << 32) / (wide * (2 * r - wide)));
+        let t = ((r * r - q) * g(e::RECIP)) as u64 >> 17;
+        assert!(t <= 1 << 15);
         let s = ((t * t) >> 15) * (3 * (1 << 15) - 2 * t) >> 15;
         Some(if smooth { s } else { t })
     }
 
-    /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart, thru the transform as the GPU's sampler reads it (valhall::tex `linear` or `nearest`, held at the square's side), at the place the kernel's own f32 steps give and each channel back to 16 bits as the kernel rounds it.
+    /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart, thru the transform as the GPU's sampler reads it (valhall::tex `linear` or `nearest`, held at the square's side), at the place the kernel's own steps give (the index in whole numbers, a float only for the sampler) and each channel back to 16 bits as the kernel rounds it.
     fn sample(&self, sq: &[u64], x: i64, y: i64, nearest: bool) -> u64 {
         let row = ferros_puck::row(self.side as u64) as i64;
-        let (u, v) = self.place(x, y);
+        let (u, v) = self.index(x, y);
         // The place in 2^-8 of a texel as the emulator's sampler takes it (valhall sim.rs): to the nearest for the linear filter, down for the nearest one.
-        let place = |q: f32| {
-            let p = q as f64 * 256.;
+        let place = |q: i32| {
+            let p = (q as f32 * (1. / 65536.) + 0.5) as f64 * 256.;
             if nearest { p.floor() as i64 } else { p.round_ties_even() as i64 }
         };
         let filter = if nearest { valhall::tex::nearest } else { valhall::tex::linear };

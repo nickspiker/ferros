@@ -754,7 +754,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         None
     };
     // The kernel with the fills only where a circle that reaches the rect has one (`table` names a fill only while that kernel is loaded, `fills`).
-    let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::FILL as usize] != 0);
+    let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::RESAMPLE as usize] & item::FILLED != 0);
     let (dk, consts) = match (reach, filled, c.dikernel, c.dfkernel) {
         (true, true, _, Some(k)) => (k, kernel::DF_CONSTS),
         (true, false, Some(k), _) => (k, kernel::DI_CONSTS),
