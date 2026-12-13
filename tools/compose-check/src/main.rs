@@ -677,6 +677,8 @@ struct Item {
     plane: u64,
     /// The fill under its square in place of the plane (ferros_puck::fill), None for the plane.
     fill: Option<ferros_puck::fill::WeekSpiral>,
+    /// An icon's circle (gpu_layout.rs `item::ICON`): `square` is a level of its chain (canvas pixels), and this its next level's pixel 0, that level's side and the mix (Q15).
+    icon: Option<(usize, i64, u32)>,
 }
 
 impl Item {
@@ -694,7 +696,7 @@ impl Item {
         w[e::SQUARE as usize] = self.square as u32;
         w[e::SIDE as usize] = self.side as u32;
         if let Some((u0, v0, cu, su)) = self.xf {
-            w[e::RESAMPLE as usize] = 1;
+            w[e::RESAMPLE as usize] = if self.icon.is_some() { e::ICON } else { e::RESAMPLED };
             w[e::U0 as usize] = u0 as u32;
             w[e::V0 as usize] = v0 as u32;
             w[e::CU as usize] = cu as u32;
@@ -703,6 +705,9 @@ impl Item {
         w[e::PLANE_LO as usize] = self.plane as u32;
         w[e::PLANE_HI as usize] = (self.plane >> 32) as u32;
         w[e::FILL as usize] = self.fill.is_some() as u32;
+        if let Some((_, _, mix)) = self.icon {
+            w[e::MIX as usize] = mix;
+        }
         w
     }
 
@@ -739,17 +744,32 @@ impl Item {
     }
 
     /// Its square's pixel under glass (x, y) (G2t16), the square's rows `ferros_puck::row` apart: one to one, or thru the transform as the GPU's sampler reads it (valhall::tex `linear`, held at the square's side), at the place the kernel's own f32 steps give and each channel back to 16 bits as the kernel rounds it.
-    fn sample(&self, sq: &[u64], x: i64, y: i64) -> u64 {
+    fn sample(&self, all: &[u64], x: i64, y: i64) -> u64 {
+        let sq = &all[self.square..];
         let (i, j) = (x - self.x0, y - self.y0);
         let row = ferros_puck::row(self.side as u64) as i64;
         let Some((u0, v0, cu, su)) = self.xf else { return sq[(j * row + i) as usize] };
         let u = (u0 as i64 + i * cu as i64 - j * su as i64) as i32;
         let v = (v0 as i64 + i * su as i64 + j * cu as i64) as i32;
-        let place = |q: i32| ((q as f32 * (1. / 65536.) + 0.5) as f64 * 256.).round_ties_even() as i64;
-        let c = valhall::tex::linear(place(u), place(v), (self.side, self.side), valhall::tex::Wrap::Edge, |a, b| {
+        let st = |q: i32| q as f32 * (1. / 65536.) + 0.5;
+        let place = |f: f32| (f as f64 * 256.).round_ties_even() as i64;
+        let c = valhall::tex::linear(place(st(u)), place(st(v)), (self.side, self.side), valhall::tex::Wrap::Edge, |a, b| {
             let g = sq[(b * row + a) as usize];
             [g as u16, (g >> 16) as u16, (g >> 32) as u16, (g >> 48) as u16]
         });
+        // An icon between two levels: the next level at half the place, each channel the mix of the way to it, as the kernel's own f32 steps.
+        let c = match self.icon {
+            Some((coarse, cside, mix)) if mix != 0 => {
+                let crow = ferros_puck::row(cside as u64) as i64;
+                let k = valhall::tex::linear(place(st(u) * 0.5), place(st(v) * 0.5), (cside, cside), valhall::tex::Wrap::Edge, |a, b| {
+                    let g = all[coarse + (b * crow + a) as usize];
+                    [g as u16, (g >> 16) as u16, (g >> 32) as u16, (g >> 48) as u16]
+                });
+                let m = mix as f32 * (1. / (1u32 << 15) as f32);
+                [0, 1, 2, 3].map(|n| (k[n] - c[n]).mul_add(m, c[n]))
+            }
+            _ => c,
+        };
         (0..4).fold(0u64, |a, k| a | (c[k].mul_add(65535., 0.5) as u32 as u64) << (16 * k))
     }
 }
@@ -1195,7 +1215,7 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
     let (items_at, pucks_at) = (7usize << 20, (7usize << 20) + (64 << 10));
     let mut squares: Vec<u64> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, fill: Option<ferros_puck::fill::WeekSpiral>, s: &mut u64| {
+    let mut add = |x0: i64, y0: i64, d: i64, side: i64, xf: Option<(i32, i32, i32, i32)>, fill: Option<ferros_puck::fill::WeekSpiral>, mix: Option<u32>, s: &mut u64| {
         // Each square starts at a multiple of 64 bytes, as a puck's does in its slot, its rows `ferros_puck::row` apart, the pixels past its side random too: nothing reads them.
         squares.resize(squares.len().div_ceil(8) * 8, 0);
         let square = squares.len();
@@ -1206,13 +1226,24 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
             squares.push(g);
         }
         let plane = (0..3).fold(0xFFFFu64 << 48, |acc, c| acc | (rng(s) & 0xFFFF) << (16 * c));
-        items.push(Item { x0, y0, d, square, side, xf, plane, fill });
+        // An icon's circle: its next level after it (half the side), premultiplied as the canvas is, and no plane.
+        let icon = mix.map(|mix| {
+            squares.resize(squares.len().div_ceil(8) * 8, 0);
+            let coarse = squares.len();
+            for _ in 0..ferros_puck::row(side as u64 / 2) as i64 * (side / 2) {
+                let r = rng(s);
+                let a = if r >> 62 == 0 { 0xFFFF } else { r >> 46 & 0xFFFF };
+                squares.push((0..3).fold(a << 48, |acc, c| acc | (rng(s) % (a + 1)) << (16 * c)));
+            }
+            (coarse, side / 2, mix)
+        });
+        items.push(Item { x0, y0, d, square, side, xf, plane: if icon.is_some() { 0 } else { plane }, fill, icon });
     };
-    add(70, 30, 2, 2, None, None, &mut s);
-    add(62, 12, 9, 9, None, None, &mut s);
-    add(-6, 20, 15, 15, None, None, &mut s);
-    add(60, 8, 14, 14, None, None, &mut s);
-    add(8, 3, 21, 21, None, None, &mut s);
+    add(70, 30, 2, 2, None, None, None, &mut s);
+    add(62, 12, 9, 9, None, None, None, &mut s);
+    add(-6, 20, 15, 15, None, None, None, &mut s);
+    add(60, 8, 14, 14, None, None, None, &mut s);
+    add(8, 3, 21, 21, None, None, None, &mut s);
     // Shown at 30 from a square of 26 turned about 0.2 radians: square position (u, v) = centre + k R (i + 1/2 − 15, j + 1/2 − 15) − 1/2, Q16.
     {
         let (k, th) = (26. / 30., 0.2f64);
@@ -1221,20 +1252,34 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
         let u0 = dx0 * cu - dy0 * su + 13. - 0.5;
         let v0 = dx0 * su + dy0 * cu + 13. - 0.5;
         let q = |v: f64| (v * 65536.) as i32;
-        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), None, &mut s);
+        add(32, 4, 30, 26, Some((q(u0), q(v0), q(cu), q(su))), None, None, &mut s);
+    }
+    // Two icons' circles (gpu_layout.rs `item::ICON`): a level of a chain and the level under it (half its side), canvas pixels with no plane under them; one shown at 28 from a level of 32 turned about 0.4 radians and mixed 0.37 of the way to its level of 16, one shown at 24 from a level of 16 at no turn and no mix (its second texture never read). An icon's art is opaque where its circle shows; these are random, part clear, so what lies behind is checked thru them too.
+    {
+        let mut icon = |x0: i64, y0: i64, d: i64, side: i64, th: f64, mix: u32, s: &mut u64| {
+            let k = side as f64 / d as f64;
+            let (cu, su) = (k * th.cos(), k * th.sin());
+            let (dx0, dy0) = (0.5 - d as f64 * 0.5, 0.5 - d as f64 * 0.5);
+            let u0 = dx0 * cu - dy0 * su + side as f64 * 0.5 - 0.5;
+            let v0 = dx0 * su + dy0 * cu + side as f64 * 0.5 - 0.5;
+            let q = |v: f64| (v * 65536.) as i32;
+            add(x0, y0, d, side, Some((q(u0), q(v0), q(cu), q(su))), None, Some(mix), s);
+        };
+        icon(40, 6, 28, 32, 0.4, (0.37 * 32768.) as u32, &mut s);
+        icon(12, 10, 24, 16, 0., 0, &mut s);
     }
     // The circles with a fill under their squares (ferros_puck::fill), after the plain ones (they are the largest): one to one, and shown at 34 from a square of 30 turned about 0.3 radians. Only the kernel with fills runs them. `plain`: how many circles come before them.
-    let plain = 6;
+    let plain = 8;
     {
         let spiral = |r: f32, turn: f32, ray: f32| ferros_puck::fill::WeekSpiral { hole: r * 0.25, rim: r * 0.84, edge: r, turn, per_thick: 4. / (r * 0.59), ray: (ray.cos(), ray.sin()), width: 1., line: [0x5A00, 0x6200, 0x7000, 0x3FFF], ground: [[9000., 10000., 12000.], [-2200., -2500., -3000.], [50., 60., 70.]] };
-        add(55, 1, 38, 38, None, Some(spiral(19., 0.371, 0.6123)), &mut s);
+        add(55, 1, 38, 38, None, Some(spiral(19., 0.371, 0.6123)), None, &mut s);
         let (k, th) = (30. / 34., 0.3f64);
         let (cu, su) = (k * th.cos(), k * th.sin());
         let (dx0, dy0) = (0.5 - 17., 0.5 - 17.);
         let u0 = dx0 * cu - dy0 * su + 15. - 0.5;
         let v0 = dx0 * su + dy0 * cu + 15. - 0.5;
         let q = |v: f64| (v * 65536.) as i32;
-        add(18, 5, 34, 30, Some((q(u0), q(v0), q(cu), q(su))), Some(spiral(15., 0.842, 2.2)), &mut s);
+        add(18, 5, 34, 30, Some((q(u0), q(v0), q(cu), q(su))), Some(spiral(15., 0.842, 2.2)), None, &mut s);
     }
     for (n, it) in items.iter().enumerate() {
         for (k, w) in it.words().iter().enumerate() {
@@ -1258,13 +1303,20 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                 mem.bytes[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
             }
         };
-        put32(off(gpu_layout::TEX_TABLE_AT), &tex::entry(VA + off(gpu_layout::TEX_DESCS_AT) as u64, (tex::DESC * (gpu_layout::TEX_FIRST + gpu_layout::ITEMS_MAX) as usize) as u64));
+        put32(off(gpu_layout::TEX_TABLE_AT), &tex::entry(VA + off(gpu_layout::TEX_DESCS_AT) as u64, (tex::DESC * (gpu_layout::TEX_FIRST + 2 * gpu_layout::ITEMS_MAX) as usize) as u64));
         put32(off(gpu_layout::TEX_DESCS_AT), &tex::Sampler { nearest: false, wrap: tex::Wrap::Edge, normalized: false }.words());
         for (n, it) in items.iter().enumerate() {
             let side = it.side as u32;
             let plane = off(gpu_layout::TEX_PLANES_AT) + tex::DESC * n;
             put32(plane, &tex::Plane { format: tex::Format::Rgba16, width: side, height: side, row_bytes: ferros_puck::row(side as u64) as u32 * 8, texels: VA + (pucks_at + 8 * it.square) as u64 }.words());
             put32(off(gpu_layout::TEX_DESCS_AT) + tex::DESC * (gpu_layout::TEX_FIRST as usize + n), &tex::Texture { format: tex::Format::Rgba16, width: side, height: side, plane: VA + plane as u64 }.words());
+            // An icon's next level: the item's second texture and plane, `ITEMS_MAX` on.
+            if let Some((coarse, cside, _)) = it.icon {
+                let m = n + gpu_layout::ITEMS_MAX as usize;
+                let plane = off(gpu_layout::TEX_PLANES_AT) + tex::DESC * m;
+                put32(plane, &tex::Plane { format: tex::Format::Rgba16, width: cside as u32, height: cside as u32, row_bytes: ferros_puck::row(cside as u64) as u32 * 8, texels: VA + (pucks_at + 8 * coarse) as u64 }.words());
+                put32(off(gpu_layout::TEX_DESCS_AT) + tex::DESC * (gpu_layout::TEX_FIRST as usize + m), &tex::Texture { format: tex::Format::Rgba16, width: cside as u32, height: cside as u32, plane: VA + plane as u64 }.words());
+            }
         }
         tex::srt(VA + off(gpu_layout::TEX_TABLE_AT) as u64, 1)
     };
@@ -1357,8 +1409,10 @@ fn deck(pres: &Pres) -> (usize, u32, usize) {
                             break;
                         }
                         if let Some(c) = it.coverage(x as i64, y as i64, smooth) {
-                            let g = it.sample(&squares[it.square..], x as i64, y as i64);
-                            p = under16(p, scale16(under16(g2t_light(g), it.ground(x as i64, y as i64)), c));
+                            let g = it.sample(&squares, x as i64, y as i64);
+                            // An icon's chain is the canvas's pixel already; a puck's square is darkness, turned to light.
+                            let lit = if it.icon.is_some() { g } else { g2t_light(g) };
+                            p = under16(p, scale16(under16(lit, it.ground(x as i64, y as i64)), c));
                         }
                     }
                     if open(p) {

@@ -680,11 +680,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     };
     let reach = (0..ni).any(reaches);
     // Each item's texture and its plane, pointed at the square the table names (docs/PUCK-LAYERS.md "The sampler"): the kernel samples a resampled square thru them. The square is one `puck::table` said the GPU may read (`readable`: live, inside the slot's bytes, named in the GPU's view, its frames mapped), the same square the one to one loads read; the sampler holds every read at the square's side, so a plane of the square's own width and height reaches no byte past it.
-    // SAFETY: the table's one entry, the descriptors and the planes lie in the block (gpu_layout.rs `TEX_TABLE_AT`: 16 bytes, then `1 + ITEMS_MAX` descriptors and `ITEMS_MAX` planes of 32 bytes, under `FRONT_AT`), this thread their one writer, no job in flight.
+    // SAFETY: the table's one entry, the descriptors and the planes lie in the block (gpu_layout.rs `TEX_TABLE_AT`: 16 bytes, then room for `1 + 2 × ITEMS_MAX` descriptors and `2 × ITEMS_MAX` planes of 32 bytes, under `FRONT_AT`), this thread their one writer, no job in flight.
     let srt = if ni > 0 {
         use valhall::tex;
         let put = |at: usize, w: &[u32]| unsafe { core::slice::from_raw_parts_mut((c.block + at) as *mut u32, w.len()) }.copy_from_slice(w);
-        put(TEX_TABLE_AT, &tex::entry(va + TEX_DESCS_AT as u64, (tex::DESC * (TEX_FIRST + ITEMS_MAX) as usize) as u64));
+        put(TEX_TABLE_AT, &tex::entry(va + TEX_DESCS_AT as u64, (tex::DESC * (TEX_FIRST + 2 * ITEMS_MAX) as usize) as u64));
         put(TEX_DESCS_AT, &tex::Sampler { nearest: false, wrap: tex::Wrap::Edge, normalized: false }.words());
         for n in 0..ni {
             let e = &table[n * ITEM_WORDS as usize..];

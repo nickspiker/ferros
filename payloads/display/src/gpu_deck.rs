@@ -118,7 +118,10 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
     let hit = live & ii.lt(d) & jj.lt(d) & q4.lt(dd);
     ssa::when(hit, acc, || {
         let (base, side) = (w(e::SQUARE), w(e::SIDE));
-        let rs: M = w(e::RESAMPLE).ne(zero);
+        let kind = w(e::RESAMPLE);
+        let rs: M = kind.ne(zero);
+        // An icon's circle (gpu_layout.rs `item::ICON`): its chain's level thru the transform, mixed with the next, canvas pixels as they are.
+        let icon: M = kind.eq(U::splat(e::ICON));
         let px = |n: U| (ssa::load(slot::PUCKS, n, 3, 0), ssa::load(slot::PUCKS, n, 3, 4));
         // One to one: glass pixel (i, j) is the square's (i, j).
         // The square's rows are `side` up to a multiple of 8 pixels apart (ferros_puck `row`: build.rs links no puck crate, so the sum is here).
@@ -132,11 +135,22 @@ fn item(acc: (U, U), i: U, live: M, x: U, y: U, curve: U, fills: bool) -> (U, U)
             let u = u0 + ii.wrapping_mul(cu) - jj.wrapping_mul(su);
             let v = v0 + ii.wrapping_mul(su) + jj.wrapping_mul(cu);
             let q16 = 1. / (1u32 << 16) as f32;
-            let c = ssa::sample4(U::splat(crate::gpu_layout::TEX_HANDLE) + (i << 16), F::from_i32(u) * q16 + 0.5, F::from_i32(v) * q16 + 0.5);
+            let handle = U::splat(crate::gpu_layout::TEX_HANDLE) + (i << 16);
+            let (ts, tt) = (F::from_i32(u) * q16 + 0.5, F::from_i32(v) * q16 + 0.5);
+            let c = ssa::sample4(handle, ts, tt);
+            // An icon between two levels of its chain: the next level at half the place (a level's texel is two of the one above across), each channel `MIX` of the way to it (Q15). The second sample is taken only by a circle that mixes.
+            let mix = w(e::MIX);
+            let c = ssa::when(icon & mix.ne(zero), c, || {
+                let k = ssa::sample4(handle + U::splat(crate::gpu_layout::TEX_COARSE), ts * 0.5, tt * 0.5);
+                let m = F::from_u32(mix) * (1. / (1u32 << 15) as f32);
+                [(k[0] - c[0]).mul_add(m, c[0]), (k[1] - c[1]).mul_add(m, c[1]), (k[2] - c[2]).mul_add(m, c[2]), (k[3] - c[3]).mul_add(m, c[3])]
+            });
             let q = |f: F| (f * 65535. + 0.5).to_u32();
             (q(c[0]) | q(c[1]) << 16, q(c[2]) | q(c[3]) << 16)
         });
+        // A puck's square is darkness, turned to light; an icon's chain is the canvas's own pixel already.
         let lit = light(p);
+        let lit = (U::select(icon, p.0, lit.0), U::select(icon, p.1, lit.1));
         // Under the square's pixel: the plane's colour, or the item's fill at the pixel's place in the square (`fills`: the kernel that works fills out).
         let plane = (w(e::PLANE_LO), w(e::PLANE_HI));
         let ground = if !fills {

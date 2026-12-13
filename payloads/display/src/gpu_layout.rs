@@ -217,14 +217,16 @@ pub const ITEMS_AT: usize = 768 << 10;
 /// The deck's textures (valhall::tex), which its kernel with the circles samples a resampled square thru: the job's resource table (one entry, 64-aligned), the descriptors it names (the sampler, then a texture an item: `TEX_FIRST` + i is item i's), and each texture's plane, which points at the puck's square where it lies in the GPU's view of the pucks' slots. Past the arrow table and its fills (3072 bytes), under `FRONT_AT`. Written by gpu.rs `deck` with the arrow table, before each job.
 pub const TEX_TABLE_AT: usize = ITEMS_AT + (4 << 10);
 pub const TEX_DESCS_AT: usize = TEX_TABLE_AT + 64;
-pub const TEX_PLANES_AT: usize = TEX_TABLE_AT + (1 << 10);
-/// The descriptors: the sampler at 0, item i's texture at `TEX_FIRST` + i.
+pub const TEX_PLANES_AT: usize = TEX_TABLE_AT + (2 << 10);
+/// The descriptors: the sampler at 0, item i's texture at `TEX_FIRST` + i, and for an icon's circle (`item::ICON`) its chain's next level at `TEX_FIRST` + `ITEMS_MAX` + i (`TEX_COARSE` past the first), 1 + 2 × `ITEMS_MAX` descriptors of 32 bytes (1088 bytes from `TEX_DESCS_AT`, under `TEX_PLANES_AT`), and as many planes less one.
 #[allow(dead_code)]
 pub const TEX_SAMPLER: u32 = 0;
 pub const TEX_FIRST: u32 = 1;
 /// Item 0's handle (valhall `tex_handle`: the table 0, the texture's index at bit 16, the sampler's at bit 0): item i's is this plus i << 16, the index's field holding `TEX_FIRST` + `ITEMS_MAX` with room (10 bits).
 #[allow(dead_code)]
 pub const TEX_HANDLE: u32 = TEX_FIRST << 16;
+/// From an item's texture's handle to its second one's (an icon's next level): `ITEMS_MAX` descriptors on, in the handle's index field.
+pub const TEX_COARSE: u32 = ITEMS_MAX << 16;
 pub const ITEM_WORDS: u32 = 16;
 /// The most entries: the deck's pucks (puck.rs `N`), the walk's bound recorded into the kernel (valhall's `iterate` takes it at record time).
 pub const ITEMS_MAX: u32 = 1 << 4;
@@ -237,7 +239,13 @@ pub mod item {
     pub const RECIP: u32 = 5;
     pub const SQUARE: u32 = 6;
     pub const SIDE: u32 = 7;
+    /// How the circle's inside is read: 0 the puck's square one to one, `RESAMPLED` the square thru the transform, `ICON` an icon's chain thru the transform (below).
     pub const RESAMPLE: u32 = 8;
+    pub const RESAMPLED: u32 = 1;
+    /// An icon's circle (a kist's, or a puck's that shows its icon): the item's texture is a level of the icon's chain (main.rs `ICON_SLOT`, draw.rs `Mips`: canvas pixels, premultiplied, so no darkness is turned to light and no plane lies under it), sampled linear thru the transform as a square is, and with `MIX` not 0 the chain's next level (the item's second texture, `TEX_COARSE`) is sampled at half the place and the two mixed, `MIX` Q15 of the way to the coarser, as draw.rs `layer` mixes them on the CPU.
+    pub const ICON: u32 = 2;
+    /// An icon's circle's mix (Q15, 0 to 2^15), in the word a puck's circle keeps its square's place in.
+    pub const MIX: u32 = SQUARE;
     /// u = U0 + i · CU − j · SU, v = V0 + i · SU + j · CU: glass pixel (i, j) of the circle's square at square position (u, v), Q16, two's complement.
     pub const U0: u32 = 9;
     pub const V0: u32 = 10;
