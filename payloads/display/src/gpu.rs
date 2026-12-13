@@ -699,6 +699,14 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     });
     // The kernel with the circles where a circle or a glow reaches the rect.
     let reach = (0..ni).any(reaches) || lit;
+    // The tile lists for this job's rect (gpu_layout.rs `tile_lists`): each tile the rect touches names the circles and the glows that reach it, and a pixel tests those alone.
+    // SAFETY: the tiles' words and the lists' room lie in the block after the deck's layers (`deck_layout`'s `tiles`: `tiles_bytes` for this glass, the room every tile naming every circle and glow), this thread their one writer, no job in flight.
+    let (tw, th) = tiles(width, height);
+    let tiles_at = c.block + d.tiles;
+    if reach {
+        let (words, lists) = unsafe { (core::slice::from_raw_parts_mut(tiles_at as *mut u32, 2 * tw * th), core::slice::from_raw_parts_mut((tiles_at + 8 * tw * th) as *mut u16, tw * th * 2 * ITEMS_MAX as usize)) };
+        tile_lists(width, (r.x0, r.y0, r.x1, r.y1), &table[..ni * ITEM_WORDS as usize], glows, words, lists);
+    }
     // Each item's texture and its plane, pointed at the square the table names (docs/PUCK-LAYERS.md "The sampler"): the kernel samples a resampled square thru them. The square is one `puck::table` said the GPU may read (`readable`: live, inside the slot's bytes, named in the GPU's view, its frames mapped), the same square the one to one loads read; the sampler holds every read at the square's side, so a plane of the square's own width and height reaches no byte past it.
     // SAFETY: the table's one entry, the descriptors and the planes lie in the block (gpu_layout.rs `TEX_TABLE_AT`: 16 bytes, then `1 + ITEMS_MAX` descriptors and `ITEMS_MAX` planes of 32 bytes, under `FRONT_AT`), this thread their one writer, no job in flight.
     let srt = if ni > 0 || ng > 0 {
@@ -758,8 +766,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         u[dslot::ONLY as usize] = x as u32 as u64 | (y as u32 as u64) << 32;
         u[dslot::ONLY_D as usize] = d as u64;
     }
-    // The glows' count, `ONLY_D`'s second word.
-    u[dslot::ONLY_D as usize] |= (ng as u64) << 32;
+    u[dslot::TILES as usize] = va + d.tiles as u64;
+    u[dslot::TILE_LISTS as usize] = va + (d.tiles + 8 * tw * th) as u64;
+    u[dslot::TILES_W as usize] = tw as u64;
     u[dslot::ITEMS as usize] = va + ITEMS_AT as u64;
     // The edge's curve (preference 8, `circle_edges`): the smoothstep unless the person chose fluor's linear ramp (1).
     u[dslot::ITEMN as usize] = ni as u64 | ((ferros_sys::pref(ferros_sys::PREF_EDGES) != 1) as u64) << 32;

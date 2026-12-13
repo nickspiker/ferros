@@ -265,43 +265,57 @@ pub fn record(items: bool, fills: bool) -> Compiled {
                 let i = row.wrapping_mul(w) + x;
                 under(acc, (ssa::load(slot::RING, i, 3, 0), ssa::load(slot::RING, i, 3, 4)))
             });
-            // The pucks' circles (docs/PUCK-LAYERS.md), front to back: the arrow table smallest first, each `under` what is in front, the walk ended where the accumulator is opaque (a circle's interior) or at the table's end; none read when the table is empty or the pixel already opaque.
+            // The pucks' circles (docs/PUCK-LAYERS.md), front to back, by the pixel's tile (gpu_layout.rs `TILE_LOG2`): the tile's list names the circles that reach it, in the arrow table's order (smallest first), each `under` what is in front, the walk ended where the accumulator is opaque (a circle's interior) or at the list's end; none read when the list is empty or the pixel already opaque.
+            // The tile's words are read where they are used, each walk its own, so neither is held across the other.
+            let tile = || {
+                let t = (y >> crate::gpu_layout::TILE_LOG2).wrapping_mul(ssa::uniform(slot::TILES_W, 0)) + (x >> crate::gpu_layout::TILE_LOG2);
+                (ssa::load(slot::TILES, t, 3, 0), ssa::load(slot::TILES, t, 3, 4))
+            };
             let acc = if !items {
                 acc
             } else {
-                let n_items = ssa::uniform(slot::ITEMN, 0);
                 let curve = ssa::uniform(slot::ITEMN, 1);
-                ssa::when(n_items.ne(zero) & open(acc), acc, || {
-                    let (a0, a1, _) = ssa::iterate(
-                        crate::gpu_layout::ITEMS_MAX,
-                        (acc.0, acc.1, zero),
-                        |_, (a0, a1, i)| {
-                            let a = item((a0, a1), i, i.lt(n_items), x, y, curve, fills);
-                            let i1 = i + U::splat(1);
-                            ((a.0, a.1, i1), i1.lt(n_items) & open(a))
-                        },
-                        |_, s| s,
-                    );
-                    (a0, a1)
+                ssa::when(open(acc), acc, || {
+                    let (first, counts) = tile();
+                    let n_items = counts & low;
+                    ssa::when(n_items.ne(zero), acc, || {
+                        let (a0, a1, _) = ssa::iterate(
+                            crate::gpu_layout::ITEMS_MAX,
+                            (acc.0, acc.1, zero),
+                            |_, (a0, a1, k)| {
+                                let i = ssa::load16(slot::TILE_LISTS, first + k, 1, 0);
+                                let a = item((a0, a1), i, k.lt(n_items), x, y, curve, fills);
+                                let k1 = k + U::splat(1);
+                                ((a.0, a.1, k1), k1.lt(n_items) & open(a))
+                            },
+                            |_, s| s,
+                        );
+                        (a0, a1)
+                    })
                 })
             };
-            // The glows, under every circle (`glow`): the table's glows in its order, each `under` what is in front, ended where the accumulator is opaque. Their count is `ONLY_D`'s second word.
+            // The glows, under every circle (`glow`): the tile's glows, after its circles in its list, in the glow table's order, each `under` what is in front, ended where the accumulator is opaque.
             let acc = if !items {
                 acc
             } else {
-                let n_glows = ssa::uniform(slot::ONLY_D, 1);
-                ssa::when(n_glows.ne(zero) & open(acc), acc, || {
-                    let (a0, a1, _) = ssa::iterate(
-                        crate::gpu_layout::ITEMS_MAX,
-                        (acc.0, acc.1, zero),
-                        |_, (a0, a1, g)| {
-                            let a = glow((a0, a1), g, g.lt(n_glows), x, y);
-                            let g1 = g + U::splat(1);
-                            ((a.0, a.1, g1), g1.lt(n_glows) & open(a))
-                        },
-                        |_, s| s,
-                    );
-                    (a0, a1)
+                ssa::when(open(acc), acc, || {
+                    let (first, counts) = tile();
+                    let n_glows = counts >> 16;
+                    let first = first + (counts & low);
+                    ssa::when(n_glows.ne(zero), acc, || {
+                        let (a0, a1, _) = ssa::iterate(
+                            crate::gpu_layout::ITEMS_MAX,
+                            (acc.0, acc.1, zero),
+                            |_, (a0, a1, k)| {
+                                let g = ssa::load16(slot::TILE_LISTS, first + k, 1, 0);
+                                let a = glow((a0, a1), g, k.lt(n_glows), x, y);
+                                let k1 = k + U::splat(1);
+                                ((a.0, a.1, k1), k1.lt(n_glows) & open(a))
+                            },
+                            |_, s| s,
+                        );
+                        (a0, a1)
+                    })
                 })
             };
             // The canvas a ring at an offset (6.15): screen (x, y) reads canvas ((x + ox) mod W, (y + oy) mod H), each sum under twice its side, so one subtraction wraps it.

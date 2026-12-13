@@ -50,6 +50,7 @@ pub const DECK_LAYERS: usize = 6;
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
 /// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
+/// - the tile lists (`tiles_bytes`) follow the last layer, in whole frames: 2 MiB on husky (987 tiles), to 252 MiB, the block still 2^28.
 /// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 250 MiB, the block 2^28, 256 MiB, as it was with four (to 186 MiB): the wallpaper's second buffer and the docked input windows' layer took room the block already held. On akita's 1080 by 2400: a layer 22 MiB, the layers to 190 MiB, the block 2^28 as before.
 #[derive(Clone, Copy)]
 pub struct DeckLayout {
@@ -60,15 +61,99 @@ pub struct DeckLayout {
     pub wall_back: usize,
     pub input: usize,
     pub layer: usize,
+    /// The tile lists (`tiles_bytes`), after the layers.
+    pub tiles: usize,
     pub log2: u32,
+}
+
+/// The tile lists (docs/PUCK-LAYERS.md "How a pixel finds the items over it"; the Pro, 2026-12-13, with every pixel testing every circle and glow: the GPU 7.4 ms a whole frame's job, 48 frames a second): the glass in tiles of 2^`TILE_LOG2` pixels a side, each naming the circles and the glows that reach it, so a pixel tests those alone.
+/// Tile t (rows of tiles from the top, each row left to right) is two u32: where its list starts (entries from the lists' start) and [how many circles | how many glows << 16]. Its list is u16 entries: the circles' places in the arrow table, in the table's order (front first), then the glows' in the glow table, in its order.
+/// The lists follow the tiles' words. Their room is every tile naming every circle and every glow, so no list is ever cut: `ITEMS_MAX` of each a tile.
+pub const TILE_LOG2: u32 = 6;
+/// The tiles across and down a glass.
+pub const fn tiles(width: usize, height: usize) -> (usize, usize) {
+    ((width + (1 << TILE_LOG2) - 1) >> TILE_LOG2, (height + (1 << TILE_LOG2) - 1) >> TILE_LOG2)
+}
+/// The tile lists for a job over rect (x0, y0, x1, y1) of a glass `width` across (gpu.rs `deck`, before each job; tools/compose-check): the words of every tile the rect touches, and their lists one after another from the lists' start. `items` is the arrow table (`ITEM_WORDS` a circle), `glows` the glow table.
+/// A circle is named in a tile its disc reaches; a glow in a tile its ring of light reaches (the tile's nearest point inside the reach, its farthest outside the circle): a tile wholly inside a circle holds none of that circle's glow. Lengths in half pixels, as the kernel's tests.
+/// Three passes over the entries, no scratch: the counts into the tiles' second words, the starts from their running sum, then the counts again as each entry is put at its tile's start plus what the tile holds so far.
+pub fn tile_lists(width: usize, rect: (i32, i32, i32, i32), items: &[u32], glows: &[[u32; GLOW_WORDS as usize]], tiles: &mut [u32], lists: &mut [u16]) {
+    let tw = (width + (1 << TILE_LOG2) - 1) >> TILE_LOG2;
+    let (tx0, ty0, tx1, ty1) = (rect.0 >> TILE_LOG2, rect.1 >> TILE_LOG2, (rect.2 - 1) >> TILE_LOG2, (rect.3 - 1) >> TILE_LOG2);
+    // The tiles of the rect a box (corner and side) reaches, each with how far its nearest and its farthest points lie from (cx, cy), squared, in half pixels: `f(tile, near, far)`.
+    // WHY the max and min: the box's tiles within the rect's, the meet of two ranges of tiles; a box off the rect meets none (an empty range).
+    let over = |x0: i32, y0: i32, side: i32, cx: i64, cy: i64, f: &mut dyn FnMut(usize, i64, i64)| {
+        let (a0, b0, a1, b1) = ((x0 >> TILE_LOG2).max(tx0), (y0 >> TILE_LOG2).max(ty0), ((x0 + side - 1) >> TILE_LOG2).min(tx1), ((y0 + side - 1) >> TILE_LOG2).min(ty1));
+        // A tile's span on an axis in half pixels, lo to hi, against the centre c: the gap to its nearest point (0 with c inside) and to its farthest end.
+        let span = |t: i32, c: i64| {
+            let (lo, hi) = ((t as i64) << (TILE_LOG2 + 1), ((t as i64) + 1) << (TILE_LOG2 + 1));
+            (if c < lo { lo - c } else if c > hi { c - hi } else { 0 }, if c - lo > hi - c { c - lo } else { hi - c })
+        };
+        for ty in b0..=b1 {
+            let (ny, fy) = span(ty, cy);
+            for tx in a0..=a1 {
+                let (nx, fx) = span(tx, cx);
+                f(ty as usize * tw + tx as usize, nx * nx + ny * ny, fx * fx + fy * fy);
+            }
+        }
+    };
+    // Each circle's tiles, then each glow's, in the tables' order: `f(tile, glow?, its place in its table)`.
+    let each = |f: &mut dyn FnMut(usize, bool, u16)| {
+        for (n, e) in items.chunks_exact(ITEM_WORDS as usize).enumerate() {
+            let (x0, y0, d) = (e[item::X0 as usize] as i32, e[item::Y0 as usize] as i32, e[item::D as usize] as i32);
+            let dd = d as i64 * d as i64;
+            over(x0, y0, d, 2 * x0 as i64 + d as i64, 2 * y0 as i64 + d as i64, &mut |t, near, _| {
+                if near < dd {
+                    f(t, false, n as u16);
+                }
+            });
+        }
+        for (n, g) in glows.iter().enumerate() {
+            let rad = f32::from_bits(g[glow::RAD as usize]) as f64;
+            let (in2, out2) = (rad * rad, rad * rad + f32::from_bits(g[glow::REACH as usize]) as f64);
+            over(g[glow::X0 as usize] as i32, g[glow::Y0 as usize] as i32, g[glow::SIDE as usize] as i32, g[glow::CX2 as usize] as i32 as i64, g[glow::CY2 as usize] as i32 as i64, &mut |t, near, far| {
+                if (near as f64) < out2 && far as f64 > in2 {
+                    f(t, true, n as u16);
+                }
+            });
+        }
+    };
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            tiles[2 * (ty as usize * tw + tx as usize) + 1] = 0;
+        }
+    }
+    each(&mut |t, glow, _| tiles[2 * t + 1] += if glow { 1 << 16 } else { 1 });
+    let mut at = 0u32;
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let t = ty as usize * tw + tx as usize;
+            tiles[2 * t] = at;
+            at += (tiles[2 * t + 1] & 0xFFFF) + (tiles[2 * t + 1] >> 16);
+            tiles[2 * t + 1] = 0;
+        }
+    }
+    // The circles all come before the glows (`each`), so a tile's circles are counted whole when its first glow is placed after them.
+    each(&mut |t, glow, n| {
+        let w = tiles[2 * t + 1];
+        lists[(tiles[2 * t] + (w & 0xFFFF) + (w >> 16)) as usize] = n;
+        tiles[2 * t + 1] = w + if glow { 1 << 16 } else { 1 };
+    });
+}
+
+/// The tile lists' bytes for a glass: the tiles' words, then the lists' room.
+pub const fn tiles_bytes(width: usize, height: usize) -> usize {
+    let (tw, th) = tiles(width, height);
+    tw * th * (8 + 2 * 2 * ITEMS_MAX as usize)
 }
 
 pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
     let frame = 1usize << 21;
     let layer = (width * height * 8 + extra).next_multiple_of(frame);
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
-    let end = base + DECK_LAYERS * layer;
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
+    let tiles = base + DECK_LAYERS * layer;
+    let end = tiles + tiles_bytes(width, height).next_multiple_of(frame);
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, layer, tiles, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
@@ -137,10 +222,14 @@ pub mod dslot {
     pub const INPUT: u8 = TEXTB + 1;
     pub const INPUTB: u8 = INPUT + 1;
     /// A puck's flip (docs/PUCK-LAYERS.md "A flip"; owner, 2026-12-11, of the fade view showing the square round a puck redrawn: "I thought we were doing a pick and sample straight thru the internal section only"): [the circle's square's corner x][y] (as the arrow table holds them) and [its side d][0]. With d not 0 the job writes only the pixels inside that circle (q4 < d², the interior and the ring), and nothing of the square's corners or the rect's margin; with d = 0 it writes its whole rect. Read by the kernels with the circles alone.
-    /// `ONLY_D`'s second word is how many glows the table holds (`GLOWS_WORD`), whatever the first is.
     pub const ONLY: u8 = INPUTB + 1;
     pub const ONLY_D: u8 = ONLY + 1;
-    pub const RESERVED: u8 = ONLY_D + 1;
+    /// The tile lists (`TILE_LOG2`): the tiles' words' address, and the lists' (u16 entries).
+    pub const TILES: u8 = ONLY_D + 1;
+    pub const TILE_LISTS: u8 = TILES + 1;
+    /// [the tiles across the glass][0].
+    pub const TILES_W: u8 = TILE_LISTS + 1;
+    pub const RESERVED: u8 = TILES_W + 1;
 }
 
 /// The lettering kernel's uniform slots (gpu_letters.rs; docs/GPU.md "The glyph tables").
