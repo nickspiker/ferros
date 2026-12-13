@@ -2092,6 +2092,8 @@ extern "C" fn pub_worker(_idx: u64) -> ! {
 
 /// The display's GPU block when the display's start found one (`gpu::block_early`): the deck's layers live in it and the GPU presents them; 0 none.
 static mut DECK_BLOCK: usize = 0;
+/// Where the icons' chains lie in the GPU block (gpu_layout.rs `deck_layout`'s `icons`: slot k's at k chains from here), set once at the start; 0 with no room for them there, and then each chain is asked of the arc.
+static mut ICON_BLOCK: usize = 0;
 
 /// The canvas through the present stage into the phases `mask` names, over `r`: on the GPU (`gpu::deck`, GPU-COMPOSE.md step 6), and nowhere else (owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know the hardware...").
 /// Whether the phases now hold the frame there. False when the GPU did not take it (not ready yet at the display's start, its setup failed, a failed job; gpu.rs `deck_held` keeps a line): nothing is written, the phases keep what they held, and each owes `r` again (`PHASE_DIRTY`), so no flip goes to one and the next publish of it asks the GPU again.
@@ -10027,7 +10029,22 @@ fn server(grants: u64) -> ! {
     // The back buffer: every frame is composited here, in cacheable memory, and copied to the framebuffer only at present. fluor reads every pixel it blends onto, and a read from the non-cacheable framebuffer costs about 300 ns: drawing straight into it took 2.7 s for one dashboard frame (2026-10-22: a screen-sized disc 394 ms, the scene 2.3 s, while clearing all 16 MB took 1 ms — the writes are combined, the reads are not).
     // The back buffer: the 16-bit canvas in its own region (8 bytes a pixel); the heap keeps its whole region.
     // With a GPU block at the start (GPU-COMPOSE.md step 6; owner, 2026-12-05: "don't put the CPU in the final compose path"), the canvas, the sprite arena (an open circle's text) and the wallpaper live in it, where the GPU composes and presents them (gpu.rs `deck`); without one (no GPU service at the start, as after a jump, or the pool too full) in the display's own regions, where no GPU job reaches them: the deck is then not drawn for the display's life (gpu.rs `deck_held`; owner, 2026-12-10: "GPU doesn't come up, sticks on boot circle"), and only the windows' frames and a flight's go out. Chosen here, once.
-    let gblock = gpu::block_early(grants, width, height, core::mem::size_of::<WallHeld>());
+    // The icons' chains go into the block with the layers, where the GPU can sample them (`ICON_BLOCK`).
+    // WHY the second ask: the icons take the Pro's block from 2^28 to 2^29, and a pool that cannot give that may still give the layers alone; with no block at all the deck is never drawn, so the layers are asked for again without the icons, whose chains then stay in the arc.
+    let icons_room = ICON_SLOTS * draw::Mips::texels(ICON_SIDE) * core::mem::size_of::<Px>();
+    let gblock = match gpu::block_early(grants, width, height, core::mem::size_of::<WallHeld>(), icons_room) {
+        Some(g) => {
+            unsafe { ICON_BLOCK = g.0 + g.1.icons };
+            Some(g)
+        }
+        None => {
+            let g = gpu::block_early(grants, width, height, core::mem::size_of::<WallHeld>(), 0);
+            if g.is_some() {
+                ferros_sys::console_flash(grants, b"display: the GPU block could not grow to hold the icons' chains: they stay in the arc, where the GPU cannot sample them\n");
+            }
+            g
+        }
+    };
     unsafe {
         DECK_BLOCK = gblock.map_or(0, |b| b.0);
         RING_BUF = gblock.map_or(0, |(b, d)| b + d.ring);
@@ -10753,14 +10770,17 @@ fn server(grants: u64) -> ! {
                                     return true;
                                 }
                                 let chain = draw::Mips::texels(ICON_SIDE) * core::mem::size_of::<Px>();
+                                // In the GPU block, the chain is slot k's own run of it (`ICON_BLOCK`), zero as the kernel gave the block's frames and written by no other slot; only the texels are asked of the arc.
+                                let in_block = unsafe { ICON_BLOCK };
                                 let mut room = NO_ROOM;
-                                if !room.fit(ferros_kept::icon::TEXELS + chain) {
+                                if !room.fit(ferros_kept::icon::TEXELS + if in_block == 0 { chain } else { 0 }) {
                                     ferros_sys::console_flash(unsafe { PANIC_GRANTS }, b"display: no memory for another icon's slot (the arc refused it): that circle is drawn in the theme's fill\n");
                                     return false;
                                 }
                                 // SAFETY: the run is `room.cap` bytes of this process's own, at least the texels and the chain, page aligned (the arc grows by frames), held by this slot alone for the process's life; `TEXELS` is a multiple of 8, so the chain after it is aligned for `Px`.
                                 let held = unsafe { core::slice::from_raw_parts_mut(room.at as *mut u8, ferros_kept::icon::TEXELS) };
-                                let mips = unsafe { draw::Mips::build_at((room.at + ferros_kept::icon::TEXELS) as *mut Px, held, ICON_SIDE, &icon_decode()) };
+                                let chain_at = if in_block == 0 { room.at + ferros_kept::icon::TEXELS } else { in_block + k * chain };
+                                let mips = unsafe { draw::Mips::build_at(chain_at as *mut Px, held, ICON_SIDE, &icon_decode()) };
                                 slots[k] = Some(IconSlot { texels: held, mips });
                                 true
                             });

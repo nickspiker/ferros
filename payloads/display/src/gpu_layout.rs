@@ -49,8 +49,9 @@ pub const DECK_LAYERS: usize = 6;
 /// Where the deck's layers lie and how big the block must be, from the screen (no constant: a larger glass or another layer makes the block larger):
 /// - a layer is a full screen of 8-byte pixels plus `extra` (the wallpaper's record past its pixels, main.rs `WallHeld`), in whole 2 MiB frames (the pool's unit, ferros_sys::gpu `FRAME`);
 /// - the first starts at the first frame past the compose's buffers (the workgroups' storage, `SHARED_AT` and its room), the rest one after another;
-/// - the block is the least power of two that holds the last (the kernel grows a block by its log 2, `gpu_block_ask`).
-/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 250 MiB, the block 2^28, 256 MiB, as it was with four (to 186 MiB): the wallpaper's second buffer and the docked input windows' layer took room the block already held. On akita's 1080 by 2400: a layer 22 MiB, the layers to 190 MiB, the block 2^28 as before.
+/// - the icons' chains follow the last layer, `icons` bytes of them (the caller's count: main.rs `ICON_SLOTS` chains of `draw::Mips`), since the GPU samples an icon only from memory in the block;
+/// - the block is the least power of two that holds them all (the kernel grows a block by its log 2, `gpu_block_ask`).
+/// On husky's 1344 by 2992: a layer 32 MiB (30.7 MiB of pixels and the record), the layers from 58 MiB to 250 MiB, the icons' chains 44.7 MiB to 295 MiB, the block 2^29, 512 MiB (2^28 until the icons came into it, 2026-12-13: a block grows only by doubling, so the icons' 44.7 MiB cost the Pro 256 MiB of frames, most of them unused). On akita's 1080 by 2400: a layer 22 MiB, the layers to 190 MiB, the icons to 235 MiB, the block 2^28 as before.
 #[derive(Clone, Copy)]
 pub struct DeckLayout {
     pub canvas: usize,
@@ -59,16 +60,18 @@ pub struct DeckLayout {
     pub ring: usize,
     pub wall_back: usize,
     pub input: usize,
+    /// The icons' chains (main.rs `ICON_SLOT`): `icons` bytes straight after the last layer, where the deck's kernel samples a kist's circle's icon.
+    pub icons: usize,
     pub layer: usize,
     pub log2: u32,
 }
 
-pub fn deck_layout(width: usize, height: usize, extra: usize) -> DeckLayout {
+pub fn deck_layout(width: usize, height: usize, extra: usize, icons: usize) -> DeckLayout {
     let frame = 1usize << 21;
     let layer = (width * height * 8 + extra).next_multiple_of(frame);
     let base = (SHARED_AT + (1 << SHARED_ROOM_LOG2)).next_multiple_of(frame);
-    let end = base + DECK_LAYERS * layer;
-    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
+    let end = base + DECK_LAYERS * layer + icons;
+    DeckLayout { canvas: base, text: base + layer, wall: base + 2 * layer, ring: base + 3 * layer, wall_back: base + 4 * layer, input: base + 5 * layer, icons: base + DECK_LAYERS * layer, layer, log2: usize::BITS - (end - 1).leading_zeros() }
 }
 
 
