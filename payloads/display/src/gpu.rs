@@ -611,6 +611,16 @@ pub fn block_early(grants: u64, width: usize, height: usize, extra: usize) -> Op
     Some((ferros_sys::dma(bcap) as usize, d))
 }
 
+/// In `deck`'s `mask`: the scene alone, for the capture (main.rs op 30; gpu_layout.rs `dslot::LAYERS` bit 4). One job writes rect `r`'s scene (every layer and circle the glass's frame is made of, front to back, with no bar or glass edge over it and no present) as canvas pixels into the check's buffer, row `r.y0` first; no phase is written.
+pub const SCENE_ONLY: u32 = 1 << 31;
+/// The bytes the scene alone may fill a job: the check's buffer, up to the tables after it.
+pub const SCENE_ROOM: usize = LIGHT_AT - CHECK_AT;
+
+/// Where a scene-alone job's pixels lie (`SCENE_ONLY`): the check's buffer in the block, or None with no GPU side set up.
+pub fn scene_buf() -> Option<usize> {
+    unsafe { (*(&raw const CTX)).as_ref() }.map(|c| c.block + CHECK_AT)
+}
+
 /// The deck's frames on the GPU (GPU-COMPOSE.md step 6; owner, 2026-12-05: no CPU in the final compose path): rect `r` of the phases `mask` names composed from the front layer, the text layer (`text`, its pixel 0's address, or 0: an open circle's text, or the deck's overlay, read on the rows `text_rows` names), the canvas (`canvas`) and the wallpaper (`wall`, or 0), and presented, one job a phase, waited for; the hit map's rows written on the CPU while the jobs run.
 /// False when the GPU does not take the frame (not yet ready at the display's start, its setup failed, op 86 off, a failed job, or a layer outside the block: the display's start found none): nothing is composed on the CPU (owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know the hardware..."), the phases keep what they held, and the caller leaves the frame owed (main.rs `publish10x4`). One kept line says the first frame of a run of them and why, and one says when the GPU took a frame again (`deck_held`, `deck_taken`). No crossover: the deck is the GPU's alone.
 /// Whether the GPU composes the deck now (`deck` would take a frame): the switch on, the service ready, the deck's kernel loaded and the layers in the block.
@@ -721,7 +731,9 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     u[dslot::CANVAS_OFF as usize] = canvas_off.0 as u64 | (canvas_off.1 as u64) << 32;
     u[dslot::TEXT as usize] = gva(text);
     u[dslot::WALL as usize] = gva(wall);
-    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (input.is_some() as u64) << 3 | (height as u64) << 32;
+    // The scene alone (`SCENE_ONLY` in `mask`): the capture's job.
+    let scene_only = mask & SCENE_ONLY != 0;
+    u[dslot::LAYERS as usize] = (text != 0) as u64 | ((wall != 0) as u64) << 1 | (ring.is_some() as u64) << 2 | (input.is_some() as u64) << 3 | (scene_only as u64) << 4 | (height as u64) << 32;
     // The input windows docked under the deck (main.rs `DOCK_BUF`): their layer and its rows.
     if let Some((a, y0, y1)) = input {
         u[dslot::INPUT as usize] = gva(a);
@@ -748,11 +760,13 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     u[dslot::RESERVED as usize..nu].copy_from_slice(consts);
     let mut jobs = [0u64; crate::PHASES];
     let mut nj = 0;
+    // The scene alone is one job, into the check's buffer (`CHECK_AT`), row `r.y0` at its start: the kernel stores pixel (x, y) at eight bytes times y · width + x from `PHASE`, so `PHASE` is the buffer less the rows above the rect (the caller keeps the rect's rows inside `SCENE_ROOM`).
+    let mask = if scene_only { 1 } else { mask };
     for k in 0..crate::PHASES {
         if mask >> k & 1 == 0 {
             continue;
         }
-        u[dslot::PHASE as usize] = ferros_sys::gpu::PHASES_VA + (k << 24) as u64;
+        u[dslot::PHASE as usize] = if scene_only { (va + CHECK_AT as u64).wrapping_sub((r.y0 as usize * width * 8) as u64) } else { ferros_sys::gpu::PHASES_VA + (k << 24) as u64 };
         u[dslot::SCREEN as usize] = width as u64 | (crate::neon::TURN[k] as u64 | on(0) << 8 | on(1) << 16 | on(2) << 24) << 32;
         // The resource table only with the kernels that sample (`reach`): the one without the circles has no texture instruction.
         match c.q.submit_tabled(&Job { kernel: dk, groups: (rows * blocks, 1), uniforms: &u[..nu] }, if reach { srt } else { None }) {
@@ -763,8 +777,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             None => break,
         }
     }
-    // The hit map's rows while the jobs run (main.rs `publish_band` wrote them with its first phase).
-    hit::refresh(width, height, r);
+    // The hit map's rows while the jobs run (main.rs `publish_band` wrote them with its first phase); a capture changes nothing on the glass, so none for it.
+    if !scene_only {
+        hit::refresh(width, height, r);
+    }
     let t_hits = ferros_sys::now();
     let mut ok = nj == (mask & 15).count_ones() as usize;
     let flip = FLIP.load(Ordering::Relaxed);

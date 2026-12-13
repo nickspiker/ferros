@@ -4052,6 +4052,31 @@ fn flight_free() -> bool {
     unsafe { (*(&raw const APP)).is_none() }
 }
 
+/// The deck's scene for a capture (op 30), composed by the GPU as it composes the glass's frames (gpu.rs `SCENE_ONLY`: the docked input windows, the text or the overlay, a page's ring, the circles from their buffers, the canvas, the wallpaper), into `out`, a full screen of canvas pixels. The layers named as `publish10x4` names them for a frame. A band of rows a job, as many as the job's buffer holds, each copied out before the next. False when the GPU does not take a band: `out` is then not the scene, and the caller makes it from the canvas.
+fn scene_capture(back: &[Px], width: usize, height: usize, out: &mut [u64]) -> bool {
+    let Some(buf) = gpu::scene_buf() else { return false };
+    let (text, wall) = unsafe { (if REGION_ON { ARENA } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }) };
+    let d = dock(height);
+    let input = unsafe { if d < height && DOCK_BUF != 0 { Some((DOCK_BUF, d as i32, height as i32)) } else { None } };
+    let (text, text_rows) = if over_up() { (unsafe { RING_BUF }, unsafe { OVER_ROWS }) } else { (text, [(0, height as i32), (0, 0)]) };
+    let ring = unsafe { if REGION_ON { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
+    // Rows a job: what the job's buffer holds at eight bytes a pixel (at least one for any glass under two million pixels wide).
+    let band = gpu::SCENE_ROOM / (width * 8);
+    let mut y0 = 0;
+    while y0 < height {
+        // WHY the min: the last band ends at the glass's last row, short of a whole band.
+        let y1 = (y0 + band).min(height);
+        let r = draw::Rect { x0: 0, y0: y0 as i32, x1: width as i32, y1: y1 as i32 };
+        if !gpu::deck(r, gpu::SCENE_ONLY, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }, input, None) {
+            return false;
+        }
+        // SAFETY: the job's buffer holds `SCENE_ROOM` bytes in the block, the band's rows are within it by `band`, and the job is done (`deck` waits for it).
+        out[y0 * width..y1 * width].copy_from_slice(unsafe { core::slice::from_raw_parts(buf as *const u64, (y1 - y0) * width) });
+        y0 = y1;
+    }
+    true
+}
+
 /// The plane image's buffer and the capture's (`PLANE`): a full screen of the display's own pixels.
 fn plane_image(width: usize, height: usize) -> &'static mut [u64] {
     unsafe { core::slice::from_raw_parts_mut(PLANE as *mut u64, width * height) }
@@ -12383,6 +12408,8 @@ fn server(grants: u64) -> ! {
                         // The deck: each row as `publish_band` composes it for the glass (the edge, then the console, then the canvas), in working values, into the free surface.
                         false => {
                             let s = plane_image(width, height);
+                            // The scene as the GPU composes it for the glass, every circle it samples from a buffer among it (the pucks' squares, sized.rs: none of those is in the canvas), by the deck's own kernel into the capture, a band of rows a job (`scene_capture`). Without it (no GPU side, a flight's frame, the mask alone) the rows are made from the canvas below, as they were.
+                            let from_gpu = !mask && flight.is_none() && scene_capture(pixels, width, height, s);
                             let rows = unsafe { core::slice::from_raw_parts(GLASS_ROWS as *const GlassRow, height + 1) };
                             for y in 0..height {
                                 let g = &rows[y];
@@ -12418,6 +12445,14 @@ fn server(grants: u64) -> ! {
                                             let c = if x >= cl && x < cr { bw[x] } else { CLEAR };
                                             s[y * width + x] = glass_front(x, g, edge_px, c, t[x - xt] & ((1 << 48) - 1));
                                         }
+                                    }
+                                    continue;
+                                }
+                                if from_gpu {
+                                    // The scene is in the capture already: the bars and the glass's edge over it, as the deck's kernel's front does.
+                                    for x in 0..width {
+                                        let c = if x >= cl && x < cr { bw[x] } else { CLEAR };
+                                        s[y * width + x] = glass_front(x, g, edge_px, c, s[y * width + x] & ((1 << 48) - 1));
                                     }
                                     continue;
                                 }

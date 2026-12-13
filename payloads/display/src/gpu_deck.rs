@@ -227,7 +227,9 @@ pub fn record(items: bool, fills: bool) -> Compiled {
         let empty = (zero, zero);
         let open = |a: (U, U)| (a.1 >> 16).lt(low);
         let in_ring: M = ring_on & y.ge(ry0) & y.lt(ry1);
-        let p = ssa::when(t.ne(zero), empty, || {
+        // The scene alone (gpu_layout.rs `dslot::LAYERS` bit 4, the capture's job): made at every pixel whatever is in front, and stored as it is, a canvas pixel of two words at `PHASE`, with no front over it and no present.
+        let cap: M = (layers & U::splat(16)).ne(zero);
+        let p = ssa::when(t.ne(zero) | cap, empty, || {
             let acc = ssa::when(input_here, empty, || (ssa::load(slot::INPUT, at, 3, 0), ssa::load(slot::INPUT, at, 3, 4)));
             let acc = ssa::when(text_here & open(acc), acc, || under(acc, (ssa::load(slot::TEXT, at, 3, 0), ssa::load(slot::TEXT, at, 3, 4))));
             let acc = ssa::when(in_ring & open(acc), acc, || {
@@ -267,6 +269,11 @@ pub fn record(items: bool, fills: bool) -> Compiled {
             });
             ssa::when(wall_on & open(acc), acc, || under(acc, (ssa::load(slot::WALL, at, 3, 0), ssa::load(slot::WALL, at, 3, 4))))
         });
+        ssa::when(cap, (), || {
+            ssa::store_at(slot::PHASE, at, 3, 0, p.0);
+            ssa::store_at(slot::PHASE, at, 3, 4, p.1);
+        });
+        ssa::when(!cap, (), || {
         // 2. Under the front: `PASS` sends the scene out whole (the canvas's fourth lane is its α, not flags: dithered); else each channel the front's plus the scene's by what shows (Q14), the front's no-dither bit.
         let pass = t.eq(U::splat(0x7FFF));
         let ch = |f: U, s: U| U::select(pass, s, f + (s.wrapping_mul(t) >> 14));
@@ -278,6 +285,7 @@ pub fn record(items: bool, fills: bool) -> Compiled {
         let pr = Present { light: slot::PLIGHT, code: slot::PCODE, set: Words::Uniform(slot::SET), set_abs: None, blue: slot::BLUE, screen: slot::SCREEN };
         let word = present(&pr, [cr, cg, cb], flag, M::splat(false), x, y);
         ssa::store_at(slot::PHASE, at, 2, 0, word);
+        });
     });
     ssa::compile()
 }

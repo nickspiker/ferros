@@ -115,7 +115,7 @@ pub mod dslot {
     pub const CANVAS: u8 = 6;
     pub const TEXT: u8 = 7;
     pub const WALL: u8 = 8;
-    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is, bit 3 input windows are docked (`INPUT`)][the screen's height, the canvas ring's rows].
+    /// [bit 0 the text is up, bit 1 the wallpaper is there, bit 2 the ring is, bit 3 input windows are docked (`INPUT`), bit 4 the scene alone (the capture's job, gpu.rs `SCENE_ONLY`: each pixel's scene as the canvas holds a pixel, two words at `PHASE`, eight bytes a pixel, no front over it and no present)][the screen's height, the canvas ring's rows].
     pub const LAYERS: u8 = 9;
     /// The scrolled page's ring (6.14): its pixel 0, and [its rows y0 | y1 << 16][the scroll's place in it, 0 to y1 − y0].
     pub const RING: u8 = 10;
