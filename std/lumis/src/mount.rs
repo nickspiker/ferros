@@ -80,6 +80,8 @@ enum Ev {
     Opened { link: u16, channel: u16, ok: bool },
     Sdu { link: u16, channel: u16, data: Vec<u8> },
     Closed { link: u16, channel: u16 },
+    /// A SEND refused (the channel gone, or the SDU past the peer's MTU).
+    Unsent,
     /// The session is gone (its EVENTS answered empty).
     Gone,
 }
@@ -182,14 +184,38 @@ fn connect(bound: &mut Option<Bound>) -> Mount {
     }
     let session = u64::from_le_bytes(r[1..9].try_into().unwrap());
     let (tx, rx) = channel();
+    let unsent = tx.clone();
     if std::thread::Builder::new().name("lumis-mount-events".into()).spawn(move || events(session, tx)).is_err() {
         op(session, 15, &[]);
         return Mount::Idle;
     }
-    let end = run(session, rx, bound);
-    // The session closed, all of it with it (its scan, a pending connection, its link and channel); the events thread hears it gone and ends.
+    // SENDs on a thread of their own: the driver holds one until the peer has taken every K-frame, and a peer that never does must not hold the mount thread with it (2026-12-13: the mount's pool too small for the hello held Lumis in SEND, the row at CONNECTING, a tap unheard). A SEND refused comes back as an event.
+    let (out, sdus) = channel::<(u16, u16, Vec<u8>)>();
+    if std::thread::Builder::new()
+        .name("lumis-mount-send".into())
+        .spawn(move || {
+            for (link, channel, sdu) in sdus {
+                if !send(session, link, channel, &sdu) && unsent.send(Ev::Unsent).is_err() {
+                    return;
+                }
+            }
+        })
+        .is_err()
+    {
+        op(session, 15, &[]);
+        return Mount::Idle;
+    }
+    let end = run(session, rx, &out, bound);
+    // The session closed, all of it with it (its scan, a pending connection, its link and channel, a SEND held); the events thread hears it gone and ends, and the send thread with its queue dropped.
     op(session, 15, &[]);
+    drop(out);
     end
+}
+
+/// An SDU queued for the send thread, in order.
+fn queue(out: &Sender<(u16, u16, Vec<u8>)>, link: u16, channel: u16, sdu: Vec<u8>) {
+    // The send thread gone ends only with the session, whose end the events bring.
+    let _ = out.send((link, channel, sdu));
 }
 
 /// Where a connection is.
@@ -223,7 +249,7 @@ fn ask_connect(session: u64, (address, address_type): ([u8; 6], u8)) -> bool {
     op(session, 10, &m).map(|r| r[0]) == Some(0)
 }
 
-fn run(session: u64, rx: Receiver<Ev>, bound: &mut Option<Bound>) -> Mount {
+fn run(session: u64, rx: Receiver<Ev>, out: &Sender<(u16, u16, Vec<u8>)>, bound: &mut Option<Bound>) -> Mount {
     if op(session, 8, &[0]).map(|r| r[0]) != Some(0) {
         println!("lumis: mount: SCAN refused");
         return Mount::Idle;
@@ -264,9 +290,8 @@ fn run(session: u64, rx: Receiver<Ev>, bound: &mut Option<Bound>) -> Mount {
             let now = spin::rate();
             if *rate != Some(now) {
                 let frame = chains.send.mask(&Message::Rate { rate: now as i64, at: None }.encode(eagle_now()));
-                if send(session, *link, *channel, &frame) {
-                    *rate = Some(now);
-                }
+                queue(out, *link, *channel, frame);
+                *rate = Some(now);
             }
         }
         let ev = match rx.recv_timeout(LOOK) {
@@ -274,7 +299,7 @@ fn run(session: u64, rx: Receiver<Ev>, bound: &mut Option<Bound>) -> Mount {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Mount::Idle,
         };
-        match step(session, state, ev, bound) {
+        match step(session, state, ev, out, bound) {
             Next::Go(s) => state = s,
             Next::End(m) => return m,
         }
@@ -313,7 +338,7 @@ fn again(session: u64, bound: &Option<Bound>, why: &str) -> Next {
     }
 }
 
-fn step(session: u64, state: State, ev: Ev, bound: &mut Option<Bound>) -> Next {
+fn step(session: u64, state: State, ev: Ev, out: &Sender<(u16, u16, Vec<u8>)>, bound: &mut Option<Bound>) -> Next {
     // An SDU, a close or a disconnection of a link or channel that is not the one under way is not this connection's: passed over.
     let (link_now, channel_now) = match &state {
         State::Opening { link, .. } => (Some(*link), None),
@@ -333,6 +358,7 @@ fn step(session: u64, state: State, ev: Ev, bound: &mut Option<Bound>) -> Next {
     let ours = to.is_some() && to == bound.map(|b| (b.address, b.address_type));
     match (state, ev) {
         (_, Ev::Gone) => over("the bt session is gone"),
+        (_, Ev::Unsent) => over("a frame was not sent (the channel gone)"),
         // A mount heard while listening: kept with its signal as last heard, and whether it has a master (its class byte's top bit).
         (State::Looking { since, mut heard }, Ev::Adv { address_type, address, rssi, data }) => {
             if let Some(class) = family_class(&data).filter(|c| c & 0x7F == SPIN) {
@@ -357,11 +383,8 @@ fn step(session: u64, state: State, ev: Ev, bound: &mut Option<Bound>) -> Next {
         // The channel open: a fresh key exchange, the hello first.
         (State::Opening { to, link }, Ev::Opened { link: l, channel, ok: true }) if l == link => {
             let hello = session::hello(fresh(), fresh(), eagle_now());
-            if send(session, link, channel, &hello.doc) {
-                Next::Go(State::Hello { to, link, channel, hello })
-            } else {
-                over("the hello was not sent")
-            }
+            queue(out, link, channel, hello.doc.clone());
+            Next::Go(State::Hello { to, link, channel, hello })
         }
         (State::Opening { .. }, Ev::Opened { ok: false, .. }) => over("the channel was refused"),
         // The welcome: the session's chains (the master key mixed in when the mount has one and it is Lumis's); the first frame (a sync) proves them to the mount.
@@ -376,11 +399,8 @@ fn step(session: u64, state: State, ev: Ev, bound: &mut Option<Bound>) -> Next {
                 Some(session::Welcome::Session { mut chains, class, master }) => {
                     println!("lumis: mount: a welcome (class {class}): the session's keys made");
                     let sync = chains.send.mask(&Message::Sync { sent: eagle_now().unwrap_or(0), counter: None }.encode(eagle_now()));
-                    if send(session, link, channel, &sync) {
-                        Next::Go(State::Session { to, link, channel, chains, rate: None, verified: false, master })
-                    } else {
-                        over("the first frame was not sent")
-                    }
+                    queue(out, link, channel, sync);
+                    Next::Go(State::Session { to, link, channel, chains, rate: None, verified: false, master })
                 }
             }
         }
@@ -398,7 +418,7 @@ fn step(session: u64, state: State, ev: Ev, bound: &mut Option<Bound>) -> Next {
                 Message::Sync { sent, counter: Some(counter) } => {
                     if let Some(now) = eagle_now() {
                         let clock = chains.send.mask(&Message::Clock { counter, at: sent + (now - sent) / 2, drift_ppb: 0 }.encode(eagle_now()));
-                        send(session, link, channel, &clock);
+                        queue(out, link, channel, clock);
                     }
                 }
                 Message::Refused { words, .. } => println!("lumis: mount: refused: {words}"),
