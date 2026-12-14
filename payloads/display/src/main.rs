@@ -10300,6 +10300,8 @@ fn server(grants: u64) -> ! {
                                         }
                                         ARENA_NEXT = 0;
                                         sized::forget();
+                                        // SAFETY: the slot's chain lives for the process (its memory is never given back), and the circles' thread reads it only between this and the next `settle`.
+                                        sized::icon_put(k, &*(&raw const slot.mips));
                                         LAST_FRAME.1 = 0;
                                         SCENE_GEN = SCENE_GEN.wrapping_add(1);
                                         GEN_OP = 3;
@@ -10722,7 +10724,7 @@ fn server(grants: u64) -> ! {
                                     Some(mp) => sized::What::Icon(mp),
                                     None => sized::What::Disc(fill),
                                 };
-                                sized::place(i, arrows_on && !page_rest, moving, width, height, sx, sy, sr, tc, ts, key, what);
+                                sized::place(i, arrows_on && !page_rest, moving, width, height, sx, sy, sr, tc, ts, key, what, icon_slot(art));
                             }
                             // Its glow about the square the GPU composes it from (sized.rs `circle`, puck.rs `arrow_circle`), so it meets the ring the GPU makes.
                             if glows_gpu {

@@ -3,7 +3,7 @@
 //! Every circle of the deck that is not a puck's square (a kist's icon, a puck's own icon until its square is ready, a loading pie, the slate, the ferros mark) is drawn once into a square of canvas pixels at the circle's side d, in the sprite arena (the display's GPU block), and the deck's kernel composes it as it composes a puck's square (gpu_layout.rs `item::OWN`): one to one while the circle is shown at the buffer's side and turn, sampled thru the entry's transform while it is not. Nothing of such a circle is in the canvas, and a frame that moves it (a pan, a pinch, a turn, a drag) draws no pixel of it on the CPU.
 //! A buffer is drawn when its circle has none, when what it shows changes (`key`: the icon, the theme, lit, the pie), and, in a frame the map does not call moving, when the circle's side or turn is no longer the buffer's: a new buffer at the new side, and the arrow goes to it. While the circle moves the GPU samples the buffer it has.
 //! The render thread's: a scene places each circle (`place`), `gpu::deck` reads the entries before each job (`entries`), and every deck job is waited for, so no job reads a buffer the render thread draws.
-//! A circle at rest whose buffer is of another size is not drawn by the render thread (owner, 2026-12-14: "the CPU can only touch unpointed memory and when it's ready we change the pointer ... if it took 1s, would it freeze?"; until then it was, in place, 28 ms for seven circles in the frame a pack landed): each circle has a second buffer's room, the circles' thread (`worker`) draws into the one no arrow points at, and the scene after it is drawn takes it (`place`), the other becoming the spare. Only a circle with no buffer of what it shows is still drawn where it is placed, since it has nothing to show meanwhile.
+//! A circle at rest whose buffer is of another size is not drawn by the render thread (owner, 2026-12-14: "the CPU can only touch unpointed memory and when it's ready we change the pointer ... if it took 1s, would it freeze?"; until then it was, in place, 28 ms for seven circles in the frame a pack landed): each circle has a second buffer's room, the circles' thread (`worker`) draws into the one no arrow points at, and the scene after it is drawn takes it (`place`), the other becoming the spare. A circle with no buffer of its own art shows a base buffer meanwhile (owner, 2026-12-14: "or the image instead of slate?"; "for any case where it's too soon to show the icon, the grey is good"): its icon, or its icon in the not-loaded look while it loads or waits, drawn once at `BASE` pixels a side by the same thread when the icon comes, or the slate's grey where there is no icon or its base is not drawn yet; the GPU samples it to the circle's size as it samples a moving circle's. The render thread draws a circle itself only where there is no base to show either (the first moments after the start) or no circles' thread.
 
 use crate::draw::{self, Px};
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -12,11 +12,11 @@ use crate::gpu_layout::{glow as gl, item as e, item_box, item_place, GLOW_WORDS,
 /// A scene's circles (main.rs `SCENE`: a circle's index is a byte).
 const CIRCLES: usize = 1 << 8;
 
-/// Circle i's buffer: its place in the arena (words) and the words it holds there, its side, the circle as it lies in it (centre and radius, Q8 texels) and the turn (Q14) it was drawn at, the circle it was drawn for (`want`: where in its square's corner pixel the centre lay, and the radius, Q8 pixels; the buffer's own unless the arena had no room for that side), what it shows (`key`), and whether it is drawn.
+/// Circle i's buffer, the one its arrow points at: its place in the arena (words), its side, the circle as it lies in it (centre and radius, Q8 texels) and the turn (Q14) it was drawn at, the circle it was drawn for (`want`: where in its square's corner pixel the centre lay, and the radius, Q8 pixels; the buffer's own unless the arena had no room for that side), what it shows (`key`), and whether there is one.
+/// `on`: the base buffer it is (`NO_BASE`: one of the circle's own). `rooms`: the circle's own two rooms in the arena (place and words), `cur` the one the arrow points at when the buffer is its own; the other is where the circles' thread draws its next.
 #[derive(Clone, Copy)]
 struct Buf {
     off: usize,
-    cap: usize,
     d: u32,
     at: (i64, i64, i64),
     want: (i64, i64, i64),
@@ -24,11 +24,115 @@ struct Buf {
     s: i16,
     key: [i64; 3],
     valid: bool,
-    /// The circle's other room in the arena (place and words), which no arrow points at: where the circles' thread draws its next buffer.
-    spare: (usize, usize),
+    on: u16,
+    rooms: [(usize, usize); 2],
+    cur: usize,
 }
-const NONE: Buf = Buf { off: 0, cap: 0, d: 0, at: (0, 0, 0), want: (0, 0, 0), c: 0, s: 0, key: [0; 3], valid: false, spare: (0, 0) };
+const NO_BASE: u16 = u16::MAX;
+const NONE: Buf = Buf { off: 0, d: 0, at: (0, 0, 0), want: (0, 0, 0), c: 0, s: 0, key: [0; 3], valid: false, on: NO_BASE, rooms: [(0, 0); 2], cur: 0 };
 static mut BUFS: [Buf; CIRCLES] = [NONE; CIRCLES];
+
+/// A base buffer's side, pixels: what a circle with no buffer of its own art is sampled from for the frames until its own is drawn, so small (128 KiB a buffer) and made once an icon.
+const BASE: u32 = 1 << 7;
+/// The circle in a base buffer: centred, its radius three pixels inside the half side, so its art two pixels past its edge (`paint`) lies inside the buffer.
+const BASE_AT: (i64, i64, i64) = ((BASE as i64) << 7, (BASE as i64) << 7, ((BASE as i64 >> 1) - 3) << 8);
+/// The base buffers: for icon slot k its icon at 2k and its not-loaded look at 2k + 1, and last the slate's grey.
+const BASES: usize = 2 * super::ICON_SLOTS + 1;
+const SLATE_BASE: usize = 2 * super::ICON_SLOTS;
+/// A base buffer: its room in the arena (given out from the arena's end, which every other room is given out toward and never past: `base_room`), whether it is drawn, and the theme and bake it was drawn under (`stamp`).
+#[derive(Clone, Copy)]
+struct Base {
+    off: usize,
+    held: bool,
+    ready: bool,
+    stamp: u64,
+}
+static mut BASE_BUFS: [Base; BASES] = [Base { off: 0, held: false, ready: false, stamp: 0 }; BASES];
+
+/// What a base buffer is drawn under: the theme and the bake, either of which changes its pixels.
+fn stamp() -> u64 {
+    (ferros_sys::theme::index() as u64) << 32 | crate::bake::generation() as u64
+}
+
+/// A base buffer's room: its own once it has one, else the arena's last `BASE` square, the arena ending that much sooner for everything else from then on.
+/// None when what the arena has given out already reaches into it: no base then, and the circle is drawn where it is placed, as before.
+fn base_room(k: usize) -> Option<usize> {
+    unsafe {
+        if BASE_BUFS[k].held {
+            return Some(BASE_BUFS[k].off);
+        }
+        let words = ferros_puck::row(BASE as u64) as usize * BASE as usize;
+        // WHY the test: the room is cut from the arena's end, and the buffers given out from its start must all lie under the new end; the 8 is the end brought down to a multiple of 64 bytes, as every room starts on one.
+        if super::ARENA_NEXT + words + 8 > super::ARENA_WORDS {
+            return None;
+        }
+        super::ARENA_WORDS = (super::ARENA_WORDS - words) & !7;
+        BASE_BUFS[k] = Base { off: super::ARENA_WORDS, held: true, ready: false, stamp: 0 };
+        Some(super::ARENA_WORDS)
+    }
+}
+
+/// Base buffer k, drawn and of this theme and bake: its place. Else None, and it is asked of the circles' thread (showing `what`) unless it is asked already.
+fn base(k: usize, what: What) -> Option<usize> {
+    let now = stamp();
+    let st = &STATE[CIRCLES + k];
+    // SAFETY: the render thread's alone; the circles' thread writes a base's pixels and its `STATE`, never this.
+    let b = unsafe { &mut *(&raw mut BASE_BUFS[k]) };
+    if st.load(Ordering::SeqCst) == DRAWN_NOW {
+        // The stamp it was asked under: one drawn across a change of theme is not of this one.
+        (b.ready, b.stamp) = (true, unsafe { JOBS[CIRCLES + k] }.key[0] as u64);
+        st.store(IDLE, Ordering::SeqCst);
+    }
+    if b.ready && b.stamp == now {
+        return Some(b.off);
+    }
+    if unsafe { THREAD } && st.load(Ordering::SeqCst) == IDLE {
+        if let Some(off) = base_room(k) {
+            // No arrow points at it from here on: a circle on a base of another stamp is placed as one with no buffer (`place`).
+            b.ready = false;
+            ask(CIRCLES + k, Job { off, d: BASE, at: BASE_AT, want: (0, 0, 0), c: 1 << 14, s: 0, key: [now as i64, 0, 0], what });
+        }
+    }
+    None
+}
+
+/// Whether base buffer k may be pointed at: drawn, under this theme and bake.
+fn base_ok(k: usize) -> bool {
+    let b = unsafe { BASE_BUFS[k] };
+    b.ready && b.stamp == stamp() && STATE[CIRCLES + k].load(Ordering::SeqCst) == IDLE
+}
+
+/// An icon slot's art changed (main.rs op 79, after `settle`): its two base buffers are of the art it had, and are asked for anew, so they are there before a scene wants them.
+pub fn icon_put(k: usize, mips: &'static draw::Mips) {
+    unsafe {
+        BASE_BUFS[2 * k].ready = false;
+        BASE_BUFS[2 * k + 1].ready = false;
+    }
+    base(2 * k, What::Icon(mips));
+    base(2 * k + 1, What::Pie(Some(mips), ferros_glow::pie::Shares::default()));
+}
+
+/// The base buffer a circle showing `what` (its art in icon slot `slot`) is sampled from until its own is drawn: its icon, or its icon in the not-loaded look while a pie is over it, else the slate's grey; None when not even that is drawn.
+fn base_for(what: What, slot: Option<usize>) -> Option<(usize, usize)> {
+    let own = match (what, slot) {
+        (What::Icon(mp), Some(k)) => base(2 * k, What::Icon(mp)).map(|off| (2 * k, off)),
+        (What::Pie(Some(mp), _), Some(k)) => base(2 * k + 1, What::Pie(Some(mp), ferros_glow::pie::Shares::default())).map(|off| (2 * k + 1, off)),
+        _ => None,
+    };
+    own.or_else(|| base(SLATE_BASE, What::Disc(crate::SLATE)).map(|off| (SLATE_BASE, off)))
+}
+
+/// Job `id` asked of the circles' thread. The caller has seen its `STATE` `IDLE`, so the job and its place in the ring are the render thread's to write; `ASKS` moves after both.
+fn ask(id: usize, job: Job) {
+    unsafe {
+        JOBS[id] = job;
+        let a = ASKS.load(Ordering::SeqCst);
+        RING[(a % RING_LEN as u64) as usize] = (id as u16, AGE.load(Ordering::SeqCst));
+        STATE[id].store(ASKED, Ordering::SeqCst);
+        ASKS.store(a + 1, Ordering::SeqCst);
+    }
+    ferros_sys::wake(&ASKS, 1);
+}
 
 /// What a circle's buffer shows, as whoever draws it needs it: its pie over its icon while it loads, the ferros mark on black, its icon, or a disc of one colour (the slate, or the theme's lit).
 #[derive(Clone, Copy)]
@@ -60,11 +164,10 @@ fn paint(px: &mut [Px], stride: usize, side: usize, at: (i64, i64, i64), tc: i64
     }
 }
 
-/// Circle i's buffer for the circles' thread to draw: its room in the arena (the circle's spare), the buffer as `Buf` holds one, and what it shows.
+/// A buffer for the circles' thread to draw: its room in the arena (a circle's other room, or a base buffer's), the buffer as `Buf` holds one, and what it shows.
 #[derive(Clone, Copy)]
 struct Job {
     off: usize,
-    cap: usize,
     d: u32,
     at: (i64, i64, i64),
     want: (i64, i64, i64),
@@ -73,15 +176,17 @@ struct Job {
     key: [i64; 3],
     what: What,
 }
-const NO_JOB: Job = Job { off: 0, cap: 0, d: 0, at: (0, 0, 0), want: (0, 0, 0), c: 0, s: 0, key: [0; 3], what: What::Logo };
-/// By circle: written by the render thread while the circle's `STATE` is `IDLE`, read by the circles' thread while it is `ASKED`, and by the render thread again once it is `DRAWN`.
-static mut JOBS: [Job; CIRCLES] = [NO_JOB; CIRCLES];
+const NO_JOB: Job = Job { off: 0, d: 0, at: (0, 0, 0), want: (0, 0, 0), c: 0, s: 0, key: [0; 3], what: What::Logo };
+/// The jobs: a circle's by its index, then the base buffers'. Each written by the render thread while its `STATE` is `IDLE`, read by the circles' thread while it is `ASKED`, and by the render thread again once it is `DRAWN_NOW`.
+const JOBS_LEN: usize = CIRCLES + BASES;
+static mut JOBS: [Job; JOBS_LEN] = [NO_JOB; JOBS_LEN];
 const IDLE: u8 = 0;
 const ASKED: u8 = 1;
 const DRAWN_NOW: u8 = 2;
-static STATE: [AtomicU8; CIRCLES] = [const { AtomicU8::new(IDLE) }; CIRCLES];
-/// The circles asked for, in order: the render thread writes a circle and its asking's generation at `ASKS & 255` and moves `ASKS`; the circles' thread takes from `TAKEN & 255` and moves `TAKEN`. A circle is asked for once until its buffer is taken, so at most `CIRCLES` lie between the two.
-static mut RING: [(u8, u64); CIRCLES] = [(0, 0); CIRCLES];
+static STATE: [AtomicU8; JOBS_LEN] = [const { AtomicU8::new(IDLE) }; JOBS_LEN];
+/// The jobs asked for, in order: the render thread writes a job's index and its asking's generation at `ASKS` (modulo the ring) and moves `ASKS`; the circles' thread takes from `TAKEN` and moves `TAKEN`. A job is asked for once until it is taken, so at most `JOBS_LEN` lie between the two, which the ring holds.
+const RING_LEN: usize = JOBS_LEN;
+static mut RING: [(u16, u64); RING_LEN] = [(0, 0); RING_LEN];
 static ASKS: AtomicU64 = AtomicU64::new(0);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 /// Moved by `settle`: an asking of an earlier generation is not drawn.
@@ -108,10 +213,10 @@ extern "C" fn worker(_: u64) -> ! {
             continue;
         }
         // SAFETY: the render thread wrote this place before it moved `ASKS` past it, and writes it again only after `TAKEN` has passed it by a whole ring.
-        let (i, age) = unsafe { RING[(t & 255) as usize] };
+        let (i, age) = unsafe { RING[(t % RING_LEN as u64) as usize] };
         let i = i as usize;
         if age == AGE.load(Ordering::SeqCst) {
-            // SAFETY: the circle is `ASKED`, so the render thread leaves its job and its spare room alone until this thread says `DRAWN_NOW` or `settle` has seen `TAKEN` pass it; the room lies inside the arena (`place` gave it out) and no arrow points at it.
+            // SAFETY: the job is `ASKED`, so the render thread leaves it and its room alone until this thread says `DRAWN_NOW` or `settle` has seen `TAKEN` pass it; the room lies inside the arena (`place` gave it out) and no arrow points at it (a circle's other room; a base buffer no circle is on, `base`).
             let j = unsafe { JOBS[i] };
             let stride = ferros_puck::row(j.d as u64) as usize;
             let px = unsafe { core::slice::from_raw_parts_mut((super::ARENA as *mut Px).add(j.off), stride * j.d as usize) };
@@ -134,6 +239,8 @@ pub fn start() -> bool {
     unsafe { draw::OWN_STACK = (stack.as_ptr() as usize, stack.len()) };
     let up = ferros_sys::thread_spawn(worker, stack, 0) == 0;
     unsafe { THREAD = up };
+    // The slate's grey, the base every circle can fall back on, asked for at once: the arena and the bake are set before the threads start.
+    base(SLATE_BASE, What::Disc(crate::SLATE));
     up
 }
 static mut THREAD: bool = false;
@@ -264,7 +371,7 @@ pub fn glows() -> &'static [[u32; GLOW_WORDS as usize]] {
 /// `on`: the GPU composes the deck's circles now and no page stands open at rest. `moving`: the map says this frame is one of a motion, so a buffer at another side or turn is sampled as it is and none is drawn for the size.
 /// With no room in the arena for the side: a circle that has a buffer of what it shows goes on being sampled from it; one that has none is drawn at half the side, and half again, until it fits, and sampled up from that. At rest the arena is then marked full and starts over at the next scene (main.rs `arena_turn`), which is asked for (`scene_end`).
 /// False: the scene draws the circle into the canvas as before (the GPU's circles off, or an arena with no room for it at any side).
-pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], what: What) -> bool {
+pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: i64, sy: i64, sr: i64, tc: i64, ts: i64, key: [i64; 3], what: What, slot: Option<usize>) -> bool {
     let block = unsafe { super::DECK_BLOCK };
     let arena = unsafe { super::ARENA };
     // The arena lies in the block past the arrow table (gpu_layout.rs `deck_layout`'s `text`, the circles' alone since the open page's text has a layer of its own) whenever the GPU composes the deck; with no block there is no deck job to read a buffer.
@@ -280,17 +387,32 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
     let want = (sx - ((x0 as i64) << 8), sy - ((y0 as i64) << 8), sr);
     let b = unsafe { &mut *(&raw mut BUFS[i]) };
     let mut drawn = false;
-    // The buffer the circles' thread drew for this circle: taken when it shows what the circle shows now, the arrow going to it and the one it had becoming the spare. One of something else (the circle changed while it was drawn) is left where it is, the spare still.
+    // The same art under the same theme: a buffer of it is the circle's own picture, a moment old at worst (its pie a step behind, its lit as it was), and is shown until the next is drawn. Any other is another thing's and is never shown for this one.
+    let kin = |k: [i64; 3]| k[0] == key[0] && k[2] == key[2];
+    // On a base buffer that is no longer what it was drawn as (the theme or the bake moved, its icon changed): as a circle with none, before that base is drawn again.
+    if b.valid && b.on != NO_BASE && !base_ok(b.on as usize) {
+        b.valid = false;
+    }
+    // The buffer the circles' thread drew for this circle: taken when it is of the circle's art still, the arrow going to it and the room it had becoming the other. One of something else (the circle changed hands while it was drawn) is left where it is.
     if STATE[i].load(Ordering::SeqCst) == DRAWN_NOW {
         // SAFETY: `DRAWN_NOW` is the circles' thread's last word on this job, which is the render thread's again.
         let j = unsafe { JOBS[i] };
         STATE[i].store(IDLE, Ordering::SeqCst);
-        if b.valid && j.key == key {
-            *b = Buf { off: j.off, cap: j.cap, d: j.d, at: j.at, want: j.want, c: j.c, s: j.s, key, valid: true, spare: (b.off, b.cap) };
+        if b.valid && kin(j.key) {
+            b.cur ^= 1;
+            *b = Buf { off: j.off, d: j.d, at: j.at, want: j.want, c: j.c, s: j.s, key: j.key, valid: true, on: NO_BASE, rooms: b.rooms, cur: b.cur };
             drawn = true;
         }
     }
-    let fresh = !b.valid || b.key != key;
+    let thread = unsafe { THREAD };
+    // Nothing of its own art to show: a base buffer, sampled to its size until its own is drawn.
+    if !(b.valid && kin(b.key)) {
+        b.valid = false;
+        if let Some((k, off)) = if thread { base_for(what, slot) } else { None } {
+            *b = Buf { off, d: BASE, at: BASE_AT, want: (i64::MIN, 0, 0), c: 1 << 14, s: 0, key, valid: true, on: k as u16, rooms: b.rooms, cur: b.cur };
+            drawn = true;
+        }
+    }
     // At rest a buffer is drawn for the circle as it lies now, part of a pixel and all, so the sampler reads texels' centres and the circle is sharp; while it moves the buffer it has is sampled where the circle is.
     let resized = b.want != want || b.c as i64 != tc || b.s as i64 != ts;
     let next = unsafe { super::ARENA_NEXT }.next_multiple_of(8);
@@ -303,10 +425,14 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             super::ARENA_FULL = true;
         }
     };
-    if fresh || (resized && !moving && !unsafe { THREAD }) {
-        // Drawn here, by the render thread: the circle has no buffer of what it shows and must show something in this frame (or there is no circles' thread).
-        // Its own room when that holds the side, else new room past what is taken, at a multiple of 64 bytes as a puck's square lies.
-        let fits = |side: u32| b.cap >= words_of(side) || next + words_of(side) <= unsafe { super::ARENA_WORDS };
+    // A buffer of its own is owed: it shows a base, or its own is of an earlier state (a pie's step, lit), or it rests at another size or turn.
+    let owed = !b.valid || b.on != NO_BASE || b.key != key || (resized && !moving);
+    if !b.valid || (owed && !thread) {
+        // Drawn here, by the render thread: the circle has nothing to show and no base is drawn yet (the first moments after the start), or there is no circles' thread.
+        // Into the room its arrow is on, never the other, which the circles' thread may be writing: its own when that holds the side, else new room past what is taken, at a multiple of 64 bytes as a puck's square lies.
+        let fresh = !b.valid;
+        let room = b.rooms[b.cur];
+        let fits = |side: u32| room.1 >= words_of(side) || next + words_of(side) <= unsafe { super::ARENA_WORDS };
         let mut side = d;
         if !fits(side) {
             refused();
@@ -320,13 +446,13 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             let t0 = ferros_sys::now();
             let stride = ferros_puck::row(side as u64) as usize;
             let words = words_of(side);
-            if b.cap < words {
+            if room.1 < words {
                 unsafe { super::ARENA_NEXT = next + words };
-                b.off = next;
-                b.cap = words;
+                b.rooms[b.cur] = (next, words);
             }
-            // SAFETY: `words` words at `b.off` lie inside the arena (`fits`: the buffer's own room, or past what is taken and under the arena's end), no deck job is in flight (each is waited for), and the circles' thread writes a circle's spare room alone, never this.
-            let px = unsafe { core::slice::from_raw_parts_mut((arena as *mut Px).add(b.off), words) };
+            let off = b.rooms[b.cur].0;
+            // SAFETY: `words` words at `off` lie inside the arena (`fits`: the room's own, or past what is taken and under the arena's end), no deck job is in flight (each is waited for), and the circles' thread writes a circle's other room alone, never this.
+            let px = unsafe { core::slice::from_raw_parts_mut((arena as *mut Px).add(off), words) };
             // Drawn whole, in its own coordinates: the screen's clip does not apply (as a sprite's, main.rs `sprite`).
             let clip = unsafe { draw::CLIP };
             unsafe { draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX } };
@@ -334,36 +460,38 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             let at = (want.0 * side as i64 / d as i64, want.1 * side as i64 / d as i64, want.2 * side as i64 / d as i64);
             paint(px, stride, side as usize, at, tc, ts, what);
             unsafe { draw::CLIP = clip };
-            *b = Buf { off: b.off, cap: b.cap, d: side, at, want, c: tc as i16, s: ts as i16, key, valid: true, spare: b.spare };
+            *b = Buf { off, d: side, at, want, c: tc as i16, s: ts as i16, key, valid: true, on: NO_BASE, rooms: b.rooms, cur: b.cur };
             drawn = true;
             unsafe {
                 DRAWN.0 += 1;
                 DRAWN.1 += crate::us_since(t0);
             }
         } else if fresh {
-            b.valid = false;
             return false;
         }
-    } else if resized && !moving && STATE[i].load(Ordering::SeqCst) == IDLE {
-        // At rest at another size or turn than its buffer's: the circles' thread draws the new one into the spare room, and the arrow stays on the buffer the circle has until that is done.
-        let words = words_of(d);
-        if b.spare.1 >= words || next + words <= unsafe { super::ARENA_WORDS } {
-            if b.spare.1 < words {
-                unsafe { super::ARENA_NEXT = next + words };
-                b.spare = (next, words);
-            }
-            // SAFETY: the circle is `IDLE`, so its job and its place in the ring are the render thread's to write; `ASKS` moves after both.
-            unsafe {
-                JOBS[i] = Job { off: b.spare.0, cap: b.spare.1, d, at: want, want, c: tc as i16, s: ts as i16, key, what };
-                let a = ASKS.load(Ordering::SeqCst);
-                RING[(a & 255) as usize] = (i as u8, AGE.load(Ordering::SeqCst));
-                STATE[i].store(ASKED, Ordering::SeqCst);
-                ASKS.store(a + 1, Ordering::SeqCst);
-                DRAWN.3 += 1;
-            }
-            ferros_sys::wake(&ASKS, 1);
-        } else {
+    } else if owed && STATE[i].load(Ordering::SeqCst) == IDLE {
+        // The circles' thread draws the new one into the circle's other room, and the arrow stays where it is until that is done.
+        let other = b.cur ^ 1;
+        let room = b.rooms[other];
+        let fits = |side: u32| room.1 >= words_of(side) || next + words_of(side) <= unsafe { super::ARENA_WORDS };
+        let mut side = d;
+        if !fits(side) {
             refused();
+            // WHY the halving: a circle on a base buffer has nothing sharper to show, and a buffer of half the side is a quarter of the room, sampled up by the GPU; down to the base's own side, under which the base is as good.
+            // A circle with a buffer of its own keeps that one.
+            while b.on != NO_BASE && side > BASE && !fits(side) {
+                side >>= 1;
+            }
+        }
+        if fits(side) {
+            let words = words_of(side);
+            if room.1 < words {
+                unsafe { super::ARENA_NEXT = next + words };
+                b.rooms[other] = (next, words);
+            }
+            let at = (want.0 * side as i64 / d as i64, want.1 * side as i64 / d as i64, want.2 * side as i64 / d as i64);
+            ask(i, Job { off: b.rooms[other].0, d: side, at, want, c: tc as i16, s: ts as i16, key, what });
+            unsafe { DRAWN.3 += 1 };
         }
     }
     let mut w = [0u32; ITEM_WORDS as usize];
