@@ -165,10 +165,10 @@ Pay for the people who build and run it is a fourth line of its own, on the ledg
 - No chargebacks: Wāteo takes no cards, so card money's 120-day dispute window never touches its books and the balance is exact.
 
 **Android on the line** (owner, 2026-12-02: "we advise against it but you can").
-After the download ferros enables PIN1 on the Wāteo profile and sets it to a value derived from the Wāteo device key, verifying it itself at attach (the modem has the message; Android's RIL uses it).
-Android boots to a locked SIM on that profile and cannot attach; three wrong guesses block it and the PUK is needed, so whether the sponsor shows the PUK and whether its profile lets PIN1 be enabled are the first test once the SIM messages exist.
-A person who roots Android, joins it to their own fleet and derives the key can type the PIN: their device, their key, their credit, and their privacy lost (the raw line has no tunnel, so the sponsor and the carrier see every destination); the usage limit meters them the same, so Wāteo loses nothing by it.
-Three locks, any one of which holds: the PIN stops Android attaching, the limit pauses whatever attaches anyway, and a private APN, if a sponsor ever gives one, makes the raw line worthless.
+No SIM PIN (owner, 2026-12-14: "PIN needs to go, yes. that's a terrible design."; of its three wrong guesses, "that can lock me out!"). A SIM's PIN1 is four to eight decimal digits whose only strength is the card's own count of wrong tries, three and then ten of the PUK before the profile is dead for good, so the one person it could harm is the owner, by anyone holding the device under Android. ferros sets none and enters none.
+Android on the same device can therefore attach on the Wāteo profile and use the raw line: its own credit, metered by the usage limit the same as the tunnel, and its privacy lost there (the raw line has no tunnel, so the sponsor and the carrier see every destination). Wāteo loses nothing by it.
+Two locks: the limit pauses whatever attaches once the credit is spent, and a private APN, if a sponsor ever gives one, makes the raw line worthless. The sponsor's API (below) has nothing else to set on its side: no binding of a SIM to a device, no rule on destinations, and Android and ferros on one device show the network one IMEI.
+Proposed, not decided: the ledger compares the sponsor's count for a SIM with what the gateway carried thru the tunnel, and bytes the sponsor counted that the gateway did not are raw-line use, answered by a pause; in arrears, with the same leak as the limit's.
 
 **Renewing from the line** (2026-12-02).
 At credit lapse the ledger does not pause the SIM: it sets the usage limit to current usage plus a small allowance, about a megabyte, and ferros's `ip` routes a lapsed line to the ledger only, so a note spend (kilobytes) renews the line with no WiFi; anyone burning the allowance on the raw line is paused by the network.
@@ -218,10 +218,9 @@ These are what today's code must not break, so real service slots in:
 3. The modem driver taking its APN and network selection from the active profile and the person's carrier setting (today: Verizon's table, RADIO-CONTROLS.md).
 4. The tunnel in `ip`: the handshake, the ticket, the standby and resumption, lean data frames, the person tunnel and the device tunnel, the ledger-only path for a lapsed ticket, and the rule that a Wāteo profile's traffic goes nowhere else.
 5. **The wallet, the identity's and not Wāteo's**: bitcoin, Litecoin and USDC keys derived from the person key (domain-separated, one per chain, no seed phrase anywhere; the chain's address is the key), signing after attest, state in the identity space; Wāteo is its first customer, Photon payments the next.
-   PIN1 on the Wāteo profile from the Wāteo device key.
 6. The Wāteo page in settings, with the carrier choice and the three rails; credit notes in bytes made, blinded, unblinded, kept in the identity space and spent; the membership record (IDENTITY-SPACE.md), served notes, invites and ballots on the person's side.
 7. Wāteo's side, not ferros's: the ledger (one-time addresses and the chain watchers, the same-day sweep and conversion, blind signing of credit and served notes, the spent list, tickets, the sponsor's usage read and the limit set to credit, the revocation push, the published ledger), the gateways, the roll (memberships, blind invites and ballots), the sponsor adapter (claim, pause, live, limit, usage), the exchange and bank accounts in Wāteo's own name, the association's signing.
-   The sponsor-side measurements first: limit below usage, pause latency, overrun, PIN1 and PUK on the test profile.
+   The sponsor-side measurements first: limit below usage, pause latency and overrun on the test profile, and whether a paused SIM still reaches anything.
 
 ## Step 1, measured (2026-12-02): how the modem carries an APDU to the eUICC
 
@@ -247,6 +246,7 @@ Hologram's REST API (docs.hologram.io/api/v1; the OpenAPI document at dashboard.
 - **Accounting**: `GET /usage/data/`, `/daily` and `/monthly` per SIM; `GET /devices/opensessions`; `GET /devices/{id}/webhook` for session events; usage limits per SIM (`POST /devices/{id}/usagelimit`) as a second ceiling.
 - **Plans and money**: `GET /plans/pricing`, `changeplan` per SIM, the organization's statements as CSV.
 - **Not in the API**: no endpoint returns or regenerates an eSIM activation code, and nothing says whether a code downloads twice; profiles are ordered thru the store and their codes arrive as the order's CSV and PDFs. So the pool's supply is an order at a time, and the question of a second download is answered only by trying it (one of the two test codes, once the SGP.22 client exists).
+- **No lock to set on the sponsor's side** (the whole OpenAPI document read again for it, 2026-12-14, 66 paths; a stretch of the device and link schemas came back summarised): nothing binds a SIM or a profile to an IMEI, nothing restricts destinations (no firewall, allow-list or routing rule), the APN is read-only, pause is a SIM's whole and never one profile's, and nothing pushes a change of IMEI; a session's usage record carries the IMEI that used it, after the fact. The usage limit is `data_limit_bytes`, an absolute count at which the SIM pauses; the document says neither how soon nor whether it may be set below current usage.
 
 The gateway-side adapter for this, Wāteo's and not ferros's (build order step 6), is one small std process holding the key: claim, pause, resume, read usage; it never meets a member's identity, only the pool's ICCIDs, which is the unlinkability the Privacy page promises.
 
