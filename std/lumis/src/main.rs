@@ -36,6 +36,14 @@ use std::sync::{Arc, Mutex};
 /// The UI sets it; the camera thread reads it at each frame and decides whether Lumis stays (owner, 2026-11-17: "lumis, if we're framing up and we go to the deck, should go bye bye, unless I'm doing a continuous save"; and of a calibration, "Basically if continuous save or cal is on").
 static BEHIND: AtomicBool = AtomicBool::new(false);
 
+/// Why Lumis stopped (lumis_core `platform::stop_because`, `stopped`), handed from the camera thread to the UI, which shows it (`MainMenu::show_stopped`) until the person closes Lumis.
+static STOPPED: Mutex<Option<String>> = Mutex::new(None);
+
+/// lumis_core `set_stopped`: the reason, for the UI's next tick (`Lumis::tick`).
+fn stopped(why: &str) {
+    *STOPPED.lock().unwrap() = Some(why.to_string());
+}
+
 /// Lumis is leaving and the camera has been (or is being) closed for it: set by whichever thread sends that CLOSE first (`close_to_leave`), so there is one, and the camera thread, back from a wait that came back empty or with a frame, reads nothing more of the view and ends.
 static LEAVING: AtomicBool = AtomicBool::new(false);
 
@@ -115,7 +123,7 @@ fn reopen_whole(cam: &camera::Camera, vault: Option<&kete::FlatStorage>, header:
         Ok(s) => s,
         Err(Refused::Why(why)) => {
             keep_saves(vault, header);
-            lumis_core::platform::exit_because(&format!("camera {}: opened again for whole frames, it failed: {why}", cam.name));
+            lumis_core::platform::stop_because(&format!("camera {}: opened again for whole frames, it failed: {why}", cam.name));
         }
         Err(Refused::NoSlit) => unreachable!("a whole-frame open is never a slit's"),
     }
@@ -1613,7 +1621,7 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
                 }
                 Err(Refused::Why(why)) => {
                     keep_saves(vault.as_deref(), &mut *integrator.header);
-                    lumis_core::platform::exit_because(&format!("camera {}: opened again for whole frames, it failed: {why}", cam.name));
+                    lumis_core::platform::stop_because(&format!("camera {}: opened again for whole frames, it failed: {why}", cam.name));
                 }
             };
             sent = (-1, -1, -1.);
@@ -1774,9 +1782,9 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
                 if let Some(c) = CLIP.lock().unwrap().take() {
                     end_clip(c, Some(&mut *integrator.header), "the camera gave no frame");
                 }
-                // What is encoded already is kept first; a save still encoding is named as lost (lumis_core platform::exit_because).
+                // What is encoded already is kept first; a save still encoding is named as lost when the person closes the reason (lumis_core platform::stop_because, exit_because).
                 keep_saves(vault.as_deref(), &mut *integrator.header);
-                lumis_core::platform::exit_because(&format!("camera {}: no frame (the driver refused or ended), as Android's camera process ends on a camera error", cam.name));
+                lumis_core::platform::stop_because(&format!("camera {}: no frame (the driver refused or ended)", cam.name));
             }
         };
         if let Some((t_close, t_open)) = reopened.take() {
@@ -1785,7 +1793,7 @@ fn camera_service(cam: camera::Camera, calibration: Option<bool>, vault: Option<
         if let Got::Frame(head, _) = &got {
             if head.width != first.width || head.height != first.height {
                 keep_saves(vault.as_deref(), &mut *integrator.header);
-                lumis_core::platform::exit_because(&format!("camera {}: a frame of {} x {} after {} x {}: the integrator is sized for the first", cam.name, head.width, head.height, first.width, first.height));
+                lumis_core::platform::stop_because(&format!("camera {}: a frame of {} x {} after {} x {}: the integrator is sized for the first", cam.name, head.width, head.height, first.width, first.height));
             }
         }
         // Behind, decided at each frame (the frame is what this thread waits on; nothing here polls or times): Lumis leaves, unless a continuous save or a calibration runs (it keeps capturing, and the UI draws nothing) or a save the person asked for is still on its way (it is finished and kept first).
@@ -2995,6 +3003,21 @@ impl FluorApp<G2t16> for Lumis {
     }
 
     fn tick(&mut self, _ctx: &mut Context) -> bool {
+        // Lumis stopped (`stopped`, the camera thread waiting for the end): the menu as why, whatever screen was up, drawn whole as after Back; its EXIT ends Lumis.
+        if let Some(why) = STOPPED.lock().unwrap().take() {
+            ranger_want(false);
+            if let Some(menu) = self.menu.as_mut() {
+                menu.show_stopped(&why);
+            }
+            self.screen = Screen::Menu;
+            self.menu_dirty = true;
+            self.finger = None;
+            self.video_label = (String::new(), None, false, 0, false);
+            self.frame_seen = 0;
+            if let Some(g) = gpu::SHARED.lock().unwrap().as_mut() {
+                g.new_menu();
+            }
+        }
         if matches!(self.screen, Screen::Opening) {
             match self.opened.lock().unwrap().take() {
                 Some(Opened::Memory { ptr, bytes }) => {
@@ -3422,6 +3445,8 @@ fn main() {
     }
     // Whatever the intake's placement: a clip recording is sealed before Lumis ends, and the clips page lists and removes Lumis's clips in the person's hold.
     lumis_core::platform::set_before_exit(seal_at_exit);
+    // Lumis stopping on an error shows why on its own screen, closed by a tap (`stopped`; the owner, 2026-12-13: "Unanswered camera should probably end the app/crash and indicate why").
+    lumis_core::platform::set_stopped(stopped);
     lumis_core::clips::set_hold(lumis_core::clips::Hold { list: hold::list_clips, remove: hold::remove_clip });
     println!("lumis: the hold (your things) {}", if hold::held() { format!("in slot {}", hold::ITEMS) } else { format!("not given (slot {} empty): stills kept in Lumis's own domain, no RAW clips", hold::ITEMS) });
     let vault = open_vault();
