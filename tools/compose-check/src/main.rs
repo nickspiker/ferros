@@ -926,13 +926,14 @@ fn layered(pres: &Pres) -> (usize, u32, usize) {
     (wrong, far, outside)
 }
 
-/// neon.rs `under2` on one pixel (R, G, B, α at 16 bits): `f` in front of `b`.
+/// neon.rs `under2` on one pixel (R, G, B, α at 16 bits): `f` in front of `b`, fluor's kernel (one whole 65536, floored, a plain add).
+/// The reference's layers are premultiplied, so no lane passes 65535 (gpu_deck.rs `under`'s proof); one that did would say so here, not carry.
 fn under16(f: u64, b: u64) -> u64 {
-    let room = 65535 - (f >> 48);
+    let room = 65536 - (f >> 48);
     (0..4).fold(0u64, |a, c| {
-        let x = ((b >> (16 * c)) & 0xFFFF) * room;
-        let q = (x + (x >> 16) + 0x8000) >> 16;
-        a | (((f >> (16 * c)) & 0xFFFF) + q).min(0xFFFF) << (16 * c)
+        let s = ((f >> (16 * c)) & 0xFFFF) + (((b >> (16 * c)) & 0xFFFF) * room >> 16);
+        assert!(s <= 0xFFFF, "under16: a lane past 65535: front G#{f:X} back G#{b:X}");
+        a | s << (16 * c)
     })
 }
 

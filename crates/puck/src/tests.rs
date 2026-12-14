@@ -387,7 +387,7 @@ fn a_week_spiral_round_trips_and_draws_its_circles() {
     let line = f.line_light()[0] as u64;
     // The hole's centre is its ground at w = 1; a hundredth of a pixel inside the hole's edge and outside the rim the line lies whole on the ground at w = 0, and the same distance the other way on black; every pixel opaque.
     assert_eq!(light(0., 0.), 7400 - 1840 - 6);
-    let on_ground = line + 7400 * (0xFFFF - f.line[3] as u64) / 0xFFFF;
+    let on_ground = line + (7400 * (0x1_0000 - f.line[3] as u64) >> 16);
     for (x, y, want) in [(83.99f32, 0f32, on_ground), (0., -83.99, on_ground), (283.51, 0., on_ground), (84.01, 0., line), (0., 283.49, line)] {
         let got = light(x, y);
         assert!(got.abs_diff(want) <= 4, "at {x},{y}: {got}, the line there is {want}");

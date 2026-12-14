@@ -487,7 +487,8 @@ pub unsafe fn sixteen_canvas(o: &Odt, src: *const u64, dst: *mut u32, th: uint8x
     }
 }
 
-/// Two 64-bit sprite pixels under two canvas pixels, front to back (draw::under, branch-free): each 16-bit lane d + (s · room) / 65535, saturated, room = 65535 − the canvas pixel's alpha (replicated across its four lanes by one TBL). Already s where the canvas is empty and d where it is opaque. The divide as (x + (x >> 16) + 2^15) >> 16.
+/// Two 64-bit sprite pixels under two canvas pixels, front to back (draw::under, branch-free): each 16-bit lane d + (s · (65536 − a) >> 16), a the canvas pixel's alpha (replicated across its four lanes by one TBL), floored, a plain add (gpu_deck.rs `under` has the proof). Already s where the canvas is empty and d where it is opaque.
+/// 65536 − a does not fit a lane, so the product is taken the other way round: s · (65536 − a) >> 16 is s less the ceiling of s · a / 65536, and that ceiling is (s · a + 65535) >> 16, which fits 32 bits (65535² + 65535 is under 2^32).
 #[inline(always)]
 pub unsafe fn under2(dst: *mut u64, src: *const u64) {
     unsafe {
@@ -495,11 +496,11 @@ pub unsafe fn under2(dst: *mut u64, src: *const u64) {
         let d = vld1q_u16(dst as *const u16);
         let s = vld1q_u16(src as *const u16);
         let a = vreinterpretq_u16_u8(vqtbl1q_u8(vreinterpretq_u8_u16(d), vld1q_u8(ALPHA.as_ptr())));
-        let room = vmvnq_u16(a);
-        let lo = vmull_u16(vget_low_u16(s), vget_low_u16(room));
-        let hi = vmull_high_u16(s, room);
-        let q = vrshrn_high_n_u32::<16>(vrshrn_n_u32::<16>(vsraq_n_u32::<16>(lo, lo)), vsraq_n_u32::<16>(hi, hi));
-        vst1q_u16(dst as *mut u16, vqaddq_u16(d, q));
+        let up = vdupq_n_u32(0xFFFF);
+        let lo = vaddq_u32(vmull_u16(vget_low_u16(s), vget_low_u16(a)), up);
+        let hi = vaddq_u32(vmull_high_u16(s, a), up);
+        let taken = vshrn_high_n_u32::<16>(vshrn_n_u32::<16>(lo), hi);
+        vst1q_u16(dst as *mut u16, vaddq_u16(d, vsubq_u16(s, taken)));
     }
 }
 

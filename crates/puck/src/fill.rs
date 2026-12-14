@@ -11,7 +11,6 @@
 //! The lines share one colour and one opacity, so their peaks join as layers of it do under one another: what shows thru all of them is the product of what each lets thru, the e's each held at 1.
 //! Under the lines: black between the hole and the rim; in the hole and on the ring outside the rim a ground that shades with the radius, a quadratic in w (1 at the hole's centre and at the circle's edge, 0 at the hole's edge and at the rim).
 
-use crate::square::{cover, under};
 
 /// The fills a SHOW may carry: its kind byte.
 pub const WEEK_SPIRAL: u8 = 1;
@@ -188,8 +187,11 @@ impl WeekSpiral {
         let c = ((1. - thru) * (1 << 15) as f32) as u32;
         let c = if c > 1 << 15 { 1 << 15 } else { c };
         let [lr, lg, lb, la] = self.line_light().map(|v| v as u64);
-        // The line's premultiplied light as a G2t16 pixel: its darkness a lane is its α less its light.
-        let line = la << 48 | (la - lr) << 32 | (la - lg) << 16 | (la - lb);
-        under(cover(line, (c * 0xFFFF) >> 15), back)
+        // The line under the coverage in front of the ground, in light as the kernel sums it (gpu_deck.rs `scale`, then `under`): each lane the line's light by the coverage (2^15 one whole, floored) plus the ground's light in the room the line's α leaves (65536 one whole, floored).
+        // In light, not in darkness: a floor in darkness is a ceiling in light, a step of 65535 apart from the kernel's on most pixels. The pixel is opaque, so its darkness is 65535 less its light.
+        let c = c as u64;
+        let room = 0x1_0000 - (la * c >> 15);
+        let lane = |light: u64, sh: u32| -> u64 { (0xFFFF - ((light * c >> 15) + ((0xFFFF - (back >> sh & 0xFFFF)) * room >> 16))) << sh };
+        0xFFFF << 48 | lane(lr, 32) | lane(lg, 16) | lane(lb, 0)
     }
 }

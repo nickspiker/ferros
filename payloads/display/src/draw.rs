@@ -99,7 +99,8 @@ pub fn clear(px: &mut [Px], width: usize, r: Rect) {
     }
 }
 
-/// `src` (premultiplied) under `dst` (premultiplied): dst keeps what it has and takes src in the room its alpha leaves.
+/// `src` (premultiplied) under `dst` (premultiplied): dst keeps what it has and takes src in the room its alpha leaves, fluor's kernel at 16 bits: each lane d + (s · (65536 − α_d) >> 16), floored, a plain add (gpu_deck.rs `under` has the proof and why 65535 is a marker and not one whole; until 2026-12-14 a rounded divide by 65535 and a hold).
+/// The two early returns are the walk's ends and change no value: the sum gives the same pixels.
 #[inline(always)]
 pub fn under(dst: Px, src: Px) -> Px {
     let da = dst >> 48;
@@ -109,11 +110,11 @@ pub fn under(dst: Px, src: Px) -> Px {
     if dst == 0 {
         return src;
     }
-    let room = 0xFFFF - da;
+    let room = 0x1_0000 - da;
     let mix = |sh: u32| -> u64 {
         let d = dst >> sh & 0xFFFF;
         let s = src >> sh & 0xFFFF;
-        (d + (s * room + 0x7FFF) / 0xFFFF).min(0xFFFF) << sh
+        (d + (s * room >> 16)) << sh
     };
     mix(48) | mix(32) | mix(16) | mix(0)
 }

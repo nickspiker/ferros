@@ -12,15 +12,14 @@ use crate::gpu_kernel::{present, Present, Words};
 use crate::gpu_layout::dslot as slot;
 use valhall::ssa::{self, Compiled, F, M, U};
 
-/// `front` (R | G << 16, B | α << 16) in front of `back` (the same), `under`: each channel f + b · (65535 − α_f) / 65535, rounded as neon.rs `under2` ((x + (x >> 16) + 2^15) >> 16), held at 65535. WHY the hold: `under2`'s add saturates, and the GPU's words follow NEON's; premultiplied layers sum to at most one whole, so it binds only on a rounding.
+/// `front` (R | G << 16, B | α << 16) in front of `back` (the same), `under`, fluor's kernel at 16 bits (fluor's README, "Front to back compositing"): each channel f + (b · (65536 − α_f) >> 16), floored by the shift, a plain add.
+/// One whole is 65536 and a field's 65535 is the marker for it (owner, 2026-12-14: "256 is fully opaque ... there's a reason 255 isn't quite opaque"): an opaque front leaves 1 of 65536, and a lane under 65536 times 1 is nothing after the shift, so the back adds nothing with no compare; an empty front leaves the back as it is.
+/// No hold, by fluor's floor proof: a premultiplied front has f at most α_f, and floor(65535 · (65536 − α_f) / 65536) is 65535 − α_f, so a lane never passes 65535 and nothing carries into its neighbour. A front that breaks f at most α_f (no layer the display makes does) gets a wrong colour in that pixel and nothing more.
+/// Until 2026-12-14 it was 65535 − α_f, a divide by 65535 rounded ((x + (x >> 16) + 2^15) >> 16) and a hold at 65535: 80 to 181 more words a kernel, 6 to 12 in 100 of the instructions a pixel (tools/compose-check's count).
 pub fn under(front: (U, U), back: (U, U)) -> (U, U) {
     let low = U::splat(0xFFFF);
-    let room = low - (front.1 >> 16);
-    let one = |f: U, b: U| {
-        let x = b.wrapping_mul(room);
-        let s = f + ((x + (x >> 16) + U::splat(0x8000)) >> 16);
-        U::select(s.ge(U::splat(0x1_0000)), low, s)
-    };
+    let room = U::splat(0x1_0000) - (front.1 >> 16);
+    let one = |f: U, b: U| f + (b.wrapping_mul(room) >> 16);
     (one(front.0 & low, back.0 & low) | one(front.0 >> 16, back.0 >> 16) << 16, one(front.1 & low, back.1 & low) | one(front.1 >> 16, back.1 >> 16) << 16)
 }
 

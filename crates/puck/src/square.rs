@@ -20,15 +20,17 @@ pub fn solid(rgb: u32) -> u64 {
     0xFFFF << 48 | dark((rgb >> 16) as u8) << 32 | dark((rgb >> 8) as u8) << 16 | dark(rgb as u8)
 }
 
-/// `src` under `dst`, both premultiplied: `dst` keeps what it has and takes `src` in the room its α leaves (fluor's `under` on every lane, α and darkness alike).
+/// `src` under `dst`, both premultiplied: `dst` keeps what it has and takes `src` in the room its α leaves (fluor's `under` on every lane, α and darkness alike): each lane d + (s · (65536 − α_d) >> 16), floored, a plain add.
+/// One whole is 65536 and a field's 65535 its marker (the display's gpu_deck.rs `under` has fluor's floor proof: with darkness at most α no lane passes 65535); until 2026-12-14 a rounded divide by 65535.
+/// The early return is the walk's end and changes no value.
 #[inline]
 pub fn under(dst: u64, src: u64) -> u64 {
     let da = dst >> 48;
     if da == 0xFFFF {
         return dst;
     }
-    let room = 0xFFFF - da;
-    let lane = |sh: u32| -> u64 { (dst >> sh & 0xFFFF) + ((src >> sh & 0xFFFF) * room + 0x7FFF) / 0xFFFF << sh };
+    let room = 0x1_0000 - da;
+    let lane = |sh: u32| -> u64 { (dst >> sh & 0xFFFF) + ((src >> sh & 0xFFFF) * room >> 16) << sh };
     lane(48) | lane(32) | lane(16) | lane(0)
 }
 

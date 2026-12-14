@@ -3896,16 +3896,22 @@ impl Map {
 
     /// One circle moved or resized in the display server's scene (op 17).
     fn send_move(&self, i: usize) {
+        self.send_move_fine(i, 0)
+    }
+
+    /// `send_move` with the radius's part of a world unit, 256ths (`fr`): a circle changing size on its way (an undo's travel) grows by what it has grown, not a whole unit at a time. The deck's own radius stays whole units.
+    fn send_move_fine(&self, i: usize, fr: u8) {
         // WHY: a circle past what the scene's byte names was never sent (`send_scene`); its byte would move another.
         if i >= SCENE_MOST {
             return;
         }
         // The place to a 256th of a world unit (owner, 2026-12-14, of a pack's circles: "it doesn't follow a smooth line in position"): until then the whole unit alone went, about a pixel at a pack's zoom, so a travelling circle sat on a grid a pixel wide that the camera's flight slid under it.
-        let mut m = [0u8; 18];
+        let mut m = [0u8; 19];
         m[0] = 17;
         m[1] = i as u8;
         m[16] = self.deck.circles[i].at.x as u8;
         m[17] = self.deck.circles[i].at.y as u8;
+        m[18] = fr;
         m[2..6].copy_from_slice(&((self.deck.circles[i].at.x >> 8) as i32).to_le_bytes());
         m[6..10].copy_from_slice(&((self.deck.circles[i].at.y >> 8) as i32).to_le_bytes());
         m[10..12].copy_from_slice(&(self.deck.circles[i].r as u16).to_le_bytes());
@@ -4231,8 +4237,8 @@ impl Map {
             let mut m = [0u8; 22];
             m[0] = 46;
             m[1..19].copy_from_slice(&self.cam.op(true));
-            // The fade as 16-bit coverage; it stays within 0 to 1 (`step_cam`), and the cast saturates.
-            m[19..21].copy_from_slice(&(libm::round(self.fade * 65535.) as u16).to_le_bytes());
+            // The fade in 65536ths, floored by the cast; it stays within 0 to 1 (`step_cam`), and the cast holds the landed fade's 65536 at 65535, the field's marker for one whole (the display's `fly_whole`).
+            m[19..21].copy_from_slice(&((self.fade * 65536.) as u16).to_le_bytes());
             // The plane's form goes alone, not in a batch: the display's batch runner makes its landing image again or draws it whole from the op as it comes (display main.rs, op 46).
             if scenes {
                 m[21] = 2;
@@ -4467,7 +4473,8 @@ impl Map {
             }
             let d = k as f64 + t;
             let v = libm::cos(core::f64::consts::PI * d);
-            let alpha = libm::round(v * v * 255.) as i64;
+            // In 256ths, floored by the cast, which holds a whole title's 256 at 255.
+            let alpha = (v * v * 256.) as u8;
             // Past half a page (or so near it that nothing would show) the title is gone.
             if d.abs() >= 0.5 || alpha == 0 {
                 continue;
@@ -4477,7 +4484,7 @@ impl Map {
             let (c, s) = (libm::cos(phi), libm::sin(phi));
             let (x, y) = (cx as f64 + arc * s, cyf - arc * c);
             let p = self.wrap(self.page as isize + k);
-            b.turned(libm::round(x) as i64, libm::round(y) as i64, size as u16, white(), alpha as u8, libm::round(c * 16384.) as i16, libm::round(s * 16384.) as i16, page_title(PAGES[p]));
+            b.turned(libm::round(x) as i64, libm::round(y) as i64, size as u16, white(), alpha, libm::round(c * 16384.) as i16, libm::round(s * 16384.) as i16, page_title(PAGES[p]));
         }
         // The neighbours are still a tap away, either side of the title where their titles stood.
         for k in [-1i8, 1] {
@@ -7733,19 +7740,23 @@ impl Map {
                 tr.trace = [tr.trace[0].max(s), tr.trace[1] + s, tr.trace[2].max(c), tr.trace[3] + c, tr.trace[4] + 1.];
             }
             still |= [x, y, vx, vy].iter().any(|v| v.abs() * px >= 0.5);
+            let mut fr = 0u8;
             // The radius and the own turn, only where they travel: a pack's stand still, untouched (a turn made again from its angle could come back a Q14 unit off).
             if tr.size_off[i] != (0., 0.) || tr.size_vel[i] != (0., 0.) {
                 let (dr, vr) = spring(tr.size_off[i].0, tr.size_vel[i].0, tr.t);
                 let (da, va) = spring(tr.size_off[i].1, tr.size_vel[i].1, tr.t);
                 let (r, turn) = tr.size[i];
-                self.deck.circles[i].r = libm::round(r as f64 + dr) as i64;
+                // The radius floored to the whole unit the deck holds, the rest of it sent in 256ths.
+                let rr = r as f64 + dr;
+                self.deck.circles[i].r = floor_i64(rr);
+                fr = floor_i64((rr - self.deck.circles[i].r as f64) * 256.) as u8;
                 let a = libm::atan2(turn.s as f64, turn.c as f64) + da;
                 self.deck.circles[i].turn = deck::Turn { c: libm::round(libm::cos(a) * ONE as f64) as i64, s: libm::round(libm::sin(a) * ONE as f64) as i64 };
                 // The turn's offset as the circle's rim moves on the glass.
                 let rim = r as f64 * rpx;
                 still |= (dr.abs() + vr.abs()) * rpx >= 0.5 || (da.abs() + va.abs()) * rim >= 0.5;
             }
-            self.send_move(i);
+            self.send_move_fine(i, fr);
         }
         if still || (tr.glass && self.target == Some(tr.cam)) {
             self.travel = Some(tr);
