@@ -2796,6 +2796,18 @@ impl Online {
                 let offset = p(7) as i8 as i32 * 900;
                 let dst = (p(0) != 0).then_some(p(8) != 0);
                 let mcc = mcc_of([p(11), p(12), p(13)]);
+                // The network's time to the clock as the carrier's reading (kernel rtc.rs `witness_held`; docs/TIME.md "Witnesses"): parameters 1-6, the year since 2000, month, day, hour, minute and second, UTC, binary (read from two dumps against the dev box's clock, 2026-12-13 and 2026-12-14).
+                // WHY the bounds: the fields are the network's, over the air; a month of 0 or an hour of 31 is no date.
+                let (y, mo, d, h, mi, sec) = (p(1) as i64, p(2) as u32, p(3) as u32, p(4) as u32, p(5) as u32, p(6) as u32);
+                let clock = if (1..=12).contains(&mo) && (1..=31).contains(&d) && h < 24 && mi < 60 && sec < 60 {
+                    // The network stamps whole seconds and the message takes its time to come: the reading is the second after the stamped one, within two seconds either side (1 << 1; NITZ states no accuracy, and a check's line says how far it lay from the other witnesses).
+                    let ops = ferros_sys::EAGLE_OSCILLATIONS_PER_SECOND as i64;
+                    let eagle = (ferros_tz::eagle_from_civil(2000 + y, mo, d, h, mi, sec) + 1) * ops;
+                    if ferros_sys::zone::reading(eagle, (1 << 1) * ops as u64, ferros_sys::now()) { ", its time to the clock's check" } else { ", its time REFUSED" }
+                } else {
+                    ", its time no date"
+                };
+                line(rep, alloc::format!("t={} ms: NITZ: time 20{y:02}-{mo:02}-{d:02} {h:02}:{mi:02}:{sec:02} UTC{clock}\n", since_us(t0) / 1000));
                 let ok = ferros_sys::zone::network(mcc, Some((offset, dst)));
                 line(rep, alloc::format!("t={} ms: NITZ: MCC A#{mcc}, UTC {}{} min{}, to the clock{}\n", since_us(t0) / 1000, if offset < 0 { "-" } else { "+" }, offset.unsigned_abs() / 60, match dst {
                     Some(true) => ", daylight time",

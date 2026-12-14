@@ -227,6 +227,35 @@ pub fn agree(readings: &[Reading]) -> Agreement {
     Agreement::Agreed { reference: low + grain as i64, grain }
 }
 
+/// How fast a held reading's bound widens: a part in 2^14 of the counter time since it was taken.
+/// WHY this figure: the reading is carried forward by the device's own counter, whose crystal is specified to some 50 parts in a million at worst; a part in 2^14 is 61, the next power of two above it, so the bound is never narrower than the truth.
+pub const DRIFT_BITS: u32 = 14;
+
+impl Family {
+    /// Whether the family is a witness of the time. The local clock is not (owner, 2026-12-13: "yes on the ferros writing to the hardware clock, that should be as close as we can get it"): it is the device's own memory of the time, written from the witnesses' agreement, so it is measured and said at a check and never counted in one.
+    pub const fn witness(self) -> bool {
+        !matches!(self, Family::LocalClock)
+    }
+}
+
+/// A witness's reading as the kernel holds it between checks: what it claimed, its own bound, and the counter when it was true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held<'a> {
+    pub family: Family,
+    pub name: &'a str,
+    pub time: i64,
+    pub bound: u64,
+    pub tick: u64,
+}
+
+impl Held<'_> {
+    /// The reading carried to counter `now` at `rate`: the time moved by the counter's own count, the bound widened by a part in 2^`DRIFT_BITS` of it, so an old reading says less and is never dropped for its age.
+    pub fn at(&self, now: u64, rate: Rate) -> Reading<'_> {
+        let ran = rate.oscillations(now.wrapping_sub(self.tick));
+        Reading { family: self.family, name: self.name, time: self.time + ran as i64, bound: self.bound + (ran >> DRIFT_BITS) }
+    }
+}
+
 /// What a check made of its measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -295,6 +324,11 @@ impl Steer {
         let step = ((known.unsigned_abs() as u128) << fraction) / period as u128;
         let multiplier = if known > 0 { self.estimate - step as u64 - 1 } else { self.estimate + step as u64 };
         (Rate { multiplier, shift: self.nominal.shift }, Verdict::Slew)
+    }
+
+    /// The time was set (the anchor moved to the reference whole): the offsets measured before it are of another clock, so the estimate's baseline starts again at the next check. The estimate itself is kept, the crystal being the same one.
+    pub fn set(&mut self) {
+        self.baseline = None;
     }
 
     /// The check that was due could not be made: the rate to run at is the estimate alone.
@@ -607,6 +641,46 @@ mod tests {
         assert!(b.offset() >= 0 && b.offset() <= ms as i64 + 64, "{}", b.offset());
         // A lone family at the next check: the kernel calls nothing but `missed`, and the rate is the estimate.
         assert_eq!(b.steer.missed(), Rate::nominal(PRO));
+    }
+
+    #[test]
+    fn the_local_clock_is_no_witness_and_a_held_reading_widens_with_its_age() {
+        assert!(!Family::LocalClock.witness());
+        assert!([Family::Space, Family::Carrier, Family::Network, Family::Fleet].iter().all(|f| f.witness()));
+        let rate = Rate::nominal(24_576_000);
+        let held = Held { family: Family::Carrier, name: "nitz", time: 1 << 50, bound: OSCILLATIONS_PER_SECOND, tick: 1000 };
+        // At its own tick it is the reading as it was taken.
+        assert_eq!(held.at(1000, rate), Reading { family: Family::Carrier, name: "nitz", time: 1 << 50, bound: OSCILLATIONS_PER_SECOND });
+        // Two hours on: moved by two hours of the counter (never ahead of it, within a tick), wider by a part in 2^14 of them (0.44 s).
+        let r = held.at(1000 + 7200 * 24_576_000, rate);
+        let ran = (r.time - (1 << 50)) as u64;
+        assert!(ran <= 7200 * OSCILLATIONS_PER_SECOND && 7200 * OSCILLATIONS_PER_SECOND - ran < OSCILLATIONS_PER_SECOND / 1000);
+        assert_eq!(r.bound, OSCILLATIONS_PER_SECOND + (ran >> DRIFT_BITS));
+        // The RTC five minutes behind beside two witnesses that agree: counted, it would stop the agreement; left out, they agree.
+        let now = 1i64 << 50;
+        let witnesses = [Reading { family: Family::Carrier, name: "nitz", time: now, bound: 2 * OSCILLATIONS_PER_SECOND }, Reading { family: Family::Fleet, name: "cable", time: now + 1000, bound: OSCILLATIONS_PER_SECOND / 10 }];
+        let all = [witnesses[0], witnesses[1], Reading { family: Family::LocalClock, name: "rtc", time: now - 306 * OSCILLATIONS_PER_SECOND as i64, bound: OSCILLATIONS_PER_SECOND }];
+        assert_eq!(agree(&all), Agreement::Disagree);
+        assert!(all.iter().filter(|r| r.family.witness()).eq(witnesses.iter()));
+        assert!(matches!(agree(&witnesses), Agreement::Agreed { reference, grain } if (reference - now - 1000).unsigned_abs() <= grain && grain == OSCILLATIONS_PER_SECOND / 10));
+    }
+
+    #[test]
+    fn a_set_starts_the_estimates_baseline_again_and_keeps_the_estimate() {
+        let rate = Rate::nominal(24_576_000);
+        let mut s = Steer::new(rate);
+        let hour = 3600 * 24_576_000u64;
+        let _ = s.check(0, 0, 0, 0, hour);
+        let estimate = s.estimate;
+        // Five minutes behind: too far to slew.
+        let behind = -306 * OSCILLATIONS_PER_SECOND as i64;
+        assert_eq!(s.check(hour, 3600 * OSCILLATIONS_PER_SECOND as i64, behind, 0, hour).1, Verdict::TooLarge);
+        let learned = s.estimate;
+        s.set();
+        // The first check after the set measures no drift from offsets taken before it.
+        let _ = s.check(2 * hour, 7200 * OSCILLATIONS_PER_SECOND as i64, 0, 0, hour);
+        assert_eq!(s.estimate, learned);
+        let _ = estimate;
     }
 
     #[test]

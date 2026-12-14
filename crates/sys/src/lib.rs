@@ -400,6 +400,11 @@ pub mod zone {
         svc(nr::ZONE, 0, mcc as u64, o as i64 as u64, flags, 0) == 0
     }
 
+    /// A reading of the time from the caller's own source (the modem's is the carrier's, the GPS driver's space's, the identity service's a server's; docs/TIME.md "Witnesses"): Eagle oscillations `eagle`, true when the counter (`now()`) read `tick`, within `bound` oscillations either side by the source's own account. The kernel holds it for its checks; false when it was not taken (a tick ahead of the counter, a bound of 0, an older kernel).
+    pub fn reading(eagle: i64, bound: u64, tick: u64) -> bool {
+        svc(nr::ZONE, 8, eagle as u64, bound, tick, 0) == 0
+    }
+
     /// A new position (the GPS driver only), in 2^-23 degrees: the kernel finds the zone again once it has moved some 30 km.
     pub fn position(lat: i32, lon: i32) -> bool {
         svc(nr::ZONE, 1, lat as i64 as u64, lon as i64 as u64, 0, 0) == 0

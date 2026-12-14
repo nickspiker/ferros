@@ -5257,6 +5257,33 @@ pub fn run(mut b: Boot) -> ! {
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }
+                if cmd.params.starts_with(b"rtc ") {
+                    // `diag "rtc witness <Eagle oscillations> <bound, oscillations>"`: the development computer's own time handed in as a fleet device's reading, taken at this command's arrival (rtc.rs `witness`), for a bench with one radio witness; the bound is the cable's delay as the bench measured it.
+                    // `diag "rtc sync 0|1"`: whether the clock follows its witnesses, kept. `diag "rtc check"`: the check brought to the next pass. `diag "rtc edge"`: where in the published second the RTC's own second turns, watched for up to two seconds.
+                    let words: alloc::vec::Vec<&str> = core::str::from_utf8(&cmd.params[4..]).unwrap_or("").split_whitespace().collect();
+                    match words.as_slice() {
+                        ["witness", time, bound] => match (time.parse::<i64>(), bound.parse::<u64>()) {
+                            (Ok(t), Ok(b)) => {
+                                let ok = crate::rtc::witness(ferros_tz::anchor::Family::Fleet, "the cable", t, b, cntpct());
+                                resp.extend_from_slice(if ok { b"rtc: the cable's reading held for the next check\n" } else { b"rtc: the reading was not taken\n" });
+                            }
+                            _ => resp.extend_from_slice(b"rtc witness <Eagle oscillations> <bound, oscillations>\n"),
+                        },
+                        ["sync", v @ ("0" | "1")] => {
+                            crate::rtc::SYNC.store(*v == "1", core::sync::atomic::Ordering::Relaxed);
+                            let kept = keep_settings_now();
+                            resp.extend_from_slice(alloc::format!("rtc: sync {}, {}\n", if *v == "1" { "on" } else { "off" }, if kept { "kept" } else { "NOT kept" }).as_bytes());
+                        }
+                        ["check"] => {
+                            crate::rtc::check_now();
+                            resp.extend_from_slice(b"rtc: the check runs at the next pass; its line is in the log\n");
+                        }
+                        ["edge"] => resp.extend_from_slice(crate::rtc::edge().as_bytes()),
+                        _ => resp.extend_from_slice(b"rtc witness <osc> <bound> | rtc sync 0|1 | rtc check | rtc edge\n"),
+                    }
+                    queue_pt_response(&mut pt_out_data, &resp);
+                    continue;
+                }
                 if cmd.params == b"zone" || cmd.params.starts_with(b"zone ") {
                     // `diag zone`: the zone in effect, both choices, what was found and what the radios said (zone.rs). `diag "zone net <mcc> [<offset s east> [<dst 0|1>]]"` and `diag "zone at <lat arc-s> <lon arc-s>"` hand in a clue as the modem and the GPS driver do, for a bench without either.
                     let words: alloc::vec::Vec<&str> = core::str::from_utf8(&cmd.params[4..]).unwrap_or("").split_whitespace().collect();

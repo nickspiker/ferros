@@ -58,6 +58,8 @@ pub static REMOTE_CONTROL: core::sync::atomic::AtomicBool = core::sync::atomic::
 /// The zone (owner, 2026-11-10: "Proper zone too"; zone.rs): this device's own choice, its IANA id by hand (`zone`; none: `tz` is the offset) and whether it is automatic (`zone_auto`, 1 the default); whether the device follows the identity's (`zone_follow`, 1 the default); the identity's as its service last wrote it (`zone_identity_auto` present once it has, `zone_identity` its id); the zone last found here and what found it (`zone_found`, `zone_found_by`: 1 the network, 2 a position).
 const ZONE: &str = "zone";
 const ZONE_AUTO: &str = "zone_auto";
+/// Whether the clock follows its witnesses (rtc.rs `SYNC`; owner, 2026-12-13: "time can be set as much as you want as long as the user has it set to sync"): 1 or absent, on; 0, the time is the person's and no check moves it.
+const CLOCK_SYNC: &str = "clock_sync";
 const ZONE_FOLLOW: &str = "zone_follow";
 const ZONE_IDENTITY: &str = "zone_identity";
 const ZONE_IDENTITY_AUTO: &str = "zone_identity_auto";
@@ -146,7 +148,7 @@ fn schema() -> SectionSchema {
     for name in [ZONE, ZONE_IDENTITY, ZONE_FOUND] {
         s = s.field(name, TypeConstraint::AsciiText);
     }
-    for name in [ZONE_AUTO, ZONE_FOLLOW, ZONE_IDENTITY_AUTO, ZONE_FOUND_BY] {
+    for name in [ZONE_AUTO, ZONE_FOLLOW, ZONE_IDENTITY_AUTO, ZONE_FOUND_BY, CLOCK_SYNC] {
         s = s.field(name, TypeConstraint::AnyUnsigned);
     }
     // The settings that follow the person (follow.rs): the identity's value as last written and the follow switch, a field each a setting, and the kists' sound's two.
@@ -190,6 +192,7 @@ pub fn document(change: Option<(usize, u8)>) -> Option<Vec<u8>> {
         }
     }
     b = b.set(ZONE_AUTO, unsigned(z.device.auto as u8)).ok()?.set(ZONE_FOLLOW, unsigned(z.follow as u8)).ok()?;
+    b = b.set(CLOCK_SYNC, unsigned(crate::rtc::SYNC.load(core::sync::atomic::Ordering::Relaxed) as u8)).ok()?;
     if let Some(c) = z.identity {
         b = b.set(ZONE_IDENTITY_AUTO, unsigned(c.auto as u8)).ok()?;
     }
@@ -326,6 +329,7 @@ pub fn apply(doc: &[u8], held: bool) -> Option<usize> {
     // WHY the filter: the document can be stored from the bridge; a finder past 2 (the position) is none zone.rs knows, read as none.
     let found_by = first(ZONE_FOUND_BY).and_then(|v| v.as_u64()).filter(|&b| b <= 2).unwrap_or(0) as u8;
     crate::zone::load(device, identity, flag(ZONE_FOLLOW).unwrap_or(true), id(ZONE_FOUND), found_by);
+    crate::rtc::SYNC.store(flag(CLOCK_SYNC).unwrap_or(true), core::sync::atomic::Ordering::Relaxed);
     n += 1;
     // The language's choices, each absent one at its default (none, following the identity, nothing from it yet); a field that is not a language is none.
     // WHY `valid`: the document can be stored from the bridge, and a packed code past three letters would be handed to every process as one; read as none.

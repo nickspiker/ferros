@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 ferros_sys = { path = "../../crates/sys" }
+ferros_tz = { path = "../../crates/tz" }
 # A link's detail document (docs/RADIO-CONTROLS.md).
 ferros_detail = { path = "../../crates/detail" }
 # The kernel's free-list allocator: a driver that runs for the whole session allocates and frees per frame.

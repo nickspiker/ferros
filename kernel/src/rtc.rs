@@ -6,10 +6,12 @@
 //! The first read sets the time anchor (ferros_tz `anchor`; owner, 2026-12-08, on the divide every read made: "that / has to go"): the counter's value at the Eagle epoch, a multiplier and a shift, read by the kernel and by every process as one multiply's high half, no division and no syscall.
 //! The RTC counts whole seconds and its reading is taken as it stands, so the anchor is at most a second behind the RTC's own time and never ahead of it.
 //! No later read overwrites the time (owner, 2026-12-08: "clock drift is real so I'm not opposed to doing a continuous tracking adjustment but not a hard cut."): a check, due at a time drawn between one and two hours on, measures the published time against a reference and steers the rate (ferros_tz `Steer`, the owner's description there), each rate change an exact move of the anchor.
-//! The sources are `readings`, each with its family and its own bound, and the clock is steered only when two or more families agree (ferros_tz anchor `agree`). Today the RTC alone is wired (the local clock's family, its bound the second it counts in), so nothing steers yet: every check's line in the log is the measurement. The owner's sources are in docs/TIME.md "Open", not built here.
+//! The sources are the witnesses' readings, each with its family and its own bound, handed in by the process that has one (`witness`: the modem's network time, a time typed on the development cable; ferros_sys `zone::reading`) and held until a check carries them to its instant (ferros_tz anchor `Held`). The clock is steered only when two or more families of them agree (anchor `agree`).
+//! The RTC is no witness (anchor `Family::witness`): it is read and said at every check, and written from the agreement when it stands more than its own second from it (`stage`, `strike`; owner, 2026-12-13: "yes on the ferros writing to the hardware clock, that should be as close as we can get it").
+//! An agreement too far off to slew sets the time whole, forward or back (owner, 2026-12-13: "time can be set as much as you want as long as the user has it set to sync. could be years off, but yes, trusted sources."), and with sync off (`SYNC`, the settings document's `clock_sync`) a check measures and moves nothing.
 //! Every offset is added to Eagle seconds: the manual one, the zone's standard and legal ones, and the zone rule's next change (`NEXT`) is an Eagle second.
 
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use ferros_tz::anchor::{self, Anchor, Rate};
 
 /// Eagle time's oscillations in a second (vsf's, checked equal below).
@@ -26,6 +28,16 @@ static ANCHOR: [AtomicU64; anchor::VALUES] = [const { AtomicU64::new(0) }; ancho
 static mut STEER: Option<anchor::Steer> = None;
 /// The counter value the next check is due at, 0 for none drawn yet.
 static DUE: AtomicU64 = AtomicU64::new(0);
+/// Whether the clock follows its witnesses (the settings document's `clock_sync`, absent = on): off, a check measures and says, and neither the rate, the time nor the RTC is moved.
+pub static SYNC: AtomicBool = AtomicBool::new(true);
+/// The witnesses' readings as last handed in, a slot a family (`SLOT_*`), under the kernel lock: written by SYS_ZONE op 8 and the cable's command, read by a check.
+static mut HELD: [Option<anchor::Held<'static>>; SLOTS] = [None; SLOTS];
+const SLOTS: usize = 4;
+/// Whether an agreement has stood this boot: until one has, a reading handed in brings the check to the next pass.
+static AGREED: AtomicBool = AtomicBool::new(false);
+/// The RTC's write, staged: the counter value its second begins at (0 for none), and the Eagle second written to its registers.
+static STRIKE_AT: AtomicU64 = AtomicU64::new(0);
+static STRIKE_SECOND: AtomicI64 = AtomicI64::new(0);
 /// When the first read was last tried (cntpct), for its retry a minute on.
 static TRIED: AtomicU64 = AtomicU64::new(0);
 /// The local time zone, seconds east of UTC (the settings document's `tz`, settings.rs; absent = 0).
@@ -191,11 +203,84 @@ fn rtc_seconds() -> Result<i64, u32> {
     Ok(eagle_of((y, mo, d, h, mi, s)))
 }
 
-/// The sources read at a check, each a reading with its family and its own bound (ferros_tz anchor `Reading`): where a new source is wired in.
-/// Today the RTC alone, the local clock's family, whose bound is the one second it counts in (A#1420407826 oscillations): one family, so a check logs and steers nothing (anchor `agree`). The owner's sources, four from space, the carrier's and a network stamp, are not wired (docs/TIME.md "Open").
-fn readings(out: &mut alloc::vec::Vec<anchor::Reading<'static>>) -> Result<(), u32> {
-    out.push(anchor::Reading { family: anchor::Family::LocalClock, name: "rtc", time: rtc_seconds()? * OPS, bound: OPS as u64 });
+/// A witness's reading handed in (process.rs SYS_ZONE op 8, by the process's name; service.rs `diag "rtc witness"`), with the kernel lock held: Eagle oscillations `time`, true at counter `tick`, within `bound` either side by the source's own account.
+/// Kept in its family's slot, the latest replacing the one before. Until an agreement has stood this boot the check is brought to the service loop's next pass: the reading's arrival is the event, not a wait.
+pub fn witness_held(family: anchor::Family, name: &'static str, time: i64, bound: u64, tick: u64) -> bool {
+    let slot = match family {
+        anchor::Family::Space => 0,
+        anchor::Family::Carrier => 1,
+        anchor::Family::Network => 2,
+        anchor::Family::Fleet => 3,
+        // The local clock is read by the kernel and is no witness.
+        anchor::Family::LocalClock => return false,
+    };
+    let now = crate::platform::cntpct();
+    // WHY the bounds: the tick and the bound are a process's. A tick ahead of the counter is no instant that has been, and a bound of 0 claims a certainty no source has (it would also make the agreement's grain 0, which the steering reads as exact).
+    if tick > now || bound == 0 {
+        return false;
+    }
+    unsafe { (*(&raw mut HELD))[slot] = Some(anchor::Held { family, name, time, bound, tick }) };
+    if !AGREED.load(Ordering::Relaxed) && anchor_now().is_some() {
+        DUE.store(now, Ordering::Relaxed);
+    }
+    true
+}
+
+/// The same from the service loop, which does not hold the lock.
+pub fn witness(family: anchor::Family, name: &'static str, time: i64, bound: u64, tick: u64) -> bool {
+    crate::process::with_lock(|| witness_held(family, name, time, bound, tick))
+}
+
+/// The RTC's seven registers for Eagle second `eagle` written, not yet taken by the chip (rtc-s2mpg14.c `s2m_tm_to_data`): the second, minute, hour (bit 6 set from noon, as the vendor writes it in 24-hour mode), a one-hot weekday (bit 0 Sunday), the day, the month and the year since 2000.
+fn stage(eagle: i64) -> Result<(), u32> {
+    let c = ferros_tz::civil_from_eagle(eagle, 0);
+    // WHY the bound: the chip's year is seven bits from 2000; an agreement on a date outside 2000 to 2127 cannot be written to it, and is said.
+    if !(2000..2128).contains(&c.year) {
+        return Err(u32::MAX);
+    }
+    let hour = c.hour | if c.hour >= 12 { 1 << 6 } else { 0 };
+    // ferros_tz counts the weekday 0 Monday to 6 Sunday; the chip's bit 0 is Sunday.
+    let weekday = 1u32 << ((c.weekday + 1) % 7);
+    for (i, v) in [c.second, c.minute, hour, weekday, c.day, c.month, (c.year - 2000) as u32].into_iter().enumerate() {
+        crate::acpm::write(crate::acpm::MAIN, RTC, SEC + i as u32, v as u8)?;
+    }
     Ok(())
+}
+
+/// The staged registers taken by the chip now: the update register's write bit pulsed (WUDR, bit 1: clear, 50 µs, set, 1 ms; rtc-s2mpg14.c `s2m_rtc_update`).
+fn strike() -> Result<(), u32> {
+    let m = crate::acpm::MAIN;
+    let upd = crate::acpm::read(m, RTC, UPDATE)?;
+    crate::acpm::write(m, RTC, UPDATE, upd & !2)?;
+    spin_us(50);
+    crate::acpm::write(m, RTC, UPDATE, upd | 2)?;
+    spin_us(1000);
+    Ok(())
+}
+
+/// How long before its second the RTC's write is taken up by a pass of the service loop, which then spins to the second: the loop's own longest sleep (idle.rs, a quarter second dark and alone), so no pass can step over it.
+fn lead() -> u64 {
+    crate::platform::cntfrq() >> crate::idle::TICK_SHIFT
+}
+
+/// The RTC set from the published clock, which an agreement has just steered or set: the registers written for a second at least `lead` on, and `poll` pulses the write bit as that second begins, so the chip's count starts on the second as near as a register write is quick.
+fn stage_rtc() {
+    let Some((a, now)) = anchor_now() else { return };
+    let f = crate::platform::cntfrq();
+    let published = a.at(now);
+    // The second after the one that holds now + lead + the registers' own writing time (seven calls, a few ms; a quarter second is taken for them, the pass's own budget).
+    let ahead = a.at(now.wrapping_add(lead() + (f >> 2)));
+    let second = ahead.div_euclid(OPS) + 1;
+    // The counter at that second, by the nominal rate: under half a second away at most two, so the rate's error is nanoseconds.
+    let ticks = ((second * OPS - published) as u128 * f as u128 / OPS as u128) as u64;
+    match stage(second) {
+        Ok(()) => {
+            STRIKE_SECOND.store(second, Ordering::Relaxed);
+            // Never 0, which says nothing is staged.
+            STRIKE_AT.store(now.wrapping_add(ticks) | 1, Ordering::Relaxed);
+        }
+        Err(e) => crate::flashlog::line(&alloc::format!("clock: the RTC's registers were not written (G#{e:X}): its time stands")),
+    }
 }
 
 /// The ticks to the next check: drawn evenly between one and two hours (the owner, 2026-12-08: "we check in an hour or two, random between those of course so we don't spike traffic").
@@ -234,42 +319,108 @@ pub fn sync() -> Result<i64, u32> {
     Ok(eagle)
 }
 
-/// A check: every source read, each reading's distance from the published time said in the log, and the rate steered only when two or more families agree (ferros_tz anchor `agree`, `Steer`); otherwise any catch-up is dropped and the clock runs at the estimate. The next check drawn.
+/// A check: the RTC read and every witness's held reading carried to the check's instant, each one's distance from the published time said in the log, and the witnesses judged (ferros_tz anchor `agree`, `Steer`). Two or more families agreeing, with sync on: inside what they share nothing is caught up, a small offset is slewed away by the next check, one too large to slew sets the time whole; and the RTC is written when it stands more than its second from the agreement. Otherwise any catch-up is dropped and the clock runs at the estimate. The next check drawn.
 fn check(now: u64) {
     let Some(steer) = (unsafe { (*(&raw mut STEER)).as_mut() }) else { return };
     let next = period();
     DUE.store(now.wrapping_add(next), Ordering::Relaxed);
     let Some((a, _)) = anchor_now() else { return };
-    let mut read = alloc::vec::Vec::new();
-    let failed = readings(&mut read).err();
-    // The counter after the sources were read: their readings are of the instant that had come by then.
+    let rtc = rtc_seconds();
+    let held = crate::process::with_lock(|| unsafe { *(&raw const HELD) });
+    // The counter after the RTC was read: its reading is of the instant that had come by then, and the witnesses' are carried to it.
     let at = crate::platform::cntpct();
     let published = a.at(at);
+    let mut read = alloc::vec::Vec::new();
+    for h in held.iter().flatten() {
+        read.push(h.at(at, steer.nominal));
+    }
     let micros = |osc: i128| osc * 1_000_000 / OPS as i128;
     let mut said = alloc::string::String::from("clock check:");
+    let tell = |said: &mut alloc::string::String, name: &str, time: i64, bound: u64| {
+        let offset = (published - time) as i128;
+        *said += &alloc::format!(" {} says the published time is A#{} µs {} it (bound A#{} µs);", name, micros(offset).unsigned_abs(), if offset < 0 { "behind" } else { "ahead of" }, micros(bound as i128));
+    };
+    match rtc {
+        Ok(t) => tell(&mut said, "rtc", t * OPS, OPS as u64),
+        Err(e) => said += &alloc::format!(" the rtc was not read (G#{e:X});"),
+    }
     for r in &read {
-        let offset = (published - r.time) as i128;
-        said += &alloc::format!(" {} says the published time is A#{} µs {} it (bound A#{} µs);", r.name, micros(offset).unsigned_abs(), if offset < 0 { "behind" } else { "ahead of" }, micros(r.bound as i128));
+        tell(&mut said, r.name, r.time, r.bound);
     }
-    if let Some(e) = failed {
-        said += &alloc::format!(" a source was not read (G#{e:X});");
-    }
+    let sync = SYNC.load(Ordering::Relaxed);
+    let (mut set, mut stood) = (None, false);
     let (rate, verdict) = match anchor::agree(&read) {
-        anchor::Agreement::Agreed { reference, grain } => match steer.check(at, published, published - reference, grain, next) {
-            (rate, anchor::Verdict::Hold) => (rate, "two families agree and the clock is inside what they share: nothing to catch up"),
-            (rate, anchor::Verdict::Slew) => (rate, "two families agree: slewed to what they share by the next check"),
-            (rate, anchor::Verdict::TooLarge) => (rate, "two families agree, too far off to slew: left as it is"),
-        },
+        anchor::Agreement::Agreed { .. } if !sync => (steer.missed(), "two families agree, and sync is off: nothing moved"),
+        anchor::Agreement::Agreed { reference, grain } => {
+            AGREED.store(true, Ordering::Relaxed);
+            stood = true;
+            match steer.check(at, published, published - reference, grain, next) {
+                (rate, anchor::Verdict::Hold) => (rate, "two families agree and the clock is inside what they share: nothing to catch up"),
+                (rate, anchor::Verdict::Slew) => (rate, "two families agree: slewed to what they share by the next check"),
+                (rate, anchor::Verdict::TooLarge) => {
+                    set = Some(reference);
+                    (rate, "two families agree, too far off to slew: the time is set to what they share")
+                }
+            }
+        }
         anchor::Agreement::Lone => (steer.missed(), "one family alone: nothing steered"),
         anchor::Agreement::Disagree => (steer.missed(), "the families disagree: nothing steered"),
-        anchor::Agreement::None => (steer.missed(), "nothing read: nothing steered"),
+        anchor::Agreement::None => (steer.missed(), "no witness has a reading: nothing steered"),
     };
     // The rate against nominal, in parts in 2^40, so a log shows what the steering did.
     let off = (rate.multiplier as i128 - steer.nominal.multiplier as i128) * (1 << 40) / steer.nominal.multiplier as i128;
     crate::flashlog::line(&alloc::format!("{said} {verdict}; the rate {} nominal by A#{} parts in 2^40; the next check in A#{} s", if off < 0 { "under" } else { "over" }, off.unsigned_abs(), next / crate::platform::cntfrq()));
-    if rate != a.rate {
-        publish(&a.with_rate(crate::platform::cntpct(), rate), true);
+    let agreed = match set {
+        Some(reference) => {
+            // The set: the anchor moved so that the counter at the check reads the reference, at the estimate's rate; the line before it carries the old time, the line after the new.
+            publish(&Anchor::set(reference, at, rate), true);
+            steer.set();
+            crate::process::set_wall(packed());
+            let moved = (reference - published) as i128;
+            crate::flashlog::line(&alloc::format!("clock set: moved {} by A#{} µs", if moved < 0 { "back" } else { "forward" }, micros(moved).unsigned_abs()));
+            true
+        }
+        None => {
+            if rate != a.rate {
+                publish(&a.with_rate(crate::platform::cntpct(), rate), true);
+            }
+            stood
+        }
+    };
+    // The RTC written from the clock the agreement now stands behind: only when its reading is more than its own second from the published time as it now is (a write every check would be a write for nothing), or it could not be read as a date.
+    if agreed {
+        let now_s = eagle_seconds().unwrap_or(0);
+        if rtc.map_or(true, |t| (t - now_s).unsigned_abs() > 1) {
+            stage_rtc();
+        }
     }
+}
+
+/// The check brought to the service loop's next pass (`diag "rtc check"`).
+pub fn check_now() {
+    DUE.store(crate::platform::cntpct(), Ordering::Relaxed);
+}
+
+/// Where in the published second the RTC's own second turns (`diag "rtc edge"`): the RTC read until its second changes, two seconds at most, and the published time at the read that first saw the change, with the reads' own spacing as the measurement's grain. A measurement for the bench: it holds the service loop while it watches.
+pub fn edge() -> alloc::string::String {
+    let f = crate::platform::cntfrq();
+    let t0 = crate::platform::cntpct();
+    let (mut first, mut before) = (None, t0);
+    while crate::platform::cntpct().wrapping_sub(t0) < 2 * f {
+        let Ok(s) = rtc_seconds() else { return "rtc edge: the RTC was not read\n".into() };
+        let after = crate::platform::cntpct();
+        match first {
+            None => first = Some(s),
+            Some(was) if s != was => {
+                let Some(e) = eagle_at(after) else { break };
+                let micros = |ticks: u64| ticks as u128 * 1_000_000 / f as u128;
+                return alloc::format!("rtc edge: the RTC turned to Eagle second A#{s} when the published time was A#{}.A#{:06} s, seen within A#{} µs (the reads' spacing)\n", e.div_euclid(OPS), e.rem_euclid(OPS) as i128 * 1_000_000 / OPS as i128, micros(after.wrapping_sub(before)));
+            }
+            _ => {}
+        }
+        before = after;
+    }
+    "rtc edge: no turn seen in two seconds\n".into()
 }
 
 /// From the service loop: the first read until it succeeds (tried again a minute on), the zone's next change (a known instant, not a poll of anything), and the check when it is due.
@@ -283,6 +434,25 @@ pub fn poll() {
             let _ = sync();
         }
         return;
+    }
+    let strike_at = STRIKE_AT.load(Ordering::Relaxed);
+    // WHY the signed difference: counter values, compared modulo 2^64. Within the lead of the staged second: this pass spins to it (a quarter second at most, once a write, and a write only when the RTC stood off the agreement) and the chip takes the registers there.
+    if strike_at != 0 && now.wrapping_add(lead()).wrapping_sub(strike_at) as i64 >= 0 {
+        STRIKE_AT.store(0, Ordering::Relaxed);
+        let late = now.wrapping_sub(strike_at) as i64;
+        if late > 0 {
+            // A pass came after the second (the loop was held longer than its longest sleep): the registers say a second that has gone, so they are written again for one ahead.
+            crate::flashlog::line(&alloc::format!("clock: the RTC's second was missed by A#{} µs; staged again", late as u128 * 1_000_000 / f as u128));
+            stage_rtc();
+        } else {
+            while (crate::platform::cntpct().wrapping_sub(strike_at) as i64) < 0 {
+                core::hint::spin_loop();
+            }
+            match strike() {
+                Ok(()) => crate::flashlog::line(&alloc::format!("clock: the RTC written, Eagle second A#{} taken at its start", STRIKE_SECOND.load(Ordering::Relaxed))),
+                Err(e) => crate::flashlog::line(&alloc::format!("clock: the RTC's write was not taken (G#{e:X})")),
+            }
+        }
     }
     let next = NEXT.load(Ordering::Relaxed);
     if next != 0 && eagle_seconds().is_some_and(|t| t >= next) {

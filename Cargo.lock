@@ -1336,6 +1336,7 @@ dependencies = [
  "ferros_detail",
  "ferros_heap",
  "ferros_sys",
+ "ferros_tz",
 ]
 
 [[package]]
