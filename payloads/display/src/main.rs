@@ -13412,6 +13412,15 @@ fn server(grants: u64) -> ! {
                         let (tw, th) = gpu_layout::tiles(width, height, side);
                         tlog.s(alloc::format!("display: GPU deck, whole glass: A#{wf} frames A#{wj} jobs: the GPU A#{wg} us a job, A#{ww} us a frame from the call; tiles of A#{} pixels, A#{} of them, their lists A#{wl} entries made in A#{wu} us; left out (wallpaper, canvas, front, present, circles, glows) G#{skip:X}; the circles' sampler {}\n", 1 << side, tw * th, if nearest { "nearest" } else { "linear" }).as_bytes());
                         tlog.flush();
+                        // What those frames held and where a frame's time went (gpu.rs `whole_held`; measuring the pans, 2026-12-13), means a frame: two lines, a console line holding 256 bytes.
+                        let h = gpu::whole_held();
+                        let glass = (width * height) as u64;
+                        use gpu::held as hh;
+                        tlog.s(alloc::format!("display: GPU deck, whole glass, a frame held: A#{} circles (A#{} filled), A#{} glows; boxes A#{}/256 of the glass the circles', A#{}/256 the glows'; A#{} tiles listed, naming A#{} circles and A#{} glows, the longest list A#{}\n", h[hh::CIRCLES] / wf, h[hh::FILLED] / wf, h[hh::GLOWS] / wf, (h[hh::CIRCLE_PX] << 8) / glass / wf, (h[hh::GLOW_PX] << 8) / glass / wf, h[hh::TILES_LISTED] / wf, h[hh::LIST_CIRCLES] / wf, h[hh::LIST_GLOWS] / wf, h[hh::LONGEST]).as_bytes());
+                        tlog.flush();
+                        let p = |k: usize| h[hh::PARTS + k] / wf;
+                        tlog.s(alloc::format!("display: GPU deck, whole glass, a frame's us: front A#{}, tables A#{}, lists A#{}, textures A#{}, submit A#{}, hit map A#{}, wait A#{}; frames by kernel: plain A#{}, circles A#{}, fills A#{}\n", p(0), p(1), p(2), p(3), p(4), p(5), p(6), h[hh::KERNEL], h[hh::KERNEL + 1], h[hh::KERNEL + 2]).as_bytes());
+                        tlog.flush();
                     }
                 }
                 let (jobs, gpu_us, round_us, neon) = gpu::stats();

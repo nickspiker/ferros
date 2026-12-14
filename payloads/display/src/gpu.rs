@@ -786,6 +786,8 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     front_update(width, height);
     let Some(c) = (unsafe { (*(&raw mut CTX)).as_mut() }) else { return false };
     present_update(c);
+    // Measuring (`whole_held`): the marks between a frame's parts, the first here, after the front and the present's sets.
+    let mut marks = [ferros_sys::now(); 7];
     // The pucks' circles (docs/PUCK-LAYERS.md): the arrow table written for this job (no job is in flight: each is waited for), and the kernel with the circles only when one reaches the owed rect.
     // SAFETY: the table and the fills after it lie in the block (gpu_layout.rs `ITEMS_AT`: `ITEMS_MAX` entries of `ITEM_WORDS` u32, then `ITEMS_MAX` of `FILL_WORDS`, under `FRONT_AT`), this thread their one writer.
     let table = unsafe { core::slice::from_raw_parts_mut((c.block + ITEMS_AT) as *mut u32, (ITEMS_MAX * (ITEM_WORDS + FILL_WORDS)) as usize) };
@@ -824,6 +826,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     let tiles_at = c.block + d.tiles;
     // Measuring: a job over the whole glass (a moving frame's), its lists' entries and the time making them took.
     let whole = r.x0 == 0 && r.y0 == 0 && r.x1 == width as i32 && r.y1 == height as i32;
+    marks[1] = ferros_sys::now();
     if reach {
         let (words, lists) = unsafe { (core::slice::from_raw_parts_mut(tiles_at as *mut u32, 2 * tw * th), core::slice::from_raw_parts_mut((tiles_at + 8 * tw * th) as *mut u16, tw * th * 2 * ITEMS_MAX as usize)) };
         let t_lists = ferros_sys::now();
@@ -833,6 +836,38 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             WHOLE_LISTS_US.fetch_add(ferros_sys::us_since(t_lists), Ordering::Relaxed);
         }
     }
+    marks[2] = ferros_sys::now();
+    if whole {
+        // Measuring, outside the marks: what this frame holds (`whole_held`).
+        let h = &WHOLE_HELD;
+        // A box's pixels on the glass.
+        // WHY the max and min: the meet of the box with the glass, two ranges on each axis; a box off the glass meets none, which the max with 0 makes no pixels (a measure only, nothing is indexed by it).
+        let on_glass = |x0: i32, y0: i32, d: i32| ((x0 + d).min(width as i32) - x0.max(0)).max(0) as u64 * ((y0 + d).min(height as i32) - y0.max(0)).max(0) as u64;
+        h[held::CIRCLES].fetch_add(ni as u64, Ordering::Relaxed);
+        h[held::GLOWS].fetch_add(ng as u64, Ordering::Relaxed);
+        for n in 0..ni {
+            let e = &table[n * ITEM_WORDS as usize..];
+            let ((x0, y0), d) = (crate::gpu_layout::item_corner(e), crate::gpu_layout::item_side(e));
+            h[held::CIRCLE_PX].fetch_add(on_glass(x0, y0, d), Ordering::Relaxed);
+            h[held::FILLED].fetch_add((e[item::RESAMPLE as usize] & item::FILLED != 0) as u64, Ordering::Relaxed);
+        }
+        for g in glows {
+            h[held::GLOW_PX].fetch_add(on_glass(g[glow::X0 as usize] as i32, g[glow::Y0 as usize] as i32, g[glow::SIDE as usize] as i32), Ordering::Relaxed);
+        }
+        if reach {
+            // The tiles' second words as `tile_lists` leaves them: a tile's circles in the low half, its glows in the high.
+            // SAFETY: as the lists' slice above: the tiles' words lie in the block, this thread their one writer, no job in flight.
+            let words = unsafe { core::slice::from_raw_parts(tiles_at as *const u32, 2 * tw * th) };
+            for t in 0..tw * th {
+                let (nc, ngl) = ((words[2 * t + 1] & 0xFFFF) as u64, (words[2 * t + 1] >> 16) as u64);
+                h[held::TILES_LISTED].fetch_add((nc + ngl != 0) as u64, Ordering::Relaxed);
+                h[held::LIST_CIRCLES].fetch_add(nc, Ordering::Relaxed);
+                h[held::LIST_GLOWS].fetch_add(ngl, Ordering::Relaxed);
+                h[held::LONGEST].fetch_max(nc + ngl, Ordering::Relaxed);
+            }
+        }
+    }
+    marks[3] = ferros_sys::now();
     // Each item's texture and its plane, pointed at the square the table names (docs/PUCK-LAYERS.md "The sampler"): the kernel samples a resampled square thru them. The square is one `puck::table` said the GPU may read (`readable`: live, inside the slot's bytes, named in the GPU's view, its frames mapped), the same square the one to one loads read; the sampler holds every read at the square's side, so a plane of the square's own width and height reaches no byte past it.
     // SAFETY: the table's one entry, the descriptors and the planes lie in the block (gpu_layout.rs `TEX_TABLE_AT`: 16 bytes, then `1 + ITEMS_MAX` descriptors and `ITEMS_MAX` planes of 32 bytes, under `FRONT_AT`), this thread their one writer, no job in flight.
     let srt = if ni > 0 || ng > 0 {
@@ -858,6 +893,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     };
     // The kernel with the fills only where a circle that reaches the rect has one (`table` names a fill only while that kernel is loaded, `fills`).
     let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::RESAMPLE as usize] & item::FILLED != 0);
+    marks[4] = ferros_sys::now();
+    if whole {
+        // Which kernel the frame's jobs run: the plain one, the circles', the fills'.
+        WHOLE_HELD[held::KERNEL + if !reach { 0 } else if filled && c.dfkernel.is_some() { 2 } else if c.dikernel.is_some() { 1 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+    }
     let (dk, consts) = match (reach, filled, c.dikernel, c.dfkernel) {
         (true, true, _, Some(k)) => (k, kernel::DF_CONSTS),
         (true, false, Some(k), _) => (k, kernel::DI_CONSTS),
@@ -931,6 +971,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             None => break,
         }
     }
+    marks[5] = ferros_sys::now();
     // The hit map's rows while the jobs run (main.rs `publish_band` wrote them with its first phase); a capture changes nothing on the glass, so none for it.
     if !scene_only {
         hit::refresh(width, height, r);
@@ -1004,6 +1045,13 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     if whole {
         WHOLE_FRAMES.fetch_add(1, Ordering::Relaxed);
         WHOLE_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+        // The frame's parts, ticks: the front and the present's sets, the tables, the tile lists, the textures, the uniforms and the submits, the hit map, the wait for the jobs.
+        marks[6] = ferros_sys::now();
+        let ends = [marks[0], marks[1], marks[2], marks[4], marks[5], t_hits, marks[6]];
+        let starts = [t0, marks[0], marks[1], marks[3], marks[4], marks[5], t_hits];
+        for k in 0..held::PARTS_N {
+            WHOLE_HELD[held::PARTS + k].fetch_add(ends[k] - starts[k], Ordering::Relaxed);
+        }
     }
     true
 }
@@ -1095,6 +1143,37 @@ static WHOLE_GPU_US: AtomicU64 = AtomicU64::new(0);
 static WHOLE_WALL_US: AtomicU64 = AtomicU64::new(0);
 static WHOLE_LISTS: AtomicU64 = AtomicU64::new(0);
 static WHOLE_LISTS_US: AtomicU64 = AtomicU64::new(0);
+
+/// What the whole frames held and where their time went, summed since `whole_held` last took them (measuring the pans, owner 2026-12-13: "Go on ... stats line to troubleshoot our slow pans"; a deck some 11% larger cost about twice a frame with no measured cause).
+/// The places in `WHOLE_HELD`: the circles and how many have a fill, the glows, the circles' and the glows' boxes' pixels on the glass (boxes that overlap counted each), the tiles that name anything, the circles and the glows the lists name, the longest list (a maximum, not a sum), the frames by kernel (plain, circles, fills), then the frame's parts in ticks.
+pub mod held {
+    pub const CIRCLES: usize = 0;
+    pub const FILLED: usize = 1;
+    pub const GLOWS: usize = 2;
+    pub const CIRCLE_PX: usize = 3;
+    pub const GLOW_PX: usize = 4;
+    pub const TILES_LISTED: usize = 5;
+    pub const LIST_CIRCLES: usize = 6;
+    pub const LIST_GLOWS: usize = 7;
+    pub const LONGEST: usize = 8;
+    pub const KERNEL: usize = 9;
+    pub const PARTS: usize = 12;
+    pub const PARTS_N: usize = 7;
+    pub const N: usize = PARTS + PARTS_N;
+}
+static WHOLE_HELD: [AtomicU64; held::N] = [const { AtomicU64::new(0) }; held::N];
+
+/// `WHOLE_HELD`, taken and reset (main.rs's line, after `whole_stats`' frames): the sums as they are, the parts in µs summed.
+pub fn whole_held() -> [u64; held::N] {
+    let mut out = [0u64; held::N];
+    for (k, o) in out.iter_mut().enumerate() {
+        *o = WHOLE_HELD[k].swap(0, Ordering::Relaxed);
+        if k >= held::PARTS {
+            *o = *o * 1_000_000 / ferros_sys::freq();
+        }
+    }
+    out
+}
 
 /// The whole frames' part of the deck's line, taken and reset: (frames, jobs, mean GPU µs a job, mean wall µs a frame, mean entries a frame's lists hold, mean µs making them, the tiles' side log 2 now | what the jobs leave out << 8).
 pub fn whole_stats() -> (u64, u64, u64, u64, u64, u64, u32) {
