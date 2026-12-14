@@ -510,7 +510,7 @@ The owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know 
 
 **What is still composed or presented on the CPU, and why it was left** (each has no GPU path today, so removing it would leave the surface with no picture):
 - **Every window whose frame step 2 does not take** (`gpu::compose`, `eligible`): format 0 (working values), which is the attest screen's (payloads/ahau shows `window::WORKING`), Cal's and wintest's; a blend mode; windows that overlap (the keyboard over an app); more than four windows; a `PANEL` window; a layered window with another window up; the first frame of any window, before the GPU's view names its surface; a frame the crossover sends to NEON as the cheaper (step 3); a failed job. So the first frame of the present stage at a boot, the attest screen, is NEON's, and a boot whose GPU never comes up for the display still reaches the attest screen; after attest the deck is not drawn and the notice below says so on the glass.
-- **A flight's frames** (`flight_publish_row`: sampled from its two CPU-drawn images) and the hit map's development view.
+- **A flight's frames** (`flight_publish_row`: sampled from its two CPU-drawn images) and the hit map's development view. Both since gone: the view to the GPU on 2026-12-13, the sampler and the deck's NEON band deleted on 2026-12-14 (PUCK-LAYERS.md).
 - **The screenshot's degauss steps** (`degauss_publish`) and the development drawings (op 52, the ramps).
 - **The capture** (op 30), which composes into its own buffer, not the glass.
 - **The publishes without the four phases** (`publish10`, `publish`: no phases region, or DECON not in the 10 bpc blend), which neither board reaches on a healthy start.

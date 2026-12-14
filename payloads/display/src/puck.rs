@@ -823,7 +823,7 @@ pub fn due(whole: bool) -> bool {
             any |= fresh && !composed;
             // The puck's answer to a size its circle was shown at: from the scene that first stretched its square to this one taken (a hold for its stamp included, above).
             if e.stretched_at != 0 {
-                let us = ferros_sys::us_since(e.stretched_at);
+                let us = crate::us_since(e.stretched_at);
                 e.stretched_at = 0;
                 let st = unsafe { &mut *(&raw mut SCALE) };
                 st[0] += 1;

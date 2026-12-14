@@ -133,7 +133,7 @@ pub fn layout(width: usize, height: usize) -> [(f32, f32, f32); N] {
     l.s(b"/");
     l.dec((wall(out[N - 1]) * 100.) as u64);
     l.s(b" hundredths, solved in ");
-    l.dec(ferros_sys::us_since(t0));
+    l.dec(crate::us_since(t0));
     l.s(b" us\n");
     l.flush();
     unsafe {

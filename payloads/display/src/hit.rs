@@ -376,27 +376,25 @@ pub fn ids_row(k: usize, y: usize, xa: usize, xb: usize, width: usize) {
     }
 }
 
-/// The deck's share of a row, what the bars in front of it left free (`row`): a flight's frame is the map's plane throughout (its two images are the map's); else the open circle's page, then the map's circles front first, then the plane.
+/// The deck's share of a row, what the bars in front of it left free (`row`): the open circle's page, then the map's circles front first, then the plane.
 fn deck(y: usize, free: &mut Free, out: &mut [u32], width: usize) {
-    if unsafe { (*(&raw const FLIGHT_FRAME)).is_none() } {
-        if let Some((x, yc, r)) = unsafe { REGION_DISC } {
-            if let Some((a, z)) = chord_q8(x, yc, r, y, width) {
-                free.claim(a, z, |a, z| out[a..z].fill(word(REGION)));
-            }
+    if let Some((x, yc, r)) = unsafe { REGION_DISC } {
+        if let Some((a, z)) = chord_q8(x, yc, r, y, width) {
+            free.claim(a, z, |a, z| out[a..z].fill(word(REGION)));
         }
-        let discs = unsafe { &(&*(&raw const DISCS))[..NDISCS] };
-        let py = ((y as i64) << 8) + 128;
-        for &(i, x, yc, r) in discs {
-            // Every column already claimed (the bars, the circles in front): nothing behind is looked at, the early out.
-            if free.is_empty() {
-                break;
-            }
-            if (py - yc).abs() > r {
-                continue;
-            }
-            if let Some((a, z)) = chord_q8(x, yc, r, y, width) {
-                free.claim(a, z, |a, z| out[a..z].fill(word(CIRCLE + i)));
-            }
+    }
+    let discs = unsafe { &(&*(&raw const DISCS))[..NDISCS] };
+    let py = ((y as i64) << 8) + 128;
+    for &(i, x, yc, r) in discs {
+        // Every column already claimed (the bars, the circles in front): nothing behind is looked at, the early out.
+        if free.is_empty() {
+            break;
+        }
+        if (py - yc).abs() > r {
+            continue;
+        }
+        if let Some((a, z)) = chord_q8(x, yc, r, y, width) {
+            free.claim(a, z, |a, z| out[a..z].fill(word(CIRCLE + i)));
         }
     }
     free.rest(|a, z| out[a..z].fill(word(PLANE)));
@@ -435,7 +433,7 @@ pub fn on_layer(k: usize) {
     let (w, h) = unsafe { SCREEN_WH };
     // A GPU job over the phase (gpu.rs `view`, gpu_view.rs), waited for (owner, 2026-12-13, of the CPU's paths behind the compose: "All the things"); until then every row was coloured on the publish workers and copied into the phase. With the GPU side not up the phase stays as it is: no CPU paint is behind it.
     if crate::gpu::view(PHASE, unsafe { MAP }, seed, word_mask(), w as usize, h as usize).is_some() {
-        PAINT_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+        PAINT_US.fetch_add(crate::us_since(t0), Ordering::Relaxed);
         PAINTS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -501,7 +499,7 @@ pub fn fade_on_layer(k: usize) {
     let t0 = now();
     let (w, h) = unsafe { SCREEN_WH };
     if crate::gpu::fade(k, w as usize, h as usize).is_some() {
-        FADE_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+        FADE_US.fetch_add(crate::us_since(t0), Ordering::Relaxed);
         FADES.fetch_add(1, Ordering::Relaxed);
     }
 }

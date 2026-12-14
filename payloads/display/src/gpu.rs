@@ -685,7 +685,7 @@ pub fn compose(r: draw::Rect, mask: u32, width: usize, height: usize, hits: hit:
         return false;
     }
     JOBS.fetch_add(nj as u64, Ordering::Relaxed);
-    cost_add(1, px, ferros_sys::us_since(t0));
+    cost_add(1, px, crate::us_since(t0));
     let t_hits = ferros_sys::now();
     if hits != hit::Write::Nothing {
         for y in r.y0 as usize..r.y1 as usize {
@@ -833,7 +833,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         let entries = tile_lists(width, tile_log2, (r.x0, r.y0, r.x1, r.y1), &table[..ni * ITEM_WORDS as usize], glows, words, lists);
         if whole {
             WHOLE_LISTS.fetch_add(entries as u64, Ordering::Relaxed);
-            WHOLE_LISTS_US.fetch_add(ferros_sys::us_since(t_lists), Ordering::Relaxed);
+            WHOLE_LISTS_US.fetch_add(crate::us_since(t_lists), Ordering::Relaxed);
         }
     }
     marks[2] = ferros_sys::now();
@@ -973,7 +973,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         }
     }
     marks[5] = ferros_sys::now();
-    // The hit map's rows while the jobs run (main.rs `publish_band` wrote them with its first phase); a capture changes nothing on the glass, so none for it.
+    // The hit map's rows while the jobs run (the deck's NEON band, gone 2026-12-14, wrote them with its first phase); a capture changes nothing on the glass, so none for it.
     if !scene_only {
         hit::refresh(width, height, r);
     }
@@ -1035,7 +1035,7 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     deck_taken();
     // The first deck frame the GPU composed since the display started, said once: the console's own time beside it is when the deck first had pixels in a phase (measuring the boot, owner 2026-12-11: "We're way over 1s from boot to deck"). The layer shows that phase at its next flip.
     if !DECK_FIRST.swap(true, Ordering::Relaxed) {
-        ferros_sys::console(unsafe { crate::PANIC_GRANTS }, alloc::format!("display: the deck's first frame composed on the GPU: A#{} by A#{} pixels into A#{} phases, A#{} us from the call\n", r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), ferros_sys::us_since(t0)).as_bytes());
+        ferros_sys::console(unsafe { crate::PANIC_GRANTS }, alloc::format!("display: the deck's first frame composed on the GPU: A#{} by A#{} pixels into A#{} phases, A#{} us from the call\n", r.x1 - r.x0, r.y1 - r.y0, (mask & 15).count_ones(), crate::us_since(t0)).as_bytes());
     }
     deck_taken();
     DECK_JOBS.fetch_add(nj as u64, Ordering::Relaxed);
@@ -1045,11 +1045,11 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
         FLIP_PX.fetch_add(nj as u64 * ((r.x1 - r.x0) * (r.y1 - r.y0)) as u64, Ordering::Relaxed);
         FLIP_CPU_US.fetch_add((t_hits - t0) * 1_000_000 / ferros_sys::freq(), Ordering::Relaxed);
     }
-    DECK_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+    DECK_WALL_US.fetch_add(crate::us_since(t0), Ordering::Relaxed);
     DECK_FRAMES.fetch_add(1, Ordering::Relaxed);
     if whole {
         WHOLE_FRAMES.fetch_add(1, Ordering::Relaxed);
-        WHOLE_WALL_US.fetch_add(ferros_sys::us_since(t0), Ordering::Relaxed);
+        WHOLE_WALL_US.fetch_add(crate::us_since(t0), Ordering::Relaxed);
         // The frame's parts, ticks: the front and the present's sets, the tables, the tile lists, the textures, the uniforms and the submits, the hit map, the wait for the jobs.
         marks[6] = ferros_sys::now();
         let ends = [marks[0], marks[1], marks[2], marks[4], marks[5], t_hits, marks[6]];
@@ -1129,7 +1129,7 @@ fn deck_taken() {
     let h = unsafe { &mut *(&raw mut HELD) };
     unsafe { TAKEN = true };
     if h.0 != 0 {
-        ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: the GPU composes the deck again: A#{} frames were not composed, the first A#{} ms ago\n", h.0, ferros_sys::us_since(h.1) / 1000).as_bytes());
+        ferros_sys::console_flash(unsafe { GRANTS }, alloc::format!("display: the GPU composes the deck again: A#{} frames were not composed, the first A#{} ms ago\n", h.0, crate::us_since(h.1) / 1000).as_bytes());
         *h = (0, 0);
     }
 }
@@ -1595,7 +1595,7 @@ fn compose_layered(k: usize, r: draw::Rect, mask: u32, width: usize, height: usi
         return false;
     }
     JOBS.fetch_add(nj as u64, Ordering::Relaxed);
-    cost_add(2, px, ferros_sys::us_since(t0));
+    cost_add(2, px, crate::us_since(t0));
     let t_hits = ferros_sys::now();
     if hits != hit::Write::Nothing {
         for y in r.y0 as usize..r.y1 as usize {

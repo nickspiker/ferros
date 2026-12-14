@@ -197,7 +197,7 @@ pub fn place(i: usize, on: bool, moving: bool, width: usize, height: usize, sx: 
             drawn = true;
             unsafe {
                 DRAWN.0 += 1;
-                DRAWN.1 += ferros_sys::us_since(t0);
+                DRAWN.1 += crate::us_since(t0);
             }
         } else if fresh {
             b.valid = false;

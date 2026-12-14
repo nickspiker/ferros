@@ -266,15 +266,6 @@ unsafe fn bake_store(o: &Odt, p: [uint16x8_t; 6], a0: uint16x8_t, a1: uint16x8_t
     }
 }
 
-/// Eight baked pixels' codes, red, green and blue (a flight frame's half resolution, COMPOSITOR.md "The flight, prerendered"): the lanes themselves, the codes being what the canvas holds.
-#[inline(always)]
-pub unsafe fn lanes8(src: *const u64) -> [uint16x8_t; 3] {
-    unsafe {
-        let p = vld4q_u16(src as *const u16);
-        [p.0, p.1, p.2]
-    }
-}
-
 /// The old present's threshold vector for 16 pixels starting at a multiple of 16 on row `y`, for phase `k` (Bayer × 4 + the temporal rank offset per 4×4 cell), kept for the bench and the GPU driver's check.
 pub fn thresholds(y: usize, k: usize, bayer: &[[u16; 4]; 4], rank: &[u32; 4]) -> [u8; 16] {
     let mut t = [0u8; 16];
@@ -534,31 +525,3 @@ pub unsafe fn under_walk8<const N: usize>(layers: &[*const u64; N], dst: *mut u6
     }
 }
 
-/// Two pixels as an opaque layer at opacity `a` (16-bit coverage, 65535 whole): each colour lane c by a's count of 65536ths (65535 the marker for one whole, 65536), floored by the shift as `draw::cover` does, the alpha lane a. A flight's page image (COMPOSITOR.md "The flight, prerendered"), made opaque first by composing it over the wallpaper or black, at the flight's progress.
-#[inline(always)]
-pub unsafe fn opaque_at2(p: *mut u64, a: u16) {
-    unsafe {
-        const COLOUR: [u16; 8] = [0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0];
-        let v = vld1q_u16(p as *const u16);
-        let av = vdupq_n_u16(a);
-        // The marker's own share: at a = 65535 each lane once more, so the product is the lane times 65536 and the shift hands the lane back.
-        let mk = vandq_u16(v, vceqq_u16(av, vdupq_n_u16(0xFFFF)));
-        let lo = vaddw_u16(vmull_u16(vget_low_u16(v), vget_low_u16(av)), vget_low_u16(mk));
-        let hi = vaddw_high_u16(vmull_high_u16(v, av), mk);
-        let q = vshrn_high_n_u32::<16>(vshrn_n_u32::<16>(lo), hi);
-        vst1q_u16(p as *mut u16, vbslq_u16(vld1q_u16(COLOUR.as_ptr()), q, av));
-    }
-}
-
-/// Eight half-resolution codes a channel spread over sixteen columns, linearly: each even column its own code, each odd one the rounded mean of its code and the next (`next`, the following block's first codes, or these again at a row's end), so the half resolution shows no blocks.
-#[inline(always)]
-pub unsafe fn spread16(c: [uint16x8_t; 3], next: [uint16x8_t; 3]) -> [uint16x8_t; 6] {
-    unsafe {
-        let s = |a: uint16x8_t, n: uint16x8_t| {
-            let odd = vrhaddq_u16(a, vextq_u16::<1>(a, n));
-            (vzip1q_u16(a, odd), vzip2q_u16(a, odd))
-        };
-        let (r, g, b) = (s(c[0], next[0]), s(c[1], next[1]), s(c[2], next[2]));
-        [r.0, r.1, g.0, g.1, b.0, b.1]
-    }
-}

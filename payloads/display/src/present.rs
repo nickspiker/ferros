@@ -274,16 +274,3 @@ pub unsafe fn canvas16(p: &Pair, src: *const u64, dst: *mut u32, t0: core::arch:
     }
 }
 
-/// 16 pixels' canvas codes as lanes (red, green, blue, two halves of eight each: a flight's spread samples, neon.rs `spread16`) presented into 16 words, every pixel dithered.
-#[inline(always)]
-pub unsafe fn lanes16(p: &Pair, q: [core::arch::aarch64::uint16x8_t; 6], dst: *mut u32, t0: core::arch::aarch64::uint16x8_t, t1: core::arch::aarch64::uint16x8_t, cm: neon::Chans) {
-    use core::arch::aarch64::*;
-    unsafe {
-        let mut c = [0u64; 16];
-        let z = vdupq_n_u16(0);
-        vst4q_u16(c.as_mut_ptr() as *mut u16, uint16x8x4_t(q[0], q[2], q[4], z));
-        vst4q_u16((c.as_mut_ptr() as *mut u16).add(32), uint16x8x4_t(q[1], q[3], q[5], z));
-        panel16(p, c.as_ptr(), c.as_mut_ptr(), 0);
-        neon::present16(c.as_ptr(), dst, t0, t1, cm);
-    }
-}

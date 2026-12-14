@@ -677,7 +677,7 @@ fn relink(grants: u64, pipe: &Pipe, win: u32) -> alloc::vec::Vec<u8> {
     let (_, f2) = dsi.sequence(ferros_dsi::hk3::TE_FIXED);
     let (hbm, dbv) = panel_wanted();
     let b = set_panel(&dsi, hbm, dbv);
-    rep.extend_from_slice(alloc::format!("display: relink {} in {} ms; idle floor and TE {}, brightness {}\n", if from_off { "from reset" } else { "from the cold tables" }, ferros_sys::us_since(t0) / 1000, if f1.is_none() && f2.is_none() { "set" } else { "stuck" }, if b { "set" } else { "stuck" }).as_bytes());
+    rep.extend_from_slice(alloc::format!("display: relink {} in {} ms; idle floor and TE {}, brightness {}\n", if from_off { "from reset" } else { "from the cold tables" }, crate::us_since(t0) / 1000, if f1.is_none() && f2.is_none() { "set" } else { "stuck" }, if b { "set" } else { "stuck" }).as_bytes());
     rep
 }
 
@@ -1864,7 +1864,7 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
         PHASE_DIRTY = [full; PHASES];
         clean_reset_all();
     }
-    Some(PresentSet { said, b, wm, was, want, white, peak_e, hbm, dbv, set_us: ferros_sys::us_since(t0), fit })
+    Some(PresentSet { said, b, wm, was, want, white, peak_e, hbm, dbv, set_us: crate::us_since(t0), fit })
 }
 
 /// A change of the white preference, kept (the flash log; 2026-12-07, the owner's Pro in paper: "when I move around, nothing happens. Dark room, no change", and nothing in the device's log to tell why): what the present set for it, what went to the panel, and the estimate's own account (ambient.rs `MADE`, `SEEN_AT`), so the line at the switch into paper and the one at the switch out of it say between them whether the estimates kept coming, whether they moved, and whether the panel was sent them.
@@ -1872,7 +1872,7 @@ fn present_take(st: &mut PresentState, width: usize, height: usize) -> Option<Pr
 fn white_line(grants: u64, t: &PresentSet) {
     let name = |m: u8| if m == ferros_sys::WHITE_PAPER { "paper" } else if m == ferros_sys::WHITE_AMBIENT { "ambient" } else { "absolute" };
     // An age in ms, or "never" for the zero of none yet.
-    let age = |at: u64| if at == 0 { alloc::string::String::from("never") } else { alloc::format!("A#{} ms ago", ferros_sys::us_since(at) / 1000) };
+    let age = |at: u64| if at == 0 { alloc::string::String::from("never") } else { alloc::format!("A#{} ms ago", crate::us_since(at) / 1000) };
     let e = ambient::est();
     let panel_words = |b: u64| {
         let mut l = Log { grants, buf: [0; 256], n: 0 };
@@ -1998,7 +1998,7 @@ fn fps_dot(mask: u32, width: usize, height: usize) {
 /// What each phase frame has not yet been given of the current content, as one rectangle (empty = current): a present writes only the phase on the layer (all four took 71 ms a frame, 2026-10-22) and adds what it changed to the others' rectangles; the idle loop brings the others up to date one at a time; the flip only moves to a phase that is current.
 static mut PHASE_DIRTY: [draw::Rect; PHASES] = [draw::Rect { x0: 0, y0: 0, x1: 4096, y1: 4096 }; PHASES];
 /// Compose once (COMPOSITOR.md step 2): a byte per 16-pixel block of the screen. Bits 4-7, one a phase (`WALL_BIT`): phase k holds there only the background as it was published (the wallpaper, or black), whatever the screen is doing, so a block with nothing in front of the background is not written again. Bits 0-3: phase k holds there what the mode's own skip asks (an open circle's region: its clean window with no text in front), cleared at every change of mode (`clean_reset`). Both cleared whenever the background itself or the table changes (`clean_reset_all`): a new wallpaper, a brightness, windows, full screen. (Until 2026-11-08 one bit served both, and every open, close and flight forgot the wallpaper the phases held: the next four frames presented the whole screen again, 24 ms each.)
-/// A byte per whole block only: a row's tail past them (a width that is not a multiple of 16, akita's last 8 columns) is the glass's, never skipped, composed by every publish that reaches it (`tail_front`).
+/// A byte per whole block only: a row's tail past them (a width that is not a multiple of 16, akita's last 8 columns) is the glass's, never skipped, composed by every publish that reaches it.
 static mut CLEAN: usize = 1;
 static mut CLEAN_W: usize = 0;
 
@@ -2078,9 +2078,6 @@ fn pub_take(job: u64) {
         } else if unsafe { PUB_KIND } == 6 {
             // A step of the screenshot's degauss (`degauss_publish`): this stripe's rows of the offer into the one phase the mask names.
             degauss_rows(base, w, unsafe { &*(&raw const PUB_TABS) }, mask.trailing_zeros() as usize, stripe);
-        } else {
-            let back = unsafe { core::slice::from_raw_parts(base as *const Px, w * h) };
-            publish_band(back, w, h, unsafe { &*(&raw const PUB_TABS) }, mask, stripe);
         }
         PUB_FINISHED.fetch_add(1, Ordering::AcqRel);
         ferros_sys::wake(&PUB_FINISHED, 1);
@@ -2106,7 +2103,6 @@ static mut DECK_BLOCK: usize = 0;
 
 /// The canvas through the present stage into the phases `mask` names, over `r`: on the GPU (`gpu::deck`, GPU-COMPOSE.md step 6), and nowhere else (owner, 2026-12-10: "we should have zero CPU fallbacks for the deck. We know the hardware...").
 /// Whether the phases now hold the frame there. False when the GPU did not take it (not ready yet at the display's start, its setup failed, a failed job; gpu.rs `deck_held` keeps a line): nothing is written, the phases keep what they held, and each owes `r` again (`PHASE_DIRTY`), so no flip goes to one and the next publish of it asks the GPU again.
-/// NEON's still, having no GPU path yet: a flight's frames (sampled from its two images, `flight_publish_row`) and the hit map's development view, in stripes taken by the workers and this thread when tall, else here.
 fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask: u32, r: draw::Rect, only: Option<(i32, i32, i32)>) -> bool {
     let r = r.clip(width, height);
     if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
@@ -2114,87 +2110,34 @@ fn publish10x4(back: &[Px], width: usize, height: usize, tabs: &neon::Odt, mask:
     }
     // A flight to or from the open page (`FLY`): the page is then a circle of the arrow table (sized.rs `front`), not the text layer one to one, and its ring is not read.
     let page_rest = unsafe { REGION_ON && (*(&raw const FLY)).is_none() };
-    let (text, wall, flight) = unsafe { (if page_rest { PAGE_BUF } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }, (*(&raw const FLIGHT_FRAME)).is_some()) };
+    let (text, wall) = unsafe { (if page_rest { PAGE_BUF } else { 0 }, if WALL_ON { WALL_BUF } else { 0 }) };
     // The keyboard docked under the deck (`DOCK`): on the GPU's path the input windows are the deck job's front layer on the rows from the dock down (`DOCK_BUF`, `dock_bake`), so the page shows wherever they are see-through; the job writes the hit map's rows with its own, the windows' from the dock down (gpu.rs `deck`, hit.rs `stripe`).
-    // A flight's frame and the hit map's development view are NEON's and take no layer: there the rows from the dock down are published as windows' rows are, with nothing behind them, and only the rows above are the deck's.
     let d = dock(height);
     // The hit map's development view (hit.rs): its phase is painted whole from the map as it comes round (`hit::on_layer`, a GPU job), so the deck's job writes the other phases alone; the frame is the GPU's all the same (until 2026-12-13 the view sent every frame to NEON).
-    let on_gpu = !flight;
     let mask = if hit::view() && unsafe { CAPTURE } == 0 { mask & !(1 << hit::PHASE) } else { mask };
-    let r = if d < height && !on_gpu {
-        let low = r.intersect(draw::Rect { x0: 0, y0: d as i32, x1: width as i32, y1: height as i32 });
-        if !low.is_empty() {
-            publish_app_mask(low, tabs, mask, width, height, hit::Write::Rows);
-        }
-        let up = r.intersect(draw::Rect { x0: 0, y0: 0, x1: width as i32, y1: d as i32 });
-        if up.is_empty() {
-            return true;
-        }
-        up
-    } else {
-        r
-    };
     let input = unsafe { if d < height && DOCK_BUF != 0 { Some((DOCK_BUF, d as i32, height as i32)) } else { None } };
     // The text layer: an open circle's text on every row, or on the deck what was drawn in front of it (`over_frame`), in the ring's layer on the rows it reaches.
     let over = over_up();
     let (text, text_rows) = if over { (unsafe { RING_BUF }, unsafe { OVER_ROWS }) } else { (text, [(0, height as i32), (0, 0)]) };
     // The scrolled page's ring (`ring_frame`): its rows on the glass and where the scroll puts its first row.
     let ring = unsafe { if page_rest { PAGE_RING.map(|(y0, y1, sc)| (RING_BUF, y0, y1, sc.rem_euclid(y1 - y0))) } else { None } };
-    if on_gpu {
-        if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }, input, only) {
-            // Not composed: each phase named owes the rect again.
-            for k in (0..PHASES).filter(|&k| mask >> k & 1 != 0) {
-                unsafe { PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r) };
-            }
-            return false;
+    if !gpu::deck(r, mask, width, height, back.as_ptr() as usize, text, text_rows, wall, ring, unsafe { CANVAS_OFF }, input, only) {
+        // Not composed: each phase named owes the rect again.
+        for k in (0..PHASES).filter(|&k| mask >> k & 1 != 0) {
+            unsafe { PHASE_DIRTY[k] = PHASE_DIRTY[k].union(r) };
         }
-        // The phases written hold the frame, not the background alone: NEON's block skip (`CLEAN`) must not take them for it.
-        let clean_w = unsafe { CLEAN_W };
-        let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
-        // WHY the min: a width that is not a multiple of 16 (akita's 1080) has its tail past the last whole block, which `CLEAN` has no byte for.
-        let (b0, b1) = ((r.x0 as usize) / 16, (r.x1 as usize).div_ceil(16).min(clean_w));
-        let bits = (0..PHASES).filter(|&k| mask >> k & 1 != 0).fold(0u8, |a, k| a | 1 << k | wall_bit(k));
-        for y in r.y0 as usize..r.y1 as usize {
-            for c in &mut clean[y * clean_w + b0..y * clean_w + b1] {
-                *c &= !bits;
-            }
+        return false;
+    }
+    // The phases written hold the frame, not the background alone: NEON's block skip (`CLEAN`) must not take them for it.
+    let clean_w = unsafe { CLEAN_W };
+    let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
+    // WHY the min: a width that is not a multiple of 16 (akita's 1080) has its tail past the last whole block, which `CLEAN` has no byte for.
+    let (b0, b1) = ((r.x0 as usize) / 16, (r.x1 as usize).div_ceil(16).min(clean_w));
+    let bits = (0..PHASES).filter(|&k| mask >> k & 1 != 0).fold(0u8, |a, k| a | 1 << k | wall_bit(k));
+    for y in r.y0 as usize..r.y1 as usize {
+        for c in &mut clean[y * clean_w + b0..y * clean_w + b1] {
+            *c &= !bits;
         }
-        fps_dot(mask, width, height);
-        return true;
-    }
-    // A flight's frame (from its own images) or the hit map's development view, on NEON.
-    // NEON reads the canvas as the screen: a ring's offset (`CANVAS_OFF`) undone first, the whole screen owed.
-    let r = if unsafe { CANVAS_OFF } != (0, 0) {
-        // SAFETY: `back` is the canvas, the display's own, only this thread's; nothing else holds it across this call.
-        canvas_home(unsafe { core::slice::from_raw_parts_mut(back.as_ptr() as *mut Px, width * height) }, width, height, true);
-        draw::Rect::full(width, height)
-    } else {
-        r
-    };
-    let workers = PUB_UP.load(Ordering::Acquire) as usize;
-    if r.y1 - r.y0 < PUB_SPLIT_ROWS || workers == 0 {
-        publish_band(back, width, height, tabs, mask, r);
-        fps_dot(mask, width, height);
-        return true;
-    }
-    let n = ((r.y1 - r.y0 + PUB_STRIPE - 1) / PUB_STRIPE) as usize;
-    let job = PUB_JOB.load(Ordering::Acquire) + 1;
-    unsafe {
-        PUB_TABS = *tabs;
-        PUB_PARAMS = (back.as_ptr() as usize, width, height, mask, r, n);
-    }
-    PUB_FINISHED.store((job & 0xFFFF_FFFF) << 32, Ordering::Release);
-    PUB_CLAIM.store((job & 0xFFFF_FFFF) << 32, Ordering::Release);
-    PUB_JOB.store(job, Ordering::Release);
-    ferros_sys::wake(&PUB_JOB, PUB_WORKERS as u64);
-    pub_take(job);
-    // Every stripe taken, finished: no deadline — a stripe in a worker's hands is being written, and leaving now would flip to a half-written phase.
-    loop {
-        let f = PUB_FINISHED.load(Ordering::Acquire);
-        if (f & 0xFFFF_FFFF) as usize >= n {
-            break;
-        }
-        ferros_sys::wait(&PUB_FINISHED, f, now() + freq() / 1000);
     }
     fps_dot(mask, width, height);
     true
@@ -2205,7 +2148,7 @@ const CODES_BLOCKS: usize = 1 << 7;
 /// Each publishing thread's composed blocks for one row (`codes_row`), set at start; non-zero initialiser (see `ALLOC`).
 static mut CODES_ROWS: usize = 1;
 
-/// This thread's scratch of composed blocks (16 baked pixels each), by its place among the publish threads (`draw::thread_slot`: a worker by its stack, else the render thread, the last): a row's glass and bars blocks composed once, by the first phase a publish writes, and only presented by the rest (`publish_band`). Until the bake (2026-11-12) it held each block's codes, the ODT's work the phases shared; the codes are the pixels now.
+/// This thread's scratch of composed blocks (16 baked pixels each), by its place among the publish threads (`draw::thread_slot`: a worker by its stack, else the render thread, the last): a row's glass and bars blocks composed once, by the first phase a publish writes, and only presented by the rest (an app's rows; the deck's NEON band, which shared it, went 2026-12-14). Until the bake (2026-11-12) it held each block's codes, the ODT's work the phases shared; the codes are the pixels now.
 fn codes_row() -> &'static mut [[u64; 16]; CODES_BLOCKS] {
     unsafe { &mut *((CODES_ROWS as *mut [[u64; 16]; CODES_BLOCKS]).add(draw::thread_slot())) }
 }
@@ -2224,250 +2167,6 @@ fn bars_front(c: u64, p: u64) -> u64 {
     if c >> 63 != 0 { p } else { under_pm(c & ((1 << 48) - 1), trans(c), p & ((1 << 48) - 1), 0).0 }
 }
 
-/// A row's tail: the columns from `xt` (the width rounded down to 16) to the width, on a screen whose width is not a multiple of 16 (akita's 1080: 67 blocks and 8 columns; husky's 1344 has none).
-/// The deck's publish goes by whole blocks, and until 2026-11-13 it stopped at `xt`: only an app's publish (`publish_app_rows`, which pads its last block) wrote these columns, so once an app ended they kept its last frame in every phase (the owner on the 8a: "sometimes after crashes the right twelve pixels or so contain fragments of the crashed app"; the phases' columns 1072-1078 held the app's ground, 1079 its mask).
-/// Composed here as `publish_band` composes a glass block, front to back: the glass's edge and the hole's knockout, the bars, then the scene `p(x)` (baked, opaque) under them. The tail is always the glass's: its block reaches past the width, and the edge's columns from `er` on include everything from the masked columns' end, at most the width, so the block skip (`CLEAN`) never applies and the tail has no byte there.
-/// Columns past the width stay 0 and are never written out; `p` is asked only for the row's own columns, so nothing reads past the row (on the last row, past the buffer).
-fn tail_front(xt: usize, width: usize, g: &GlassRow, edge_px: &[(u16, u16, u16, u16)], (el, er): (usize, usize), (cl, cr): (usize, usize), bw: &[u64], p: impl Fn(usize) -> u64) -> [u64; 16] {
-    let (hl, hr) = (g.hole_l as usize, g.hole_r as usize);
-    let mut front = [0u64; 16];
-    for xx in xt..width {
-        let c = if xx >= cl && xx < cr { bw[xx] } else { CLEAR };
-        // The scene's fourth lane is its alpha, not flags: off, so its pixels keep their dither.
-        let s = p(xx) & ((1 << 48) - 1);
-        front[xx - xt] = if xx >= el && xx < er && !(xx >= hl && xx < hr) { bars_front(c, s) } else { glass_front(xx, g, edge_px, c, s) };
-    }
-    front
-}
-
-/// A flight frame's scene over row `y`'s tail (`tail_front`), indexed by column less the width rounded down to 16: as `flight_publish_row`'s glass blocks take it, the nearest half-resolution sample of the pair's top row (on an odd row the next pair's where the top has nothing), the wallpaper (or black) at full resolution where neither image has anything.
-/// The samples are taken over the row's last 16 columns (`flight_half` from `width - 16`, which reads its 16 columns and none past them), so the tail's columns are sampled on the same even grid as the rest of the row.
-unsafe fn flight_tail(f: &FlightFrame, canvas: *const u64, width: usize, height: usize, wall: usize, y: usize) -> [u64; 16] {
-    unsafe {
-        let (xs, xt) = (width - 16, width & !15);
-        let sample = |ty: usize| -> (u64, [u64; 8]) {
-            let (ps, ls) = (flight_span(&f.page, ty, width, height), flight_span(&f.plane, ty, width, height));
-            let mut h = [0u64; 8];
-            let any = flight_half(f, &ps, &ls, canvas, xs, ty, width, wall, &mut h);
-            (any, h)
-        };
-        let top = y & !1;
-        let next = if top + 2 < height { top + 2 } else { top };
-        let (mut any, mut h) = sample(top);
-        if any == 0 && y & 1 == 1 {
-            (any, h) = sample(next);
-        }
-        let mut out = [0u64; 16];
-        for xx in xt..width {
-            out[xx - xt] = if any != 0 {
-                h[(xx - xs) / 2]
-            } else if wall != 0 {
-                *(wall as *const u64).add(y * width + xx)
-            } else {
-                0
-            };
-        }
-        out
-    }
-}
-
-/// The deck's rows into the phases `mask` names, each pixel front to back (`glass_front`): the glass's edge, then the console (its rows only), then the canvas. A 16-pixel step that touches neither is the canvas straight through the NEON present; one that does is composed first and goes through the app's present, which leaves the mask's own pixels undithered.
-/// Row by row, each row into every phase `mask` names (2026-11-11, owner on the Pro: "no reason we can't hit 120fps with a sliding console row"): a block of the glass or the bars is composed by the first phase that writes the row, and the others only present it with their own thresholds (`codes_row`). Until then each phase composed and coded every such block again, four times over for the bars, whose changes go into all four.
-/// Everything here is baked (bake.rs): the canvas, the wallpaper, the bars, the mask; a phase's words are the dither and the pack (neon.rs `present16`, `present_app16`), the ODT's work done before. `tabs` is the bake's ODT, for a flight's legacy needs only.
-fn publish_band(back: &[Px], width: usize, height: usize, _tabs: &neon::Odt, mask: u32, r: draw::Rect) {
-    if r.is_empty() || RAW_HOLD.load(Ordering::Acquire) == 1 {
-        return;
-    }
-    // The whole blocks; the row's last columns past them (`xt`, a partial block on a width that is not a multiple of 16) are the tail's (`tail_front`).
-    let xt = width & !15;
-    let (x0, x1) = ((r.x0 as usize) & !15, ((r.x1 as usize + 15) & !15).min(xt));
-    let tail = xt < width && r.x1 as usize > xt;
-    let mut row = [0u32; 1344];
-    let rows = unsafe { core::slice::from_raw_parts(GLASS_ROWS as *const GlassRow, height + 1) };
-    // The finished wallpaper's base, 0 while there is none.
-    let wall = unsafe { if WALL_ON { WALL_BUF } else { 0 } };
-    // An open circle's front layer (its text, COMPOSITOR.md), 0 while no region is up: in front of the canvas, which then holds the clean window. A block's skip then asks the front alone, and its clean bit means "this phase holds the clean window here".
-    // A flight frame (COMPOSITOR.md "The flight, prerendered"): sampled from the flight's two images at half resolution (`flight_publish_row`); the canvas and the front layer are read only as the page image.
-    let flight = unsafe { *(&raw const FLIGHT_FRAME) };
-    let text_layer = unsafe { if REGION_ON && flight.is_none() && (*(&raw const FLY)).is_none() { PAGE_BUF } else { 0 } };
-    // Which phases hold only the background at each 16-pixel block (`CLEAN`): rows are this call's own, so no other publisher touches their bytes.
-    let clean_w = unsafe { CLEAN_W };
-    let clean = unsafe { core::slice::from_raw_parts_mut(CLEAN as *mut u8, clean_w * height) };
-    // The hit map (hit.rs): written with the first phase this publish composes, over its columns. In development its view's phase is painted whole from it as that phase comes round (`hit::on_layer`), never here.
-    let hk = mask.trailing_zeros() as usize;
-    let (hx0, hx1) = (r.x0 as usize, r.x1 as usize);
-    let view = hit::view();
-    let codes = codes_row();
-    let cm = neon::Chans::new(CHANNELS.load(Ordering::Relaxed));
-    // The present's sets for this publish (present.rs): the deck is the room's alone.
-    let pr = present::now();
-    for y in r.y0 as usize..r.y1 as usize {
-        // The row's edge: its masked columns and its listed edge pixels, as the columns from the left and from the right that need it.
-        let g = &rows[y];
-        let plan = unsafe { core::slice::from_raw_parts(GLASS_PX as *const (u16, u16, u16, u16), rows[y + 1].first as usize) };
-        let edge_px = &plan[g.first as usize..];
-        let (el, er) = edge_cols(g, edge_px, width);
-        let (hl, hr) = (g.hole_l as usize, g.hole_r as usize);
-        let ((cl, cr), bw) = bar_line(y, width, height);
-        // The row's tail composed once for every phase it goes into: the flight's samples, or the canvas (a region's text in front of it) with the wallpaper under it, as the blocks before it have them.
-        let tail_px = if tail {
-            Some(match &flight {
-                Some(f) => {
-                    let s = unsafe { flight_tail(f, back.as_ptr(), width, height, wall, y) };
-                    tail_front(xt, width, g, edge_px, (el, er), (cl, cr), bw, |xx| s[xx - xt])
-                }
-                None => tail_front(xt, width, g, edge_px, (el, er), (cl, cr), bw, |xx| {
-                    let i = y * width + xx;
-                    let mut p = back[i];
-                    if text_layer != 0 {
-                        p = draw::under(unsafe { *(text_layer as *const Px).add(i) }, p);
-                    }
-                    if wall != 0 {
-                        p = draw::under(p, unsafe { *(wall as *const u64).add(i) });
-                    }
-                    p
-                }),
-            })
-        } else {
-            None
-        };
-        // The row's tail in the panel's codes, once for every phase.
-        let tail_px = tail_px.map(|f| {
-            let mut c = [0u64; 16];
-            unsafe { present::panel16(&pr, f.as_ptr(), c.as_mut_ptr(), 0) };
-            c
-        });
-        // The blocks whose panel codes are in `codes` (bit j for the block from 16j): composed and presented once a row by the first phase that writes them, and only dithered by the rest.
-        let mut made = 0u128;
-        for k in 0..PHASES {
-            if mask >> k & 1 == 0 {
-                continue;
-            }
-            let dst = phase_slice(k, width * height);
-            if k == hk {
-                hit::row(y, hx0, hx1, width, height, false);
-            }
-            if view && k == hit::PHASE {
-                // The phase holds the map here, not the background: its blocks are composed afresh once the view is off.
-                for ci in y * clean_w + x0 / 16..y * clean_w + x1 / 16 {
-                    clean[ci] &= !(1u8 << k | wall_bit(k));
-                }
-                continue;
-            }
-            let (t0, t1) = neon::row_thresholds(y, k);
-            let t_n = now();
-            if let Some(front) = &tail_px {
-                let mut out = [0u32; 16];
-                unsafe { neon::present_app16(front.as_ptr(), out.as_mut_ptr(), t0, t1, cm) };
-                dst[y * width + xt..(y + 1) * width].copy_from_slice(&out[..width - xt]);
-            }
-            if let Some(f) = &flight {
-                unsafe {
-                    flight_publish_row(f, back.as_ptr(), width, height, k, y, x0, x1, wall, clean, clean_w, &mut row, dst, g, edge_px, (el, er, cl, cr), bw, (t0, t1, cm));
-                    PUB_TICKS[0] += now() - t_n;
-                }
-                continue;
-            }
-            unsafe {
-                let src = back.as_ptr().add(y * width);
-                // What the block skip asks: the canvas, or with a region up its front layer.
-                let ask = if text_layer != 0 { (text_layer as *const Px).add(y * width) } else { src };
-                let mut x = x0;
-                // The run of blocks made since the last skip, copied to the phase in one wide copy when a skip or the row's end closes it (the phase is not cacheable: a copy a block cost more than the table saved, 77 ms a frame against 33, 2026-11-07).
-                let mut run = x0;
-                while x < x1 {
-                    // Compose once (COMPOSITOR.md step 2): sixteen canvas pixels all empty show only the background (the wallpaper, or black), and a phase whose block held just that at its last publish already holds it: nothing composed, nothing through the table, nothing written. The wallpaper lit every pixel, so a pan published the whole screen through the table every frame (25 frames/s, measured 2026-11-07).
-                    let glass = x < el || x + 16 > er || hole_in(g, x) || bars_in(bw, cl, cr, x);
-                    let mut any = 0u64;
-                    for j in 0..16 {
-                        any |= *ask.add(x + j);
-                    }
-                    let ci = y * clean_w + x / 16;
-                    let (bit, wbit) = (1u8 << k, wall_bit(k));
-                    // Nothing in front of the background here: the canvas empty, and with a region up its text too (the clean window is the canvas then).
-                    let bare = any == 0 && (text_layer == 0 || (0..16).all(|j| *src.add(x + j) == 0));
-                    // Skipped where this phase holds just the background (its bit kept across every change of mode), or, a region's, where it holds the clean window with no text in front.
-                    if !glass && ((bare && clean[ci] & wbit != 0) || (text_layer != 0 && any == 0 && clean[ci] & bit != 0)) {
-                        if run < x {
-                            dst[y * width + run..y * width + x].copy_from_slice(&row[run..x]);
-                            PUB_TICKS[2] += (x - run) as u64;
-                        }
-                        PUB_BLOCKS[0] += 1;
-                        x += 16;
-                        run = x;
-                        continue;
-                    }
-                    PUB_BLOCKS[if any == 0 { 1 } else { 2 }] += 1;
-                    // A block an earlier phase of this row composed and presented: dithered with this phase's thresholds.
-                    if made >> (x / 16) & 1 != 0 {
-                        if glass {
-                            clean[ci] &= !(bit | wbit);
-                            neon::present_app16(codes[x / 16].as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
-                        } else {
-                            neon::present16(codes[x / 16].as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
-                            let b = if bare { wbit } else { 0 } | if text_layer != 0 && any == 0 { bit } else { 0 };
-                            clean[ci] = clean[ci] & !(bit | wbit) | b;
-                        }
-                        x += 16;
-                        continue;
-                    }
-                    made |= 1 << (x / 16);
-                    // The scene: the canvas, and the wallpaper under it where there is one (the canvas's pixels are premultiplied with their alpha, so the wallpaper shows in exactly the room each leaves: a circle's edge, a glow).
-                    let mut scene = [0u64; 16];
-                    let scene_at = if text_layer != 0 && any != 0 {
-                        // A region's block with text in it: the text first, the clean window under it, the wallpaper under both.
-                        core::ptr::copy_nonoverlapping(ask.add(x) as *const u64, scene.as_mut_ptr(), 16);
-                        for j in (0..16).step_by(2) {
-                            neon::under2(scene.as_mut_ptr().add(j), src.add(x + j) as *const u64);
-                        }
-                        if wall != 0 {
-                            for j in (0..16).step_by(2) {
-                                neon::under2(scene.as_mut_ptr().add(j), (wall as *const u64).add(y * width + x + j));
-                            }
-                        }
-                        scene.as_ptr()
-                    } else if wall != 0 {
-                        core::ptr::copy_nonoverlapping(src.add(x) as *const u64, scene.as_mut_ptr(), 16);
-                        for j in (0..16).step_by(2) {
-                            neon::under2(scene.as_mut_ptr().add(j), (wall as *const u64).add(y * width + x + j));
-                        }
-                        scene.as_ptr()
-                    } else {
-                        src.add(x) as *const u64
-                    };
-                    if glass {
-                        clean[ci] &= !(bit | wbit);
-                        let front = &mut codes[x / 16];
-                        for j in 0..16 {
-                            let xx = x + j;
-                            let c = if xx >= cl && xx < cr { bw[xx] } else { CLEAR };
-                            // The canvas word's fourth lane is its alpha, not flags: off, so its pixels keep their dither.
-                            let p = *scene_at.add(j) & ((1 << 48) - 1);
-                            front[j] = if xx >= el && xx < er && !(xx >= hl && xx < hr) { bars_front(c, p) } else { glass_front(xx, g, edge_px, c, p) };
-                        }
-                        present::panel16(&pr, front.as_ptr(), front.as_mut_ptr(), 0);
-                        neon::present_app16(front.as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
-                    } else {
-                        let c = &mut codes[x / 16];
-                        present::panel16(&pr, scene_at as *const u64, c.as_mut_ptr(), 0);
-                        neon::present16(c.as_ptr(), row.as_mut_ptr().add(x), t0, t1, cm);
-                        // The background alone, or not; and a region's clean window with no text, or not (off the region, the mode's bit says nothing).
-                        let b = if bare { wbit } else { 0 } | if text_layer != 0 && any == 0 { bit } else { 0 };
-                        clean[ci] = clean[ci] & !(bit | wbit) | b;
-                    }
-                    x += 16;
-                }
-                if run < x1 {
-                    dst[y * width + run..y * width + x1].copy_from_slice(&row[run..x1]);
-                    PUB_TICKS[2] += (x1 - run) as u64;
-                }
-            }
-            unsafe {
-                PUB_TICKS[0] += now() - t_n;
-            }
-        }
-    }
-}
 /// Per second (the frames/s line): the camera ops' scene, -, publish and wait times summed, and their count.
 /// [scene, glow, publish, wait, ops, icons drawn, blits, clear].
 static mut SEC_US: [u64; 8] = [0; 8];
@@ -2640,7 +2339,7 @@ fn blit(px: &mut [Px], width: usize, height: usize, spr: &[Px], ext: &[Px], d: u
 
 // ---------------------------------------------------------------- the open circle as an app's region
 //
-// COMPOSITOR.md "The open circle is an app's region", as built: the map's open circle, landed, is two layers. The front is the page's text, a full screen of working values in the sprite arena (no circle on the map is sprite-sized while a circle is open, so the arena is free; the sprites are dropped when a region opens). Behind it the clean window, in the canvas: the circle's ground, then the scene through the camera under it, made once for the circle, its ground, the camera, the theme and the scene, and kept. The wallpaper stays under both (`publish_band`).
+// COMPOSITOR.md "The open circle is an app's region", as built: the map's open circle, landed, is two layers. The front is the page's text, a full screen of working values in the sprite arena (no circle on the map is sprite-sized while a circle is open, so the arena is free; the sprites are dropped when a region opens). Behind it the clean window, in the canvas: the circle's ground, then the scene through the camera under it, made once for the circle, its ground, the camera, the theme and the scene, and kept. The wallpaper stays under both.
 
 /// A region is up: the front layer is composed in front of the canvas, and the canvas holds the clean window.
 static mut REGION_ON: bool = false;
@@ -3805,317 +3504,12 @@ static mut FLIGHT_PRE: u8 = 0;
 static mut CANVAS_CAM: Option<[u8; 18]> = None;
 /// When the last flight between two scenes was taken (op 45's form 2 answered 0), counter ticks: a window that comes to the front under it says how long after (a kist's launch flight: the map's tap is a launch call and that op 45 before it).
 static mut FLIGHT_T0: u64 = 0;
-/// One image's map from a screen pixel to its own, 16.16: the pixel (0, 0)'s centre, and the steps a pixel right and a row down.
-#[derive(Clone, Copy)]
-struct FlightMap {
-    u0: i64,
-    ux: i64,
-    uy: i64,
-    v0: i64,
-    vx: i64,
-    vy: i64,
-}
-/// The flight frame on the screen: the page image's map and the plane image's, the page's opacity (16-bit coverage, 65535 whole) and the plane's surface base. Some while flight frames are what the phases hold; the publish then samples instead of reading the canvas.
-/// A flight between two scenes: the "page" is the image it lands on (`page_px`, `PLANE`), the "plane" the one it starts from (`plane_px`, the canvas); `page_px` is 0 for the open circle's flight, whose page image is the region's text and ground.
-#[derive(Clone, Copy)]
-struct FlightFrame {
-    page: FlightMap,
-    plane: FlightMap,
-    alpha: u16,
-    plane_px: usize,
-    page_px: usize,
-    /// The page image's clean window is its ground alone (a disc of one colour): worked out per sample, not read — its centre and the square of its radius in the page image's pixels, and its colour as an opaque working pixel.
-    ground: (i64, i64, i64, u64),
-}
-static mut FLIGHT_FRAME: Option<FlightFrame> = None;
-/// The page image's text, by row: the columns [lo, hi) any of the front layer's ops may touch (lo | hi << 16), set each flight frame from the kept ops, so a sample reads the front layer only where text can be. In the heap, a word a row.
-static mut FLIGHT_TEXT: usize = 1;
-/// Measuring a flight: frames, the summed and worst op 46 (the sampled publish and the wait), and the prerender's µs.
-static mut FLIGHT_US: [u64; 4] = [0; 4];
-/// Measuring a flight: counter ticks spent sampling the images, summed over the publish threads.
-static FLIGHT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static FLIGHT_COPY: AtomicU64 = AtomicU64::new(0);
-
 /// A camera op's camera (op 14's bytes: x i32, y i32 in world units ×256, z u32 16.16, the turn Q14 at 14-17) as floats.
 fn cam_of(m: &[u8; 18]) -> (f64, f64, f64, f64, f64) {
     let i32le = |i: usize| i32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]) as f64;
     let i16le = |i: usize| i16::from_le_bytes([m[i], m[i + 1]]) as f64;
     (i32le(1), i32le(5), u32::from_le_bytes([m[9], m[10], m[11], m[12]]) as f64, i16le(14), i16le(16))
 }
-
-/// The map from the screen under camera `now` to the image made under camera `img`: world to screen is the turn then the zoom about the screen's centre, so screen to image is one similarity, P_img = C + k·R(θ_img − θ)·(P − C) + R_img·(cam − cam_img)·z_img / 2²⁴, with k = z_img / z. Worked out once a frame in floats; the pixels step through it in integers.
-fn flight_map(now: &[u8; 18], img: &[u8; 18], width: usize, height: usize) -> FlightMap {
-    let (x, y, z, c, s) = cam_of(now);
-    let (xi, yi, zi, ci, si) = cam_of(img);
-    let q28 = (1u64 << 28) as f64;
-    let k = zi / z;
-    let (cd, sd) = ((ci * c + si * s) / q28 * k, (si * c - ci * s) / q28 * k);
-    let (dx, dy) = (x - xi, y - yi);
-    let q38 = (1u64 << 38) as f64;
-    let (tx, ty) = ((ci * dx - si * dy) * zi / q38, (si * dx + ci * dy) * zi / q38);
-    let (cx, cy) = (width as f64 * 0.5, height as f64 * 0.5);
-    // Pixel (0, 0)'s centre, (0.5, 0.5).
-    let (px, py) = (0.5 - cx, 0.5 - cy);
-    let one = 65536.0;
-    let u0 = cx + cd * px - sd * py + tx;
-    let v0 = cy + sd * px + cd * py + ty;
-    FlightMap { u0: libm::round(u0 * one) as i64, ux: libm::round(cd * one) as i64, uy: libm::round(-sd * one) as i64, v0: libm::round(v0 * one) as i64, vx: libm::round(sd * one) as i64, vy: libm::round(cd * one) as i64 }
-}
-
-/// One row of an image's map: where pixel 0 of row `y` lands (16.16), the step a pixel, and the columns [lo, hi) that land inside the image.
-#[derive(Clone, Copy)]
-struct FlightSpan {
-    u: i64,
-    du: i64,
-    v: i64,
-    dv: i64,
-    lo: usize,
-    hi: usize,
-}
-
-/// The columns x of a row whose a + x·d (16.16) lands on a pixel 0 to lim − 1 (lim = the image's side ×65536), narrowed into [lo, hi).
-fn flight_keep(a: i64, d: i64, lim: i64, lo: &mut i64, hi: &mut i64) {
-    if d == 0 {
-        if a < 0 || a > lim - 1 {
-            *hi = *lo;
-        }
-        return;
-    }
-    // x·d in [p − a, q − a], made a positive step by turning the line round for a negative one.
-    let (a, d, p, q) = if d > 0 { (a, d, 0, lim - 1) } else { (-a, -d, 1 - lim, 0) };
-    let xl = (p - a + d - 1).div_euclid(d);
-    let xh = (q - a).div_euclid(d) + 1;
-    // WHY the narrowing: the image covers only part of the screen at this camera (a shrinking page, a plane magnified past its edge); outside the columns both bounds allow, the pixel lands off the image and its index would read past the buffer or another row.
-    *lo = (*lo).max(xl);
-    *hi = (*hi).min(xh);
-}
-
-fn flight_span(m: &FlightMap, y: usize, width: usize, height: usize) -> FlightSpan {
-    let (u, v) = (m.u0 + y as i64 * m.uy, m.v0 + y as i64 * m.vy);
-    let (mut lo, mut hi) = (0i64, width as i64);
-    flight_keep(u, m.ux, (width as i64) << 16, &mut lo, &mut hi);
-    flight_keep(v, m.vx, (height as i64) << 16, &mut lo, &mut hi);
-    // An empty span: the row misses the image.
-    if hi < lo {
-        hi = lo;
-    }
-    FlightSpan { u, du: m.ux, v, dv: m.vx, lo: lo as usize, hi: hi as usize }
-}
-
-/// A flight frame's sixteen columns from x on row y at half resolution (COMPOSITOR.md "The flight, prerendered"): eight samples, one each two columns, each pixel the image pixel its centre lands in (nearest), into `out`: the page image (the text in front of the clean window, or for a flight between two scenes the scene it lands on) over the wallpaper (or black), so opaque, at the flight's α, in front; the plane image over the wallpaper under it. Both opaque, that is α·page + (1 − α)·plane by `under` alone. Returns whether either image had anything there (none: only the wallpaper shows, which the phase may already hold).
-#[inline(never)]
-unsafe fn flight_half(f: &FlightFrame, ps: &FlightSpan, ls: &FlightSpan, _canvas: *const u64, x: usize, y: usize, width: usize, wall: usize, out: &mut [u64; 8]) -> u64 {
-    unsafe {
-        let mut pg = [0u64; 8];
-        let mut cw = [0u64; 8];
-        let mut pl = [0u64; 8];
-        let text = PAGE_BUF as *const u64;
-        let rows = FLIGHT_TEXT as *const u32;
-        let plane = f.plane_px as *const u64;
-        let (gx, gy, gr2, gc) = f.ground;
-        let land = f.page_px as *const u64;
-        let mut any = 0u64;
-        // The page side: the scene it lands on, read as the plane image is (a flight between two scenes), or the region's text and ground; one test a call, the same for the whole frame.
-        if f.alpha != 0 && f.page_px != 0 {
-            for j in 0..8 {
-                let xx = x + 2 * j;
-                // WHY the test: the columns outside the image's span land off it (`flight_span`); they hold nothing of it.
-                if xx >= ps.lo && xx < ps.hi {
-                    let (u, v) = (ps.u + xx as i64 * ps.du, ps.v + xx as i64 * ps.dv);
-                    pg[j] = *land.add((v >> 16) as usize * width + (u >> 16) as usize);
-                    any |= pg[j];
-                }
-            }
-        } else if f.alpha != 0 {
-            for j in 0..8 {
-                let xx = x + 2 * j;
-                // WHY the test: the columns outside the image's span land off it (`flight_span`); they hold nothing of it.
-                if xx >= ps.lo && xx < ps.hi {
-                    let (iu, iv) = ((ps.u + xx as i64 * ps.du) >> 16, (ps.v + xx as i64 * ps.dv) >> 16);
-                    // The text only where the row has any (a read of the front layer elsewhere is a cache miss for nothing), the ground by its circle, nearest: inside where the pixel's centre is.
-                    let e = *rows.add(iv as usize) as i64;
-                    if iu >= e & 0xFFFF && iu < e >> 16 {
-                        pg[j] = *text.add(iv as usize * width + iu as usize);
-                    }
-                    let (dx, dy) = (iu - gx, iv - gy);
-                    if dx * dx + dy * dy <= gr2 {
-                        cw[j] = gc;
-                    }
-                    any |= pg[j] | cw[j];
-                }
-            }
-        }
-        for j in 0..8 {
-            let xx = x + 2 * j;
-            // WHY the test: the columns outside the image's span land off it (`flight_span`); they hold nothing of it.
-            if f.alpha != 0xFFFF && xx >= ls.lo && xx < ls.hi {
-                let (u, v) = (ls.u + xx as i64 * ls.du, ls.v + xx as i64 * ls.dv);
-                pl[j] = *plane.add((v >> 16) as usize * width + (u >> 16) as usize);
-                any |= pl[j];
-            }
-        }
-        if any == 0 {
-            return 0;
-        }
-        let mut wl = [0u64; 8];
-        if wall != 0 {
-            let w = (wall as *const u64).add(y * width + x);
-            for j in 0..8 {
-                wl[j] = *w.add(2 * j);
-            }
-        }
-        for j in (0..8).step_by(2) {
-            if f.alpha != 0 {
-                neon::under2(pg.as_mut_ptr().add(j), cw.as_ptr().add(j));
-                neon::under2(pg.as_mut_ptr().add(j), wl.as_ptr().add(j));
-                neon::opaque_at2(pg.as_mut_ptr().add(j), f.alpha);
-            }
-            neon::under2(pl.as_mut_ptr().add(j), wl.as_ptr().add(j));
-            neon::under2(pg.as_mut_ptr().add(j), pl.as_ptr().add(j));
-        }
-        *out = pg;
-        any
-    }
-}
-
-/// Each publishing thread's scratch for a flight frame: two half-resolution rows (the pair's top row and the next pair's, which the odd row between them is the mean of), each its pixels (672), its codes (`neon::lanes8`: the samples' channels as planes, 6 words a block, 84 blocks), each block's kind and a tag (the frame and the row it holds). The workers' by their stacks, the render thread's last.
-const FLIGHT_SLOT: usize = 672 + 84 * 6 + 84 + 1;
-const FLIGHT_SCRATCH: usize = 2 * FLIGHT_SLOT;
-/// Counts flight frames, for the scratch rows' tags.
-static mut FLIGHT_SEQ: u64 = 0;
-/// Their base in the heap, set at start (statics are in the image, which the vault keeps under 3 MiB).
-static mut FLIGHT_ROWS: usize = 1;
-
-/// This thread's flight scratch, by its place among the publish threads (`draw::thread_slot`: a worker by its stack, else the render thread, the last).
-fn flight_row_buf() -> &'static mut [u64; FLIGHT_SCRATCH] {
-    unsafe { &mut *((FLIGHT_ROWS as *mut [u64; FLIGHT_SCRATCH]).add(draw::thread_slot())) }
-}
-
-/// Sixteen zero pixels: a block of black, as the canvas path presents it.
-static ZERO16: [u64; 16] = [0; 16];
-
-/// One half-resolution row of a flight frame into a scratch slot (`FLIGHT_SLOT`): each block's eight samples composed (`flight_half`) and their codes (`neon::lanes8`), and whether the block has anything of either image.
-unsafe fn flight_codes(f: &FlightFrame, canvas: *const u64, width: usize, height: usize, wall: usize, y: usize, x0: usize, x1: usize, slot: &mut [u64]) {
-    use core::arch::aarch64::vst1q_u16;
-    unsafe {
-        let t_s = now();
-        let (hrow, rest) = slot.split_at_mut(672);
-        let (codes, kinds) = rest.split_at_mut(84 * 6);
-        let (ps, ls) = (flight_span(&f.page, y, width, height), flight_span(&f.plane, y, width, height));
-        let mut x = x0;
-        while x < x1 {
-            let bi = x / 16;
-            let mut h = [0u64; 8];
-            let any = flight_half(f, &ps, &ls, canvas, x, y, width, wall, &mut h);
-            kinds[bi] = (any != 0) as u64;
-            if any != 0 {
-                hrow[x / 2..x / 2 + 8].copy_from_slice(&h);
-                let c = neon::lanes8(h.as_ptr());
-                let at = codes.as_mut_ptr().add(bi * 6) as *mut u16;
-                for (i, v) in c.iter().enumerate() {
-                    vst1q_u16(at.add(i * 8), *v);
-                }
-            }
-            x += 16;
-        }
-        FLIGHT_SAMPLE.fetch_add(now() - t_s, Ordering::Relaxed);
-    }
-}
-
-/// One row of a flight frame into phase k (COMPOSITOR.md "The flight, prerendered"), at half resolution made smooth: the images are sampled once each two columns of each second row (`flight_codes`; baked, their codes are the samples), and each row's codes are spread linearly between them (an odd column the mean of its neighbours, an odd row the mean of the rows above and below), so the half resolution shows no blocks; each row then only dithers and packs with its own thresholds. A block where neither image has anything shows only the wallpaper (or black), at full resolution: skipped where the phase already holds just that (its compose-once bit), else presented from the wallpaper itself. The glass's edge and the bars go in front per pixel, as on every deck row. `edges` is the row's (el, er, cl, cr) as `publish_band` works them out.
-#[inline(never)]
-unsafe fn flight_publish_row(f: &FlightFrame, canvas: *const u64, width: usize, height: usize, k: usize, y: usize, x0: usize, x1: usize, wall: usize, clean: &mut [u8], clean_w: usize, row: &mut [u32; 1344], dst: &mut [u32], g: &GlassRow, edge_px: &[(u16, u16, u16, u16)], edges: (usize, usize, usize, usize), bw: &[u64], th: (core::arch::aarch64::uint16x8_t, core::arch::aarch64::uint16x8_t, neon::Chans)) {
-    use core::arch::aarch64::{uint16x8_t, vdupq_laneq_u16, vld1q_u16, vrhaddq_u16};
-    unsafe {
-        // The present's sets (present.rs): the deck's, the room's alone.
-        let pr = present::now();
-        let scratch = flight_row_buf();
-        let seq = FLIGHT_SEQ;
-        // The rows of the pair's top and of the next pair's (the last pair: its own again), each made once a frame into its slot.
-        let top = y & !1;
-        let next = if top + 2 < height { top + 2 } else { top };
-        let base = scratch.as_mut_ptr();
-        let mut slot_of = |ty: usize| -> *const u64 {
-            let s = core::slice::from_raw_parts_mut(base.add((ty >> 1 & 1) * FLIGHT_SLOT), FLIGHT_SLOT);
-            let tag = seq << 16 | ty as u64;
-            if s[FLIGHT_SLOT - 1] != tag {
-                flight_codes(f, canvas, width, height, wall, ty, x0, x1, s);
-                s[FLIGHT_SLOT - 1] = tag;
-            }
-            s.as_ptr()
-        };
-        let a = slot_of(top);
-        let b = if y & 1 == 1 { slot_of(next) } else { a };
-        let (codes_a, codes_b) = (a.add(672) as *const u16, b.add(672) as *const u16);
-        let (kinds_a, kinds_b) = (a.add(672 + 84 * 6), b.add(672 + 84 * 6));
-        // A block's codes on this row: the top row's, or on an odd row the mean of the two rows (either alone where the other has nothing).
-        let block = |bi: usize| -> Option<[uint16x8_t; 3]> {
-            let (ma, mb) = (*kinds_a.add(bi) != 0, *kinds_b.add(bi) != 0);
-            let ld = |c: *const u16| -> [uint16x8_t; 3] { core::array::from_fn(|i| vld1q_u16(c.add(bi * 24 + i * 8))) };
-            match (ma, mb) {
-                (true, true) => {
-                    let (p, q) = (ld(codes_a), ld(codes_b));
-                    Some(core::array::from_fn(|i| vrhaddq_u16(p[i], q[i])))
-                }
-                (true, false) => Some(ld(codes_a)),
-                (false, true) => Some(ld(codes_b)),
-                (false, false) => None,
-            }
-        };
-        let (el, er, cl, cr) = edges;
-        // The flight asks only the background's bit (`wall_bit`): the mode's own is cleared where it writes.
-        let (bit, wbit) = (1u8 << k, wall_bit(k));
-        let mut x = x0;
-        let mut run = x0;
-        let mut cur = block(x0 / 16);
-        while x < x1 {
-            let bi = x / 16;
-            let ci = y * clean_w + bi;
-            let glass = x < el || x + 16 > er || hole_in(g, x) || bars_in(bw, cl, cr, x);
-            let nxt = if x + 16 < x1 { block(bi + 1) } else { None };
-            if cur.is_none() && !glass && clean[ci] & wbit != 0 {
-                if run < x {
-                    dst[y * width + run..y * width + x].copy_from_slice(&row[run..x]);
-                }
-                x += 16;
-                run = x;
-                cur = nxt;
-                continue;
-            }
-            if glass {
-                // In front per pixel: the glass's edge, the bars, then the flight's pixel (or the wallpaper alone).
-                let h = if *kinds_a.add(bi) != 0 { a } else { b };
-                let mut front = [0u64; 16];
-                for j in 0..16 {
-                    let xx = x + j;
-                    let c = if xx >= cl && xx < cr { bw[xx] } else { CLEAR };
-                    let p = if cur.is_some() { *h.add(xx / 2) } else if wall != 0 { *(wall as *const u64).add(y * width + xx) } else { 0 };
-                    front[j] = glass_front(xx, g, edge_px, c, p & ((1 << 48) - 1));
-                }
-                present::app16(&pr, front.as_ptr(), row.as_mut_ptr().add(x), th.0, th.1, th.2);
-                clean[ci] &= !(bit | wbit);
-            } else if let Some(c) = cur {
-                // Spread toward the next block's first codes, or held at this block's last where it has none.
-                let n = nxt.unwrap_or([vdupq_laneq_u16::<7>(c[0]), vdupq_laneq_u16::<7>(c[1]), vdupq_laneq_u16::<7>(c[2])]);
-                present::lanes16(&pr, neon::spread16(c, n), row.as_mut_ptr().add(x), th.0, th.1, th.2);
-                clean[ci] &= !(bit | wbit);
-            } else {
-                // Only the wallpaper (or black) here, which this phase does not hold yet: presented at full resolution, and then it does.
-                let src = if wall != 0 { (wall as *const u64).add(y * width + x) } else { ZERO16.as_ptr() };
-                present::canvas16(&pr, src, row.as_mut_ptr().add(x), th.0, th.1, th.2);
-                clean[ci] = clean[ci] & !bit | wbit;
-            }
-            x += 16;
-            cur = nxt;
-        }
-        if run < x1 {
-            let t_c = now();
-            dst[y * width + run..y * width + x1].copy_from_slice(&row[run..x1]);
-            FLIGHT_COPY.fetch_add(now() - t_c, Ordering::Relaxed);
-        }
-    }
-}
-
 
 /// The flight may fly: no app is in front.
 fn flight_free() -> bool {
@@ -4156,25 +3550,7 @@ fn plane_image(width: usize, height: usize) -> &'static mut [u64] {
 /// The flight ends (a frame that is not a flight frame): the images go, and every phase owes the whole screen once, its compose-once bits gone with what they knew.
 fn flight_end(width: usize, height: usize, log: &mut Log) {
     unsafe {
-        if FLIGHT_US[0] > 0 {
-            log.s(b"display: flight: ");
-            log.dec(FLIGHT_US[0]);
-            log.s(b" frames, the sampled publish ");
-            log.dec(FLIGHT_US[1] / FLIGHT_US[0]);
-            log.s(b" us a frame, the worst whole frame ");
-            log.dec(FLIGHT_US[2]);
-            log.s(b" us; sampling ");
-            log.dec(FLIGHT_SAMPLE.swap(0, Ordering::Relaxed) * 1_000_000 / freq() / FLIGHT_US[0]);
-            log.s(b" us a frame over the threads, the copy out ");
-            log.dec(FLIGHT_COPY.swap(0, Ordering::Relaxed) * 1_000_000 / freq() / FLIGHT_US[0]);
-            log.s(b" us; prerender ");
-            log.dec(FLIGHT_US[3]);
-            log.s(b" us\n");
-            log.flush();
-        }
-        FLIGHT_US = [0; 4];
         FLIGHT = None;
-        FLIGHT_FRAME = None;
         FLY = None;
         gpu::CANVAS_OUT.store(false, Ordering::Release);
         PHASE_DIRTY = [draw::Rect::full(width, height); PHASES];
@@ -5117,11 +4493,6 @@ const SHAPE_EDGE: u16 = 1;
 const SHAPE_HOLE: u16 = 2;
 /// husky's knockout: on since its hole was measured on its glass (owner, 2026-11-08, tools/cutout-scan, as akita's was; `ferros_sys::CUTOUT_HOLE`).
 const HOLE_HUSKY: bool = true;
-/// Whether the sixteen columns from x reach the row's hole knockout (an empty range never does).
-#[inline]
-fn hole_in(g: &GlassRow, x: usize) -> bool {
-    x < g.hole_r as usize && x + 16 > g.hole_l as usize
-}
 /// Non-zero initialisers (see `ALLOC`): `plan_glass` sets them.
 static mut GLASS_ROWS: usize = 1;
 static mut GLASS_PX: usize = 1;
@@ -5270,13 +4641,6 @@ fn under_pm(acc: u64, t: u64, layer: u64, lt: u64) -> (u64, u64) {
     (ch(0) | ch(16) | ch(32), t * lt >> 14)
 }
 
-/// Whether the bars have anything in the sixteen columns from x (`bar_line`'s columns [cl, cr) and their pixels): a block they leave clear and the edge does not reach is the scene's alone, presented as any other (2026-11-07: every block of the bars' rows went through the per-pixel front, the bars' whole width though their circles cover a fraction of it).
-#[inline]
-fn bars_in(bw: &[u64], cl: usize, cr: usize, x: usize) -> bool {
-    // WHY the bounds: the row's bar pixels are only the bars' inside [cl, cr) (the glass front takes them only there); the block's columns are cut to that range.
-    x + 16 > cl && x < cr && (x.max(cl)..(x + 16).min(cr)).any(|i| bw[i] >> 63 == 0)
-}
-
 /// The columns of a row the glass's edge touches: everything left of `el` and from `er` on (its masked columns and its listed edge pixels; the hole's knockout, listed after them, is the row's own range, `hole_in`).
 fn edge_cols(g: &GlassRow, edge_px: &[(u16, u16, u16, u16)], width: usize) -> (usize, usize) {
     let (mut el, mut er) = (g.mask_l as usize, g.mask_r as usize);
@@ -5372,7 +4736,7 @@ fn publish_app_mask(r: draw::Rect, tabs: &neon::Odt, mask: u32, width: usize, he
     }
     // NEON's cost while the GPU compose is on (gpu.rs `cost_add`), for the stats line.
     if check.is_none() {
-        gpu::neon_took(r, mask, ferros_sys::us_since(t_neon));
+        gpu::neon_took(r, mask, crate::us_since(t_neon));
     }
     if unsafe { CAPTURE } != 0 {
         return;
@@ -7277,7 +6641,7 @@ fn wall_open(c: u64, key: &'static [u8], len: usize, width: usize, height: usize
     let tail_ok = tail_at == whole || vault_read(c, key, tail_at, unsafe { core::slice::from_raw_parts_mut(ptrs[1], (whole - tail_at) as usize) });
     let spans_ok = read_wait(seq) && tail_ok;
     let spans = if spans_ok { [(0, head, ptrs[0] as *const u8), (tail_at, (whole - tail_at) as usize, ptrs[1] as *const u8)] } else { [(0, 0, ptrs[0] as *const u8); 2] };
-    let t_spans = ferros_sys::us_since(t0);
+    let t_spans = crate::us_since(t0);
     let doc = match vsf::container::Document::open(VaultSource { cap: c, key, len: len as u64, win: core::cell::RefCell::new((0, 0, alloc::vec::Vec::new())), spans }) {
         Ok(d) => d,
         Err(e) => {
@@ -7333,7 +6697,7 @@ fn wall_own(grants: u64, width: usize, height: usize, key: &'static [u8], own: b
     let mut l = Log { grants, buf: [0; 256], n: 0 };
     let Some(WallPlane { first, end, head, spans_ok, t_spans, hp }) = wall_open(c, key, len, width, height, &mut l) else { return Got::None };
     unsafe { WALL_PLANE = (len as u64, first) };
-    let t_open = ferros_sys::us_since(t0);
+    let t_open = crate::us_since(t0);
     // The two buffers as they are for this load: the render loop swaps them only between a load's result and the next load's start.
     let (front, back) = unsafe { (WALL_BUF, WALL_BACK) };
     // Held whole already: by the one shown, or by the other (a load whose result the render loop did not take, a newer one wanted: the flip is all that is left to do).
@@ -7430,7 +6794,7 @@ fn wall_own(grants: u64, width: usize, height: usize, key: &'static [u8], own: b
     t_conv += now() - t_bake;
     // Measuring (owner, 2026-11-08: "the unlock process took way too long"): the whole load over the vault, and where it went.
     let ms = |t: u64| t * 1000 / freq();
-    let total = ferros_sys::us_since(t0);
+    let total = crate::us_since(t0);
     l.s(b"display: the person's ");
     l.s(key);
     l.s(b" loaded in ");
@@ -7821,7 +7185,7 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
         l.s(b"display: the person's ");
         l.s(key);
         l.s(b" put in place of the one shown, row by row, in ");
-        l.dec(ferros_sys::us_since(t0) / 1000);
+        l.dec(crate::us_since(t0) / 1000);
         l.s(b" ms: ");
         l.dec(VAULT_CALLS.load(Ordering::Relaxed) - calls0);
         l.s(b" vault calls, ");
@@ -7841,7 +7205,7 @@ fn wall_refresh(grants: u64, width: usize, height: usize, key: &'static [u8], re
     l.s(b"display: wallpaper baked again from its source (");
     l.s(key);
     l.s(b") in ");
-    l.dec(ferros_sys::us_since(t0) / 1000);
+    l.dec(crate::us_since(t0) / 1000);
     l.s(b" ms, ");
     l.dec(unsafe { core::mem::replace(&mut *(&raw mut WALL_SUPERSEDED), 0) });
     l.s(b" superseded before it\n");
@@ -8137,7 +7501,7 @@ fn slide_shown(step: Step, publish_us: u64, shows: u64, grants: u64) {
         // How many frames after its move it shows: 1, the next (the map moved it as a frame started, and it is on the glass at the one after).
         let late = shows.wrapping_sub(step.fs);
         s.late[if late <= 1 { 0 } else if late == 2 { 1 } else { 2 }] += 1;
-        let parts = [step.us[0], step.us[1], step.us[2], step.us[3], step.us[4], publish_us, ferros_sys::us_since(step.t), step.rows[0], step.rows[1]];
+        let parts = [step.us[0], step.us[1], step.us[2], step.us[3], step.us[4], publish_us, crate::us_since(step.t), step.rows[0], step.rows[1]];
         for j in 0..parts.len() {
             s.sum[j] += parts[j];
             s.max[j] = s.max[j].max(parts[j]);
@@ -8231,10 +7595,10 @@ extern "C" fn console_worker(arg: u64) -> ! {
         };
         // The first compose at start (from none, −1) is not a step.
         let moved = quick::composed() != was && was >= 0;
-        let q_us = ferros_sys::us_since(t_q);
+        let q_us = crate::us_since(t_q);
         let helm = helm_draw(width, height) || rebake;
         CON_HEAP.reset();
-        let draw_us = ferros_sys::us_since(t_draw);
+        let draw_us = crate::us_since(t_draw);
         if !console && !helm && quick.is_none() {
             continue;
         }
@@ -8268,7 +7632,7 @@ extern "C" fn console_worker(arg: u64) -> ! {
         if lo < hi {
             bar_decode(lo, hi - lo, width, height);
         }
-        let dec_us = ferros_sys::us_since(t_dec);
+        let dec_us = crate::us_since(t_dec);
         let con_us = (t_q - t_draw) * 1_000_000 / freq();
         // Measuring (owner, 2026-11-09: "the console 2s after attest"): the first draws, when (ms since boot) and what each took.
         unsafe {
@@ -8282,7 +7646,7 @@ extern "C" fn console_worker(arg: u64) -> ! {
                 l.s(b" ms: draw ");
                 l.dec(draw_us);
                 l.s(b" us, decode ");
-                l.dec(ferros_sys::us_since(t_dec));
+                l.dec(crate::us_since(t_dec));
                 l.s(b" us\n");
                 l.flush();
 
@@ -8330,7 +7694,7 @@ extern "C" fn console_worker(arg: u64) -> ! {
                 off: quick::composed(),
                 t: quick::MOVE_T.load(Ordering::Acquire),
                 fs: quick::MOVE_FS.load(Ordering::Acquire),
-                us: [con_us, q_us, dec_us, ferros_sys::us_since(t_diff), ferros_sys::us_since(t_draw)],
+                us: [con_us, q_us, dec_us, crate::us_since(t_diff), crate::us_since(t_draw)],
                 rows: [(hi - lo) as u64, if rects[0].is_empty() { 0 } else { (rects[0].y1 - rects[0].y0) as u64 }],
             });
         }
@@ -8588,7 +7952,7 @@ fn console_draw(width: usize, height: usize, force: bool) -> bool {
     let mut tb = [0u8; 32];
     let t_cs = ferros_sys::now();
     let tn = time_text(&mut tb);
-    let cs_us = ferros_sys::us_since(t_cs);
+    let cs_us = crate::us_since(t_cs);
     // The clock's circle shows the time's first two places (h:mm, or the dozenal hour and its twelfth), without trailing zils (noon is Lun, not Lun:Zil): `time_text` drops them only when every lower place is zil too, so the cut drops its own (it showed "Lun" for a few seconds, then "Lun:Zil" for the rest of the twelfth). A dozenal place is one byte (U+0010 to U+001B), and no decimal digit is that byte.
     let line = tb[..tn].split(|&c| c == b'\n').next().unwrap_or(&[]);
     let mut colons = 0;
@@ -8600,7 +7964,7 @@ fn console_draw(width: usize, height: usize, force: bool) -> bool {
     let cal = calendar();
     let t_f = ferros_sys::now();
     let facts = ferros_sys::facts().0;
-    let f_us = ferros_sys::us_since(t_f);
+    let f_us = crate::us_since(t_f);
     // The rights in use (fact 90) for the privacy indicators' layer and the quick row's permissions circle, which the worker looks at after this (indicators.rs `update`, quick.rs `look`): read here with the rest, every pass, whether or not the console draws.
     indicators::WORD.store(facts[ferros_sys::uses::FACT], Ordering::Release);
     // Measuring: a slow time or facts call, said once in 64.
@@ -9114,7 +8478,7 @@ fn console_draw(width: usize, height: usize, force: bool) -> bool {
                         let t_orb = ferros_sys::now();
                         orb::look::grid_fill(&orb::Prep::new(&look), r, ORB_STEP, grid);
                         ORB_GRIDS[ri].0 = k;
-                        ORB_MADE[0] += ferros_sys::us_since(t_orb);
+                        ORB_MADE[0] += crate::us_since(t_orb);
                         ORB_MADE[1] += 1;
                     }
                     Some(&*grid)
@@ -9149,7 +8513,7 @@ fn console_draw(width: usize, height: usize, force: bool) -> bool {
                 body[i] = c.under(inner, BlendMode::Normal);
             }
         }
-        unsafe { VESSEL_US[orb_grid.is_some() as usize] += ferros_sys::us_since(t_ves) };
+        unsafe { VESSEL_US[orb_grid.is_some() as usize] += crate::us_since(t_ves) };
     }
     if pass == 0 {
         // The region: every changed circle's disc out to its reach, where it is and where it was last drawn (a quick circle moves), emptied, its rows owed a decode; and the circles that reach into it, to be drawn there.
@@ -9232,12 +8596,12 @@ fn console_draw(width: usize, height: usize, force: bool) -> bool {
             }
         }
     }
-    unsafe { CON_BLIT_US += ferros_sys::us_since(t_blit) };
+    unsafe { CON_BLIT_US += crate::us_since(t_blit) };
     // The worker's own heap: this draw's tables and glyphs gone (`CON_HEAP`, the render thread's bump untouched). Measured first: the most it held (the orbs' grids below its mark included).
     unsafe { CON_PEAK = CON_PEAK.max(CON_HEAP.used()) };
     CON_HEAP.reset();
     unsafe {
-        CONSOLE_US[0] += ferros_sys::us_since(t_draw);
+        CONSOLE_US[0] += crate::us_since(t_draw);
         CONSOLE_US[1] += 1;
         if CONSOLE_US[1] == 32 {
             let mut l = Log { grants: PANIC_GRANTS, buf: [0; 256], n: 0 };
@@ -9317,7 +8681,7 @@ fn publish10(back: &[Px], screen: &mut [u32], width: usize, _tabs: &neon::Odt) {
                 present::canvas16(&pr, src.as_ptr().add(x), row.as_mut_ptr().add(x), t0, t1, cm);
                 x += 16;
             }
-            // The row's tail past the whole blocks (akita's last 8 columns, `tail_front`), from a padded copy: the row's own pixels and black past them, so nothing is read past the row.
+            // The row's tail past the whole blocks (akita's last 8 columns), from a padded copy: the row's own pixels and black past them, so nothing is read past the row.
             if w16 < width {
                 let mut pad = [0u64; 16];
                 pad[..width - w16].copy_from_slice(&src[w16..]);
@@ -10020,7 +9384,19 @@ pub extern "C" fn display_main(grants: u64, _input: u64, _input_len: u64) -> ! {
     server(grants)
 }
 
+/// What a counter tick is worth in microseconds, 32.32, set once at the display's start (the first thing `server` does, before any thread of it is up): the counter's frequency does not change, so the one divide is taken there.
+static US_A_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds since `t0` (a `now()` value), floored: the ticks times `US_A_TICK`, a widening multiply and a shift.
+/// Until 2026-12-14 every measuring mark was `ferros_sys::us_since`, a multiply by a million and a divide by the frequency, some thirty a frame (owner, of the display's 388 divides: "that sounds hot"; of these: "can we do those?").
+/// The floor of a floored factor: at most one microsecond under the divide's answer for an interval under an hour, which is what a measuring line needs.
+#[inline(always)]
+pub(crate) fn us_since(t0: u64) -> u64 {
+    ((now().wrapping_sub(t0) as u128 * US_A_TICK.load(Ordering::Relaxed) as u128) >> 32) as u64
+}
+
 fn server(grants: u64) -> ! {
+    US_A_TICK.store((1_000_000 << 32) / freq(), Ordering::Relaxed);
     let mut log = Log { grants, buf: [0; 256], n: 0 };
     let pipe = Pipe { grants };
     let fb = ferros_sys::dma(cap(grants, S_FB)) as usize;
@@ -10102,7 +9478,7 @@ fn server(grants: u64) -> ! {
         log.s(b"display: ");
         log.s(&rep);
         log.s(b"display: start to 10 bpc took ");
-        log.dec(ferros_sys::us_since(t_ms) / 1000);
+        log.dec(crate::us_since(t_ms) / 1000);
         log.s(b" ms\n");
         log.flush();
     }
@@ -10170,7 +9546,7 @@ fn server(grants: u64) -> ! {
     for _ in 0..(1u64 << 20) {
         unsafe { core::arch::asm!("add {0}, {0}, #1", inout(reg) acc) };
     }
-    let us = ferros_sys::us_since(t_clk).max(1);
+    let us = crate::us_since(t_clk).max(1);
     log.s(b"display: core clock ~");
     log.dec((1u64 << 20) / us + (acc & 0));
     log.s(b" MHz\n");
@@ -10226,7 +9602,7 @@ fn server(grants: u64) -> ! {
     }
     // The ops 59 and 60 changes the render loop has applied (`DEV_GEN`).
     let mut dev_seen = 0u64;
-    let lut_ms = ferros_sys::us_since(t_lut) / 1000;
+    let lut_ms = crate::us_since(t_lut) / 1000;
     // Each app icon's mip chain (draw::Mips), premultiplied, built once and kept.
     // The icon cache's slots (`IconSlot`): the list alone, kept for the process, every slot empty; a slot's texels and chain are asked of the arc when the map first hands it an icon (op 79).
     {
@@ -10307,13 +9683,10 @@ fn server(grants: u64) -> ! {
         LOAD_STACK_LO = (&raw const LOAD_STACK) as usize;
         LOAD_SIZE = (width, height);
     }
-    // Each publishing thread's flight scratch (`flight_row_buf`), kept with the rest.
     unsafe {
-        FLIGHT_ROWS = alloc::vec![0u64; FLIGHT_SCRATCH * (PUB_WORKERS + 1)].leak().as_mut_ptr() as usize;
         // Each publishing thread's row of composed blocks (`codes_row`): 16 KiB a thread; and its windows' baked layer rows (`layer_rows`): 43 KiB a thread.
         CODES_ROWS = alloc::vec![[0u64; 16]; CODES_BLOCKS * (PUB_WORKERS + 1)].leak().as_mut_ptr() as usize;
         LAYER_ROWS = alloc::vec![[0u64; 1344]; SURFACES * (PUB_WORKERS + 1)].leak().as_mut_ptr() as usize;
-        FLIGHT_TEXT = alloc::vec![0u32; height].leak().as_mut_ptr() as usize;
         // The flight's plane image and the capture's buffer (`PLANE`): a full screen, 30.7 MiB on the Pro, 19.8 MiB on the 8a.
         PLANE = alloc::vec![0u64; width * height].leak().as_mut_ptr() as usize;
     }
@@ -10332,7 +9705,7 @@ fn server(grants: u64) -> ! {
     log.s(b" ms\n");
     log.flush();
     log.s(b"display: typeface up in ");
-    log.dec(ferros_sys::us_since(t_font) / 1000);
+    log.dec(crate::us_since(t_font) / 1000);
     log.s(b" ms\n");
     log.flush();
     heap_start_log(&mut log, &heap_at, arc_top, arc_ceiling);
@@ -10398,7 +9771,7 @@ fn server(grants: u64) -> ! {
 
     // 10 bits when the kernel has put DECON in the 10 bpc blend (GLOBAL_CON bit 20, set by the modeset before the shell starts): the layer becomes 10-bit and every frame goes through the present stage, with the panel at its peak (HBM) so the table's headroom is real. Otherwise the 8-bit copy, as before.
     let ten = pipe.rd(S_DECON, 0x0020) & (1 << 20) != 0;
-    // akita reaches 10 bits only through the modeset with ABL's own raster (modeset.rs `akita_check`); the 8-bit copy no longer feeds the compositor's phases (publish_band writes them unconditionally), so without the blend there is nothing to draw with.
+    // akita reaches 10 bits only through the modeset with ABL's own raster (modeset.rs `akita_check`); the 8-bit copy no longer feeds the compositor's phases (the publish writes them unconditionally), so without the blend there is nothing to draw with.
     if akita && !ten {
         log.s(b"display: akita: the pipe is not in the 10 bpc blend; the 8-bit path cannot draw the shell\n");
         log.flush();
@@ -11044,7 +10417,7 @@ fn server(grants: u64) -> ! {
                     }
                     // Any other frame while a flight was up ends it: every phase owes the whole screen.
                     let mut flight_ended = false;
-                    if pre == 0 && clip_k.is_none() && fly_alpha.is_none() && unsafe { (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() } {
+                    if pre == 0 && clip_k.is_none() && fly_alpha.is_none() && unsafe { (*(&raw const FLIGHT)).is_some() } {
                         flight_end(width, height, &mut log);
                         flight_ended = true;
                     }
@@ -11071,12 +10444,12 @@ fn server(grants: u64) -> ! {
                     // The canvas a ring the GPU reads at an offset (`CANVAS_OFF`, GPU-COMPOSE.md 6.15): a pan moves the offset and draws only its strips, pucks and all (their boxes between frames go thru the ring too); else a pan shifts the canvas's pixels and is taken only with no puck on the plane (a puck's square changes under the shift).
                     let ring_pan = unsafe { DECK_BLOCK != 0 } && gpu::serving();
                     // Not while the GPU composes the circles (sized.rs): a shifted frame moves every circle by whole pixels, the canvas's, and the circles are placed finer than that now and none of them is in the canvas; such a frame is drawn whole, its scene some hundreds of microseconds.
-                    let plain = !sized::glows_on() && clip_k.is_none() && pre == 0 && unsafe { CLEAR_PENDING && { CUR_DMG }.is_empty() && (*(&raw const REGION_REQ)).is_none() && !REGION_ON && (*(&raw const FLIGHT_FRAME)).is_none() } && m.get(13).copied().unwrap_or(0) & 1 == 1 && (ring_pan || unsafe { (&*(&raw const SCENE))[..SCENE_N].iter().all(|c| !puck::is_puck(c.icon)) });
+                    let plain = !sized::glows_on() && clip_k.is_none() && pre == 0 && unsafe { CLEAR_PENDING && { CUR_DMG }.is_empty() && (*(&raw const REGION_REQ)).is_none() && !REGION_ON } && m.get(13).copied().unwrap_or(0) & 1 == 1 && (ring_pan || unsafe { (&*(&raw const SCENE))[..SCENE_N].iter().all(|c| !puck::is_puck(c.icon)) });
                     let moving = m.get(13).copied().unwrap_or(0) & 2 != 0;
                     // Measuring (2026-12-05): why a moving frame is not a pan, said with the moving frames' line.
                     if moving && clip_k.is_none() && pre == 0 {
                         let why = unsafe {
-                            if !CLEAR_PENDING { 1 } else if !{ CUR_DMG }.is_empty() { 2 } else if (*(&raw const REGION_REQ)).is_some() || REGION_ON || (*(&raw const FLIGHT_FRAME)).is_some() { 3 } else if m.get(13).copied().unwrap_or(0) & 1 == 0 { 4 } else if !plain { 0 } else {
+                            if !CLEAR_PENDING { 1 } else if !{ CUR_DMG }.is_empty() { 2 } else if (*(&raw const REGION_REQ)).is_some() || REGION_ON { 3 } else if m.get(13).copied().unwrap_or(0) & 1 == 0 { 4 } else if !plain { 0 } else {
                                 match *(&raw const PAN) {
                                     None => 5,
                                     Some((a, at, ag, _)) => if at != theme_now || ag != SCENE_GEN { 6 } else if a[9..13] != cam_key[9..13] || a[14..18] != cam_key[14..18] { 7 } else { 8 },
@@ -11192,7 +10565,7 @@ fn server(grants: u64) -> ! {
                         unsafe {
                             draw::clear(pixels, width, if clip_k.is_some() { draw::CLIP.clip(width, height) } else { PREV_DMG.clip(width, height) });
                             CUR_DMG = draw::Rect::EMPTY;
-                            CLEAR_US = ferros_sys::us_since(t_c);
+                            CLEAR_US = crate::us_since(t_c);
                         }
                     }
                     // The open circle as an app's region (a region op before this one, COMPOSITOR.md): the front layer brought up to this frame, and the clean window made if it is not current; while it is, no scene is drawn and only what the front changed is published. A full frame without a region op ends the region.
@@ -11240,7 +10613,7 @@ fn server(grants: u64) -> ! {
                             if ring {
                                 front_dmg = front_dmg.union(ring_frame(width, height));
                             }
-                            front_us = ferros_sys::us_since(t_front);
+                            front_us = crate::us_since(t_front);
                         },
                         (Some(q), None) => {
                             // No room for a front layer: the page went into the canvas (op 18 cleared it first), the ground under it now, the scene under both as ever.
@@ -11400,7 +10773,7 @@ fn server(grants: u64) -> ! {
                         // Measuring (2026-11-20): each circle's time in this loop by what it was (`SCENE_PART`), the last one's added as the next starts.
                         let (mut t_part, mut part) = (now(), 3usize);
                         for i in 0..draw_n {
-                            unsafe { SCENE_PART[part] += ferros_sys::us_since(t_part) };
+                            unsafe { SCENE_PART[part] += crate::us_since(t_part) };
                             (t_part, part) = (now(), 3);
                             let cir = unsafe { SCENE[i] };
                             // World to screen, Q8 pixels: offset, turn, zoom, centre.
@@ -11507,10 +10880,10 @@ fn server(grants: u64) -> ! {
                                     }
     
                                 });
-                                unsafe { SCENE_US[0] += ferros_sys::us_since(t_i) };
+                                unsafe { SCENE_US[0] += crate::us_since(t_i) };
                                 let t_b = now();
                                 scene_push(Item::Blit(spr.as_ptr() as usize, ext.as_ptr() as usize, d, (sx >> 8) - d as i64 / 2, (sy >> 8) - d as i64 / 2), pixels, width, height);
-                                unsafe { SCENE_US[1] += ferros_sys::us_since(t_b) };
+                                unsafe { SCENE_US[1] += crate::us_since(t_b) };
                             } else {
                                 // Drawn straight: its body on the list.
                                 if loading {
@@ -11523,17 +10896,17 @@ fn server(grants: u64) -> ! {
                                     scene_push(Item::Icon(sx, sy, ri, tc, ts, mp as *const draw::Mips as usize, lit), pixels, width, height);
                                 }
                                 let t_d = now();
-                                unsafe { SCENE_US[0] += ferros_sys::us_since(t_i) };
+                                unsafe { SCENE_US[0] += crate::us_since(t_i) };
                                 if mp.is_none() && cir.icon != ICON_FERROS && !loading {
                                     scene_push(Item::Disc(sx, sy, ri, fill, moving), pixels, width, height);
                                 }
                                 r = draw::Rect::EMPTY;
-                                unsafe { SCENE_US[1] += ferros_sys::us_since(t_d) };
+                                unsafe { SCENE_US[1] += crate::us_since(t_d) };
                             }
                             let whole = draw::Rect { x0: ((sx - sr) >> 8) as i32 - 3, y0: ((sy - sr) >> 8) as i32 - 3, x1: ((sx + sr) >> 8) as i32 + 4, y1: ((sy + sr) >> 8) as i32 + 4 }.clip(width, height);
                             unsafe { CUR_DMG = CUR_DMG.union(whole).union(r) };
                         }
-                        unsafe { SCENE_PART[part] += ferros_sys::us_since(t_part) };
+                        unsafe { SCENE_PART[part] += crate::us_since(t_part) };
                         let t_g = now();
                         // The glows the GPU composes (sized.rs `glow`) are not drawn into the canvas; their boxes are owed all the same.
                         let glows_gpu = pre != 2 && sized::glows_on();
@@ -11573,14 +10946,14 @@ fn server(grants: u64) -> ! {
                         }
                         // The list drawn by rows across the cores.
                         scene_split(pixels, width, height);
-                        unsafe { SCENE_US[2] = ferros_sys::us_since(t_g) };
+                        unsafe { SCENE_US[2] = crate::us_since(t_g) };
                     }
                     if shift.is_some() {
                         unsafe {
                             draw::CLIP = draw::Rect { x0: 0, y0: 0, x1: i32::MAX, y1: i32::MAX };
                             // Everything moved: the whole screen is this frame's, and the canvas may hold something anywhere.
                             CUR_DMG = draw::Rect::full(width, height);
-                            let us = ferros_sys::us_since(t_pan);
+                            let us = crate::us_since(t_pan);
                             PAN_US[0] += 1;
                             PAN_US[1] += us;
                             PAN_US[2] = PAN_US[2].max(us);
@@ -11610,7 +10983,7 @@ fn server(grants: u64) -> ! {
                     } else {
                         pixels
                     };
-                    unsafe { PHASE_US[0] = ferros_sys::us_since(t_phase) };
+                    unsafe { PHASE_US[0] = crate::us_since(t_phase) };
                     t_phase = now();
                     unsafe { PHASE_US[1] = 0 };
                     // What changed on screen: what the last frame drew and what this one drew.
@@ -11620,7 +10993,7 @@ fn server(grants: u64) -> ! {
                             let t_pub = now();
                             let c = draw::CLIP.clip(width, height);
                             publish10x4(pixels, width, height, &tabs, 1 << k, c, None);
-                            BOX_LAST = [PHASE_US[0], SCENE_US[2], ferros_sys::us_since(t_pub), CLEAR_US, ((c.x1 - c.x0).max(0) * (c.y1 - c.y0).max(0)) as u64];
+                            BOX_LAST = [PHASE_US[0], SCENE_US[2], crate::us_since(t_pub), CLEAR_US, ((c.x1 - c.x0).max(0) * (c.y1 - c.y0).max(0)) as u64];
                             for q in 0..4 {
                                 BOX_PARTS[q] += SCENE_PART[q];
                             }
@@ -11638,7 +11011,7 @@ fn server(grants: u64) -> ! {
                         front_dmg
                     } else if remade {
                         log.s(b"display: region: clean window made in ");
-                        log.dec(ferros_sys::us_since(t_frame) / 1000);
+                        log.dec(crate::us_since(t_frame) / 1000);
                         log.s(b" ms\n");
                         log.flush();
                         unsafe {
@@ -11674,11 +11047,11 @@ fn server(grants: u64) -> ! {
                     // The finished frame out. Temporal: into the next phase, armed without waiting for it to go out (only for the previous frame to have started); the layer flips to it at the next TE.
                     if ten && unsafe { TEMPORAL } {
                         pipe.settle(&mut armed, true);
-                        unsafe { PHASE_US[3] = ferros_sys::us_since(t_phase) };
+                        unsafe { PHASE_US[3] = crate::us_since(t_phase) };
                         t_phase = now();
                         publish_next(pixels, width, height, &tabs, changed);
                         ferros_sys::dma_barrier();
-                        unsafe { PHASE_US[2] = ferros_sys::us_since(t_phase) };
+                        unsafe { PHASE_US[2] = crate::us_since(t_phase) };
                         pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                         armed = Some(pipe.arm(win));
                         frames += 1;
@@ -11696,7 +11069,7 @@ fn server(grants: u64) -> ! {
                         // Measuring frames drawn while something moves (the camera op's flag): every 64, the scene's draw (or the pan's shift and strips), the publish and the worst whole frame.
                         if moving {
                             unsafe {
-                                let whole = ferros_sys::us_since(t_pan);
+                                let whole = crate::us_since(t_pan);
                                 if MOVE_US[0] == 0 {
                                     MOVE_T0 = t_pan;
                                 }
@@ -11739,7 +11112,7 @@ fn server(grants: u64) -> ! {
                                         log.s(b" us");
                                     }
                                     log.s(b"; the 64 took ");
-                                    log.dec(ferros_sys::us_since(MOVE_T0) / 1000);
+                                    log.dec(crate::us_since(MOVE_T0) / 1000);
                                     log.s(b" ms");
                                     MOVE_WHOLE = [0; 3];
                                     log.s(b"\n");
@@ -11751,7 +11124,7 @@ fn server(grants: u64) -> ! {
                         // Measuring the region's frames (COMPOSITOR.md): every 128 of them, the average front layer's draw, wait for the last frame and publish, the worst whole frame, and the pixels damaged a frame.
                         if skip_scene {
                             unsafe {
-                                let whole = ferros_sys::us_since(t_frame);
+                                let whole = crate::us_since(t_frame);
                                 REGION_US[0] += 1;
                                 REGION_US[1] += front_us;
                                 REGION_US[2] += PHASE_US[3];
@@ -11780,11 +11153,11 @@ fn server(grants: u64) -> ! {
                     } else {
                         if ten { publish10(pixels, screen, width, &tabs) } else { publish(pixels, screen) }
                         ferros_sys::dma_barrier();
-                        unsafe { PHASE_US[2] = ferros_sys::us_since(t_phase) };
+                        unsafe { PHASE_US[2] = crate::us_since(t_phase) };
                         t_phase = now();
                         pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                         let (moved, _) = pipe.present(win);
-                        unsafe { PHASE_US[3] = ferros_sys::us_since(t_phase) };
+                        unsafe { PHASE_US[3] = crate::us_since(t_phase) };
                         frames += 1;
                         FRAMES.store(frames, Ordering::Relaxed);
                         out[1] = moved as u8;
@@ -11794,7 +11167,6 @@ fn server(grants: u64) -> ! {
                 // 45 `flight [way u8: 1 opening, 0 closing][the plane's camera op, 18 bytes][the page's camera op, 18 bytes]`, then the ops that make the page where it is not up (COMPOSITOR.md "The flight, prerendered"): this header decides whether they run (`FLIGHT_PRE` 1: the page's text into its layer and its ground, by the region's path, nothing published), and the batch runner runs them after it. The flight's frames (op 46) are then deck frames with the page as a circle in front (`FLY`), composed on the GPU. Status 3: no flight here (an app in front, no page layer, the GPU not composing the deck's circles, or the page not on the glass to close from); the map draws each frame whole.
                 // Form 2 (`[2]`, a flight between two views of the deck) is always status 3: it was flown from two pictures sampled on the CPU, and the deck's frames are the GPU's, each circle from its own buffer (owner, 2026-12-13); the map draws those frames whole, which is what they now are.
                 Some(45) if m.len() >= 38 => {
-                    let t45 = now();
                     let mut page = [0u8; 18];
                     page.copy_from_slice(&m[20..38]);
                     let theme = ferros_sys::theme::index() as u8;
@@ -11821,7 +11193,6 @@ fn server(grants: u64) -> ! {
                     } else {
                         out[0] = 3;
                     }
-                    unsafe { FLIGHT_US[3] += ferros_sys::us_since(t45) };
                 }
                 // 46 with no flight's frame to draw: a flight's frame is taken at the handler's top and drawn as a camera op (`FLY`); what reaches here is the form between two views of the deck (byte 21 of 2), which no flight is flown in any more.
                 Some(46) if m.len() >= 21 => out[0] = 3,
@@ -12022,11 +11393,11 @@ fn server(grants: u64) -> ! {
                                     OP22_US[0] = t_chrome - t22;
                                 }
                                 // A window in front while a flight's images are up (a kist's launch flight, COMPOSITOR.md "The flight on the plane"): the window wins at once, landed or not, and the flight ends here, said with its frames, so the console marks the window's arrival.
-                                if (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() {
+                                if (*(&raw const FLIGHT)).is_some() {
                                     log.s(b"display: a window came to the front: the flight under it ends");
                                     if (*(&raw const FLIGHT)).is_some_and(|f| f.land.is_some()) {
                                         log.s(b", A#");
-                                        log.dec(ferros_sys::us_since(FLIGHT_T0) / 1000);
+                                        log.dec(crate::us_since(FLIGHT_T0) / 1000);
                                         log.s(b" ms after it was taken (op 45)");
                                     }
                                     log.s(b"\n");
@@ -12082,8 +11453,8 @@ fn server(grants: u64) -> ! {
                                     ws.2 += 1;
                                 }
                                 SHOW_US[0] += 1;
-                                SHOW_US[1] += ferros_sys::us_since(t_pub) - ferros_sys::us_since(t_wait);
-                                SHOW_US[2] += ferros_sys::us_since(t_wait);
+                                SHOW_US[1] += crate::us_since(t_pub) - crate::us_since(t_wait);
+                                SHOW_US[2] += crate::us_since(t_wait);
                             }
                             show_parts(&mut log, t_pub, t_wait);
                             unsafe {
@@ -12479,8 +11850,6 @@ fn server(grants: u64) -> ! {
                     if let Some(f) = unsafe { (*(&raw mut FLIGHT)).as_mut() } {
                         f.plane = None;
                     }
-                    let flight = unsafe { *(&raw const FLIGHT_FRAME) };
-                    let wall_at = unsafe { if WALL_ON { WALL_BUF } else { 0 } };
                     // `[30, 1]`: the glass's mask alone (owner, 2026-11-10, the website's screens: "pull that screen mask for the edges/cam, de premultiply it, apply alpha"): every pixel through `glass_front` with nothing in front but the mask and only white behind it, so with the release look's black mask each pixel's working value is white times the share of the glass that shows there (the edge's and the camera hole's antialiasing exact, as the panel gets them). Whatever is on the screen, an app included.
                     let mask = m.get(1) == Some(&1);
                     // `[30, 2]`: the frame as composed, baked (the panel's codes before the dither, bake.rs), not unbaked: what the glass gets, for comparing looks (COMPOSITOR.md "Baked"). Otherwise the capture is unbaked into working values (`Bake::unbake`), the format tools/screencap reads.
@@ -12495,11 +11864,11 @@ fn server(grants: u64) -> ! {
                         }
                     };
                     let text: alloc::string::String = match unsafe { APP }.is_some() && !mask {
-                        // The deck: each row as `publish_band` composes it for the glass (the edge, then the console, then the canvas), in working values, into the free surface.
+                        // The deck: each row as the glass gets it (the edge, then the console, then the canvas), in working values, into the free surface.
                         false => {
                             let s = plane_image(width, height);
                             // The scene as the GPU composes it for the glass, every circle it samples from a buffer among it (the pucks' squares, sized.rs: none of those is in the canvas), by the deck's own kernel into the capture, a band of rows a job (`scene_capture`). Without it (no GPU side, a flight's frame, the mask alone) the rows are made from the canvas below, as they were.
-                            let from_gpu = !mask && flight.is_none() && scene_capture(pixels, width, height, s);
+                            let from_gpu = !mask && scene_capture(pixels, width, height, s);
                             let rows = unsafe { core::slice::from_raw_parts(GLASS_ROWS as *const GlassRow, height + 1) };
                             for y in 0..height {
                                 let g = &rows[y];
@@ -12514,30 +11883,6 @@ fn server(grants: u64) -> ! {
                                     continue;
                                 }
                                 let ((cl, cr), bw) = bar_line(y, width, height);
-                                // A flight frame: sampled as the publish samples it, at half resolution from the pair's top row, the wallpaper in it (alone at full resolution where neither image has anything).
-                                if let Some(f) = flight {
-                                    let yt = y & !1;
-                                    let (ps, ls) = (flight_span(&f.page, yt, width, height), flight_span(&f.plane, yt, width, height));
-                                    for x in (0..width & !15).step_by(16) {
-                                        let mut fl = [0u64; 8];
-                                        let any = unsafe { flight_half(&f, &ps, &ls, pixels.as_ptr(), x, yt, width, wall_at, &mut fl) };
-                                        for j in 0..16 {
-                                            let c = if x + j >= cl && x + j < cr { bw[x + j] } else { CLEAR };
-                                            let p = if any != 0 { fl[j / 2] } else if wall_at != 0 { unsafe { *(wall_at as *const u64).add(y * width + x + j) } } else { 0 };
-                                            s[y * width + x + j] = glass_front(x + j, g, edge_px, c, p & ((1 << 48) - 1));
-                                        }
-                                    }
-                                    // The row's tail past the whole blocks, as the publish takes it (`flight_tail`).
-                                    let xt = width & !15;
-                                    if xt < width {
-                                        let t = unsafe { flight_tail(&f, pixels.as_ptr(), width, height, wall_at, y) };
-                                        for x in xt..width {
-                                            let c = if x >= cl && x < cr { bw[x] } else { CLEAR };
-                                            s[y * width + x] = glass_front(x, g, edge_px, c, t[x - xt] & ((1 << 48) - 1));
-                                        }
-                                    }
-                                    continue;
-                                }
                                 if from_gpu {
                                     // The scene is in the capture already: the bars and the glass's edge over it, as the deck's kernel's front does.
                                     for x in 0..width {
@@ -12548,7 +11893,7 @@ fn server(grants: u64) -> ! {
                                 }
                                 for x in 0..width {
                                     let c = if x >= cl && x < cr { bw[x] } else { CLEAR };
-                                    // The canvas with the wallpaper under it, as publish_band puts it.
+                                    // The canvas with the wallpaper under it, as the deck's compose puts it.
                                     // A scrolled page's ring in front of the canvas on its rows, read at the scroll (`ring_frame`), as the deck's kernel reads it.
                                     let mut under_px = pixels[y * width + x];
                                     if let (true, Some((y0, y1, sc))) = unsafe { (REGION_ON, PAGE_RING) } {
@@ -12814,7 +12159,7 @@ fn server(grants: u64) -> ! {
             }
             (Some((t0, f0)), false) => {
                 drag_measure = None;
-                let us = ferros_sys::us_since(t0);
+                let us = crate::us_since(t0);
                 let n = FRAMES.load(Ordering::Relaxed) - f0;
                 let (nb, bus) = unsafe { (DRAG_BOX[0], DRAG_BOX[1]) };
                 // WHY the tests: a drag with no time or no boxes has no rate or average to say (and would divide by zero).
@@ -12839,7 +12184,7 @@ fn server(grants: u64) -> ! {
             }
             (Some((t0, f0)), false) => {
                 scale_measure = None;
-                let us = ferros_sys::us_since(t0);
+                let us = crate::us_since(t0);
                 let n = FRAMES.load(Ordering::Relaxed) - f0;
                 let [answers, sum, most, shrunk, grown] = puck::scale_stats();
                 // WHY the test: a scaling that ended with no square taken (its circles went back to their squares' sizes) has no average.
@@ -12849,7 +12194,7 @@ fn server(grants: u64) -> ! {
             _ => {}
         }
         // A flight's images up (op 45 took one, COMPOSITOR.md "The flight, prerendered"): its frames hold every phase until a frame that is not one ends it, and that frame draws every puck's newest square whole; a replay now would end the flight under the map (a whole frame) or publish into its phases what it does not show (a box), so neither runs.
-        let flying = unsafe { (*(&raw const FLIGHT)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() };
+        let flying = unsafe { (*(&raw const FLIGHT)).is_some() };
         // The last frame, or when the glows or the scene have come since and emptied it, the last plain deck frame (`LAST_DECK`), drawn with the scene and glows as they are now.
         if puck_due && !screen_off && !app_up && !flying {
             if unsafe { LAST_FRAME.1 == 0 && LAST_DECK.1 > 0 } {
@@ -12904,7 +12249,7 @@ fn server(grants: u64) -> ! {
                 }
                 if nb > 0 {
                     puck::phase_drew(k, false);
-                    let us = ferros_sys::us_since(t_box);
+                    let us = crate::us_since(t_box);
                     puck::count_us(us);
                     unsafe {
                         BOX_PASS[0] += 1;
@@ -12948,11 +12293,11 @@ fn server(grants: u64) -> ! {
                 // The idle fill republishes every phase within an eighth of a second of the last window op.
                 windows_changed(width, height);
             }
-            stage_us[0] = ferros_sys::us_since(t_pass);
+            stage_us[0] = crate::us_since(t_pass);
             // The person's wallpaper: its job started, shown and finished from here (`wall_step`); its threads do the drawing.
             let t_w = now();
             wall_step(grants, width, height);
-            stage_us[1] = ferros_sys::us_since(t_w);
+            stage_us[1] = crate::us_since(t_w);
             let t_bars = now();
             // The bars on every screen (in front of the deck and of every app), drawn by their worker, never here (COMPOSITOR.md, step 1): nudged on every pass to look at what they show; when it has drawn, their buffers swap here, at a pass's top where no publish is reading, and only the rectangles that changed go into every phase.
             let changed = if CON_READY.load(Ordering::Acquire) != 0 {
@@ -12997,7 +12342,7 @@ fn server(grants: u64) -> ! {
             // The bars changed: on the glass at the next frame, not the next 10 Hz flip (owner, 2026-11-11: "the fps is stupidly bad, especially the console second row slide up/down"; the Pro showed the slide at 10 frames a second, the phases holding each step until a flip sent one). The panel is in command mode: a frame reaches the glass only when one is armed. Every phase holds the change (published into all four above), so the phase on the layer is armed again as it is, as a camera op's frame is, waiting only for the last armed one to have started. A slide's next step comes from the map once this frame has started (its count of shown frames, op 24), so the slide runs at the rate frames are shown.
             // Armed at the pass's end (`bars_present`), where the flip arms.
             bars_present = !changed[0].is_empty() || !changed[1].is_empty();
-            stage_us[2] = ferros_sys::us_since(t_bars);
+            stage_us[2] = crate::us_since(t_bars);
             if let Some((_, us)) = bars_step.as_mut() {
                 *us = stage_us[2];
             }
@@ -13092,10 +12437,8 @@ fn server(grants: u64) -> ! {
                 // A flight between two scenes (op 45's form 2): its header takes the canvas as where it starts, and the image it lands on is the scene at its landing camera, drawn into `PLANE` by that camera op (`FLIGHT_PRE` 2); nothing after the header runs.
                 let mut len = handle(&m[..38], &mut out);
                 if out[0] == 0 && unsafe { FLIGHT_PRE } == 2 {
-                    let t_pre = now();
                     let mut o = [0u8; 16];
                     len = handle(&m[20..38], &mut o);
-                    unsafe { FLIGHT_US[3] += ferros_sys::us_since(t_pre) };
                 }
                 unsafe { FLIGHT_PRE = 0 };
                 len
@@ -13108,7 +12451,6 @@ fn server(grants: u64) -> ! {
                 let theme = ferros_sys::theme::index() as u8;
                 let stale = unsafe { (*(&raw const FLIGHT)).and_then(|f| f.land.filter(|_| f.plane.is_none() || f.scene != SCENE_GEN || f.theme != theme)) };
                 if let Some(to) = stale {
-                    let t_pre = now();
                     unsafe {
                         if let Some(f) = (*(&raw mut FLIGHT)).as_mut() {
                             (f.plane, f.scene, f.theme) = (Some(to), SCENE_GEN, theme);
@@ -13117,10 +12459,7 @@ fn server(grants: u64) -> ! {
                     }
                     let mut o = [0u8; 16];
                     handle(&to, &mut o);
-                    unsafe {
-                        FLIGHT_PRE = 0;
-                        FLIGHT_US[3] += ferros_sys::us_since(t_pre);
-                    }
+                    unsafe { FLIGHT_PRE = 0 };
                 }
                 let len = handle(m, &mut out);
                 // Still no images (the flight ended under it: a brightness change's replay, an app in front, the canvas written): the frame drawn whole from its camera op, as the map would have drawn it, so the glass never stands still under a flight the display let go.
@@ -13143,7 +12482,6 @@ fn server(grants: u64) -> ! {
                 // A flight's start (op 45): its header decides what the ops after it make, and they run as a batch's do; refused, they do not run.
                 let mut len = handle(&m[..m.len().min(38)], &mut out);
                 if out[0] == 0 {
-                    let t_pre = now();
                     let mut at = 38usize;
                     while at + 2 <= m.len() {
                         let l = u16::from_le_bytes([m[at], m[at + 1]]) as usize;
@@ -13155,7 +12493,6 @@ fn server(grants: u64) -> ! {
                         len = handle(&m[at + 2..at + 2 + l], &mut o);
                         at += 2 + l;
                     }
-                    unsafe { FLIGHT_US[3] += ferros_sys::us_since(t_pre) };
                 }
                 unsafe { FLIGHT_PRE = 0 };
                 len
@@ -13171,7 +12508,7 @@ fn server(grants: u64) -> ! {
                     let t_op = now();
                     len = handle(&m[at + 2..at + 2 + l], &mut out);
                     let op = m.get(at + 2).copied().unwrap_or(0) as usize;
-                    op_us[op.min(31)] += ferros_sys::us_since(t_op);
+                    op_us[op.min(31)] += crate::us_since(t_op);
                     if fail == 0 {
                         fail = out[0];
                     }
@@ -13199,7 +12536,7 @@ fn server(grants: u64) -> ! {
                 dsi_unlock();
             }
             // How long a call took, by its first op (a batch by its last), logged when slow and at most every two seconds: the frame budget is the thing to watch.
-            let took = ferros_sys::us_since(t_call);
+            let took = crate::us_since(t_call);
             if took > 8_000 && now().wrapping_sub(last_slow_log) > 2 * freq() {
                 last_slow_log = now();
                 tlog.s(b"display: call op ");
@@ -13282,7 +12619,7 @@ fn server(grants: u64) -> ! {
                 ferros_sys::wake(&RING_DONE[slot], 1);
             }
             last_reply = now();
-            calls_us += ferros_sys::us_since(t_call);
+            calls_us += crate::us_since(t_call);
         }
 
         let t = now();
@@ -13527,7 +12864,7 @@ fn server(grants: u64) -> ! {
                 let t_p = now();
                 // The deck's next phase now; with an app in front the idle fill brings the phases round (as a change of the channels, `DEV_GEN`).
                 publish_next(pixels, width, height, &tabs, draw::Rect::full(width, height));
-                pub_us = ferros_sys::us_since(t_p);
+                pub_us = crate::us_since(t_p);
                 ferros_sys::dma_barrier();
                 pipe.program_layer(win, layer_fb(fb), width as u32, height as u32);
                 armed = Some(pipe.arm(win));
@@ -13565,7 +12902,7 @@ fn server(grants: u64) -> ! {
                 }
                 log.flush();
             }
-            if said_now || ferros_sys::us_since(pst.fit_said) >= 1 << 20 {
+            if said_now || crate::us_since(pst.fit_said) >= 1 << 20 {
                 pst.fit_said = now();
                 fit_line(&mut log, t.fit);
             }
@@ -13714,7 +13051,7 @@ fn server(grants: u64) -> ! {
                         unsafe { PHASE_DIRTY[kk] = draw::Rect::EMPTY };
                     }
                 }
-                let (settle_us, pub_us) = ((t_step - t_settle) * 1_000_000 / freq(), ferros_sys::us_since(t_step));
+                let (settle_us, pub_us) = ((t_step - t_settle) * 1_000_000 / freq(), crate::us_since(t_step));
                 if took {
                     unsafe {
                         CUR_PHASE = kk;
@@ -13774,13 +13111,13 @@ fn server(grants: u64) -> ! {
                 }
             }
         }
-        let idle_us = ferros_sys::us_since(t_idle);
+        let idle_us = crate::us_since(t_idle);
         // The notice that the GPU did not start (owner, 2026-12-10: "it'd be nice to print something and tell the user rather than just black if the GPU is not online after they attest").
         // Up when all of these hold: the last deck frame asked was refused and the GPU has never taken one for this display's life, for a cause that is not the setup still under way (`gpu::untaken`); the layer is off the kernel's boot ring (`PHASE_HOLDS`: a window's frame, the attest screen's, was shown; before that the ring stays, owner: "GPU doesn't come up, sticks on boot circle"); and nothing else owns the glass (no window, no flight's frame, no degauss, no development drawing), the panel lit.
         // Drawn once, and again only for another cause or after something else wrote the phases: no timer and no redraw, this is asked at each pass that something else started.
         // As a degauss step goes out: one whole frame into the next phase in turn, which becomes the current one, armed. Every phase owes the whole screen (that phase holds the notice, not the deck, and the rest owed it already), so no flip moves off it, the idle fill keeps asking the GPU for the deck, and the first deck frame the GPU takes replaces it whole (`publish_next`, then the fill for the other phases).
         let mut notice_armed = false;
-        let glass_taken = unsafe { (*(&raw const APP)).is_some() || (*(&raw const FLIGHT_FRAME)).is_some() } || degauss.is_some() || RAW_HOLD.load(Ordering::Acquire) == 1;
+        let glass_taken = unsafe { (*(&raw const APP)).is_some() } || degauss.is_some() || RAW_HOLD.load(Ordering::Acquire) == 1;
         if glass_taken {
             notice = None;
         } else if ten && unsafe { TEMPORAL && PHASE_HOLDS } && !screen_off {
@@ -13850,8 +13187,8 @@ fn server(grants: u64) -> ! {
         }
         bars_present = false;
         bars_step = None;
-        let flip_us = ferros_sys::us_since(t_flip);
-        let pass_us = ferros_sys::us_since(t_pass);
+        let flip_us = crate::us_since(t_flip);
+        let pass_us = crate::us_since(t_pass);
         if pass_us > 30_000 {
             tlog.s(b"display: long pass ");
             tlog.dec(pass_us / 1000);

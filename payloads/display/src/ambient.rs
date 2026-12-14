@@ -405,10 +405,10 @@ pub extern "C" fn thread(grants: u64) -> ! {
             MOVED.fetch_add(1, Ordering::Relaxed);
             crate::ring_bell();
         }
-        let made_us = ferros_sys::us_since(t0);
+        let made_us = crate::us_since(t0);
         // The read's age at this line and the read before it: a change of the room this read shows began inside the second span, and went to the present the first span after its read.
-        let read_us = ferros_sys::us_since(chip.at);
-        let before_us = if read_before == 0 { 0 } else { ferros_sys::us_since(read_before) - read_us };
+        let read_us = crate::us_since(chip.at);
+        let before_us = if read_before == 0 { 0 } else { crate::us_since(read_before) - read_us };
         read_before = chip.at;
         // The integrations clear's level stands on, for the lines.
         let behind = 1. / (took.thin[0] + 1. / (1u32 << 24) as f32);
