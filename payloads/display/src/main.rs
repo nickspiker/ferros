@@ -18,12 +18,12 @@
 //! - 9 `dcs [bytes…]`: one raw DCS write (dev). 10 `read [reg u8][len u8]` → the bytes (dev).
 //! - 11 `testcard`: the highlight shoulder on the glass (DISPLAY-CALIB.md, DISPLAY-DESIGN.md §6): a log ramp of scene light from −6 to +3.3 stops; the top half through the max-brightness curve (encoded gamma2tanh value as the gamma-2 signal: white at 57 % of peak, highlights rolled by tanh), the bottom half linear with a hard clip at the same white; ticks at 1×, 2×, 4×, 8× white; everything through the panel's measured 2.185. Replaces the frame; `begin` takes it back.
 //! - 12 `scene clear`: empty the map's retained scene (SHELL.md: the device is a map of your life).
-//! - 13 `scene add [count u8][count x circle]`: append circles, each 30 bytes — `x i32`, `y i32` (world units), `r u16`, `ring u8` (0 none, 1 thin, 2 heavy — importance), `lit u8` (1 = changed since last seen, the only colour on the map), `icon u8` (n = the n-th icon in the embedded bundle, 7 the ferros mark the display draws itself, 0 = none), `len u8`, `label [16]`. Since 2026-12-11 no circle shows a name (every kist and puck has an icon; a circle with none is slate grey): a circle's name bytes (13 to 29) are not read.
+//! - 13 `scene add [count u8][count x circle]`: append circles, each 30 bytes — `x i32`, `y i32` (world units), `r u16`, `ring u8` (0 none, 1 thin, 2 heavy — importance), `lit u8` (1 = changed since last seen, the only colour on the map), `icon u8` (n = the n-th icon in the embedded bundle, 7 the ferros mark the display draws itself, 0 = none), `len u8`, `label [16]`. Since 2026-12-11 no circle shows a name (every kist and puck has an icon; a circle with none is slate grey): the bytes that held it are not read, but for 13 and 14, since 2026-12-14 the place's 256ths of a world unit (`fx u8`, `fy u8`; 0 from a map before then).
 //! - 14 `camera [cx i32][cy i32][zoom u32, 16.16]`, the centre in world units ×256 (24.8, so a pan at high zoom moves by a pixel, not a world unit): draw the scene through the camera and present. Reply byte 1 = whether DECON advanced.
 //!   Optional flag byte 13, bit 0: keep the frame's overlay (see 15). Optional bytes 14-17: the turn, `[cos i16][sin i16]` in Q14 (world to screen is that rotation, then the zoom); absent = upright.
 //! - 15 `batch [len u16][op…]…`: several ops in one call, in order — a frame with an overlay is `begin`, its text and rects and discs, then `camera` with the keep flag, which draws the scene under them and presents. One call per frame rather than one per op: each call is a round trip through the scheduler. While the GPU composes the pucks' circles, a plain frame's page ops before its camera op are a layer of their own in front of those circles too (`over_frame`, docs/PUCK-LAYERS.md "The deck's overlay": the map's drop targets), no longer part of the canvas. The reply is the last op's, its status the first failure's.
 //! - 16 `disc [x i16][y i16][r u16][colour]`: a filled circle in panel pixels (the shell's shapes are circles; a ring is a smaller disc of the ground colour sent first, since what is sent first is on top).
-//! - 17 `scene move [index u8][x i32][y i32][r u16]` (optionally `[cos i16][sin i16]`, the circle's own turn in Q14): one circle of the scene moved, resized and turned in place (the owner arranging by hand).
+//! - 17 `scene move [index u8][x i32][y i32][r u16]` (optionally `[cos i16][sin i16]`, the circle's own turn in Q14, and after it `[fx u8][fy u8]`, the place's 256ths of a world unit): one circle of the scene moved, resized and turned in place (the owner arranging by hand).
 //! - 57 `scene state [count u8][count x (index u8, glow u8, count u16)]`: circles' states as the colour of their glow (ferros_glow; owner, 2026-11-11: "black-none, running, 500nm, stopped, 600 and for you 400"): `glow` 0 none (the theme's glow by `ring`), 1 not running (no light: a ring of darkness, half of what is behind at the rim), 2 running, 3 stopped, 4 for you (`count` things waiting widen its reach), 5 system (the settings circle, 703 nm, VSF red; owner, 2026-11-11: "For the ferros settings specifically, I think 703nm"). The map sends its kist circles' states and the settings circle's on every scene and at every change of a kist's state. Cleared with the scene (op 12); kept by `scene move`.
 //! - 18 `region [cx i16][cy i16][r u16][ground]`: in place of `begin`, the open circle, landed, as an app's region (COMPOSITOR.md): the page's ops up to the camera op are its front layer, drawn only where they changed; the camera op makes the clean window (the ground, the scene under it) once and then draws no scene. A camera op with no region op before it ends the region.
 //! - 19 `text turned [cx i16][cy i16][px u16][colour][alpha u8][cos i16][sin i16][utf8…]`: text centred on (cx, cy), turned about it (Q14, positive sin clockwise), at opacity alpha (255 opaque): the settings' titles riding the circle.
@@ -1083,6 +1083,9 @@ static FONT: &[u8] = include_bytes!("../../../assets/fonts/Oxanium-Regular+glyph
 struct Circle {
     x: i32,
     y: i32,
+    /// The place's part of a world unit, 256ths (ops 13 and 17): a circle on its way is shown where it is, not on the whole unit under it.
+    fx: u8,
+    fy: u8,
     r: u16,
     ring: u8,
     lit: u8,
@@ -1096,7 +1099,7 @@ struct Circle {
     /// Its loading pie (op 87, ferros_glow::pie): the three stages' shares, `Shares::DONE` while it is ready (all three whole is the icon itself); all three 0 is the not-loaded look with no pie (ferros_glow::look).
     pie: ferros_glow::pie::Shares,
 }
-const NO_CIRCLE: Circle = Circle { x: 0, y: 0, r: 0, ring: 0, lit: 0, icon: 0, c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
+const NO_CIRCLE: Circle = Circle { x: 0, y: 0, fx: 0, fy: 0, r: 0, ring: 0, lit: 0, icon: 0, c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
 
 /// A circle's glow, as (colour, peak, reach divisor, multiply Q16): its state's (`state_glow`), else the theme's by its ring (the lit colour for a lit circle), else none.
 fn circle_glow(cir: &Circle, th: &ferros_sys::theme::Theme) -> Option<(u32, u32, i64, u32)> {
@@ -10848,8 +10851,8 @@ fn server(grants: u64) -> ! {
                             break;
                         }
                         let i32le = |i: usize| i32::from_le_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
-                        // Bytes 13 to 29 were the circle's name; no circle shows one since 2026-12-11 (owner: every kist and puck has an icon, and names on the deck are gone), and they are not read.
-                        let c = Circle { x: i32le(at), y: i32le(at + 4), r: u16::from_le_bytes([m[at + 8], m[at + 9]]), ring: m[at + 10], lit: m[at + 11], icon: m[at + 12], c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
+                        // Bytes 13 and 14 are the place's 256ths of a world unit (0 from a map before 2026-12-14, whose places are whole). Bytes 15 to 29 were the rest of the circle's name; no circle shows one since 2026-12-11 (owner: every kist and puck has an icon, and names on the deck are gone), and they are not read.
+                        let c = Circle { x: i32le(at), y: i32le(at + 4), fx: m[at + 13], fy: m[at + 14], r: u16::from_le_bytes([m[at + 8], m[at + 9]]), ring: m[at + 10], lit: m[at + 11], icon: m[at + 12], c: 16384, s: 0, glow: 0, count: 0, pie: ferros_glow::pie::Shares::DONE };
                         unsafe {
                             SCENE[SCENE_N] = c;
                             SCENE_N += 1;
@@ -11295,9 +11298,9 @@ fn server(grants: u64) -> ! {
                         let plane = draw::opaque(ferros_sys::theme::current().plane & 0x00FF_FFFF);
                         for i in 0..scene_n {
                             let cir = unsafe { SCENE[i] };
-                            let (dx, dy) = (((cir.x as i64) << 8) - cx, ((cir.y as i64) << 8) - cy);
-                            let sx = place(((rc * dx - rs * dy) >> 14) * z / 65536 + wq) + ox;
-                            let sy = place(((rs * dx + rc * dy) >> 14) * z / 65536 + hq) + oy;
+                            let (dx, dy) = (((cir.x as i64) << 8 | cir.fx as i64) - cx, ((cir.y as i64) << 8 | cir.fy as i64) - cy);
+                            let sx = place((((rc * dx - rs * dy) >> 14) * z >> 16) + wq) + ox;
+                            let sy = place((((rs * dx + rc * dy) >> 14) * z >> 16) + hq) + oy;
                             let sr = cir.r as i64 * z >> 8;
                             // Drawn only as the loop draws it: at least a pixel across and on the screen.
                             if sr < 256 || sx + sr < 0 || sx - sr > (width as i64) << 8 || sy + sr < 0 || sy - sr > (height as i64) << 8 {
@@ -11398,9 +11401,10 @@ fn server(grants: u64) -> ! {
                             (t_part, part) = (now(), 3);
                             let cir = unsafe { SCENE[i] };
                             // World to screen, Q8 pixels: offset, turn, zoom, centre.
-                            let (dx, dy) = (((cir.x as i64) << 8) - cx, ((cir.y as i64) << 8) - cy);
-                            let sx = place(((rc * dx - rs * dy) >> 14) * z / 65536 + wq) + ox;
-                            let sy = place(((rs * dx + rc * dy) >> 14) * z / 65536 + hq) + oy;
+                            // Floored by the shift on both sides of the centre (until 2026-12-14 a divide, which cuts toward nought: a cell twice as wide at the centre's row and column).
+                            let (dx, dy) = (((cir.x as i64) << 8 | cir.fx as i64) - cx, ((cir.y as i64) << 8 | cir.fy as i64) - cy);
+                            let sx = place((((rc * dx - rs * dy) >> 14) * z >> 16) + wq) + ox;
+                            let sy = place((((rs * dx + rc * dy) >> 14) * z >> 16) + hq) + oy;
                             let sr = cir.r as i64 * z >> 8;
                             // Its glow (`circle_glow`): its state's (op 57), else the theme's by its ring.
                             let state = circle_glow(&cir, &th);
@@ -12420,6 +12424,8 @@ fn server(grants: u64) -> ! {
                             SCENE[i].x = i32le(2);
                             SCENE[i].y = i32le(6);
                             SCENE[i].r = u16::from_le_bytes([m[10], m[11]]);
+                            // The place's 256ths of a world unit; a move without them is on the whole unit.
+                            (SCENE[i].fx, SCENE[i].fy) = if m.len() >= 18 { (m[16], m[17]) } else { (0, 0) };
                             if m.len() >= 16 {
                                 SCENE[i].c = i16::from_le_bytes([m[12], m[13]]);
                                 SCENE[i].s = i16::from_le_bytes([m[14], m[15]]);

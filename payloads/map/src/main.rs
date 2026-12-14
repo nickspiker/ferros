@@ -493,6 +493,8 @@ struct Travel {
     size_vel: Vec<(f64, f64)>,
     /// Where they go, for the console (development builds): "packed", "back where they stood", "where they went again".
     what: &'static str,
+    /// Measuring (development builds, `step_travel`): the most and the sum of how far off its spring's place a circle was shown, as sent and as a whole world unit would have shown it, and how many places were summed.
+    trace: [f64; 5],
 }
 
 /// A circle's radius in world units: area = share x the map's total, so r = 110 x sqrt(4 x share). Integer square root, no floats.
@@ -3612,7 +3614,10 @@ impl Map {
             m[at + 10] = a.ring;
             m[at + 11] = a.lit;
             m[at + 12] = a.icon;
-            // Bytes 13 to 29 held the circle's name: no circle shows one (owner, 2026-12-11: every kist and puck has its own icon, a circle with none is slate grey, and names on the deck are gone), the display reads none of them, and they stay 0.
+            // The place's part of a world unit, 256ths (the display's op 13): a circle left between whole units (a drag's) is shown where it is.
+            m[at + 13] = self.deck.circles[i].at.x as u8;
+            m[at + 14] = self.deck.circles[i].at.y as u8;
+            // Bytes 15 to 29 held the rest of the circle's name: no circle shows one (owner, 2026-12-11: every kist and puck has its own icon, a circle with none is slate grey, and names on the deck are gone), the display reads none of them, and they stay 0.
         }
         call(self.display, &m, &mut r);
         self.send_crowd();
@@ -3887,9 +3892,12 @@ impl Map {
         if i >= SCENE_MOST {
             return;
         }
-        let mut m = [0u8; 16];
+        // The place to a 256th of a world unit (owner, 2026-12-14, of a pack's circles: "it doesn't follow a smooth line in position"): until then the whole unit alone went, about a pixel at a pack's zoom, so a travelling circle sat on a grid a pixel wide that the camera's flight slid under it.
+        let mut m = [0u8; 18];
         m[0] = 17;
         m[1] = i as u8;
+        m[16] = self.deck.circles[i].at.x as u8;
+        m[17] = self.deck.circles[i].at.y as u8;
         m[2..6].copy_from_slice(&((self.deck.circles[i].at.x >> 8) as i32).to_le_bytes());
         m[6..10].copy_from_slice(&((self.deck.circles[i].at.y >> 8) as i32).to_le_bytes());
         m[10..12].copy_from_slice(&(self.deck.circles[i].r as u16).to_le_bytes());
@@ -4150,9 +4158,10 @@ impl Map {
         let (cs, sn) = (libm::cos(p[3].0), libm::sin(p[3].0));
         let (tc, ts) = (t.c as f64, t.s as f64);
         self.cam = Cam {
-            x: t.x + libm::round(p[0].0) as i64,
-            y: t.y + libm::round(p[1].0) as i64,
-            z: libm::round(z) as i64,
+            // Floored: the centre to a 256th of a world unit, the zoom to a 65536th of a pixel a unit. The turn's two words are left rounded: floored each alone they would shorten the turn's length, which the zoom is reckoned by.
+            x: t.x + libm::floor(p[0].0) as i64,
+            y: t.y + libm::floor(p[1].0) as i64,
+            z: libm::floor(z) as i64,
             c: libm::round(tc * cs - ts * sn) as i64,
             s: libm::round(ts * cs + tc * sn) as i64,
         };
@@ -7650,7 +7659,7 @@ impl Map {
         // The radius's offset in world units and the turn's the short way round, in radians.
         let size_off = (0..n).map(|i| { let c = &self.deck.circles[i]; ((c.r - size[i].0) as f64, turn_between(size[i].1, c.turn)) }).collect();
         let size_vel = (0..n).map(|i| self.travel_size_speed(i)).collect();
-        let t = Travel { n, land, cam, to, off, vel, t: 0, glass: true, size, size_off, size_vel, what };
+        let t = Travel { n, land, cam, to, off, vel, t: 0, glass: true, size, size_off, size_vel, what, trace: [0.; 5] };
         self.travel = Some(t);
         self.settling = true;
     }
@@ -7701,8 +7710,20 @@ impl Map {
             let (x, vx) = spring(tr.off[i].0, tr.vel[i].0, tr.t);
             let (y, vy) = spring(tr.off[i].1, tr.vel[i].1, tr.t);
             let (wx, wy) = if tr.glass { self.cam.unglass(tr.to[i].0 + x, tr.to[i].1 + y) } else { (tr.land[i].0 as f64 + x, tr.land[i].1 as f64 + y) };
-            self.deck.circles[i].at.x = libm::round(wx) as i64;
-            self.deck.circles[i].at.y = libm::round(wy) as i64;
+            // Floored once, to the 256th of a world unit the place is held and sent at (owner, 2026-12-14: "I hate rounding").
+            self.deck.circles[i].at.x = libm::floor(wx) as i64;
+            self.deck.circles[i].at.y = libm::floor(wy) as i64;
+            if DEV && tr.glass {
+                // Measuring: how far off the spring's place on the glass the circle is shown, as it is sent and as the whole unit alone would have shown it, in pixels: the most over every circle and frame, and the sum for the mean.
+                let off = |ax: i64, ay: i64| {
+                    let g = self.cam.glass(ax as f64, ay as f64);
+                    let (ex, ey) = (g.0 - (tr.to[i].0 + x), g.1 - (tr.to[i].1 + y));
+                    libm::sqrt(ex * ex + ey * ey)
+                };
+                let (a, c) = (self.deck.circles[i].at, off(self.deck.circles[i].at.x & !255, self.deck.circles[i].at.y & !255));
+                let s = off(a.x, a.y);
+                tr.trace = [tr.trace[0].max(s), tr.trace[1] + s, tr.trace[2].max(c), tr.trace[3] + c, tr.trace[4] + 1.];
+            }
             still |= [x, y, vx, vy].iter().any(|v| v.abs() * px >= 0.5);
             // The radius and the own turn, only where they travel: a pack's stand still, untouched (a turn made again from its angle could come back a Q14 unit off).
             if tr.size_off[i] != (0., 0.) || tr.size_vel[i] != (0., 0.) {
@@ -7732,6 +7753,12 @@ impl Map {
         if DEV {
             let l = alloc::format!("map: deck: the circles {} after A#{} shown frames{}\n", tr.what, tr.t, if tr.glass { "" } else { ", the last of the way in the world" });
             console(self.grants, l.as_bytes());
+            if tr.trace[4] != 0. {
+                // In 256ths of a pixel, floored.
+                let q = |v: f64| libm::floor(v * 256.) as i64;
+                let l = alloc::format!("map: deck: travel: shown off the spring's place by at most A#{} and A#{} in the mean, 256ths of a pixel, over A#{} places; cut to whole world units they would have been A#{} and A#{}\n", q(tr.trace[0]), q(tr.trace[1] / tr.trace[4]), tr.trace[4] as i64, q(tr.trace[2]), q(tr.trace[3] / tr.trace[4]));
+                console(self.grants, l.as_bytes());
+            }
         }
         false
     }
