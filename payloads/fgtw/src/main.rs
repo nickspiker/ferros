@@ -1763,10 +1763,6 @@ impl Client {
         self.request_posted = 0;
         self.registry_asked = false;
         self.verdict = V_NONE;
-        // The person key's bytes overwritten before the space state goes (docs/FACETS.md D0: RAM only, as the roots).
-        if let Some((k, _)) = self.space.person.as_mut() {
-            wipe(k);
-        }
         // A forget held for the map (op 47) is answered before its state goes: the map's requests wait on it.
         self.space_ahead_end(1);
         self.space = space::SpaceSync::new();
@@ -1775,7 +1771,7 @@ impl Client {
     /// The kernel locked the identity (its bell moved past the epoch the roots were taken at): everything held of it wiped from RAM and this service back to no identity in hand, as at start with nothing kept, the vault untouched (it is sealed now anyway).
     /// The next roots come from the attest screen as at any attest (op 4).
     fn locked_out(&mut self, epoch: u64) {
-        let held = self.identity_seed.is_some() || self.hp.is_some() || self.fleet_key.is_some() || self.space.person.is_some();
+        let held = self.identity_seed.is_some() || self.hp.is_some() || self.fleet_key.is_some();
         self.lock_epoch = epoch;
         if !held {
             return;

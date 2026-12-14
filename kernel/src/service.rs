@@ -1174,15 +1174,6 @@ fn store_unlock_held(op: u8, seed: Option<&[u8; 32]>) -> Result<u64, ()> {
             crate::flashlog::line("identity locked");
             Ok(0)
         }
-        // The person key from the identity service (FACETS.md D1): held beside the identity's keys, wiped at lock. The log says that it came, never a byte of it.
-        (10, Some(k)) => match st.set_person(&mut k.clone()) {
-            Ok(true) => {
-                crate::flashlog::line("person key held: kists' aliases can be derived");
-                Ok(0)
-            }
-            Ok(false) => Ok(0),
-            Err(_) => Err(()),
-        },
         (3, _) => {
             // Whether it was bound already (the identity service binds again at each of its starts): only a device newly bound is a new device to its person.
             let was = st.bound().unwrap_or(false);
@@ -6328,7 +6319,7 @@ pub fn run(mut b: Boot) -> ! {
                     let s: Result<&str, ()> = Ok("");
                     let st = crate::process::with_lock(|| store_unlock(0, None)).unwrap_or(0);
                     // The person key only as held or not, and the alias derivation against fgtw's known answer (FACETS.md): never a byte of either.
-                    resp.extend_from_slice(alloc::format!("identity: {} unlocked {}, bound {}, person key held {}, alias known answer {}, aliases given A#{}\n", s.unwrap_or("release failed"), st & 1 == 1, st & 2 == 2, st & 4 == 4, if crate::kvault::alias_known_answer() { "ok" } else { "WRONG" }, crate::process::ALIASES_GIVEN.load(core::sync::atomic::Ordering::Relaxed)).as_bytes());
+                    resp.extend_from_slice(alloc::format!("identity: {} unlocked {}, bound {}, person key held {} (derived at the unlock; known answer {}), alias known answer {}, aliases given A#{}\n", s.unwrap_or("release failed"), st & 1 == 1, st & 2 == 2, st & 4 == 4, if crate::kvault::person_known_answer() { "ok" } else { "WRONG" }, if crate::kvault::alias_known_answer() { "ok" } else { "WRONG" }, crate::process::ALIASES_GIVEN.load(core::sync::atomic::Ordering::Relaxed)).as_bytes());
                     queue_pt_response(&mut pt_out_data, &resp);
                     continue;
                 }

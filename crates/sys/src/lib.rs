@@ -4182,15 +4182,10 @@ pub fn release_identity(cap: u64) -> bool {
     svc(nr::UNLOCK, cap, 4, 0, 0, 0) == 0
 }
 
-/// Whether the kernel holds the person key (docs/FACETS.md D1): handed in by the identity service, wiped at lock. None without the capability; false from a kernel before 2026-11-12.
+/// Whether the kernel holds the person key (docs/FACETS.md D1): derived from the identity seed at the unlock since 2026-12-14, so true whenever a person is present; wiped at lock. None without the capability.
 pub fn person_key_held(cap: u64) -> Option<bool> {
     let r = svc(nr::UNLOCK, cap, 0, 0, 0, 0);
     (r != ERR).then_some(r & 4 == 4)
-}
-
-/// Hand the person key to the kernel (SYS_UNLOCK op 10, the Unlock right; docs/FACETS.md D1): it derives each kist's alias from it and wipes it at lock. True when held; false while nobody is present, without the right, or from a kernel before 2026-11-12.
-pub fn give_person_key(cap: u64, key: &[u8; 32]) -> bool {
-    svc(nr::UNLOCK, cap, 10, off(key.as_ptr()), 0, 0) == 0
 }
 
 /// Android on this device (SYS_UNLOCK op 13, the Settings right; docs/BOOT.md "Android only by the identity's choice"): what the Settings page asks of the kernel. Each but `State` only while a person is present.

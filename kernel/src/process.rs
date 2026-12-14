@@ -8022,14 +8022,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                         }
                         Err(()) => ERR,
                     },
-                    // Op 10: the person key from the identity service (FACETS.md D1), 32 bytes at x2, held beside the identity's keys until lock; ERR while nobody is present. This copy wiped at once.
-                    10 => {
-                        let mut key = [0u8; 32];
-                        p.read_into(f.x[2], &mut key);
-                        let r = unlock(10, Some(&key));
-                        crate::keys::wipe_to_dram(&mut key);
-                        r.unwrap_or(ERR)
-                    }
+                    // Op 10 was the person key handed in by the identity service, until 2026-12-14: the key is derived at the unlock now (kvault.rs `PERSON_CONTEXT`), and the op is refused like any unknown one.
                     // Op 5: the identity's own entries as one VSF document into the caller's buffer (x2, x3 its length) from offset x4, for saving them to the fleet before a departure; the document's whole length, or ERR while locked. With a vault process serving, it answers instead (`export_forward`).
                     5 => {
                         // Built at offset 0 and kept until read to its end, so the pieces of one read are one document (each build stamps its own time and provenance); one transfer a call, as the vault process answers.
@@ -8844,7 +8837,7 @@ fn el0_trap(f: &mut Frame) -> u64 {
                             if p.gate.is_none() || !p.kist {
                                 crate::flashlog::line(&alloc::format!("alias refused to {who}: not a kist launched by the kist job"));
                             } else {
-                                crate::flashlog::line("alias refused to a kist: nobody present, or no person key handed in yet");
+                                crate::flashlog::line("alias refused to a kist: nobody present");
                             }
                             ERR
                         }

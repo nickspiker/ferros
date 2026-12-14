@@ -1,6 +1,8 @@
 # Facets: what a kist may know about the person
 
 Status: a proposal for the owner to mark up, 2026-11-12.
+**The person key is derived since 2026-12-14** (owner: "Yes on the deriving person key form identity"; photon docs/identity-anchor.md): `blake3::derive_key("fgtw 2026-12-14 person key from the identity seed v0", identity seed)`, the bytes of `fgtw::person::derived`, made by the kernel in registers at the unlock (kvault.rs `PERSON_CONTEXT`) and held until lock. D0's minted key, its mint, its seal in the space, `SYS_UNLOCK` op 10 and the identity service's `space_person` are gone; what this document says of them below is history. The person key is no secret from whoever knows the handle, so nothing is sealed under it or under an alias, and every alias changed once that day.
+
 Built 2026-11-12: "To build" steps 0 to 2 (the alias derivation and the person key in fgtw, the kernel's alias call and its hand-over op, the identity service opening or minting the person key). Built 2026-11-13: be you and people end to end on ferros's side (the binding, the people, the `facets` endpoint, the rights, the People page and the add-a-person sheet, a kist's people all or chosen, std/photon's main up to Photon's seam); see "Built" under "To build". Not built: places (`SPOT`), the pick sheets, Photon's side.
 Each part says **Decided** (with the owner's words), or **Proposed** (mine, not yet answered); the decisions the owner must make are gathered at the end ("Decisions for the owner", D0 to D9).
 The permission list this rests on is KISTS.md's "The permission list"; Photon's move onto its own key is PHOTON.md's "Photon's own key: the migration".

@@ -18,7 +18,7 @@
 //! A forget of the network joined now, or a disconnect from it, is asked of this service first (op 47, `space_wifi_ahead`): it goes to the fleet while the link is up, to fgtw.org when no fleet device acknowledges, and the map tells the driver as soon as one of them holds it.
 //! Every join and every forget carries its Eagle time and the later one stands (ferros_space::wifi `sync`); the device's own entry takes the person's newer passphrase at the same join.
 
-//! - **The person key** (docs/FACETS.md D0, D1; fgtw::person): opened from the space with the fleet key at each join once the first pull is done, minted here when the identity has none (its first device to run this), sealed again under a new fleet key after a shrink, and handed to the kernel (SYS_UNLOCK op 10), which derives each kist's alias from it. Held in RAM only; in the space it is only ever sealed under the fleet key.
+//! - **The person key** (docs/FACETS.md D0, D1): not this service's since 2026-12-14. The kernel derives it from the identity seed at the unlock (photon docs/identity-anchor.md "The person key is derived"); nothing here opens, mints, seals or hands one in, and the person facts earlier builds wrote into the space are never read.
 
 use super::*;
 use ferros_space::space::{Baseline, Sealed, Space};
@@ -45,18 +45,7 @@ const MISS_SHIFT_MAX: u8 = 6;
 /// How long the fleet devices asked for a newer fan-out (`fanout_req`) have before fgtw.org is asked (µs, 2^23, about 8.4 s). A deadline, not a poll: a sibling with nothing newer stays silent by the protocol (fgtw 7785592 answers only a strictly newer fan-out), so its silence can be read only by a time. It covers a transfer's retries in Photon Transport (a SPEC tried again at half a second, doubling) and the sibling's own pass; fgtw.org comes sooner when every ask was given up (`space_ask_sent`).
 const ASK_US: u64 = 1 << 23;
 
-/// What was last said of the person key: nothing yet, opened (or minted) and held, sealed under a fleet key this device does not hold, a mint refused for want of an egg, the kernel refused it.
-const P_NONE: u8 = 0;
-const P_HELD: u8 = 1;
-const P_ELSEWHERE: u8 = 2;
-const P_NO_EGG: u8 = 3;
-const P_KERNEL: u8 = 4;
-const P_MINT_HELD: u8 = 5;
 
-/// Set at build time (FGTW_NO_MINT=1): this build never mints a person key (`space_person`).
-const NO_MINT: bool = option_env!("FGTW_NO_MINT").is_some();
-/// How many timing samples the payload's own jitter egg takes (`jitter_egg`).
-const JITTER_SAMPLES: usize = 1 << 10;
 
 /// The sync's state, in the client.
 pub struct SpaceSync {
@@ -96,12 +85,6 @@ pub struct SpaceSync {
     /// The kists' sound as last written to the kernel (SYS_FOLLOW op 3): thing, level, muted. As many as the person has set.
     kist_sound_told: Vec<([u8; 32], u8, bool)>,
     said_follow: bool,
-    /// The person key (docs/FACETS.md D0), opened from the space or minted here, with its mint stamp: in RAM only, as the roots, wiped with the identity (`forget_identity`). Never handed to any kist; the kernel gets it (SYS_UNLOCK op 10) and derives the aliases.
-    pub person: Option<([u8; 32], i64)>,
-    /// The id of the person key last handed to the kernel; None not yet (or since the kernel locked).
-    person_told: Option<[u8; 32]>,
-    /// What was last said of the person key (`P_*`), so each state is said once.
-    person_said: u8,
     /// What was last said of the pull's three conditions (`space_ready`: the handle proof, bound, the fleet key), one bit each; 8 before the first line. Said on a change only (2026-11-17: a launch waited on readiness and nothing said why).
     said_ready: u8,
     /// Tries of the first pull at fgtw.org so far, said with each.
@@ -145,7 +128,7 @@ pub struct Ahead {
 
 impl SpaceSync {
     pub fn new() -> SpaceSync {
-        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, follow_told: [None; ahau_core::follow::COUNT], kist_sound_told: Vec::new(), said_follow: false, person: None, person_told: None, person_said: P_NONE, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false, said_wifi: 0, said_wifi_future: 0, ahead: None }
+        SpaceSync { space: Space::new(), base: Baseline::default(), loaded: false, settled: false, seed_digest: [0; 32], fleet_digest: [0; 32], last_seed_us: 0, generation: 0, said_clock: false, said_slot: false, said_join: false, said_out: Vec::new(), zone_told: None, said_zone: false, lang_told: None, said_lang: false, base_told: None, said_base: false, dnd_told: None, said_dnd: false, follow_told: [None; ahau_core::follow::COUNT], kist_sound_told: Vec::new(), said_follow: false, said_ready: 8, pull_tries: 0, said_no_net: false, held: None, checked: None, copy_rang: false, asking: None, misses: 0, seed_owed: false, tags: ferros_space::TagFollow::default(), tags_owed: Vec::new(), said_tags: false, said_wifi: 0, said_wifi_future: 0, ahead: None }
     }
 }
 
@@ -615,14 +598,13 @@ impl Client {
     }
 
     /// Ours to every fleet device heard, when it moved since they last had it.
-    /// After this device rotated the fleet key itself (a revoke, security.rs): the person key sealed again under the new key (`space_person`, fgtw::person::settle re-seals a shrink), then the space sealed under it and pushed to the fleet and to fgtw.org at once, over fgtw.org's stored copy (`prev`). No device keeps a key once it is replaced (fgtw::fanout: no chain of keys), so nothing may stay sealed under the one before. True when fgtw.org took it; false when the space is not in hand yet (its first pull is not done) or fgtw.org refused, and the next push seals it under the new key.
+    /// After this device rotated the fleet key itself (a revoke, security.rs): the space sealed under the new key and pushed to the fleet and to fgtw.org at once, over fgtw.org's stored copy (`prev`). No device keeps a key once it is replaced (fgtw::fanout: no chain of keys), so nothing may stay sealed under the one before. True when fgtw.org took it; false when the space is not in hand yet (its first pull is not done) or fgtw.org refused, and the next push seals it under the new key.
     pub(crate) fn space_reseal(&mut self) -> bool {
         if !self.space.settled {
             return false;
         }
         // Our own rotation: whatever copy was held back as sealed under another key is not ours to wait for.
         self.space.held = None;
-        self.space_person();
         // The person's networks this device has joined, sealed again under the new key from its own list, before the space goes out.
         if let Some(kk) = self.kind_key() {
             self.space.space.rekey(&kk);
@@ -1388,8 +1370,6 @@ impl Client {
         self.space_ask_step(t);
         if !self.space.loaded {
             self.space_load();
-            // The person key at once from this device's own copy of the space, before the first pull (owner, 2026-11-17: "all my person keys should be immediate as well"): opened only, never minted (a mint before the pull could go over the fleet's key); the pull's settle follows as before and hands another key only if the fleet's space says another won.
-            self.space_person_local();
             self.space_ask_fleet();
             self.space_seed(false);
             self.space.last_seed_us = t;
@@ -1410,7 +1390,6 @@ impl Client {
             self.space.copy_rang = false;
             self.space_join();
             self.space_departures();
-            self.space_person();
         }
         // A person's change from a map op, owed since its call was answered (`space_seed_soon`): pushed now, its time said, so a device log shows how long the page would have waited.
         if self.space.seed_owed {
@@ -1437,158 +1416,10 @@ impl Client {
         self.space.seed_owed = true;
     }
 
-    /// The person key (docs/FACETS.md D0, D1), at each join once the first pull is done: opened from the space with the fleet key; sealed again under the current fleet key when this device holds it and the space has it under an earlier one (a shrink re-seals, never rotates); minted here when the identity has none yet (its first device to run this) and written into the space, so the person's other devices open the same one. Then handed to the kernel, which derives every kist's alias from it; this service derives no alias and holds none.
-    /// The decision is fgtw's (`fgtw::person::settle`, the one Photon makes on the other platforms); this keeps what it settles on, says it once, and hands the space on when it changed.
-    /// The person key opened from this device's kept copy of the space under the current fleet key and handed to the kernel, when it is there; nothing minted, nothing written. Said with the time since the bind's step began.
-    fn space_person_local(&mut self) {
-        let Some((hp, fk)) = self.space_ready() else { return };
-        match fgtw::person::find(&self.space.space, &hp, &fk) {
-            fgtw::person::Found::Key { mut key, id, minted } => {
-                self.log.put(b"fgtw: person key opened from this device's kept copy of the space (id ");
-                self.log.fp(&id);
-                self.log.put(b"), before the first pull");
-                self.log.line();
-                self.person_hold(key, minted);
-                // This frame's copy overwritten: the one kept is `space.person`'s.
-                key.fill(0);
-                core::hint::black_box(&key);
-                self.space.person_said = P_HELD;
-                self.person_to_kernel();
-            }
-            // Sealed under a fleet key this device does not hold (a rotation it took before the person key was sealed again): said apart from a space with no person fact at all, the id with it, because the first is waited out and only the second may ever be minted over (2026-12-13: the Pro on a rotated key, the line the same for both).
-            fgtw::person::Found::Elsewhere { id, .. } => {
-                self.log.put(b"fgtw: the person key (id ");
-                self.log.fp(&id);
-                self.log.put(b") is in this device's kept copy of the space, sealed under a fleet key this device does not hold: waiting for the first pull");
-                self.log.line();
-            }
-            fgtw::person::Found::None => {
-                self.log.put(b"fgtw: no person fact in this device's kept copy of the space: waiting for the first pull");
-                self.log.line();
-            }
-        }
-    }
-
-    fn space_person(&mut self) {
-        let Some((hp, fk)) = self.space_ready() else { return };
-        let (me, grants) = (self.me, self.log.grants);
-        let held = self.space.person.as_ref().map(|(k, m)| (k, *m));
-        // A build made with FGTW_NO_MINT set never mints a person key: settle's egg source gives nothing, so a would-be mint ends as "not minted" and nothing is written (owner, 2026-11-17: a device carrying another person's identity, where a mint needs that person's go).
-        let wanted = core::cell::Cell::new(false);
-        let settled = fgtw::person::settle(
-            &mut self.space.space,
-            &hp,
-            &fk,
-            held,
-            || {
-                wanted.set(true);
-                if NO_MINT { alloc::vec::Vec::new() } else { person_eggs(grants, &fk) }
-            },
-            eagle(),
-            &me,
-        );
-        if NO_MINT && wanted.get() && self.space.person_said != P_MINT_HELD {
-            self.space.person_said = P_MINT_HELD;
-            self.log.put(b"fgtw: a person key mint for this identity is held (built with FGTW_NO_MINT): it needs the owner's go");
-            self.log.line();
-            return;
-        }
-        let s = match settled {
-            Ok(s) => s,
-            Err(e) => {
-                self.log.put(b"fgtw: the person key not written: ");
-                self.log.put(e.as_bytes());
-                self.log.line();
-                return;
-            }
-        };
-        match s.what {
-            fgtw::person::Settled::Opened { key, id, minted } => {
-                if self.space.person.map(|(k, _)| k) != Some(key) {
-                    self.log.put(b"fgtw: person key opened from the fleet's space (id ");
-                    self.log.fp(&id);
-                    self.log.put(b")");
-                    self.log.line();
-                    self.person_hold(key, minted);
-                }
-                self.space.person_said = P_HELD;
-            }
-            // Ours, from before the fleet key changed: sealed again under the current one, the same mint stamp.
-            fgtw::person::Settled::Resealed { id, .. } => self.person_written(s.changed, &id, b"sealed again under the fleet's current key"),
-            fgtw::person::Settled::WaitingElsewhere { id, .. } => {
-                if self.space.person_said != P_ELSEWHERE {
-                    self.space.person_said = P_ELSEWHERE;
-                    self.log.put(b"fgtw: the person key (id ");
-                    self.log.fp(&id);
-                    self.log.put(b") is sealed under a fleet key this device does not hold: waiting for a device that holds it to seal it again; none is minted over it");
-                    self.log.line();
-                }
-            }
-            // The identity had none yet: this device minted it, from several eggs (the single egg rule).
-            fgtw::person::Settled::Minted { key, id, minted } => {
-                self.person_written(s.changed, &id, b"minted for this identity (its first device to run this)");
-                self.person_hold(key, minted);
-            }
-            fgtw::person::Settled::NoEgg => {
-                if self.space.person_said != P_NO_EGG {
-                    self.space.person_said = P_NO_EGG;
-                    self.log.put(b"fgtw: the person key not minted: an egg was missing (no kernel entropy)");
-                    self.log.line();
-                }
-                return;
-            }
-        }
-        self.person_to_kernel();
-    }
-
-    /// The person key held here (its old bytes overwritten first), and told to the kernel again.
-    fn person_hold(&mut self, key: [u8; 32], minted: i64) {
-        if let Some((k, _)) = self.space.person.as_mut() {
-            k.fill(0);
-        }
-        self.space.person = Some((key, minted));
-        self.space.person_told = None;
-    }
-
-    /// The person key's fact, written into the space under the current fleet key by `settle`, said, kept, and handed to the fleet and fgtw.org (the existing space slot, sealed: fgtw.org never sees the key). Nothing when the space did not change.
-    fn person_written(&mut self, changed: bool, id: &[u8; 32], what: &[u8]) {
-        if !changed {
-            return;
-        }
-        self.log.put(b"fgtw: the person key (id ");
-        self.log.fp(id);
-        self.log.put(b") ");
-        self.log.put(what);
-        self.log.line();
-        self.space_keep();
-        self.space_to_fleet();
-        self.space_seed(true);
-    }
-
-    /// The person key handed to the kernel this run and not superseded since (`person_to_kernel`): kists' aliases can be derived. Facets op 2's readiness.
+    /// Whether kists' aliases can be derived: the kernel holds the person key, which it derives from the identity seed at the unlock (owner, 2026-12-14; photon docs/identity-anchor.md "The person key is derived"). Facets op 2's readiness.
+    /// This service reads no person fact from the space and mints none: the facts minted before that day stay in kept spaces, unread.
     pub(crate) fn person_in_kernel(&self) -> bool {
-        self.space.person_told.is_some()
-    }
-
-    /// The person key to the kernel (SYS_UNLOCK op 10) when it does not hold this one: at first, after another was settled on, and after the kernel locked and unlocked again (it wipes the key at lock).
-    fn person_to_kernel(&mut self) {
-        let Some((key, _)) = self.space.person else { return };
-        let unlock = cap(self.log.grants, crate::S_UNLOCK);
-        let id = fgtw::person::id(&key);
-        if self.space.person_told == Some(id) && ferros_sys::person_key_held(unlock) == Some(true) {
-            return;
-        }
-        if ferros_sys::give_person_key(unlock, &key) {
-            self.space.person_told = Some(id);
-            self.log.put(b"fgtw: the person key (id ");
-            self.log.fp(&id);
-            self.log.put(b") handed to the kernel: kists' aliases can be derived");
-            self.log.line();
-        } else if self.space.person_said != P_KERNEL {
-            self.space.person_said = P_KERNEL;
-            self.log.put(b"fgtw: the kernel did not take the person key (nobody present, or a kernel from before 2026-11-12)");
-            self.log.line();
-        }
+        ferros_sys::person_key_held(cap(self.log.grants, crate::S_UNLOCK)) == Some(true)
     }
 
     /// Op 17 → [generation u32 LE][this device's deck sync u8][the first pull done u8][facts u16 LE].
@@ -1880,8 +1711,6 @@ impl Client {
     }
 }
 
-/// The eggs a new person key is minted from (`fgtw::person::settle` asks only when the identity has none), each its own source: the kernel's entropy (KOHI's: the firmware TRNG, RNDR and the kernel's timing jitter under a health test), this process's own timing jitter, and the fleet key (minted by whichever device founded this epoch's key, often another device).
-/// No eggs at all when the kernel gives no entropy, so settle mints nothing: never minted from fewer.
 /// One row of op 43: kind, name, when it was kept, opens this device.
 fn tag_row(kind: u8, name: &[u8; 8], added: i64, opens: bool) -> [u8; 18] {
     let mut r = [0u8; 18];
@@ -1890,28 +1719,4 @@ fn tag_row(kind: u8, name: &[u8; 8], added: i64, opens: bool) -> [u8; 18] {
     r[9..17].copy_from_slice(&added.to_le_bytes());
     r[17] = opens as u8;
     r
-}
-
-fn person_eggs(grants: u64, fleet_key: &[u8; 32]) -> Vec<Vec<u8>> {
-    let mut kernel = alloc::vec![0u8; 64];
-    if ferros_sys::entropy(cap(grants, crate::S_ENTROPY), &mut kernel) != kernel.len() as u64 {
-        kernel.fill(0);
-        return Vec::new();
-    }
-    alloc::vec![kernel, jitter_egg(), fleet_key.to_vec()]
-}
-
-/// This process's own timing jitter, one egg of the person key's mint: the counter read around a little hashing whose input is the readings so far, so each run's timing feeds the next. Its low byte per sample, taken whole; the mint hashes it. Measured here, in EL0, apart from the kernel's own jitter source.
-fn jitter_egg() -> Vec<u8> {
-    let mut out = Vec::with_capacity(JITTER_SAMPLES);
-    let mut h = blake3::Hasher::new();
-    let mut last = now();
-    for _ in 0..JITTER_SAMPLES {
-        h.update(&last.to_le_bytes());
-        let _ = h.finalize();
-        let t = now();
-        out.push((t - last) as u8);
-        last = t;
-    }
-    out
 }

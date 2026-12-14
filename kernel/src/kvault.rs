@@ -136,13 +136,14 @@ struct IdKeys {
     seed: crate::keys::Held,
     /// The person's ledger key (LEDGER.md "Classes"): personal entries of the flash log are sealed under it, so they open only while this person is present (flashlog.rs `set_personal`).
     ledger: crate::keys::Held,
-    /// The person key (FACETS.md D0, D1): handed in by the identity service once it opens it from the fleet's space (SYS_UNLOCK op 10), the root every kist's alias is derived from here (`alias`), with its one-way id (`PERSON_ID_CONTEXT`), which tells a key handed in again from a new one.
-    /// None until then; wiped with the keys at `lock`.
-    person: Option<(crate::keys::Held, [u8; 32])>,
+    /// The person key (FACETS.md D0, D1; photon docs/identity-anchor.md): derived from the identity seed at unlock (`PERSON_CONTEXT`), the root every kist's alias is derived from here (`alias`).
+    /// Wiped with the keys at `lock`.
+    person: crate::keys::Held,
 }
 
-/// The person key's one-way id in the kernel, for telling the same key handed in again from another (`set_person`), never shown.
-const PERSON_ID_CONTEXT: &str = "ferros 2026-11-17 person key id in the kernel";
+/// The person key from the identity seed: `blake3::derive_key` under this context over the seed's 32 bytes and nothing else, the same bytes as `fgtw::person::derived` (fgtw f47de40), so every device of a person computes the one key.
+/// Not a secret from whoever knows the handle; nothing is sealed under it or under an alias.
+const PERSON_CONTEXT: &str = "fgtw 2026-12-14 person key from the identity seed v0";
 
 /// A kist's alias (FACETS.md "The alias"): BLAKE3 derive_key under this context over the person key, the kist's developer key and its option, each 32 bytes. The same bytes as `fgtw::alias::seed`, whose known answer `alias_known_answer` checks here.
 const ALIAS_CONTEXT: &str = "ferros 2026-11-12 kist alias v0";
@@ -174,6 +175,21 @@ pub fn alias_known_answer() -> bool {
     m[32..].copy_from_slice(&f[2]);
     let held = crate::keys::hold(&mut f[0].clone()).and_then(|h| crate::keys::held_derive(&h, ALIAS_CONTEXT, &m));
     alias_seed(&f[0], &f[1], &f[2]) == want && held == Some(want)
+}
+
+/// Whether this kernel derives the person key as fgtw does (`fgtw::person::derived`), for `diag identity`: the seed 0 to 31 gives the answer below (from b3sum's own `--derive-key`, 2026-12-14), in software and by the path the unlock takes.
+/// The held key is never opened, so the register path is checked one step on: a value derived from it under a context of this check's own equals the same value derived in software from the answer.
+pub fn person_known_answer() -> bool {
+    const CHECK: &str = "ferros 2026-12-14 person key known answer";
+    let mut seed = [0u8; 32];
+    for (k, b) in seed.iter_mut().enumerate() {
+        *b = k as u8;
+    }
+    let want = [
+        0xa0, 0xe2, 0x70, 0x21, 0xa5, 0x19, 0xfd, 0xf3, 0x23, 0xa7, 0x0f, 0x6c, 0x86, 0x4d, 0xfd, 0x12, 0x46, 0xdc, 0x0f, 0xd1, 0xbc, 0xbc, 0x48, 0x3e, 0x24, 0x6a, 0x77, 0x3b, 0x6b, 0x64, 0x3e, 0xfb,
+    ];
+    let held = crate::keys::hold(&mut seed.clone()).and_then(|h| crate::keys::held_rederive(&h, PERSON_CONTEXT, &[])).and_then(|p| crate::keys::held_derive(&p, CHECK, &[]));
+    blake3::derive_key(PERSON_CONTEXT, &seed) == want && held == Some(blake3::derive_key(CHECK, &want))
 }
 
 /// Block I/O counters for `selftest`.
@@ -957,13 +973,16 @@ impl KVault {
                 return None;
             }
             let root = crate::keys::id_root(ID_CONTEXT, &secret, seed)?;
+            // The person key, derived (owner, 2026-12-14, photon docs/identity-anchor.md "The person key is derived": "Yes on the deriving person key form identity"): made in registers from the held seed and held in turn.
+            // Held from the unlock on, so a kist's alias never waits on the identity service, the fleet key or the space.
+            let seed = crate::keys::hold(&mut seed.clone())?;
             let keys = IdKeys {
                 addr_key: crate::keys::held_rederive(&root, ID_ADDR_CONTEXT, &[])?,
                 payload_key: crate::keys::held_rederive(&root, ID_PAYLOAD_CONTEXT, &[])?,
                 domain: crate::keys::held_rederive(&root, ID_DOMAIN_CONTEXT, &[])?,
                 ledger: crate::keys::held_rederive(&root, ID_LEDGER_CONTEXT, &[])?,
-                seed: crate::keys::hold(&mut seed.clone())?,
-                person: None,
+                person: crate::keys::held_rederive(&seed, PERSON_CONTEXT, &[])?,
+                seed,
             };
             Some(keys)
         })();
@@ -1016,26 +1035,6 @@ impl KVault {
         self.id.is_some()
     }
 
-    /// The person key handed in by the identity service (SYS_UNLOCK op 10), held beside the identity's keys until `lock`: Ok(true) taken, Ok(false) the same key was held already. Refused while nobody is present. A different key replaces the one held (the fleet settled on the first minted after this device minted its own: fgtw::person), its bytes overwritten first.
-    /// The key is held at once (`keys::hold`, which wipes `key`); the one held before is told apart by its one-way id, derived in registers.
-    pub fn set_person(&mut self, key: &mut [u8; 32]) -> Result<bool, KvError> {
-        if self.id.is_none() {
-            crate::keys::wipe_to_dram(key);
-            return Err(KvError::Locked);
-        }
-        let held = crate::keys::hold(key).ok_or(KvError::NoIra)?;
-        let pid = crate::keys::held_derive(&held, PERSON_ID_CONTEXT, &[]).ok_or(KvError::NoIra)?;
-        let id = self.id.as_mut().ok_or(KvError::Locked)?;
-        if id.person.as_ref().is_some_and(|p| p.1 == pid) {
-            return Ok(false);
-        }
-        if let Some(p) = id.person.as_mut() {
-            crate::keys::wipe_value_to_dram(p);
-        }
-        id.person = Some((held, pid));
-        Ok(true)
-    }
-
     /// Whether `typed`, the seed of a handle typed just now, is the seed of the person present (ahau_core::retype; the removal's erase, SYS_UNLOCK op 15).
     /// The held seed is never opened: its tag is derived from it in registers (`held_derive`, the same `derive_key` as `retype::tag`), and the two tags are compared in time that does not depend on where they differ.
     /// `Locked` while nobody is present.
@@ -1057,14 +1056,14 @@ impl KVault {
         Ok(same)
     }
 
-    /// Whether the person key is held (a person present and their identity service has handed it in).
+    /// Whether the person key is held: whenever a person is present, since it is derived at the unlock.
     pub fn person_held(&self) -> bool {
-        self.id.as_ref().is_some_and(|k| k.person.is_some())
+        self.id.is_some()
     }
 
-    /// The alias seed of the kist (`developer`, `option`) for the person present, derived from the held person key in registers (the seed itself goes to the kist); None while locked or before the person key is handed in.
+    /// The alias seed of the kist (`developer`, `option`) for the person present, derived from the held person key in registers (the seed itself goes to the kist); None while locked.
     pub fn alias(&self, developer: &[u8; 32], option: &[u8; 32]) -> Option<[u8; 32]> {
-        let p = &self.id.as_ref()?.person.as_ref()?.0;
+        let p = &self.id.as_ref()?.person;
         let mut m = [0u8; 64];
         m[..32].copy_from_slice(developer);
         m[32..].copy_from_slice(option);
