@@ -146,6 +146,16 @@ The kernel now writes 3 A with NO_AUTOIBUS at every boot (hsi2c.rs `charger::inp
 Not built: the limit from the source (BC1.2, Rp, a PD contract), and the device's USB descriptor still declares 0 mA.
 A few amps needs a source that gives them: a wall charger or a port that advertises 3 A.
 
+### Android's steps, step 0 (2026-12-13, built, not run on a device)
+
+Owner, 2026-12-13: "Ideally we match Androids charging scheme. That's one thing I'm pretty sure engineers got right, loading, charge curves, ratios, shit like that."
+
+- **Built:** crates/charge (`ferros_charge`): husky's table ("CC and CV steps" below) and google_battery's stepping as a pure function of the gauge's sample: the band from the temperature, the tier from the cell's voltage at the first update and upward after, the step to the next tier after 3 updates at the tier's voltage (within 20 mV) with the current under the next tier's, a band's last tier where its table goes to zero, and a stop outside every band. 7 tests on the host.
+- **The person's cap** is a ceiling on every float: a tier at or past it is the last. At his 4.00 V that is one stage at the first tier's current.
+- **In the kernel** (service.rs `msc_poll`, husky only): once a gauge sample (2 s with the screen on, 64 s dark) and at once when the cap moves; the float (CHG_CNFG_04) and the charge current (CHG_CNFG_02, `charger::set_cc`) are written when the ask changes and said in the log ("charging step: tier ..."); outside every band MODE goes to 4 and back to 5 on the way in.
+- **What changes on the device at the next kernel:** the charge current follows the table (4 A asked at 20 to 42 degrees, where the bootloader's 1.93 A stood), held in practice by the input limit; the float is the tier's, never above the cap.
+- **Not built, in the order proposed:** the input limit from the source (Rp, BC1.2, the USB state; today 3 A asked of every source, "The input limit" above, which is NOT Android's: Android holds a USB 2 data port to 500 mA); the float raised by the IR drop; the rows lowered by the cycle count; the thermal budget; a PD contract and the direct charger (everything past 5 V and past 4 A); akita's table.
+
 Interrupts Android unmasks (`max77759_int_mask`, :101): CHG_INT AICL, CHGIN, WCIN, BAT, INLIM, THM2; CHG_INT2 INSEL, STA_TO, STA_DONE.
 It masks CHG_STA_CC, CHG_STA_CV and CHG_I because the CV and input loops chatter at the end of charge.
 These come in on gpa8-0, which a ferros driver can wait on instead of polling.

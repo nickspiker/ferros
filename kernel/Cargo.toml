@@ -35,6 +35,8 @@ manifestus = { path = "../../manifestus", default-features = false }
 ferros_onevault = { path = "../crates/onevault" }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 ferros_ledger = { path = "../crates/ledger", features = ["ring"] }
+# The charging steps (docs/CHARGING.md): Android's table for the cell, stepped once a gauge sample (service.rs `msc_poll`).
+ferros_charge = { path = "../crates/charge" }
 ferros_cable = { path = "../crates/cable", features = ["alloc"] }
 ferros_heap = { path = "../crates/heap" }
 # The glass console: text straight onto the scanned buffer for a panic, a dead process, a stalled boot (glass.rs).

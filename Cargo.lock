@@ -1187,6 +1187,7 @@ dependencies = [
  "ferros_gpuq",
  "ferros_rawcodec",
  "ferros_sys",
+ "swash",
  "tapuwae",
  "valhall",
 ]
@@ -1722,6 +1723,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferros_charge"
+version = "0.1.0"
+
+[[package]]
 name = "ferros_compass"
 version = "0.1.0"
 dependencies = [
@@ -1887,6 +1892,7 @@ dependencies = [
  "ferros_cable",
  "ferros_cam",
  "ferros_census",
+ "ferros_charge",
  "ferros_console",
  "ferros_ext4",
  "ferros_f2fs",

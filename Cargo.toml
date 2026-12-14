@@ -9,6 +9,7 @@ members = [
     "kernel",
     "hv",
     "crates/hal",
+    "crates/charge",
     "crates/dsc",
     "crates/dsi",
     "crates/vault",

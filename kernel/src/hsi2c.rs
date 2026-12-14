@@ -259,6 +259,21 @@ pub mod charger {
         cv()
     }
 
+    /// CHG_CNFG_02: CHGCC [5:0], the fast-charge current (codes in ferros_charge `chgcc_code`); bits 7:6 kept as found.
+    pub const CHG_CNFG_02: u8 = 0xBB;
+    pub const CC_MASK: u8 = 0x3F;
+
+    /// The fast-charge current, mA, as Android's driver writes it: a read-modify-write of CHGCC.
+    /// One try: returns the current read back, mA.
+    pub fn set_cc(ma: u32) -> Result<u32, u32> {
+        let was = super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_02)?;
+        let code = ferros_charge::chgcc_code(ma) & CC_MASK;
+        if was & CC_MASK != code {
+            super::write_byte(super::HSI2C_11, TARGET, CHG_CNFG_02, (was & !CC_MASK) | code)?;
+        }
+        Ok(ferros_charge::chgcc_ma(super::read_byte(super::HSI2C_11, TARGET, CHG_CNFG_02)? & CC_MASK))
+    }
+
     /// CHG_CNFG_09: CHGIN_ILIM [6:0], the USB input's current limit, and NO_AUTOIBUS [7], set so the chip does not put its own limit back (Android always sets it; docs/CHARGING.md, bms max77759_charger.c :1482-1535).
     pub const CHG_CNFG_09: u8 = 0xC2;
     /// The input limit as wide as Type-C gives at 5 V without a contract, 3 A: code 4 + (3000 - 125) / 25 = 119, with NO_AUTOIBUS.

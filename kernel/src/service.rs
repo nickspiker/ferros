@@ -3218,6 +3218,10 @@ static CHARGE_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 fn charge_poll() {
     use core::sync::atomic::Ordering::Relaxed;
     use crate::process::{charge_cv_ok, CHARGE_CV_DEFAULT, CONTROL, CONTROL_BATTERY, CONTROL_CHARGE_CV, CONTROL_GEN};
+    // On husky the cap is a ceiling on the charging steps, which write the float themselves (`msc_poll`).
+    if !crate::board::akita() {
+        return;
+    }
     let block_gen = CONTROL_GEN[CONTROL_BATTERY].load(Relaxed);
     if CHARGE_GEN.swap(block_gen, Relaxed) == block_gen {
         return;
@@ -3236,6 +3240,58 @@ fn charge_poll() {
         Ok(back) => alloc::format!("charge cap A#{mv} mV ({why}) NOT taken: the charger reads back A#{back} mV"),
         Err(e) => alloc::format!("charge cap A#{mv} mV ({why}) NOT written: hsi2c_11 G#{e:X}"),
     });
+}
+
+/// The charging steps' state on the service loop: the stepping, the last ask written, the gauge sample and the cap it was made from.
+static mut MSC: (ferros_charge::Msc, Option<ferros_charge::Ask>, u64, u64) = (ferros_charge::Msc::new(), None, 0, u64::MAX);
+
+/// From the service loop on the kernel's core, husky only: Android's charging steps for the cell (ferros_charge, docs/CHARGING.md), once a gauge sample and at once when the person's cap moves.
+/// The float and the charge current are written when the ask changes, and said in the flash log; outside every temperature band the charger's MODE goes to 4 (the buck carrying the system, nothing into the cell) and back to 5 when a band is entered again.
+/// The cap is the battery page's (process.rs `CONTROL_CHARGE_CV`), a ceiling on every float; nothing kept, or a kept value the battery does not take: 4.20 V.
+/// Not here: akita's table (its currents are not read yet, so the 8a keeps `charge_poll`'s cap alone).
+fn msc_poll() {
+    use core::sync::atomic::Ordering::Relaxed;
+    use crate::process::{charge_cv_ok, CHARGE_CV_DEFAULT, CONTROL, CONTROL_BATTERY, CONTROL_CHARGE_CV, FACT_UNKNOWN};
+    use ferros_charge::Ask;
+    if crate::board::akita() {
+        return;
+    }
+    let kept = CONTROL[CONTROL_BATTERY][CONTROL_CHARGE_CV].load(Relaxed);
+    let cap = if charge_cv_ok(kept) { kept } else { CHARGE_CV_DEFAULT };
+    let (sample, at) = unsafe { ((*(&raw const GAUGE)).0, (*(&raw const GAUGE)).1) };
+    let m = unsafe { &mut *(&raw mut MSC) };
+    if (m.2 == at && m.3 == cap) || sample[1] == FACT_UNKNOWN {
+        return;
+    }
+    (m.2, m.3) = (at, cap);
+    let (temp, mv, ma) = (sample[1] as i64 as i32, (sample[2] / 1000) as u32, (sample[3] as i64 / 1000) as i32);
+    let ask = m.0.step(&ferros_charge::HUSKY, temp, mv, ma, cap as u32);
+    if m.1 == Some(ask) {
+        return;
+    }
+    let was = m.1.replace(ask);
+    use crate::hsi2c::charger;
+    // One try each: a failure is said, the ask is forgotten, and the next sample tries again.
+    let said = match ask {
+        Ask::Stop => match charger::set_mode(4) {
+            Ok(prev) => alloc::format!("charging stopped: the cell at A#{temp} hundredths of a degree is outside every band; charger MODE G#{:X} -> 4", prev & charger::MODE_MASK),
+            Err(e) => {
+                m.1 = None;
+                alloc::format!("charging NOT stopped (the cell at A#{temp} hundredths of a degree): hsi2c_11 G#{e:X}")
+            }
+        },
+        Ask::Charge { cv, cc } => {
+            let back = if was == Some(Ask::Stop) { charger::set_mode(5).map(|_| ()) } else { Ok(()) };
+            match back.and_then(|_| charger::set_cc(cc)).and_then(|c| charger::set_cv(cv).map(|v| (v, c))) {
+                Ok((v, c)) => alloc::format!("charging step: tier A#{} at A#{temp} hundredths of a degree, the cell A#{mv} mV A#{ma} mA, the cap A#{cap} mV: float A#{cv} mV (reads A#{v}), current A#{cc} mA (reads A#{c})", m.0.tier().unwrap_or(0)),
+                Err(e) => {
+                    m.1 = None;
+                    alloc::format!("charging step NOT written (float A#{cv} mV, current A#{cc} mA): hsi2c_11 G#{e:X}")
+                }
+            }
+        }
+    };
+    crate::flashlog::line(&said);
 }
 
 /// From the service loop on the kernel's core: the battery gauge every two seconds, for facts 1-4, and the vault's key count, for fact 7.
@@ -4173,6 +4229,7 @@ pub fn run(mut b: Boot) -> ! {
         crate::rtc::resolve_zone();
         gauge_poll();
         charge_poll();
+        msc_poll();
         power_poll();
         // "Allow unlocking" (frp.rs): its flag read once, 2 s in (off the boot's path), and a change the attest screen's approve settled written.
         #[cfg(not(shim_handoff))]
