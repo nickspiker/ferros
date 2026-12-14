@@ -894,9 +894,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
     // The kernel with the fills only where a circle that reaches the rect has one (`table` names a fill only while that kernel is loaded, `fills`).
     let filled = (0..ni).any(|n| reaches(n) && table[n * ITEM_WORDS as usize + item::RESAMPLE as usize] & item::FILLED != 0);
     marks[4] = ferros_sys::now();
+    // Which kernel the frame's jobs run: the plain one, the circles', the fills'.
+    let kind = if !reach { 0 } else if filled && c.dfkernel.is_some() { 2 } else if c.dikernel.is_some() { 1 } else { 0 };
     if whole {
-        // Which kernel the frame's jobs run: the plain one, the circles', the fills'.
-        WHOLE_HELD[held::KERNEL + if !reach { 0 } else if filled && c.dfkernel.is_some() { 2 } else if c.dikernel.is_some() { 1 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+        WHOLE_HELD[held::KERNEL + kind].fetch_add(1, Ordering::Relaxed);
     }
     let (dk, consts) = match (reach, filled, c.dikernel, c.dfkernel) {
         (true, true, _, Some(k)) => (k, kernel::DF_CONSTS),
@@ -993,6 +994,10 @@ pub fn deck(r: draw::Rect, mask: u32, width: usize, height: usize, canvas: usize
             WHOLE_JOBS.fetch_add(1, Ordering::Relaxed);
             WHOLE_GPU_US.fetch_add(us, Ordering::Relaxed);
         }
+        // Every job by its kernel, with its pixels (`kernel_stats`): a pan's rect is the changed circles', seldom the whole glass to the pixel, so the kernels are compared by the pixel.
+        BY_KERNEL[kind][0].fetch_add(1, Ordering::Relaxed);
+        BY_KERNEL[kind][1].fetch_add(((r.x1 - r.x0) * (r.y1 - r.y0)) as u64, Ordering::Relaxed);
+        BY_KERNEL[kind][2].fetch_add(us, Ordering::Relaxed);
         if flip {
             FLIP_GPU_US.fetch_add(us, Ordering::Relaxed);
         }
@@ -1162,6 +1167,14 @@ pub mod held {
     pub const N: usize = PARTS + PARTS_N;
 }
 static WHOLE_HELD: [AtomicU64; held::N] = [const { AtomicU64::new(0) }; held::N];
+
+/// The deck's jobs by kernel (plain, circles, fills) since `kernel_stats` last took them: jobs, their pixels, the GPU's µs.
+static BY_KERNEL: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// `BY_KERNEL`, taken and reset (main.rs's line with the deck's): for each kernel its jobs, pixels and the GPU's µs.
+pub fn kernel_stats() -> [[u64; 3]; 3] {
+    core::array::from_fn(|k| core::array::from_fn(|j| BY_KERNEL[k][j].swap(0, Ordering::Relaxed)))
+}
 
 /// `WHOLE_HELD`, taken and reset (main.rs's line, after `whole_stats`' frames): the sums as they are, the parts in µs summed.
 pub fn whole_held() -> [u64; held::N] {

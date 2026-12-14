@@ -13405,6 +13405,12 @@ fn server(grants: u64) -> ! {
                     tlog.flush();
                     tlog.s(alloc::format!("display: GPU deck A#{df} frames A#{dj} jobs: the GPU A#{dg} us a job; a frame A#{dc} us of the render thread, A#{dw} us whole\n").as_bytes());
                     tlog.flush();
+                    // Every job by its kernel, with its pixels (gpu.rs `kernel_stats`; measuring the pans, 2026-12-13): a job's mean rect and the GPU's time a pixel, so the fills' kernel is compared with the circles' whatever the rects.
+                    // WHY the max: a kernel no job ran this second has no mean, and a divide by 0 would panic the display.
+                    let ks = gpu::kernel_stats();
+                    let part = |k: usize| alloc::format!("A#{} jobs of A#{} kpx at A#{} ps a pixel", ks[k][0], ks[k][1] / ks[k][0].max(1) / 1000, ks[k][2] * 1_000_000 / ks[k][1].max(1));
+                    tlog.s(alloc::format!("display: GPU deck by kernel: plain {}; circles {}; fills {}\n", part(0), part(1), part(2)).as_bytes());
+                    tlog.flush();
                     // The jobs over the whole glass alone, with the tiles' side and what the lists held (measuring the tiles' side, 2026-12-13).
                     let (wf, wj, wg, ww, wl, wu, side) = gpu::whole_stats();
                     if wf > 0 {
