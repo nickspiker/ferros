@@ -570,6 +570,19 @@ fn item_bounds() -> bool {
     bad != 0
 }
 
+/// Measuring (2026-12-13, the pans' floor: 1.37 ns a pixel on the Pro with every layer left out): the deck kernels' executed instructions a pixel, as valhall's sim counts them, by the kernel's length in words, the run's layers word, and how many circles and glows the pixel's tile names.
+/// A list searched in line, no table: a few dozen classes.
+static STEPS: std::sync::Mutex<Vec<((usize, u64, u32, u32), (u64, u64))>> = std::sync::Mutex::new(Vec::new());
+
+fn steps_say() {
+    let mut v = STEPS.lock().unwrap().clone();
+    v.sort();
+    println!("the deck kernels' executed instructions a pixel (kernel words, layers word, circles and glows in the pixel's tile: pixels, mean):");
+    for ((words, layers, nc, ng), (px, steps)) in v {
+        println!("  {words} words, layers {layers:2}, {nc} circles {ng} glows: {px:7} pixels, {:6.1}", steps as f64 / px as f64);
+    }
+}
+
 fn main() {
     // The room's set a roll-off, then paper's clip; the absolute windows' a roll-off both times.
     let mut bad = fills();
@@ -588,6 +601,7 @@ fn main() {
         println!("the room's set: {}", if paper { "paper's clip" } else { "a roll-off" });
         bad |= check(&Pres::new(paper), paper);
     }
+    steps_say();
     std::process::exit(bad as i32);
 }
 
@@ -1638,6 +1652,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
         u[ds::INPUTB as usize] = iy0 as u64 | (iy1 as u64) << 16;
         // The glows with the circles, and the tile lists for this run's circles and glows over the owed rect, as gpu.rs `deck` makes them before a job.
         let ng = if nit > 0 { glows.len() } else { 0 };
+        let (mut t_words, mut t_tw, mut t_log2) = (Vec::new(), 0usize, 0u32);
         {
             // Tiles of 32 pixels in the runs with the wallpaper off, 64 in the others, so both sides are run thru the kernel.
             let log2 = if layers & 2 == 0 { gpu_layout::TILE_LOG2_LEAST } else { gpu_layout::TILE_LOG2 };
@@ -1657,6 +1672,7 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
             u[ds::TILE_LISTS as usize] = VA + lists_at as u64;
             u[ds::TILES_W as usize] = tw as u64 | (log2 as u64) << 32;
             tile_most = tile_most.max(tiles.chunks(2).map(|t| (t[1] & 0xFFFF) + (t[1] >> 16)).max().unwrap());
+            (t_words, t_tw, t_log2) = (tiles, tw, log2);
         }
         if let Some(it) = only.map(|n| &items[n]) {
             // As puck.rs `arrow_square`: the circle's box a pixel wider all round, so the circle in it holds the circle the table places.
@@ -1671,7 +1687,18 @@ fn deck(pres: &Pres, nearest: bool) -> (usize, u32, usize) {
         let nu = ds::RESERVED as usize + k.consts.len();
         u[ds::RESERVED as usize..nu].copy_from_slice(&k.consts);
         for g in 0..(y1 - y0) as u32 * blocks * 16 {
-            valhall::sim::run_srt(&k.words, &u[..nu], [g, 0], &mut mem, srt);
+            let steps = valhall::sim::run_srt(&k.words, &u[..nu], [g, 0], &mut mem, srt);
+            // Measuring (`STEPS`): a whole job's pixels inside the rect, by their tile's list.
+            let (gx, gy) = (x0 + (g % (blocks * 16)) as usize, y0 + (g / (blocks * 16)) as usize);
+            if only.is_none() && gx < x1 {
+                let t = t_words[2 * ((gy >> t_log2) * t_tw + (gx >> t_log2)) + 1];
+                let key = (k.words.len(), layers, t & 0xFFFF, t >> 16);
+                let mut v = STEPS.lock().unwrap();
+                match v.iter_mut().find(|e| e.0 == key) {
+                    Some(e) => e.1 = (e.1 .0 + 1, e.1 .1 + steps),
+                    None => v.push((key, (1, steps))),
+                }
+            }
         }
         for y in 0..H {
             for x in 0..W {
